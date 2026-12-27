@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use nextgcore_sbi::delegated::Producer;
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
     send_bad_request, send_method_not_allowed, send_not_found, SbiServer,
@@ -1671,8 +1672,8 @@ pub async fn handle_am_policy_create(request: &SbiRequest) -> SbiResponse {
                 }
             }
             log::info!(
-                "AM Policy created for SUPI {} (id={}, triggers={:?})",
-                supi,
+                "AM Policy created for {} (id={}, triggers={:?})",
+                log_ue(supi),
                 ue_am.association_id,
                 triggers
             );
@@ -2029,7 +2030,7 @@ pub async fn handle_am_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
                     log::warn!(
                         "[{}] AM policy update: the UDR read failed ({e}); association {} keeps \
                          its policy",
-                        updated.supi,
+                        log_ue(&updated.supi),
                         pol_asso_id
                     );
                 }
@@ -2332,8 +2333,9 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
             };
             let Some(delay) = delays.next() else {
                 log::warn!(
-                    "[{supi}] UE policy delivery for {id}: the UDR read failed ({error}) for \
-                     the last time; nothing is delivered and the delivery is Failed"
+                    "[{ue}] UE policy delivery for {id}: the UDR read failed ({error}) for \
+                     the last time; nothing is delivered and the delivery is Failed",
+                    ue = log_ue(&supi)
                 );
                 ue_policy::ue_policy_update_delivery_state(
                     &id,
@@ -2342,9 +2344,10 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
                 return;
             };
             log::warn!(
-                "[{supi}] UE policy delivery for {id}: the UDR read failed ({error}); \
+                "[{ue}] UE policy delivery for {id}: the UDR read failed ({error}); \
                  nothing is delivered, next attempt in {} s",
-                delay.as_secs()
+                delay.as_secs(),
+                ue = log_ue(&supi)
             );
             tokio::time::sleep(delay).await;
         };
@@ -2407,7 +2410,10 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
     // #1261 review: a newer delivery (a re-evaluation, an update) may have started
     // while this one read the UDR. Its command is the one to send.
     if !ue_policy::ue_policy_delivery_is_current(&id, generation) {
-        log::info!("[{supi}] UE policy: delivery superseded before it was sent; dropped");
+        log::info!(
+            "[{ue}] UE policy: delivery superseded before it was sent; dropped",
+            ue = log_ue(&supi)
+        );
         return;
     }
     let held = ue_policy::ue_policy_held_sections(&id, &mcc, &mnc);
@@ -2420,9 +2426,10 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         // T3501 for a delivery that was correctly not made.
         Ok(None) => {
             log::info!(
-                "[{supi}] UE policy: the UE already has every section with its contents \
+                "[{ue}] UE policy: the UE already has every section with its contents \
                  ({:?}); nothing to deliver",
-                held.keys().collect::<Vec<_>>()
+                held.keys().collect::<Vec<_>>(),
+                ue = log_ue(&supi)
             );
             ue_policy::ue_policy_update_delivery_state(&id, ue_policy::DeliveryState::Delivered);
             // #2862: the UDR may have been down for all of the last delivery's tries.
@@ -2430,7 +2437,10 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
             return;
         }
         Err(e) => {
-            log::warn!("[{supi}] UE policy: URSP encode failed ({e}); marking delivery Failed");
+            log::warn!(
+                "[{ue}] UE policy: URSP encode failed ({e}); marking delivery Failed",
+                ue = log_ue(&supi)
+            );
             ue_policy::ue_policy_update_delivery_state(
                 &id,
                 ue_policy::DeliveryState::Failed(format!("encode: {e}")),
@@ -2450,17 +2460,27 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         match sbi_path::pcf_subscribe_ue_policy_notify(&id, &supi, &callback_uri).await {
             Ok(Some(sub_id)) => {
                 ue_policy::ue_policy_set_subscription_id(&id, &sub_id);
-                log::info!("[{supi}] UE policy: N1N2MessageSubscribe (UPDP) ok (sub={sub_id})");
+                log::info!(
+                    "[{ue}] UE policy: N1N2MessageSubscribe (UPDP) ok (sub={sub_id})",
+                    ue = log_ue(&supi)
+                );
             }
             Ok(None) => {
-                log::warn!("[{supi}] UE policy: no AMF reachable to subscribe UPDP notifications")
+                log::warn!(
+                    "[{ue}] UE policy: no AMF reachable to subscribe UPDP notifications",
+                    ue = log_ue(&supi)
+                )
             }
-            Err(e) => log::warn!("[{supi}] UE policy: N1N2MessageSubscribe failed ({e})"),
+            Err(e) => log::warn!(
+                "[{ue}] UE policy: N1N2MessageSubscribe failed ({e})",
+                ue = log_ue(&supi)
+            ),
         }
     } else {
         log::warn!(
-            "[{supi}] UE policy: no PCF self-identity; skipping UPDP N1N2MessageSubscribe \
-             (no delivery-result loop for this association)"
+            "[{ue}] UE policy: no PCF self-identity; skipping UPDP N1N2MessageSubscribe \
+             (no delivery-result loop for this association)",
+            ue = log_ue(&supi)
         );
     }
 
@@ -2473,8 +2493,9 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
             // association stays Pending until the UE returns a MANAGE UE
             // POLICY COMPLETE (item E6). Do NOT flip to Delivered here.
             log::info!(
-                "[{supi}] UE policy: MANAGE UE POLICY COMMAND sent (N1N2 accepted), \
-                 awaiting COMPLETE"
+                "[{ue}] UE policy: MANAGE UE POLICY COMMAND sent (N1N2 accepted), \
+                 awaiting COMPLETE",
+                ue = log_ue(&supi)
             );
             spawn_t3501(&id, &supi, generation, pdu);
         }
@@ -2503,7 +2524,10 @@ fn spawn_t3501(pol_asso_id: &str, supi: &str, generation: u64, pdu: Vec<u8>) {
                     // #2861: the UE has gone away meanwhile. Parking stops this timer.
                     handle_ue_policy_delivery_failure(&id, &supi, pdu, e).await;
                 } else {
-                    log::warn!("[{supi}] UE policy: T3501 retransmission failed ({e})");
+                    log::warn!(
+                        "[{ue}] UE policy: T3501 retransmission failed ({e})",
+                        ue = log_ue(&supi)
+                    );
                 }
             }
         };
@@ -2533,13 +2557,17 @@ pub async fn handle_ue_policy_delivery_failure(
 ) {
     if ue_policy::is_ue_unreachable_failure(&error) {
         log::info!(
-            "[{supi}] UE policy: delivery failed because the UE is not reachable ({error}); \
+            "[{ue}] UE policy: delivery failed because the UE is not reachable ({error}); \
              arming a CONNECTIVITY_STATE_REPORT subscription to retry on return to \
-             CM-CONNECTED rather than failing the association"
+             CM-CONNECTED rather than failing the association",
+            ue = log_ue(supi)
         );
         arm_ue_policy_reachability_retry(pol_asso_id, supi, pdu).await;
     } else {
-        log::warn!("[{supi}] UE policy: delivery failed ({error})");
+        log::warn!(
+            "[{ue}] UE policy: delivery failed ({error})",
+            ue = log_ue(supi)
+        );
         ue_policy::ue_policy_update_delivery_state(
             pol_asso_id,
             ue_policy::DeliveryState::Failed(error),
@@ -2584,8 +2612,9 @@ async fn arm_ue_policy_reachability_retry(pol_asso_id: &str, supi: &str, pdu: Ve
 async fn subscribe_to_ue_return(pol_asso_id: &str, supi: &str) -> bool {
     let Some(callback_uri) = ue_policy_connectivity_callback_uri(pol_asso_id) else {
         log::warn!(
-            "[{supi}] UE policy: no PCF self-identity; cannot subscribe to \
-             CONNECTIVITY_STATE_REPORT. The parked delivery is retried on a timer."
+            "[{ue}] UE policy: no PCF self-identity; cannot subscribe to \
+             CONNECTIVITY_STATE_REPORT. The parked delivery is retried on a timer.",
+            ue = log_ue(supi)
         );
         return false;
     };
@@ -2593,18 +2622,21 @@ async fn subscribe_to_ue_return(pol_asso_id: &str, supi: &str) -> bool {
         Ok(Some(sub_id)) => {
             ue_policy::ue_policy_set_connectivity_subscription_id(pol_asso_id, &sub_id);
             log::info!(
-                "[{supi}] UE policy: CONNECTIVITY_STATE_REPORT subscription created at the \
-                 serving AMF (sub={sub_id}); delivery will be retried on return to CM-CONNECTED"
+                "[{ue}] UE policy: CONNECTIVITY_STATE_REPORT subscription created at the \
+                 serving AMF (sub={sub_id}); delivery will be retried on return to CM-CONNECTED",
+                ue = log_ue(supi)
             );
             return true;
         }
         Ok(None) => log::warn!(
-            "[{supi}] UE policy: no AMF reachable to subscribe CONNECTIVITY_STATE_REPORT; \
-             the parked delivery is retried on a timer"
+            "[{ue}] UE policy: no AMF reachable to subscribe CONNECTIVITY_STATE_REPORT; \
+             the parked delivery is retried on a timer",
+            ue = log_ue(supi)
         ),
         Err(e) => log::warn!(
-            "[{supi}] UE policy: CONNECTIVITY_STATE_REPORT subscribe failed ({e}); the parked \
-             delivery is retried on a timer"
+            "[{ue}] UE policy: CONNECTIVITY_STATE_REPORT subscribe failed ({e}); the parked \
+             delivery is retried on a timer",
+            ue = log_ue(supi)
         ),
     }
     false
@@ -2627,8 +2659,9 @@ fn spawn_timed_ue_policy_retry(pol_asso_id: &str, supi: &str, mut generation: u6
             }
         }
         log::warn!(
-            "[{supi}] UE policy: the UE stayed away and nothing reports its return; the \
-             delivery of {id} is Failed"
+            "[{ue}] UE policy: the UE stayed away and nothing reports its return; the \
+             delivery of {id} is Failed",
+            ue = log_ue(&supi)
         );
         ue_policy::ue_policy_update_delivery_state(
             &id,
@@ -2669,8 +2702,9 @@ async fn retry_parked_ue_policy_delivery(pol_asso_id: &str, why: &str) -> Parked
     match sbi_path::pcf_deliver_ue_policy(pol_asso_id, &supi, &pdu).await {
         Ok(()) => {
             log::info!(
-                "[{supi}] UE policy: retried delivery accepted by the serving AMF, awaiting \
-                 MANAGE UE POLICY COMPLETE"
+                "[{ue}] UE policy: retried delivery accepted by the serving AMF, awaiting \
+                 MANAGE UE POLICY COMPLETE",
+                ue = log_ue(&supi)
             );
             // #2860: T3501 for each command sent, this one too.
             spawn_t3501(pol_asso_id, &supi, generation, pdu);
@@ -2685,13 +2719,17 @@ async fn retry_parked_ue_policy_delivery(pol_asso_id: &str, why: &str) -> Parked
             // failing on it would make the retry path narrower than the problem.
             if ue_policy::is_ue_unreachable_failure(&e) {
                 log::info!(
-                    "[{supi}] UE policy: the UE was idle again by the time the retry ran ({e}); \
-                     re-parking the delivery"
+                    "[{ue}] UE policy: the UE was idle again by the time the retry ran ({e}); \
+                     re-parking the delivery",
+                    ue = log_ue(&supi)
                 );
                 ue_policy::ue_policy_park_pending_delivery(pol_asso_id, &supi, pdu)
                     .map_or(ParkedRetry::Ended, ParkedRetry::Parked)
             } else {
-                log::warn!("[{supi}] UE policy: retried delivery failed terminally ({e})");
+                log::warn!(
+                    "[{ue}] UE policy: retried delivery failed terminally ({e})",
+                    ue = log_ue(&supi)
+                );
                 ue_policy::ue_policy_update_delivery_state(
                     pol_asso_id,
                     ue_policy::DeliveryState::Failed(e),
@@ -2830,13 +2868,15 @@ pub async fn handle_ue_policy_delete(pol_asso_id: &str, request: &SbiRequest) ->
                         .await
                         {
                             Ok(true) => log::info!(
-                                "[{supi}] UE policy: N1N2MessageUnSubscribe ok (sub={sub_id})"
+                                "[{ue}] UE policy: N1N2MessageUnSubscribe ok (sub={sub_id})",
+                                ue = log_ue(&supi)
                             ),
                             Ok(false) => log::debug!(
                                 "[{supi}] UE policy: no AMF reachable to unsubscribe (sub={sub_id})"
                             ),
                             Err(e) => log::warn!(
-                                "[{supi}] UE policy: N1N2MessageUnSubscribe failed ({e})"
+                                "[{ue}] UE policy: N1N2MessageUnSubscribe failed ({e})",
+                                ue = log_ue(&supi)
                             ),
                         }
                     });
@@ -3039,19 +3079,21 @@ pub async fn handle_ue_policy_n1_notify(pol_asso_id: &str, request: &SbiRequest)
             if installed_rules.is_empty() {
                 log::warn!(
                     "[{pol_asso_id}] UE policy: UPSC {upsc} confirmed installed at the UE, but \
-                     the UE-policy context holds NO provisioned URSP rules for {supi}. The UE \
+                     the UE-policy context holds NO provisioned URSP rules for {ue}. The UE \
                      has a section this PCF can no longer describe (context cleared, or the \
-                     COMPLETE outlived the provisioning)."
+                     COMPLETE outlived the provisioning).",
+                    ue = log_ue(&supi)
                 );
             } else {
                 log::info!(
                     "[{pol_asso_id}] UE policy: UPSC {upsc} installed at the UE now denotes the \
-                     {} provisioned URSP rule(s) for {supi} (precedences {:?})",
+                     {} provisioned URSP rule(s) for {ue} (precedences {:?})",
                     installed_rules.len(),
                     installed_rules
                         .iter()
                         .map(|r| r.precedence)
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>(),
+                    ue = log_ue(&supi)
                 );
             }
         }
@@ -3321,10 +3363,11 @@ fn authorize_uav_session(supi: &str, dnn: &str) -> Option<SbiResponse> {
     // is naturally limited: only a DNN named by `PCF_UAV_DNN` reaches here at all.
     let Some(authorization) = uav_provisioned_authorization() else {
         log::warn!(
-            "[UAV Policy] SM policy DENY for SUPI {supi} dnn={dnn}: no USS/UTM flight \
+            "[UAV Policy] SM policy DENY for {ue} dnn={dnn}: no USS/UTM flight \
              authorization available. This PCF has no UAS-NF client (TS 23.256), so an \
              authorization must be provisioned via PCF_UAV_AUTHORIZATION=<caa-level-uav-id>[,\
-             <validity-seconds>]; refusing rather than self-granting."
+             <validity-seconds>]; refusing rather than self-granting.",
+            ue = log_ue(supi)
         );
         return Some(uav_reject(
             "no USS/UTM flight authorization for this UAV",
@@ -3337,9 +3380,10 @@ fn authorize_uav_session(supi: &str, dnn: &str) -> Option<SbiResponse> {
     // nothing else, which is a geofence nobody chose.
     let Some(zone_bounds) = uav_provisioned_zone() else {
         log::warn!(
-            "[UAV Policy] SM policy DENY for SUPI {supi} dnn={dnn}: no permitted flight zone \
+            "[UAV Policy] SM policy DENY for {ue} dnn={dnn}: no permitted flight zone \
              provisioned. Set PCF_UAV_ZONE=<min_lat>,<max_lat>,<min_lon>,<max_lon>; refusing \
-             rather than defaulting to a hardcoded region."
+             rather than defaulting to a hardcoded region.",
+            ue = log_ue(supi)
         );
         return Some(uav_reject("no permitted flight zone provisioned", None));
     };
@@ -3363,9 +3407,10 @@ fn authorize_uav_session(supi: &str, dnn: &str) -> Option<SbiResponse> {
     // flight. Unknown position is now a refusal.
     let Some((lat, lon, alt)) = uav_reported_position() else {
         log::warn!(
-            "[UAV Policy] SM policy DENY for SUPI {supi} dnn={dnn}: no flight position \
+            "[UAV Policy] SM policy DENY for {ue} dnn={dnn}: no flight position \
              available. Set PCF_UAV_POSITION=<lat>,<lon>,<alt>; refusing rather than assuming \
-             an in-zone default."
+             an in-zone default.",
+            ue = log_ue(supi)
         );
         return Some(uav_reject("no UAV flight position available", None));
     };
@@ -3377,14 +3422,16 @@ fn authorize_uav_session(supi: &str, dnn: &str) -> Option<SbiResponse> {
 
     if uav.check_position_authorized(lat, lon, alt, now) {
         log::info!(
-            "[UAV Policy] SM policy ALLOW for SUPI {supi} dnn={dnn}: position \
-             ({lat:.6}, {lon:.6}) alt={alt:.1}m within flight policy (max_alt={max_altitude}m)"
+            "[UAV Policy] SM policy ALLOW for {ue} dnn={dnn}: position \
+             ({lat:.6}, {lon:.6}) alt={alt:.1}m within flight policy (max_alt={max_altitude}m)",
+            ue = log_ue(supi)
         );
         None
     } else {
         log::warn!(
-            "[UAV Policy] SM policy DENY for SUPI {supi} dnn={dnn}: position \
-             ({lat:.6}, {lon:.6}) alt={alt:.1}m violates flight policy; rejecting session"
+            "[UAV Policy] SM policy DENY for {ue} dnn={dnn}: position \
+             ({lat:.6}, {lon:.6}) alt={alt:.1}m violates flight policy; rejecting session",
+            ue = log_ue(supi)
         );
         Some(uav_reject(
             "UAV position outside authorized flight policy",
@@ -3508,14 +3555,14 @@ const ORIGINATION_TIMESTAMP_HEADER: &str = "3gpp-Sbi-Origination-Timestamp";
 /// `403 LATE_OVERLAPPING_REQUEST` (TS 29.512 §4.2.7, Table 5.7.3-1): the create
 /// collides with an existing SM Policy Association whose origination timestamp
 /// is more recent.
-fn late_overlapping_request(supi: &str, pdu_session_id: u8) -> SbiResponse {
+fn late_overlapping_request(pdu_session_id: u8) -> SbiResponse {
     SbiResponse::with_status(403)
         .with_json_body(&serde_json::json!({
             "title": "Forbidden",
             "status": 403,
             "cause": "LATE_OVERLAPPING_REQUEST",
             "detail": format!(
-                "an SM policy association for {supi} PDU session {pdu_session_id} with a more \
+                "an SM policy association for PDU session {pdu_session_id} of this UE with a more \
                  recent origination timestamp exists"
             ),
         }))
@@ -3681,7 +3728,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             Some(created.sess)
         }
         Err(crate::context::SessCreateError::LateOverlapping) => {
-            return late_overlapping_request(supi, pdu_session_id)
+            return late_overlapping_request(pdu_session_id)
         }
         Err(crate::context::SessCreateError::Limit) => None,
     };
@@ -3689,8 +3736,8 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
     match sess {
         Some(mut sess) => {
             log::info!(
-                "SM Policy created for SUPI {} PDU Session {} (id={})",
-                supi,
+                "SM Policy created for {} PDU Session {} (id={})",
+                log_ue(supi),
                 pdu_session_id,
                 sess.sm_policy_id
             );
@@ -3804,8 +3851,9 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             let emergency = crate::emergency_dnn::is_emergency(dnn);
             let udr_read = if emergency {
                 log::info!(
-                    "SM policy create for SUPI {supi} dnn={dnn}: an Emergency DN, no UDR \
-                     subscription check (TS 29.512 §4.2.2.2)"
+                    "SM policy create for {ue} dnn={dnn}: an Emergency DN, no UDR \
+                     subscription check (TS 29.512 §4.2.2.2)",
+                    ue = log_ue(supi)
                 );
                 Ok(None)
             } else {
@@ -3831,12 +3879,14 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             crate::bsf_bindings::request(sess.id);
             if udr_dnn_data.is_some() {
                 log::info!(
-                    "UDR SmPolicyData retrieved over Nudr_DataRepository for SUPI {supi} dnn={dnn}"
+                    "UDR SmPolicyData retrieved over Nudr_DataRepository for {ue} dnn={dnn}",
+                    ue = log_ue(supi)
                 );
             } else if !emergency {
                 log::warn!(
-                    "UDR SmPolicyData not provisioned (404, or no UDR deployed) for SUPI \
-                     {supi} dnn={dnn}; using local defaults"
+                    "UDR SmPolicyData not provisioned (404, or no UDR deployed) for \
+                     {ue} dnn={dnn}; using local defaults",
+                    ue = log_ue(supi)
                 );
             }
 
@@ -3994,7 +4044,7 @@ pub async fn handle_sm_policy_get(sm_policy_id: &str, request: &SbiRequest) -> S
                 return nextgcore_sbi::server::send_error(
                     500,
                     "Internal Server Error",
-                    &format!("SM Policy {sm_policy_id}: no session data for {supi}"),
+                    &format!("SM Policy {sm_policy_id}: no session data"),
                     Some("SYSTEM_FAILURE"),
                 );
             };
@@ -4154,7 +4204,7 @@ pub fn remove_ue_sm(pcf_ue_sm_id: u64) -> bool {
             let n = terminate_af_app_sessions(&apps);
             log::info!(
                 "[{}] PCF UE SM removed ({n} AF app session(s) terminated)",
-                ue_sm.supi
+                log_ue(&ue_sm.supi)
             );
             true
         }
@@ -5019,7 +5069,7 @@ pub async fn handle_sm_policy_update_notify(
                     let (auth_ul, auth_dl) =
                         (capped_by_subs.ambr_uplink, capped_by_subs.ambr_downlink);
                     log::info!(
-                        "SE_AMBR_CH for {supi} (smPolicyId={sm_policy_id}, dnn={dnn}): \
+                        "SE_AMBR_CH for {ue} (smPolicyId={sm_policy_id}, dnn={dnn}): \
                          policy {}/{} bps, subscribed {:?}, pcf.policy.session_ambr_cap={} \
                          -> authorised {auth_ul}/{auth_dl} bps (TS 29.512 §4.2.2.5: \
                          authorised per operator policy)",
@@ -5027,6 +5077,7 @@ pub async fn handle_sm_policy_update_notify(
                         sd.ambr_downlink,
                         bound.as_ref().map(|a| (&a.uplink, &a.downlink)),
                         crate::session_ambr_cap::get().as_str(),
+                        ue = log_ue(&supi)
                     );
                     // What the SMF will hold, so a later re-evaluation whose read fails
                     // falls back to it rather than to the pre-bound value.
@@ -5071,9 +5122,10 @@ pub async fn handle_sm_policy_update_notify(
                     // Neither readable nor stored: no session rule, and the SMF keeps
                     // the AMBR it has (TS 29.512 §4.2.6.1: no entry, no change).
                     log::warn!(
-                        "SE_AMBR_CH for {supi} (smPolicyId={sm_policy_id}): no session \
+                        "SE_AMBR_CH for {ue} (smPolicyId={sm_policy_id}): no session \
                          data -- no session rule is authorised and the SMF keeps the AMBR \
-                         it has"
+                         it has",
+                        ue = log_ue(&supi)
                     );
                     serde_json::json!({})
                 }
@@ -6283,7 +6335,7 @@ fn binding_candidates(
     let ue_sm_id = match keys.supi {
         Some(supi) => match context.ue_sm_find_by_supi(supi) {
             Some(ue_sm) => Some(ue_sm.id),
-            None => return Err(format!("{NO_SM_ASSOCIATION_FOR_SUPI} {supi}")),
+            None => return Err(NO_SM_ASSOCIATION_FOR_SUPI.to_string()),
         },
         None => None,
     };
@@ -6329,7 +6381,7 @@ fn binding_candidates(
 }
 
 /// #1583: why [`binding_candidates`] found nothing for a SUPI it does not know.
-const NO_SM_ASSOCIATION_FOR_SUPI: &str = "no SM policy association for supi";
+const NO_SM_ASSOCIATION_FOR_SUPI: &str = "no SM policy association for the supi";
 
 /// #1583: exactly one session for `keys`, else why not (none, or several).
 fn bind_one_session(keys: &BindingKeys) -> Result<PcfSess, String> {
@@ -6347,7 +6399,7 @@ fn bind_one_visible_session(
 ) -> Result<PcfSess, String> {
     let mut candidates = match binding_candidates(keys, visible) {
         Ok(found) => found,
-        Err(why) if why.starts_with(NO_SM_ASSOCIATION_FOR_SUPI) => Vec::new(),
+        Err(why) if why == NO_SM_ASSOCIATION_FOR_SUPI => Vec::new(),
         Err(why) => return Err(why),
     };
     let asked = format!(
@@ -6510,10 +6562,6 @@ pub async fn handle_pcscf_restoration(request: &SbiRequest) -> SbiResponse {
         Ok(sess) => sess,
         Err(resp) => return *resp,
     };
-    let address = format!(
-        "ipv4={:?} ipv6={:?} dnn={:?}",
-        sess.ipv4addr_string, sess.ipv6prefix_string, sess.dnn
-    );
     // #1398, TS 29.512 §4.2.3.18: with PCSCF-Restoration-Enhancement negotiated on
     // the association, the notify carries `pcscfRestIndication: true`, which is what
     // asks the SMF to restore (TS 23.380). Before #1398 it was the generic re-derived
@@ -6521,8 +6569,8 @@ pub async fn handle_pcscf_restoration(request: &SbiRequest) -> SbiResponse {
     // restored.
     if sess.smpolicycontrol_features & SM_FEATURE_PCSCF_RESTORATION_ENHANCEMENT != 0 {
         log::info!(
-            "P-CSCF restoration: pcscfRestIndication to the SMF for sess_id={} ({address})",
-            sess.id
+            "P-CSCF restoration: pcscfRestIndication to the SMF for sm_policy_id={}",
+            sess.sm_policy_id
         );
         sbi_path::pcf_sbi_send_pcscf_restoration_notify(sess.id);
     } else {
@@ -6530,10 +6578,10 @@ pub async fn handle_pcscf_restoration(request: &SbiRequest) -> SbiResponse {
         // not negotiate it, so it has no way to be asked. The session's policy is
         // re-sent as before, and the gap is logged rather than hidden.
         log::warn!(
-            "P-CSCF restoration for sess_id={} ({address}): the SMF did not negotiate \
+            "P-CSCF restoration for sm_policy_id={}: the SMF did not negotiate \
              PCSCF-Restoration-Enhancement (TS 29.512 §5.8 feature 9), so no \
              pcscfRestIndication can be sent; re-sending the session's policy only",
-            sess.id
+            sess.sm_policy_id
         );
         pcf_sbi_send_smpolicycontrol_update_notify(sess.id);
     }
@@ -9729,7 +9777,8 @@ mod tests {
         crate::test_support::init_context();
         nextgcore_core::test_log::init();
         let supi = "imsi-001010000045971";
-        let watch = nextgcore_core::test_log::watch(format!("[{supi}] UE policy delivery for"));
+        let watch =
+            nextgcore_core::test_log::watch(format!("[{}] UE policy delivery for", log_ue(supi)));
         let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(500));
         let (udr, _nrf) = start_mock_udr_1597(status.clone(), serde_json::json!({})).await;
         let resp = pcf_sbi_request_handler(make_request(
@@ -16908,7 +16957,10 @@ mod tests {
     /// EMPTY SUPI -- the #1383 defect's signature (`InvalidSupi`, then the fallback).
     fn empty_supi_read_watch_1383() -> nextgcore_core::test_log::Watch {
         nextgcore_core::test_log::init();
-        nextgcore_core::test_log::watch("[] Failed to query session data from DB")
+        nextgcore_core::test_log::watch(format!(
+            "[{}] Failed to query session data from DB",
+            log_ue("")
+        ))
     }
 
     fn seeded_rule_1383() -> (i64, String, String) {

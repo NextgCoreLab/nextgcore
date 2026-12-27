@@ -174,6 +174,13 @@ pub fn pcf_read_session_data(
                 pcc_rules,
             })
         }
+        // These two have the SUPI in their text, and the callers log it (#3549).
+        Err(nextgcore_dbi::mongoc::DbiError::SubscriberNotFound(_)) => {
+            Err("no such subscriber".to_string())
+        }
+        Err(nextgcore_dbi::mongoc::DbiError::InvalidSupi(_)) => {
+            Err("the SUPI is not valid".to_string())
+        }
         Err(e) => Err(e.to_string()),
     }
 }
@@ -194,7 +201,10 @@ pub fn pcf_get_session_data(
     match pcf_read_session_data(supi, s_nssai, dnn) {
         Ok(sd) => Some(sd),
         Err(e) => {
-            log::warn!("[{supi}] Failed to query session data from DB: {e}, using defaults");
+            log::warn!(
+                "[{ue}] Failed to query session data from DB: {e}, using defaults",
+                ue = nextgcore_sbi::log_redact::log_ue(supi)
+            );
             // Fallback to default values when DB is unavailable
             Some(SessionData::local_default())
         }
@@ -344,6 +354,22 @@ mod tests {
         let data = SessionData::default();
         assert_eq!(data.qos_index, 0);
         assert!(data.pcc_rules.is_empty());
+    }
+
+    /// #3549: the texts of these errors go into the log.
+    #[test]
+    fn a_subscriber_the_store_does_not_have_is_not_named_3549() {
+        let s_nssai = crate::context::SNssai { sst: 1, sd: None };
+        nextgcore_dbi::test_store::provision_subscriber_document("imsi-001010000035490", {
+            nextgcore_dbi::mongodb::bson::doc! { "slice": [] }
+        });
+        for (supi, text) in [
+            ("imsi-001010000035491", "no such subscriber"),
+            ("001010000035491", "the SUPI is not valid"),
+        ] {
+            let error = pcf_read_session_data(supi, &s_nssai, "internet").unwrap_err();
+            assert_eq!(error, text);
+        }
     }
 
     #[test]

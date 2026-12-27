@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::{Factor, Producer, Wanted};
 use nextgcore_sbi::error::{SbiError, SbiResult};
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::subscriber::{Subscriber, UE_POLICY_DATA};
 use nextgcore_sbi::types::{NfType, SbiServiceType, UriScheme};
@@ -884,14 +885,15 @@ pub(crate) fn session_data_for_reevaluation(
         Err(e) => {
             let stored = sess.authorised_session_data.clone();
             log::warn!(
-                "[{supi}] {what} for sm_policy_id={}: session data unreadable ({e}); \
+                "[{ue}] {what} for sm_policy_id={}: session data unreadable ({e}); \
                  {}",
                 sess.sm_policy_id,
                 if stored.is_some() {
                     "using the session data the current decision was built from"
                 } else {
                     "nothing stored to fall back to"
-                }
+                },
+                ue = log_ue(supi)
             );
             stored
         }
@@ -935,9 +937,10 @@ pub(crate) fn build_sm_policy_notification(
     };
     let Some(sd) = session_data_for_reevaluation(sess, &supi, "SM policy update notify") else {
         log::warn!(
-            "[{supi}] SM policy update notify for sm_policy_id={}: no session data, so \
+            "[{ue}] SM policy update notify for sm_policy_id={}: no session data, so \
              no notify is sent and the SMF keeps the policy it has",
-            sess.sm_policy_id
+            sess.sm_policy_id,
+            ue = log_ue(&supi)
         );
         return None;
     };
@@ -3031,7 +3034,10 @@ pub async fn pcf_udr_get_sm_policy_data(
             Ok(Some(json))
         }
         404 => {
-            log::warn!("nudr-dr returned 404 for SUPI {supi}; using config defaults");
+            log::warn!(
+                "nudr-dr returned 404 for {ue}; using config defaults",
+                ue = log_ue(supi)
+            );
             Ok(None)
         }
         other => Err(UdrError::Status(other)),
@@ -3576,17 +3582,19 @@ pub async fn pcf_unsubscribe_ue_policy_notify(
     };
     if selection.is_targeted() {
         log::info!(
-            "[{supi}] UE policy unsubscribe: serving AMF {}:{} selected by {}",
+            "[{ue}] UE policy unsubscribe: serving AMF {}:{} selected by {}",
             ep.host,
             ep.port,
-            selection.reason()
+            selection.reason(),
+            ue = log_ue(supi)
         );
     } else {
         log::warn!(
-            "[{supi}] UE policy unsubscribe: falling back to AMF {}:{} — {}",
+            "[{ue}] UE policy unsubscribe: falling back to AMF {}:{} — {}",
             ep.host,
             ep.port,
-            selection.reason()
+            selection.reason(),
+            ue = log_ue(supi)
         );
     }
     let client = client_for(&ep, NfType::Amf);

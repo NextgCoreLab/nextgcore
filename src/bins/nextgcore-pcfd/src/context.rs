@@ -3,6 +3,7 @@
 //! Port of src/pcf/context.c - PCF context with UE AM/SM lists, session list, and hash tables
 
 use nextgcore_sbi::datetime::now_epoch_secs as now_secs;
+use nextgcore_sbi::log_redact::log_ue;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -295,9 +296,9 @@ impl PcfUeAm {
         }
 
         log::info!(
-            "[PCF URSP] Built {} URSP rules for SUPI={}",
+            "[PCF URSP] Built {} URSP rules for {}",
             self.ursp_rules.len(),
-            self.supi
+            log_ue(&self.supi)
         );
     }
 
@@ -369,9 +370,9 @@ impl PcfUeAm {
             },
         ];
         log::info!(
-            "[PCF URSP] Generated {} default URSP rules for SUPI={}",
+            "[PCF URSP] Generated {} default URSP rules for {}",
             self.ursp_rules.len(),
-            self.supi
+            log_ue(&self.supi)
         );
     }
 
@@ -380,16 +381,16 @@ impl PcfUeAm {
     pub fn provision_ue_policy(&self) -> bool {
         if self.ursp_rules.is_empty() {
             log::warn!(
-                "[PCF URSP] No URSP rules to provision for SUPI={}",
-                self.supi
+                "[PCF URSP] No URSP rules to provision for {}",
+                log_ue(&self.supi)
             );
             return false;
         }
 
         log::info!(
-            "[PCF URSP] Provisioning {} URSP rules to AMF for SUPI={} via UE Configuration Update",
+            "[PCF URSP] Provisioning {} URSP rules to AMF for {} via UE Configuration Update",
             self.ursp_rules.len(),
-            self.supi
+            log_ue(&self.supi)
         );
 
         // In production, this would:
@@ -2607,7 +2608,10 @@ impl PcfContext {
         association_id_hash.insert(ue_am.association_id.clone(), id);
         ue_am_list.insert(id, ue_am.clone());
 
-        log::debug!("[{supi}] PCF UE AM added (id={id})");
+        log::debug!(
+            "[{supi}] PCF UE AM added (id={id}), {} in the log",
+            log_ue(supi)
+        );
         // Guards MUST drop before persisting: persist -> snapshot read-locks this
         // same list and std RwLock is not reentrant (issue #66/#192).
         drop((ue_am_list, supi_am_hash, association_id_hash));
@@ -2717,7 +2721,10 @@ impl PcfContext {
         supi_sm_hash.insert(supi.to_string(), id);
         ue_sm_list.insert(id, ue_sm.clone());
 
-        log::debug!("[{supi}] PCF UE SM added (id={id})");
+        log::debug!(
+            "[{supi}] PCF UE SM added (id={id}), {} in the log",
+            log_ue(supi)
+        );
         drop((ue_sm_list, supi_sm_hash));
         self.persist();
         Some(ue_sm)
@@ -2855,7 +2862,10 @@ impl PcfContext {
                 let id = self.next_ue_sm_id.fetch_add(1, Ordering::SeqCst) as u64;
                 supi_sm_hash.insert(supi.to_string(), id);
                 ue_sm_list.insert(id, PcfUeSm::new(id, supi));
-                log::debug!("[{supi}] PCF UE SM added (id={id})");
+                log::debug!(
+                    "[{supi}] PCF UE SM added (id={id}), {} in the log",
+                    log_ue(supi)
+                );
                 (id, true)
             }
         };
@@ -2944,7 +2954,10 @@ impl PcfContext {
                 let id = self.next_ue_sm_id.fetch_add(1, Ordering::SeqCst) as u64;
                 supi_sm_hash.insert(supi.to_string(), id);
                 ue_sm_list.insert(id, PcfUeSm::new(id, supi));
-                log::debug!("[{supi}] PCF UE SM added (id={id})");
+                log::debug!(
+                    "[{supi}] PCF UE SM added (id={id}), {} in the log",
+                    log_ue(supi)
+                );
                 (id, true)
             }
         };
@@ -2958,9 +2971,10 @@ impl PcfContext {
             match (origination_ms, old.origination_ms) {
                 (Some(new), Some(stored)) if new < stored => {
                     log::info!(
-                        "[{supi}] SM policy create for PDU session {psi} refused: \
+                        "[{ue}] SM policy create for PDU session {psi} refused: \
                          origination {new} ms is older than the existing association's \
-                         {stored} ms (TS 29.512 §4.2.7)"
+                         {stored} ms (TS 29.512 §4.2.7)",
+                        ue = log_ue(supi)
                     );
                     return Err(SessCreateError::LateOverlapping);
                 }
@@ -2988,9 +3002,10 @@ impl PcfContext {
                         ue_sm.sess_ids.retain(|&sid| sid != old.id);
                     }
                     log::info!(
-                        "[{supi}] SM policy create for PDU session {psi} replaces association \
+                        "[{ue}] SM policy create for PDU session {psi} replaces association \
                          {} (TS 29.512 §4.2.7)",
-                        old.sm_policy_id
+                        old.sm_policy_id,
+                        ue = log_ue(supi)
                     );
                     replaced = Some(old);
                 }

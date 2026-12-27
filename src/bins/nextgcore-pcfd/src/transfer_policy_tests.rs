@@ -437,3 +437,51 @@ fn a_charging_decision_that_is_back_is_not_removed_2874() {
     removals.charging_changed(&without, &with);
     assert!(removals.is_empty());
 }
+
+/// #3549: the policies of a UE come and go, and no line at info level or above says whose they
+/// are. The debug log does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // the process-global PCF context is one test's at a time
+async fn the_log_of_a_ue_s_policies_does_not_name_it_3549() {
+    nextgcore_core::test_log::init();
+    let supi = "imsi-001010000035495";
+    let watch = nextgcore_core::test_log::watch("001010000035495");
+    let named = nextgcore_core::test_log::watch(log_ue(supi));
+    let net = Net::new(supi).await;
+    let policy = json!({
+        "notificationUri": "http://127.0.0.1:9/amf", "supi": supi, "suppFeat": "0",
+        "servingPlmn": { "mcc": "001", "mnc": "01" },
+    });
+    let mut paths = Vec::new();
+    for service in ["npcf-am-policy-control", "npcf-ue-policy-control"] {
+        let path = format!("/{service}/v1/policies");
+        let request = make_request("POST", &path, Some(policy.clone()));
+        let resp = pcf_sbi_request_handler(request).await;
+        assert_eq!(resp.status, 201, "{service}: {:?}", resp.http.content);
+        paths.push(resp.http.get_header("location").cloned().unwrap());
+    }
+    paths.push(app(&net, Value::Null).await.0);
+    net.notified(1).await;
+    let sm_policy = format!("{POLICIES}/{}", net.policy);
+    let ambr = json!({ "repPolicyCtrlReqTriggers": ["SE_AMBR_CH"],
+                       "subsSessAmbr": { "uplink": "5 Mbps", "downlink": "5 Mbps" } });
+    let (status, _) = call("POST", &format!("{sm_policy}/update"), ambr).await;
+    assert_eq!(status, 200);
+    for path in &paths {
+        let path = path.find("/npcf-").map_or(path.as_str(), |at| &path[at..]);
+        assert_eq!(call("DELETE", path, Value::Null).await.0, 204, "{path}");
+    }
+    let (status, _) = call("POST", &format!("{sm_policy}/delete"), json!({})).await;
+    assert_eq!(status, 204);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    net.server.stop().await.ok();
+
+    let (debug, above): (Vec<_>, Vec<_>) = watch
+        .records()
+        .into_iter()
+        .partition(|line| line.starts_with("DEBUG") || line.starts_with("TRACE"));
+    assert!(above.is_empty(), "{above:#?}");
+    let which = format!("{} in the log", log_ue(supi));
+    assert!(debug.iter().any(|line| line.contains(&which)), "{debug:#?}");
+    assert!(named.records().iter().any(|line| line.starts_with("INFO")));
+}
