@@ -886,14 +886,14 @@ impl DataToIntegrityProtectAndCipherBlock {
 }
 
 /// Whether a body of this media type is JSON (RFC 6839 §3.1).
-fn is_json(content_type: &str) -> bool {
+pub(crate) fn is_json(content_type: &str) -> bool {
     let essence = content_type.split(';').next().unwrap_or_default().trim();
     let essence = essence.to_ascii_lowercase();
     essence.ends_with("/json") || essence.ends_with("+json")
 }
 
 /// The value of the `Content-Type` header.
-fn content_type<'a>(
+pub(crate) fn content_type<'a>(
     headers: impl IntoIterator<Item = (&'a String, &'a String)>,
 ) -> Option<&'a str> {
     headers
@@ -902,7 +902,7 @@ fn content_type<'a>(
         .map(|(_, value)| value.trim())
 }
 
-fn is_multipart(content_type: &str) -> bool {
+pub(crate) fn is_multipart(content_type: &str) -> bool {
     content_type
         .get(..10)
         .is_some_and(|t| t.eq_ignore_ascii_case("multipart/"))
