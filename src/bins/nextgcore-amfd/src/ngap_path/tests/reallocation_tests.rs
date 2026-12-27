@@ -416,7 +416,7 @@ fn old_amf_of(pdu: &[u8]) -> Option<(usize, u8, String)> {
         g::InitiatingMessageValue::Id_InitialContextSetup(m) => {
             let ies = m.protocol_i_es.0.into_iter().enumerate();
             let mut ies = ies.filter_map(|(at, ie)| match ie.value {
-                Ics::Id_OldAMF(name) => Some((at, ie.criticality.0 as u8, name.0)),
+                Ics::Id_OldAMF(name) => Some((at, ie.criticality.0, name.0)),
                 _ => None,
             });
             ies.next()
@@ -424,7 +424,7 @@ fn old_amf_of(pdu: &[u8]) -> Option<(usize, u8, String)> {
         g::InitiatingMessageValue::Id_DownlinkNASTransport(m) => {
             let ies = m.protocol_i_es.0.into_iter().enumerate();
             let mut ies = ies.filter_map(|(at, ie)| match ie.value {
-                Dl::Id_OldAMF(name) => Some((at, ie.criticality.0 as u8, name.0)),
+                Dl::Id_OldAMF(name) => Some((at, ie.criticality.0, name.0)),
                 _ => None,
             });
             ies.next()
