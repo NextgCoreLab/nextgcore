@@ -3604,11 +3604,11 @@ mod tests {
 
     /// A NON-attach create action must NOT produce an Attach Accept.
     ///
-    /// A TAU, a standalone PDN connectivity request and a path switch each own their
+    /// A standalone PDN connectivity request and a path switch each own their
     /// continuation; emitting an Attach Accept for any of them would answer a procedure
     /// the UE did not start. This is the gate the revert table exercises.
     #[test]
-    fn a_tau_create_action_does_not_drive_the_attach_accept() {
+    fn a_pdn_connectivity_create_action_does_not_drive_the_attach_accept() {
         let _guard = crate::gtp_path::lock_s11();
         crate::gtp_path::clear_pending_creates_for_test();
 
@@ -3616,7 +3616,7 @@ mod tests {
         crate::gtp_path::record_pending_create_for_test(
             4245,
             crate::gtp_path::PendingCreate {
-                create_action: GtpCreateAction::TrackingAreaUpdate,
+                create_action: GtpCreateAction::UplinkNasTransport,
                 enb_ue_id,
                 sess_id,
             },
@@ -3635,7 +3635,7 @@ mod tests {
                 .t3450
                 .pkbuf
                 .is_none(),
-            "a TAU-triggered session creation must NOT emit an Attach Accept"
+            "a session creation for a PDN connectivity request must NOT emit an Attach Accept"
         );
         // The bookkeeping still happened: the TEIDs and the PAA are the response's
         // content regardless of which procedure asked for them.

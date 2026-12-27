@@ -586,14 +586,11 @@ fn an_older_context_of_the_ue_goes_3703() {
 /// NAS-MAC and the sequence number, which the AMF needs to verify it.
 #[test]
 fn the_old_amf_gets_the_tau_request_with_its_mac_3703() {
-    use crate::n26_path::{install_server, server, set_for_test, N26Server};
+    use crate::n26_path::{serve_for_test, set_for_test};
     let _guard = lock_s11();
     let amf = UdpSocket::bind("127.0.0.1:0").unwrap();
     amf.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    if server().is_none() {
-        let any = "127.0.0.1:0".parse().unwrap();
-        install_server(N26Server::open(any, Gtp2XactConfig::default(), 1).unwrap());
-    }
+    serve_for_test();
     let mut ctx = MmeContext::default();
     ctx.amf_n26_list = vec![amf.local_addr().unwrap()];
     let enb_id = ctx.enb_add("127.0.0.1:37099".parse().unwrap());
