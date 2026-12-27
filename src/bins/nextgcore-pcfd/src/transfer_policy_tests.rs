@@ -481,7 +481,16 @@ async fn the_log_of_a_ue_s_policies_does_not_name_it_3549() {
         .into_iter()
         .partition(|line| line.starts_with("DEBUG") || line.starts_with("TRACE"));
     assert!(above.is_empty(), "{above:#?}");
-    let which = format!("{} in the log", log_ue(supi));
-    assert!(debug.iter().any(|line| line.contains(&which)), "{debug:#?}");
+    // Whose a name is: each of the four creates, the update and the four deletes say it.
+    for (service, requests) in [
+        ("npcf-am-policy-control", 2),
+        ("npcf-ue-policy-control", 2),
+        ("npcf-policyauthorization", 2),
+        ("npcf-smpolicycontrol", 3),
+    ] {
+        let line = format!("{service} request for {}: {supi}", log_ue(supi));
+        let said = debug.iter().filter(|l| l.contains(&line)).count();
+        assert_eq!(said, requests, "{service}: {debug:#?}");
+    }
     assert!(named.records().iter().any(|line| line.starts_with("INFO")));
 }

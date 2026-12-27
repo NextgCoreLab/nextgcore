@@ -2608,10 +2608,7 @@ impl PcfContext {
         association_id_hash.insert(ue_am.association_id.clone(), id);
         ue_am_list.insert(id, ue_am.clone());
 
-        log::debug!(
-            "[{supi}] PCF UE AM added (id={id}), {} in the log",
-            log_ue(supi)
-        );
+        log::debug!("[{supi}] PCF UE AM added (id={id})");
         // Guards MUST drop before persisting: persist -> snapshot read-locks this
         // same list and std RwLock is not reentrant (issue #66/#192).
         drop((ue_am_list, supi_am_hash, association_id_hash));
@@ -2721,10 +2718,7 @@ impl PcfContext {
         supi_sm_hash.insert(supi.to_string(), id);
         ue_sm_list.insert(id, ue_sm.clone());
 
-        log::debug!(
-            "[{supi}] PCF UE SM added (id={id}), {} in the log",
-            log_ue(supi)
-        );
+        log::debug!("[{supi}] PCF UE SM added (id={id})");
         drop((ue_sm_list, supi_sm_hash));
         self.persist();
         Some(ue_sm)
@@ -2862,10 +2856,7 @@ impl PcfContext {
                 let id = self.next_ue_sm_id.fetch_add(1, Ordering::SeqCst) as u64;
                 supi_sm_hash.insert(supi.to_string(), id);
                 ue_sm_list.insert(id, PcfUeSm::new(id, supi));
-                log::debug!(
-                    "[{supi}] PCF UE SM added (id={id}), {} in the log",
-                    log_ue(supi)
-                );
+                log::debug!("[{supi}] PCF UE SM added (id={id})");
                 (id, true)
             }
         };
@@ -2954,10 +2945,7 @@ impl PcfContext {
                 let id = self.next_ue_sm_id.fetch_add(1, Ordering::SeqCst) as u64;
                 supi_sm_hash.insert(supi.to_string(), id);
                 ue_sm_list.insert(id, PcfUeSm::new(id, supi));
-                log::debug!(
-                    "[{supi}] PCF UE SM added (id={id}), {} in the log",
-                    log_ue(supi)
-                );
+                log::debug!("[{supi}] PCF UE SM added (id={id})");
                 (id, true)
             }
         };

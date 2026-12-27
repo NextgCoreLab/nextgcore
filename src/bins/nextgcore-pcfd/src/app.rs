@@ -1139,6 +1139,38 @@ fn with_callback_exemptions(cfg: NextgcoreSbiServerConfig) -> NextgcoreSbiServer
     cfg.with_oauth2_callback_exemptions(oauth2_callback_exemptions())
 }
 
+/// Log at debug level whose the policy or app session `id` of `service` is, or for a create
+/// (no `id`) whom the body names. Whether that is known.
+fn log_whose(service: &str, id: Option<&str>, request: &SbiRequest) -> bool {
+    let supi = match id {
+        None => request.http.content.as_deref().and_then(|body| {
+            let body: serde_json::Value = serde_json::from_str(body).ok()?;
+            let named = body.get("supi").or_else(|| body["ascReqData"].get("supi"));
+            Some(named?.as_str()?.to_string())
+        }),
+        Some(id) if service == "npcf-ue-policy-control" => {
+            ue_policy::ue_policy_find(id).map(|policy| policy.supi)
+        }
+        Some(id) => pcf_self().read().ok().and_then(|context| {
+            if service == "npcf-am-policy-control" {
+                return Some(context.ue_am_find_by_association_id(id)?.supi);
+            }
+            let sess = match service {
+                "npcf-smpolicycontrol" => context.sess_find_by_sm_policy_id(id)?,
+                "npcf-policyauthorization" => {
+                    context.sess_find_by_id(context.app_find_by_app_session_id(id)?.sess_id)?
+                }
+                _ => return None,
+            };
+            Some(context.ue_sm_find_by_id(sess.pcf_ue_sm_id)?.supi)
+        }),
+    };
+    if let Some(supi) = &supi {
+        log::debug!("{service} request for {ue}: {supi}", ue = log_ue(supi));
+    }
+    supi.is_some()
+}
+
 /// SBI request handler for PCF
 pub async fn pcf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     let method = request.header.method.as_str();
@@ -1180,6 +1212,9 @@ pub async fn pcf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     let resource = parts[2];
     // #1334: policy association operations, counted by outcome below.
     let policy_op = crate::metrics::classify(&parts, method);
+    // #3549: which UE a name in the other lines stands for; at this level only.
+    let debug = log::log_enabled!(log::Level::Debug);
+    let known = debug && log_whose(service, parts.get(3).copied(), &request);
 
     let response = match (service, resource, method) {
         // AM Policy Control Service (npcf-am-policy-control, TS 29.507)
@@ -1312,6 +1347,11 @@ pub async fn pcf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             send_method_not_allowed(method, uri)
         }
     };
+    // An AF can name its UE by the address alone: the new session knows whose it is.
+    let created = response.http.get_header("location").filter(|_| !known);
+    if let (true, Some(created)) = (debug && resource == "app-sessions", created) {
+        log_whose(service, created.rsplit('/').next(), &request);
+    }
     if let Some((policy, op)) = policy_op {
         crate::metrics::observe(policy, op, response.status);
     }
