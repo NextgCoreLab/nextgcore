@@ -319,6 +319,8 @@ pub enum NfType {
     /// The Sensing Function, TS 23.137 (Rel-19 ISAC); TS 29.510 §6.1.6.3.3
     /// `SENF` (nextgsim#469).
     Senf,
+    /// The Non-Seamless WLAN Offload Function (TS 33.501 Annex S, #2657).
+    Nswof,
 }
 
 impl NfType {
@@ -367,6 +369,7 @@ impl NfType {
             "MNPF" => Some(Self::Mnpf),
             "SMSF_5G" => Some(Self::Smsf5G),
             "SENF" => Some(Self::Senf),
+            "NSWOF" => Some(Self::Nswof),
             _ => None,
         }
     }
@@ -413,6 +416,7 @@ impl NfType {
             Self::Mnpf => "MNPF",
             Self::Smsf5G => "SMSF_5G",
             Self::Senf => "SENF",
+            Self::Nswof => "NSWOF",
         }
     }
 
@@ -480,6 +484,7 @@ impl NfType {
             "MNPF" => Self::Mnpf,
             "SMSF_5G" => Self::Smsf5G,
             "SENF" => Self::Senf,
+            "NSWOF" => Self::Nswof,
             _ => return None,
         })
     }
@@ -732,6 +737,7 @@ mod tests {
             NfType::Mnpf,
             NfType::Smsf5G,
             NfType::Senf,
+            NfType::Nswof,
         ];
 
         for nf in ALL {

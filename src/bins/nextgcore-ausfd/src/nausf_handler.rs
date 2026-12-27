@@ -54,6 +54,20 @@ pub fn validate_serving_network_name(snn: &str) -> bool {
         && tail_ok
 }
 
+/// The name in the place of a serving network name for non-seamless WLAN offload (TS 33.501
+/// Annex S.3.2 step 5): the Access Network Identity.
+pub const NSWO_NETWORK: &str = "5G:NSWO";
+
+/// Whether `snn` is a name for this authentication: [`NSWO_NETWORK`] with the NSWO indicator
+/// `nswo`, and only then (TS 33.501 §14.1.2.1).
+pub fn is_name_for(snn: &str, nswo: bool) -> bool {
+    if nswo {
+        snn == NSWO_NETWORK
+    } else {
+        validate_serving_network_name(snn)
+    }
+}
+
 /// Validate confirmation data from request
 pub fn validate_confirmation_data(res_star: Option<&str>) -> Result<(), &'static str> {
     if res_star.is_none() || res_star.expect("value expected").is_empty() {
@@ -287,6 +301,22 @@ mod tests {
         // Wrong domain
         assert!(!validate_serving_network_name("5G:mnc001.mcc001.evil.org"));
         assert!(!validate_serving_network_name(""));
+    }
+
+    #[test]
+    fn a_name_is_for_one_kind_of_authentication_2657() {
+        let network = "5G:mnc001.mcc001.3gppnetwork.org";
+        for (name, nswo, fits) in [
+            (network, false, true),
+            (network, true, false),
+            (NSWO_NETWORK, true, true),
+            (NSWO_NETWORK, false, false),
+            ("5G:NSWO:000000125", true, false),
+            ("5g:nswo", true, false),
+            ("NSWO", true, false),
+        ] {
+            assert_eq!(is_name_for(name, nswo), fits, "{name} {nswo}");
+        }
     }
 
     #[test]

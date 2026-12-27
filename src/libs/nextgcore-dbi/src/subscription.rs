@@ -39,6 +39,9 @@ pub struct NextgcoreDbiAuthInfo {
     /// tell "no TUAK operator field provisioned" from "an all-zero one", because the
     /// second would silently authenticate against the wrong key rather than failing.
     pub use_topc: bool,
+    /// TS 29.505 `nswoAllowed` (#2657): whether the subscriber may use non-seamless WLAN
+    /// offload.
+    pub nswo_allowed: bool,
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -179,6 +182,10 @@ pub(crate) fn parse_auth_info(security: &Document, supi: &str) -> NextgcoreDbiAu
     if let Ok(m) = security.get_str(NEXTGCORE_AUTH_METHOD_STRING) {
         auth_info.authentication_method = m.to_string();
     }
+
+    auth_info.nswo_allowed = security
+        .get_bool(NEXTGCORE_NSWO_ALLOWED_STRING)
+        .unwrap_or(false);
 
     // #115: TS 29.505 algorithmId, opaque. Absent for every subscriber provisioned
     // before TUAK existed, which the UDM reads as MILENAGE.
@@ -355,6 +362,9 @@ pub struct NextgcoreDbiAuthProvision {
     pub topc_hex: Option<String>,
     /// TUAK TOP as 64 hex characters, when TOPc is not provisioned directly.
     pub top_hex: Option<String>,
+    /// TS 29.505 `nswoAllowed` (#2657). Always written: a permission that is no longer in the
+    /// subscription ends.
+    pub nswo_allowed: bool,
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -372,6 +382,7 @@ impl std::fmt::Debug for NextgcoreDbiAuthProvision {
         d.field("algorithm_id", &self.algorithm_id);
         d.field("topc_hex", &"<redacted>");
         d.field("top_hex", &"<redacted>");
+        d.field("nswo_allowed", &self.nswo_allowed);
         d.finish()
     }
 }
@@ -400,6 +411,7 @@ pub fn nextgcore_dbi_provision_auth_info(
         format!("{}.{}", NEXTGCORE_SECURITY_STRING, NEXTGCORE_AMF_STRING): &p.amf_hex,
         format!("{}.{}", NEXTGCORE_SECURITY_STRING, NEXTGCORE_SQN_STRING): p.sqn as i64,
         format!("{}.{}", NEXTGCORE_SECURITY_STRING, NEXTGCORE_AUTH_METHOD_STRING): &p.auth_method,
+        format!("{}.{}", NEXTGCORE_SECURITY_STRING, NEXTGCORE_NSWO_ALLOWED_STRING): p.nswo_allowed,
     };
     if let Some(opc) = &p.opc_hex {
         set.insert(
@@ -1204,6 +1216,7 @@ mod tests {
             algorithm_id: None,
             topc_hex: None,
             top_hex: None,
+            nswo_allowed: false,
         };
         for id in UNSUPPORTED_UE_IDS {
             assert!(
@@ -1549,6 +1562,27 @@ mod tests {
         let info = parse_auth_info(&doc, "imsi-001010000000003");
         assert!(!info.use_opc);
         assert_eq!(info.opc, [0u8; NEXTGCORE_KEY_LEN]);
+    }
+
+    /// #2657: only a stored `true` allows NSWO (TS 29.505 Table 5.4.2.2-1).
+    #[test]
+    fn nswo_is_not_allowed_without_the_permission_2657() {
+        let allowed = |more: Option<mongodb::bson::Bson>| {
+            let mut doc = security_doc(&[(NEXTGCORE_K_STRING, K1_HEX)]);
+            if let Some(more) = more {
+                doc.insert("nswoAllowed", more);
+            }
+            parse_auth_info(&doc, "imsi-001010000000005").nswo_allowed
+        };
+        assert!(allowed(Some(true.into())));
+        for other in [
+            None,
+            Some(false.into()),
+            Some("true".into()),
+            Some(1.into()),
+        ] {
+            assert!(!allowed(other.clone()), "{other:?}");
+        }
     }
 
     /// `op` stays populated after derivation: it is no longer used for AKA, but

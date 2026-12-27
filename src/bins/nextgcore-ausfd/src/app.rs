@@ -751,8 +751,10 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         Ok(owner) => owner,
         Err(why) => return forbidden(&why),
     };
-    // #1964: and its NF type. Authenticate is the AMF's.
-    if let Some(refused) = refuse_authenticate(owner.as_deref(), request).await {
+    // #1964: and its NF type. Authenticate is the AMF's, and for NSWO the NSWOF's (#2657).
+    use nextgcore_sbi::types::NfType;
+    let consumers = [NfType::Amf, NfType::Nswof];
+    if let Some(refused) = refuse_authenticate(owner.as_deref(), request, &consumers).await {
         return refused;
     }
     log::info!("UE Authentication Request");
@@ -786,10 +788,21 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
 
     let serving_network_name = serving_network_name.expect("value expected");
 
+    let for_udm = match crate::nudm_build::ForUdm::parse(&auth_info) {
+        Ok(for_udm) => for_udm,
+        Err(name) => {
+            return send_bad_request(
+                &format!("{name} is not of its type (TS 29.509 §6.1.6.2.2)"),
+                Some("OPTIONAL_IE_INCORRECT"),
+            )
+        }
+    };
+    let nswo = for_udm.nswo();
+
     // TS 33.501 §6.1.2: the AUSF checks the serving network name before
     // requesting authentication material. A malformed or non-5G SNN is
     // rejected with 403 SERVING_NETWORK_NOT_AUTHORIZED (TS 29.509 §6.1.7.3).
-    if !crate::nausf_handler::validate_serving_network_name(serving_network_name) {
+    if !crate::nausf_handler::is_name_for(serving_network_name, nswo) {
         return send_problem(
             403,
             "SERVING_NETWORK_NOT_AUTHORIZED",
@@ -797,6 +810,15 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         );
     }
 
+    // An NSWOF starts nothing for an AMF, nor an AMF for a WLAN.
+    let consumer = [if nswo { NfType::Nswof } else { NfType::Amf }];
+    if let Some(refused) = refuse_authenticate(owner.as_deref(), request, &consumer).await {
+        return refused;
+    }
+    // Nothing tells the network of a visited NSWOF as the serving network name does for an AMF.
+    if nswo && relayed_by(request, "SEPP") {
+        return forbidden("NSWO is not supported through a SEPP");
+    }
     // #1948: relayed by the home SEPP, before anything is read or stored.
     if let Some(refused) = refuse_sepp_relayed(request) {
         return refused;
@@ -814,9 +836,10 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         .read()
         .map(|context| context.serving_networks().to_vec())
         .unwrap_or_default();
-    if let Some(why) =
+    let refusal = (!nswo).then(|| {
         crate::nausf_handler::refuse_serving_network(serving_network_name, &requester, &networks)
-    {
+    });
+    if let Some(why) = refusal.flatten() {
         log::warn!("Serving network name '{serving_network_name}' refused: {why}");
         return send_problem(
             403,
@@ -830,16 +853,6 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         let auts = ri.get("auts")?.as_str()?.to_string();
         Some(crate::ResynchronizationInfo { rand, auts })
     });
-
-    let for_udm = match crate::nudm_build::ForUdm::parse(&auth_info) {
-        Ok(for_udm) => for_udm,
-        Err(name) => {
-            return send_bad_request(
-                &format!("{name} is not of its type (TS 29.509 §6.1.6.2.2)"),
-                Some("OPTIONAL_IE_INCORRECT"),
-            )
-        }
-    };
 
     let routing_indicator = match auth_info.get("routingIndicator") {
         Some(given) => match given.as_str().filter(|v| is_routing_indicator(v)) {
@@ -899,6 +912,10 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
     .await;
 
     match udm_response {
+        // TS 33.501 Annex S.3.2 step 7
+        Ok(UdmAuthData::FiveGAka { .. }) if nswo => {
+            UdmFailure::NoVector("5G AKA for NSWO".to_string()).answer(&ausf_ue.ctx_id)
+        }
         Ok(UdmAuthData::FiveGAka {
             supi,
             rand,
@@ -1246,17 +1263,21 @@ async fn caller_has_type(
 }
 
 /// #1964: authenticate (TS 29.509 §5.2.2.2, 5G-AKA / EAP-AKA' initiation) is
-/// the AMF's (the SEAF), never the UDM's, though both hold `nausf-auth` and its
-/// ue-authentications scope for Deregister. Which NF is calling:
+/// for one of `consumers`, the AMF (the SEAF) or for NSWO the NSWOF, never the UDM's, though
+/// all hold `nausf-auth` and its ue-authentications scope. Which NF is calling:
 /// - by the shared rule ([`caller_has_type`], #2099): a client certificate this
-///   AUSF verified naming NF types (not a relay's), which must include AMF;
+///   AUSF verified naming NF types (not a relay's), which must include one of them;
 ///   relayed by an SCP or identified by a token alone, the NRF profile of the
 ///   verified token subject, cached; a lookup that fails refuses (fail closed);
 /// - no verified identity at all: admitted only under the `dev` SBI profile (a
 ///   plaintext stack has nothing to check), refused under `production`.
 ///
 /// `Some` is the refusal to send, before anything is read or stored.
-async fn refuse_authenticate(caller: Option<&str>, request: &SbiRequest) -> Option<SbiResponse> {
+async fn refuse_authenticate(
+    caller: Option<&str>,
+    request: &SbiRequest,
+    consumers: &[nextgcore_sbi::types::NfType],
+) -> Option<SbiResponse> {
     // #1948: relayed by the home SEPP: the visited AMF is in another PLMN, so
     // this NRF holds no profile to type it by. `refuse_sepp_relayed` checks it
     // instead, once the serving network name is read.
@@ -1272,15 +1293,19 @@ async fn refuse_authenticate(caller: Option<&str>, request: &SbiRequest) -> Opti
     {
         return None;
     }
-    match caller_has_type(request, nextgcore_sbi::types::NfType::Amf).await {
-        Ok(()) => None,
-        Err(why) => {
-            log::debug!("authenticate refused: {why}");
-            Some(forbidden(&format!(
-                "authenticate is for the AMF (TS 29.509 §5.2.2.2): {why}"
-            )))
+    let mut refusal = String::new();
+    for consumer in consumers {
+        match caller_has_type(request, *consumer).await {
+            Ok(()) => return None,
+            Err(why) => refusal = why,
         }
     }
+    log::debug!("authenticate refused: {refusal}");
+    let names = consumers.iter().map(|c| c.to_str()).collect::<Vec<_>>();
+    Some(forbidden(&format!(
+        "authenticate is for the {} (TS 29.509 §5.2.2.2): {refusal}",
+        names.join(" or the ")
+    )))
 }
 
 /// What a Deregister may remove of a SUPI ([`deregister_scope`]).
@@ -1374,8 +1399,8 @@ fn end_eap_session(ue: &crate::AusfUe, eap_id: u8) -> SbiResponse {
 }
 
 /// The answer that ends an EAP-AKA' session with the result in `ue`.
-/// ausfd-01, ausfd-04, TS 29.509 §6.1.6.2.8: kSeaf only on success; supi only
-/// on success and when the identity sent was a SUCI.
+/// ausfd-01, ausfd-04, TS 29.509 §6.1.6.2.7: kSeaf only on success, or for NSWO the MSK;
+/// supi only on success and when the identity sent was a SUCI.
 fn eap_result(ue: &crate::AusfUe, eap_id: u8) -> SbiResponse {
     let success = ue.auth_result == crate::AuthResult::AuthenticationSuccess;
     // EAP-Success or EAP-Failure, with the identifier of the last EAP-Request
@@ -1385,7 +1410,11 @@ fn eap_result(ue: &crate::AusfUe, eap_id: u8) -> SbiResponse {
         "eapPayload": nextgcore_crypt::base64::encode(&packet),
     });
     if success {
-        body["kSeaf"] = crate::nudm_handler::bytes_to_hex(&ue.kseaf).into();
+        if !ue.for_udm.nswo() {
+            body["kSeaf"] = crate::nudm_handler::bytes_to_hex(&ue.kseaf).into();
+        } else if let Some(msk) = ue.eap_session.as_ref().and_then(|s| s.msk.as_ref()) {
+            body["msk"] = crate::nudm_handler::bytes_to_hex(msk).into();
+        }
         if ue.suci.starts_with("suci-") {
             body["supi"] = serde_json::json!(ue.supi);
         }
@@ -1711,8 +1740,10 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
 
             if auth_success {
                 ausf_ue.auth_result = crate::AuthResult::AuthenticationSuccess;
-                ausf_ue.kausf = session.kausf;
-                ausf_ue.calculate_kseaf();
+                if !ausf_ue.for_udm.nswo() {
+                    ausf_ue.kausf = session.kausf;
+                    ausf_ue.calculate_kseaf();
+                }
                 log::info!("[{}] EAP-AKA' authentication succeeded", ausf_ue.ctx_id);
             } else {
                 ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
@@ -2253,10 +2284,10 @@ pub(crate) async fn own_instance_id() -> String {
 const AUSF_SERVICES: &[(nextgcore_sbi::types::SbiServiceType, &[&str])] = &[
     // TS 29.509 Nausf_UEAuthentication, consumed by the AMF, and by the UDM
     // for Deregister (§5.2.2.3, #1918): without it here the NRF grants a UDM
-    // no `nausf-auth` token at all.
+    // no `nausf-auth` token at all. And by the NSWOF (#2657).
     (
         nextgcore_sbi::types::SbiServiceType::NausfAuth,
-        &["AMF", "UDM", "SCP"],
+        &["AMF", "UDM", "NSWOF", "SCP"],
     ),
     // TS 29.509 Nausf_SoRProtection. Wave-6 F-03: the UDM discovers the AUSF
     // holding the latest K_AUSF BY SERVICE NAME (TS 33.501 §6.14.2.1 step 8), so
@@ -2295,6 +2326,11 @@ const AUSF_RESOURCE_SCOPES: &[(&str, &str, &str)] = &[
         "nausf-auth",
         nextgcore_sbi::resource_scope::NAUSF_AUTH_UE_AUTHENTICATIONS,
         "UDM",
+    ),
+    (
+        "nausf-auth",
+        nextgcore_sbi::resource_scope::NAUSF_AUTH_UE_AUTHENTICATIONS,
+        "NSWOF",
     ),
 ];
 
@@ -4509,6 +4545,8 @@ mod tests {
             .collect();
         assert!(allowed.contains(&"UDM"), "{allowed:?}");
         let ops = &auth["allowedOperationsPerNfType"];
+        assert!(allowed.contains(&"NSWOF"), "{allowed:?}");
+        assert_eq!(ops["NSWOF"], ops["AMF"]);
         assert_eq!(
             ops["UDM"],
             serde_json::json!(["nausf-auth", "nausf-auth:ue-authentications"])
@@ -4903,9 +4941,20 @@ mod tests {
         handle_eap_session(ctx_id, &amf_a_2642().with_body(body, "application/json")).await
     }
 
-    /// The UE's answer to an EAP-Request/AKA'-Challenge, and its KSEAF. The UE
-    /// has the IMSI digits, and checks the network's AT_MAC first.
+    /// The UE's answer to an EAP-Request/AKA'-Challenge, and its KSEAF.
     fn ue_answers_2643(challenge: &[u8]) -> (Vec<u8>, String) {
+        let (answer, keys) = ue_answers_in(challenge, TEST_SNN);
+        let kausf = crate::eap_aka_prime::kausf_from_emsk(&keys.emsk);
+        let kseaf = nextgcore_crypt::kdf::nextgcore_kdf_kseaf(TEST_SNN, &kausf);
+        (answer, crate::nudm_handler::bytes_to_hex(&kseaf))
+    }
+
+    /// The UE's answer in the network `snn`, and its keys. The UE has the IMSI digits, and
+    /// checks the network's AT_MAC first.
+    fn ue_answers_in(
+        challenge: &[u8],
+        snn: &str,
+    ) -> (Vec<u8>, crate::eap_aka_prime::EapAkaPrimeKeys) {
         use crate::eap_aka_prime::*;
         use nextgcore_crypt::{kdf, milenage};
         let packet = EapPacket::decode(challenge).expect("a challenge");
@@ -4921,7 +4970,7 @@ mod tests {
         let (res, ck, ik, _, _) =
             milenage::milenage_f2345(&TEST_OPC, &TEST_K, &rand).expect("milenage");
         let sqn_xor_ak = autn[..6].try_into().unwrap();
-        let (ck_prime, ik_prime) = kdf::nextgcore_kdf_ck_ik_prime(&ck, &ik, TEST_SNN, &sqn_xor_ak);
+        let (ck_prime, ik_prime) = kdf::nextgcore_kdf_ck_ik_prime(&ck, &ik, snn, &sqn_xor_ak);
         let keys = derive_keys_aka_prime(&ck_prime, &ik_prime, IMSI_EAP);
         assert!(
             verify_mac(
@@ -4946,8 +4995,7 @@ mod tests {
         };
         let mac = compute_mac(&keys.k_aut, &answer.encode());
         answer.set_mac(&mac);
-        let kseaf = kdf::nextgcore_kdf_kseaf(TEST_SNN, &kausf_from_emsk(&keys.emsk));
-        (answer.encode(), crate::nudm_handler::bytes_to_hex(&kseaf))
+        (answer.encode(), keys)
     }
 
     fn json_2643(r: &SbiResponse) -> serde_json::Value {
@@ -5235,6 +5283,215 @@ mod tests {
             let r = handle_ue_authentication(&request(&disaster)).await;
             assert_eq!(r.status, 201, "{:?}", r.http.content);
             assert_eq!(asked(), [disaster]);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    const NSWOF_2657: &str = "26570000-0000-4000-8000-0000000000f1";
+
+    fn nswof_2657() -> SbiRequest {
+        let mut request = SbiRequest::default();
+        request.peer_cert_nf_instance_id = Some(NSWOF_2657.into());
+        request.peer_cert_nf_types = vec!["NSWOF".into()];
+        request
+    }
+
+    fn authenticate_2657(caller: SbiRequest, supi: &str, more: serde_json::Value) -> SbiRequest {
+        let mut info = more;
+        info["supiOrSuci"] = supi.into();
+        caller.with_body(info.to_string(), "application/json")
+    }
+
+    /// TS 33.501 Annex S.3.2: a WLAN gets the MSK. There is no KSEAF; the KAUSF of the 5GS
+    /// stays, and the UDM is told no result.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn a_wlan_gets_the_msk_and_nothing_else_2657() {
+        use crate::eap_aka_prime::{AkaPrimeAttribute, EapPacket};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        let nswo = || {
+            let more = serde_json::json!({"servingNetworkName": "5G:NSWO", "nswoInd": true});
+            authenticate_2657(nswof_2657(), SUPI_EAP, more)
+        };
+        let send = |ctx_id: String, packet: Vec<u8>| async move {
+            let payload = nextgcore_crypt::base64::encode(&packet);
+            let body = serde_json::json!({ "eapPayload": payload }).to_string();
+            let request = nswof_2657().with_body(body, "application/json");
+            json_2643(&handle_eap_session(&ctx_id, &request).await)
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            discover_udm_2642().await;
+            complete_2645(SUPI_EAP, true).await;
+            let kausf = || {
+                let ausf = ausf_self();
+                let kausf = ausf.read().unwrap().anchor_lookup_kausf(SUPI_EAP);
+                kausf.expect("the KAUSF of the 5GS")
+            };
+            let before = kausf();
+            UDM_ASKED_2651.lock().unwrap().clear();
+            for resync in [false, true] {
+                let r = handle_ue_authentication(&nswo()).await;
+                assert_eq!(r.status, 201, "{:?}", r.http.content);
+                let location = r.http.get_header("location").expect("Location");
+                let ctx_id = location.rsplit('/').next().unwrap().to_string();
+                let r = json_2643(&r);
+                assert_eq!(r["authType"], "EAP_AKA_PRIME");
+                assert_eq!(r["servingNetworkName"], "5G:NSWO");
+                let mut challenge = eap_packet_2643(&r["5gAuthData"]);
+                if resync {
+                    let mut packet = vec![2, challenge[1], 0, 24, 50, 4, 0, 0, 4, 4];
+                    packet.extend([0u8; 14]);
+                    let r = send(ctx_id.clone(), packet).await;
+                    challenge = eap_packet_2643(&r["eapPayload"]);
+                }
+                let packet = EapPacket::decode(&challenge).unwrap();
+                let network = packet
+                    .find_attribute(AkaPrimeAttribute::AtKdfInput)
+                    .unwrap();
+                assert_eq!(&network[2..9], b"5G:NSWO");
+
+                let (answer, keys) = ue_answers_in(&challenge, "5G:NSWO");
+                let r = send(ctx_id.clone(), answer.clone()).await;
+                assert_eq!(r["authResult"], "AUTHENTICATION_SUCCESS", "resync {resync}");
+                assert_eq!(r["msk"], crate::nudm_handler::bytes_to_hex(&keys.msk));
+                assert_eq!(r["msk"].as_str().unwrap().len(), 128);
+                assert!(r.get("kSeaf").is_none() && r.get("supi").is_none());
+                assert_eq!(eap_packet_2643(&r["eapPayload"])[0], 3);
+                // The same again, and no key for a wrong one.
+                assert_eq!(send(ctx_id.clone(), answer.clone()).await, r);
+                let mut wrong = answer;
+                *wrong.last_mut().unwrap() ^= 1;
+                let r = send(ctx_id.clone(), wrong).await;
+                assert_eq!(r["authResult"], "AUTHENTICATION_FAILURE");
+                assert!(r.get("msk").is_none());
+
+                let ue = {
+                    let ausf = ausf_self();
+                    let ue = ausf.read().unwrap().ue_find_by_ctx_id(&ctx_id);
+                    ue.expect("held for a repeated answer")
+                };
+                assert_eq!((ue.kausf, ue.kseaf), ([0; 32], [0; 32]));
+                assert_eq!(ue.eap_session.as_ref().unwrap().kausf, [0; 32]);
+                let msk = format!("{:?}", &keys.msk[..4]);
+                let msk = msk.trim_end_matches(']');
+                let session = ue.eap_session.as_ref().unwrap();
+                assert!(session.msk == Some(keys.msk));
+                for shown in [format!("{ue:?}"), format!("{session:?}")] {
+                    assert!(!shown.contains(msk));
+                }
+                assert_eq!(kausf(), before);
+                let r = handle_auth_context_delete(&ctx_id, &nswof_2657()).await;
+                assert_eq!(r.status, 204);
+            }
+            let asked = std::mem::take(&mut *UDM_ASKED_2651.lock().unwrap());
+            assert_eq!(asked.len(), 3);
+            for body in asked {
+                assert_eq!(
+                    (&body["servingNetworkName"], &body["nswoInd"]),
+                    (&"5G:NSWO".into(), &true.into())
+                );
+            }
+
+            // An AMF does not act on it, nor the NSWOF on one of an AMF.
+            let r = handle_ue_authentication(&nswo()).await;
+            let of_wlan = r.http.get_header("location").expect("Location");
+            let of_wlan = of_wlan.rsplit('/').next().unwrap().to_string();
+            let of_5gs = start_eap_2646().await;
+            let body = serde_json::json!({ "eapPayload": "AgEABgMN" }).to_string();
+            for (ctx_id, caller) in [(&of_wlan, amf_a_2642()), (&of_5gs, nswof_2657())] {
+                let request = caller.with_body(body.clone(), "application/json");
+                assert_eq!(handle_eap_session(ctx_id, &request).await.status, 403);
+                assert_eq!(
+                    handle_5g_aka_confirmation(ctx_id, &request).await.status,
+                    403
+                );
+                let r = handle_auth_context_delete(ctx_id, &request).await;
+                assert_eq!(r.status, 403);
+            }
+            // A UDM of an earlier release does not know the name.
+            let refusal = serde_json::json!({ "cause": "SERVING_NETWORK_NOT_AUTHORIZED" });
+            *UDM_REFUSES_2644.lock().unwrap() = Some((403, refusal.to_string()));
+            let r = handle_ue_authentication(&nswo()).await;
+            *UDM_REFUSES_2644.lock().unwrap() = None;
+            assert_eq!(
+                (r.status, &cause_2642(&r)[..]),
+                (403, "SERVING_NETWORK_NOT_AUTHORIZED")
+            );
+
+            // One that the UE does not answer.
+            let r = handle_ue_authentication(&nswo()).await;
+            let location = r.http.get_header("location").expect("Location");
+            let ctx_id = location.rsplit('/').next().unwrap().to_string();
+            let r = send(ctx_id, vec![2, 1, 0, 6, 3, 13]).await;
+            assert_eq!(r["authResult"], "AUTHENTICATION_FAILURE");
+            assert!(r.get("msk").is_none());
+            assert_eq!(kausf(), before);
+            // The result of the 5GS alone.
+            assert_eq!(told_2642(1).await, [true]);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// The name, the indicator and the type of the caller belong together, and the UDM is not
+    /// asked when they do not. A 5G AKA vector is not for a WLAN.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn an_authentication_is_for_the_5gs_or_for_a_wlan_2657() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            UDM_ASKED_2651.lock().unwrap().clear();
+            let info = |name: &str, nswo: Option<bool>| {
+                let mut info = serde_json::json!({ "servingNetworkName": name });
+                if let Some(nswo) = nswo {
+                    info["nswoInd"] = nswo.into();
+                }
+                info
+            };
+            let sepp = || {
+                let visited = Some(("001", "01"));
+                via_sepp_1948(Some(NSWOF_2657), visited, ("999", "70"))
+            };
+            let network = Some("SERVING_NETWORK_NOT_AUTHORIZED");
+            for (caller, info, cause) in [
+                (nswof_2657(), info("5G:NSWO", None), network),
+                (nswof_2657(), info("5G:NSWO", Some(false)), network),
+                (nswof_2657(), info(TEST_SNN, Some(true)), network),
+                (amf_a_2642(), info("5G:NSWO", None), network),
+                (nswof_2657(), info(TEST_SNN, None), None),
+                (amf_a_2642(), info("5G:NSWO", Some(true)), None),
+                (sepp(), info("5G:NSWO", Some(true)), None),
+            ] {
+                let is_relayed = relayed_by(&caller, "SEPP");
+                let r =
+                    handle_ue_authentication(&authenticate_2657(caller, SUPI_EAP, info.clone()))
+                        .await;
+                assert_eq!(r.status, 403, "{info}: {:?}", r.http.content);
+                let r = json_2643(&r);
+                assert_eq!(r["cause"].as_str(), cause, "{info}");
+                let detail = r["detail"].as_str().unwrap();
+                assert_eq!(detail.contains("through a SEPP"), is_relayed, "{detail}");
+            }
+            assert!(UDM_ASKED_2651.lock().unwrap().is_empty());
+
+            let nswo = info("5G:NSWO", Some(true));
+            let r = authenticate_2657(nswof_2657(), SUPI_2642, nswo);
+            let r = handle_ue_authentication(&r).await;
+            assert_eq!(
+                (r.status, &cause_2642(&r)[..]),
+                (500, "AV_GENERATION_PROBLEM")
+            );
             udm.stop().await.ok();
         })
         .await

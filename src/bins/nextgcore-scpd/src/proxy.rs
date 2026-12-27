@@ -381,6 +381,7 @@ pub(crate) fn nf_type_from_str(s: &str) -> Option<NfType> {
         "MNPF" => NfType::Mnpf,
         "SMSF_5G" => NfType::Smsf5G,
         "SENF" => NfType::Senf,
+        "NSWOF" => NfType::Nswof,
         _ => return None,
     };
     Some(nf)

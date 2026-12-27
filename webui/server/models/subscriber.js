@@ -23,7 +23,9 @@ const Subscriber = new Schema({
     opc: String,
     amf: String,
     rand: String,
-    sqn: Schema.Types.Long
+    sqn: Schema.Types.Long,
+    // TS 29.505 nswoAllowed (#2657): an edit keeps it.
+    nswoAllowed: Boolean
   },
 
   ambr: {
