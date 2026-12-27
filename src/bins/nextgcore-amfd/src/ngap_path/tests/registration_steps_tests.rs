@@ -86,6 +86,14 @@ fn registered_before(id: u64, ran: u32, udm: u16) -> UeNasContext {
     s
 }
 
+/// #3451: the completion does not have all its calls on the stack.
+#[test]
+fn the_futures_of_a_completion_are_small_3451() {
+    let ue = Box::new(registered_at_peers(1, 1));
+    let (all, calls) = crate::ngap_path::registration_steps::completion_sizes(ue);
+    assert!(all < 2_000 && calls < 3_000, "{all} {calls}");
+}
+
 async fn complete(rig: &mut Rig, id: u64, ran: u32) {
     rig.server
         .complete_registration(ASSOC, id, ran)

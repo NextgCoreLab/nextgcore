@@ -580,8 +580,10 @@ async fn complete_at_peers(
     let mut done = Completed::nothing(supi);
     done.access_type = nsac_access_type(ue.amf_ue.access_type);
     if Instant::now() < deadline {
-        done.outcome =
-            make_completion_calls(&mut done, &mut ue, udm, &emergency, deadline.into()).await;
+        let calls = make_completion_calls(&mut done, &mut ue, udm, &emergency, deadline.into());
+        // Boxed, as the steps below: together they need much of a stack (#3451).
+        let outcome = Box::pin(calls).await;
+        done.outcome = outcome;
     }
     done
 }
@@ -629,14 +631,14 @@ async fn make_completion_calls(
     // nfInstanceId and a fresh deregCallbackUri token (#753).
     let registered = within(
         until,
-        register_with_udm_uecm(
+        Box::pin(register_with_udm_uecm(
             &mut ue.amf_ue,
             &udm,
             &supi,
             &guami.mcc,
             &guami.mnc,
             &guami.amf_id,
-        ),
+        )),
     )
     .await;
     if let Err(e) = registered {
@@ -655,9 +657,9 @@ async fn make_completion_calls(
     let (am_data, smf_select_data) = tokio::join!(
         within(
             until,
-            crate::sbi_path::call_udm_sdm_get_am_data(&udm, &supi),
+            Box::pin(crate::sbi_path::call_udm_sdm_get_am_data(&udm, &supi)),
         ),
-        smf_select_data(until, &udm, &supi),
+        Box::pin(smf_select_data(until, &udm, &supi)),
     );
     let am_data = am_data.map_err(|e| failed("Nudm_SDM_Get", e))?;
     ue.amf_ue.smf_select_data = smf_select_data;
@@ -1640,4 +1642,18 @@ impl NgapServer {
             self.end_policy_association(PolicyKind::Ue, id, pcf);
         }
     }
+}
+
+/// The size of the future that completes the registration of `ue`, and of that of its calls.
+#[cfg(test)]
+pub(super) fn completion_sizes(ue: Box<UeNasContext>) -> (usize, usize) {
+    let emergency = || Emergency {
+        dnn: "sos".to_string(),
+        registered: false,
+    };
+    let now = Instant::now();
+    let all = complete_at_peers(ue.clone(), String::new(), None, emergency(), now);
+    let (mut done, mut ue, emergency) = (Completed::nothing(String::new()), ue, emergency());
+    let calls = make_completion_calls(&mut done, &mut ue, None, &emergency, now.into());
+    (std::mem::size_of_val(&all), std::mem::size_of_val(&calls))
 }

@@ -38,6 +38,7 @@
 // tracked #223, so a workspace sweep is a different change.
 #![deny(dead_code)]
 
+pub mod arp_cache;
 pub mod arp_nd;
 mod context;
 mod cp_tunnel;

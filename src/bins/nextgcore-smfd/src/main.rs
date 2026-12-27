@@ -3386,7 +3386,7 @@ async fn smf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         .uri
         .trim_start_matches('/')
         .starts_with("nsmf-pdusession/");
-    let mut response = state_writer::on_disk(smf_sbi_route(request)).await;
+    let mut response = state_writer::on_disk(Box::pin(smf_sbi_route(request))).await;
     if pdu_session {
         response
             .http
@@ -3447,22 +3447,31 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
                 handle_sm_policy_terminate(sm_context_ref, &request)
             }
             (context::SessionCallback::SmPolicyNotify, _) => {
-                handle_sm_policy_notify(sm_context_ref, &request).await
+                Box::pin(handle_sm_policy_notify(sm_context_ref, &request)).await
             }
             (context::SessionCallback::ChargingNotify, _) => {
                 charging_session::handle_notify(sm_context_ref, &request)
             }
             (context::SessionCallback::SdmNotify, _) => {
-                handle_sdm_notification(sm_context_ref, &request).await
+                Box::pin(handle_sdm_notification(sm_context_ref, &request)).await
             }
             (context::SessionCallback::EasdfDnsReport, _) => {
                 handle_easdf_dns_report(Some(sm_context_ref), &request).await
             }
             (context::SessionCallback::N1n2TransferFailure, _) => {
-                handle_n1n2_transfer_failure_notification(sm_context_ref, token, &request).await
+                Box::pin(handle_n1n2_transfer_failure_notification(
+                    sm_context_ref,
+                    token,
+                    &request,
+                ))
+                .await
             }
             (context::SessionCallback::UeReachabilityNotify, _) => {
-                ue_reachability::handle_reachability_notify(sm_context_ref, &request).await
+                Box::pin(ue_reachability::handle_reachability_notify(
+                    sm_context_ref,
+                    &request,
+                ))
+                .await
             }
         };
     }
@@ -3474,6 +3483,8 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
         };
     }
 
+    // The handlers are boxed, so that a request does not need the stack of all of them
+    // together (#3451).
     match (service, resource, method) {
         // =====================================================================
         // PDU Session Management Service (nsmf-pdusession)
@@ -3487,7 +3498,7 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
         // #1518: since, `{ref}/easdf-dns-report/{token}`. This token-less route is
         // served only for a DNS context created before then.
         ("nsmf-pdusession", "easdf-dns-reports", "POST") => {
-            handle_easdf_dns_report(None, &request).await
+            Box::pin(handle_easdf_dns_report(None, &request)).await
         }
 
         // Create SM Context (N11)
@@ -3499,7 +3510,7 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
                 Ok(owner) => owner,
                 Err(refused) => return *refused,
             };
-            let resp = handle_sm_context_create(&request).await;
+            let resp = Box::pin(handle_sm_context_create(&request)).await;
             bind_created_sm_context(&resp, owner);
             resp
         }
@@ -3513,7 +3524,7 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
             {
                 return refused;
             }
-            handle_sm_context_update(sm_context_ref, &request).await
+            Box::pin(handle_sm_context_update(sm_context_ref, &request)).await
         }
 
         // Release SM Context
@@ -3546,14 +3557,14 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
         // Create PDU Session
         // POST /nsmf-pdusession/v1/pdu-sessions
         ("nsmf-pdusession", "pdu-sessions", "POST") if resource_id.is_none() => {
-            handle_pdu_session_create(&request).await
+            Box::pin(handle_pdu_session_create(&request)).await
         }
 
         // Update PDU Session
         // POST /nsmf-pdusession/v1/pdu-sessions/{pduSessionRef}/modify
         ("nsmf-pdusession", "pdu-sessions", "POST") if parts.len() >= 5 && parts[4] == "modify" => {
             let pdu_session_ref = parts[3];
-            handle_pdu_session_update(pdu_session_ref).await
+            Box::pin(handle_pdu_session_update(pdu_session_ref)).await
         }
 
         // Release PDU Session
@@ -3562,7 +3573,7 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
             if parts.len() >= 5 && parts[4] == "release" =>
         {
             let pdu_session_ref = parts[3];
-            handle_pdu_session_release(pdu_session_ref).await
+            Box::pin(handle_pdu_session_release(pdu_session_ref)).await
         }
 
         // =====================================================================
@@ -3576,25 +3587,25 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
         //
         // POST /nsmf-event-exposure/v1/subscriptions
         ("nsmf-event-exposure", "subscriptions", "POST") if resource_id.is_none() => {
-            handle_event_subscribe(&request).await
+            Box::pin(handle_event_subscribe(&request)).await
         }
 
         // GET /nsmf-event-exposure/v1/subscriptions/{subId}
         ("nsmf-event-exposure", "subscriptions", "GET") => match resource_id {
-            Some(sub_id) => handle_event_subscription_read(sub_id, &request).await,
+            Some(sub_id) => Box::pin(handle_event_subscription_read(sub_id, &request)).await,
             None => send_bad_request("Missing subscription ID", None),
         },
 
         // PUT /nsmf-event-exposure/v1/subscriptions/{subId}
         ("nsmf-event-exposure", "subscriptions", "PUT") => match resource_id {
-            Some(sub_id) => handle_event_subscription_put(sub_id, &request).await,
+            Some(sub_id) => Box::pin(handle_event_subscription_put(sub_id, &request)).await,
             None => send_bad_request("Missing subscription ID", None),
         },
 
         // DELETE /nsmf-event-exposure/v1/subscriptions/{subId}
         ("nsmf-event-exposure", "subscriptions", "DELETE") => {
             if let Some(sub_id) = resource_id {
-                handle_event_unsubscribe(sub_id, &request).await
+                Box::pin(handle_event_unsubscribe(sub_id, &request)).await
             } else {
                 send_bad_request("Missing subscription ID", None)
             }
@@ -3623,7 +3634,7 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
                 }
                 let action = parts.get(4).copied().unwrap_or("update");
                 match action {
-                    "update" => handle_sm_policy_notify(sm_context_ref, &request).await,
+                    "update" => Box::pin(handle_sm_policy_notify(sm_context_ref, &request)).await,
                     "terminate" => handle_sm_policy_terminate(sm_context_ref, &request),
                     other => send_bad_request(&format!("Unknown notify action '{other}'"), None),
                 }
@@ -3653,7 +3664,7 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
                         context::SessionCallback::SdmNotify,
                     );
                 }
-                handle_sdm_notification(sm_context_ref, &request).await
+                Box::pin(handle_sdm_notification(sm_context_ref, &request)).await
             } else {
                 send_bad_request("Missing SM context reference", None)
             }
@@ -3662,7 +3673,7 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
         // N1N2 Transfer Failure Notification (from AMF)
         ("nsmf-callback", "n1-n2-failure", "POST") => {
             if let Some(sm_context_ref) = resource_id {
-                handle_n1n2_transfer_failure(sm_context_ref).await
+                Box::pin(handle_n1n2_transfer_failure(sm_context_ref)).await
             } else {
                 send_bad_request("Missing SM context reference", None)
             }
@@ -3671,7 +3682,7 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
         // AMF Status Change Notification
         ("nsmf-callback", "amf-status", "POST") => {
             if let Some(sm_context_ref) = resource_id {
-                handle_amf_status_change(sm_context_ref).await
+                Box::pin(handle_amf_status_change(sm_context_ref)).await
             } else {
                 send_bad_request("Missing SM context reference", None)
             }
@@ -4024,6 +4035,10 @@ async fn pfcp_session_establish_with(
     }
     let ul_pdr_bytes = n4_build::build_create_pdr(&ul_pdr);
     builder.add_tlv(pfcp_ie::CREATE_PDR, &ul_pdr_bytes);
+    let arp_proxy = ethernet.is_some_and(ethernet::Session::arp_proxy);
+    if let Some(pdr) = ethernet.and_then(|e| e.arp_rule(&ul_pdr)) {
+        builder.add_tlv(pfcp_ie::CREATE_PDR, &n4_build::build_create_pdr(&pdr));
+    }
 
     // Create FAR 1 (Uplink): Forward to DN
     let ul_far = FarParams {
@@ -4032,6 +4047,7 @@ async fn pfcp_session_establish_with(
         destination_interface: Some(2), // SGi-LAN/N6 (TS 29.244 8.2.25)
         // #3509: which of the UPF's networks the frames go to.
         network_instance: ethernet.map(|_| dnn.to_string()),
+        arp_proxy,
         ..Default::default()
     };
     let ul_far_bytes = n4_build::build_create_far(&ul_far);
@@ -4054,12 +4070,16 @@ async fn pfcp_session_establish_with(
     });
     let dl_pdr_bytes = n4_build::build_create_pdr(&dl_pdr);
     builder.add_tlv(pfcp_ie::CREATE_PDR, &dl_pdr_bytes);
+    if let Some(pdr) = ethernet.and_then(|e| e.arp_rule(&dl_pdr)) {
+        builder.add_tlv(pfcp_ie::CREATE_PDR, &n4_build::build_create_pdr(&pdr));
+    }
 
     // Create FAR 2 (Downlink): Buffer initially (will be updated with gNB TEID)
     let dl_far = FarParams {
         far_id: 2,
         apply_action: 0x04,             // BUFF (buffer)
         destination_interface: Some(0), // Access
+        arp_proxy,
         ..Default::default()
     };
     let dl_far_bytes = n4_build::build_create_far(&dl_far);
@@ -5171,6 +5191,7 @@ async fn split_pdu_session_modification(
                 destination_interface: Some(0),
                 outer_header_creation: ohc_of(far),
                 network_instance: None,
+                arp_proxy: false,
             })
             .collect(),
         replace_pdrs: dedicated
@@ -8539,7 +8560,8 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
                 // subscribed value would have the PCF re-evaluate a bound that did
                 // not move.
                 let request = ue_init_res_req.clone();
-                match policy::sm_policy_update(&association, &["RES_MO_RE"], request, None).await {
+                let asked = policy::sm_policy_update(&association, &["RES_MO_RE"], request, None);
+                match Box::pin(asked).await {
                     Ok(json) => answer = Some(json),
                     Err(e) if ue_init_res_req.is_some() => {
                         log::warn!("ref={sm_context_ref}: the UE's QoS is not granted: {e}");
@@ -9643,7 +9665,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
     // NAS message, and those are already handled by the arms below.
     if n2_sm_info_type.is_empty() {
         if let Some(n1) = resolve_binary_ref(request, &req_body["n1SmMsg"]) {
-            return handle_n1_sm_message(sm_context_ref, &n1).await;
+            return Box::pin(handle_n1_sm_message(sm_context_ref, &n1)).await;
         }
     }
 
@@ -9903,7 +9925,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                 // unreadable is erroneous SM information (403).
                 return missing_or_erroneous(&req_body["n1SmMsg"], "n1SmMsg", "N1_SM_ERROR");
             };
-            ue_requested_modification(sm_context_ref, &n1_sm_msg).await
+            Box::pin(ue_requested_modification(sm_context_ref, &n1_sm_msg)).await
         }
 
         // gNB confirmed a modification / released resources / reported
@@ -16601,6 +16623,16 @@ mod tests {
             serde_json::from_str(refusal.http.content.as_deref().unwrap()).unwrap();
         assert_eq!(body["error"]["cause"], "NF_FAILOVER");
         assert_eq!(body["error"]["status"], 500);
+    }
+
+    /// #3451: a request does not have the futures of all handlers on the stack.
+    #[test]
+    fn the_future_of_a_request_is_small_3451() {
+        let request = SbiRequest::get("/nsmf-pdusession/v1/sm-contexts");
+        let update = handle_sm_context_update_inner("1", &request);
+        assert!(std::mem::size_of_val(&update) < 16_000);
+        drop(update);
+        assert!(std::mem::size_of_val(&smf_sbi_request_handler(request)) < 4_000);
     }
 
     /// #1101: the refusal at the handler, which is what amfd re-selects on. From the
@@ -25804,6 +25836,7 @@ mod tests {
             destination_interface: Some(0),
             outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
             network_instance: None,
+            arp_proxy: false,
         });
         let mut est = crate::n4_build::PfcpMessageBuilder::new();
         est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);
@@ -25909,6 +25942,7 @@ mod tests {
             destination_interface: Some(0),
             outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
             network_instance: None,
+            arp_proxy: false,
         });
         let mut est = crate::n4_build::PfcpMessageBuilder::new();
         est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);

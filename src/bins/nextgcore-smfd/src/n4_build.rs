@@ -1680,7 +1680,12 @@ pub struct FarParams {
     pub destination_interface: Option<u8>,
     pub outer_header_creation: Option<(u16, u32, Option<[u8; 4]>, Option<[u8; 16]>)>,
     pub network_instance: Option<String>,
+    /// The UPF answers the ARP requests of an Ethernet session (#3554, TS 29.244 §5.13.3).
+    pub arp_proxy: bool,
 }
+
+/// The ARP flag of the Proxying IE (TS 29.244 §8.2.97).
+const PROXYING_ARP: u8 = 0x01;
 
 /// Build Create FAR IE
 pub fn build_create_far(params: &FarParams) -> Vec<u8> {
@@ -1697,8 +1702,9 @@ fn build_create_far_marked(params: &FarParams, dscp: Option<u8>) -> Vec<u8> {
     // Apply Action
     builder.add_apply_action(params.apply_action);
 
-    // Forwarding Parameters (grouped IE) - only if FORW action
-    if params.apply_action & apply_action::FORW != 0 {
+    // Forwarding Parameters (grouped IE) - only if FORW action, or for what has to stay when
+    // an Update FAR starts to forward (#3554).
+    if params.apply_action & apply_action::FORW != 0 || params.arp_proxy {
         let mut fp_builder = PfcpMessageBuilder::new();
 
         // Destination Interface
@@ -1718,6 +1724,10 @@ fn build_create_far_marked(params: &FarParams, dscp: Option<u8>) -> Vec<u8> {
 
         if dscp.is_some() {
             fp_builder.add_transport_level_marking(dscp);
+        }
+
+        if params.arp_proxy {
+            fp_builder.add_u8(pfcp_ie::PROXYING, PROXYING_ARP);
         }
 
         builder.add_tlv(pfcp_ie::FORWARDING_PARAMETERS, &fp_builder.build());
@@ -3032,6 +3042,7 @@ mod tests {
             destination_interface: Some(0),
             outer_header_creation: Some((0x0100, 0x1234, Some([10, 0, 0, 1]), None)),
             network_instance: None,
+            arp_proxy: false,
         });
         let aa = decoded(&forward);
         assert!(aa.forw && !aa.bdpn && !aa.edrt, "{aa:?}");

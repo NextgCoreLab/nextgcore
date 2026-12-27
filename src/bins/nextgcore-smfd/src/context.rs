@@ -6486,6 +6486,7 @@ mod tests {
                     destination_interface: Some(0),
                     outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
                     network_instance: None,
+                    arp_proxy: false,
                 });
                 let mut est = PfcpMessageBuilder::new();
                 est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);

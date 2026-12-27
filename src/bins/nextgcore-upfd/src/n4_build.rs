@@ -211,6 +211,8 @@ pub mod pfcp_ie {
     pub const PFCPSMREQ_FLAGS: u16 = 49;
     /// Transport Level Marking (TS 29.244 §8.2.12)
     pub const TRANSPORT_LEVEL_MARKING: u16 = 30;
+    /// Proxying (TS 29.244 §8.2.97), #3554.
+    pub const PROXYING: u16 = 137;
     /// Downlink Data Notification Delay (TS 29.244 8.2.28)
     pub const DOWNLINK_DATA_NOTIFICATION_DELAY: u16 = 46;
     /// Update BAR within Session Modification Request (TS 29.244 7.5.4.11)
@@ -1788,6 +1790,19 @@ pub struct ParsedForwardingParameters {
     pub outer_header_creation: Option<ParsedOuterHeaderCreation>,
     /// The DSCP of the Transport Level Marking (#2757, §8.2.12).
     pub dscp: Option<u8>,
+    /// The ARP flag of the Proxying IE (#3554, §8.2.97).
+    pub arp_proxy: Option<bool>,
+}
+
+/// The flags of the Proxying IE (TS 29.244 §8.2.97).
+pub mod proxying {
+    pub const ARP: u8 = 0x01;
+    pub const INS: u8 = 0x02;
+}
+
+fn arp_proxy_of(ies: &[ParsedIe]) -> Option<bool> {
+    let flags = ParsedIe::find_ie(ies, pfcp_ie::PROXYING)?.value.first()?;
+    Some(flags & proxying::ARP != 0)
 }
 
 /// The DSCP of a Transport Level Marking IE (TS 29.244 §8.2.12): the ToS or Traffic
@@ -1824,6 +1839,7 @@ fn parse_forwarding_parameters(data: &[u8]) -> Result<ParsedForwardingParameters
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::TRANSPORT_LEVEL_MARKING) {
         fp.dscp = Some(parse_transport_level_marking(&ie.value)?);
     }
+    fp.arp_proxy = arp_proxy_of(&ies);
 
     Ok(fp)
 }
@@ -1835,6 +1851,8 @@ pub struct ParsedUpdateFar {
     pub far_id: u32,
     pub apply_action: Option<u16>,
     pub destination_interface: Option<u8>,
+    /// The ARP flag of the Proxying IE (#3554, §8.2.97).
+    pub arp_proxy: Option<bool>,
     pub network_instance: Option<String>,
     /// `Some(None)`: removed (null length).
     pub outer_header_creation: Option<Option<ParsedOuterHeaderCreation>>,
@@ -1887,6 +1905,7 @@ pub fn parse_update_far(data: &[u8]) -> Result<ParsedUpdateFar, &'static str> {
                 Some(parse_transport_level_marking(&ie.value)?)
             });
         }
+        far.arp_proxy = arp_proxy_of(&fp);
         far.send_end_marker = ParsedIe::find_ie(&fp, pfcp_ie::PFCPSMREQ_FLAGS)
             .and_then(|ie| ie.value.first())
             .is_some_and(|flags| flags & pfcpsmreq_flags::SNDEM != 0);

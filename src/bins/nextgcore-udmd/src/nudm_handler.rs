@@ -31,16 +31,13 @@
 //! | `udm_nudm_ueau_handle_result_confirmation_inform` | [`crate::app::handle_auth_event`] |
 //! | `udm_nudm_sdm_handle_subscription_create` | `app.rs::handle_sdm_subscribe` |
 //! | `udm_nudm_sdm_handle_subscription_delete` | the `sdm-subscriptions` DELETE arm of `app.rs::udm_sbi_route` |
-//! | `udm_nudm_sdm_handle_subscription_provisioned` | the `ue-context-in-smf-data` GET arm, which answers 501 |
+//! | `udm_nudm_sdm_handle_subscription_provisioned` | `app.rs::handle_get_ue_context_in_smf_data` |
 //!
 //! Seven had no reference anywhere outside this file. The two SMF ones were
 //! reached only from the former `sess_sm.rs`, whose SBI half was itself
 //! unreachable — `UdmEvent::sbi_server` had no constructor in the tree, so the
 //! live router (`app.rs::udm_sbi_route`) is the only thing that ever serves a
 //! Nudm request. #242 removed `sess_sm.rs` for that reason.
-//! The `ue-context-in-smf-data` case is worth naming: the removed handler
-//! returned `HandlerResult::ok()` while doing nothing, whereas the live route
-//! answers 501, so the dead copy was the more dishonest of the two.
 //!
 //! Also removed, having had no non-test caller at all: `parse_amf_id`,
 //! `guami_matches` (the live GUAMI comparison is `uecm.rs`'s, which operates on

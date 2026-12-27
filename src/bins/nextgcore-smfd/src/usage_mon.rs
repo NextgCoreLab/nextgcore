@@ -577,6 +577,7 @@ pub(crate) async fn apply(r: &str) {
     });
     let mut modification = plan.modification();
     if let Some(ethernet) = &binding.ethernet {
+        ethernet.change_arp_rules(&mut modification.update_pdr_urrs);
         ethernet.report_in_all(&mut modification.update_pdr_urrs);
     }
     match crate::pfcp_modify_with(smf_seid, upf_seid, &modification).await {
