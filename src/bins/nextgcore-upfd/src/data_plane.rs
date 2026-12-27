@@ -6366,6 +6366,18 @@ impl DataPlane {
         log::debug!("Extended buffering for SEID={seid:#x}: {extension:?}");
     }
 
+    /// Remove BAR `bar_id` of `session`, and with it an extended buffering by it (#3241). A
+    /// FAR that still names it buffers as one without a BAR.
+    pub fn remove_bar(&self, session: &DataPlaneSession, bar_id: u8) {
+        session.bars.write().unwrap().remove(&bar_id);
+        let seid = session.upf_seid;
+        let extension = self.dl_buffers.extension(seid);
+        if extension.is_some_and(|e| e.bar_id == bar_id) {
+            self.dl_buffers
+                .end_extension(seid, std::time::Instant::now());
+        }
+    }
+
     /// The FARs of `session` changed: the extended buffering of one that does not buffer any
     /// more ends (TS 29.244 §5.2.4.2).
     pub fn update_extension(&self, session: &DataPlaneSession) {
@@ -11546,6 +11558,7 @@ mod tests {
                     updated_fars,
                     updated_qers: Vec::new(),
                     updated_urrs: Vec::new(),
+                    removed_bar_ids: Vec::new(),
                     updated_bars: Vec::new(),
                     drop_buffered: false,
                     refiltered_pdrs: Vec::new(),

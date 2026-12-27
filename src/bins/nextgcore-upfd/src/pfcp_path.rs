@@ -615,6 +615,8 @@ pub enum PfcpSessionEvent {
         /// Updated URRs. Re-threshold in place: the volume already measured against
         /// the rule must survive (see `DataPlaneUrr::set_reporting`).
         updated_urrs: Vec<ParsedCreateUrr>,
+        /// Removed BARs (#3241), before those created.
+        removed_bar_ids: Vec<u8>,
         /// Created/updated BARs, each the changes to merge (#2743)
         updated_bars: Vec<crate::n4_build::ParsedUpdateBar>,
         /// SMF requested buffered packets to be dropped (DROBU)
@@ -1351,7 +1353,7 @@ fn embedded_rule_id_ie(grouped: u16) -> Option<u16> {
         }
         pfcp_ie::CREATE_QER | pfcp_ie::UPDATE_QER | pfcp_ie::REMOVE_QER => Some(pfcp_ie::QER_ID),
         pfcp_ie::CREATE_SRR | pfcp_ie::UPDATE_SRR | pfcp_ie::REMOVE_SRR => Some(pfcp_ie::SRR_ID),
-        pfcp_ie::CREATE_BAR | pfcp_ie::UPDATE_BAR => Some(pfcp_ie::BAR_ID),
+        pfcp_ie::CREATE_BAR | pfcp_ie::UPDATE_BAR | pfcp_ie::REMOVE_BAR => Some(pfcp_ie::BAR_ID),
         _ => None,
     }
 }
@@ -4386,6 +4388,18 @@ impl PfcpServer {
             })
             .collect();
 
+        let removed_bar_ids = parse_rule_list(
+            &ies,
+            pfcp_ie::REMOVE_BAR,
+            RuleIdPresence::Conditional,
+            |body| {
+                let ies = ParsedIe::parse_all(body);
+                let id = ParsedIe::find_ie(&ies, pfcp_ie::BAR_ID);
+                id.and_then(|id| id.value.first().copied())
+                    .ok_or("BAR ID empty")
+            },
+            &mut failure,
+        );
         // Parse Create/Update BARs
         let mut mod_bars = parse_rule_list(
             &ies,
@@ -5171,6 +5185,7 @@ impl PfcpServer {
             || !mod_fars.is_empty()
             || !mod_qers.is_empty()
             || !mod_urrs.is_empty()
+            || !removed_bar_ids.is_empty()
             || !mod_bars.is_empty()
             || drop_buffered;
 
@@ -5190,6 +5205,7 @@ impl PfcpServer {
             updated_fars: mod_fars,
             updated_qers: mod_qers,
             updated_urrs: mod_urrs,
+            removed_bar_ids,
             updated_bars: mod_bars,
             drop_buffered,
             refiltered_pdrs,
@@ -10903,6 +10919,7 @@ mod tests {
                 remove_body_u32(pfcp_ie::URR_ID, 1),
                 pfcp_ie::URR_ID,
             ),
+            (pfcp_ie::REMOVE_BAR, vec![0, 88, 0, 1, 1], pfcp_ie::BAR_ID),
         ];
         for (seq, (grouped, valid, id)) in (10u32..).zip(cases) {
             let mut b = crate::n4_build::PfcpMessageBuilder::new();
@@ -10933,6 +10950,7 @@ mod tests {
             (pfcp_ie::REMOVE_URR, pfcp_ie::URR_ID, vec![0u8, 0, 1]),
             (pfcp_ie::REMOVE_QER, pfcp_ie::QER_ID, vec![1u8]),
             (pfcp_ie::QUERY_URR, pfcp_ie::URR_ID, vec![]),
+            (pfcp_ie::REMOVE_BAR, pfcp_ie::BAR_ID, vec![]),
         ]) {
             let mut body = crate::n4_build::PfcpMessageBuilder::new();
             body.add_tlv(id, &short);
@@ -17261,6 +17279,10 @@ mod tests {
         const DURATION: u16 = pfcp_ie::DL_BUFFERING_DURATION;
         const COUNT: u16 = pfcp_ie::DL_BUFFERING_SUGGESTED_PACKET_COUNT;
         let update = |more: &[(u16, &[u8])]| ies(&[(pfcp_ie::UPDATE_BAR, &bar(more))]);
+        let remove = |id: u8| {
+            let bar = ies(&[(pfcp_ie::BAR_ID, &[id])]);
+            ies(&[(pfcp_ie::REMOVE_BAR, &bar)])
+        };
         // The time left of the extension, in seconds, and the packet count.
         let extension = || {
             let extension = dp.dl_buffers.extension(upf_seid)?;
@@ -17292,12 +17314,26 @@ mod tests {
             // Forwarded: it ends, and does not come back.
             (action(0x02), None),
             (action(0x0c), None),
+            // Another BAR goes, then this one, while the FAR still names it.
+            (update(&[(DURATION, &[0xe0])]), Some((None, None))),
+            (remove(2), Some((None, None))),
+            (remove(1), None),
+            // Removed and created again, in one message.
+            (update(&[(DURATION, &[0xe0])]), Some((None, None))),
+            ([update(&[(COUNT, &[9])]), remove(1)].concat(), None),
         ] {
             let resp = exchange(&smf, addr, &modify(body.clone())).await;
             assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
             apply_next(&mut rx, &dp).await;
             assert_eq!(extension(), expected, "{body:02x?}");
         }
+
+        let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+        let bars = || session.bars.read().unwrap().len();
+        assert_eq!(bars(), 1);
+        let _ = exchange(&smf, addr, &modify(remove(1))).await;
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(bars(), 0);
 
         // The answer to a report.
         push();

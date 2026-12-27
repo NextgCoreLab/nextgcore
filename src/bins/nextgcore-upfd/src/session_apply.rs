@@ -633,6 +633,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             updated_fars,
             updated_qers,
             updated_urrs,
+            removed_bar_ids,
             updated_bars,
             drop_buffered,
             refiltered_pdrs,
@@ -1061,6 +1062,9 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         );
                     }
                 }
+                for id in removed_bar_ids {
+                    data_plane.remove_bar(&session, id);
+                }
                 data_plane.update_extension(&session);
                 for b in &updated_bars {
                     data_plane.update_bar(&session, b);
@@ -1320,6 +1324,7 @@ mod tests {
                 updated_fars: Vec::new(),
                 updated_qers: Vec::new(),
                 updated_urrs: Vec::new(),
+                removed_bar_ids: Vec::new(),
                 updated_bars: Vec::new(),
                 drop_buffered: false,
                 refiltered_pdrs: Vec::new(),
@@ -1373,6 +1378,7 @@ mod tests {
             updated_fars: Vec::new(),
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
@@ -1464,6 +1470,7 @@ mod tests {
             updated_fars: Vec::new(),
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
@@ -1490,6 +1497,7 @@ mod tests {
             updated_fars: Vec::new(),
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
@@ -1519,6 +1527,7 @@ mod tests {
             updated_fars: Vec::new(),
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
@@ -1781,6 +1790,7 @@ mod tests {
                 ],
                 updated_qers: Vec::new(),
                 updated_urrs: Vec::new(),
+                removed_bar_ids: Vec::new(),
                 updated_bars: Vec::new(),
                 drop_buffered: false,
                 refiltered_pdrs: Vec::new(),
@@ -1859,6 +1869,7 @@ mod tests {
             updated_fars: vec![update_of(f)],
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
@@ -1974,6 +1985,7 @@ mod tests {
             ))],
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered,
             refiltered_pdrs: Vec::new(),
@@ -2079,6 +2091,7 @@ mod tests {
             updated_fars: Vec::new(),
             updated_qers: Vec::new(),
             updated_urrs: vec![u],
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),

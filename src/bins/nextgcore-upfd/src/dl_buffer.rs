@@ -509,8 +509,6 @@ mod tests {
         assert!(!b.claim_report(1, B, 7), "no packet left");
     }
 
-    /// **#2749**: a lost report is due again after a back-off that doubles with each
-    /// loss, once, and only while a packet of its flow is buffered.
     /// #3241, TS 29.244 §5.2.4.2: under an extension a packet outlives the age limit and
     /// nothing is reported. At its end the packets go, and the next one is reported.
     #[test]
@@ -599,6 +597,8 @@ mod tests {
         assert_eq!(b.expire(late), 0, "dropping packets does not end it");
     }
 
+    /// **#2749**: a lost report is due again after a back-off that doubles with each
+    /// loss, once, and only while a packet of its flow is buffered.
     #[test]
     fn a_lost_report_is_due_again_2749() {
         let b = DlBuffers::default();

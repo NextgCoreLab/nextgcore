@@ -149,9 +149,10 @@ pub(crate) fn ue_unreachable_holds(sm_context_ref: &str) -> bool {
 /// Step 3c: the AMF said the UE of `sm_context_ref` is unreachable (`ue_wide`) or
 /// unreachable for that session. The record is made under one bindings guard, so a
 /// repeated indication makes none: a session's second, or any session's once a
-/// UE-wide one holds. `wait` is the Estimated Maximum Wait time. (A UE-wide indication on a session holding a session-scoped
-/// record widens it.) Then, off the caller's task, the UPF policy is applied and the
-/// subscription created ([`establish`]). `true` when a record was made.
+/// UE-wide one holds. (A UE-wide indication on a session holding a session-scoped
+/// record widens it.) `wait` is the Estimated Maximum Wait time. Then, off the
+/// caller's task, the UPF policy is applied and the subscription created
+/// ([`establish`]). `true` when a record was made.
 pub(crate) fn record_ue_unreachable(
     sm_context_ref: &str,
     ue_wide: bool,
