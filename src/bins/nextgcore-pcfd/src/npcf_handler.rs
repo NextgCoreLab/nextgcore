@@ -457,6 +457,9 @@ pub struct AfPccRule {
     pub flow_infos: Vec<FlowInfo>,
     pub qos_data: QosData,
     pub flow_status: FlowStatus,
+    /// The charging key of a transfer policy (#2874).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating_group: Option<u32>,
 }
 
 impl AfPccRule {
@@ -465,13 +468,30 @@ impl AfPccRule {
     /// ([`af_pcc_rules_to_decision`]).
     pub fn to_json(&self) -> serde_json::Value {
         let flows: Vec<serde_json::Value> = self.flow_infos.iter().map(FlowInfo::to_json).collect();
-        serde_json::json!({
+        let mut rule = serde_json::json!({
             "pccRuleId": self.pcc_rule_id,
             "precedence": self.precedence,
             "flowInfos": flows,
             "refQosData": [self.qos_data.qos_id.clone()],
-        })
+        });
+        if self.rating_group.is_some() {
+            rule["refChgData"] = serde_json::json!([af_chg_id(&self.pcc_rule_id)]);
+        }
+        rule
     }
+
+    /// The `ChargingData` it refers to, if any.
+    fn charging(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "chgId": af_chg_id(&self.pcc_rule_id),
+            "ratingGroup": self.rating_group?,
+        }))
+    }
+}
+
+/// The `chgId` of the charging decision of AF rule `pcc_rule_id`.
+pub fn af_chg_id(pcc_rule_id: &str) -> String {
+    format!("ChgData-{pcc_rule_id}")
 }
 
 /// The `tcId` of the traffic control decision of AF rule `pcc_rule_id`.
@@ -666,6 +686,7 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
                 flow_infos,
                 qos_data,
                 flow_status,
+                rating_group: None,
             });
         }
     }
@@ -836,6 +857,18 @@ pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
         if entries.as_object().is_some_and(|e| !e.is_empty()) {
             decision.insert(map.to_string(), entries);
         }
+    }
+    let mut chg_decs: serde_json::Map<_, _> = sess
+        .af_pcc_rules
+        .iter()
+        .filter_map(|r| Some((af_chg_id(&r.pcc_rule_id), r.charging()?)))
+        .collect();
+    let policy_dnn_data = sess.policy_dnn_data.as_ref();
+    for charging in chg_decs.values_mut() {
+        crate::sbi_path::charge_as_the_dnn(charging, policy_dnn_data);
+    }
+    if !chg_decs.is_empty() {
+        decision.insert("chgDecs".to_string(), chg_decs.into());
     }
     decision.extend(sess.tsc_containers.to_decision_fragment());
     serde_json::json!({

@@ -3,6 +3,7 @@
 //! Port of src/pcf/context.c - PCF context with UE AM/SM lists, session list, and hash tables
 
 use nextgcore_sbi::datetime::now_epoch_secs as now_secs;
+use nextgcore_sbi::log_redact::log_ue;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -295,9 +296,9 @@ impl PcfUeAm {
         }
 
         log::info!(
-            "[PCF URSP] Built {} URSP rules for SUPI={}",
+            "[PCF URSP] Built {} URSP rules for {}",
             self.ursp_rules.len(),
-            self.supi
+            log_ue(&self.supi)
         );
     }
 
@@ -369,9 +370,9 @@ impl PcfUeAm {
             },
         ];
         log::info!(
-            "[PCF URSP] Generated {} default URSP rules for SUPI={}",
+            "[PCF URSP] Generated {} default URSP rules for {}",
             self.ursp_rules.len(),
-            self.supi
+            log_ue(&self.supi)
         );
     }
 
@@ -380,16 +381,16 @@ impl PcfUeAm {
     pub fn provision_ue_policy(&self) -> bool {
         if self.ursp_rules.is_empty() {
             log::warn!(
-                "[PCF URSP] No URSP rules to provision for SUPI={}",
-                self.supi
+                "[PCF URSP] No URSP rules to provision for {}",
+                log_ue(&self.supi)
             );
             return false;
         }
 
         log::info!(
-            "[PCF URSP] Provisioning {} URSP rules to AMF for SUPI={} via UE Configuration Update",
+            "[PCF URSP] Provisioning {} URSP rules to AMF for {} via UE Configuration Update",
             self.ursp_rules.len(),
-            self.supi
+            log_ue(&self.supi)
         );
 
         // In production, this would:
@@ -1431,6 +1432,9 @@ pub struct PcfApp {
     /// `None` when restored from a snapshot written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_info: Option<serde_json::Value>,
+    /// #2874: what is known of the transfer policy that `bdtRefId` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_policy: Option<crate::transfer_policy::Named>,
 }
 
 impl PcfApp {
@@ -1448,6 +1452,7 @@ impl PcfApp {
             pa_features: 0,
             pcc_rule_ids: Vec::new(),
             service_info: None,
+            transfer_policy: None,
         }
     }
 
@@ -2954,9 +2959,10 @@ impl PcfContext {
             match (origination_ms, old.origination_ms) {
                 (Some(new), Some(stored)) if new < stored => {
                     log::info!(
-                        "[{supi}] SM policy create for PDU session {psi} refused: \
+                        "[{ue}] SM policy create for PDU session {psi} refused: \
                          origination {new} ms is older than the existing association's \
-                         {stored} ms (TS 29.512 §4.2.7)"
+                         {stored} ms (TS 29.512 §4.2.7)",
+                        ue = log_ue(supi)
                     );
                     return Err(SessCreateError::LateOverlapping);
                 }
@@ -2984,9 +2990,10 @@ impl PcfContext {
                         ue_sm.sess_ids.retain(|&sid| sid != old.id);
                     }
                     log::info!(
-                        "[{supi}] SM policy create for PDU session {psi} replaces association \
+                        "[{ue}] SM policy create for PDU session {psi} replaces association \
                          {} (TS 29.512 §4.2.7)",
-                        old.sm_policy_id
+                        old.sm_policy_id,
+                        ue = log_ue(supi)
                     );
                     replaced = Some(old);
                 }
@@ -3555,6 +3562,13 @@ impl PcfContext {
         drop((sess_list, app_list, app_session_id_hash));
         self.persist();
         Some((app, out))
+    }
+
+    /// The ids of the app sessions `pred` accepts.
+    pub fn app_ids(&self, pred: impl Fn(&PcfApp) -> bool) -> Vec<u64> {
+        let app_list = read_through_poison(&self.app_list);
+        let found = app_list.values().filter(|a| pred(a));
+        found.map(|a| a.id).collect()
     }
 
     /// Change an app session and the PDU session it is bound to in one step
