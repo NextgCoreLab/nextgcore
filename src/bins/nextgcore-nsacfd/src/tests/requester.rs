@@ -339,13 +339,28 @@ async fn an_eac_callback_belongs_to_its_amf_3005() {
     assert_eq!(eac_request(Some(AMF), AMF, json!(null)).await, 204);
     assert!(held().is_none());
 
-    // Without an identity: as before under `dev`, refused under `production`.
+    // Without an identity: as before under `dev`.
     assert_eq!(eac_request(None, AMF, uri(5)).await, 204);
     assert_eq!(eac_request(None, AMF, json!(null)).await, 204);
-    set_sbi_profile_override(SbiProfile::Production);
-    let refused = eac_request(None, AMF, uri(6)).await;
-    set_sbi_profile_override(SbiProfile::Dev);
-    assert_eq!((refused, held()), (403, None));
+}
+
+/// The profile belongs to the whole process, and other tests set `dev` at any time.
+#[test]
+fn an_eac_callback_needs_an_identity_in_production_3005() {
+    nextgcore_sbi::test_support::run_in_production("tests::requester::in_production_3005");
+}
+
+#[tokio::test]
+#[ignore = "an_eac_callback_needs_an_identity_in_production_3005 runs it"]
+async fn in_production_3005() {
+    nsacf_context_init(8);
+    with_nsacf_context(|c| c.quota_add(SNssai::new(35, None), 10, 10));
+    let uri = json!("https://amf.example:1/eac");
+    assert_eq!(eac_request(None, AMF, uri.clone()).await, 403);
+    let held = || with_nsacf_context(|c| c.eac_callbacks()).unwrap().len();
+    assert_eq!(held(), 0);
+    assert_eq!(eac_request(Some(AMF), AMF, uri).await, 204);
+    assert_eq!(held(), 1);
 }
 
 /// #3005: a callback that fails for a long time goes, and the list has a limit.

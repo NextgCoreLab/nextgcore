@@ -4371,9 +4371,6 @@ nsacf:
     /// from the same `nfId` is not re-notified.
     #[tokio::test]
     async fn subscribe_time_dispatches_actually_arrive_at_the_consumer() {
-        // The consumer here is a loopback peer in clear. An `http` callback URI is
-        // for a dev deployment only (#3666).
-        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port, _ctx_guard) = start_nsacf_server().await;
         let client = SbiClient::with_host_port("127.0.0.1", port);
 
@@ -4570,9 +4567,6 @@ nsacf:
 
     #[tokio::test]
     async fn test_http_slice_ee_subscription_and_eac_notification() {
-        // The consumer here is a loopback peer in clear. An `http` callback URI is
-        // for a dev deployment only (#3666).
-        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port, _ctx_guard) = start_nsacf_server().await;
         let client = SbiClient::with_host_port("127.0.0.1", port);
 
