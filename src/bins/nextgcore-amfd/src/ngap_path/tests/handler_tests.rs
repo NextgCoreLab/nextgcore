@@ -272,7 +272,7 @@ pub(super) fn record_session(
     record_amf_session(ue, psi, sm_ref, SLICE.0, SLICE.1);
     server.sm_context_refs.insert((ue, psi), sm_ref.to_string());
     let authority = smf_port.map(|port| format!("127.0.0.1:{port}"));
-    server.record_session_smf((ue, psi), authority.as_deref(), None, false, None, None);
+    server.record_session_smf((ue, psi), authority.as_deref(), SessionSmf::default());
     server.sync_session_smf((ue, psi));
 }
 
