@@ -503,7 +503,8 @@ async fn a_new_session_is_told_its_prefix_three_times_3542() {
     let mut buf = [0u8; 2048];
     tunnel.advertise_first(ends, || Duration::ZERO).await;
     for _ in 0..3 {
-        let len = upf.recv(&mut buf).await.unwrap();
+        let got = tokio::time::timeout(WAIT, upf.recv(&mut buf)).await;
+        let len = got.expect("an advertisement").unwrap();
         assert_eq!(
             buf[..len],
             g_pdu(0x77, &ndp::router_advertisement(&router()))
@@ -527,7 +528,8 @@ async fn a_new_session_is_told_its_prefix_three_times_3542() {
     };
     tunnel.advertise_first(ends, gap).await;
     assert_eq!(asked.get(), 2);
-    upf.recv(&mut buf).await.unwrap();
+    let first = tokio::time::timeout(WAIT, upf.recv(&mut buf)).await;
+    first.expect("the first one").unwrap();
     assert!(upf.try_recv(&mut buf).is_err(), "one after the end");
 
     let gaps: Vec<_> = (0..500).map(|_| advertisement_gap()).collect();
