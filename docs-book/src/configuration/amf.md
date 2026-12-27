@@ -351,6 +351,21 @@ When a gNB asks for a handover to a gNB that is not connected to this AMF, the A
 - **After the HANDOVER COMMAND.** The UE gets no NAS message from this AMF. A deregistration, a configuration update, a message of an SMF or LMF, and the answer to a late message of the UE wait. They are sent when the UE stays, and dropped when it has arrived at the other AMF.
 - **The end.** The other AMF says that the UE has arrived. It has to be the one that got the UE, by its certificate or its access token. This AMF drops the UE, releases the PDU sessions that did not go along, and releases the UE at the gNB after the time in `AMF_HANDOVER_SOURCE_HOLD_MS`. When nothing is heard for 25 s, or the gNB cancels the handover, the other AMF is told to release the UE.
 
+## Idle move to EPS
+
+With N26 (`AMF_N26_ADDR`), an idle UE moves to EPS as TS 33.501 §8.5.2 says:
+
+- The MME forwards the TRACKING AREA UPDATE REQUEST of the UE as it came. The AMF verifies it with the
+  5G NAS security context that its eKSI names, as a NAS message over 3GPP access.
+- The mapped EPS security context in the Context Response is of the uplink NAS COUNT of that message
+  (§8.6.1).
+- Without a verified request the answer is "User authentication failed", and the UE attaches in EPS. This
+  is also the answer to an MME that sets the "UE validated" flag, because the mapped context needs the
+  COUNT of the request, and for a UE in emergency service without authentication.
+- An ATTACH REQUEST that another vendor's MME forwards is handled the same (§8.5.3). `mmed` sends none.
+
+Update `mmed` and `amfd` together where N26 is on.
+
 ## Registration with AMF re-allocation (#3274)
 
 A UE can ask for a subscribed slice that this AMF does not serve. The AMF asks the NSSF, which can name other AMFs. When one of them serves all slices that the NSSF allows, the registration goes on there (TS 23.502 §4.2.2.2.3 step 7 (A)). `inter_amf_handover: false` turns this off in both directions.

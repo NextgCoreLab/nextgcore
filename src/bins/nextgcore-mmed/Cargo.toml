@@ -55,6 +55,8 @@ proptest.workspace = true
 # catch the two drifting — the same reason lmfd, pcfd and udmd already dev-depend on amfd for
 # their strict-peer tests.
 nextgcore-amfd = { path = "../nextgcore-amfd" }
+# The stand-in SMF that this AMF asks for the PDN connection of a UE that moves to EPS.
+nextgcore-sbi = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

@@ -1185,8 +1185,15 @@ pub fn apply_mm_context(mme_ue: &mut MmeUe, ctx: &Gtp2MmContextIe) {
     // §8.6.1: *"The selected EPS NAS algorithms shall be set to the EPS algorithms
     // signalled to the UE by the AMF"*, which is what the MM Context's Used NAS
     // Cipher / Used NAS integrity protection algorithm carry.
-    mme_ue.selected_enc_algorithm = ctx.used_nas_cipher;
-    mme_ue.selected_int_algorithm = ctx.used_nas_integrity_algorithm;
+    // The NAS keys come from K_ASME' with those algorithms: the UE has them too, and the TAU
+    // ACCEPT is protected with them (TS 33.501 §8.5.2 step 6).
+    crate::nas_security::derive_nas_keys(
+        mme_ue,
+        crate::nas_security::SelectedNasAlgorithms {
+            integrity: ctx.used_nas_integrity_algorithm,
+            ciphering: ctx.used_nas_cipher,
+        },
+    );
     // The UE network capability the AMF forwarded (Figure 8.38-5's length-prefixed
     // `UE Network Capability`, TS 24.301 §9.9.3.34 contents).
     //
@@ -1853,6 +1860,9 @@ mod tests {
         assert_eq!(ue.ul_count, 0x0004_0506 & 0x00FF_FFFF);
         assert_eq!(ue.selected_enc_algorithm, 2);
         assert_eq!(ue.selected_int_algorithm, 1);
+        // TS 33.401 Annex A.7: algorithm type 1 is NAS ciphering, 2 is NAS integrity.
+        let key = |kind, id| nextgcore_crypt::kdf::nextgcore_kdf_nas_eps(kind, id, &kasme);
+        assert_eq!((ue.knas_enc, ue.knas_int), (key(1, 2), key(2, 1)));
         assert!(
             ue.security_context_available,
             "a transferred context IS established security: leaving this false makes the \

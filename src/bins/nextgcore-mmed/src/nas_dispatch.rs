@@ -369,13 +369,14 @@ fn dispatch_emm(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, pdu: &[u8]) {
         emm_type::SECURITY_MODE_COMPLETE => {
             emm_security_mode_complete(ctx, enb_ue, mme_ue_id, body);
         }
-        // The whole decoded PDU travels alongside the body: an inter-system TAU must be
+        // The PDU as it came, with its security header, travels alongside the body: an
+        // inter-system TAU must be
         // forwarded to the old AMF **verbatim** in the Complete TAU Request Message IE,
         // because the AMF integrity-checks those exact octets (TS 29.274 Table 7.3.5-1,
         // `29274-j60.txt:19759`). Re-encoding the body from the parsed fields would fail
         // that check and the UE would be refused (#347).
         emm_type::TAU_REQUEST => {
-            emm_tau_request(ctx, enb_ue, mme_ue_id, body, &plain, integrity_verified)
+            emm_tau_request(ctx, enb_ue, mme_ue_id, body, pdu, integrity_verified)
         }
         emm_type::EXTENDED_SERVICE_REQUEST => {
             emm_extended_service_request(ctx, enb_ue, mme_ue_id, body);
