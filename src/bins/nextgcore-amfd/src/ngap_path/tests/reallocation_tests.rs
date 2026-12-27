@@ -598,10 +598,30 @@ async fn the_other_amf_goes_on_with_the_registration_3274() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_other_amf_asks_for_the_slice_groups_3393() {
     let groups = |id: u8| json!([{ "nsagIds": [id], "snssaiList": [slice(3)] }]);
-    for (n, always, answers) in [(0, false, true), (1, true, true), (2, true, false)] {
+    // #3619: the instances of the slices come along when the first AMF got them.
+    let with_nsi = |mut answer: Value, id: &str| {
+        for one in answer["allowedNssaiList"][0]["allowedSnssaiList"]
+            .as_array_mut()
+            .expect("a list")
+        {
+            one["nsiInformationList"] = json!([{ "nrfId": "http://192.0.2.1", "nsiId": id }]);
+        }
+        answer
+    };
+    for (n, always, answers, first, instance) in [
+        (0, false, true, true, &["first"][..]),
+        (1, true, true, true, &["first"]),
+        (2, true, false, true, &["first"]),
+        (3, true, true, false, &["second"]),
+        (4, false, true, false, &[]),
+    ] {
         let ue = 3_393_001 + n;
         let mut rig = rig().await;
         rig.peers().amf = Does::Answers(403);
+        if first {
+            let answer = rig.peers().nssf.clone().expect("an answer");
+            rig.peers().nssf = Some(with_nsi(answer, "first"));
+        }
         let mut request = initial();
         request.extend_from_slice(&[0x10, 5, 0, 0, 0, 0, 0x20]);
         rig.registers(ue, &request).await;
@@ -615,7 +635,8 @@ async fn the_other_amf_asks_for_the_slice_groups_3393() {
             .unwrap_or_else(|e| e.into_inner())
             .always_ask_nssf = always;
         // SST 3 alone is allowed by this answer.
-        rig.peers().nssf = answers.then(|| selection(&[3], json!({ "nsagInfos": groups(7) })));
+        let second = selection(&[3], json!({ "nsagInfos": groups(7) }));
+        rig.peers().nssf = answers.then(|| with_nsi(second, "second"));
         let answer = rig.takes(&request).await;
         assert_eq!(answer.status, 204, "case {n}: {answer:?}");
         let id = rig.ues_of(&supi(ue))[0];
@@ -626,6 +647,9 @@ async fn the_other_amf_asks_for_the_slice_groups_3393() {
         let state = rig.server.ue_auth_state.get(id).expect("the UE");
         let has_groups = crate::slice_information::has_groups(&state.amf_ue);
         assert_eq!(has_groups, always && answers, "case {n}");
+        let slice_3 = SNssai { sst: 3, sd: None };
+        let ids = crate::slice_information::instance_ids(&state.amf_ue, &slice_3);
+        assert_eq!(ids, instance, "case {n}");
         rig.forget(&[id]);
     }
 }

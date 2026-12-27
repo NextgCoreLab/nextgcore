@@ -529,8 +529,8 @@ impl TransferredPdnConnection {
 pub struct TransferredBearer {
     /// EPS Bearer ID (mandatory).
     pub ebi: u8,
-    /// QCI, from the mandatory Bearer Level QoS.
-    pub qci: u8,
+    /// The mandatory Bearer Level QoS.
+    pub qos: nextgcore_gtp::v2::Gtp2BearerQosIe,
     /// The PGW's S5/S8 user-plane TEID (instance 1), when present.
     pub pgw_s5u_teid: Option<u32>,
     /// The PGW's S5/S8 user-plane address (instance 1), when present.
@@ -578,7 +578,7 @@ pub fn transferred_pdn_connection(
         let pgw_u = bearer.fteid(1).ok().flatten();
         bearers.push(TransferredBearer {
             ebi,
-            qci: qos.qci,
+            qos,
             pgw_s5u_teid: pgw_u.as_ref().map(|f| f.teid),
             pgw_s5u_ipv4: pgw_u.as_ref().and_then(|f| f.ipv4_addr),
         });
@@ -949,7 +949,10 @@ pub fn handover_pdn_connection(
     sess: &crate::context::MmeSess,
     bearers: &[crate::context::MmeBearer],
 ) -> Option<Gtp2PdnConnectionIe> {
-    let linked_ebi = bearers.iter().map(|b| b.ebi).min()?;
+    let named = sess
+        .linked_ebi
+        .filter(|ebi| bearers.iter().any(|b| b.ebi == *ebi));
+    let linked_ebi = named.or_else(|| bearers.iter().map(|b| b.ebi).min())?;
     let mut pdn = Gtp2PdnConnectionIe::new();
     pdn.add_ie(nextgcore_gtp::v2::Gtp2ApnIe::from_string(&sess.apn).to_ie(0));
     if sess.paa.addr != [0; 4] {

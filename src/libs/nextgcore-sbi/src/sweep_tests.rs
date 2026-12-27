@@ -367,6 +367,8 @@ const ONE_RESOLVED_PEER: &str =
 /// second one of an allowed name in the same file (#2216 R41 F1): the count is
 /// the one the entry was written for.
 const ALLOWED: &[(&str, &str, usize, &str)] = &[
+    // #3008: the pass is `release_owed`, on `sweep`.
+    ("nextgcore-nsacfd/src/moved.rs", "release_later", 1, TIMER),
     // #2909: every request goes to the NRF, and the round ends when it fails.
     (
         "nextgcore-dccfd/src/coordination.rs",

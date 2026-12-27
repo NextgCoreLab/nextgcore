@@ -14,6 +14,8 @@
 //! When no JWKS is configured the gate FAILS CLOSED: every protected operation
 //! is rejected with 401 (authorization is mandatory, TS 29.558 §6). Full CAPIF
 //! onboarding (AEF credential exchange) is DEFERRED.
+//!
+//! The token that an EEC has from its ECS is checked by [`crate::eec_token`], with other keys.
 
 use std::sync::OnceLock;
 use std::sync::RwLock;
@@ -21,7 +23,9 @@ use std::sync::RwLock;
 use nextgcore_sbi::callback_auth::{admits_without_bearer, OAuth2CallbackExemption};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::oauth::{authorize_bearer, AccessTokenClaims};
-use nextgcore_sbi::server::{bearer_decision, send_unauthorized};
+use nextgcore_sbi::server::{bearer_decision, send_unauthorized, BearerRefusal};
+
+use crate::eec_token;
 
 /// OAuth2 scope required for the `eees-easregistration` service operations.
 pub const SCOPE_EASREGISTRATION: &str = "eees-easregistration";
@@ -71,6 +75,11 @@ pub fn set_auth_jwks(jwks: serde_json::Value) {
     if let Ok(mut g) = auth_jwks().write() {
         *g = Some(jwks);
     }
+}
+
+/// The keys of [`set_auth_jwks`].
+pub fn auth_keys() -> Option<serde_json::Value> {
+    auth_jwks().read().ok().and_then(|g| g.clone())
 }
 
 /// Whether an OAuth2 verification key set has been configured.
@@ -216,7 +225,7 @@ fn verify_request(
     }
     // Clone the configured JWKS out of the lock so verification happens without
     // holding the guard.
-    let jwks = auth_jwks().read().ok().and_then(|g| g.clone());
+    let jwks = auth_keys();
     verify_bearer(req, expected_scope, audiences, jwks.as_ref()).map(Some)
 }
 
@@ -242,12 +251,21 @@ pub fn eec_context_reloc_audiences() -> [String; 2] {
 
 /// [`verify_request`] of a request that needs a bearer, with the JWKS given: the token's
 /// `sub`. The rules and answers are those of every NF (`bearer_decision`, TS 29.500 §6.7.3).
+/// The token of an EEC from its ECS has keys of its own ([`crate::eec_token`]) and gives the
+/// identity of the EEC.
 fn verify_bearer(
     req: &SbiRequest,
     expected_scope: &str,
     audiences: &[&str],
     jwks: Option<&serde_json::Value>,
 ) -> Result<String, Box<SbiResponse>> {
+    let refused = |refusal: BearerRefusal| {
+        refusal.note(req);
+        Box::new(refusal.into_response())
+    };
+    if let Some(decided) = eec_token::tokens().decide(req, expected_scope) {
+        return decided.map_err(refused);
+    }
     let Some(jwks) = jwks else {
         return Err(Box::new(send_unauthorized(
             "OAuth2 authorization not configured (CAPIF/NRF JWKS missing)",
@@ -266,10 +284,13 @@ fn verify_bearer(
         Ok(c) if named(c) => None,
         _ => audiences.first().copied(),
     };
-    bearer_decision(req, claims, expected_audience, Some(expected_scope)).map_err(|refusal| {
-        refusal.note(req);
-        Box::new(refusal.into_response())
-    })
+    let subject = bearer_decision(req, claims, expected_audience, Some(expected_scope));
+    match subject.map_err(refused)? {
+        sub if eec_token::is_eec(&sub) => Err(refused(BearerRefusal::InvalidToken(
+            "the token's subject is not one of its issuer".to_string(),
+        ))),
+        sub => Ok(sub),
+    }
 }
 
 #[cfg(test)]

@@ -911,10 +911,14 @@ async fn select_slices(
         .await;
         // The slices are the ones of the answer that another AMF passed on.
         let answer = match (answer, known) {
-            (Ok(asked), Some(known)) => Ok(crate::slice_selection::NssfAnswer {
-                nsag_infos: asked.nsag_infos,
-                ..known.clone()
-            }),
+            (Ok(asked), Some(known)) => {
+                let mut answer = known.clone();
+                answer.nsag_infos = asked.nsag_infos;
+                if answer.instances.is_empty() {
+                    answer.instances = asked.instances;
+                }
+                Ok(answer)
+            }
             (Err(_), Some(known)) => Ok(known.clone()),
             (answer, None) => answer,
         };
@@ -937,7 +941,7 @@ async fn select_slices(
             }
             Err(e) if !is_needed => log::warn!(
                 "No answer from the NSSF ({e}): the registration goes on without it, and the UE \
-                 keeps the slice groups it has"
+                 keeps the slice groups and the slice instances it has"
             ),
             Err(e) => log::warn!(
                 "No slice selection from the NSSF ({e}): the requested S-NSSAIs that are not \
@@ -1109,7 +1113,7 @@ impl NgapServer {
             StepResult::SliceInformation(done.unwrap_or_else(|e| {
                 log::warn!(
                     "No answer from the NSSF for a UE in a new tracking area ({e}): it keeps the \
-                     slice groups it has"
+                     slice groups and the slice instances it has"
                 );
                 None
             }))

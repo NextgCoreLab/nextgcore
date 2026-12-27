@@ -121,8 +121,8 @@ impl Files {
 }
 
 async fn serve(config: SbiServerConfig) -> (SbiServer, u16) {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+    let port = addr.port();
     let server = SbiServer::on_listener(config, listener);
     server
         .start(|_request: SbiRequest| async { SbiResponse::with_status(204) })
@@ -326,6 +326,7 @@ impl Revoking {
         Revocation {
             path: Some(self.files.path(name)),
             lenient,
+            fetcher: None,
         }
     }
 

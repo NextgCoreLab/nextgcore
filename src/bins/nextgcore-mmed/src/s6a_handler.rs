@@ -717,7 +717,7 @@ fn process_apn_configurations(mme_ue: &mut MmeUe, apn_configs: &[ApnConfiguratio
 
 /// Turn the subscribed APNs into session and bearer contexts.
 ///
-/// Separate from [`process_apn_configurations`] because it needs `MmeContext`,
+/// Separate from `process_apn_configurations` because it needs `MmeContext`,
 /// and because the caller has to have dropped the `mme_ue_pool` guard first: the
 /// links run in both directions (`mme_ue.sess_list`, `sess.bearer_list`), so this
 /// takes that lock itself.

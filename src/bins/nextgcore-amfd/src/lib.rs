@@ -103,6 +103,31 @@ pub mod test_support {
     /// test_ue_context_transfer_error_paths`).
     pub static CONTEXT_GUARD: Mutex<()> = Mutex::const_new(());
 
+    /// Puts back the NRF URI a test replaced, even when the test panics.
+    #[cfg(test)]
+    pub(crate) struct NrfUriBack(pub(crate) Option<String>);
+
+    #[cfg(test)]
+    impl Drop for NrfUriBack {
+        fn drop(&mut self) {
+            use nextgcore_sbi::context::global_context;
+            let previous = self.0.take();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("cleanup runtime");
+                    rt.block_on(async {
+                        match previous {
+                            Some(uri) => global_context().set_nrf_uri(uri).await,
+                            None => global_context().clear_nrf_uri().await,
+                        }
+                    });
+                });
+            });
+        }
+    }
+
     #[cfg(test)]
     thread_local! {
         static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

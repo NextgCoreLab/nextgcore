@@ -2851,6 +2851,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
+ "tempfile",
  "tokio",
  "uuid",
 ]
@@ -3596,6 +3597,7 @@ dependencies = [
  "nextgcore-gtp",
  "nextgcore-ipfw",
  "nextgcore-metrics",
+ "nextgcore-mmed",
  "nextgcore-nas",
  "nextgcore-ngap-gen",
  "nextgcore-pcfd",

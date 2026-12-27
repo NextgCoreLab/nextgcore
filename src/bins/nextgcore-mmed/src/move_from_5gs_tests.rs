@@ -6,6 +6,7 @@ use crate::context::MmeContext;
 use crate::gtp_path::lock_s11;
 use crate::idle_mode_tests::{recv, wait_pdu};
 use crate::nas_security::nas_mac_calculate;
+use crate::s11_handler::{BearerContextCreated, CreateSessionResponseData};
 use nextgcore_amfd::context::{amf_context_init, amf_self, AmfUe, AssignedEbi, EbiArp, Guti5gs};
 use nextgcore_crypt::kdf::{
     nextgcore_kdf_kasme_prime, nextgcore_kdf_nas_5gs, nextgcore_kdf_nas_eps,
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 const CONTEXT_REQUEST: u8 = 130;
 const CONTEXT_RESPONSE: u8 = 131;
+const CREATE_SESSION_REQUEST: u8 = 32;
 const TAU_ACCEPT: u8 = 0x49;
 const TAU_REJECT: u8 = 0x4b;
 const UE: u64 = 0x3508_5200;
@@ -28,8 +30,8 @@ const KSI: u8 = 5;
 /// 128-NIA2.
 const NIA2: u8 = 2;
 /// The UE's PDN connection as its SMF gives it (TS 29.274 Table 7.3.6-2): EBI 6, APN "internet".
-const PDN_CONNECTION: &str = "bQBWAEcACQAIaW50ZXJuZXRKAAQACi0AAkkAAQAGVwAJAIcAADUhwAACB10AHwBJ\
-                              AAEABlAAFgBhCQAAAAAAAAAAAAAAAAAAAAAAAAAASAAIAAAAA+gAAAfQ";
+const PDN_CONNECTION: &str = "bQBjAEcACQAIaW50ZXJuZXRKAAQACi0AAkkAAQAGVwAJAIcAADUhwAACB10ALABJ\
+                              AAEABlAAFgBhCQAAAAAAAAAAAAAAAAAAAAAAAAAAVwAJAYUAADUiwAACB0gACAAAAAPoAAAH0A==";
 
 /// The uplink COUNT the AMF has of the UE.
 fn count_at_the_amf() -> u32 {
@@ -173,6 +175,9 @@ fn an_idle_ue_moves_with_the_security_context_of_its_tau_request() {
         .unwrap();
     let mut ctx = MmeContext::new();
     ctx.amf_n26_list = vec![relay.local_addr().unwrap()];
+    crate::moved_ue::clear_for_test();
+    let (sgw, _route) = crate::idle_mode_tests::sgw(Default::default());
+    ctx.sgwc_list = vec![sgw.local_addr().unwrap()];
     // An eNB id that no other test taps.
     let enb_at = "127.0.0.1:36412".parse().unwrap();
     let enb_id = (0..8520).map(|_| ctx.enb_add(enb_at)).last().unwrap();
@@ -195,6 +200,24 @@ fn an_idle_ue_moves_with_the_security_context_of_its_tau_request() {
         assert_eq!(given.unwrap().value[0], cause);
         let seq = answer.header.sequence_number;
         crate::n26_path::handle_context_response(&ctx, &answer, seq, at);
+        if cause == 16 {
+            // The PDN connection goes to the Serving GW before the UE is answered (#3703).
+            recv(&sgw, CREATE_SESSION_REQUEST);
+            let mme_ue_id = ctx.enb_ue_find_by_id(enb_ue_id).unwrap().mme_ue_id;
+            let sessions = ctx.mme_ue_find_by_id(mme_ue_id).unwrap().sess_list;
+            let created = CreateSessionResponseData {
+                cause: 16,
+                sgw_s11_teid: 0x3508_5203,
+                bearer_contexts: vec![BearerContextCreated {
+                    ebi: 6,
+                    cause: 16,
+                    sgw_s1u_teid: 0x3508_5204,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            crate::moved_ue::answered(&ctx, sessions[0], Some(&created));
+        }
         let nas = wait_pdu(enb_id, downlink_nas);
         let mme_ue_id = ctx.enb_ue_find_by_id(enb_ue_id).unwrap().mme_ue_id;
         (nas, ctx.mme_ue_find_by_id(mme_ue_id).unwrap())

@@ -248,6 +248,30 @@ pub(crate) fn compiled_sdf(
     Ok(rules)
 }
 
+/// The Exempted SDF Filters for Quota Action of `urr` (#3626), if it carries any, or why one
+/// of them cannot be applied (as for a PDR, #2394).
+pub(crate) fn exempted_of(
+    urr: &crate::n4_build::ParsedCreateUrr,
+) -> Result<Option<data_plane::Exempted>, String> {
+    let Some(filters) = &urr.exempted_filters else {
+        return Ok(None);
+    };
+    Ok(Some(data_plane::Exempted {
+        uplink: compiled_sdf(filters, true)?,
+        downlink: compiled_sdf(filters, false)?,
+    }))
+}
+
+/// Give `urr` what `parsed` has for the traffic without a quota (#3626).
+fn apply_quota_action(urr: &data_plane::DataPlaneUrr, parsed: &crate::n4_build::ParsedCreateUrr) {
+    // The PFCP server refused filters that fail here: were it to happen, none is exempted.
+    let exempted = exempted_of(parsed).unwrap_or_else(|e| {
+        log::error!("URR {}: {e}; it exempts no packet", parsed.urr_id);
+        Some(data_plane::Exempted::default())
+    });
+    urr.set_quota_action(parsed.quota_far_id, exempted);
+}
+
 /// Build a data-plane PDR from a wire-parsed Create/Update PDR.
 ///
 /// Extracted by #306 so the establishment path and the modification path install
@@ -290,6 +314,18 @@ fn log_several_qfis(session: &data_plane::DataPlaneSession) {
             "SEID={:#x} PDR {pdr_id}: its QERs carry several QFIs {qfis:?}; packets are \
              marked with the first (TS 29.244 Table 7.5.2.2-1 lists QERs, one QoS flow \
              per PDR)",
+            session.upf_seid
+        );
+    }
+}
+
+/// Log each URR of `session` whose FAR for Quota Action is not there (#3626): without a quota
+/// its traffic stops, as without that IE (TS 29.244 Table 7.5.2.4-1 NOTE 3).
+fn log_missing_quota_fars(session: &data_plane::DataPlaneSession) {
+    for (urr_id, far_id) in session.missing_quota_fars() {
+        log::warn!(
+            "SEID={:#x} URR {urr_id}: the session has no FAR {far_id}, its FAR for Quota \
+             Action; without a quota its traffic stops",
             session.upf_seid
         );
     }
@@ -535,6 +571,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 // 73) and Time Quota (IE 74) are now parsed; before that a
                 // conformant SMF's quota decoded into nothing and the
                 // subscriber was never gated.
+                apply_quota_action(&urr, u);
                 urr.set_quotas(
                     u.volume_quota_total,
                     u.volume_quota_ul,
@@ -616,6 +653,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             }
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
                 log_several_qfis(&session);
+                log_missing_quota_fars(&session);
             }
         }
 
@@ -812,6 +850,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                             u.time_threshold_secs,
                             u.measurement_period_secs,
                         );
+                        apply_quota_action(&urr, u);
                         urr.set_quotas(
                             u.volume_quota_total,
                             u.volume_quota_ul,
@@ -867,6 +906,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                                     u.immediate_start_time_metering,
                                 );
                                 urr.provision_mac_reports(u);
+                                apply_quota_action(urr, u);
                                 urr.update_quotas(
                                     u.volume_quota_total,
                                     u.volume_quota_ul,
@@ -1084,6 +1124,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 data_plane.sessions.index_remote_tunnels(&session);
                 data_plane.follow_framed_routes(&session);
                 log_several_qfis(&session);
+                log_missing_quota_fars(&session);
             }
 
             // After the switch: an End Marker is the last packet of the old tunnel
@@ -1108,6 +1149,8 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             // FORW, a PDR moved to another FAR, a tunnel given (#2748). After DROBU, so
             // that a discarded packet is not reported (#1631, #1635 review m3).
             data_plane.flush_buffered_dl(upf_seid).await;
+            // #3626: and the uplink ones, that waited for a quota.
+            data_plane.flush_buffered_ul(upf_seid).await;
         }
 
         PfcpSessionEvent::SessionDeleted {

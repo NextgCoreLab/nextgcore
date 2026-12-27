@@ -22,6 +22,7 @@ fn session(sst: u8, dnn: &str) -> SessionToServe {
             tac: 0x10,
         },
         non_3gpp: false,
+        instances: Vec::new(),
     }
 }
 

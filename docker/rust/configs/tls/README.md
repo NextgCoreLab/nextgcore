@@ -15,7 +15,7 @@ For SEPP2 (Visited PLMN):
 Common:
 - `ca.crt` - CA certificate for verification
 - `ca.crl` - Revocation list of that CA, for `--n32-crl`. seppd does not start under the
-  `production` SBI profile without one
+  `production` SBI profile without one or `--n32-crl-host`
 
 ## Generating Test Certificates
 

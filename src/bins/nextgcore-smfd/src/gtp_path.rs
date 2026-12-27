@@ -664,7 +664,7 @@ impl GtpPathManager {
         &self,
         xact_id: u64,
         sess: &SmfSess,
-        bearers: &[SmfBearer],
+        bearers: &[(u8, Gtp2Cause)],
         msisdn: Option<&[u8]>,
         sgw_relocation: bool,
     ) -> GtpSendResult {

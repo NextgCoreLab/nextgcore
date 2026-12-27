@@ -1089,6 +1089,21 @@ fn emm_tau_request(
             return;
         };
 
+        // TS 24.301 §5.5.3.2.6 e: the UE repeats its TAU REQUEST before it has an answer. The
+        // procedure that runs goes on, also when something in the request is new: a second one
+        // would create every PDN connection again.
+        if crate::n26_path::context_response_to_come(mme_ue_id) || crate::moved_ue::waits(mme_ue_id)
+        {
+            log::info!("UE {mme_ue_id}: TAU Request from 5GS repeated; the first one goes on");
+            return;
+        }
+        let tau = crate::moved_ue::MovedTau {
+            enb_ue_id: enb_ue.id,
+            received: std::time::Instant::now(),
+            active_flag: parsed.active_flag,
+            bearer_status: parsed.eps_bearer_context_status,
+        };
+
         // Released before the N26 send: `send_context_request` reads the context's peer
         // list and the response path takes the same write lock to install the transferred
         // context. Holding it across the send would deadlock the moment a response arrived
@@ -1105,9 +1120,7 @@ fn emm_tau_request(
         // asserting MSV would ask the AMF to skip a check nobody performed. The AMF does
         // hold the key, which is why Table 7.3.5-1 has the MME forward the TAU verbatim in
         // the Complete TAU Request Message IE for the AMF to check instead.
-        match crate::n26_path::send_context_request(
-            ctx, mme_ue_id, enb_ue.id, &guti, whole_pdu, false,
-        ) {
+        match crate::n26_path::send_context_request(ctx, mme_ue_id, tau, &guti, whole_pdu, false) {
             Ok(seq) => {
                 log::info!(
                     "Inter-system TAU from 5GS: Context Request sent to the old AMF \
@@ -1204,6 +1217,38 @@ fn emm_tau_request(
         false
     };
     let restore_user_plane = verified && (parsed.active_flag || paged_for_data);
+    drop(pool);
+    accept_tau(
+        ctx,
+        enb_ue,
+        mme_ue_id,
+        TauAnswer {
+            restore_user_plane,
+            why: if paged_for_data {
+                "paging answered"
+            } else {
+                "active flag"
+            },
+            bearer_status: parsed.eps_bearer_context_status,
+            ul_count: None,
+        },
+    );
+}
+
+/// What the TAU ACCEPT brings.
+struct TauAnswer {
+    /// The user plane, in an Initial Context Setup Request, because `why`.
+    restore_user_plane: bool,
+    why: &'static str,
+    /// The UE's EPS bearer context status.
+    bearer_status: Option<u16>,
+    /// The uplink NAS COUNT of the TAU REQUEST, when the UE's may have moved on.
+    ul_count: Option<u32>,
+}
+
+/// Send the TAU ACCEPT, with the user plane when the UE gets it back, and tell the core which
+/// bearers the UE does not have any more.
+fn accept_tau(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, answer: TauAnswer) {
     // TS 24.301 §5.5.3.2.4: the TAU accept may reallocate the GUTI, and rotating it
     // on mobility is what keeps the temporary identity temporary (#46).
     //
@@ -1212,7 +1257,6 @@ fn emm_tau_request(
     // function's write guard it deadlocked the thread on every accepted TAU
     // once a GUMMEI is served: no TAU ACCEPT, and the S1 path stalled. The
     // unit tests ran with no served GUMMEI, where it returns before locking.
-    drop(pool);
     ctx.allocate_guti(mme_ue_id);
     let mut pool = ctx.mme_ue_pool.write().unwrap();
     let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
@@ -1228,8 +1272,8 @@ fn emm_tau_request(
     // inactive are deactivated locally, without peer-to-peer signalling to the
     // UE, and left out of the accept's status and of any Initial Context Setup.
     // The core is told after the accept (`release_lost_bearers`, below).
-    let (inactive, released): (Vec<u8>, Vec<u8>) = parsed
-        .eps_bearer_context_status
+    let (inactive, released): (Vec<u8>, Vec<u8>) = answer
+        .bearer_status
         .map(|status| reported_inactive(ctx, mme_ue, status))
         .unwrap_or_default();
     let bearers: Vec<crate::context::MmeBearer> = mme_ue
@@ -1248,9 +1292,10 @@ fn emm_tau_request(
     // Serving GW, under a K_eNB from the TAU REQUEST's uplink COUNT (TS 33.401
     // §7.2.6.2, A.3). The response then sends the Modify Bearer Request
     // (`service_request_ics_pending`), as for a SERVICE REQUEST.
-    let restore = restore_user_plane && bearers.iter().any(|b| b.sgw_s1u_teid != 0);
+    let restore = answer.restore_user_plane && bearers.iter().any(|b| b.sgw_s1u_teid != 0);
     if restore {
-        mme_ue.kenb = nextgcore_crypt::kdf::nextgcore_kdf_kenb(&mme_ue.kasme, mme_ue.ul_count);
+        let ul_count = answer.ul_count.unwrap_or(mme_ue.ul_count);
+        mme_ue.kenb = nextgcore_crypt::kdf::nextgcore_kdf_kenb(&mme_ue.kasme, ul_count);
         mme_ue.nhcc = 0;
         mme_ue.nh = [0; 32];
     }
@@ -1270,11 +1315,7 @@ fn emm_tau_request(
             log::info!(
                 "[{}] TAU Accept in an Initial Context Setup Request: user plane restored ({})",
                 mme_ue.imsi_bcd,
-                if paged_for_data {
-                    "paging answered"
-                } else {
-                    "active flag"
-                }
+                answer.why
             );
         }
         Ok(()) => {}
@@ -1321,8 +1362,7 @@ fn reported_inactive(
                 .filter_map(|id| ctx.bearer_find_by_id(*id))
                 .map(|b| b.ebi)
                 .collect();
-            let default = *ebis.iter().min()?;
-            Some((ebis, default))
+            Some((ebis, ctx.default_ebi(&sess)?))
         })
         .collect();
     // Every default bearer reported inactive: the first PDN connection stays.
@@ -1344,102 +1384,44 @@ fn reported_inactive(
     (inactive, released)
 }
 
-/// Finish an inter-system TAU once the old AMF's context has been installed (#347).
+/// Answer the TAU REQUEST of a UE that came from 5GS, when the Serving GW has its PDN connections
+/// (#347, #3703, TS 23.401 §5.3.3.1 steps 17-21, TS 23.502 §4.11.1.3.2 step 17). Reached from
+/// [`crate::moved_ue`].
 ///
-/// TS 23.502 §4.11.1.3.2 steps 7-14 and 16-18, i.e. TS 23.401 §5.3.3.1 steps 6-12 and
-/// 17-21: the transferred bearers are switched over to this MME's Serving GW with a
-/// **Modify Bearer Request**, and the UE gets its **TAU ACCEPT**.
-///
-/// # Called from the N26 response path, which is reached from a live socket
-///
-/// `crate::n26_path::handle_context_response`, reached from `N26Server::handle_datagram`,
-/// which the receive thread `N26Server::open` spawns drives — installed by `main.rs` at
-/// startup when the switch is on. Stated here because "correct but unreachable" is this
-/// tree's commonest defect and a reader should not have to trace it.
-///
-/// # Why the accept is sent even if the Modify Bearer send fails
-///
-/// The UE's context, security and bearers are already installed here; the Modify Bearer
-/// Request moves the *user plane*. TS 23.401 §5.3.3.1 sends the TAU ACCEPT at step 20,
-/// after the bearer modification, but a UE left with no answer at all waits out T3430 and
-/// then re-attaches — losing the context that was just transferred at some cost. So a
-/// failed S11 send is logged loudly, naming the consequence (a UE registered on EPS whose
-/// downlink path still points at the old SGW), and the accept goes out.
-pub fn continue_inter_system_tau(ctx: &MmeContext, mme_ue_id: u64, enb_ue_id: u64) {
-    let Some(enb_ue) = ctx.enb_ue_find_by_id(enb_ue_id) else {
-        log::warn!(
-            "the eNB UE context for the inter-system TAU is gone; the transferred context \
-             is installed but no TAU ACCEPT can be sent"
-        );
+/// The TAU ACCEPT has a new GUTI: the one the UE came with is mapped from its 5G-GUTI and names
+/// the AMF. Its EPS bearer context status has the bearers with a user plane, so the UE drops the
+/// others. Without any PDN connection the UE is refused with EMM cause #40, on which it attaches
+/// anew (TS 24.301 §5.5.3.2.5): this MME keeps no UE without one.
+pub(crate) fn answer_moved_tau(
+    ctx: &MmeContext,
+    enb_ue: &EnbUe,
+    mme_ue_id: u64,
+    tau: crate::moved_ue::MovedTau,
+    ul_count: u32,
+) {
+    let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
         return;
     };
-
-    // TS 24.301 §5.5.3.2.4: the accept may reallocate the GUTI, and rotating it on
-    // mobility is what keeps the temporary identity temporary (#46). It matters more here
-    // than on an intra-EPS TAU: the UE arrived holding a GUTI *mapped from its 5G-GUTI*,
-    // so leaving it in place would keep an EPS identity that encodes which AMF served it.
-    ctx.allocate_guti(mme_ue_id);
-
-    // Steps 8-11: switch the transferred bearers to this MME's Serving GW. `uli_presence`
-    // is true because the UE has changed tracking area by definition -- that is what a TAU
-    // is -- so the SGW and PGW need the new User Location Information.
-    match gtp_path::send_modify_bearer_request(
-        ctx,
-        enb_ue_id,
-        mme_ue_id,
-        true,
-        crate::s11_build::GtpModifyAction::NoAction,
-    ) {
-        Ok(_) => log::info!(
-            "Inter-system TAU: Modify Bearer Request sent for the transferred bearers \
-             (TS 23.401 §5.3.3.1 steps 8-11)"
-        ),
-        Err(e) => log::error!(
-            "Inter-system TAU: Modify Bearer Request failed: {e}. The UE will be accepted \
-             on EPS with its control-plane context transferred, but its DOWNLINK user plane \
-             still points at the 5GC's UPF -- so downlink traffic is blackholed until a \
-             later bearer procedure repairs it."
-        ),
-    }
-
-    let bearers: Vec<crate::context::MmeBearer> = {
-        let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
-            return;
-        };
-        mme_ue
-            .sess_list
-            .iter()
-            .filter_map(|sess_id| ctx.sess_find_by_id(*sess_id))
-            .flat_map(|sess| {
-                sess.bearer_list
-                    .iter()
-                    .filter_map(|id| ctx.bearer_find_by_id(*id))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    };
-
-    let mut pool = ctx.mme_ue_pool.write().unwrap();
-    let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
+    if mme_ue.sess_list.is_empty() {
+        log::warn!("UE {mme_ue_id} came from 5GS, and no PDN connection could move; TAU rejected");
+        let cause = EmmCause::NoEpsBearerContextActivated;
+        if let Err(e) = nas_path::nas_eps_send_tau_reject(enb_ue, &mme_ue, cause) {
+            log::error!("TAU Reject send failed: {e}");
+        }
+        release_ue_context_with_cause(ctx, enb_ue, s1ap_build::nas_cause::NORMAL_RELEASE);
         return;
-    };
-    if let Err(e) = nas_path::nas_eps_send_tau_accept(
-        mme_ue,
-        &enb_ue,
-        false,
-        &bearers,
-        s1ap_build::ue_ambr_of(ctx, mme_ue),
-    ) {
-        log::error!("[{}] TAU Accept send failed: {e}", mme_ue.imsi_bcd);
-    } else {
-        log::info!(
-            "[{}] Inter-system TAU COMPLETE: the UE moved from 5GS to EPS with {} \
-             transferred bearer(s) and its mapped EPS security context (TS 23.502 \
-             §4.11.1.3.2)",
-            mme_ue.imsi_bcd,
-            bearers.len()
-        );
     }
+    log::info!(
+        "UE {mme_ue_id} moved from 5GS to EPS with {} PDN connection(s)",
+        mme_ue.sess_list.len()
+    );
+    let answer = TauAnswer {
+        restore_user_plane: tau.active_flag,
+        why: "active flag",
+        bearer_status: tau.bearer_status,
+        ul_count: Some(ul_count),
+    };
+    accept_tau(ctx, enb_ue, mme_ue_id, answer);
 }
 
 /// #702: a SERVICE REJECT ends the service request procedure, so the MME releases

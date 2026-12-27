@@ -1521,6 +1521,9 @@ pub struct MmeSess {
     pub ue_request_type: u8,
     /// Bearer list (pool IDs)
     pub bearer_list: Vec<u64>,
+    /// The default bearer's EBI, when another node named it (the Linked EPS Bearer ID of a PDN
+    /// connection from 5GS, #3703). See [`MmeContext::default_ebi`].
+    pub linked_ebi: Option<u8>,
     /// Related MME UE pool ID
     pub mme_ue_id: u64,
     /// Session data
@@ -2483,6 +2486,18 @@ impl MmeContext {
     /// Find session by pool ID
     pub fn sess_find_by_id(&self, id: u64) -> Option<MmeSess> {
         self.sess_pool.read().unwrap().get(&id).cloned()
+    }
+
+    /// The EBI of the default bearer of `sess`: the one another node named as such, else the
+    /// lowest, which the MME gives first. `None` without a bearer.
+    pub fn default_ebi(&self, sess: &MmeSess) -> Option<u8> {
+        let bearers = sess.bearer_list.iter();
+        let ebis: Vec<u8> = bearers
+            .filter_map(|id| self.bearer_find_by_id(*id))
+            .map(|b| b.ebi)
+            .collect();
+        let named = sess.linked_ebi.filter(|ebi| ebis.contains(ebi));
+        named.or_else(|| ebis.into_iter().min())
     }
 
     /// Find session by PTI

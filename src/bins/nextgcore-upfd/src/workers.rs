@@ -238,6 +238,7 @@ impl DataPlane {
         // Nothing uses `tun_fd` once this returns.
         tasks.shutdown().await;
         self.running.write().unwrap().clear();
+        self.dl_buffers.clear_uplink();
 
         match ended {
             // #3142: a task that ends while the UPF runs ends the forwarding, or a part
@@ -550,6 +551,58 @@ mod tests {
             load[worker_of(teid, 4)] += 1;
         }
         assert!(load.iter().all(|n| (200..300).contains(n)), "{load:?}");
+    }
+
+    /// **#3626**. The uplink packets that wait for a quota leave in their order when it comes. Those
+    /// that still wait when the forwarding ends are discarded: the TUN is no longer theirs.
+    #[tokio::test]
+    async fn uplink_packets_wait_for_a_quota_and_for_no_tun_3626() {
+        use crate::data_plane::{DataPlaneFar, DataPlaneUrr, FAR_ACTION_BUFF};
+        let rig = rig(2, 1).await;
+        let session = rig.dp.sessions.find_by_seid(0).unwrap();
+        let urr = Arc::new(DataPlaneUrr::new(1));
+        urr.set_quotas(Some(0), None, None, None);
+        urr.set_quota_action(Some(20), None);
+        session.urrs.write().unwrap().insert(1, urr.clone());
+        {
+            let mut fars = session.fars.write().unwrap();
+            let far = DataPlaneFar {
+                far_id: 20,
+                apply_action: FAR_ACTION_BUFF,
+                ..fars[&1].clone()
+            };
+            fars.insert(20, far);
+        }
+        for pdr in session.pdrs.write().unwrap().iter_mut() {
+            pdr.urr_ids = vec![1];
+        }
+        let buffered = |n: usize| {
+            let dp = rig.dp.clone();
+            within(async move {
+                while dp.dl_buffers.len(0) != n {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        for n in 0..5 {
+            rig.uplink(0, n).await;
+        }
+        buffered(5).await;
+        urr.update_quotas(Some(10_000), None, None, None);
+        rig.dp.flush_buffered_ul(0).await;
+        for n in 0..5 {
+            let mut buf = [0; 2048];
+            let len = within(rig.n6.recv(&mut buf)).await.unwrap();
+            assert_eq!(number(&buf[..len]), n);
+        }
+        assert_eq!(urr.usage().ul_bytes, 5 * 64);
+
+        urr.update_quotas(Some(0), None, None, None);
+        rig.uplink(0, 5).await;
+        buffered(1).await;
+        let dp = rig.dp.clone();
+        rig.stop().await;
+        assert_eq!(dp.dl_buffers.len(0), 0);
     }
 
     /// **#2766**. With several workers the packets of each UE arrive in order, in both

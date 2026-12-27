@@ -2201,6 +2201,21 @@ pub fn parse_create_urr(data: &[u8]) -> Result<ParsedCreateUrr, &'static str> {
         }
     }
 
+    // #3626: what is done without a quota (§5.2.2.2.1).
+    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::FAR_ID) {
+        let id = ie.value.first_chunk().copied();
+        let id = id.ok_or("FAR ID for Quota Action shorter than 4 octets")?;
+        urr.quota_far_id = Some(u32::from_be_bytes(id));
+    }
+    let exempted = ParsedIe::find_all_ies(&ies, pfcp_ie::SDF_FILTER);
+    if !exempted.is_empty() {
+        let filters = exempted
+            .iter()
+            .map(|ie| ParsedSdfFilter::parse(&ie.value))
+            .collect();
+        urr.exempted_filters = Some(filters);
+    }
+
     Ok(urr)
 }
 
@@ -2271,6 +2286,10 @@ pub struct ParsedCreateUrr {
     /// Time Quota (IE type 74, §8.2.41), in seconds — the measured duration after
     /// which forwarding stops.
     pub time_quota_secs: Option<u32>,
+    /// FAR ID for Quota Action (#3626).
+    pub quota_far_id: Option<u32>,
+    /// The Exempted SDF Filters for Quota Action, all of them, if the IE is present.
+    pub exempted_filters: Option<Vec<ParsedSdfFilter>>,
 }
 
 /// Parsed Node ID
@@ -2385,6 +2404,8 @@ pub struct OptionalFeatures {
 /// - EMPU: sending of End Marker packets
 /// - DLBD and DBDM: extended buffering of downlink packets (#3241)
 /// - FRRT: framed routes (#3563, §5.16)
+/// - QUOAC and QUASF: a FAR for the traffic without a quota, and SDF filters of the traffic
+///   that needs none (#3626, §5.2.2.2.1)
 /// - GPQM, UN6DM and QFQM, only when the operator enabled them ([`OptionalFeatures`]).
 ///
 /// Encoded with the nextgcore-pfcp library codec at minimal length: 8 feature
@@ -2398,6 +2419,8 @@ pub fn upf_function_features(opt: OptionalFeatures) -> Vec<u8> {
         dlbd: true,
         dbdm: true,
         frrt: true,
+        quoac: true,
+        quasf: true,
         gpqm: opt.gpqm,
         un6dm: opt.un6dm,
         qfqm: opt.qfqm,

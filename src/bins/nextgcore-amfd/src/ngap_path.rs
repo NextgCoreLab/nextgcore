@@ -17135,6 +17135,11 @@ impl NgapServer {
             dnn: p.dnn_override.clone(),
             tai: state.amf_ue.nr_tai.clone(),
             non_3gpp: state.amf_ue.access_type == 2,
+            // An emergency session goes wherever it can.
+            instances: match emergency {
+                true => Vec::new(),
+                false => crate::slice_information::instance_ids(&state.amf_ue, &p.s_nssai),
+            },
         };
         // The session is not in the context yet, so its DNN says nothing.
         let priority = crate::sbi_path::higher_priority(

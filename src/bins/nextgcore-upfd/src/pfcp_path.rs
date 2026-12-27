@@ -1253,6 +1253,22 @@ fn first_unappliable_pdr<'a>(
     })
 }
 
+/// #3626: the same for the first of `urrs` with an Exempted SDF Filter for Quota Action that
+/// cannot be applied.
+fn first_unappliable_urr<'a>(
+    urrs: impl IntoIterator<Item = &'a crate::n4_build::ParsedCreateUrr>,
+    from: SocketAddr,
+) -> Option<crate::n4_build::FailedRule> {
+    urrs.into_iter().find_map(|urr| {
+        let e = crate::session_apply::exempted_of(urr).err()?;
+        log::warn!(
+            "URR {} from {from}: {e}; the request is refused",
+            urr.urr_id
+        );
+        Some(crate::n4_build::FailedRule::Urr(urr.urr_id))
+    })
+}
+
 /// #2759: the first Create PDR of an establishment that no packet can be found for.
 ///
 /// The data plane finds a packet's session by the UE's address (from N6) or by the
@@ -3524,6 +3540,7 @@ impl PfcpServer {
                     src_addr,
                 )
             })
+            .or_else(|| first_unappliable_urr(&create_urrs, src_addr))
         {
             let resp_payload = crate::n4_build::build_rule_failure_response(rule);
             let response =
@@ -4714,6 +4731,10 @@ impl PfcpServer {
                             .chain(updated_pdrs.iter().map(|u| (u.pdr_id, u.pdi.as_ref()))),
                         src_addr,
                     ) {
+                        note_first_rule_failure(&mut failure, rule);
+                    }
+                    let urrs = created_urrs.iter().chain(&mod_urrs);
+                    if let Some(rule) = first_unappliable_urr(urrs, src_addr) {
                         note_first_rule_failure(&mut failure, rule);
                     }
                     // #2668: a rule for an interface this UP function does not have, or
@@ -7789,8 +7810,9 @@ mod tests {
         let decoded = nextgcore_pfcp::types::UpFunctionFeatures::decode(&mut bytes).unwrap();
         assert!(decoded.ftup, "FTUP must be advertised");
         assert!(decoded.empu, "EMPU must be advertised");
+        assert!(decoded.quoac && decoded.quasf, "#3626");
         assert!(
-            !decoded.bucp && !decoded.udbc && !decoded.quoac && !decoded.trace,
+            !decoded.bucp && !decoded.udbc && !decoded.treu && !decoded.trace,
             "unimplemented features must not be advertised"
         );
         // Recovery Time Stamp must be present and non-zero
@@ -7842,7 +7864,7 @@ mod tests {
         payload.extend_from_slice(&path_qos_control_ie());
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x21, 0, 0, 0, 0, 0, 0x02]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x29, 0, 0, 0, 0x02, 0, 0x02]);
         assert!(!dp.path_qos.lock().unwrap().values().any(|m| m.is_active()));
     }
 
@@ -7887,7 +7909,10 @@ mod tests {
         payload.extend_from_slice(&path_qos_control_ie());
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x21, 0, 0, 0x04, 0, 0, 0x02]);
+        assert_eq!(
+            up_features(&resp),
+            vec![0x14, 0x29, 0, 0, 0x04, 0x02, 0, 0x02]
+        );
         assert!(dp.path_qos.lock().unwrap().of(&SMF_NODE_IE).controls()[0].n3);
 
         // Association Update with a periodic control on an explicit peer.
@@ -8087,7 +8112,7 @@ mod tests {
         payload.extend_from_slice(&n6_delay_control_ie(1, [10, 0, 0, 1]));
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x21, 0, 0, 0, 0, 0, 0x02]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x29, 0, 0, 0, 0x02, 0, 0x02]);
         assert_eq!(find(&resp, 354), None);
         assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
         let mut upd = crate::n4_build::PfcpMessageBuilder::new();
@@ -8096,7 +8121,7 @@ mod tests {
         upd.extend_from_slice(&n6_delay_control_ie(2, [10, 0, 0, 2]));
         let resp = exchange(&smf, addr, &encode_pfcp(7, None, 2, &upd)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x21, 0, 0, 0, 0, 0, 0x02]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x29, 0, 0, 0, 0x02, 0, 0x02]);
         assert_eq!(find(&resp, 354), None);
         assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
     }
@@ -8119,7 +8144,7 @@ mod tests {
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(
             up_features(&resp),
-            vec![0x14, 0x21, 0, 0, 0, 0, 0, 0x02, 0, 0x02]
+            vec![0x14, 0x29, 0, 0, 0, 0x02, 0, 0x02, 0, 0x02]
         );
         assert_eq!(find(&resp, 354), Some(vec![0x04]), "STAMP");
         assert_eq!(n6_ids(&dp), vec![1]);
@@ -19814,6 +19839,204 @@ mod tests {
             assert!(!rules.far_ids.contains(&0x25), "{name}: FAR not created");
             assert!(!rules.urr_ids.contains(&0x25), "{name}: URR not created");
         }
+    }
+
+    /// A Create or Update URR body with URR `id` and `ies`.
+    fn urr_with_3626(id: u32, ies: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_u32(pfcp_ie::URR_ID, id);
+        for (t, value) in ies {
+            b.add_tlv(*t, value);
+        }
+        b.build()
+    }
+
+    fn volume_quota_3626(bytes: u64) -> (u16, Vec<u8>) {
+        let value = [&[1][..], &bytes.to_be_bytes()].concat();
+        (pfcp_ie::VOLUME_QUOTA, value)
+    }
+
+    /// **#3626** (TS 29.244 Tables 7.5.2.4-1 and 7.5.4.4-1). The FAR ID and the Exempted SDF
+    /// Filters for Quota Action over N4: an Update URR changes those that it carries, the filters
+    /// all at once, and a quota alone leaves them.
+    #[tokio::test]
+    async fn the_quota_action_comes_over_n4_3626() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let tun = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&tun);
+        let flow = |ip: &str| {
+            let filter = sdf_filter_2392(&format!("permit out 17 from {ip} to assigned"));
+            (pfcp_ie::SDF_FILTER, filter)
+        };
+        let far = |id: u32| (pfcp_ie::FAR_ID, id.to_be_bytes().to_vec());
+        // What becomes of an uplink packet to each of the three: `None` when it is forwarded.
+        let fates = || async {
+            let mut fates = Vec::new();
+            for last in [1, 2, 3] {
+                let ip = ipv4_packet_2392(17, [10, 45, 0, 42], 1, [198, 51, 100, last], 2);
+                let gpdu = crate::data_plane::encapsulate_dl_gpdu(&ip, 0x1234, None);
+                let dropped = |r| dp.stats.drops(r);
+                use crate::data_plane::DropReason::{FarDrop, QuotaExhausted};
+                let before = (dropped(FarDrop), dropped(QuotaExhausted));
+                dp.handle_uplink_packet(&gpdu, addr, fd).await;
+                let after = (dropped(FarDrop), dropped(QuotaExhausted));
+                fates.push(match (after.0 - before.0, after.1 - before.1) {
+                    (1, 0) => Some(FarDrop),
+                    (0, 1) => Some(QuotaExhausted),
+                    _ => None,
+                });
+            }
+            fates
+        };
+        use crate::data_plane::DropReason::{FarDrop, QuotaExhausted};
+        let steps = [
+            (
+                "a FAR that the session does not hold",
+                vec![],
+                vec![volume_quota_3626(0), far(20), flow("198.51.100.1")],
+                [None, Some(QuotaExhausted), Some(QuotaExhausted)],
+            ),
+            (
+                "the FAR is created",
+                vec![(pfcp_ie::CREATE_FAR, far_body(20, 0x01))],
+                vec![],
+                [None, Some(FarDrop), Some(FarDrop)],
+            ),
+            (
+                "other filters",
+                vec![],
+                vec![flow("198.51.100.2"), flow("198.51.100.3")],
+                [Some(FarDrop), None, None],
+            ),
+            ("a quota", vec![], vec![volume_quota_3626(9999)], [None; 3]),
+            (
+                "none again",
+                vec![],
+                vec![volume_quota_3626(0)],
+                [Some(FarDrop), None, None],
+            ),
+        ];
+        for (n, (what, mut ies, urr, expected)) in steps.into_iter().enumerate() {
+            ies.push((pfcp_ie::UPDATE_URR, urr_with_3626(1, &urr)));
+            let resp = modify_2392(&smf, addr, upf_seid, 20 + n as u32, &ies).await;
+            assert_eq!(
+                response_cause(&resp),
+                PfcpCause::RequestAccepted as u8,
+                "{what}"
+            );
+            apply_next(&mut rx, &dp).await;
+            assert_eq!(fates().await, expected, "{what}");
+        }
+
+        // A FAR that buffers: the message with the quota lets the packet go.
+        let buffer = (pfcp_ie::UPDATE_FAR, far_body(20, 0x04));
+        let quota = urr_with_3626(1, &[volume_quota_3626(9999)]);
+        let quota = (pfcp_ie::UPDATE_URR, quota);
+        let forwarded = || dp.stats.ul_packets.load(Ordering::Relaxed);
+        for (seq, ie, buffered) in [(30, buffer, 1), (31, quota, 0)] {
+            let before = forwarded();
+            let resp = modify_2392(&smf, addr, upf_seid, seq, &[ie]).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+            if buffered == 1 {
+                fates().await;
+                assert_eq!(forwarded(), before + 2);
+            } else {
+                assert_eq!(forwarded(), before + 1);
+            }
+            assert_eq!(dp.dl_buffers.len(upf_seid), buffered);
+        }
+    }
+
+    /// **#3626**. The same in a Create URR, of an establishment and of a modification.
+    #[tokio::test]
+    async fn a_new_urr_has_its_quota_action_3626() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let filter = sdf_filter_2392("permit out 17 from 198.51.100.1 to assigned");
+        let ies = [
+            volume_quota_3626(0),
+            (pfcp_ie::FAR_ID, vec![0, 0, 0, 20]),
+            (pfcp_ie::SDF_FILTER, filter),
+        ];
+        let urr = (pfcp_ie::CREATE_URR, urr_with_3626(7, &ies));
+        let resp = modify_2392(&smf, addr, upf_seid, 20, std::slice::from_ref(&urr)).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let resp = establish_2394(
+            &smf,
+            addr,
+            21,
+            0x3626,
+            &[
+                (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 7, 0x3626)),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                urr,
+            ],
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let established = dp.sessions.find_by_ul_teid(0x3626).unwrap();
+        let modified = dp.sessions.find_by_seid(upf_seid).unwrap();
+        for session in [established, modified] {
+            assert_eq!(session.missing_quota_fars(), [(7, 20)]);
+            let shown = format!("{:?}", session.urrs.read().unwrap()[&7]);
+            assert_eq!(shown.matches("IpfwRule {").count(), 2, "{shown}");
+        }
+    }
+
+    /// **#3626** (TS 29.244 §6.3.2.3, §6.3.3.3). An Exempted SDF Filter that cannot be applied
+    /// refuses the message and names the URR, and so does a FAR ID that is too short.
+    #[tokio::test]
+    async fn a_quota_action_that_cannot_be_applied_is_refused_3626() {
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let mut seq = 20;
+        for (what, bad) in unappliable_filters_2394() {
+            let ies = [volume_quota_3626(0), (pfcp_ie::SDF_FILTER, bad)];
+            for (ie, id) in [(pfcp_ie::CREATE_URR, 7), (pfcp_ie::UPDATE_URR, 1)] {
+                seq += 1;
+                let urr = [(ie, urr_with_3626(id, &ies))];
+                let resp = modify_2392(&smf, addr, upf_seid, seq, &urr).await;
+                assert_eq!(
+                    (response_cause(&resp), failed_rule_id(&resp)),
+                    (
+                        PfcpCause::RuleCreationModificationFailure as u8,
+                        Some(crate::n4_build::FailedRule::Urr(id).encode_value())
+                    ),
+                    "{what}"
+                );
+            }
+            seq += 1;
+            let rules = [
+                (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 7, 0x3626)),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                (pfcp_ie::CREATE_URR, urr_with_3626(7, &ies)),
+            ];
+            let resp = establish_2394(&smf, addr, seq, 0x3626, &rules).await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(crate::n4_build::FailedRule::Urr(7).encode_value())
+                ),
+                "{what}"
+            );
+        }
+        let short = [volume_quota_3626(0), (pfcp_ie::FAR_ID, vec![0, 20])];
+        let urr = [(pfcp_ie::UPDATE_URR, urr_with_3626(1, &short))];
+        let resp = modify_2392(&smf, addr, upf_seid, seq + 1, &urr).await;
+        assert_ne!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+
+        assert!(rx.try_recv().is_err(), "nothing for the data plane");
+        let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+        let urrs = session.urrs.read().unwrap();
+        assert_eq!(urrs.len(), 1);
+        assert_eq!(urrs[&1].volume_quota_total(), None);
     }
 
     /// **#2394.** A modification creating, or updating with a new PDI, a PDR whose

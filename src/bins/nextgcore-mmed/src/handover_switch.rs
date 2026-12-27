@@ -27,8 +27,7 @@ use nextgcore_s1ap::{Cause, CauseRadioNetwork, CauseTransport, ErabItem};
 pub const CORE_NOT_SWITCHED: Cause = Cause::Transport(CauseTransport::TransportResourceUnavailable);
 
 /// The EBI of each PDN connection's default bearer for `mme_ue_id`, with the
-/// session id: the lowest EBI of the session, as the E-RAB Release Indication
-/// handler identifies it.
+/// session id, as the E-RAB Release Indication handler identifies it.
 fn default_bearers(ctx: &MmeContext, mme_ue_id: u64) -> Vec<(u64, u8)> {
     let Some(ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
         return Vec::new();
@@ -37,13 +36,7 @@ fn default_bearers(ctx: &MmeContext, mme_ue_id: u64) -> Vec<(u64, u8)> {
         .iter()
         .filter_map(|sess_id| {
             let sess = ctx.sess_find_by_id(*sess_id)?;
-            let ebi = sess
-                .bearer_list
-                .iter()
-                .filter_map(|id| ctx.bearer_find_by_id(*id))
-                .map(|b| b.ebi)
-                .min()?;
-            Some((*sess_id, ebi))
+            Some((*sess_id, ctx.default_ebi(&sess)?))
         })
         .collect()
 }

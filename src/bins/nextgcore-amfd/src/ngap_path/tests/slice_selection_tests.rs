@@ -1633,6 +1633,26 @@ async fn an_update_in_a_new_tracking_area_asks_the_nssf() {
             _ => {}
         }
     }
+    // #3619: the instances of the slices are replaced by an answer, and kept without one.
+    let nsi = |id: &str| serde_json::json!([{ "nrfId": "http://192.0.2.1", "nsiId": id }]);
+    let of = |id: &str| {
+        let entry =
+            serde_json::json!({ "allowedSnssai": { "sst": 1 }, "nsiInformationList": nsi(id) });
+        crate::slice_information::SliceInstance::of_allowed(&entry)
+    };
+    let mut with_b = nssf_with(nsag_7());
+    with_b["allowedNssaiList"][0]["allowedSnssaiList"][0]["nsiInformationList"] = nsi("b");
+    let held = || held_in(2).map(|held| held.with_instances(&of("a")));
+    for (n, answer, area, instances) in [
+        (7, Some(with_b), 1, of("b")),
+        (8, Some(nssf_with(nsag_7())), 1, vec![]),
+        (9, None, 2, of("a")),
+    ] {
+        let run = update(7_339_330 + n, request(), subscription(), Before::default());
+        let got = ALWAYS_ASKED.scope((answer, held()), run).await;
+        let wanted = held_in(area).map(|held| held.with_instances(&instances));
+        assert_eq!(got.information, wanted, "case {n}");
+    }
     // Without the setting nothing is asked.
     let got = update(7_339_336, request(), subscription(), Before::default()).await;
     assert_eq!(got.selections, 0);

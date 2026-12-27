@@ -9,8 +9,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use nextgcore_gtp::v2::header::{Gtp2Header, Gtp2MessageType};
 use nextgcore_gtp::v2::ie::{
     Gtp2AmbrIe, Gtp2ApnIe, Gtp2ApnRestrictionIe, Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2CauseIe,
-    Gtp2EbiIe, Gtp2FTeidIe, Gtp2IeType, Gtp2IndicationIe, Gtp2PaaIe, Gtp2PdnTypeIe, Gtp2RatTypeIe,
-    Gtp2RecoveryIe, Gtp2SelectionModeIe,
+    Gtp2EbiIe, Gtp2FTeidIe, Gtp2Ie, Gtp2IeType, Gtp2IndicationIe, Gtp2PaaIe, Gtp2PdnTypeIe,
+    Gtp2RatTypeIe, Gtp2RecoveryIe, Gtp2SelectionModeIe,
 };
 use nextgcore_gtp::v2::message::Gtp2Message;
 
@@ -697,6 +697,28 @@ pub fn build_s5c_modify_bearer_request(
         Gtp2MessageType::ModifyBearerRequest,
         sess.pgw_s5c_teid,
         sequence_number,
+    );
+
+    // #3703: a TAU with a change of the SGW (TS 23.401 §5.3.3.1 step 9). What the MME said of
+    // the UE's place goes on as it is.
+    let mut relay = |kind: Gtp2IeType, value: Option<&[u8]>| {
+        if let Some(value) = value {
+            msg.add_ie(Gtp2Ie::from_slice(kind as u8, 0, value));
+        }
+    };
+    relay(Gtp2IeType::Uli, sess.uli.as_deref());
+    relay(Gtp2IeType::ServingNetwork, sess.serving_network.as_deref());
+    let rat = ctx.ue_find_by_id(sess.sgwc_ue_id).map(|ue| ue.rat_type);
+    let rat = rat.filter(|r| *r != 0).unwrap_or(rat_type::EUTRAN);
+    relay(Gtp2IeType::RatType, Some(&[rat]));
+    msg.add_ie(
+        fteid(
+            f_teid_interface::S5_S8_SGW_GTP_C,
+            sess.sgw_s5c_teid,
+            ctx.s5c_address(),
+            None,
+        )?
+        .to_ie(0),
     );
 
     // Bearer Contexts to be modified (C, instance 0)

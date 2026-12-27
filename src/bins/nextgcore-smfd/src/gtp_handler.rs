@@ -1000,7 +1000,9 @@ fn parse_modify_bearer_request(msg: &Gtp2Message) -> ModifyBearerRequest {
     // endpoint the PGW-U forwards to. Instance 0 is the S1-U eNodeB F-TEID, an S11 IE: it
     // used to be read as a fallback, which would have pointed the PGW-U's downlink at an
     // eNodeB past the SGW (#1113 audit).
-    if let Some(bc_ie) = msg.get_ie(Gtp2IeType::BearerContext as u8, 0) {
+    // All of them: a UE that comes from 5GS moves with its dedicated bearers (#3703).
+    let contexts = msg.get_ies(Gtp2IeType::BearerContext as u8).into_iter();
+    for bc_ie in contexts.filter(|ie| ie.instance == 0) {
         if let Ok(bc) = Gtp2BearerContextIe::decode(&bc_ie.value) {
             if let Ok(ebi) = bc.ebi() {
                 req.bearer_contexts.push(BearerContextToModify {
@@ -2427,8 +2429,11 @@ async fn modify_bearer(
                 }
             }
 
-            // Re-point the PGW-U's downlink FAR at the endpoint the SGW just gave.
-            if let Some(bearer) = bearers.iter().find(|b| bearers_to_modify.contains(&b.id)) {
+            // Re-point the PGW-U's downlink FAR at the endpoint the SGW just gave for the
+            // default bearer, whatever the order of the request (#3703). FAR 2 is its FAR; the
+            // dedicated bearers of a session from 5GS share it until they have one of their own.
+            let default = (bearers.first()).filter(|b| bearers_to_modify.contains(&b.id));
+            if let Some(bearer) = default {
                 if let (teid_dl, Some(addr)) = (bearer.sgw_s5u_teid, bearer.sgw_s5u_ip.ipv4) {
                     if let Err(e) = crate::pfcp_session_modify(
                         sess.smf_n4_seid,
@@ -2487,8 +2492,14 @@ async fn modify_bearer(
         }
     }
 
+    let outcomes: Vec<(u8, Gtp2Cause)> = (req.bearer_contexts.iter())
+        .map(|asked| match bearers.iter().any(|b| b.ebi == asked.ebi) {
+            true => (asked.ebi, Gtp2Cause::RequestAccepted),
+            false => (asked.ebi, Gtp2Cause::ContextNotFound),
+        })
+        .collect();
     let response =
-        crate::gtp_build::build_modify_bearer_response(&sess, &bearers, None, sgw_relocation);
+        crate::gtp_build::build_modify_bearer_response(&sess, &outcomes, None, sgw_relocation);
     let response = with_sequence_number(response, sequence_number);
     server.send_response_public(peer, &response).await;
     log::info!(
@@ -2820,10 +2831,11 @@ mod tests {
     /// SGW-C's Delete Session Request is then addressed to that TEID, and its Modify
     /// Bearer Request carries the S5/S8-U SGW F-TEID where this node reads it.
     ///
-    /// One test, because it is the only one in this crate that touches sgwcd's
-    /// process-global context and address slots.
+    /// It holds the process state lock for sgwcd's process-global context and address slots,
+    /// which `moves_through_the_epc` uses too.
     #[test]
     fn sgwcd_and_smfd_agree_on_every_s5_ie_instance() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
         use nextgcore_sgwcd::context::sgwc_self;
         use nextgcore_sgwcd::{gtp_path, s11_build, s5c_handler};
 

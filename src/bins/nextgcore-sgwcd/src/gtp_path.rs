@@ -16,7 +16,8 @@ use bytes::Bytes;
 
 use nextgcore_gtp::v2::header::Gtp2MessageType;
 use nextgcore_gtp::v2::ie::{
-    Gtp2BearerContextIe, Gtp2FTeidIe, Gtp2Ie, Gtp2IeType, Gtp2PaaIe, Gtp2RecoveryIe,
+    Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2FTeidIe, Gtp2Ie, Gtp2IeType, Gtp2PaaIe,
+    Gtp2RecoveryIe,
 };
 use nextgcore_gtp::v2::message::Gtp2Message;
 use nextgcore_gtp::v2::xact::{Gtp2XactConfig, Gtp2XactMgr};
@@ -25,7 +26,7 @@ use crate::context::{sgwc_self, SgwcBearer};
 use crate::s11_build;
 use crate::s11_handler::{self, gtp_cause, HandlerResult};
 use crate::s11_parse::{self, IeError};
-use crate::{pfcp_path, sxa_handler};
+use crate::{moved_session, pfcp_path, sxa_handler};
 
 /// Default S11 bind address (GTPv2-C well-known port, TS 29.274 Section 4.2):
 /// loopback (#1308). An SGW-C whose MME or PGW-C is on another host sets
@@ -267,6 +268,10 @@ impl GtpcServer {
                             // Session leaves the MME answered and nothing behind.
                             if xact.message_type == Gtp2MessageType::CreateSessionRequest as u8 {
                                 abandon_create_session_without_pgw(xact.peer, xact.sequence_number);
+                            }
+                            // #3703
+                            if xact.message_type == Gtp2MessageType::ModifyBearerRequest as u8 {
+                                moved_session::pgw_answered(xact.sequence_number, None);
                             }
                             // A failed path leaves the same stale contexts a
                             // restart does, so run the same cleanup rather than
@@ -1192,6 +1197,18 @@ fn handle_datagram(inner: &Arc<GtpcInner>, data: &[u8], peer: SocketAddr) {
             }
             dispatch_s5c_create_session_response(&msg, peer);
         }
+        // #3703: the PGW's answer for a session that moved here.
+        t if t == T::ModifyBearerResponse as u8 => {
+            let completes = inner
+                .xact
+                .lock()
+                .is_ok_and(|mut xact| xact.match_response(seq, msg_type).is_some());
+            if completes {
+                moved_session::pgw_answered(seq, Some(&msg));
+            } else {
+                log::debug!("S5/S8 Modify Bearer Response seq={seq} from {peer}: a duplicate");
+            }
+        }
         // PGW-INITIATED bearer procedures (TS 29.274 §7.2.3, §7.2.15, §7.2.9.2).
         // Forwarded to the MME, which is the node that owns the UE's NAS session.
         // `SgwcFsm::handle_s5c_message` was a log-only stub, so these could never be
@@ -1724,6 +1741,54 @@ fn end_create_session(peer: SocketAddr, seq: u32) {
     }
 }
 
+/// Store the QoS of bearer `id`, and give it what the SGW-U needs of it: local user-plane
+/// endpoints and rule ids for both directions.
+pub(crate) fn provision_bearer(id: u64, qos: &Gtp2BearerQosIe, gtpu_addr: std::net::Ipv4Addr) {
+    let ctx = sgwc_self();
+    // In place (#2288).
+    ctx.bearer_modify(id, |b| {
+        b.qci = qos.qci;
+        b.arp_priority_level = qos.pl;
+        b.arp_pci = qos.pci;
+        b.arp_pvi = qos.pvi;
+        b.mbr_ul = qos.mbr_ul;
+        b.mbr_dl = qos.mbr_dl;
+        b.gbr_ul = qos.gbr_ul;
+        b.gbr_dl = qos.gbr_dl;
+    });
+
+    // Allocate local user-plane endpoints for both directions, and the PDR/FAR ids
+    // that name them on Sxa.
+    //
+    // #54: the ids had NO allocator anywhere in this daemon -- `SgwcTunnel.pdr_id` and
+    // `far_id` were `None` for every tunnel that ever existed. The old builders wrote
+    // them with `if let Some(...)`, so an Establishment Request simply omitted them,
+    // and nothing noticed because the request was discarded before it reached a socket.
+    // With a real transport that is an SGW-U provisioned with no rules at all, told to
+    // the MME as an accepted bearer.
+    for tunnel in [ctx.dl_tunnel_in_bearer(id), ctx.ul_tunnel_in_bearer(id)]
+        .into_iter()
+        .flatten()
+    {
+        // Ids are drawn before the in-place write (#2288), which holds the lock.
+        let teid = (tunnel.local_teid == 0).then(|| ctx.next_gtpu_teid());
+        let pdr = tunnel.pdr_id.is_none().then(|| ctx.next_pdr_id());
+        let far = tunnel.far_id.is_none().then(|| ctx.next_far_id());
+        ctx.tunnel_modify(tunnel.id, |t| {
+            if let Some(teid) = teid.filter(|_| t.local_teid == 0) {
+                t.local_teid = teid;
+            }
+            if t.pdr_id.is_none() {
+                t.pdr_id = pdr;
+            }
+            if t.far_id.is_none() {
+                t.far_id = far;
+            }
+            t.local_addr = Some(gtpu_addr);
+        });
+    }
+}
+
 fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer: SocketAddr) {
     let seq = msg.header.sequence_number;
     let parsed = match s11_parse::parse_create_session_request(msg) {
@@ -1755,6 +1820,7 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
              SGW-U {} (No resources available)",
             pfcp_path::configured_sgwu_addr()
         );
+        moved_session::refuse(&parsed, "there is no SGW-U for it");
         send_cause_response(
             server,
             peer,
@@ -1778,12 +1844,21 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
     let ctx = sgwc_self();
     let existing_ue = ctx.ue_find_by_imsi(&parsed.imsi);
     if let Some(ue) = existing_ue.as_ref() {
-        resolve_create_session_collision(
-            ue,
-            parsed.bearer.ebi,
-            msg.header.teid.unwrap_or(0),
-            ctx.pgw_s5c_peer(),
-        );
+        let moved = parsed.moved.as_ref();
+        let new_pgw = match moved {
+            Some(moved) => moved.pgw(),
+            None => ctx.pgw_s5c_peer(),
+        };
+        let dedicated = moved.into_iter().flat_map(|m| &m.dedicated);
+        for bearer in std::iter::once(&parsed.bearer).chain(dedicated) {
+            resolve_create_session_collision(
+                ue,
+                bearer.ebi,
+                msg.header.teid.unwrap_or(0),
+                new_pgw,
+                moved.map(|m| m.pgw_c.teid),
+            );
+        }
     }
     let result = s11_handler::handle_create_session_request(
         existing_ue.as_ref(),
@@ -1798,6 +1873,7 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
     match result {
         HandlerResult::SendPfcp => {}
         HandlerResult::Error(cause) => {
+            moved_session::refuse(&parsed, "there is no room for it here");
             send_cause_response(
                 server,
                 peer,
@@ -1886,7 +1962,7 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
         s.serving_network = sess.serving_network.clone();
         s.uli = sess.uli.clone();
     });
-    if applied.is_none() {
+    if applied.is_none() || !moved_session::take_over(sess.id, &parsed) {
         refuse_create_session(
             server,
             (peer, seq, ue.mme_s11_teid),
@@ -1909,60 +1985,18 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
         );
         return;
     };
-    if let Some(mut bearer) = ctx.bearer_find_by_sess_ebi(sess.id, parsed.bearer.ebi) {
-        bearer.qci = parsed.bearer.qos.qci;
-        bearer.arp_priority_level = parsed.bearer.qos.pl;
-        bearer.arp_pci = parsed.bearer.qos.pci;
-        bearer.arp_pvi = parsed.bearer.qos.pvi;
-        bearer.mbr_ul = parsed.bearer.qos.mbr_ul;
-        bearer.mbr_dl = parsed.bearer.qos.mbr_dl;
-        bearer.gbr_ul = parsed.bearer.qos.gbr_ul;
-        bearer.gbr_dl = parsed.bearer.qos.gbr_dl;
-        // In place (#2288).
-        ctx.bearer_modify(bearer.id, |b| {
-            b.qci = bearer.qci;
-            b.arp_priority_level = bearer.arp_priority_level;
-            b.arp_pci = bearer.arp_pci;
-            b.arp_pvi = bearer.arp_pvi;
-            b.mbr_ul = bearer.mbr_ul;
-            b.mbr_dl = bearer.mbr_dl;
-            b.gbr_ul = bearer.gbr_ul;
-            b.gbr_dl = bearer.gbr_dl;
-        });
-
-        // Allocate local user-plane endpoints for both directions, and the PDR/FAR ids
-        // that name them on Sxa.
-        //
-        // #54: the ids had NO allocator anywhere in this daemon -- `SgwcTunnel.pdr_id` and
-        // `far_id` were `None` for every tunnel that ever existed. The old builders wrote
-        // them with `if let Some(...)`, so an Establishment Request simply omitted them,
-        // and nothing noticed because the request was discarded before it reached a socket.
-        // With a real transport that is an SGW-U provisioned with no rules at all, told to
-        // the MME as an accepted bearer.
-        for tunnel in [
-            ctx.dl_tunnel_in_bearer(bearer.id),
-            ctx.ul_tunnel_in_bearer(bearer.id),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            // Ids are drawn before the in-place write (#2288), which holds the lock.
-            let teid = (tunnel.local_teid == 0).then(|| ctx.next_gtpu_teid());
-            let pdr = tunnel.pdr_id.is_none().then(|| ctx.next_pdr_id());
-            let far = tunnel.far_id.is_none().then(|| ctx.next_far_id());
-            ctx.tunnel_modify(tunnel.id, |t| {
-                if let Some(teid) = teid.filter(|_| t.local_teid == 0) {
-                    t.local_teid = teid;
-                }
-                if t.pdr_id.is_none() {
-                    t.pdr_id = pdr;
-                }
-                if t.far_id.is_none() {
-                    t.far_id = far;
-                }
-                t.local_addr = Some(gtpu_addr);
-            });
-        }
+    if let Some(bearer) = ctx.bearer_find_by_sess_ebi(sess.id, parsed.bearer.ebi) {
+        provision_bearer(bearer.id, &parsed.bearer.qos, gtpu_addr);
+    }
+    if let Err(cause) = moved_session::add_bearers(sess.id, &parsed, gtpu_addr) {
+        refuse_create_session(
+            server,
+            (peer, seq, ue.mme_s11_teid),
+            cause,
+            (ue.id, Some(sess.id)),
+            "its bearers could not be added",
+        );
+        return;
     }
 
     // Establish the user-plane session on the SGW-U over Sxa, and let the ANSWER decide
@@ -1979,6 +2013,23 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
         seq,
         teid: ue.mme_s11_teid,
     };
+
+    // #3703: this one is anchored already. The SGW-U comes first, then the PGW.
+    if parsed.moved.is_some() {
+        if let Err(e) =
+            pfcp_path::send_session_establishment_request(&sess, seq as u64, None, 0, continuation)
+        {
+            log::error!("The SGW-U gets no session for a PDN connection that moves here: {e}");
+            refuse_create_session(
+                server,
+                (peer, seq, ue.mme_s11_teid),
+                gtp_cause::NO_RESOURCES_AVAILABLE,
+                (ue.id, Some(sess.id)),
+                "the SGW-U could not be asked",
+            );
+        }
+        return;
+    }
 
     // TS 29.274 §7.2.1: "The Create Session Request message shall be sent on the S11
     // interface by the MME to the SGW, AND ON THE S5/S8 INTERFACE BY THE SGW TO THE
@@ -2086,14 +2137,18 @@ static PENDING_S5C: std::sync::Mutex<
     Option<std::collections::HashMap<u32, (u64, pfcp_path::S11Continuation)>>,
 > = std::sync::Mutex::new(None);
 
-fn register_pending_s5c(seq: u32, sess_id: u64, continuation: pfcp_path::S11Continuation) {
+pub(crate) fn register_pending_s5c(
+    seq: u32,
+    sess_id: u64,
+    continuation: pfcp_path::S11Continuation,
+) {
     if let Ok(mut map) = PENDING_S5C.lock() {
         map.get_or_insert_with(std::collections::HashMap::new)
             .insert(seq, (sess_id, continuation));
     }
 }
 
-fn take_pending_s5c(seq: u32) -> Option<(u64, pfcp_path::S11Continuation)> {
+pub(crate) fn take_pending_s5c(seq: u32) -> Option<(u64, pfcp_path::S11Continuation)> {
     PENDING_S5C
         .lock()
         .ok()
@@ -2906,7 +2961,7 @@ fn relay_delete_session_to_pgw(
         );
         return false;
     }
-    let Some(pgw) = sgwc_self().pgw_s5c_peer() else {
+    let Some(pgw) = sgwc_self().pgw_peer_of(sess) else {
         log::warn!(
             "Delete Session for session {}: no PGW S5/S8 peer configured; deleting locally",
             sess.id
@@ -3057,7 +3112,10 @@ pub(crate) fn abandon_established_session(sess_id: u64, why: &str) {
             );
         }
     }
-    abandon_pgw_session(sess.pgw_s5c_teid, lbi, why);
+    match ctx.pgw_peer_of(&sess) {
+        Some(pgw) => abandon_pgw_session_at(pgw, sess.pgw_s5c_teid, lbi, why),
+        None => abandon_pgw_session(sess.pgw_s5c_teid, lbi, why),
+    }
     // #1052 review: a UE whose first PDN connection this was has nothing left.
     if ctx
         .ue_find_by_id(sess.sgwc_ue_id)
@@ -3068,7 +3126,7 @@ pub(crate) fn abandon_established_session(sess_id: u64, why: &str) {
 }
 
 /// [`abandon_pgw_session`] toward the PGW at `pgw`.
-fn abandon_pgw_session_at(pgw: SocketAddr, pgw_s5c_teid: u32, lbi: u8, why: &str) {
+pub(crate) fn abandon_pgw_session_at(pgw: SocketAddr, pgw_s5c_teid: u32, lbi: u8, why: &str) {
     let Some(server) = s11_server() else {
         log::error!("Cannot delete the abandoned PGW session ({why}): no S5/S8 path");
         return;
@@ -3120,6 +3178,7 @@ fn resolve_create_session_collision(
     ebi: u8,
     header_teid: u32,
     new_pgw: Option<SocketAddr>,
+    moved_teid: Option<u32>,
 ) {
     let ctx = sgwc_self();
     let Some(bearer) = ctx.bearer_find_by_ue_ebi(ue.id, ebi) else {
@@ -3163,13 +3222,19 @@ fn resolve_create_session_collision(
         old.id,
         old.apn()
     );
-    release_replaced_session(&old, new_pgw);
+    release_replaced_session(&old, new_pgw, moved_teid);
     ctx.sess_remove(old.id);
 }
 
-/// Delete `old` on the SGW-U, and at its PGW when the new request goes elsewhere.
+/// Delete `old` on the SGW-U, and at its PGW when the new request goes elsewhere, or is for
+/// another connection of that PGW (`moved_teid`, #3703: it gets no Create Session Request that
+/// would replace the old one).
 /// Nobody waits for either answer: the MME is answered for the NEW session.
-fn release_replaced_session(old: &crate::context::SgwcSess, new_pgw: Option<SocketAddr>) {
+fn release_replaced_session(
+    old: &crate::context::SgwcSess,
+    new_pgw: Option<SocketAddr>,
+    moved_teid: Option<u32>,
+) {
     let ctx = sgwc_self();
     let lbi = ctx
         .default_bearer_in_sess(old.id)
@@ -3208,7 +3273,8 @@ fn release_replaced_session(old: &crate::context::SgwcSess, new_pgw: Option<Sock
         return;
     };
     let same_pgw = new_pgw.is_some_and(|p| old.anchored_at(p.ip()));
-    if old.pgw_s5c_teid != 0 && !same_pgw {
+    let same = same_pgw && moved_teid.is_none_or(|teid| teid == old.pgw_s5c_teid);
+    if old.pgw_s5c_teid != 0 && !same {
         let port = new_pgw.map(|p| p.port()).unwrap_or(2123);
         abandon_pgw_session_at(
             SocketAddr::new(old_pgw, port),
@@ -3539,7 +3605,7 @@ fn dispatch_bearer_command(
         );
         return;
     };
-    let Some(pgw_peer) = ctx.pgw_s5c_peer() else {
+    let Some(pgw_peer) = ctx.pgw_peer_of(&sess) else {
         log::info!(
             "{} cannot be forwarded: no PGW S5/S8 peer configured",
             command.name()
@@ -3712,7 +3778,7 @@ fn dispatch_change_notification_request(server: &GtpcServer, msg: &Gtp2Message, 
         );
         return;
     };
-    let Some(pgw_peer) = ctx.pgw_s5c_peer() else {
+    let Some(pgw_peer) = ctx.pgw_peer_of(&sess) else {
         log::info!("Change Notification Request cannot be forwarded: no PGW S5/S8 peer");
         send_cause_response(
             server,
@@ -3832,22 +3898,23 @@ fn dispatch_bearer_resource_command(server: &GtpcServer, msg: &Gtp2Message, peer
             // PGW peer existed — it is no longer, and answering it now would refuse a
             // procedure this node can carry.
             let ctx = sgwc_self();
-            match ctx.pgw_s5c_peer() {
+            // The linked bearer names the PDN connection, so the session it
+            // belongs to is the one whose PGW TEID this command must be
+            // addressed to. First-of-list would pick the wrong PDN for a
+            // multi-PDN UE.
+            let sess = ue.as_ref().and_then(|u| {
+                ctx.sess_list_for_ue(u.id).into_iter().find(|s| {
+                    ctx.default_bearer_in_sess(s.id)
+                        .is_some_and(|b| b.ebi == linked_ebi)
+                })
+            });
+            let pgw = match sess.as_ref() {
+                Some(sess) => ctx.pgw_peer_of(sess),
+                None => ctx.pgw_s5c_peer(),
+            };
+            match pgw {
                 Some(pgw_peer) => {
-                    // The linked bearer names the PDN connection, so the session it
-                    // belongs to is the one whose PGW TEID this command must be
-                    // addressed to. First-of-list would pick the wrong PDN for a
-                    // multi-PDN UE.
-                    let pgw_teid = ue
-                        .as_ref()
-                        .and_then(|u| {
-                            ctx.sess_list_for_ue(u.id).into_iter().find(|s| {
-                                ctx.default_bearer_in_sess(s.id)
-                                    .is_some_and(|b| b.ebi == linked_ebi)
-                            })
-                        })
-                        .map(|s| s.pgw_s5c_teid)
-                        .unwrap_or(0);
+                    let pgw_teid = sess.map(|s| s.pgw_s5c_teid).unwrap_or(0);
                     relay_command_to_pgw(
                         server,
                         msg,
@@ -4146,6 +4213,8 @@ fn delete_released_bearers(msg: &Gtp2Message, cause: u8, sess_id: u64) {
 
 #[cfg(test)]
 mod tests {
+    mod moved_session;
+
     use super::*;
     use nextgcore_gtp::v2::ie::{
         Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2Ie,
@@ -4686,6 +4755,10 @@ mod tests {
         msgs: std::sync::Arc<std::sync::Mutex<Vec<Gtp2Message>>>,
         /// When set, the Create Session Response carries no PAA (#1208 review).
         omit_paa: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The cause a Modify Bearer Request is answered with, 0 for no answer (#3703).
+        modify_cause: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        /// The EBI that such an answer refuses, 0 for none.
+        refused_ebi: std::sync::Arc<std::sync::atomic::AtomicU8>,
         /// The stand-in's socket, so a test can send PGW-initiated Requests (#607).
         sock: std::sync::Arc<tokio::net::UdpSocket>,
     }
@@ -4722,6 +4795,11 @@ mod tests {
         let creates_seen = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (dels, answer_dels) = (deletes.clone(), answer_deletes.clone());
         let (del_cause, create_delay) = (delete_cause.clone(), create_delay_ms.clone());
+        let modify_cause = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            gtp_cause::REQUEST_ACCEPTED,
+        ));
+        let refused_ebi = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let (mod_cause, mod_refused) = (modify_cause.clone(), refused_ebi.clone());
         let handle = sock.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 8192];
@@ -4769,6 +4847,14 @@ mod tests {
                         let _ = handle.send_to(&resp.encode(), from).await;
                     }
                     continue;
+                }
+                let cause = mod_cause.load(std::sync::atomic::Ordering::SeqCst);
+                if msg.header.message_type == Gtp2MessageType::ModifyBearerRequest as u8
+                    && cause != 0
+                {
+                    let refused = mod_refused.load(std::sync::atomic::Ordering::SeqCst);
+                    let answer = moved_session::modify_response(&msg, cause, refused);
+                    let _ = handle.send_to(&answer.encode(), from).await;
                 }
                 if msg.header.message_type != Gtp2MessageType::CreateSessionRequest as u8 {
                     continue;
@@ -4830,6 +4916,8 @@ mod tests {
             s5u_ipv6,
             msgs,
             omit_paa,
+            modify_cause,
+            refused_ebi,
             sock,
         }
     }
@@ -12426,6 +12514,8 @@ mod tests {
     /// code that deletes everything.
     #[test]
     fn restart_deletion_removes_only_the_restarted_peers_contexts() {
+        // Its session deletion goes to the configured SGW-U, which another test may count (#3703).
+        let _ambient = crate::pfcp_path::process_state_test_guard_blocking();
         let ctx = sgwc_self();
         let restarted: SocketAddr = "10.53.0.1:2123".parse().unwrap();
         let survivor: SocketAddr = "10.53.0.2:2123".parse().unwrap();

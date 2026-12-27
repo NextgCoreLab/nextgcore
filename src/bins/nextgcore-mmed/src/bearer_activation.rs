@@ -28,7 +28,7 @@
 //!    A failed bearer is removed in the MME.
 //!
 //! **Modification** (#641's Update half, TS 23.401 §5.4.2 / §5.4.3, TS 24.301 §6.4.3)
-//! rides the same machinery ([`Op::Update`]): the Serving GW's Update Bearer Request
+//! rides the same machinery (`Op::Update`): the Serving GW's Update Bearer Request
 //! (TS 29.274 §7.2.15) names existing bearers by EBI; each gets a MODIFY EPS BEARER
 //! CONTEXT REQUEST (T3486), in an E-RAB MODIFY REQUEST when its QoS (or the
 //! APN-AMBR, hence the UE-AMBR) changes, else in a DOWNLINK NAS TRANSPORT (a TFT-only
@@ -36,7 +36,7 @@
 //! UE's answers; a bearer that failed keeps its old QoS and TFT. Paging, the Attach
 //! hold, the handover pause, the answer budget and the PDN-gone check are shared.
 //!
-//! Lock order: [`PENDING`] is never taken while a context pool lock is held, and pool
+//! Lock order: `PENDING` is never taken while a context pool lock is held, and pool
 //! locks taken under it are taken one at a time (as in `bearer_deactivation`).
 
 use std::net::SocketAddr;

@@ -2012,6 +2012,10 @@ async fn handle_completed_inner(
             sess.establishment_accept_sent = true;
             sess.dedicated_dl_ebis = dedicated_dl_ebis.clone();
         }
+        // The switch removed their S5/S8-U tunnels, so an MME must not get these again when
+        // the UE goes back to EPS (#3703).
+        let mut without_tunnel = session_bearers(sess);
+        without_tunnel.retain(|b| was_eps && b.eps_rule_index != 0);
         // #2291: in place, the fields set above.
         if let Ok(ctx) = smf_self().read() {
             ctx.sess_modify(sess.id, |s| {
@@ -2028,6 +2032,13 @@ async fn handle_completed_inner(
                     s.dedicated_dl_ebis = dedicated_dl_ebis.clone();
                 }
             });
+            for bearer in &without_tunnel {
+                ctx.bearer_modify(bearer.id, |b| {
+                    b.eps_rule_index = 0;
+                    b.pgw_s5u_teid = 0;
+                    (b.pgw_s5u_addr, b.pgw_s5u_addr6) = (None, None);
+                });
+            }
         }
     }
     crate::udm_restoration::is_active(sm_context_ref);
@@ -4031,8 +4042,13 @@ mod tests {
     /// An EPS→5GS-moved session with its default flow (QFI 5) and dedicated GBR flow
     /// (QFI 6, DL PDR 0x36), executed toward `GNB_DL`; returns its SM context reference.
     async fn moved_session_with_a_dedicated_flow(pgw_c: (u32, [u8; 4])) -> String {
-        use base64::Engine as _;
         seed_dedicated_gbr_bearer(pgw_c.0);
+        move_to_5gs(pgw_c).await
+    }
+
+    /// The EPS→5GS handover of the session; returns its SM context reference.
+    async fn move_to_5gs(pgw_c: (u32, [u8; 4])) -> String {
+        use base64::Engine as _;
         let created = handle_create(&serde_json::json!({
             "supi": format!("imsi-{IMSI}"),
             "hoState": "PREPARING",
@@ -4389,6 +4405,49 @@ mod tests {
                 && !n4_has(&mods[0], 3, &[0x00, 0x6C]),
             "PDR 0x36 updated back onto FAR 2, no tunnel FAR created"
         );
+        s5.close();
+    }
+
+    /// #3703: the move to 5GS removes the S5/S8-U tunnel of a dedicated bearer, so when the UE
+    /// goes back to EPS the MME gets the tunnel that the session has now.
+    #[tokio::test]
+    async fn a_dedicated_bearer_goes_back_to_eps_with_a_tunnel_that_exists_3703() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let _upf = crate::pfcp_path::stand_in::associated_upf().await;
+        crate::context::smf_context_init(64, 256, 512);
+        let (s5, pgw_c, _) = establish_pdn(Some(&pco_with_psi(5))).await;
+        seed_dedicated_gbr_bearer(pgw_c.0);
+        {
+            let ctx = smf_self();
+            let ctx = ctx.read().unwrap();
+            let sess = ctx.sess_find_by_teid(pgw_c.0).unwrap();
+            let bearer = ctx.bearer_find_by_ebi(sess.id, DEDICATED_EBI).unwrap();
+            ctx.bearer_modify(bearer.id, |b| {
+                b.eps_rule_index = 1;
+                b.pgw_s5u_teid = 0x5555;
+                b.pgw_s5u_addr = Some([10, 0, 0, 55].into());
+            });
+        }
+        let reference = move_to_5gs(pgw_c).await;
+        let (teid, address) = crate::lookup_upf_ul_endpoint(&reference).unwrap();
+        let response = crate::retrieve_sm_context(
+            &reference,
+            &crate::eps_transfer::Asked::default(),
+            crate::tests::eps_transfer::PGW_C,
+        );
+        let octets = crate::tests::eps_transfer::container(&response);
+        let pdn = nextgcore_gtp::v2::Gtp2PdnConnectionIe::from_container(&octets).unwrap();
+        let pdn = nextgcore_gtp::v2::Gtp2PdnConnectionIe::decode(&pdn.value).unwrap();
+        let tunnels: Vec<_> = pdn
+            .bearer_contexts()
+            .unwrap()
+            .iter()
+            .map(|b| (b.ebi().unwrap(), b.fteid(1).unwrap().unwrap()))
+            .map(|(ebi, f)| (ebi, f.teid, f.ipv4_addr))
+            .collect();
+        let now = |ebi| (ebi, teid, Some(address));
+        assert_eq!(tunnels, [now(5), now(DEDICATED_EBI)]);
         s5.close();
     }
 

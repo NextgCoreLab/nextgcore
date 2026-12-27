@@ -25,6 +25,8 @@ pub struct Key {
     /// The settings, and what the caller adds to them.
     settings: String,
     files: Vec<FileState>,
+    /// The state of the revocation lists that this SEPP fetches.
+    lists: u64,
 }
 
 impl Key {
@@ -43,6 +45,11 @@ impl Key {
         Self {
             settings: format!("{config:?} {rules}"),
             files: tls.chain(crls).map(|path| state_of(&path)).collect(),
+            lists: config
+                .revocation
+                .fetcher
+                .as_ref()
+                .map_or(0, |f| f.changes()),
         }
     }
 }
@@ -107,6 +114,20 @@ mod tests {
         named.tls_server_name = Some("sepp.b.example".to_string());
         assert!(!Arc::ptr_eq(&first, &client_of(&pool, &named, "")));
         assert!(Arc::ptr_eq(&first, &client_of(&pool, &config(1, None), "")));
+    }
+
+    /// #3456: a list that this SEPP fetched may name the peer of an open connection.
+    #[test]
+    fn a_changed_fetched_list_replaces_the_client_3456() {
+        let fetcher = nextgcore_sbi::crl_fetch::CrlFetcher::new(&["crl.b.example"]).unwrap();
+        let mut with = config(1, None);
+        with.revocation.fetcher = Some(fetcher.clone());
+        let pool = Pool::new();
+        let first = client_of(&pool, &with, "");
+        assert!(Arc::ptr_eq(&first, &client_of(&pool, &with, "")));
+        fetcher.count_change();
+        assert!(!Arc::ptr_eq(&first, &client_of(&pool, &with, "")));
+        assert_eq!(pool.0.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -110,13 +110,34 @@ impl Sgw {
 
     /// The cause of the answer to a Modify Bearer Request.
     pub(super) async fn asked_to_modify(&self, teid: u32, sgw_u: (u32, Ipv4Addr)) -> u8 {
+        self.asked_to_modify_bearers(teid, &[(5, sgw_u.0, sgw_u.1)])
+            .await
+            .0
+    }
+
+    /// The same for several bearers (EBI, TEID, address), with the EBI and cause of each Bearer
+    /// Context of the answer.
+    pub(super) async fn asked_to_modify_bearers(
+        &self,
+        teid: u32,
+        bearers: &[(u8, u32, Ipv4Addr)],
+    ) -> (u8, Vec<(u8, u8)>) {
         let answer = self.ask(kind::MODIFY_BEARER_REQUEST, teid, |msg| {
-            let mut bearer = Gtp2BearerContextIe::new();
-            bearer.set_ebi(5);
-            bearer.set_fteid(1, &Gtp2FTeidIe::new_ipv4(4, sgw_u.0, sgw_u.1.octets()));
-            msg.add_bearer_context(0, &bearer);
+            for (ebi, teid, address) in bearers {
+                let mut bearer = Gtp2BearerContextIe::new();
+                bearer.set_ebi(*ebi);
+                bearer.set_fteid(1, &Gtp2FTeidIe::new_ipv4(4, *teid, address.octets()));
+                msg.add_bearer_context(0, &bearer);
+            }
         });
-        cause(&answer.await)
+        let answer = answer.await;
+        let contexts = answer.get_ies(Gtp2IeType::BearerContext as u8).into_iter();
+        let outcome = contexts.map(|ie| {
+            let bearer = Gtp2BearerContextIe::decode(&ie.value).unwrap();
+            let cause = bearer.cause().unwrap().expect("a cause for each bearer");
+            (bearer.ebi().unwrap(), cause.cause)
+        });
+        (cause(&answer), outcome.collect())
     }
 
     pub(super) async fn delete(&self, teid: u32) {

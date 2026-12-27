@@ -183,7 +183,7 @@ fn is_paging(pdu: &g::S1AP_PDU) -> Option<()> {
 }
 
 /// (E-RAB IDs, Security Key) of an INITIAL CONTEXT SETUP REQUEST.
-fn ics(pdu: &g::S1AP_PDU) -> Option<(Vec<u8>, Vec<u8>, bool)> {
+pub(crate) fn ics(pdu: &g::S1AP_PDU) -> Option<(Vec<u8>, Vec<u8>, bool)> {
     let g::S1AP_PDU::InitiatingMessage(g::InitiatingMessage {
         value: g::InitiatingMessageValue::Id_InitialContextSetup(req),
         ..
@@ -212,7 +212,7 @@ fn ics(pdu: &g::S1AP_PDU) -> Option<(Vec<u8>, Vec<u8>, bool)> {
 }
 
 /// The NAS-PDU of the first E-RAB of an INITIAL CONTEXT SETUP REQUEST.
-fn ics_nas_pdu(pdu: &g::S1AP_PDU) -> Option<Vec<u8>> {
+pub(crate) fn ics_nas_pdu(pdu: &g::S1AP_PDU) -> Option<Vec<u8>> {
     let g::S1AP_PDU::InitiatingMessage(g::InitiatingMessage {
         value: g::InitiatingMessageValue::Id_InitialContextSetup(req),
         ..

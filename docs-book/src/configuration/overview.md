@@ -223,7 +223,8 @@ read. With `lenient` such peers are accepted, and a missing list is a WARN. A li
 keeps them when a file cannot be read any more. The check is made when a connection opens: an open one
 of a revoked peer goes on until it closes.
 
-The SEPP has its own setting for N32, [`--n32-crl`](sepp.md).
+The SEPP has its own settings for N32, [`--n32-crl` and `--n32-crl-host`](sepp.md). With the second it
+fetches the lists itself.
 
 ### Durable state snapshots
 
