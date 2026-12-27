@@ -428,7 +428,7 @@ fn lists_overlap(x: &Option<Vec<serde_json::Value>>, y: &Option<Vec<serde_json::
 #[serde(rename_all = "camelCase")]
 pub struct EasDiscoveryReq {
     /// Identifier of the entity requesting discovery (mandatory).
-    pub requestor_id: String,
+    pub requestor_id: RequestorId,
     /// Target UE identifier (GPSI/SUPI, optional).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ue_id: Option<String>,
@@ -448,6 +448,54 @@ pub struct EasDiscoveryReq {
     /// (d443b-eas-lifecycle); otherwise accepted and ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eas_int_trig_sup: Option<bool>,
+}
+
+/// TS 24.558 `RequestorId` (Table 6.3.5.2.13-1): who asks, an object with exactly one of
+/// `eesId`, `easId` and `eecId`. The plain string that nextgsim sends is taken too, and does
+/// not say which of them it is.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", try_from = "serde_json::Value")]
+pub enum RequestorId {
+    EesId(String),
+    EasId(String),
+    EecId(String),
+    #[serde(untagged)]
+    Plain(String),
+}
+
+impl RequestorId {
+    /// The identifier, whoever's it is.
+    pub fn id(&self) -> &str {
+        let (Self::EesId(id) | Self::EasId(id) | Self::EecId(id) | Self::Plain(id)) = self;
+        id
+    }
+}
+
+impl TryFrom<serde_json::Value> for RequestorId {
+    type Error = &'static str;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        type Kind = fn(String) -> RequestorId;
+        let kinds: [(&str, Kind); 3] = [
+            ("eesId", Self::EesId),
+            ("easId", Self::EasId),
+            ("eecId", Self::EecId),
+        ];
+        let mut given = match value {
+            serde_json::Value::String(id) => vec![(id.into(), Self::Plain as Kind)],
+            serde_json::Value::Object(mut members) => kinds
+                .into_iter()
+                .filter_map(|(name, kind)| Some((members.remove(name)?, kind)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        match (given.pop(), given.is_empty()) {
+            (Some((serde_json::Value::String(id), kind)), true) if !id.trim().is_empty() => {
+                Ok(kind(id))
+            }
+            _ => Err("not exactly one of eesId, easId and eecId with an identifier"),
+        }
+    }
 }
 
 /// TS 24.558 `EasDiscoveryFilter` (§6.2.2.2).
@@ -1741,6 +1789,48 @@ mod tests {
         }
     }
 
+    /// TS 24.558 Table 6.3.5.2.13-1: exactly one of the three.
+    #[test]
+    fn a_requestor_id_names_one_requestor_3727() {
+        use serde_json::json;
+        let read = serde_json::from_value::<RequestorId>;
+        for (wire, want) in [
+            (
+                json!({"eesId": "s-ees"}),
+                RequestorId::EesId("s-ees".into()),
+            ),
+            (
+                json!({"easId": "s-eas"}),
+                RequestorId::EasId("s-eas".into()),
+            ),
+            (
+                json!({"eecId": "eec-1"}),
+                RequestorId::EecId("eec-1".into()),
+            ),
+            (json!("eec-1"), RequestorId::Plain("eec-1".into())),
+        ] {
+            let requestor = read(wire.clone()).unwrap();
+            assert_eq!(requestor, want);
+            assert!(wire.to_string().contains(requestor.id()));
+            assert_eq!(serde_json::to_value(requestor).unwrap(), wire);
+        }
+        // A member that this release does not know is ignored.
+        assert!(read(json!({"eecId": "eec-1", "new": 1})).is_ok());
+        for wrong in [
+            json!({}),
+            json!({"eecId": "eec-1", "easId": "s-eas"}),
+            json!({"eecId": "eec-1", "eesId": 1}),
+            json!({"eecId": 1}),
+            json!({"eecId": " "}),
+            json!({"id": "eec-1"}),
+            json!(["eec-1"]),
+            json!(""),
+            json!(null),
+        ] {
+            assert!(read(wrong.clone()).is_err(), "{wrong}");
+        }
+    }
+
     /// eesd-05: a `EasDiscoveryReq` deserializes and the filter matches by
     /// easId / stdEasType / acIds.
     #[test]
@@ -1748,7 +1838,7 @@ mod tests {
         let body =
             r#"{"requestorId":"eec-1","easDiscoveryFilter":{"easChars":{"stdEasType":"V2X"}}}"#;
         let req: EasDiscoveryReq = serde_json::from_str(body).unwrap();
-        assert_eq!(req.requestor_id, "eec-1");
+        assert_eq!(req.requestor_id.id(), "eec-1");
         let filter = req.eas_discovery_filter.unwrap();
         assert!(filter.matches(&profile("eas1", "V2X")));
         assert!(!filter.matches(&profile("eas1", "AR")));
