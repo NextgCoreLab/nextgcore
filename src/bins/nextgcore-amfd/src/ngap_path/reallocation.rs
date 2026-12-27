@@ -110,7 +110,8 @@ async fn ask(question: &Question, placed: &mut Placed) -> std::result::Result<()
     let udm = udm_or_selected(udm.clone(), NudmSdm, supi).await;
     let subscription: Subscription = crate::sbi_path::call_udm_sdm_get_nssai(&udm, supi)
         .await
-        .map_err(|e| e.to_string())?;
+        // The error can name the SUPI.
+        .map_err(|_| "the UDM does not give the subscribed slices")?;
     let requested = &ue.requested_nssai;
     let here =
         crate::slice_selection::select(requested, &subscription.slices, supported, *add_subscribed);
