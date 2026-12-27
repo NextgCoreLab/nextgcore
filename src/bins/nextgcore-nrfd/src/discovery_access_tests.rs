@@ -444,3 +444,47 @@ async fn a_cut_result_says_so_and_can_be_read_in_full() {
     assert_eq!(odd.status, 404);
     gone(&all.iter().map(String::as_str).collect::<Vec<_>>());
 }
+
+/// #3619: `nsi-list` is a list with commas, and a value without an ID is refused.
+#[tokio::test]
+async fn a_discovery_with_nsi_list_finds_the_nfs_of_these_instances() {
+    let [one, two, any] = [
+        "36190000-0000-4000-8000-000000000001",
+        "36190000-0000-4000-8000-000000000002",
+        "36190000-0000-4000-8000-000000000003",
+    ];
+    let service = json!({"serviceInstanceId": "s", "serviceName": "naf-3619"});
+    let with = |mut extra: Value| {
+        extra["nfServices"] = json!([service]);
+        extra
+    };
+    stored(one, "AF", with(json!({"nsiList": ["nsi-1"]})));
+    stored(two, "AF", with(json!({"nsiList": ["nsi-2", "nsi-3"]})));
+    stored(any, "AF", with(json!({})));
+    let params = |nsis: Option<&str>| {
+        let mut params = vec![
+            ("target-nf-type", "AF".to_string()),
+            ("requester-nf-type", "PCF".to_string()),
+            ("service-names", "naf-3619".to_string()),
+        ];
+        params.extend(nsis.map(|nsis| ("nsi-list", nsis.to_string())));
+        params
+    };
+    for (nsis, expected) in [
+        (None, vec![one, two, any]),
+        (Some("nsi-1"), vec![one, any]),
+        (Some("nsi-1,nsi-3"), vec![one, two, any]),
+        (Some("nsi-9"), vec![any]),
+    ] {
+        let result = search(None, &params(nsis)).await;
+        assert_eq!(ids(&result), expected, "{nsis:?}");
+    }
+    for invalid in ["", ",", "nsi-1,", ",nsi-1"] {
+        let request = get("/nnrf-disc/v1/nf-instances", None, &params(Some(invalid)));
+        let response = handle_nf_discover(&request).await;
+        assert_eq!(response.status, 400, "{invalid:?}");
+        let problem: Value = response.json_body().expect("ProblemDetails");
+        assert_eq!(problem["cause"], "INVALID_QUERY_PARAM");
+    }
+    gone(&[one, two, any]);
+}
