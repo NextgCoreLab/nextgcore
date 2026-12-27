@@ -780,8 +780,8 @@ impl SbiClient {
         self
     }
 
-    /// The producer is in another PLMN: the tokens of [`Self::with_oauth2`] are requested
-    /// for these PLMNs. `None` is a producer of the own PLMN.
+    /// The tokens of [`Self::with_oauth2`] are requested for these PLMNs. `None`: this NF
+    /// has one PLMN, and the producer is in it.
     pub fn with_token_plmns(mut self, plmns: Option<TokenPlmns>) -> Self {
         self.token_plmns = plmns;
         self

@@ -330,12 +330,48 @@ async fn an_answer_that_is_too_late_changes_nothing_2733() {
     let ended = Cleanup::SdmUnsubscribe {
         supi: supi(1),
         subscription_id: "new".to_string(),
-        udm: None,
+        // #3532: the UDM that made it.
+        udm: Some(("127.0.0.1".to_string(), rig.udm.config().addr.port())),
     };
     assert_eq!(crate::reconcile::parked_for_test(), [ended]);
     let b = session(&renewed);
     assert_eq!(b.sdm_subscription_id.as_deref(), Some("other"));
     assert_eq!(b.sdm_subscription_expiry, before);
     crate::reconcile::clear_for_test();
+    rig.end().await;
+}
+
+/// The UDM that has the subscription cannot be reached: another one of the group renews it,
+/// or, when it does not know the subscription, makes a new one (#3532).
+#[tokio::test]
+async fn another_udm_renews_when_the_first_is_not_reachable_3532() {
+    let held = PROCESS_STATE_TEST_LOCK.lock().await;
+    let ambient = AmbientRestore::new(&held);
+    let unknown = |what: &str| (what == patch(2)).then(|| SbiResponse::with_status(404));
+    let rig = rig(&ambient, Box::new(unknown)).await;
+    let (gone, at) = sbi_server_on_free_port(|_| async { SbiResponse::with_status(500) }).await;
+    gone.stop().await.expect("stop");
+    let of = [add(1, 100), add(2, 100)];
+    {
+        let smf = smf_self();
+        let smf = smf.read().unwrap();
+        let mut all = smf.policy_bindings.write().unwrap();
+        for b in all.values_mut() {
+            b.sdm_subscription_udm = Some(("127.0.0.1".to_string(), at.port()));
+        }
+    }
+    assert_eq!(renew_due(now()).await, 2);
+    let mut sent = lines(&rig.sent());
+    sent.retain(|what| !what.starts_with("GET"));
+    sent.sort();
+    assert_eq!(sent, [patch(1), patch(2), post(2)]);
+    let ids = of.each_ref().map(|of| session(of).sdm_subscription_id);
+    assert_eq!(ids, [Some("old".to_string()), Some("new".to_string())]);
+    for of in &of {
+        assert!(is_in(session(of).sdm_subscription_expiry.unwrap().at, 3600));
+    }
+    let made_at = session(&of[1]).sdm_subscription_udm;
+    let port = rig.udm.config().addr.port();
+    assert_eq!(made_at, Some(("127.0.0.1".to_string(), port)));
     rig.end().await;
 }

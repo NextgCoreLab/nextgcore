@@ -6434,8 +6434,11 @@ fn enforce_client_authentication(
 /// resolved a specific producer instance, `aud` becomes that instance-ID array
 /// and the optional producer claims (`producerPlmnId`, `producerSnssaiList`,
 /// `producerNfSetId`) are populated from its profile; otherwise `aud` is the
-/// bare target NF type string. `consumerPlmnId` is taken from the consumer
-/// profile when present.
+/// bare target NF type string.
+///
+/// `consumerPlmnId` and `consumerSnpnId` are the networks that the request names, which
+/// `verify_token_consumer` has found in the consumer's profile. For a request that names
+/// none, the first PLMN of the profile, or its first SNPN if it has no PLMN.
 #[allow(clippy::too_many_arguments)]
 fn build_access_token_claims(
     iss: &str,
@@ -6443,6 +6446,7 @@ fn build_access_token_claims(
     target_nf_type: &str,
     target_instance: Option<&NfProfile>,
     consumer: &NfProfile,
+    named: &access::Claims,
     scope: &str,
     iat: u64,
     exp: u64,
@@ -6461,8 +6465,20 @@ fn build_access_token_claims(
     });
     let obj = claims.as_object_mut().expect("claims is an object");
 
-    if let Some(plmn) = consumer.plmns().into_iter().next() {
-        obj.insert("consumerPlmnId".to_string(), plmn);
+    let (mut plmn, mut snpn) = (named.plmns.first().cloned(), named.snpns.first().cloned());
+    if plmn.is_none() && snpn.is_none() {
+        plmn = consumer.plmns().into_iter().next();
+        if plmn.is_none() {
+            snpn = consumer.snpns().into_iter().next();
+        }
+    }
+    if let Some(plmn) = plmn {
+        obj.insert("consumerPlmnId".to_string(), plmn_id(&plmn));
+    }
+    if let Some(snpn) = snpn {
+        let mut id = plmn_id(&snpn);
+        id["nid"] = snpn["nid"].clone();
+        obj.insert("consumerSnpnId".to_string(), id);
     }
     if let Some(p) = target_instance {
         if let Some(plmn) = p.plmns().into_iter().next() {
@@ -7171,14 +7187,11 @@ fn grant_access_token(
         &target_nf_type,
         target_instance.as_ref(),
         &consumer,
+        &req.claims,
         &scope,
         now,
         now + expires_in,
     );
-    // The PLMN that the consumer asks for is one of its own: `verify_token_consumer`.
-    if let Some(plmn) = req.claims.plmns.first() {
-        claims_json["consumerPlmnId"] = plmn_id(plmn);
-    }
     if let Some(plmn) = target.plmn(&consumer, own_plmns) {
         claims_json["producerPlmnId"] = plmn;
     }
@@ -13489,6 +13502,7 @@ mod tests {
             "UDM",
             Some(&producer),
             &consumer,
+            &Default::default(),
             "nudm-sdm",
             100,
             3700,
@@ -13525,6 +13539,7 @@ mod tests {
             "UDM",
             Some(&bogus),
             &consumer,
+            &Default::default(),
             "nudm-sdm",
             100,
             3700,
@@ -13537,7 +13552,15 @@ mod tests {
 
         // Type-scoped (no instance): aud is the bare NF type string.
         let claims2 = build_access_token_claims(
-            "nrf-iss", "c-1", "UDM", None, &consumer, "nudm-sdm", 100, 3700,
+            "nrf-iss",
+            "c-1",
+            "UDM",
+            None,
+            &consumer,
+            &Default::default(),
+            "nudm-sdm",
+            100,
+            3700,
         );
         assert_eq!(claims2["aud"], json!("UDM"));
         assert!(claims2.get("producerSnssaiList").is_none());

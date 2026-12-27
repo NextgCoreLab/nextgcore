@@ -519,6 +519,44 @@ async fn a_client_certificate_decides_whose_token_is_used() {
     net.assert_refused(&response, before, "a certificate of no NF");
 }
 
+/// #3286: a consumer of several PLMNs says for which one it asks, and its token names that one.
+#[tokio::test]
+async fn the_token_is_for_the_plmn_that_the_consumer_names() {
+    let net = Net::dev(true).await;
+    let plain = || with_cca(request(AMF, "AMF"), &net.pki.cca(AMF));
+    let named = || plain().with_header(discovery_header::REQUESTER_PLMN_LIST, OWN_PLMN);
+    let of_plmn = Net::bearer(&net.send("", named()).await);
+    let of_none = Net::bearer(&net.send("", plain()).await);
+    assert_ne!(of_plmn, of_none);
+    assert_eq!(Net::bearer(&net.send("", named()).await), of_plmn);
+    assert_eq!(net.seen.tokens.lock().unwrap().len(), 2);
+    let plmn = nextgcore_sbi::uri_encode::encode_form_value(r#"{"mcc":"999","mnc":"70"}"#);
+    assert!(net.token_body(0).contains(&format!("requesterPlmn={plmn}")));
+    assert!(!net.token_body(0).contains("targetPlmn"));
+    assert!(!net.token_body(1).contains("Plmn"));
+}
+
+/// A list of several does not say for which one, and the PLMN behind a SEPP is not one here.
+#[test]
+fn only_one_plmn_of_this_network_is_named_for_the_token() {
+    let of =
+        |list: &str| request(AMF, "AMF").with_header(discovery_header::REQUESTER_PLMN_LIST, list);
+    let one = crate::consumer_identity::named_plmn(&of(OWN_PLMN)).expect("one PLMN");
+    assert_eq!(serde_json::json!([one]).to_string(), OWN_PLMN);
+    let both = r#"[{"mcc":"999","mnc":"70"},{"mcc":"999","mnc":"71"}]"#;
+    for list in [both, "[]", "999-70", r#"[{"mcc":"9"}]"#] {
+        assert_eq!(
+            crate::consumer_identity::named_plmn(&of(list)),
+            None,
+            "{list}"
+        );
+    }
+    let mut behind = of(PARTNER_PLMN);
+    behind.peer_cert_present = true;
+    behind.peer_cert_nf_types = vec!["SEPP".to_string()];
+    assert_eq!(crate::consumer_identity::named_plmn(&behind), None);
+}
+
 /// A certificate with several NF types: the claimed one must be among them, and
 /// the token is cached for the claimed one.
 #[tokio::test]

@@ -1065,8 +1065,13 @@ async fn an_error_quotes_nothing_of_the_answer() {
     let secret = "7f".repeat(31);
     let answer = with(succeeds(7), json!({ "kSeaf": secret }));
     let ausf = Ausf::of(&rig, vec![answer]).await;
-    let refused =
-        crate::sbi_path::call_ausf_eap_session(("127.0.0.1", ausf.port), "ctx-1", None).await;
+    let refused = crate::sbi_path::call_ausf_eap_session(
+        ("127.0.0.1", ausf.port),
+        &PlmnId::new("001", "01"),
+        "ctx-1",
+        None,
+    )
+    .await;
     let error = refused.err().expect("no valid KSEAF").to_string();
     assert!(!error.contains("7f7f"), "{error}");
 }
