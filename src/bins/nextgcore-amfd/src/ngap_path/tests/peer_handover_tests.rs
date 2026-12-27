@@ -358,6 +358,8 @@ impl Asked {
         let body = json_of(&answer);
         assert_eq!(body["error"]["cause"], "HANDOVER_FAILURE", "{what}: {body}");
         assert_eq!(body["ngapCause"]["group"], 0, "{what}: {body}");
+        assert_eq!(body.get("targetToSourceFailureData"), None, "{what}");
+        assert!(answer.http.parts.is_empty(), "{what}");
         body["ngapCause"]["value"].as_u64().expect("a cause")
     }
 }
@@ -949,12 +951,25 @@ async fn a_refusal_of_the_gnb_is_passed_on_2839() {
     let failure = crate::gnb_pdus::handover_failure(&crate::ngap_types::HandoverFailure {
         amf_ue_ngap_id: id,
         cause: crate::ngap_types::Cause::RadioNetwork(cause),
+        failure_container: Some(vec![0xC1, 0, 0xFE]),
         criticality_diagnostics: None,
     });
     let handled = rig.server.handle_handover_failure(TARGET, &failure).await;
     handled.expect("handled");
     rig.turn().await;
-    assert_eq!(asked.refusal("the gNB").await, cause as u64);
+    let answer = asked.answer().await;
+    let body = json_of(&answer);
+    assert_eq!(body["ngapCause"]["value"], cause as u64);
+    // TS 29.518 Table 6.1.6.2.43-1: what the gNB has for the other one goes along (#2692).
+    let given = &body["targetToSourceFailureData"];
+    assert_eq!(given["ngapIeType"], "TAR_TO_SRC_FAIL_CONTAINER");
+    let parts = &answer.http.parts;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(
+        given["ngapData"]["contentId"].as_str(),
+        parts[0].content_id.as_deref()
+    );
+    assert_eq!(parts[0].data[..], [0xC1, 0, 0xFE]);
     let told = ("keep-1".to_string(), "HO_FAILURE".to_string());
     assert_eq!(rig.steps("CANCELLED"), [told]);
     rig.is_gone(id, "refused");

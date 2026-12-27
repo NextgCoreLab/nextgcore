@@ -49,6 +49,23 @@ pub(crate) struct Prepared {
     pub(crate) failed: Vec<(u8, Vec<u8>)>,
 }
 
+/// Why the target does not take the UE.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) cause: Cause,
+    /// The Target to Source Failure Transparent Container, when the target gNB gave one.
+    pub(crate) container: Option<Vec<u8>>,
+}
+
+impl From<Cause> for Refusal {
+    fn from(cause: Cause) -> Self {
+        Self {
+            cause,
+            container: None,
+        }
+    }
+}
+
 /// What became of a request about a UE that is on its way here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForArrival {
@@ -61,7 +78,7 @@ pub(crate) enum ForArrival {
 
 /// What the NGAP task is asked for.
 pub(crate) enum Asked {
-    Prepare(Box<Arrival>, oneshot::Sender<Result<Prepared, Cause>>),
+    Prepare(Box<Arrival>, oneshot::Sender<Result<Prepared, Refusal>>),
     Release {
         ue_context_id: String,
         source_amf: Option<String>,
@@ -143,7 +160,7 @@ pub(crate) async fn create_ue_context_in(
     ask(Asked::Prepare(Box::new(arrival), answer));
     match tokio::time::timeout(PREPARATION_WAIT + ANSWER_MARGIN, answered).await {
         Ok(Ok(Ok(prepared))) => created(ue_context_id, &supi, prepared),
-        Ok(Ok(Err(cause))) => handover_failure("The handover cannot be prepared", cause),
+        Ok(Ok(Err(refusal))) => handover_failure("The handover cannot be prepared", refusal),
         // The channel is closed now: the NGAP task gives a preparation up when it finds that.
         Ok(Err(_)) | Err(_) => handover_failure(
             "The handover was not prepared in time",
@@ -422,15 +439,27 @@ fn refused(status: u16, title: &str, why: &str) -> SbiResponse {
     ue_context_create_error(send_error(status, title, why, Some("HANDOVER_FAILURE")))
 }
 
-/// 403 HANDOVER_FAILURE with the cause for the source gNB.
-fn handover_failure(why: &str, cause: Cause) -> SbiResponse {
+/// 403 HANDOVER_FAILURE with the cause and the container for the source gNB.
+fn handover_failure(why: &str, refusal: impl Into<Refusal>) -> SbiResponse {
+    const CONTAINER: &str = "targetToSourceFailure";
+    let Refusal { cause, container } = refusal.into();
     let mut response = refused(403, "Forbidden", why);
     let error = response.http.content.as_deref();
     if let Some(Ok(mut error)) = error.map(serde_json::from_str::<Value>) {
         error["ngapCause"] = cause_json(cause);
+        if container.is_some() {
+            error["targetToSourceFailureData"] = json!({
+                "ngapIeType": "TAR_TO_SRC_FAIL_CONTAINER",
+                "ngapData": { "contentId": CONTAINER },
+            });
+        }
         response.http.content = Some(error.to_string());
     }
-    response
+    let Some(container) = container else {
+        return response;
+    };
+    let kind = nextgcore_sbi::constants::content_type::APPLICATION_NGAP;
+    response.with_part(SbiPart::with_content(CONTAINER, kind, container.into()))
 }
 
 /// `NgApCause` (TS 29.571): the group in the order of the CHOICE, and the value in it.
