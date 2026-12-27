@@ -2,6 +2,10 @@
 //! #3567): paced, so that "high processing/signalling load due to resynchronization traffic"
 //! is avoided, and without an end while the UDM cannot answer.
 //!
+//! The UEs of a network can have several UDMs, one for each group. So a UDM that does not
+//! answer has a pause of its own: its UEs wait, and those of the others go on. A UE that more
+//! than one UDM serves goes to one that answers.
+//!
 //! The run knows keys only. What is sent for a key is up to the NF, which looks at the UE
 //! again directly before.
 
@@ -77,6 +81,8 @@ pub enum Outcome {
     Outdated,
     /// No answer, or the UDM cannot serve anybody now. With the time that it asks to wait.
     Busy(Option<Duration>),
+    /// No UDM is found for this UE. That is no reason for the others to wait.
+    NoUdm,
     /// The UDM refuses this UE.
     Refused,
     /// Another failure. It is about this UE only when others are served meanwhile.
@@ -126,26 +132,98 @@ pub struct Counts {
     pub given_up: u64,
 }
 
-/// The tries of a UE so far, and [`State::served`] at the last one.
-#[derive(Clone, Copy, Default)]
+/// Where a UE can be restored.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Place {
+    /// The UDM with this NF instance ID.
+    Nf(String),
+    /// The one of the configuration.
+    Configured,
+    /// The SCP, which finds the UDM. It does not say which one did not answer, so all the
+    /// UDMs behind it count as one.
+    Scp,
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nf(id) => write!(f, "UDM {id}"),
+            Self::Configured => write!(f, "UDM"),
+            Self::Scp => write!(f, "UDM behind the SCP"),
+        }
+    }
+}
+
+/// What an NF does for the UE of a key.
+pub trait Restore<K>: Send + Sync + 'static {
+    /// The places that serve the UE as the NF knows them now, the one to take first at the
+    /// front. This is asked often, also for UEs that have to wait.
+    fn places(&self, key: &K) -> impl Future<Output = Vec<Place>> + Send;
+
+    /// Give `at` the data of the UE.
+    fn send(&self, key: K, at: Place) -> impl Future<Output = Outcome> + Send;
+}
+
+/// What is known of a UE that is not restored yet.
+#[derive(Clone, Default)]
 struct Tries {
     count: u8,
-    served: u64,
+    /// Where the last answer was from, and [`State::served`] of it then.
+    answered: Option<(Place, u64)>,
     /// It waits because of a failure that is not the UDM's for all.
     failed: bool,
-    /// The last request had no answer, or one that is about the UDM.
+    /// The last request had no answer: others go first.
     unanswered: bool,
+    /// These places know no UDM for it.
+    no_udm: Option<Vec<Place>>,
+}
+
+/// The UEs that the same places serve, in the order of their turn.
+struct Lane<K> {
+    /// Sorted. Empty: those that no known UDM serves.
+    places: Vec<Place>,
+    new: VecDeque<K>,
+    unanswered: VecDeque<K>,
+}
+
+/// Nobody is sent to a place before `until`. Then one UE shows whether it answers again, each
+/// time another one. The place `None` is that of the UEs without a UDM.
+struct Pause {
+    until: Instant,
+    length: Duration,
+    /// The one UE is under way.
+    probing: bool,
+    /// The log has a warning of it.
+    told: bool,
+}
+
+/// Whether a UE of a lane can be sent.
+enum Way {
+    Open,
+    /// As the one that shows whether this place answers again.
+    Probe(Option<Place>),
+    /// Not before this time, or before the one that is under way has its answer.
+    Closed(Option<Instant>),
+}
+
+enum Next<K> {
+    /// The key, the places of its lane, and what it is the probe of.
+    Send(K, Vec<Place>, Option<Option<Place>>),
+    Wait(Option<Instant>),
 }
 
 struct State<K> {
-    /// Those whose turn comes, in this order.
-    queue: VecDeque<K>,
+    /// Those whose places are not known, or may have changed.
+    unsorted: VecDeque<K>,
+    /// The lanes, the one whose turn is next at the front.
+    lanes: VecDeque<Lane<K>>,
+    pauses: HashMap<Option<Place>, Pause>,
     /// Those that were refused, for the next round.
     refused: Vec<K>,
     /// All of them. One that is not here is not wanted any more.
     open: HashMap<K, Tries>,
-    /// How many answers about their UE the UDM has given.
-    served: u64,
+    /// How many answers about their UE each place has given.
+    served: HashMap<Place, u64>,
     /// How many UEs wait after an [`Outcome::Failed`].
     failing: usize,
     /// Those that are sent now, and those of them that were added again meanwhile.
@@ -155,12 +233,7 @@ struct State<K> {
     /// When all has to be done.
     until: Option<Instant>,
     late_told: bool,
-    /// Nobody is started before; and how long the last pause was.
-    paused_until: Option<Instant>,
-    pause: Duration,
-    /// The log has a warning of this pause, and when the last one was written: one a minute at
-    /// most, as each UE of a UDM that is down can make a short pause.
-    pause_told: bool,
+    /// When the last warning of a pause was written: one a minute at most.
     pause_told_at: Option<Instant>,
     counts: Counts,
 }
@@ -168,47 +241,234 @@ struct State<K> {
 impl<K> Default for State<K> {
     fn default() -> Self {
         Self {
-            queue: VecDeque::new(),
+            unsorted: VecDeque::new(),
+            lanes: VecDeque::new(),
+            pauses: HashMap::new(),
             refused: Vec::new(),
             open: HashMap::new(),
-            served: 0,
+            served: HashMap::new(),
             failing: 0,
             sent: HashSet::new(),
             again: HashSet::new(),
             running: false,
             until: None,
             late_told: false,
-            paused_until: None,
-            pause: Duration::ZERO,
-            pause_told: false,
             pause_told_at: None,
             counts: Counts::default(),
         }
     }
 }
 
-impl<K: Eq + Hash> State<K> {
-    /// Nobody is sent for `wait`, or for twice the last pause.
-    fn pause(&mut self, wait: Option<Duration>) {
+impl<K: Clone + Eq + Hash> State<K> {
+    /// Nobody is sent to `place` for `wait`, or for twice its last pause.
+    fn pause(&mut self, place: Option<Place>, wait: Option<Duration>) {
         let now = Instant::now();
-        // Several requests that were under way together make one pause.
-        if self.paused_until.is_some_and(|until| until > now) {
+        let before = self.pauses.get(&place);
+        let length = before.map_or(FIRST_PAUSE, |p| (p.length * 2).min(LONGEST_PAUSE));
+        let mut told = before.is_some_and(|p| p.told);
+        let told_lately = |at: Instant| now - at < LONGEST_PAUSE;
+        if !told && !self.pause_told_at.is_some_and(told_lately) {
+            told = true;
+            self.pause_told_at = Some(now);
+            let waiting = self.open.len();
+            match &place {
+                Some(place) => log::warn!(
+                    "The {place} cannot take the restored data of the UEs now. {waiting} UEs are \
+                     not restored yet"
+                ),
+                None => log::warn!(
+                    "No UDM is known for some UEs whose data is to be restored: they wait. \
+                     {waiting} UEs are not restored yet"
+                ),
+            }
+        }
+        let wait = wait.map_or(length, |wait| wait.clamp(FIRST_PAUSE, 60 * LONGEST_PAUSE));
+        let pause = Pause {
+            until: now + wait,
+            length,
+            probing: false,
+            told,
+        };
+        self.pauses.insert(place, pause);
+    }
+
+    /// `place` answers again, or there is a UDM for one that had none.
+    fn end_pause(&mut self, place: &Option<Place>) {
+        let told = self.pauses.remove(place).is_some_and(|pause| pause.told);
+        if place.is_none() {
+            // The others may have one too.
+            for key in self.take_lanes(|lane| lane.places.is_empty()) {
+                if let Some(tries) = self.open.get_mut(&key) {
+                    tries.no_udm = None;
+                }
+                self.unsorted.push_back(key);
+            }
+        }
+        if told && !self.pauses.values().any(|pause| pause.told) {
+            log::info!("The UDM answers again: {} UEs are left", self.open.len());
+        }
+    }
+
+    /// The UEs of the lanes that are `wanted`, which are gone then.
+    fn take_lanes(&mut self, wanted: impl Fn(&Lane<K>) -> bool) -> Vec<K> {
+        let (taken, kept) = std::mem::take(&mut self.lanes)
+            .into_iter()
+            .partition::<Vec<_>, _>(wanted);
+        self.lanes = kept.into();
+        let keys = taken.into_iter();
+        keys.flat_map(|lane| lane.new.into_iter().chain(lane.unanswered))
+            .collect()
+    }
+
+    fn way_to(&self, places: &[Place]) -> Way {
+        let nowhere = places.is_empty().then_some(None);
+        let places = places.iter().cloned().map(Some).chain(nowhere);
+        let now = Instant::now();
+        let (mut probe, mut until) = (None, None::<Instant>);
+        for place in places {
+            match self.pauses.get(&place) {
+                None => return Way::Open,
+                Some(pause) if pause.probing => {}
+                Some(pause) if pause.until <= now => probe = probe.or(Some(place)),
+                Some(pause) => until = Some(until.map_or(pause.until, |u| u.min(pause.until))),
+            }
+        }
+        probe.map_or(Way::Closed(until), Way::Probe)
+    }
+
+    /// Put a UE that these places serve into its lane.
+    fn sort(&mut self, key: K, mut places: Vec<Place>) {
+        if self.sent.contains(&key) {
             return;
         }
-        let told_lately = |at: Instant| now - at < LONGEST_PAUSE;
-        if !self.pause_told && !self.pause_told_at.is_some_and(told_lately) {
-            self.pause_told = true;
-            self.pause_told_at = Some(now);
-            log::warn!(
-                "The UDM cannot take the restored data of the UEs now: {} wait",
-                self.open.len()
-            );
+        let Some(tries) = self.open.get_mut(&key) else {
+            return;
+        };
+        places.sort();
+        places.dedup();
+        if tries.no_udm.as_ref() == Some(&places) {
+            places.clear();
+        } else {
+            tries.no_udm = None;
         }
-        self.pause = (self.pause * 2).clamp(FIRST_PAUSE, LONGEST_PAUSE);
-        let wait = wait.map_or(self.pause, |wait| {
-            wait.clamp(FIRST_PAUSE, 60 * LONGEST_PAUSE)
-        });
-        self.paused_until = Some(now + wait);
+        let unanswered = tries.unanswered;
+        if places.is_empty() && !self.pauses.contains_key(&None) {
+            self.pause(None, None);
+        }
+        let at = match self.lanes.iter().position(|lane| lane.places == places) {
+            Some(at) => at,
+            None => {
+                self.lanes.push_back(Lane {
+                    places,
+                    new: VecDeque::new(),
+                    unanswered: VecDeque::new(),
+                });
+                self.lanes.len() - 1
+            }
+        };
+        match unanswered {
+            true => self.lanes[at].unanswered.push_back(key),
+            false => self.lanes[at].new.push_back(key),
+        }
+    }
+
+    /// The next UE to send. Without a `free` slot only one that shows whether a place answers
+    /// again: it can take long, and the UEs of the other places do not wait for that.
+    fn next(&mut self, free: bool) -> Next<K> {
+        let mut earliest = None::<Instant>;
+        for at in 0..self.lanes.len() {
+            let probe = match self.way_to(&self.lanes[at].places) {
+                Way::Open if free => None,
+                Way::Open => continue,
+                Way::Probe(place) => Some(place),
+                Way::Closed(until) => {
+                    earliest = earliest.into_iter().chain(until).min();
+                    continue;
+                }
+            };
+            let lane = &mut self.lanes[at];
+            while let Some(key) = lane.new.pop_front().or_else(|| lane.unanswered.pop_front()) {
+                if !self.open.contains_key(&key) || !self.sent.insert(key.clone()) {
+                    continue;
+                }
+                let places = lane.places.clone();
+                if let Some(pause) = probe.as_ref().and_then(|p| self.pauses.get_mut(p)) {
+                    pause.probing = true;
+                }
+                // The other lanes have their turn first.
+                if let Some(lane) = self.lanes.remove(at) {
+                    self.lanes.push_back(lane);
+                }
+                return Next::Send(key, places, probe);
+            }
+        }
+        self.lanes
+            .retain(|lane| !(lane.new.is_empty() && lane.unanswered.is_empty()));
+        Next::Wait(earliest)
+    }
+
+    /// The UE goes back to those that wait. It was not sent, or had no answer.
+    fn put_back(&mut self, key: K) {
+        self.sent.remove(&key);
+        self.again.remove(&key);
+        if self.open.contains_key(&key) {
+            self.unsorted.push_back(key);
+        }
+    }
+
+    /// Where the UE of [`Next::Send`] goes, now that its `places` are found again; `None` when
+    /// it has to wait.
+    fn admit(
+        &mut self,
+        key: &K,
+        lane: &[Place],
+        probe: Option<&Option<Place>>,
+        places: Vec<Place>,
+    ) -> Option<Place> {
+        let mut sorted = places.clone();
+        sorted.sort();
+        sorted.dedup();
+        let is_open = |place: &Place| !self.pauses.contains_key(&Some(place.clone()));
+        match probe {
+            // The one of those without a UDM.
+            Some(None) => {
+                let tries = self.open.get(key);
+                let is_known = tries.is_some_and(|tries| tries.no_udm.as_ref() == Some(&sorted));
+                if !sorted.is_empty() && !is_known {
+                    self.end_pause(&None);
+                    self.put_back(key.clone());
+                    return None;
+                }
+                let place = places.iter().find(|place| is_open(place)).cloned();
+                if place.is_none() {
+                    self.pause(None, None);
+                    if let Some(tries) = self.open.get_mut(key) {
+                        tries.unanswered = true;
+                    }
+                    self.put_back(key.clone());
+                }
+                place
+            }
+            _ if sorted != lane => {
+                // Another UDM serves the UE, or one of them is gone. That can be so for the
+                // others as well.
+                if let Some(pause) = probe.and_then(|place| self.pauses.get_mut(place)) {
+                    pause.probing = false;
+                }
+                let others = self.take_lanes(|other| other.places == lane);
+                self.put_back(key.clone());
+                self.unsorted.extend(others);
+                None
+            }
+            Some(place) => place.clone(),
+            None => {
+                let place = places.iter().find(|place| is_open(place)).cloned();
+                if place.is_none() {
+                    self.put_back(key.clone());
+                }
+                place
+            }
+        }
     }
 
     /// The UE is not open any more.
@@ -225,22 +485,129 @@ impl<K: Eq + Hash> State<K> {
             log::info!("No UE waits for a failure of the UDM any more");
         }
     }
+
+    fn note(
+        &mut self,
+        key: K,
+        lane: Vec<Place>,
+        probe: Option<Option<Place>>,
+        at: Place,
+        outcome: Outcome,
+    ) {
+        let has_no_udm = probe == Some(None);
+        let place = Some(at.clone());
+        let is_probe = probe.as_ref() == Some(&place);
+        if let Outcome::Busy(wait) = outcome {
+            // Several requests that were under way together make one pause.
+            if is_probe || !self.pauses.contains_key(&place) {
+                self.pause(place, wait);
+            }
+            if has_no_udm {
+                self.pause(None, None);
+            }
+            if let Some(tries) = self.open.get_mut(&key) {
+                tries.unanswered = true;
+            }
+            if is_probe {
+                // Another UDM may serve the others by now.
+                let mut closed = Vec::new();
+                for lane in &self.lanes {
+                    let has_it = lane.places.contains(&at);
+                    if has_it && !matches!(self.way_to(&lane.places), Way::Open) {
+                        closed.push(lane.places.clone());
+                    }
+                }
+                let others = self.take_lanes(|lane| closed.contains(&lane.places));
+                self.unsorted.extend(others);
+            }
+            // Behind the others: the next one to show whether the place answers is one of them.
+            self.put_back(key);
+            return;
+        }
+        // An answer to a request from before the pause does not end it.
+        if is_probe {
+            self.end_pause(&place);
+        }
+        if outcome == Outcome::NoUdm {
+            if has_no_udm || !self.pauses.contains_key(&None) {
+                self.pause(None, None);
+            }
+            if let Some(tries) = self.open.get_mut(&key) {
+                tries.unanswered = true;
+                tries.no_udm.get_or_insert(lane);
+            }
+            self.put_back(key);
+            return;
+        }
+        if has_no_udm {
+            self.end_pause(&None);
+        }
+        self.sent.remove(&key);
+        let again = self.again.remove(&key);
+        let served = self.served.entry(at.clone()).or_default();
+        let Some(tries) = self.open.get_mut(&key) else {
+            return;
+        };
+        let failed = outcome == Outcome::Failed;
+        let before = std::mem::replace(&mut tries.failed, failed);
+        let others_were_served = match &tries.answered {
+            Some((place, before)) => *place == at && *served > *before,
+            None => false,
+        };
+        if outcome == Outcome::Refused || (failed && others_were_served) {
+            tries.count += 1;
+        }
+        tries.answered = Some((at, *served));
+        (tries.unanswered, tries.no_udm) = (false, None);
+        let last = tries.count >= TRIES;
+        if !failed {
+            *served += 1;
+        }
+        if failed && !before {
+            self.failing += 1;
+            if self.failing == 1 {
+                log::warn!(
+                    "The UDM fails for a UE: it waits, and is tried again until it is served"
+                );
+            }
+        } else if before && !failed {
+            self.failing -= 1;
+            self.failure_ended();
+        }
+        // Another loss, after this request was made.
+        if again {
+            self.unsorted.push_back(key);
+            return;
+        }
+        match outcome {
+            Outcome::Refused | Outcome::Failed if !last => {
+                self.refused.push(key);
+                return;
+            }
+            Outcome::Refused | Outcome::Failed => self.counts.given_up += 1,
+            Outcome::Outdated => self.counts.outdated += 1,
+            Outcome::Done | Outcome::Busy(_) | Outcome::NoUdm => self.counts.restored += 1,
+        }
+        self.close(&key);
+    }
 }
 
 /// One run at a time for an NF: more UEs are added to the one that is under way.
 pub struct Run<K> {
     pace: Pace,
     state: Mutex<State<K>>,
-    /// UEs were added.
-    added: tokio::sync::Notify,
+    /// There are UEs in [`State::unsorted`], or in a lane.
+    to_sort: tokio::sync::Notify,
+    to_send: tokio::sync::Notify,
 }
 
-impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
+impl<K: Clone + Eq + Hash + Send + Sync + 'static> Run<K> {
     pub fn new(pace: Pace) -> Arc<Self> {
         Arc::new(Self {
             pace,
             state: Mutex::default(),
-            added: tokio::sync::Notify::new(),
+            to_sort: tokio::sync::Notify::new(),
+            to_send: tokio::sync::Notify::new(),
         })
     }
 
@@ -265,45 +632,49 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
         let mut state = self.state();
         state.close(key);
         state.again.remove(key);
+        self.to_send.notify_one();
     }
 
-    /// Restore `keys` with `send`, all of them before `within` has passed if there is one. A
+    /// Restore `keys` with `work`, all of them before `within` has passed if there is one. A
     /// key that waits already is there once. A single UE does not wait for a random start.
     ///
-    /// A run that is under way goes on with the `send` that it was started with.
-    pub fn add<F, S>(
+    /// A run that is under way goes on with the `work` that it was started with.
+    pub fn add(
         self: &Arc<Self>,
         keys: impl IntoIterator<Item = K>,
         within: Option<Duration>,
-        send: S,
-    ) where
-        S: Fn(K) -> F + Send + Sync + 'static,
-        F: Future<Output = Outcome> + Send + 'static,
-    {
+        work: impl Restore<K>,
+    ) {
         let mut state = self.state();
+        let mut known = HashSet::new();
         for key in keys {
-            let known = state.open.contains_key(&key);
-            state.open.entry(key.clone()).or_default().count = 0;
-            if state.sent.contains(&key) {
-                state.again.insert(key);
-            } else if known {
-                if let Some(at) = state.refused.iter().position(|other| *other == key) {
-                    state.refused.swap_remove(at);
-                    state.queue.push_back(key);
-                }
-            } else if state.paused_until.is_some() {
-                // One is tried at a time now. Those without an answer can be many.
-                state.queue.push_front(key);
+            if let Some(tries) = state.open.get_mut(&key) {
+                tries.count = 0;
+                known.insert(key);
             } else {
-                state.queue.push_back(key);
+                state.open.insert(key.clone(), Tries::default());
+                if state.sent.contains(&key) {
+                    state.again.insert(key);
+                } else {
+                    state.unsorted.push_back(key);
+                }
             }
+        }
+        if !known.is_empty() {
+            let is_known = |key: &K| known.contains(key);
+            let refused = std::mem::take(&mut state.refused);
+            let (now, later) = refused.into_iter().partition::<Vec<_>, _>(is_known);
+            state.unsorted.extend(now);
+            state.refused = later;
+            let sent: Vec<K> = state.sent.intersection(&known).cloned().collect();
+            state.again.extend(sent);
         }
         if let Some(until) = within.map(|within| Instant::now() + within) {
             state.until = Some(state.until.map_or(until, |other| other.min(until)));
             state.late_told = false;
         }
         if state.running {
-            self.added.notify_one();
+            self.to_sort.notify_one();
             return;
         }
         if state.open.is_empty() {
@@ -321,63 +692,114 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
         let start = Instant::now() + within.mul_f64(random);
         tokio::spawn(async move {
             tokio::time::sleep_until(start).await;
-            run.work_off(Arc::new(send)).await;
+            let work = Arc::new(work);
+            tokio::select! {
+                () = run.sort_out(&*work) => {}
+                () = run.work_off(&work) => {}
+            }
         });
     }
 
-    async fn work_off<F, S>(self: Arc<Self>, send: Arc<S>)
-    where
-        S: Fn(K) -> F + Send + Sync + 'static,
-        F: Future<Output = Outcome> + Send + 'static,
-    {
-        let mut requests = tokio::task::JoinSet::new();
-        let mut round = 0_u32;
-        let mut next_start = Instant::now();
+    /// Finds the places of the UEs, without the pace of the requests: a UE whose UDM is down
+    /// takes no time from the others. It does not end.
+    async fn sort_out(&self, work: &impl Restore<K>) {
+        let mut sorted = 0_u32;
         loop {
-            let (at_once, every, paused_until) = self.speed();
-            // After a pause one request shows whether the UDM is back.
-            let at_once = if paused_until.is_some() { 1 } else { at_once };
-            if requests.len() >= at_once {
-                requests.join_next().await;
+            let key = self.state().unsorted.pop_front();
+            let Some(key) = key else {
+                self.to_send.notify_one();
+                self.to_sort.notified().await;
+                continue;
+            };
+            if !self.state().open.contains_key(&key) {
                 continue;
             }
-            let start = paused_until.map_or(next_start, |until| until.max(next_start));
-            if start > Instant::now() {
-                tokio::select! {
-                    () = tokio::time::sleep_until(start) => {}
-                    Some(_) = requests.join_next() => {}
-                }
-                continue;
-            }
-            if let Some(key) = self.next() {
-                next_start = Instant::now() + every;
-                let (run, send) = (self.clone(), send.clone());
-                requests.spawn(async move {
-                    let outcome = send(key.clone()).await;
-                    run.note(key, outcome);
-                });
-                continue;
-            }
-            if requests.join_next().await.is_some() {
-                continue;
-            }
-            if self.is_over() {
-                return;
-            }
-            // Those that were refused have another try after a while.
-            let wait = FIRST_PAUSE * 2_u32.pow(round.min(5));
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {
-                    round += 1;
-                    self.try_the_refused_again();
-                }
-                () = self.added.notified() => {}
+            let places = work.places(&key).await;
+            self.state().sort(key, places);
+            sorted = sorted.wrapping_add(1);
+            if sorted % 64 == 1 {
+                self.to_send.notify_one();
+                tokio::task::yield_now().await;
             }
         }
     }
 
-    /// How many at once, the time between two, and until when nobody is started.
-    fn speed(&self) -> (usize, Duration, Option<Instant>) {
+    async fn work_off<W: Restore<K>>(self: &Arc<Self>, work: &Arc<W>) {
+        let mut requests = tokio::task::JoinSet::new();
+        let mut round = 0_u32;
+        let mut next_start = Instant::now();
+        // When those that were refused have another try.
+        let mut next_round = None::<Instant>;
+        loop {
+            let (at_once, every) = self.speed();
+            let now = Instant::now();
+            let mut wait_until = Some(next_start);
+            if next_start <= now {
+                let next = {
+                    let mut state = self.state();
+                    let probes = state.pauses.values().filter(|p| p.probing).count();
+                    state.next(requests.len().saturating_sub(probes) < at_once)
+                };
+                wait_until = match next {
+                    Next::Send(key, lane, probe) => {
+                        next_start = now + every;
+                        let (run, work) = (self.clone(), work.clone());
+                        requests.spawn(async move { run.send(&*work, key, lane, probe).await });
+                        continue;
+                    }
+                    Next::Wait(until) => until,
+                };
+                if requests.is_empty() && self.is_over() {
+                    return;
+                }
+                if self.state().refused.is_empty() {
+                    next_round = None;
+                } else if next_round.is_some_and(|at| at <= now) {
+                    next_round = None;
+                    round += 1;
+                    let mut state = self.state();
+                    let refused = std::mem::take(&mut state.refused);
+                    state.unsorted.extend(refused);
+                    self.to_sort.notify_one();
+                } else {
+                    // The others are sent, or have to wait.
+                    let wait = FIRST_PAUSE * 2_u32.pow(round.min(5));
+                    let at = *next_round.get_or_insert(now + wait);
+                    wait_until = Some(wait_until.map_or(at, |until| until.min(at)));
+                }
+            }
+            let sleep = async {
+                match wait_until {
+                    Some(until) => tokio::time::sleep_until(until).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = sleep => {}
+                Some(_) = requests.join_next() => {}
+                () = self.to_send.notified() => {}
+            }
+        }
+    }
+
+    async fn send(
+        &self,
+        work: &impl Restore<K>,
+        key: K,
+        lane: Vec<Place>,
+        probe: Option<Option<Place>>,
+    ) {
+        let places = work.places(&key).await;
+        let at = self.state().admit(&key, &lane, probe.as_ref(), places);
+        if let Some(at) = at {
+            let outcome = work.send(key.clone(), at.clone()).await;
+            self.state().note(key, lane, probe, at, outcome);
+        }
+        self.to_sort.notify_one();
+    }
+
+    /// How many at once, and the time between two.
+    fn speed(&self) -> (usize, Duration) {
         let mut state = self.state();
         let mut per_second = self.pace.per_second;
         if let Some(until) = state.until {
@@ -400,112 +822,21 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
         }
         let faster = per_second / self.pace.per_second;
         let at_once = (self.pace.at_once as f64 * faster).ceil() as usize;
-        let every = Duration::from_secs_f64(1.0 / per_second);
-        (at_once, every, state.paused_until)
-    }
-
-    fn next(&self) -> Option<K> {
-        let mut state = self.state();
-        while let Some(key) = state.queue.pop_front() {
-            if state.open.contains_key(&key) && !state.sent.contains(&key) {
-                state.sent.insert(key.clone());
-                return Some(key);
-            }
-        }
-        None
-    }
-
-    fn note(&self, key: K, outcome: Outcome) {
-        let mut state = self.state();
-        state.sent.remove(&key);
-        let again = state.again.remove(&key);
-        let served = state.served;
-        // No answer for this UE again, while others were served: that is no reason for them
-        // to wait. Its UDM may be another one than theirs.
-        let is_alone = outcome == Outcome::Busy(None)
-            && state
-                .open
-                .get(&key)
-                .is_some_and(|tries| tries.unanswered && served > tries.served);
-        if let (Outcome::Busy(wait), false) = (outcome, is_alone) {
-            state.pause(wait);
-            if let Some(tries) = state.open.get_mut(&key) {
-                tries.unanswered = true;
-                tries.served = served;
-                // Another one is the next to be tried.
-                state.queue.push_back(key);
-            }
-            return;
-        }
-        // An answer to a request from before the pause does not end it.
-        let is_over = |until: Instant| until <= Instant::now();
-        if !is_alone && state.paused_until.is_some_and(is_over) {
-            state.paused_until = None;
-            state.pause = Duration::ZERO;
-            if std::mem::take(&mut state.pause_told) {
-                log::info!("The UDM answers again: {} UEs are left", state.open.len());
-            }
-        }
-        let Some(tries) = state.open.get_mut(&key) else {
-            return;
-        };
-        let outcome = match is_alone {
-            true => Outcome::Failed,
-            false => outcome,
-        };
-        let failed = outcome == Outcome::Failed;
-        let before = std::mem::replace(&mut tries.failed, failed);
-        if outcome == Outcome::Refused || (failed && !is_alone && served > tries.served) {
-            tries.count += 1;
-        }
-        tries.served = served;
-        let last = tries.count >= TRIES;
-        if failed && !before {
-            state.failing += 1;
-            if state.failing == 1 {
-                log::warn!(
-                    "The UDM fails for a UE: it waits, and is tried again until it is served"
-                );
-            }
-        } else if before && !failed {
-            state.failing -= 1;
-            state.failure_ended();
-        }
-        if !failed {
-            state.served += 1;
-        }
-        // Another loss, after this request was made.
-        if again {
-            state.queue.push_back(key);
-            return;
-        }
-        match outcome {
-            Outcome::Refused | Outcome::Failed if !last => {
-                state.refused.push(key);
-                return;
-            }
-            Outcome::Refused | Outcome::Failed => state.counts.given_up += 1,
-            Outcome::Outdated => state.counts.outdated += 1,
-            Outcome::Done | Outcome::Busy(_) => state.counts.restored += 1,
-        }
-        state.close(&key);
-    }
-
-    fn try_the_refused_again(&self) {
-        let mut state = self.state();
-        let refused = std::mem::take(&mut state.refused);
-        state.queue.extend(refused);
+        (at_once, Duration::from_secs_f64(1.0 / per_second))
     }
 
     /// Whether nobody is left, which ends the run.
     fn is_over(&self) -> bool {
         let mut state = self.state();
-        if !state.queue.is_empty() || !state.refused.is_empty() {
+        if !state.open.is_empty() {
             return false;
         }
-        state.running = false;
-        state.until = None;
         let counts = state.counts;
+        *state = State {
+            counts,
+            pause_told_at: state.pause_told_at,
+            ..State::default()
+        };
         log::info!(
             "The data of the UEs is restored at the UDM. Since the start of this NF: {} restored, \
              {} registered elsewhere later, {} given up",

@@ -190,6 +190,12 @@ impl<T: Clone + UeIdentity> UeStore<T> {
         self.read().ues.get(&amf_ue_ngap_id).cloned()
     }
 
+    /// What `f` reads from the record for `amf_ue_ngap_id`, without a clone of it. Like the
+    /// one of [`Self::with_mut`], `f` must not use the store.
+    pub fn with<R>(&self, amf_ue_ngap_id: u64, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.read().ues.get(&amf_ue_ngap_id).map(f)
+    }
+
     /// Whether a record exists for `amf_ue_ngap_id`.
     pub fn contains(&self, amf_ue_ngap_id: u64) -> bool {
         self.read().ues.contains_key(&amf_ue_ngap_id)

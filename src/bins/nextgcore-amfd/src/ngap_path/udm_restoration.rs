@@ -2,8 +2,9 @@
 //! at the UDR (TS 23.527 §6.7.2, #3567).
 //!
 //! The UDM names the UEs with a `DataRestorationNotification` ([`nextgcore_sbi::data_loss`]).
-//! They are worked off in a paced run ([`nextgcore_sbi::restoration_run`]). Each UE is looked
-//! at again directly before its request: a UE that left, or registered meanwhile, needs none.
+//! They are worked off in a paced run ([`nextgcore_sbi::restoration_run`]), in which only the
+//! UEs of a UDM that does not answer wait for it. Each UE is looked at again directly before
+//! its request: a UE that left, or registered meanwhile, needs none.
 //!
 //! The UDM refuses a registration when another AMF registered the UE later. That can be wrong,
 //! as the UDM may have lost what it needs to know which one is later. So the UE is kept here,
@@ -13,7 +14,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use nextgcore_sbi::data_loss::{Affected, Data, DataLoss};
 use nextgcore_sbi::datetime::now_epoch_secs;
-use nextgcore_sbi::restoration_run::{Counts, Outcome, Pace, Run};
+use nextgcore_sbi::restoration_run::{Counts, Outcome, Pace, Place, Restore, Run};
+use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::types::NfType;
 
 use super::*;
@@ -39,6 +41,8 @@ fn now() -> i64 {
 /// What is to be given again for a UE.
 #[derive(Clone)]
 struct Owed {
+    /// The record of the UE when it was added. It can have another one by now.
+    record: u64,
     /// Which addition to the run it is of.
     round: u64,
     /// The registration, with its callback token: one that the UE got since is not lost.
@@ -64,6 +68,8 @@ pub struct UdmRestoration {
     rounds: std::sync::atomic::AtomicU64,
     /// Those that are registered at another AMF, as far as the UDM knows.
     outdated: Mutex<HashSet<String>>,
+    /// The searches for UDMs, few for all the UEs together.
+    searches: SearchAgain,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -94,6 +100,7 @@ pub(super) fn turn_of(ue: &UeNasContext) -> Turn {
 
 /// A UE that is registered at the UDM, as the store has it now.
 struct Registered {
+    record: u64,
     token: String,
     guami: UecmGuami,
     pei: Option<String>,
@@ -106,12 +113,13 @@ struct Registered {
 }
 
 impl Registered {
-    fn of(ue: &UeNasContext) -> Option<Self> {
+    fn of(record: u64, ue: &UeNasContext) -> Option<Self> {
         let turn = turn_of(ue);
         if turn == Turn::Never {
             return None;
         }
         Some(Self {
+            record,
             token: ue.amf_ue.uecm_dereg_token.clone()?,
             guami: registered_uecm_guami(&ue.amf_ue),
             pei: ue.amf_ue.pei.clone(),
@@ -131,24 +139,46 @@ impl Registered {
         }
     }
 
+    /// The one in `record`, if that is still of `supi`.
+    fn at(store: &UeStore, record: u64, supi: &str) -> Option<Self> {
+        let of = |ue: &UeNasContext| Self::of(record, ue).filter(|_| has_supi(supi)(ue));
+        store.with(record, of).flatten()
+    }
+
+    /// The one of `supi` in any record: this looks at all of them.
     fn find(store: &UeStore, supi: &str) -> Option<Self> {
-        let is_it = |ue: &UeNasContext| ue.amf_ue.supi.as_deref() == Some(supi);
-        let mut found = store.read_matching(|ue| is_it(ue).then(|| Self::of(ue)).flatten());
-        found.pop().map(|(_, ue)| ue)
+        let of = |id| Self::at(store, id, supi);
+        store.ids_matching(has_supi(supi)).into_iter().find_map(of)
     }
 }
 
-/// The UE, when it is its turn; `None` when it has no registration to restore.
+fn has_supi(supi: &str) -> impl Fn(&UeNasContext) -> bool + '_ {
+    |ue| ue.amf_ue.supi.as_deref() == Some(supi)
+}
+
+/// Whether all the records are looked at when the one that a UE had does not fit. That takes
+/// long with many UEs, so it is not done at each look.
+fn looks_at_all(look: usize) -> bool {
+    look == 0 || look == LOOKS_FOR_A_RECORD
+}
+
+/// The UE, when it is its turn; `None` when it has no registration to restore. `record` is
+/// where it was.
 async fn at_its_turn(
     store: &UeStore,
+    mut record: u64,
     supi: &str,
 ) -> std::result::Result<Option<Registered>, Outcome> {
     let give_up = tokio::time::Instant::now() + WAITS_AT_MOST;
     let mut missed = 0;
     loop {
-        match Registered::find(store, supi) {
+        let mut found = Registered::at(store, record, supi);
+        if found.is_none() && looks_at_all(missed) {
+            found = Registered::find(store, supi);
+        }
+        match found {
             Some(ue) if !ue.waits => return Ok(Some(ue)),
-            Some(_) => missed = 0,
+            Some(ue) => (record, missed) = (ue.record, 0),
             None if missed == LOOKS_FOR_A_RECORD => return Ok(None),
             None => missed += 1,
         }
@@ -159,9 +189,11 @@ async fn at_its_turn(
     }
 }
 
-/// Change the record that `is_it`. Whether there is one.
+/// Change the record that `is_it`: `record`, or the one that the UE has now. Whether there is
+/// one.
 async fn change_record(
     store: &UeStore,
+    record: u64,
     is_it: impl Fn(&UeNasContext) -> bool,
     mut change: impl FnMut(&mut UeNasContext),
 ) -> bool {
@@ -169,11 +201,16 @@ async fn change_record(
         if look > 0 {
             tokio::time::sleep(LOOK_AGAIN).await;
         }
-        for id in store.ids_matching(&is_it) {
+        let mut change_it = |id| {
             let changed = store.with_mut(id, |ue| is_it(ue).then(|| change(ue)).is_some());
-            if changed == Some(true) {
-                return true;
-            }
+            changed == Some(true)
+        };
+        // To write a record locks the store, so it is read first.
+        if store.with(record, &is_it) == Some(true) && change_it(record) {
+            return true;
+        }
+        if looks_at_all(look) && store.ids_matching(&is_it).into_iter().any(&mut change_it) {
+            return true;
         }
     }
     false
@@ -225,6 +262,7 @@ pub(super) fn outcome_of(failure: &SbiError) -> Outcome {
         } => Outcome::of_failure(Some(*status), cause.as_deref(), *retry_after),
         SbiError::TokenRefused { status, .. } => Outcome::of_failure(Some(*status), None, None),
         SbiError::ResponseParseError(_) => Outcome::Failed,
+        SbiError::NfInstanceNotFound => Outcome::NoUdm,
         _ => Outcome::of_failure(None, None, None),
     }
 }
@@ -236,6 +274,7 @@ impl UdmRestoration {
             owed: Mutex::default(),
             rounds: Default::default(),
             outdated: Mutex::default(),
+            searches: SearchAgain::new(),
         })
     }
 
@@ -278,10 +317,11 @@ impl UdmRestoration {
         let wants_subscription = loss.wants(Data::SdmSubscribe);
         let find_affected = || {
             store.read_matching(|ue| {
-                let registered = Registered::of(ue)?;
+                let registered = Registered::of(0, ue)?;
                 is_affected(loss, &ue.amf_ue).then(|| {
                     let lost = registered.lost();
                     let owed = Owed {
+                        record: 0,
                         round: 0,
                         registration: wants_registration.then_some(lost),
                         subscription: registered.subscription.filter(|_| wants_subscription),
@@ -291,19 +331,19 @@ impl UdmRestoration {
                 })
             })
         };
-        let mut affected: HashMap<String, (u64, Owed)> = HashMap::new();
+        let mut affected: HashMap<String, Owed> = HashMap::new();
         for look in 0..2 {
             // A record can be out of the store for a moment.
             if look > 0 {
                 tokio::time::sleep(LOOK_AGAIN * LOOKS_FOR_A_RECORD as u32).await;
             }
-            for (id, (supi, owed)) in find_affected() {
-                affected.entry(supi).or_insert((id, owed));
+            for (record, (supi, owed)) in find_affected() {
+                affected.entry(supi).or_insert(Owed { record, ..owed });
             }
         }
         if loss.moves_udm() {
-            for (id, _) in affected.values() {
-                store.with_mut(*id, |ue| ue.sdm_subscription_udm = None);
+            for owed in affected.values() {
+                store.with_mut(owed.record, |ue| ue.sdm_subscription_udm = None);
             }
         }
         let not_compared = loss.not_compared();
@@ -321,9 +361,12 @@ impl UdmRestoration {
             "A data loss at the UDR: {} UEs of this AMF are to be restored at the UDM",
             affected.len()
         );
-        let affected = affected.into_iter();
-        let affected = affected.map(|(supi, (_, owed))| (supi, owed)).collect();
-        self.add(affected, loss.within(now()), store, udm);
+        self.add(
+            affected.into_iter().collect(),
+            loss.within(now()),
+            store,
+            udm,
+        );
     }
 
     fn add(
@@ -345,6 +388,7 @@ impl UdmRestoration {
         for (supi, new) in ues {
             let more = match owed.get(&supi) {
                 Some(old) => Owed {
+                    record: new.record,
                     registration: new.registration.or_else(|| old.registration.clone()),
                     subscription: new.subscription.or_else(|| old.subscription.clone()),
                     active: new.active || old.active,
@@ -355,25 +399,26 @@ impl UdmRestoration {
             owed.insert(supi, more);
         }
         drop(owed);
-        let this = Arc::clone(self);
-        self.run.add(supis, within, move |supi: String| {
-            let (this, store, udm) = (Arc::clone(&this), Arc::clone(&store), udm.clone());
-            async move { this.restore(&store, udm, &supi).await }
-        });
+        let work = Work {
+            of: Arc::clone(self),
+            store,
+            udm,
+        };
+        self.run.add(supis, within, work);
     }
 
     /// Give the UDM what is owed for `supi`.
-    async fn restore(&self, store: &UeStore, udm: Option<(String, u16)>, supi: &str) -> Outcome {
+    async fn restore(&self, store: &UeStore, udm: &Udm, supi: &str) -> Outcome {
         let Some(owed) = lock(&self.owed).get(supi).cloned() else {
             return Outcome::Done;
         };
-        let registered = self.restore_registration(store, &udm, supi, &owed).await;
+        let registered = self.restore_registration(store, udm, supi, &owed).await;
         if registered != Outcome::Done {
             return registered;
         }
         // It is not given again when the subscription needs another try.
         self.note(supi, &owed, |owed| owed.registration = None);
-        let subscribed = restore_subscription(store, &udm, supi, &owed).await;
+        let subscribed = restore_subscription(store, udm, supi, &owed).await;
         if subscribed == Outcome::Done {
             self.note(supi, &owed, |owed| owed.subscription = None);
         }
@@ -396,7 +441,7 @@ impl UdmRestoration {
     async fn restore_registration(
         &self,
         store: &UeStore,
-        udm: &Option<(String, u16)>,
+        udm: &Udm,
         supi: &str,
         owed: &Owed,
     ) -> Outcome {
@@ -407,13 +452,14 @@ impl UdmRestoration {
         // or none, the UDM may have got the two in either order, and is told again.
         let mut sent: Option<Registered> = None;
         let mut told_again = false;
+        let mut record = owed.record;
         loop {
             // Before the UE is looked at: a discovery takes its time.
-            let udm = match producer_at(udm, SbiServiceType::NudmUecm, supi).await {
+            let udm = match udm.producer(SbiServiceType::NudmUecm, supi).await {
                 Ok(udm) => udm,
                 Err(outcome) => return outcome,
             };
-            let ue = match at_its_turn(store, supi).await {
+            let ue = match at_its_turn(store, record, supi).await {
                 Ok(ue) => ue,
                 Err(outcome) => return outcome,
             };
@@ -430,6 +476,7 @@ impl UdmRestoration {
                 }
                 return Outcome::Done;
             };
+            record = ue.record;
             let is_there = match &sent {
                 Some(sent) => sent.token == ue.token,
                 None => !told_again && !matches!(lost, Lost::Any) && ue.lost() != *lost,
@@ -452,7 +499,7 @@ impl UdmRestoration {
             .await;
             match answer {
                 Ok(()) => {
-                    change_record(store, has_registration(&ue.token), |ue| {
+                    change_record(store, record, has_registration(&ue.token), |ue| {
                         ue.amf_ue.udm_synchronization = UdmSynchronization::now();
                     })
                     .await;
@@ -463,7 +510,7 @@ impl UdmRestoration {
                     cause: Some(cause),
                     ..
                 }) if cause == "INVALID_GUAMI" && since.is_some() => {
-                    change_record(store, has_registration(&ue.token), |ue| {
+                    change_record(store, record, has_registration(&ue.token), |ue| {
                         ue.amf_ue.udm_synchronization.outdated = true;
                     })
                     .await;
@@ -501,7 +548,7 @@ impl UdmRestoration {
                 .as_ref()
                 .filter(|supi| outdated.contains(*supi))?;
             let outdated = ue.amf_ue.udm_synchronization.outdated;
-            Some((supi.clone(), Registered::of(ue).filter(|_| outdated)))
+            Some((supi.clone(), Registered::of(0, ue).filter(|_| outdated)))
         });
         // One that left, or registered since, is not outdated any more.
         outdated.retain(|supi| {
@@ -511,9 +558,10 @@ impl UdmRestoration {
         drop(outdated);
         let active: Vec<_> = found
             .into_iter()
-            .filter_map(|(_, (supi, ue))| {
+            .filter_map(|(record, (supi, ue))| {
                 let ue = ue.filter(|ue| ue.active)?;
                 let owed = Owed {
+                    record,
                     round: 0,
                     registration: Some(ue.lost()),
                     subscription: ue.subscription,
@@ -532,35 +580,67 @@ impl UdmRestoration {
     }
 }
 
-async fn producer_at(
-    udm: &Option<(String, u16)>,
-    service: SbiServiceType,
-    supi: &str,
-) -> std::result::Result<Producer, Outcome> {
-    match udm {
-        Some((host, port)) => Ok(Producer::At(host.clone(), *port)),
-        None => crate::sbi_path::producer_for(service, supi)
-            .await
-            .map_err(|_| Outcome::Busy(None)),
+/// What the run needs of the AMF.
+struct Work {
+    of: Arc<UdmRestoration>,
+    store: Arc<UeStore>,
+    /// The UDM that is configured, if any.
+    udm: Option<(String, u16)>,
+}
+
+impl Restore<String> for Work {
+    async fn places(&self, supi: &String) -> Vec<Place> {
+        if self.udm.is_some() {
+            return vec![Place::Configured];
+        }
+        let registers = |owed: &Owed| owed.registration.is_some();
+        let service = match lock(&self.of.owed).get(supi).is_none_or(registers) {
+            true => SbiServiceType::NudmUecm,
+            false => SbiServiceType::NudmSdm,
+        };
+        crate::sbi_path::udms_for(service, supi, &self.of.searches).await
+    }
+
+    async fn send(&self, supi: String, at: Place) -> Outcome {
+        let udm = Udm {
+            at,
+            configured: self.udm.clone(),
+        };
+        self.of.restore(&self.store, &udm, &supi).await
+    }
+}
+
+/// The UDM that the run chose for a UE.
+struct Udm {
+    at: Place,
+    configured: Option<(String, u16)>,
+}
+
+impl Udm {
+    async fn producer(
+        &self,
+        service: SbiServiceType,
+        supi: &str,
+    ) -> std::result::Result<Producer, Outcome> {
+        if let Some((host, port)) = &self.configured {
+            return Ok(Producer::At(host.clone(), *port));
+        }
+        let found = crate::sbi_path::udm_at(&self.at, service, supi).await;
+        found.map_err(|e| outcome_of(&e))
     }
 }
 
 /// The subscription to the changes of the UE's data, with the token that it has, so that the
 /// UDM puts it in the place of the old one.
-async fn restore_subscription(
-    store: &UeStore,
-    udm: &Option<(String, u16)>,
-    supi: &str,
-    owed: &Owed,
-) -> Outcome {
+async fn restore_subscription(store: &UeStore, udm: &Udm, supi: &str, owed: &Owed) -> Outcome {
     let Some(old) = &owed.subscription else {
         return Outcome::Done;
     };
-    let udm = match producer_at(udm, SbiServiceType::NudmSdm, supi).await {
+    let udm = match udm.producer(SbiServiceType::NudmSdm, supi).await {
         Ok(udm) => udm,
         Err(outcome) => return outcome,
     };
-    let ue = match at_its_turn(store, supi).await {
+    let ue = match at_its_turn(store, owed.record, supi).await {
         Ok(ue) => ue.filter(|ue| ue.subscription.as_ref() == Some(old)),
         Err(outcome) => return outcome,
     };
@@ -583,7 +663,7 @@ async fn restore_subscription(
     let has_the_old = |now: &UeNasContext| {
         now.amf_ue.supi.as_deref() == Some(supi) && now.sdm_subscription_id.as_ref() == Some(old)
     };
-    let is_of_the_ue = change_record(store, has_the_old, |now| {
+    let is_of_the_ue = change_record(store, ue.record, has_the_old, |now| {
         now.sdm_subscription_id = Some(id.clone());
         now.sdm_subscription_udm = at.clone();
         now.amf_ue.sdm_notify_token = Some(token.clone());

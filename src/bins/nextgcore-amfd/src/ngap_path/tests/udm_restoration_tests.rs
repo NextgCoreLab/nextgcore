@@ -572,6 +572,10 @@ fn a_failure_is_told_apart_3567() {
         (refused_token, Outcome::Failed),
         (crate::sbi_path::SbiError::Timeout, Outcome::Busy(None)),
         (
+            crate::sbi_path::SbiError::NfInstanceNotFound,
+            Outcome::NoUdm,
+        ),
+        (
             crate::sbi_path::SbiError::ResponseParseError(String::new()),
             Outcome::Failed,
         ),
@@ -984,4 +988,148 @@ async fn a_ue_without_a_udm_holds_up_no_other_3567() {
     rig.settle().await;
     assert_eq!(rig.restoration.counts().restored, 3);
     rig.udm.stop().await.expect("stop");
+}
+
+/// The record of a UE has another ID by its turn, or while its request is under way, and its
+/// old one is that of another UE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_moved_is_found_3567() {
+    fn moves(store: &Store, from: u64, to: u64) {
+        assert!(store.move_to(from, to, |ue| Some(ue.clone())));
+        let mut other = ue(from + 5);
+        other.amf_ue.id = from;
+        store.insert(from, other);
+    }
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let mut rig = rig(move |store, what| {
+        if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let (this, other) = if what.contains(&supi(1)) {
+                (1, 2)
+            } else {
+                (2, 1)
+            };
+            moves(store, this, 70 + this);
+            moves(store, other, 70 + other);
+        }
+        None
+    })
+    .await;
+    rig.restoration = UdmRestoration::new(Pace {
+        at_once: 1,
+        starts_within: Duration::ZERO,
+        ..Pace::default()
+    });
+    rig.add(ue(1));
+    rig.add(ue(2));
+    rig.notify(json!({})).await;
+    let sent = rig.sent();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[2..], [put(1, "reg-1", SINCE), put(2, "reg-2", SINCE)]);
+    for (n, is_restored) in [(71, true), (72, true), (1, false), (2, false)] {
+        let ue = rig.ue(n);
+        let id = ue.sdm_subscription_id.unwrap();
+        assert_eq!(id == "new", is_restored, "{n}: {id}");
+        let at = ue.amf_ue.udm_synchronization.at;
+        assert_eq!(at > Some(SYNCHRONIZED), is_restored, "{n}: {at:?}");
+    }
+    rig.udm.stop().await.expect("stop");
+}
+
+/// The producers are known to the whole process, so the test below runs alone in one.
+#[tokio::test]
+async fn each_group_waits_for_its_own_udms_3567() {
+    let run = tokio::task::spawn_blocking(|| {
+        let test = "ngap_path::tests::udm_restoration_tests::in_a_process_of_its_own_3567";
+        std::process::Command::new(std::env::current_exe().expect("this program"))
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .env("NEXTGCORE_SBI_PROFILE", "dev")
+            .env_remove("UDM_SBI_ADDR")
+            .output()
+            .expect("it runs")
+    })
+    .await
+    .unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{out}{err}");
+    assert!(out.contains("1 passed"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "each_group_waits_for_its_own_udms_3567 runs it"]
+async fn in_a_process_of_its_own_3567() {
+    use nextgcore_sbi::test_support::divided::{supis, Nrf, Peer};
+    fn answer(request: &SbiRequest) -> SbiResponse {
+        match request.header.method.as_str() {
+            "POST" => SbiResponse::with_status(201).with_header("Location", "/subs/new"),
+            _ => SbiResponse::with_status(204),
+        }
+    }
+    let nrf = Nrf::start().await;
+    let of = |udm: &Peer, id: &str, first: u64, last: u64| {
+        let range = supis(&supi(first)["imsi-".len()..], &supi(last)["imsi-".len()..]);
+        let info = json!({ "udmInfo": { "supiRanges": range } });
+        let mut profile = udm.profile(id, "UDM", "nudm-sdm", info);
+        let mut uecm = profile["nfServices"][0].clone();
+        uecm["serviceName"] = "nudm-uecm".into();
+        uecm["serviceInstanceId"] = "2".into();
+        profile["nfServices"].as_array_mut().unwrap().push(uecm);
+        profile
+    };
+    // The UEs 1 to 3 have two UDMs, one of which never comes back, 4 and 5 have one, and 6 to 8
+    // have none that is known.
+    let gone = Peer::start(|_| SbiResponse::with_status(503)).await;
+    let (a, b, c) = (
+        Peer::start(answer).await,
+        Peer::start(answer).await,
+        Peer::start(answer).await,
+    );
+    let mut profiles = vec![
+        of(&gone, "udm-gone", 1, 3),
+        of(&a, "udm-a", 1, 3),
+        of(&b, "udm-b", 4, 5),
+    ];
+    nrf.lists(profiles.clone());
+    let store = Store::new(crate::ue_store::UeStore::new());
+    for n in 1..=8 {
+        store.insert(n, ue(n));
+    }
+    let restoration = UdmRestoration::new(Pace {
+        starts_within: Duration::ZERO,
+        ..Pace::default()
+    });
+    let loss = DataLoss::of(json!({})).ok().unwrap();
+    restoration.begin(loss, Arc::clone(&store), None);
+    let restored = |count: u64| {
+        let restoration = Arc::clone(&restoration);
+        async move {
+            let start = std::time::Instant::now();
+            while restoration.counts().restored < count {
+                assert!(start.elapsed() < Duration::from_secs(40), "{count}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            start.elapsed()
+        }
+    };
+    let took = restored(5).await;
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    let count = |of: &Peer, method: &str| {
+        let got = of.got();
+        got.iter().filter(|line| line.starts_with(method)).count()
+    };
+    assert_eq!(count(&a, "PUT "), 3);
+    assert_eq!(count(&b, "PUT "), 2);
+    assert_eq!(restoration.counts().waiting, 3);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(nrf.searches() <= 2, "one for all of them");
+
+    profiles.push(of(&c, "udm-c", 6, 8));
+    nrf.lists(profiles);
+    restored(8).await;
+    assert_eq!(count(&c, "PUT "), 3);
+    assert_eq!(restoration.counts().given_up, 0);
+    for n in 1..=8 {
+        let ue = store.get(n).expect("it is there");
+        assert_eq!(ue.sdm_subscription_id.as_deref(), Some("new"), "{n}");
+    }
 }

@@ -8,6 +8,7 @@ use nextgcore_sbi::constants::content_type;
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
+use nextgcore_sbi::restoration_run::Place;
 use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::subscriber::Subscriber;
 
@@ -3888,6 +3889,62 @@ pub(crate) async fn producer_for(service: SbiServiceType, ue_id: &str) -> SbiRes
     Ok(Producer::At(host, port))
 }
 
+/// Where the data of `supi` can be restored (#3567): each known UDM of its group that has
+/// `service`, the one to take first at the front. The NRF is asked again as `searches` allows.
+pub(crate) async fn udms_for(
+    service: SbiServiceType,
+    supi: &str,
+    searches: &SearchAgain,
+) -> Vec<Place> {
+    let subscriber = Subscriber::named(supi);
+    if found_by_the_scp_for(service, subscriber).is_some() {
+        return vec![Place::Scp];
+    }
+    let of_sbi = match service {
+        SbiServiceType::NudmSdm => nextgcore_sbi::types::SbiServiceType::NudmSdm,
+        _ => nextgcore_sbi::types::SbiServiceType::NudmUecm,
+    };
+    let by_capacity = nextgcore_sbi::selection::Among::ByCapacity;
+    let sbi = global_context();
+    let known = || sbi.find_nf_instances_by_service_among(of_sbi, by_capacity);
+    let any = subscriber.at_a_udm();
+    let serves = |nf: &NfInstance| any.is_served_at(nf) && nf.endpoint_for(of_sbi).is_some();
+    let search = || async {
+        if let Err(e) = amf_nrf_discover("UDM", service.service_name()).await {
+            log::debug!("UDM discovery failed: {e}");
+        }
+    };
+    let known = searches.unless_served_lately(known, serves, search).await;
+    if known.is_empty() && std::env::var_os("UDM_SBI_ADDR").is_some() {
+        return vec![Place::Configured];
+    }
+    let serving = known.into_iter().filter(serves);
+    serving.map(|nf| Place::Nf(nf.id)).collect()
+}
+
+/// The producer of `service` at a place of [`udms_for`].
+pub(crate) async fn udm_at(
+    place: &Place,
+    service: SbiServiceType,
+    supi: &str,
+) -> SbiResult<Producer> {
+    let of_sbi = match service {
+        SbiServiceType::NudmSdm => nextgcore_sbi::types::SbiServiceType::NudmSdm,
+        _ => nextgcore_sbi::types::SbiServiceType::NudmUecm,
+    };
+    if let Place::Nf(id) = place {
+        let udm = global_context().get_nf_instance(id).await;
+        if let Some((host, port)) = udm.and_then(|udm| udm.endpoint_for(of_sbi)) {
+            return Ok(Producer::At(host, port));
+        }
+    }
+    // Another NF of the network can have this service.
+    match producer_for(service, supi).await? {
+        Producer::At(_, port) if port == NOWHERE.1 => Err(SbiError::NfInstanceNotFound),
+        found => Ok(found),
+    }
+}
+
 /// The UDM for requests of `service` about `supi` after others went to `udm`: the same one,
 /// unless the SCP finds it.
 pub(crate) fn same_udm(udm: &Producer, service: SbiServiceType, supi: &str) -> Producer {
@@ -5641,6 +5698,14 @@ fn uecm_registration_body(
     body
 }
 
+/// Why there is no answer of a UDM: the SCP found none, or it did not answer.
+fn udm_failure(what: &str, e: &nextgcore_sbi::SbiError) -> SbiError {
+    match e {
+        nextgcore_sbi::SbiError::NoProducer(_) => SbiError::NfInstanceNotFound,
+        _ => SbiError::RequestFailed(format!("{what} failed: {e}")),
+    }
+}
+
 async fn put_uecm_registration(
     udm: &Producer,
     supi: &str,
@@ -5651,7 +5716,7 @@ async fn put_uecm_registration(
     let response = client
         .put_json(&path, body)
         .await
-        .map_err(|e| SbiError::RequestFailed(format!("UECM registration failed: {e}")))?;
+        .map_err(|e| udm_failure("UECM registration", &e))?;
 
     if !response.is_success() {
         return Err(peer_status("UECM registration", &response));
@@ -5914,7 +5979,7 @@ async fn post_sdm_subscription(
     let response = client
         .post_json(&path, body)
         .await
-        .map_err(|e| SbiError::RequestFailed(format!("SDM subscribe failed: {e}")))?;
+        .map_err(|e| udm_failure("SDM subscribe", &e))?;
 
     if !response.is_success() {
         return Err(peer_status("SDM subscribe", &response));
@@ -7252,6 +7317,16 @@ async fn update_sm_context_ho_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SCP that finds no UDM for a UE is told apart from one that does not answer.
+    #[test]
+    fn an_scp_that_finds_no_udm_is_told_apart_3567() {
+        use nextgcore_sbi::SbiError as Sbi;
+        let none = udm_failure("a request", &Sbi::NoProducer(String::new()));
+        assert!(matches!(none, SbiError::NfInstanceNotFound));
+        let failed = udm_failure("a request", &Sbi::ServiceUnavailable(String::new()));
+        assert!(matches!(failed, SbiError::RequestFailed(_)));
+    }
 
     fn at(port: u16) -> Producer {
         Producer::At("127.0.0.1".to_string(), port)

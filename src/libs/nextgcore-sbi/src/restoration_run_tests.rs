@@ -42,28 +42,62 @@ impl Udm {
     fn send(
         self: &Arc<Self>,
         answer: impl Fn(u32, usize) -> Outcome + Send + Sync + 'static,
-    ) -> impl Fn(u32) -> std::pin::Pin<Box<dyn Future<Output = Outcome> + Send>> + Send + Sync {
-        let udm = self.clone();
-        move |key| {
-            let before = {
-                let mut sent = udm.sent.lock().unwrap();
-                sent.push((key, udm.start.elapsed()));
-                sent.len() - 1
-            };
-            let outcome = answer(key, before);
-            let udm = udm.clone();
-            Box::pin(async move {
-                {
-                    let mut now = udm.under_way.lock().unwrap();
-                    now.0 += 1;
-                    now.1 = now.1.max(now.0);
-                }
-                tokio::time::sleep(udm.takes).await;
-                udm.under_way.lock().unwrap().0 -= 1;
-                outcome
-            })
+    ) -> Work {
+        Work {
+            udm: self.clone(),
+            places: Box::new(|_| vec![Place::Configured]),
+            answer: Box::new(move |key, before, _| answer(key, before)),
         }
     }
+
+    /// `places` tells which UDMs serve a key, and `answer` gets the key and the one of them.
+    fn at(
+        self: &Arc<Self>,
+        places: impl Fn(u32) -> Vec<Place> + Send + Sync + 'static,
+        answer: impl Fn(u32, &Place) -> Outcome + Send + Sync + 'static,
+    ) -> Work {
+        Work {
+            udm: self.clone(),
+            places: Box::new(places),
+            answer: Box::new(move |key, _, at| answer(key, at)),
+        }
+    }
+}
+
+type Answer = Box<dyn Fn(u32, usize, &Place) -> Outcome + Send + Sync>;
+
+struct Work {
+    udm: Arc<Udm>,
+    places: Box<dyn Fn(u32) -> Vec<Place> + Send + Sync>,
+    answer: Answer,
+}
+
+impl Restore<u32> for Work {
+    async fn places(&self, key: &u32) -> Vec<Place> {
+        (self.places)(*key)
+    }
+
+    async fn send(&self, key: u32, at: Place) -> Outcome {
+        let before = {
+            let mut sent = self.udm.sent.lock().unwrap();
+            sent.push((key, self.udm.start.elapsed()));
+            sent.len() - 1
+        };
+        let outcome = (self.answer)(key, before, &at);
+        {
+            let mut now = self.udm.under_way.lock().unwrap();
+            now.0 += 1;
+            now.1 = now.1.max(now.0);
+        }
+        tokio::time::sleep(self.udm.takes).await;
+        self.udm.under_way.lock().unwrap().0 -= 1;
+        outcome
+    }
+}
+
+/// The UDM with this name.
+fn nf(name: &str) -> Place {
+    Place::Nf(name.to_string())
 }
 
 fn at_once() -> Pace {
@@ -444,4 +478,230 @@ async fn the_time_that_the_udm_says_holds_for_everybody_3567() {
     assert_eq!(run.counts().restored, 19, "it waits as well");
     tokio::time::sleep(secs(60)).await;
     assert_eq!(run.counts().restored, 20);
+}
+
+/// The UDM of one group is down for an hour, whether it is overloaded or silent, and its UEs
+/// are the first ones. Those of the other group are restored at the pace, and the group that
+/// was down is restored when it is back, without a try lost.
+#[tokio::test(start_paused = true)]
+async fn a_group_that_is_down_holds_up_no_other_3567() {
+    for (takes, fails) in [(5, Outcome::Busy(None)), (30_000, Outcome::Busy(None))] {
+        let udm = Udm::new(Duration::from_millis(5));
+        let run = Run::new(at_once());
+        let clock = udm.start;
+        let is_down = move || clock.elapsed() < secs(3600);
+        let work = udm.at(
+            |key| vec![nf(if key < 1000 { "down" } else { "up" })],
+            move |_, at| match *at == nf("down") && is_down() {
+                true => fails,
+                false => Outcome::Done,
+            },
+        );
+        let work = Slow {
+            work,
+            until: secs(3600),
+            of: nf("down"),
+            takes: Duration::from_millis(takes),
+        };
+        run.add(0..2000, None, work);
+        // 1000 UEs at 50 a second. The first eight can hold the slots until they fail.
+        tokio::time::sleep(secs(21) + Duration::from_millis(takes)).await;
+        let counts = run.counts();
+        assert_eq!((counts.restored, counts.waiting), (1000, 1000), "{takes}");
+        // A new one of the group that is up does not wait, and one of the other does.
+        tokio::time::sleep(secs(2000)).await;
+        let before = udm.start.elapsed();
+        run.add([3000, 4], None, udm.send(|_, _| unreachable!()));
+        tokio::time::sleep(secs(1)).await;
+        let sent = udm.sent();
+        let (_, at) = sent.iter().find(|(key, _)| *key == 3000).expect("sent");
+        assert!(*at - before < Duration::from_millis(100), "{takes}");
+        tokio::time::sleep(secs(1500)).await;
+        let sent = udm.sent();
+        let down: Vec<u32> = sent
+            .iter()
+            .filter(|(key, at)| *key < 1000 && *at < secs(3600))
+            .map(|(key, _)| *key)
+            .collect();
+        assert!((30..80).contains(&down.len()), "{takes}: {}", down.len());
+        let others: HashSet<_> = down.iter().collect();
+        assert_eq!(others.len(), down.len(), "each time another one");
+        over(&run).await;
+        let counts = run.counts();
+        assert_eq!((counts.restored, counts.given_up), (2001, 0), "{takes}");
+        assert!(udm.start.elapsed() < secs(3700), "{takes}");
+    }
+}
+
+/// `work`, where the place `of` answers late until a time.
+struct Slow {
+    work: Work,
+    until: Duration,
+    of: Place,
+    takes: Duration,
+}
+
+impl Restore<u32> for Slow {
+    async fn places(&self, key: &u32) -> Vec<Place> {
+        self.work.places(key).await
+    }
+
+    async fn send(&self, key: u32, at: Place) -> Outcome {
+        let is_slow = at == self.of && self.work.udm.start.elapsed() < self.until;
+        let outcome = self.work.send(key, at).await;
+        if is_slow {
+            tokio::time::sleep(self.takes).await;
+        }
+        outcome
+    }
+}
+
+/// Two UDMs serve a group, and one never comes back: the other one takes all the UEs. That is
+/// so when both are known at first, and when the other one is found only later.
+#[tokio::test(start_paused = true)]
+async fn another_udm_of_the_group_takes_the_ues_3567() {
+    for found_after in [0, 1000] {
+        let udm = Udm::new(Duration::from_millis(5));
+        let run = Run::new(at_once());
+        let clock = udm.start;
+        let places = move |_| match clock.elapsed() < secs(found_after) {
+            true => vec![nf("gone")],
+            false => vec![nf("gone"), nf("other")],
+        };
+        let answer = |_, at: &Place| match *at == nf("other") {
+            true => Outcome::Done,
+            false => Outcome::Busy(None),
+        };
+        run.add(0..500, None, udm.at(places, answer));
+        over(&run).await;
+        let counts = run.counts();
+        assert_eq!((counts.restored, counts.given_up), (500, 0));
+        let took = udm.start.elapsed();
+        // The next look at the group is at most a minute later.
+        assert!(took < secs(found_after + 60 + 15), "{took:?}");
+    }
+}
+
+/// The parked UEs are looked at again, not only the one that is tried: the discovery changed
+/// for one of them alone.
+#[tokio::test(start_paused = true)]
+async fn a_ue_whose_udm_changed_does_not_wait_for_the_old_one_3567() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let places = move |key| match key == 400 && clock.elapsed() > secs(600) {
+        true => vec![nf("new")],
+        false => vec![nf("gone")],
+    };
+    let answer = |_, at: &Place| match *at == nf("new") {
+        true => Outcome::Done,
+        false => Outcome::Busy(None),
+    };
+    run.add(0..500, None, udm.at(places, answer));
+    tokio::time::sleep(secs(599)).await;
+    assert_eq!(run.counts().restored, 0);
+    tokio::time::sleep(secs(63)).await;
+    assert_eq!(run.counts().restored, 1);
+}
+
+/// UEs without a UDM hold up nobody and are not given up, whether this NF finds none or the
+/// SCP says so. One of them looks again, each time another one, and the others follow when it
+/// finds a UDM.
+#[tokio::test(start_paused = true)]
+async fn ues_without_a_udm_wait_together_3567() {
+    for by_the_scp in [false, true] {
+        let udm = Udm::new(Duration::from_millis(5));
+        let run = Run::new(at_once());
+        let clock = udm.start;
+        // The groups 0 and 1 have no UDM at first, and then one after the other.
+        let has_none = move |key: u32| match key % 4 {
+            0 => clock.elapsed() < secs(3600),
+            1 => clock.elapsed() < secs(1800),
+            _ => false,
+        };
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        let seen = looks.clone();
+        let places = move |key| {
+            if by_the_scp {
+                return vec![Place::Scp];
+            }
+            if has_none(key) {
+                seen.lock().unwrap().push((key, clock.elapsed()));
+                return Vec::new();
+            }
+            vec![nf("up")]
+        };
+        let answer = move |key, _: &Place| match has_none(key) {
+            true => Outcome::NoUdm,
+            false => Outcome::Done,
+        };
+        run.add(0..400, None, udm.at(places, answer));
+        tokio::time::sleep(secs(12)).await;
+        let counts = run.counts();
+        assert_eq!((counts.restored, counts.waiting), (200, 200));
+        tokio::time::sleep(secs(1700)).await;
+        let asked = match by_the_scp {
+            true => udm.sent(),
+            false => looks.lock().unwrap().clone(),
+        };
+        let asked = asked.iter().filter(|(_, at)| *at > secs(12));
+        let asked: Vec<u32> = asked.map(|(key, _)| *key).collect();
+        // Sorted again after its look, a UE is looked at twice.
+        assert!((25..80).contains(&asked.len()), "{}", asked.len());
+        let others: HashSet<_> = asked.iter().collect();
+        assert!(others.len() >= 25, "each time another one: {asked:?}");
+        tokio::time::sleep(secs(300)).await;
+        let counts = run.counts();
+        assert_eq!((counts.restored, counts.waiting), (300, 100));
+        over(&run).await;
+        let counts = run.counts();
+        assert_eq!((counts.restored, counts.given_up), (400, 0));
+        assert!(udm.start.elapsed() < secs(3700));
+    }
+}
+
+/// Behind the SCP one group can be down: the one that shows whether it answers again is
+/// another UE each time, so the UEs of the other group have their turn.
+#[tokio::test(start_paused = true)]
+async fn the_scp_is_tried_with_another_ue_each_time_3567() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let answer = move |key, _: &Place| match key < 6 && clock.elapsed() < secs(3600) {
+        true => Outcome::Busy(None),
+        false => Outcome::Done,
+    };
+    run.add(0..100, None, udm.at(|_| vec![Place::Scp], answer));
+    tokio::time::sleep(secs(70)).await;
+    let counts = run.counts();
+    assert_eq!((counts.restored, counts.waiting), (94, 6));
+    tokio::time::sleep(secs(1000)).await;
+    let late = udm.sent().into_iter().filter(|(_, at)| *at > secs(500));
+    let late: HashSet<u32> = late.map(|(key, _)| key).collect();
+    assert_eq!(late.len(), 6);
+    over(&run).await;
+    let counts = run.counts();
+    assert_eq!((counts.restored, counts.given_up), (100, 0));
+}
+
+/// A UDM that fails for all of its group is no reason to give one of them up, though the UEs
+/// of another UDM are served.
+#[tokio::test(start_paused = true)]
+async fn a_failure_of_one_udm_is_no_try_3567() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let places = |key| vec![nf(if key % 2 == 0 { "fails" } else { "up" })];
+    let answer = move |_, at: &Place| match *at == nf("fails") && clock.elapsed() < secs(600) {
+        true => Outcome::Failed,
+        false => Outcome::Done,
+    };
+    run.add(0..20, None, udm.at(places, answer));
+    for more in 0..5 {
+        tokio::time::sleep(secs(100)).await;
+        run.add([1001 + 2 * more], None, udm.send(|_, _| unreachable!()));
+    }
+    over(&run).await;
+    let counts = run.counts();
+    assert_eq!((counts.restored, counts.given_up), (25, 0));
 }
