@@ -12,6 +12,10 @@ fn the_callback_base_has_the_scheme_of_the_listener_3685() {
             let port = ["--sbi-port".to_string(), port.to_string()];
             args.map(String::from).into_iter().chain(port).collect()
         },
-        None::<fn(&str, &str) -> Vec<String>>,
+        Some(|cert: &str, key: &str| {
+            ["--tls", "--tls-cert", cert, "--tls-key", key]
+                .map(String::from)
+                .to_vec()
+        }),
     );
 }

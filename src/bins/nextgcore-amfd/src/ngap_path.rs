@@ -27410,17 +27410,29 @@ async fn subscribe_to_udm_sdm(
     Ok(())
 }
 
-/// #2370 review: end the SDM subscription `old` that a registration's new one replaced
-/// (Nudm_SDM_Unsubscribe, TS 29.503 §5.2.2.4.2). Its notifications would carry a token
-/// the UE no longer holds, and the UDM would keep it for as long as this AMF serves the
-/// UE. A failure is logged: the registration has its new subscription either way.
-async fn end_replaced_sdm_subscription(udm: &Producer, supi: &str, old: &str) {
-    if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(udm, supi, old).await {
-        log::warn!(
-            "[{ue}] Nudm_SDM_Unsubscribe({old}) of the replaced subscription failed: {e}",
-            ue = log_ue(&supi)
-        );
-    }
+/// End the SDM subscription `id` (Nudm_SDM_Unsubscribe, TS 29.503 §5.2.2.4.2) at `udm`, or at a
+/// selected one if it is not known which one holds it. On a task of its own: nothing waits
+/// for it, and it is tried again (#3699). The UDM would send the notifications of one that
+/// was replaced for as long as this AMF serves the UE, with a token the UE no longer holds.
+fn spawn_sdm_unsubscribe(
+    places: Arc<tokio::sync::Semaphore>,
+    priority: Option<u8>,
+    udm: Option<Producer>,
+    supi: String,
+    id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(with_priority(priority, async move {
+        let what = format!("[{}] the end of SDM subscription {id}", log_ue(&supi));
+        let end = || async {
+            let service = crate::sbi_path::SbiServiceType::NudmSdm;
+            let udm = match &udm {
+                Some(udm) => udm.clone(),
+                None => udm_or_selected(None, service, &supi).await,
+            };
+            crate::sbi_path::call_udm_sdm_unsubscribe(&udm, &supi, &id).await
+        };
+        crate::peer_end::end_at_peer(&what, &places, end).await;
+    }))
 }
 
 /// [`amf_instance_id`], for the UECM wire test in `sbi_path`.

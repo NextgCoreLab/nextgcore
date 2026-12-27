@@ -636,7 +636,8 @@ For production deployments:
 6. Use secrets management for credentials
 
 For SBI TLS, set `NEXTGCORE_SBI_PROFILE=production` and mount certificates
-(amf/smf/ausf/udm), or start the other SBI NFs with `--tls --tls-cert --tls-key`.
+(amf/smf/ausf/udm), or start an NF with `--tls --tls-cert --tls-key`. All SBI NFs
+but the AMF and the SMF have these options.
 
 ### Kubernetes Deployment
 

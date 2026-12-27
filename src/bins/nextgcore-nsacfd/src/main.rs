@@ -41,11 +41,14 @@ use std::time::Duration;
 #[cfg(test)]
 mod callback_uri_tests;
 mod context;
+mod primary;
 mod registrations;
+mod shares;
 #[cfg(feature = "sla-observe")]
 mod sla_observe; // issue #27: observe-only slice-SLA loop (off by default)
 
 pub use context::*;
+use shares::{Counted, Role};
 
 // ---------------------------------------------------------------------------
 // Typed YAML configuration structs (nsacf.nrf.uri + nsacf.sbi.oauth2.require)
@@ -94,6 +97,13 @@ struct SliceQuotaYaml {
     /// The quotas of the visited PLMNs (#3002).
     #[serde(default)]
     roaming_quotas: Vec<RoamingQuotaYaml>,
+    /// What this NSACF is for the slice (#3008): `independent`, `distributed` or `primary`.
+    /// Absent: independent. A string for the reason of [`Self::access_types`].
+    role: Option<String>,
+    /// How many UEs, and how many sessions, a primary NSACF gives a distributed one at once.
+    grant_step: Option<u64>,
+    /// The primary NSACF of a distributed one. Absent: the NRF names it.
+    primary_uri: Option<String>,
 }
 
 /// One of `nsacf.slice_quotas[].roaming_quotas[]`: what `roaming-quotas/query` answers for a
@@ -108,6 +118,42 @@ struct RoamingQuotaYaml {
 }
 
 impl SliceQuotaYaml {
+    fn s_nssai(&self) -> SNssai {
+        let sd = self.sd.as_deref();
+        SNssai::new(self.sst, sd.and_then(|s| u32::from_str_radix(s, 16).ok()))
+    }
+
+    /// The role, or why it does not fit the other settings of the slice (#3008).
+    fn role(&self) -> Result<Role> {
+        let slice = self.s_nssai().to_key();
+        let name = self.role.as_deref().unwrap_or("independent");
+        let role = Role::parse(name).with_context(|| {
+            format!(
+                "nsacf.slice_quotas: the role {name:?} of S-NSSAI {slice} is not independent, \
+                 distributed or primary"
+            )
+        })?;
+        let limit = self.max_ues.is_some() || self.max_pdu_sessions.is_some();
+        let limit_per_access = self.max_ues_3gpp.is_some()
+            || self.max_ues_n3gpp.is_some()
+            || self.max_pdu_3gpp.is_some()
+            || self.max_pdu_n3gpp.is_some();
+        let wrong = if role == Role::Distributed && limit {
+            "max_ues and max_pdu_sessions are set at the primary NSACF, not at a distributed one"
+        } else if role == Role::Primary && limit_per_access {
+            "a limit per access type is of one NSACF, so role primary has none"
+        } else if role != Role::Primary && self.grant_step.is_some() {
+            "grant_step needs role primary"
+        } else if self.grant_step == Some(0) {
+            "grant_step is 0"
+        } else if role != Role::Distributed && self.primary_uri.is_some() {
+            "primary_uri needs role distributed"
+        } else {
+            return Ok(role);
+        };
+        anyhow::bail!("nsacf.slice_quotas: S-NSSAI {slice}: {wrong}")
+    }
+
     /// The quotas of the visited PLMNs, or why the setting is wrong.
     fn roaming(&self) -> Result<Vec<RoamingQuota>> {
         let digits = |name: &str, value: &serde_yaml::Value, lengths: &[usize]| {
@@ -179,12 +225,74 @@ struct NsacfSection {
     sbi: Option<SbiYaml>,
     nrf: Option<NrfYaml>,
     slice_quotas: Option<Vec<SliceQuotaYaml>>,
+    /// The NSAC service areas of this NSACF, for the NRF (#3008, TS 23.501 §5.15.11.0).
+    #[serde(default)]
+    nsac_service_areas: Vec<String>,
     /// Raw YAML value, NOT typed (issue #27): a malformed sla block must
     /// never fail the whole `NsacfYaml` parse — that would silently drop
     /// `slice_quotas` provisioning and reject every admission
     /// SLICE_NOT_AVAILABLE. Lenient typed conversion happens under the
     /// `sla-observe` feature.
     sla: Option<serde_yaml::Value>,
+}
+
+impl NsacfSection {
+    /// The settings of the hierarchical architecture (#3008), or what is wrong with them.
+    /// `state_file` says whether there is one, and `env` reads a variable.
+    fn hierarchy(
+        &self,
+        state_file: bool,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<primary::Settings> {
+        let slices = self.slice_quotas.as_deref().unwrap_or(&[]);
+        let mut settings = primary::Settings {
+            areas: self.nsac_service_areas.clone(),
+            ..Default::default()
+        };
+        let not_an_area = |a: &String| a.trim().is_empty() || a == primary::ENTIRE_PLMN;
+        if let Some(area) = settings.areas.iter().find(|a| not_an_area(a)) {
+            anyhow::bail!("nsacf.nsac_service_areas: {area:?} is not the name of an area");
+        }
+        let mut roles = Vec::new();
+        for slice in slices {
+            let role = slice.role()?;
+            roles.push(role);
+            let Some(uri) = &slice.primary_uri else {
+                continue;
+            };
+            let parsed = nextgcore_sbi::nrf_tls::parse_nrf_uri(uri);
+            let (_, host, port) = parsed.with_context(|| {
+                format!("nsacf.slice_quotas: the primary_uri {uri:?} is not a URI")
+            })?;
+            settings.primaries.insert(slice.s_nssai(), (host, port));
+        }
+        // TS 29.510 Table 6.1.6.2.81-1 NOTE 6.
+        if roles.contains(&Role::Independent) && roles.iter().any(|r| *r != Role::Independent) {
+            anyhow::bail!(
+                "nsacf.slice_quotas: an NSACF with the role primary or distributed for one \
+                 slice needs one of the two for every slice"
+            );
+        }
+        if roles.contains(&Role::Primary) && !state_file {
+            anyhow::bail!(
+                "nsacf.slice_quotas: role primary needs --state-file <path>. Without it a \
+                 restart forgets what the distributed NSACFs have, and it is given again"
+            );
+        }
+        let own = nextgcore_sbi::nf_instance_id::type_env_var(NfType::Nsacf);
+        let any = nextgcore_sbi::nf_instance_id::ANY_NF_INSTANCE_ID_ENV;
+        let fixed = [own.as_str(), any]
+            .iter()
+            .any(|name| env(name).is_some_and(|id| !id.trim().is_empty()));
+        if roles.contains(&Role::Distributed) && !fixed {
+            anyhow::bail!(
+                "nsacf.slice_quotas: role distributed needs a fixed NF instance ID: set the \
+                 environment variable {own} (or {any}) to a UUID. The primary NSACF keeps the \
+                 shares by this ID, and a generated one is another one after each restart"
+            );
+        }
+        Ok(settings)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -233,10 +341,10 @@ const NOTIFY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const NOTIFY_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// TS 29.536 §6.1.8 SupportedFeatures advertised by this NSACF, in the
-/// 3GPP hex-string form (TS 29.571 §5.2.2). This NSACF implements none of the
-/// optional features — in particular HNSAC/VHNSAC home/visited delegation is
-/// NOT supported — so the negotiation string is `"0"` (every optional bit
-/// clear). Consumers therefore know never to expect `ueAdmissionList` (nsacf-11).
+/// 3GPP hex-string form (TS 29.571 §5.2.2), when no slice has a role in a
+/// hierarchy: every optional bit is clear, and consumers know never to expect
+/// `ueAdmissionList` (nsacf-11). With one it is [`primary::HNSAC`] (#3008).
+/// VHNSAC, the delegation to a home network, is not supported.
 const SUPPORTED_FEATURES: &str = "0";
 
 /// TS 29.536 §6.1.8 feature bit 1 = HNSAC (Home Network Slice Admission Control).
@@ -439,19 +547,26 @@ async fn main() -> Result<()> {
                 // admit. An absent max_ues/max_pdu_sessions means that count
                 // is not subject to NSAC for the slice (uncapped), per the
                 // "only provisioned attributes are controlled" semantic.
+                let hierarchy =
+                    nsacf.hierarchy(args.state_file.is_some(), |name| std::env::var(name).ok())?;
+                let _ = primary::SETTINGS.set(hierarchy);
                 for q in nsacf.slice_quotas.as_deref().unwrap_or(&[]) {
-                    let sd =
-                        q.sd.as_deref()
-                            .and_then(|s| u32::from_str_radix(s, 16).ok());
-                    let s_nssai = SNssai::new(q.sst, sd);
-                    let max_ues = q.max_ues.unwrap_or(u64::MAX);
-                    let max_pdu = q.max_pdu_sessions.unwrap_or(u64::MAX);
+                    let s_nssai = q.s_nssai();
+                    let role = q.role()?;
+                    let (max_ues, max_pdu) = if role == Role::Distributed {
+                        with_nsacf_context(|c| c.restored_share(&s_nssai)).unwrap_or_default()
+                    } else {
+                        let or_none = |limit: Option<u64>| limit.unwrap_or(u64::MAX);
+                        (or_none(q.max_ues), or_none(q.max_pdu_sessions))
+                    };
                     let limits = q.access_limits()?;
                     let roaming = q.roaming()?;
                     let added = with_nsacf_context(|c| {
                         c.configure_roaming(&s_nssai, roaming);
-                        c.quota_add_with_limits(s_nssai.clone(), max_ues, max_pdu, limits)
-                            .is_some()
+                        let added =
+                            c.quota_add_with_limits(s_nssai.clone(), max_ues, max_pdu, limits);
+                        c.configure_role(&s_nssai, role, q.grant_step);
+                        added.is_some()
                     })
                     .unwrap_or(false);
                     if added {
@@ -466,6 +581,17 @@ async fn main() -> Result<()> {
                             q.sd
                         );
                     }
+                }
+                let forgotten = with_nsacf_context(|c| {
+                    let is_primary = |(_, role): &(SNssai, Role)| *role == Role::Primary;
+                    c.state_is_unreadable() && c.hierarchy().iter().any(is_primary)
+                });
+                if forgotten.unwrap_or(false) {
+                    anyhow::bail!(
+                        "The file of --state-file cannot be read, and a primary NSACF does not \
+                         start without the shares that it gave. Restore the file, or remove it \
+                         when no distributed NSACF has a share"
+                    );
                 }
                 if let Some(uri) = nsacf.nrf.and_then(|n| n.uri) {
                     nrf_uri_cfg = Some(uri);
@@ -629,7 +755,9 @@ async fn main() -> Result<()> {
 
     tokio::spawn(run_periodic_reports());
     if let Some(changed) = with_nsacf_context(|c| c.state_writer()).flatten() {
-        let save = || with_nsacf_context(|c| c.save_state()).unwrap_or_default();
+        let save = || {
+            with_nsacf_context(|c| c.save_state());
+        };
         tokio::spawn(run_state_writer(changed, save));
     }
 
@@ -868,6 +996,10 @@ impl<'de> Deserialize<'de> for SNssaiShim {
 struct AcuOperationItem {
     update_flag: String,
     snssai: SNssaiShim,
+    /// The limit that a distributed NSACF has now, for its primary (#3008). Not of the spec,
+    /// see [`primary`]. Read as it is, so that no value of it fails a request.
+    #[serde(default)]
+    local_max_number: Option<serde_json::Value>,
 }
 
 /// UeACRequestInfo (TS 29.536 §6.1.6.2.9): a SUPI + its operation list.
@@ -1164,11 +1296,26 @@ fn build_ac_response(failures: Vec<AcFailure>, total_ops: usize) -> SbiResponse 
     // `ueAdmissionList` (nsacf-11).
     let body = serde_json::json!({
         "acuFailureList": acu_failure_list,
-        "supportedFeatures": SUPPORTED_FEATURES,
+        "supportedFeatures": primary::supported_features(),
     });
     SbiResponse::with_status(200)
         .with_json_body(&body)
         .unwrap_or_else(|_| SbiResponse::with_status(200))
+}
+
+/// The element `index` of the list `member` of `request`, as it was received.
+fn element_of(request: &SbiRequest, member: &str, index: usize) -> serde_json::Value {
+    let body = request.http.content.as_deref().unwrap_or_default();
+    let mut body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    body[member][index].take()
+}
+
+/// Whether an UPDATE was refused because the limit of the slice is reached.
+fn update_is_full(outcome: &UpdateOutcome) -> bool {
+    matches!(
+        outcome,
+        UpdateOutcome::Rejected(AdmissionResult::RejectedQuotaExceeded)
+    )
 }
 
 /// Validate every op's `updateFlag` (TS 29.536 §6.1.6.3.4 AcuFlag:
@@ -1310,6 +1457,11 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
     }
 
     log::debug!("UE AC request from nfId={}", req.nf_id);
+    let requested = primary::Requested::by(request, Counted::Ues, Some(&req.nf_id)).await;
+    let mut requested = match requested {
+        Ok(requested) => requested,
+        Err(refused) => return *refused,
+    };
     let eac_owner = match &req.eac_notification_uri {
         Some(_) => match eac_owner(request, &req.nf_id) {
             Ok(owner) => owner,
@@ -1367,7 +1519,9 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
     }
     let mut failures: Vec<AcFailure> = Vec::new();
     let mut total_ops = 0usize;
-    for info in &req.ue_ac_request_info {
+    let mut waiting = primary::Waiting::default();
+    for (index, info) in req.ue_ac_request_info.iter().enumerate() {
+        let as_received = || element_of(request, "ueACRequestInfo", index);
         // anType is mandatory in the spec; an absent value defaults to 3GPP
         // (nsacf-05 accept-and-default). #95: `additionalAnType` joins it, so a
         // dual-access UE is recorded on both accesses.
@@ -1396,12 +1550,27 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                 s_nssai.sd,
                 access_set_str(accesses)
             );
-            match op.update_flag.as_str() {
-                "INCREASE" => {
-                    let (result, eac) = with_nsacf_context(|c| {
-                        c.admit_ue(s_nssai, &req.nf_id, &info.supi, accesses)
-                    })
-                    .unwrap_or((AdmissionResult::RejectedSliceNotAvailable, None));
+            match (op.update_flag.as_str(), &mut requested) {
+                // Of a distributed NSACF (#3008).
+                ("INCREASE", Some(requested)) => {
+                    let raised = requested.increase(s_nssai, op.local_max_number.as_ref());
+                    if let Err(reason) = raised {
+                        failures.push(AcFailure::new(&info.supi, s_nssai, reason, None));
+                    }
+                }
+                ("INCREASE", None) => {
+                    let admit = || {
+                        with_nsacf_context(|c| {
+                            c.admit_ue(s_nssai, &req.nf_id, &info.supi, accesses)
+                        })
+                        .unwrap_or((AdmissionResult::RejectedSliceNotAvailable, None))
+                    };
+                    let full = |(result, _): &(AdmissionResult, _)| {
+                        *result == AdmissionResult::RejectedQuotaExceeded
+                    };
+                    let (result, eac) = waiting
+                        .admit(s_nssai, Counted::Ues, as_received, admit, full)
+                        .await;
                     match result {
                         AdmissionResult::Admitted => {
                             if let Some(eac) = eac {
@@ -1417,13 +1586,18 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                         )),
                     }
                 }
-                "UPDATE" => {
+                ("UPDATE", _) => {
                     // Set the UE's access set to exactly what the request names
                     // (nsacf-06, generalised to a set by #95).
-                    match with_nsacf_context(|c| {
-                        c.update_ue_access(s_nssai, &req.nf_id, &info.supi, accesses)
-                    })
-                    .unwrap_or(UpdateOutcome::NotFound)
+                    let update = || {
+                        with_nsacf_context(|c| {
+                            c.update_ue_access(s_nssai, &req.nf_id, &info.supi, accesses)
+                        })
+                        .unwrap_or(UpdateOutcome::NotFound)
+                    };
+                    match waiting
+                        .admit(s_nssai, Counted::Ues, as_received, update, update_is_full)
+                        .await
                     {
                         UpdateOutcome::Updated(eac) => {
                             if let Some(eac) = eac {
@@ -1486,7 +1660,11 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
             }
         }
     }
-    build_ac_response(failures, total_ops)
+    let response = build_ac_response(failures, total_ops);
+    match requested {
+        Some(requested) => requested.answer(response).await,
+        None => response,
+    }
 }
 
 /// POST /nnsacf-nsac/v1/slices/pdus  (NumOfPDUsUpdate, TS 29.536 §6.1.3.3)
@@ -1526,9 +1704,16 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
         req.supported_features
     );
     let nf_id = req.nf_id.as_deref().unwrap_or_default();
+    let requested = primary::Requested::by(request, Counted::PduSessions, req.nf_id.as_deref());
+    let mut requested = match requested.await {
+        Ok(requested) => requested,
+        Err(refused) => return *refused,
+    };
     let mut failures: Vec<AcFailure> = Vec::new();
     let mut total_ops = 0usize;
-    for info in &req.pdu_ac_request_info {
+    let mut waiting = primary::Waiting::default();
+    for (index, info) in req.pdu_ac_request_info.iter().enumerate() {
+        let as_received = || element_of(request, "pduACRequestInfo", index);
         let session_key = format!("{}:{}", info.supi, info.pdu_session_id);
         let (first, second) = (info.an_type.as_deref(), info.additional_an_type.as_deref());
         let accesses = access_set(first, second);
@@ -1544,12 +1729,32 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
                 s_nssai.sd,
                 access_set_str(accesses)
             );
-            match op.update_flag.as_str() {
-                "INCREASE" => {
-                    let result = with_nsacf_context(|c| {
-                        c.admit_pdu_session(s_nssai, nf_id, &session_key, accesses)
-                    })
-                    .unwrap_or(AdmissionResult::RejectedSliceNotAvailable);
+            match (op.update_flag.as_str(), &mut requested) {
+                // Of a distributed NSACF (#3008).
+                ("INCREASE", Some(requested)) => {
+                    let raised = requested.increase(s_nssai, op.local_max_number.as_ref());
+                    if let Err(reason) = raised {
+                        failures.push(AcFailure::new(
+                            &info.supi,
+                            s_nssai,
+                            reason,
+                            Some(info.pdu_session_id),
+                        ));
+                    }
+                }
+                ("INCREASE", None) => {
+                    let admit = || {
+                        with_nsacf_context(|c| {
+                            c.admit_pdu_session(s_nssai, nf_id, &session_key, accesses)
+                        })
+                        .unwrap_or(AdmissionResult::RejectedSliceNotAvailable)
+                    };
+                    let full = |result: &AdmissionResult| {
+                        *result == AdmissionResult::RejectedQuotaExceeded
+                    };
+                    let result = waiting
+                        .admit(s_nssai, Counted::PduSessions, as_received, admit, full)
+                        .await;
                     match result {
                         AdmissionResult::Admitted => spawn_event_reports(s_nssai),
                         rejected => failures.push(AcFailure::new(
@@ -1560,11 +1765,17 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
                         )),
                     }
                 }
-                "UPDATE" => {
-                    match with_nsacf_context(|c| {
-                        c.update_pdu_access(s_nssai, nf_id, &session_key, accesses)
-                    })
-                    .unwrap_or(UpdateOutcome::NotFound)
+                ("UPDATE", _) => {
+                    let update = || {
+                        with_nsacf_context(|c| {
+                            c.update_pdu_access(s_nssai, nf_id, &session_key, accesses)
+                        })
+                        .unwrap_or(UpdateOutcome::NotFound)
+                    };
+                    let counted = Counted::PduSessions;
+                    match waiting
+                        .admit(s_nssai, counted, as_received, update, update_is_full)
+                        .await
                     {
                         UpdateOutcome::Updated(_) => spawn_event_reports(s_nssai),
                         UpdateOutcome::Rejected(full) => failures.push(AcFailure::new(
@@ -1600,7 +1811,11 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
             }
         }
     }
-    build_ac_response(failures, total_ops)
+    let response = build_ac_response(failures, total_ops);
+    match requested {
+        Some(requested) => requested.answer(response).await,
+        None => response,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2983,7 +3198,10 @@ async fn register_with_nrf(
     let (nrf_host, nrf_port) = parse_host_port(&nrf_uri).ok_or("Invalid NRF URI")?;
     let client = sbi_ctx.get_client(&nrf_host, nrf_port).await;
 
-    let nf_profile = build_nsacf_nf_profile(nf_instance_id, sbi_addr, sbi_port, sbi_scheme);
+    let mut nf_profile = build_nsacf_nf_profile(nf_instance_id, sbi_addr, sbi_port, sbi_scheme);
+    let slices = with_nsacf_context(|c| c.hierarchy()).unwrap_or_default();
+    let areas = primary::SETTINGS.get().map(|s| s.areas.as_slice());
+    primary::complete_profile(&mut nf_profile, &slices, areas.unwrap_or_default());
 
     let path = format!("/nnrf-nfm/v1/nf-instances/{nf_instance_id}");
     log::debug!("NRF registration: PUT {path}");

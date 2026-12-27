@@ -423,8 +423,7 @@ fn lists_overlap(x: &Option<Vec<serde_json::Value>>, y: &Option<Vec<serde_json::
 /// (`POST .../eas-profiles/request-discovery`).
 ///
 /// `requestorId` is mandatory; `ueId`, `easDiscoveryFilter`, `locInf` and
-/// `suppFeat` are optional. `locInf` is carried as passthrough JSON — fetching
-/// UE location from the 5GC (NEF/GMLC) is DEFERRED (eesd-09).
+/// `suppFeat` are optional.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EasDiscoveryReq {
@@ -436,7 +435,8 @@ pub struct EasDiscoveryReq {
     /// Discovery filter (optional; absent ⇒ return all served EASs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eas_discovery_filter: Option<EasDiscoveryFilter>,
-    /// UE location info (passthrough; NEF retrieval DEFERRED, eesd-09).
+    /// The location of the UE, a TS 29.122 `LocationInfo`
+    /// ([`crate::ue_position::UePosition::of_location_info`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loc_inf: Option<serde_json::Value>,
     /// Supported features (optional, TS 29.558 §7.8).
@@ -630,6 +630,14 @@ impl EasDiscoveryFilter {
                 .map_err(|d| (cause::OPTIONAL_IE_INCORRECT, format!("easChars: {d}")))?;
         }
         Ok(())
+    }
+
+    /// Whether it says itself where the EAS must serve, which need not be where the UE is
+    /// now, as on the expected route of the UE (TS 23.558 §8.5.2.2).
+    pub fn names_an_area(&self) -> bool {
+        let group = self.app_group_profile.as_ref();
+        self.eas_chars.iter().any(|c| c.svc_area.is_some())
+            || group.is_some_and(|g| g.expected_svc_area.is_some())
     }
 
     /// True when `eas` satisfies this filter.

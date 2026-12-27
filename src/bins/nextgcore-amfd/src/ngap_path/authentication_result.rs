@@ -36,8 +36,8 @@ impl NgapServer {
         self.remove_authentication_result_if(amf_ue_ngap_id, |result| !result.secured);
     }
 
-    /// Nothing waits for the AUSF, and a failure is only logged: the UE is released all the
-    /// same.
+    /// Nothing waits for the AUSF, and the UE is released also when it refuses. After a failure
+    /// it is asked again (#3699): the UDM would keep the result until the next authentication.
     fn remove_authentication_result_if(
         &self,
         amf_ue_ngap_id: u64,
@@ -53,15 +53,16 @@ impl NgapServer {
         // The end of one association can end the authentications of many UEs.
         let permits = Arc::clone(&self.udm_purge_permits);
         tokio::spawn(with_priority(priority, async move {
-            let _permit = permits.acquire_owned().await;
+            let what = format!("UE {amf_ue_ngap_id}: the removal of the authentication result");
             let (host, port) = &result.ausf;
             let id = &result.auth_ctx_id;
-            let removed =
-                crate::sbi_path::call_ausf_remove_result(host, *port, &serving, id, result.eap);
-            match removed.await {
-                Ok(()) => log::info!("UE {amf_ue_ngap_id}: authentication result removed"),
-                Err(e) => log::warn!("UE {amf_ue_ngap_id}: authentication result not removed: {e}"),
-            }
+            let end = || async {
+                crate::sbi_path::call_ausf_remove_result(host, *port, &serving, id, result.eap)
+                    .await?;
+                log::info!("UE {amf_ue_ngap_id}: authentication result removed");
+                Ok(())
+            };
+            crate::peer_end::end_at_peer(&what, &permits, end).await;
         }));
     }
 }

@@ -13,13 +13,14 @@
 //! The SMFs of a UE that was restored are told of it (TS 23.527 §6.7.4, #3628): the same UE may
 //! wait there, and has its turn then.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use nextgcore_sbi::data_loss::{Affected, Data, DataLoss};
 use nextgcore_sbi::datetime::now_epoch_secs;
 use nextgcore_sbi::restoration_run::{Counts, Outcome, Pace, Place, Restore, Run};
 use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::types::NfType;
+use tokio::sync::Semaphore;
 
 use super::*;
 use crate::context::{UdmSynchronization, UecmGuami};
@@ -27,6 +28,10 @@ use crate::namf_server::handover_to_amf;
 use crate::sbi_path::{SbiError, SbiServiceType};
 
 type UeStore = crate::ue_store::UeStore<UeNasContext>;
+
+/// For the ends of subscriptions that no UE has.
+static PLACES: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_UDM_PURGES)));
 
 /// The time between two looks for a record.
 const LOOK_AGAIN: Duration = Duration::from_millis(200);
@@ -738,9 +743,14 @@ async fn restore_subscription(store: &UeStore, udm: &Udm, supi: &str, owed: &Owe
     if !is_of_the_ue.await {
         // The UE left, or has another subscription meanwhile.
         let udm = at.map_or(udm, |(host, port)| Producer::At(host, port));
-        if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(&udm, supi, &id).await {
-            log::warn!("A subscription that no UE has was not ended: {e}");
-        }
+        let places = Arc::clone(&PLACES);
+        drop(spawn_sdm_unsubscribe(
+            places,
+            None,
+            Some(udm),
+            supi.to_string(),
+            id,
+        ));
     }
     Outcome::Done
 }

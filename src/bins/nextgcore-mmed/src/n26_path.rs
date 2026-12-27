@@ -1626,15 +1626,12 @@ fn install_transferred_context(
             }
             sess.ambr.uplink = conn.ambr_uplink;
             sess.ambr.downlink = conn.ambr_downlink;
-            if let Some(v4) = conn.ue_ipv4 {
-                // Table 7.3.6-2 makes the IPv4 Address IE conditional and says it "shall
-                // not be included if no IPv4 Address is assigned", so its presence IS the
-                // statement that the PDN connection is IPv4. IPv6 over N26 would need the
-                // instance-1 IP Address IE, which this AMF does not produce (the 5GC side
-                // allocates IPv4 only), so claiming Ipv4v6 here would tell the UE it has a
-                // prefix nobody assigned.
-                sess.paa.pdn_type = crate::esm_build::PdnType::Ipv4;
-                sess.paa.addr = v4;
+            if let Some(pdn_type) = conn.pdn_type() {
+                // The type goes to the SGW too, in the Create Session Request.
+                sess.ue_request_pdn_type = pdn_type;
+                sess.paa.pdn_type = pdn_type;
+                sess.paa.addr = conn.ue_ipv4.unwrap_or_default();
+                sess.paa.addr6 = conn.ue_ipv6.unwrap_or_default();
             }
         }
 
@@ -2474,6 +2471,85 @@ mod tests {
         );
 
         clear_pending_context_requests_for_test();
+    }
+
+    /// #3542: the addresses of a transferred PDN connection give its type, for the UE's PDN
+    /// address and for the Create Session Request to the SGW.
+    #[test]
+    fn a_transferred_pdn_connection_has_the_type_of_its_addresses_3542() {
+        use crate::esm_build::PdnType;
+        use nextgcore_gtp::v2::{
+            Gtp2AmbrIe, Gtp2ApnIe, Gtp2FTeidIe, Gtp2Ie, Gtp2IeType, Gtp2PdnConnectionIe,
+        };
+        let _guard = lock_s11();
+        let v4 = [10, 35, 42, 2];
+        let v6 = [0x20, 1, 0x0d, 0xb8, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
+        let ctx = mme_self();
+        ctx.init();
+        let enb_id = ctx.enb_add("127.0.0.1:36412".parse().unwrap());
+        for (n, addresses, pdn_type, nas, gtp) in [
+            (1, (true, false), PdnType::Ipv4, vec![1, 10, 35, 42, 2], 1),
+            (
+                2,
+                (false, true),
+                PdnType::Ipv6,
+                vec![2, 0, 0, 0, 0, 0, 0, 0, 2],
+                2,
+            ),
+            (
+                3,
+                (true, true),
+                PdnType::Ipv4v6,
+                vec![3, 0, 0, 0, 0, 0, 0, 0, 2, 10, 35, 42, 2],
+                3,
+            ),
+        ] {
+            let mut pdn = Gtp2PdnConnectionIe::new();
+            pdn.add_ie(Gtp2ApnIe::from_string("n26t3542").to_ie(0));
+            let address = Gtp2IeType::IpAddress as u8;
+            if addresses.0 {
+                pdn.add_ie(Gtp2Ie::from_slice(address, 0, &v4));
+            }
+            if addresses.1 {
+                pdn.add_ie(Gtp2Ie::from_slice(address, 1, &v6));
+            }
+            pdn.add_ie(nextgcore_gtp::v2::Gtp2EbiIe::new(5).to_ie(0));
+            pdn.add_ie(Gtp2FTeidIe::new_ipv4(7, 0x3542_0BC0 + n, [10, 3, 5, 42]).to_ie(0));
+            let mut bearer = nextgcore_gtp::v2::Gtp2BearerContextIe::new();
+            bearer.set_ebi(5);
+            bearer.set_bearer_qos(&nextgcore_gtp::v2::Gtp2BearerQosIe::new(9, 0, 0, 0, 0));
+            pdn.add_ie(bearer.to_ie(0));
+            pdn.add_ie(Gtp2AmbrIe::new(1_000, 2_000).to_ie(0));
+            let data = ContextResponseData {
+                cause: crate::n26_build::CAUSE_REQUEST_ACCEPTED,
+                imsi_bcd: Some(format!("00101000003542{n}")),
+                mm_context: Some(nextgcore_gtp::v2::Gtp2MmContextIe {
+                    kasme: [0x35; 32],
+                    ..Default::default()
+                }),
+                pdn_connections: vec![pdn],
+                amf_fteid: None,
+            };
+            let mme_ue_id = ctx.mme_ue_add(ctx.enb_ue_add(enb_id, 0x3542 + n));
+            install_transferred_context_for_test(ctx, mme_ue_id, &data).unwrap();
+            let mme_ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+            let sess = ctx.sess_find_by_id(mme_ue.sess_list[0]).unwrap();
+            assert_eq!(sess.paa.pdn_type, pdn_type);
+            assert_eq!(crate::esm_build::encode_pdn_address(&sess.paa), nas);
+            let bearer = ctx.bearer_find_by_id(sess.bearer_list[0]).unwrap();
+            let request = crate::s11_build::build_create_session_request(
+                &sess,
+                &mme_ue,
+                &Default::default(),
+                crate::s11_build::GtpCreateAction::TrackingAreaUpdate,
+                1,
+                &[&bearer],
+                "127.0.0.1:2123".parse().unwrap(),
+            )
+            .unwrap();
+            let asked = request.get_ie(Gtp2IeType::PdnType as u8, 0).unwrap();
+            assert_eq!(asked.value[0], gtp);
+        }
     }
 
     /// An accepted Context Response with **no** PDN connection is REFUSED, not half-installed.

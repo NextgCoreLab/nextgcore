@@ -78,7 +78,7 @@ Unknown YAML keys are silently ignored by serde. In the shipped `udm.yaml`:
 
 - **`logger.level` is read; `logger.file.path` is inert.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). No log file is ever opened (see the CLI table: even `-l/--log-file` is inert).
 - **`global.max.peer` is inert.** `global.max.ue` is read (#2769), see [Limits](#limits-2769).
-- **`udm.sbi.tls.*` (`enabled`/`cert`/`key`/`ca`/`min_version`) is entirely inert.** `SbiYaml` has no `tls` field, and even the CLI TLS flags only populate a legacy placeholder config (see behavior notes).
+- **`udm.sbi.tls.*` (`enabled`/`cert`/`key`/`ca`/`min_version`) is entirely inert.** `SbiYaml` has no `tls` field; use `--tls`.
 
 Everything else in the shipped example (`udm.hnet[]`, `udm.sbi.server[]`, `udm.sbi.client.nrf[]`) is genuinely read.
 
@@ -96,9 +96,9 @@ From the clap `Args` struct in `src/bins/nextgcore-udmd/src/app.rs` (the binary'
 | `--sbi-addr` | string | `udm.sbi.server[0].address`, else `127.0.0.1` (#1308) | SBI bind address; beats the YAML (#1312). |
 | `--sbi-advertise` | string | unset | The SBI host advertised to the NRF and in callback URIs (#1312); then `NEXTGCORE_SBI_ADVERTISE`, then `udm.sbi.server[0].advertise`, then the bind address when it is not a wildcard. |
 | `--sbi-port` | u16 | `udm.sbi.server[0].port`, else `7777` | SBI port; beats the YAML (#1312). |
-| `--tls` | flag | off | Stored only in the legacy `SbiServerConfig` placeholder (affects its reported URI scheme). The HTTP/2 listener's TLS comes from `NEXTGCORE_SBI_PROFILE`: under `production` (the default) it serves mutually-authenticated TLS; under `dev` (what every shipped deployment sets) it is plaintext. |
-| `--tls-cert` | path | unset | Same placeholder-only caveat as `--tls`. |
-| `--tls-key` | path | unset | Same placeholder-only caveat as `--tls`. |
+| `--tls` | flag | off | The SBI listener serves TLS under the `dev` profile (#3689). Under `production` it always does, with the certificate of the profile. |
+| `--tls-cert` | path | `/etc/nextgcore/tls/server.crt` | The certificate for `--tls`. A missing file stops the start. |
+| `--tls-key` | path | `/etc/nextgcore/tls/server.key` | The private key for `--tls`. A missing file stops the start. |
 | `--max-ue` | usize | `global.max.ue`, else `1024` | UE contexts held at once (#2769), and the 100 % of the load reported to the NRF. Not the number of subscribers: see [Limits](#limits-2769). 0 is taken as not set. |
 | `--max-sess` | usize | `4096` | Session context pool capacity. |
 | `--state-file` | path | `NEXTGCORE_UDM_STATE_FILE`, else unset | The durable state file (#1836): SDM subscriptions, the UDR am-data subscriptions and the am-data changes waiting for an AMF. Unset (or empty) is memory-only, and udmd logs `no UDM state file`. A file that cannot be read fails the start rather than be overwritten. See "Durable state" below. |

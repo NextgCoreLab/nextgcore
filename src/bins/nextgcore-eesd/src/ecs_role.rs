@@ -58,6 +58,7 @@ use crate::types::{
     apply_merge_patch, epoch_to_rfc3339, is_expired, now_epoch, parse_rfc3339_to_epoch,
     LocationArea5G, NetworkAreaInfo, ServiceArea,
 };
+use crate::ue_position::UePosition;
 
 /// Is the ECS role enabled for this process?
 static ECS_ROLE_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -600,74 +601,15 @@ fn has_one_of(have: &Option<Vec<String>>, wanted: &[&String]) -> bool {
     wanted.is_empty() || have.iter().flatten().any(|h| wanted.contains(&h))
 }
 
-/// Where a UE is, as far as a request says.
-#[derive(Debug, Default)]
-struct UePosition {
-    plmns: Vec<Value>,
-    tais: Vec<Value>,
-    ncgis: Vec<Value>,
-    ecgis: Vec<Value>,
-}
-
-impl UePosition {
-    /// `connInfo`, and `userLocation` of the `LocationInfo` in `locInf`.
-    fn of_eec(request: &ServProvReq) -> Self {
-        let mut ue = Self::default();
-        let networks = request.conn_info.iter().flatten();
-        ue.plmns.extend(networks.filter_map(|c| c.plmn_id.clone()));
-        let location = request.loc_inf.as_ref().and_then(|l| l.get("userLocation"));
-        for access in ["nrLocation", "eutraLocation"] {
-            let Some(at) = location.and_then(|l| l.get(access)) else {
-                continue;
-            };
-            ue.plmns.extend(at.pointer("/tai/plmnId").cloned());
-            ue.tais.extend(at.get("tai").cloned());
-            ue.ncgis.extend(at.get("ncgi").cloned());
-            ue.ecgis.extend(at.get("ecgi").cloned());
-        }
-        ue
-    }
-
-    /// The `LocationArea5G` of a target EES discovery.
-    fn of_area(area: LocationArea5G) -> Self {
-        let area = area.nw_area_info.unwrap_or_default();
-        let tais = area.tais.unwrap_or_default();
-        Self {
-            plmns: tais
-                .iter()
-                .filter_map(|t| t.get("plmnId").cloned())
-                .collect(),
-            tais,
-            ncgis: area.ncgis.unwrap_or_default(),
-            ecgis: area.ecgis.unwrap_or_default(),
-        }
-    }
-
-    /// Whether the UE is outside the service area of the EES, which then shall not serve
-    /// it (TS 29.558 §9.1.5.2.3). An area and a position that cannot be compared, such as
-    /// a geographical one, do not exclude the EES.
-    fn is_outside(&self, area: Option<&ServiceArea>) -> bool {
-        let Some(area) = area else { return false };
-        let Some(top) = &area.top_serv_ar else {
-            return false;
-        };
-        let mut comparable = area.geo_serv_ar.is_none();
-        let mut compared = false;
-        for (served, ue) in [
-            (&top.plmn_ids, &self.plmns),
-            (&top.tais, &self.tais),
-            (&top.ncgis, &self.ncgis),
-            (&top.ecgis, &self.ecgis),
-        ] {
-            let Some(served) = served else { continue };
-            if ue.iter().any(|at| served.contains(at)) {
-                return false;
-            }
-            comparable &= !ue.is_empty();
-            compared = true;
-        }
-        comparable && compared
-    }
+/// Where the UE of an EEC is: `connInfo`, and the `LocationInfo` in `locInf`.
+fn position_of_eec(request: &ServProvReq) -> UePosition {
+    let location = request.loc_inf.as_ref();
+    let mut ue = location
+        .map(UePosition::of_location_info)
+        .unwrap_or_default();
+    let networks = request.conn_info.iter().flatten();
+    ue.add_plmns(networks.filter_map(|c| c.plmn_id.clone()));
+    ue
 }
 
 /// The `EESInfo` of a registration (TS 24.558 §8.1.5.2.9).
@@ -765,7 +707,7 @@ pub fn handle_service_provisioning(request: &SbiRequest) -> SbiResponse {
             )
         }
     };
-    let ue = UePosition::of_eec(&wanted);
+    let ue = position_of_eec(&wanted);
     let profiles = wanted.ac_profs.unwrap_or_default();
     let eess: Vec<EesRegistration> = registered_eess()
         .into_iter()

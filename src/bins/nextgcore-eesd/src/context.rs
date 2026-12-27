@@ -25,6 +25,7 @@ use crate::types::{
     apply_merge_patch, is_expired, DiscoveredEas, EasChange, EasDiscoveryFilter,
     EasDiscoveryNotification, EasDiscoverySubscription, EasProfile, EasRegistration,
 };
+use crate::ue_position::UePosition;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -979,6 +980,19 @@ impl EesContext {
             .collect()
     }
 
+    /// [`Self::eas_discover_filter`] for a UE at `ue` (#3044): without the EASs whose service
+    /// area it is outside, and first those whose area it is known to be in.
+    pub fn eas_discover_at(
+        &self,
+        filter: Option<&EasDiscoveryFilter>,
+        ue: &UePosition,
+    ) -> Vec<EasProfile> {
+        let mut found = self.eas_discover_filter(filter);
+        found.retain(|p| !ue.is_outside(p.svc_area.as_ref()));
+        found.sort_by_key(|p| ue.is_in(p.svc_area.as_ref()) != Some(true));
+        found
+    }
+
     /// eesd-04: full-replace an EAS registration (`UpdateIndEASRegistration`,
     /// PUT). Preserves the `registrationId`; rejects an attempt to change the
     /// immutable `easId`. `reg` is assumed already mandatory-IE-validated.
@@ -1663,12 +1677,14 @@ impl EesContext {
     /// a registered EAS (else [`AcrContextError::SEasNotFound`]); a T-EAS is
     /// then selected from the registered pool (the first EAS ≠ S-EAS, else
     /// [`AcrContextError::NoTEasAvailable`]). Records `DETERMINED` state keyed
-    /// by the UE and returns it.
+    /// by the UE and returns it. The T-EAS serves where the UE is, `at`, as
+    /// [`Self::eas_discover_at`].
     ///
     /// `by` is the verified consumer; so for the other operations that record an ACR.
     pub fn acr_determine(
         &self,
         req: &AcrDetermReq,
+        at: &UePosition,
         by: Option<&str>,
     ) -> Result<AcrState, AcrContextError> {
         let regs = self
@@ -1700,7 +1716,9 @@ impl EesContext {
                 .map(|r| &r.eas_prof)
                 // #2635: another server, not another way of writing the S-EAS's
                 // endpoint (an FQDN here, the FQDN and its addresses there).
-                .find(|p| p.eas_id == s_eas_id && !p.end_pt.shares_address(&req.s_eas_endpoint))
+                .filter(|p| p.eas_id == s_eas_id && !p.end_pt.shares_address(&req.s_eas_endpoint))
+                .filter(|p| !at.is_outside(p.svc_area.as_ref()))
+                .min_by_key(|p| at.is_in(p.svc_area.as_ref()) != Some(true))
         });
         let (t_eas_id, t_endpoint) = match t_profile {
             Some(p) => (Some(p.eas_id.clone()), Some(p.end_pt.clone())),
