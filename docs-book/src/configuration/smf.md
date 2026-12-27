@@ -79,6 +79,7 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 | `smf.policy.revalidation_lead_seconds` | integer | `10` | How long before its `revalidationTime` the PCF is asked for the policy again, when it provisioned the trigger `RE_TIMEOUT` (TS 29.512 §4.2.4.3, #2727). A time that is nearer than twice this is asked for halfway. Each session asks up to the same time again earlier, at random, and at most 32 requests are open at a time, so that many sessions with one time do not ask at once. Align it with the PCF: from then on it should answer with the policy for after that time. The time is in the state file; one that passed while smfd was down is asked for at the start. |
 | `smf.policy.no_pcf_listed` | `reject` or `local_policy` | `reject` | What a PDU session gets when the NRF answers and lists no PCF for its S-NSSAI, DNN and SUPI (#2726). `reject`: it is refused (504, 5GSM cause #38). `local_policy`: it gets the policy of this SMF, for a network without dynamic PCC. An NRF that does not answer is a failure with both: the PCFs from its earlier answers are used while they are valid, and without any the session is refused. With neither `PCF_URI` nor an NRF the local policy applies always. |
 | `smf.policy.gbr_default_flows` | list | empty | A GBR default QoS flow for the PDU sessions of a DNN that have no PCF (TS 23.501 §5.7.2.7, #2741). Each entry has `dnn`, `five_qi` (a standardised GBR one, for example 87 to 90 for XR), `gfbr_ul`, `gfbr_dl`, `mfbr_ul`, `mfbr_dl` (such as `10 Mbps`) and, optionally, `arp_priority_level` (else the subscribed one). It comes before the subscribed 5QI, which is never a GBR one. With a PCF the PCF's default QoS applies and this is not used. Such a session gets no EPS bearer ID, so it does not move to EPS. An invalid entry, or two for one DNN, stops the start. |
+| `smf.emergency_dnns` | list of DNNs | `[sos]` | The APNs of emergency services, by which a PDN connection in EPS is known as an emergency one, see [Secondary authentication](#secondary-authentication-smfsecondary_authentication). |
 | `smf.sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (TS 33.501 §13.4.1, TS 29.510 §5.4.2, per code comments). Read by a separate generic YAML scan: true if *any* top-level section sets it, or if `NEXTGCORE_SBI_OAUTH2_REQUIRE=1/true/yes`. With no NRF URI configured the producer side fails closed (503). |
 | `smf.udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm-smfudm_restoration) | How fast the PDU sessions are registered again at the UDM after a data loss (#3567). An unknown key, or a value that cannot work, stops the start. |
 
@@ -719,6 +720,54 @@ smf:
 - A session that has moved from EPS had no such request. Its UE is told in the answer to the first modification that it asks for (TS 24.501 §6.3.2.2).
 - A changed list holds for the sessions established after the restart of the SMF, and for one that its UE takes over with a new request.
 - An unknown key or value, a missing `policy`, and two entries for the same DNN and slice stop the start with an error that names the entry.
+
+## Secondary authentication (`smf.secondary_authentication`)
+
+A data network can want to authenticate the UE itself, with a DN-AAA server, before the UE gets a PDU session (#2670, TS 23.501 §5.6.6, TS 23.502 §4.3.2.3). The SMF carries EAP between the UE and the server, over RADIUS (RFC 2865, RFC 3579). It does not look into the EAP method. Without this list no session is authenticated in this way.
+
+| Key | Meaning |
+|-----|---------|
+| `dnn` | The data network. |
+| `s_nssai` | As in `smf.session`; optional. The entry that names a session most closely is used. |
+| `when` | `always`; or `subscribed`: when the subscription of the UE has `secondaryAuth` true (TS 29.503). The subscription is read only with `SMF_UDM=1`. |
+| `servers` | The DN-AAA servers, each with `address` (an IP address), `port` (1812) and `secret_file`. The next one is asked when one does not answer. |
+| `timeout_ms` | How long the first wait for an answer is, 100 to 10000 (2000). Each next wait is twice as long, up to 16 s. |
+| `attempts` | How often one server gets a request, 1 to 5 (3). |
+
+```yaml
+smf:
+  secondary_authentication:
+    - dnn: enterprise
+      s_nssai: { sst: 1 }
+      when: always
+      servers:
+        - address: 10.0.0.5
+          secret_file: /etc/nextg/dn-aaa/secret
+```
+
+- **The secret** is in a file, such as a mounted Secret, and not in the YAML. The file is read at the start. A line end at its end is not a part of the secret.
+- **Protect the path to the server.** RADIUS encrypts nothing here and protects its packets with MD5 only. The SMF talks to the server directly and not through the UPF, so the server must be reachable from the SMF.
+- **The course.** The AMF gets an answer to its create at once, with the reference of the SM context and without a message for the UE. The UE gets the EAP requests in PDU SESSION AUTHENTICATION COMMAND messages, and at the end the accept or the reject. The PCF and the UPF are asked only after the server has accepted. The AMF must take a create answer without N1 and N2 information; the AMF of this release does.
+- **The identity** is the one in the SM PDU DN request container of the UE's request. If the UE sends none, it is asked for it. The server gets it as User-Name, with the DNN as Called-Station-Id and the MSISDN, if there is one, as Calling-Station-Id. Neither the identity nor an EAP message is logged.
+- **A refusal** has the 5GSM cause #29. It follows when the server rejects the UE, when no server answers, when the UE does not answer (T3590, 15 s, five times), when it all takes longer than 75 s or 50 rounds, and when the identity in the request is not a network access identifier. A session is never let through because the server is down.
+- **A subscription with `secondaryAuth` true and no entry here** is refused as well, for 5GS and EPS. The log has one warning for each such DNN.
+- **Not authenticated**: an emergency session (in 5GS by its request type), and a request for a session that exists.
+- **Emergency in EPS.** EPS knows an emergency connection by its APN alone: a Create Session Request does not say that it is one. An APN in `smf.emergency_dnns` is let through before the entries above and before any read of the subscription, so also when the UDM is down. The list is `[sos]` when it is absent, as `pcf.policy.emergency_dnns` of the PCF; keep the two the same. The APN is compared on its Network Identifier and in any case, so `sos.mnc001.mcc001.gprs` counts too (TS 23.003 §9.1). An empty list makes no APN an emergency one; anything but a list of DNNs stops the start. If the network uses another emergency APN and it is not in the list, its connections can be refused.
+- **EPS.** There is no such authentication for a PDN connection. One to a DNN whose PDU sessions would need it, on any slice, is refused with the GTPv2 cause "User authentication failed". This holds for an entry with `always`, and for a subscription with `secondaryAuth` true.
+- **When the subscription cannot be read** (with `SMF_UDM=1`), it is not known whether it has `secondaryAuth`:
+
+  | | An entry names the DNN | No entry names it |
+  |---|---|---|
+  | PDU session (5GS) | refused, 5GSM cause #38 | refused, 5GSM cause #38 |
+  | PDN connection (EPS) | refused, "User authentication failed" | **let through**, with a warning in the log for the DNN, at most one in ten minutes |
+
+  So give each data network that needs the authentication an entry, also with `when: subscribed`. Without `SMF_UDM=1` no subscription is read, and only `always` has an effect.
+- **What the server gets**: User-Name, NAS-Identifier (`nextgcore-smfd`), Called-Station-Id, Calling-Station-Id, EAP-Message, Message-Authenticator, and the State that it sent.
+- **Not supported**: the 3GPP attributes of TS 29.561, authorization data from the server (addresses, Session-AMBR, routes), a new authentication or a revocation while the session is up, accounting, RADIUS over TLS, and Diameter (#3682).
+- The setting holds for sessions established after the start of the SMF. A restart ends an authentication that runs; the UE asks again.
+- An unknown key or value, a missing one, a secret file that cannot be read or is empty, and two entries for the same DNN and slice stop the start with an error that names the entry.
+
+`smf_secondary_authentication_total{result}` counts how they end (see [Observability](../observability.md)).
 
 ## Parsed-but-inert YAML sections
 

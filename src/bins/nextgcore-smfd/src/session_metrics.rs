@@ -57,6 +57,11 @@ fn reject_cause(response: &SbiResponse) -> Option<u8> {
     })
 }
 
+/// Whether `response` accepts a create whose UE gets its accept or reject later (#2670).
+pub fn is_early(response: &SbiResponse) -> bool {
+    response.status == 201 && response.http.parts.is_empty()
+}
+
 /// Count one establishment request and how it was answered.
 pub fn observe_establishment(response: &SbiResponse) {
     REQUESTS.fetch_add(1, Ordering::Relaxed);

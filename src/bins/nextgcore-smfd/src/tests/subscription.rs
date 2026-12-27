@@ -15,7 +15,7 @@ pub(crate) fn any_dnn() -> serde_json::Value {
     serde_json::json!(slices)
 }
 
-pub(super) fn configured(dnn: &str, config: serde_json::Value) -> (u16, String) {
+pub(crate) fn configured(dnn: &str, config: serde_json::Value) -> (u16, String) {
     let data = serde_json::json!([{
         "singleNssai": { "sst": 1, "sd": "010203" },
         "dnnConfigurations": { dnn: config },
