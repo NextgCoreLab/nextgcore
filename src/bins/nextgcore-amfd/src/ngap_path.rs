@@ -436,6 +436,9 @@ mod mobility_restriction_list;
 mod ng_interface;
 /// The target side of a handover between AMFs.
 mod peer_handover;
+/// The registrations that go on at another AMF.
+mod reallocation;
+pub(crate) use reallocation::guti_of_registration;
 /// #2797: the SBI calls of a registration, off the NGAP task.
 pub(crate) mod registration_steps;
 mod running_authentication;
@@ -1646,6 +1649,8 @@ pub struct UeNasContext {
     arrived_from_eps: bool,
     /// Whether another AMF handed the UE over (TS 23.502 §4.9.1.3).
     from_amf: peer_handover::FromAmf,
+    /// The name of the AMF that passed the registration on to this one, until the gNB is told.
+    first_amf: Option<Box<str>>,
     /// UDM SDM subscription ID (from Nudm_SDM_Subscribe)
     sdm_subscription_id: Option<String>,
     /// #2370 review R2 M2: the UDM (host, port) holding `sdm_subscription_id`, where it
@@ -2229,6 +2234,8 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     u.disaster_roaming = c.disaster_roaming;
     u.priority_access_cause = c.priority_access_cause;
     u.emergency_access_cause = c.emergency_access_cause;
+    u.rrc_establishment_cause = c.rrc_establishment_cause;
+    u.ue_context_request = c.ue_context_request;
     u.nas_message_type = c.nas_message_type;
     u.ue_security_capability = c.ue_security_capability.clone();
     u.ue_network_capability = c.ue_network_capability.clone();
@@ -2446,6 +2453,7 @@ impl UeNasContext {
             sessions_moved_in: None,
             arrived_from_eps: false,
             from_amf: peer_handover::FromAmf::No,
+            first_amf: None,
             restored: false,
             protected_registration_request: None,
             taken_over: false,
@@ -2831,6 +2839,10 @@ pub struct NgapServer {
     peer_handovers: HashMap<u64, peer_handover::PeerHandover>,
     /// The UEs that came that way and have not registered here, with the time to wait for it.
     arrivals: HashMap<u64, Instant>,
+    /// The registrations that are on their way to another AMF, by their step.
+    passed_on: HashMap<u64, reallocation::OnItsWay>,
+    /// The AMFs that no registration goes to for now.
+    silent_amfs: reallocation::SilentAmfs,
     /// The PDU sessions an intra-5GS HandoverRequest offered the target, per UE (#804,
     /// #964): the sessions a cancel or failure tells the SMF CANCELLED.
     handover_prepared_psis: HashMap<u64, Vec<u8>>,
@@ -3518,6 +3530,7 @@ fn set_establishment_cause(ue: &mut AmfUe, rrc_establishment_cause: u8) {
     ]
     .contains(&rrc_establishment_cause);
     ue.emergency_access_cause = rrc_establishment_cause == C::Emergency as u8;
+    ue.rrc_establishment_cause = Some(rrc_establishment_cause);
 }
 
 /// The SBI Message Priority of the exchanges for a PDU session: that of its UE, or of
@@ -3843,6 +3856,8 @@ impl NgapServer {
             departure_answer_wait: crate::namf_server::handover_to_amf::ANSWER_WAIT,
             peer_handovers: HashMap::new(),
             arrivals: HashMap::new(),
+            passed_on: HashMap::new(),
+            silent_amfs: Default::default(),
             handover_prepared_psis: HashMap::new(),
             pending_source_releases: Vec::new(),
             handover_source_hold: handover_source_hold_from_env(),
@@ -4002,6 +4017,7 @@ impl NgapServer {
         self.process_supersede_barriers().await;
         self.process_handover_deadlines().await;
         self.process_peer_handovers().await;
+        self.process_reallocations().await;
         self.process_departures().await;
         self.process_pending_establishments().await;
 
@@ -6057,6 +6073,14 @@ impl NgapServer {
             } => {
                 let from = (association_id, message.ran_ue_ngap_id);
                 if self.hold_uplink(message.amf_ue_ngap_id, from, data) {
+                    return Ok(());
+                }
+                if self.is_passed_on(message.amf_ue_ngap_id) {
+                    log::info!(
+                        "UE {}: its registration is on its way to another AMF: its NAS message \
+                         is discarded",
+                        message.amf_ue_ngap_id
+                    );
                     return Ok(());
                 }
                 if let Some(report) = error_indication {
@@ -9044,9 +9068,11 @@ impl NgapServer {
         // taken ONLY from the integrity-protected replay here (never from the
         // unprotected initial Registration Request).
         let mut whole_request = None;
+        let mut placement = None;
         if let Some(replayed) = extract_nas_message_container(nas) {
             if let Some(inner) = parse_registration_request_pdu(&replayed) {
                 whole_request = Some((inner.clone(), registration_update_session_ies(&replayed)));
+                placement = Some(reallocation::Placement::of(replayed));
                 if let Some(replayed_caps) = inner.sec_cap {
                     let stored = self
                         .ue_auth_state
@@ -9124,6 +9150,7 @@ impl NgapServer {
             // The Requested NSSAI comes from the integrity-protected replay only (TS 24.501
             // §4.4.6). Without one the subscription and the PLMN decide.
             state.amf_ue.requested_nssai.clear();
+            state.procedure.placement = placement;
             // The UE is authenticated, so it has the 5G-GUTI its request named.
             let named = match &whole_request {
                 Some((request, _)) => request.guti.clone(),
@@ -9350,7 +9377,9 @@ impl NgapServer {
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             return Ok(());
         }
-        self.begin_completion(amf_ue_ngap_id, supi, state);
+        if !self.begin_placement(amf_ue_ngap_id, &supi, &state) {
+            self.begin_completion(amf_ue_ngap_id, supi, state);
+        }
         Ok(())
     }
 
@@ -10414,6 +10443,7 @@ impl NgapServer {
         // #739: the Response may report the sessions this Request sets up, and no other.
         self.ue_auth_state
             .with_mut(amf_ue_ngap_id, |s| s.record_ics_request(&sessions));
+        let ics = self.naming_first_amf(amf_ue_ngap_id, ics);
         self.send_to_association(association_id, &ics).await?;
         for s in &sessions {
             self.mark_up_active(amf_ue_ngap_id, s.pdu_session_id);
@@ -18870,6 +18900,7 @@ impl NgapServer {
             nas,
         )
         .ok_or_else(|| anyhow::anyhow!("Failed to build Downlink NAS Transport"))?;
+        let pdu = self.naming_first_amf(amf_ue_ngap_id, pdu);
         self.send_to_association(association_id, &pdu).await?;
         // #1334: an unprotected 5GMM message is counted here, once it is on the wire
         // (a protected one was counted when NAS security protected it, and is skipped).
@@ -29573,6 +29604,7 @@ mod tests {
     mod racs_handler_tests;
     mod racs_mapping_tests;
     /// #2797: the SBI calls of a registration, off the NGAP task.
+    mod reallocation_tests;
     mod registration_steps_tests;
     mod reject_path_tests;
     /// #3474: a UE in a non-allowed area, and a change of what restricts it.

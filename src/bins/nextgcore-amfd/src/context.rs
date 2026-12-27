@@ -5561,6 +5561,11 @@ pub struct AmfUe {
     pub priority_access_cause: bool,
     /// The same for the cause `emergency` (#3281).
     pub emergency_access_cause: bool,
+    /// The RRC Establishment Cause itself (TS 38.413 §9.3.1.111), for the AMF that the
+    /// registration can go to.
+    pub rrc_establishment_cause: Option<u8>,
+    /// The gNB asked for the UE context (UE Context Request, TS 38.413 §9.2.5.1).
+    pub ue_context_request: bool,
     /// #1222: the UDM's AM data marks the subscriber for MPS (`mpsPriority`) or MCX
     /// (`mcsPriority`) (TS 29.503 §6.1.6.2.4).
     pub priority_subscription: bool,
@@ -5736,6 +5741,8 @@ impl std::fmt::Debug for AmfUe {
         d.field("redcap_indication", &self.redcap_indication);
         d.field("priority_access_cause", &self.priority_access_cause);
         d.field("emergency_access_cause", &self.emergency_access_cause);
+        d.field("rrc_establishment_cause", &self.rrc_establishment_cause);
+        d.field("ue_context_request", &self.ue_context_request);
         d.field("priority_subscription", &self.priority_subscription);
         d.field("snpn_nid", &self.snpn_nid);
         d.field("disaster_roaming", &self.disaster_roaming);
@@ -6259,6 +6266,8 @@ impl AmfUe {
             redcap_indication: false,
             priority_access_cause: false,
             emergency_access_cause: false,
+            rrc_establishment_cause: None,
+            ue_context_request: false,
             priority_subscription: false,
             snpn_nid: None,
             disaster_roaming: false,
