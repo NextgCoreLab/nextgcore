@@ -558,8 +558,7 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
 
-    let scheme = if args.tls { "HTTPS" } else { "HTTP" };
-    log::info!("SBI HTTP/2 {scheme} server listening on {addr}");
+    log::info!("SBI HTTP/2 server listening on {addr} ({sbi_scheme})");
 
     // #1864: the admin extension, on its own loopback listener, only when asked.
     let _admin_server = match args.admin_port {

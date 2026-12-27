@@ -629,16 +629,45 @@ pub async fn run() -> Result<()> {
         yaml_sbi.advertise.as_deref(),
         7777,
     );
-    // #1440: the base of the subscription-change callback this UDM hands the AMF
-    // (TS 23.502 §4.15.3.2.3 step 3a). None when nothing reachable is
-    // advertised: then no change endpoint is offered, never a wildcard one.
-    crate::ee_amf::set_notify_base(sbi.registration_host().ok().map(|host| {
-        format!(
-            "{}://{}",
-            if args.tls { "https" } else { "http" },
-            nextgcore_sbi::uri_encode::uri_authority(host, sbi.port)
-        )
-    }));
+    // The configuration of the HTTP/2 SBI listener; it starts below.
+    let sbi_addr: SocketAddr = nextgcore_core::sockaddr::parse_listen_addr(&sbi.host, sbi.port)
+        .context("Invalid SBI address")?;
+    // #1308: loopback by default; say which setting opens it to remote peers.
+    nextgcore_core::sockaddr::warn_if_loopback_listener(
+        "SBI",
+        &sbi_addr,
+        "--sbi-addr (or udm.sbi.server[0].address in the config file)",
+    );
+    let mut sbi_server_config = NextgcoreSbiServerConfig::new(sbi_addr);
+    // Issue #63: resolve the SBI security profile, PRODUCTION by default. The
+    // production profile requires OAuth2, so the outbound token client is
+    // installed too -- a producer that demands tokens must also present them.
+    let sbi_profile = nextgcore_sbi::security::SbiProfile::resolve();
+    if sbi_profile.is_production() || oauth2_required(&args.config) {
+        sbi_server_config = apply_oauth2_enforcement(sbi_server_config).await;
+    }
+    let nrf_uri = nextgcore_sbi::context::global_context()
+        .get_nrf_uri()
+        .await
+        .unwrap_or_default();
+    sbi_server_config = nextgcore_sbi::security::apply_sbi_security_profile(
+        sbi_server_config,
+        sbi_profile,
+        nextgcore_sbi::types::NfType::Udm,
+        &nrf_uri,
+    )?;
+    // #1440: the base of the callbacks this UDM gives the AMF (TS 23.502 §4.15.3.2.3 step
+    // 3a) and the UDR. None when nothing reachable is advertised: then none is offered,
+    // never a wildcard one. #3685: with the scheme of the listener, after the profile, and
+    // before the restored state below makes requests.
+    let notify_base = sbi
+        .registration_host()
+        .ok()
+        .map(|host| nextgcore_sbi::uri_encode::uri_base(sbi_server_config.scheme, host, sbi.port));
+    if let Some(base) = &notify_base {
+        log::info!("Callback base: {base}");
+    }
+    crate::ee_amf::set_notify_base(notify_base);
     // #1836: restore the SDM subscriptions, the UDR legs and the queued am-data
     // changes before the listener opens, so the UDR's first notification on a
     // restored leg is admitted. A state file that cannot be read fails the start:
@@ -673,33 +702,7 @@ pub async fn run() -> Result<()> {
     // #664: an unreachable cached UDR or AUSF is looked up again at the NRF.
     crate::sbi_path::register_rediscovery_hook();
 
-    // Start actual HTTP/2 SBI server using nextgcore-sbi
-    let sbi_addr: SocketAddr = nextgcore_core::sockaddr::parse_listen_addr(&sbi.host, sbi.port)
-        .context("Invalid SBI address")?;
-    // #1308: loopback by default; say which setting opens it to remote peers.
-    nextgcore_core::sockaddr::warn_if_loopback_listener(
-        "SBI",
-        &sbi_addr,
-        "--sbi-addr (or udm.sbi.server[0].address in the config file)",
-    );
-    let mut sbi_server_config = NextgcoreSbiServerConfig::new(sbi_addr);
-    // Issue #63: resolve the SBI security profile, PRODUCTION by default. The
-    // production profile requires OAuth2, so the outbound token client is
-    // installed too -- a producer that demands tokens must also present them.
-    let sbi_profile = nextgcore_sbi::security::SbiProfile::resolve();
-    if sbi_profile.is_production() || oauth2_required(&args.config) {
-        sbi_server_config = apply_oauth2_enforcement(sbi_server_config).await;
-    }
-    let nrf_uri = nextgcore_sbi::context::global_context()
-        .get_nrf_uri()
-        .await
-        .unwrap_or_default();
-    sbi_server_config = nextgcore_sbi::security::apply_sbi_security_profile(
-        sbi_server_config,
-        sbi_profile,
-        nextgcore_sbi::types::NfType::Udm,
-        &nrf_uri,
-    )?;
+    // Start actual HTTP/2 SBI server using nextgcore-sbi.
     // #1791: the NFProfile advertises the scheme this listener serves.
     let sbi_scheme = sbi_server_config.scheme;
     // #1421: the callbacks this UDM subscribed for are admitted on their own

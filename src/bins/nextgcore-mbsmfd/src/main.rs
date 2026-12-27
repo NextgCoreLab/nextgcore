@@ -444,8 +444,7 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
 
-    let scheme = if args.tls { "HTTPS" } else { "HTTP" };
-    log::info!("SBI HTTP/2 {scheme} server listening on {addr}");
+    log::info!("SBI HTTP/2 server listening on {addr} ({sbi_scheme})");
 
     // Register with NRF
     tokio::spawn(nrf_info::keep_up_to_date());
