@@ -42,8 +42,27 @@ pub(crate) fn send(sub: &EventSubscription, body: Value) {
         }
     });
     if let Some(task) = task {
-        drop(tokio::spawn(task));
+        spawn(task);
     }
+}
+
+#[cfg(not(test))]
+fn spawn(task: impl std::future::Future<Output = ()> + Send + 'static) {
+    drop(tokio::spawn(task));
+}
+
+/// Each test has a runtime of its own, and a subscription for any UE gets the reports of all
+/// of them. The task must not end with the test that happened to start it.
+#[cfg(test)]
+fn spawn(task: impl std::future::Future<Output = ()> + Send + 'static) {
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime")
+    });
+    drop(RUNTIME.spawn(task));
 }
 
 /// The consumer has deleted the subscription: what it has not got yet is not sent any more.

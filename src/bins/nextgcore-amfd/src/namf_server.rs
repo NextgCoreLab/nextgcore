@@ -11924,6 +11924,43 @@ mod tests {
     // Namf_EventExposure — HTTP-level notification POST delivery
     // ------------------------------------------------------------------
 
+    /// #2638: the report in the answer to the subscription is the first one, and counts
+    /// before the one that a change makes right after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_report_in_the_answer_counts_first_2638() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        amf_context_init(64, 1024, 4096);
+        let supi = "imsi-001010000263810";
+        let (server, port, mut rx) = start_capture_server().await;
+        for (max, notified, ends) in [(1, 0, true), (2, 1, true), (3, 1, false)] {
+            let uri = format!("http://127.0.0.1:{port}/n");
+            let mut body = subscription_body(supi, &uri, "LOCATION_REPORT");
+            body["subscription"]["options"] = json!({ "trigger": "CONTINUOUS", "maxReports": max });
+            let request = SbiRequest::post("/namf-evts/v1/subscriptions");
+            let created = namf_request_handler(request.with_json_body(&body).expect("json")).await;
+            assert_eq!(created.status, 201);
+            let guard = EventSubscriptionGuard::of(&created);
+            let id = guard.subscription_id();
+            let stored = || amf_self().read().unwrap().event_subscription_find(id);
+            let sub = stored().expect("stored");
+            let report = build_event_report("LOCATION_REPORT", Some(supi), json!({}));
+            let mut first = FirstReports {
+                in_answer: vec![report.clone()],
+                reachability: Vec::new(),
+                location: FirstLocation::Notify(vec![report]),
+            };
+            assert_eq!(deliver_first_reports(&sub, &mut first), max == 1, "{max}");
+            for _ in 0..notified {
+                let got = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+                assert!(got.is_ok(), "{max}: a notification");
+            }
+            let more = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+            assert!(more.is_err(), "{max}: one too many");
+            assert_eq!(stored().is_none(), ends, "{max}");
+        }
+        server.stop().await.expect("server stop");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_event_notification_post_delivery() {
         // This test drives production code against a loopback PLAINTEXT peer, i.e.
