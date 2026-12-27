@@ -176,9 +176,9 @@ ip link set tap0 master br0
   go to all sessions.
 - A broadcast from N6 also goes to the sessions of idle UEs, where it is buffered. So an ARP
   request or a Neighbor Solicitation of the data network can raise a Downlink Data Report, and
-  with it paging, for every idle UE of the network instance. For ARP the UPF can answer in the
-  place of the devices, see below. Beside that, keep the broadcast domain small, or filter such
-  frames before the TAP device. `--ethernet-max-floods` limits them, ten times its
+  with it paging, for every idle UE of the network instance. The UPF can answer in the place of
+  the devices, see below. Beside that, keep the broadcast domain small, or filter such frames
+  before the TAP device. `--ethernet-max-floods` limits them, ten times its
   value for N6.
 - The rules of a session come first: only a frame that its PDRs, QERs and FARs let through is
   learned from, and only one that goes somewhere is counted in its URRs.
@@ -186,10 +186,11 @@ ip link set tap0 master br0
   forwarded, as by any bridge (IEEE 802.1Q §8.6.3).
 - VLAN tags go through as they are. A rule that is to add or to remove one is refused.
 
-**ARP requests** (#3554, TS 23.501 §5.6.10.2). When the SMF asks for it with the Proxying IE
-(`arp_proxy` in [`smf.ethernet`](./smf.md#ethernet-sessions-smfethernet), off by default), the UPF
-answers an ARP request in the place of the device that has the address. The request then goes to
-nobody else, and no idle UE is paged for it.
+**ARP requests and Neighbour Solicitations** (#3554, TS 23.501 §5.6.10.2). When the SMF asks for
+it with the Proxying IE (`arp_proxy` and `nd_proxy` in
+[`smf.ethernet`](./smf.md#ethernet-sessions-smfethernet), both off by default), the UPF answers an
+ARP request, or an IPv6 Neighbour Solicitation, in the place of the device that has the address.
+The request then goes to nobody else, and no idle UE is paged for it.
 
 - This is for requests that a session with the IE sends, and for those that would go to one, from
   N6 or from another session. A host behind N6 answers a request from N6 itself; such a request
@@ -203,10 +204,19 @@ nobody else, and no idle UE is paged for it.
   too old. A probe (sender 0.0.0.0) and an announcement (RFC 5227) are always forwarded, so that
   devices can notice a conflict. So is a request whose sender uses an address that another device
   has.
-- One session has at most `--ethernet-max-addresses` IPv4 addresses, and N6 16384.
+- For IPv6 (RFC 4861) the address of a device is known only from its reply, an advertisement with
+  the Solicited flag, to a solicitation that went to all: no device objects when another one says
+  in some other message that it has its address. Such a message can still make two devices of one.
+  Duplicate Address Detection (source `::`), a solicitation to one device alone, and an
+  advertisement to all nodes are always forwarded. A message without a hop limit of 255, a right
+  checksum and code 0 teaches nothing and gets no answer. The answer repeats the Router flag of the
+  device and has no Override flag, so an answer of the device itself counts more.
+- One session has at most `--ethernet-max-addresses` IPv4 addresses, and four times as many IPv6
+  addresses, because a device has several. N6 has 16384 and 65536.
 - An ARP packet proves nothing about who has an address, here as in any LAN. A UE can say that it
   has the address of another device. It gets the frames for it only while the other device is not
   known, and until that one sends an ARP request: then two have the address, as above.
+  The same holds for a Neighbour Solicitation.
 
 **Which addresses a UE may use.**
 
@@ -220,8 +230,10 @@ nobody else, and no idle UE is paged for it.
 
 **Metrics.** They are there with Ethernet only, and have no addresses:
 `upf_ethernet_addresses`, `upf_ethernet_address_moves_total`,
-`upf_ethernet_flooded_frames_total`, `upf_ethernet_arp_addresses` (the IPv4 addresses that are
-known) and `upf_ethernet_arp_answers_total`, for each network instance, and these reasons of
+`upf_ethernet_flooded_frames_total`, `upf_ethernet_arp_addresses` and
+`upf_ethernet_nd_addresses` (the IPv4 and IPv6 addresses that are known),
+`upf_ethernet_arp_answers_total` and `upf_ethernet_nd_answers_total`, for each network instance,
+and these reasons of
 `upf_dataplane_dropped_packets_by_reason_total`:
 
 | Reason | The frame |
@@ -254,8 +266,13 @@ VLAN tags.
 functionality of its association (TS 29.244 §8.2.250). A session for a network instance without
 a TAP device is refused with cause 76, Service not supported. Without `--ethernet-tap` all is as
 in earlier releases: MACD is not set, a PDR for Ethernet is refused with cause 73, and MACAR has no
-effect. The Proxying IE is applied for ARP in an Ethernet PDU session. For IPv6 Neighbour
-Solicitations (INS) it is refused with cause 73 (#3554).
+effect. The Proxying IE is applied in an Ethernet PDU session (#3554).
+
+No Ethernet Packet Filter can name Neighbour Solicitations, so TS 29.244 §5.13.3 has the SMF name
+them by an Application ID. This UPF knows one, in the PDI of a PDR for Ethernet, alone or with
+Ethernet Packet Filters: `ipv6-neighbour-solicitation`, for the frames with Ethertype 0x86DD, IPv6
+Next Header 58 and ICMPv6 type 135. An SMF of another vendor can use it with a FAR that has the INS
+flag of the Proxying IE. Any other Application ID is refused with cause 73.
 
 ## Parsed-but-inert summary
 

@@ -1014,9 +1014,9 @@ pub struct DataPlaneFar {
     pub bar_id: Option<u8>,
     /// The DSCP of the FAR's Transport Level Marking (#2757, TS 29.244 §5.4.13).
     pub dscp: Option<u8>,
-    /// Whether the UPF answers ARP requests that match it, where it can (#3554, TS 29.244
-    /// §5.13.3).
-    pub arp_proxy: bool,
+    /// The requests for an IP address that match it and that the UPF answers, where it can:
+    /// the flags of the Proxying IE (#3554, TS 29.244 §5.13.3, §8.2.97).
+    pub proxying: u8,
 }
 
 /// Buffering Action Rule (TS 29.244 7.5.2.6) — controls DL buffering
@@ -2848,10 +2848,12 @@ impl DataPlaneSession {
         (teid != 0 && !peer.ip().is_unspecified()).then_some((teid, peer))
     }
 
-    /// Whether the FAR wants ARP requests answered (#3554).
-    fn proxies_arp(&self, far_id: Option<u32>) -> bool {
+    /// The requests that the FAR wants answered (#3554): [`DataPlaneFar::proxying`].
+    fn far_proxying(&self, far_id: Option<u32>) -> u8 {
         let fars = self.fars.read().unwrap();
-        far_id.is_some_and(|id| fars.get(&id).is_some_and(|far| far.arp_proxy))
+        far_id
+            .and_then(|id| fars.get(&id))
+            .map_or(0, |f| f.proxying)
     }
 
     /// The DSCP that FAR `far_id`'s Transport Level Marking asks for (#2757).
@@ -5552,7 +5554,7 @@ impl DataPlane {
 
         let dscp_to_apply: Option<u8>;
         let mut route = None;
-        let mut arp_proxy = false;
+        let mut proxying = 0;
         if let Some(TunnelMatch {
             pdr_id,
             far_id,
@@ -5637,7 +5639,7 @@ impl DataPlane {
                 };
                 match received {
                     Ok(to) => {
-                        arp_proxy = session.proxies_arp(far_id);
+                        proxying = session.far_proxying(far_id);
                         route = Some(to);
                     }
                     Err(reason) => {
@@ -5723,7 +5725,7 @@ impl DataPlane {
             let Some(gtpu) = &self.gtpu_socket else {
                 return;
             };
-            let from = Some((&*session, arp_proxy));
+            let from = Some((&*session, proxying));
             let port = Port::Session(session.upf_seid);
             if !(self.answers_arp(switch, ip_payload, frame, &route, from, gtpu)).await {
                 self.forward_frame(switch, port, ip_payload, frame, route, gtpu)
@@ -5916,9 +5918,9 @@ impl DataPlane {
         }
     }
 
-    /// #3554: answer an ARP request for a device that the switch knows, if the FAR of the
-    /// session it comes from or of the one it would go to has it so (TS 29.244 §5.13.3).
-    /// `from`: that session, and whether its FAR has. `false` when the request is to be
+    /// #3554: answer an ARP request or a Neighbour Solicitation for a device that the switch
+    /// knows, if the FAR of the session it comes from or of the one it would go to has it so
+    /// (TS 29.244 §5.13.3). `from`: that session, and what its FAR has. `false` when the request is to be
     /// forwarded.
     async fn answers_arp(
         &self,
@@ -5926,7 +5928,7 @@ impl DataPlane {
         bytes: &[u8],
         frame: &Frame<'_>,
         route: &Route,
-        from: Option<(&DataPlaneSession, bool)>,
+        from: Option<(&DataPlaneSession, u8)>,
         gtpu: &TokioUdpSocket,
     ) -> bool {
         let Route::Flood {
@@ -5936,24 +5938,26 @@ impl DataPlane {
         else {
             return false;
         };
-        let wanted = from.is_some_and(|(_, wanted)| wanted);
+        let has = |proxying: u8| proxying & crate::neighbours::proxying_flag(frame) != 0;
+        let wanted = from.is_some_and(|(_, proxying)| has(proxying));
         let wanted = match holder.port {
             Port::N6 => wanted,
             // Not for a device that the request may not reach.
             Port::Session(seid) => self.sessions.find_by_seid(seid).is_some_and(|session| {
                 let to = session.match_downlink_frame(frame);
-                to.is_some_and(|m| wanted || session.proxies_arp(m.far_id))
+                to.is_some_and(|m| wanted || has(session.far_proxying(m.far_id)))
             }),
         };
         if !wanted {
             return false;
         }
-        let reply = crate::arp_cache::reply(bytes, frame, holder.mac);
+        let reply = crate::neighbours::reply(bytes, frame, holder);
         match from {
             None => {
                 if let Err(e) = switch.write(&reply) {
-                    self.stats
-                        .record_drop(DropReason::TunWriteError, || format!("an ARP reply: {e}"));
+                    self.stats.record_drop(DropReason::TunWriteError, || {
+                        format!("a reply for a device: {e}")
+                    });
                 }
             }
             Some((session, _)) => {
@@ -5962,7 +5966,7 @@ impl DataPlane {
                 self.to_ue(session, &reply, None, &m, gtpu).await;
             }
         }
-        switch.count_answered();
+        switch.count_answered(frame);
         true
     }
 
@@ -6468,7 +6472,7 @@ impl DataPlane {
                 ohc_addr: None,
                 bar_id: None,
                 dscp: None,
-                arp_proxy: false,
+                proxying: 0,
             },
         );
         fars.insert(
@@ -6481,7 +6485,7 @@ impl DataPlane {
                 ohc_addr: Some(gnb_addr.ip()),
                 bar_id: None,
                 dscp: None,
-                arp_proxy: false,
+                proxying: 0,
             },
         );
 
@@ -8946,7 +8950,7 @@ mod tests {
                 ohc_addr: None,
                 bar_id: None,
                 dscp: None,
-                arp_proxy: false,
+                proxying: 0,
             },
         );
         drop(fars);
@@ -8967,7 +8971,7 @@ mod tests {
                 ohc_addr: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
                 bar_id: None,
                 dscp: None,
-                arp_proxy: false,
+                proxying: 0,
             },
         );
         drop(fars);
@@ -9000,7 +9004,7 @@ mod tests {
                 ohc_addr: None,
                 bar_id: Some(1),
                 dscp: None,
-                arp_proxy: false,
+                proxying: 0,
             },
         );
         assert_eq!(
@@ -9047,7 +9051,7 @@ mod tests {
                 ohc_addr: Some(IpAddr::V4(gnb)),
                 bar_id: None,
                 dscp: None,
-                arp_proxy: false,
+                proxying: 0,
             },
         );
 
@@ -9397,7 +9401,7 @@ mod tests {
                 ohc_addr: None,
                 bar_id: Some(1),
                 dscp: None,
-                arp_proxy: false,
+                proxying: 0,
             },
         );
         session.bars.write().unwrap().insert(
@@ -9623,7 +9627,7 @@ mod tests {
                 ohc_addr: Some(IpAddr::V4(target_ip)),
                 bar_id: None,
                 dscp: None,
-                arp_proxy: false,
+                proxying: 0,
             },
         );
         let mut qer = DataPlaneQer::new(0x55);
@@ -11255,7 +11259,7 @@ mod tests {
                 ohc_addr: Some(to.ip()),
                 bar_id: None,
                 dscp: None,
-                arp_proxy: false,
+                proxying: 0,
             };
             session.fars.write().unwrap().insert(far_id, far);
             dp.sessions.index_remote_tunnels(&session);
@@ -11432,7 +11436,7 @@ mod tests {
                     ohc_addr,
                     bar_id: None,
                     dscp: None,
-                    arp_proxy: false,
+                    proxying: 0,
                 },
             );
         }
@@ -14043,7 +14047,7 @@ mod tests {
                     ohc_addr: None,
                     bar_id: None,
                     dscp: None,
-                    arp_proxy: false,
+                    proxying: 0,
                 },
             );
         }

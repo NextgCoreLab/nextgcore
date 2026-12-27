@@ -968,15 +968,16 @@ impl Net {
         assert_eq!(self.arrives(reply, 1, &before).await, Ok(vec![0]));
     }
 
-    /// How many requests were answered, and how many frames flooded.
+    /// How many ARP requests were answered, and how many frames flooded.
     fn answered(&self) -> (u64, u64) {
+        (self.counts("arp_answers"), self.counts("flooded_frames"))
+    }
+
+    fn counts(&self, name: &str) -> u64 {
         let metrics = render_prometheus(self.dp.switches());
-        let value = |name: &str| {
-            let name = format!("upf_ethernet_{name}_total{{network_instance=\"factory\"}} ");
-            let line = metrics.lines().find_map(|l| l.strip_prefix(&name));
-            line.unwrap().parse().unwrap()
-        };
-        (value("arp_answers"), value("flooded_frames"))
+        let name = format!("upf_ethernet_{name}_total{{network_instance=\"factory\"}} ");
+        let line = metrics.lines().find_map(|l| l.strip_prefix(&name));
+        line.unwrap().parse().unwrap()
     }
 }
 
@@ -1061,9 +1062,110 @@ async fn the_fars_say_which_requests_are_answered_3554() {
     assert_eq!(net.up(one, &asks(a, IP_HOST), 2).await, Ok(vec![0, 2]));
     assert_eq!(net.down(&asks(host, IP_A), 2).await, Ok(vec![1, 2]));
     assert_eq!(net.answered(), (4, 7));
-    // IPv6 Neighbour Solicitations are not answered.
-    let refused = net.modifies(one, &update(1, &proxying(2))).await;
-    assert_eq!(refused, (73, vec![1, 0, 0, 0, 1]));
+    net.end();
+}
+
+/// A Neighbour Discovery message (RFC 4861) between addresses fe80::<last>, with the link-layer
+/// address of its sender: a solicitation (135) or an advertisement (136) with these flags.
+fn nd(to: (Mac, [u8; 16]), kind: u8, flags: u8, from: (Mac, u8), target: u8) -> Vec<u8> {
+    let head = [kind, 0, 0, 0, flags, 0, 0, 0];
+    let option = [if kind == 135 { 1 } else { 2 }, 1];
+    let mut icmp = [&head[..], &ip6(target), &option, &from.0].concat();
+    let len = [0, icmp.len() as u8];
+    let counted = [&ip6(from.1)[..], &to.1, &len, &[0, 58], &icmp].concat();
+    let words = counted.chunks(2);
+    let sum: u32 = words
+        .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+        .sum();
+    let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
+    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+    let ethernet = [&to.0[..], &from.0, &[0x86, 0xdd]].concat();
+    let header = [&[0x60, 0, 0, 0][..], &len, &[58, 255], &ip6(from.1), &to.1].concat();
+    [ethernet, header, icmp].concat()
+}
+
+fn ip6(last: u8) -> [u8; 16] {
+    let mut ip = [0; 16];
+    (ip[0], ip[1], ip[15]) = (0xfe, 0x80, last);
+    ip
+}
+
+fn solicits(sender: (Mac, u8), target: u8) -> Vec<u8> {
+    let mut group = [0; 16];
+    (group[0], group[1], group[11], group[12], group[15]) = (0xff, 2, 1, 0xff, target);
+    let mac = [0x33, 0x33, 0xff, 0, 0, target];
+    nd((mac, group), 135, 0, sender, target)
+}
+
+/// The answer to it: solicited, and nothing that overrides.
+fn advertises(holder: (Mac, u8), to: (Mac, u8), router: bool) -> Vec<u8> {
+    let flags = if router { 0xc0 } else { 0x40 };
+    nd((to.0, ip6(to.1)), 136, flags, holder, holder.1)
+}
+
+/// The same for IPv6, with PDRs for the application ID of TS 29.244 §5.13.3: their FARs alone
+/// have the IE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_upf_answers_neighbour_solicitations_3554() {
+    let mut net = Net::new(Settings::default()).await;
+    let (a, b, host) = ((A, 1), (B, 2), (HOST, 9));
+    let plain = net.ethernet(2, &[]).await;
+    let mut rules = net.rules(1, &uplink(&[]), &downlink(b"factory", &[]));
+    rules.extend([
+        far(3, FORW, CORE, &[tlv(22, b"factory"), proxying(2)].concat()),
+        far(4, FORW, ACCESS, &[net.tunnel(1), proxying(2)].concat()),
+    ]);
+    let one = net.session(1, &rules).await;
+    let id = tlv(24, b"ipv6-neighbour-solicitation");
+    // PDRs 3 and 4 come before 1 and 2.
+    let first = |id: u8, pdi: &[Vec<u8>]| {
+        let mut rule = pdr(id, pdi);
+        // The last octet of the precedence, after the headers and the PDR ID.
+        rule[4 + 6 + 7] = 0;
+        rule
+    };
+    let more = [
+        first(3, &one.uplink(std::slice::from_ref(&id))),
+        first(4, &downlink(b"factory", &[id])),
+    ];
+    assert_eq!(net.modifies(one, &more).await, ACCEPTED);
+
+    assert_eq!(net.up(one, &solicits(a, 9), 2).await, Ok(vec![0, 2]));
+    let reply = advertises(host, a, true);
+    assert_eq!(net.down(&reply, 1).await, Ok(vec![1]));
+    net.is_answered(one, &solicits(a, 9), &reply).await;
+    // What the UE asked is no proof that it has its address: the first one goes to all.
+    assert_eq!(net.down(&solicits(host, 1), 2).await, Ok(vec![1, 2]));
+    let reply = advertises(a, host, false);
+    assert_eq!(net.up(one, &reply, 1).await, Ok(vec![0]));
+    net.lan_is_answered(&solicits(host, 1), &reply).await;
+    // Another session asks for the UE; for the host it has no such FAR.
+    net.is_answered(plain, &solicits(b, 1), &advertises(a, b, false))
+        .await;
+    assert_eq!(net.up(plain, &solicits(b, 9), 2).await, Ok(vec![0, 1]));
+    assert_eq!(net.counts("nd_answers"), 3);
+
+    // ARP requests take the other rules.
+    assert_eq!(
+        net.up(one, &asks((A, IP_A), IP_HOST), 2).await,
+        Ok(vec![0, 2])
+    );
+    assert_eq!(
+        net.down(&asks((HOST, IP_HOST), IP_A), 2).await,
+        Ok(vec![1, 2])
+    );
+    assert_eq!(net.counts("arp_answers"), 0);
+    // A FAR for ARP requests alone leaves a solicitation for a known device.
+    let rules = net.proxied(3, true, true);
+    let arp = net.session(3, &rules).await;
+    let c = ([2, 0, 0, 0, 0, 0x33], 3);
+    let heard = net.up(arp, &solicits(c, 9), 3).await;
+    assert_eq!(heard, Ok(vec![0, 1, 2]));
+    assert_eq!(net.counts("nd_answers"), 3);
+    // An application that the UPF does not know.
+    let unknown = pdr(5, &one.uplink(&[tlv(24, b"video")]));
+    let refused = net.modifies(one, &[unknown]).await;
+    assert_eq!(refused, (73, vec![0, 0, 5]));
     net.end();
 }
 

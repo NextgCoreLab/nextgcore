@@ -38,7 +38,6 @@
 // tracked #223, so a workspace sweep is a different change.
 #![deny(dead_code)]
 
-pub mod arp_cache;
 pub mod arp_nd;
 mod context;
 mod cp_tunnel;
@@ -57,6 +56,8 @@ pub mod n4_build;
 pub mod n4_handler;
 pub mod n6_delay;
 pub mod nat_exclude;
+pub mod nd;
+pub mod neighbours;
 pub mod owed_reports;
 pub mod path_qos;
 pub mod per_cp;
