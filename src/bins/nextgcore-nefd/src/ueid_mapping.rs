@@ -124,12 +124,9 @@ async fn authorise(af_id: &str, info: &Value) -> Result<(), Box<SbiResponse>> {
     let (_, gpsi) = mapping_of(info)
         .map_err(|e| Box::new(send_bad_request(&e, Some("MANDATORY_IE_INCORRECT"))))?;
     let unavailable = |e: String| {
-        log::warn!("UE ID mapping authorisation: {e}");
-        Box::new(nextgcore_sbi::server::send_error(
-            503,
-            "Service Unavailable",
+        Box::new(crate::producer_unavailable(
+            "UE ID mapping authorisation",
             &e,
-            None,
         ))
     };
     let udm = producer::udm(SbiServiceType::NudmSdm, &gpsi).await;
@@ -253,10 +250,9 @@ pub async fn route(
     let caller = Some(verified);
     // Looked for only when it is needed, and not for a caller that is refused.
     let udr = || async {
-        producer::of_mappings().await.map_err(|e| {
-            let why = e.to_string();
-            nextgcore_sbi::server::send_error(503, "Service Unavailable", &why, None)
-        })
+        producer::of_mappings()
+            .await
+            .map_err(|e| crate::producer_unavailable("UE ID mapping provisioning", &e.to_string()))
     };
     let not_found = || send_not_found("UE ID Mapping Information Provisioning not found", None);
     let owned = |id: &str| {
@@ -351,8 +347,7 @@ pub async fn route(
                 Err(unavailable) => return unavailable,
             };
             if let Err(e) = udr_delete(&udr, id).await {
-                log::warn!("UE ID mapping {id}: {e}");
-                return nextgcore_sbi::server::send_error(503, "Service Unavailable", &e, None);
+                return crate::producer_unavailable(&format!("UE ID mapping {id}"), &e);
             }
             nef_self()
                 .read()
@@ -389,8 +384,7 @@ async fn store(
             );
         }
         Err(UdrWrite::Failed(e)) => {
-            log::warn!("UE ID mapping {id}: {e}");
-            return nextgcore_sbi::server::send_error(503, "Service Unavailable", &e, None);
+            return crate::producer_unavailable(&format!("UE ID mapping {id}"), &e);
         }
     }
     let pp = NefUeIdProvisioning {
@@ -418,7 +412,7 @@ async fn store(
         return nextgcore_sbi::server::send_error(
             503,
             "Service Unavailable",
-            &format!("the provisioning could not be held: {e}"),
+            "the provisioning could not be stored",
             None,
         );
     }
@@ -627,7 +621,9 @@ mod tests {
         }
         let m = mapping("ue-a-3548", "msisdn-13548");
         let create = || call(AF1, AF1, "POST", None, Some(m.clone()));
-        assert_eq!(create().await.status, 503, "no NRF and no option");
+        let refused = create().await;
+        assert_eq!(refused.status, 503, "no NRF and no option");
+        crate::assert_shows_nothing_internal(&refused);
         assert_eq!(
             call(AF1, AF2, "POST", None, Some(m.clone())).await.status,
             403
@@ -662,6 +658,54 @@ mod tests {
         }
         assert_eq!((made.status, stored, deleted.status), (201, 1, 204));
         assert!(docs.lock().unwrap().is_empty());
+    }
+
+    /// #3606: the UDM or the UDR gives no usable answer. The AF is told nothing about them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // the std guard serialises the NEF context
+    async fn an_af_is_not_told_which_function_is_missing_3606() {
+        let _g = crate::context::lock_nef_context_for_test();
+        let profiles = || HashMap::from([("msisdn-13606".to_string(), allowing(&[AF1]))]);
+        let (_p, uri, _) = peers(profiles()).await;
+        let m = mapping("ue-a-3606", "msisdn-13606");
+        let dead = format!(
+            "http://127.0.0.1:{}",
+            nextgcore_sbi::test_support::refused_port()
+        );
+        reset_with(&uri);
+        let made = call(AF1, AF1, "POST", None, Some(m.clone())).await;
+        assert_eq!(made.status, 201);
+        let location = made.http.get_header("location").cloned().unwrap();
+        let id = location.rsplit('/').next();
+        type Point = fn(&mut crate::context::NefContext, Option<String>);
+        let options: [(&str, Point); 2] = [
+            ("UDM", |c, at| c.set_udm_sdm_uri(at)),
+            ("UDR", |c, at| c.set_udr_uri(at)),
+        ];
+        for (what, point) in options {
+            let set = |at: &str| point(&mut nef_self().write().unwrap(), Some(at.to_string()));
+            for at in [dead.as_str(), "http://"] {
+                set(at);
+                let refused = call(AF1, AF1, "PUT", id, Some(m.clone())).await;
+                assert_eq!(refused.status, 503, "{what} at {at}");
+                crate::assert_shows_nothing_internal(&refused);
+                if what == "UDR" {
+                    let refused = call(AF1, AF1, "DELETE", id, None).await;
+                    assert_eq!(refused.status, 503, "{what} at {at}");
+                    crate::assert_shows_nothing_internal(&refused);
+                }
+            }
+            set(&uri);
+        }
+        // No option names the UDR, and the NRF does not either.
+        nef_self().write().unwrap().set_udr_uri(None);
+        for (method, info) in [("PUT", Some(m.clone())), ("DELETE", None)] {
+            let refused = call(AF1, AF1, method, id, info).await;
+            assert_eq!(refused.status, 503, "{method} without a UDR");
+            crate::assert_shows_nothing_internal(&refused);
+        }
+        nef_self().write().unwrap().set_udr_uri(Some(uri.clone()));
+        assert_eq!(call(AF1, AF1, "DELETE", id, None).await.status, 204);
     }
 
     /// **#2260, R48 BLOCKER on #2265: 1:1 for every write path.** AF2 may range

@@ -1245,7 +1245,10 @@ where
     guard.answered = true;
     match result {
         Ok(response) => response,
-        Err(e) => send_internal_error(&format!("the monitoring subscription create failed: {e}")),
+        Err(e) => {
+            log::error!("the monitoring subscription create failed: {e}");
+            send_internal_error("the request could not be completed")
+        }
     }
 }
 
@@ -1608,7 +1611,7 @@ async fn handle_monitoring_subscription_create_inner(
                     if let Ok(c) = nef_self().read() {
                         c.subscription_remove(&sub_id);
                     }
-                    return SouthboundOutcome::failure_response(retryable, &detail);
+                    return SouthboundOutcome::failure_response(retryable);
                 }
             }
         }
@@ -3530,23 +3533,36 @@ impl SouthboundOutcome {
     /// non-retryable one is the producer answering in a way the NEF cannot use, so
     /// `500`. Both are statuses §5.2.7 lists; neither is `201`, which is the whole
     /// point.
-    fn failure_response(retryable: bool, detail: &str) -> SbiResponse {
-        if retryable {
-            send_error(
-                503,
-                "Service Unavailable",
-                &format!("southbound subscription could not be established: {detail}"),
-                Some("SUBSCRIPTION_NOT_ESTABLISHED"),
-            )
+    ///
+    /// The reason is for the log of the caller only (#3606): it names producers and their
+    /// addresses.
+    fn failure_response(retryable: bool) -> SbiResponse {
+        let (status, title) = if retryable {
+            (503, "Service Unavailable")
         } else {
-            send_error(
-                500,
-                "Internal Server Error",
-                &format!("southbound subscription could not be established: {detail}"),
-                Some("SUBSCRIPTION_NOT_ESTABLISHED"),
-            )
-        }
+            (500, "Internal Server Error")
+        };
+        send_error(
+            status,
+            title,
+            "the subscription could not be established in the network",
+            Some("SUBSCRIPTION_NOT_ESTABLISHED"),
+        )
     }
+}
+
+/// The 503 for a request that needs a network function which gives no usable answer.
+///
+/// `why` goes to the log only (#3606). An AF can be outside of the operator's domain, and what
+/// is internal to the 5GC is not sent there (TS 33.501 §5.9.2.3).
+fn producer_unavailable(operation: &str, why: &str) -> SbiResponse {
+    log::warn!("{operation}: {why}");
+    send_error(
+        503,
+        "Service Unavailable",
+        "the network function in charge cannot be reached",
+        None,
+    )
 }
 
 ///
@@ -4368,6 +4384,29 @@ fn valid_ue_identity(identity: &str) -> bool {
         && identity
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '@' | '+'))
+}
+
+/// #3606: `response` is a refusal with a text, and the text has no address, no option of this
+/// program and no name of a network function.
+#[cfg(test)]
+pub(crate) fn assert_shows_nothing_internal(response: &SbiResponse) {
+    let text = response.http.content.as_deref().unwrap_or("");
+    let problem: serde_json::Value = serde_json::from_str(text).expect("a ProblemDetails");
+    assert!(problem["detail"].is_string(), "{text}");
+    for internal in [
+        "127.0.0.1",
+        "localhost",
+        "://",
+        "--",
+        "AMF",
+        "BSF",
+        "NRF",
+        "PCF",
+        "UDM",
+        "UDR",
+    ] {
+        assert!(!text.contains(internal), "{internal} in {text}");
+    }
 }
 
 #[cfg(test)]
@@ -8222,6 +8261,7 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("SUBSCRIPTION_NOT_ESTABLISHED"));
+        assert_shows_nothing_internal(&response);
         assert_eq!(
             nef_self().read().unwrap().subscription_count(),
             0,
@@ -8250,9 +8290,9 @@ mod tests {
     /// the claim honest without one, and the wire test above covers 503 end to end.
     #[test]
     fn southbound_failure_statuses_distinguish_transient_from_unusable() {
-        let transient = SouthboundOutcome::failure_response(true, "AMF unreachable");
+        let transient = SouthboundOutcome::failure_response(true);
         assert_eq!(transient.status, 503, "a dependency that may return");
-        let unusable = SouthboundOutcome::failure_response(false, "AMF returned status 403");
+        let unusable = SouthboundOutcome::failure_response(false);
         assert_eq!(unusable.status, 500, "a producer that answered unusably");
         for response in [transient, unusable] {
             let body = response.http.content.as_deref().unwrap_or("");
