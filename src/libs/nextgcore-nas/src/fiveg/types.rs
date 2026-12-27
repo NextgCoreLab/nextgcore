@@ -729,8 +729,12 @@ pub struct TaiList {
 pub enum TaiListElement {
     /// List of TACs belonging to one PLMN
     PartialTaiList0 { plmn_id: PlmnId, tacs: Vec<[u8; 3]> },
-    /// List of TAIs belonging to one PLMN
-    PartialTaiList1 { plmn_id: PlmnId, tac: [u8; 3] },
+    /// `count` consecutive TACs of one PLMN, from `tac` upward
+    PartialTaiList1 {
+        plmn_id: PlmnId,
+        tac: [u8; 3],
+        count: u8,
+    },
     /// List of TAIs with different PLMNs
     PartialTaiList2 { tais: Vec<Tai> },
 }
@@ -751,14 +755,18 @@ impl TaiList {
                         buf.put_slice(tac);
                     }
                 }
-                TaiListElement::PartialTaiList1 { plmn_id, tac } => {
-                    buf.put_u8(0x40); // Type 01
+                TaiListElement::PartialTaiList1 {
+                    plmn_id,
+                    tac,
+                    count,
+                } => {
+                    buf.put_u8(0x20 | (count.saturating_sub(1) & 0x1F)); // Type 01
                     plmn_id.encode(buf);
                     buf.put_slice(tac);
                 }
                 TaiListElement::PartialTaiList2 { tais } => {
                     let num = (tais.len() - 1) as u8;
-                    buf.put_u8(0x80 | (num & 0x1F)); // Type 10
+                    buf.put_u8(0x40 | (num & 0x1F)); // Type 10
                     for tai in tais {
                         tai.encode(buf);
                     }
@@ -846,7 +854,11 @@ impl TaiList {
                     }
                     let mut tac = [0u8; 3];
                     buf.read_into(&mut tac)?;
-                    elements.push(TaiListElement::PartialTaiList1 { plmn_id, tac });
+                    elements.push(TaiListElement::PartialTaiList1 {
+                        plmn_id,
+                        tac,
+                        count: num as u8,
+                    });
                 }
                 2 => {
                     // num * 6-byte TAI (PLMN id + TAC).
@@ -939,11 +951,51 @@ mod tai_list_tests {
     /// Type 2 with an oversized TAI count beyond the buffer must Err, not panic.
     #[test]
     fn decode_oversized_tai_count_errs() {
-        let mut data = vec![200u8, 0x9F]; // length=200 (lies), type=2 (0b10), num=32
+        let mut data = vec![200u8, 0x5F]; // length=200 (lies), type=2 (0b10), num=32
         data.extend_from_slice(&[0x02, 0xF8, 0x39, 0x00, 0x00, 0x01]); // one TAI only
         let mut buf = Bytes::from(data);
         let res = TaiList::decode(&mut buf);
         assert!(res.is_err(), "oversized TAI count must error, got {res:?}");
+    }
+
+    /// Bits 7 and 6 of the first octet are the type of list
+    /// (TS 24.501 Figures 9.11.3.9.3 and 9.11.3.9.4).
+    #[test]
+    fn the_types_01_and_10_have_the_octets_of_the_figures_3106() {
+        let plmn_id = PlmnId::new([0, 0, 1], [0, 1, 0], 2);
+        let consecutive = TaiListElement::PartialTaiList1 {
+            plmn_id,
+            tac: [0, 0, 7],
+            count: 3,
+        };
+        let several = TaiListElement::PartialTaiList2 {
+            tais: vec![
+                Tai {
+                    plmn_id,
+                    tac: [0, 0, 1],
+                },
+                Tai {
+                    plmn_id: PlmnId::new([3, 1, 0], [4, 1, 0], 3),
+                    tac: [0, 0, 2],
+                },
+            ],
+        };
+        for (element, octets) in [
+            (consecutive, &[0x22, 0x00, 0xF1, 0x10, 0, 0, 7][..]),
+            (
+                several,
+                &[0x41, 0x00, 0xF1, 0x10, 0, 0, 1, 0x13, 0x00, 0x14, 0, 0, 2],
+            ),
+        ] {
+            let list = TaiList {
+                length: octets.len() as u8,
+                elements: vec![element],
+            };
+            let mut out = BytesMut::new();
+            list.encode(&mut out);
+            assert_eq!(out[1..], *octets);
+            assert_eq!(TaiList::decode(&mut out.freeze()).unwrap(), list);
+        }
     }
 
     /// Empty buffer must Err on the length-byte read, not panic.
