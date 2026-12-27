@@ -76,8 +76,8 @@ async fn the_bsf_removes_only_bindings_without_a_session_3009() {
     let held = |id: &str| bsf.read().unwrap().sess_find_by_binding_id(id);
     for id in [&live, &ended] {
         let mut sess = held(id).expect("registered");
-        assert!(sess.stale_check_at.is_some(), "the PCF gave a callback");
-        sess.stale_check_at = Some(0);
+        assert!(sess.clean_up.check_at.is_some(), "the PCF gave a callback");
+        sess.clean_up.check_at = Some(0);
         assert!(bsf.read().unwrap().sess_update(&sess));
     }
     nextgcore_bsfd::stale::ask_about_due(nextgcore_bsfd::context::now_epoch());

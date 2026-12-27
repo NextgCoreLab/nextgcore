@@ -1432,8 +1432,10 @@ pub fn verify_access_token(
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(parts[1])
         .map_err(|e| SbiError::AuthorizationFailed(format!("Invalid JWT payload: {e}")))?;
-    let claims: AccessTokenClaims = serde_json::from_slice(&payload_bytes)
-        .map_err(|e| SbiError::AuthorizationFailed(format!("Invalid token claims: {e}")))?;
+    // The parser's message can quote a claim.
+    let claims: AccessTokenClaims = serde_json::from_slice(&payload_bytes).map_err(|_| {
+        SbiError::AuthorizationFailed("a claim of the token is missing or of a wrong type".into())
+    })?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1530,7 +1532,8 @@ pub fn authorize_bearer_aud(
 /// of strings; in 5G SBA (TS 29.510 §6.3.5.2.4) the NRF sets it to the target
 /// NF's type or NF Instance ID. The token is accepted when any audience entry
 /// equals `expected`. Returns `AuthorizationFailed` otherwise so the SBI
-/// server maps it to 401.
+/// server maps it to 401. The answer passes other NFs, so the text of the error does not have
+/// what the token says (#2629).
 pub fn check_audience(aud: &serde_json::Value, expected: &str) -> SbiResult<()> {
     let matches = match aud {
         serde_json::Value::String(s) => s == expected,
@@ -1543,7 +1546,7 @@ pub fn check_audience(aud: &serde_json::Value, expected: &str) -> SbiResult<()> 
         Ok(())
     } else {
         Err(SbiError::AuthorizationFailed(format!(
-            "token audience {aud} does not include expected audience '{expected}'"
+            "the token's audience does not include '{expected}'"
         )))
     }
 }
@@ -1562,7 +1565,7 @@ pub fn check_token_scope(scope_claim: &str, required: &str) -> SbiResult<()> {
         Ok(())
     } else {
         Err(SbiError::AuthorizationFailed(format!(
-            "token scope '{scope_claim}' does not authorize the requested service '{required}'"
+            "the token's scope does not authorize the requested service '{required}'"
         )))
     }
 }
@@ -3744,6 +3747,37 @@ mod tests {
 
         // Non-string/array aud (malformed) is rejected.
         assert!(check_audience(&serde_json::json!(42), "UDM").is_err());
+    }
+
+    /// #2629: the answer that has these texts passes other NFs, so they say what is expected and
+    /// not what the token has.
+    #[test]
+    fn a_refusal_does_not_quote_the_token_2629() {
+        let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let of_wrong_type = {
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+            use p256::ecdsa::{signature::Signer, Signature};
+            let claims = r#"{"iss":"i","sub":"s","aud":"a","scope":"s","exp":"HIDDEN"}"#;
+            let input = format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","kid":"k"}"#),
+                URL_SAFE_NO_PAD.encode(claims)
+            );
+            let signature: Signature = sk.sign(input.as_bytes());
+            let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()));
+            verify_access_token_with_jwks(&token, &jwks_for(&sk, "k"))
+        };
+        for (refusal, says) in [
+            (of_wrong_type.map(|_| ()), "a claim of the token"),
+            (
+                check_audience(&serde_json::json!(["HIDDEN"]), "UDM"),
+                "'UDM'",
+            ),
+            (check_token_scope("HIDDEN", "nudm-sdm"), "'nudm-sdm'"),
+        ] {
+            let text = refusal.expect_err("refused").to_string();
+            assert!(text.contains(says) && !text.contains("HIDDEN"), "{text}");
+        }
     }
 
     /// The fixed test token (see `build_es256_token`) has `aud == "UDM"`.

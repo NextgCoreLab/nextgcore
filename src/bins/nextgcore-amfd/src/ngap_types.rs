@@ -612,6 +612,15 @@ pub enum UserLocationInformation {
         /// of the TAI it names the network (§8.6.1.2). `None` in the cell of a PLMN.
         nid: Option<String>,
     },
+    /// E-UTRA user location, in a cell of an ng-eNB
+    Eutra {
+        /// E-UTRA CGI: PLMN Identity and E-UTRA Cell Identity
+        cgi: EutraCgi,
+        /// TAI: PLMN Identity
+        tai_plmn: [u8; 3],
+        /// TAI: TAC (3 bytes)
+        tai_tac: [u8; 3],
+    },
 }
 
 /// RRC Establishment Cause

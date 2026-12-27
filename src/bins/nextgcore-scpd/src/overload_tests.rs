@@ -224,7 +224,13 @@ fn a_report_about_a_foreign_set_stays_with_its_sender_2931() {
 fn a_report_holds_until_it_ends_or_is_withdrawn_2931() {
     let overload = ProducerOverload::new(ShedPolicy::BoundedOnly);
     let (udm, other) = (target("udm-a.invalid"), target("udm-b.invalid"));
-    let reports = |metric| SbiResponse::ok().with_header("3gpp-Sbi-Oci", oci(metric));
+    // Each is newer than the last one.
+    let second = std::cell::Cell::new(10);
+    let reports = |metric| {
+        second.set(second.get() + 1);
+        let time = format!(":{} GMT", second.get());
+        SbiResponse::ok().with_header("3gpp-Sbi-Oci", oci(metric).replace(":37 GMT", &time))
+    };
     let request = SbiRequest::post(PATH);
     let note = |report: &SbiResponse| overload.note(&request, alone(&udm), Some(report), true);
     let held = |udm, at| {

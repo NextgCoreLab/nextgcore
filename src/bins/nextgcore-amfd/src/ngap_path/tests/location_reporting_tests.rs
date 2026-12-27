@@ -15,12 +15,12 @@ use tokio::sync::mpsc::UnboundedReceiver;
 const HOME: [u8; 3] = [0x00, 0xF1, 0x10];
 
 /// The process-wide state that the pump works on.
-struct Locks {
+pub(super) struct Locks {
     _context: tokio::sync::MutexGuard<'static, ()>,
     _pump: [tokio::sync::MutexGuard<'static, ()>; 6],
 }
 
-async fn locks() -> Locks {
+pub(super) async fn locks() -> Locks {
     let _context = crate::test_support::CONTEXT_GUARD.lock().await;
     let _pump = [
         crate::context::DEREG_QUEUE_TEST_LOCK.lock().await,
@@ -46,7 +46,7 @@ fn location(tac: u8, cell: u64) -> crate::ngap_types::UserLocationInformation {
 }
 
 /// A registered UE in cell 1 of TAC 1 whose gNB has its context.
-fn connected(server: &mut NgapServer, ue: u64, ran: u32, supi: &str) {
+pub(super) fn connected(server: &mut NgapServer, ue: u64, ran: u32, supi: &str) {
     live_ue(server, ue, ran, supi);
     server.ue_auth_state.with_mut(ue, |s| {
         s.amf_ue.id = ue;
@@ -57,7 +57,7 @@ fn connected(server: &mut NgapServer, ue: u64, ran: u32, supi: &str) {
 }
 
 /// A consumer that records the reports it gets.
-async fn consumer() -> (SbiServer, u16, UnboundedReceiver<Value>) {
+pub(super) async fn consumer() -> (SbiServer, u16, UnboundedReceiver<Value>) {
     let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
@@ -75,7 +75,7 @@ async fn consumer() -> (SbiServer, u16, UnboundedReceiver<Value>) {
     (server, addr.port(), rx)
 }
 
-async fn next(rx: &mut UnboundedReceiver<Value>) -> Value {
+pub(super) async fn next(rx: &mut UnboundedReceiver<Value>) -> Value {
     tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("a report")
@@ -83,7 +83,7 @@ async fn next(rx: &mut UnboundedReceiver<Value>) -> Value {
 }
 
 /// A subscription for `target` (`supi`, or any UE) to `events`; its ID.
-async fn subscribe(port: u16, target: Option<&str>, events: Value) -> String {
+pub(super) async fn subscribe(port: u16, target: Option<&str>, events: Value) -> String {
     let mut subscription = json!({
         "eventList": events,
         "eventNotifyUri": format!("http://127.0.0.1:{port}/events"),
@@ -106,7 +106,7 @@ async fn subscribe(port: u16, target: Option<&str>, events: Value) -> String {
     id.rsplit('/').next().expect("an ID").to_string()
 }
 
-async fn unsubscribe(id: &str) {
+pub(super) async fn unsubscribe(id: &str) {
     let resp = namf(SbiRequest::delete(format!(
         "/namf-evts/v1/subscriptions/{id}"
     )))
@@ -255,7 +255,7 @@ fn ue_ids(ue: u64, ran: u32) -> Vec<Vec<u8>> {
 }
 
 /// The gNB's LOCATION REPORT for `event`.
-fn report(
+pub(super) fn report(
     (ue, ran): (u64, u32),
     event: u8,
     (tac, cell): (u8, u64),
@@ -334,7 +334,7 @@ fn failure(ue: u64, ran: u32) -> Vec<u8> {
     initiating(17, &ies)
 }
 
-async fn receive(server: &mut NgapServer, association: u64, pdu: &[u8]) {
+pub(super) async fn receive(server: &mut NgapServer, association: u64, pdu: &[u8]) {
     server
         .process_ngap_message(association, pdu)
         .await

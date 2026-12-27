@@ -25,7 +25,7 @@ use crate::policy_end::{spawn_policy_end, PolicyKind};
 use crate::am_policy::InUse;
 use crate::context::{
     amf_self, AmfSess, AmfUe, AssignedEbi, EbiArp, EventArea, EventSubscription,
-    LcsCorrelationRecord, NrCgi, PendingPositioningDl, PlmnId, PositioningDlKind, RanUe, Tai5gs,
+    LcsCorrelationRecord, NgranCgi, PendingPositioningDl, PlmnId, PositioningDlKind, RanUe, Tai5gs,
     UeContextTransferState, UeN1N2InfoSubscription, UnsupportedAreaKind, EBI_ASSIGNABLE,
     NEXTGCORE_INVALID_POOL_ID,
 };
@@ -1812,12 +1812,46 @@ fn plmn_id_json(plmn: &PlmnId) -> Value {
     json!({ "mcc": mcc, "mnc": mnc })
 }
 
-/// Encode an NCGI as TS 29.571 JSON (nrCellId: 9 hex digits / 36 bits)
-pub(crate) fn ncgi_json(ncgi: &NrCgi) -> Value {
-    json!({
-        "plmnId": plmn_id_json(&ncgi.plmn_id),
-        "nrCellId": format!("{:09X}", ncgi.cell_id & 0xF_FFFF_FFFF),
-    })
+impl NgranCgi {
+    /// The member of a TS 29.571 `UserLocation` that a cell of this kind is in.
+    pub(crate) fn location_member(&self) -> &'static str {
+        if self.eutra {
+            "eutraLocation"
+        } else {
+            "nrLocation"
+        }
+    }
+
+    /// The name that a member with this cell has in the data types of the APIs.
+    pub(crate) fn member(&self) -> &'static str {
+        if self.eutra {
+            "ecgi"
+        } else {
+            "ncgi"
+        }
+    }
+
+    /// The TS 29.571 `Ncgi` (`nrCellId`: 9 hex digits / 36 bits) or `Ecgi` (`eutraCellId`:
+    /// 7 hex digits / 28 bits).
+    pub(crate) fn to_json(&self) -> Value {
+        let plmn = plmn_id_json(&self.plmn_id);
+        if self.eutra {
+            let cell = format!("{:07X}", self.cell_id & 0xFFF_FFFF);
+            json!({ "plmnId": plmn, "eutraCellId": cell })
+        } else {
+            let cell = format!("{:09X}", self.cell_id & 0xF_FFFF_FFFF);
+            json!({ "plmnId": plmn, "nrCellId": cell })
+        }
+    }
+
+    /// The `RatType` (TS 29.571 §5.4.3.2) of a UE in the cell.
+    fn rat_type(&self) -> &'static str {
+        if self.eutra {
+            "EUTRA"
+        } else {
+            "NR"
+        }
+    }
 }
 
 /// Encode a TAI as TS 29.571 JSON (tac: 4 or 6 hex digits)
@@ -1830,19 +1864,20 @@ pub(crate) fn tai_json(tai: &Tai5gs) -> Value {
     json!({ "plmnId": plmn_id_json(&tai.plmn_id), "tac": tac })
 }
 
-/// NrLocation user-location JSON for a UE (TS 29.571 UserLocation)
-pub(crate) fn nr_location_json(ue: &AmfUe) -> Value {
-    let mut nr_location = json!({
+/// The TS 29.571 `UserLocation` of a UE: its `NrLocation` or `EutraLocation`
+pub(crate) fn user_location_json(ue: &AmfUe) -> Value {
+    let cell = &ue.nr_cgi;
+    let mut location = json!({
         "tai": tai_json(&ue.nr_tai),
-        "ncgi": ncgi_json(&ue.nr_cgi),
+        cell.member(): cell.to_json(),
     });
     // TS 29.571 §5.4.4.9 `NrLocation.ueLocationTimestamp` (O, DateTime): "the UTC time
     // when the UeLocation information was acquired". Omitted while unknown, rather than
     // claiming the epoch (nextgsim#488).
     if let Some(acquired) = location_acquired_at(ue) {
-        nr_location["ueLocationTimestamp"] = json!(system_time_to_rfc3339(acquired));
+        location["ueLocationTimestamp"] = json!(system_time_to_rfc3339(acquired));
     }
-    json!({ "nrLocation": nr_location })
+    json!({ cell.location_member(): location })
 }
 
 /// How far ahead of now a stored location stamp may be and still be believed:
@@ -2125,10 +2160,10 @@ fn parse_tai(v: &Value) -> Option<Tai5gs> {
 /// `nrCellId` both REQUIRED).
 ///
 /// `NrCellId` is a 36-bit value in 9 hex digits. A cell id of 0 is refused: it is
-/// indistinguishable from the default `NrCgi` that [`ue_ncgi_is_known`] uses to mean
+/// indistinguishable from the default `NgranCgi` that [`ue_ncgi_is_known`] uses to mean
 /// "never learned", so accepting it would make an area that matches every
 /// location-less UE.
-pub(crate) fn parse_ncgi(v: &Value) -> Option<NrCgi> {
+pub(crate) fn parse_ncgi(v: &Value) -> Option<NgranCgi> {
     let nr_cell_id = v.get("nrCellId").and_then(Value::as_str)?;
     if nr_cell_id.len() != 9 || !nr_cell_id.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -2137,9 +2172,24 @@ pub(crate) fn parse_ncgi(v: &Value) -> Option<NrCgi> {
     if cell_id == 0 {
         return None;
     }
-    Some(NrCgi {
+    Some(NgranCgi {
         plmn_id: parse_plmn_id(v.get("plmnId")?)?,
         cell_id,
+        eutra: false,
+    })
+}
+
+/// Parse a TS 29.571 `Ecgi`, whose `EutraCellId` is a 28-bit value in 7 hex digits. A cell
+/// identity of 0 is refused as in [`parse_ncgi`].
+pub(crate) fn parse_ecgi(v: &Value) -> Option<NgranCgi> {
+    let cell = v.get("eutraCellId").and_then(Value::as_str)?;
+    if cell.len() != 7 || !cell.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(NgranCgi {
+        plmn_id: parse_plmn_id(v.get("plmnId")?)?,
+        cell_id: u64::from_str_radix(cell, 16).ok().filter(|id| *id != 0)?,
+        eutra: true,
     })
 }
 
@@ -2195,12 +2245,13 @@ fn parse_event_area(v: &Value, presence_info_key: Option<&str>) -> Option<EventA
             area.tracking_area_list = list.iter().filter_map(parse_tai).collect();
         }
         if let Some(list) = pi.get("ncgiList").and_then(Value::as_array) {
-            area.ncgi_list = list.iter().filter_map(parse_ncgi).collect();
+            area.cells = list.iter().filter_map(parse_ncgi).collect();
         }
-        // `ecgiList` / `globalRanNodeIdList` / `globaleNbIdList` are deliberately NOT
-        // parsed. E-UTRAN cell ids and eNodeB ids describe an EPS access this AMF's N2
-        // never carries (`ngap_types::UserLocationInformation` has exactly one
-        // variant, `Nr`), and the AMF stores no NG-RAN node identity per UE:
+        if let Some(list) = pi.get("ecgiList").and_then(Value::as_array) {
+            area.cells.extend(list.iter().filter_map(parse_ecgi));
+        }
+        // `globalRanNodeIdList` / `globaleNbIdList` are deliberately NOT parsed. eNodeB
+        // ids describe an EPS access this AMF's N2 never carries, and the AMF stores no NG-RAN node identity per UE:
         // `AmfContext::gnb_list` has ZERO production writers, since `gnb_add`'s only
         // callers are inside `mod tests`. An area of those kinds therefore has no
         // enumerated element this AMF can compare against, so it falls through to
@@ -2211,7 +2262,7 @@ fn parse_event_area(v: &Value, presence_info_key: Option<&str>) -> Option<EventA
     if area.unsupported_kind.is_none()
         && area.pra_id.is_none()
         && area.tracking_area_list.is_empty()
-        && area.ncgi_list.is_empty()
+        && area.cells.is_empty()
     {
         return None;
     }
@@ -2733,14 +2784,14 @@ fn is_cm_idle(ue: &AmfUe) -> bool {
 }
 
 fn periodic_location_report(ue: &AmfUe, cm_idle: bool) -> Value {
-    let mut location = nr_location_json(ue);
+    let mut location = user_location_json(ue);
     if cm_idle {
         let minutes = location_acquired_at(ue)
             .and_then(|t| t.elapsed().ok())
             .map(|d| d.as_secs() / 60)
             .unwrap_or(0)
             .clamp(1, 32_767);
-        location["nrLocation"]["ageOfLocationInformation"] = json!(minutes);
+        location[ue.nr_cgi.location_member()]["ageOfLocationInformation"] = json!(minutes);
     }
     let mut report = build_event_report(
         "LOCATION_REPORT",
@@ -3357,7 +3408,7 @@ fn build_immediate_reports(
     };
     reports.extend(immediate_types.iter().filter_map(|event_type| {
         let extra = match event_type.as_str() {
-            "LOCATION_REPORT" => json!({ "location": nr_location_json(&ue) }),
+            "LOCATION_REPORT" => json!({ "location": user_location_json(&ue) }),
             "REGISTRATION_STATE_REPORT" => json!({
                 "rmInfoList": [{ "rmState": "REGISTERED", "accessType": "3GPP_ACCESS" }]
             }),
@@ -3926,7 +3977,7 @@ pub fn fire_location_report(ue: &AmfUe) {
     fire_ue_event(
         ue,
         "LOCATION_REPORT",
-        json!({ "location": nr_location_json(ue) }),
+        json!({ "location": user_location_json(ue) }),
     );
 }
 
@@ -3951,7 +4002,7 @@ pub fn fire_location_change_report(
     fire_amf_event_matching(
         "LOCATION_REPORT",
         ue.into(),
-        json!({ "location": nr_location_json(ue) }),
+        json!({ "location": user_location_json(ue) }),
         |ctx, sub| {
             // #1819: a PERIODIC subscription is reported on its period, not on a
             // change (TS 29.518 §5.3.2.2.2, `29518-k00.txt:5731-5737`).
@@ -4197,14 +4248,14 @@ fn first_location_of_members(
 /// `ageOfLocationInformation` the minutes since it was acquired and at least 1
 /// (TS 29.518 §5.3.2.2.2: "a value other than 0"), else the current one.
 fn location_report(ue: &AmfUe, last_known: bool) -> Value {
-    let mut location = nr_location_json(ue);
+    let mut location = user_location_json(ue);
     if last_known {
         let minutes = location_acquired_at(ue)
             .and_then(|t| t.elapsed().ok())
             .map(|d| d.as_secs() / 60)
             .unwrap_or(0)
             .clamp(1, 32_767);
-        location["nrLocation"]["ageOfLocationInformation"] = json!(minutes);
+        location[ue.nr_cgi.location_member()]["ageOfLocationInformation"] = json!(minutes);
     }
     let mut report = build_event_report(
         "LOCATION_REPORT",
@@ -4673,7 +4724,7 @@ fn ue_tai_is_known(ue: &AmfUe) -> bool {
     !(plmn_is_default && tai.tac == 0)
 }
 
-/// Whether the AMF has genuinely learned this UE's NR cell identity.
+/// Whether the AMF has genuinely learned the identity of this UE's cell.
 ///
 /// **The guard survives #406; its REASON changed.** #400 wrote it because
 /// `AmfUe::nr_cgi` had exactly ONE production writer, `handle_handover_notify`, so a
@@ -4704,13 +4755,16 @@ fn tai_matches(a: &Tai5gs, b: &Tai5gs) -> bool {
     a.plmn_id == b.plmn_id && a.tac == b.tac
 }
 
-/// Two NCGIs name the same cell when their PLMN and the 36-bit NR Cell Identity match.
+/// Two cells are the same one when they are of the same RAT and their PLMN and the 36-bit
+/// NR Cell Identity (or the 28-bit E-UTRA one) match.
 ///
-/// The mask mirrors `ncgi_json`: `NrCellId` is *"36-bit string"*
+/// The mask mirrors `NgranCgi::to_json`: `NrCellId` is *"36-bit string"*
 /// (`TS29571_CommonData.yaml`), so bits above 36 are not part of the identity and must
 /// not make two equal cells compare unequal.
-fn ncgi_matches(a: &NrCgi, b: &NrCgi) -> bool {
-    a.plmn_id == b.plmn_id && (a.cell_id & 0xF_FFFF_FFFF) == (b.cell_id & 0xF_FFFF_FFFF)
+fn ncgi_matches(a: &NgranCgi, b: &NgranCgi) -> bool {
+    a.eutra == b.eutra
+        && a.plmn_id == b.plmn_id
+        && (a.cell_id & 0xF_FFFF_FFFF) == (b.cell_id & 0xF_FFFF_FFFF)
 }
 
 /// Decide a UE's `PresenceState` for one subscribed Area of Interest (#400).
@@ -4734,8 +4788,8 @@ fn ncgi_matches(a: &NrCgi, b: &NrCgi) -> bool {
 /// |---|---|---|
 /// | `trackingAreaList` containing the UE's TAI | `IN_AREA` | `29571-k00.txt:5234-5242` — the TAs *"that constitutes the area"* |
 /// | `trackingAreaList` not containing it | `OUT_OF_AREA` | same |
-/// | `ncgiList` containing the UE's NCGI | `IN_AREA` | `:5253-5259` |
-/// | `ncgiList`, UE NCGI never learned | `UNKNOWN` | see [`ue_ncgi_is_known`] |
+/// | `ncgiList` or `ecgiList` containing the UE's cell | `IN_AREA` | `:5253-5259` |
+/// | `ncgiList` or `ecgiList`, UE cell never learned | `UNKNOWN` | see [`ue_ncgi_is_known`] |
 /// | bare `praId`, no enumerated elements | `UNKNOWN` | the Core-Network-predefined form, *"predefined in the AMF"* (`23501-k20.txt:13624-13627`) and resolved *"based on local configuration"* (`:13630-13632`) — configuration this tree does not have, so the AMF cannot know which TAIs the identifier names |
 /// | `ladnInfo` / `sNssai` / `nsiId` / `sliceAreaRestrictionInfo` | `UNKNOWN` | state the AMF does not hold — see [`UnsupportedAreaKind`] |
 /// | any area, UE TAI never learned | `UNKNOWN` | see [`ue_tai_is_known`] |
@@ -4781,15 +4835,11 @@ fn evaluate_presence(ue: &AmfUe, area: &EventArea) -> &'static str {
             PRESENCE_OUT_OF_AREA
         };
     }
-    // NCGI-only area.
+    // An area of cells only.
     if !ue_ncgi_is_known(ue) {
         return PRESENCE_UNKNOWN;
     }
-    if area
-        .ncgi_list
-        .iter()
-        .any(|ncgi| ncgi_matches(ncgi, &ue.nr_cgi))
-    {
+    if area.cells.iter().any(|ncgi| ncgi_matches(ncgi, &ue.nr_cgi)) {
         PRESENCE_IN_AREA
     } else {
         PRESENCE_OUT_OF_AREA
@@ -4821,8 +4871,12 @@ fn event_area_json(area: &EventArea, presence_state: &str) -> Value {
             .map(tai_json)
             .collect::<Vec<_>>());
     }
-    if !area.ncgi_list.is_empty() {
-        presence_info["ncgiList"] = json!(area.ncgi_list.iter().map(ncgi_json).collect::<Vec<_>>());
+    for (list, eutra) in [("ncgiList", false), ("ecgiList", true)] {
+        let cells = area.cells.iter().filter(|cell| cell.eutra == eutra);
+        let cells: Vec<Value> = cells.map(NgranCgi::to_json).collect();
+        if !cells.is_empty() {
+            presence_info[list] = json!(cells);
+        }
     }
     // A non-`presenceInfo` alternative is echoed back under its OWN member name, so
     // the consumer sees the area it named rather than a `presenceInfo` it never sent.
@@ -9319,7 +9373,7 @@ fn handle_mt_ue_context_info(ue_context_id: &str, request: &SbiRequest) -> SbiRe
     let connected = ue_ng_connected(&ue);
     let mut response_body = json!({
         "accessType": "3GPP_ACCESS",
-        "ratType": "NR",
+        "ratType": ue.nr_cgi.rat_type(),
     });
     if let Some(acquired) = location_acquired_at(&ue).filter(|_| connected) {
         response_body["lastActTime"] = json!(system_time_to_rfc3339(acquired));
@@ -9355,7 +9409,7 @@ fn ngap_location_age_minutes(ue: &AmfUe) -> Option<u64> {
 /// fallback for a deployment with no reachable LMF, so removing the LMF from a
 /// bring-up degrades to the previous behaviour rather than failing the operation.
 fn ngap_provide_pos_info(ue: &AmfUe) -> Value {
-    let mut body = json!({ "ncgi": ncgi_json(&ue.nr_cgi) });
+    let mut body = json!({ ue.nr_cgi.member(): ue.nr_cgi.to_json() });
     if let Some(age) = ngap_location_age_minutes(ue) {
         body["ageOfLocationEstimate"] = json!(age);
     }
@@ -9422,11 +9476,11 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
         match crate::sbi_path::call_lmf_determine_location(&ue, &body).await {
             Ok(mut location_data) => {
                 // The serving cell is added to whatever the LMF computed: it is the
-                // AMF's own knowledge and `ProvidePosInfo` carries `ncgi` alongside
+                // AMF's own knowledge and `ProvidePosInfo` carries `ncgi` or `ecgi` alongside
                 // `locationEstimate` (`TS29518_Namf_Location.yaml:373-400`), so a
                 // consumer gets both the position and the cell it was taken in.
                 if let Value::Object(map) = &mut location_data {
-                    map.insert("ncgi".to_string(), ncgi_json(&ue.nr_cgi));
+                    map.insert(ue.nr_cgi.member().to_string(), ue.nr_cgi.to_json());
                 }
                 log::info!(
                     "[{ue}] ProvidePositioningInfo: LMF-derived position \
@@ -9453,7 +9507,7 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
 
     let response_body = ngap_provide_pos_info(&ue);
     log::info!(
-        "[{ue}] ProvidePositioningInfo: NCGI cell=0x{:09X}",
+        "[{ue}] ProvidePositioningInfo: cell=0x{:09X}",
         ue.nr_cgi.cell_id,
         ue = log_ue(&ue_context_id)
     );
@@ -9516,15 +9570,15 @@ async fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest)
 
     let mut response_body = json!({
         "currentLoc": current,
-        "location": nr_location_json(&ue),
+        "location": user_location_json(&ue),
     });
     if let Some(age) = ngap_location_age_minutes(&ue) {
         response_body["locationAge"] = json!(age);
     }
-    // `ratType` only when the UE is genuinely attached over NR. `reqRatType` is a
+    // `ratType` only when the UE is genuinely attached. `reqRatType` is a
     // request for it, not a licence to assert one for a UE with no live connection.
     if current || ue_ng_connected(&ue) {
-        response_body["ratType"] = json!("NR");
+        response_body["ratType"] = json!(ue.nr_cgi.rat_type());
     }
     // `timezone` is deliberately OMITTED. The AMF never learns a UE time zone —
     // `gmm_build.rs` sends `local_time_zone: None` /
@@ -9532,7 +9586,7 @@ async fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest)
     // the host's own zone is not the UE's.
 
     log::info!(
-        "[{ue}] ProvideLocationInfo: NCGI cell=0x{:09X}, currentLoc={current} \
+        "[{ue}] ProvideLocationInfo: cell=0x{:09X}, currentLoc={current} \
          (TS 29.518 §5.5.2.4.1)",
         ue.nr_cgi.cell_id,
         ue = log_ue(&ue_context_id)
@@ -18368,7 +18422,7 @@ mod tests {
         // modelled is now a UE published into the store by some other route — a fixture,
         // or an inter-AMF context transfer — which is exactly the case
         // `ue_ncgi_is_known` still has to answer for.
-        ue.nr_cgi = NrCgi::default();
+        ue.nr_cgi = NgranCgi::default();
         {
             let ctx = amf_self();
             let guard = ctx.read().expect("ctx lock");

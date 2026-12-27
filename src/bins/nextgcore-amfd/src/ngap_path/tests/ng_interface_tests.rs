@@ -25,7 +25,7 @@ async fn set_up(server: &NgapServer, association_id: u64, gnb_id: u32, gnb_id_le
     gnb.state.ng_setup_success = true;
 }
 
-async fn receive(server: &mut NgapServer, association_id: u64, pdu: &[u8]) {
+pub(super) async fn receive(server: &mut NgapServer, association_id: u64, pdu: &[u8]) {
     let handled = server.handle_data_received(association_id, pdu);
     handled.await.expect("handled");
 }
@@ -263,18 +263,7 @@ async fn ng_setup_during_overload_is_followed_by_overload_start_2680() {
     let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
     serve_tai_999_70_tac_1();
     let _guamis = TwoGuamis::serve();
-    let ctx = crate::context::amf_self();
-    let saved = {
-        let mut c = ctx.write().unwrap_or_else(|e| e.into_inner());
-        let saved = (c.plmn_support.clone(), c.num_of_plmn_support);
-        c.plmn_support = vec![crate::context::PlmnSupport {
-            plmn_id: PlmnId::new("999", "70"),
-            num_of_s_nssai: 1,
-            s_nssai: vec![crate::context::SNssai { sst: 1, sd: None }],
-        }];
-        c.num_of_plmn_support = 1;
-        saved
-    };
+    let _plmn = OnePlmn::support();
     let mut server = capturing_ngap_server().await;
     let id = 26_805;
     associated(&server, id).await;
@@ -292,15 +281,43 @@ async fn ng_setup_during_overload_is_followed_by_overload_start_2680() {
         assert_eq!(overload_messages(&mut server), vec![]);
     }
     crate::congestion::set_forced(false);
-    let mut c = ctx.write().unwrap_or_else(|e| e.into_inner());
-    (c.plmn_support, c.num_of_plmn_support) = saved;
+}
+
+/// PLMN 999-70 with one slice in the global context, until it is dropped.
+pub(super) struct OnePlmn(Vec<crate::context::PlmnSupport>, usize);
+
+impl OnePlmn {
+    pub(super) fn support() -> Self {
+        let ctx = crate::context::amf_self();
+        let mut c = ctx.write().unwrap_or_else(|e| e.into_inner());
+        let one = vec![crate::context::PlmnSupport {
+            plmn_id: PlmnId::new("999", "70"),
+            num_of_s_nssai: 1,
+            s_nssai: vec![crate::context::SNssai { sst: 1, sd: None }],
+        }];
+        let saved = Self(
+            std::mem::replace(&mut c.plmn_support, one),
+            c.num_of_plmn_support,
+        );
+        c.num_of_plmn_support = 1;
+        saved
+    }
+}
+
+impl Drop for OnePlmn {
+    fn drop(&mut self) {
+        let ctx = crate::context::amf_self();
+        let mut c = ctx.write().unwrap_or_else(|e| e.into_inner());
+        c.plmn_support = std::mem::take(&mut self.0);
+        c.num_of_plmn_support = self.1;
+    }
 }
 
 /// Two GUAMIs in the global context, until it is dropped.
-struct TwoGuamis(Vec<crate::context::Guami>, usize);
+pub(super) struct TwoGuamis(Vec<crate::context::Guami>, usize);
 
 impl TwoGuamis {
-    fn serve() -> Self {
+    pub(super) fn serve() -> Self {
         let ctx = crate::context::amf_self();
         let mut c = ctx.write().unwrap_or_else(|e| e.into_inner());
         let guami = |region, set, pointer| crate::context::Guami {

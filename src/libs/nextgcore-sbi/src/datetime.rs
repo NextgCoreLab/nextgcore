@@ -274,6 +274,33 @@ pub fn epoch_ms_to_origination_timestamp(ms: i64) -> String {
     )
 }
 
+/// Format seconds since the epoch as an HTTP-date (RFC 9110 §5.6.7), e.g.
+/// `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn epoch_to_http_date(secs: u64) -> String {
+    let ms = i64::try_from(secs).unwrap_or(0).saturating_mul(1000);
+    epoch_ms_to_origination_timestamp(ms).replacen(".000", "", 1)
+}
+
+/// Parse a date-time of RFC 5322 §3.3, of which an HTTP-date is one, into seconds since the
+/// epoch. The day of the week is not compared, and a comment is not taken.
+pub fn http_date_to_epoch(text: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let date = text.split_once(',').map_or(text, |(_, date)| date);
+    let fields: Vec<&str> = date.split_whitespace().collect();
+    let [day, month, year, time, zone] = fields[..] else {
+        return None;
+    };
+    let month = MONTHS.iter().position(|m| m.eq_ignore_ascii_case(month))? + 1;
+    let zone = match zone {
+        "GMT" | "UT" => "Z".to_string(),
+        // `+0100`
+        offset => format!("{}:{}", offset.get(..3)?, offset.get(3..)?),
+    };
+    rfc3339_to_epoch_signed(&format!("{year}-{month:02}-{day:0>2}T{time}{zone}"))
+}
+
 /// The current time as a `3gpp-Sbi-Origination-Timestamp` header value.
 pub fn now_origination_timestamp() -> String {
     let ms = std::time::SystemTime::now()
@@ -354,6 +381,27 @@ pub fn now_epoch_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_http_date_is_read_and_written_2924() {
+        let text = "Tue, 04 Feb 2020 08:49:37 GMT";
+        assert_eq!(epoch_to_http_date(1_580_806_177), text);
+        for (text, epoch) in [
+            (text, Some(1_580_806_177)),
+            ("4 feb 2020 09:49:37 +0100", Some(1_580_806_177)),
+            ("Tue, 04 Feb 2020 08:49:37 UT", Some(1_580_806_177)),
+            ("Tue, 04 Feb 2020 08:49:37", None),
+            ("Tue, 04 Fob 2020 08:49:37 GMT", None),
+            ("Tue, 31 Feb 2020 08:49:37 GMT", None),
+            ("Tue, 04 Feb 2020 08:49:37 EST", None),
+            ("Tue, 04 Feb 2020 08:49:37 \u{20ac}1", None),
+            ("Tue, -4 Feb 2020 08:49:37 GMT", None),
+            ("2020-02-04T08:49:37Z", None),
+            ("", None),
+        ] {
+            assert_eq!(http_date_to_epoch(text), epoch, "{text}");
+        }
+    }
 
     /// The formatter is the parser's inverse, across a leap day, the epoch and
     /// a millisecond boundary.

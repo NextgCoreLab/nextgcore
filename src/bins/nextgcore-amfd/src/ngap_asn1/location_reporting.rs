@@ -2,7 +2,7 @@
 //! (TS 38.413 §8.12, §9.2.11).
 
 use super::*;
-use crate::location_reporting::Area;
+use crate::location_reporting::{Area, AreaCell};
 
 /// What a LOCATION REPORTING CONTROL asks the gNB for (TS 38.413 §9.3.1.65).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,12 +27,18 @@ fn tai(plmn: &[u8; 3], tac: u32) -> ngap_gen::TAI {
     }
 }
 
-fn nr_cgi(plmn: &[u8; 3], cell: u64) -> ngap_gen::NGRAN_CGI {
+fn ngran_cgi(AreaCell { plmn, eutra, cell }: &AreaCell) -> ngap_gen::NGRAN_CGI {
+    let identity = |bits: u32| (0..bits).rev().map(|bit| cell >> bit & 1 == 1).collect();
+    if *eutra {
+        return ngap_gen::NGRAN_CGI::EUTRA_CGI(ngap_gen::EUTRA_CGI {
+            plmn_identity: ngap_gen::PLMNIdentity(plmn.to_vec()),
+            eutra_cell_identity: ngap_gen::EUTRACellIdentity(identity(28)),
+            ie_extensions: None,
+        });
+    }
     ngap_gen::NGRAN_CGI::NR_CGI(ngap_gen::NR_CGI {
         plmn_identity: ngap_gen::PLMNIdentity(plmn.to_vec()),
-        nr_cell_identity: ngap_gen::NRCellIdentity(
-            (0..36).rev().map(|bit| cell >> bit & 1 == 1).collect(),
-        ),
+        nr_cell_identity: ngap_gen::NRCellIdentity(identity(36)),
         ie_extensions: None,
     })
 }
@@ -59,8 +65,8 @@ fn area_item(reference: u8, area: &Area) -> ngap_gen::AreaOfInterestItem {
             area_of_interest.area_of_interest_cell_list = Some(ngap_gen::AreaOfInterestCellList(
                 cells
                     .iter()
-                    .map(|(plmn, cell)| ngap_gen::AreaOfInterestCellItem {
-                        ngran_cgi: nr_cgi(plmn, *cell),
+                    .map(|cell| ngap_gen::AreaOfInterestCellItem {
+                        ngran_cgi: ngran_cgi(cell),
                         ie_extensions: None,
                     })
                     .collect(),
@@ -268,9 +274,13 @@ pub(crate) fn decode_location_report_asn1(data: &[u8]) -> NasTransportDecode<Loc
             Ie::Id_RAN_UE_NGAP_ID(v) => ids.1 = Some(v.0),
             Ie::Id_UserLocationInformation(uli) => {
                 location = domain_user_location(&uli);
-                if let ngap_gen::UserLocationInformation::UserLocationInformationNR(nr) = &uli {
-                    time_stamp = nr.time_stamp.as_ref().and_then(unix_seconds);
-                }
+                use ngap_gen::UserLocationInformation as Uli;
+                let stamp = match &uli {
+                    Uli::UserLocationInformationNR(nr) => nr.time_stamp.as_ref(),
+                    Uli::UserLocationInformationEUTRA(eutra) => eutra.time_stamp.as_ref(),
+                    _ => None,
+                };
+                time_stamp = stamp.and_then(unix_seconds);
             }
             Ie::Id_UEPresenceInAreaOfInterestList(list) => {
                 presence = list

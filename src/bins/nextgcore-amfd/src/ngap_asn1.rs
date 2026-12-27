@@ -31,6 +31,7 @@ use crate::ngap_types::{
 use nextgcore_ngap_gen::generated as ngap_gen;
 
 pub(crate) mod location_reporting;
+pub(crate) mod ng_removal;
 
 use crate::context::AmfContext;
 
@@ -2606,20 +2607,35 @@ pub struct UplinkNasTransportData {
     ///
     /// `None` when the gNB omitted it -- it is mandatory with criticality
     /// ignore (TS 38.413 §9.2.5.3), so its absence is ignored (§10.3.5) and the
-    /// NAS is still delivered -- or when it is not an NR location, which this
+    /// NAS is still delivered -- or when it is a non-3GPP location, which this
     /// AMF has no representation for. The hand-written parser refused the whole
     /// message in both cases, dropping the NAS PDU it carried.
     pub user_location_info: Option<UserLocationInformation>,
 }
 
-/// A generated NR [`ngap_gen::UserLocationInformation`] as the domain
-/// one. `None` for an E-UTRA, N3IWF or choice-extension location, which this
+/// A generated NR or E-UTRA [`ngap_gen::UserLocationInformation`] as the domain
+/// one. `None` for an N3IWF or choice-extension location, which this
 /// AMF has no representation for, or for a field of the wrong size.
 fn domain_user_location(
     uli: &ngap_gen::UserLocationInformation,
 ) -> Option<UserLocationInformation> {
-    let ngap_gen::UserLocationInformation::UserLocationInformationNR(nr) = uli else {
-        return None;
+    let nr = match uli {
+        ngap_gen::UserLocationInformation::UserLocationInformationNR(nr) => nr,
+        ngap_gen::UserLocationInformation::UserLocationInformationEUTRA(eutra) => {
+            let cell = &eutra.eutra_cgi.eutra_cell_identity.0;
+            if cell.len() != 28 {
+                return None;
+            }
+            return Some(UserLocationInformation::Eutra {
+                cgi: crate::ngap_types::EutraCgi {
+                    plmn_identity: eutra.eutra_cgi.plmn_identity.0.as_slice().try_into().ok()?,
+                    eutra_cell_identity: cell.iter().fold(0, |id, b| (id << 1) | u32::from(*b)),
+                },
+                tai_plmn: eutra.tai.plmn_identity.0.as_slice().try_into().ok()?,
+                tai_tac: eutra.tai.tac.0.as_slice().try_into().ok()?,
+            });
+        }
+        _ => return None,
     };
     let nr_cgi_plmn: [u8; 3] = nr.nr_cgi.plmn_identity.0.as_slice().try_into().ok()?;
     let tai_plmn: [u8; 3] = nr.tai.plmn_identity.0.as_slice().try_into().ok()?;
@@ -2771,7 +2787,9 @@ pub fn decode_initial_ue_message_asn1(data: &[u8]) -> NasTransportDecode<Initial
         ));
     };
     let Some(user_location_info) = domain_user_location(&uli) else {
-        log::error!("Initial UE Message: only an NR User Location Information is supported");
+        log::error!(
+            "Initial UE Message: only an NR or E-UTRA User Location Information is supported"
+        );
         return Undecodable;
     };
     log::info!(
@@ -2845,7 +2863,7 @@ pub fn decode_uplink_nas_transport_asn1(data: &[u8]) -> NasTransportDecode<Uplin
                 user_location_info = domain_user_location(&v);
                 if user_location_info.is_none() {
                     log::warn!(
-                        "Uplink NAS Transport: not an NR User Location Information; \
+                        "Uplink NAS Transport: not an NR or E-UTRA User Location Information; \
                          delivering the NAS without a location"
                     );
                 }
@@ -4823,7 +4841,7 @@ pub fn decode_handover_cancel_asn1(data: &[u8]) -> NasTransportDecode<HandoverCa
 /// UE NGAP IDs are criticality reject, so their absence -- like a
 /// not-comprehended "reject" IE -- terminates it with an Error Indication;
 /// User Location Information is criticality ignore, so an absent or
-/// non-NR one is ignored and comes back as `None`.
+/// non-3GPP one is ignored and comes back as `None`.
 pub fn decode_handover_notify_asn1(
     data: &[u8],
 ) -> NasTransportDecode<(u64, u32, Option<UserLocationInformation>)> {

@@ -788,7 +788,7 @@ pub fn parse_guti(buffer: &[u8]) -> Option<Guti5gs> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{NrCgi, Tai5gs};
+    use crate::context::{NgranCgi, Tai5gs};
     use crate::gmm_build::registration_type;
 
     fn create_test_amf_ue() -> AmfUe {
@@ -810,9 +810,10 @@ mod tests {
                 plmn_id: PlmnId::new("001", "01"),
                 tac: 1,
             },
-            saved_nr_cgi: NrCgi {
+            saved_nr_cgi: NgranCgi {
                 plmn_id: PlmnId::new("001", "01"),
                 cell_id: 1,
+                eutra: false,
             },
             gnb_ostream_id: 0,
             ..Default::default()

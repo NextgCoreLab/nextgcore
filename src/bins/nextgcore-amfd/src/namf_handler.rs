@@ -1051,7 +1051,8 @@ pub(crate) fn idle_ue_paging_context(
         paging_ctx.nwdaf_wait_until =
             Some(std::time::Instant::now() + crate::nwdaf_mobility::HINT_TIMEOUT);
         // 0 is the never-learned default NCI (`namf_server::parse_ncgi`).
-        if amf_ue.nr_cgi.cell_id != 0 {
+        // The NWDAF predicts NR cells.
+        if amf_ue.nr_cgi.cell_id != 0 && !amf_ue.nr_cgi.eutra {
             paging_ctx.nwdaf_last_cell =
                 Some((amf_ue.nr_cgi.plmn_id.clone(), amf_ue.nr_cgi.cell_id));
         }
