@@ -3922,6 +3922,16 @@ pub(crate) async fn udms_for(
     serving.map(|nf| Place::Nf(nf.id)).collect()
 }
 
+/// Ask the NRF for the UDMs also when some are known.
+pub(crate) async fn renew_udms() {
+    let search = Box::pin(amf_nrf_discover("UDM", "nudm-uecm"));
+    match tokio::time::timeout(std::time::Duration::from_secs(2), search).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::debug!("UDM discovery failed: {e}"),
+        Err(_) => log::debug!("UDM discovery failed: no answer"),
+    }
+}
+
 /// The producer of `service` at a place of [`udms_for`].
 pub(crate) async fn udm_at(
     place: &Place,

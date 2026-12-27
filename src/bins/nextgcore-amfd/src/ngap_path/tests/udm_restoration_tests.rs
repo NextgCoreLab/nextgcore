@@ -1076,19 +1076,15 @@ async fn in_a_process_of_its_own_3567() {
         profile["nfServices"].as_array_mut().unwrap().push(uecm);
         profile
     };
-    // The UEs 1 to 3 have two UDMs, one of which never comes back, 4 and 5 have one, and 6 to 8
-    // have none that is known.
+    // The UEs 1 to 3 have a UDM that never comes back, and another one later. 4 and 5 have
+    // one, and 6 to 8 have none that is known.
     let gone = Peer::start(|_| SbiResponse::with_status(503)).await;
     let (a, b, c) = (
         Peer::start(answer).await,
         Peer::start(answer).await,
         Peer::start(answer).await,
     );
-    let mut profiles = vec![
-        of(&gone, "udm-gone", 1, 3),
-        of(&a, "udm-a", 1, 3),
-        of(&b, "udm-b", 4, 5),
-    ];
+    let mut profiles = vec![of(&gone, "udm-gone", 1, 3), of(&b, "udm-b", 4, 5)];
     nrf.lists(profiles.clone());
     let store = Store::new(crate::ue_store::UeStore::new());
     for n in 1..=8 {
@@ -1111,21 +1107,23 @@ async fn in_a_process_of_its_own_3567() {
             start.elapsed()
         }
     };
-    let took = restored(5).await;
-    assert!(took < Duration::from_secs(8), "{took:?}");
+    let took = restored(2).await;
+    assert!(took < Duration::from_secs(5), "{took:?}");
     let count = |of: &Peer, method: &str| {
         let got = of.got();
         got.iter().filter(|line| line.starts_with(method)).count()
     };
-    assert_eq!(count(&a, "PUT "), 3);
     assert_eq!(count(&b, "PUT "), 2);
-    assert_eq!(restoration.counts().waiting, 3);
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(nrf.searches() <= 2, "one for all of them");
+    assert_eq!(restoration.counts().waiting, 6);
+    // The first one, one because UDMs serve no UE 6 to 8, and one because a UDM fails.
+    assert!(nrf.searches() <= 3, "not one for each UE");
 
+    profiles.push(of(&a, "udm-a", 1, 3));
     profiles.push(of(&c, "udm-c", 6, 8));
     nrf.lists(profiles);
     restored(8).await;
+    assert_eq!(count(&a, "PUT "), 3);
     assert_eq!(count(&c, "PUT "), 3);
     assert_eq!(restoration.counts().given_up, 0);
     for n in 1..=8 {

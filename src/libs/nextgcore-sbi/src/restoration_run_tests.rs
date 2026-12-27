@@ -705,3 +705,54 @@ async fn a_failure_of_one_udm_is_no_try_3567() {
     let counts = run.counts();
     assert_eq!((counts.restored, counts.given_up), (25, 0));
 }
+
+/// A UE for which it is not the time has another turn, without a try lost, and takes no slot
+/// from the others.
+#[tokio::test(start_paused = true)]
+async fn a_ue_that_has_to_wait_has_another_turn_3567() {
+    let udm = Udm::new(Duration::ZERO);
+    let run = Run::new(Pace {
+        at_once: 1,
+        ..at_once()
+    });
+    let clock = udm.start;
+    let answer = move |key, _| match key < 10 && clock.elapsed() < secs(600) {
+        true => Outcome::Later,
+        false => Outcome::Done,
+    };
+    run.add(0..100, None, udm.send(answer));
+    tokio::time::sleep(secs(3)).await;
+    assert_eq!(run.counts().restored, 90);
+    // It is lost again meanwhile.
+    run.add([1], None, udm.send(|_, _| unreachable!()));
+    over(&run).await;
+    let counts = run.counts();
+    assert_eq!((counts.restored, counts.given_up), (100, 0));
+    assert!(clock.elapsed() < secs(640));
+}
+
+/// A UE for which no UDM was asked does not show that the UDM answers: the pause goes on with
+/// the next UE, and is as long as before.
+#[tokio::test(start_paused = true)]
+async fn only_an_answer_ends_a_pause_3567() {
+    for not_asked in [Outcome::Nothing, Outcome::Later] {
+        for down in [Outcome::Busy(None), Outcome::NoUdm] {
+            let udm = Udm::new(Duration::from_millis(5));
+            let run = Run::new(at_once());
+            let clock = udm.start;
+            let answer = move |key, _| match clock.elapsed() < secs(3600) {
+                true if key % 2 == 0 && clock.elapsed() > secs(5) => not_asked,
+                true => down,
+                false => Outcome::Done,
+            };
+            run.add(0..200, None, udm.send(answer));
+            tokio::time::sleep(secs(3590)).await;
+            let sent = udm.sent();
+            let asked = sent.iter().filter(|(k, at)| k % 2 == 1 && *at > secs(5));
+            let asked = asked.count();
+            assert!((50..75).contains(&asked), "{not_asked:?} {down:?}: {asked}");
+            over(&run).await;
+            assert_eq!(run.counts().restored, 200);
+        }
+    }
+}

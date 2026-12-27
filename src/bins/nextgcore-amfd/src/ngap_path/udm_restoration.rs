@@ -24,15 +24,12 @@ use crate::sbi_path::{SbiError, SbiServiceType};
 
 type UeStore = crate::ue_store::UeStore<UeNasContext>;
 
-/// How often a UE is looked at while it has to wait.
+/// The time between two looks for a record.
 const LOOK_AGAIN: Duration = Duration::from_millis(200);
 
 /// The NGAP task takes the record of a UE out of the store while it moves it to another
 /// connection. A UE has no record only when it has none at so many looks more.
 const LOOKS_FOR_A_RECORD: usize = 5;
-
-/// How long it is waited for. A completion of a registration is shorter.
-const WAITS_AT_MOST: Duration = Duration::from_secs(30);
 
 fn now() -> i64 {
     i64::try_from(now_epoch_secs()).unwrap_or(i64::MAX)
@@ -59,6 +56,19 @@ enum Lost {
     Token(String),
     /// Another one was on its way to the UDM when the notification came: whichever it is.
     Any,
+    /// The UDM got the one with this token already, and the UE was about to have another one.
+    AnyBut(String),
+}
+
+impl Lost {
+    /// Whether the UDM has to get the registration with `token`.
+    fn is(&self, token: &str) -> bool {
+        match self {
+            Self::Token(lost) => lost == token,
+            Self::Any => true,
+            Self::AnyBut(there) => there != token,
+        }
+    }
 }
 
 /// The UEs to restore, by SUPI.
@@ -70,6 +80,8 @@ pub struct UdmRestoration {
     outdated: Mutex<HashSet<String>>,
     /// The searches for UDMs, few for all the UEs together.
     searches: SearchAgain,
+    /// When the UDMs were last searched because one did not answer.
+    renewed: tokio::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -162,31 +174,30 @@ fn looks_at_all(look: usize) -> bool {
     look == 0 || look == LOOKS_FOR_A_RECORD
 }
 
-/// The UE, when it is its turn; `None` when it has no registration to restore. `record` is
-/// where it was.
+/// The UE, when it is its turn; `None` when it has no registration to restore. One that has to
+/// wait has another turn, so that it takes no slot from the others. `record` is where it was.
 async fn at_its_turn(
     store: &UeStore,
-    mut record: u64,
+    record: u64,
     supi: &str,
 ) -> std::result::Result<Option<Registered>, Outcome> {
-    let give_up = tokio::time::Instant::now() + WAITS_AT_MOST;
-    let mut missed = 0;
-    loop {
+    for look in 0..=LOOKS_FOR_A_RECORD {
+        if look > 0 {
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
         let mut found = Registered::at(store, record, supi);
-        if found.is_none() && looks_at_all(missed) {
+        if found.is_none() && looks_at_all(look) {
             found = Registered::find(store, supi);
         }
-        match found {
-            Some(ue) if !ue.waits => return Ok(Some(ue)),
-            Some(ue) => (record, missed) = (ue.record, 0),
-            None if missed == LOOKS_FOR_A_RECORD => return Ok(None),
-            None => missed += 1,
+        if let Some(ue) = found {
+            return if ue.waits {
+                Err(Outcome::Later)
+            } else {
+                Ok(Some(ue))
+            };
         }
-        if tokio::time::Instant::now() > give_up {
-            return Err(Outcome::Failed);
-        }
-        tokio::time::sleep(LOOK_AGAIN).await;
     }
+    Ok(None)
 }
 
 /// Change the record that `is_it`: `record`, or the one that the UE has now. Whether there is
@@ -275,6 +286,7 @@ impl UdmRestoration {
             rounds: Default::default(),
             outdated: Mutex::default(),
             searches: SearchAgain::new(),
+            renewed: Default::default(),
         })
     }
 
@@ -413,16 +425,24 @@ impl UdmRestoration {
             return Outcome::Done;
         };
         let registered = self.restore_registration(store, udm, supi, &owed).await;
-        if registered != Outcome::Done {
+        if !matches!(registered, Outcome::Done | Outcome::Nothing) {
             return registered;
         }
         // It is not given again when the subscription needs another try.
         self.note(supi, &owed, |owed| owed.registration = None);
         let subscribed = restore_subscription(store, udm, supi, &owed).await;
-        if subscribed == Outcome::Done {
-            self.note(supi, &owed, |owed| owed.subscription = None);
+        match subscribed {
+            Outcome::Done | Outcome::Nothing => {
+                self.note(supi, &owed, |owed| owed.subscription = None);
+                // The UDM took the registration.
+                if registered == Outcome::Done {
+                    Outcome::Done
+                } else {
+                    subscribed
+                }
+            }
+            other => other,
         }
-        subscribed
     }
 
     /// `done` of what is owed for `supi`, unless another notification came meanwhile: the run
@@ -446,7 +466,7 @@ impl UdmRestoration {
         owed: &Owed,
     ) -> Outcome {
         let Some(lost) = &owed.registration else {
-            return Outcome::Done;
+            return Outcome::Nothing;
         };
         // The registration that the UDM got from here. When the UE has another one afterwards,
         // or none, the UDM may have got the two in either order, and is told again.
@@ -461,7 +481,21 @@ impl UdmRestoration {
             };
             let ue = match at_its_turn(store, record, supi).await {
                 Ok(ue) => ue,
-                Err(outcome) => return outcome,
+                Err(outcome) => {
+                    // The UDM is told then what the UE has, if that is another one.
+                    let then = match sent {
+                        Some(sent) => Some(Lost::AnyBut(sent.token)),
+                        None => told_again.then_some(Lost::Any),
+                    };
+                    if then.is_some() {
+                        self.note(supi, owed, |owed| owed.registration = then);
+                    }
+                    return outcome;
+                }
+            };
+            let done = match sent.is_some() || told_again {
+                true => Outcome::Done,
+                false => Outcome::Nothing,
             };
             let Some(ue) = ue else {
                 // The UE left while its registration was given again.
@@ -474,15 +508,15 @@ impl UdmRestoration {
                     told_again = true;
                     continue;
                 }
-                return Outcome::Done;
+                return done;
             };
             record = ue.record;
             let is_there = match &sent {
                 Some(sent) => sent.token == ue.token,
-                None => !told_again && !matches!(lost, Lost::Any) && ue.lost() != *lost,
+                None => !told_again && !lost.is(&ue.token),
             };
             if is_there {
-                return Outcome::Done;
+                return done;
             }
             // Without a time the UDM takes the registration as the one that serves the UE.
             let since = (!ue.active && !owed.active).then(|| ue.synchronized.unwrap_or(0));
@@ -523,6 +557,17 @@ impl UdmRestoration {
                 }
             }
         }
+    }
+
+    /// A UDM did not answer: the NRF may know another one of its group, or not know this one any
+    /// more. The profiles that the AMF has can be valid for long.
+    async fn renew_the_udms(&self) {
+        let mut renewed = self.renewed.lock().await;
+        if renewed.is_some_and(|at| at.elapsed() < nextgcore_sbi::search_again::BACK_OFF) {
+            return;
+        }
+        crate::sbi_path::renew_udms().await;
+        *renewed = Some(tokio::time::Instant::now());
     }
 
     /// The UDM has a later registration of `supi` at another AMF.
@@ -606,7 +651,11 @@ impl Restore<String> for Work {
             at,
             configured: self.udm.clone(),
         };
-        self.of.restore(&self.store, &udm, &supi).await
+        let outcome = self.of.restore(&self.store, &udm, &supi).await;
+        if matches!((&outcome, &udm.at), (Outcome::Busy(_), Place::Nf(_))) {
+            self.of.renew_the_udms().await;
+        }
+        outcome
     }
 }
 
@@ -634,7 +683,7 @@ impl Udm {
 /// UDM puts it in the place of the old one.
 async fn restore_subscription(store: &UeStore, udm: &Udm, supi: &str, owed: &Owed) -> Outcome {
     let Some(old) = &owed.subscription else {
-        return Outcome::Done;
+        return Outcome::Nothing;
     };
     let udm = match udm.producer(SbiServiceType::NudmSdm, supi).await {
         Ok(udm) => udm,
@@ -645,7 +694,7 @@ async fn restore_subscription(store: &UeStore, udm: &Udm, supi: &str, owed: &Owe
         Err(outcome) => return outcome,
     };
     let Some(ue) = ue else {
-        return Outcome::Done;
+        return Outcome::Nothing;
     };
     let token = ue.subscription_token.clone();
     let token = token.unwrap_or_else(crate::sbi_path::new_callback_token);

@@ -75,8 +75,12 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 /// What came of the request for one UE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Restored, or there is nothing to restore any more.
     Done,
+    /// There is nothing to restore any more, and no UDM was asked.
+    Nothing,
+    /// It is not the time for this UE, and no UDM was asked. It has another turn after the
+    /// others.
+    Later,
     /// Another NF registered the UE later: no error, and not tried again.
     Outdated,
     /// No answer, or the UDM cannot serve anybody now. With the time that it asks to wait.
@@ -218,7 +222,7 @@ struct State<K> {
     /// The lanes, the one whose turn is next at the front.
     lanes: VecDeque<Lane<K>>,
     pauses: HashMap<Option<Place>, Pause>,
-    /// Those that were refused, for the next round.
+    /// Those that were refused, or have to wait for themselves, for the next round.
     refused: Vec<K>,
     /// All of them. One that is not here is not wanted any more.
     open: HashMap<K, Tries>,
@@ -497,6 +501,13 @@ impl<K: Clone + Eq + Hash> State<K> {
         let has_no_udm = probe == Some(None);
         let place = Some(at.clone());
         let is_probe = probe.as_ref() == Some(&place);
+        let nobody_was_asked = matches!(outcome, Outcome::Nothing | Outcome::Later);
+        if nobody_was_asked {
+            // Another UE shows whether the place answers.
+            if let Some(pause) = probe.as_ref().and_then(|p| self.pauses.get_mut(p)) {
+                pause.probing = false;
+            }
+        }
         if let Outcome::Busy(wait) = outcome {
             // Several requests that were under way together make one pause.
             if is_probe || !self.pauses.contains_key(&place) {
@@ -525,7 +536,7 @@ impl<K: Clone + Eq + Hash> State<K> {
             return;
         }
         // An answer to a request from before the pause does not end it.
-        if is_probe {
+        if is_probe && !nobody_was_asked {
             self.end_pause(&place);
         }
         if outcome == Outcome::NoUdm {
@@ -539,11 +550,18 @@ impl<K: Clone + Eq + Hash> State<K> {
             self.put_back(key);
             return;
         }
-        if has_no_udm {
+        if has_no_udm && !nobody_was_asked {
             self.end_pause(&None);
         }
         self.sent.remove(&key);
         let again = self.again.remove(&key);
+        if outcome == Outcome::Later && self.open.contains_key(&key) {
+            match again {
+                true => self.unsorted.push_back(key),
+                false => self.refused.push(key),
+            }
+            return;
+        }
         let served = self.served.entry(at.clone()).or_default();
         let Some(tries) = self.open.get_mut(&key) else {
             return;
@@ -560,7 +578,7 @@ impl<K: Clone + Eq + Hash> State<K> {
         tries.answered = Some((at, *served));
         (tries.unanswered, tries.no_udm) = (false, None);
         let last = tries.count >= TRIES;
-        if !failed {
+        if !failed && !nobody_was_asked {
             *served += 1;
         }
         if failed && !before {
@@ -586,7 +604,7 @@ impl<K: Clone + Eq + Hash> State<K> {
             }
             Outcome::Refused | Outcome::Failed => self.counts.given_up += 1,
             Outcome::Outdated => self.counts.outdated += 1,
-            Outcome::Done | Outcome::Busy(_) | Outcome::NoUdm => self.counts.restored += 1,
+            _ => self.counts.restored += 1,
         }
         self.close(&key);
     }
