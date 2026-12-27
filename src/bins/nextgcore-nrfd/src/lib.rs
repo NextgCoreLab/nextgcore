@@ -12,6 +12,7 @@ pub mod cca_time;
 pub mod context;
 pub mod event;
 pub mod json_limits;
+pub mod mbs_sessions;
 pub mod metrics;
 pub mod nf_sm;
 pub mod nnrf_build;

@@ -15,6 +15,25 @@ pub type Flow = (u32, Option<u8>);
 struct Packet {
     data: Arc<[u8]>,
     flow: Flow,
+    since: Instant,
+}
+
+/// Extended buffering of a session, as the CP function wants it (#3241, TS 29.244
+/// §5.2.4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extension {
+    /// The BAR that asks for it.
+    pub bar_id: u8,
+    /// When it ends: `None` for an infinite DL Buffering Duration.
+    pub until: Option<Instant>,
+    /// The DL Buffering Suggested Packet Count.
+    pub count: Option<u16>,
+}
+
+struct Extended {
+    extension: Extension,
+    /// The buffering FARs that it is for: those of its BAR.
+    fars: Vec<u32>,
 }
 
 /// Counted for each buffered packet beside its own bytes, for what is kept about it: a
@@ -30,7 +49,7 @@ fn cost(pkt: &[u8]) -> usize {
 pub struct Limits {
     /// The most bytes buffered, with [`PACKET_OVERHEAD`] for each packet.
     pub max_bytes: usize,
-    /// The longest a packet is buffered.
+    /// The longest a packet is buffered, without [`Extension`].
     pub max_age: Duration,
 }
 
@@ -105,8 +124,12 @@ struct Inner {
     limits: Limits,
     /// Given to the next packet.
     next: u64,
-    /// The session of each packet and when it came, oldest first.
-    order: BTreeMap<u64, (u64, Instant)>,
+    /// The session of each packet, oldest first.
+    order: BTreeMap<u64, u64>,
+    /// Those of [`Self::order`] that [`Limits::max_age`] is for.
+    aging: BTreeMap<u64, (u64, Instant)>,
+    /// By UP SEID.
+    extended: HashMap<u64, Extended>,
     /// What all packets cost ([`cost`]).
     bytes: usize,
     /// By UP SEID.
@@ -114,6 +137,24 @@ struct Inner {
 }
 
 impl Inner {
+    fn is_extended(&self, seid: u64, far_id: u32) -> bool {
+        let extended = self.extended.get(&seid);
+        extended.is_some_and(|e| e.fars.contains(&far_id))
+    }
+
+    /// Whether the age limit is for each packet of `seid`, after a change of its extension.
+    fn sort_out(&mut self, seid: u64) {
+        let fars = self.extended.get(&seid).map_or(&[][..], |e| &e.fars);
+        let packets = self.sessions.get(&seid).into_iter();
+        for (seq, packet) in packets.flat_map(|s| &s.packets) {
+            if fars.contains(&packet.flow.0) {
+                self.aging.remove(seq);
+            } else {
+                self.aging.insert(*seq, (seid, packet.since));
+            }
+        }
+    }
+
     fn remove(&mut self, seid: u64, seq: u64) -> bool {
         let Some(session) = self.sessions.get_mut(&seid) else {
             return false;
@@ -126,6 +167,7 @@ impl Inner {
             self.sessions.remove(&seid);
         }
         self.order.remove(&seq);
+        self.aging.remove(&seq);
         self.bytes -= cost(&packet.data);
         true
     }
@@ -147,17 +189,23 @@ impl DlBuffers {
         self.lock().limits = limits;
     }
 
-    /// Buffer `pkt` of `flow` in session `seid`, which may hold `capacity` packets.
+    /// Buffer `pkt` of `flow` in session `seid`, which may hold `capacity` packets, or fewer
+    /// if [`Extension::count`] says so.
     pub fn push(&self, seid: u64, flow: Flow, pkt: &[u8], capacity: usize, now: Instant) -> Pushed {
         let mut inner = self.lock();
         let held = inner.sessions.get(&seid).map_or(0, |s| s.packets.len());
         let bytes = cost(pkt);
+        let extended = inner.extended.get(&seid);
+        let extended = extended.filter(|e| e.fars.contains(&flow.0));
+        let count = extended.and_then(|e| e.extension.count);
+        let capacity = count.map_or(capacity, |c| capacity.min(c.into()));
+        let is_aging = extended.is_none();
         if held >= capacity || bytes > inner.limits.max_bytes {
             return Pushed::Full;
         }
         let mut evicted = 0;
         while inner.bytes + bytes > inner.limits.max_bytes {
-            let Some((&seq, &(owner, _))) = inner.order.first_key_value() else {
+            let Some((&seq, &owner)) = inner.order.first_key_value() else {
                 break;
             };
             inner.remove(owner, seq);
@@ -166,19 +214,83 @@ impl DlBuffers {
         let seq = inner.next;
         inner.next += 1;
         inner.bytes += bytes;
-        inner.order.insert(seq, (seid, now));
+        inner.order.insert(seq, seid);
+        if is_aging {
+            inner.aging.insert(seq, (seid, now));
+        }
         let session = inner.sessions.entry(seid).or_default();
         let data = pkt.into();
-        session.packets.insert(seq, Packet { data, flow });
+        let since = now;
+        session.packets.insert(seq, Packet { data, flow, since });
         session.flows.entry(flow).or_default().packets += 1;
         Pushed::Buffered { evicted }
     }
 
-    /// Discard the packets older than [`Limits::max_age`] at `now`: how many.
+    /// Buffer the packets of the FARs `fars` of session `seid` as `extension` says, from now
+    /// on and with no report. It takes the place of an earlier one.
+    pub fn extend(&self, seid: u64, extension: Extension, fars: Vec<u32>) {
+        let mut inner = self.lock();
+        inner.extended.insert(seid, Extended { extension, fars });
+        inner.sort_out(seid);
+    }
+
+    /// The extension that `seid` has.
+    pub fn extension(&self, seid: u64) -> Option<Extension> {
+        self.lock().extended.get(&seid).map(|e| e.extension)
+    }
+
+    /// The FARs of the BAR of `seid` that buffer are now `fars`. With the last one the
+    /// extended buffering ends.
+    pub fn extended_fars(&self, seid: u64, fars: Vec<u32>) {
+        let mut inner = self.lock();
+        let Some(extended) = inner.extended.get_mut(&seid) else {
+            return;
+        };
+        let has_ended = fars.is_empty() && !extended.fars.is_empty();
+        extended.fars = fars;
+        if has_ended {
+            inner.extended.remove(&seid);
+        }
+        inner.sort_out(seid);
+    }
+
+    /// End the extended buffering of `seid` at `now`. Its packets have the usual limits again,
+    /// and the reports that it held back are due.
+    pub fn end_extension(&self, seid: u64, now: Instant) {
+        let mut inner = self.lock();
+        let Some(extended) = inner.extended.remove(&seid) else {
+            return;
+        };
+        if let Some(session) = inner.sessions.get_mut(&seid) {
+            let held_back = |flow: &Flow, state: &FlowState| {
+                extended.fars.contains(&flow.0) && state.pdr_id != 0
+            };
+            for (flow, state) in session.flows.iter_mut() {
+                if held_back(flow, state) {
+                    state.report = Report::Again(now);
+                }
+            }
+        }
+        inner.sort_out(seid);
+    }
+
+    /// Discard the packets older than [`Limits::max_age`] at `now`, and those whose
+    /// [`Extension`] is over, with it: how many.
     pub fn expire(&self, now: Instant) -> usize {
         let mut inner = self.lock();
         let mut expired = 0;
-        while let Some((&seq, &(seid, since))) = inner.order.first_key_value() {
+        let is_over = |e: &Extended| e.extension.until.is_some_and(|until| until <= now);
+        let over = inner.extended.extract_if(|_, e| is_over(e));
+        for (seid, extended) in over.collect::<Vec<_>>() {
+            let packets = inner.sessions.get(&seid).map(|s| &s.packets);
+            let ended = packets.into_iter().flatten();
+            let ended = ended.filter(|(_, p)| extended.fars.contains(&p.flow.0));
+            for seq in ended.map(|(seq, _)| *seq).collect::<Vec<_>>() {
+                inner.remove(seid, seq);
+                expired += 1;
+            }
+        }
+        while let Some((&seq, &(seid, since))) = inner.aging.first_key_value() {
             if now.saturating_duration_since(since) <= inner.limits.max_age {
                 break;
             }
@@ -196,9 +308,15 @@ impl DlBuffers {
     /// Whether the caller is to raise the Downlink Data Report of `flow`: it has
     /// packets buffered, and this episode's report was not raised yet. An episode ends
     /// with the flow's last buffered packet, or with [`Self::rearm`]. `pdr_id` is the
-    /// PDR it names, also if it has to be raised again.
+    /// PDR it names, also if it has to be raised again. None is raised under an
+    /// [`Extension`], until it is stopped.
     pub fn claim_report(&self, seid: u64, flow: Flow, pdr_id: u16) -> bool {
+        let is_extended = self.lock().is_extended(seid, flow.0);
         self.with_flow(seid, flow, |state| {
+            if is_extended {
+                state.pdr_id = pdr_id;
+                return false;
+            }
             let owed = state.report == Report::Owed;
             if owed {
                 state.report = Report::Raised;
@@ -231,8 +349,16 @@ impl DlBuffers {
     /// raises them.
     pub fn claim_lost_reports(&self, now: Instant) -> Vec<(u64, Flow, u16)> {
         let mut due = Vec::new();
-        for (seid, session) in self.lock().sessions.iter_mut() {
+        let mut inner = self.lock();
+        let Inner {
+            sessions, extended, ..
+        } = &mut *inner;
+        for (seid, session) in sessions.iter_mut() {
+            let extended = extended.get(seid);
             for (flow, state) in session.flows.iter_mut() {
+                if extended.is_some_and(|e| e.fars.contains(&flow.0)) {
+                    continue;
+                }
                 if matches!(state.report, Report::Again(at) if at <= now) {
                     state.report = Report::Raised;
                     due.push((*seid, *flow, state.pdr_id));
@@ -281,6 +407,7 @@ impl DlBuffers {
         if old != flow {
             session.flows.entry(flow).or_default().packets += 1;
             session.leave(old);
+            inner.sort_out(seid);
         }
     }
 
@@ -308,6 +435,7 @@ impl DlBuffers {
         };
         for (seq, packet) in &session.packets {
             inner.order.remove(seq);
+            inner.aging.remove(seq);
             inner.bytes -= cost(&packet.data);
         }
         session.packets.len()
@@ -379,6 +507,94 @@ mod tests {
         }
         assert!(b.claim_report(1, moved, 7));
         assert!(!b.claim_report(1, B, 7), "no packet left");
+    }
+
+    /// #3241, TS 29.244 §5.2.4.2: under an extension a packet outlives the age limit and
+    /// nothing is reported. At its end the packets go, and the next one is reported.
+    #[test]
+    fn a_duration_replaces_the_age_limit_3241() {
+        let b = DlBuffers::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let extension = |secs: Option<u64>, count| Extension {
+            bar_id: 1,
+            until: secs.map(at),
+            count,
+        };
+        b.push(1, A, &[0; 9], 5, start);
+        b.push(1, OTHER_FAR, &[0; 9], 5, start);
+        b.push(2, A, &[0; 9], 5, start);
+        assert!(b.claim_report(1, A, 7));
+        b.report_lost(1, A, start);
+        b.extend(1, extension(Some(600), None), vec![A.0]);
+        b.push(1, B, &[0; 9], 5, at(1));
+        assert!(!b.claim_report(1, B, 7) && b.claim_report(1, OTHER_FAR, 7));
+        assert_eq!(b.claim_lost_reports(at(100)), []);
+        // The other FAR and the other session have the usual limit.
+        assert_eq!(b.expire(at(599)), 2);
+        assert_eq!((b.len(1), b.len(2)), (2, 0));
+        assert_eq!(b.expire(at(600)), 2);
+        assert_eq!((b.len(1), b.bytes()), (0, 0));
+        b.push(1, A, &[0; 9], 5, at(601));
+        assert!(b.claim_report(1, A, 7), "it has ended");
+        assert_eq!(b.expire(at(700)), 1, "the usual limit again");
+
+        // Infinite, but within the limits in packets and bytes.
+        b.extend(1, extension(None, Some(3)), vec![A.0]);
+        let push = |capacity| b.push(1, A, &[0; 9], capacity, at(700));
+        assert_eq!(push(1), Pushed::Buffered { evicted: 0 });
+        assert_eq!(push(1), Pushed::Full, "the limit per session");
+        assert_eq!(push(9), Pushed::Buffered { evicted: 0 });
+        assert_eq!(push(9), Pushed::Buffered { evicted: 0 });
+        assert_eq!(push(9), Pushed::Full, "the suggested count");
+        assert_eq!(b.expire(at(1 << 30)), 0);
+        let max_bytes = 3 * (PACKET_OVERHEAD + 9);
+        let max_age = Duration::from_secs(60);
+        b.set_limits(Limits { max_bytes, max_age });
+        let other = b.push(2, A, &[0; 9], 9, at(701));
+        assert_eq!(other, Pushed::Buffered { evicted: 1 });
+        assert_eq!((b.len(1), b.len(2)), (2, 1));
+    }
+
+    /// It ends with the last FAR that buffers, or when the CP function says so. Before that
+    /// it can wait for one.
+    #[test]
+    fn an_extension_ends_with_its_buffering_3241() {
+        let b = DlBuffers::default();
+        let start = Instant::now();
+        let late = start + Duration::from_secs(100);
+        let extension = Extension {
+            bar_id: 1,
+            until: Some(start + Duration::from_secs(600)),
+            count: None,
+        };
+        let push = || b.push(1, A, &[0; 9], 5, start);
+        b.extend(1, extension, vec![]);
+        push();
+        b.extended_fars(1, vec![]);
+        b.extended_fars(1, vec![A.0]);
+        assert_eq!(b.expire(late), 0);
+        // A packet that goes to a rule of another FAR leaves it.
+        let (seq, _) = b.peek(1)[0];
+        b.regroup(1, seq, OTHER_FAR);
+        assert_eq!(b.expire(late), 1);
+        push();
+        b.extended_fars(1, vec![]);
+        b.extended_fars(1, vec![A.0]);
+        assert_eq!(b.expire(late), 1, "the parameters are deleted");
+        b.extend(1, extension, vec![A.0]);
+        push();
+        assert!(!b.claim_report(1, A, 7));
+        b.end_extension(1, start);
+        // What was held back is reported, once.
+        assert_eq!(b.claim_lost_reports(start), [(1, A, 7)]);
+        assert_eq!(b.claim_lost_reports(late), []);
+        assert_eq!(b.expire(late), 1);
+        b.extend(1, extension, vec![A.0]);
+        push();
+        assert_eq!(b.clear(1), 1);
+        push();
+        assert_eq!(b.expire(late), 0, "dropping packets does not end it");
     }
 
     /// **#2749**: a lost report is due again after a back-off that doubles with each

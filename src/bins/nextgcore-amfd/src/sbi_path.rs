@@ -7953,6 +7953,8 @@ mod tests {
     /// instance-level `ipv4Addresses`, which is more specific than the FQDN.
     #[test]
     fn a_discovered_amf_profile_yields_its_namf_comm_endpoint() {
+        // Of the `dev` profile: with TLS the FQDN goes first.
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let full = serde_json::json!({
             "nfInstanceId": "peer-amf",
             "ipv4Addresses": ["10.0.0.9"],

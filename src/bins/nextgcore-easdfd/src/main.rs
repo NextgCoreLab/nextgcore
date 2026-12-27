@@ -507,14 +507,7 @@ async fn main() -> Result<()> {
         args.log_level.as_deref(),
         Some(&args.config),
     ));
-    // G32/G43: Initialize OpenTelemetry tracing (Jaeger/OTLP exporter)
-    let _otel = nextgcore_metrics::otel::init_otel(
-        nextgcore_metrics::otel::OtelConfig::new(env!("CARGO_PKG_NAME")).with_endpoint(
-            std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                .unwrap_or_else(|_| "http://jaeger:4317".to_string()),
-        ),
-    )
-    .ok();
+    nextgcore_metrics::otel::log_otel_state();
 
     let config = load_config(&args.config)?;
     let section = config.as_ref().and_then(|c| c.easdf.as_ref());

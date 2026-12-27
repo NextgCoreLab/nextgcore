@@ -13,6 +13,7 @@
 //! This module is the one implementation they share.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -107,6 +108,37 @@ impl PeerBackoff {
     /// Forget every peer.
     pub fn clear(&self) {
         self.peers().clear();
+    }
+}
+
+/// When an entry was parked (#3152): its age, and its place in the order of parking.
+///
+/// The age does not follow the wall clock, which can be set. The order is that of the calls
+/// of [`Self::now`], also for entries with the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ParkedAt {
+    // First, so that it alone decides the order.
+    seq: u64,
+    at: std::time::Instant,
+}
+
+impl ParkedAt {
+    /// Call it with the queue locked, so that the order is that of the queue.
+    pub fn now() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            seq: NEXT.fetch_add(1, Ordering::Relaxed),
+            at: std::time::Instant::now(),
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.at.elapsed()
+    }
+
+    /// Make the entry `by` older, for a test of an age limit. Its place in the order stays.
+    pub fn backdate(&mut self, by: Duration) {
+        self.at -= by;
     }
 }
 
@@ -232,6 +264,21 @@ mod tests {
         assert_eq!(b.current("gone"), None);
         assert_eq!(b.current("kept"), Some(BASE));
         assert_eq!(b.len(), 1);
+    }
+
+    /// Two entries with the same time, the older one behind the younger.
+    #[test]
+    fn entries_with_the_same_time_go_in_the_order_of_parking_3152() {
+        let (first, mut second) = (ParkedAt::now(), ParkedAt::now());
+        second.at = first.at;
+        let mut set = VecDeque::from([("second", second), ("first", first)]);
+        let evicted = evict_oldest(&mut set, 1, |(_, since)| *since);
+        assert_eq!(evicted, vec![("first", first)]);
+
+        // An age is no place in the order.
+        second.backdate(BASE);
+        assert!(second.elapsed() >= BASE && first.elapsed() < BASE);
+        assert!(first < second);
     }
 
     /// Eviction takes the oldest wherever it is in the queue, not the front.

@@ -569,21 +569,21 @@ pub(crate) fn handover_cancel(m: &t::HandoverCancel) -> Vec<u8> {
 
 /// HANDOVER FAILURE (§9.2.3.6): unsuccessfulOutcome,
 /// id-HandoverResourceAllocation 13, reject; id 10 (ignore); id 15 Cause
-/// (ignore). No Criticality Diagnostics.
+/// (ignore); id 262 Target to Source Failure Transparent Container (ignore), when there is one.
+/// No Criticality Diagnostics.
 pub(crate) fn handover_failure(m: &t::HandoverFailure) -> Vec<u8> {
     assert!(
         m.criticality_diagnostics.is_none(),
         "Criticality Diagnostics are not derived here"
     );
-    pdu(
-        2,
-        13,
-        0,
-        &[
-            (10, 1, crate::aper_golden::amf_ue_ngap_id(m.amf_ue_ngap_id)),
-            (15, 1, cause_value(&m.cause)),
-        ],
-    )
+    let mut ies = vec![
+        (10, 1, crate::aper_golden::amf_ue_ngap_id(m.amf_ue_ngap_id)),
+        (15, 1, cause_value(&m.cause)),
+    ];
+    if let Some(container) = &m.failure_container {
+        ies.push((262, 1, crate::aper_golden::open_value(container)));
+    }
+    pdu(2, 13, 0, &ies)
 }
 
 /// HANDOVER NOTIFY (§9.2.3.7): initiatingMessage, id-HandoverNotification 11,
@@ -1513,6 +1513,7 @@ mod tests {
         let failure = handover_failure(&t::HandoverFailure {
             amf_ue_ngap_id: 7,
             cause: t::Cause::RadioNetwork(t::CauseRadioNetwork::CellNotAvailable),
+            failure_container: None,
             criticality_diagnostics: None,
         });
         assert_eq!(
@@ -1524,6 +1525,15 @@ mod tests {
             ]
         );
         assert_eq!(ids(&failure), (13, vec![10, 15]));
+        let failure = handover_failure(&t::HandoverFailure {
+            amf_ue_ngap_id: 7,
+            cause: t::Cause::RadioNetwork(t::CauseRadioNetwork::CellNotAvailable),
+            failure_container: Some(vec![0xc0, 0xfe]),
+            criticality_diagnostics: None,
+        });
+        // id 262, ignore, an OCTET STRING of two in the open type.
+        assert_eq!(failure[failure.len() - 7..], [1, 6, 0x40, 3, 2, 0xc0, 0xfe]);
+        assert_eq!(ids(&failure), (13, vec![10, 15, 262]));
     }
 
     #[test]
