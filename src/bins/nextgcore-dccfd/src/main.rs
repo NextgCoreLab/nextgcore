@@ -1805,8 +1805,8 @@ mod data_management_tests {
     /// real connection: parse, store, key and deliver.
     #[test]
     fn a_conformant_subscription_receives_its_notifications() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         init();
@@ -1876,8 +1876,8 @@ mod data_management_tests {
     /// consumer received every other consumer's collected data.
     #[test]
     fn fanout_is_keyed_on_the_subscribed_event() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         init();

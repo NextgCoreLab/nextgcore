@@ -7344,8 +7344,8 @@ udr:
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_http_amf3gpp_lifecycle_and_notify() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (udr, client, listener, cb_port, mut rx) = start_udr_and_listener().await;
         let supi = "imsi-001019900000001";
@@ -7580,8 +7580,8 @@ udr:
     /// merge-patch, and ExposureDataChangeNotification delivery.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_http_exposure_data_lifecycle_and_notify() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (udr, client, listener, cb_port, mut rx) = start_udr_and_listener().await;
         let ue = "imsi-001019900000002";
@@ -7729,8 +7729,8 @@ udr:
     /// TrafficInfluDataNotif delivery.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_http_application_data_lifecycle_and_notify() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (udr, client, listener, cb_port, mut rx) = start_udr_and_listener().await;
 
@@ -10761,8 +10761,8 @@ udr:
     /// were absent, and a subs-to-notify round trip.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_http_policy_data_patch_filter_and_notify() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (udr, client, listener, cb_port, mut rx) = start_udr_and_listener().await;
         let supi = "imsi-001019900008705";

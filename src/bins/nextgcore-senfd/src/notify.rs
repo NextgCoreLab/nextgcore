@@ -20,9 +20,9 @@
 //!   the last one; the rest are at DEBUG.
 //!
 //! The target was authorised at Subscribe (`notification_hosts`, plan §7.11),
-//! so senfd only ever sends to an allow-listed host and port. The connection
-//! follows the SBI profile (h2c or TLS), not the URI's scheme, as smfd's
-//! `post_notification` does.
+//! so senfd only ever sends to an allow-listed host and port. The scheme
+//! of the target decides how it is dialled: `https` with TLS, `http` in clear, which
+//! the production profile does not allow ([`CallbackUri`]).
 
 use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;

@@ -4487,10 +4487,9 @@ mod tests {
 
     #[tokio::test]
     async fn notification_post_round_trip() {
-        // #2157: the stub SMF is a loopback PLAINTEXT peer and the notification
-        // client follows the SBI profile, so this is a dev deployment. Declared
-        // rather than inherited: alone, under the default production profile, the
-        // POST failed on the missing client certificate before reaching the stub.
+        // #2157: the stub SMF is a loopback peer in clear, and an `http` callback URI is
+        // for a dev deployment only (#3666). Declared rather than inherited: alone, under
+        // the default production profile, nothing is sent to the stub.
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         use nextgcore_sbi::message::{SbiRequest as Req, SbiResponse as Resp};
         use nextgcore_sbi::server::{SbiServer, SbiServerConfig};

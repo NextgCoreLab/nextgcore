@@ -8800,9 +8800,8 @@ mod a8_event_notify_tests {
             .insert(path.to_string(), status);
     }
 
-    /// The H-GMLC sink is a loopback plaintext peer, and the notification client
-    /// follows the SBI profile (#1666), so every test that POSTs to it runs as a
-    /// dev deployment. Before #1884 only `test_post_event_notify_strict_peer_204`
+    /// The H-GMLC sink is a loopback peer in clear, and an `http` callback URI is for
+    /// a dev deployment only (#3666), so every test that POSTs to it runs as one. Before #1884 only `test_post_event_notify_strict_peer_204`
     /// set the override itself. The three periodic-LDR tests passed only when a
     /// sibling had already set it, and alone each got no callback at all.
     async fn start_sink() -> (SbiServer, u16) {
@@ -9009,8 +9008,8 @@ mod a8_event_notify_tests {
     // receives a byte-valid EventNotifyDataExt as application/json.
     #[tokio::test]
     async fn test_post_event_notify_strict_peer_204() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port) = start_sink().await;
         let path = "/sink/a8-post/cb";
@@ -9207,8 +9206,6 @@ mod a8_event_notify_tests {
             1
         );
     }
-
-    // -- A8 unit: callback-URI splitter (host/port/path + scheme defaults). ---
 }
 
 // ===========================================================================

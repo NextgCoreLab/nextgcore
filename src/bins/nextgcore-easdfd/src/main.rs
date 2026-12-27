@@ -2981,8 +2981,8 @@ easdf:
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_reporting_rule_emits_a_dns_message_report() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let _g = lock_globals();
         reset_context(DnsMissBehavior::NxDomain);

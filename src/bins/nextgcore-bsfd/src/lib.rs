@@ -6576,8 +6576,8 @@ mod tests {
     /// — and a test that only counted notifications would pass either way.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ue_binding_register_deregister_delivers_notifications() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, client) = start_bsf().await;
 
