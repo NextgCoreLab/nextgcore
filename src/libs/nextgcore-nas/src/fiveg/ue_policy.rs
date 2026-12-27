@@ -63,6 +63,12 @@ use crate::common::types::PlmnId;
 use crate::error::{NasError, NasResult};
 use crate::fiveg::ie::{PduSessionType, SscMode};
 
+mod component_values;
+pub use component_values::{
+    ConnectionCapability, EutraCellId, GlobalGnbId, Ip3Tuple, LocationArea, NrCellId, PcpDei,
+    RemoteAddress, RemotePort, TimeWindow, UrspTimestamp,
+};
+
 // =========================================================================
 // Constants
 // =========================================================================
@@ -161,6 +167,12 @@ impl<'a> Reader<'a> {
     }
 
     /// Fails unless the reader was consumed exactly.
+    fn array<const N: usize>(&mut self) -> NasResult<[u8; N]> {
+        let mut out = [0; N];
+        out.copy_from_slice(self.take(N)?);
+        Ok(out)
+    }
+
     fn finish(self, scope: &str) -> NasResult<()> {
         if self.remaining() != 0 {
             return Err(NasError::DecodingError(format!(
@@ -213,6 +225,32 @@ fn walk_optional_ies(
         }
     }
     Ok(())
+}
+
+/// A length or count field of one octet.
+fn push_len_u8(out: &mut Vec<u8>, n: usize, what: &str) -> NasResult<()> {
+    let v = u8::try_from(n).map_err(|_| {
+        NasError::EncodingError(format!("{what} length {n} exceeds 255 (1-octet field)"))
+    })?;
+    out.push(v);
+    Ok(())
+}
+
+/// A value with a length field of one octet. An empty value names nothing.
+fn push_lv(out: &mut Vec<u8>, value: &[u8], what: &str) -> NasResult<()> {
+    if value.is_empty() {
+        return Err(NasError::EncodingError(format!("{what} is empty")));
+    }
+    push_len_u8(out, value.len(), what)?;
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+fn take_lv<'a>(r: &mut Reader<'a>, what: &str) -> NasResult<&'a [u8]> {
+    match r.u8()? {
+        0 => Err(NasError::DecodingError(format!("{what} is empty"))),
+        len => r.take(usize::from(len)),
+    }
 }
 
 /// Appends a 2-octet big-endian length field, failing closed if the value
@@ -403,6 +441,40 @@ pub enum TrafficDescriptorComponent {
     /// spare, specs/24526-i50.txt:2497-2498). Encoding always returns `Err`
     /// (fail-closed) — see the module docs.
     SNssai { sst: u8, sd: Option<[u8; 3]> },
+    /// 0x52 IP 3 tuple type.
+    Ip3Tuple(Ip3Tuple),
+    /// 0x60 Security parameter index type.
+    SecurityParameterIndex(u32),
+    /// 0x70 Type of service/traffic class type.
+    TypeOfService { value: u8, mask: u8 },
+    /// 0x80 Flow label type, 20 bits.
+    FlowLabel(u32),
+    /// 0x81 Destination MAC address type.
+    DestinationMac([u8; 6]),
+    /// 0x83 802.1Q C-TAG VID type, 12 bits.
+    CTagVid(u16),
+    /// 0x84 802.1Q S-TAG VID type, 12 bits.
+    STagVid(u16),
+    /// 0x85 802.1Q C-TAG PCP/DEI type.
+    CTagPcpDei(PcpDei),
+    /// 0x86 802.1Q S-TAG PCP/DEI type.
+    STagPcpDei(PcpDei),
+    /// 0x87 Ethertype type.
+    Ethertype(u16),
+    /// 0x90 Connection capabilities type. A decoded list keeps spare
+    /// identifiers ("interpreted as unknown"); they are not encoded.
+    ConnectionCapabilities(Vec<ConnectionCapability>),
+    /// 0x92 Regular expression type: an extended regular expression of
+    /// IEEE 1003.1 for the destination FQDN.
+    RegularExpression(String),
+    /// 0xA0 OS App Id type.
+    OsAppId(Vec<u8>),
+    /// 0xA1 Destination MAC address range type.
+    DestinationMacRange { low: [u8; 6], high: [u8; 6] },
+    /// 0xA2 PIN ID type. The only component of its traffic descriptor (NOTE 8).
+    PinId(Vec<u8>),
+    /// 0xA3 Connectivity group ID type.
+    ConnectivityGroupId(Vec<u8>),
 }
 
 /// Traffic descriptor component type identifiers (Table 5.2.1).
@@ -415,8 +487,84 @@ const TD_ID_SINGLE_REMOTE_PORT: u8 = 0b0101_0000;
 const TD_ID_REMOTE_PORT_RANGE: u8 = 0b0101_0001;
 const TD_ID_DNN: u8 = 0b1000_1000;
 const TD_ID_DEST_FQDN: u8 = 0b1001_0001;
+const TD_ID_IP_3_TUPLE: u8 = 0b0101_0010;
+const TD_ID_SPI: u8 = 0b0110_0000;
+const TD_ID_TYPE_OF_SERVICE: u8 = 0b0111_0000;
+const TD_ID_FLOW_LABEL: u8 = 0b1000_0000;
+const TD_ID_DEST_MAC: u8 = 0b1000_0001;
+const TD_ID_C_TAG_VID: u8 = 0b1000_0011;
+const TD_ID_S_TAG_VID: u8 = 0b1000_0100;
+const TD_ID_C_TAG_PCP_DEI: u8 = 0b1000_0101;
+const TD_ID_S_TAG_PCP_DEI: u8 = 0b1000_0110;
+const TD_ID_ETHERTYPE: u8 = 0b1000_0111;
+const TD_ID_CONNECTION_CAPABILITIES: u8 = 0b1001_0000;
+const TD_ID_REGULAR_EXPRESSION: u8 = 0b1001_0010;
+const TD_ID_OS_APP_ID: u8 = 0b1010_0000;
+const TD_ID_DEST_MAC_RANGE: u8 = 0b1010_0001;
+const TD_ID_PIN_ID: u8 = 0b1010_0010;
+const TD_ID_CONNECTIVITY_GROUP_ID: u8 = 0b1010_0011;
 
 impl TrafficDescriptorComponent {
+    /// The limits of a value that is sent.
+    fn check(&self) -> NasResult<()> {
+        let refused = |what: String| {
+            Err(NasError::EncodingError(format!(
+                "{what} (TS 24.526 Table 5.2.1)"
+            )))
+        };
+        match self {
+            Self::FlowLabel(label) if *label > 0xF_FFFF => {
+                refused(format!("flow label {label:#x} exceeds 20 bits"))
+            }
+            Self::CTagVid(vid) | Self::STagVid(vid) if *vid > 0xFFF => {
+                refused(format!("VLAN identifier {vid} exceeds 12 bits"))
+            }
+            Self::CTagPcpDei(v) | Self::STagPcpDei(v) => v.check(),
+            Self::DestinationMacRange { low, high } if low > high => {
+                refused("the low limit of the MAC address range exceeds its high limit".into())
+            }
+            Self::ConnectionCapabilities(ids) if ids.is_empty() => {
+                refused("connection capabilities without an identifier".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// IPv4, IPv6, protocol, port, tuple, SPI, traffic class and flow label.
+    fn is_ip_descriptor(&self) -> bool {
+        matches!(
+            self,
+            Self::Ipv4RemoteAddress { .. }
+                | Self::Ipv6RemoteAddress { .. }
+                | Self::ProtocolIdentifier(_)
+                | Self::SingleRemotePort(_)
+                | Self::RemotePortRange { .. }
+                | Self::Ip3Tuple(_)
+                | Self::SecurityParameterIndex(_)
+                | Self::TypeOfService { .. }
+                | Self::FlowLabel(_)
+        )
+    }
+
+    /// MAC address, VLAN tag and ethertype.
+    fn is_non_ip_descriptor(&self) -> bool {
+        matches!(
+            self,
+            Self::DestinationMac(_) | Self::DestinationMacRange { .. } | Self::Ethertype(_)
+        ) || self.vlan_kind().is_some()
+    }
+
+    /// The types that a traffic descriptor has at most once (NOTE 4).
+    fn vlan_kind(&self) -> Option<u8> {
+        match self {
+            Self::CTagVid(_) => Some(TD_ID_C_TAG_VID),
+            Self::STagVid(_) => Some(TD_ID_S_TAG_VID),
+            Self::CTagPcpDei(_) => Some(TD_ID_C_TAG_PCP_DEI),
+            Self::STagPcpDei(_) => Some(TD_ID_S_TAG_PCP_DEI),
+            _ => None,
+        }
+    }
+
     fn encode_into(&self, out: &mut Vec<u8>) -> NasResult<()> {
         match self {
             Self::MatchAll => out.push(TD_ID_MATCH_ALL),
@@ -476,6 +624,71 @@ impl TrafficDescriptorComponent {
                 out.push(v.len() as u8);
                 out.extend_from_slice(&v);
             }
+            Self::Ip3Tuple(tuple) => {
+                out.push(TD_ID_IP_3_TUPLE);
+                tuple.encode_into(out);
+            }
+            Self::SecurityParameterIndex(spi) => {
+                out.push(TD_ID_SPI);
+                out.extend_from_slice(&spi.to_be_bytes());
+            }
+            Self::TypeOfService { value, mask } => {
+                out.extend_from_slice(&[TD_ID_TYPE_OF_SERVICE, *value, *mask]);
+            }
+            Self::FlowLabel(label) => {
+                out.push(TD_ID_FLOW_LABEL);
+                out.extend_from_slice(&label.to_be_bytes()[1..]);
+            }
+            Self::DestinationMac(mac) => {
+                out.push(TD_ID_DEST_MAC);
+                out.extend_from_slice(mac);
+            }
+            Self::CTagVid(vid) => {
+                out.push(TD_ID_C_TAG_VID);
+                out.extend_from_slice(&vid.to_be_bytes());
+            }
+            Self::STagVid(vid) => {
+                out.push(TD_ID_S_TAG_VID);
+                out.extend_from_slice(&vid.to_be_bytes());
+            }
+            Self::CTagPcpDei(v) => out.extend_from_slice(&[TD_ID_C_TAG_PCP_DEI, v.octet()]),
+            Self::STagPcpDei(v) => out.extend_from_slice(&[TD_ID_S_TAG_PCP_DEI, v.octet()]),
+            Self::Ethertype(ethertype) => {
+                out.push(TD_ID_ETHERTYPE);
+                out.extend_from_slice(&ethertype.to_be_bytes());
+            }
+            Self::ConnectionCapabilities(ids) => {
+                if let Some(spare) = ids.iter().find(|id| !id.is_assigned()) {
+                    return Err(NasError::EncodingError(format!(
+                        "connection capability {:#04x} is spare (TS 24.526 Table 5.2.1)",
+                        spare.0
+                    )));
+                }
+                out.push(TD_ID_CONNECTION_CAPABILITIES);
+                push_len_u8(out, ids.len(), "connection capabilities")?;
+                out.extend(ids.iter().map(|id| id.0));
+            }
+            Self::RegularExpression(expression) => {
+                out.push(TD_ID_REGULAR_EXPRESSION);
+                push_lv(out, expression.as_bytes(), "regular expression")?;
+            }
+            Self::OsAppId(id) => {
+                out.push(TD_ID_OS_APP_ID);
+                push_lv(out, id, "OS App Id")?;
+            }
+            Self::DestinationMacRange { low, high } => {
+                out.push(TD_ID_DEST_MAC_RANGE);
+                out.extend_from_slice(low);
+                out.extend_from_slice(high);
+            }
+            Self::PinId(id) => {
+                out.push(TD_ID_PIN_ID);
+                push_lv(out, id, "PIN ID")?;
+            }
+            Self::ConnectivityGroupId(id) => {
+                out.push(TD_ID_CONNECTIVITY_GROUP_ID);
+                push_lv(out, id, "connectivity group ID")?;
+            }
             Self::SNssai { .. } => {
                 return Err(NasError::EncodingError(
                     "S-NSSAI traffic descriptor is unrepresentable: TS 24.526 V18.5.0 \
@@ -489,9 +702,10 @@ impl TrafficDescriptorComponent {
         Ok(())
     }
 
-    fn decode_one(r: &mut Reader) -> NasResult<Self> {
+    /// `None` for an identifier that is spare: its length is not known.
+    fn decode_one(r: &mut Reader) -> NasResult<Option<Self>> {
         let id = r.u8()?;
-        Ok(match id {
+        Ok(Some(match id {
             TD_ID_MATCH_ALL => Self::MatchAll,
             TD_ID_OS_ID_OS_APP_ID => {
                 let mut os_id = [0u8; 16];
@@ -540,13 +754,48 @@ impl TrafficDescriptorComponent {
                 let len = usize::from(r.u8()?);
                 Self::DestinationFqdn(decode_labels(r.take(len)?, "TD destination FQDN")?)
             }
-            other => {
-                return Err(NasError::DecodingError(format!(
-                    "unknown/unsupported traffic descriptor component type identifier {other:#04x} \
-                     (TS 24.526 Table 5.2.1)"
-                )));
+            TD_ID_IP_3_TUPLE => match Ip3Tuple::decode(r)? {
+                Some(tuple) => Self::Ip3Tuple(tuple),
+                None => return Ok(None),
+            },
+            TD_ID_SPI => Self::SecurityParameterIndex(u32::from_be_bytes(r.array()?)),
+            TD_ID_TYPE_OF_SERVICE => Self::TypeOfService {
+                value: r.u8()?,
+                mask: r.u8()?,
+            },
+            TD_ID_FLOW_LABEL => {
+                let [a, b, c] = r.array()?;
+                Self::FlowLabel(u32::from_be_bytes([0, a & 0x0F, b, c]))
             }
-        })
+            TD_ID_DEST_MAC => Self::DestinationMac(r.array()?),
+            TD_ID_C_TAG_VID => Self::CTagVid(r.u16()? & 0x0FFF),
+            TD_ID_S_TAG_VID => Self::STagVid(r.u16()? & 0x0FFF),
+            TD_ID_C_TAG_PCP_DEI => Self::CTagPcpDei(PcpDei::from_octet(r.u8()?)),
+            TD_ID_S_TAG_PCP_DEI => Self::STagPcpDei(PcpDei::from_octet(r.u8()?)),
+            TD_ID_ETHERTYPE => Self::Ethertype(r.u16()?),
+            TD_ID_CONNECTION_CAPABILITIES => {
+                let count = usize::from(r.u8()?);
+                let ids = r.take(count)?.iter().copied();
+                Self::ConnectionCapabilities(ids.map(ConnectionCapability).collect())
+            }
+            TD_ID_REGULAR_EXPRESSION => {
+                let octets = take_lv(r, "regular expression")?;
+                let text = std::str::from_utf8(octets).map_err(|_| {
+                    NasError::DecodingError("the regular expression is not text".into())
+                })?;
+                Self::RegularExpression(text.to_string())
+            }
+            TD_ID_OS_APP_ID => Self::OsAppId(take_lv(r, "OS App Id")?.to_vec()),
+            TD_ID_DEST_MAC_RANGE => Self::DestinationMacRange {
+                low: r.array()?,
+                high: r.array()?,
+            },
+            TD_ID_PIN_ID => Self::PinId(take_lv(r, "PIN ID")?.to_vec()),
+            TD_ID_CONNECTIVITY_GROUP_ID => {
+                Self::ConnectivityGroupId(take_lv(r, "connectivity group ID")?.to_vec())
+            }
+            _ => return Ok(None),
+        }))
     }
 }
 
@@ -582,6 +831,25 @@ pub enum RouteSelectionDescriptorComponent {
     /// 0b00010000 Preferred access type type (:2695) — 1 octet, bits 2..1
     /// per TS 24.501 §9.11.2.1A, bits 8..3 spare (:2724-2726). At most once.
     PreferredAccessType(PreferredAccessType),
+    /// 0x11 Multi-access preference type, no value. At most once, not with a
+    /// preferred access type (NOTE 2).
+    MultiAccessPreference,
+    /// 0x20 Non-seamless non-3GPP offload indication type, no value. The only
+    /// component of its descriptor.
+    NonSeamlessNon3gppOffload,
+    /// 0x40 Location criteria type: one or more location areas.
+    LocationCriteria(Vec<LocationArea>),
+    /// 0x80 Time window type.
+    TimeWindow(TimeWindow),
+    /// 0x81 5G ProSe layer-3 UE-to-network relay offload indication type, no
+    /// value. The only component of its descriptor.
+    ProseLayer3RelayOffload,
+    /// 0x82 PDU session pair ID type, 0 to 6 (TS 24.501 §9.11.4.32).
+    PduSessionPairId(u8),
+    /// 0x83 RSN type: 0 is "v1", 1 is "v2" (TS 24.501 §9.11.4.33).
+    Rsn(u8),
+    /// 0x84 5G ProSe multi-path preference type, no value. At most once.
+    ProseMultiPathPreference,
 }
 
 /// RSD component type identifiers (Table 5.2.1).
@@ -590,8 +858,30 @@ const RSD_ID_SNSSAI: u8 = 0b0000_0010;
 const RSD_ID_DNN: u8 = 0b0000_0100;
 const RSD_ID_PDU_SESSION_TYPE: u8 = 0b0000_1000;
 const RSD_ID_PREFERRED_ACCESS: u8 = 0b0001_0000;
+const RSD_ID_MULTI_ACCESS: u8 = 0b0001_0001;
+const RSD_ID_NON_3GPP_OFFLOAD: u8 = 0b0010_0000;
+const RSD_ID_LOCATION_CRITERIA: u8 = 0b0100_0000;
+const RSD_ID_TIME_WINDOW: u8 = 0b1000_0000;
+const RSD_ID_PROSE_RELAY_OFFLOAD: u8 = 0b1000_0001;
+const RSD_ID_PDU_SESSION_PAIR_ID: u8 = 0b1000_0010;
+const RSD_ID_RSN: u8 = 0b1000_0011;
+const RSD_ID_PROSE_MULTI_PATH: u8 = 0b1000_0100;
 
 impl RouteSelectionDescriptorComponent {
+    /// The limits of a value that is sent.
+    fn check(&self) -> NasResult<()> {
+        match self {
+            Self::TimeWindow(window) => window.check(),
+            Self::PduSessionPairId(id) if *id > 6 => Err(NasError::EncodingError(format!(
+                "PDU session pair ID {id} is reserved (TS 24.501 §9.11.4.32)"
+            ))),
+            Self::Rsn(rsn) if *rsn > 1 => Err(NasError::EncodingError(format!(
+                "RSN {rsn} is spare (TS 24.501 §9.11.4.33)"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     fn encode_into(&self, out: &mut Vec<u8>) -> NasResult<()> {
         match self {
             Self::SscMode(mode) => {
@@ -626,13 +916,28 @@ impl RouteSelectionDescriptorComponent {
                 out.push(RSD_ID_PREFERRED_ACCESS);
                 out.push(*t as u8);
             }
+            Self::MultiAccessPreference
+            | Self::NonSeamlessNon3gppOffload
+            | Self::ProseLayer3RelayOffload
+            | Self::ProseMultiPathPreference => out.push(self.kind_id()),
+            Self::LocationCriteria(areas) => {
+                out.push(RSD_ID_LOCATION_CRITERIA);
+                component_values::encode_location_criteria(areas, out)?;
+            }
+            Self::TimeWindow(window) => {
+                out.push(RSD_ID_TIME_WINDOW);
+                window.encode_into(out);
+            }
+            Self::PduSessionPairId(id) => out.extend_from_slice(&[RSD_ID_PDU_SESSION_PAIR_ID, *id]),
+            Self::Rsn(rsn) => out.extend_from_slice(&[RSD_ID_RSN, *rsn]),
         }
         Ok(())
     }
 
-    fn decode_one(r: &mut Reader) -> NasResult<Self> {
+    /// `None` for an identifier, or a type of location area, that is spare.
+    fn decode_one(r: &mut Reader) -> NasResult<Option<Self>> {
         let id = r.u8()?;
-        Ok(match id {
+        Ok(Some(match id {
             RSD_ID_SSC_MODE => {
                 let b = r.u8()?;
                 let mode = match b & 0x07 {
@@ -707,13 +1012,19 @@ impl RouteSelectionDescriptorComponent {
                 };
                 Self::PreferredAccessType(t)
             }
-            other => {
-                return Err(NasError::DecodingError(format!(
-                    "unknown/unsupported RSD component type identifier {other:#04x} \
-                     (TS 24.526 Table 5.2.1)"
-                )));
-            }
-        })
+            RSD_ID_MULTI_ACCESS => Self::MultiAccessPreference,
+            RSD_ID_NON_3GPP_OFFLOAD => Self::NonSeamlessNon3gppOffload,
+            RSD_ID_LOCATION_CRITERIA => match component_values::decode_location_criteria(r)? {
+                Some(areas) => Self::LocationCriteria(areas),
+                None => return Ok(None),
+            },
+            RSD_ID_TIME_WINDOW => Self::TimeWindow(TimeWindow::decode(r)?),
+            RSD_ID_PROSE_RELAY_OFFLOAD => Self::ProseLayer3RelayOffload,
+            RSD_ID_PDU_SESSION_PAIR_ID => Self::PduSessionPairId(r.u8()?),
+            RSD_ID_RSN => Self::Rsn(r.u8()?),
+            RSD_ID_PROSE_MULTI_PATH => Self::ProseMultiPathPreference,
+            _ => return Ok(None),
+        }))
     }
 
     /// True for components the spec forbids from appearing more than once in
@@ -722,7 +1033,13 @@ impl RouteSelectionDescriptorComponent {
     fn is_singleton(&self) -> bool {
         matches!(
             self,
-            Self::SscMode(_) | Self::PduSessionType(_) | Self::PreferredAccessType(_)
+            Self::SscMode(_)
+                | Self::PduSessionType(_)
+                | Self::PreferredAccessType(_)
+                | Self::MultiAccessPreference
+                | Self::NonSeamlessNon3gppOffload
+                | Self::ProseLayer3RelayOffload
+                | Self::ProseMultiPathPreference
         )
     }
 
@@ -733,6 +1050,14 @@ impl RouteSelectionDescriptorComponent {
             Self::Dnn(_) => RSD_ID_DNN,
             Self::PduSessionType(_) => RSD_ID_PDU_SESSION_TYPE,
             Self::PreferredAccessType(_) => RSD_ID_PREFERRED_ACCESS,
+            Self::MultiAccessPreference => RSD_ID_MULTI_ACCESS,
+            Self::NonSeamlessNon3gppOffload => RSD_ID_NON_3GPP_OFFLOAD,
+            Self::LocationCriteria(_) => RSD_ID_LOCATION_CRITERIA,
+            Self::TimeWindow(_) => RSD_ID_TIME_WINDOW,
+            Self::ProseLayer3RelayOffload => RSD_ID_PROSE_RELAY_OFFLOAD,
+            Self::PduSessionPairId(_) => RSD_ID_PDU_SESSION_PAIR_ID,
+            Self::Rsn(_) => RSD_ID_RSN,
+            Self::ProseMultiPathPreference => RSD_ID_PROSE_MULTI_PATH,
         }
     }
 }
@@ -773,10 +1098,49 @@ impl RouteSelectionDescriptor {
         Ok(())
     }
 
+    /// Components that exclude each other. The first two are rules of the
+    /// table; for the others the UE leaves out a component (NOTE 2) or the
+    /// whole descriptor (NOTE 5).
+    fn check_combination(&self) -> NasResult<()> {
+        use RouteSelectionDescriptorComponent as C;
+        let refused = |what: &str| {
+            Err(NasError::EncodingError(format!(
+                "route selection descriptor: {what} (TS 24.526 Table 5.2.1)"
+            )))
+        };
+        let has = |c: &C| self.components.contains(c);
+        if self.components.len() > 1
+            && (has(&C::NonSeamlessNon3gppOffload) || has(&C::ProseLayer3RelayOffload))
+        {
+            return refused("an offload indication has no other component beside it");
+        }
+        let multi_access = has(&C::MultiAccessPreference);
+        if multi_access
+            && self
+                .components
+                .iter()
+                .any(|c| matches!(c, C::PreferredAccessType(_)))
+        {
+            return refused("preferred access type and multi-access preference");
+        }
+        let redundant = self
+            .components
+            .iter()
+            .any(|c| matches!(c, C::PduSessionPairId(_) | C::Rsn(_)));
+        if redundant
+            && (multi_access || has(&C::PreferredAccessType(PreferredAccessType::NonThreeGpp)))
+        {
+            return refused("a redundant PDU session uses 3GPP access only");
+        }
+        Ok(())
+    }
+
     fn encode_into(&self, out: &mut Vec<u8>) -> NasResult<()> {
         self.validate()?;
+        self.check_combination()?;
         let mut contents = Vec::new();
         for c in &self.components {
+            c.check()?;
             c.encode_into(&mut contents)?;
         }
         // Figure 5.2.4: length of RSD counts precedence + contents-length
@@ -788,7 +1152,9 @@ impl RouteSelectionDescriptor {
         Ok(())
     }
 
-    fn decode_one(r: &mut Reader) -> NasResult<Self> {
+    /// `None` for a descriptor that the receiver skips: it has a component that
+    /// is not recognized (TS 24.526 §4.2.3) or components that exclude each other.
+    fn decode_one(r: &mut Reader) -> NasResult<Option<Self>> {
         let rsd_len = usize::from(r.u16()?);
         let mut rsd = Reader::new(r.take(rsd_len)?);
         let precedence = rsd.u8()?;
@@ -797,11 +1163,18 @@ impl RouteSelectionDescriptor {
         rsd.finish("route selection descriptor")?;
         let mut components = Vec::new();
         while contents.remaining() > 0 {
-            components.push(RouteSelectionDescriptorComponent::decode_one(
-                &mut contents,
-            )?);
+            match RouteSelectionDescriptorComponent::decode_one(&mut contents)? {
+                Some(component) => components.push(component),
+                None => return Ok(None),
+            }
         }
         contents.finish("route selection descriptor contents")?;
+        if components.contains(&RouteSelectionDescriptorComponent::MultiAccessPreference) {
+            // NOTE 2: the preferred access type beside it is ignored.
+            components.retain(|c| {
+                !matches!(c, RouteSelectionDescriptorComponent::PreferredAccessType(_))
+            });
+        }
         let out = Self {
             precedence,
             components,
@@ -809,7 +1182,7 @@ impl RouteSelectionDescriptor {
         // Re-apply the encode-side constraints (strict symmetric decode).
         out.validate()
             .map_err(|e| NasError::DecodingError(e.to_string()))?;
-        Ok(out)
+        Ok(out.check_combination().is_ok().then_some(out))
     }
 }
 
@@ -832,6 +1205,51 @@ pub struct UrspRule {
 }
 
 impl UrspRule {
+    fn check_traffic_descriptor(&self) -> NasResult<()> {
+        use TrafficDescriptorComponent as C;
+        let td = &self.traffic_descriptor;
+        let refused = |what: &str| {
+            Err(NasError::EncodingError(format!(
+                "traffic descriptor: {what} (TS 24.526 Table 5.2.1)"
+            )))
+        };
+        let mut vlan_kinds = Vec::new();
+        for c in td {
+            if let C::Ip3Tuple(tuple) = c {
+                tuple.check()?; // else the receiver ignores the rule
+            }
+            if let Some(kind) = c.vlan_kind() {
+                if vlan_kinds.contains(&kind) {
+                    return refused("two components of one VLAN type (NOTE 4)");
+                }
+                vlan_kinds.push(kind);
+            }
+        }
+        let any = |is: fn(&C) -> bool| td.iter().any(is);
+        if any(|c| matches!(c, C::DestinationMac(_)))
+            && any(|c| matches!(c, C::DestinationMacRange { .. }))
+        {
+            return refused("a MAC address and a MAC address range (NOTE 7)");
+        }
+        if td.len() > 1 && any(|c| matches!(c, C::PinId(_))) {
+            return refused("a PIN ID has no other component beside it (NOTE 8)");
+        }
+        let group = |c: &C| matches!(c, C::ConnectivityGroupId(_));
+        if any(group)
+            && !td
+                .iter()
+                .all(|c| group(c) || c.is_ip_descriptor() || c.is_non_ip_descriptor())
+        {
+            return refused(
+                "a connectivity group ID goes with IP and non-IP descriptors (NOTE 13)",
+            );
+        }
+        if self.ureri == Some(true) && !any(|c| matches!(c, C::ConnectionCapabilities(_))) {
+            return refused("a rule enforcement report needs connection capabilities (NOTE 12)");
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> NasResult<()> {
         if self.traffic_descriptor.is_empty() {
             return Err(NasError::EncodingError(
@@ -862,8 +1280,10 @@ impl UrspRule {
 
     fn encode_into(&self, out: &mut Vec<u8>) -> NasResult<()> {
         self.validate()?;
+        self.check_traffic_descriptor()?;
         let mut td = Vec::new();
         for c in &self.traffic_descriptor {
+            c.check()?;
             c.encode_into(&mut td)?;
         }
         let mut rsd_list = Vec::new();
@@ -890,7 +1310,9 @@ impl UrspRule {
         Ok(())
     }
 
-    fn decode_one(r: &mut Reader) -> NasResult<Self> {
+    /// `None` for a rule that the receiver skips or ignores (TS 24.526 §4.2.3
+    /// and the notes of Table 5.2.1). Its length gives the next rule.
+    fn decode_one(r: &mut Reader) -> NasResult<Option<Self>> {
         let rule_len = usize::from(r.u16()?);
         let mut rule = Reader::new(r.take(rule_len)?);
         let precedence = rule.u8()?;
@@ -898,14 +1320,24 @@ impl UrspRule {
         let mut td = Reader::new(rule.take(td_len)?);
         let mut traffic_descriptor = Vec::new();
         while td.remaining() > 0 {
-            traffic_descriptor.push(TrafficDescriptorComponent::decode_one(&mut td)?);
+            match TrafficDescriptorComponent::decode_one(&mut td)? {
+                Some(component) => traffic_descriptor.push(component),
+                None => return Ok(None),
+            }
         }
         td.finish("traffic descriptor")?;
         let rsdl_len = usize::from(rule.u16()?);
         let mut rsdl = Reader::new(rule.take(rsdl_len)?);
         let mut route_selection_descriptors = Vec::new();
+        let mut skipped = false;
         while rsdl.remaining() > 0 {
-            route_selection_descriptors.push(RouteSelectionDescriptor::decode_one(&mut rsdl)?);
+            skipped |= match RouteSelectionDescriptor::decode_one(&mut rsdl)? {
+                Some(rsd) => {
+                    route_selection_descriptors.push(rsd);
+                    false
+                }
+                None => true,
+            };
         }
         rsdl.finish("route selection descriptor list")?;
         // Figure 5.2.2: at most one optional trailing "Additional
@@ -924,6 +1356,10 @@ impl UrspRule {
             }
         };
         rule.finish("URSP rule")?;
+        if skipped && route_selection_descriptors.is_empty() {
+            return Ok(None);
+        }
+        Self::drop_ignored_components(&mut traffic_descriptor);
         let out = Self {
             precedence,
             traffic_descriptor,
@@ -932,7 +1368,23 @@ impl UrspRule {
         };
         out.validate()
             .map_err(|e| NasError::DecodingError(e.to_string()))?;
-        Ok(out)
+        let usable = out.check_traffic_descriptor().is_ok();
+        Ok(usable.then_some(out))
+    }
+
+    /// Beside a PIN ID all other components are ignored (NOTE 8), beside a
+    /// connectivity group ID those that are no IP or non-IP descriptor (NOTE 13).
+    fn drop_ignored_components(td: &mut Vec<TrafficDescriptorComponent>) {
+        use TrafficDescriptorComponent as C;
+        if td.iter().any(|c| matches!(c, C::PinId(_))) {
+            td.retain(|c| matches!(c, C::PinId(_)));
+        } else if td.iter().any(|c| matches!(c, C::ConnectivityGroupId(_))) {
+            td.retain(|c| {
+                matches!(c, C::ConnectivityGroupId(_))
+                    || c.is_ip_descriptor()
+                    || c.is_non_ip_descriptor()
+            });
+        }
     }
 }
 
@@ -983,15 +1435,19 @@ pub fn encode_ursp_rules(rules: &[UrspRule]) -> NasResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Strict inverse of [`encode_ursp_rules`].
+/// Inverse of [`encode_ursp_rules`]. As a receiver does, it leaves out a rule or
+/// a route selection descriptor with a component that is not recognized
+/// (TS 24.526 §4.2.3), and a rule that Table 5.2.1 says is ignored; the others
+/// stay, so the result can be empty. Octets that do not fit their length fields
+/// are an error.
 pub fn decode_ursp_rules(bytes: &[u8]) -> NasResult<Vec<UrspRule>> {
     let mut r = Reader::new(bytes);
     let mut rules = Vec::new();
     while r.remaining() > 0 {
-        rules.push(UrspRule::decode_one(&mut r)?);
+        rules.extend(UrspRule::decode_one(&mut r)?);
     }
     r.finish("URSP part contents")?;
-    if rules.is_empty() {
+    if bytes.is_empty() {
         return Err(NasError::DecodingError(
             "URSP part contents must contain at least one URSP rule".into(),
         ));
@@ -2157,7 +2613,7 @@ mod tests {
                     ),
                 ],
             }],
-            ureri: Some(true),
+            ureri: Some(false),
         };
         let bytes = encode_ursp_rules(std::slice::from_ref(&rule)).unwrap();
         let decoded = decode_ursp_rules(&bytes).unwrap();
@@ -2237,6 +2693,9 @@ mod tests {
     #[test]
     fn ureri_spare_bits_are_ignored_on_decode() {
         let mut rule_bytes = encode_ursp_rules(&[UrspRule {
+            traffic_descriptor: vec![TrafficDescriptorComponent::ConnectionCapabilities(vec![
+                ConnectionCapability::IMS,
+            ])],
             ureri: Some(false),
             ..catch_all_rule()
         }])
