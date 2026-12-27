@@ -105,6 +105,14 @@ impl UeRules {
         gone
     }
 
+    /// Add them to `decision`.
+    pub(crate) fn state_in(&self, decision: &mut Value) {
+        for rule in &self.rules {
+            decision["pccRules"][&rule.pcc_rule_id] = rule.to_json();
+            decision["qosDecs"][&rule.qos_data.qos_id] = rule.qos_data.to_json();
+        }
+    }
+
     fn name(&mut self, kind: &str, sm_policy_id: &str) -> String {
         self.named += 1;
         format!("{kind}-ue-{}-{sm_policy_id}", self.named)
@@ -153,6 +161,7 @@ pub(crate) fn authorize(
                 qnc: None,
             },
             flow_status: FlowStatus::Enabled,
+            rating_group: None,
         },
     };
 

@@ -131,6 +131,31 @@ impl RuleStatus {
         self.failed.get(pcc_rule_id)
     }
 
+    /// Take the rules the SMF does not enforce out of `decision`, all that is in force, with the
+    /// decisions that only they refer to (#2849).
+    pub fn leave_out_failed(&self, decision: &mut serde_json::Value) {
+        let failed: Vec<serde_json::Value> = {
+            let rules = decision["pccRules"].as_object_mut();
+            let taken = rules.map(|r| self.failed.keys().filter_map(|id| r.remove(id)).collect());
+            taken.unwrap_or_default()
+        };
+        for (attr, decs) in REFS {
+            let refers = |rule: &serde_json::Value, id: &str| {
+                let refs = rule[attr].as_array();
+                refs.is_some_and(|refs| refs.iter().any(|r| r == id))
+            };
+            let left = decision["pccRules"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            if let Some(decs) = decision[decs].as_object_mut() {
+                decs.retain(|id, _| {
+                    !failed.iter().any(|r| refers(r, id)) || left.values().any(|r| refers(r, id))
+                });
+            }
+        }
+    }
+
     /// Applied to `decision`, an `SmPolicyDecision` about to be sent. Returns the
     /// rules held back and the rules put back.
     ///

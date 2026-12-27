@@ -1431,6 +1431,9 @@ pub struct PcfApp {
     /// `None` when restored from a snapshot written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_info: Option<serde_json::Value>,
+    /// #2874: what is known of the transfer policy that `bdtRefId` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_policy: Option<crate::transfer_policy::Named>,
 }
 
 impl PcfApp {
@@ -1448,6 +1451,7 @@ impl PcfApp {
             pa_features: 0,
             pcc_rule_ids: Vec::new(),
             service_info: None,
+            transfer_policy: None,
         }
     }
 
@@ -3555,6 +3559,13 @@ impl PcfContext {
         drop((sess_list, app_list, app_session_id_hash));
         self.persist();
         Some((app, out))
+    }
+
+    /// The ids of the app sessions `pred` accepts.
+    pub fn app_ids(&self, pred: impl Fn(&PcfApp) -> bool) -> Vec<u64> {
+        let app_list = read_through_poison(&self.app_list);
+        let found = app_list.values().filter(|a| pred(a));
+        found.map(|a| a.id).collect()
     }
 
     /// Change an app session and the PDU session it is bound to in one step

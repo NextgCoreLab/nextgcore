@@ -29,6 +29,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::context::{pcf_self, PcfSess};
+use crate::npcf_handler::AfPccRule;
 use crate::rule_status::FailedRule;
 use crate::sbi_path::{self, RestoreRetry};
 
@@ -117,16 +118,31 @@ pub struct SmRemovals {
     /// `qmId`s.
     #[serde(default)]
     qos_mon: BTreeSet<String>,
+    /// The rules whose charging decision is gone (#2874).
+    #[serde(default)]
+    charging: BTreeSet<String>,
 }
 
 impl SmRemovals {
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty() && self.qos_mon.is_empty()
+        self.rules.is_empty() && self.qos_mon.is_empty() && self.charging.is_empty()
     }
 
-    pub fn add_rule(&mut self, rule: &crate::npcf_handler::AfPccRule) {
+    pub fn add_rule(&mut self, rule: &AfPccRule) {
         self.rules
             .insert(rule.pcc_rule_id.clone(), rule.qos_data.qos_id.clone());
+        if rule.rating_group.is_some() {
+            self.charging.insert(rule.pcc_rule_id.clone());
+        }
+    }
+
+    /// `rule` is installed in the place of `old`.
+    pub fn charging_changed(&mut self, old: &AfPccRule, rule: &AfPccRule) {
+        if rule.rating_group.is_some() {
+            self.charging.remove(&rule.pcc_rule_id);
+        } else if old.rating_group.is_some() {
+            self.charging.insert(rule.pcc_rule_id.clone());
+        }
     }
 
     pub fn add_qos_mon(&mut self, qm_id: String) {
@@ -141,6 +157,7 @@ impl SmRemovals {
     fn confirm(&mut self, sent: &SmRemovals) {
         self.rules.retain(|id, _| !sent.rules.contains_key(id));
         self.qos_mon.retain(|id| !sent.qos_mon.contains(id));
+        self.charging.retain(|id| !sent.charging.contains(id));
     }
 
     /// Name them in `decision`: a `null` entry removes (§4.2.6.1).
@@ -149,6 +166,13 @@ impl SmRemovals {
             decision["pccRules"][rule] = Value::Null;
             decision["qosDecs"][qos] = Value::Null;
             decision["traffContDecs"][crate::npcf_handler::af_tc_id(rule)] = Value::Null;
+        }
+        for rule in &self.charging {
+            decision["chgDecs"][crate::npcf_handler::af_chg_id(rule)] = Value::Null;
+            if !self.rules.contains_key(rule) {
+                decision["pccRules"][rule]["pccRuleId"] = rule.as_str().into();
+                decision["pccRules"][rule]["refChgData"] = Value::Null;
+            }
         }
         for qm in &self.qos_mon {
             decision["qosMonDecs"][qm] = Value::Null;

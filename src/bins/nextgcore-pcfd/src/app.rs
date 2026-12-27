@@ -32,7 +32,9 @@ use crate::pcf_sm::PcfSmContext;
 use crate::sbi_path::*;
 use crate::sm_policy_build::{build_sm_policy_decision, format_bitrate, parse_bitrate};
 use crate::timer::timer_manager;
-use crate::{am_policy, npcf_handler, nudr_handler, policy_data_change, sbi_path, ue_policy};
+use crate::{
+    am_policy, npcf_handler, nudr_handler, policy_data_change, sbi_path, transfer_policy, ue_policy,
+};
 
 /// NextGCore PCF - Policy Control Function
 #[derive(Parser, Debug)]
@@ -1382,13 +1384,17 @@ fn negotiate_sm_features(consumer_hex: Option<&str>) -> (String, bool) {
             consumer_hex,
             crate::qos_mon::SM_FEATURE_NUMBER_PACKET_DELAY_FAILURE_REPORT,
         );
+    (sm_features_hex(bits, pdfr), pdfr)
+}
+
+/// The `suppFeat` of what an SM policy association negotiated.
+fn sm_features_hex(bits: u64, packet_delay_failure_report: bool) -> String {
     let hex = format!("{bits:x}");
-    if pdfr {
+    if packet_delay_failure_report {
         let n = crate::qos_mon::SM_FEATURE_NUMBER_PACKET_DELAY_FAILURE_REPORT;
-        (crate::qos_mon::with_feature(&hex, n), true)
-    } else {
-        (hex, false)
+        return crate::qos_mon::with_feature(&hex, n);
     }
+    hex
 }
 
 /// [`negotiate_features`] as the bitmask, for a session that keeps what it
@@ -3992,12 +3998,13 @@ pub async fn handle_sm_policy_get(sm_policy_id: &str, request: &SbiRequest) -> S
                     Some("SYSTEM_FAILURE"),
                 );
             };
-            // #1402: the decision in force carries the subscribed cap per
-            // `pcf.policy.session_ambr_cap`; nextgsim#465: and any active override cap.
-            let decision = build_sm_policy_decision(
-                &sess.sm_policy_id,
-                &sbi_path::decision_session_data(&sess, &session_data),
-            );
+            // #2849: with the rules of its AFs and its UE.
+            let mut policy = sbi_path::decision_in_force(&sess, &session_data);
+            policy["suppFeat"] = sm_features_hex(
+                sess.smpolicycontrol_features,
+                sess.sm_packet_delay_failure_report,
+            )
+            .into();
             let mut context_data = serde_json::Map::new();
             context_data.insert("supi".to_string(), serde_json::json!(supi));
             context_data.insert("pduSessionId".to_string(), serde_json::json!(sess.psi));
@@ -4021,20 +4028,19 @@ pub async fn handle_sm_policy_get(sm_policy_id: &str, request: &SbiRequest) -> S
             if let Some(ref uri) = sess.notification_uri {
                 context_data.insert("notificationUri".to_string(), serde_json::json!(uri));
             }
-            let mut policy = serde_json::json!({
-                "smPolicyId": sess.sm_policy_id,
-                "sessRules": decision.sess_rules,
-                "pccRules": decision.pcc_rules,
-                "qosDecs": decision.qos_decs,
-                "chgDecs": decision.chg_decs,
-                "traffContDecs": decision.traff_cont_decs,
-                // And what its AF sessions need
-                // (`build_af_sm_policy_notification`).
-                "policyCtrlReqTriggers":
-                    npcf_handler::with_af_triggers(decision.triggers, &sess),
-            });
-            let whole = crate::usage_mon::Statement::Whole;
-            sess.usage.state_in(&mut policy, &sess, whole);
+            context_data.insert(
+                "pduSessionType".to_string(),
+                serde_json::json!(sess.pdu_session_type),
+            );
+            let more = [
+                ("accessType", serde_json::json!(sess.access_type)),
+                ("ratType", serde_json::json!(sess.rat_type)),
+                ("servingNetwork", serde_json::json!(sess.serving_network)),
+                ("ipDomain", serde_json::json!(sess.ip_domain)),
+            ];
+            for (member, value) in more.into_iter().filter(|(_, v)| !v.is_null()) {
+                context_data.insert(member.to_string(), value);
+            }
             SbiResponse::with_status(200)
                 .with_json_body(&serde_json::json!({
                     "context": serde_json::Value::Object(context_data),
@@ -5528,10 +5534,12 @@ fn app_session_context(app: &crate::context::PcfApp, sess: Option<&PcfSess>) -> 
     if let Some(subsc) = &app.events_subsc {
         req["evSubsc"] = subsc.clone();
     }
-    serde_json::json!({
-        "ascReqData": req,
-        "ascRespData": { "suppFeat": supp_feat },
-    })
+    let mut resp = serde_json::json!({ "suppFeat": supp_feat });
+    let transfer_policy = app.transfer_policy.as_ref();
+    if let Some(info) = transfer_policy.and_then(|t| t.serv_auth_info()) {
+        resp["servAuthInfo"] = info.into();
+    }
+    serde_json::json!({ "ascReqData": req, "ascRespData": resp })
 }
 
 pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
@@ -5592,6 +5600,13 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
         log::warn!("App session create refused: {why}");
         return send_bad_request(&why, Some("INVALID_SERVICE_INFORMATION"));
     }
+    let transfer_policy = match &req_root["bdtRefId"] {
+        serde_json::Value::Null => None,
+        named => {
+            let supi = sbi_path::session_supi(&bound_sess);
+            Some(transfer_policy::Named::find(supi.as_deref(), named).await)
+        }
+    };
     // #321: TSC management containers are recorded whether or not the request
     // carries media components. A TSCTSF time-synchronization authorisation has NO
     // medComponents at all (its AppSessionContext carries the containers and a UE
@@ -5604,6 +5619,7 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
         let made = context.app_sess_modify(id, |app, sess| {
             app.notif_uri = notif_uri.clone();
             app.owner = owner.clone();
+            app.transfer_policy = transfer_policy.clone();
             // #2221: what the AF may be sent, and what it subscribed to.
             app.pa_features = negotiated_feature_bits(
                 req_root.get("suppFeat").and_then(|v| v.as_str()),
@@ -5812,6 +5828,7 @@ fn change_af_rules(
         // What the SMF was told of it, for the case that it is to be withdrawn.
         let old = removed.iter().find(|r| r.pcc_rule_id == rule.pcc_rule_id);
         rule.qos_data.qnc = old.and_then(|r| r.qos_data.qnc);
+        rule.rating_group = old.and_then(|r| r.rating_group);
     }
     removed.retain(|r| !new_rules.iter().any(|n| n.pcc_rule_id == r.pcc_rule_id));
     let installed = new_rules.len();
@@ -5828,10 +5845,23 @@ fn change_af_rules(
         .extend(new_rules.iter().map(|r| r.pcc_rule_id.clone()));
     sess.af_pcc_rules = kept;
     sess.af_pcc_rules.extend(new_rules);
+    charge_by_transfer_policy(app, sess);
     refresh_af_subscription(app, sess);
     AfRuleChange {
         installed,
         removed: removed.len(),
+    }
+}
+
+/// #2874: charge the rules of `app` by its transfer policy while that is valid.
+pub(crate) fn charge_by_transfer_policy(app: &mut crate::context::PcfApp, sess: &mut PcfSess) {
+    let key = app.transfer_policy.as_mut().and_then(|t| t.apply());
+    for rule in &mut sess.af_pcc_rules {
+        if app.pcc_rule_ids.contains(&rule.pcc_rule_id) {
+            let old = rule.clone();
+            rule.rating_group = key;
+            sess.sm_removals.charging_changed(&old, rule);
+        }
     }
 }
 
@@ -5854,6 +5884,7 @@ fn patch_app_session(
     app: &mut crate::context::PcfApp,
     sess: &mut PcfSess,
     req_root: &serde_json::Value,
+    transfer_policy: Option<transfer_policy::Named>,
 ) -> Result<AppPatch, String> {
     use crate::af_service_info::{patch, patch_events, Touched};
     // Without stored service information (an older state file) the containers the
@@ -5885,7 +5916,12 @@ fn patch_app_session(
         app.events_subsc = patch_events(app.events_subsc.as_ref(), change);
         events = refresh_af_subscription(app, sess);
     }
-    let media = patched.touched != Touched::These(Default::default());
+    let names_transfer_policy = req_root.get("bdtRefId").is_some();
+    if names_transfer_policy {
+        app.transfer_policy = transfer_policy;
+        charge_by_transfer_policy(app, sess);
+    }
+    let media = patched.touched != Touched::These(Default::default()) || names_transfer_policy;
     let rules = change_af_rules(app, sess, &patched.info, &patched.touched);
     app.service_info = Some(patched.info);
     let mut context = app_session_context(app, Some(sess));
@@ -6649,8 +6685,19 @@ pub async fn handle_app_session_modify(app_session_id: &str, request: &SbiReques
     };
     match app {
         Some(app) => {
+            let transfer_policy = match &req_root["bdtRefId"] {
+                serde_json::Value::Null => None,
+                named => {
+                    let sess = ctx.read().ok();
+                    let sess = sess.and_then(|c| c.sess_find_by_id(app.sess_id));
+                    let supi = sess.as_ref().and_then(sbi_path::session_supi);
+                    Some(transfer_policy::Named::find(supi.as_deref(), named).await)
+                }
+            };
             let patched = ctx.read().ok().and_then(|context| {
-                context.app_sess_modify(app.id, |app, sess| patch_app_session(app, sess, req_root))
+                context.app_sess_modify(app.id, |app, sess| {
+                    patch_app_session(app, sess, req_root, transfer_policy)
+                })
             });
             let patched = match patched {
                 Some(Ok(patched)) => patched,
@@ -11806,7 +11853,8 @@ mod tests {
         );
         assert_eq!(got["context"]["pduSessionId"], 30);
         assert_eq!(got["context"]["ipv4Address"], "10.45.0.193");
-        assert_eq!(got["policy"]["smPolicyId"], pol_id);
+        // #2849: no member of an SmPolicyDecision.
+        assert!(got["policy"].get("smPolicyId").is_none(), "{got}");
         // ...and the decision is no longer at the top level.
         assert!(
             got.get("sessRules").is_none(),
@@ -19411,6 +19459,10 @@ mod qos_mon_app_tests;
 #[cfg(test)]
 #[path = "af_session_tests.rs"]
 mod af_session_tests;
+
+#[cfg(test)]
+#[path = "transfer_policy_tests.rs"]
+mod transfer_policy_tests;
 
 #[cfg(test)]
 #[path = "ue_rules_tests.rs"]

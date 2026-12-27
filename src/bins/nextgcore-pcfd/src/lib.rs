@@ -64,6 +64,7 @@ pub mod session_ambr_cap;
 pub mod sm_notify; // #2854: one SM policy UpdateNotify at a time, built when it is sent
 pub mod sm_policy_build;
 pub mod timer;
+pub mod transfer_policy; // #2874: background data transfer (`bdtRefId`)
 /// #1639: the operator setting `pcf.policy.udr_required`.
 pub mod udr_required;
 pub mod ue_policy; // Rel-16: URSP rule provisioning (TS 23.503)

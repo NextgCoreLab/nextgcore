@@ -805,6 +805,7 @@ pub fn spawn() -> tokio::task::JoinHandle<()> {
         loop {
             tokio::time::sleep(ROUND).await;
             round().await;
+            crate::transfer_policy::round();
         }
     })
 }
