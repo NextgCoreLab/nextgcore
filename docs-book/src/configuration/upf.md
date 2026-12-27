@@ -201,10 +201,12 @@ nobody else, and no idle UE is paged for it.
 - An address is known in the VLAN and the network instance where it was seen.
 - When two devices have the same address, requests for it are forwarded until the older entry is
   too old. A probe (sender 0.0.0.0) and an announcement (RFC 5227) are always forwarded, so that
-  devices can notice a conflict.
+  devices can notice a conflict. So is a request whose sender uses an address that another device
+  has.
 - One session has at most `--ethernet-max-addresses` IPv4 addresses, and N6 16384.
 - An ARP packet proves nothing about who has an address, here as in any LAN. A UE can say that it
-  has one that no device uses at that time.
+  has the address of another device. It gets the frames for it only while the other device is not
+  known, and until that one sends an ARP request: then two have the address, as above.
 
 **Which addresses a UE may use.**
 

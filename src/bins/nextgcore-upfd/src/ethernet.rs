@@ -825,16 +825,22 @@ impl Table {
         })
     }
 
-    /// The one device that has the address which `arp` asks for, unless it is behind `port`.
+    /// The one device that has the address which `arp`, from the device `key`, asks for, unless it
+    /// is behind `port`. `None` too when the sender says that it has an address of another device:
+    /// all have to hear that, or the one that really has it could not take it back.
     fn holder(
         &self,
         port: Port,
-        vlan: Vlan,
+        (vlan, sender): Key,
         arp: &Arp,
         now: Instant,
         settings: &Settings,
     ) -> Option<Holder> {
-        let macs = (self.claims).holders(vlan, arp.asked()?, now, settings.ageing);
+        let holders = |ip| self.claims.holders(vlan, ip, now, settings.ageing);
+        if holders(arp.claimed()?).any(|mac| mac != sender) {
+            return None;
+        }
+        let macs = holders(arp.asked()?);
         let mut known = macs.filter_map(|mac| {
             let port = self.find(&(vlan, mac), now, settings.ageing)?;
             Some(Holder { port, mac })
@@ -1015,7 +1021,7 @@ impl Switch {
             return Err(DropReason::EthFloodLimit);
         }
         let arp = arp.filter(|_| frame.destination == BROADCAST);
-        let holder = arp.and_then(|arp| table.holder(port, vlan, &arp, now, settings));
+        let holder = arp.and_then(|arp| table.holder(port, key, &arp, now, settings));
         let sessions = table.sessions.iter();
         let sessions = sessions
             .filter(|(seid, _)| !from_session || settings.ue_to_ue && port != Port::Session(**seid))
@@ -2059,6 +2065,37 @@ mod tests {
         assert_eq!(asked(after(300)), None);
         assert_eq!(asked(after(301)), Some((S2, B)));
         assert_eq!(asked(after(401)), None);
+    }
+
+    /// The device that really has an address takes it back with its next request, also one that
+    /// the UPF could answer.
+    #[test]
+    fn a_request_from_an_address_of_another_is_heard_by_all_3554() {
+        let (s, now) = (switch(Settings::default()), Instant::now());
+        let gateway = (HOST, IP_HOST);
+        holder(&s, S2, &asks((B, IP_B), [10, 0, 0, 99], 0), now);
+        // A says that it is the gateway, whose entry is too old.
+        holder(&s, S1, &asks((A, IP_HOST), [10, 0, 0, 99], 0), now);
+        let for_gateway = asks((B, IP_B), IP_HOST, 0);
+        assert_eq!(holder(&s, S2, &for_gateway, now), Some((S1, A)));
+        // In another VLAN that is nothing to the gateway.
+        holder(&s, S2, &asks((B, IP_B), [10, 0, 0, 99], 7), now);
+        let tagged = asks(gateway, IP_B, 7);
+        assert_eq!(holder(&s, Port::N6, &tagged, now), Some((S2, B)));
+
+        let for_b = asks(gateway, IP_B, 0);
+        assert_eq!(holder(&s, Port::N6, &for_b, now), None);
+        assert_eq!(holder(&s, S2, &for_gateway, now), None);
+        // Nor is one of them answered while both have it.
+        assert_eq!(holder(&s, Port::N6, &for_b, now), None);
+        assert_eq!(holder(&s, S1, &asks((A, IP_HOST), IP_B, 0), now), None);
+        // The entry of A gets too old, and the gateway is as any other.
+        let later = now + Duration::from_secs(200);
+        holder(&s, Port::N6, &for_b, later);
+        let after = now + Duration::from_secs(301);
+        holder(&s, S2, &asks((B, IP_B), [10, 0, 0, 99], 0), after);
+        assert_eq!(holder(&s, S2, &for_gateway, after), Some((Port::N6, HOST)));
+        assert_eq!(holder(&s, Port::N6, &for_b, after), Some((S2, B)));
     }
 
     /// An address is known in the VLAN and in the network instance where it was seen.

@@ -920,7 +920,6 @@ async fn the_smf_hears_of_an_address_that_is_not_used_3509() {
     net.end();
 }
 
-/// A URR can also measure volume; and MACAR has no effect in an IP session.
 type Ip = [u8; 4];
 const IP_A: Ip = [10, 0, 0, 1];
 const IP_B: Ip = [10, 0, 0, 2];
@@ -1009,13 +1008,16 @@ async fn the_upf_answers_arp_requests_3554() {
     // Two that have the address.
     assert_eq!(net.up(two, &asks((B, IP_A), IP_A), 2).await, Ok(vec![0, 1]));
     assert_eq!(net.down(&asks(host, IP_A), 2).await, Ok(vec![1, 2]));
+    // Who asks from an address of another is heard by all, for a known device too.
+    let from_other = asks((HOST, IP_A), IP_B);
+    assert_eq!(net.down(&from_other, 2).await, Ok(vec![1, 2]));
     // The VLAN of the request is that of the answer, and has its own addresses.
     let tagged = in_vlan(7, &asks(a, IP_HOST));
     assert_eq!(net.up(one, &tagged, 1).await, Ok(vec![0]));
     let reply = in_vlan(7, &answer(a, host));
     net.lan_is_answered(&in_vlan(7, &asks(host, IP_A)), &reply)
         .await;
-    assert_eq!(net.answered(), (4, 7));
+    assert_eq!(net.answered(), (4, 8));
     net.end();
 }
 
@@ -1099,6 +1101,7 @@ async fn an_idle_ue_sleeps_on_3554() {
     net.end();
 }
 
+/// A URR can also measure volume; and MACAR has no effect in an IP session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_urr_for_volume_and_addresses_3509() {
     let mut net = Net::new(Settings::default()).await;
