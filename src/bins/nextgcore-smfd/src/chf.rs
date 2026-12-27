@@ -41,6 +41,8 @@ pub struct Session {
     pub sd: Option<String>,
     /// `primaryChfAddress` of the PCF's `chargingInfo`.
     pub named_by_pcf: Option<String>,
+    /// `secondaryChfAddress`.
+    pub second_named: Option<String>,
 }
 
 /// Where a charging session is opened.
@@ -231,21 +233,54 @@ fn say(found: &Result<Chf, NoChf>) {
 
 /// The CHF for `session`, another one than `not` if there is one.
 pub fn find(session: &Session, not: Option<&Chf>) -> Result<Chf, NoChf> {
+    let all = all_for(session)?;
+    let other = all.iter().find(|c| Some(*c) != not);
+    other.or(all.first()).cloned().ok_or(NoChf::None)
+}
+
+/// Another CHF for `session` than the one that has `resource`, and than `tried`: the session can
+/// go on there.
+pub fn other_than(session: &Session, resource: &str, tried: &[Chf]) -> Option<Chf> {
+    // Its Location may have the other scheme.
+    let after_scheme = |uri: &str| uri.split_once("://").map(|(_, rest)| rest.to_string());
+    let resource = after_scheme(resource)?;
+    let has_it = |chf: &Chf| match chf {
+        Chf::At(root) => after_scheme(root).is_some_and(|root| {
+            let path = resource.strip_prefix(&root);
+            path.is_some_and(|path| path.starts_with('/'))
+        }),
+        Chf::Delegated => false,
+    };
+    let mut all = all_for(session).ok()?.into_iter();
+    all.find(|chf| !has_it(chf) && !tried.contains(chf))
+}
+
+/// The path of `resource` at any CHF.
+fn path_of(resource: &str) -> Option<&str> {
+    resource.find(CHARGING_DATA).map(|at| &resource[at..])
+}
+
+/// The CHFs for `session`, the best one first.
+fn all_for(session: &Session) -> Result<Vec<Chf>, NoChf> {
     if known().off {
         return Err(NoChf::None);
     }
-    if let Some(root) = session.named_by_pcf.as_deref().and_then(named) {
-        return Ok(Chf::At(root));
+    let by_pcf = [&session.named_by_pcf, &session.second_named];
+    let by_pcf: Vec<Chf> = (by_pcf.into_iter().flatten())
+        .filter_map(|address| named(address).map(Chf::At))
+        .collect();
+    if !by_pcf.is_empty() {
+        return Ok(by_pcf);
     }
     let known = known();
     if let Some(root) = &known.configured {
-        return Ok(Chf::At(root.clone()));
+        return Ok(vec![Chf::At(root.clone())]);
     }
     if delegates() {
         let none = known.scp_found_none.is_some_and(|t| t.elapsed() < NONE_FOR);
         return match none && !known.scp_was_there() {
             true => Err(NoChf::None),
-            false => Ok(Chf::Delegated),
+            false => Ok(vec![Chf::Delegated]),
         };
     }
     let Some(listed) = &known.listed else {
@@ -266,9 +301,7 @@ pub fn find(session: &Session, not: Option<&Chf>) -> Result<Chf, NoChf> {
     }
     drop(known);
     let ordered = order_profiles(&serving, SERVICE.to_name(), Among::ByCapacity);
-    let all: Vec<Chf> = ordered.into_iter().filter_map(endpoint_of).collect();
-    let other = all.iter().find(|c| Some(*c) != not);
-    other.or(all.first()).cloned().ok_or(NoChf::None)
+    Ok(ordered.into_iter().filter_map(endpoint_of).collect())
 }
 
 fn service_of(profile: &Value) -> Option<&Value> {
@@ -424,10 +457,9 @@ pub async fn create(
             root.clone(),
         ),
         Chf::Delegated => {
-            let response = delegated(session, body).await?;
-            let authority = response.header.authority.clone().unwrap_or_default();
-            let scheme = nextgcore_sbi::security::sbi_peer_client_config(&authority, 0).scheme;
-            (response, format!("{}://{authority}", scheme.as_str()))
+            let response = delegated(session, CHARGING_DATA, body).await?;
+            let root = root_of(&response);
+            (response, root)
         }
     };
     let location = response.http.get_header("location").map(|l| l.trim());
@@ -444,7 +476,37 @@ pub async fn create(
     Ok((response, created))
 }
 
-async fn delegated(session: &Session, body: &Value) -> Result<SbiResponse, Failed> {
+/// The CHF that the SCP found for the request with this answer.
+fn root_of(response: &SbiResponse) -> String {
+    let authority = response.header.authority.as_deref().unwrap_or_default();
+    let scheme = nextgcore_sbi::security::sbi_peer_client_config(authority, 0).scheme;
+    format!("{}://{authority}", scheme.as_str())
+}
+
+/// Go on at `chf` with the session that had `resource` at another one (TS 32.290 §5.5.2): its
+/// answer to `operation`, and the resource there.
+pub async fn go_on_at(
+    chf: &Chf,
+    session: &Session,
+    (resource, operation): (&str, &str),
+    body: &Value,
+) -> Result<(SbiResponse, Option<String>), Failed> {
+    let path = path_of(resource).unwrap_or(CHARGING_DATA);
+    let (response, root) = match chf {
+        Chf::At(root) => {
+            let uri = format!("{root}{path}/{operation}");
+            (post(&uri, body).await?, root.clone())
+        }
+        Chf::Delegated => {
+            let response = delegated(session, &format!("{path}/{operation}"), body).await?;
+            let root = root_of(&response);
+            (response, root)
+        }
+    };
+    Ok((response, api_root(&format!("{root}{path}"))))
+}
+
+async fn delegated(session: &Session, path: &str, body: &Value) -> Result<SbiResponse, Failed> {
     let mut snssai = json!({ "sst": session.sst });
     if let Some(sd) = session.sd.as_deref().filter(|sd| valid_sd(sd)) {
         snssai["sd"] = sd.into();
@@ -452,7 +514,7 @@ async fn delegated(session: &Session, body: &Value) -> Result<SbiResponse, Faile
     let wanted =
         Wanted::new(NfType::Chf, SERVICE).with(Factor::Snssais, json!([snssai]).to_string());
     let wanted = session.subscriber().add_to(wanted);
-    let request = request(CHARGING_DATA, body)?;
+    let request = request(path, body)?;
     let client = wanted.client(crate::oauth2_client());
     let mut answer = client
         .send_request(request)
@@ -528,6 +590,7 @@ impl ForTest {
 impl Drop for ForTest {
     fn drop(&mut self) {
         *known() = Known::default();
+        crate::usage_mon::forget_all_for_test();
     }
 }
 
@@ -560,6 +623,56 @@ mod tests {
             Ok(Chf::At(root)) => root.rsplit("//").next().unwrap().to_string(),
             other => format!("{other:?}"),
         }
+    }
+
+    /// The next CHF is another one for the session than the one that has it, and than those that
+    /// were tried. The PCF names a second one itself.
+    #[tokio::test]
+    async fn another_chf_goes_on_2737() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let mine = session("imsi-001010000000007");
+        let others = json!({ "chfInfo": { "supiRangeList": [{ "start": "9", "end": "9" }] } });
+        let at = |n: u8| format!("192.0.2.{n}");
+        let _chf = ForTest::listed(Some(vec![
+            profile("a", &at(1), json!({ "priority": 1 })),
+            profile("b", &at(2), others),
+            profile("c", &at(3), json!({ "priority": 3 })),
+            profile("d", &at(4), json!({ "priority": 4 })),
+        ]));
+        let next = |session: &Session, resource: &str, tried: &[Chf]| {
+            other_than(session, resource, tried).map(|c| host(Ok(c)))
+        };
+        let resource = format!("http://192.0.2.1:8080{CHARGING_DATA}/7");
+        let third = Chf::At("http://192.0.2.3:8080".into());
+        assert_eq!(next(&mine, &resource, &[]).unwrap(), "192.0.2.3:8080");
+        let tls = resource.replace("http:", "https:");
+        assert_eq!(next(&mine, &tls, &[]).unwrap(), "192.0.2.3:8080");
+        let tried = [third.clone()];
+        assert_eq!(next(&mine, &resource, &tried).unwrap(), "192.0.2.4:8080");
+        let tried = [third, Chf::At("http://192.0.2.4:8080".into())];
+        assert_eq!(next(&mine, &resource, &tried), None);
+        let port = format!("http://192.0.2.1:80809{CHARGING_DATA}/7");
+        assert_eq!(next(&mine, &port, &tried).unwrap(), "192.0.2.1:8080");
+
+        let named = Session {
+            named_by_pcf: Some("http://192.0.2.8:82".into()),
+            second_named: Some("http://192.0.2.9:82".into()),
+            ..mine.clone()
+        };
+        let first = find(&named, None).unwrap();
+        assert_eq!(host(Ok(first.clone())), "192.0.2.8:82");
+        assert_eq!(host(find(&named, Some(&first))), "192.0.2.9:82");
+        let resource = format!("http://192.0.2.8:82{CHARGING_DATA}/7");
+        assert_eq!(next(&named, &resource, &[]).unwrap(), "192.0.2.9:82");
+        configure(true, api_root("http://192.0.2.1:8080"));
+        let resource = format!("http://192.0.2.1:8080{CHARGING_DATA}/7");
+        assert_eq!(next(&mine, &resource, &[]), None, "one is configured");
+        assert_eq!(
+            path_of("http://h/x/nchf-convergedcharging/v3/chargingdata/7"),
+            Some("/nchf-convergedcharging/v3/chargingdata/7")
+        );
+        assert_eq!(path_of("http://h/7"), None);
     }
 
     /// The PCF's comes first, then the configured one, then the listed ones that serve the

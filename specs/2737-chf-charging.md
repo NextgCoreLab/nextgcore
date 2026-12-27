@@ -64,9 +64,32 @@ The number of closed containers is a limit too (`maxNumberOfccc`).
 Which CHFs there are is looked up in the background, at the start and every 30 s, and not for each
 session. A session is opened from what is known, without a request to the NRF. The Initial goes out
 from a task of its own after the session exists. A CHF that is down costs neither time nor the
-session; its usage goes on being counted, and the Initial is sent again with a growing wait. After
-the end of the PDU session a request is tried five times, then its usage is lost (a warning and
-`smf_charging_sessions_lost_total`); keeping it is the second PR.
+session; its usage goes on being counted, and the Initial is sent again with a growing wait.
+
+### A CHF that does not answer
+
+TS 32.290 §5.5.1.1 and §5.5.2, TS 32.291 Tables 6.1.6.3.11-1 and 6.1.6.3.12-1.
+
+- A request is sent `attempts` times. Then another CHF is asked to go on, if the CHF said
+  `FAILOVER_SUPPORTED`. What it said holds until it says something else. The request goes to the same
+  resource path at the other CHF, with its number and `retransmissionIndicator`: a CHF of the same
+  set knows the session, and another one should create it (§5.5.1.2). A 404 there opens the session
+  at that CHF with the same usage. When each CHF was tried it begins with the first again.
+- The other CHF is chosen as the first one is: it serves the subscriber and the slice. With the SCP
+  the request goes out with the discovery factors in place of the address.
+- `failureHandling` of the CHF, else the setting: `CONTINUE` goes on; `RETRY_AND_TERMINATE` releases
+  the PDU session when no other CHF answers; `TERMINATE` releases it without asking one. The release
+  is one by the network with 5GSM cause #38. It applies to requests without an answer (also 408,
+  429, 5xx, 401, a redirect that is not followed, and no CHF listed any more), not to a refusal. While
+  the NRF has not named a CHF yet nothing is released.
+- An ended PDU session waits for the CHF in `keptCharging` of the state file, with its URRs until
+  the UPF has given the last count. `keep_sessions` and `keep_hours` bound that; the oldest goes first.
+  Only a session whose request was tried `attempts` times since the end counts for `keep_sessions` and
+  the gauge, not one that is just ending. The state file has that mark (`waits`). A restart drops none:
+  the bound applies again when a request has failed `attempts` times.
+  A reference of a kept session is not given again, since the N4 SEID is made of it.
+- After a restart the kept sessions begin 10 ms apart on average, not all at once.
+- TS 32.290 lets the SMF mark stored requests, but TS 32.291 has no member for it.
 
 No CHF configured, given by the PCF, or ever listed: no charging, no URR, and one line in the log
 when that begins, not one per session. While the NRF does not answer, what it said before holds; if
@@ -90,7 +113,7 @@ bounds of the range do, and a pattern is compared with both. Its slices count, t
 order of `order_profiles`. The list that is kept in the background has the whole profiles.
 
 The SCP gets the SUPI, the GPSI and the slice. `chf-supported-plmn` is not sent: the length of the
-MNC is not known. The other CHF that the second PR tries is chosen in the same way.
+MNC is not known.
 
 ### Online rules before the third PR
 
@@ -108,13 +131,13 @@ with what is known, and the log says so.
 ### Restart of the SMF
 
 With a state file, a charging session goes on with its number, its URRs and the request without an
-answer. What the first PR does not keep is a charging session whose PDU session has ended: a stop in
-the 30 s of its last attempts loses it. Without a state file the charging sessions of the SMF
+answer. So does one whose PDU session has ended. Without a state file the charging sessions of the SMF
 stay open at the CHF, which has to close them itself.
 
 An SMF of before reads the state file: the new members are ignored, and a charging URR is one of
 a limit without a name, which no decision has, so it is removed at the UPF with the next decision. The
-PDU session goes on. Its charging session gets no Termination.
+PDU session goes on. Its charging session gets no Termination. An SMF without `keptCharging` drops the
+ended ones.
 
 ### URR IDs
 
