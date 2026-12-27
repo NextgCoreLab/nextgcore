@@ -547,7 +547,6 @@ impl UdmRestoration {
                     })
                     .await;
                     sent = Some(ue);
-                    unpurged = None;
                 }
                 Err(SbiError::PeerStatus {
                     status: 403,
