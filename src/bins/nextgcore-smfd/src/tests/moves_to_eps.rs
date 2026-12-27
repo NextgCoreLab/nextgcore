@@ -31,7 +31,7 @@ pub(super) async fn ends_settled() {
 pub(super) struct Amf {
     pub(super) server: nextgcore_sbi::server::SbiServer,
     pub(super) port: u16,
-    posts: Posts,
+    pub(super) posts: Posts,
     /// The EPS bearer identity it gives the next session.
     gives: Arc<AtomicU8>,
     /// The status of its other answers; 0 for none at all.

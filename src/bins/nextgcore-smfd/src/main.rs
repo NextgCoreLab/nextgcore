@@ -8132,6 +8132,9 @@ fn mark_up_cnx_state(sm_context_ref: &str, state: context::UpCnxState) {
         ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
             sess.up_cnx_state = state;
             sess.up_cnx_restored = false;
+            if state == context::UpCnxState::Activated && sess.moved_to_eps {
+                sess.is_in_5gs();
+            }
         });
         if let Ok(mut bindings) = ctx.policy_bindings.write() {
             if let Some(b) = bindings.get_mut(sm_context_ref) {
@@ -17024,6 +17027,7 @@ mod tests {
     mod limits;
     mod log_identities;
     mod modification_command;
+    mod moves_back_to_5gs;
     mod moves_through_the_epc;
     mod moves_to_eps;
     mod non_allowed_area;

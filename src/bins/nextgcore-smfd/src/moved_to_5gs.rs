@@ -21,7 +21,7 @@ use crate::udm_restoration::{change_session, is_same};
 pub(crate) fn is_prepared(ctx: &SmfContext, sm_context_ref: &str) -> bool {
     ctx.sess_find_by_sm_context_ref(sm_context_ref)
         .filter(|s| s.sm_context_ref.as_deref() == Some(sm_context_ref))
-        .is_some_and(|s| s.handover.eps_to_5gs)
+        .is_some_and(|s| s.handover.creates_sm_context())
 }
 
 /// Whether the consumers were told of the session at `sm_context_ref`, and so are told of its

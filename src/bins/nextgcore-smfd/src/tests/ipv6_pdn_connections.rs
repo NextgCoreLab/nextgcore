@@ -21,13 +21,15 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 const V4_ONLY: &str = "[]";
-const SGW_U: (u32, Ipv4Addr) = (0x3542, Ipv4Addr::LOCALHOST);
+pub(super) const SGW_U: (u32, Ipv4Addr) = (0x3542, Ipv4Addr::LOCALHOST);
 
 /// An SGW-C, and the PGW-C it talks to.
 pub(super) struct Sgw {
     pgw: Arc<S5S8Server>,
     socket: tokio::net::UdpSocket,
     sequence: std::cell::Cell<u32>,
+    /// Its control TEID in a Modify Bearer Request, for a connection that it takes over.
+    pub(super) takes_over: std::cell::Cell<Option<u32>>,
 }
 
 /// An accepted Create Session Response.
@@ -46,6 +48,7 @@ impl Sgw {
             pgw: S5S8Server::open(any.parse().unwrap(), 1).await.unwrap(),
             socket: tokio::net::UdpSocket::bind(any).await.unwrap(),
             sequence: 1.into(),
+            takes_over: None.into(),
         }
     }
 
@@ -65,7 +68,7 @@ impl Sgw {
     }
 
     /// A Create Session Request of the UE `ue` for its bearer 5.
-    async fn create(
+    pub(super) async fn create(
         &self,
         ue: u8,
         pdn_type: u8,
@@ -123,6 +126,9 @@ impl Sgw {
         bearers: &[(u8, u32, Ipv4Addr)],
     ) -> (u8, Vec<(u8, u8)>) {
         let answer = self.ask(kind::MODIFY_BEARER_REQUEST, teid, |msg| {
+            if let Some(own) = self.takes_over.get() {
+                msg.add_ie(Gtp2FTeidIe::new_ipv4(7, own, [127, 0, 0, 1]).to_ie(0));
+            }
             for (ebi, teid, address) in bearers {
                 let mut bearer = Gtp2BearerContextIe::new();
                 bearer.set_ebi(*ebi);
@@ -154,7 +160,7 @@ impl Drop for Sgw {
     }
 }
 
-fn cause(answer: &Gtp2Message) -> u8 {
+pub(super) fn cause(answer: &Gtp2Message) -> u8 {
     answer.get_ie(Gtp2IeType::Cause as u8, 0).unwrap().value[0]
 }
 
@@ -170,7 +176,7 @@ fn accepted(answer: &Gtp2Message) -> Accepted {
 }
 
 /// The TEID of the PGW-C for the connection.
-fn teid_of(answer: &Gtp2Message) -> u32 {
+pub(super) fn teid_of(answer: &Gtp2Message) -> u32 {
     let ie = answer.get_ie(Gtp2IeType::FTeid as u8, 1).unwrap();
     Gtp2FTeidIe::decode(&ie.value).unwrap().teid
 }
