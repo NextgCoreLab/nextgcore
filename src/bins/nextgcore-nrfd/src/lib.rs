@@ -25,6 +25,7 @@ pub mod sbi_path;
 pub mod searches;
 pub mod selection;
 pub mod serving_area;
+pub mod subscriber_groups;
 pub mod timer;
 pub mod token_refusal_log;
 

@@ -40,7 +40,7 @@ fn oauth2_client() -> Option<Arc<OAuth2Client>> {
 /// Attach the process-wide OAuth2 client (when installed) so the outbound
 /// request carries an NRF-issued Bearer token scoped to `target`. A no-op
 /// when SBI OAuth2 is disabled, preserving the default path.
-fn attach_oauth2(client: SbiClient, target: NfType) -> SbiClient {
+pub(crate) fn attach_oauth2(client: SbiClient, target: NfType) -> SbiClient {
     match oauth2_client() {
         Some(oauth2) => client.with_oauth2(oauth2, target),
         None => client,
@@ -228,7 +228,7 @@ pub fn check_notification_uri(notification_uri: &str, profile: SbiProfile) -> Re
 /// the profile CA and this NRF's client certificate, as every NF dials its
 /// peers ([`sbi_client_config_for_profile`]). Under dev the URI's own scheme is
 /// used with no TLS material, as before.
-fn notify_client_config(
+pub(crate) fn own_client_config(
     host: &str,
     port: u16,
     scheme: UriScheme,
@@ -286,7 +286,7 @@ async fn send_status_notification_under(
     // #1869: a subscription stored before the subscribe check (or restored from
     // an older build) can still name an http URI; under production it is refused
     // here rather than dialled with a token.
-    let client_config = match notify_client_config(&host, port, scheme, profile) {
+    let client_config = match own_client_config(&host, port, scheme, profile) {
         Ok(config) => config,
         Err(reason) => {
             log::warn!("NF status notify to {logged_uri} not sent: {reason}");
@@ -1682,7 +1682,7 @@ mod tests {
     /// CA and this NRF's client certificate; an http one is not dialled at all.
     #[test]
     fn production_notify_client_is_mutually_authenticated_tls_1869() {
-        let config = notify_client_config(
+        let config = own_client_config(
             "amf.5gc.example",
             8443,
             UriScheme::Https,
@@ -1696,8 +1696,8 @@ mod tests {
         assert!(config.client_cert.is_some());
         assert!(!config.insecure_skip_verify);
 
-        assert!(notify_client_config("amf", 80, UriScheme::Http, SbiProfile::Production).is_err());
-        let dev = notify_client_config("amf", 80, UriScheme::Http, SbiProfile::Dev).unwrap();
+        assert!(own_client_config("amf", 80, UriScheme::Http, SbiProfile::Production).is_err());
+        let dev = own_client_config("amf", 80, UriScheme::Http, SbiProfile::Dev).unwrap();
         assert_eq!(dev.scheme, UriScheme::Http);
     }
 

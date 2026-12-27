@@ -11,7 +11,7 @@
 #                         own slices follows them, and the answer has the common slices.
 #   dnn            #2717  The DNN is served in a slice that was asked for.
 #   subscribers    #2710  The ranges of a map entry, of the CHF and of the PCF count, and one
-#                         entry covers all that was asked for.
+#                         entry covers all that was asked for. Digits do not cover a NAI (#3540).
 #   access         #2709  allowedNssais, allowedPlmns and allowedNfDomains hide an NF from others,
 #                         and from a requester whose value is not known. The producer's own PLMN
 #                         is allowed, the list of a service prevails, and the slices of a

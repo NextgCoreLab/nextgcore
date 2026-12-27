@@ -110,6 +110,16 @@ As the NRF of the producer, this NRF accepts a request for a consumer of another
 
 A nextgcore NRF accepts such a request only from its SEPP. So `nrf.other_nrf` without `nrf.sepp_uri`, where this NRF asks the other one directly, does not work between two nextgcore NRFs: it needs an NRF on the other side that accepts a direct request.
 
+## The group of a subscriber
+
+A profile with a `groupId` and without `supiRanges` leaves it to the NRF which SUPIs the NF serves, and without `gpsiRanges` which GPSIs (TS 29.510 Table 6.1.6.2.7-1 NOTE 1). For a discovery with a `supi` or a `gpsi` that finds such a profile, the NRF asks a UDR for the group of the subscriber (Nudr_GroupIDmap_Query, TS 23.501 §6.3.1) and leaves out the NFs of other groups (#3528).
+
+- The UDR is one that is registered here with the service `nudr-group-id-map`. The groups are in its `udr.group_id_map`; give all UDRs the same map, as any of them can be asked. A GPSI needs an entry of its own there, with a prefix such as `msisdn-49`.
+- When the group is not known, the NFs of all groups are given: without such a UDR, without an entry for the subscriber, or without an answer. A discovery waits at most 1 s for it. Then, or after an error, no UDR is asked for 10 s, and a warning says so.
+- A group is kept for 5 min, that there is none for 30 s, for 10,000 subscribers at most. A change of the map can take that long to count.
+- A UDR that requires access tokens needs `nrf.sbi.oauth2.require: true` here, so that the NRF gets one for itself.
+- No line of the log names the subscriber.
+
 ## NF profile limits
 
 NFRegister and NFUpdate are held to these limits. TS 29.510 has none: the values are ours, they are not configurable, and a profile of our own NFs stays far below them.
