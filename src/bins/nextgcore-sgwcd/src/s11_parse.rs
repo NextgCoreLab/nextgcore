@@ -7,7 +7,7 @@
 
 use nextgcore_gtp::v2::ie::{
     Gtp2AmbrIe, Gtp2ApnIe, Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2CauseIe, Gtp2EbiIe,
-    Gtp2FTeidIe, Gtp2IeType, Gtp2IndicationIe, Gtp2PaaIe,
+    Gtp2FTeidIe, Gtp2Ie, Gtp2IeType, Gtp2IndicationIe, Gtp2PaaIe,
 };
 use nextgcore_gtp::v2::message::Gtp2Message;
 
@@ -61,6 +61,18 @@ fn require(
 pub struct ParsedBearerToCreate {
     pub ebi: u8,
     pub qos: Gtp2BearerQosIe,
+    /// The S5/S8-U PGW F-TEID (instance 3), for a connection that has one already.
+    pub pgw_u: Option<Gtp2FTeidIe>,
+}
+
+/// What a Create Session Request says of a PDN connection that exists (#3703): it moves to
+/// this SGW, with a TAU for example.
+#[derive(Debug, Clone)]
+pub struct MovedConnection {
+    /// The PGW S5/S8 Address for Control Plane (instance 1).
+    pub pgw_c: Gtp2FTeidIe,
+    /// The bearers besides the default one.
+    pub dedicated: Vec<ParsedBearerToCreate>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +81,10 @@ pub struct ParsedCreateSessionRequest {
     pub rat_type: u8,
     pub sender_fteid: Gtp2FTeidIe,
     pub apn: String,
+    /// The default bearer.
     pub bearer: ParsedBearerToCreate,
+    /// With the Operation Indication: the SGW asks the PGW to modify, not to create.
+    pub moved: Option<MovedConnection>,
     pub pdn_type: Option<u8>,
     pub paa: Option<Gtp2PaaIe>,
     pub ambr: Option<Gtp2AmbrIe>,
@@ -126,16 +141,7 @@ pub fn parse_create_session_request(
     }
 
     // Bearer Contexts to be created (M) with EBI (M) and Bearer QoS (M)
-    let bc_ie = require(msg, Gtp2IeType::BearerContext, 0)?;
-    let bc = Gtp2BearerContextIe::decode(&bc_ie.value)
-        .map_err(|_| IeError::incorrect_mandatory(Gtp2IeType::BearerContext))?;
-    let ebi = bc
-        .ebi()
-        .map_err(|_| IeError::missing_mandatory(Gtp2IeType::Ebi))?;
-    let qos = bc
-        .bearer_qos()
-        .map_err(|_| IeError::incorrect_mandatory(Gtp2IeType::BearerQos))?
-        .ok_or_else(|| IeError::missing_mandatory(Gtp2IeType::BearerQos))?;
+    let mut bearer = bearer_to_create(require(msg, Gtp2IeType::BearerContext, 0)?)?;
 
     // Conditional IEs
     let pdn_type = msg
@@ -151,13 +157,20 @@ pub fn parse_create_session_request(
     let indication = msg
         .get_ie(Gtp2IeType::Indication as u8, 0)
         .and_then(|ie| Gtp2IndicationIe::decode(&ie.value).ok());
+    let mut moved = None;
+    if indication.as_ref().is_some_and(|i| i.oi) {
+        let (default, connection) = moved_connection(msg)?;
+        bearer = default;
+        moved = Some(connection);
+    }
 
     Ok(ParsedCreateSessionRequest {
         imsi,
         rat_type,
         sender_fteid,
         apn,
-        bearer: ParsedBearerToCreate { ebi, qos },
+        bearer,
+        moved,
         pdn_type,
         paa,
         ambr,
@@ -165,6 +178,66 @@ pub fn parse_create_session_request(
         serving_network,
         uli,
     })
+}
+
+/// A Bearer Context to be created (Table 7.2.1-2): EBI (M) and Bearer QoS (M).
+fn bearer_to_create(ie: &Gtp2Ie) -> Result<ParsedBearerToCreate, IeError> {
+    let bc = Gtp2BearerContextIe::decode(&ie.value)
+        .map_err(|_| IeError::incorrect_mandatory(Gtp2IeType::BearerContext))?;
+    let ebi = bc
+        .ebi()
+        .map_err(|_| IeError::missing_mandatory(Gtp2IeType::Ebi))?;
+    let qos = bc
+        .bearer_qos()
+        .map_err(|_| IeError::incorrect_mandatory(Gtp2IeType::BearerQos))?
+        .ok_or_else(|| IeError::missing_mandatory(Gtp2IeType::BearerQos))?;
+    let pgw_u = bc.fteid(3).ok().flatten();
+    Ok(ParsedBearerToCreate { ebi, qos, pgw_u })
+}
+
+/// The default bearer of a connection that exists, and the rest of it. Nothing is guessed: the
+/// PGW is known only from its F-TEIDs, and the default bearer from the Linked EPS Bearer ID.
+/// Without the latter the connection has one bearer.
+fn moved_connection(msg: &Gtp2Message) -> Result<(ParsedBearerToCreate, MovedConnection), IeError> {
+    let names_a_tunnel =
+        |f: &Gtp2FTeidIe| f.teid != 0 && (f.ipv4_addr.is_some() || f.ipv6_addr.is_some());
+    let pgw_c = msg
+        .get_ie(Gtp2IeType::FTeid as u8, 1)
+        .and_then(|ie| Gtp2FTeidIe::decode(&ie.value).ok())
+        .filter(names_a_tunnel)
+        .ok_or_else(|| IeError::missing_conditional(Gtp2IeType::FTeid))?;
+    let mut bearers = Vec::new();
+    for ie in msg.get_ies(Gtp2IeType::BearerContext as u8) {
+        if ie.instance != 0 {
+            continue;
+        }
+        let bearer = bearer_to_create(ie)?;
+        if !bearer.pgw_u.as_ref().is_some_and(names_a_tunnel) {
+            return Err(IeError::missing_conditional(Gtp2IeType::FTeid));
+        }
+        if bearers
+            .iter()
+            .any(|b: &ParsedBearerToCreate| b.ebi == bearer.ebi)
+        {
+            return Err(IeError::incorrect_mandatory(Gtp2IeType::BearerContext));
+        }
+        bearers.push(bearer);
+    }
+    let linked = msg
+        .get_ie(Gtp2IeType::Ebi as u8, 0)
+        .and_then(|ie| Gtp2EbiIe::decode(&ie.value).ok())
+        .map(|e| e.ebi);
+    let default = match (linked, bearers.len()) {
+        (None, 1) => Some(0),
+        (linked, _) => bearers.iter().position(|b| Some(b.ebi) == linked),
+    };
+    let default = default.ok_or_else(|| IeError::missing_conditional(Gtp2IeType::Ebi))?;
+    let default = bearers.remove(default);
+    let connection = MovedConnection {
+        pgw_c,
+        dedicated: bearers,
+    };
+    Ok((default, connection))
 }
 
 // ============================================================================
