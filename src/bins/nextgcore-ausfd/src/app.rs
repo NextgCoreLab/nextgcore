@@ -405,6 +405,14 @@ pub async fn run() -> Result<()> {
         "--sbi-addr (or ausf.sbi.server[0].address in the config file)",
     );
     let mut sbi_server_config = NextgcoreSbiServerConfig::new(sbi_addr);
+    // #3689: `--tls` reaches the listener under `dev`. The certificate of the profile wins
+    // under `production`.
+    if args.tls {
+        let or = |path: &Option<String>, default: &str| path.clone().unwrap_or(default.into());
+        let key = or(&args.tls_key, "/etc/nextgcore/tls/server.key");
+        sbi_server_config =
+            sbi_server_config.with_tls(key, or(&args.tls_cert, "/etc/nextgcore/tls/server.crt"));
+    }
     // Issue #63: resolve the SBI security profile, PRODUCTION by default. The
     // production profile requires OAuth2, so the outbound token client is
     // installed too -- a producer that demands tokens must also present them.

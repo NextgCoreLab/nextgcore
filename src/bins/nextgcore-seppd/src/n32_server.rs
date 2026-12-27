@@ -119,6 +119,9 @@ impl N32TlsConfig {
     }
 }
 
+/// #3689: a listener with `--tls` never serves in clear.
+const TLS_WITHOUT_CERTIFICATE: &str = "--tls needs --tls-cert and --tls-key";
+
 /// Start the N32 listener. Returns the server handle (caller stops it). The CAs
 /// of the peer SEPPs are those of the context's `peer_policy` at this moment.
 pub async fn start_n32_listener(
@@ -132,46 +135,47 @@ pub async fn start_n32_listener(
 
     let mut mtls_on = false;
     if let Some(tls_cfg) = tls {
-        if let (Some(key), Some(cert)) = (&tls_cfg.key, &tls_cfg.cert) {
-            config = config.with_tls(key.clone(), cert.clone());
-            config.revocation = tls_cfg.revocation.clone();
-            // N32-c MUST be mutually-authenticated TLS (TS 33.501). mTLS is
-            // ON by default whenever TLS is configured; it is only skipped
-            // when explicitly opted out, and even then we warn loudly.
-            // TS 33.501 §13.1.2: a peer with its own CA is verified against
-            // that CA only.
-            let anchors = peer_policy().trust_anchors();
-            match tls_cfg.effective_client_cacert() {
-                Some(ca) if !tls_cfg.allow_insecure_no_mtls => {
-                    config.verify_client = true;
-                    config.verify_client_cacert = Some(ca.to_string());
-                    config.client_trust_anchors = anchors;
-                    mtls_on = true;
-                }
-                None if !tls_cfg.allow_insecure_no_mtls && !anchors.is_empty() => {
-                    config.verify_client = true;
-                    config.client_trust_anchors = anchors;
-                    mtls_on = true;
-                }
-                Some(_) => {
-                    log::warn!(
-                        "N32-c mTLS explicitly DISABLED (allow_insecure_no_mtls) on \
-                         {host}:{port}; peer SEPPs will NOT be client-authenticated"
-                    );
-                }
-                None if !tls_cfg.allow_insecure_no_mtls => {
-                    return Err(format!(
-                        "N32-c on {host}:{port} requires mTLS but no client CA bundle \
-                         (n32_mtls_cacert / n32_ca_cert) is configured; provide one or set \
-                         allow_insecure_no_mtls for lab use"
-                    ));
-                }
-                None => {
-                    log::warn!(
-                        "N32-c mTLS DISABLED with no client CA on {host}:{port} \
-                         (allow_insecure_no_mtls)"
-                    );
-                }
+        let (Some(key), Some(cert)) = (&tls_cfg.key, &tls_cfg.cert) else {
+            return Err(TLS_WITHOUT_CERTIFICATE.to_string());
+        };
+        config = config.with_tls(key.clone(), cert.clone());
+        config.revocation = tls_cfg.revocation.clone();
+        // N32-c MUST be mutually-authenticated TLS (TS 33.501). mTLS is
+        // ON by default whenever TLS is configured; it is only skipped
+        // when explicitly opted out, and even then we warn loudly.
+        // TS 33.501 §13.1.2: a peer with its own CA is verified against
+        // that CA only.
+        let anchors = peer_policy().trust_anchors();
+        match tls_cfg.effective_client_cacert() {
+            Some(ca) if !tls_cfg.allow_insecure_no_mtls => {
+                config.verify_client = true;
+                config.verify_client_cacert = Some(ca.to_string());
+                config.client_trust_anchors = anchors;
+                mtls_on = true;
+            }
+            None if !tls_cfg.allow_insecure_no_mtls && !anchors.is_empty() => {
+                config.verify_client = true;
+                config.client_trust_anchors = anchors;
+                mtls_on = true;
+            }
+            Some(_) => {
+                log::warn!(
+                    "N32-c mTLS explicitly DISABLED (allow_insecure_no_mtls) on \
+                     {host}:{port}; peer SEPPs will NOT be client-authenticated"
+                );
+            }
+            None if !tls_cfg.allow_insecure_no_mtls => {
+                return Err(format!(
+                    "N32-c on {host}:{port} requires mTLS but no client CA bundle \
+                     (n32_mtls_cacert / n32_ca_cert) is configured; provide one or set \
+                     allow_insecure_no_mtls for lab use"
+                ));
+            }
+            None => {
+                log::warn!(
+                    "N32-c mTLS DISABLED with no client CA on {host}:{port} \
+                     (allow_insecure_no_mtls)"
+                );
             }
         }
     }
@@ -3294,8 +3298,11 @@ pub fn sbi_server_config(
     let mut config = SbiServerConfig::with_host_port(host, port).map_err(|e| e.to_string())?;
     config = config.with_interface("sbi");
     if let Some(tls_cfg) = tls {
-        if let (Some(key), Some(cert)) = (&tls_cfg.key, &tls_cfg.cert) {
-            config = config.with_tls(key.clone(), cert.clone());
+        match (&tls_cfg.key, &tls_cfg.cert) {
+            (Some(key), Some(cert)) => config = config.with_tls(key.clone(), cert.clone()),
+            // The certificate of the profile is used.
+            _ if profile.is_production() => {}
+            _ => return Err(TLS_WITHOUT_CERTIFICATE.to_string()),
         }
     }
     let policy = nextgcore_sbi::security::SbiSecurityPolicy {
@@ -3925,6 +3932,21 @@ mod tests {
             (true, "sepp.example.com".to_string(), 443)
         );
         assert!(parse_api_root("ftp://x").is_err());
+    }
+
+    #[tokio::test]
+    async fn an_n32_listener_with_tls_needs_a_certificate_and_a_key_3689() {
+        let (cert, key) = (Some("/n32.crt".to_string()), Some("/n32.key".to_string()));
+        for (cert, key) in [(None, None), (cert, None), (None, key)] {
+            let tls = N32TlsConfig {
+                cert,
+                key,
+                allow_insecure_no_mtls: true,
+                ..Default::default()
+            };
+            let started = start_n32_listener("127.0.0.1", 0, Some(&tls)).await;
+            assert_eq!(started.err().as_deref(), Some(TLS_WITHOUT_CERTIFICATE));
+        }
     }
 
     #[test]
@@ -5390,7 +5412,8 @@ mod sbi_profile_tests_1795 {
             ..SbiSecurityPolicy::production()
         };
         let tls = own_tls();
-        for given in [None, Some(&tls)] {
+        // #3689: `--tls` alone too, for the files are those of the profile.
+        for given in [None, Some(&tls), Some(&N32TlsConfig::default())] {
             let prod = sbi_server_config("127.0.0.1", 7777, given, SbiProfile::Production, &policy)
                 .expect("production applies");
             assert_eq!(prod.scheme, UriScheme::Https, "production serves TLS");

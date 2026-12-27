@@ -62,9 +62,9 @@ From the clap `Args` struct in `src/bins/nextgcore-dccfd/src/main.rs`:
 | `--sbi-addr` | string | `dccf.sbi.server[0].address`, else `127.0.0.1` (#1308) | SBI server bind address; beats the YAML (#1312). |
 | `--sbi-advertise` | string | unset | The advertised SBI host (#1312); then `NEXTGCORE_SBI_ADVERTISE`, then `dccf.sbi.server[0].advertise`, then the bind address when it is not a wildcard. |
 | `--sbi-port` | u16 | `7816` | SBI server port ("TS 29.574 default: 7816" per code comment); docker deployments pass `7777`. |
-| `--tls` | flag | off | Enable TLS on the SBI server. Takes effect only if **both** `--tls-cert` and `--tls-key` are also given; otherwise it is silently ignored. |
-| `--tls-cert` | path | unset | TLS certificate file (no built-in default path). |
-| `--tls-key` | path | unset | TLS private key file (no built-in default path). |
+| `--tls` | flag | off | The SBI listener serves TLS under the `dev` profile (#3689). Under `production` it always does, with the certificate of the profile. |
+| `--tls-cert` | path | `/etc/nextgcore/tls/server.crt` | The certificate for `--tls`. A missing file stops the start. |
+| `--tls-key` | path | `/etc/nextgcore/tls/server.key` | The private key for `--tls`. A missing file stops the start. |
 | `--nrf-uri` | string | `http://127.0.0.1:7777` | NRF base URI for NF registration, heartbeats, and (when OAuth2 is on) JWKS/token endpoints. |
 | `--max-subscriptions` | usize | `4096` | Maximum concurrent data-management subscriptions held in the in-memory context. |
 | `--coordination` | flag | off | Subscribe at the data sources and share what they send (TS 23.288 §5A.2). |

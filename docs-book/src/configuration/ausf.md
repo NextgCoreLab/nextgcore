@@ -4,7 +4,7 @@ The AUSF (Authentication Server Function, `nextgcore-ausfd`) runs primary UE aut
 
 Configuration is split between a YAML file (default path `/etc/nextgcore/ausf.yaml`, overridable with `-c/--config`) and command-line flags, with this precedence: the CLI `--sbi-addr`/`--sbi-port` beat the YAML `ausf.sbi.server[0]` address/port, which beat `127.0.0.1`/`7777` (#1312; the YAML used to override the flags). What is registered with the NRF is set apart from the bind: `--sbi-advertise`, `NEXTGCORE_SBI_ADVERTISE`, the YAML `advertise`, then the bind address, never a wildcard. The YAML carries only the SBI endpoint, the NRF URI, and the OAuth2 knob; everything else (log level, UE capacity, TLS flags) is CLI-only. A few environment variables are also read — see the behavior notes. Since the Wave-6 H1 lib split, `main.rs` is a thin wrapper around `nextgcore_ausfd::run()`; all logic including the clap `Args` struct lives in `src/bins/nextgcore-ausfd/src/app.rs`.
 
-> **Honesty note:** AUSF behavior is validated by this project's own unit tests, in-crate strict-peer integration tests (the lib-target exists precisely so peer NF crates can drive the real `ausf_sbi_request_handler` in-process), and the matched-simulator docker E2E suite — not by third-party conformance certification. Known bespoke/non-normative points, all documented in code comments: the `--tls*` CLI flags and the YAML `tls:` block are not wired to the live HTTP/2 server (see below); the listener's TLS comes from `NEXTGCORE_SBI_PROFILE` (mutual TLS under the default `production`, plaintext under the `dev` opt-out every shipped deployment sets); and the registered NFProfile is a simplified subset of TS 29.510.
+> **Honesty note:** AUSF behavior is validated by this project's own unit tests, in-crate strict-peer integration tests (the lib-target exists precisely so peer NF crates can drive the real `ausf_sbi_request_handler` in-process), and the matched-simulator docker E2E suite — not by third-party conformance certification. Known bespoke/non-normative points, all documented in code comments: the YAML `tls:` block is not wired to the live HTTP/2 server (see below); without `--tls` the listener's TLS comes from `NEXTGCORE_SBI_PROFILE` (mutual TLS under the default `production`, plaintext under the `dev` opt-out every shipped deployment sets); and the registered NFProfile is a simplified subset of TS 29.510.
 
 ## Example configuration
 
@@ -69,7 +69,7 @@ Unknown YAML keys are silently ignored by serde. In the shipped `ausf.yaml`, the
 
 - **`logger.level` is read; `logger.file.path` is inert.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). Nothing writes to the YAML's log-file path.
 - **`global.max.ue` / `global.max.peer` are inert.** The number of authentications held at once comes from the CLI flag `--max-ue` (default `4096`). `max.peer` is read by nothing in this binary.
-- **`ausf.sbi.tls.*` (enabled/cert/key/ca/min_version) is inert.** More honestly: even the CLI `--tls`/`--tls-cert`/`--tls-key` flags only populate the legacy `SbiServerConfig` consumed by the `ausf_sbi_open()` logging shim (`sbi_path.rs`, marked inert by the "ausfd-10" note). The live HTTP/2 server's TLS is set only by the SBI security profile (`NEXTGCORE_SBI_PROFILE`, see [Configuration Overview](./overview.md)).
+- **`ausf.sbi.tls.*` (enabled/cert/key/ca/min_version) is inert.** The TLS of the listener comes from the SBI security profile (`NEXTGCORE_SBI_PROFILE`, see [Configuration Overview](./overview.md)) and, under `dev`, from `--tls`.
 - **`ausf.security.pqc.*` is inert.** No PQC code path exists in this binary.
 
 ## Command-line flags
@@ -86,9 +86,9 @@ From the clap `Args` struct in `src/bins/nextgcore-ausfd/src/app.rs`:
 | `--sbi-addr` | string | `ausf.sbi.server[0].address`, else `127.0.0.1` (#1308) | SBI bind address; beats the YAML (#1312). |
 | `--sbi-advertise` | string | unset | The SBI host advertised to the NRF and in callback URIs (#1312); then `NEXTGCORE_SBI_ADVERTISE`, then `ausf.sbi.server[0].advertise`, then the bind address when it is not a wildcard. |
 | `--sbi-port` | u16 | `ausf.sbi.server[0].port`, else `7777` | SBI port; beats the YAML (#1312). |
-| `--tls` | flag | off | Feeds only the inert legacy `ausf_sbi_open` config; the live HTTP/2 server ignores it (see above). |
-| `--tls-cert` | path | unset | Same caveat as `--tls`. |
-| `--tls-key` | path | unset | Same caveat as `--tls`. |
+| `--tls` | flag | off | The SBI listener serves TLS under the `dev` profile (#3689). Under `production` it always does, with the certificate of the profile. |
+| `--tls-cert` | path | `/etc/nextgcore/tls/server.crt` | The certificate for `--tls`. A missing file stops the start. |
+| `--tls-key` | path | `/etc/nextgcore/tls/server.key` | The private key for `--tls`. A missing file stops the start. |
 | `--max-ue` | usize | `4096` | Authentications held at once, running and just finished (#2642). Not the number of subscribers: see [Limits](#limits-2642). |
 | `--max-kausf` | usize | `65536` | Subscribers whose latest KAUSF is kept for SoR/UPU protection (#2642). Set it to at least the number of subscribers this AUSF serves. |
 | `--auth-timeout` | seconds, from 1 | `60` | How long an authentication waits for its next step before it is removed (#2642). |
