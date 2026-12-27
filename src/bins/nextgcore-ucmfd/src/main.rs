@@ -35,6 +35,8 @@
 //!   (`TS29122_RacsParameterProvisioning.yaml`) types them as plain `string`
 //!   with no format, so the string form is still this UCMF's choice.
 
+#[cfg(test)]
+mod callback_uri_tests;
 mod context;
 use nextgcore_sbi::owner_binding; // #1862, on the shared #1865 helper
 mod rac;
@@ -48,6 +50,7 @@ use context::{
     AssignError, Capabilities, DicEntry, ModeOfOperation, Notification, RacFormat, ResolveError,
     Ucmf,
 };
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::global_context;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
@@ -792,16 +795,16 @@ fn dispatch(note: Notification) {
     for notification_uri in note.uris {
         let body = note.body.clone();
         tokio::spawn(async move {
-            let Some((host, port, path)) = split_uri(&notification_uri) else {
-                log::warn!(
-                    "Invalid ucmfNotificationUri '{notification_uri}'",
-                    notification_uri =
-                        nextgcore_sbi::log_redact::redact_last_segment(&notification_uri)
-                );
-                return;
+            let to = match CallbackUri::new(&notification_uri) {
+                Ok(to) => to,
+                Err(why) => {
+                    let shown = nextgcore_sbi::log_redact::redact_last_segment(&notification_uri);
+                    log::warn!("No UCMF notification to {shown}: {why}");
+                    return;
+                }
             };
             let mut client = SbiClient::new(
-                nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+                to.client_config()
                     .with_connect_timeout(NOTIFY_CONNECT_TIMEOUT)
                     .with_request_timeout(NOTIFY_REQUEST_TIMEOUT),
             );
@@ -811,7 +814,7 @@ fn dispatch(note: Notification) {
             match client
                 .notify_json(
                     nextgcore_sbi::callback::Callback::NUCMF_UE_CAPABILITY,
-                    &path,
+                    to.path(),
                     &body,
                 )
                 .await
@@ -1301,10 +1304,10 @@ fn create_subscription(
             Some("MANDATORY_IE_MISSING"),
         )));
     };
-    if split_uri(uri).is_none() || !(uri.starts_with("http://") || uri.starts_with("https://")) {
+    if let Err(why) = CallbackUri::new(uri) {
         return Err(Box::new(send_bad_request(
-            "ucmfNotificationUri is not an http(s) URI",
-            Some("INVALID_MSG_FORMAT"),
+            &format!("ucmfNotificationUri is {}", why.reason()),
+            Some("MANDATORY_IE_INCORRECT"),
         )));
     }
     let suggested = match json.get("suggestedExpires").and_then(Value::as_str) {

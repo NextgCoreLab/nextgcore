@@ -35,6 +35,28 @@ pub struct Settings {
     /// How many ended PDU sessions are kept whose last usage no CHF has taken, and how long.
     pub keep_sessions: usize,
     pub keep_hours: u32,
+    /// What happens to online traffic for which the CHF gives no quota, and does not say what
+    /// follows (the Default Termination Action of TS 32.255 §5.2.1.8).
+    pub without_quota: WithoutQuota,
+    /// A quota is given back after this time without traffic, when the CHF does not say one; 0
+    /// is never.
+    pub quota_holding_seconds: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithoutQuota {
+    /// The UPF drops it.
+    #[default]
+    Stop,
+    /// It goes on, and its usage is reported.
+    Pass,
+}
+
+impl WithoutQuota {
+    pub fn stops(self) -> bool {
+        self == Self::Stop
+    }
 }
 
 /// `FailureHandling` (TS 32.291 Table 6.1.6.3.11-1).
@@ -75,6 +97,8 @@ impl Default for Settings {
             attempts: 4,
             keep_sessions: 10_000,
             keep_hours: 24,
+            without_quota: WithoutQuota::Stop,
+            quota_holding_seconds: 0,
         }
     }
 }
@@ -118,6 +142,9 @@ pub struct Key {
     /// What is counted (`meteringMethod`).
     pub time: bool,
     pub volume: bool,
+    /// Under the control of a quota ([`crate::quota`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub online: bool,
 }
 
 /// Whether `decision`, a `ChargingData`, has its traffic charged. If it leaves the method open,
@@ -131,7 +158,7 @@ fn charges(decisions: &PccDecisions, decision: &Value) -> bool {
     }
 }
 
-/// Whether the PCF wants a quota for the traffic of PCC rule `id`, which there is not yet.
+/// Whether the PCF wants a quota for the traffic of PCC rule `id`.
 fn wants_quota(decisions: &PccDecisions, id: &str) -> bool {
     let decision = decisions_of(decisions, id).next();
     decision.is_some_and(|d| match (d["offline"].as_bool(), d["online"].as_bool()) {
@@ -166,6 +193,7 @@ pub fn key_of(decisions: &PccDecisions, id: &str) -> Option<Key> {
         time,
         // A number of events is not known; the volume says something.
         volume: method != "DURATION",
+        online: wants_quota(decisions, id),
     })
 }
 
@@ -175,6 +203,22 @@ fn default_key() -> Option<Key> {
         service_id: None,
         time: false,
         volume: true,
+        online: false,
+    })
+}
+
+/// Whether the online traffic of `rating_group` may start before the CHF has answered: each of
+/// its rules says so (`sdfHandl`).
+pub fn may_start(decisions: &PccDecisions, rating_group: u32) -> bool {
+    let of_group = |id: &&String| {
+        let key = key_of(decisions, id).filter(|k| k.online);
+        key.is_some_and(|k| k.rating_group == rating_group)
+    };
+    let mut rules = decisions.pcc_rules.keys().filter(of_group);
+    rules.all(|id| {
+        decisions_of(decisions, id)
+            .next()
+            .is_some_and(|d| d["sdfHandl"] == true)
     })
 }
 
@@ -201,7 +245,18 @@ pub fn needs_pdrs(decisions: &PccDecisions, id: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum About {
     NotCharged,
-    NoQuota,
+    /// The final unit action, in place of the PCF.
+    Action,
+}
+
+/// The CHF gave a `finalUnitAction` that is not supported.
+pub(crate) fn action_not_done(action: &str, dnn: &str) {
+    if first_for(About::Action, action, dnn) {
+        log::warn!(
+            "The CHF wants {action} for traffic of DNN {dnn} without a quota, which is not \
+             supported: the traffic is stopped. This is logged once for a DNN."
+        );
+    }
 }
 
 /// The warnings there were, each with the PCF and the DNN.
@@ -230,19 +285,10 @@ pub(crate) fn decided(sm_context_ref: &str, before: &PccDecisions) {
     let new = charged(now);
     let new = new.difference(&before).copied();
     let is_counted = binding.usage.charging.is_some();
-    let (counted, uncounted): (Vec<&str>, Vec<&str>) =
-        new.partition(|id| is_counted && key_of(now, id).is_some());
+    let uncounted: Vec<&str> = new
+        .filter(|id| !is_counted || key_of(now, id).is_none())
+        .collect();
     let pcf = (binding.sm_policy_pcf.nf_instance_id).unwrap_or_else(|| "at PCF_URI".into());
-    if counted.iter().any(|id| wants_quota(now, id))
-        && first_for(About::NoQuota, &pcf, &binding.dnn)
-    {
-        log::warn!(
-            "PCF {pcf} wants online charging for traffic of DNN {}, and there is no quota yet: \
-             its usage is reported as with offline charging, and nothing stops it. This is \
-             logged once for a PCF and DNN.",
-            binding.dnn
-        );
-    }
     if uncounted.is_empty() {
         return;
     }
@@ -267,15 +313,6 @@ fn first_for(about: About, pcf: &str, dnn: &str) -> bool {
     warned.len() < WARNED_MAX && warned.insert((about, pcf.into(), dnn.to_ascii_lowercase()))
 }
 
-/// Whether there was a warning that traffic of `dnn` has no quota. It is forgotten.
-#[cfg(test)]
-pub(crate) fn take_no_quota_warning(dnn: &str) -> bool {
-    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
-    let before = warned.len();
-    warned.retain(|(about, _, of)| *about != About::NoQuota || of != dnn);
-    warned.len() < before
-}
-
 pub(crate) fn render(out: &mut String) {
     nextgcore_metrics::nf::write_metric(
         out,
@@ -295,7 +332,7 @@ mod tests {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         WARNED.lock().unwrap().clear();
         let first_for = |pcf: &str, dnn: &str| first_for(About::NotCharged, pcf, dnn);
-        assert!(super::first_for(About::NoQuota, "pcf-2737-a", "internet"));
+        assert!(super::first_for(About::Action, "pcf-2737-a", "internet"));
         assert!(first_for("pcf-2737-a", "internet"));
         assert!(!first_for("pcf-2737-a", "Internet"));
         assert!(first_for("pcf-2737-a", "ims"));

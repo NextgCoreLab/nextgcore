@@ -183,3 +183,7 @@ charging release=3 used=10:700:FINAL
 # the end, which came while no CHF was there, after the SMF was killed.
 charging-kept moved=10:5100 created=0
 charging-kept kept=10:700 again=yes
+# charging-online (#2737): whether the create asks for a quota, and the quotas that the UPF got; what was used of it, and
+# the quota of 0 after an answer without one.
+charging-online create_asks=yes quotas=0,5000
+charging-online used=10:5000:QUOTA_EXHAUSTED:ONLINE_CHARGING asks=yes quotas=0,5000,0

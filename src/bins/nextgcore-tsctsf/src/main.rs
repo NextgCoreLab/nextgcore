@@ -54,6 +54,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::context::SbiContext;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::owner_binding;
@@ -67,6 +68,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod actuation; // #284: derivation + PCF actuation for stored TSC configurations
+#[cfg(test)]
+mod callback_uri_tests;
 mod context;
 mod notifier; // #3127: notifications, sent without holding up the answer
 mod reconcile; // #1817: PCF app-session Deletes that outlived their retry budget
@@ -1691,18 +1694,18 @@ async fn post_notification(
 ) -> bool {
     use nextgcore_sbi::constants::content_type;
 
-    let Some((host, port, path)) = split_target(target) else {
-        log::warn!(
-            "{kind}: notification target {} is not a usable URI; not sent",
-            loggable_target(target)
-        );
-        return false;
+    let to = match CallbackUri::new(target) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!("{kind}: not sent to {}: {why}", loggable_target(target));
+            return false;
+        }
     };
     let request = callback
-        .request(&path)
+        .request(to.path())
         .with_body(body.to_string(), content_type::APPLICATION_JSON);
     let client = nextgcore_sbi::client::SbiClient::new(
-        nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+        to.client_config()
             .with_connect_timeout(std::time::Duration::from_secs(2))
             .with_request_timeout(std::time::Duration::from_secs(3)),
     );
@@ -1725,37 +1728,6 @@ async fn post_notification(
 /// #3128: a notification target as it may be logged.
 fn loggable_target(target: &str) -> String {
     nextgcore_sbi::log_redact::target_origin(target)
-}
-
-/// Split a notification target address into (host, port, path).
-///
-/// The address is consumer-supplied and TS 29.571 types it as a URI, so both a
-/// bare authority and a full URI with a path are accepted. A target with no usable
-/// host is refused rather than guessed at: notifying the wrong node is worse than
-/// not notifying.
-fn split_target(target: &str) -> Option<(String, u16, String)> {
-    let without_scheme = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))
-        .unwrap_or(target);
-    let default_port = if target.starts_with("https://") {
-        443
-    } else {
-        80
-    };
-    let (authority, path) = match without_scheme.find('/') {
-        Some(i) => (&without_scheme[..i], without_scheme[i..].to_string()),
-        None => (without_scheme, "/".to_string()),
-    };
-    if authority.is_empty() {
-        return None;
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() => {
-            Some((host.to_string(), port.parse().ok()?, path))
-        }
-        _ => Some((authority.to_string(), default_port, path)),
-    }
 }
 
 /// ConfigUpdateNotify (§5.2.27.2.5): tell the configuration's notification target
@@ -2210,6 +2182,7 @@ mod tests {
     /// `new_resource_owner` returning `Ok(None)`, the mismatched create is 201.
     #[test]
     fn config_asti_and_qos_tsc_are_managed_by_their_creator_1937() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = lock_globals();
         reset_context();
         block_on(async {
@@ -2319,6 +2292,7 @@ mod tests {
     /// returns 201); the QoS create binding removed (201).
     #[test]
     fn subscriptions_are_managed_by_their_creator_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = lock_globals();
         reset_context();
         block_on(async {
@@ -4207,6 +4181,7 @@ mod tests {
     /// PATCH against a missing configId is 404.
     #[test]
     fn config_update_merges_and_a_missing_config_is_404() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = lock_globals();
         reset_context();
 
@@ -4268,6 +4243,7 @@ mod tests {
     /// differ, or offering both is a lie.
     #[test]
     fn config_replace_does_not_merge() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = lock_globals();
         reset_context();
 
@@ -4302,6 +4278,7 @@ mod tests {
     /// (TS 29.500 §5.2.7.2).
     #[test]
     fn a_malformed_configuration_is_refused_with_the_naming_cause() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = lock_globals();
         reset_context();
 
@@ -4510,6 +4487,7 @@ mod tests {
     /// subscription that names neither could never be matched against anything.
     #[test]
     fn a_caps_subscription_with_no_scope_is_refused() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = lock_globals();
         reset_context();
         let resp = block_on(tsctsf_sbi_request_handler(post(
@@ -4734,33 +4712,6 @@ mod tests {
             names.len(),
             3,
             "exactly the three TS 23.501 Table 7.2.26-1 names"
-        );
-    }
-
-    /// A notification target the TSCTSF cannot use is refused rather than guessed
-    /// at: notifying the wrong node is worse than not notifying.
-    #[test]
-    fn an_unusable_notification_target_is_not_guessed_at() {
-        assert!(split_target("").is_none());
-        assert!(split_target("http://").is_none());
-        assert_eq!(
-            split_target("http://af.example.com:8080/cb"),
-            Some(("af.example.com".to_string(), 8080, "/cb".to_string()))
-        );
-        assert_eq!(
-            split_target("http://af.example.com/cb"),
-            Some(("af.example.com".to_string(), 80, "/cb".to_string())),
-            "an http target with no port defaults to 80"
-        );
-        assert_eq!(
-            split_target("https://af.example.com/cb"),
-            Some(("af.example.com".to_string(), 443, "/cb".to_string())),
-            "and an https target to 443, not 80"
-        );
-        assert_eq!(
-            split_target("af.example.com:9000"),
-            Some(("af.example.com".to_string(), 9000, "/".to_string())),
-            "a bare authority is accepted, with the root path"
         );
     }
 }

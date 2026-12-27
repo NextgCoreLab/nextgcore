@@ -249,9 +249,11 @@ pub fn parse(body: &Value, now_s: i64) -> Result<Subscription, Invalid> {
         notification_authority(&notification_target_address).ok_or_else(|| {
             incorrect(
                 "/notificationTargetAddress",
-                "not an http(s) URI with a host",
+                "not an absolute http or https URI with a host",
             )
         })?;
+    nextgcore_sbi::callback::CallbackUri::new(&notification_target_address)
+        .map_err(|why| incorrect("/notificationTargetAddress", why.reason()))?;
     let notification_correlation_id = id_string(o, "notificationCorrelationId")?;
     let sensing_type = match o.get("sensingType") {
         None => return Err(missing("/sensingType")),
@@ -464,7 +466,7 @@ pub(crate) mod tests {
     pub fn s_p() -> Value {
         json!({
             "afId": "af-drone-ops",
-            "notificationTargetAddress": "http://af.local:8080/sensing/notify",
+            "notificationTargetAddress": "https://af.local:8080/sensing/notify",
             "notificationCorrelationId": "s-p-1",
             "sensingType": "OBJECT_TRACKING",
             "targetSensingArea": square(10.0, 50.0, 0.01),
@@ -600,13 +602,13 @@ pub(crate) mod tests {
             ),
             (
                 "notificationTargetAddress",
-                json!("http://user@af/x"),
+                json!("https://user@af/x"),
                 "MANDATORY_IE_INCORRECT",
                 "/notificationTargetAddress",
             ),
             (
                 "notificationTargetAddress",
-                json!("http://af:99999/x"),
+                json!("https://af:99999/x"),
                 "MANDATORY_IE_INCORRECT",
                 "/notificationTargetAddress",
             ),

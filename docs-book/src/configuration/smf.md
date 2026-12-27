@@ -79,6 +79,7 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 | `smf.policy.revalidation_lead_seconds` | integer | `10` | How long before its `revalidationTime` the PCF is asked for the policy again, when it provisioned the trigger `RE_TIMEOUT` (TS 29.512 §4.2.4.3, #2727). A time that is nearer than twice this is asked for halfway. Each session asks up to the same time again earlier, at random, and at most 32 requests are open at a time, so that many sessions with one time do not ask at once. Align it with the PCF: from then on it should answer with the policy for after that time. The time is in the state file; one that passed while smfd was down is asked for at the start. |
 | `smf.policy.no_pcf_listed` | `reject` or `local_policy` | `reject` | What a PDU session gets when the NRF answers and lists no PCF for its S-NSSAI, DNN and SUPI (#2726). `reject`: it is refused (504, 5GSM cause #38). `local_policy`: it gets the policy of this SMF, for a network without dynamic PCC. An NRF that does not answer is a failure with both: the PCFs from its earlier answers are used while they are valid, and without any the session is refused. With neither `PCF_URI` nor an NRF the local policy applies always. |
 | `smf.policy.gbr_default_flows` | list | empty | A GBR default QoS flow for the PDU sessions of a DNN that have no PCF (TS 23.501 §5.7.2.7, #2741). Each entry has `dnn`, `five_qi` (a standardised GBR one, for example 87 to 90 for XR), `gfbr_ul`, `gfbr_dl`, `mfbr_ul`, `mfbr_dl` (such as `10 Mbps`) and, optionally, `arp_priority_level` (else the subscribed one). It comes before the subscribed 5QI, which is never a GBR one. With a PCF the PCF's default QoS applies and this is not used. Such a session gets no EPS bearer ID, so it does not move to EPS. An invalid entry, or two for one DNN, stops the start. |
+| `smf.emergency_dnns` | list of DNNs | `[sos]` | The APNs of emergency services, by which a PDN connection in EPS is known as an emergency one, see [Secondary authentication](#secondary-authentication-smfsecondary_authentication). |
 | `smf.sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (TS 33.501 §13.4.1, TS 29.510 §5.4.2, per code comments). Read by a separate generic YAML scan: true if *any* top-level section sets it, or if `NEXTGCORE_SBI_OAUTH2_REQUIRE=1/true/yes`. With no NRF URI configured the producer side fails closed (503). |
 | `smf.udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm-smfudm_restoration) | How fast the PDU sessions are registered again at the UDM after a data loss (#3567). An unknown key, or a value that cannot work, stops the start. |
 
@@ -385,7 +386,7 @@ With `smf.policy.pcc_sdf_enforcement: false` no rule is enforced, and none is re
 
 ## Charging
 
-The SMF charges PDU sessions offline at a CHF (Nchf_ConvergedCharging, TS 32.255, TS 32.291; #2737). Quotas (online charging) are not supported yet: a rule with `online: true` is reported like an offline one, and nothing stops its traffic. A warning says so, once for a PCF and DNN.
+The SMF charges PDU sessions at a CHF, offline and online (Nchf_ConvergedCharging, TS 32.255, TS 32.291; #2737). The traffic of a PCC rule with `online: true` needs a quota of the CHF, see [below](#online-charging).
 
 ```yaml
 smf:
@@ -400,6 +401,8 @@ smf:
     attempts: 4
     keep_sessions: 10000
     keep_hours: 24
+    without_quota: stop
+    quota_holding_seconds: 0
 ```
 
 | Key | Default | Meaning |
@@ -414,6 +417,8 @@ smf:
 | `attempts` | 4 | How often a request is sent without an answer before another CHF is tried and `failure_handling` applies. With 4 that is after about 7 s, and later if the CHF takes the connection and does not answer. |
 | `keep_sessions` | 10000 | How many PDU sessions that have ended are kept when no CHF took their last usage in `attempts` tries. |
 | `keep_hours` | 24 | How long such a session is kept. |
+| `without_quota` | `stop` | What happens to online traffic for which the CHF gives no quota without saying what follows: `stop` or `pass`. With `pass` it goes on and its usage is reported. |
+| `quota_holding_seconds` | 0 | A quota is given back after this time without traffic, unless the CHF says a time itself. 0 is never. |
 
 Triggers that the CHF gives in an answer replace the limits and the default triggers for that session. An unknown key, a `chf` that is not a URI, or 0 for `attempts`, `keep_sessions` or `keep_hours` stops the start.
 
@@ -436,6 +441,30 @@ Triggers that the CHF gives in an answer replace the limits and the default trig
 
 With the last two a UE can establish the session again while the CHF is still down; it is released again after the attempts.
 
+### Online charging
+
+The traffic of all PCC rules of a session with `online: true` and the same rating group shares one quota.
+
+1. The SMF asks for a quota when the session is established. The UPF drops the traffic until the CHF has given one, unless the PCF lets it start at once (`sdfHandl: true`).
+2. At the threshold of the CHF, when the quota is used up, and after its validity time, the SMF reports the usage and asks for more. Without a threshold the traffic stops for the time of that request, so let the CHF send one (`volumeQuotaThreshold`, `timeQuotaThreshold`).
+3. When the quota is used up the UPF drops the traffic until there is another one. The packet that uses it up still goes through.
+
+| The CHF | The traffic of the rating group |
+|---|---|
+| marks the quota as the last (`finalUnitAction: TERMINATE`) | stops when it is used up, until the CHF asks for a request (`REAUTHORIZATION`) and gives another quota |
+| says `REDIRECT` or `RESTRICT_ACCESS` as the final action | stops as with `TERMINATE`; these two are not supported, and a warning says so once for a DNN |
+| gives no units, or a result such as `QUOTA_LIMIT_REACHED` | `without_quota` |
+| says `QUOTA_MANAGEMENT_NOT_APPLICABLE` | goes on without a quota, and its usage is reported |
+| refuses the charging session with `CHARGING_NOT_APPLICABLE` | goes on and is not charged |
+| refuses it with another 4xx, or ends it (`ABORT_CHARGING`) | `without_quota` |
+| does not answer | stops when the quota is used up. After `attempts` tries `failure_handling` applies: with `continue` it goes on without a quota, and the usage is reported when a CHF is back |
+
+Traffic that is stopped by `without_quota` stays so until the CHF asks for a request (`REAUTHORIZATION`) and gives a quota, or the UE establishes the session again.
+
+Without a CHF (none configured, listed or named by the PCF) online traffic is carried and not charged, with a warning and `smf_pcc_rules_not_charged_total`.
+
+The UPF has to be of this release or later: an older one counts packets that it drops, and they would be charged.
+
 **The last usage** comes with the UPF's answer to the deletion of the session, whoever ends it. If no CHF takes it, it is kept and sent again, every 5 minutes at the longest. With a state file (`--state-file`) it is kept over a restart of the SMF, too; without one a restart loses it. If more than `keep_sessions` wait after `attempts` tries, the oldest one is lost, and each one is lost after `keep_hours`, with a warning. Sessions that have only just ended do not count, so a release of many sessions at once loses nothing while a CHF answers. After a restart each kept session is sent again before one of them is dropped. A kept session takes about 2.5 kB in the state file, which is written as a whole. `smf_charging_sessions_kept` says how many wait after `attempts` tries; for some seconds after a session has ended it does not count there. A UPF that is lost gives no last usage: the SMF waits 10 s, sends what it knows and logs a warning.
 
 A PDU session whose usage is lost counts in `smf_charging_sessions_lost_total`.
@@ -446,16 +475,17 @@ A PDU session whose usage is lost counts in `smf_charging_sessions_lost_total`.
 
 **At a restart of the SMF.** With a state file the charging of the sessions that go on is continued, and a request without an answer is sent again, as one that the CHF may have seen (`retransmissionIndicator`). Without one the SMF knows neither the PDU sessions nor their charging sessions: these stay open at the CHF until it closes them itself, and usage not reported yet is lost.
 
-**When the CHF refuses** a session (a 4xx such as `CHARGING_NOT_APPLICABLE`), the PDU session goes on without charging, with a warning. A 401, 408 or 429 is no refusal: the request is sent again. A redirect (307, 308) is followed to a CHF that the NRF lists; else the request is sent again later.
+**When the CHF refuses** a session (a 4xx such as `CHARGING_NOT_APPLICABLE`), the PDU session goes on without charging, with a warning. For its online traffic see [above](#online-charging). A 401, 408 or 429 is no refusal: the request is sent again. A redirect (307, 308) is followed to a CHF that the NRF lists; else the request is sent again later.
 
 | Metric | Counts |
 |---|---|
 | `smf_charging_sessions_kept` | PDU sessions that have ended and whose last usage no CHF took in `attempts` tries (a gauge). It stays above 0 while the CHF is down, and a normal release of many sessions does not raise it |
 | `smf_charging_requests_failed_total` | Charging Data Requests that the CHF did not answer or did not take |
+| `smf_charging_groups_stopped_total` | Answers of a CHF that gave the online traffic of a rating group no quota |
 | `smf_charging_sessions_lost_total` | PDU sessions of whose usage a part went to no CHF: none took it, the CHF refused the session, or the UPF did not give the last of it. Any increase is usage that is not billed |
 | `smf_pcc_rules_not_charged_total` | PCC rules, for each session, that the PCF has charged and whose usage goes to no CHF. The first one for a PCF and DNN is also a warning |
 
-Not supported: roaming and QoS flow based charging, the charging characteristics of the UDM, tariff time changes, event based metering, and sessions moved from EPS.
+Not supported: redirection and restricted access after the last quota, quotas in service specific units, roaming and QoS flow based charging, the charging characteristics of the UDM, tariff time changes, event based metering, and sessions moved from EPS.
 
 ## Restoration at the UDM (`smf.udm_restoration`)
 
@@ -690,6 +720,54 @@ smf:
 - A session that has moved from EPS had no such request. Its UE is told in the answer to the first modification that it asks for (TS 24.501 §6.3.2.2).
 - A changed list holds for the sessions established after the restart of the SMF, and for one that its UE takes over with a new request.
 - An unknown key or value, a missing `policy`, and two entries for the same DNN and slice stop the start with an error that names the entry.
+
+## Secondary authentication (`smf.secondary_authentication`)
+
+A data network can want to authenticate the UE itself, with a DN-AAA server, before the UE gets a PDU session (#2670, TS 23.501 §5.6.6, TS 23.502 §4.3.2.3). The SMF carries EAP between the UE and the server, over RADIUS (RFC 2865, RFC 3579). It does not look into the EAP method. Without this list no session is authenticated in this way.
+
+| Key | Meaning |
+|-----|---------|
+| `dnn` | The data network. |
+| `s_nssai` | As in `smf.session`; optional. The entry that names a session most closely is used. |
+| `when` | `always`; or `subscribed`: when the subscription of the UE has `secondaryAuth` true (TS 29.503). The subscription is read only with `SMF_UDM=1`. |
+| `servers` | The DN-AAA servers, each with `address` (an IP address), `port` (1812) and `secret_file`. The next one is asked when one does not answer. |
+| `timeout_ms` | How long the first wait for an answer is, 100 to 10000 (2000). Each next wait is twice as long, up to 16 s. |
+| `attempts` | How often one server gets a request, 1 to 5 (3). |
+
+```yaml
+smf:
+  secondary_authentication:
+    - dnn: enterprise
+      s_nssai: { sst: 1 }
+      when: always
+      servers:
+        - address: 10.0.0.5
+          secret_file: /etc/nextg/dn-aaa/secret
+```
+
+- **The secret** is in a file, such as a mounted Secret, and not in the YAML. The file is read at the start. A line end at its end is not a part of the secret.
+- **Protect the path to the server.** RADIUS encrypts nothing here and protects its packets with MD5 only. The SMF talks to the server directly and not through the UPF, so the server must be reachable from the SMF.
+- **The course.** The AMF gets an answer to its create at once, with the reference of the SM context and without a message for the UE. The UE gets the EAP requests in PDU SESSION AUTHENTICATION COMMAND messages, and at the end the accept or the reject. The PCF and the UPF are asked only after the server has accepted. The AMF must take a create answer without N1 and N2 information; the AMF of this release does.
+- **The identity** is the one in the SM PDU DN request container of the UE's request. If the UE sends none, it is asked for it. The server gets it as User-Name, with the DNN as Called-Station-Id and the MSISDN, if there is one, as Calling-Station-Id. Neither the identity nor an EAP message is logged.
+- **A refusal** has the 5GSM cause #29. It follows when the server rejects the UE, when no server answers, when the UE does not answer (T3590, 15 s, five times), when it all takes longer than 75 s or 50 rounds, and when the identity in the request is not a network access identifier. A session is never let through because the server is down.
+- **A subscription with `secondaryAuth` true and no entry here** is refused as well, for 5GS and EPS. The log has one warning for each such DNN.
+- **Not authenticated**: an emergency session (in 5GS by its request type), and a request for a session that exists.
+- **Emergency in EPS.** EPS knows an emergency connection by its APN alone: a Create Session Request does not say that it is one. An APN in `smf.emergency_dnns` is let through before the entries above and before any read of the subscription, so also when the UDM is down. The list is `[sos]` when it is absent, as `pcf.policy.emergency_dnns` of the PCF; keep the two the same. The APN is compared on its Network Identifier and in any case, so `sos.mnc001.mcc001.gprs` counts too (TS 23.003 §9.1). An empty list makes no APN an emergency one; anything but a list of DNNs stops the start. If the network uses another emergency APN and it is not in the list, its connections can be refused.
+- **EPS.** There is no such authentication for a PDN connection. One to a DNN whose PDU sessions would need it, on any slice, is refused with the GTPv2 cause "User authentication failed". This holds for an entry with `always`, and for a subscription with `secondaryAuth` true.
+- **When the subscription cannot be read** (with `SMF_UDM=1`), it is not known whether it has `secondaryAuth`:
+
+  | | An entry names the DNN | No entry names it |
+  |---|---|---|
+  | PDU session (5GS) | refused, 5GSM cause #38 | refused, 5GSM cause #38 |
+  | PDN connection (EPS) | refused, "User authentication failed" | **let through**, with a warning in the log for the DNN, at most one in ten minutes |
+
+  So give each data network that needs the authentication an entry, also with `when: subscribed`. Without `SMF_UDM=1` no subscription is read, and only `always` has an effect.
+- **What the server gets**: User-Name, NAS-Identifier (`nextgcore-smfd`), Called-Station-Id, Calling-Station-Id, EAP-Message, Message-Authenticator, and the State that it sent.
+- **Not supported**: the 3GPP attributes of TS 29.561, authorization data from the server (addresses, Session-AMBR, routes), a new authentication or a revocation while the session is up, accounting, RADIUS over TLS, and Diameter (#3682).
+- The setting holds for sessions established after the start of the SMF. A restart ends an authentication that runs; the UE asks again.
+- An unknown key or value, a missing one, a secret file that cannot be read or is empty, and two entries for the same DNN and slice stop the start with an error that names the entry.
+
+`smf_secondary_authentication_total{result}` counts how they end (see [Observability](../observability.md)).
 
 ## Parsed-but-inert YAML sections
 

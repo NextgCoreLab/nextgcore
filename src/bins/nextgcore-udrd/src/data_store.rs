@@ -25,6 +25,7 @@ use crate::notify_queue;
 use crate::state_writer::StateWriter;
 
 use nextgcore_core::state_log::{Opened, StateLog};
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use serde_json::Value;
 
@@ -1154,27 +1155,6 @@ pub fn merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
-/// Parse `http(s)://host[:port]/path` into (host, port, path).
-pub fn parse_notify_uri(uri: &str) -> Option<(String, u16, String)> {
-    let (default_port, rest) = if let Some(rest) = uri.strip_prefix("https://") {
-        (443u16, rest)
-    } else if let Some(rest) = uri.strip_prefix("http://") {
-        (80u16, rest)
-    } else {
-        return None;
-    };
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
-        None => (rest, "/".to_string()),
-    };
-    if let Some((host, port_str)) = host_port.rsplit_once(':') {
-        let port: u16 = port_str.parse().ok()?;
-        Some((host.to_string(), port, path))
-    } else {
-        Some((host_port.to_string(), default_port, path))
-    }
-}
-
 /// Path of a URI (strips scheme and authority when present).
 fn uri_path(uri: &str) -> &str {
     let rest = uri
@@ -1671,14 +1651,14 @@ pub async fn deliver_notification(
     payload: &Value,
 ) -> Result<u16, String> {
     let logged = || nextgcore_sbi::log_redact::redact_last_segment(notify_uri);
-    let (host, port, path) =
-        parse_notify_uri(notify_uri).ok_or_else(|| format!("invalid notify URI {}", logged()))?;
+    let to = CallbackUri::new(notify_uri)
+        .map_err(|why| format!("no notification to {}: {why}", logged()))?;
     let client = SbiClient::new(
-        nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+        to.client_config()
             .with_connect_timeout(Duration::from_secs(2))
             .with_request_timeout(Duration::from_secs(3)),
     );
-    let result = client.notify_json(callback, &path, payload).await;
+    let result = client.notify_json(callback, to.path(), payload).await;
     client.close().await;
     result
         .map(|resp| resp.status)
@@ -1919,23 +1899,6 @@ mod tests {
         let mut target = json!({"a": 1});
         merge_patch(&mut target, &json!([1, 2]));
         assert_eq!(target, json!([1, 2]));
-    }
-
-    #[test]
-    fn test_parse_notify_uri() {
-        assert_eq!(
-            parse_notify_uri("http://127.0.0.1:8080/cb/notify"),
-            Some(("127.0.0.1".to_string(), 8080, "/cb/notify".to_string()))
-        );
-        assert_eq!(
-            parse_notify_uri("https://nf.example.com/cb"),
-            Some(("nf.example.com".to_string(), 443, "/cb".to_string()))
-        );
-        assert_eq!(
-            parse_notify_uri("http://host:7777"),
-            Some(("host".to_string(), 7777, "/".to_string()))
-        );
-        assert_eq!(parse_notify_uri("ftp://host/x"), None);
     }
 
     #[test]

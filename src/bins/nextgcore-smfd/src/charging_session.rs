@@ -1,5 +1,6 @@
 //! The charging session of a PDU session at the CHF (#2737): Nchf_ConvergedCharging (TS 32.291)
-//! as TS 32.255 has it for the flow based charging of a PDU session, without quota.
+//! as TS 32.255 has it for the flow based charging of a PDU session. The quota of its online
+//! traffic is in [`crate::quota`].
 //!
 //! A session is charged when there may be a CHF at its establishment and a PCC rule is charged
 //! ([`begin`]). The UPF counts its traffic by charging key ([`crate::usage_mon`]). A task of the
@@ -14,7 +15,7 @@
 //! it was, with its number, before anything new (TS 32.290 §5.5). Until then what is used goes
 //! on being counted; [`CONTAINERS_KEPT`] bounds the containers, not the usage.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,6 +33,9 @@ use crate::chf::{self, Chf, NoChf};
 use crate::context::{log_ue, PolicyBinding};
 use crate::n4_build::SessionModificationParams;
 use crate::policy::{format_bitrate, pdu_session_type_name, PolicyDecision};
+use crate::quota::{
+    Answered, Gate, Group, Triggers, CHANGES_LIMIT, REAUTHORISATION, TIME_LIMIT, VOLUME_LIMIT,
+};
 use crate::usage_mon::{self, Usage, UsageReport};
 use crate::{lookup_policy_binding, lookup_upf_seid, smf_self};
 
@@ -55,11 +59,9 @@ const LONGEST_SLEEP: Duration = Duration::from_secs(300);
 /// Requests that the CHF did not take, and sessions of whose usage it did not get all.
 static REQUESTS_FAILED: AtomicU64 = AtomicU64::new(0);
 static SESSIONS_LOST: AtomicU64 = AtomicU64::new(0);
+/// Rating groups that a CHF gave no quota.
+static GROUPS_STOPPED: AtomicU64 = AtomicU64::new(0);
 
-const VOLUME_LIMIT: &str = "VOLUME_LIMIT";
-const TIME_LIMIT: &str = "TIME_LIMIT";
-const CHANGES_LIMIT: &str = "MAX_NUMBER_OF_CHANGES_IN_CHARGING_CONDITIONS";
-const REAUTHORISATION: &str = "FORCED_REAUTHORISATION";
 const FINAL: &str = "FINAL";
 const QOS_CHANGE: &str = "QOS_CHANGE";
 
@@ -158,6 +160,18 @@ pub struct ChargingSession {
     pub failure_handling: Option<FailureHandling>,
     #[serde(default)]
     pub failover: bool,
+    /// The rating groups with a quota, or with triggers of their own.
+    #[serde(default)]
+    pub groups: BTreeMap<u32, Group>,
+    /// The keys that the UPF counts for.
+    #[serde(default)]
+    pub keys: Vec<Key>,
+    /// No CHF answers, and traffic without a quota goes on until one does.
+    #[serde(default)]
+    pub opened: bool,
+    /// The CHF refused or ended it: online traffic gets no quota any more.
+    #[serde(default)]
+    pub refused: bool,
     /// It is from the state file: there was a CHF for it.
     #[serde(skip)]
     pub restored: bool,
@@ -230,6 +244,37 @@ pub struct Container {
     /// In seconds since 1970.
     at: i64,
     information: Map<String, Value>,
+    /// Used under the control of a quota.
+    #[serde(default)]
+    online: bool,
+}
+
+/// A trigger that was met.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Met {
+    name: String,
+    immediate: bool,
+    of: Of,
+}
+
+/// The rating groups that a trigger is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Of {
+    All,
+    /// Those without triggers of their own.
+    Others,
+    Group(u32),
+}
+
+impl Met {
+    /// An immediate one of the session.
+    fn all(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            immediate: true,
+            of: Of::All,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +292,9 @@ pub struct Request {
     at: i64,
     containers: Vec<Container>,
     triggers: Vec<String>,
+    /// The rating groups that a quota is asked for.
+    #[serde(default)]
+    asks: Vec<u32>,
     /// The CHF may have processed it.
     sent: bool,
 }
@@ -280,6 +328,15 @@ fn earlier<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
 }
 
 impl Open {
+    fn nothing(key: Key) -> Self {
+        Self {
+            key,
+            usage: Usage::default(),
+            first: None,
+            last: None,
+        }
+    }
+
     fn add(&mut self, other: &Open) {
         self.usage = self.usage.with(&other.usage, u64::saturating_add);
         self.first = earlier(self.first, other.first);
@@ -391,8 +448,68 @@ impl ChargingSession {
             ended_at: 0,
             failure_handling: None,
             failover: false,
+            groups: BTreeMap::new(),
+            keys: Vec::new(),
+            opened: false,
+            refused: false,
             restored: false,
         }
+    }
+
+    /// Hold a quota for each of the rating groups `online`; the value is whether their traffic
+    /// may start without one.
+    pub(crate) fn hold_quotas(&mut self, online: &BTreeMap<u32, bool>) {
+        if self.over && !self.refused {
+            return;
+        }
+        let now = now_ms();
+        for group in online.keys() {
+            self.groups.entry(*group).or_default();
+        }
+        for (id, group) in &mut self.groups {
+            let may_start = online.get(id).copied();
+            if group.has_quota() || may_start.is_some() {
+                group.hold(may_start, self.refused, now);
+                group.renew_if_changed(self.opened);
+            }
+        }
+    }
+
+    /// Whether the UPF needs a URR for rating group `group` itself.
+    pub(crate) fn has_gate(&self, group: u32) -> bool {
+        self.groups.get(&group).is_some_and(Group::has_gate)
+    }
+
+    /// What the URRs of the rating groups in use have to be.
+    pub(crate) fn gates(&self) -> impl Iterator<Item = (u32, Gate)> + '_ {
+        let in_use = |id: &u32| self.is_open() && self.keys.iter().any(|k| k.rating_group == *id);
+        let quotas = self.is_open() || self.refused;
+        let groups = self.groups.iter();
+        groups
+            .filter(move |(id, g)| g.has_quota() && quotas || g.has_gate() && in_use(id))
+            .map(|(id, g)| (*id, g.gate))
+    }
+
+    /// The UPF reported on the URR of rating group `group`, with the gate `at_upf`.
+    pub(crate) fn count_group(&mut self, group: u32, report: &UsageReport, at_upf: u32) {
+        if let Some(group) = self.groups.get_mut(&group) {
+            group.count(report, at_upf, now_ms());
+            group.renew_if_changed(self.opened);
+        }
+    }
+
+    /// Whether traffic without a quota goes on, since no CHF answers.
+    fn open(&mut self, opened: bool) {
+        self.opened = opened;
+        let groups = self.groups.values_mut();
+        groups.for_each(|g| g.renew_if_changed(opened));
+    }
+
+    /// There is no charging session any more: online traffic gets no quota.
+    fn refuse(&mut self) {
+        self.refused = true;
+        self.opened = false;
+        self.groups.values_mut().for_each(Group::deny);
     }
 
     /// Whether traffic is counted for it.
@@ -421,6 +538,19 @@ impl ChargingSession {
         }
     }
 
+    /// The CHF wants a report, and gives a quota again, for the rating groups `named`; for all
+    /// of them if it names none that there is.
+    fn reauthorise(&mut self, named: &[u32]) {
+        let in_use = |g: &&u32| self.keys.iter().any(|k| k.rating_group == **g);
+        let named: Vec<u32> = named.iter().filter(in_use).copied().collect();
+        if named.is_empty() {
+            return self.meet(REAUTHORISATION);
+        }
+        for group in named {
+            self.groups.entry(group).or_default().meet(REAUTHORISATION);
+        }
+    }
+
     pub fn volume_limit_reached(&mut self) {
         self.meet(VOLUME_LIMIT);
     }
@@ -444,29 +574,73 @@ impl ChargingSession {
         Some(self.reported + i64::from(self.time_limit?) * 1000)
     }
 
+    /// When a trigger is met without a change or a report.
+    fn next_at(&self) -> Option<i64> {
+        let groups = self.groups.values().filter_map(Group::next_at);
+        groups.chain(self.time_limit_at()).min()
+    }
+
     /// The triggers met by `now`, with the conditions `conditions`.
-    fn triggers(&self, conditions: &Conditions, now: i64) -> Vec<(String, bool)> {
-        let mut met: Vec<(String, bool)> = self.met.iter().map(|t| (t.clone(), true)).collect();
+    fn triggers(&self, conditions: &Conditions, now: i64) -> Vec<Met> {
+        let mut met: Vec<Met> = self.met.iter().map(|t| Met::all(t)).collect();
         if self.time_limit_at().is_some_and(|at| at <= now) {
-            met.push((TIME_LIMIT.into(), true));
+            met.push(Met::all(TIME_LIMIT));
+        }
+        for (id, group) in &self.groups {
+            met.extend(group.triggers(now).into_iter().map(|name| Met {
+                name,
+                immediate: true,
+                of: Of::Group(*id),
+            }));
         }
         for (trigger, default) in self.conditions.changed(conditions) {
-            if let Some(immediate) = self.category(trigger, default) {
-                met.push((trigger.into(), immediate));
+            let mut meet = |immediate: Option<bool>, of| {
+                if let Some(immediate) = immediate {
+                    let name = trigger.to_string();
+                    met.push(Met {
+                        name,
+                        immediate,
+                        of,
+                    });
+                }
+            };
+            meet(self.category(trigger, default), Of::Others);
+            for (id, group) in &self.groups {
+                if let Some(wanted) = &group.wanted {
+                    meet(wanted.get(trigger).copied(), Of::Group(*id));
+                }
             }
         }
         met
     }
 
+    /// Whether `met` is for rating group `group`.
+    fn is_for(&self, met: &Met, group: u32) -> bool {
+        match met.of {
+            Of::All => true,
+            Of::Others => (self.groups.get(&group)).is_none_or(|g| g.wanted.is_none()),
+            Of::Group(of) => of == group,
+        }
+    }
+
     /// The UPF counts for the keys `live` only: close the others. With the last flow of a rating
     /// group that is an immediate trigger (TS 32.255 Table 5.2.1.4.1), whatever the CHF wants.
     pub fn flows_ended(&mut self, live: &[Key]) {
-        let (going, ended) =
+        let (going, mut ended): (Vec<Open>, Vec<Open>) =
             (std::mem::take(&mut self.open).into_iter()).partition(|o| live.contains(&o.key));
         self.open = going;
+        // The CHF gets back a quota of which nothing was used, too.
+        for key in std::mem::replace(&mut self.keys, live.to_vec()) {
+            let gone = key.online && !live.contains(&key);
+            if gone && !ended.iter().any(|o| o.key == key) {
+                ended.push(Open::nothing(key));
+            }
+        }
         for open in ended {
             let group = open.key.rating_group;
-            let last = !live.iter().any(|k| k.rating_group == group);
+            // A quota goes back also when the group has offline traffic now.
+            let same = |k: &Key| k.rating_group == group && (k.online || !open.key.online);
+            let last = !live.iter().any(same);
             self.close_one(open, vec![(FINAL.into(), last)], now_ms());
         }
     }
@@ -493,8 +667,12 @@ impl ChargingSession {
             information.insert("qoSInformation".into(), qos.clone());
         }
         self.last_container += 1;
+        let group = self.groups.get(&open.key.rating_group);
+        // Without a group it was online until now.
+        let online = open.key.online && group.is_none_or(|g| !g.has_quota() || g.is_managed());
         self.closed.push(Container {
             number: self.last_container,
+            online,
             counted: open,
             triggers,
             at: now / 1000,
@@ -511,32 +689,69 @@ impl ChargingSession {
     /// Whether what is closed is to be sent now.
     fn is_due(&self) -> bool {
         let mut closed = self.closed.iter().flat_map(|c| &c.triggers);
-        !self.due.is_empty() || closed.any(|(_, immediate)| *immediate)
+        !self.due.is_empty()
+            || self.groups.values().any(Group::asks)
+            || closed.any(|(_, immediate)| *immediate)
     }
 
-    /// Close what was counted, for `triggers`. From now on `conditions` hold.
-    fn close(&mut self, triggers: &[(String, bool)], conditions: Conditions, now: i64) {
+    /// Close what was counted, for the triggers `met`. From now on `conditions` hold.
+    fn close(&mut self, met: &[Met], conditions: Conditions, now: i64) {
+        let of_group = |s: &Self, group: u32| -> Vec<(String, bool)> {
+            let met = met.iter().filter(|m| s.is_for(m, group));
+            met.map(|m| (m.name.clone(), m.immediate)).collect()
+        };
+        let mut told = BTreeSet::new();
         for open in std::mem::take(&mut self.open) {
-            self.close_one(open, triggers.to_vec(), now);
+            match of_group(self, open.key.rating_group) {
+                why if why.is_empty() => self.open.push(open),
+                why => {
+                    told.insert(open.key.rating_group);
+                    self.close_one(open, why, now);
+                }
+            }
+        }
+        // The CHF hears why, also when nothing was used.
+        let own: BTreeSet<u32> = (met.iter())
+            .filter_map(|m| match m.of {
+                Of::Group(group) if m.immediate => Some(group),
+                _ => None,
+            })
+            .collect();
+        for group in own.difference(&told) {
+            let mut keys = self.keys.iter().copied();
+            if let Some(key) = keys.find(|k| k.rating_group == *group) {
+                self.close_one(Open::nothing(key), of_group(self, *group), now);
+            }
+        }
+        let why: BTreeMap<u32, Vec<(String, bool)>> = (self.groups.keys())
+            .map(|id| (*id, of_group(self, *id)))
+            .collect();
+        for (id, group) in &mut self.groups {
+            if !why[id].is_empty() {
+                let names: Vec<String> = why[id].iter().map(|(t, _)| t.clone()).collect();
+                group.closed(&names, now);
+            }
         }
         let is_change = |t: &str| CONDITIONS.iter().any(|(_, trigger, _)| *trigger == t);
-        if triggers.iter().any(|(t, _)| is_change(t)) {
+        if met.iter().any(|m| is_change(&m.name)) {
             self.changes += 1;
         }
+        let triggers: Vec<&Met> = (met.iter())
+            .filter(|m| !matches!(m.of, Of::Group(_)))
+            .collect();
         let too_many = |limit| self.changes >= limit;
         let too_many = self.changes_limit.is_some_and(too_many);
         if too_many {
             self.report(CHANGES_LIMIT);
         }
-        if too_many || triggers.iter().any(|(_, immediate)| *immediate) {
+        if too_many || triggers.iter().any(|m| m.immediate) {
             // Also when the CHF does not answer: the next one is due after this time again.
             self.reported = now;
         }
-        for (trigger, _) in triggers.iter().filter(|(_, immediate)| *immediate) {
-            self.report(trigger);
+        for trigger in triggers.iter().filter(|m| m.immediate) {
+            self.report(&trigger.name);
         }
-        self.met
-            .retain(|t| !triggers.iter().any(|(met, _)| met == t));
+        self.met.retain(|t| !triggers.iter().any(|m| m.name == *t));
         self.conditions = conditions;
     }
 
@@ -555,6 +770,9 @@ impl ChargingSession {
             let kind = match &self.resource {
                 None => Kind::Initial,
                 Some(_) if self.all_closed => Kind::Termination,
+                // The UPF reported since the triggers were looked at. A request for a quota
+                // without them would not say what was used, nor why.
+                Some(_) if self.groups.values().any(Group::has_met) => return None,
                 Some(_) if self.is_due() => Kind::Update,
                 Some(_) => return None,
             };
@@ -565,12 +783,22 @@ impl ChargingSession {
                 at: now / 1000,
                 containers: Vec::new(),
                 triggers: Vec::new(),
+                asks: Vec::new(),
                 sent: false,
             };
             if kind != Kind::Initial {
                 request.containers = std::mem::take(&mut self.closed);
                 request.triggers = std::mem::take(&mut self.due);
                 self.changes = 0;
+            }
+            if kind != Kind::Termination {
+                let online = request.containers.iter().filter(|c| c.online);
+                let online: BTreeSet<u32> = online.map(|c| c.counted.key.rating_group).collect();
+                for (id, group) in &mut self.groups {
+                    if group.request(online.contains(id)) {
+                        request.asks.push(*id);
+                    }
+                }
             }
             self.unanswered = Some(request);
         }
@@ -605,9 +833,20 @@ impl ChargingSession {
             let group = groups.entry(container.counted.key.rating_group);
             group.or_default().push(container.value());
         }
+        for group in &request.asks {
+            groups.entry(*group).or_default();
+        }
         if !groups.is_empty() {
             let usage = groups.into_iter().map(|(group, containers)| {
-                json!({ "ratingGroup": group, "usedUnitContainer": containers })
+                let mut usage = json!({ "ratingGroup": group });
+                if !containers.is_empty() {
+                    usage["usedUnitContainer"] = containers.into();
+                }
+                if request.asks.contains(&group) {
+                    // The CHF says of what, and how much (TS 32.291 §6.1.6.2.1.9).
+                    usage["requestedUnit"] = json!({});
+                }
+                usage
             });
             body["multipleUnitUsage"] = usage.collect();
         }
@@ -621,26 +860,56 @@ impl ChargingSession {
             return false;
         };
         let before = self.volume_limit;
-        (self.time_limit, self.volume_limit, self.changes_limit) = (None, None, None);
-        let mut wanted = BTreeMap::new();
-        for t in triggers {
-            let number = |name: &str| t[name].as_u64().filter(|n| *n > 0);
-            let short = |name| number(name).map(|n| u32::try_from(n).unwrap_or(u32::MAX));
-            match t["triggerType"].as_str() {
-                Some(TIME_LIMIT) => self.time_limit = short("timeLimit"),
-                Some(VOLUME_LIMIT) => {
-                    self.volume_limit = number("volumeLimit64").or(number("volumeLimit"))
-                }
-                Some(CHANGES_LIMIT) => self.changes_limit = short("maxNumberOfccc"),
-                Some(other) => {
-                    let immediate = t["triggerCategory"] != "DEFERRED_REPORT";
-                    wanted.insert(other.to_string(), immediate);
-                }
-                None => {}
+        let of = Triggers::of(triggers);
+        self.time_limit = of.time_limit;
+        self.volume_limit = of.volume_limit;
+        self.changes_limit = of.changes_limit;
+        self.wanted = Some(of.wanted);
+        before != self.volume_limit
+    }
+
+    /// Take what the CHF says of the rating groups in its answer to a request that asked for a
+    /// quota for `asked`. Returns what it means for those with one.
+    fn take_groups(&mut self, answer: &Value, asked: &[u32]) -> Vec<(u32, Answered)> {
+        let now = now_ms();
+        let all = answer["multipleUnitInformation"].as_array();
+        let mut said: BTreeMap<u32, &Value> = BTreeMap::new();
+        for information in all.into_iter().flatten() {
+            let group = information["ratingGroup"].as_u64();
+            let Some(id) = group.and_then(|g| u32::try_from(g).ok()) else {
+                continue;
+            };
+            // Not a group for whatever the CHF names.
+            if self.keys.iter().any(|k| k.rating_group == id) || self.groups.contains_key(&id) {
+                said.insert(id, information);
+                let group = self.groups.entry(id).or_default();
+                group.take_triggers(information, now);
             }
         }
-        self.wanted = Some(wanted);
-        before != self.volume_limit
+        self.open(false);
+        let mut answered = Vec::new();
+        for (id, group) in &mut self.groups {
+            let information = said.get(id).copied();
+            if information.is_some() || asked.contains(id) {
+                answered.extend(group.take(information, now).map(|a| (*id, a)));
+            }
+        }
+        answered
+    }
+
+    /// A rating group whose quota holding time ends by `now`, as far as the SMF knows.
+    fn held_until(&self, now: i64) -> Option<u32> {
+        let ends = |g: &Group| g.holding_ends().is_some_and(|at| at <= now);
+        let mut groups = self.groups.iter();
+        groups.find(|(_, g)| ends(g)).map(|(id, _)| *id)
+    }
+
+    /// The UPF was asked for the traffic of `group`; `said` when it answered.
+    fn held(&mut self, group: u32, said: bool) {
+        if let Some(group) = self.groups.get_mut(&group) {
+            group.held(said, now_ms());
+            group.renew_if_changed(self.opened);
+        }
     }
 
     /// What an answer of the CHF, a good one or not, says about requests without an answer. It
@@ -663,19 +932,23 @@ impl Container {
             .triggers
             .iter()
             .map(|(t, immediate)| trigger(t, *immediate));
+        let indicator = match self.online {
+            true => "ONLINE_CHARGING",
+            false => "OFFLINE_CHARGING",
+        };
         let mut value = json!({
             "localSequenceNumber": self.number,
-            "quotaManagementIndicator": "OFFLINE_CHARGING",
+            "quotaManagementIndicator": indicator,
             "triggers": triggers.collect::<Vec<_>>(),
             "triggerTimestamp": time(self.at),
         });
         if let Some(service) = key.service_id {
             value["serviceId"] = service.into();
         }
-        if key.time {
+        if key.time || key.online {
             value["time"] = usage.time.min(u32::MAX.into()).into();
         }
-        if key.volume {
+        if key.volume || key.online {
             value["totalVolume"] = usage.total.into();
             value["uplinkVolume"] = usage.uplink.into();
             value["downlinkVolume"] = usage.downlink.into();
@@ -792,6 +1065,8 @@ pub(crate) fn begin(r: &str) {
             begun = Some((session.charging_id, log_ue(&b.supi)));
             b.usage.smf_seid = smf_seid;
             b.usage.charging = Some(Box::new(session));
+            // Before the Initial, which asks for them.
+            usage_mon::hold_quotas(&mut b.usage, &b.pcc_decisions, &b.pcc_sdf);
         }
     });
     if let Some((charging_id, ue)) = begun {
@@ -938,9 +1213,10 @@ fn change<T>(smf_seid: u64, f: impl FnOnce(&mut ChargingSession) -> T) -> Option
     out
 }
 
-/// The session and its binding, or whether the UPF gave its last report of an ended one.
+/// The session, its binding and whether the UPF lacks a gate; or whether the UPF gave its last
+/// report of an ended one.
 enum Now {
-    Going(Box<PolicyBinding>, Box<ChargingSession>),
+    Going(Box<PolicyBinding>, Box<ChargingSession>, bool),
     Ended(Box<ChargingSession>, bool),
 }
 
@@ -948,7 +1224,8 @@ fn look(r: &str, smf_seid: u64) -> Option<Now> {
     let going = lookup_policy_binding(r).filter(|b| b.usage.smf_seid == smf_seid);
     if let Some(mut binding) = going {
         if let Some(session) = binding.usage.charging.take() {
-            return Some(Now::Going(Box::new(binding), session));
+            let gates_wait = binding.usage.gates_wait(&session);
+            return Some(Now::Going(Box::new(binding), session, gates_wait));
         }
     }
     usage_mon::ended_charging(smf_seid, |session, complete| {
@@ -961,6 +1238,7 @@ async fn run(r: &str, smf_seid: u64, woken: &Arc<Notify>) {
     let mut sending = Sending::default();
     let mut end = None;
     let mut lost = false;
+    let mut gates = Gates::default();
     loop {
         let mut until = None;
         let is_replaced = |t: &Arc<Notify>| !Arc::ptr_eq(t, woken);
@@ -969,9 +1247,18 @@ async fn run(r: &str, smf_seid: u64, woken: &Arc<Notify>) {
         }
         match look(r, smf_seid) {
             None => return,
-            Some(Now::Going(binding, session)) => {
+            Some(Now::Going(binding, session, gates_wait)) => {
+                if let Some(at) = gates.bring(r, gates_wait).await {
+                    until = Some(at);
+                } else if gates_wait {
+                    continue;
+                }
                 if session.over {
-                    return;
+                    if !gates_wait {
+                        return;
+                    }
+                    wait(woken, until).await;
+                    continue;
                 }
                 let conditions = Conditions::of(&binding);
                 if session.is_open() {
@@ -983,7 +1270,12 @@ async fn run(r: &str, smf_seid: u64, woken: &Arc<Notify>) {
                         adopt(r, smf_seid).await;
                         continue;
                     }
-                    until = session.time_limit_at();
+                    let now = now_ms();
+                    if let Some(group) = session.held_until(now) {
+                        look_for_traffic(r, smf_seid, group).await;
+                        continue;
+                    }
+                    until = until.into_iter().chain(session.next_at()).min();
                 } else if !session.all_closed {
                     close(r, smf_seid).await;
                     continue;
@@ -1014,7 +1306,7 @@ async fn run(r: &str, smf_seid: u64, woken: &Arc<Notify>) {
                     }
                     change(smf_seid, |s| {
                         let conditions = s.conditions.clone();
-                        s.close(&[(FINAL.into(), true)], conditions, now_ms());
+                        s.close(&[Met::all(FINAL)], conditions, now_ms());
                         s.all_closed = true;
                     });
                     continue;
@@ -1045,6 +1337,75 @@ async fn run(r: &str, smf_seid: u64, woken: &Arc<Notify>) {
         }
         wait(woken, until).await;
     }
+}
+
+/// The gates that the UPF does not have yet.
+#[derive(Default)]
+struct Gates {
+    failed: u32,
+    not_before: i64,
+}
+
+impl Gates {
+    /// Give them to the UPF, if any `wait`. When it did not take them, the time to try again.
+    async fn bring(&mut self, r: &str, wait: bool) -> Option<i64> {
+        if !wait {
+            self.failed = 0;
+            return None;
+        }
+        if self.not_before <= now_ms() {
+            usage_mon::apply_locked(r).await;
+            let waits = lookup_policy_binding(r).is_some_and(|b| {
+                let session = b.usage.charging.as_deref();
+                session.is_some_and(|s| b.usage.gates_wait(s))
+            });
+            if !waits {
+                self.failed = 0;
+                return None;
+            }
+            self.failed += 1;
+            self.not_before = now_ms() + millis(doubled(self.failed).min(LONGEST_WAIT));
+        }
+        Some(self.not_before)
+    }
+}
+
+/// The wait after `failed` tries.
+fn doubled(failed: u32) -> Duration {
+    FIRST_WAIT * 2u32.pow(failed.saturating_sub(1).min(10))
+}
+
+/// Ask the UPF whether there was traffic of rating group `group` in its quota holding time.
+async fn look_for_traffic(r: &str, smf_seid: u64, group: u32) {
+    let _applying = crate::SmContextLock::acquire(crate::policy_apply_locks(), r).await;
+    let Some(binding) = lookup_policy_binding(r) else {
+        return;
+    };
+    let urr = binding.usage.group_urr(group);
+    let said = match (urr, lookup_upf_seid(r)) {
+        (Some(urr), Some(upf_seid)) => query(r, smf_seid, upf_seid, vec![urr]).await,
+        _ => false,
+    };
+    change(smf_seid, |s| s.held(group, said));
+}
+
+/// Ask the UPF for the counts of `urrs`; whether it answered.
+async fn query(r: &str, smf_seid: u64, upf_seid: u64, urrs: Vec<u32>) -> bool {
+    let query = SessionModificationParams {
+        query_urr_ids: urrs,
+        ..Default::default()
+    };
+    match crate::pfcp_modify_with(smf_seid, upf_seid, &query).await {
+        Ok(answer) => usage_mon::count_answer(smf_seid, &answer),
+        Err(e) => {
+            log::warn!(
+                "ref={r}: the UPF does not say what it counted for charging; that goes with \
+                 the next report: {e}"
+            );
+            return false;
+        }
+    }
+    true
 }
 
 fn millis(d: Duration) -> i64 {
@@ -1082,17 +1443,7 @@ async fn close(r: &str, smf_seid: u64) {
     };
     let urrs = binding.usage.charging_urrs();
     if let Some(upf_seid) = lookup_upf_seid(r).filter(|_| !urrs.is_empty()) {
-        let query = SessionModificationParams {
-            query_urr_ids: urrs,
-            ..Default::default()
-        };
-        match crate::pfcp_modify_with(smf_seid, upf_seid, &query).await {
-            Ok(answer) => usage_mon::count_answer(smf_seid, &answer),
-            Err(e) => log::warn!(
-                "ref={r}: the UPF does not say what it counted for charging; that goes with \
-                 the next report: {e}"
-            ),
-        }
+        query(r, smf_seid, upf_seid, urrs).await;
     }
     let Some(binding) = lookup_policy_binding(r) else {
         return;
@@ -1103,7 +1454,7 @@ async fn close(r: &str, smf_seid: u64) {
             let conditions = Conditions::of(&binding);
             let now = now_ms();
             let triggers = match s.aborted {
-                true => vec![(FINAL.into(), true)],
+                true => vec![Met::all(FINAL)],
                 false => s.triggers(&conditions, now),
             };
             s.close(&triggers, conditions, now);
@@ -1131,6 +1482,8 @@ struct Sending {
     open_at: Option<Chf>,
     /// How often the CHF did not know the session since it took usage of it.
     unknown: u32,
+    /// How often a request waited since the NRF had not answered.
+    not_known: u32,
 }
 
 /// What came of a request.
@@ -1139,8 +1492,8 @@ enum Outcome {
     Taken(Value, Option<String>),
     /// The CHF does not know the charging session.
     Unknown,
-    /// It will not take it.
-    Refused(String),
+    /// It will not take it; whether the service needs no charging.
+    Refused(String, bool),
     /// Send it again.
     Failed(String, bool),
     /// There is no CHF now to send it to; whether that is known.
@@ -1159,11 +1512,14 @@ impl Outcome {
         let status = response.status;
         if response.is_success() {
             return match (kind, &created) {
-                (Kind::Initial, None) => Self::Refused("it names no resource (Location)".into()),
+                (Kind::Initial, None) => {
+                    Self::Refused("it names no resource (Location)".into(), false)
+                }
                 _ => Self::Taken(json_of(&response), created),
             };
         }
         let cause = json_of(&response)["cause"].as_str().map(str::to_string);
+        let free = cause.as_deref() == Some("CHARGING_NOT_APPLICABLE");
         let why = format!("status {status} {}", cause.unwrap_or_default());
         match status {
             404 if kind != Kind::Initial => Self::Unknown,
@@ -1171,7 +1527,7 @@ impl Outcome {
             // The client follows a redirect to a CHF that it knows; another one it does not
             // trust. A token that is not taken is no fault of the session either.
             307 | 308 | 401 => Self::Failed(why, false),
-            _ => Self::Refused(why),
+            _ => Self::Refused(why, free),
         }
     }
 }
@@ -1244,6 +1600,12 @@ impl Sending {
             }
         };
         let failed = matches!(&outcome, Outcome::Failed(..) | Outcome::Waits(_, true));
+        if matches!(&outcome, Outcome::Waits(_, false)) {
+            self.not_known += 1;
+            if self.not_known == charging::settings().attempts {
+                go_on_without(smf_seid);
+            }
+        }
         self.outcome(r, smf_seid, (id, &request), outcome).await;
         if self.ended && self.attempts >= charging::settings().attempts {
             usage_mon::waits_for_chf(smf_seid);
@@ -1280,7 +1642,9 @@ impl Sending {
             // From the first one again.
             self.tried.clear();
         }
-        if handling != FailureHandling::Continue && !session.ended {
+        if handling == FailureHandling::Continue {
+            go_on_without(smf_seid);
+        } else if !session.ended {
             if let Some(binding) = lookup_policy_binding(r) {
                 let why = format!("no CHF answers (Charging ID {id}, {handling:?})");
                 let cause = crate::policy::gsm_cause::NETWORK_FAILURE;
@@ -1304,20 +1668,36 @@ impl Sending {
                     ended: self.ended,
                     ..Default::default()
                 };
-                let limits_changed = change(smf_seid, |s| {
+                let changed = change(smf_seid, |s| {
                     s.unanswered = None;
                     if created.is_some() {
                         s.resource = created;
                     }
                     s.over |= kind == Kind::Termination;
-                    s.take_triggers(&answer)
+                    if s.over && s.aborted {
+                        s.refuse();
+                    }
+                    let limits_changed = s.take_triggers(&answer);
+                    let gates: Vec<(u32, Gate)> = s.gates().collect();
+                    let answered = s.take_groups(&answer, &request.asks);
+                    (limits_changed || !s.gates().eq(gates), answered)
                 });
+                let (changed, answered) = changed.unwrap_or_default();
                 log::info!(
                     "Charging ID {id}: {kind:?} {} taken by the CHF, {} container(s)",
                     request.number,
                     request.containers.len()
                 );
-                if limits_changed == Some(true) || kind == Kind::Termination {
+                for (group, answered) in answered {
+                    if let Answered::Stopped(why, action) = answered {
+                        GROUPS_STOPPED.fetch_add(1, Relaxed);
+                        log::info!("Charging ID {id}: rating group {group} gets no quota: {why}");
+                        if let (Some(action), Some(b)) = (action, lookup_policy_binding(r)) {
+                            charging::action_not_done(&action, &b.dnn);
+                        }
+                    }
+                }
+                if changed || kind == Kind::Termination {
                     usage_mon::apply_locked(r).await;
                 }
             }
@@ -1346,6 +1726,9 @@ impl Sending {
                         for trigger in request.triggers {
                             s.report(&trigger);
                         }
+                        for group in &request.asks {
+                            s.groups.entry(*group).or_default().ask();
+                        }
                     }
                 });
             }
@@ -1371,15 +1754,19 @@ impl Sending {
             }
             Outcome::Unknown => {
                 let why = "it opens the session and then does not know it".to_string();
-                Box::pin(self.outcome(r, smf_seid, (id, request), Outcome::Refused(why))).await;
+                let refused = Outcome::Refused(why, false);
+                Box::pin(self.outcome(r, smf_seid, (id, request), refused)).await;
             }
-            Outcome::Refused(why) => {
+            Outcome::Refused(why, free) => {
                 REQUESTS_FAILED.fetch_add(1, Relaxed);
                 SESSIONS_LOST.fetch_add(1, Relaxed);
+                if !free {
+                    change(smf_seid, ChargingSession::refuse);
+                }
                 self.stop(r, smf_seid).await;
                 log::warn!(
                     "Charging ID {id}: the CHF refused {kind:?} {}: {why}. The PDU session goes \
-                     on and is not charged any more",
+                     on and is not charged any more; traffic that needs a quota has none",
                     request.number
                 );
             }
@@ -1412,13 +1799,30 @@ impl Sending {
 
     /// The next request waits longer than the one before.
     fn later(&mut self) -> Duration {
-        let doubled = FIRST_WAIT * 2u32.pow(self.attempts.saturating_sub(1).min(10));
-        let wait = doubled.min(match self.ended {
+        let wait = doubled(self.attempts).min(match self.ended {
             true => LONGEST_WAIT_ENDED,
             false => LONGEST_WAIT,
         });
         self.not_before = Some(now_ms() + millis(wait));
         wait
+    }
+}
+
+/// No CHF answers, and that ends nothing: traffic that waits for a quota goes on (TS 32.291
+/// Table 6.1.6.3.11-1, `CONTINUE`).
+fn go_on_without(smf_seid: u64) {
+    let go_on = |s: &mut ChargingSession| {
+        let handling = s.failure_handling;
+        let handling = handling.unwrap_or(charging::settings().failure_handling);
+        let waits = !s.opened && s.groups.values().any(Group::has_quota);
+        if handling != FailureHandling::Continue || !waits {
+            return None;
+        }
+        s.open(true);
+        Some(s.charging_id)
+    };
+    if let Some(id) = change(smf_seid, go_on).flatten() {
+        log::warn!("Charging ID {id}: no CHF answers, traffic without a quota goes on");
     }
 }
 
@@ -1451,11 +1855,23 @@ pub(crate) fn handle_notify(r: &str, request: &SbiRequest) -> SbiResponse {
         }
         // Another type is of a later release: the CHF gets a report, too.
         _ => {
-            change(smf_seid, |s| s.meet(REAUTHORISATION));
+            let details = body.as_ref().map(|b| &b["reauthorizationDetails"]);
+            let details = details.and_then(Value::as_array).into_iter().flatten();
+            let named: Vec<u32> = details
+                .filter_map(|d| u32::try_from(d["ratingGroup"].as_u64()?).ok())
+                .collect();
+            change(smf_seid, |s| s.reauthorise(&named));
         }
     }
     wake(smf_seid);
     SbiResponse::with_status(204)
+}
+
+/// Whether the charging session of `b` has looked at its conditions as they are now.
+#[cfg(test)]
+pub(crate) fn knows_conditions_for_test(b: &PolicyBinding) -> bool {
+    let session = b.usage.charging.as_ref().expect("charged");
+    session.conditions == Conditions::of(b)
 }
 
 #[cfg(test)]
@@ -1489,6 +1905,12 @@ pub(crate) fn render(out: &mut String) {
         "smf_charging_sessions_lost_total",
         "PDU sessions of whose usage a part went to no CHF: none took it, or the UPF did not give the last of it",
         &SESSIONS_LOST,
+    );
+    write(
+        out,
+        "smf_charging_groups_stopped_total",
+        "Answers of a CHF that gave the online traffic of a rating group no quota",
+        &GROUPS_STOPPED,
     );
     nextgcore_metrics::nf::write_metric(
         out,
@@ -1525,12 +1947,13 @@ mod tests {
             service_id: None,
             time: false,
             volume: true,
+            online: false,
         };
         for n in 0..3 * CONTAINERS_KEPT as i64 {
             session.count(key(1), &report(4, 1000 + n));
             session.count(key(2), &report(3, 1000 + n));
             session.count(key(1), &report(6, 1000 + n));
-            session.close(&[(TIME_LIMIT.into(), true)], Conditions::default(), n);
+            session.close(&[Met::all(TIME_LIMIT)], Conditions::default(), n);
         }
         assert_eq!(session.closed.len(), CONTAINERS_KEPT);
         let of = |group| {
@@ -1554,7 +1977,10 @@ mod tests {
         (session.time_limit, session.changes_limit) = (Some(1800), Some(3));
         session.reported = 0;
         let mut close = |trigger: &str, immediate, at| {
-            let triggers = [(trigger.to_string(), immediate)];
+            let triggers = [Met {
+                immediate,
+                ..Met::all(trigger)
+            }];
             session.close(&triggers, Conditions::default(), at);
             session.time_limit_at().unwrap() - 1_800_000
         };
@@ -1562,8 +1988,44 @@ mod tests {
         assert_eq!(close("PLMN_CHANGE", true, 20), 20);
         assert_eq!(close("USER_LOCATION_CHANGE", false, 30), 30, "the third");
         session.changes = 0;
-        session.close(&[(TIME_LIMIT.into(), true)], Conditions::default(), 40);
+        session.close(&[Met::all(TIME_LIMIT)], Conditions::default(), 40);
         assert_eq!(session.reported, 40, "also while no CHF answers");
+    }
+
+    /// The UPF reports a quota as used up after the triggers were looked at: the request that
+    /// asks for more waits until the usage is closed for it.
+    #[test]
+    fn a_request_for_a_quota_has_its_usage_2737() {
+        let mut session = ChargingSession::new(&PolicyBinding::snapshot_default());
+        let key = Key {
+            rating_group: 10,
+            service_id: None,
+            time: false,
+            volume: true,
+            online: true,
+        };
+        session.flows_ended(&[key]);
+        session.hold_quotas(&BTreeMap::from([(10, false)]));
+        let initial = session.next_request(0).expect("the Initial");
+        assert_eq!((initial.kind, &initial.asks), (Kind::Initial, &vec![10]));
+        (session.unanswered, session.resource) = (None, Some("http://chf/1".into()));
+        let granted = json!({ "multipleUnitInformation": [
+            { "ratingGroup": 10, "grantedUnit": { "totalVolume": 100 } }]});
+        session.take_groups(&granted, &[10]);
+        let gate = session.gates().next().unwrap().1.number;
+        session.count(key, &report(100, 1000));
+        session.count_group(10, &report(100, 1000), gate);
+        assert!(session.next_request(0).is_none());
+        let conditions = session.conditions.clone();
+        let met = session.triggers(&conditions, 0);
+        session.close(&met, conditions, 0);
+        let update = session.next_request(0).expect("the Update");
+        assert_eq!((update.kind, &update.asks), (Kind::Update, &vec![10]));
+        let [container] = &update.containers[..] else {
+            panic!("one container")
+        };
+        assert_eq!(container.counted.usage.total, 100);
+        assert_eq!(container.triggers, [("QUOTA_EXHAUSTED".into(), true)]);
     }
 
     /// What the CHF says about requests without an answer holds until it says something else.
@@ -1626,6 +2088,7 @@ mod tests {
             service_id: Some(service),
             time: false,
             volume: true,
+            online: false,
         };
         let (a, b, c) = (key(1, 1), key(1, 2), key(2, 1));
         for key in [a, b, c] {

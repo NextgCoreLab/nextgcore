@@ -20,10 +20,11 @@
 //!   the last one; the rest are at DEBUG.
 //!
 //! The target was authorised at Subscribe (`notification_hosts`, plan §7.11),
-//! so senfd only ever sends to an allow-listed host and port. The connection
-//! follows the SBI profile (h2c or TLS), not the URI's scheme, as smfd's
-//! `post_notification` does.
+//! so senfd only ever sends to an allow-listed host and port. The scheme
+//! of the target decides how it is dialled: `https` with TLS, `http` in clear, which
+//! the production profile does not allow ([`CallbackUri`]).
 
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::constants::content_type::APPLICATION_JSON;
 use serde_json::Value;
@@ -249,33 +250,16 @@ impl Notifier {
     }
 }
 
-/// The path of a notification URI, `/` when it names only an authority (a
-/// bare `http://host:port` is legal; an empty request path is not).
-pub fn uri_path(uri: &str) -> String {
-    let rest = uri
-        .strip_prefix("https://")
-        .or_else(|| uri.strip_prefix("http://"))
-        .unwrap_or(uri);
-    match rest.find(['/', '?']) {
-        Some(at) if rest[at..].starts_with('/') => rest[at..].to_string(),
-        Some(at) => format!("/{}", &rest[at..]),
-        None => "/".to_string(),
-    }
-}
-
-/// The SBI transport: `POST` the body to the URI's host and port (443 or 80
-/// when absent, by the URI's scheme) under the SBI profile.
+/// The SBI transport: `POST` the body to the URI, whose scheme decides on TLS.
 pub fn sbi_transport() -> Transport {
     Arc::new(|uri: String, body: Value| -> SendFuture {
         Box::pin(async move {
-            let (host, port) = crate::subscription::notification_authority(&uri)
-                .ok_or_else(|| "the notification URI is unusable".to_string())?;
-            let port = port.unwrap_or(if uri.starts_with("https://") { 443 } else { 80 });
+            let to = CallbackUri::new(&uri).map_err(|why| why.to_string())?;
             let request = nextgcore_sbi::callback::Callback::NSENF_SENSING
-                .request(uri_path(&uri))
+                .request(to.path())
                 .with_body(body.to_string(), APPLICATION_JSON);
             let client = SbiClient::new(
-                nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+                to.client_config()
                     .with_connect_timeout(TIMEOUT)
                     .with_request_timeout(TIMEOUT),
             );
@@ -450,13 +434,5 @@ pub(crate) mod tests {
         assert_eq!(w.due(t0 + WARN_INTERVAL - Duration::from_millis(1)), None);
         assert_eq!(w.due(t0 + WARN_INTERVAL), Some(101));
         assert_eq!(w.due(t0 + WARN_INTERVAL), None);
-    }
-
-    #[test]
-    fn the_request_path_comes_from_the_uri() {
-        assert_eq!(uri_path("http://af.local:8080/cb/notify"), "/cb/notify");
-        assert_eq!(uri_path("https://af.local"), "/");
-        assert_eq!(uri_path("http://[::1]:80/n?x=1"), "/n?x=1");
-        assert_eq!(uri_path("http://af.local?x=1"), "/?x=1");
     }
 }

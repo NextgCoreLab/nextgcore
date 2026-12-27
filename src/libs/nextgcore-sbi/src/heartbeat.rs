@@ -962,6 +962,8 @@ pub const DEREGISTER_TIMEOUT: Duration = Duration::from_secs(5);
 /// The single client for this operation. Before #235 there were two hand-rolled
 /// copies (`udmd`'s `udm_nrf_deregister` and the inline DELETE in `udmd`'s NES
 /// driver) and sixteen NFs with none at all.
+///
+/// It goes with [`SHUTDOWN_PRIORITY`](crate::message_priority::SHUTDOWN_PRIORITY) (#3415).
 pub async fn deregister_nf(nf_instance_id: &str) -> Result<(), String> {
     let ctx = crate::context::global_context();
     let nrf_uri = ctx
@@ -973,7 +975,11 @@ pub async fn deregister_nf(nf_instance_id: &str) -> Result<(), String> {
     // #1334: deleting this process's own profile ends its registration.
     let own = registered_nf_instance_id().as_deref() == Some(nf_instance_id);
 
-    let result = match client.send_request(SbiRequest::delete(&path)).await {
+    let delete = crate::message_priority::with_priority(
+        Some(crate::message_priority::SHUTDOWN_PRIORITY),
+        client.send_request(SbiRequest::delete(&path)),
+    );
+    let result = match delete.await {
         // TS 29.510 §5.2.2.2.3 specifies 204; 200 is accepted too rather than
         // reported as a failure, since either means the profile is gone.
         Ok(resp) if resp.status == 204 || resp.status == 200 => Ok(()),

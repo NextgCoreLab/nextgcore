@@ -986,6 +986,44 @@ async fn a_ue_that_is_back_during_the_purge_is_registered_3567() {
     rig.udm.stop().await.expect("stop");
 }
 
+/// The UE left while it was restored, and the UDM does not take the purge at first: it gets
+/// it again. A UE that is back by then is registered and not purged (#3415).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_purge_of_a_ue_that_left_goes_again_3415() {
+    for comes_back in [false, true] {
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let rig = rig(move |store, what| {
+            if what.starts_with("PATCH ") {
+                let first = first.swap(false, std::sync::atomic::Ordering::Relaxed);
+                if first && comes_back {
+                    let mut back = ue(1);
+                    back.amf_ue.uecm_dereg_token = Some("reg-2".to_string());
+                    back.sdm_subscription_id = Some("own".to_string());
+                    store.insert(1, back);
+                }
+                return first.then(|| SbiResponse::with_status(503));
+            }
+            let there = store.get(1);
+            if there.is_some_and(|s| s.amf_ue.uecm_dereg_token.as_deref() == Some("reg-1")) {
+                store.remove(1);
+            }
+            None
+        })
+        .await;
+        rig.add(ue(1));
+        rig.notify(json!({})).await;
+        let sent = rig.sent();
+        let purges = sent.iter().filter(|s| s.starts_with("PATCH ")).count();
+        let (wanted, others) = match comes_back {
+            false => (2, vec![put(1, "reg-1", SINCE)]),
+            true => (1, vec![put(1, "reg-1", SINCE), put(1, "reg-2", SINCE)]),
+        };
+        assert_eq!(purges, wanted, "{sent:?}");
+        assert_eq!(sent[purges..], others, "back: {comes_back}");
+        rig.udm.stop().await.expect("stop");
+    }
+}
+
 /// The same for a UE whose turn comes while its record is out of the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ue_whose_record_is_out_at_its_turn_is_restored_3567() {

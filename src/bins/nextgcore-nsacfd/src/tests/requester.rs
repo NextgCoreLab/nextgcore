@@ -174,6 +174,7 @@ fn the_smf_of_a_session_survives_a_restart_3441() {
 /// and a subscription per access type and with a state file.
 #[test]
 fn an_admission_does_not_depend_on_the_number_of_members_3006() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let file = std::env::temp_dir().join(format!("nsacf-3006-{}.json", uuid::Uuid::new_v4()));
     let (ctx, slice, _) = context(1_000_000);
     let limits = AccessLimits {

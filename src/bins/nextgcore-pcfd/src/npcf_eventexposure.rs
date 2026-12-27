@@ -26,6 +26,7 @@
 //! refused: without it the consumer would get reports it did not ask for.
 
 use crate::context::{pcf_self, EventSubject, PcEventSubscription, PcfSess, PcfUeAm, SNssai};
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::owner_binding;
 use nextgcore_sbi::server::{send_bad_request, send_method_not_allowed_with_allow, send_not_found};
@@ -52,7 +53,7 @@ const EVENTS_WITH_A_VALUE: [&str; 2] = ["AC_TY_CH", "PLMN_CH"];
 const FEATURE_ERIR: u64 = 1 << 8;
 
 /// A `PcEventExposureSubsc` that this PCF serves.
-struct ParsedSubsc {
+pub(crate) struct ParsedSubsc {
     /// Without ids and owner.
     sub: PcEventSubscription,
     /// `immRep`.
@@ -195,7 +196,7 @@ fn read_options(doc: &serde_json::Value, sub: &mut PcEventSubscription) -> Resul
 
 /// Validate a `PcEventExposureSubsc` body: the three required members, `minItems: 1` on
 /// `eventSubs`, the serviceability rule, and the filters and options (`read_options`).
-fn parse_subsc(body: &str) -> Result<ParsedSubsc, Refusal> {
+pub(crate) fn parse_subsc(body: &str) -> Result<ParsedSubsc, Refusal> {
     let mut doc: serde_json::Value = serde_json::from_str(body).map_err(|e| {
         Box::new(send_bad_request(
             &format!("Invalid JSON: {e}"),
@@ -219,9 +220,9 @@ fn parse_subsc(body: &str) -> Result<ParsedSubsc, Refusal> {
     // accepting it would create a subscription guaranteed to fail silently at
     // every notification. Refused at ingress instead, where the consumer can see
     // it, rather than logged per-event forever after.
-    if !(notif_uri.starts_with("http://") || notif_uri.starts_with("https://")) {
+    if let Err(why) = CallbackUri::new(&notif_uri) {
         return Err(Box::new(send_bad_request(
-            &format!("notifUri must be an absolute http(s) URI, got {notif_uri}"),
+            &format!("notifUri is {}", why.reason()),
             Some("MANDATORY_IE_INCORRECT"),
         )));
     }

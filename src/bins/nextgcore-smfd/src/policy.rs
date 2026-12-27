@@ -21,7 +21,7 @@
 
 use crate::session_address::SessionAddress;
 use crate::sm_policy_association::{RequestInfo, SmPolicyAssociation};
-use crate::{always_on, gsm_ies};
+use crate::{always_on, gsm_ies, secondary_auth};
 use nextgcore_sbi::client::SbiClient;
 use std::time::Duration;
 
@@ -78,6 +78,10 @@ pub mod gsm_cause {
     pub const PDU_SESSION_DOES_NOT_EXIST: u8 = 54;
     /// #81 Invalid PTI value (TS 24.501 §9.11.4.2, §7.3.1 b)).
     pub const INVALID_PTI_VALUE: u8 = 81;
+    /// #96 (TS 24.501 §9.11.4.2, §7.5.1).
+    pub const INVALID_MANDATORY_INFORMATION: u8 = 96;
+    /// #98 (TS 24.501 §9.11.4.2, §7.4).
+    pub const MESSAGE_TYPE_NOT_COMPATIBLE_WITH_STATE: u8 = 98;
     /// #97 Message type non-existent or not implemented (TS 24.501 §9.11.4.2, §7.4).
     pub const MESSAGE_TYPE_NON_EXISTENT_OR_NOT_IMPLEMENTED: u8 = 97;
 }
@@ -2386,6 +2390,7 @@ pub fn build_establishment_accept(
         None,
         Default::default(),
         None,
+        None,
     )
 }
 
@@ -2423,6 +2428,8 @@ pub fn build_establishment_accept_with(
     own: crate::qos_flow::AuthorizedQos,
     // #2664.
     always_on: Option<always_on::Indication>,
+    // #2670: what the DN-AAA server sent for the UE.
+    eap_success: Option<secondary_auth::EapResult>,
 ) -> Vec<u8> {
     use crate::gsm_build::{
         encode_qos_flow_descriptions, encode_qos_rules, pf_component_type, pf_direction,
@@ -2544,6 +2551,7 @@ pub fn build_establishment_accept_with(
     if let Some(mapped) = mapped {
         push_mapped_eps_bearer_contexts(&mut msg, &mapped);
     }
+    msg.extend(eap_success.into_iter().flat_map(secondary_auth::eap_ie));
 
     // Authorized QoS flow descriptions (IEI 0x79, TLV-E), TS 24.501 §6.4.1.3: of the default
     // flow when its QFI is not its 5QI, or it is a GBR one, whose bit rates the UE needs, or
