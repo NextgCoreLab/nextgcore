@@ -84,7 +84,7 @@ pub(crate) fn handle_dereg_notification(sm_context_ref: &str, request: &SbiReque
         // The other reasons are an AMF's, and later releases may add some.
         _ => {
             log::warn!("ref={sm_context_ref}: the UDM ended the registration: {reason:?}");
-            Release::Requested
+            Release::ByNetwork
         }
     };
     log::warn!(

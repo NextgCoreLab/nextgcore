@@ -327,6 +327,20 @@ fn qos_of(decisions: &policy::PccDecisions, id: &str) -> Vec<serde_json::Value> 
         .collect()
 }
 
+/// Change what is not stored of the policy binding of an SM context.
+pub(crate) fn update_in_memory(
+    sm_context_ref: &str,
+    change: impl FnOnce(&mut context::PolicyBinding),
+) {
+    let ctx = smf_self();
+    let Ok(ctx) = ctx.read() else {
+        return;
+    };
+    if let Ok(mut bindings) = ctx.policy_bindings.write() {
+        bindings.get_mut(sm_context_ref).map(change);
+    };
+}
+
 /// Change the policy binding of an SM context and store it: the changed one, or `None` if
 /// there is none.
 pub(crate) fn update_binding(
