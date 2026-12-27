@@ -135,13 +135,16 @@ fn an_eec_acts_for_the_ue_of_its_token_3186() {
     assert_eq!(change("DELETE", Value::Null), 204);
 
     let discovery = "/eees-easdiscovery/v1/eas-profiles/request-discovery";
-    let discover = |requestor: &str, ue: &str| {
+    let discover = |requestor: Value, ue: &str| {
         let body = json!({"requestorId": requestor, "ueId": ue});
         send(request("POST", discovery, &first, &body)).status
     };
-    assert_eq!(discover(CLIENT, UE), 200);
-    assert_eq!(discover("another-eec", UE), 403);
-    assert_eq!(discover(CLIENT, "msisdn-491709999999"), 403);
+    assert_eq!(discover(json!(CLIENT), UE), 200);
+    assert_eq!(discover(json!({"eecId": CLIENT}), UE), 200);
+    assert_eq!(discover(json!({"eecId": "another-eec"}), UE), 403);
+    assert_eq!(discover(json!({"easId": CLIENT}), UE), 403);
+    assert_eq!(discover(json!("another-eec"), UE), 403);
+    assert_eq!(discover(json!(CLIENT), "msisdn-491709999999"), 403);
 }
 
 /// TS 33.558 §6.2 and RFC 7519 §4.1. Nothing is stored, and the answer says neither what is
@@ -278,6 +281,13 @@ fn a_request_names_the_eec_and_the_ue_of_its_token_3186() {
         (json!({"eecId": "eec-2"}), Some("client_id")),
         (json!({"eecId": [CLIENT]}), Some("client_id")),
         (json!({"requestorId": "eec-2"}), Some("client_id")),
+        (json!({"requestorId": {"eecId": CLIENT}}), None),
+        (
+            json!({"requestorId": {"eecId": "eec-2"}}),
+            Some("client_id"),
+        ),
+        (json!({"requestorId": {"easId": CLIENT}}), Some("client_id")),
+        (json!({"requestorId": {"eesId": CLIENT}}), Some("client_id")),
         (json!({"ueId": "msisdn-2"}), Some("sub")),
         (json!({"ueIds": [UE, "msisdn-2"]}), Some("sub")),
         (json!({"ueIds": {"0": "msisdn-2"}}), Some("sub")),

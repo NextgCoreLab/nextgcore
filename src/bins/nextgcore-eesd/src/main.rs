@@ -1599,7 +1599,7 @@ async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
         let found = found.unwrap_or_default();
         position_for_choice(
             request,
-            &req.requestor_id,
+            req.requestor_id.id(),
             req.ue_id.as_deref(),
             stated.filter(|p| !p.is_unknown()),
             &found,
@@ -11017,6 +11017,20 @@ mod tests {
         assert_eq!(dr.discovered_eas.len(), 1);
         assert_eq!(dr.discovered_eas[0].eas.eas_id, "eas-2324.example.com");
         assert_eq!(dr.supp_feat.as_deref(), Some("1"));
+
+        // #3727: the object of TS 24.558, and one that names nobody or two.
+        for (requestor, status) in [
+            (r#"{"eecId":"eec-2324"}"#, 200),
+            (r#"{"easId":"s-eas"}"#, 200),
+            (r#"{"eesId":"s-ees"}"#, 200),
+            ("{}", 400),
+            (r#"{"eecId":"eec-2324","easId":"s-eas"}"#, 400),
+        ] {
+            let answer = discover(&format!(
+                r#"{{"requestorId":{requestor},"easDiscoveryFilter":{{"easChars":[{{"easId":"eas-2324.example.com"}}]}}}}"#
+            ));
+            assert_eq!(answer.status, status, "{requestor}");
+        }
 
         // No requestorId: a client-side error, still 400.
         let bad =
