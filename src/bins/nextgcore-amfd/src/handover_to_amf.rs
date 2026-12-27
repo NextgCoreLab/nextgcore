@@ -332,8 +332,6 @@ impl TargetAmf {
 pub(crate) const IN_TARGET: Cause =
     Cause::RadioNetwork(CauseRadioNetwork::HoFailureInTarget5gcNgranNodeOrTargetSystem);
 
-/// A `UeContextCreatedData`, as far as it is about the `offered` PDU sessions. `None` when it
-/// has no container for the source gNB or takes none of them.
 /// The octets that the `N2InfoContent` `content` of `response` names.
 fn part_of(response: &SbiResponse, content: &Value) -> Option<Vec<u8>> {
     let id = content["ngapData"]["contentId"].as_str()?;
@@ -342,6 +340,8 @@ fn part_of(response: &SbiResponse, content: &Value) -> Option<Vec<u8>> {
     (!part.data.is_empty()).then(|| part.data.to_vec())
 }
 
+/// A `UeContextCreatedData`, as far as it is about the `offered` PDU sessions. `None` when it
+/// has no container for the source gNB or takes none of them.
 fn read_prepared(response: &SbiResponse, offered: &[u8]) -> Option<Prepared> {
     let body: Value = serde_json::from_str(response.http.content.as_deref()?).ok()?;
     let part = |content: &Value| part_of(response, content);
