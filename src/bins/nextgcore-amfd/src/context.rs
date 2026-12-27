@@ -6053,6 +6053,7 @@ pub const REDCAP_UE_AMBR_CAP_BPS: (u64, u64) = (150_000_000, 50_000_000);
 /// The name of a UE for a log line at info level or above (#2656), see
 /// [`nextgcore_sbi::log_redact::log_ue`]; `id` is its SUPI or SUCI.
 pub(crate) fn log_name(id: Option<&str>) -> String {
+    let id = id.filter(|id| !id.is_empty());
     id.map_or_else(|| "a UE without a SUPI".to_string(), log_ue)
 }
 
@@ -7517,6 +7518,7 @@ mod tests {
     fn the_name_for_the_log_2656() {
         let mut ue = AmfUe::default();
         assert_eq!(ue.log_name(), "a UE without a SUPI");
+        assert_eq!(log_name(Some("")), "a UE without a SUPI");
         ue.suci = Some("suci-0-001-01-0000-0-0-0000265602".to_string());
         let concealed = ue.log_name();
         assert_eq!(concealed, log_ue("suci-0-001-01-0000-0-0-0000265602"));

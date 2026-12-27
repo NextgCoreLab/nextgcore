@@ -575,3 +575,81 @@ fn which_gutis_are_kept_and_whose_guami_they_have_2801() {
     s.guti_is_accepted();
     assert_eq!(s.amf_ue.current_guti, mine);
 }
+
+/// #2656: from its authentication on, a UE has one name in the log, that of its SUPI: also one
+/// that registers with its SUCI, and one that never sent a SUCI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_has_one_name_in_the_log_2656() {
+    use nextgcore_core::test_log::{captured, init};
+    use nextgcore_sbi::log_redact::log_ue;
+    init();
+    let mut rig = Rig::new().await;
+    let shown = |supi: &str, line: &str| {
+        let lines = captured(&format!("[{}] {line}", log_ue(supi)));
+        assert!(!lines.is_empty(), "{line}");
+    };
+
+    let (_nf, _, _) = peers(&mut rig, "").await;
+    let supi = super::authenticated_supi_tests::supi_of(56);
+    let method = Method::Aka;
+    let _ausf = Ausf::of(&rig, vec![method.starts(), method.confirms(Some(&supi))]).await;
+    let request = super::unconfirmed_identity_tests::as_itself(56);
+    let ue = rig.connect(ASSOC, 2656, request).await;
+    let keys = is_authenticated(&mut rig, ue, method).await;
+    uplink(&mut rig.server, ue.0, ue.1, &security_mode_complete(&keys)).await;
+    rig.server.settle_steps().await;
+    let sht = security_header::INTEGRITY_PROTECTED;
+    let complete = super::integrity_failure_tests::protect_uplink(&keys, &COMPLETE, sht, 1);
+    uplink(&mut rig.server, ue.0, ue.1, &complete).await;
+    shown(&supi, "keys derived");
+    shown(&supi, "Registration Complete");
+    rig.server.udm_override = None;
+    rig.server.forget_ue(ue.0);
+
+    for n in [2657, 2658] {
+        let supi = format!("imsi-99970000265{n}");
+        let x = registered(&mut rig, n, At::Connected, &[], 1);
+        rig.server.ue_auth_state.with_mut(x.id, |s| {
+            s.suci.clear();
+            s.amf_ue.suci = None;
+            s.amf_ue.supi = Some(supi.clone());
+        });
+        let request = protected(&x, &update(MOBILITY_UPDATING, x.tmsi), 5);
+        uplink(&mut rig.server, x.id, x.ran, &request).await;
+        uplink(&mut rig.server, x.id, x.ran, &protected(&x, &COMPLETE, 6)).await;
+        shown(&supi, "Registration Complete");
+
+        let owed = |s: &mut UeNasContext| s.guti_reallocation_owed = true;
+        rig.server.ue_auth_state.with_mut(x.id, owed);
+        let command = rig
+            .server
+            .reallocate_guti_via_configuration_update(ASSOC, x.id, x.ran);
+        command.await.expect("sent");
+        uplink(&mut rig.server, x.id, x.ran, &protected(&x, &UPDATED, 7)).await;
+        shown(&supi, "Configuration Update Complete: 5G-GUTI reallocated");
+        let none = crate::ngap_path::RetxNas::Plain;
+        let t3555 = NasProcTimer::T3555;
+        rig.server.arm_retx(x.id, t3555, Vec::new(), none);
+        uplink(&mut rig.server, x.id, x.ran, &protected(&x, &UPDATED, 8)).await;
+        shown(&supi, "Configuration Update Complete: T3555 stopped");
+        rig.server.forget_ue(x.id);
+    }
+
+    // The AUSF does not answer for a UE that is known by its 5G-GUTI only.
+    let x = registered(&mut rig, 2659, At::Idle, &[], 1);
+    let supi = "imsi-999700002652659";
+    rig.server.ue_auth_state.with_mut(x.id, |s| {
+        s.suci.clear();
+        s.amf_ue.suci = None;
+        s.amf_ue.supi = Some(supi.to_string());
+    });
+    let _ausf = Ausf::of(&rig, vec![(500, serde_json::json!({}))]).await;
+    let first = with_a_wrong_mac(&x, &update(MOBILITY_UPDATING, x.tmsi));
+    let (id, _) = rig.connect(ASSOC, 2659, first).await;
+    rig.server.settle_steps().await;
+    let name = log_ue(supi);
+    let line = format!("AUSF authentication failed for {name}:");
+    assert!(!captured(&line).is_empty());
+    rig.server.forget_ue(id);
+    rig.server.forget_ue(x.id);
+}

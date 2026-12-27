@@ -6563,7 +6563,7 @@ impl NgapServer {
                     state.guti_is_accepted();
                     log::info!(
                         "[{}] Registration Complete (5G-TMSI=0x{:08x})",
-                        log_ue(&state.suci),
+                        state.amf_ue.log_name(),
                         state.amf_ue.current_guti.tmsi
                     );
                 });
@@ -6623,13 +6623,13 @@ impl NgapServer {
                             log::info!(
                                 "[{}] Configuration Update Complete: 5G-GUTI reallocated \
                                  (5G-TMSI=0x{:08x})",
-                                log_ue(&state.suci),
+                                state.amf_ue.log_name(),
                                 state.amf_ue.current_guti.tmsi
                             );
                         } else {
                             log::info!(
                                 "[{}] Configuration Update Complete: T3555 stopped",
-                                log_ue(&state.suci)
+                                state.amf_ue.log_name()
                             );
                         }
                     } else {
@@ -8046,7 +8046,7 @@ impl NgapServer {
             Err(e) => {
                 log::error!(
                     "AUSF authentication failed for {}: {e}",
-                    log_ue(&state.suci)
+                    log_name(Some(&state.authentication_identity()))
                 );
                 self.authentication_not_performed(
                     association_id,
