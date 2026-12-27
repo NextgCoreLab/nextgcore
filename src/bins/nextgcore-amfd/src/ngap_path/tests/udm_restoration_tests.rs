@@ -1231,3 +1231,31 @@ async fn a_record_that_is_back_under_another_id_is_found_3567() {
     assert_eq!(rig.sent(), [put(1, "reg-1", SINCE), put(2, "reg-2", SINCE)]);
     rig.udm.stop().await.expect("stop");
 }
+
+/// The UE has its next registration when the answer to the restored one comes, and the UDM
+/// does not answer to that one at first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_that_has_no_answer_at_first_is_given_3567() {
+    let puts = std::sync::atomic::AtomicUsize::new(0);
+    let rig = rig(move |store, what| {
+        if !what.starts_with("PUT ") {
+            return None;
+        }
+        store.with_mut(1, |ue| {
+            ue.amf_ue.uecm_dereg_token = Some("reg-new".to_string());
+        });
+        let before = puts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (before == 1).then(|| SbiResponse::with_status(503))
+    })
+    .await;
+    rig.add(ue(1));
+    rig.notify(json!({ "dataToResync": ["UDM_UECM_REGISTRATION"] }))
+        .await;
+    let sent = [
+        put(1, "reg-1", SINCE),
+        put(1, "reg-new", SINCE),
+        put(1, "reg-new", SINCE),
+    ];
+    assert_eq!(rig.sent(), sent);
+    rig.udm.stop().await.expect("stop");
+}

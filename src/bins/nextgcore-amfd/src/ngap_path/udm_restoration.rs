@@ -428,7 +428,7 @@ impl UdmRestoration {
     /// Give the UDM what is owed for `supi`.
     async fn restore(&self, store: &UeStore, udm: &Udm, supi: &str) -> Outcome {
         let Some(owed) = lock(&self.owed).get(supi).cloned() else {
-            return Outcome::Done;
+            return Outcome::Nothing;
         };
         let registered = self.restore_registration(store, udm, supi, &owed).await;
         if !matches!(registered, Outcome::Done | Outcome::Nothing) {
@@ -487,17 +487,7 @@ impl UdmRestoration {
             };
             let ue = match at_its_turn(store, record, supi).await {
                 Ok(ue) => ue,
-                Err(outcome) => {
-                    // The UDM is told then what the UE has, if that is another one.
-                    let then = match sent {
-                        Some(sent) => Some(Lost::AnyBut(sent.token)),
-                        None => told_again.then_some(Lost::Any),
-                    };
-                    if then.is_some() {
-                        self.note(supi, owed, |owed| owed.registration = then);
-                    }
-                    return outcome;
-                }
+                Err(outcome) => return outcome,
             };
             let done = match sent.is_some() || told_again {
                 true => Outcome::Done,
@@ -512,6 +502,7 @@ impl UdmRestoration {
                         log::warn!("A UE left while it was restored, and its purge failed: {e}");
                     }
                     told_again = true;
+                    self.note(supi, owed, |owed| owed.registration = Some(Lost::Any));
                     continue;
                 }
                 return done;
@@ -539,6 +530,9 @@ impl UdmRestoration {
             .await;
             match answer {
                 Ok(()) => {
+                    // Should the UE have another turn, only another registration is given.
+                    let there = Lost::AnyBut(ue.token.clone());
+                    self.note(supi, owed, |owed| owed.registration = Some(there));
                     change_record(store, record, has_registration(&ue.token), |ue| {
                         ue.amf_ue.udm_synchronization = UdmSynchronization::now();
                     })
