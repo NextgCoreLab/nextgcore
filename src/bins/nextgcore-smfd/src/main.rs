@@ -35,7 +35,9 @@ use std::sync::Arc;
 
 mod address_pools; // #2669: the UE address pools of smf.session
 mod binding;
-mod charging; // #2737: what is not charged, and that the operator hears of it
+mod charging; // #2737: the charging decisions of the PCF
+mod charging_session; // #2737: the charging session at the CHF
+mod chf; // #2737: finding a CHF, and the requests to it
 mod context;
 mod cp_tunnel; // #2668: the user plane tunnel between the UPFs and this SMF
 mod default_flow; // #2741: a GBR QoS flow as the default one
@@ -183,6 +185,7 @@ fn render_metrics() -> String {
     cp_tunnel::render(&mut out);
     pcc_sdf::render_metrics(&mut out);
     charging::render(&mut out);
+    charging_session::render(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
     #[cfg(feature = "demo-d443f-compute-upf")]
@@ -913,6 +916,8 @@ struct SmfSection {
     intermediate_upf: Option<iupf::IupfYaml>,
     /// #2315: `smf.policy`.
     policy: Option<PolicySection>,
+    /// #2737: `smf.charging`.
+    charging: Option<charging::Settings>,
 }
 
 /// #2315: `smf.policy`.
@@ -1021,6 +1026,8 @@ struct SmfConfig {
     no_pcf_listed: pcf_selection::NoPcfListed,
     /// #2741: `smf.policy.gbr_default_flows`, checked.
     gbr_default_flows: Vec<default_flow::GbrDefaultFlow>,
+    /// #2737: `smf.charging`.
+    charging: charging::Settings,
 }
 
 impl Default for SmfConfig {
@@ -1054,6 +1061,7 @@ impl Default for SmfConfig {
             revalidation_lead_seconds: revalidation_lead_default(),
             no_pcf_listed: Default::default(),
             gbr_default_flows: Vec::new(),
+            charging: Default::default(),
         }
     }
 }
@@ -1166,6 +1174,11 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             config.revalidation_lead_seconds = policy.revalidation_lead_seconds;
             config.no_pcf_listed = policy.no_pcf_listed;
             config.gbr_default_flows = default_flow::checked(policy.gbr_default_flows)?;
+        }
+        if let Some(charging) = smf.charging {
+            charging::check(&charging)
+                .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.charging.{e}"))?;
+            config.charging = charging;
         }
         // #2208: an unusable I-UPF address fails startup.
         if let Some(i) = smf.intermediate_upf {
@@ -1399,6 +1412,7 @@ async fn main() -> Result<()> {
     revalidation::set_lead(config.revalidation_lead_seconds);
     pcf_selection::set_no_pcf_listed(config.no_pcf_listed);
     default_flow::configure(std::mem::take(&mut config.gbr_default_flows));
+    charging::configure(std::mem::take(&mut config.charging));
     pcc_sdf::set_enabled(config.pcc_sdf_enforcement);
     log::info!(
         "smf.policy.pcc_sdf_enforcement={}: the PCF's PCC rules are {}enforced at the UPF",
@@ -1637,6 +1651,9 @@ async fn main() -> Result<()> {
     smf_sm.init();
     log::info!("SMF state machine initialized");
 
+    // #2737: before the first session, which is charged only if there may be a CHF.
+    drop(chf::watch());
+
     // Start SBI HTTP/2 server
     sbi_server
         .start(smf_sbi_request_handler)
@@ -1850,6 +1867,7 @@ async fn main() -> Result<()> {
     resume_interrupted_releases();
     revalidation::restored();
     usage_mon::restored();
+    charging_session::restored();
     ethernet::restored();
 
     // PFCP receive/dispatch loop: responses complete pending transactions;
@@ -3134,7 +3152,8 @@ fn callback_not_admitted(sm_context_ref: &str, kind: context::SessionCallback) -
 ///   the UDR (`context-data/sdm-subscriptions`, TS 29.505), which other Nudr_DR
 ///   consumers can read;
 /// - `{ref}/dereg-notify/{token}` needs a UDM too: the registration is in the UDR
-///   (`context-data/smf-registrations`).
+///   (`context-data/smf-registrations`);
+/// - `{ref}/charging-notify/{token}` needs a CHF.
 ///
 /// Without a verified certificate (plaintext, server-only TLS) they stay on the
 /// bearer.
@@ -3205,6 +3224,12 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
             SessionCallback::DeregNotify,
             "UDM",
         ),
+        // Nchf_ConvergedCharging_Notify (TS 32.291 §5.2.2.5), #2737.
+        route(
+            "/nsmf-callback/v1/{var}/charging-notify/{token}".to_string(),
+            SessionCallback::ChargingNotify,
+            "CHF",
+        ),
         // Namf_EventExposure Notify, REACHABILITY_REPORT (TS 29.518 §5.3.2.4.1), #1707.
         route(
             "/nsmf-callback/v1/{var}/ue-reachability/{token}".to_string(),
@@ -3272,6 +3297,9 @@ fn tokened_callback<'a>(
         ["nsmf-callback", _, r, "dereg-notify", token] => {
             Some((*r, context::SessionCallback::DeregNotify, *token, None))
         }
+        ["nsmf-callback", _, r, "charging-notify", token] => {
+            Some((*r, context::SessionCallback::ChargingNotify, *token, None))
+        }
         ["nsmf-callback", _, r, "easdf-dns-report", token] => {
             Some((*r, context::SessionCallback::EasdfDnsReport, *token, None))
         }
@@ -3298,6 +3326,7 @@ fn is_tokened_callback_keyword(segment: &str) -> bool {
         "sm-policy-notify"
             | "sdm-notify"
             | "dereg-notify"
+            | "charging-notify"
             | "n1-n2-failure"
             | "easdf-dns-report"
             | "ue-reachability"
@@ -3383,6 +3412,9 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
             }
             (context::SessionCallback::SmPolicyNotify, _) => {
                 handle_sm_policy_notify(sm_context_ref, &request).await
+            }
+            (context::SessionCallback::ChargingNotify, _) => {
+                charging_session::handle_notify(sm_context_ref, &request)
             }
             (context::SessionCallback::SdmNotify, _) => {
                 handle_sdm_notification(sm_context_ref, &request).await
@@ -4422,13 +4454,6 @@ async fn pfcp_modify_with(
     }
 }
 
-/// A failed PFCP Session Establishment or Modification (`what`) as an error whose
-/// message says why, as before #2315: "PFCP {what} rejected: cause N (name)" for a
-/// rejection, "PFCP {what} failed: {reason}" for a timeout, a lost association or a
-/// local error. The [`pfcp_path::PfcpRequestError`] stays its source, so
-/// `downcast_ref` still finds it ([`pcc_sdf::classify_pfcp_failure`], the
-/// establishment's fallback). A bare `context("...")` printed the context alone and
-/// every caller's `{e}` lost the reason (#2315 review R2 m1).
 /// Whether the UPF refused a session with cause 76, Service not supported (TS 29.244 Table
 /// 8.2.1-1), as upfd does an Ethernet session of a network without a TAP device.
 fn upf_has_no_network(e: &anyhow::Error) -> bool {
@@ -4438,6 +4463,13 @@ fn upf_has_no_network(e: &anyhow::Error) -> bool {
     )
 }
 
+/// A failed PFCP Session Establishment or Modification (`what`) as an error whose
+/// message says why, as before #2315: "PFCP {what} rejected: cause N (name)" for a
+/// rejection, "PFCP {what} failed: {reason}" for a timeout, a lost association or a
+/// local error. The [`pfcp_path::PfcpRequestError`] stays its source, so
+/// `downcast_ref` still finds it ([`pcc_sdf::classify_pfcp_failure`], the
+/// establishment's fallback). A bare `context("...")` printed the context alone and
+/// every caller's `{e}` lost the reason (#2315 review R2 m1).
 fn pfcp_request_error(what: &str, e: pfcp_path::PfcpRequestError) -> anyhow::Error {
     let message = match &e {
         pfcp_path::PfcpRequestError::Rejected { cause } => format!(
@@ -7094,6 +7126,9 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             redcap_dl_cap,
         );
     }
+
+    let slice = (sst, snssai_sd.as_deref());
+    charging_session::expect(&mut decision, &supi, gpsi.as_deref(), slice);
 
     let ethernet = bridge.as_ref().map(|_| {
         let own = ethernet::configured(&dnn, Some((sst, snssai_sd.as_deref())));
@@ -16417,6 +16452,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 
 #[cfg(test)]
 mod tests {
+    mod charged_sessions;
     mod easdf_context;
     mod emergency_without_supi;
     mod eps_transfer;
@@ -22217,6 +22253,7 @@ mod tests {
                 "POST /nsmf-callback/v1/{var}/sm-policy-notify/{token}/terminate",
                 "POST /nsmf-callback/v1/{var}/sdm-notify/{token}",
                 "POST /nsmf-callback/v1/{var}/dereg-notify/{token}",
+                "POST /nsmf-callback/v1/{var}/charging-notify/{token}",
                 "POST /nsmf-callback/v1/{var}/ue-reachability/{token}",
                 "POST /nsmf-callback/v1/{var}/easdf-dns-report/{token}",
                 "POST /nsmf-callback/v1/{var}/n1-n2-failure/{token}",

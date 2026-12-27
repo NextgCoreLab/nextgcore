@@ -116,12 +116,13 @@ pub(crate) async fn presented_subject(
             ),
             _ => refusal.note(request),
         }
-        without_token_content(refusal).into_response()
+        for_the_caller(refusal).into_response()
     })
 }
 
-/// `refusal` with a detail that quotes nothing of the token.
-fn without_token_content(refusal: BearerRefusal) -> BearerRefusal {
+/// `refusal` with a detail that quotes nothing of the token, and names no address of the NRF
+/// (#3606).
+pub(crate) fn for_the_caller(refusal: BearerRefusal) -> BearerRefusal {
     match refusal {
         BearerRefusal::Absent(_) => BearerRefusal::Absent("no access token".to_string()),
         BearerRefusal::InvalidToken(_) => {

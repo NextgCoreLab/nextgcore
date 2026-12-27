@@ -941,6 +941,8 @@ pub struct MovedAway {
     pub smf_changed: Vec<u8>,
     /// The other AMF does not go on with the policy associations.
     pub end_policies: bool,
+    /// The UE went there by a handover: its gNB here can still have data to forward.
+    pub by_handover: bool,
 }
 
 /// Which RAT the `ratSelector` IE selected (TS 29.518, `RatSelector` at
@@ -5346,6 +5348,8 @@ pub struct AmfUe {
     pub smfs_to_correct: u16,
     /// The UDM has said that another AMF serves the UE, which is about to be dropped.
     pub served_elsewhere: bool,
+    /// The handover to another AMF that runs. The keys of the UE are there from its start on.
+    pub(crate) handover_away: Option<Box<crate::namf_server::handover_to_amf::HandoverAway>>,
     /// Set on a context another AMF prepared here with RelocateUEContext, and what it
     /// takes to undo that. `None` for every UE that registered here.
     pub prepared_by_peer: Option<PreparedByPeer>,
@@ -5639,6 +5643,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("moving_away", &self.moving_away);
         d.field("smfs_to_correct", &self.smfs_to_correct);
         d.field("served_elsewhere", &self.served_elsewhere);
+        d.field("handover_away", &self.handover_away);
         d.field("prepared_by_peer", &self.prepared_by_peer);
         d.field("guami_index", &self.guami_index);
         d.field("gnb_ostream_id", &self.gnb_ostream_id);
@@ -6174,6 +6179,7 @@ impl AmfUe {
             moving_away: None,
             smfs_to_correct: 0,
             served_elsewhere: false,
+            handover_away: None,
             prepared_by_peer: None,
             guami_index: None,
             gnb_ostream_id: 0,

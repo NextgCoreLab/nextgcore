@@ -81,7 +81,7 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `time.t3512.value` | u64 (seconds) | `540` | Periodic registration update timer sent to the UE in the Registration Accept (GPRS Timer 3). The mobile-reachable timer is derived from it (T3512 + 240 s) unless `AMF_MOBILE_REACHABLE_SECS` overrides it. |
 | `time.t3502.value` | u64 (seconds) | none | Parsed and stored, but not yet signalled to the UE. |
 | `emergency.allow_unauthenticated` | bool | **`true`** | Whether an EMERGENCY registration the network could not authenticate (e.g. the AUSF is unreachable) proceeds as an unauthenticated, emergency-only registration, or is refused. **This is a regulatory setting** — see [Unauthenticated emergency service](#unauthenticated-emergency-service) below. `AMF_EMERGENCY_ALLOW_UNAUTHENTICATED` overrides it. |
-| `inter_amf_handover` | bool | `true` | Take UEs that other AMFs of the PLMN hand over to a gNB of this one. See [Handover between AMFs](#handover-between-amfs-2823). |
+| `inter_amf_handover` | bool | `true` | Hand UEs over to the gNBs of other AMFs of the PLMN, and take UEs from them. See [Handover between AMFs](#handover-between-amfs-2823). |
 | `emergency.s_nssai` | `{ sst, sd }` | the default S-NSSAI | The S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501 §5.16.4.1). An unauthenticated emergency registration has no Allowed NSSAI, and its NAS Registration Accept carries none (TS 23.502 §4.12.2.3). The NGAP Initial Context Setup Request and Handover Request still need one (TS 38.413, mandatory, 1 to 8 entries), so they name this S-NSSAI (#2033). Without that, the Accept never reached the UE. When unset, the first configured `plmn_support` S-NSSAI is used, else SST 1. Under the production SBI profile, startup logs a warning naming the fallback (#2041). The key is not required: an AMF that offers no emergency service still starts. SST 0 **fails startup**. Emergency requests also go to the SMF on this S-NSSAI (#2041). |
 | `paging.strategy` | `registration-area`, `recommended-first` or `nwdaf-mobility` | `registration-area` | Which gNBs a CM-IDLE UE is paged on (#1442, nextgsim#464). `registration-area` pages every gNB serving the UE's registration area on every attempt. `recommended-first` first pages the gNBs the RAN recommended at the UE's last release. `nwdaf-mobility` first pages the gNB of the cell the NWDAF predicts and the gNB of the UE's last known cell. See [Paging strategy](#paging-strategy). Any other value fails startup. Read at startup only: a change needs a restart. |
 | `udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm) | How fast the UEs are registered again at the UDM after a data loss (#3567). An unknown key, or a value that cannot work, stops the start. |
@@ -277,7 +277,9 @@ Each attempt is a single PDU sent to every gNB paged in that attempt, so they al
 
 ## Handover between AMFs (#2823)
 
-A UE can move by N2 handover from a gNB of another AMF to a gNB of this one (TS 23.502 §4.9.1.3). The other AMF sends a CreateUEContext with the keys of the UE. This AMF asks the SMFs and its gNB, and answers when both are ready, within 6 s; the timer of the other AMF has to be longer. When the UE is here, it tells the other AMF, the SMFs, the UDM and the PCF. This release has the target side only: this AMF does not start such a handover, and answers its own gNB with `unknown-targetID` when the target gNB is not connected to it.
+A UE can move by N2 handover from a gNB of another AMF to a gNB of this one (TS 23.502 §4.9.1.3). The other AMF sends a CreateUEContext with the keys of the UE. This AMF asks the SMFs and its gNB, and answers when both are ready, within 6 s; the timer of the other AMF has to be longer. When the UE is here, it tells the other AMF, the SMFs, the UDM and the PCF.
+
+The other way, a UE of this AMF can move to a gNB of another AMF, see [below](#from-this-amf-to-another-one-2839).
 
 The other AMF needs:
 
@@ -297,6 +299,18 @@ What is refused, with `403` and the cause `HANDOVER_FAILURE`:
 - A UE that is connected to this AMF, or that a third AMF is handing over.
 
 A PDU session on a slice that is not served here stays behind, and the other AMF is told to release it. A prepared UE that does not arrive within 20 s is dropped, and its gNB and the SMFs are told. An arrived UE that sends no registration update within 5 s gets a 5G-GUTI and a registration area of this AMF with a Configuration Update Command. Until then it cannot be paged: when it goes idle, an SMF with downlink data gets `504` with `UE_NOT_REACHABLE`.
+
+### From this AMF to another one (#2839)
+
+When a gNB asks for a handover to a gNB that is not connected to this AMF, the AMF looks for the one that serves the target cell. The NRF has to name it for the TAI of the target cell: an AMF of a PLMN in `guami`, registered, with the service `namf-comm`. An AMF that lists tracking areas in its profile goes before one that lists none, and then the `priority` decides. This AMF puts the areas of `tai` into its own profile (`amfInfo.taiList`). So `tai` has to cover all gNBs of the AMF: for a cell outside of it no other AMF finds this one.
+
+- **Who gets the keys.** The request goes directly to the AMF, never through an SCP, and follows no redirect. In the `production` profile the certificate of the other AMF has to have the NF instance ID that the NRF names and the NF type AMF. If not, nothing is sent, and the handover fails. In the `dev` profile there is no such check, and the keys go in clear text.
+- **Time.** The NRF has 1 s, and the other AMF 7 s. The timer of the gNB for the preparation (TNGRELOCprep) has to be longer than 8 s.
+- **When it does not start.** While a NAS procedure runs or the answer of an SMF is open, and while the gNB does not have a key of the K_AMF in use yet, the gNB gets the cause `interaction-with-other-procedure`. A message to the UE during the preparation ends it with the same cause, because the other AMF goes on with the NAS COUNT that it was given.
+- **When it fails.** The gNB gets the cause of the other AMF, `unknown-targetID` when the NRF names no AMF, else `ho-failure-in-target-5GC-ngran-node-or-target-system`. When the other AMF gave no answer that can be used, it is told to release the UE. The UE stays here.
+- **Meanwhile.** An N1N2MessageTransfer and an EBI assignment for the UE get `409` with `TEMPORARY_REJECT_HANDOVER_ONGOING`.
+- **After the HANDOVER COMMAND.** The UE gets no NAS message from this AMF. A deregistration, a configuration update, a message of an SMF or LMF, and the answer to a late message of the UE wait. They are sent when the UE stays, and dropped when it has arrived at the other AMF.
+- **The end.** The other AMF says that the UE has arrived. It has to be the one that got the UE, by its certificate or its access token. This AMF drops the UE, releases the PDU sessions that did not go along, and releases the UE at the gNB after the time in `AMF_HANDOVER_SOURCE_HOLD_MS`. When nothing is heard for 25 s, or the gNB cancels the handover, the other AMF is told to release the UE.
 
 ## Restoration at the UDM
 
@@ -319,6 +333,7 @@ When a UDR has lost data, the UDM tells the AMF which UEs may be affected (TS 23
 - `amf_udm_restoration_ues_total{result}` counts the UEs that wait no longer: `restored`, `registered_elsewhere` and `given_up`. A UE is given up after five answers that are about this UE, such as `USER_NOT_FOUND`. Another failure counts only when the same UDM answers for other UEs in the meantime.
 - **A UE that is registered elsewhere** has a later registration at another AMF, says the UDM. The UE is not released here, as the UDM may have lost what it needs to know that. The AMF registers it as soon as it is active here.
 - **Which UEs are affected:** all identifiers of the notification apply together. The AMF compares the SUPI, the GPSI, the home PLMN, and the subscribed slices and DNNs. It does not know the Reset-ID and the UDM group of a UE, and has no data for any UE, so with `resetIds`, `udmGroupId` or `anyUeInd` each UE matches; the log says so. A registration that was made before `lastReplicationTime` or after `recoveryTime` is not affected. This needs clocks that agree.
+- **A UE that is being handed over to another AMF** waits from the HANDOVER COMMAND on. When it has arrived there, it is not restored here.
 - The UEs that wait are not stored. After a restart the AMF registers each UE with its first message.
 - The AMF is notified at `/namf-callback/v1/data-restoration-notify/{token}`, which is in its NRF profile. Without an access token it takes the notification only from a UDM, by its client certificate and the NRF.
 

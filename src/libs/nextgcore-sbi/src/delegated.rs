@@ -24,6 +24,7 @@ pub const SCP_DISCOVERY_ENV: &str = "NEXTGCORE_SBI_SCP_DISCOVERY";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Factor {
     AccessType,
+    DataSet,
     Dnn,
     Gpsi,
     GroupIdList,
@@ -38,8 +39,9 @@ pub enum Factor {
 }
 
 impl Factor {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::AccessType,
+        Self::DataSet,
         Self::Dnn,
         Self::Gpsi,
         Self::GroupIdList,
@@ -57,6 +59,7 @@ impl Factor {
     pub fn name(self) -> &'static str {
         match self {
             Self::AccessType => "access-type",
+            Self::DataSet => "data-set",
             Self::Dnn => "dnn",
             Self::Gpsi => "gpsi",
             Self::GroupIdList => "group-id-list",

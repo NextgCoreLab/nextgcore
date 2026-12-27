@@ -587,6 +587,7 @@ async fn a_ue_that_moved_leaves_only_what_it_took() {
         taken_over: vec![1, 2],
         smf_changed: vec![2],
         end_policies: true,
+        by_handover: false,
     };
     let (asked, left) = move_away(28_200_001, moved).await;
     assert!(!left, "the UE is gone");

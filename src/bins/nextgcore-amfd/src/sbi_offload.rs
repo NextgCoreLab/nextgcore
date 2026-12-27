@@ -101,6 +101,8 @@ pub(crate) enum SbiOutcome {
     ArrivedSubscription(crate::ngap_path::ue_context_takeover::ArrivedSubscription),
     /// #3398: the UDM's answer to an SDM subscription made after the registration.
     LateSdmSubscription(crate::ngap_path::sdm_subscription::LateSdmSubscription),
+    /// The NRF or the other AMF answered about a UE that is handed over to another AMF.
+    Departure(Box<crate::ngap_path::departure::DepartureNews>),
     /// #1185 review M1: whose a UE's stored record is, before a local deregistration.
     DeregOwner(crate::ngap_path::ue_context_takeover::DeregOwnerAnswer),
     /// #1642: the PCF accepted a policy association's re-issued, tokened
@@ -669,6 +671,11 @@ impl SbiOffload {
     /// Whether any keyed work is queued or running for `key`.
     pub(crate) fn key_busy(&self, key: SbiKey) -> bool {
         self.keys.contains_key(&key)
+    }
+
+    /// Whether any keyed work is queued or running for the UE. A retry that waits is not.
+    pub(crate) fn ue_busy(&self, amf_ue_ngap_id: u64) -> bool {
+        self.keys.keys().any(|(ue, _)| *ue == amf_ue_ngap_id)
     }
 
     /// Tests: how many spawned exchanges are parked ON the permit semaphore

@@ -1824,7 +1824,8 @@ impl ScpProxy {
         let body = response.http.content.as_deref().unwrap_or("");
         let value: serde_json::Value =
             serde_json::from_slice(body.as_bytes()).unwrap_or(serde_json::Value::Null);
-        let candidates = parse_search_result(body.as_bytes());
+        let data_set = factors.get("data-set").map(String::as_str);
+        let candidates = parse_search_result(body.as_bytes(), data_set);
 
         // scpd-08: cache the parsed candidates with the SearchResult
         // `validityPeriod` (seconds) as TTL (default 3600 when absent). Cached
@@ -4199,7 +4200,7 @@ mod tests {
             }]
         });
         let body = serde_json::to_vec(&https_ipv6_result).unwrap();
-        let candidates = parse_search_result(&body);
+        let candidates = parse_search_result(&body, None);
         let selected = rank_nf_service_endpoints(&candidates, Some("nudm-sdm"), Some("v1"))
             .expect("candidate selected")[0];
 
@@ -4235,7 +4236,7 @@ mod tests {
             }]
         });
         let body = serde_json::to_vec(&http_ipv4_result).unwrap();
-        let candidates = parse_search_result(&body);
+        let candidates = parse_search_result(&body, None);
         let selected = rank_nf_service_endpoints(&candidates, Some("nudm-uecm"), Some("v1"))
             .expect("candidate selected")[0];
 
@@ -7010,6 +7011,46 @@ mod tests {
         ("Authorization", "Bearer opaque"),
     ];
 
+    /// #3599: this NRF ignores `data-set`, as one before that release does.
+    #[tokio::test]
+    async fn a_udr_without_the_data_of_the_request_is_not_chosen_3599() {
+        let network = Network::start(&["subscriptions", "policies"], None, |ports| {
+            let udr = |id: &str, port: u16, set: &str| {
+                let mut udr = udm(id, port, None);
+                udr["nfType"] = "UDR".into();
+                udr["udrInfo"] = serde_json::json!({ "supportedDataSets": [set] });
+                udr
+            };
+            vec![
+                udr("subscriptions", ports[0], "SUBSCRIPTION"),
+                udr("policies", ports[1], "POLICY"),
+            ]
+        })
+        .await;
+        let ask = |data_set: &'static str| {
+            let mut headers = DISCOVERY.to_vec();
+            headers[0].1 = "UDR";
+            headers.push(("3gpp-Sbi-Discovery-data-set", data_set));
+            headers
+        };
+        for (data_set, udr) in [("P_UE", "policies"), ("SUBSCRIPTION", "subscriptions")] {
+            for _ in 0..4 {
+                let (status, _, served) = network.send(&ask(data_set)).await;
+                assert_eq!((status, served), (201, vec![udr.to_string()]));
+            }
+        }
+        let (status, cause, served) = network.send(&ask("EXPOSURE")).await;
+        assert_eq!(
+            (status, cause.as_deref()),
+            (400, Some("NF_DISCOVERY_FAILURE"))
+        );
+        assert_eq!(served, [""; 0]);
+        let queries = network.queries.lock().unwrap().clone();
+        let named: Vec<_> = queries.iter().map(|q| q["data-set"].as_str()).collect();
+        assert_eq!(named, ["P_UE", "SUBSCRIPTION", "EXPOSURE"]);
+        network.stop().await;
+    }
+
     /// #3063: an SCP that never saw the binding finds the producer it names, by the
     /// value of the Binding as well as by the Routing Binding made from it.
     #[tokio::test]
@@ -8050,7 +8091,7 @@ mod tests {
         let factors = discovery_factors(&request.http);
         proxy.discovery_cache.put(
             discovery_cache_key(&factors),
-            parse_search_result(found.to_string().as_bytes()),
+            parse_search_result(found.to_string().as_bytes(), None),
             Duration::from_secs(60),
         );
         let query = ProducerQuery {

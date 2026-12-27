@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
-use nextgcore_sbi::delegated::{Producer, Wanted};
+use nextgcore_sbi::delegated::{Factor, Producer, Wanted};
 use nextgcore_sbi::error::{SbiError, SbiResult};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
-use nextgcore_sbi::subscriber::Subscriber;
+use nextgcore_sbi::subscriber::{Subscriber, UE_POLICY_DATA};
 use nextgcore_sbi::types::{NfType, SbiServiceType, UriScheme};
 
 // #92: the serving-AMF GUAMI (`AmfGuami`) and the association store the three Namf
@@ -2051,9 +2051,11 @@ pub(crate) async fn pcf_udrs() -> Result<Udrs, String> {
         return Ok(Udrs::Delegated);
     }
     let json = nrf_search("UDR", "nudr-dr").await?;
-    Ok(Udrs::Listed(
-        json.as_ref().map(listed_udrs).unwrap_or_default(),
-    ))
+    let (udrs, others) = json.as_ref().map(udrs_with_policies).unwrap_or_default();
+    if udrs.is_empty() && others > 0 {
+        log::warn!("{}", without_policies(others));
+    }
+    Ok(Udrs::Listed(udrs))
 }
 
 impl Udrs {
@@ -2073,10 +2075,16 @@ impl Udrs {
     }
 }
 
-/// The UDR that the SCP finds for `supi`.
+/// The UDR that the SCP finds for the policy data of `supi`.
 fn udr_of_the_scp(supi: &str) -> Producer {
+    let subscriber = Subscriber::named(supi);
+    Producer::Delegated(subscriber.add_to(a_udr_with_policies()))
+}
+
+/// What the SCP is asked for when any UDR with the policy data of UEs will do (#3599).
+pub(crate) fn a_udr_with_policies() -> Wanted {
     let wanted = Wanted::new(NfType::Udr, SbiServiceType::NudrDr);
-    Producer::Delegated(Subscriber::named(supi).add_to(wanted))
+    wanted.with(Factor::DataSet, UE_POLICY_DATA)
 }
 
 /// A UDR and whom it serves.
@@ -2108,16 +2116,13 @@ impl FoundUdr {
     /// it names no group. Empty for one that serves everybody. `None` when it has other data
     /// only: "If not provided, the UDR supports all data sets."
     fn whose_policy_data(&self) -> Option<BTreeSet<String>> {
-        use nextgcore_sbi::subscriber::{list, subscriber_infos, GPSI_RANGES, SUPI_RANGES};
+        use nextgcore_sbi::subscriber::{
+            has_data_set, list, subscriber_infos, GPSI_RANGES, SUPI_RANGES,
+        };
         let Serves::Profile(Some(profile)) = &self.serves else {
             return Some(BTreeSet::new());
         };
-        let has_policies = |info: &&serde_json::Value| {
-            list(info, "supportedDataSets").is_none_or(|sets| {
-                let of_ues = |set: &serde_json::Value| set == "POLICY" || set == "P_UE";
-                sets.iter().any(of_ues)
-            })
-        };
+        let has_policies = |info: &&serde_json::Value| has_data_set(info, UE_POLICY_DATA);
         let of_entry = |info: &serde_json::Value| {
             if let Some(group) = info.get("groupId").and_then(|v| v.as_str()) {
                 return vec![format!("group {group}")];
@@ -2158,10 +2163,31 @@ fn listed_udrs(json: &serde_json::Value) -> Vec<FoundUdr> {
     .collect()
 }
 
+/// Of [`listed_udrs`] those with the policy data of UEs, and how many others there are. For
+/// this PCF the others are as if not listed (#3599).
+fn udrs_with_policies(json: &serde_json::Value) -> (Vec<FoundUdr>, usize) {
+    let mut udrs = listed_udrs(json);
+    let all = udrs.len();
+    udrs.retain(|udr| udr.whose_policy_data().is_some());
+    let others = all - udrs.len();
+    (udrs, others)
+}
+
+/// Why there is no UDR when the NRF lists only the `others` of [`udrs_with_policies`].
+pub(crate) fn without_policies(others: usize) -> String {
+    format!(
+        "none of the {others} UDRs that the NRF lists has the policy data of UEs (data set \
+         {UE_POLICY_DATA})"
+    )
+}
+
 /// The first of `udrs` that serves `supi` (#3511). An error when all serve others: the policy
 /// of the subscriber is then not known, which is not the same as no UDR.
 fn udr_that_serves(udrs: &[FoundUdr], supi: &str) -> Result<Option<FoundUdr>, UdrError> {
-    let subscriber = Subscriber::named(supi);
+    let subscriber = Subscriber {
+        data_set: Some(UE_POLICY_DATA),
+        ..Subscriber::named(supi)
+    };
     let udr = udrs.iter().find(|udr| udr.may_serve(&subscriber));
     if udr.is_none() && !udrs.is_empty() {
         let why = format!(
@@ -2218,8 +2244,8 @@ pub struct ListedUdr {
 pub struct ListedUdrs {
     /// Those with the policy data of UEs, the ones for the same subscribers together (#3529).
     pub groups: Vec<Vec<ListedUdr>>,
-    /// There are others, without policy data of UEs.
-    pub others: bool,
+    /// How many others there are, without policy data of UEs.
+    pub others: usize,
 }
 
 /// The UDRs with `nudr-dr` that the NRF lists, in an order that does not depend on that of the
@@ -2236,12 +2262,9 @@ pub async fn pcf_discover_udrs(within: std::time::Duration) -> Result<ListedUdrs
         return Ok(ListedUdrs::default());
     };
     let mut groups: Vec<(BTreeSet<String>, Vec<ListedUdr>)> = Vec::new();
-    let mut others = false;
-    for udr in note_udr_search(&nrf_uri, &json) {
-        let Some(data) = udr.whose_policy_data() else {
-            others = true;
-            continue;
-        };
+    let (udrs, others) = note_udr_search(&nrf_uri, &json);
+    for udr in udrs {
+        let data = udr.whose_policy_data().unwrap_or_default();
         let udr = ListedUdr {
             nf_instance_id: udr.nf_instance_id,
             ep: udr.ep,
@@ -2591,21 +2614,21 @@ fn search_validity(json: &serde_json::Value) -> Option<u64> {
 }
 
 /// Record what a UDR SearchResult `json` from `nrf_uri` says, and return the UDRs
-/// it lists (#1621 review M1, #1639):
+/// it lists ([`udrs_with_policies`]; #1621 review M1, #1639):
 /// - some listed: remembered instead of the former ones, which clears what [`note_no_udr`]
 ///   recorded;
 /// - none listed, nothing remembered: the NRF says no UDR is deployed
 ///   ([`note_no_udr`]);
 /// - none listed while a UDR is remembered: nothing recorded. That UDR may be
 ///   SUSPENDED rather than gone; the create path's NFProfile check decides.
-fn note_udr_search(nrf_uri: &str, json: &serde_json::Value) -> Vec<FoundUdr> {
-    let listed = listed_udrs(json);
+fn note_udr_search(nrf_uri: &str, json: &serde_json::Value) -> (Vec<FoundUdr>, usize) {
+    let (listed, others) = udrs_with_policies(json);
     let validity = search_validity(json);
     if listed.is_empty() {
         if cached_udrs(nrf_uri).is_empty() {
             note_no_udr(nrf_uri, validity);
         }
-        return listed;
+        return (listed, others);
     }
     let until = std::time::Instant::now().checked_add(udr_cache_validity(validity));
     if let Some(until) = until {
@@ -2617,7 +2640,7 @@ fn note_udr_search(nrf_uri: &str, json: &serde_json::Value) -> Vec<FoundUdr> {
         *udr_cache() = listed.iter().map(cached).collect();
     }
     *NRF_SAID_NO_UDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    listed
+    (listed, others)
 }
 
 /// The remembered UDRs that `nrf_uri` is the NRF of, and whose validity has not run out.
@@ -2748,11 +2771,14 @@ async fn discover_create_udr(
     // `validityPeriod`.
     let (why, listing) = match search {
         Ok(Ok(Some(json))) => {
-            let listed = note_udr_search(&nrf_uri, &json);
+            let (listed, others) = note_udr_search(&nrf_uri, &json);
             if !listed.is_empty() {
                 return udr_that_serves(&listed, supi);
             }
-            let why = "the NRF lists no UDR".to_string();
+            let why = match others {
+                0 => "the NRF lists no UDR".to_string(),
+                _ => without_policies(others),
+            };
             (why, Some(search_validity(&json)))
         }
         Ok(Ok(None)) => return Ok(None),
@@ -2779,7 +2805,11 @@ async fn udr_when_none_is_found(
         // The NRF answers now that none is deployed, or said so in an answer that
         // is still valid.
         if listed_none || nrf_said_no_udr(nrf_uri) {
-            log::warn!("{why}, and the NRF says no UDR is deployed; local default");
+            let before = match listed_none {
+                true => "",
+                false => ", and the NRF said before that there is none",
+            };
+            log::warn!("{why}{before}; local default");
             return Ok(None);
         }
         if crate::udr_required::get() {

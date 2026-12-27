@@ -374,7 +374,9 @@ fn a_refusal_of_the_network_reaches_the_af() {
             assert_eq!(retry, cause == temporarily, "{cause}");
         }
         net.refuse(500, "SYSTEM_FAILURE");
-        assert_eq!(net.create(&net.body()).await.status, 503);
+        let refused = net.create(&net.body()).await;
+        assert_eq!(refused.status, 503);
+        crate::assert_shows_nothing_internal(&refused);
 
         // An address without a PDU session.
         let mut asked = net.body();
@@ -386,7 +388,9 @@ fn a_refusal_of_the_network_reaches_the_af() {
         // No BSF.
         let policies = AfQosPolicies::from_root(&serde_yaml::from_str(POLICY).unwrap()).unwrap();
         nef_self().write().unwrap().set_af_qos(policies, None);
-        assert_eq!(net.create(&net.body()).await.status, 503);
+        let refused = net.create(&net.body()).await;
+        assert_eq!(refused.status, 503);
+        crate::assert_shows_nothing_internal(&refused);
         assert!(nef_self().read().unwrap().qos_sessions().is_empty());
     });
 }

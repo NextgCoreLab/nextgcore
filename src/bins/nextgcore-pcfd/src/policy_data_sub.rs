@@ -82,8 +82,8 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::sbi_path::{
-    pcf_discover_udrs, policy_data_notify_uri, policy_data_subscription_body, udr_send,
-    uri_path_only, ListedUdr, ListedUdrs,
+    a_udr_with_policies, pcf_discover_udrs, policy_data_notify_uri, policy_data_subscription_body,
+    udr_send, uri_path_only, without_policies, ListedUdr, ListedUdrs,
 };
 
 /// The first pause after a failed subscribe attempt.
@@ -121,7 +121,7 @@ impl Target {
     /// Any UDR that the SCP finds.
     fn any() -> Self {
         Self {
-            udr: Producer::Delegated(Wanted::new(NfType::Udr, SbiServiceType::NudrDr)),
+            udr: Producer::Delegated(a_udr_with_policies()),
             nf_instance_id: None,
         }
     }
@@ -539,7 +539,7 @@ pub async fn look(stopping: &Stopping) -> Result<(), String> {
     let mut unmatched = held();
     let mut work: Vec<BoxedWork> = Vec::new();
     // With one group and nothing else, the SCP may choose the UDR.
-    let any = delegated && groups.len() <= 1 && !others;
+    let any = delegated && groups.len() <= 1 && others == 0;
     if groups.is_empty() {
         // Nothing says that a UDR is gone.
         let target = || any.then(Target::any);
@@ -549,7 +549,10 @@ pub async fn look(stopping: &Stopping) -> Result<(), String> {
         for sub in unmatched {
             work.push(Box::pin(keep_one(Some(sub), target(), stopping.clone())));
         }
-        return all_of(work).await;
+        return all_of(work).await.map_err(|why| match others {
+            1.. if why == NO_UDR => without_policies(others),
+            _ => why,
+        });
     }
     for group in &groups {
         let target = match any {

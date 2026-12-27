@@ -173,3 +173,9 @@ ethernet used=UE_MAC_CH:02-00-00-00-00-0A:none gone=UE_MAC_CH:none:02-00-00-00-0
 ethernet dnn=internet answer=403/EST-REJECT-28 timer=none
 ethernet upf=another_network answer=500/EST-REJECT-26 timer=short
 ethernet upf=no_frames answer=500/EST-REJECT-26 timer=short
+# charging (#2737): the first request of the session, and that none went to the CHF for others; the usage at the
+# volume limit, refused once and sent again as it was; a session while no CHF answers; the usage at the end.
+charging create=1 other_chf=0 dnn=internet urrs=2
+charging update=2,2 again=no,yes used=10:5100:VOLUME_LIMIT,10:5100:VOLUME_LIMIT
+charging down=201/EST-ACCEPT slow=no create=1
+charging release=3 used=10:700:FINAL

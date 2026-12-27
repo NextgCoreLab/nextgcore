@@ -2135,7 +2135,7 @@ mod audience_binding_guards {
             ("nextgcore-lmfd/src/main.rs", 0, 1),
             ("nextgcore-lmfd/src/namf_client.rs", 0, 1),
             ("nextgcore-mbsmfd/src/namf_client.rs", 0, 1),
-            ("nextgcore-nefd/src/main.rs", 0, 1),
+            ("nextgcore-nefd/src/main.rs", 0, 2),
             ("nextgcore-nsacfd/src/main.rs", 0, 1),
             ("nextgcore-nssfd/src/main.rs", 0, 1),
             ("nextgcore-nwdafd/src/model_artefact.rs", 0, 1),

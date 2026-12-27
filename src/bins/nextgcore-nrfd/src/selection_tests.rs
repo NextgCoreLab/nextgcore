@@ -408,6 +408,48 @@ fn the_pattern_limit_holds_over_all_entries() {
     assert_eq!(at, "/chfInfoList/a~1b/supiRangeList/0/pattern");
 }
 
+/// #3599: `data-set`. One that does not say what it has, has everything.
+#[test]
+fn a_udr_is_found_by_its_data_sets_3599() {
+    let udr = |info: Value| nf("UDR", json!({ "udrInfo": info }));
+    let subscriptions = udr(json!({"supportedDataSets": ["SUBSCRIPTION"]}));
+    let policies = udr(json!({"supportedDataSets": ["POLICY"]}));
+    let of_one = udr(json!({"supportedDataSets": ["P_UE"],
+        "supiRanges": [{"start": "1", "end": "1"}]}));
+    let (group_only, nothing) = (udr(json!({"groupId": "g1"})), nf("UDR", json!({})));
+    let all = [subscriptions, policies, of_one, group_only, nothing];
+    for (data_set, supi, expected) in [
+        (Some("P_UE"), None, [false, true, true, true, true]),
+        (
+            Some("P_UE"),
+            Some("imsi-1"),
+            [false, true, true, true, true],
+        ),
+        (
+            Some("P_UE"),
+            Some("imsi-2"),
+            [false, true, false, true, true],
+        ),
+        (Some("SUBSCRIPTION"), None, [true, false, false, true, true]),
+        (Some("EXPOSURE"), None, [false, false, false, true, true]),
+        // As an older consumer asks.
+        (None, None, [true; 5]),
+    ] {
+        let mut query = query("UDR");
+        query.data_set = data_set.map(str::to_string);
+        query.supi = supi.map(str::to_string);
+        let got = all.each_ref().map(|profile| found(profile, &query));
+        assert_eq!(got, expected, "{data_set:?} {supi:?}");
+    }
+    // It says nothing about another NF type.
+    let mut udm = query("UDM");
+    udm.data_set = Some("P_UE".to_string());
+    assert!(found(
+        &nf("UDM", json!({"udmInfo": {"groupId": "g1"}})),
+        &udm
+    ));
+}
+
 /// #3511: `served_subscribers` set at one of several UDMs.
 #[test]
 fn a_udm_without_ranges_serves_everybody_next_to_one_with_ranges_3511() {

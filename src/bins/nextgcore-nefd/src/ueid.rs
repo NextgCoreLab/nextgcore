@@ -61,9 +61,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
-use nextgcore_sbi::server::{
-    send_bad_request, send_error, send_method_not_allowed, send_not_found,
-};
+use nextgcore_sbi::server::{send_bad_request, send_method_not_allowed, send_not_found};
 
 /// The demo key, as written under `demo:`.
 pub const DEMO_KEY: &str = "d445a-fl-t8";
@@ -87,8 +85,9 @@ pub const API_NAME: &str = "3gpp-ueid";
 pub struct UeIdState {
     /// BSF API root (`--bsf-uri`).
     pub bsf_uri: String,
-    /// UDM API root for Nudm_SDM (`--udm-sdm-uri`, else `--udm-uri`).
-    pub udm_uri: String,
+    /// UDM API root for Nudm_SDM (`--udm-sdm-uri`, else `--udm-uri`). Without one, that of the
+    /// subscriber is looked for (#3548).
+    pub udm_uri: Option<String>,
     /// The NRF's keys.
     pub jwks: nextgcore_sbi::oauth::JwksCache,
 }
@@ -135,7 +134,7 @@ pub fn serving() -> bool {
 }
 
 /// Decide once at startup, before the NRF registration, from the demo's active
-/// mode. With the demo active it needs a BSF, a UDM and an NRF; a missing one is
+/// mode. With the demo active it needs a BSF and an NRF; a missing one is
 /// a startup error rather than a route that can only answer 503.
 pub fn install(
     mode: Option<&str>,
@@ -153,7 +152,7 @@ pub fn install(
         "ueid: on (mode={mode}; POST /{API_NAME}/v1/retrieve, OAuth2 scope {SERVICE_NAME} \
          required, BSF {}, UDM {}, keys {})",
         state.bsf_uri,
-        state.udm_uri,
+        state.udm_uri.as_deref().unwrap_or("of the NRF"),
         state.jwks.jwks_uri()
     );
     let _ = STATE.set(Arc::new(state));
@@ -183,7 +182,9 @@ fn configure(
         }
     };
     let bsf_uri = need("BSF", "--bsf-uri", bsf_uri)?;
-    let udm_uri = need("UDM", "--udm-sdm-uri or --udm-uri", udm_uri)?;
+    let udm_uri = udm_uri
+        .map(|uri| need("UDM", "--udm-sdm-uri or --udm-uri", Some(uri)))
+        .transpose()?;
     let nrf = need(
         "NRF that issues AF tokens",
         "--nrf-uri",
@@ -336,7 +337,7 @@ pub async fn retrieve(state: &UeIdState, request: &SbiRequest) -> SbiResponse {
                 DEMO_KEY,
                 "ueid refused: {refusal:?}; no identity returned"
             );
-            let response = refusal.into_response();
+            let response = crate::northbound_token::for_the_caller(refusal).into_response();
             let counter = match response.status {
                 401 => &UNAUTHORIZED,
                 403 => &FORBIDDEN,
@@ -396,11 +397,11 @@ pub async fn retrieve(state: &UeIdState, request: &SbiRequest) -> SbiResponse {
         Lookup::Unavailable(why) => {
             return problem(
                 &UNAVAILABLE,
-                send_error(503, "Service Unavailable", &why, None),
+                crate::producer_unavailable("UE ID retrieval", &why),
             )
         }
     };
-    let external_id = match udm_external_id(&state.udm_uri, &supi).await {
+    let external_id = match udm_external_id(state.udm_uri.clone(), &supi).await {
         Lookup::Found(e) => e,
         Lookup::NotFound(why) => {
             nextgcore_demo::demo_log!(
@@ -421,7 +422,7 @@ pub async fn retrieve(state: &UeIdState, request: &SbiRequest) -> SbiResponse {
         Lookup::Unavailable(why) => {
             return problem(
                 &UNAVAILABLE,
-                send_error(503, "Service Unavailable", &why, None),
+                crate::producer_unavailable("UE ID retrieval", &why),
             )
         }
     };
@@ -493,8 +494,16 @@ async fn bsf_supi(bsf_uri: &str, ipv4: std::net::Ipv4Addr) -> Lookup {
 }
 
 /// §4.15.10 steps 9-10: the UE's External Identifier, bare (`username@realm`).
-async fn udm_external_id(udm_uri: &str, supi: &str) -> Lookup {
-    let client = match client_for(udm_uri, nextgcore_sbi::types::NfType::Udm) {
+async fn udm_external_id(udm_uri: Option<String>, supi: &str) -> Lookup {
+    use crate::producer::{udm, Peer};
+    let udm = match udm_uri {
+        Some(uri) => Ok(Peer::At(uri)),
+        None => udm(nextgcore_sbi::types::SbiServiceType::NudmSdm, supi).await,
+    };
+    let client = udm
+        .map_err(|e| e.to_string())
+        .and_then(|udm| udm.client(nextgcore_sbi::types::NfType::Udm));
+    let client = match client {
         Ok(c) => c,
         Err(e) => return Lookup::Unavailable(e),
     };
@@ -566,7 +575,7 @@ mod tests {
             .scope(stand_in::oauth2_client_for(nrf_port, NfType::Nef), async {
                 (
                     bsf_supi(&bsf_uri, ip).await,
-                    udm_external_id(&udm_uri, "imsi-001010000001661").await,
+                    udm_external_id(Some(udm_uri.clone()), "imsi-001010000001661").await,
                 )
             })
             .await;
@@ -713,7 +722,7 @@ mod tests {
         jwks_cache.seed(jwks(&signing_key())).await;
         Arc::new(UeIdState {
             bsf_uri: bsf_uri.to_string(),
-            udm_uri: udm_uri.to_string(),
+            udm_uri: Some(udm_uri.to_string()),
             jwks: jwks_cache,
         })
     }
@@ -791,6 +800,34 @@ mod tests {
                     "{ip}: a 404 names no identity: {text}"
                 );
             }
+        });
+    }
+
+    /// #3606: the BSF, the UDM or the NRF does not answer. The AF is told nothing about them.
+    #[test]
+    fn an_af_is_not_told_which_function_is_missing_3606() {
+        runtime().block_on(async {
+            let (_b, bsf_uri, _) = stub(bsf).await;
+            let (_u, udm_uri, _) = stub(udm).await;
+            let port = nextgcore_sbi::test_support::refused_port();
+            let dead = format!("http://127.0.0.1:{port}");
+            let t = token(&signing_key(), "NEF", SERVICE_NAME);
+            for (bsf_at, udm_at) in [(&dead, &udm_uri), (&bsf_uri, &dead)] {
+                let st = state(bsf_at, udm_at).await;
+                let refused = retrieve(&st, &request(IP, Some(&t))).await;
+                assert_eq!(refused.status, 503, "BSF {bsf_at}, UDM {udm_at}");
+                crate::assert_shows_nothing_internal(&refused);
+            }
+            let st = UeIdState {
+                bsf_uri,
+                udm_uri: Some(udm_uri),
+                jwks: nextgcore_sbi::oauth::JwksCache::for_nrf(&dead),
+            };
+            let refused = retrieve(&st, &request(IP, Some(&t))).await;
+            assert_eq!(refused.status, 503, "no keys");
+            let says = body(&refused)["detail"].clone();
+            assert_eq!(says, "the access token cannot be verified at present");
+            crate::assert_shows_nothing_internal(&refused);
         });
     }
 
@@ -1049,7 +1086,11 @@ mod tests {
         let bsf = || Some("http://bsf:7777".to_string());
         let err = |r: Result<UeIdState, String>| r.err().expect("refused");
         assert!(err(configure(None, udm(), "http://nrf:7777")).contains("--bsf-uri"));
-        assert!(err(configure(bsf(), None, "http://nrf:7777")).contains("--udm-sdm-uri"));
+        // #3548: with no option the UDM is looked for.
+        let ok = configure(bsf(), None, "http://nrf:7777").expect("configured");
+        assert_eq!(ok.udm_uri, None);
+        let bad = configure(bsf(), Some("udm".into()), "http://nrf:7777");
+        assert!(err(bad).contains("--udm-sdm-uri"));
         assert!(
             err(configure(Some("bsf".into()), udm(), "http://nrf:7777")).contains("not an http")
         );

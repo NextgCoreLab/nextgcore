@@ -110,6 +110,7 @@ impl NgapServer {
             || self.ho_commands.contains_key(&amf_ue_ngap_id)
             || self.handover_pending_target.contains_key(&amf_ue_ngap_id)
             || self.handover_target_assoc.contains_key(&amf_ue_ngap_id)
+            || self.departures.contains_key(&amf_ue_ngap_id)
     }
 
     /// Ask the gNBs for the reports that are needed now. Called when messages were handled.

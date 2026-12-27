@@ -766,8 +766,12 @@ async fn another_loss_meanwhile_restores_again_3567() {
 fn the_turn_of_a_ue_3567() {
     use super::peer_handover::FromAmf;
     use super::udm_restoration::{turn_of, Turn};
+    use crate::namf_server::handover_to_amf::HandoverAway;
+    fn away(commanded: bool, arrived: bool) -> Option<Box<HandoverAway>> {
+        Some(Box::new(HandoverAway::of_a_test(commanded, arrived)))
+    }
     type Change = fn(&mut UeNasContext);
-    let cases: [(&str, Change, Turn); 8] = [
+    let cases: [(&str, Change, Turn); 12] = [
         ("registered here", |_| {}, Turn::Now),
         (
             "a handover inside this AMF, or new keys",
@@ -806,6 +810,31 @@ fn the_turn_of_a_ue_3567() {
             "arrived, and registered here",
             |ue| ue.from_amf = FromAmf::Arrived,
             Turn::Now,
+        ),
+        (
+            "a handover to another AMF is prepared",
+            |ue| ue.amf_ue.handover_away = away(false, false),
+            Turn::Now,
+        ),
+        (
+            "the gNB has the HANDOVER COMMAND",
+            |ue| ue.amf_ue.handover_away = away(true, false),
+            Turn::Wait,
+        ),
+        (
+            "arrived at the other AMF",
+            |ue| ue.amf_ue.handover_away = away(true, true),
+            Turn::Never,
+        ),
+        (
+            "the UDM has the other AMF",
+            |ue| {
+                ue.amf_ue.moving_away = Some(crate::context::MovingAway {
+                    other_amf_registered: Some(std::time::Instant::now()),
+                    ..Default::default()
+                });
+            },
+            Turn::Never,
         ),
     ];
     for (what, change, turn) in cases {

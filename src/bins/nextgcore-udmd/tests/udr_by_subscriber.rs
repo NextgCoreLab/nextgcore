@@ -124,6 +124,37 @@ async fn the_udr_that_serves_the_subscriber_is_asked() {
     assert_eq!(a.got(), [""; 0]);
     assert_eq!(get(OF_A).await.expect("an answer").status, 200);
     assert_eq!(a.got(), read(OF_A));
+
+    a_udr_without_subscription_data_is_not_asked(&nrf, &a, &stand_in).await;
+}
+
+/// #3599: `stand_in` serves everybody, and `other` has policy data only.
+async fn a_udr_without_subscription_data_is_not_asked(nrf: &Nrf, other: &Peer, stand_in: &Peer) {
+    let of = |udr: &Peer, id: &str, info: serde_json::Value| {
+        udr.profile(id, "UDR", "nudr-dr", json!({ "udrInfo": info }))
+    };
+    let policies = of(other, "p", json!({"supportedDataSets": ["POLICY"]}));
+    let get = || udm_nudr_dr_send_context_get(OF_A, "amf-3gpp-access");
+    let ctx = nextgcore_sbi::context::global_context();
+    for info in [json!({"supportedDataSets": ["SUBSCRIPTION"]}), json!({})] {
+        ctx.clear_nf_instances().await;
+        nrf.lists(vec![policies.clone(), of(stand_in, "s", info)]);
+        for _ in 0..4 {
+            assert_eq!(get().await.expect("an answer").status, 200);
+            assert_eq!(stand_in.got(), read(OF_A));
+        }
+    }
+
+    // Without another one the request fails. The address could be that of such a UDR.
+    ctx.clear_nf_instances().await;
+    nrf.lists(vec![policies]);
+    std::env::set_var("UDR_SBI_PORT", stand_in.addr.port().to_string());
+    let why = get().await.expect_err("there is none");
+    assert_eq!(
+        why,
+        "none of the 1 known UDRs has the data set SUBSCRIPTION"
+    );
+    assert_eq!((other.got(), stand_in.got()), (vec![], vec![]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

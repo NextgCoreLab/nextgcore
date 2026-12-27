@@ -89,6 +89,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value};
 
+use crate::charging;
 use crate::ethernet;
 use crate::n4_build::{PdrParams, QerParams, SessionModificationParams};
 use crate::policy::{parse_bitrate, Arp, PccDecisions};
@@ -381,7 +382,9 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
         match judge(id, sm_context_ref, rule, decisions, flow) {
             Verdict::Enforce(enforced) => judged.push((id, enforced, true)),
             // #3157: PDRs of its own, whose usage is counted.
-            Verdict::Nothing(_, Some(enforced)) if usage_mon::needs_pdrs(decisions, id) => {
+            Verdict::Nothing(_, Some(enforced))
+                if usage_mon::needs_pdrs(decisions, id) || charging::needs_pdrs(decisions, id) =>
+            {
                 judged.push((id, enforced, true));
             }
             Verdict::Nothing(why, flows) => {

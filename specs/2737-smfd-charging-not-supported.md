@@ -1,5 +1,8 @@
 # smfd: say that a charged PCC rule is not charged (#2737, step 1)
 
+The SMF charges at a CHF now (`2737-chf-charging.md`). What follows holds for a rule whose usage
+goes to no CHF: there is none, or the rule has no rating group.
+
 The PCF can have a PCC rule charged (`refChgData` and `chgDecs`, TS 29.512 §5.6.2.11). The SMF has no interface to a CHF, and until now it stored the decision and said nothing.
 
 ## What it does now

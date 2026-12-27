@@ -20,6 +20,7 @@ use nextgcore_sbi::types::NfType;
 
 use super::*;
 use crate::context::{UdmSynchronization, UecmGuami};
+use crate::namf_server::handover_to_amf;
 use crate::sbi_path::{SbiError, SbiServiceType};
 
 type UeStore = crate::ue_store::UeStore<UeNasContext>;
@@ -98,13 +99,18 @@ pub(super) enum Turn {
     Never,
 }
 
-/// This is asked directly before each request. A handover inside this AMF changes nothing.
+/// This is asked directly before each request. A handover inside this AMF changes nothing, nor
+/// does one to another AMF that is only being prepared.
 pub(super) fn turn_of(ue: &UeNasContext) -> Turn {
     // A provisional record is a copy, or that of a UE which another AMF still serves.
     if ue.is_provisional() || ue.amf_ue.uecm_dereg_token.is_none() {
         return Turn::Never;
     }
-    if ue.amf_ue.uecm_registration_running {
+    if handover_to_amf::is_elsewhere(&ue.amf_ue) {
+        return Turn::Never;
+    }
+    // One that got the HANDOVER COMMAND arrives at the other AMF, or stays here.
+    if ue.amf_ue.uecm_registration_running || handover_to_amf::may_be_elsewhere(&ue.amf_ue) {
         return Turn::Wait;
     }
     Turn::Now

@@ -173,7 +173,7 @@ async fn the_certificate_names_the_expected_instance_and_type_2839() {
     let (id, other) = (urn(ID), urn(OTHER));
     let upper = format!("URN:UUID:{}", ID.to_uppercase());
     let url = "https://amf.example/";
-    let cases: [(&str, &[&str], &[&str], bool); 14] = [
+    let cases: [(&str, &[&str], &[&str], bool); 15] = [
         ("the instance", &[&id], &["AMF"], true),
         ("another case", &[&upper], &["AMF"], true),
         ("after its URL", &[url, &id], &["AMF"], true),
@@ -188,6 +188,7 @@ async fn the_certificate_names_the_expected_instance_and_type_2839() {
         ("another type", &[&id], &["SMF"], false),
         ("two types", &[&id], &["AMF", "SMF"], false),
         ("an SCP", &[&id], &["SCP"], false),
+        ("a SEPP", &[&id], &["SEPP"], false),
     ];
     for (what, uris, types, good) in cases {
         let peer = Peer::start(Some(ca.tls(uris, types))).await;

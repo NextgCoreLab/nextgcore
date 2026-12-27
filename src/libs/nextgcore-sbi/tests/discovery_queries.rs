@@ -11,7 +11,7 @@ use source_scan::{functions, functions_of_the_nfs, functions_under};
 /// File, function, and why it asks the NRF.
 const QUERIES: &[(&str, &str, &str)] = &[
     ("amfd/mbs_distribution.rs", "mbsmfs", "the MB-SMF that has the session: each is asked until one knows it"),
-    ("amfd/peer_amf.rs", "amf_profile", "looks at the profile of an AMF that has the keys of a UE"),
+    ("amfd/peer_amf.rs", "amf_profiles", "the AMF that has the keys of a UE, or gets them in a handover: looks at its profile, and nothing of this goes through an SCP"),
     ("amfd/sbi_path.rs", "amf_nrf_discover_qualified_at", "the NSACF and the UCMF, the same one each time, the LMF and the SMF by their profiles; without the setting the AUSF, the UDM, the NSSF, the PCF and the NWDAF"),
     ("amfd/sbi_path.rs", "discover_smf_by_pgw", "the SMF that has the PDN connection of a UE"),
     ("amfd/sbi_path.rs", "peer_amf_from_nrf", "the AMF of a GUAMI, which has the UE context"),
@@ -20,6 +20,7 @@ const QUERIES: &[(&str, &str, &str)] = &[
     ("lmfd/namf_client.rs", "discover_amf", "the serving AMF, which has the subscriptions of the LMF"),
     ("lmfd/nnef_client.rs", "discovered_nef", NOT_WITH_THE_SETTING),
     ("mbsmfd/namf_client.rs", "discover", "known before a ContextCreate: one per TMGI at a time"),
+    ("nefd/producer.rs", "discover", "the one UDR with the UE ID mappings, by the profiles; without the setting the UDM"),
     ("nssfd/home_nssf.rs", "discover", "leaves this NSSF out, and those that name no PLMN"),
     ("nwdafd/amf_mobility.rs", "subscribe_with_body_answer", "of a demo: the AMF that has the subscription"),
     ("nwdafd/model_monitor.rs", "subscribe_at_anlf", "the NWDAF that registered the model"),
@@ -31,6 +32,7 @@ const QUERIES: &[(&str, &str, &str)] = &[
     ("sbi/owner_binding.rs", "nrf_lists_nf_type_at", "looks at the profile of a consumer"),
     ("sbi/user_consent.rs", "udm", NOT_WITH_THE_SETTING),
     ("scpd/proxy.rs", "discover", "the SCP does it for the others"),
+    ("smfd/chf.rs", "ask", NOT_WITH_THE_SETTING),
     ("smfd/easdf.rs", "ask_nrf", "the EASDF that has the DNS context of a session"),
     ("smfd/main.rs", "discover_udm_service_endpoint", NOT_WITH_THE_SETTING),
     ("smfd/pcf_selection.rs", "ask", "needs the profiles of the PCFs, for their set and their notifications"),

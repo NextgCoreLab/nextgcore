@@ -12,7 +12,7 @@ use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::{Producer, Wanted};
 use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
-use nextgcore_sbi::subscriber::Subscriber;
+use nextgcore_sbi::subscriber::{Subscriber, SUBSCRIPTION_DATA};
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 
 /// SBI server configuration
@@ -710,8 +710,9 @@ pub(crate) static UDR_ENV_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex
 /// Else a discovered one that has not just failed, else `UDR_SBI_ADDR`, else a discovered
 /// one that did fail (#2773). With its instance ID when this UDM discovered it.
 ///
-/// Only a UDR that serves the `subscriber` (#3511). It is an error when there are only others,
-/// also with `UDR_SBI_ADDR`: that is for a network whose NRF names no UDR.
+/// Only a UDR that has the data (#3599) and serves the `subscriber` (#3511). It is
+/// an error when there are only others, also with `UDR_SBI_ADDR`: that is for a network whose
+/// NRF names no UDR, and can be the address of one of them.
 async fn resolve_udr(subscriber: Subscriber<'_>) -> Result<(Option<String>, Producer), String> {
     if nextgcore_sbi::delegated::delegates() {
         let wanted = Wanted::new(NfType::Udr, SbiServiceType::NudrDr);
@@ -730,10 +731,17 @@ async fn resolve_udr(subscriber: Subscriber<'_>) -> Result<(Option<String>, Prod
     let known = ctx.find_nf_instances_by_type(NfType::Udr).await;
     let serving = known.iter().find(|i| subscriber.is_served_at(i));
     if serving.is_none() && !known.is_empty() {
-        let why = format!(
-            "none of the {} known UDRs serves the subscriber",
-            known.len()
-        );
+        let of_anybody = Subscriber {
+            data_set: subscriber.data_set,
+            ..Default::default()
+        };
+        let why = match subscriber.data_set {
+            Some(data_set) if !known.iter().any(|i| of_anybody.is_served_at(i)) => {
+                format!("has the data set {data_set}")
+            }
+            _ => "serves the subscriber".to_string(),
+        };
+        let why = format!("none of the {} known UDRs {why}", known.len());
         log::warn!("{why}");
         return Err(why);
     }
@@ -789,6 +797,11 @@ pub(crate) async fn send_nudr_dr_for(
     request: SbiRequest,
 ) -> Result<SbiResponse, String> {
     let sbi_ctx = global_context();
+    // The UDM reads and writes no other data (#3599).
+    let subscriber = Subscriber {
+        data_set: Some(SUBSCRIPTION_DATA),
+        ..subscriber
+    };
 
     // #235: the instance ID is kept so that a transport failure can evict its profile.
     let (selected_instance_id, udr) = resolve_udr(subscriber).await?;

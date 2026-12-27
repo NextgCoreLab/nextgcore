@@ -13,7 +13,7 @@
 //! retained far more widely than the NF that holds the token.
 
 /// Path segments whose NEXT segment is a callback token.
-pub const CALLBACK_TOKEN_SEGMENTS: [&str; 33] = [
+pub const CALLBACK_TOKEN_SEGMENTS: [&str; 34] = [
     "nf-status-notify",
     // amfd's DATA_RESTORATION_NOTIFICATION callbackUri (#3567).
     "data-restoration-notify",
@@ -45,6 +45,8 @@ pub const CALLBACK_TOKEN_SEGMENTS: [&str; 33] = [
     // (nextgcore#1518).
     "sm-policy-notify",
     "sdm-notify",
+    // smfd's notifyUri at the CHF (nextgcore#2737).
+    "charging-notify",
     // smfd's paging n1n2FailureTxfNotifURI (nextgcore#1631).
     "n1-n2-failure",
     // smfd's EASDF DNS context notificationUri (nextgcore#1518).
