@@ -503,7 +503,7 @@ async fn a_notification_waits_while_too_much_is_being_sent() {
     assert_eq!(wait_for(&got, 2).await, [json!(1), json!(2)]);
     nf_manager().remove_subscription("2712-turn");
 
-    let kib = |bytes| sending_kib(&counted(json!({"fqdn": "x".repeat(bytes)}), &HELD));
+    let kib = |bytes| sending_kib(&counted(json!({"fqdn": "x".repeat(bytes)}), &HELD), 0);
     assert_eq!(kib(10), 1);
     assert_eq!(kib(3000), 4);
 }
@@ -524,4 +524,63 @@ async fn a_queue_ends_with_its_subscription() {
         "the queue is still there"
     );
     assert!(!got.lock().unwrap().contains(&json!(2)));
+}
+
+/// #2713: two subscriptions of one callback URI get the same event, each with its own
+/// context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notification_names_its_subscription_2713() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sink = Arc::clone(&got);
+    let (_server, addr) =
+        nextgcore_sbi::test_support::sbi_server_on_free_port(move |request: SbiRequest| {
+            let body = serde_json::from_str(request.http.content.as_deref().unwrap_or_default());
+            sink.lock().unwrap().push(body.expect("valid JSON"));
+            async { SbiResponse::with_status(204) }
+        })
+        .await;
+    let condition = json!({"nfInstanceId": "nobody-2713"});
+    for (id, condition) in [
+        ("2713-a", SubscrCond::from_json(&condition)),
+        ("2713-b", None),
+    ] {
+        let mut data = subscription(id, None, condition);
+        data.notification_uri = format!("http://{addr}/callback");
+        // The other tests of this process change profiles, which is not to be told here.
+        data.req_notif_events = Some(vec!["NONE".to_string()]);
+        nf_manager().add_subscription(data);
+    }
+    let shared = event(7);
+    enqueue("2713-a", Arc::clone(&shared));
+    enqueue("2713-b", shared);
+    let end = Instant::now() + Duration::from_secs(10);
+    while got.lock().unwrap().len() < 2 && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut got = got.lock().unwrap().clone();
+    got.sort_by_key(|n| n["subscriptionContext"]["subscriptionId"].to_string());
+    let contexts: Vec<&Value> = got.iter().map(|n| &n["subscriptionContext"]).collect();
+    assert_eq!(
+        contexts,
+        [
+            &json!({"subscriptionId": "2713-a", "subscrCond": condition}),
+            &json!({"subscriptionId": "2713-b"}),
+        ]
+    );
+    for notification in &got {
+        assert_eq!(notification["event"], "NF_PROFILE_CHANGED");
+        assert_eq!(notification["nfProfile"]["load"], 7);
+    }
+    for id in ["2713-a", "2713-b"] {
+        nf_manager().remove_subscription(id);
+    }
+}
+
+/// #2713: a large condition counts for what is sent at one time.
+#[test]
+fn the_context_counts_as_sent_2713() {
+    let notification = event(1);
+    assert_eq!(sending_kib(&notification, 0), 1);
+    assert_eq!(sending_kib(&notification, 100 * 1024), 101);
 }

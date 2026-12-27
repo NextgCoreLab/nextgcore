@@ -2,7 +2,7 @@
 //!
 //! Port of src/nrf/sbi-path.c - SBI server open/close and notification sending
 
-use crate::nnrf_build::{Notification, NotificationEventType};
+use crate::nnrf_build::{context_of, Notification, NotificationEventType};
 use crate::nnrf_handler::{
     same_nf_set_id, too_many_tac_patterns, NfProfile, SubscrCond, SubscrCondKind, SubscriptionData,
 };
@@ -342,7 +342,10 @@ async fn send_status_notification_under(
         .request(&path)
         .with_header("Content-Type", "application/json")
         .with_header("Accept", "application/problem+json")
-        .with_body(notification.text.clone(), "application/json");
+        .with_body(
+            notification.text_with(&context_of(subscription)),
+            "application/json",
+        );
 
     match client.send_request(sbi_request).await {
         Ok(response) => {
