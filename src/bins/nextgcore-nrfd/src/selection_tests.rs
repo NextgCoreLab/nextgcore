@@ -112,6 +112,46 @@ fn only_services_the_requester_may_use_are_answered() {
     assert_eq!(ids(answer(&nf("SMF", open), &query("SMF"))), ["a", "b"]);
 }
 
+// #3619 --------------------------------------------------------------------
+
+#[test]
+fn a_network_slice_instance_is_matched_with_the_nsi_list() {
+    let asking = |nsis: &[&str]| DiscoveryQuery {
+        nsi_list: nsis.iter().map(ToString::to_string).collect(),
+        ..query("SMF")
+    };
+    let of = |list: Value| nf("SMF", json!({ "nsiList": list }));
+    let two = of(json!(["nsi-1", "nsi-2"]));
+    for (nsis, expected) in [
+        (&["nsi-2"][..], true),
+        // One of those asked for is enough.
+        (&["nsi-9", "nsi-1"], true),
+        (&["nsi-9"], false),
+        (&["NSI-1"], false),
+        (&["nsi"], false),
+        // Not asked for.
+        (&[], true),
+    ] {
+        assert_eq!(found(&two, &asking(nsis)), expected, "{nsis:?}");
+    }
+    // An NF that names none serves any.
+    assert!(found(&nf("SMF", json!({})), &asking(&["nsi-9"])));
+    assert!(found(&of(json!([])), &asking(&["nsi-9"])));
+    // The slice counts beside it.
+    let sliced = nf(
+        "SMF",
+        json!({"nsiList": ["nsi-1"], "sNssais": [{"sst": 1}]}),
+    );
+    assert!(found(
+        &sliced,
+        &slices(asking(&["nsi-1"]), json!([{"sst": 1}]))
+    ));
+    assert!(!found(
+        &sliced,
+        &slices(asking(&["nsi-1"]), json!([{"sst": 2}]))
+    ));
+}
+
 // #2708 --------------------------------------------------------------------
 
 fn slices(mut query: DiscoveryQuery, snssais: Value) -> DiscoveryQuery {

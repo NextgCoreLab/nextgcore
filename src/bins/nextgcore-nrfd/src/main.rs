@@ -4051,7 +4051,7 @@ fn extract_patch_validity_time(patch: &serde_json::Value) -> Option<String> {
 ///
 /// Implements the query parameter matrix: target-nf-type + requester-nf-type
 /// (both mandatory per the OpenAPI, missing => 400 MANDATORY_QUERY_PARAM_MISSING),
-/// service-names (comma-separated), snssais / target-plmn-list (JSON in query),
+/// service-names and nsi-list (comma-separated), snssais / target-plmn-list (JSON in query),
 /// tai (JSON), dnn, target-nf-instance-id, target-nf-fqdn, limit, and of the requester its
 /// requester-snssais, requester-plmn-list, requester-snpn-list,
 /// requester-nf-instance-fqdn and requester-nf-instance-id.
@@ -4117,6 +4117,16 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         Ok(mbs) => mbs,
         Err(e) => return send_bad_request(e, Some("INVALID_QUERY_PARAM")),
     };
+    // style: form, explode: false => comma-separated list, minItems 1.
+    let nsi_list: Vec<String> = raw("nsi-list")
+        .map(|list| list.split(',').map(|nsi| nsi.trim().to_string()).collect())
+        .unwrap_or_default();
+    if nsi_list.iter().any(String::is_empty) {
+        return send_bad_request(
+            "nsi-list must be a list of NSI IDs",
+            Some("INVALID_QUERY_PARAM"),
+        );
+    }
     let access_type = param("access-type");
     if !matches!(
         access_type.as_deref(),
@@ -4186,6 +4196,7 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
             .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
             .unwrap_or_default(),
         snssais,
+        nsi_list,
         dnn: param("dnn"),
         tai: tai.flatten(),
         access_type,

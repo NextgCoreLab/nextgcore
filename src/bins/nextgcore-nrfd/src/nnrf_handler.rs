@@ -2210,6 +2210,8 @@ pub struct DiscoveryQuery {
     pub service_names: Vec<String>,
     /// snssais (JSON array of Snssai)
     pub snssais: Vec<serde_json::Value>,
+    /// nsi-list: the NF must serve one of these network slice instances, if any is named.
+    pub nsi_list: Vec<String>,
     /// dnn (Dnn supported by the BSF, SMF or UPF)
     pub dnn: Option<String>,
     /// target-plmn-list (JSON array of PlmnId)
@@ -2520,6 +2522,13 @@ fn profile_matches<'a>(
     // snssais: a profile that lists slices must serve one of those asked for.
     let slices = served_slices(doc, &query.snssais, &query.target_plmn_list);
     if slices.as_ref().is_some_and(Vec::is_empty) {
+        return None;
+    }
+
+    // nsi-list: "If not provided, the NF can serve any NSI" (TS 29.510 Table 6.1.6.2.2-1).
+    let nsis = doc["nsiList"].as_array().filter(|nsis| !nsis.is_empty());
+    let asked = |nsi: &serde_json::Value| query.nsi_list.iter().any(|asked| nsi == asked);
+    if !query.nsi_list.is_empty() && nsis.is_some_and(|nsis| !nsis.iter().any(asked)) {
         return None;
     }
 
