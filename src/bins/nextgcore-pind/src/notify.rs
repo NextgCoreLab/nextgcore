@@ -1,7 +1,8 @@
 //! What the PIN server tells the PEMCs of a PIN on its own account (#3136,
 //! TS 23.542 §8.5.3.2.3): that it deleted the PIN, or set it inactive. All members are told
 //! that another element has the role of PEMC or PEGC, which is asked before (#3368).
-//! Application servers are told of service switches (#3586).
+//! Application servers are told of service switches (#3586) and of the gateway of a session
+//! (#3137).
 
 use crate::context::{PinElementRole, PinEvent, PinNotice};
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};

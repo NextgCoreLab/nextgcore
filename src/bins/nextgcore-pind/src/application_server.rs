@@ -3,9 +3,9 @@
 //!
 //! Only an AS that the operator names (`--application-server`) registers. Its registration
 //! ends at the expiration time, unless it is updated before. The subscriptions of these AS
-//! to service switches are in the same registry.
+//! are in the same registry.
 
-use crate::service_switch::Subscription;
+use crate::subscriptions::Subscription;
 use crate::{bad_member, caller_supi, context, uri_param};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
@@ -20,6 +20,8 @@ const MAX_PER_AS: usize = 64;
 /// The longest service identifier and connectivity information.
 const MAX_SERVICE_ID: usize = 256;
 const MAX_CONNECTIVITY: usize = 1024;
+/// The longest identifier in a request about an application session.
+pub(crate) const MAX_ID: usize = 256;
 
 /// A registration of an AS.
 #[derive(Debug, Clone)]
@@ -37,8 +39,8 @@ struct Registration {
 pub(crate) struct Registry {
     pub(crate) allowed: HashSet<String>,
     registrations: BTreeMap<String, Registration>,
-    /// #3586
-    pub(crate) switches: BTreeMap<String, Subscription>,
+    /// #3586, #3137
+    pub(crate) subscriptions: BTreeMap<String, Subscription>,
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
@@ -48,7 +50,7 @@ pub(crate) fn with_registry<T>(now: u64, use_it: impl FnOnce(&mut Registry) -> T
     let mut held: MutexGuard<'_, _> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let registry = held.get_or_insert_with(Registry::default);
     registry.registrations.retain(|_, r| r.expires_at > now);
-    registry.switches.retain(|_, s| s.expires_at > now);
+    registry.subscriptions.retain(|_, s| s.expires_at > now);
     use_it(registry)
 }
 
@@ -58,7 +60,7 @@ pub fn init(allowed: impl IntoIterator<Item = String>) {
     let registry = Registry {
         allowed: allowed.into_iter().filter(|id| !id.is_empty()).collect(),
         registrations: BTreeMap::new(),
-        switches: BTreeMap::new(),
+        subscriptions: BTreeMap::new(),
     };
     *REGISTRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(registry);
 }
@@ -135,6 +137,11 @@ pub(crate) fn missing(name: &str) -> Box<SbiResponse> {
         &format!("Missing {name}"),
         Some("MANDATORY_IE_MISSING"),
     ))
+}
+
+/// The identifier `name`, which the request must have.
+pub(crate) fn mandatory(data: &Value, name: &str) -> Result<String, Box<SbiResponse>> {
+    text(data, name, MAX_ID)?.ok_or_else(|| missing(name))
 }
 
 pub(crate) fn not_allowed() -> Box<SbiResponse> {

@@ -77,9 +77,12 @@ mod context;
 mod element_update;
 mod notify;
 mod role_change;
+mod service_continuity;
 mod service_switch;
+mod subscriptions;
 
 pub use context::*;
+use subscriptions::Event;
 
 /// NextGCore PIN Manager - Personal IoT Network Manager
 #[derive(Parser, Debug)]
@@ -526,10 +529,21 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             _ => send_method_not_allowed(method, "pins/{id}/service-switch"),
         },
         ["pinapp", "v1", "service-switch-subscriptions"] => {
-            service_switch::collection(method, &request)
+            subscriptions::collection(Event::ServiceSwitch, method, &request)
         }
         ["pinapp", "v1", "service-switch-subscriptions", id] => {
-            service_switch::subscription(method, id, &request)
+            subscriptions::subscription(Event::ServiceSwitch, method, id, &request)
+        }
+        // #3137: an application session goes through another PEGC (§8.9.2.1).
+        ["pinapp", "v1", "pins", pin_id, "service-continuity"] => match method {
+            "POST" => service_continuity::handle(pin_id, &request),
+            _ => send_method_not_allowed(method, "pins/{id}/service-continuity"),
+        },
+        ["pinapp", "v1", "service-continuity-subscriptions"] => {
+            subscriptions::collection(Event::ServiceContinuity, method, &request)
+        }
+        ["pinapp", "v1", "service-continuity-subscriptions", id] => {
+            subscriptions::subscription(Event::ServiceContinuity, method, id, &request)
         }
         // #3373: the application servers of the elements (§8.8).
         ["pinapp", "v1", "application-servers"] => application_server::collection(method, &request),
@@ -1387,6 +1401,8 @@ mod tests {
     mod element_update;
     /// #3368
     mod role_change;
+    /// #3137
+    mod service_continuity;
     /// #3586
     mod service_switch;
 

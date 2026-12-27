@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
+pub mod continuity;
 pub mod handover;
 pub mod registration;
 
@@ -109,6 +110,9 @@ pub struct PinElement {
     /// Gateway element ID serving this element (the PIN default PEGC at
     /// registration time, for non-gateway elements).
     pub gateway_id: Option<String>,
+    /// The gateway that a PEMC gave this element (#3137): it goes before the default one
+    /// while it is an available gateway of the PIN.
+    pub given_gateway: Option<String>,
     /// Relay path (element IDs forming the relay chain)
     pub relay_path: Vec<String>,
     /// PINE Address — IP address of the PINE (mandatory register IE,
@@ -392,6 +396,14 @@ pub enum PinContextError {
     NoSuccessor,
     /// The element that was asked does not take the role.
     RoleRefused,
+    /// Only a PEMC of the PIN may do this, for itself (#3137).
+    PemcRequired,
+    /// The element is not in this PIN.
+    ElementNotFound,
+    /// The element does not go through the source gateway.
+    NotItsGateway,
+    /// The target is no other gateway that serves the PIN now.
+    NoTargetGateway,
     /// The requested resource (PIN or element) was not found.
     NotFound,
 }
@@ -411,6 +423,10 @@ impl PinContextError {
             PinContextError::NotInRole => "NOT_IN_ROLE",
             PinContextError::NoSuccessor => "NO_SUCCESSOR",
             PinContextError::RoleRefused => "ROLE_REFUSED",
+            PinContextError::PemcRequired => "PEMC_REQUIRED",
+            PinContextError::ElementNotFound => "ELEMENT_NOT_FOUND",
+            PinContextError::NotItsGateway => "NOT_ITS_GATEWAY",
+            PinContextError::NoTargetGateway => "NO_TARGET",
             PinContextError::NotFound => "NOT_FOUND",
         }
     }
@@ -445,6 +461,10 @@ impl PinContextError {
                  role, or no member can"
             }
             PinContextError::RoleRefused => "The element did not accept the role",
+            PinContextError::PemcRequired => "The requester is no PEMC of the caller in this PIN",
+            PinContextError::ElementNotFound => "The PIN has no such element",
+            PinContextError::NotItsGateway => "The element goes through another PEGC",
+            PinContextError::NoTargetGateway => "The target is no other available PEGC of this PIN",
             PinContextError::NotFound => "The requested resource was not found",
         }
     }
@@ -567,6 +587,13 @@ fn settle_roles(
             })
             .or(pegc.filter(known));
 
+        let given: Vec<(String, String)> = pin
+            .member_ids
+            .iter()
+            .filter_map(|id| Some((id.clone(), elements.get(id)?.given_gateway.clone()?)))
+            .filter(|(_, gateway)| continuity::serves(pin, elements, gateway))
+            .collect();
+
         let Some(pin) = pins.get_mut(pin_id) else {
             continue;
         };
@@ -600,7 +627,9 @@ fn settle_roles(
                 }
                 PinElementRole::Regular => {}
             }
-            element.gateway_id.clone_from(&pegc);
+            let own = given.iter().find(|(of, _)| of == id);
+            element.given_gateway = own.map(|(_, gateway)| gateway.clone());
+            element.gateway_id = element.given_gateway.clone().or_else(|| pegc.clone());
         }
     }
 }
@@ -1148,6 +1177,7 @@ impl PinContext {
             host_supi: reg.host_supi,
             // PIND-07: the ranks and the gateway are settled below.
             gateway_id: None,
+            given_gateway: None,
             relay_path: Vec::new(),
             pine_address: Some(reg.pine_address),
             port: Some(reg.port),

@@ -296,7 +296,9 @@ fn a_subscription_belongs_to_its_server_and_ends_3586() {
     assert!((86_390..=86_400).contains(&lifetime), "{lifetime}");
 
     let over = |id: &str| {
-        application_server::with_registry(0, |r| r.switches.get_mut(id).unwrap().expires_at = 1);
+        application_server::with_registry(0, |r| {
+            r.subscriptions.get_mut(id).unwrap().expires_at = 1
+        });
     };
     over(own.rsplit('/').next().unwrap());
     let ended = (409, "AS_NOT_SUBSCRIBED".to_string());
