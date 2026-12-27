@@ -203,27 +203,6 @@ pub struct PlmnId {
 }
 
 impl PlmnId {
-    /// `(mcc, mnc)` as digit strings, `None` for the unset (all-zero) PLMN (#1164
-    /// follow-up). A filler `0xf` third MNC digit is a two-digit MNC.
-    pub fn mcc_mnc(&self) -> Option<(String, String)> {
-        if *self == Self::default() {
-            return None;
-        }
-        let d = |v: u8| char::from_digit(u32::from(v), 10);
-        let mcc: String = [self.mcc1, self.mcc2, self.mcc3]
-            .into_iter()
-            .map(d)
-            .collect::<Option<String>>()?;
-        let mut mnc: String = [self.mnc1, self.mnc2]
-            .into_iter()
-            .map(d)
-            .collect::<Option<String>>()?;
-        if self.mnc3 != 0xf {
-            mnc.push(d(self.mnc3)?);
-        }
-        Some((mcc, mnc))
-    }
-
     pub fn new(mcc: &str, mnc: &str) -> Self {
         let mcc_bytes: Vec<u8> = mcc
             .chars()
@@ -1123,8 +1102,6 @@ pub struct SmfSess {
     /// `up_cnx_state` is from a snapshot, which can be a second behind the UPF, and
     /// nothing has set it since.
     pub up_cnx_restored: bool,
-    /// Serving PLMN ID
-    pub serving_plmn_id: PlmnId,
     /// Home PLMN ID
     pub home_plmn_id: PlmnId,
     /// EPS TAI
@@ -1266,7 +1243,6 @@ impl SmfSess {
             data_change_subscription: DataChangeSubscription::default(),
             up_cnx_state: UpCnxState::default(),
             up_cnx_restored: false,
-            serving_plmn_id: PlmnId::default(),
             home_plmn_id: PlmnId::default(),
             e_tai: EpsTai::default(),
             e_cgi: ECgi::default(),

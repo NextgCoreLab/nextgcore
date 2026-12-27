@@ -76,6 +76,7 @@ use nextgcore_sbi::owner_binding; // #1860, on the shared #1865 helper
 mod ipv6_pools; // #2668: a /64 for each IPv6 session
 mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
 mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
+mod moved_to_5gs; // #3584: a session that came from EPS, at the UDM
 mod pcc_qos_mon; // #2208: the PCF's QoS monitoring policy (qosMonDecs / refQosMon) at the PSA
 mod pcc_sdf; // #2315: the PCF's PCC rules enforced at the UPF (SDF PDRs and QERs)
 mod pcf_selection; // #2725, #2726: the PCF for a new session
@@ -3056,6 +3057,15 @@ fn parse_host_port(uri: &str) -> Option<(String, u16)> {
         let default_port = if uri.starts_with("https://") { 443 } else { 80 };
         Some((host_port.to_string(), default_port))
     }
+}
+
+/// The serving PLMN that a create of the AMF names: MCC and MNC.
+fn serving_plmn_of(create: &serde_json::Value) -> Option<(String, String)> {
+    let plmns = [&create["servingNetwork"], &create["guami"]["plmnId"]];
+    plmns.into_iter().find_map(|plmn| {
+        let digits = |name: &str| plmn[name].as_str().map(str::to_string);
+        digits("mcc").zip(digits("mnc"))
+    })
 }
 
 // =============================================================================
@@ -6651,17 +6661,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // #1164 follow-up: and the NSACF it went to, for the DECREASE.
     let mut nsac_nsacf: Option<policy::NsacfEndpoint> = None;
     // The serving PLMN, for an NSACF profile's perPlmnSnssaiList (TS 29.510 §6.1.6.2.2).
-    let nsac_plmn: Option<(String, String)> = ["servingNetwork", "guami"].iter().find_map(|k| {
-        let p = if *k == "guami" {
-            &req_body[k]["plmnId"]
-        } else {
-            &req_body[k]
-        };
-        Some((
-            p["mcc"].as_str()?.to_string(),
-            p["mnc"].as_str()?.to_string(),
-        ))
-    });
+    let nsac_plmn = serving_plmn_of(&req_body);
     let nsacf = match subscriber {
         true => {
             policy::resolve_nsacf_endpoint(
