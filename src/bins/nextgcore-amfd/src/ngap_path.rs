@@ -444,6 +444,7 @@ pub(crate) mod registration_steps;
 mod running_authentication;
 pub(crate) mod sdm_subscription;
 mod serving_network;
+pub mod udm_restoration;
 /// #686: UE contexts survive an AMF restart.
 pub mod ue_context_store;
 /// #686 PR 2: an AMF of the AMF Set takes over a UE whose AMF failed.
@@ -2917,6 +2918,9 @@ pub struct NgapServer {
     up_active: std::collections::HashSet<(u64, u8)>,
     /// When `sweep_orphaned_session_state` last ran (#756).
     last_session_sweep: std::time::Instant,
+    /// #3567: that of the AMF context, and when it was last asked for active UEs.
+    udm_restoration: Arc<udm_restoration::UdmRestoration>,
+    udm_restoration_looked: std::time::Instant,
     /// `amf.ngap.setup_timeout_ms` (#3141).
     ng_setup_timeout: Duration,
     /// When `end_associations_without_ng_setup` last looked.
@@ -3792,10 +3796,14 @@ impl NgapServer {
         //
         // The reachability timers derive from the CONFIGURED T3512
         // (`amf.time.t3512.value`), per TS 24.501 §5.3.7.
-        let (ue_auth_state, t3512_secs) = {
+        let (ue_auth_state, t3512_secs, udm_restoration) = {
             let handle = crate::context::amf_self();
             let ctx = handle.read().unwrap_or_else(|e| e.into_inner());
-            (ctx.ue_store(), ctx.t3512_value)
+            (
+                ctx.ue_store(),
+                ctx.t3512_value,
+                Arc::clone(&ctx.udm_restoration),
+            )
         };
         let emergency = crate::emergency::EmergencyHandler::new();
         let sbi_offload = {
@@ -3872,6 +3880,8 @@ impl NgapServer {
             emergency,
             up_active: std::collections::HashSet::new(),
             last_session_sweep: std::time::Instant::now(),
+            udm_restoration,
+            udm_restoration_looked: std::time::Instant::now(),
             ng_setup_timeout: DEFAULT_NG_SETUP_TIMEOUT,
             last_ng_setup_check: None,
             last_ue_timer_sweep: None,
@@ -3985,6 +3995,8 @@ impl NgapServer {
 
         // #923: Release Commands whose Release Complete did not come.
         self.process_release_guards().await;
+
+        self.register_active_ues_at_the_udm();
         Ok(())
     }
 
@@ -29613,6 +29625,8 @@ mod tests {
     /// #3511: the AUSF and the UDM that serve the UE.
     mod subscriber_selection_tests;
     mod transfer_verification_tests;
+    /// #3567: the data of the UEs is restored at the UDM.
+    mod udm_restoration_tests;
     /// #3501: when the NG-RAN node gets the UE-AMBR.
     mod ue_ambr_tests;
     mod ue_connection_tests;

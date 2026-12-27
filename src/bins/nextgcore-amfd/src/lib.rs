@@ -479,6 +479,8 @@ struct AmfSection {
     time: Option<TimeYaml>,
     emergency: Option<EmergencyYaml>,
     paging: Option<PagingYaml>,
+    /// How fast the UEs are restored at the UDM after a data loss (#3567).
+    udm_restoration: Option<nextgcore_sbi::restoration_run::Pace>,
 }
 
 /// The DNNs of `amf.default_dnn`.
@@ -1187,6 +1189,12 @@ impl AmfApp {
         // and this function already holds the write guard.
         let timers = amf_section.time.unwrap_or_default();
         Self::apply_timer_conf(&mut ctx, &timers);
+
+        if let Some(pace) = amf_section.udm_restoration {
+            pace.check()
+                .map_err(|e| anyhow::anyhow!("amf.udm_restoration: {e}"))?;
+            ctx.udm_restoration = ngap_path::udm_restoration::UdmRestoration::new(pace);
+        }
 
         // #1442: the paging strategy. A configuration that leaves it out keeps the
         // default, `registration-area`, today's behaviour.
@@ -2531,6 +2539,34 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown variant"), "{err}");
+    }
+
+    /// #3567: `amf.udm_restoration` is applied, and a value that no run can work with is
+    /// refused.
+    #[tokio::test]
+    async fn the_config_loader_applies_the_restoration_pace_3567() {
+        let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+        let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+        context::amf_context_init(64, 1024, 4096);
+        let file = std::env::temp_dir().join(format!("amf-3567-{}.yaml", std::process::id()));
+        let path = file.to_str().unwrap().to_string();
+        let load = |set: &'static str| {
+            std::fs::write(&file, format!("amf:\n  udm_restoration:\n    {set}\n")).unwrap();
+            let path = path.clone();
+            async move { AmfApp::new().load_config(&path).await }
+        };
+        let pace = || {
+            let ctx = context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.udm_restoration.pace()
+        };
+        load("per_second: 20").await.expect("applied");
+        assert_eq!((pace().per_second, pace().at_once), (20.0, 8));
+        let refused = load("at_once: 0").await.expect_err("refused").to_string();
+        assert!(refused.contains("amf.udm_restoration"), "{refused}");
+        load("at_once: 8").await.expect("the default again");
+        assert_eq!(pace(), Default::default());
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// **#1442.** `load_config` applies `amf.paging.strategy` to the context the

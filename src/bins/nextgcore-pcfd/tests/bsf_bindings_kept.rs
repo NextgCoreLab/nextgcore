@@ -297,6 +297,83 @@ async fn an_ipv6_session_is_found_by_its_prefix_2869() {
     peers.stop().await;
 }
 
+/// The smPolicyId of the session that an AF request for `address` finds.
+fn session_of(address: &str) -> Option<String> {
+    let ctx = nextgcore_pcfd::context::pcf_self();
+    let ctx = ctx.read().unwrap();
+    let sess = match address.contains(':') {
+        true => ctx.sess_find_by_ipv6_ue_addr(address),
+        false => ctx.sess_find_by_ipv4addr(address),
+    };
+    sess.map(|sess| sess.sm_policy_id)
+}
+
+/// #2852: what an SMF reports with `UE_IP_CH` (TS 29.512 §4.2.4.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_address_leaves_the_session_and_no_other_one_2852() {
+    let peers = peers().await;
+    let with = |v4: &str, v6: &str| json!({"ipv4Address": v4, "ipv6AddressPrefix": v6});
+    let changed = |mut body: Value| {
+        body["repPolicyCtrlReqTriggers"] = json!(["UE_IP_CH"]);
+        body
+    };
+    let addresses = with("10.28.52.1", "2001:db8:2852:1::/64");
+    let (first, _) = create("imsi-001010000028521", "IPV4V6", addresses).await;
+    let addresses = with("10.28.52.2", "2001:db8:2852:2::/64");
+    let (second, _) = create("imsi-001010000028522", "IPV4V6", addresses).await;
+    let of = |policy: &String| Some(policy.clone());
+
+    // Addresses that the session does not have.
+    for body in [
+        json!({"relIpv4Address": "10.28.52.2", "relIpv6AddressPrefix": "2001:db8:2852:2::/64"}),
+        json!({"relIpv4Address": "", "relIpv6AddressPrefix": "2001:db8:2852:1::/63"}),
+        json!({"relIpv4Address": 7, "relIpv6AddressPrefix": "2001:db8:2852:1::"}),
+    ] {
+        update(&first, changed(body)).await;
+        assert_eq!(session_of("10.28.52.1"), of(&first));
+        assert_eq!(session_of("2001:db8:2852:1::9"), of(&first));
+        assert_eq!(session_of("10.28.52.2"), of(&second));
+        assert_eq!(session_of("2001:db8:2852:2::9"), of(&second));
+    }
+
+    // One update with the release and the new addresses.
+    let mut body = with("10.28.52.3", "2001:db8:2852:3::/64");
+    body["relIpv4Address"] = json!("10.28.52.1");
+    body["relIpv6AddressPrefix"] = json!("2001:db8:2852:1::/64");
+    update(&first, changed(body)).await;
+    for gone in ["10.28.52.1", "2001:db8:2852:1::9"] {
+        assert_eq!(session_of(gone), None, "{gone}");
+    }
+    assert_eq!(session_of("10.28.52.3"), of(&first));
+    assert_eq!(session_of("2001:db8:2852:3::9"), of(&first));
+    found("ipv4Addr", "10.28.52.3").await;
+
+    // The second session gets the IPv4 address before the first one reports the release.
+    update(&second, changed(json!({"ipv4Address": "10.28.52.3"}))).await;
+    assert_eq!(session_of("10.28.52.3"), of(&second));
+    let released = json!({"relIpv4Address": "10.28.52.3",
+        "relIpv6AddressPrefix": "2001:0DB8:2852:0003:0:0:0:0/64"});
+    update(&first, changed(released)).await;
+    assert_eq!(session_of("10.28.52.3"), of(&second), "it is not lost");
+    assert_eq!(session_of("2001:db8:2852:3::9"), None);
+
+    // A release without a new address.
+    let next = json!({"ipv4Address": "10.28.52.4"});
+    update(&first, changed(next.clone())).await;
+    assert_eq!(session_of("10.28.52.4"), of(&first));
+    update(&first, changed(json!({"relIpv4Address": "10.28.52.4"}))).await;
+    assert_eq!(session_of("10.28.52.4"), None);
+
+    // The same when the session that had it before ends.
+    update(&first, changed(next)).await;
+    update(&second, changed(json!({"ipv4Address": "10.28.52.4"}))).await;
+    delete(&first).await;
+    assert_eq!(session_of("10.28.52.4"), of(&second));
+    delete(&second).await;
+    assert_eq!(session_of("10.28.52.4"), None);
+    peers.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ethernet_session_is_found_by_its_mac_address_2869() {
     let peers = peers().await;

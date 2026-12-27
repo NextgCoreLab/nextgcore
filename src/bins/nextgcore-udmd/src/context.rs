@@ -1577,7 +1577,8 @@ impl UdmContext {
         }
         ue_list.insert(id, ue.clone());
 
-        log::debug!("[{suci}] UDM UE added (id={id}, supi={:?})", ue.supi);
+        // #2656: no line has a SUCI together with its SUPI.
+        log::debug!("[{suci}] UDM UE added (id={id})");
         Some(ue)
     }
 

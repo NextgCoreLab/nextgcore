@@ -1077,3 +1077,165 @@ async fn an_af_learns_the_access_type_and_the_serving_network_2876() {
     );
     server.stop().await.ok();
 }
+
+/// The flows of the only PCC rule at the SMF, without their identifiers.
+fn flows_at(smf: &Smf) -> serde_json::Value {
+    let rules = smf.lock().unwrap().rules.clone();
+    assert_eq!(rules.len(), 1, "{rules:?}");
+    let mut flows = rules.values().next().unwrap()["flowInfos"].clone();
+    for flow in flows.as_array_mut().expect("flows") {
+        flow.as_object_mut().unwrap().remove("packFiltId");
+    }
+    flows
+}
+
+/// #3614, TS 29.212 §5.4.2: the SMF gets the uplink IP flow of an AF as for the downlink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn an_uplink_ip_flow_is_written_as_for_the_downlink_3614() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.36.14";
+    sm_policy(port, "imsi-001010000036140", ip).await;
+    let out = "permit out 17 from 192.0.2.1 4000 to 10.45.36.14 5004";
+    let mut media = component(1, out);
+    media["medSubComps"]["1"]["fDescs"] =
+        serde_json::json!([out, "permit in 17 from 10.45.36.14 5004 to 192.0.2.1 4000"]);
+    app_session(ip, serde_json::json!({ "1": media })).await;
+    until(&smf, "the rule", |s| s.rules.len() == 1).await;
+    assert_eq!(
+        flows_at(&smf),
+        serde_json::json!([
+            { "flowDescription": out, "flowDirection": "DOWNLINK" },
+            { "flowDescription": out, "flowDirection": "UPLINK" },
+        ])
+    );
+    server.stop().await.ok();
+}
+
+/// #3545, TS 29.514 §5.6.2.17 and TS 29.512 §5.6.2.14: the Ethernet flows of an AF reach the
+/// SMF as for the downlink, and a PATCH changes them. Wrong ones, a mix with IP flows, and those
+/// for an IP session are refused, and nothing is changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn the_ethernet_flows_of_an_af_reach_the_smf_3545() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ue = "0a-00-00-00-35-45";
+    let (status, _, body) = call(
+        "POST",
+        "/npcf-smpolicycontrol/v1/sm-policies",
+        serde_json::json!({
+            "supi": "imsi-001010000035450",
+            "pduSessionId": 5,
+            "pduSessionType": "ETHERNET",
+            "dnn": "internet",
+            "notificationUri": format!("http://127.0.0.1:{port}/smf/eth"),
+            "sliceInfo": { "sst": 1 },
+            "servingNetwork": { "mcc": "001", "mnc": "01" },
+            "suppFeat": "0",
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let policy = body["smPolicyId"].as_str().unwrap();
+    let (status, _, body) = call(
+        "POST",
+        &format!("/npcf-smpolicycontrol/v1/sm-policies/{policy}/update"),
+        serde_json::json!({ "repPolicyCtrlReqTriggers": ["UE_MAC_CH"], "ueMac": ue }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let with = |flows: serde_json::Value| {
+        let mut media = component(1, "");
+        media["medSubComps"]["1"] = flows;
+        serde_json::json!({ "1": media })
+    };
+    let create = |address: &'static str, value: &str, flows: serde_json::Value| {
+        let req = serde_json::json!({
+            "notifUri": "http://127.0.0.1:9/af", "suppFeat": "0",
+            address: value, "medComponents": with(flows),
+        });
+        async move {
+            let uri = "/npcf-policyauthorization/v1/app-sessions";
+            call("POST", uri, serde_json::json!({ "ascReqData": req })).await
+        }
+    };
+    let ptp = serde_json::json!({ "ethType": "88F7" });
+    let mixed = serde_json::json!({ "fNum": 1, "ethfDescs": [ptp],
+                                    "fDescs": ["permit out ip from any to any"] });
+    for flows in [
+        serde_json::json!({ "fNum": 1, "ethfDescs": [{ "destMacAddr": ue }] }),
+        serde_json::json!({ "fNum": 1, "ethfDescs": [] }),
+        serde_json::json!({ "fNum": 1, "ethfDescs": [ptp, ptp, ptp] }),
+        serde_json::json!({ "fNum": 1, "ethfDescs": ptp }),
+        mixed.clone(),
+    ] {
+        let (status, _, body) = create("ueMac", ue, flows).await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["cause"], "INVALID_SERVICE_INFORMATION");
+    }
+    let ip = "10.45.35.45";
+    sm_policy(port, "imsi-001010000035451", ip).await;
+    let one = serde_json::json!({ "fNum": 1, "ethfDescs": [ptp] });
+    let (status, _, body) = create("ueIpv4", ip, one).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(smf.lock().unwrap().rules.is_empty());
+
+    let remote = "02-00-00-00-00-01";
+    let (status, uri, body) = create(
+        "ueMac",
+        ue,
+        serde_json::json!({ "fNum": 1, "ethfDescs": [
+            { "ethType": "88F7", "fDir": "DOWNLINK", "sourceMacAddr": remote, "destMacAddr": ue },
+            { "ethType": "88F7", "fDir": "UPLINK", "sourceMacAddr": ue, "destMacAddr": remote },
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let uri = uri.expect("Location");
+    until(&smf, "the rule", |s| s.rules.len() == 1).await;
+    let down = serde_json::json!({ "ethType": "88F7", "fDir": "DOWNLINK",
+                                   "sourceMacAddr": remote, "destMacAddr": ue });
+    let both = serde_json::json!([
+        { "ethFlowDescription": down, "flowDirection": "DOWNLINK" },
+        { "ethFlowDescription": down, "flowDirection": "UPLINK" },
+    ]);
+    assert_eq!(flows_at(&smf), both);
+
+    let received = smf.lock().unwrap().received.len();
+    let change = |flows| {
+        serde_json::json!({ "medComponents":
+            { "1": { "medCompN": 1, "medSubComps": { "1": flows } } } })
+    };
+    for flows in [
+        mixed,
+        serde_json::json!({ "fNum": 1, "fDescs": ["permit out ip from any to any"] }),
+        serde_json::json!({ "fNum": 1, "ethfDescs": [{ "ethType": "88F7", "fDir": "BIDIRECTIONAL" }] }),
+    ] {
+        let (status, body) = patch(&uri, change(flows)).await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["cause"], "INVALID_SERVICE_INFORMATION");
+    }
+    assert_eq!(smf.lock().unwrap().received.len(), received);
+    assert_eq!(flows_at(&smf), both);
+
+    let new = serde_json::json!({ "fNum": 1, "ethfDescs": [{ "ethType": "8892" }] });
+    let (status, body) = patch(&uri, change(new)).await;
+    assert_eq!(status, 200, "{body}");
+    until(&smf, "the new flow", |s| s.received.len() > received).await;
+    assert_eq!(
+        flows_at(&smf),
+        serde_json::json!([
+            { "ethFlowDescription": { "ethType": "8892" }, "flowDirection": "BIDIRECTIONAL" },
+        ])
+    );
+    server.stop().await.ok();
+}

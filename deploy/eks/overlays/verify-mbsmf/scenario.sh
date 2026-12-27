@@ -22,6 +22,9 @@
 #   ingress            #3108  A stand-in MB-UPF: the create sets up one N4mb session and names the
 #                             tunnel of the MB-UPF. Refused, ignored or not answered: an error,
 #                             and nothing is left.
+#   create-answers     #3120  A create names the lifetime of the TMGI that it allocated and answers
+#                             with absolute URIs. A duplicate and a full table are told apart. The
+#                             session is read without its TEID and SEIDs (#3121).
 #   mb-upf-restart     #3113  The stand-in MB-UPF restarts: the MB-SMF sees it by the heartbeats,
 #                             sets up the association and restores the session.
 #   deletion-retry     #3122  The stand-in MB-UPF does not answer a Session Deletion: it is sent
@@ -44,7 +47,7 @@ set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
 CASES="qos-flows bad-service-info own-events immediate-report one-time expiry session-restart"
-CASES+=" transport-request n4mb no-mb-upf ingress mb-upf-restart deletion-retry"
+CASES+=" transport-request n4mb no-mb-upf ingress create-answers mb-upf-restart deletion-retry"
 CASES+=" ran-tunnels session-change"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"

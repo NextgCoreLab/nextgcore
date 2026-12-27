@@ -231,6 +231,12 @@ pub struct ExtMbsSession {
     /// legal way to identify a create (#76).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tmgi_alloc_req: Option<bool>,
+    /// `tmgi` and `expirationTime`, both `readOnly`: the TMGI that this create
+    /// allocated, and until when (TS 29.532 §5.3.2.2.1, #3120).
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub tmgi: Option<Tmgi>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub expiration_time: Option<String>,
     /// `ingressTunAddrReq`: the consumer asks for ingress tunnel information.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ingress_tun_addr_req: Option<bool>,

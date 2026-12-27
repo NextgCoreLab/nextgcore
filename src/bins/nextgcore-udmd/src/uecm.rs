@@ -12,6 +12,7 @@
 
 use crate::consumer_gate;
 use crate::context::udm_self;
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::types::NfType;
 use serde_json::{json, Value};
@@ -733,11 +734,18 @@ fn udr_write_outcome(
     match result {
         Ok(resp) if resp.is_success() => None,
         Ok(resp) if resp.status >= 500 => {
-            log::error!("[{supi}] UDR {op} returned {}", resp.status);
+            log::error!(
+                "[{ue}] UDR {op} returned {}",
+                resp.status,
+                ue = log_ue(supi)
+            );
             Some(crate::upstream::failed("UDR", Some(resp.status)))
         }
         Ok(resp) if resp.status == 404 => {
-            log::warn!("[{supi}] UDR {op} returned 404: no such subscriber");
+            log::warn!(
+                "[{ue}] UDR {op} returned 404: no such subscriber",
+                ue = log_ue(supi)
+            );
             Some(
                 ProblemDetails {
                     status: 404,
@@ -748,7 +756,11 @@ fn udr_write_outcome(
             )
         }
         Ok(resp) => {
-            log::error!("[{supi}] UDR {op} refused with {}", resp.status);
+            log::error!(
+                "[{ue}] UDR {op} refused with {}",
+                resp.status,
+                ue = log_ue(supi)
+            );
             Some(
                 ProblemDetails {
                     status: 500,
@@ -759,7 +771,7 @@ fn udr_write_outcome(
             )
         }
         Err(e) => {
-            log::error!("[{supi}] UDR {op} failed: {e}");
+            log::error!("[{ue}] UDR {op} failed: {e}", ue = log_ue(supi));
             Some(crate::upstream::failed("UDR", None))
         }
     }
@@ -833,9 +845,10 @@ pub async fn process_amf_registration(
     // udmd-03: reject payloads missing any mandatory IE.
     if let Err(problem) = validate_amf_registration(body, access) {
         log::warn!(
-            "[{supi}] AMF {} registration rejected: {}",
+            "[{ue}] AMF {} registration rejected: {}",
             access.amf_resource(),
-            problem.detail
+            problem.detail,
+            ue = log_ue(supi)
         );
         return problem.into_response();
     }
@@ -956,17 +969,24 @@ async fn read_context_resource(
         {
             Some(v) => Ok(Some(v)),
             None => {
-                log::error!("[{supi}] UDR {resource} GET returned unparseable body");
+                log::error!(
+                    "[{ue}] UDR {resource} GET returned unparseable body",
+                    ue = log_ue(supi)
+                );
                 Err(crate::upstream::failed("UDR", Some(resp.status)))
             }
         },
         Ok(resp) if resp.status == 404 => Ok(None),
         Ok(resp) => {
-            log::error!("[{supi}] UDR {resource} GET returned {}", resp.status);
+            log::error!(
+                "[{ue}] UDR {resource} GET returned {}",
+                resp.status,
+                ue = log_ue(supi)
+            );
             Err(crate::upstream::failed("UDR", Some(resp.status)))
         }
         Err(e) => {
-            log::warn!("[{supi}] UDR {resource} GET failed: {e}");
+            log::warn!("[{ue}] UDR {resource} GET failed: {e}", ue = log_ue(supi));
             Err(crate::upstream::failed("UDR", None))
         }
     }
@@ -1019,9 +1039,10 @@ pub async fn process_amf_registration_update(
 ) -> SbiResponse {
     if let Err(problem) = validate_amf_modification(body) {
         log::warn!(
-            "[{supi}] {} modification rejected: {}",
+            "[{ue}] {} modification rejected: {}",
             access.amf_resource(),
-            problem.detail
+            problem.detail,
+            ue = log_ue(supi)
         );
         return problem.into_response();
     }
@@ -1043,7 +1064,7 @@ pub async fn process_amf_registration_update(
     // Another AMF has registered since (TS 29.503 §5.3.2.4.2 step 2b).
     let purge = body.get("purgeFlag").and_then(|v| v.as_bool()) == Some(true);
     if !guami_matches(&stored["guami"], &body["guami"], purge) {
-        log::warn!("[{supi}] PATCH rejected: GUAMI mismatch");
+        log::warn!("[{ue}] PATCH rejected: GUAMI mismatch", ue = log_ue(supi));
         return ProblemDetails {
             status: 403,
             cause: "INVALID_GUAMI".to_string(),
@@ -1061,8 +1082,9 @@ pub async fn process_amf_registration_update(
     // resource is removed rather than patched.
     if purge {
         log::info!(
-            "[{supi}] UECM PATCH carries purgeFlag -> deregistering {}",
-            access.amf_resource()
+            "[{ue}] UECM PATCH carries purgeFlag -> deregistering {}",
+            access.amf_resource(),
+            ue = log_ue(supi)
         );
         return deregister_amf(supi, client, access).await;
     }
@@ -1094,14 +1116,21 @@ pub async fn process_amf_registration_update(
 /// bodyless request would report a deregistration the consumer did not describe.
 pub async fn process_dereg_amf(supi: &str, body: &Value, client: &UdrClient) -> SbiResponse {
     if let Err(problem) = require_str(body, "deregReason", "AmfDeregInfo.deregReason") {
-        log::warn!("[{supi}] dereg-amf rejected: {}", problem.detail);
+        log::warn!(
+            "[{ue}] dereg-amf rejected: {}",
+            problem.detail,
+            ue = log_ue(supi)
+        );
         return problem.into_response();
     }
     let reason = body
         .get("deregReason")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    log::info!("[{supi}] UECM dereg-amf (deregReason={reason})");
+    log::info!(
+        "[{ue}] UECM dereg-amf (deregReason={reason})",
+        ue = log_ue(supi)
+    );
     process_amf_deregistration(supi, client, UecmAccess::ThreeGpp).await
 }
 
@@ -1224,7 +1253,11 @@ pub async fn process_smf_registration(
 ) -> SbiResponse {
     // udmd-03: reject payloads missing any mandatory IE.
     if let Err(problem) = validate_smf_registration(body) {
-        log::warn!("[{supi}] SMF registration rejected: {}", problem.detail);
+        log::warn!(
+            "[{ue}] SMF registration rejected: {}",
+            problem.detail,
+            ue = log_ue(supi)
+        );
         return problem.into_response();
     }
 
@@ -1440,7 +1473,10 @@ pub async fn process_smf_registrations_get(supi: &str, client: &UdrClient) -> Sb
             None => vec![doc.clone()],
         },
         _ => {
-            log::error!("[{supi}] UDR smf-registrations returned neither array nor object");
+            log::error!(
+                "[{ue}] UDR smf-registrations returned neither array nor object",
+                ue = log_ue(supi)
+            );
             return crate::upstream::failed("UDR", Some(200));
         }
     };
@@ -1483,8 +1519,9 @@ pub async fn process_location_info_get(supi: &str, client: &UdrClient) -> SbiRes
         let Some(reg) = reg else { continue };
         let Some(amf_instance_id) = reg.get("amfInstanceId").and_then(|v| v.as_str()) else {
             log::warn!(
-                "[{supi}] stored {} registration has no amfInstanceId — omitted from LocationInfo",
-                access.amf_resource()
+                "[{ue}] stored {} registration has no amfInstanceId — omitted from LocationInfo",
+                access.amf_resource(),
+                ue = log_ue(supi)
             );
             continue;
         };
@@ -1546,7 +1583,11 @@ pub async fn process_smsf_registration(
     access: UecmAccess,
 ) -> SbiResponse {
     if let Err(problem) = validate_smsf_registration(body) {
-        log::warn!("[{supi}] SMSF registration rejected: {}", problem.detail);
+        log::warn!(
+            "[{ue}] SMSF registration rejected: {}",
+            problem.detail,
+            ue = log_ue(supi)
+        );
         return problem.into_response();
     }
     let reason = match restored::Reason::of(body) {
@@ -1650,8 +1691,9 @@ pub async fn process_ip_sm_gw_registration(
 ) -> SbiResponse {
     if let Err(problem) = validate_ip_sm_gw_registration(body) {
         log::warn!(
-            "[{supi}] IP-SM-GW registration rejected: {}",
-            problem.detail
+            "[{ue}] IP-SM-GW registration rejected: {}",
+            problem.detail,
+            ue = log_ue(supi)
         );
         return problem.into_response();
     }

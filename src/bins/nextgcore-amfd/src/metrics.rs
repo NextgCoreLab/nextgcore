@@ -859,9 +859,11 @@ pub struct AmfCensus {
     pub connected_ues: usize,
     /// PDU sessions the AMF holds.
     pub pdu_sessions: usize,
+    /// UEs whose data the UDM needs again after a data loss (#3567).
+    pub udm_restoration: nextgcore_sbi::restoration_run::Counts,
 }
 
-fn census() -> AmfCensus {
+pub(crate) fn census() -> AmfCensus {
     let ctx = crate::context::amf_self();
     let Ok(ctx) = ctx.read() else {
         return AmfCensus::default();
@@ -871,6 +873,7 @@ fn census() -> AmfCensus {
         registered_ues,
         connected_ues,
         pdu_sessions: ctx.sess_count(),
+        udm_restoration: ctx.udm_restoration.counts(),
     }
 }
 
@@ -902,6 +905,30 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         "PDU sessions the AMF holds",
         census.pdu_sessions,
     );
+    let restoration = &census.udm_restoration;
+    write_metric(
+        out,
+        "amf_udm_restoration_waiting_ues",
+        "gauge",
+        "UEs whose registration is not yet restored at the UDM after a data loss (TS 23.527 §6.7)",
+        restoration.waiting,
+    );
+    write_header(
+        out,
+        "amf_udm_restoration_ues_total",
+        "counter",
+        "UEs that left the restoration at the UDM, by result",
+    );
+    for (result, n) in [
+        ("restored", restoration.restored),
+        ("registered_elsewhere", restoration.outdated),
+        ("given_up", restoration.given_up),
+    ] {
+        let _ = writeln!(
+            out,
+            "amf_udm_restoration_ues_total{{result=\"{result}\"}} {n}"
+        );
+    }
     write_metric(
         out,
         "amf_gnb_count",
@@ -1305,12 +1332,28 @@ mod tests {
                 registered_ues: 3,
                 connected_ues: 2,
                 pdu_sessions: 5,
+                udm_restoration: nextgcore_sbi::restoration_run::Counts {
+                    waiting: 4,
+                    restored: 5,
+                    outdated: 6,
+                    given_up: 7,
+                },
             },
         );
         let v = |s| nextgcore_metrics::nf::sample_value(&out, s);
         assert_eq!(v("amf_registered_ue_count"), Some(3.0));
         assert_eq!(v("amf_connected_ue_count"), Some(2.0));
         assert_eq!(v("nextgcore_amf_active_sessions"), Some(5.0));
+        // #3567
+        assert_eq!(v("amf_udm_restoration_waiting_ues"), Some(4.0));
+        let of = "amf_udm_restoration_ues_total";
+        for line in [
+            format!("{of}{{result=\"restored\"}} 5\n"),
+            format!("{of}{{result=\"registered_elsewhere\"}} 6\n"),
+            format!("{of}{{result=\"given_up\"}} 7\n"),
+        ] {
+            assert!(out.contains(&line), "{line}");
+        }
     }
 
     /// The NGAP header read: CHOICE index from octet 0, procedure code from octet 1.

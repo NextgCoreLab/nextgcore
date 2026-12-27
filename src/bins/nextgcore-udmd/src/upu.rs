@@ -20,6 +20,7 @@ use crate::context::{udm_self, UpuConfig};
 use crate::sbi_path::udm_ausf_send_upu_protect;
 use crate::sdm_udr::information;
 use crate::sor::{now_rfc3339, Unprotected};
+use nextgcore_sbi::log_redact::log_ue;
 
 /// Resolve the UE-Parameters-Update source for an am-data body (TS 33.501
 /// §6.15.2.1 / F-05 step 1). Precedence:
@@ -93,7 +94,10 @@ fn store_expected_xmac(supi: &str, security_info: &serde_json::Value) {
     };
     let bytes = crate::nudm_handler::hex_to_bytes(xmac_hex);
     let Ok(xmac) = <[u8; 16]>::try_from(bytes.as_slice()) else {
-        log::warn!("[{supi}] upuXmacIue is not 16 bytes — not pinning expected XMAC");
+        log::warn!(
+            "[{ue}] upuXmacIue is not 16 bytes — not pinning expected XMAC",
+            ue = log_ue(supi)
+        );
         return;
     };
     let counter = security_info
@@ -107,7 +111,10 @@ fn store_expected_xmac(supi: &str, security_info: &serde_json::Value) {
         Err(_) => false,
     };
     if !stored {
-        log::warn!("[{supi}] could not pin expected UPU-XMAC-I_UE");
+        log::warn!(
+            "[{ue}] could not pin expected UPU-XMAC-I_UE",
+            ue = log_ue(supi)
+        );
     }
 }
 

@@ -19,6 +19,7 @@ pub mod pfcp_type {
     pub const ASSOCIATION_UPDATE_RESPONSE: u8 = 8;
     pub const ASSOCIATION_RELEASE_REQUEST: u8 = 9;
     pub const ASSOCIATION_RELEASE_RESPONSE: u8 = 10;
+    pub const VERSION_NOT_SUPPORTED_RESPONSE: u8 = 11;
     pub const SESSION_ESTABLISHMENT_REQUEST: u8 = 50;
     pub const SESSION_ESTABLISHMENT_RESPONSE: u8 = 51;
     pub const SESSION_MODIFICATION_REQUEST: u8 = 52;
@@ -1428,14 +1429,13 @@ pub fn parse_create_pdr(data: &[u8]) -> Result<ParsedCreatePdr, &'static str> {
 
     // Precedence (mandatory, §8.2.11: Unsigned32). A shorter one is refused
     // (§7.6.8), not read as precedence 0, the highest (#1616).
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::PRECEDENCE) {
-        pdr.precedence = be_u32(ie, "Precedence shorter than 4 octets")?;
-    }
+    // Nor is one that is not there (#2755).
+    let ie = ParsedIe::find_ie(&ies, pfcp_ie::PRECEDENCE).ok_or("Precedence missing")?;
+    pdr.precedence = be_u32(ie, "Precedence shorter than 4 octets")?;
 
-    // PDI (mandatory)
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::PDI) {
-        pdr.pdi = parse_pdi(&ie.value)?;
-    }
+    // PDI (mandatory). Without one the PDR would match every packet (#2755).
+    let ie = ParsedIe::find_ie(&ies, pfcp_ie::PDI).ok_or("PDI missing")?;
+    pdr.pdi = parse_pdi(&ie.value)?;
 
     // Outer Header Removal
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::OUTER_HEADER_REMOVAL) {
@@ -1616,13 +1616,12 @@ fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
     let ies = ParsedIe::parse_all(data);
     let mut pdi = ParsedPdi::default();
 
-    // Source Interface (mandatory)
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::SOURCE_INTERFACE) {
-        if !ie.value.is_empty() {
-            // Bits 5 to 8 are spare (§8.2.2).
-            pdi.source_interface = ie.value[0] & 0x0F;
-        }
-    }
+    // Source Interface (mandatory), not read as Access when it is absent or empty (#2755).
+    let ie =
+        ParsedIe::find_ie(&ies, pfcp_ie::SOURCE_INTERFACE).ok_or("Source Interface missing")?;
+    let interface = ie.value.first().ok_or("Source Interface empty")?;
+    // Bits 5 to 8 are spare (§8.2.2).
+    pdi.source_interface = interface & 0x0F;
 
     // #2208: Source Interface Type (3GPP Interface Type, §8.2.118).
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::TGPP_INTERFACE_TYPE) {
@@ -1751,11 +1750,12 @@ pub fn parse_create_far(data: &[u8]) -> Result<ParsedCreateFar, &'static str> {
     // codec reads it into the FAR_ACTION_* numbering (octet 5 in the low byte).
     // #1008: this read the two octets big-endian, which swapped them, the mirror of
     // smfd's encoder; a conformant SMF's FORW (`02 00`) read as EDRT.
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::APPLY_ACTION) {
-        if !ie.value.is_empty() {
-            far.apply_action = nextgcore_pfcp::types::ApplyAction::decode_ie(&ie.value).encode();
-        }
+    // #2755: absent or empty it is refused; it was read as no action, which drops.
+    let ie = ParsedIe::find_ie(&ies, pfcp_ie::APPLY_ACTION).ok_or("Apply Action missing")?;
+    if ie.value.is_empty() {
+        return Err("Apply Action empty");
     }
+    far.apply_action = nextgcore_pfcp::types::ApplyAction::decode_ie(&ie.value).encode();
 
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::FORWARDING_PARAMETERS) {
         far.forwarding_parameters = Some(parse_forwarding_parameters(&ie.value)?);

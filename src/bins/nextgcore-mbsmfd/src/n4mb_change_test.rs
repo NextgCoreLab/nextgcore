@@ -592,6 +592,47 @@ async fn a_changed_broadcast_session_is_updated_at_the_amf() {
     .await;
 }
 
+/// #3115: what happens to a session while a PATCH waits for the MB-UPF stays: an SMF that
+/// starts and one that leaves, a tunnel, and the N4mb session.
+#[tokio::test]
+async fn a_change_keeps_what_happened_to_the_session_meanwhile_3115() {
+    with_mb_upf(|upf, _| async move {
+        let session = created("311501", "MULTICAST").await;
+        let stored = || mbsmf_self().read().unwrap().all_sessions()[0].clone();
+        let id = stored().id;
+        let (stays, leaves) = ("stays", "leaves");
+        let ctx = mbsmf_self();
+        ctx.read().unwrap().session_modify(id, |s| {
+            s.consumers.insert(leaves.to_string());
+        });
+        let seid = stored().n4mb_session.unwrap().remote_seid;
+        *upf.delay.lock().unwrap() = std::time::Duration::from_millis(200);
+        let to_qos =
+            json!([{ "op": "add", "path": "/mbsServInfo", "value": service(2, "5 Mbps") }]);
+        let meanwhile = async {
+            wait(|| !upf.modifications().is_empty()).await;
+            assert_eq!(stored().serv_info, None, "the PATCH still waits");
+            ctx.read().unwrap().session_modify(id, |s| {
+                s.consumers.insert(stays.to_string());
+                s.consumers.remove(leaves);
+            });
+            let tunnel = crate::n4mb_rules::Tunnel {
+                addr: [10, 0, 0, 2].into(),
+                teid: 22,
+            };
+            crate::n4mb_apply::store_tunnels(id, &[("node".to_string(), Some(tunnel))]);
+        };
+        let (rsp, ()) = tokio::join!(patch(&session, to_qos), meanwhile);
+        assert_eq!(rsp.status, 204, "{:?}", rsp.http.content);
+        let after = stored();
+        assert_eq!(after.serv_info, Some(service(2, "5 Mbps")));
+        assert_eq!(after.consumers, [stays.to_string()].into());
+        assert_eq!(after.ran_tunnels.len(), 1);
+        assert_eq!(after.n4mb_session.unwrap().remote_seid, seid);
+    })
+    .await;
+}
+
 /// #3109: a broadcast session that gets its service area later goes to the AMF then, with
 /// the S-NSSAI of its create.
 #[tokio::test]

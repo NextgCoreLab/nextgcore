@@ -27,6 +27,7 @@ pub mod congestion_loop;
 pub mod context;
 /// #1621 review B1: the operator setting `pcf.policy.emergency_dnns`.
 pub mod emergency_dnn;
+pub mod eth_flow; // #3545: the flows of an AF as the PCC rules have them
 pub mod event;
 pub mod event_queue; // #2868: reports of policy control events, sent by a task per subscription
 /// nextgsim#798: the geofence Session-AMBR policy (demo-only).
@@ -63,6 +64,7 @@ pub mod session_ambr_cap;
 pub mod sm_notify; // #2854: one SM policy UpdateNotify at a time, built when it is sent
 pub mod sm_policy_build;
 pub mod timer;
+pub mod transfer_policy; // #2874: background data transfer (`bdtRefId`)
 /// #1639: the operator setting `pcf.policy.udr_required`.
 pub mod udr_required;
 pub mod ue_policy; // Rel-16: URSP rule provisioning (TS 23.503)

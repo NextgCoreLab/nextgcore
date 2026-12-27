@@ -6,9 +6,13 @@
 //! about one of these goes out in order, one request at a time. A request that
 //! fails for a passing reason is sent again after each of `PAUSES`, unless a
 //! newer result makes it pointless (#2649).
+//!
+//! The UDM may have stored a result whose answer was lost. To remove one, the
+//! AUSF then sends the result again: the answer says where it is (#3293).
 
 use crate::context::{AusfUe, AuthResult, AuthType};
 use nextgcore_sbi::delegated::Producer;
+use nextgcore_sbi::error::SbiResult;
 use nextgcore_sbi::message::SbiResponse;
 use nextgcore_sbi::subscriber::Subscriber;
 use std::collections::{HashMap, VecDeque};
@@ -32,6 +36,9 @@ pub(crate) const PAUSES: [Duration; 3] = [
     Duration::from_millis(400),
 ];
 
+#[cfg(test)]
+const ANSWER_LIMIT: Duration = Duration::from_secs(2);
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -46,8 +53,7 @@ pub struct AuthReport {
     success: bool,
     /// When the authentication ended, not when the report goes out
     time_stamp: String,
-    /// Where the UDM keeps it, once it has said so
-    stored: Mutex<Option<Stored>>,
+    stored: Mutex<Stored>,
 }
 
 /// The subscriber is not in it.
@@ -61,11 +67,15 @@ impl std::fmt::Debug for AuthReport {
     }
 }
 
-/// The resource of a result: the UDM that answered, and the path it gave.
+/// What is known of the result at the UDM.
 #[derive(Clone)]
-struct Stored {
-    udm: Producer,
-    path: String,
+enum Stored {
+    /// No UDM has it.
+    No,
+    /// A UDM may have it: it did not answer, or not with a usable path (#3293).
+    Maybe,
+    /// The UDM that answered, and the path it gave
+    At(Producer, String),
 }
 
 impl AuthReport {
@@ -91,8 +101,17 @@ impl AuthReport {
             },
             success: ue.auth_result == AuthResult::AuthenticationSuccess,
             time_stamp: crate::nudm_build::get_current_timestamp(),
-            stored: Mutex::new(None),
+            stored: Mutex::new(Stored::No),
         }))
+    }
+
+    /// A request with the result has no answer: the UDM may have it. A path that
+    /// is known stays known.
+    fn may_be_stored(&self) {
+        let mut stored = lock(&self.stored);
+        if matches!(*stored, Stored::No) {
+            *stored = Stored::Maybe;
+        }
     }
 
     /// The `AuthEvent` (TS 29.503 §6.3.6.2.7).
@@ -131,7 +150,8 @@ impl Step {
 
     /// Whether `later` makes another try of this one pointless: a newer result
     /// replaces this one at the UDM, and a result that is withdrawn before the
-    /// UDM has it need not be told.
+    /// UDM has it need not be told ([`send_removal`] does it when the UDM may
+    /// have it).
     fn replaced_by(&self, later: &Step) -> bool {
         match (self, later) {
             (_, Self::Tell(_)) => true,
@@ -296,29 +316,64 @@ async fn send_result(report: &AuthReport) -> Result<(), Failure> {
     let client = crate::app::udm_client(&udm, subscriber).await;
     let path = format!("/nudm-ueau/v1/{}/auth-events", report.supi);
     log::debug!("Sending UDM auth result: POST {path}");
-    let response = client
-        .post_json(&path, &report.event().await)
-        .await
-        .map_err(Failure::passing)?;
+    let event = report.event().await;
+    let response = match answer(client.post_json(&path, &event)).await {
+        Ok(response) => response,
+        Err(e) => {
+            if !e.is_undelivered() {
+                report.may_be_stored();
+            }
+            return Err(Failure::passing(e));
+        }
+    };
     if !response.is_success() {
+        // 504: a proxy got no answer from the UDM.
+        if response.status == 504 {
+            report.may_be_stored();
+        }
         return Err(Failure::of_status(response.status));
     }
-    *lock(&report.stored) = event_path(&response).map(|path| Stored {
-        udm: udm.of_answer(&response),
-        path,
+    *lock(&report.stored) = event_path(&response).map_or(Stored::Maybe, |path| {
+        Stored::At(udm.of_answer(&response), path)
     });
     Ok(())
 }
 
+/// The answer to `request`. A test waits less long for it than the client does.
+async fn answer(
+    request: impl std::future::Future<Output = SbiResult<SbiResponse>>,
+) -> SbiResult<SbiResponse> {
+    #[cfg(test)]
+    let request = async {
+        let answer = tokio::time::timeout(ANSWER_LIMIT, request).await;
+        answer.unwrap_or(Err(nextgcore_sbi::error::SbiError::Timeout))
+    };
+    request.await
+}
+
 /// `PUT {supi}/auth-events/{authEventId}` with `authRemovalInd`, first to the
-/// UDM that stored the result, then to any. Nothing to do if none did.
+/// UDM that stored the result, then to any. Nothing to do if none did. If one
+/// may have, the result is sent again before, for its path (#3293).
 async fn send_removal(report: &AuthReport, first: bool) -> Result<(), Failure> {
-    let Some(stored) = lock(&report.stored).clone() else {
-        log::debug!("[{}] The UDM holds no result to remove", report.ctx_id);
-        return Ok(());
+    let path_unknown = matches!(*lock(&report.stored), Stored::Maybe);
+    if path_unknown {
+        send_result(report).await?;
+    }
+    let (stored_at, path) = match lock(&report.stored).clone() {
+        Stored::At(udm, path) => (udm, path),
+        Stored::No => {
+            log::debug!("[{}] The UDM holds no result to remove", report.ctx_id);
+            return Ok(());
+        }
+        Stored::Maybe => {
+            return Err(Failure {
+                why: "the UDM does not say where the result is".to_string(),
+                may_pass: false,
+            })
+        }
     };
     let udm = if first {
-        stored.udm
+        stored_at
     } else {
         let other = crate::app::choose_udm(report.subscriber()).await;
         other.map_err(Failure::passing)?
@@ -326,9 +381,9 @@ async fn send_removal(report: &AuthReport, first: bool) -> Result<(), Failure> {
     let client = crate::app::udm_client(&udm, report.subscriber()).await;
     let mut event = report.event().await;
     event["authRemovalInd"] = true.into();
-    log::debug!("Removing UDM auth result: PUT {}", stored.path);
+    log::debug!("Removing UDM auth result: PUT {path}");
     let response = client
-        .put_json(&stored.path, &event)
+        .put_json(&path, &event)
         .await
         .map_err(Failure::passing)?;
     match response.status {

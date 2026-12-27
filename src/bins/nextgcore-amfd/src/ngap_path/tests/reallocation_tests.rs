@@ -831,6 +831,9 @@ async fn a_ue_on_its_way_is_not_served_here_3274() {
         let state = rig.server.ue_auth_state.get(ue).expect("the UE");
         assert_eq!(state.amf_ue.ul_count, 6);
         assert!(state.procedure.step.is_some(), "still on its way");
+        // The UDM does not know it from here, so there is nothing to restore (#3567).
+        use super::super::udm_restoration::{turn_of, Turn};
+        assert_eq!(turn_of(&state), Turn::Never);
         // Nor is one sent to it.
         assert!(rig.server.protect_nas(ue, &[0x7E, 0, 0x54]).is_none());
         if is_lost {

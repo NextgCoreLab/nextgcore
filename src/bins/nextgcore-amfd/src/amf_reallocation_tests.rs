@@ -117,9 +117,15 @@ async fn the_nf_profile_offers_the_reallocation_3274() {
             "sNssaiList": [{ "sst": 1 }, { "sst": 3, "sd": "00000a" }],
         }])
     );
-    assert_eq!(without.get("defaultNotificationSubscriptions"), None);
+    // The one of the UDMs (#3567) is there in both.
+    let of_udms = &without["defaultNotificationSubscriptions"][0];
+    assert_eq!(of_udms["notificationType"], "DATA_RESTORATION_NOTIFICATION");
+    assert_eq!(
+        without["defaultNotificationSubscriptions"],
+        json!([of_udms])
+    );
     assert_eq!(
         with["defaultNotificationSubscriptions"],
-        json!([subscription()])
+        json!([of_udms, subscription()])
     );
 }

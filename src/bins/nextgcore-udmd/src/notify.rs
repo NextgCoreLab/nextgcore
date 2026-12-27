@@ -19,6 +19,7 @@
 //! any future data-set write can call it without knowing about subscriptions.
 
 use crate::notify_queue::{Notification, Wanted};
+use nextgcore_sbi::log_redact::log_ue;
 use serde_json::{json, Value};
 
 /// Env switch to silence both producers.
@@ -233,7 +234,10 @@ async fn notify_ue_context(supi: &str, event: UeContextEvent, to_ee: bool) -> To
                 .and_then(|ue| ue.amf_instance_id),
         ),
         Err(_) => {
-            log::error!("UDM context lock poisoned; cannot notify for {supi}");
+            log::error!(
+                "UDM context lock poisoned; cannot notify for {ue}",
+                ue = log_ue(supi)
+            );
             return Told::default();
         }
     };

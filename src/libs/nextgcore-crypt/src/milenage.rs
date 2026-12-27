@@ -295,7 +295,7 @@ pub fn milenage_auts(
     let (_mac_a, mac_s) = milenage_f1(opc, k, rand, &sqn, &amf)?;
 
     // Verify MAC-S
-    if mac_s != auts[6..14] {
+    if !crate::ct::ct_eq(&mac_s, &auts[6..14]) {
         return Err(MilenageError::MacMismatch);
     }
 
@@ -386,7 +386,7 @@ pub fn milenage_check(
     let amf: [u8; 2] = [autn[6], autn[7]];
     let (mac_a, _mac_s) = milenage_f1(opc, k, rand, &rx_sqn, &amf)?;
 
-    if mac_a != autn[8..16] {
+    if !crate::ct::ct_eq(&mac_a, &autn[8..16]) {
         return Err(MilenageError::MacMismatch);
     }
 
@@ -548,5 +548,37 @@ mod tests {
         assert_eq!(ck, F3_2);
         assert_eq!(ik, F4_2);
         assert_eq!(ak, F5_2);
+    }
+
+    /// #2654: MAC-S of AUTS and MAC-A of AUTN are compared as a whole.
+    #[test]
+    fn one_wrong_byte_of_a_mac_is_refused_2654() {
+        let (opc, k, rand, sqn) = ([1; 16], [2; 16], [3; 16], [0, 0, 0, 0, 0, 0x40]);
+        let amf = [0x80, 0];
+        let (autn, ..) = milenage_generate(&opc, &amf, &k, &sqn, &rand).unwrap();
+        // The UE is ahead of the network: it answers with an AUTS.
+        let ahead = [0, 0, 0, 0, 0, 0x80];
+        let (_, _, _, auts) = milenage_check(&opc, &k, &ahead, &rand, &autn).unwrap();
+        let auts = auts.expect("a synchronisation failure");
+        assert_eq!(milenage_auts(&opc, &k, &rand, &auts), Ok(ahead));
+        assert!(milenage_check(&opc, &k, &[0; 6], &rand, &autn).is_ok());
+        for byte in 0..8 {
+            let mut wrong = auts;
+            wrong[6 + byte] ^= 1;
+            let refused = milenage_auts(&opc, &k, &rand, &wrong);
+            assert_eq!(
+                refused,
+                Err(MilenageError::MacMismatch),
+                "MAC-S byte {byte}"
+            );
+            let mut wrong = autn;
+            wrong[8 + byte] ^= 1;
+            let refused = milenage_check(&opc, &k, &[0; 6], &rand, &wrong);
+            assert_eq!(
+                refused,
+                Err(MilenageError::MacMismatch),
+                "MAC-A byte {byte}"
+            );
+        }
     }
 }

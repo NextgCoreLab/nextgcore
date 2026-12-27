@@ -148,6 +148,16 @@ pub fn is_tv_ie(ie_type: u8) -> bool {
     ie_type < 128
 }
 
+/// Octets of the Length of a TLV IE: two, but one in the Extension Header Type List
+/// (TS 29.281 Figure 8.5-1, #3617).
+fn tlv_length_octets(ie_type: u8) -> usize {
+    if ie_type == Gtp1IeTypeTlv::ExtensionHeaderTypeList as u8 {
+        1
+    } else {
+        2
+    }
+}
+
 /// Get TV IE length based on type
 pub fn get_tv_ie_length(ie_type: u8) -> Option<usize> {
     match ie_type {
@@ -221,8 +231,8 @@ impl Gtp1Ie {
             // TV format: Type + Value (fixed length)
             buf.put_slice(&self.value);
         } else {
-            // TLV format: Type + Length (2 bytes) + Value
-            buf.put_u16(self.value.len() as u16);
+            // TLV format: Type + Length + Value
+            buf.put_uint(self.value.len() as u64, tlv_length_octets(self.ie_type));
             buf.put_slice(&self.value);
         }
     }
@@ -253,14 +263,15 @@ impl Gtp1Ie {
             Ok(Self { ie_type, value })
         } else {
             // TLV format
-            if buf.remaining() < 2 {
+            let octets = tlv_length_octets(ie_type);
+            if buf.remaining() < octets {
                 return Err(GtpError::BufferTooShort {
-                    needed: 2,
+                    needed: octets,
                     available: buf.remaining(),
                 });
             }
 
-            let length = buf.get_u16() as usize;
+            let length = buf.get_uint(octets) as usize;
 
             if buf.remaining() < length {
                 return Err(GtpError::BufferTooShort {
@@ -279,7 +290,7 @@ impl Gtp1Ie {
         if is_tv_ie(self.ie_type) {
             1 + self.value.len() // Type + Value
         } else {
-            1 + 2 + self.value.len() // Type + Length + Value
+            1 + tlv_length_octets(self.ie_type) + self.value.len() // Type + Length + Value
         }
     }
 }
@@ -465,11 +476,10 @@ impl ExtHeaderTypeListIe {
         Self { types }
     }
 
-    /// Encode the full TLV (type 141, 2-octet length = n, then the n octets).
+    /// Encode the full TLV: type 141, the length n in one octet, then the n octets
+    /// (Figure 8.5-1).
     pub fn encode(&self, buf: &mut BytesMut) {
-        buf.put_u8(Gtp1IeTypeTlv::ExtensionHeaderTypeList as u8);
-        buf.put_u16(self.types.len() as u16);
-        buf.put_slice(&self.types);
+        Gtp1Ie::new_tlv(Gtp1IeTypeTlv::ExtensionHeaderTypeList as u8, &self.types).encode(buf);
     }
 
     /// Decode the value field (`length` octets) into the type list.
@@ -623,8 +633,18 @@ mod tests {
         let ie = ExtHeaderTypeListIe::new(vec![0x85, 0x84]);
         let mut buf = BytesMut::new();
         ie.encode(&mut buf);
-        // type 141 (0x8D), length 0x0002, then the two type octets
-        assert_eq!(&buf[..], &[0x8D, 0x00, 0x02, 0x85, 0x84]);
+        // TS 29.281 Figure 8.5-1: octet 1 is the type, 141 (0x8D), octet 2 the length n, and
+        // the list goes to octet n + 2.
+        assert_eq!(&buf[..], &[0x8D, 0x02, 0x85, 0x84]);
+
+        // The IE behind it is read from the right octet, and a cut list is refused.
+        let mut wire = Bytes::from_static(&[0x8D, 0x02, 0x85, 0x84, 0x85, 0x00, 0x01, 0x07]);
+        let list = Gtp1Ie::decode(&mut wire).unwrap();
+        assert_eq!((list.ie_type, &list.value[..]), (0x8D, &[0x85, 0x84][..]));
+        assert_eq!(&Gtp1Ie::decode(&mut wire).unwrap().value[..], &[0x07]);
+        for cut in [&[0x8D][..], &[0x8D, 0x02, 0x85]] {
+            assert!(Gtp1Ie::decode(&mut Bytes::copy_from_slice(cut)).is_err());
+        }
 
         // Round-trip from the value field
         let mut value = Bytes::from_static(&[0x85, 0x84]);

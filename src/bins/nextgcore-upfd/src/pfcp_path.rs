@@ -845,6 +845,11 @@ static REFUSAL_LOG: RefusalLog = RefusalLog::new();
 /// Count one refused PFCP message and log it, rate-limited.
 fn note_refusal(what: std::fmt::Arguments<'_>) {
     PFCP_UNAUTHORIZED.fetch_add(1, Ordering::Relaxed);
+    log_refusal(what);
+}
+
+/// Log a refused PFCP message, rate-limited, without counting its sender as a stranger.
+fn log_refusal(what: std::fmt::Arguments<'_>) {
     if let Some(suppressed) = REFUSAL_LOG.note() {
         if suppressed > 0 {
             log::warn!("{what} ({suppressed} earlier refusal(s) not logged)");
@@ -1062,6 +1067,8 @@ pub struct PfcpServer {
     _local_addr: SocketAddr,
     local_node_id: NodeId,
     recovery_time_stamp: u32,
+    /// How many messages of another PFCP version are answered (#2754).
+    version_answers: crate::cp_tunnel::Limit,
     next_seid: AtomicU64,
     /// #1815: the local F-TEIDs this UPF chose, held until released.
     teids: TeidPool,
@@ -1344,6 +1351,7 @@ fn embedded_rule_id_ie(grouped: u16) -> Option<u16> {
         }
         pfcp_ie::CREATE_QER | pfcp_ie::UPDATE_QER | pfcp_ie::REMOVE_QER => Some(pfcp_ie::QER_ID),
         pfcp_ie::CREATE_SRR | pfcp_ie::UPDATE_SRR | pfcp_ie::REMOVE_SRR => Some(pfcp_ie::SRR_ID),
+        pfcp_ie::CREATE_BAR | pfcp_ie::UPDATE_BAR => Some(pfcp_ie::BAR_ID),
         _ => None,
     }
 }
@@ -1389,8 +1397,8 @@ impl RuleIdPresence {
 /// malformed body as an Offending IE rather than dropping it silently (#306;
 /// Session Establishment too since #1532).
 ///
-/// A body without its rule ID is noted as that ID missing, with the cause
-/// `presence` gives (#1598); any other refusal is "Mandatory IE incorrect" with
+/// A body without its rule ID (#1598) or another mandatory IE (#2755) is noted as
+/// that IE missing, with the cause `presence` gives; any other refusal is "Mandatory IE incorrect" with
 /// the grouped IE as the Offending IE (§7.6.8).
 fn parse_rule_list<T>(
     ies: &[ParsedIe],
@@ -1401,9 +1409,11 @@ fn parse_rule_list<T>(
 ) -> Vec<T> {
     let mut out = Vec::new();
     for ie in ParsedIe::find_all_ies(ies, ie_type) {
-        if let Some(id) = missing_rule_id(ie_type, &ie.value) {
-            log::warn!("rule IE {ie_type} carries no rule ID (IE {id})");
-            note_first_failure(failure, presence.missing_cause(), id);
+        let missing = embedded_rule_id_ie(ie_type)
+            .and_then(|id| crate::malformed::missing_ie(ie_type, id, &ie.value));
+        if let Some(missing) = missing {
+            log::warn!("rule IE {ie_type} does not carry its mandatory IE {missing}");
+            note_first_failure(failure, presence.missing_cause(), missing);
             continue;
         }
         match parse(&ie.value) {
@@ -1743,6 +1753,7 @@ impl PfcpServer {
             _local_addr: local_addr,
             local_node_id,
             recovery_time_stamp,
+            version_answers: Default::default(),
             next_seid: AtomicU64::new(first_seid),
             teids: TeidPool::starting_at(first_teid),
             next_seq: AtomicU32::new(1),
@@ -2181,6 +2192,18 @@ impl PfcpServer {
 
     /// Handle incoming PFCP message
     async fn handle_message(&self, data: &[u8], src_addr: SocketAddr) -> Result<(), String> {
+        if let Some(response) = crate::malformed::version_not_supported(data) {
+            log_refusal(format_args!(
+                "PFCP message of version {} from {src_addr}: discarded",
+                data[0] >> 5
+            ));
+            // Anybody may have sent it, so only some are answered (#2754).
+            if self.version_answers.allows(std::time::Instant::now()) {
+                let sent = self.reply(&response, src_addr).await;
+                sent.map_err(|e| format!("Send error: {e}"))?;
+            }
+            return Ok(());
+        }
         let (header, payload) = ParsedPfcpHeader::parse(data).map_err(|e| e.to_string())?;
 
         log::trace!(
@@ -2402,6 +2425,13 @@ impl PfcpServer {
             ));
             return Ok(());
         }
+        // A Setup is judged after its sender.
+        if header.msg_type != pfcp_type::ASSOCIATION_SETUP_REQUEST {
+            if let Some(response) = self.wrong_length_refusal(header, data, src_addr).await {
+                let sent = self.reply(&response, src_addr).await;
+                return sent.map(drop).map_err(|e| format!("Send error: {e}"));
+            }
+        }
         match header.msg_type {
             pfcp_type::HEARTBEAT_REQUEST => {
                 self.handle_heartbeat_request(header, payload, src_addr)
@@ -2521,6 +2551,66 @@ impl PfcpServer {
         }
 
         Ok(())
+    }
+
+    /// #2753: the refusal of a request in which a length does not fit, the one in the header
+    /// (TS 29.244 §7.6.3) or that of an IE (§7.6.7). Nothing of the request is executed. A
+    /// Heartbeat Response has no Cause, so a Heartbeat Request is answered as it is.
+    async fn wrong_length_refusal(
+        &self,
+        header: &ParsedPfcpHeader,
+        datagram: &[u8],
+        src_addr: SocketAddr,
+    ) -> Option<Vec<u8>> {
+        let request = header.msg_type;
+        let node = matches!(
+            request,
+            pfcp_type::ASSOCIATION_SETUP_REQUEST
+                | pfcp_type::ASSOCIATION_UPDATE_REQUEST
+                | pfcp_type::ASSOCIATION_RELEASE_REQUEST
+        );
+        let session = matches!(
+            request,
+            pfcp_type::SESSION_ESTABLISHMENT_REQUEST
+                | pfcp_type::SESSION_MODIFICATION_REQUEST
+                | pfcp_type::SESSION_DELETION_REQUEST
+        );
+        if !node && !session {
+            return None;
+        }
+        let payload = &datagram[if header.seid_present { 16 } else { 8 }..];
+        let offending = if usize::from(header.length) + 4 == datagram.len() {
+            crate::malformed::check_lengths(payload).err()?.0
+        } else {
+            None
+        };
+        log_refusal(format_args!(
+            "PFCP request type={request} from {src_addr} of {}B, length {}, has a wrong length \
+             (IE {offending:?}): rejected (cause 68), not executed",
+            datagram.len(),
+            header.length
+        ));
+        let body = build_failure_response(PfcpCause::InvalidLength, offending);
+        let sequence = header.sequence_number;
+        Some(match request {
+            pfcp_type::SESSION_ESTABLISHMENT_REQUEST => {
+                let ies = ParsedIe::parse_all(payload);
+                let cp_f_seid = ParsedIe::find_ie(&ies, pfcp_ie::F_SEID)
+                    .and_then(|ie| ParsedFSeid::parse(&ie.value).ok());
+                self.establishment_refusal(cp_f_seid.map_or(0, |f| f.seid), sequence, &body)
+            }
+            _ if session => {
+                let sessions = self.sessions.read().await;
+                let cp_seid = sessions.get(&header.seid).map_or(0, |s| s.smf_seid);
+                self.build_response(request + 1, cp_seid, sequence, &body, true)
+            }
+            _ => {
+                let mut node_id = crate::n4_build::PfcpMessageBuilder::new();
+                node_id.add_node_id(&self.local_node_id);
+                let body = [node_id.build(), body].concat();
+                self.build_response(request + 1, 0, sequence, &body, false)
+            }
+        })
     }
 
     /// #2763: the CP function refused a Session Report, so nothing in it was delivered
@@ -2750,6 +2840,11 @@ impl PfcpServer {
             return self
                 .reject_association_setup(header.sequence_number, src_addr)
                 .await;
+        }
+
+        if let Some(response) = self.wrong_length_refusal(header, datagram, src_addr).await {
+            let sent = self.reply(&response, src_addr).await;
+            return sent.map(drop).map_err(|e| format!("Send error: {e}"));
         }
 
         // Node ID and Recovery Time Stamp are mandatory (TS 29.244 7.4.4.1)
@@ -3269,6 +3364,25 @@ impl PfcpServer {
             parse_create_urr,
             &mut malformed,
         );
+        let parsed_bars = parse_rule_list(
+            &ies,
+            pfcp_ie::CREATE_BAR,
+            RuleIdPresence::Conditional,
+            parse_create_bar,
+            &mut malformed,
+        );
+        // #1389 part 3: Create SRR (Table 7.5.2.9-1), acted on only with QFQM.
+        let parsed_srrs = if self.qfqm() {
+            parse_rule_list(
+                &ies,
+                pfcp_ie::CREATE_SRR,
+                RuleIdPresence::Conditional,
+                crate::n4_build::parse_srr,
+                &mut malformed,
+            )
+        } else {
+            Vec::new()
+        };
         if let Some(failure) = malformed {
             log::warn!("Session Establishment from {src_addr}: {failure:?} — rejecting");
             let resp_payload = failure.response_body();
@@ -3673,37 +3787,6 @@ impl PfcpServer {
             parsed_urrs.push(urr);
         }
 
-        // Parse Create BARs
-        let mut parsed_bars = Vec::new();
-        for bar_ie in ParsedIe::find_all_ies(&ies, pfcp_ie::CREATE_BAR) {
-            match parse_create_bar(&bar_ie.value) {
-                Ok(bar) => {
-                    log::debug!(
-                        "BAR {}: suggested_pkts={:?}, ddn_delay={:?}",
-                        bar.bar_id,
-                        bar.suggested_buffering_packets_count,
-                        bar.ddn_delay
-                    );
-                    parsed_bars.push(bar);
-                }
-                Err(e) => {
-                    log::warn!("Failed to parse BAR: {e}");
-                }
-            }
-        }
-
-        // #1389 part 3: Create SRR (Table 7.5.2.9-1), acted on only with QFQM. A
-        // malformed one is logged and skipped, as a malformed PDR is above.
-        let mut parsed_srrs = Vec::new();
-        if self.qfqm() {
-            for srr_ie in ParsedIe::find_all_ies(&ies, pfcp_ie::CREATE_SRR) {
-                match crate::n4_build::parse_srr(&srr_ie.value) {
-                    Ok(srr) => parsed_srrs.push(srr),
-                    Err(e) => log::warn!("Failed to parse Create SRR: {e}"),
-                }
-            }
-        }
-
         // Build response
         let f_seid = FSeid {
             seid: upf_seid,
@@ -3711,7 +3794,11 @@ impl PfcpServer {
                 NodeId::Ipv4(addr) => Some(*addr),
                 _ => None,
             },
-            ipv6: None,
+            // §8.2.37: at least one of the two (#2765).
+            ipv6: match &self.local_node_id {
+                NodeId::Ipv6(addr) => Some(*addr),
+                _ => None,
+            },
         };
 
         let resp_payload = build_session_establishment_response(
@@ -4292,19 +4379,20 @@ impl PfcpServer {
             .collect();
 
         // Parse Create/Update BARs
-        let mut mod_bars = Vec::new();
-        let created = ParsedIe::find_all_ies(&ies, pfcp_ie::CREATE_BAR)
-            .into_iter()
-            .map(|ie| parse_create_bar(&ie.value).map(crate::n4_build::ParsedUpdateBar::from));
-        let updated = ParsedIe::find_all_ies(&ies, pfcp_ie::UPDATE_BAR)
-            .into_iter()
-            .map(|ie| crate::n4_build::parse_update_bar(&ie.value));
-        for bar in created.chain(updated) {
-            match bar {
-                Ok(bar) => mod_bars.push(bar),
-                Err(e) => log::warn!("Failed to parse BAR: {e}"),
-            }
-        }
+        let mut mod_bars = parse_rule_list(
+            &ies,
+            pfcp_ie::CREATE_BAR,
+            RuleIdPresence::Conditional,
+            |body| parse_create_bar(body).map(crate::n4_build::ParsedUpdateBar::from),
+            &mut failure,
+        );
+        mod_bars.extend(parse_rule_list(
+            &ies,
+            pfcp_ie::UPDATE_BAR,
+            RuleIdPresence::Conditional,
+            crate::n4_build::parse_update_bar,
+            &mut failure,
+        ));
 
         // TSC Management Information (IE 199, TS 29.244 §7.5.4.18), #321. Parsed
         // here with the rest of the message so a malformed instance is reported
@@ -19241,13 +19329,15 @@ mod tests {
     /// The rule IE body `rule` with the IE `extra` added, inside its grouped IE
     /// `inner` if one is named (which is added when `rule` has none).
     fn with_ie_2756(rule: &[u8], inner: Option<u16>, extra: u16) -> Vec<u8> {
+        // An empty IE of the type 0x0102, for the grouped ones of which the content is read.
+        const EXTRA: [u8; 4] = [1, 2, 0, 0];
         let mut b = crate::n4_build::PfcpMessageBuilder::new();
         let mut done = false;
         for ie in ParsedIe::parse_all(rule) {
             let mut value = ie.value.clone();
             if inner == Some(ie.ie_type) {
                 let mut e = crate::n4_build::PfcpMessageBuilder::new();
-                e.add_tlv(extra, &[1, 2, 3, 4]);
+                e.add_tlv(extra, &EXTRA);
                 value.extend_from_slice(&e.build());
                 done = true;
             }
@@ -19255,10 +19345,13 @@ mod tests {
         }
         if !done {
             let mut e = crate::n4_build::PfcpMessageBuilder::new();
-            e.add_tlv(extra, &[1, 2, 3, 4]);
+            if inner == Some(pfcp_ie::PDI) {
+                e.add_u8(pfcp_ie::SOURCE_INTERFACE, 1);
+            }
+            e.add_tlv(extra, &EXTRA);
             match inner {
                 Some(inner) => b.add_tlv(inner, &e.build()),
-                None => b.add_tlv(extra, &[1, 2, 3, 4]),
+                None => b.add_tlv(extra, &EXTRA),
             };
         }
         b.build()
@@ -20488,5 +20581,272 @@ mod tests {
         dp.handle_uplink_packet(&gpdu(&elsewhere), gnb, tun_fd)
             .await;
         assert_eq!(counted(), 1, "the one to another prefix does not");
+    }
+
+    // ------------------------------------------------------------------
+    // Messages with a fault that the sender is told of.
+
+    /// The type, the SEID, the sequence number, the Cause and the Offending IE of a response.
+    fn answer(resp: &[u8]) -> (u8, u64, u32, u8, Option<u16>) {
+        let (header, _) = ParsedPfcpHeader::parse(resp).unwrap();
+        let sequence = header.sequence_number;
+        let (cause, offending) = (response_cause(resp), offending_ie_1478(resp));
+        (header.msg_type, header.seid, sequence, cause, offending)
+    }
+
+    /// **#2753.** An establishment of which the last octets are missing is answered with
+    /// "Invalid length" and holds no session: with the lengths of the whole message the one in
+    /// the header does not fit (TS 29.244 §7.6.3), with that one corrected that of the last IE
+    /// (§7.6.7), and with that corrected too the one in it. It was accepted without its last
+    /// rule. The answer goes to the CP function's SEID.
+    #[tokio::test]
+    async fn an_establishment_that_was_cut_is_refused_2753() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let assoc = build_association_setup_request_payload(Some(1));
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
+        b.add_f_seid(&crate::n4_build::FSeid {
+            seid: 0x2753,
+            ipv4: Some(Ipv4Addr::new(127, 0, 0, 9)),
+            ipv6: None,
+        });
+        b.add_tlv(pfcp_ie::CREATE_FAR, &far_body(1, 0x02));
+        b.add_tlv(pfcp_ie::CREATE_QER, &qer_body(1, 9));
+        b.add_tlv(pfcp_ie::CREATE_URR, &urr_body(1, None, Some(60), None));
+        let pdr = pdr_body(1, 100, 1, 1, 1);
+        b.add_tlv(pfcp_ie::CREATE_PDR, &pdr);
+        let body = b.build();
+        let refused = |seq, ie| (51, 0x2753, seq, PfcpCause::InvalidLength as u8, ie);
+
+        // The last IE of the Create PDR is a URR ID.
+        let mut cut = encode_pfcp(50, Some(0), 2, &body);
+        cut.truncate(cut.len() - 3);
+        let resp = exchange(&smf, addr, &cut).await;
+        assert_eq!(answer(&resp), refused(2, None), "the header's");
+
+        let shorter = &body[..body.len() - 3];
+        let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 3, shorter)).await;
+        let create_pdr = Some(pfcp_ie::CREATE_PDR);
+        assert_eq!(answer(&resp), refused(3, create_pdr), "the Create PDR's");
+
+        let mut shorter = shorter.to_vec();
+        let at = body.len() - pdr.len() - 2;
+        shorter[at..at + 2].copy_from_slice(&(pdr.len() as u16 - 3).to_be_bytes());
+        let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 4, &shorter)).await;
+        let urr_id = Some(pfcp_ie::URR_ID);
+        assert_eq!(answer(&resp), refused(4, urr_id), "one in the Create PDR");
+
+        let mut longer = encode_pfcp(50, Some(0), 5, &body);
+        longer.push(0);
+        let resp = exchange(&smf, addr, &longer).await;
+        assert_eq!(answer(&resp), refused(5, None), "an octet more");
+
+        assert!(server.sessions.read().await.is_empty(), "no session");
+        assert!(rx.try_recv().is_err(), "nothing installed");
+        let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 6, &body)).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    /// **#2753.** The other requests: a cut Modification changes nothing, a cut Deletion
+    /// deletes nothing, an association is not set up, changed or released, and a Heartbeat
+    /// Request, whose response has no Cause, is answered as before.
+    #[tokio::test]
+    async fn the_other_requests_that_were_cut_are_refused_2753() {
+        let (server, smf, addr, mut rx) = spawn_test_server().await;
+        let invalid = PfcpCause::InvalidLength as u8;
+        let assoc = build_association_setup_request_payload(Some(1));
+        let cut = &assoc[..assoc.len() - 1];
+        let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, cut)).await;
+        let rts = Some(pfcp_ie::RECOVERY_TIME_STAMP);
+        assert_eq!(answer(&resp), (6, 0, 1, invalid, rts));
+        assert!(server.associations.read().await.is_empty(), "not set up");
+
+        let _ = exchange(&smf, addr, &encode_pfcp(5, None, 2, &assoc)).await;
+        let seid = establish(&server, &smf, addr, 0x2753).await;
+        let _ = rx.recv().await;
+        for (kind, name) in [(7, "Update"), (9, "Release")] {
+            let mut wrong = encode_pfcp(kind, None, 60 + u32::from(kind), &assoc);
+            wrong[3] += 1;
+            let resp = exchange(&smf, addr, &wrong).await;
+            let want = (kind + 1, 0, 60 + u32::from(kind), invalid, None);
+            assert_eq!(answer(&resp), want, "{name}");
+            let (_, body) = ParsedPfcpHeader::parse(&resp).unwrap();
+            let ies = ParsedIe::parse_all(body);
+            assert!(ParsedIe::find_ie(&ies, pfcp_ie::NODE_ID).is_some());
+        }
+        let mut wrong = encode_pfcp(54, Some(seid), 70, &[]);
+        wrong[3] += 1;
+        let resp = exchange(&smf, addr, &wrong).await;
+        assert_eq!(answer(&resp), (55, 0x2753, 70, invalid, None));
+
+        // A whole Remove URR, and an Update FAR that says it is longer.
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_tlv(
+            pfcp_ie::REMOVE_URR,
+            &grouped_1532(&[(pfcp_ie::URR_ID, &[0, 0, 0, 1])]),
+        );
+        b.add_tlv(pfcp_ie::UPDATE_FAR, &far_body(1, 0x01));
+        let mut body = b.build();
+        body.truncate(body.len() - 1);
+        let resp = exchange(&smf, addr, &encode_pfcp(52, Some(seid), 71, &body)).await;
+        let update_far = Some(pfcp_ie::UPDATE_FAR);
+        assert_eq!(answer(&resp), (53, 0x2753, 71, invalid, update_far));
+        assert!(rx.try_recv().is_err(), "nothing changed");
+        assert_eq!(server.sessions.read().await.len(), 1);
+        assert_eq!(server.associations.read().await.len(), 1);
+
+        let mut wrong = encode_pfcp(1, None, 72, &assoc[assoc.len() - 8..]);
+        wrong[3] += 1;
+        let resp = exchange(&smf, addr, &wrong).await;
+        assert_eq!(resp[1], pfcp_type::HEARTBEAT_RESPONSE);
+    }
+
+    /// **#2754.** A message of PFCP version 2 is answered with a Version Not Supported Response
+    /// (TS 29.244 §7.6.2), from anybody, but not each of many; one of version 1 still is. The
+    /// sender is not counted as a stranger.
+    #[tokio::test]
+    async fn another_version_is_answered_at_a_limited_rate_2754() {
+        let (_server, smf, addr, _rx) = spawn_test_server().await;
+        let assoc = build_association_setup_request_payload(Some(1));
+        let mut other = encode_pfcp(5, None, 0x2754, &assoc);
+        other[0] = 0x40;
+        let resp = exchange(&smf, addr, &other).await;
+        assert_eq!(resp, [0x20, 11, 0, 4, 0, 0x27, 0x54, 0]);
+
+        for _ in 0..100 {
+            smf.send_to(&other, addr).await.unwrap();
+        }
+        let resp = encode_pfcp(1, None, 9, &assoc[assoc.len() - 8..]);
+        smf.send_to(&resp, addr).await.unwrap();
+        let mut answers = 0;
+        loop {
+            let mut buf = [0u8; 256];
+            let wait = std::time::Duration::from_secs(2);
+            let got = tokio::time::timeout(wait, smf.recv_from(&mut buf)).await;
+            got.expect("the Heartbeat Request is answered").unwrap();
+            if buf[1] == pfcp_type::HEARTBEAT_RESPONSE {
+                break;
+            }
+            answers += 1;
+        }
+        assert!((19..60).contains(&answers), "{answers} of 100 answered");
+    }
+
+    /// **#2755.** A rule without one of its mandatory IEs is refused with that IE named, as
+    /// "Mandatory IE missing" where the rule is mandatory itself, else as "Conditional IE
+    /// missing" (TS 29.244 §7.2.2.4.1, §7.6.6); one with an empty IE as incorrect (§7.6.8). A
+    /// PDR without a PDI matched every packet from the access side. The same IEs are named in a
+    /// Modification, which changes nothing.
+    #[tokio::test]
+    async fn a_rule_without_a_mandatory_ie_is_refused_2755() {
+        let id = 2u32.to_be_bytes();
+        let pdr = |precedence: Option<&[u8]>, pdi: Option<&[u8]>| {
+            let mut ies: Vec<(u16, &[u8])> = vec![(pfcp_ie::PDR_ID, &[0, 2])];
+            ies.extend(precedence.map(|p| (pfcp_ie::PRECEDENCE, p)));
+            ies.extend(pdi.map(|p| (pfcp_ie::PDI, p)));
+            ies.push((pfcp_ie::FAR_ID, &[0, 0, 0, 1]));
+            grouped_1532(&ies)
+        };
+        let access = grouped_1532(&[(pfcp_ie::SOURCE_INTERFACE, &[0])]);
+        let empty_interface = grouped_1532(&[(pfcp_ie::SOURCE_INTERFACE, &[])]);
+        let instance = grouped_1532(&[(pfcp_ie::NETWORK_INSTANCE, b"internet")]);
+        let far = |action: &[u8]| {
+            grouped_1532(&[(pfcp_ie::FAR_ID, &id), (pfcp_ie::APPLY_ACTION, action)])
+        };
+        let (missing, conditional, incorrect) = (
+            PfcpCause::MandatoryIeMissing,
+            PfcpCause::ConditionalIeMissing,
+            PfcpCause::MandatoryIeIncorrect,
+        );
+        let (create_pdr, create_far) = (pfcp_ie::CREATE_PDR, pfcp_ie::CREATE_FAR);
+        let far_id_only = grouped_1532(&[(pfcp_ie::FAR_ID, &id)]);
+        let no_bar_id = grouped_1532(&[(pfcp_ie::DOWNLINK_DATA_NOTIFICATION_DELAY, &[1])]);
+        // The IE and its value, the cause at establishment and the IE named.
+        let cases = [
+            (
+                create_pdr,
+                pdr(None, Some(&access)),
+                missing,
+                pfcp_ie::PRECEDENCE,
+            ),
+            (create_pdr, pdr(Some(&id), None), missing, pfcp_ie::PDI),
+            (
+                create_pdr,
+                pdr(Some(&id), Some(&instance)),
+                missing,
+                pfcp_ie::SOURCE_INTERFACE,
+            ),
+            (
+                create_pdr,
+                pdr(Some(&id), Some(&empty_interface)),
+                incorrect,
+                create_pdr,
+            ),
+            (create_pdr, pdr(Some(&id), Some(&[])), incorrect, create_pdr),
+            (create_far, far_id_only, missing, pfcp_ie::APPLY_ACTION),
+            (create_far, far(&[]), incorrect, create_far),
+            (
+                pfcp_ie::CREATE_BAR,
+                no_bar_id.clone(),
+                conditional,
+                pfcp_ie::BAR_ID,
+            ),
+        ];
+        for (n, (ie_type, body, cause, named)) in cases.into_iter().enumerate() {
+            let (server, smf, addr, mut rx) = spawn_test_server().await;
+            let rule = [(ie_type, body.clone())];
+            let resp = establish_1532(&smf, addr, 1, &rule).await;
+            let got = (response_cause(&resp), offending_ie_1478(&resp));
+            assert_eq!(got, (cause as u8, Some(named)), "establishment, case {n}");
+            assert!(server.sessions.read().await.is_empty(), "case {n}");
+
+            let seid = establish(&server, &smf, addr, 0x2755).await;
+            let _ = rx.recv().await;
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_tlv(ie_type, &body);
+            let resp = exchange(&smf, addr, &encode_pfcp(52, Some(seid), 9, &b.build())).await;
+            let cause = if cause == missing { conditional } else { cause };
+            let got = (response_cause(&resp), offending_ie_1478(&resp));
+            assert_eq!(got, (cause as u8, Some(named)), "modification, case {n}");
+            assert!(rx.try_recv().is_err(), "case {n}: nothing changed");
+        }
+
+        // An Update BAR without its BAR ID, which only a Modification has.
+        let (server, smf, addr, _rx) = spawn_test_server().await;
+        let rule = [(create_pdr, pdr(Some(&id), Some(&access)))];
+        let resp = establish_1532(&smf, addr, 1, &rule).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        let seid = *server.sessions.read().await.keys().next().unwrap();
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_tlv(pfcp_ie::UPDATE_BAR, &no_bar_id);
+        let resp = exchange(&smf, addr, &encode_pfcp(52, Some(seid), 9, &b.build())).await;
+        let got = (response_cause(&resp), offending_ie_1478(&resp));
+        assert_eq!(got, (conditional as u8, Some(pfcp_ie::BAR_ID)));
+    }
+
+    /// **#2765.** Over IPv6 the UP F-SEID has the IPv6 address of this UP function; it had
+    /// neither address (TS 29.244 §8.2.37 wants at least one).
+    #[tokio::test]
+    async fn the_up_f_seid_has_the_ipv6_address_2765() {
+        let (tx, _rx) = mpsc::channel(32);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let local = "[::1]:0".parse().unwrap();
+        let server = Arc::new(PfcpServer::new(local, shutdown, tx).await.unwrap());
+        server.set_n3_ipv4(Some(Ipv4Addr::LOCALHOST));
+        server.set_allowed_peers(PeerAllowlist::parse("::1, 127.0.0.9").unwrap());
+        let addr = server.socket.local_addr().unwrap();
+        let smf = UdpSocket::bind("[::1]:0").await.unwrap();
+        tokio::spawn(async move { server.run().await });
+
+        let resp = establish_1532(&smf, addr, 1, &[]).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        let (_, body) = ParsedPfcpHeader::parse(&resp).unwrap();
+        let ies = ParsedIe::parse_all(body);
+        let f_seid = &ParsedIe::find_ie(&ies, pfcp_ie::F_SEID).unwrap().value;
+        // V6 alone, the SEID, and the address.
+        assert_eq!((f_seid[0], f_seid.len()), (0x01, 1 + 8 + 16));
+        assert_eq!(f_seid[9..], std::net::Ipv6Addr::LOCALHOST.octets());
     }
 }

@@ -100,6 +100,7 @@
 //! the AMF the member-by-member difference.
 
 use crate::context::{udm_self, UdmSdmSubscription};
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::subscriber::Subscriber;
 use serde::{Deserialize, Serialize};
@@ -936,13 +937,15 @@ async fn udr_subscribe(base: &str, supi: &str) -> Result<UdrLeg, NoLeg> {
 async fn udr_unsubscribe(supi: &str, leg: &UdrLeg) {
     match udr_call(supi, SbiRequest::delete(&leg.subscription_path)).await {
         Ok(resp) => log::info!(
-            "[{supi}] UDR data subscription {} deleted: status={}",
+            "[{ue}] UDR data subscription {} deleted: status={}",
             leg.subscription_path,
-            resp.status
+            resp.status,
+            ue = log_ue(supi)
         ),
         Err(e) => log::warn!(
-            "[{supi}] UDR data subscription {} not deleted: {e}",
-            leg.subscription_path
+            "[{ue}] UDR data subscription {} not deleted: {e}",
+            leg.subscription_path,
+            ue = log_ue(supi)
         ),
     }
 }
@@ -996,8 +999,9 @@ fn spawn_reconcile_attempt(supi: String, attempt: u32, generation: u64, made: Op
         let next = attempt + 1;
         if next >= MAX_RECONCILE_ATTEMPTS {
             log::error!(
-                "[{supi}] UDR data subscription not made after {next} attempts; tried \
-                 again at the next leg refresh"
+                "[{ue}] UDR data subscription not made after {next} attempts; tried \
+                 again at the next leg refresh",
+                ue = log_ue(&supi)
             );
             return;
         }
@@ -1054,8 +1058,9 @@ async fn reconcile_and_tell(supi: &str, generation: u64, made: Option<LegMade>) 
             (true, None, Some(base)) => match udr_subscribe(&base, supi).await {
                 Ok(new_leg) => {
                     log::info!(
-                        "[{supi}] subscribed at the UDR for data changes: {}",
-                        new_leg.subscription_path
+                        "[{ue}] subscribed at the UDR for data changes: {}",
+                        new_leg.subscription_path,
+                        ue = log_ue(supi)
                     );
                     let kept = {
                         // The leg first, so the UDR's first notification on it is
@@ -1071,7 +1076,10 @@ async fn reconcile_and_tell(supi: &str, generation: u64, made: Option<LegMade>) 
                             if let Err(e) =
                                 persist_locked(&held, &[Rec::Leg(supi), Rec::Told(supi)]).await
                             {
-                                log::error!("[{supi}] UDR leg not written to the state file: {e}");
+                                log::error!(
+                                    "[{ue}] UDR leg not written to the state file: {e}",
+                                    ue = log_ue(supi)
+                                );
                             }
                             true
                         }
@@ -1085,8 +1093,9 @@ async fn reconcile_and_tell(supi: &str, generation: u64, made: Option<LegMade>) 
                 Err(e) => {
                     tell(Err(e.answered));
                     log::warn!(
-                        "[{supi}] UDR data subscription not made: {}; retried",
-                        e.why
+                        "[{ue}] UDR data subscription not made: {}; retried",
+                        e.why,
+                        ue = log_ue(supi)
                     );
                     retry = true;
                 }
@@ -1105,7 +1114,10 @@ async fn reconcile_and_tell(supi: &str, generation: u64, made: Option<LegMade>) 
                         if let Err(e) =
                             persist_locked(&held, &[Rec::Leg(supi), Rec::Told(supi)]).await
                         {
-                            log::error!("[{supi}] UDR leg removal not written: {e}");
+                            log::error!(
+                                "[{ue}] UDR leg removal not written: {e}",
+                                ue = log_ue(supi)
+                            );
                         }
                     }
                     current()
@@ -1242,7 +1254,12 @@ async fn read_data_sets(supi: &str) -> Option<BySet<Value>> {
     for (ours, udr) in DATA_SETS {
         let resp = udr_call(supi, SbiRequest::get(udr_data_path(supi, udr)))
             .await
-            .map_err(|e| log::warn!("[{supi}] {ours} not read from the UDR: {e}"))
+            .map_err(|e| {
+                log::warn!(
+                    "[{ue}] {ours} not read from the UDR: {e}",
+                    ue = log_ue(supi)
+                )
+            })
             .ok()?;
         match resp.status {
             200 => {
@@ -1255,7 +1272,10 @@ async fn read_data_sets(supi: &str) -> Option<BySet<Value>> {
             }
             404 => {}
             status => {
-                log::warn!("[{supi}] {ours} read from the UDR answered {status}");
+                log::warn!(
+                    "[{ue}] {ours} read from the UDR answered {status}",
+                    ue = log_ue(supi)
+                );
                 return None;
             }
         }
@@ -1304,8 +1324,9 @@ async fn resync(supi: &str, generation: u64) {
             false
         } else {
             log::info!(
-                "[{supi}] {} data changes made while there was no UDR leg: told",
-                changes.values().map(Vec::len).sum::<usize>()
+                "[{ue}] {} data changes made while there was no UDR leg: told",
+                changes.values().map(Vec::len).sum::<usize>(),
+                ue = log_ue(supi)
             );
             enqueue_locked(supi, changes, true).unwrap_or(false)
         };
@@ -1314,7 +1335,10 @@ async fn resync(supi: &str, generation: u64) {
         information::mark(&mut now, for_the_ue);
         set_told(supi, Some(now));
         if let Err(e) = persist_locked(&held, &[Rec::Queue(supi), Rec::Told(supi)]).await {
-            log::error!("[{supi}] re-derived data changes not written: {e}");
+            log::error!(
+                "[{ue}] re-derived data changes not written: {e}",
+                ue = log_ue(supi)
+            );
             // Undo: the resync stays due, and nothing unwritten is delivered.
             set_told(
                 supi,
@@ -1410,18 +1434,22 @@ async fn refresh_leg(supi: &str, held_leg: UdrLeg) -> Refreshed {
             }
             set_leg(supi, Some(l));
             if let Err(e) = persist_locked(&held, &[Rec::Leg(supi)]).await {
-                log::error!("[{supi}] refreshed UDR leg not written: {e}");
+                log::error!(
+                    "[{ue}] refreshed UDR leg not written: {e}",
+                    ue = log_ue(supi)
+                );
             }
             Refreshed::Kept
         }
         Ok(resp) if resp.status == 404 => {
             log::warn!(
-                "[{supi}] UDR data subscription {} is gone at the UDR: made again",
-                held_leg.subscription_path
+                "[{ue}] UDR data subscription {} is gone at the UDR: made again",
+                held_leg.subscription_path,
+                ue = log_ue(supi)
             );
             set_leg(supi, None);
             if let Err(e) = persist_locked(&held, &[Rec::Leg(supi)]).await {
-                log::error!("[{supi}] UDR leg removal not written: {e}");
+                log::error!("[{ue}] UDR leg removal not written: {e}", ue = log_ue(supi));
             }
             drop(held);
             spawn_reconcile(supi);
@@ -1429,13 +1457,17 @@ async fn refresh_leg(supi: &str, held_leg: UdrLeg) -> Refreshed {
         }
         Ok(resp) => {
             log::warn!(
-                "[{supi}] UDR leg refresh answered {}; tried again",
-                resp.status
+                "[{ue}] UDR leg refresh answered {}; tried again",
+                resp.status,
+                ue = log_ue(supi)
             );
             Refreshed::Failed
         }
         Err(e) => {
-            log::warn!("[{supi}] UDR leg refresh: {e}; tried again");
+            log::warn!(
+                "[{ue}] UDR leg refresh: {e}; tried again",
+                ue = log_ue(supi)
+            );
             Refreshed::Failed
         }
     }
@@ -1851,7 +1883,10 @@ async fn deliver(supi: &str, sub: &UdmSdmSubscription, changes: &BySet<Vec<Value
     match tell(supi, sub, items).await {
         Answer::Taken | Answer::Gone => Delivery::Done,
         Answer::Refused(status) => {
-            log::warn!("[{supi}] the data change was refused ({status}); not resent");
+            log::warn!(
+                "[{ue}] the data change was refused ({status}); not resent",
+                ue = log_ue(supi)
+            );
             Delivery::Done
         }
         Answer::None => Delivery::Retry,
@@ -1889,13 +1924,18 @@ async fn tell(supi: &str, sub: &UdmSdmSubscription, items: Vec<Value>) -> Answer
     .await;
     match sent {
         Ok(Ok(resp)) if (200..300).contains(&resp.status) => {
-            log::info!("[{supi}] data change notified to {target}: {}", resp.status);
+            log::info!(
+                "[{ue}] data change notified to {target}: {}",
+                resp.status,
+                ue = log_ue(supi)
+            );
             Answer::Taken
         }
         Ok(Ok(resp)) if resp.status == 404 => {
             log::info!(
-                "[{supi}] {target} answered 404: SDM subscription {} is gone, removed",
-                sub.id
+                "[{ue}] {target} answered 404: SDM subscription {} is gone, removed",
+                sub.id,
+                ue = log_ue(supi)
             );
             {
                 let held = STATE_LOCK.lock().await;
@@ -1904,7 +1944,10 @@ async fn tell(supi: &str, sub: &UdmSdmSubscription, items: Vec<Value>) -> Answer
                     context.sdm_subscription_remove(&sub.id);
                 }
                 if let Err(e) = persist_locked(&held, &[Rec::Sub(&sub.id)]).await {
-                    log::error!("[{supi}] SDM subscription removal not written: {e}");
+                    log::error!(
+                        "[{ue}] SDM subscription removal not written: {e}",
+                        ue = log_ue(supi)
+                    );
                 }
             }
             spawn_reconcile(supi);
@@ -1912,18 +1955,25 @@ async fn tell(supi: &str, sub: &UdmSdmSubscription, items: Vec<Value>) -> Answer
         }
         Ok(Ok(resp)) if matches!(resp.status, 408 | 429) || resp.status >= 500 => {
             log::warn!(
-                "[{supi}] {target} answered {} to the data change; resent",
-                resp.status
+                "[{ue}] {target} answered {} to the data change; resent",
+                resp.status,
+                ue = log_ue(supi)
             );
             Answer::None
         }
         Ok(Ok(resp)) => Answer::Refused(resp.status),
         Ok(Err(e)) => {
-            log::warn!("[{supi}] data change not delivered: {e}; resent");
+            log::warn!(
+                "[{ue}] data change not delivered: {e}; resent",
+                ue = log_ue(supi)
+            );
             Answer::None
         }
         Err(_) => {
-            log::warn!("[{supi}] data change to {target} timed out; resent");
+            log::warn!(
+                "[{ue}] data change to {target} timed out; resent",
+                ue = log_ue(supi)
+            );
             Answer::None
         }
     }
@@ -1986,8 +2036,9 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
         Ok(started) => started,
         Err(()) => {
             log::warn!(
-                "[{supi}] {MAX_QUEUED_PER_SUPI} data changes already wait for delivery: \
-                 503, the UDR resends this one"
+                "[{ue}] {MAX_QUEUED_PER_SUPI} data changes already wait for delivery: \
+                 503, the UDR resends this one",
+                ue = log_ue(supi)
             );
             return unavailable("too many data changes waiting for delivery");
         }
@@ -2010,7 +2061,10 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
     set_told(supi, Some(t));
     if let Err(e) = persist_locked(&held, &[Rec::Queue(supi), Rec::Told(supi)]).await {
         // Nothing kept: the UDR keeps its baseline and resends.
-        log::error!("[{supi}] data change not written to the state file: {e}; 503");
+        log::error!(
+            "[{ue}] data change not written to the state file: {e}; 503",
+            ue = log_ue(supi)
+        );
         restore_queue(supi, saved_queue);
         set_told(supi, saved_told);
         return unavailable("the change could not be stored");
@@ -2143,7 +2197,10 @@ async fn drain(supi: &str, generation: u64) {
                     // its consumer, so the change is resent to it. Before, it
                     // counted as answered, and the change could be dropped.
                     Err(e) => {
-                        log::warn!("[{supi}] data delivery task ended without an answer: {e}");
+                        log::warn!(
+                            "[{ue}] data delivery task ended without an answer: {e}",
+                            ue = log_ue(supi)
+                        );
                         again.extend(task_sub.get(&e.id()).cloned());
                     }
                 }
@@ -2155,11 +2212,12 @@ async fn drain(supi: &str, generation: u64) {
             && started.elapsed() >= retry_window();
         if give_up {
             log::error!(
-                "[{supi}] data change not delivered to {} SDM subscription(s) in {} s \
+                "[{ue}] data change not delivered to {} SDM subscription(s) in {} s \
                  ({} tries): given up",
                 again.len(),
                 retry_window().as_secs(),
-                attempt + 1
+                attempt + 1,
+                ue = log_ue(supi)
             );
         }
         let held = STATE_LOCK.lock().await;
@@ -2178,7 +2236,10 @@ async fn drain(supi: &str, generation: u64) {
             }
         }
         if let Err(e) = persist_locked(&held, &[Rec::Queue(supi)]).await {
-            log::error!("[{supi}] data delivery progress not written: {e}");
+            log::error!(
+                "[{ue}] data delivery progress not written: {e}",
+                ue = log_ue(supi)
+            );
         }
         drop(held);
         if again.is_empty() || give_up {

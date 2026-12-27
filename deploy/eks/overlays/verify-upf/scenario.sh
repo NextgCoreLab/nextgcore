@@ -20,6 +20,11 @@
 #                            and the UE's own one on N6.
 #   rule-ies          #2756  A rule with an IE that the UPF does not apply is refused by name,
 #                            and changes nothing.
+#   malformed-messages #2753 A PFCP message of version 2, a cut one, one with a cut IE and a PDR
+#                     #2754  without a PDI: the SMF is told what is wrong, and gets no session. A
+#                     #2755  G-PDU with an unknown extension header that the UPF must know: the
+#                     #2764  gNB is told which it knows. That one and two with an extension header
+#                            that does not fit are counted and not forwarded.
 #   pdr-order         #3267  Uplink PDRs added to a session and removed: the one with the highest
 #                            precedence takes the packet, not the last one added. When the last
 #                            one is gone, the TEID is unknown.
@@ -70,7 +75,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies pdr-order zero-quota n4mb"
+CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
 CASES+=" smf-tunnel"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 NAMED="throughput" # not in `all`
@@ -159,6 +164,10 @@ case_path-switch() { as_told path-switch "ping=yes old=GGGE new=GGG third=GGG ma
 case_dscp() { as_told dscp "ping=yes n3=8 updated=10 n6=10 n9=18 teids=101,101"; }
 # 73: Rule creation/modification Failure. The Failed Rule IDs are PDR 2 and FAR 2.
 case_rule-ies() { as_told rule-ies "create=73 rule=000002 sessions=0 ping=yes update=73 far=0100000002 after=yes"; }
+# PFCP answers are TYPE:CAUSE:OFFENDING-IE. 8d0185: the list has the PDU Session Container alone.
+case_malformed-messages() {
+  as_told malformed-messages "ping=yes version=11:none:none header=51:68:none ie=51:68:7 rule=51:66:2 sessions=0 told=8d0185 unknown=1 malformed=2 passed=0 after=yes"
+}
 # The added PDRs drop until the last-but-one step, so `no` means that one of them took the packet.
 case_pdr-order() { as_told pdr-order "ping=yes behind=yes before=no removed=yes rest=no forwards=yes none=no unknown=1"; }
 # TIMQU is the second bit of the second octet.
