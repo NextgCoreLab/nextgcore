@@ -180,7 +180,7 @@ async fn an_eas_gets_the_location_that_the_amf_reports_3044() {
         assert_eq!(made.0, 201, "{}", made.1);
     }
     let wanted = json!({
-        "requestorId": "eec-1",
+        "requestorId": {"eecId": "eec-1"},
         "ueId": UE,
         "easDiscoveryFilter": {"easChars": [{"easId": ROAD}]},
     });

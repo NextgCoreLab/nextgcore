@@ -224,7 +224,8 @@ impl EecTokens {
 }
 
 /// The claim that does not fit the EEC and the UEs that a request body names. A body that
-/// is not a JSON object names none; the handler refuses it.
+/// is not a JSON object names none; the handler refuses it. The `requestorId` of a discovery
+/// is an object, in which `easId` and `eesId` are not for an EEC.
 fn other_than(body: &str, client_id: &str, sub: &str) -> Option<&'static str> {
     let body: serde_json::Value = serde_json::from_str(body).ok()?;
     let is = |value: &serde_json::Value, wanted: &str| value.is_null() || value == wanted;
@@ -233,7 +234,15 @@ fn other_than(body: &str, client_id: &str, sub: &str) -> Option<&'static str> {
         Some(serde_json::Value::Array(ues)) => ues.iter().all(|value| is(value, sub)),
         value => value.is_none_or(|value| is(value, sub)),
     };
-    if !["eecId", "requestorId"].into_iter().all(eec) {
+    let requestor = match body.get("requestorId") {
+        Some(serde_json::Value::Object(one)) => {
+            one.get("eecId").is_none_or(|value| value == client_id)
+                && !one.contains_key("easId")
+                && !one.contains_key("eesId")
+        }
+        _ => eec("requestorId"),
+    };
+    if !requestor || !eec("eecId") {
         return Some("client_id");
     }
     (!["ueId", "ueIds", "appGrpUeIds"].into_iter().all(ue)).then_some("sub")
