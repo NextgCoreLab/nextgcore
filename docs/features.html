@@ -61,7 +61,7 @@
 <div class="fm-wrap"><table class="fm-table">
 <tr><th>Service / Area</th><th>Key Procedures</th><th>Spec</th><th>Status</th></tr>
 <tr><td>Nsmf_PDUSession sm-contexts (N11)</td><td>SM context create/update/release/retrieve; N1/N2 multipart, PCF policy, PFCP orchestration</td><td>TS 29.502</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
-<tr><td>Nsmf_PDUSession pdu-sessions (H-SMF, home-routed roaming)</td><td>create/modify/release answer 501: there is no V-SMF/H-SMF split in this tree</td><td>TS 29.502</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Nsmf_PDUSession pdu-sessions (H-SMF, home-routed roaming)</td><td>create/modify/release answer 501: there is no V-SMF/H-SMF split in this tree; an SM context create with <code>hSmfUri</code> or <code>smfUri</code> is refused 403 <code>NOT_SUPPORTED_WITH_ISMF</code></td><td>TS 29.502</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>Nsmf_EventExposure</td><td>Subscribe/unsubscribe and event notifications to the subscriber's notifUri</td><td>TS 29.508 (nsmf-event-exposure)</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>SBI callbacks (nsmf-callback)</td><td>PCF SM-policy update/terminate notify, N1N2 transfer failure, AMF status change</td><td>TS 29.512 / TS 29.518</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>N4 PFCP toward UPF</td><td>Association setup/release, heartbeat, session est/mod/del, session report (usage reports); UDP 8805 server</td><td>TS 29.244</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
