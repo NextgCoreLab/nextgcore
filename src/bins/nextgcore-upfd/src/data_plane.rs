@@ -2916,6 +2916,17 @@ impl DataPlaneSession {
         }
     }
 
+    /// The FARs of BAR `bar_id` that buffer.
+    fn buffering_fars(&self, bar_id: u8) -> Vec<u32> {
+        let fars: Vec<u32> = {
+            let fars = self.fars.read().unwrap();
+            let of_bar = fars.values().filter(|f| f.bar_id == Some(bar_id));
+            of_bar.map(|f| f.far_id).collect()
+        };
+        let buffers = |far_id: &u32| matches!(self.apply_far(*far_id), FarDecision::Buffer { .. });
+        fars.into_iter().filter(buffers).collect()
+    }
+
     /// DL buffer capacity: BAR Suggested Buffering Packets Count if the FAR
     /// references a provisioned BAR, otherwise the default bound.
     pub fn dl_buffer_capacity(&self, bar_id: Option<u8>) -> usize {
@@ -6308,6 +6319,74 @@ impl DataPlane {
         }
     }
 
+    /// Apply an Update BAR to `session` (TS 29.244 §7.5.4.11 and §7.5.9.2). What it does not
+    /// carry keeps its value (#2743).
+    pub fn update_bar(&self, session: &DataPlaneSession, b: &crate::n4_build::ParsedUpdateBar) {
+        use crate::{dl_buffer::Extension, n4_build::BufferingDuration};
+        {
+            let mut bars = session.bars.write().unwrap();
+            let bar = bars.entry(b.bar_id).or_insert(DataPlaneBar {
+                bar_id: b.bar_id,
+                suggested_buffering_packets_count: None,
+                ddn_delay: None,
+            });
+            if let Some(count) = b.suggested_buffering_packets_count {
+                bar.suggested_buffering_packets_count = count;
+            }
+            if let Some(delay) = b.ddn_delay {
+                bar.ddn_delay = delay;
+            }
+        }
+        // #3241
+        let seid = session.upf_seid;
+        let held = self.dl_buffers.extension(seid);
+        let held = held.filter(|e| e.bar_id == b.bar_id);
+        let now = std::time::Instant::now();
+        let until = match b.buffering_duration {
+            Some(BufferingDuration::Stopped) => return self.dl_buffers.end_extension(seid, now),
+            Some(BufferingDuration::For(duration)) => Some(now + duration),
+            Some(BufferingDuration::Infinite) => None,
+            // The count alone is for the time that runs.
+            None => match held {
+                Some(held) if b.extended_count.is_some() => held.until,
+                _ => return,
+            },
+        };
+        let extension = Extension {
+            bar_id: b.bar_id,
+            until,
+            count: b.extended_count.or(held.and_then(|e| e.count)),
+        };
+        let fars = session.buffering_fars(b.bar_id);
+        self.dl_buffers.extend(seid, extension, fars);
+        // The session was deleted meanwhile.
+        if self.sessions.find_by_seid(seid).is_none() {
+            self.dl_buffers.end_extension(seid, now);
+        }
+        log::debug!("Extended buffering for SEID={seid:#x}: {extension:?}");
+    }
+
+    /// Remove BAR `bar_id` of `session`, and with it an extended buffering by it (#3241). A
+    /// FAR that still names it buffers as one without a BAR.
+    pub fn remove_bar(&self, session: &DataPlaneSession, bar_id: u8) {
+        session.bars.write().unwrap().remove(&bar_id);
+        let seid = session.upf_seid;
+        let extension = self.dl_buffers.extension(seid);
+        if extension.is_some_and(|e| e.bar_id == bar_id) {
+            self.dl_buffers
+                .end_extension(seid, std::time::Instant::now());
+        }
+    }
+
+    /// The FARs of `session` changed: the extended buffering of one that does not buffer any
+    /// more ends (TS 29.244 §5.2.4.2).
+    pub fn update_extension(&self, session: &DataPlaneSession) {
+        if let Some(extension) = self.dl_buffers.extension(session.upf_seid) {
+            let fars = session.buffering_fars(extension.bar_id);
+            self.dl_buffers.extended_fars(session.upf_seid, fars);
+        }
+    }
+
     /// Drop the downlink packets buffered for longer than the limit (#2751).
     pub fn expire_buffered_dl(&self, now: std::time::Instant) {
         for _ in 0..self.dl_buffers.expire(now) {
@@ -6650,6 +6729,8 @@ impl DataPlane {
         let removed = self.sessions.remove_session_by_seid(upf_seid);
         // After the session is gone: `buffer_downlink` looks for it after its push.
         self.dl_buffers.clear(upf_seid);
+        self.dl_buffers
+            .end_extension(upf_seid, std::time::Instant::now());
         if removed {
             log::info!("Removed data plane session: SEID={upf_seid:#x}");
         } else {
@@ -11477,6 +11558,7 @@ mod tests {
                     updated_fars,
                     updated_qers: Vec::new(),
                     updated_urrs: Vec::new(),
+                    removed_bar_ids: Vec::new(),
                     updated_bars: Vec::new(),
                     drop_buffered: false,
                     refiltered_pdrs: Vec::new(),

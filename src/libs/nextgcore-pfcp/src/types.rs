@@ -1677,6 +1677,7 @@ pub struct UpFunctionFeatures {
     pub mbsn4: bool,    // Support of MBS N4
     pub psuprm: bool,   // Support of Per Slice UP Resource Management
     pub eppi: bool,     // Support of Enhanced PDI for Paging Policy Indication
+    pub dbdm: bool,     // DL Buffering Duration in a Session Modification Request (octet 12 bit 2)
     pub qmdrm: bool,    // Support of QoS monitoring for data rate (octet 13 bit 3)
     pub un6dm: bool,    // Support of N6 Delay Measurement (octet 14 bit 2)
 }
@@ -1712,7 +1713,7 @@ impl UpFunctionFeatures {
     /// Octet 9:  RDS DDDS ETHAR CIOT MT-EDT GPQM QFQM ATSSS-LL
     /// Octet 10: DNSTS IPREP RESPS UPBER L2TP NSPOC QUASF RTTWP
     /// Octet 11: spare(4) EPPI PSUPRM MBSN4 DRQOS
-    /// Octet 12: spare
+    /// Octet 12: spare(6) DBDM spare(1)
     /// Octet 13: spare(5) QMDRM spare(2)      (only when QMDRM or UN6DM is set)
     /// Octet 14: spare(6) UN6DM spare(1)      (only when QMDRM or UN6DM is set)
     pub fn encode(&self, buf: &mut BytesMut) {
@@ -1768,7 +1769,8 @@ impl UpFunctionFeatures {
             | ((self.psuprm as u8) << 2)
             | ((self.mbsn4 as u8) << 1)
             | (self.drqos as u8);
-        buf.put_slice(&[b0, b1, b2, b3, b4, b5, b6, 0]);
+        let b7 = (self.dbdm as u8) << 1;
+        buf.put_slice(&[b0, b1, b2, b3, b4, b5, b6, b7]);
         if self.encoded_len() == Self::EXTENDED_LEN {
             let b8 = (self.qmdrm as u8) << 2;
             let b9 = (self.un6dm as u8) << 1;
@@ -1791,8 +1793,7 @@ impl UpFunctionFeatures {
                 0
             }
         };
-        let [b0, b1, b2, b3, b4, b5, b6] = std::array::from_fn(|_| next());
-        let _b7 = next(); // octet 12: no modelled bit
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = std::array::from_fn(|_| next());
         let b8 = next();
         let b9 = next();
 
@@ -1849,6 +1850,7 @@ impl UpFunctionFeatures {
             mbsn4: (b6 >> 1) & 0x01 != 0,
             psuprm: (b6 >> 2) & 0x01 != 0,
             eppi: (b6 >> 3) & 0x01 != 0,
+            dbdm: (b7 >> 1) & 0x01 != 0,
             qmdrm: (b8 >> 2) & 0x01 != 0,
             un6dm: (b9 >> 1) & 0x01 != 0,
         })
@@ -5101,6 +5103,7 @@ mod tests {
             mbsn4: true,
             psuprm: true,
             eppi: true,
+            dbdm: true,
             // The octet-13/14 bits grow the IE; this test pins the 8-octet form.
             qmdrm: false,
             un6dm: false,
@@ -5111,7 +5114,7 @@ mod tests {
         assert_eq!(encoded.len(), UpFunctionFeatures::ENCODED_LEN);
         assert_eq!(
             encoded.as_ref(),
-            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x00]
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x02]
         );
         let mut bytes = encoded;
         assert_eq!(UpFunctionFeatures::decode(&mut bytes).unwrap(), features);
@@ -5171,7 +5174,7 @@ mod tests {
         // + QMDRM (13/3) and UN6DM (14/2).
         let ten = [0x10, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x04, 0x02];
         // Every bit of octets 11-16 set: the named ones decode, the rest
-        // (RATP..MPQUIC-UDP, octet 12, the rest of 13-14, 15-16) are ignored.
+        // (RATP..MPQUIC-UDP, the rest of octet 12, the rest of 13-14, 15-16) are ignored.
         let sixteen = [
             0x10, 0x01, 0x00, 0x00, 0x02, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         ];
@@ -5192,6 +5195,7 @@ mod tests {
                 mbsn4: true,
                 psuprm: true,
                 eppi: true,
+                dbdm: true,
                 qmdrm: true,
                 un6dm: true,
                 ..Default::default()
