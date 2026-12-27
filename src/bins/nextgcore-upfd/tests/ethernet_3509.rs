@@ -1155,6 +1155,13 @@ async fn the_upf_answers_neighbour_solicitations_3554() {
         Ok(vec![1, 2])
     );
     assert_eq!(net.counts("arp_answers"), 0);
+    // A FAR for ARP requests alone leaves a solicitation for a known device.
+    let rules = net.proxied(3, true, true);
+    let arp = net.session(3, &rules).await;
+    let c = ([2, 0, 0, 0, 0, 0x33], 3);
+    let heard = net.up(arp, &solicits(c, 9), 3).await;
+    assert_eq!(heard, Ok(vec![0, 1, 2]));
+    assert_eq!(net.counts("nd_answers"), 3);
     // An application that the UPF does not know.
     let unknown = pdr(5, &one.uplink(&[tlv(24, b"video")]));
     let refused = net.modifies(one, &[unknown]).await;
