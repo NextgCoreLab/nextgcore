@@ -278,13 +278,17 @@ async fn serve<F: Future<Output = SbiResponse> + Send + 'static>(
     handler: impl Fn(SbiRequest) -> F + Send + Sync + Clone + 'static,
 ) -> (SbiServer, u16) {
     use_dev_profile();
-    let port = free_port();
-    let server = SbiServer::new(SbiServerConfig::new(SocketAddr::from((
-        [127, 0, 0, 1],
-        port,
-    ))));
-    server.start(handler).await.unwrap();
-    (server, port)
+    // A connection of another test can take the port before it is bound here.
+    for _ in 0..20 {
+        let port = free_port();
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let server = SbiServer::new(SbiServerConfig::new(address));
+        match server.start(handler.clone()).await {
+            Ok(()) => return (server, port),
+            Err(why) => eprintln!("port {port}: {why}"),
+        }
+    }
+    panic!("no port");
 }
 
 /// Path, User-Agent and body of a request.
