@@ -66,6 +66,19 @@ fn issued_ports() -> &'static Mutex<HashSet<u16>> {
     ISSUED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// Whether a listener on `::1` has `port`. A client tries that address first when it dials
+/// `localhost`, and so would reach another program instead of the test's server on
+/// `127.0.0.1` (#3728).
+fn taken_on_ipv6(port: u16) -> bool {
+    let at = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+    std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_secs(1)).is_ok()
+}
+
+/// Record that `port` is handed out: false if it was before, or cannot be used.
+fn issue(port: u16) -> bool {
+    !taken_on_ipv6(port) && issued_ports().lock().expect("issued lock").insert(port)
+}
+
 /// Reserve a loopback port for a test server, never handing the same port to
 /// two callers in this process.
 ///
@@ -103,14 +116,11 @@ fn issued_ports() -> &'static Mutex<HashSet<u16>> {
 /// If 256 consecutive probes all return already-issued ports, which would mean
 /// the ephemeral range is effectively exhausted.
 pub fn free_port() -> u16 {
-    let issued = issued_ports();
-
     for _ in 0..256 {
         let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
         let port = probe.local_addr().expect("probe addr").port();
         drop(probe);
-        // insert() returns false when the port was already handed out.
-        if issued.lock().expect("issued lock").insert(port) {
+        if issue(port) {
             return port;
         }
     }
@@ -214,7 +224,7 @@ fn issue_unique<S>(what: &str, mut bind: impl FnMut() -> (S, u16)) -> (S, u16) {
     let mut rejected = Vec::new();
     for _ in 0..256 {
         let (socket, port) = bind();
-        if issued_ports().lock().expect("issued lock").insert(port) {
+        if issue(port) {
             return (socket, port);
         }
         rejected.push(socket);
@@ -652,6 +662,28 @@ mod tests {
             assert!(seen.insert(d.port()), "port {} issued twice", d.port());
             held.push(d);
         }
+    }
+
+    /// A client that dials `localhost` reaches the test's server, and not another program that
+    /// has the same port on `::1`.
+    #[test]
+    fn a_port_that_is_taken_on_ipv6_is_not_returned_3728() {
+        let first = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let taken = first.local_addr().expect("addr").port();
+        let Ok(_other_program) = TcpListener::bind(("::1", taken)) else {
+            eprintln!("skipped: no IPv6 loopback, or the port is taken there");
+            return;
+        };
+        assert!(!issue(taken));
+        let mut first = Some(first);
+        let (_listener, port) = issue_unique("a test listener", || {
+            let listener = first
+                .take()
+                .unwrap_or_else(|| TcpListener::bind("127.0.0.1:0").expect("bind"));
+            let port = listener.local_addr().expect("addr").port();
+            (listener, port)
+        });
+        assert_ne!(port, taken);
     }
 
     /// The core guarantee: no port is ever issued twice in one process.
