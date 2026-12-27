@@ -223,6 +223,10 @@ pub struct NefMonitoringSubscription {
     /// #3600: the consent of the user to the retrieval of the location.
     #[serde(default)]
     pub consent: crate::consent::Consent,
+    /// #3628: when the producer took the southbound leg or its refresh last, in UNIX seconds.
+    /// `None` for a record from before that.
+    #[serde(default)]
+    pub synchronized_at: Option<i64>,
 }
 
 /// #3019: what a [`NefMonitoringSubscription`] is in a [`NnefSubscription`]: one event at
@@ -376,6 +380,7 @@ impl NefMonitoringSubscription {
             establishing: false,
             nnef: None,
             consent: Default::default(),
+            synchronized_at: None,
         }
     }
 
@@ -1354,6 +1359,7 @@ impl NefContext {
                 Some(sub) if sub.consent != crate::consent::Consent::Revoked => {
                     sub.southbound = Some(southbound);
                     sub.southbound_expiry = expiry;
+                    sub.synchronized_at = i64::try_from(now_unix_secs()).ok();
                     sub.pending = None;
                     sub.establishing = false;
                     true
@@ -1399,6 +1405,7 @@ impl NefContext {
             match subs.get_mut(id) {
                 Some(sub) if sub.southbound.as_ref() == Some(southbound) => {
                     sub.southbound_expiry = Some(expiry);
+                    sub.synchronized_at = i64::try_from(now_unix_secs()).ok();
                     true
                 }
                 _ => false,
@@ -1408,6 +1415,36 @@ impl NefContext {
             self.persist();
         }
         refreshed
+    }
+
+    /// #3628: put `new` in the place of `id`'s southbound leg `old`. `false` when the
+    /// subscription has another leg or none, or is gone.
+    pub fn subscription_replace_leg(
+        &self,
+        id: &str,
+        old: &SouthboundRef,
+        new: SouthboundRef,
+        expiry: u64,
+    ) -> bool {
+        let is_there = {
+            let Ok(mut subs) = self.subscriptions.write() else {
+                return false;
+            };
+            let sub = subs.get_mut(id);
+            match sub.filter(|sub| sub.southbound.as_ref() == Some(old)) {
+                Some(sub) => {
+                    sub.southbound = Some(new);
+                    sub.southbound_expiry = Some(expiry);
+                    sub.synchronized_at = i64::try_from(now_unix_secs()).ok();
+                    true
+                }
+                None => false,
+            }
+        };
+        if is_there {
+            self.persist();
+        }
+        is_there
     }
 
     /// Number of stored monitoring subscriptions (NRF `/load` gauge source).
