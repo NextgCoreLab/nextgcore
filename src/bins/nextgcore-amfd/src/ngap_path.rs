@@ -4454,13 +4454,13 @@ impl NgapServer {
             }
             Some(15) => {
                 // InitialUEMessage (procedure code 15)
-                self.handle_initial_ue_message(association_id, data).await?;
+                // Boxed: a NAS message can lead to a whole procedure (#3451).
+                Box::pin(self.handle_initial_ue_message(association_id, data)).await?;
             }
             Some(46) => {
                 // UplinkNASTransport (procedure code 46)
                 log::info!("Dispatching to handle_uplink_nas_transport");
-                self.handle_uplink_nas_transport(association_id, data)
-                    .await?;
+                Box::pin(self.handle_uplink_nas_transport(association_id, data)).await?;
             }
             Some(14) => {
                 // InitialContextSetup (procedure code 14)
