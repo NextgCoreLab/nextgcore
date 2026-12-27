@@ -5,6 +5,7 @@
 //! (`ngap_path/peer_handover.rs`), which takes [`Asked`] from the queue and answers on the
 //! channel in it.
 
+use nextgcore_sbi::callback::CallbackUri;
 use tokio::sync::oneshot;
 
 use super::*;
@@ -503,8 +504,8 @@ pub(crate) async fn notify_completed(
     to_release: &[u8],
 ) -> crate::sbi_path::SbiResult<()> {
     use crate::sbi_path::SbiError;
-    let (host, port, path) =
-        parse_http_uri(uri).ok_or_else(|| SbiError::RequestFailed("invalid n2NotifyUri".into()))?;
+    let to = CallbackUri::new(uri)
+        .map_err(|why| SbiError::RequestFailed(format!("invalid n2NotifyUri: {why}")))?;
     let mut body = json!({
         "n2NotifySubscriptionId": ue_context_id,
         "notifyReason": "HANDOVER_COMPLETED",
@@ -512,12 +513,9 @@ pub(crate) async fn notify_completed(
     if !to_release.is_empty() {
         body["toReleaseSessionList"] = json!(to_release);
     }
-    let client = crate::attach_oauth2(
-        notify_client(&host, port),
-        nextgcore_sbi::types::NfType::Amf,
-    );
+    let client = crate::attach_oauth2(notify_client(&to), nextgcore_sbi::types::NfType::Amf);
     let callback = nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_N2_INFO;
-    let answer = client.notify_json(callback, &path, &body).await;
+    let answer = client.notify_json(callback, to.path(), &body).await;
     let answer = answer.map_err(|e| SbiError::RequestFailed(format!("N2InfoNotify: {e}")))?;
     if answer.is_success() {
         return Ok(());

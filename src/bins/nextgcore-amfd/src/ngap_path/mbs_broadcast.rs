@@ -383,6 +383,7 @@ mod tests {
     /// The ContextCreate the MB-SMF sends (`ContextCreateReqData`), with the
     /// Setup Request Transfer as a binary part.
     fn create_request(svc: &str, notify_uri: &str, extra: Value) -> SbiRequest {
+        nextgcore_sbi::test_support::use_dev_profile();
         let mut body = json!({
             "mbsSessionId": { "tmgi": { "mbsServiceId": svc,
                                          "plmnId": { "mcc": MCC, "mnc": MNC } } },

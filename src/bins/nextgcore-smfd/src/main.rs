@@ -91,6 +91,7 @@ mod qos_flow; // #2665: the QoS flows of a session besides the default one
 mod qos_mon; // #1390: QOS_MON through per QoS flow QoS monitoring (N4 SRR, N2 id 181)
 mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can again
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
+mod remote_anchor; // #2738: a create for a session whose anchor is another SMF
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
 mod revalidation; // #2727: the time by which the PCF wants to be asked again
 mod sdm_renewal; // #2733: the UDM subscriptions are renewed before they expire
@@ -5573,6 +5574,10 @@ async fn handle_sm_context_create_inner(request: &SbiRequest) -> SbiResponse {
             )
         }
     };
+
+    if let Some(refusal) = remote_anchor::refuse(request, &req_body) {
+        return refusal;
+    }
 
     // ---- #475: EPS→5GS handover preparation using N26 (TS 29.502 §5.2.2.2.3) ----
     // Before the mandatory-IE validation, because that validation is for an ESTABLISHMENT:
@@ -13933,18 +13938,6 @@ fn build_sm_context_status_notification(
     serde_json::json!({ "statusInfo": status_info })
 }
 
-/// Extract the path (and query) portion of an absolute or relative URI.
-fn uri_path(uri: &str) -> String {
-    let stripped = uri
-        .strip_prefix("https://")
-        .or_else(|| uri.strip_prefix("http://"))
-        .unwrap_or(uri);
-    match stripped.find('/') {
-        Some(idx) => stripped[idx..].to_string(),
-        None => "/".to_string(),
-    }
-}
-
 /// POST an SmContextStatusNotification to the AMF-supplied `smContextStatusUri`
 /// (TS 29.502 §5.2.2.8) on SMF-initiated release / abnormal termination. A
 /// missing URI is a no-op (notifications disabled). Best-effort: transport
@@ -13959,17 +13952,19 @@ async fn send_sm_context_status_notification(
         log::debug!("No smContextStatusUri — skipping SmContextStatusNotification");
         return;
     };
-    let Some((host, port)) = policy::split_host_port(status_uri) else {
-        log::warn!(
-            "smContextStatusUri '{status_uri}' is not a valid URI — skipping notification",
-            status_uri = nextgcore_sbi::log_redact::redact_callback_uri(status_uri)
-        );
-        return;
+    let to = match nextgcore_sbi::callback::CallbackUri::new(status_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!(
+                "smContextStatusUri '{status_uri}' is not usable ({why}) — skipping notification",
+                status_uri = nextgcore_sbi::log_redact::redact_callback_uri(status_uri)
+            );
+            return;
+        }
     };
-    let path = uri_path(status_uri);
     let body = build_sm_context_status_notification(resource_status, cause);
     let client = nextgcore_sbi::client::SbiClient::new(
-        nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+        to.client_config()
             .with_connect_timeout(std::time::Duration::from_secs(2))
             .with_request_timeout(std::time::Duration::from_secs(3)),
     );
@@ -13977,7 +13972,7 @@ async fn send_sm_context_status_notification(
     match client
         .notify_json(
             nextgcore_sbi::callback::Callback::NSMF_SM_CONTEXT_STATUS,
-            &path,
+            to.path(),
             &body,
         )
         .await
@@ -16722,6 +16717,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 #[cfg(test)]
 mod tests {
     mod always_on;
+    mod callback_uri;
     mod charged_sessions;
     mod easdf_context;
     mod emergency_without_supi;
@@ -16743,6 +16739,7 @@ mod tests {
     mod policy_triggers;
     mod qos_flows;
     mod qos_notification;
+    mod remote_anchor;
     mod restored;
     mod serving_smf_change;
     mod session_modification;
@@ -22406,18 +22403,6 @@ mod tests {
     async fn sm_context_status_notification_absent_uri_is_noop() {
         // Must return without panicking / without attempting a request.
         send_sm_context_status_notification(None, "RELEASED", None).await;
-    }
-
-    /// The path portion is extracted from an absolute AMF callback URI.
-    #[test]
-    fn uri_path_extraction() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
-        assert_eq!(
-            uri_path("http://amf.example:7777/namf-comm/v1/ue-contexts/imsi-1/sm-context-status/7"),
-            "/namf-comm/v1/ue-contexts/imsi-1/sm-context-status/7"
-        );
-        assert_eq!(uri_path("/already/a/path"), "/already/a/path");
-        assert_eq!(uri_path("https://amf:443"), "/");
     }
 
     // ==================================================================
@@ -33258,6 +33243,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn event_subscriptions_are_a_real_resource_with_get_put_and_a_404() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = event_exposure::lock_store();
         event_exposure::clear_for_test();
 
@@ -33394,6 +33380,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn an_event_subscription_is_managed_only_by_its_creator_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = event_exposure::lock_store();
         event_exposure::clear_for_test();
         let resp = smf_sbi_request_handler(events_request(
@@ -44359,6 +44346,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_activated_after_the_subscription_is_provisioned_1390() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _q = qos_mon::TEST_LOCK.lock().await;
         let _seeded = crate::context::SeededState::track();
@@ -45487,6 +45475,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pdu_resource_setup_response_provisions_a_waiting_subscription_1390() {
+        nextgcore_sbi::test_support::use_dev_profile();
         use base64::Engine as _;
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _q = qos_mon::TEST_LOCK.lock().await;

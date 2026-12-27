@@ -747,6 +747,12 @@ new AMF itself, whose verified identity must be that `servingNfId`. A context cr
 with no verified identity (the `dev` profile), or restored from a snapshot written
 before #1860, is not bound.
 
+**Sessions with another anchor (#2738).** This SMF is not a V-SMF or an I-SMF. A create
+with `hSmfUri` (home-routed roaming) or `smfUri` (a session with an I-SMF) is refused `403
+NOT_SUPPORTED_WITH_ISMF`, with 5GSM cause #32 for the UE. This also holds for a move from
+EPS, which has no message for the UE. Nothing is set up, and a session that the UE has
+stays. The AMF of this core sends neither attribute.
+
 A create that fails after registration **rolls the registration back**. An abandoned
 registration would be an SM context the AMF never learned about and will never
 release.

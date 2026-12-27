@@ -837,11 +837,21 @@ impl SbiContext {
         self.client_from(&self.clients, host, port).await
     }
 
-    /// [`SbiContext::get_client`] for an address a peer supplied, such as the
-    /// `notifyUri` of a subscription (#2921). Its clients are cached apart, so the
-    /// addresses consumers choose never cost a producer its connection.
+    /// [`SbiContext::get_client`] for an address a peer supplied (#2921), such as the AMF
+    /// that a registration names. Its clients are cached apart, so the addresses consumers
+    /// choose never cost a producer its connection. A callback URI goes to
+    /// [`SbiContext::callback_client`].
     pub async fn get_callback_client(&self, host: &str, port: u16) -> Arc<SbiClient> {
         self.client_from(&self.callback_clients, host, port).await
+    }
+
+    /// The client for the callback URI of a consumer (#3265), such as the `notifyUri` of a
+    /// subscription. The scheme of the URI decides on TLS. Cached with those of
+    /// [`SbiContext::get_callback_client`].
+    pub fn callback_client(&self, uri: &crate::callback::CallbackUri) -> Arc<SbiClient> {
+        let client = Arc::new(SbiClient::new(uri.client_config()));
+        // One that is there already is kept.
+        lock(&self.callback_clients).insert(uri.origin(), client)
     }
 
     async fn client_from(
@@ -1147,6 +1157,27 @@ mod tests {
             &ctx.get_client("127.0.0.1", 10_000).await
         ));
         assert!(Arc::ptr_eq(&held_tokened, &tokened(10_000).await));
+    }
+
+    /// #3265: `http` and `https` at one address are two origins, each with its client, and
+    /// the callback clients stay within their limit.
+    #[tokio::test]
+    async fn a_callback_client_is_kept_for_each_origin_3265() {
+        use crate::callback::CallbackUri;
+        let ctx = SbiContext::new();
+        let client = |uri: &str| {
+            let uri = CallbackUri::under(uri, crate::security::SbiProfile::Dev).unwrap();
+            ctx.callback_client(&uri)
+        };
+        let plain = client("http://127.0.0.1:9000/a");
+        assert_eq!(plain.config().scheme, crate::types::UriScheme::Http);
+        assert!(Arc::ptr_eq(&plain, &client("http://127.0.0.1:9000/b")));
+        let tls = client("https://127.0.0.1:9000/a");
+        assert_eq!(tls.config().scheme, crate::types::UriScheme::Https);
+        for port in 10_000..10_000 + CALLBACK_CLIENTS_MAX + 10 {
+            client(&format!("http://127.0.0.1:{port}/a"));
+        }
+        assert_eq!(lock(&ctx.callback_clients).len(), CALLBACK_CLIENTS_MAX);
     }
 
     /// #2921: addresses a peer supplies never cost a producer its client.

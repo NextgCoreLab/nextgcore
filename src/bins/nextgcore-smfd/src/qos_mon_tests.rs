@@ -207,6 +207,7 @@ fn session_1390() -> event_exposure::EventSession<'static> {
 
 #[test]
 fn a_qos_mon_notification_has_one_delay_each_or_pdmf() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let sub = event_exposure::parse_subscription(
         &serde_json::json!({
             "notifId": "n-1390", "notifUri": "http://127.0.0.1:1/cb",
@@ -257,6 +258,7 @@ fn a_qos_mon_notification_has_one_delay_each_or_pdmf() {
 /// and a notification carries only what was negotiated (§4.2.3.2 items 12, 12d).
 #[test]
 fn qos_monitoring_and_packet_delay_failure_report_are_negotiated() {
+    nextgcore_sbi::test_support::use_dev_profile();
     use event_exposure::feature::{
         self, PACKET_DELAY_FAILURE_REPORT as PDFR, PDU_SESSION_STATUS as PSS, QOS_MONITORING as QM,
     };

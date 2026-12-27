@@ -101,6 +101,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::owner_binding;
 use nextgcore_sbi::server::{send_bad_request, send_not_found};
@@ -1488,9 +1489,9 @@ pub fn parse_subscription(body: &Value) -> Result<MonitorSub, String> {
     let notification_uri = body
         .get("notificationUri")
         .and_then(Value::as_str)
-        .filter(|u| crate::notification_dispatcher::parse_notify_uri(u).is_some())
         .ok_or("notificationUri is a mandatory http(s) URI")?
         .to_string();
+    CallbackUri::new(&notification_uri).map_err(|why| format!("notificationUri is {why}"))?;
     let notif_corr_id = body
         .get("notifCorrId")
         .and_then(Value::as_str)
@@ -1750,9 +1751,7 @@ pub async fn report_tick(
     };
     let mut set = tokio::task::JoinSet::new();
     for (id, sub) in due {
-        let Some((host, port, path)) =
-            crate::notification_dispatcher::parse_notify_uri(&sub.notification_uri)
-        else {
+        let Ok(to) = CallbackUri::new(&sub.notification_uri) else {
             continue;
         };
         let from = sub
@@ -1764,10 +1763,10 @@ pub async fn report_tick(
         }
         let budget = m.notify_budget;
         set.spawn(async move {
-            let c = crate::notification_dispatcher::notify_client(&host, port);
+            let c = crate::notification_dispatcher::callback_client(&to);
             let post = c.notify_json(
                 nextgcore_sbi::callback::Callback::NNWDAF_ML_MODEL_MONITOR,
-                &path,
+                to.path(),
                 &body,
             );
             let outcome = match tokio::time::timeout(budget, post).await {

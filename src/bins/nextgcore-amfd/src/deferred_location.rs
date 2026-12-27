@@ -12,6 +12,7 @@ use crate::namf_server::{
     parse_http_uri, ue_ng_connected, ue_pageable,
 };
 use crate::sbi_path::LmfAnswer;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::log_redact::{redact_callback_uri, SendFailure};
 use nextgcore_sbi::message::SbiResponse;
 use nextgcore_sbi::server::send_error;
@@ -176,7 +177,13 @@ fn parse(ue: &AmfUe, body: &Value) -> Result<Request, Box<SbiResponse>> {
         return Err(Box::new(mandatory_ie_missing(info)));
     }
     let notify_uri = text("locationNotificationUri")
-        .map(|value| uri("locationNotificationUri", value))
+        .map(|value| match CallbackUri::new(value) {
+            Ok(_) => Ok(value.to_string()),
+            Err(why) => Err(Box::new(mandatory_ie_incorrect(
+                "locationNotificationUri",
+                why.reason(),
+            ))),
+        })
         .transpose()?;
     let supi = ue
         .supi
@@ -417,22 +424,25 @@ async fn notify(request: &Request, ue: Option<&AmfUe>, outcome: Outcome<'_>) {
     let Some(uri) = &request.notify_uri else {
         return;
     };
-    let Some((host, port, path)) = parse_http_uri(uri) else {
-        return;
+    let logged_uri = redact_callback_uri(uri);
+    let callback = match CallbackUri::new(uri) {
+        Ok(callback) => callback,
+        Err(why) => {
+            log::warn!("Location EventNotify to {logged_uri} is not sent: {why}");
+            return;
+        }
     };
     let body = notified_pos_info(request, ue, &outcome);
     for again in [true, false] {
         let kind = nextgcore_sbi::callback::Callback::NAMF_LOCATION;
-        let client = notify_client(&host, port);
-        let failure = match client.notify_json(kind, &path, &body).await {
+        let client = notify_client(&callback);
+        let answer = client.notify_json(kind, callback.path(), &body).await;
+        let failure = match answer {
             Ok(response) if response.is_success() => return,
             Ok(response) => SendFailure::Status(response.status),
             Err(e) => SendFailure::of(&e),
         };
-        log::warn!(
-            "Location EventNotify to {} failed: {failure}",
-            redact_callback_uri(uri)
-        );
+        log::warn!("Location EventNotify to {logged_uri} failed: {failure}");
         if again {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }

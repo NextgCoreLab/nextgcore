@@ -5392,22 +5392,25 @@ pub async fn notify_amf_status_change(status_change: &str) {
                 "statusChange": status_change,
             }]
         });
-        let Some((host, port, path)) = split_absolute_uri(&sub.amf_status_uri) else {
-            log::warn!(
-                "AMFStatusChangeNotify: cannot address amfStatusUri {}",
-                nextgcore_sbi::log_redact::redact_last_segment(&sub.amf_status_uri)
-            );
-            continue;
+        let callback = match nextgcore_sbi::callback::CallbackUri::new(&sub.amf_status_uri) {
+            Ok(callback) => callback,
+            Err(why) => {
+                log::warn!(
+                    "AMFStatusChangeNotify: cannot address amfStatusUri {}: {why}",
+                    nextgcore_sbi::log_redact::redact_last_segment(&sub.amf_status_uri)
+                );
+                continue;
+            }
         };
         let client = crate::attach_oauth2(
-            capped_client(&host, port, MAX_SMALL_RESPONSE_BODY),
+            crate::namf_server::notify_client(&callback),
             nextgcore_sbi::types::NfType::Nrf,
         );
         match tokio::time::timeout(
             std::time::Duration::from_secs(2),
             client.notify_json(
                 nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_AMF_STATUS_CHANGE,
-                &path,
+                callback.path(),
                 &body,
             ),
         )
@@ -5432,32 +5435,6 @@ pub async fn notify_amf_status_change(status_change: &str) {
             ),
         }
     }
-}
-
-/// Split an absolute `http[s]://host[:port]/path` into its dialable parts.
-///
-/// The `amfStatusUri` is a `Uri` supplied by the consumer, so it is absolute; a
-/// relative one cannot be dialled and yields `None` rather than a guessed host.
-fn split_absolute_uri(uri: &str) -> Option<(String, u16, String)> {
-    let (scheme_default_port, rest) = if let Some(rest) = uri.strip_prefix("https://") {
-        (443u16, rest)
-    } else if let Some(rest) = uri.strip_prefix("http://") {
-        (80u16, rest)
-    } else {
-        return None;
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().ok()?),
-        None => (authority.to_string(), scheme_default_port),
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some((host, port, path.to_string()))
 }
 
 /// Base URL (`http://{advertised_sbi_addr}:{port}`) the AMF advertises for its
