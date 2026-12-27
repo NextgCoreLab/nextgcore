@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::mpsc;
 
-use crate::dl_buffer::{DlBuffers, Flow, Pushed};
+use crate::dl_buffer::{DlBuffers, Flow, Pushed, Uplink};
 use crate::ethernet::{Frame, Port, Route, Switch};
 use crate::framed_routes::Route as FramedRoute;
 use crate::gtp_path::{
@@ -983,6 +983,9 @@ pub struct TunnelMatch {
     pub outer_header_removal: Option<u8>,
     /// Whether it matched a filter that names the VLAN of the frame (#3509).
     names_vlan: bool,
+    /// Whether `far_id` is the FAR for Quota Action of a URR without a quota, in place of the
+    /// PDR's (#3626): see [`DataPlaneSession::apply_quota_action`].
+    by_quota: bool,
 }
 
 /// What a PDR is to match: an IP packet by its 5-tuple, or an Ethernet frame (#3509).
@@ -1649,6 +1652,23 @@ impl TimeMeter {
     }
 }
 
+/// The Exempted SDF Filters for Quota Action of a URR (#3626), for each direction.
+#[derive(Debug, Clone, Default)]
+pub struct Exempted {
+    pub uplink: Vec<nextgcore_ipfw::IpfwRule>,
+    pub downlink: Vec<nextgcore_ipfw::IpfwRule>,
+}
+
+/// What is done with the traffic of a URR without a quota, if not to stop it (#3626, TS 29.244
+/// §5.2.2.2.1).
+#[derive(Debug, Default)]
+struct QuotaAction {
+    /// The FAR that takes the place of the PDR's.
+    far_id: Option<u32>,
+    /// The traffic that needs no quota.
+    exempted: Exempted,
+}
+
 /// Lightweight URR for usage reporting in the data plane
 #[derive(Debug)]
 pub struct DataPlaneUrr {
@@ -1745,6 +1765,7 @@ pub struct DataPlaneUrr {
     macs: std::sync::Mutex<MacReports>,
     /// The Measurement Method has VOLUM.
     measures_volume: AtomicBool,
+    quota_action: RwLock<QuotaAction>,
 }
 
 impl DataPlaneUrr {
@@ -1802,14 +1823,62 @@ impl DataPlaneUrr {
         self.quota_exhausted.load(Ordering::Relaxed)
     }
 
-    /// Whether the next packet is stopped: the quota is used up, or it is zero (#2737).
-    fn has_no_quota(&self) -> bool {
-        let volumes = [
-            self.volume_quota_total(),
-            self.volume_quota_ul(),
-            self.volume_quota_dl(),
-        ];
-        self.is_quota_exhausted() || volumes.contains(&Some(0)) || self.time_quota_secs() == Some(0)
+    /// Whether there is no quota for the next packet of a direction: it is used up, or it is
+    /// zero (#2737).
+    fn has_no_quota(&self, is_uplink: bool) -> bool {
+        self.is_quota_exhausted() || self.has_quota_of_zero(is_uplink)
+    }
+
+    fn has_quota_of_zero(&self, is_uplink: bool) -> bool {
+        let of_direction = match is_uplink {
+            true => self.volume_quota_ul(),
+            false => self.volume_quota_dl(),
+        };
+        [self.volume_quota_total(), of_direction].contains(&Some(0))
+            || self.time_quota_secs() == Some(0)
+    }
+
+    /// Set what is done with the traffic without a quota (#3626). `None` leaves it as it is, as
+    /// an IE that an Update URR does not carry; the filters come all at once (TS 29.244
+    /// Table 7.5.4.4-1).
+    pub fn set_quota_action(&self, far_id: Option<u32>, exempted: Option<Exempted>) {
+        let mut action = self.quota_action.write().unwrap();
+        action.far_id = far_id.or(action.far_id);
+        if let Some(exempted) = exempted {
+            action.exempted = exempted;
+        }
+    }
+
+    /// The FAR ID for Quota Action.
+    fn quota_far_id(&self) -> Option<u32> {
+        self.quota_action.read().unwrap().far_id
+    }
+
+    /// Whether a packet needs no quota (Exempted SDF Filter for Quota Action). `packet` is
+    /// called only if there are filters.
+    fn exempts<'a>(
+        &self,
+        is_uplink: bool,
+        packet: impl FnOnce() -> Option<&'a PacketTuple>,
+    ) -> bool {
+        let action = self.quota_action.read().unwrap();
+        let filters = match is_uplink {
+            true => &action.exempted.uplink,
+            false => &action.exempted.downlink,
+        };
+        !filters.is_empty() && packet().is_some_and(|p| filters.iter().any(|f| p.matches_rule(f)))
+    }
+
+    /// Note that a packet found no quota, and tell whether it is the first one, which is to be
+    /// reported. It is no usage.
+    fn is_first_without_quota(&self, is_uplink: bool) -> bool {
+        // As in `record`: an Update URR may bring a quota meanwhile.
+        let _meter = self.meter.lock().unwrap();
+        if !self.has_no_quota(is_uplink) || self.quota_exhausted.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        self.threshold_exceeded.store(true, Ordering::Relaxed);
+        true
     }
 
     /// Which Usage Report Trigger a report harvested from this URR now carries
@@ -2180,6 +2249,7 @@ impl DataPlaneUrr {
             ur_seqn: std::sync::atomic::AtomicU32::new(0),
             macs: Default::default(),
             measures_volume: AtomicBool::new(true),
+            quota_action: RwLock::default(),
         }
     }
 
@@ -2248,13 +2318,7 @@ impl DataPlaneUrr {
         }
         // #2737: with a quota of zero nothing goes through, so the first packet is no usage
         // either. It is told, since the CP function may have a quota for it now.
-        let of_direction = match is_uplink {
-            true => self.volume_quota_ul(),
-            false => self.volume_quota_dl(),
-        };
-        if [self.volume_quota_total(), of_direction].contains(&Some(0))
-            || self.time_quota_secs() == Some(0)
-        {
+        if self.has_quota_of_zero(is_uplink) {
             self.quota_exhausted.store(true, Ordering::Relaxed);
             self.threshold_exceeded.store(true, Ordering::Relaxed);
             return UrrOutcome::QuotaJustExhausted;
@@ -4058,6 +4122,7 @@ impl DataPlaneSession {
                 urr_ids: pdr.urr_ids.clone(),
                 outer_header_removal: pdr.outer_header_removal,
                 names_vlan,
+                by_quota: false,
             });
         }
         None
@@ -4326,17 +4391,23 @@ impl DataPlaneSession {
     ///
     /// #2737: a packet that a quota stops is no usage for the other URRs either. They would
     /// count what a UE goes on sending while it has none, and it would be charged.
-    pub fn record_urrs(
+    ///
+    /// #3626: a URR that `passes` is true for does not stop the packet when it has no quota, and
+    /// does not count it then (TS 29.244 §5.2.2.2.1 NOTE 10). The others do.
+    fn meter(
         &self,
         urr_ids: &[u32],
         bytes: u64,
         is_uplink: bool,
+        passes: impl Fn(&DataPlaneUrr) -> bool,
     ) -> (UrrOutcome, Option<u32>) {
         let urrs = self.urrs.read().unwrap();
         // Those come first, a bit for each; a PDR does not name more than 64 URRs.
         let mut without = 0u64;
         for (n, id) in urr_ids.iter().enumerate().take(64) {
-            let none = urrs.get(id).is_some_and(|u| u.has_no_quota());
+            let none = urrs
+                .get(id)
+                .is_some_and(|u| u.has_no_quota(is_uplink) && !passes(u));
             without |= u64::from(none) << n;
         }
         let is_first = |n: usize| n < 64 && without & (1 << n) != 0;
@@ -4353,7 +4424,15 @@ impl DataPlaneSession {
                 break;
             }
             if let Some(urr) = urrs.get(urr_id) {
+                if !first && urr.has_no_quota(is_uplink) && passes(urr) {
+                    continue;
+                }
                 match urr.record(bytes, is_uplink) {
+                    // This packet took the last of the quota, and needs none.
+                    UrrOutcome::QuotaJustExhausted if passes(urr) => {
+                        exhausted_id = exhausted_id.or(Some(*urr_id));
+                    }
+                    UrrOutcome::QuotaAlreadyExhausted if passes(urr) => {}
                     // A fresh exhaustion is the strongest outcome and always wins: it
                     // is the one that must be reported.
                     UrrOutcome::QuotaJustExhausted => {
@@ -4374,6 +4453,95 @@ impl DataPlaneSession {
             }
         }
         (worst, exhausted_id)
+    }
+
+    /// [`Self::meter`] for a packet that needs a quota of each URR.
+    #[cfg(test)]
+    pub fn record_urrs(
+        &self,
+        urr_ids: &[u32],
+        bytes: u64,
+        is_uplink: bool,
+    ) -> (UrrOutcome, Option<u32>) {
+        self.meter(urr_ids, bytes, is_uplink, |_| false)
+    }
+
+    /// #3626: give `m` the FAR for Quota Action, when a URR of its PDR has no quota for this
+    /// packet (TS 29.244 §5.2.2.2.1). `inner` is the packet, a frame in an Ethernet PDU session.
+    ///
+    /// It keeps the PDR's FAR when no URR lacks a quota, or those that do exempt the packet. It
+    /// keeps it too when one of them has nothing else for the packet, that is no such FAR, or one
+    /// that the session does not hold or that forwards the wrong way: [`Self::meter`] stops the
+    /// packet then. Of several FARs the one that lets the least through applies.
+    fn apply_quota_action(&self, m: &mut TunnelMatch, is_uplink: bool, inner: &[u8]) {
+        let tuple = std::cell::OnceCell::new();
+        let tuple = || tuple.get_or_init(|| self.tuple_of(inner)).as_ref();
+        let mut chosen: Option<(u8, u32)> = None;
+        let urrs = self.urrs.read().unwrap();
+        let without = m.urr_ids.iter().filter_map(|id| urrs.get(id));
+        for urr in without.filter(|u| u.has_no_quota(is_uplink)) {
+            if urr.exempts(is_uplink, tuple) {
+                continue;
+            }
+            let far = urr.quota_far_id();
+            let Some(far) = far.and_then(|id| Some((self.quota_far(id, is_uplink)?, id))) else {
+                return;
+            };
+            chosen = Some(chosen.map_or(far, |c| c.min(far)));
+        }
+        if let Some((_, far_id)) = chosen {
+            m.far_id = Some(far_id);
+            m.by_quota = true;
+        }
+    }
+
+    /// How much FAR `far_id` lets through as one for Quota Action, or `None` when it cannot be
+    /// one for this direction. A FAR that forwards must do so where the direction goes, or to the
+    /// SMF: a downlink packet would else reach the UE by a FAR that is for its uplink.
+    fn quota_far(&self, far_id: u32, is_uplink: bool) -> Option<u8> {
+        let to = self
+            .fars
+            .read()
+            .unwrap()
+            .get(&far_id)?
+            .destination_interface;
+        let onward = match is_uplink {
+            true => SRC_INTF_CORE,
+            false => SRC_INTF_ACCESS,
+        };
+        match self.apply_far(far_id) {
+            FarDecision::Drop => Some(0),
+            FarDecision::Buffer { .. } => Some(1),
+            FarDecision::Forward { .. } => [onward, SRC_INTF_CP].contains(&to).then_some(2),
+        }
+    }
+
+    /// Whether the packet that `m` was changed for still has no quota.
+    fn is_still_without_quota(&self, m: &TunnelMatch, is_uplink: bool, inner: &[u8]) -> bool {
+        let mut now = TunnelMatch {
+            by_quota: false,
+            ..m.clone()
+        };
+        self.apply_quota_action(&mut now, is_uplink, inner);
+        now.by_quota
+    }
+
+    /// The URRs whose FAR for Quota Action the session does not hold, with its ID.
+    pub(crate) fn missing_quota_fars(&self) -> Vec<(u32, u32)> {
+        let fars = self.fars.read().unwrap();
+        let urrs = self.urrs.read().unwrap();
+        let named = urrs
+            .values()
+            .filter_map(|u| Some((u.urr_id, u.quota_far_id()?)));
+        named.filter(|(_, far)| !fars.contains_key(far)).collect()
+    }
+
+    /// The IP packet in `inner`, which is a frame in an Ethernet PDU session.
+    fn tuple_of(&self, inner: &[u8]) -> Option<PacketTuple> {
+        match &self.ethernet {
+            Some(_) => Frame::parse(inner)?.ip(),
+            None => PacketTuple::from_ip_packet(inner),
+        }
     }
 
     /// Check if any URR has a threshold exceeded
@@ -5472,6 +5640,11 @@ impl DataPlane {
 
     /// Handle uplink packet (from gNB via GTP-U, to TUN)
     pub(crate) async fn handle_uplink_packet(&self, pkt: &[u8], from: SocketAddr, tun_fd: RawFd) {
+        self.uplink_packet(pkt, from, tun_fd, false).await;
+    }
+
+    /// `again`: the packet was buffered for a quota (#3626).
+    async fn uplink_packet(&self, pkt: &[u8], from: SocketAddr, tun_fd: RawFd, again: bool) {
         // Parse GTP-U header
         let header = match parse_gtpu_header(pkt) {
             Ok(h) => h,
@@ -5566,7 +5739,8 @@ impl DataPlane {
         // (TS 38.415 §5.5.2.2, TS 29.281 §5.2.2.7). A dummy is consumed here: it is
         // neither forwarded to the data network nor counted (TS 29.244 §5.24.4.3
         // NOTE). Looked at only while some flow is monitored.
-        if self.qos_flow_active()
+        if !again
+            && self.qos_flow_active()
             && self.on_qmp_answer(pkt, header.teid, from)
             && pkt.len() <= header.header_len
         {
@@ -5667,7 +5841,7 @@ impl DataPlane {
             Some((_, frame)) => Inner::Frame(frame),
         };
         let pkt_qfi = extract_qfi_from_gtp_header(pkt);
-        let matched = session.match_tunnel(header.teid, inner, pkt_qfi);
+        let mut matched = session.match_tunnel(header.teid, inner, pkt_qfi);
         // #1450: a PDR with Source Interface Core detecting on an F-TEID of its own is
         // an I-UPF's downlink from the PSA over N9 (TS 23.501 §5.6.4).
         // #2668: one with Source Interface CP-function has what the SMF sends to the UE.
@@ -5727,17 +5901,27 @@ impl DataPlane {
             }
         }
 
+        // #3626: after the checks above, which are for the packet whatever its quota.
+        if let Some(m) = &mut matched {
+            session.apply_quota_action(m, !downlink, ip_payload);
+        }
+
         let dscp_to_apply: Option<u8>;
         let mut route = None;
         let mut proxying = 0;
-        if let Some(TunnelMatch {
-            pdr_id,
-            far_id,
-            qer_ids,
-            urr_ids,
-            ..
-        }) = matched
-        {
+        if let Some(m) = matched {
+            let TunnelMatch {
+                pdr_id,
+                far_id,
+                ref qer_ids,
+                ref urr_ids,
+                by_quota,
+                ..
+            } = m;
+            let to_cp = match by_quota {
+                true => far_id.is_some_and(|f| session.cp_tunnel(f).is_some()),
+                false => to_cp,
+            };
             // #1450: where an I-UPF sends the packet on over N9 or N3, else `None`
             // (the PSA's uplink, toward the data network).
             let onward = far_id.and_then(|f| match to_cp {
@@ -5745,7 +5929,9 @@ impl DataPlane {
                 false => session.gtpu_forward(f, downlink),
             });
             // Every QER of the PDR gates the packet (#1672).
-            if let Some(qid) = session.check_qer_gates(&qer_ids, !downlink, payload_len) {
+            // The bytes of one that was buffered were taken from the rates when it arrived.
+            let rated = if again { 0 } else { payload_len };
+            if let Some(qid) = session.check_qer_gates(qer_ids, !downlink, rated) {
                 self.stats.record_drop(DropReason::QerGate, || {
                     format!(
                         "UL TEID 0x{:x} QER {qid}: {}",
@@ -5754,6 +5940,9 @@ impl DataPlane {
                     )
                 });
                 return;
+            }
+            if by_quota {
+                self.report_without_quota(&session, urr_ids, !downlink, ip_payload);
             }
             dscp_to_apply = session.far_dscp(far_id);
 
@@ -5769,6 +5958,12 @@ impl DataPlane {
                                 describe_tuple(pkt_tuple.as_ref())
                             )
                         });
+                        return;
+                    }
+                    // #3626: until a quota comes (TS 29.244 §5.32.2).
+                    FarDecision::Buffer { bar_id, .. } if by_quota && !downlink => {
+                        self.buffer_uplink(&session, &m, bar_id, pkt, (from, tun_fd))
+                            .await;
                         return;
                     }
                     FarDecision::Buffer { .. } if downlink => {
@@ -5831,29 +6026,16 @@ impl DataPlane {
             // The return value used to be discarded here and at the DL site, which is
             // the single fact that made a provisioned quota decoration: the UPF
             // measured the traffic, latched nothing, and forwarded the packet anyway.
-            if !urr_ids.is_empty() {
-                let (outcome, exhausted_urr) =
-                    session.record_urrs(&urr_ids, payload_len, !downlink);
-                if !outcome.may_forward() {
-                    self.stats.record_drop(DropReason::QuotaExhausted, || {
-                        format!(
-                            "UL SEID 0x{:x} TEID 0x{:x} URR {exhausted_urr:?}: {}",
-                            session.upf_seid,
-                            header.teid,
-                            describe_tuple(pkt_tuple.as_ref())
-                        )
-                    });
-                    // Reported only on the transition, which the outcome -- not a
-                    // second check here -- is what distinguishes.
-                    if let (true, Some(urr_id)) = (outcome.needs_report(), exhausted_urr) {
-                        self.send_report_event(UpfReportEvent::QuotaExhausted {
-                            upf_seid: session.upf_seid,
-                            smf_seid: session.smf_seid,
-                            urr_id,
-                        });
-                    }
-                    return;
-                }
+            if let Err(exhausted_urr) = self.charge(&session, &m, !downlink, ip_payload) {
+                self.stats.record_drop(DropReason::QuotaExhausted, || {
+                    format!(
+                        "UL SEID 0x{:x} TEID 0x{:x} URR {exhausted_urr:?}: {}",
+                        session.upf_seid,
+                        header.teid,
+                        describe_tuple(pkt_tuple.as_ref())
+                    )
+                });
+                return;
             }
             // #1450: the PSA's per QoS flow delay from GTP-U path monitoring
             // (TS 29.244 §5.24.5.4), taken from the uplink packets themselves:
@@ -5864,7 +6046,7 @@ impl DataPlane {
             }
             if let Some(fwd) = onward {
                 // #1450: the I-UPF's onward G-PDU, N3 to N9 or N9 to N3.
-                self.forward_gtpu(&session, pdr_id, pkt, ip_payload, fwd, downlink, &qer_ids)
+                self.forward_gtpu(&session, pdr_id, pkt, ip_payload, fwd, downlink, qer_ids)
                     .await;
                 return;
             }
@@ -6061,7 +6243,7 @@ impl DataPlane {
             }
         };
 
-        self.to_ue(&session, pkt, dl_pkt_tuple.as_ref(), &m, gtpu)
+        self.to_ue(&session, pkt, dl_pkt_tuple.as_ref(), m, gtpu)
             .await;
     }
 
@@ -6138,7 +6320,7 @@ impl DataPlane {
             Some((session, _)) => {
                 let to = Frame::parse(&reply).and_then(|f| session.match_downlink_frame(&f));
                 let Some(m) = to else { return false };
-                self.to_ue(session, &reply, None, &m, gtpu).await;
+                self.to_ue(session, &reply, None, m, gtpu).await;
             }
         }
         switch.count_answered(frame);
@@ -6183,7 +6365,7 @@ impl DataPlane {
                 continue;
             }
             sent = true;
-            self.to_ue(&session, bytes, None, &m, gtpu).await;
+            self.to_ue(&session, bytes, None, m, gtpu).await;
         }
         if !sent {
             let reason = match flooded {
@@ -6202,9 +6384,11 @@ impl DataPlane {
         session: &DataPlaneSession,
         pkt: &[u8],
         tuple: Option<&PacketTuple>,
-        m: &TunnelMatch,
+        mut m: TunnelMatch,
         gtpu: &TokioUdpSocket,
     ) {
+        session.apply_quota_action(&mut m, false, pkt);
+        let m = &m;
         let payload_len = pkt.len() as u64;
         // Every QER of the PDR gates the packet (#1672); QFI, RQI, PPI.
         if let Some(qid) = session.check_qer_gates(&m.qer_ids, false, payload_len) {
@@ -6216,6 +6400,9 @@ impl DataPlane {
                 )
             });
             return;
+        }
+        if m.by_quota {
+            self.report_without_quota(session, &m.urr_ids, false, pkt);
         }
         // #2668: a packet for the UE that the SMF asked for (TS 29.244 §5.3.3).
         let to_cp = m.far_id.is_some_and(|f| session.cp_tunnel(f).is_some());
@@ -6237,9 +6424,150 @@ impl DataPlane {
             }
             DlRoute::Buffer { far_id, bar_id, .. } => {
                 let flow = (far_id, session.dl_qfi(m));
-                self.buffer_downlink(session, flow, m.pdr_id, bar_id, pkt)
-                    .await;
+                self.buffer_downlink(session, flow, m, bar_id, pkt).await;
             }
+        }
+    }
+
+    /// Charge the packet `inner` to the URRs of its PDR, and report a quota that it uses up.
+    /// `Err` when it is not to be forwarded for want of a quota, with the URR whose quota it
+    /// used up.
+    fn charge(
+        &self,
+        session: &DataPlaneSession,
+        m: &TunnelMatch,
+        is_uplink: bool,
+        inner: &[u8],
+    ) -> Result<(), Option<u32>> {
+        if m.urr_ids.is_empty() {
+            return Ok(());
+        }
+        let tuple = std::cell::OnceCell::new();
+        let tuple = || tuple.get_or_init(|| session.tuple_of(inner)).as_ref();
+        // #3626: the FAR for Quota Action has the packet, or it needs no quota.
+        let passes = |urr: &DataPlaneUrr| {
+            (m.by_quota && urr.quota_far_id().is_some()) || urr.exempts(is_uplink, tuple)
+        };
+        let bytes = inner.len() as u64;
+        let (outcome, exhausted) = session.meter(&m.urr_ids, bytes, is_uplink, passes);
+        // Only the packet that uses the quota up has one here.
+        if let Some(urr_id) = exhausted {
+            self.report_quota_exhausted(session, urr_id);
+        }
+        match outcome.may_forward() {
+            true => Ok(()),
+            false => Err(exhausted),
+        }
+    }
+
+    fn report_quota_exhausted(&self, session: &DataPlaneSession, urr_id: u32) {
+        self.send_report_event(UpfReportEvent::QuotaExhausted {
+            upf_seid: session.upf_seid,
+            smf_seid: session.smf_seid,
+            urr_id,
+        });
+    }
+
+    /// #3626: report the quotas of zero that the packet `inner` is the first to find, when a FAR
+    /// for Quota Action has it: that FAR may drop or buffer it, and then nothing else tells the
+    /// SMF about it.
+    fn report_without_quota(
+        &self,
+        session: &DataPlaneSession,
+        urr_ids: &[u32],
+        is_uplink: bool,
+        inner: &[u8],
+    ) {
+        let tuple = session.tuple_of(inner);
+        let urrs = session.urrs.read().unwrap();
+        for urr in urr_ids.iter().filter_map(|id| urrs.get(id)) {
+            if !urr.exempts(is_uplink, || tuple.as_ref()) && urr.is_first_without_quota(is_uplink) {
+                self.report_quota_exhausted(session, urr.urr_id);
+            }
+        }
+    }
+
+    /// #3626: buffer the G-PDU `gpdu` of the UE until a quota comes, under the FAR that `m` has
+    /// (TS 29.244 §5.32.2). The limits are those of the downlink packets.
+    async fn buffer_uplink(
+        &self,
+        session: &DataPlaneSession,
+        m: &TunnelMatch,
+        bar_id: Option<u8>,
+        gpdu: &[u8],
+        (from, tun_fd): (SocketAddr, RawFd),
+    ) {
+        let Some(far_id) = m.far_id else { return };
+        let seid = session.upf_seid;
+        let capacity = session.dl_buffer_capacity(bar_id);
+        let packet = (gpdu, Uplink { from, tun_fd });
+        let now = std::time::Instant::now();
+        let pushed = self
+            .dl_buffers
+            .push_uplink(seid, far_id, packet, capacity, now);
+        let Pushed::Buffered { evicted } = pushed else {
+            self.stats.record_drop(DropReason::BufferOverflow, || {
+                format!("UL SEID 0x{seid:x} FAR {far_id}: {}B", gpdu.len())
+            });
+            return;
+        };
+        self.count_evicted(evicted);
+        // As in `buffer_downlink`: what empties the buffer may have been here before.
+        if self.sessions.find_by_seid(seid).is_none() {
+            self.dl_buffers.clear(seid);
+            self.stats
+                .record_drop(DropReason::NoSession, || format!("UL SEID 0x{seid:x}"));
+        } else if self.buffers_uplink(session, gpdu).is_none() {
+            self.flush_buffered_ul(seid).await;
+        }
+    }
+
+    /// The FAR for Quota Action that buffers the G-PDU `gpdu` of the UE, as the rules are now.
+    fn buffers_uplink(&self, session: &DataPlaneSession, gpdu: &[u8]) -> Option<u32> {
+        let header = parse_gtpu_header(gpdu).ok()?;
+        let payload = gpdu.get(header.header_len..)?;
+        let qfi = extract_qfi_from_gtp_header(gpdu);
+        let mut m = match &session.ethernet {
+            None => {
+                let tuple = PacketTuple::from_ip_packet(payload);
+                session.match_tunnel(header.teid, Inner::Ip(tuple.as_ref()), qfi)
+            }
+            Some(_) => {
+                session.match_tunnel(header.teid, Inner::Frame(&Frame::parse(payload)?), qfi)
+            }
+        }?;
+        session.apply_quota_action(&mut m, true, payload);
+        let far_id = m.far_id.filter(|_| m.by_quota)?;
+        matches!(session.apply_far(far_id), FarDecision::Buffer { .. }).then_some(far_id)
+    }
+
+    /// Take the buffered uplink packets of a session through its rules as they are now (#3626).
+    /// One that a FAR for Quota Action still buffers stays.
+    ///
+    /// Boxed, since a packet that it takes may be buffered again.
+    pub fn flush_buffered_ul(
+        &self,
+        upf_seid: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let Some(session) = self.sessions.find_by_seid(upf_seid) else {
+                return;
+            };
+            for (seq, gpdu, to) in self.dl_buffers.peek_uplink(upf_seid) {
+                if let Some(far_id) = self.buffers_uplink(&session, &gpdu) {
+                    self.dl_buffers.regroup(upf_seid, seq, (far_id, None));
+                } else if self.dl_buffers.take(upf_seid, seq) {
+                    self.uplink_packet(&gpdu, to.from, to.tun_fd, true).await;
+                }
+            }
+        })
+    }
+
+    fn count_evicted(&self, evicted: usize) {
+        for _ in 0..evicted {
+            self.stats.record_drop(DropReason::BufferLimit, || {
+                "the oldest buffered packet, for a newer one (--dl-buffer-max-bytes)".into()
+            });
         }
     }
 
@@ -6286,7 +6614,6 @@ impl DataPlane {
         (dl_teid, gnb_addr): (u32, SocketAddr),
         m: &TunnelMatch,
     ) -> bool {
-        let urr_ids = &m.urr_ids;
         let payload_len = pkt.len() as u64;
         // Reflective QoS / paging-policy markings for the PDU Session Container
         // come from the flow's QER (TS 38.415 §5.5.2).
@@ -6303,25 +6630,15 @@ impl DataPlane {
         // reached by different code and a fix to one reads as a fix to both. This is the
         // site whose discarded return value let downlink traffic flow past an exhausted
         // quota.
-        if !urr_ids.is_empty() {
-            let (outcome, exhausted_urr) = session.record_urrs(urr_ids, payload_len, false);
-            if !outcome.may_forward() {
-                self.stats.record_drop(DropReason::QuotaExhausted, || {
-                    format!(
-                        "DL SEID 0x{:x} URR {exhausted_urr:?}: {}",
-                        session.upf_seid,
-                        session.describe(pkt)
-                    )
-                });
-                if let (true, Some(urr_id)) = (outcome.needs_report(), exhausted_urr) {
-                    self.send_report_event(UpfReportEvent::QuotaExhausted {
-                        upf_seid: session.upf_seid,
-                        smf_seid: session.smf_seid,
-                        urr_id,
-                    });
-                }
-                return false;
-            }
+        if let Err(exhausted_urr) = self.charge(session, m, false, pkt) {
+            self.stats.record_drop(DropReason::QuotaExhausted, || {
+                format!(
+                    "DL SEID 0x{:x} URR {exhausted_urr:?}: {}",
+                    session.upf_seid,
+                    session.describe(pkt)
+                )
+            });
+            return false;
         }
 
         // Build GTP-U encapsulated packet, carrying the QFI in a PDU Session
@@ -6418,7 +6735,7 @@ impl DataPlane {
         &self,
         session: &DataPlaneSession,
         flow: Flow,
-        pdr_id: u16,
+        m: &TunnelMatch,
         bar_id: Option<u8>,
         pkt: &[u8],
     ) {
@@ -6430,13 +6747,7 @@ impl DataPlane {
             Pushed::Full => {
                 return self.drop_downlink(session, DropReason::BufferOverflow, far_id, pkt)
             }
-            Pushed::Buffered { evicted } => {
-                for _ in 0..evicted {
-                    self.stats.record_drop(DropReason::BufferLimit, || {
-                        "the oldest DL packet, for a newer one (--dl-buffer-max-bytes)".into()
-                    });
-                }
-            }
+            Pushed::Buffered { evicted } => self.count_evicted(evicted),
         }
         // The session was deleted meanwhile, and its buffer with it: nobody would
         // empty the one this packet started.
@@ -6453,9 +6764,14 @@ impl DataPlane {
         // i.e. be lost. Re-read the FAR after enqueueing: the PFCP side
         // writes the FAR before it drains, so either its drain sees this
         // packet or this read sees FORW and flushes it here.
+        // #3626: the same for a quota that came meanwhile.
+        let waits = !m.by_quota || session.is_still_without_quota(m, false, pkt);
         match session.apply_far(flow.0) {
-            FarDecision::Buffer { nocp: true, .. } => self.report_downlink(session, flow, pdr_id),
-            FarDecision::Buffer { .. } => {}
+            FarDecision::Buffer { nocp, .. } if waits => {
+                if nocp {
+                    self.report_downlink(session, flow, m.pdr_id);
+                }
+            }
             _ => {
                 self.flush_buffered_dl(seid).await;
             }
@@ -6555,7 +6871,7 @@ impl DataPlane {
     pub fn expire_buffered_dl(&self, now: std::time::Instant) {
         for _ in 0..self.dl_buffers.expire(now) {
             self.stats.record_drop(DropReason::BufferExpired, || {
-                "a DL packet buffered too long (--dl-buffer-max-age-secs)".into()
+                "a packet buffered too long (--dl-buffer-max-age-secs)".into()
             });
         }
     }
@@ -6593,10 +6909,13 @@ impl DataPlane {
         };
         let mut sent = 0usize;
         for (seq, pkt) in self.dl_buffers.peek(upf_seid) {
-            let m = match &session.ethernet {
+            let mut m = match &session.ethernet {
                 None => session.match_downlink(PacketTuple::from_ip_packet(&pkt).as_ref()),
                 Some(_) => Frame::parse(&pkt).and_then(|f| session.match_downlink_frame(&f)),
             };
+            if let Some(m) = &mut m {
+                session.apply_quota_action(m, false, &pkt);
+            }
             let route = m.as_ref().map(|m| session.dl_route(m.far_id));
             match (route, &m) {
                 (Some(DlRoute::Buffer { far_id, nocp, .. }), Some(m)) => {
@@ -13615,6 +13934,15 @@ mod tests {
         async fn dl(&self, pkt: &[u8]) {
             self.dp.handle_downlink_packet(pkt, &self.gtpu).await;
         }
+        /// The rules for the downlink packet `pkt`.
+        fn match_of(&self, pkt: &[u8]) -> TunnelMatch {
+            let session = self.session();
+            let mut m = session
+                .match_downlink(PacketTuple::from_ip_packet(pkt).as_ref())
+                .unwrap();
+            session.apply_quota_action(&mut m, false, pkt);
+            m
+        }
         /// Whether a G-PDU reached the gNB socket within `ms`.
         async fn gnb_received(&self, ms: u64) -> bool {
             let mut buf = [0u8; 2048];
@@ -14314,6 +14642,27 @@ mod tests {
         assert_eq!(session.describe(&packet), "a frame of 40B");
     }
 
+    /// #3626: a filter for the traffic without a quota is for the IP packet in a frame.
+    #[test]
+    fn the_exempted_filters_look_into_a_frame_3626() {
+        let mut session = DataPlaneSession::new_empty(1, 2, None, 3, 4, NO_DL_ENDPOINT, None, None);
+        let ip = make_ipv4_udp_packet(EXEMPTED, [10, 0, 0, 1], 53, 1234);
+        let frame = [&[2; 12][..], &[8, 0], &ip].concat();
+        let urr = DataPlaneUrr::new(1);
+        let flow = exempted("permit out 17 from 8.8.8.8 53 to assigned");
+        urr.set_quota_action(None, Some(flow));
+        let exempts = |s: &DataPlaneSession, inner: &[u8]| {
+            let tuple = s.tuple_of(inner);
+            urr.exempts(false, || tuple.as_ref())
+        };
+        assert!(exempts(&session, &ip));
+        assert!(!exempts(&session, &frame));
+        let (n6, _) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        session.ethernet = Some(Arc::new(Switch::new("lab", Default::default(), n6.into())));
+        assert!(exempts(&session, &frame));
+        assert!(!exempts(&session, &ip));
+    }
+
     /// #1345 item 4: the BUFF decision and the enqueue are not atomic with the
     /// Session Modification that switches the FAR to FORW and flushes the buffer.
     /// Here the modification already ran (FAR forwards, buffer flushed and empty)
@@ -14332,7 +14681,7 @@ mod tests {
 
         let pkt = rig.dl_to(rig.ue_ip);
         rig.dp
-            .buffer_downlink(&session, (2, Some(9)), 2, None, &pkt)
+            .buffer_downlink(&session, (2, Some(9)), &rig.match_of(&pkt), None, &pkt)
             .await;
 
         assert!(
@@ -14646,13 +14995,418 @@ mod tests {
         rig.set_action(2, FAR_ACTION_BUFF);
         rig.dl(&rig.dl_to(rig.ue_ip)).await;
         let session = rig.session();
+        let m = rig.match_of(&rig.voice());
         rig.dp.remove_session_from_pfcp(RIG_SEID);
         assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
         // One that was on its way into the buffer.
         rig.dp
-            .buffer_downlink(&session, (2, None), 2, None, &rig.voice())
+            .buffer_downlink(&session, (2, None), &m, None, &rig.voice())
             .await;
         assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
+    }
+
+    /// #3626: a page that the CHF exempts, as `[8, 8, 8, 8]` port 53, and one that it does not.
+    const EXEMPTED: [u8; 4] = [8, 8, 8, 8];
+    const OTHER: [u8; 4] = [9, 9, 9, 9];
+
+    fn exempted(flow: &str) -> Exempted {
+        let rule = nextgcore_ipfw::compile_rule(flow).unwrap();
+        Exempted {
+            uplink: vec![rule.copy_and_swap()],
+            downlink: vec![rule],
+        }
+    }
+
+    impl DropRig {
+        /// Give every PDR the URRs `quotas`, by ID and total volume.
+        fn urrs(&self, quotas: &[(u32, Option<u64>)]) -> Vec<Arc<DataPlaneUrr>> {
+            let session = self.session();
+            for pdr in session.pdrs.write().unwrap().iter_mut() {
+                pdr.urr_ids = quotas.iter().map(|(id, _)| *id).collect();
+            }
+            let new = |(id, quota): &(u32, Option<u64>)| {
+                let urr = Arc::new(DataPlaneUrr::new(*id));
+                urr.set_quotas(*quota, None, None, None);
+                session.urrs.write().unwrap().insert(*id, urr.clone());
+                urr
+            };
+            quotas.iter().map(new).collect()
+        }
+        /// FAR `far_id` to `to`, on a tunnel to the gNB socket if `teid` is given.
+        fn add_far(&self, far_id: u32, action: u16, to: u8, teid: Option<u32>) {
+            let far = DataPlaneFar {
+                far_id,
+                apply_action: action,
+                destination_interface: to,
+                ohc_teid: teid,
+                ohc_addr: teid.map(|_| self.gnb_addr.ip()),
+                ..self.session().fars.read().unwrap()[&2].clone()
+            };
+            self.session().fars.write().unwrap().insert(far_id, far);
+        }
+        fn gpdu_to(&self, remote: [u8; 4]) -> Vec<u8> {
+            let mut inner = make_ipv4_udp_packet(self.ue_ip.octets(), remote, 1234, 53);
+            finalize_ipv4(&mut inner);
+            encapsulate_dl_gpdu(&inner, RIG_UL_TEID, None)
+        }
+        fn packet_from(&self, remote: [u8; 4]) -> Vec<u8> {
+            let mut pkt = make_ipv4_udp_packet(remote, self.ue_ip.octets(), 53, 1234);
+            finalize_ipv4(&mut pkt);
+            pkt
+        }
+        /// The packets that were forwarded, uplink and downlink.
+        fn forwarded(&self) -> (u64, u64) {
+            let stats = &self.dp.stats;
+            (
+                stats.ul_packets.load(Ordering::Relaxed),
+                stats.dl_packets.load(Ordering::Relaxed),
+            )
+        }
+        fn reports(&self) -> mpsc::Receiver<UpfReportEvent> {
+            let (tx, rx) = mpsc::channel(16);
+            self.dp.set_report_channel(tx);
+            rx
+        }
+    }
+
+    /// The URRs whose exhausted quota was reported.
+    fn exhausted(rx: &mut mpsc::Receiver<UpfReportEvent>) -> Vec<u32> {
+        let mut urrs = Vec::new();
+        while let Ok(UpfReportEvent::QuotaExhausted { urr_id, .. }) = rx.try_recv() {
+            urrs.push(urr_id);
+        }
+        urrs
+    }
+
+    /// **#3626** (TS 29.244 §5.2.2.2.1). Without a quota the exempted traffic goes on by the FAR
+    /// of its PDR in both directions, and all other stops. The URR without a quota does not
+    /// count it, another URR of the PDR does.
+    #[tokio::test]
+    async fn exempted_traffic_needs_no_quota_3626() {
+        let rig = drop_rig().await;
+        let mut reports = rig.reports();
+        let urrs = rig.urrs(&[(1, Some(1)), (2, None)]);
+        let exempted = exempted("permit out 17 from 8.8.8.8 53 to assigned");
+        urrs[0].set_quota_action(None, Some(exempted));
+
+        // The packet that uses the quota up is usage, needs none, and is reported.
+        rig.ul(&rig.gpdu_to(EXEMPTED)).await;
+        assert_eq!(rig.forwarded(), (1, 0));
+        assert_eq!(exhausted(&mut reports), [1]);
+        let first = urrs[0].usage().total_bytes();
+        assert!(first > 0);
+
+        rig.ul(&rig.gpdu_to(EXEMPTED)).await;
+        rig.dl(&rig.packet_from(EXEMPTED)).await;
+        assert_eq!(rig.forwarded(), (2, 1));
+        assert!(rig.gnb_received(1000).await);
+        assert_eq!(urrs[0].usage().total_bytes(), first);
+        assert_eq!(urrs[1].usage().total_bytes(), 3 * first);
+
+        rig.ul(&rig.gpdu_to(OTHER)).await;
+        rig.dl(&rig.packet_from(OTHER)).await;
+        assert_eq!(rig.forwarded(), (2, 1));
+        assert_eq!(urrs[1].usage().total_bytes(), 3 * first, "NOTE 11");
+        rig.assert_only(DropReason::QuotaExhausted, 2);
+        assert_eq!(exhausted(&mut reports), [0; 0]);
+
+        // A quota of zero is told by the first packet that needs one.
+        urrs[0].set_quotas(Some(0), None, None, None);
+        rig.ul(&rig.gpdu_to(EXEMPTED)).await;
+        assert_eq!(rig.forwarded(), (3, 1));
+        assert_eq!(exhausted(&mut reports), [0; 0]);
+        rig.ul(&rig.gpdu_to(OTHER)).await;
+        assert_eq!(exhausted(&mut reports), [1]);
+    }
+
+    /// **#3626** (TS 29.244 §5.2.2.2.1, NOTE 11). The FAR for Quota Action takes the place of the
+    /// PDR's while there is no quota, and the first packet that a quota of zero stops is
+    /// reported. What it drops is no usage of another URR. A new quota brings the PDR's back.
+    #[tokio::test]
+    async fn the_far_for_quota_action_drops_until_a_quota_comes_3626() {
+        let rig = drop_rig().await;
+        let mut reports = rig.reports();
+        let urrs = rig.urrs(&[(1, Some(0)), (2, None)]);
+        rig.add_far(20, FAR_ACTION_DROP, SRC_INTF_CORE, None);
+        urrs[0].set_quota_action(Some(20), None);
+        for first in [&[1][..], &[]] {
+            rig.ul(&rig.gpdu_to(OTHER)).await;
+            assert_eq!(exhausted(&mut reports), first);
+            rig.dl(&rig.packet_from(OTHER)).await;
+            assert_eq!(exhausted(&mut reports), [0; 0]);
+        }
+        rig.assert_only(DropReason::FarDrop, 4);
+        assert_eq!(urrs[1].usage().total_bytes(), 0);
+
+        urrs[0].update_quotas(Some(10_000), None, None, None);
+        rig.ul(&rig.gpdu_to(OTHER)).await;
+        rig.dl(&rig.packet_from(OTHER)).await;
+        assert_eq!(rig.forwarded(), (1, 1));
+        let usage = urrs[1].usage().total_bytes();
+        assert!(usage > 0);
+        assert_eq!(urrs[0].usage().total_bytes(), usage);
+    }
+
+    /// **#3626** (TS 29.244 Table 7.5.2.4-1 NOTE 3). Without a FAR for Quota Action, with one that
+    /// the session does not hold (any more), and with one that forwards the other direction, the
+    /// traffic stops as before. It is never forwarded.
+    #[tokio::test]
+    async fn a_far_for_quota_action_that_cannot_be_used_stops_the_traffic_3626() {
+        let rig = drop_rig().await;
+        let mut reports = rig.reports();
+        let urrs = rig.urrs(&[(1, Some(0))]);
+        urrs[0].set_quota_action(Some(20), None);
+        assert_eq!(rig.session().missing_quota_fars(), [(1, 20)]);
+        let both = || async {
+            rig.ul(&rig.gpdu_to(OTHER)).await;
+            rig.dl(&rig.packet_from(OTHER)).await;
+        };
+        both().await;
+        rig.assert_only(DropReason::QuotaExhausted, 2);
+        assert_eq!(exhausted(&mut reports), [1]);
+
+        // It comes later, for the uplink only.
+        rig.add_far(20, FAR_ACTION_FORW, SRC_INTF_CORE, None);
+        assert!(rig.session().missing_quota_fars().is_empty());
+        both().await;
+        assert_eq!(rig.forwarded(), (1, 0));
+        rig.assert_only(DropReason::QuotaExhausted, 3);
+        assert_eq!(urrs[0].usage().total_bytes(), 0, "not counted");
+
+        rig.add_far(20, FAR_ACTION_FORW, SRC_INTF_ACCESS, None);
+        both().await;
+        assert_eq!(rig.forwarded(), (1, 1));
+        rig.assert_only(DropReason::QuotaExhausted, 4);
+
+        rig.session().fars.write().unwrap().remove(&20);
+        both().await;
+        assert_eq!(rig.forwarded(), (1, 1));
+        rig.assert_only(DropReason::QuotaExhausted, 6);
+    }
+
+    /// **#3626**. The FAR for Quota Action can send the downlink on another tunnel, where the
+    /// other URR counts it.
+    #[tokio::test]
+    async fn the_far_for_quota_action_has_its_own_tunnel_3626() {
+        let rig = drop_rig().await;
+        let urrs = rig.urrs(&[(1, Some(0)), (2, None)]);
+        rig.add_far(20, FAR_ACTION_FORW, SRC_INTF_ACCESS, Some(0x20));
+        urrs[0].set_quota_action(Some(20), None);
+        let pkt = rig.packet_from(OTHER);
+        let session = rig.session();
+        let m = rig.match_of(&pkt);
+        let to = |teid| match session.dl_route(m.far_id) {
+            DlRoute::Send { teid: t, .. } => assert_eq!(t, teid),
+            other => panic!("{other:?}"),
+        };
+        to(0x20);
+        assert!(rig.dp.charge(&session, &m, false, &pkt).is_ok());
+        assert_eq!(urrs[1].usage().total_bytes(), pkt.len() as u64);
+        assert_eq!(urrs[0].usage().total_bytes(), 0);
+    }
+
+    /// **#3626**. Of the URRs of a PDR without a quota, one that has nothing for the packet stops
+    /// it, whatever the others have, and of several FARs the one that lets the least through
+    /// applies.
+    #[tokio::test]
+    async fn the_strictest_urr_without_a_quota_applies_3626() {
+        for (second, far) in [
+            (None, None),
+            (Some(22), Some(22)),
+            (Some(21), Some(21)),
+            (Some(20), Some(20)),
+        ] {
+            for order in [[1, 2], [2, 1]] {
+                let rig = drop_rig().await;
+                let quotas = order.map(|id| (id, Some(0)));
+                let urrs = rig.urrs(&quotas);
+                rig.add_far(20, FAR_ACTION_FORW, SRC_INTF_CORE, None);
+                rig.add_far(21, FAR_ACTION_BUFF, SRC_INTF_CORE, None);
+                rig.add_far(22, FAR_ACTION_DROP, SRC_INTF_CORE, None);
+                let of = |id| urrs.iter().find(|u| u.urr_id == id).unwrap();
+                of(1).set_quota_action(Some(20), None);
+                of(2).set_quota_action(second, None);
+                let gpdu = rig.gpdu_to(OTHER);
+                let inner = &gpdu[parse_gtpu_header(&gpdu).unwrap().header_len..];
+                let tuple = PacketTuple::from_ip_packet(inner);
+                let session = rig.session();
+                let mut m = session
+                    .match_tunnel(RIG_UL_TEID, Inner::Ip(tuple.as_ref()), None)
+                    .unwrap();
+                let pdrs = m.far_id;
+                session.apply_quota_action(&mut m, true, inner);
+                assert_eq!(m.by_quota, far.is_some());
+                assert_eq!(m.far_id, far.or(pdrs), "{second:?} {order:?}");
+                if second.is_none() {
+                    rig.ul(&gpdu).await;
+                    rig.assert_only(DropReason::QuotaExhausted, 1);
+                }
+            }
+        }
+    }
+
+    /// **#3626**. A quota of zero for one direction does not touch the other.
+    #[tokio::test]
+    async fn a_quota_of_zero_is_for_its_direction_3626() {
+        let rig = drop_rig().await;
+        let mut reports = rig.reports();
+        let urrs = rig.urrs(&[(1, None)]);
+        urrs[0].set_quotas(None, None, Some(0), None);
+        rig.add_far(20, FAR_ACTION_DROP, SRC_INTF_CORE, None);
+        urrs[0].set_quota_action(Some(20), None);
+        rig.ul(&rig.gpdu_to(OTHER)).await;
+        assert_eq!(rig.forwarded(), (1, 0));
+        assert!(urrs[0].usage().ul_bytes > 0);
+        assert_eq!(exhausted(&mut reports), [0; 0]);
+        rig.dl(&rig.packet_from(OTHER)).await;
+        rig.assert_only(DropReason::FarDrop, 1);
+        assert_eq!(exhausted(&mut reports), [1]);
+    }
+
+    /// **#3626** (TS 29.244 §5.2.2.3.1, §5.32.2). A FAR for Quota Action that buffers holds the
+    /// packets of both directions until a quota comes. Then they go by the PDR's FAR, are
+    /// charged, and take nothing from the rates again.
+    #[tokio::test]
+    async fn packets_wait_for_a_quota_3626() {
+        let rig = drop_rig().await;
+        let mut reports = rig.reports();
+        let urrs = rig.urrs(&[(1, Some(0))]);
+        for far in [20, 21] {
+            rig.add_far(far, FAR_ACTION_BUFF, SRC_INTF_CORE, None);
+        }
+        urrs[0].set_quota_action(Some(20), None);
+        let size = rig.packet_from(OTHER).len() as u64;
+        for _ in 0..2 {
+            rig.ul(&rig.gpdu_to(OTHER)).await;
+            rig.dl(&rig.packet_from(OTHER)).await;
+        }
+        let buffered = || rig.dp.dl_buffers.len(RIG_SEID);
+        let flush = || async {
+            rig.dp.flush_buffered_dl(RIG_SEID).await;
+            rig.dp.flush_buffered_ul(RIG_SEID).await;
+        };
+        assert_eq!(buffered(), 4);
+        assert_eq!(exhausted(&mut reports), [1], "and no Downlink Data Report");
+        urrs[0].set_quota_action(Some(21), None);
+        flush().await;
+        assert_eq!((buffered(), rig.forwarded()), (4, (0, 0)));
+
+        // A rate that the packets do not fit in any more.
+        let mut qer = DataPlaneQer::new(30);
+        qer.set_mbr(1, 1);
+        while qer.check_rate(size, true) {}
+        while qer.check_rate(size, false) {}
+        let session = rig.session();
+        session.qers.write().unwrap().insert(30, qer);
+        for pdr in session.pdrs.write().unwrap().iter_mut() {
+            pdr.qer_ids = vec![30].into();
+        }
+        urrs[0].update_quotas(Some(10_000), None, None, None);
+        flush().await;
+        assert_eq!((buffered(), rig.forwarded()), (0, (2, 2)));
+        let usage = urrs[0].usage();
+        assert_eq!((usage.ul_bytes, usage.dl_bytes), (2 * size, 2 * size));
+        assert_eq!(rig.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
+    }
+
+    /// **#3626**. A packet that stays in the buffer when the rules change is as old as it was.
+    #[tokio::test]
+    async fn a_waiting_uplink_packet_does_not_get_younger_3626() {
+        let rig = drop_rig().await;
+        let urrs = rig.urrs(&[(1, Some(0))]);
+        rig.add_far(20, FAR_ACTION_BUFF, SRC_INTF_CORE, None);
+        urrs[0].set_quota_action(Some(20), None);
+        rig.ul(&rig.gpdu_to(OTHER)).await;
+        let arrived = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        rig.dp.flush_buffered_ul(RIG_SEID).await;
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 1);
+        let max_age = crate::dl_buffer::Limits::default().max_age;
+        let later = arrived + max_age + std::time::Duration::from_millis(1);
+        rig.dp.expire_buffered_dl(later);
+        assert_eq!(rig.dp.stats.drops(DropReason::BufferExpired), 1);
+    }
+
+    /// **#3626**. A quota that comes while a packet is on its way into the buffer does not leave
+    /// it there, nor does a session that ends.
+    #[tokio::test]
+    async fn no_packet_is_left_behind_in_the_buffer_3626() {
+        let rig = drop_rig().await;
+        let urrs = rig.urrs(&[(1, Some(0))]);
+        rig.add_far(20, FAR_ACTION_BUFF, SRC_INTF_CORE, None);
+        urrs[0].set_quota_action(Some(20), None);
+        let session = rig.session();
+        let gpdu = rig.gpdu_to(OTHER);
+        let inner = &gpdu[parse_gtpu_header(&gpdu).unwrap().header_len..];
+        let tuple = PacketTuple::from_ip_packet(inner);
+        let mut up = session
+            .match_tunnel(RIG_UL_TEID, Inner::Ip(tuple.as_ref()), None)
+            .unwrap();
+        session.apply_quota_action(&mut up, true, inner);
+        let from = (rig.gnb_addr, rig.tun_fd());
+        let pkt = rig.packet_from(OTHER);
+        let down = rig.match_of(&pkt);
+        assert!(down.by_quota);
+
+        urrs[0].update_quotas(Some(10_000), None, None, None);
+        rig.dp
+            .buffer_downlink(&session, (20, None), &down, None, &pkt)
+            .await;
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
+        rig.dp.buffer_uplink(&session, &up, None, &gpdu, from).await;
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
+        assert_eq!(rig.forwarded(), (1, 1));
+
+        rig.dp.remove_session_from_pfcp(RIG_SEID);
+        rig.dp.buffer_uplink(&session, &up, None, &gpdu, from).await;
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
+        assert_eq!(rig.dp.stats.drops(DropReason::NoSession), 1);
+    }
+
+    /// **#3626**. A session holds no more uplink packets than its BAR says, and all sessions
+    /// together no more bytes than the limit for the downlink ones.
+    #[tokio::test]
+    async fn the_uplink_buffer_has_the_limits_of_the_downlink_3626() {
+        let rig = drop_rig().await;
+        let urrs = rig.urrs(&[(1, Some(0))]);
+        rig.add_far(20, FAR_ACTION_BUFF, SRC_INTF_CORE, None);
+        rig.session()
+            .fars
+            .write()
+            .unwrap()
+            .get_mut(&20)
+            .unwrap()
+            .bar_id = Some(1);
+        rig.session().bars.write().unwrap().insert(
+            1,
+            DataPlaneBar {
+                bar_id: 1,
+                suggested_buffering_packets_count: Some(3),
+                ddn_delay: None,
+            },
+        );
+        urrs[0].set_quota_action(Some(20), None);
+        let gpdu = rig.gpdu_to(OTHER);
+        for _ in 0..4 {
+            rig.ul(&gpdu).await;
+        }
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 3);
+        rig.assert_only(DropReason::BufferOverflow, 1);
+
+        let max_age = std::time::Duration::from_secs(5);
+        rig.dp.dl_buffers.clear(RIG_SEID);
+        rig.dp.dl_buffers.set_limits(crate::dl_buffer::Limits {
+            max_bytes: 2 * (gpdu.len() + crate::dl_buffer::PACKET_OVERHEAD),
+            max_age,
+        });
+        for _ in 0..3 {
+            rig.ul(&gpdu).await;
+        }
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 2);
+        assert_eq!(rig.dp.stats.drops(DropReason::BufferLimit), 1);
+        let now = std::time::Instant::now();
+        rig.dp.expire_buffered_dl(now + 2 * max_age);
+        assert_eq!(rig.dp.stats.drops(DropReason::BufferExpired), 2);
     }
 
     #[test]

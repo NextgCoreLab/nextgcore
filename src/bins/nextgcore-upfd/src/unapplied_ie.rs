@@ -139,10 +139,11 @@ const URR: Group = Group {
         pfcp_ie::TIME_QUOTA,
         pfcp_ie::INACTIVITY_DETECTION_TIME,
         pfcp_ie::MEASUREMENT_INFORMATION,
+        // Both for the traffic without a quota (#3626).
+        pfcp_ie::FAR_ID,
+        pfcp_ie::SDF_FILTER,
     ],
     refused: &[
-        (pfcp_ie::FAR_ID, "FAR ID for Quota Action"),
-        (pfcp_ie::SDF_FILTER, "Exempted SDF Filter for Quota Action"),
         (24, "Exempted Application ID for Quota Action"),
         (71, "Quota Holding Time"),
         (115, "Time Quota Mechanism"),
