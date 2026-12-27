@@ -260,3 +260,7 @@ charging-kept now moved=10:5100 created=0
 charging-kept now kept=10:700 again=yes
 charging-kept before moved=none created=0
 charging-kept before kept=none again=none
+charging-online now create_asks=yes quotas=0,5000
+charging-online now used=10:5000:QUOTA_EXHAUSTED:ONLINE_CHARGING asks=yes quotas=0,5000,0
+charging-online before create_asks=none quotas=none
+charging-online before used=none asks=none quotas=none

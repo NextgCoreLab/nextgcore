@@ -332,6 +332,15 @@ before it, only `amf`, `smf`, `ausf`, `udm` and `easdf`). Under `production`:
   including the client material, since an NF that cannot dial its peers is not
   usable — rather than falling back to cleartext.
 
+The scheme of a **callback URI** decides how a notification is sent (#3265, #3666; the
+`nef` has its own rule for the address of an AF). Under `production` a subscription whose callback URI is not
+`https` is refused with **400**, and nothing is sent to an `http` one from a registration
+or a request. So what an operator sets as the address
+of an NF for others, such as `SMF_SBI_ADVERTISE_URI`, has to be `https` there. Under `dev`
+an `https` callback URI is dialled with TLS, with those of the files of
+`NEXTGCORE_SBI_TLS_CA`, `NEXTGCORE_SBI_TLS_CLIENT_CERT` and `NEXTGCORE_SBI_TLS_CLIENT_KEY`
+that exist.
+
 The outbound half also covers the shared peer-client cache in
 `nextgcore-sbi`'s global context, so **peripheral NFs that resolve peers through
 it follow the profile too**.

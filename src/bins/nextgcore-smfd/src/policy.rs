@@ -21,7 +21,7 @@
 
 use crate::session_address::SessionAddress;
 use crate::sm_policy_association::{RequestInfo, SmPolicyAssociation};
-use crate::{always_on, gsm_ies};
+use crate::{always_on, gsm_ies, secondary_auth};
 use nextgcore_sbi::client::SbiClient;
 use std::time::Duration;
 
@@ -78,6 +78,10 @@ pub mod gsm_cause {
     pub const PDU_SESSION_DOES_NOT_EXIST: u8 = 54;
     /// #81 Invalid PTI value (TS 24.501 §9.11.4.2, §7.3.1 b)).
     pub const INVALID_PTI_VALUE: u8 = 81;
+    /// #96 (TS 24.501 §9.11.4.2, §7.5.1).
+    pub const INVALID_MANDATORY_INFORMATION: u8 = 96;
+    /// #98 (TS 24.501 §9.11.4.2, §7.4).
+    pub const MESSAGE_TYPE_NOT_COMPATIBLE_WITH_STATE: u8 = 98;
     /// #97 Message type non-existent or not implemented (TS 24.501 §9.11.4.2, §7.4).
     pub const MESSAGE_TYPE_NON_EXISTENT_OR_NOT_IMPLEMENTED: u8 = 97;
 }
@@ -2232,6 +2236,8 @@ pub struct EstablishmentRequest {
     pub requested_ssc_mode: Option<u8>,
     /// Always-on PDU session requested (IEI 0xB-, TS 24.501 §9.11.4.4)
     pub always_on_requested: Option<bool>,
+    /// What it takes of the EASDF's DNS security information (#3423).
+    pub dns_security: crate::dns_security::Support,
 }
 
 /// Parse a PDU Session Establishment Request N1 SM container.
@@ -2263,7 +2269,8 @@ pub fn parse_establishment_request(buf: &[u8]) -> Option<EstablishmentRequest> {
             Some(0 | 7) => None,
             other => other,
         },
-        always_on_requested: always_on::requested(ies),
+        always_on_requested: always_on::requested(ies.clone()),
+        dns_security: crate::dns_security::Support::of(ies.value_of(0x7B).ok().flatten()),
     })
 }
 
@@ -2377,10 +2384,12 @@ pub fn build_establishment_accept(
         dnn,
         cause_5gsm,
         dns_servers,
+        &[],
         mtu,
         mapped_eps_bearer_id,
         None,
         Default::default(),
+        None,
         None,
     )
 }
@@ -2406,6 +2415,8 @@ pub fn build_establishment_accept_with(
     // `dns_servers`: DNS servers for the ePCO IE (TS 24.501 §6.6.1); empty omits
     // the IE. `mtu`: IPv4 link MTU for the same IE; `None` omits it.
     dns_servers: &[std::net::IpAddr],
+    // The containers of [`crate::dns_security::for_ue`].
+    dns_security: &[u8],
     mtu: Option<u16>,
     // `mapped_eps_bearer_id`: the EBI the AMF assigned this session's default
     // flow, when EPS interworking is enabled and an assignment succeeded (#117).
@@ -2417,6 +2428,8 @@ pub fn build_establishment_accept_with(
     own: crate::qos_flow::AuthorizedQos,
     // #2664.
     always_on: Option<always_on::Indication>,
+    // #2670: what the DN-AAA server sent for the UE.
+    eap_success: Option<secondary_auth::EapResult>,
 ) -> Vec<u8> {
     use crate::gsm_build::{
         encode_qos_flow_descriptions, encode_qos_rules, pf_component_type, pf_direction,
@@ -2538,6 +2551,7 @@ pub fn build_establishment_accept_with(
     if let Some(mapped) = mapped {
         push_mapped_eps_bearer_contexts(&mut msg, &mapped);
     }
+    msg.extend(eap_success.into_iter().flat_map(secondary_auth::eap_ie));
 
     // Authorized QoS flow descriptions (IEI 0x79, TLV-E), TS 24.501 §6.4.1.3: of the default
     // flow when its QFI is not its 5QI, or it is a GBR one, whose bit rates the UE needs, or
@@ -2572,7 +2586,7 @@ pub fn build_establishment_accept_with(
     if !dns_servers.is_empty() || mtu.is_some() {
         let epco = match selected_pdu_session_type {
             pdu_session_type::ETHERNET => crate::gsm_build::build_ethernet_epco(mtu),
-            _ => crate::gsm_build::build_epco(dns_servers, mtu),
+            _ => crate::gsm_build::build_epco(dns_servers, dns_security, mtu),
         };
         if !epco.is_empty() {
             msg.push(0x7B);

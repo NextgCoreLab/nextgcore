@@ -152,7 +152,18 @@ impl Drop for Rig {
         let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
         ctx.served_tai = std::mem::take(&mut self.tais);
         ctx.inter_amf_handover = true;
+        ctx.horizontal_derivation_at_handover = false;
     }
+}
+
+fn derive_kamf(on: bool) {
+    let ctx = crate::context::amf_self();
+    let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+    ctx.horizontal_derivation_at_handover = on;
+}
+
+fn hex(key: &[u8]) -> String {
+    key.iter().map(|o| format!("{o:02x}")).collect()
 }
 
 /// A gNB, and an AMF that takes PDU session 1.
@@ -502,7 +513,6 @@ async fn a_ue_goes_to_another_amf_2839() {
     let created = rig.created(ue);
     assert_eq!(created.len(), 1);
     let (request, body) = (&created[0], body_of(&created[0]));
-    let hex = |key: &[u8]| key.iter().map(|o| format!("{o:02x}")).collect::<String>();
     assert_eq!(
         body["ueContext"]["seafData"],
         json!({
@@ -644,9 +654,19 @@ async fn a_ue_goes_to_another_amf_2839() {
 /// What this AMF sends is what the target side of this software takes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_target_side_takes_the_request_2839() {
+    target_side_takes(28_391_010, false).await;
+}
+
+/// #3578: the same with the horizontal derivation of K_AMF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_target_side_takes_a_derived_kamf_3578() {
+    target_side_takes(28_391_011, true).await;
+}
+
+async fn target_side_takes(ue: u64, derived: bool) {
     nextgcore_core::test_log::init();
     let mut rig = rig().await;
-    let ue = 28_391_010;
+    derive_kamf(derived);
     rig.commanded(ue).await;
     let ncc = ue_of(&rig.server, ue).nhcc;
     let request = rig.created(ue).remove(0);
@@ -693,8 +713,14 @@ async fn the_target_side_takes_the_request_2839() {
                 .next()
                 .map(|id| (*id, ue_of(&rig.server, *id)))
                 .expect("prepared");
-            assert_eq!((there.kamf, there.nhcc), (KAMF, ncc));
-            assert_eq!((there.dl_count, there.ul_count), (9, 6));
+            if derived {
+                let kamf = nextgcore_crypt::kdf::nextgcore_kdf_kamf_prime(&KAMF, 1, 9);
+                assert_eq!((there.kamf, there.nhcc), (kamf, 0));
+                assert_eq!((there.dl_count, there.ul_count), (1, 0));
+            } else {
+                assert_eq!((there.kamf, there.nhcc), (KAMF, ncc));
+                assert_eq!((there.dl_count, there.ul_count), (9, 6));
+            }
             assert_eq!(there.nas_ksi, 4);
             assert_eq!(there.ue_radio_capability, [0x0A, 0x0B]);
             asked.abort();
@@ -964,7 +990,7 @@ async fn a_ue_that_cannot_go_2839() {
         ),
         ("not registered", |s| s.registered = false, NOT_ALLOWED),
         (
-            "a K_AMF that the gNB has no key of yet",
+            "a K_AMF without a key for the next gNB",
             |s| s.amf_ue.as_kamf = Some([7; 32]),
             OTHER_PROCEDURE,
         ),
@@ -1876,7 +1902,9 @@ async fn the_keys_go_to_the_right_amf_only_2839() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "the_keys_go_to_the_right_amf_only_2839 runs it"]
 async fn in_production_2839() {
-    use crate::namf_server::handover_to_amf::{HandoverAway, NotPrepared, Offer, TargetAmf};
+    use crate::namf_server::handover_to_amf::{
+        HandedKeys, HandoverAway, NotPrepared, Offer, TargetAmf,
+    };
     let dir = std::path::PathBuf::from(std::env::var("CERTIFICATES_2839").expect("the directory"));
     let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
     let mut server = capturing_ngap_server().await;
@@ -1919,7 +1947,14 @@ async fn in_production_2839() {
             port: addr.port(),
         };
         let away = HandoverAway::to(&amf);
-        let offer = Offer::new(&ue_of(&server, ue), &away, &required, json!({})).expect("an offer");
+        let offer = Offer::new(
+            &ue_of(&server, ue),
+            &HandedKeys::InUse,
+            &away,
+            &required,
+            json!({}),
+        )
+        .expect("an offer");
         let answer = amf.create(offer, Duration::from_secs(5)).await;
         amf.release(&supi(ue)).await;
         let got = got.lock().expect("got");
@@ -1944,8 +1979,120 @@ async fn in_production_2839() {
         port: down.port(),
     };
     let away = HandoverAway::to(&amf);
-    let offer = Offer::new(&ue_of(&server, ue), &away, &required, json!({})).expect("an offer");
+    let offer = Offer::new(
+        &ue_of(&server, ue),
+        &HandedKeys::InUse,
+        &away,
+        &required,
+        json!({}),
+    )
+    .expect("an offer");
     let answer = amf.create(offer, Duration::from_secs(5)).await;
     assert!(matches!(answer, Err(NotPrepared::NotSent(_))), "{answer:?}");
     super::reallocation_tests::passes_on_in_production(&dir, TARGET_AMF).await;
+}
+
+/// #3578: with the horizontal derivation the other AMF gets K_AMF' and a K_gNB of it, and never
+/// the K_AMF in use. The UE and this AMF go on with that one when the handover ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_derived_kamf_goes_to_the_other_amf_3578() {
+    use nextgcore_crypt::kdf;
+    let mut rig = rig().await;
+    derive_kamf(true);
+    type Change = fn(&mut UeNasContext);
+    let cases: [(&str, Change); 2] = [
+        ("a UE", |_| {}),
+        // The derived key goes to the gNB in any case.
+        ("a gNB without a key of the K_AMF", |s| {
+            s.amf_ue.as_kamf = Some([7; 32])
+        }),
+    ];
+    for (ue, (what, change)) in (28_391_600u64..).zip(cases) {
+        rig.ue(ue, &[1]);
+        rig.server.ue_auth_state.with_mut(ue, change);
+        let before = ue_of(&rig.server, ue);
+        // Each attempt has another COUNT, and so another K_AMF'.
+        for (attempt, count) in [(0, 9), (1, 10)] {
+            let sent = rig.asks(&required(ue, &[1])).await;
+            assert!(is_command(&sent), "{what}: {sent:?}");
+            let body = body_of(&rig.created(ue)[attempt]);
+            let kamf = kdf::nextgcore_kdf_kamf_prime(&KAMF, 1, count);
+            let kgnb = kdf::nextgcore_kdf_kgnb_and_kn3iwf(&kamf, u32::MAX, 1);
+            assert_eq!(
+                body["ueContext"]["seafData"],
+                json!({
+                    "ngKsi": { "tsc": "NATIVE", "ksi": 4 },
+                    "keyAmf": { "keyType": "KAMF", "keyVal": hex(&kamf) },
+                    "nh": hex(&kgnb),
+                    "ncc": 0,
+                    "keyAmfChangeInd": true,
+                    "keyAmfHDerivationInd": true,
+                }),
+                "{what}"
+            );
+            assert!(!body.to_string().contains(&hex(&KAMF)), "{what}");
+            assert_eq!(
+                body["ueContext"]["mmContextList"][0]["nasDownlinkCount"],
+                count
+            );
+            rig.cancels(ue).await;
+            rig.turn().await;
+            rig.at_gnb();
+            rig.is_here(ue, what);
+            let held = ue_of(&rig.server, ue);
+            assert_eq!((held.kamf, held.as_kamf), (KAMF, before.as_kamf), "{what}");
+            assert_eq!(
+                (held.nhcc, held.nh, held.dl_count),
+                (2, NH, count + 1),
+                "{what}"
+            );
+        }
+        rig.end(ue);
+    }
+}
+
+/// #3578: the gNB of the UE has no key of the K_AMF in use. The other AMF gets a K_gNB of it,
+/// and after a handover that failed the gNB here still gets its key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_kamf_goes_with_a_new_as_key_3578() {
+    let mut rig = rig().await;
+    let ue = 28_391_610;
+    let old = Some([7; 32]);
+    let refused = refusal(403, &json!({ "error": { "cause": "HANDOVER_FAILURE" } }));
+    for (what, amf) in [
+        ("refused", refused),
+        ("prepared", Does::Takes(vec![1], vec![])),
+    ] {
+        rig.peers.lock().expect("peers").got.clear();
+        rig.set(amf);
+        rig.ue(ue, &[1]);
+        rig.server.ue_auth_state.with_mut(ue, |s| {
+            s.amf_ue.as_kamf = old;
+            s.as_rekeying.due = Some(5);
+        });
+        let sent = rig.asks(&required(ue, &[1])).await;
+        assert_eq!(is_command(&sent), what == "prepared", "{sent:?}");
+        let body = body_of(&rig.created(ue)[0]);
+        let kgnb = nextgcore_crypt::kdf::nextgcore_kdf_kgnb_and_kn3iwf(&KAMF, 5, 1);
+        assert_eq!(
+            body["ueContext"]["seafData"],
+            json!({
+                "ngKsi": { "tsc": "NATIVE", "ksi": 4 },
+                "keyAmf": { "keyType": "KAMF", "keyVal": hex(&KAMF) },
+                "nh": hex(&kgnb),
+                "ncc": 0,
+                "keyAmfChangeInd": true,
+            }),
+            "{what}"
+        );
+        if what == "refused" {
+            rig.is_here(ue, what);
+            let state = rig.server.ue_auth_state.get(ue).expect("the UE");
+            assert_eq!(state.as_rekeying.due, Some(5));
+            let held = &state.amf_ue;
+            assert_eq!((held.kamf, held.as_kamf), (KAMF, old));
+            assert_eq!((held.nhcc, held.nh, held.dl_count), (2, NH, 10));
+        }
+        rig.end(ue);
+    }
 }

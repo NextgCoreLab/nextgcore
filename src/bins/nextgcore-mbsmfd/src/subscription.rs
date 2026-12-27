@@ -16,6 +16,7 @@ use crate::context::{unix_to_rfc3339, MbsSession, SecurityContext};
 use crate::service_info::{self, Refusal};
 use crate::types::{MbsSessionId, Ssm, TunnelAddress};
 use nextgcore_pfcp::mbs::MulticastTransport;
+use nextgcore_sbi::callback::CallbackUri;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -418,6 +419,8 @@ impl SubEntry {
         let notify_uri = text("notifyUri")
             .filter(|u| !u.is_empty())
             .ok_or_else(|| refuse("MANDATORY_IE_MISSING", "subscription needs a notifyUri"))?;
+        CallbackUri::new(&notify_uri)
+            .map_err(|why| refuse("MANDATORY_IE_INCORRECT", format!("notifyUri is {why}")))?;
         let notify_correlation_id = text("notifyCorrelationId");
         let limit = now.saturating_add(max_secs);
         let expires_at = match text("expiryTime") {
@@ -662,22 +665,19 @@ pub async fn send_notify_post(
         }
     };
 
-    let (host, port) = match crate::parse_host_port(notify_uri) {
-        Some(hp) => hp,
-        None => {
+    let to = match CallbackUri::new(notify_uri) {
+        Ok(to) => to,
+        Err(why) => {
             log::warn!(
-                "[sub] invalid notifyUri (cannot parse host:port): {notify_uri}",
+                "[sub] notifyUri {notify_uri} is {why}",
                 notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
             );
             return;
         }
     };
 
-    let path = extract_path(notify_uri);
-    let sbi_ctx = nextgcore_sbi::context::global_context();
-    let client = sbi_ctx.get_callback_client(&host, port).await;
-
-    match client.notify_json(callback, &path, &body_val).await {
+    let client = nextgcore_sbi::context::global_context().callback_client(&to);
+    match client.notify_json(callback, to.path(), &body_val).await {
         Ok(rsp) if rsp.status / 100 == 2 => {
             log::debug!(
                 "[sub] notification delivered to {notify_uri} ({})",
@@ -701,17 +701,6 @@ pub async fn send_notify_post(
     }
 }
 
-/// Extract the path (and query) from a URI, defaulting to `/`.
-fn extract_path(uri: &str) -> String {
-    let without_scheme = uri
-        .strip_prefix("https://")
-        .or_else(|| uri.strip_prefix("http://"))
-        .unwrap_or(uri);
-    let start = without_scheme.find('/').unwrap_or(without_scheme.len());
-    let path = &without_scheme[start..];
-    if path.is_empty() { "/" } else { path }.to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,7 +720,7 @@ mod tests {
     /// A ContextStatus subscription of `service` to `events`, known by `corr`.
     fn document(service: &str, corr: &str, events: serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "nfcInstanceId": "smf-1", "mbsSessionId": session(service),
-                            "eventList": events, "notifyUri": "http://a/cb",
+                            "eventList": events, "notifyUri": "https://a/cb",
                             "notifyCorrelationId": corr })
     }
 
@@ -924,6 +913,7 @@ mod tests {
     /// setting the events does.
     #[test]
     fn a_one_time_event_is_reported_once_3112() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let mut store = SubscriptionStore::new();
         let events = serde_json::json!([
             { "eventType": "QOS_INFO", "reportingMode": "ONE_TIME" },
@@ -966,14 +956,35 @@ mod tests {
         assert!(entry_of(&document("010203", "c", none)).is_err());
     }
 
-    // ---- extract_path ----
+    /// #3265: under the production profile a subscription with an `http` URI is refused.
+    #[test]
+    fn a_callback_uri_in_clear_is_refused_in_production_3265() {
+        nextgcore_sbi::test_support::run_in_production("subscription::tests::in_production_3265");
+    }
 
     #[test]
-    fn test_extract_path() {
-        assert_eq!(extract_path("http://host:80/foo/bar"), "/foo/bar");
-        assert_eq!(extract_path("https://host:443/notify"), "/notify");
-        assert_eq!(extract_path("http://host:8080"), "/");
-        assert_eq!(extract_path("/direct/path"), "/direct/path");
+    #[ignore = "a_callback_uri_in_clear_is_refused_in_production_3265 runs it"]
+    fn in_production_3265() {
+        let events = serde_json::json!([{ "eventType": "SESSION_RELEASE" }]);
+        let mut document = document("010203", "c", events);
+        document["notifyUri"] = "https://a/cb".into();
+        assert!(entry_of(&document).is_ok());
+        document["notifyUri"] = "http://a/cb".into();
+        let refused = entry_of(&document).unwrap_err();
+        assert_eq!(refused.cause, "MANDATORY_IE_INCORRECT");
+        assert!(refused.detail.contains("https"), "{}", refused.detail);
+    }
+
+    #[tokio::test]
+    async fn the_scheme_of_the_callback_uri_decides_on_tls_3265() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        for (scheme, tls) in [("https", true), ("http", false)] {
+            let consumer = nextgcore_sbi::test_support::FirstOctet::listen().await;
+            let kind = nextgcore_sbi::callback::Callback::NMBSMF_MBS_SESSION_STATUS;
+            let body = serde_json::json!({});
+            send_notify_post(kind, &consumer.uri(scheme), &body).await;
+            assert_eq!(consumer.was_tls().await, tls, "{scheme}");
+        }
     }
 
     // ---- StatusSubscribeReqData serde ----

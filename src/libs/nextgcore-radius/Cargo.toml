@@ -1,0 +1,22 @@
+[package]
+name = "nextgcore-radius"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "NextGCore RADIUS client for EAP (RFC 2865, RFC 3579)"
+
+[dependencies]
+hmac.workspace = true
+log.workspace = true
+md-5.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

@@ -36,7 +36,6 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::SbiContext;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::owner_binding;
@@ -50,6 +49,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+mod callback_uri_tests;
 mod context;
 mod data_network;
 mod dns_buffer;
@@ -427,9 +428,6 @@ fn easdf_info_list(
         if tls {
             info.insert("dnsSecurityProtocols".into(), serde_json::json!(["TLS"]));
         }
-        if info.is_empty() {
-            continue;
-        }
         match network.info_items() {
             Ok(Some(items)) => {
                 info.insert("sNssaiEasdfInfoList".into(), items);
@@ -440,9 +438,12 @@ fn easdf_info_list(
                 continue;
             }
         }
+        // Also without anything to say: it is for every data network, and the SMF would take
+        // the others for all there are (#3060).
         list.insert((list.len() + 1).to_string(), info.into());
     }
-    (!list.is_empty()).then(|| list.into())
+    let says_something = |info: &serde_json::Value| info != &serde_json::json!({});
+    list.values().any(says_something).then(|| list.into())
 }
 
 /// Load the YAML config. Without the file all settings come from CLI flags and defaults. One
@@ -1329,31 +1330,6 @@ async fn send_dns_message_report(
         "easIpAddresses": addresses,
     });
     dns_report::send(notify_uri, ctx_id, body).await;
-}
-
-/// The client of a report: it follows the SBI security profile (#1666).
-fn report_client(host: &str, port: u16) -> SbiClient {
-    SbiClient::for_peer(host, port)
-}
-
-/// Split `scheme://host:port/path` into `(host, port, path)`.
-fn split_uri(uri: &str) -> Option<(String, u16, String)> {
-    let (default_port, rest) = if let Some(r) = uri.strip_prefix("https://") {
-        (443u16, r)
-    } else if let Some(r) = uri.strip_prefix("http://") {
-        (80u16, r)
-    } else {
-        (80u16, uri)
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].to_string()),
-        None => (rest, "/".to_string()),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(default_port)),
-        None => (authority.to_string(), default_port),
-    };
-    (!host.is_empty()).then_some((host, port, path))
 }
 
 // ---------------------------------------------------------------------------
@@ -2704,6 +2680,15 @@ easdf:
             info("{}", true),
             Some(json!({ "1": { "dnsSecurityProtocols": ["TLS"] } }))
         );
+        // #3060: the data network of a listener without an address, and one for all.
+        let yaml = "listeners: [{address: 127.0.0.1}, \
+             {address: 127.0.0.2, dnn: b, s_nssai: {sst: 1}}]";
+        assert_eq!(
+            info(yaml, false),
+            Some(json!({ "1": {}, "2": { "sNssaiEasdfInfoList": [{
+                "sNssai": { "sst": 1 }, "dnnEasdfInfoList": [{ "dnn": "b" }],
+            }] } }))
+        );
         // A DNN alone cannot be said in the profile, and is not made to look like all.
         let yaml = "listeners: [{address: 10.0.0.1}, {address: 10.0.0.2, dnn: a}, \
              {address: '2001:db8::1', dnn: b, s_nssai: {sst: 1, sd: '00000a'}}, \
@@ -2996,8 +2981,8 @@ easdf:
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_reporting_rule_emits_a_dns_message_report() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let _g = lock_globals();
         reset_context(DnsMissBehavior::NxDomain);

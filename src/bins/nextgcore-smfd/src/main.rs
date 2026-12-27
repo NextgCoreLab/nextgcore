@@ -46,7 +46,9 @@ mod default_flow; // #2741: a GBR QoS flow as the default one
 mod demo_d443a; // nextgsim#471: N6 delays on QOS_MON (demo d443a-edge-budget)
 #[cfg(feature = "demo-d443f-compute-upf")]
 mod demo_d443f; // nextgsim#476: UPF load and selection lines (demo d443f-compute-upf)
+mod dns_security;
 mod easdf; // #114: EASDF selection + DNS-context lifecycle (TS 23.501 §5.6.7)
+mod emergency_dnns; // #2670: the DNNs of emergency services, for EPS
 mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23.401 §5.4.1)
 mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communication
 mod eps_tft; // #619: the EPS TFT / TAD coding (TS 24.008 §10.5.6.12)
@@ -90,10 +92,13 @@ mod property_tests;
 mod qos_flow; // #2665: the QoS flows of a session besides the default one
 mod qos_mon; // #1390: QOS_MON through per QoS flow QoS monitoring (N4 SRR, N2 id 181)
 mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can again
+mod quota; // #2737: the quota of a rating group
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
+mod remote_anchor; // #2738: a create for a session whose anchor is another SMF
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
 mod revalidation; // #2727: the time by which the PCF wants to be asked again
 mod sdm_renewal; // #2733: the UDM subscriptions are renewed before they expire
+mod secondary_auth; // #2670: authentication by a DN-AAA server (TS 23.502 §4.3.2.3)
 mod served_slices; // #2813: the slices and DNNs of the smfInfo
 mod serving_smf_change; // #2777: another SMF has the PDU session (TS 29.503 §5.3.2.3.2)
 mod session_address; // #2668: the addresses of a session
@@ -195,6 +200,7 @@ fn render_metrics() -> String {
     charging::render(&mut out);
     charging_session::render(&mut out);
     udm_restoration::render(&mut out);
+    secondary_auth::render(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
     #[cfg(feature = "demo-d443f-compute-upf")]
@@ -915,6 +921,10 @@ struct SmfSection {
     up_security: Option<Vec<up_security::UpSecurityYaml>>,
     /// #2664: the always-on PDU sessions per DNN and S-NSSAI.
     always_on: Option<Vec<always_on::AlwaysOnYaml>>,
+    /// #2670: the DNNs of emergency services.
+    emergency_dnns: Option<Vec<String>>,
+    /// #2670: the data networks whose PDU sessions a DN-AAA server authenticates.
+    secondary_authentication: Option<Vec<secondary_auth::SecondaryAuthYaml>>,
     /// #2813: the slices and DNNs that the NRF is told.
     served_slices: Option<Vec<served_slices::ServedSliceYaml>>,
     /// #619: PCC rules this PGW-C activates locally as dedicated EPS bearers.
@@ -1014,6 +1024,10 @@ struct SmfConfig {
     up_security: Vec<up_security::LocalPolicy>,
     /// `smf.always_on`.
     always_on: Vec<always_on::Entry>,
+    /// `smf.emergency_dnns`.
+    emergency_dnns: Vec<String>,
+    /// `smf.secondary_authentication`.
+    secondary_auth: Vec<secondary_auth::Entry>,
     /// `smf.served_slices`.
     served_slices: Vec<served_slices::ServedSlice>,
     /// S5/S8 GTP-C bind address, from `smf.gtpc.server[0]` (#52). `None` leaves the
@@ -1062,6 +1076,8 @@ impl Default for SmfConfig {
             mtu: None,
             up_security: Vec::new(),
             always_on: Vec::new(),
+            emergency_dnns: emergency_dnns::default(),
+            secondary_auth: Vec::new(),
             served_slices: Vec::new(),
             pools: Default::default(),
             session_types: Vec::new(),
@@ -1176,6 +1192,12 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.up_security {e}"))?;
         config.always_on = always_on::parse(smf.always_on.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.always_on {e}"))?;
+        config.emergency_dnns = emergency_dnns::parse(smf.emergency_dnns)
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.emergency_dnns {e}"))?;
+        let entries = smf.secondary_authentication.unwrap_or_default();
+        config.secondary_auth = secondary_auth::parse(entries).map_err(|e| {
+            anyhow::anyhow!("SMF config '{path}': smf.secondary_authentication {e}")
+        })?;
         config.served_slices = served_slices::parse(smf.served_slices.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.served_slices {e}"))?;
         // #1538: a non-GBR rule's MBR/GBR is dropped here, with one WARN per rule.
@@ -1277,6 +1299,23 @@ fn dns_servers_for_ue(
         false => ue.v6.is_some(),
     });
     servers
+}
+
+/// What a UE with `support` is told of the security of the EASDF with the addresses `easdf`
+/// (#3423): `info`, when `servers`, those for the UE, have that EASDF.
+fn dns_security_for_ue(
+    servers: &[std::net::IpAddr],
+    easdf: SessionAddress,
+    info: &[String],
+    support: &dns_security::Support,
+) -> Vec<u8> {
+    use std::net::IpAddr;
+    let v4 = easdf.v4.map(IpAddr::V4);
+    let mut of_easdf = v4.into_iter().chain(easdf.v6.map(IpAddr::V6));
+    if !of_easdf.any(|a| servers.contains(&a)) {
+        return Vec::new();
+    }
+    dns_security::for_ue(info, support)
 }
 
 /// What the router of a session with `prefix` advertises: the DNS servers are those of the
@@ -1584,6 +1623,14 @@ async fn main() -> Result<()> {
     if let Ok(mut ctx) = smf_self().write() {
         ctx.up_security = config.up_security.clone();
         ctx.always_on = config.always_on.clone();
+        ctx.emergency_dnns = config.emergency_dnns.clone();
+        ctx.secondary_auth = config.secondary_auth.clone();
+        if secondary_auth::follows_subscription(&ctx.secondary_auth) && !udm::enabled() {
+            log::warn!(
+                "smf.secondary_authentication has an entry with `when: subscribed`, and the \
+                 subscription is not read without SMF_UDM: it applies to no session"
+            );
+        }
         ctx.served_slices = config.served_slices.clone();
         let warning = served_slices::warning(&ctx.served_slices, udm::configured_pgw_fqdn());
         if let Some(text) = warning {
@@ -5437,6 +5484,13 @@ fn subscription_refusal(
         E::SscNotSubscribed { allowed } => {
             return sm_context_create_ssc_error("SSC_DENIED", psi, pti, allowed)
         }
+        E::NotAuthenticated(eap_failure) => {
+            let cause = gsm::USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED;
+            // It has neither of the IEs that come before the EAP message.
+            let mut n1 = policy::build_establishment_reject_ext(psi, pti, cause, None, reject_to);
+            n1.extend(eap_failure.into_iter().flat_map(secondary_auth::eap_ie));
+            return sm_context_create_error_with_n1(403, "SUBSCRIPTION_DENIED", &n1);
+        }
     };
     sm_context_create_error(status, cause, psi, pti, gsm_cause, reject_to)
 }
@@ -5534,7 +5588,8 @@ fn validate_sm_context_create_data(body: &serde_json::Value) -> Option<&'static 
 async fn handle_sm_context_create(request: &SbiRequest) -> SbiResponse {
     let establishment = session_metrics::is_establishment(request);
     let response = handle_sm_context_create_inner(request).await;
-    if establishment {
+    // Else it is counted when the UE gets its answer.
+    if establishment && !session_metrics::is_early(&response) {
         session_metrics::observe_establishment(&response);
     }
     response
@@ -5574,6 +5629,10 @@ async fn handle_sm_context_create_inner(request: &SbiRequest) -> SbiResponse {
         }
     };
 
+    if let Some(refusal) = remote_anchor::refuse(request, &req_body) {
+        return refusal;
+    }
+
     // ---- #475: EPS→5GS handover preparation using N26 (TS 29.502 §5.2.2.2.3) ----
     // Before the mandatory-IE validation, because that validation is for an ESTABLISHMENT:
     // TS 29.502 Table 6.1.6.2.2-1 exempts `pduSessionId`, `dnn` and `sNssai` *"during an EPS
@@ -5608,6 +5667,25 @@ async fn handle_sm_context_create_inner(request: &SbiRequest) -> SbiResponse {
         };
         if create.existing {
             return adopt_existing_session(&create, reject_to).await;
+        }
+        let n1 = resolve_binary_ref(request, &req_body["n1SmMsg"]).unwrap_or_default();
+        let session = (create.supi.as_str(), create.psi);
+        let limit = turn_limit(create.emergency);
+        match secondary_auth::before_create(session, &n1, &req_body, limit).await {
+            secondary_auth::Earlier::Nothing => {}
+            secondary_auth::Earlier::Same(answer) => return *answer,
+            secondary_auth::Earlier::Stuck => {
+                log::warn!(
+                    "PSI {}: refused, an earlier create does not end",
+                    create.psi
+                );
+                return create.refuse(
+                    500,
+                    "SYSTEM_FAILURE",
+                    policy::gsm_cause::NETWORK_FAILURE,
+                    reject_to,
+                );
+            }
         }
         create.release_replaced().await;
         establish_detached(request.clone(), req_body.clone()).await
@@ -5945,6 +6023,12 @@ async fn adopt_existing_session(
         .unwrap_or(binding.pdu_session_type);
     let (epco_dns, epco_mtu) = epco_config();
     let epco_dns = dns_servers_for_ue(binding.ue_address(), binding.easdf_dns_servers(), epco_dns);
+    let dns_security = dns_security_for_ue(
+        &epco_dns,
+        binding.easdf_dns_servers(),
+        &binding.easdf_dns_security,
+        &create.n1.dns_security,
+    );
     let n1 = policy::build_establishment_accept_with(
         binding.psi,
         create.n1.pti,
@@ -5966,6 +6050,7 @@ async fn adopt_existing_session(
         (requested != binding.pdu_session_type && !binding.either_ip_allowed)
             .then(|| session_types::only_allowed(binding.pdu_session_type)),
         &epco_dns,
+        &dns_security,
         epco_mtu,
         binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id),
         binding.default_flow_rates(),
@@ -5975,6 +6060,7 @@ async fn adopt_existing_session(
             (binding.sst, binding.sd.as_deref()),
             create.n1.always_on_requested,
         ),
+        None,
     );
     log::info!(
         "ref={reference} (PSI {}): existing PDU session taken over",
@@ -6253,16 +6339,23 @@ impl Drop for CreateAbandonGuard {
 /// its own (N4 session, SM policy, address, SDM subscription, DNS context) and
 /// leaves the pair's NSACF entry, UECM registration and event state to the newer
 /// session ([`newer_session_for`]).
+///
+/// #2670: with a secondary authentication the create is answered before the establishment has
+/// ended, which goes on in its task and tells the UE and the AMF how it ended.
 async fn establish_detached(request: SbiRequest, req_body: serde_json::Value) -> SbiResponse {
     let handoff = std::sync::Arc::new(std::sync::Mutex::new(CreateHandoff::Pending));
     let mut guard = CreateAbandonGuard {
         handoff: handoff.clone(),
         answered: false,
     };
+    let (early, early_answer) = tokio::sync::oneshot::channel();
+    let mut later = secondary_auth::Later::new(early);
     let establishment = async move {
-        let response = state_writer::on_disk(establish_sm_context(&request, req_body)).await;
+        let established = establish_sm_context(&request, req_body, &mut later);
+        let response = state_writer::on_disk(established).await;
+        let response = Box::pin(later.finish(response)).await?;
         CreateHandoff::finish(&handoff, &response);
-        response
+        Some(response)
     };
     #[cfg(test)]
     let task = match TEST_OAUTH2_CLIENT.try_with(Arc::clone) {
@@ -6271,12 +6364,19 @@ async fn establish_detached(request: SbiRequest, req_body: serde_json::Value) ->
     };
     #[cfg(not(test))]
     let task = tokio::spawn(establishment);
+    if let Ok(early) = early_answer.await {
+        guard.answered = true;
+        let _ = early.taken.send(());
+        return early.response;
+    }
     let result = task.await;
     guard.answered = true;
     match result {
-        Ok(response) => response,
-        Err(e) => {
-            log::error!("SM context establishment task failed: {e}");
+        Ok(Some(response)) => response,
+        failed => {
+            if let Err(e) = failed {
+                log::error!("SM context establishment task failed: {e}");
+            }
             eps_to_5gs::sm_context_error(500, "SYSTEM_FAILURE", "the establishment failed")
         }
     }
@@ -6284,7 +6384,11 @@ async fn establish_detached(request: SbiRequest, req_body: serde_json::Value) ->
 
 /// The establishment half of CreateSMContext (TS 29.502 §5.2.2.2.1, TS 23.502
 /// §4.3.2.2.1), run on its own task by [`establish_detached`] (#1874).
-async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value) -> SbiResponse {
+async fn establish_sm_context(
+    request: &SbiRequest,
+    req_body: serde_json::Value,
+    later: &mut secondary_auth::Later,
+) -> SbiResponse {
     // ---- Strict mandatory/conditional IE validation (smfd-06) ----
     // Reject genuinely-missing mandatory IEs up front with the correct
     // ProblemDetails cause (default-permissive on supi/anType, which the
@@ -6449,6 +6553,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // #2666: the UE's maximum data rate for integrity protection.
     let integrity_max_rate;
     let always_on_requested;
+    let dns_security_support;
     let (pti, requested_type, requested_ssc) =
         match resolve_binary_ref(request, &req_body["n1SmMsg"]) {
             Some(n1_bytes) => match policy::parse_establishment_request(&n1_bytes) {
@@ -6470,6 +6575,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     );
                     integrity_max_rate = req.integrity_max_rate;
                     always_on_requested = req.always_on_requested;
+                    dns_security_support = req.dns_security.clone();
                     if req.pti == PTI_RESERVED {
                         // TS 24.501 §7.3.1 d): ignored, so nothing for the UE.
                         return eps_to_5gs::sm_context_error(
@@ -6934,6 +7040,32 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         let ethernet = sub.ethernet.clone();
         Ok((subscribed, ssc, security, types, Some(ethernet)))
     });
+    // #2670, TS 23.502 §4.3.2.2.1 step 6: before anything is asked of the PCF and the UPF.
+    let mut eap_success = None;
+    let checked = match checked {
+        Ok(checked) if !emergency => {
+            let n1 = resolve_binary_ref(request, &req_body["n1SmMsg"]).unwrap_or_default();
+            let candidate = secondary_auth::Candidate {
+                sm_context_ref: &sm_context_ref,
+                supi: &supi,
+                gpsi: gpsi.as_deref(),
+                psi: pdu_session_id,
+                dnn: &dnn,
+                slice: (sst, snssai_sd.as_deref()),
+                subscribed: checked.0.as_ref().is_some_and(|s| s.secondary_auth),
+                n1: &n1,
+                req_body: &req_body,
+            };
+            match Box::pin(later.authenticate(&candidate)).await {
+                Ok(eap) => {
+                    eap_success = eap;
+                    Ok(checked)
+                }
+                Err(eap_failure) => Err(udm::SmDataError::NotAuthenticated(eap_failure)),
+            }
+        }
+        other => other,
+    };
     // #2668: the type, by what is allowed and what there is. The session holds its prefix, and
     // frees it when it ends.
     let checked = checked.and_then(|(subscribed, ssc, security, allowed, for_ethernet)| {
@@ -7492,6 +7624,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         v6: c.dns_server_v6,
     });
     let easdf_dns_servers = easdf_dns_servers.unwrap_or_default();
+    let easdf_dns_security = easdf_context.as_ref().map(|c| c.dns_security.clone());
+    let easdf_dns_security = easdf_dns_security.unwrap_or_default();
     // #2668: from here on the UE's solicitations are answered.
     let router_ends = router_side.map(|((side, (teid, ip)), prefix)| {
         let router = router_of(prefix, easdf_dns_servers);
@@ -7705,6 +7839,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     easdf,
                     easdf_dns_server: easdf_dns_servers.v4,
                     easdf_dns_server_v6: easdf_dns_servers.v6,
+                    easdf_dns_security: easdf_dns_security.clone(),
                     easdf_reported_eas: Vec::new(),
                     mapped_eps_bearer_id,
                     first_ue_modification_pending: false,
@@ -7794,6 +7929,12 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         .and_then(|s| u32::from_str_radix(s, 16).ok());
     let (epco_dns, epco_mtu) = epco_config();
     let epco_dns = dns_servers_for_ue(ue, easdf_dns_servers, epco_dns);
+    let dns_security = dns_security_for_ue(
+        &epco_dns,
+        easdf_dns_servers,
+        &easdf_dns_security,
+        &dns_security_support,
+    );
     let n1_sm_msg = policy::build_establishment_accept_with(
         pdu_session_id,
         pti,
@@ -7811,11 +7952,13 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         // TS 24.501 §8.3.2.2: when it is not the type that the UE asked for.
         type_cause,
         &epco_dns,
+        &dns_security,
         epco_mtu,
         mapped_eps_bearer_id,
         session_qos.default_rates,
         qos_flow::all_for_ue(&sdf_rules, &qos_flows),
         always_on::indication(&dnn, (sst, snssai_sd.as_deref()), always_on_requested),
+        eap_success,
     );
 
     // ---- N2 SM Information: real-APER PDUSessionResourceSetupRequestTransfer ----
@@ -9646,6 +9789,11 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
         );
     }
 
+    // #2670: its establishment waits for the authentication of the UE.
+    if let Some(answer) = secondary_auth::update(sm_context_ref, request, &req_body) {
+        return answer;
+    }
+
     let n2_sm_info_type = req_body["n2SmInfoType"].as_str().unwrap_or("");
 
     // TS 23.502 §4.2.3.3 steps 3a and 3b: a message from an AMF while a paging is
@@ -11029,9 +11177,10 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
 /// session) left one serving-SMF registration and SDM subscription per session at the
 /// UDM.
 fn release_sm_context_locally(sm_context_ref: &str) -> Option<String> {
+    let is_announced = moved_to_5gs::is_announced(sm_context_ref);
     let binding = take_sm_context(sm_context_ref)??;
     let status_uri = binding.sm_context_status_uri.clone();
-    spawn_release_side_effects(sm_context_ref, binding);
+    spawn_release_side_effects(sm_context_ref, binding, is_announced);
     status_uri
 }
 
@@ -11448,13 +11597,9 @@ fn udm_release_permits() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
 /// Run [`release_side_effects`] in its own task, marked in flight. The UDM cleanup
 /// runs first, under its own bound [`UDM_RELEASE_FANOUT`] and outside the fan-out
 /// bound (#912 review N1): a create for the same PSI may be waiting on it, and it
-/// must not queue behind other releases' EASDF and AMF work.
-fn spawn_release_side_effects(sm_context_ref: &str, binding: context::PolicyBinding) {
-    spawn_release_side_effects_with(sm_context_ref, binding, true);
-}
-
-/// [`spawn_release_side_effects`], announcing PDU_SES_REL only when `announce`.
-fn spawn_release_side_effects_with(
+/// must not queue behind other releases' EASDF and AMF work. PDU_SES_REL is announced only
+/// when `announce`.
+fn spawn_release_side_effects(
     sm_context_ref: &str,
     binding: context::PolicyBinding,
     announce: bool,
@@ -11595,7 +11740,7 @@ fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription: Option<udm::
 async fn rollback_established_create(sm_context_ref: &str) {
     release_user_plane(sm_context_ref).await;
     if let Some(Some(binding)) = take_sm_context(sm_context_ref) {
-        spawn_release_side_effects_with(sm_context_ref, binding, false);
+        spawn_release_side_effects(sm_context_ref, binding, false);
     }
 }
 
@@ -13460,8 +13605,8 @@ enum N1SmIntent {
     /// 5GSM STATUS (§6.5): the UE reports an error condition.
     Status { cause: Option<u8> },
     /// PDU SESSION AUTHENTICATION COMPLETE (§6.3.1) or SERVICE-LEVEL
-    /// AUTHENTICATION COMPLETE (§6.4.3): the answer to a command this SMF never
-    /// sends, as it runs neither procedure (#1471).
+    /// AUTHENTICATION COMPLETE (§6.4.3), for a session that waits for no authentication
+    /// (#1471).
     AuthenticationComplete { psi: u8, pti: u8, message_type: u8 },
     /// REMOTE UE REPORT (§6.6.2): a 5G ProSe UE-to-network relay UE reports its
     /// remote UEs (#1471).
@@ -13748,8 +13893,19 @@ async fn handle_n1_sm_message(sm_context_ref: &str, n1: &[u8]) -> SbiResponse {
             SbiResponse::with_status(204)
         }
 
-        // #1471. This SMF sends no PDU SESSION AUTHENTICATION COMMAND and no
-        // SERVICE-LEVEL AUTHENTICATION COMMAND, so it implements neither COMPLETE.
+        // #2670: no exchange waits for it (`secondary_auth`): it has ended, or this came twice.
+        // TS 24.501 §7.4: for a message not compatible with the protocol state, "the network
+        // actions are implementation dependent". A STATUS could end what the UE does next.
+        N1SmIntent::AuthenticationComplete {
+            pti: PTI_UNASSIGNED,
+            message_type: gsm_build::message_type::PDU_SESSION_AUTHENTICATION_COMPLETE,
+            ..
+        } => {
+            log::info!("ref={sm_context_ref}: a PDU SESSION AUTHENTICATION COMPLETE is too late");
+            SbiResponse::with_status(204)
+        }
+
+        // #1471. This SMF sends no SERVICE-LEVEL AUTHENTICATION COMMAND.
         // - TS 24.501 §7.3.1 b): an assigned PTI is answered 5GSM STATUS #81 "invalid PTI
         //   value".
         // - §7.4 otherwise: a message type "not implemented by the receiver" is
@@ -13767,7 +13923,7 @@ async fn handle_n1_sm_message(sm_context_ref: &str, n1: &[u8]) -> SbiResponse {
             };
             log::warn!(
                 "ref={sm_context_ref}: 5GSM {message_type:#04x} (PTI={pti}) for an \
-                 authentication this SMF never started; answering 5GSM STATUS #{cause}"
+                 authentication that does not run; answering 5GSM STATUS #{cause}"
             );
             let status = policy::build_gsm_status(psi, pti, cause);
             sbi_response_with_n1(200, serde_json::json!({}), &status)
@@ -13933,18 +14089,6 @@ fn build_sm_context_status_notification(
     serde_json::json!({ "statusInfo": status_info })
 }
 
-/// Extract the path (and query) portion of an absolute or relative URI.
-fn uri_path(uri: &str) -> String {
-    let stripped = uri
-        .strip_prefix("https://")
-        .or_else(|| uri.strip_prefix("http://"))
-        .unwrap_or(uri);
-    match stripped.find('/') {
-        Some(idx) => stripped[idx..].to_string(),
-        None => "/".to_string(),
-    }
-}
-
 /// POST an SmContextStatusNotification to the AMF-supplied `smContextStatusUri`
 /// (TS 29.502 §5.2.2.8) on SMF-initiated release / abnormal termination. A
 /// missing URI is a no-op (notifications disabled). Best-effort: transport
@@ -13959,17 +14103,19 @@ async fn send_sm_context_status_notification(
         log::debug!("No smContextStatusUri — skipping SmContextStatusNotification");
         return;
     };
-    let Some((host, port)) = policy::split_host_port(status_uri) else {
-        log::warn!(
-            "smContextStatusUri '{status_uri}' is not a valid URI — skipping notification",
-            status_uri = nextgcore_sbi::log_redact::redact_callback_uri(status_uri)
-        );
-        return;
+    let to = match nextgcore_sbi::callback::CallbackUri::new(status_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!(
+                "smContextStatusUri '{status_uri}' is not usable ({why}) — skipping notification",
+                status_uri = nextgcore_sbi::log_redact::redact_callback_uri(status_uri)
+            );
+            return;
+        }
     };
-    let path = uri_path(status_uri);
     let body = build_sm_context_status_notification(resource_status, cause);
     let client = nextgcore_sbi::client::SbiClient::new(
-        nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+        to.client_config()
             .with_connect_timeout(std::time::Duration::from_secs(2))
             .with_request_timeout(std::time::Duration::from_secs(3)),
     );
@@ -13977,7 +14123,7 @@ async fn send_sm_context_status_notification(
     match client
         .notify_json(
             nextgcore_sbi::callback::Callback::NSMF_SM_CONTEXT_STATUS,
-            &path,
+            to.path(),
             &body,
         )
         .await
@@ -14137,6 +14283,9 @@ async fn handle_sm_context_release(
         );
     }
 
+    if secondary_auth::release(sm_context_ref) {
+        return SbiResponse::with_status(204);
+    }
     release_context(sm_context_ref, Release::ByAmf).await
 }
 
@@ -14170,6 +14319,7 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
         let ue_ip = ue_address_for(sm_context_ref);
         (seid, n4_release::Deletion::begin(smf_n4_seid, seid, ue_ip))
     });
+    let is_announced = moved_to_5gs::is_announced(sm_context_ref);
     let Some(binding) = take_sm_context(sm_context_ref) else {
         log::warn!("SM Context Release ref={sm_context_ref}: already released by another path");
         return SbiResponse::with_status(204);
@@ -14270,7 +14420,7 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
             // The AMF may have given this EBI to the new session of the same ID.
             binding.mapped_eps_bearer_id = None;
         }
-        release_side_effects(sm_context_ref, &binding, true).await;
+        release_side_effects(sm_context_ref, &binding, is_announced).await;
     }
 
     SbiResponse::with_status(204)
@@ -14329,6 +14479,7 @@ fn bind_created_sm_context(resp: &SbiResponse, owner: Option<String>) {
     else {
         return;
     };
+    secondary_auth::set_owner(&reference, &owner);
     let handle = smf_self();
     let Ok(ctx) = handle.read() else {
         return;
@@ -14343,10 +14494,13 @@ fn bind_created_sm_context(resp: &SbiResponse, owner: Option<String>) {
 
 /// #1860: the SM context's bound serving AMF, `None` when it has none.
 fn sm_context_owner(sm_context_ref: &str) -> Option<String> {
-    let handle = smf_self();
-    let ctx = handle.read().ok()?;
-    let bindings = ctx.policy_bindings.read().ok()?;
-    bindings.get(sm_context_ref)?.serving_amf.clone()
+    let bound = || {
+        let handle = smf_self();
+        let ctx = handle.read().ok()?;
+        let bindings = ctx.policy_bindings.read().ok()?;
+        bindings.get(sm_context_ref)?.serving_amf.clone()
+    };
+    bound().or_else(|| secondary_auth::owner(sm_context_ref))
 }
 
 /// #1860, TS 29.502 §5.2.2.3-§5.2.2.5 / TS 33.501 §13.4.1: only the serving AMF
@@ -16722,8 +16876,10 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 #[cfg(test)]
 mod tests {
     mod always_on;
+    mod callback_uri;
     mod charged_sessions;
     mod easdf_context;
+    mod easdf_selection;
     mod emergency_without_supi;
     mod eps_transfer;
     mod establishment_outcome;
@@ -16738,12 +16894,15 @@ mod tests {
     mod log_identities;
     mod modification_command;
     mod non_allowed_area;
+    mod online_charging;
     mod pcc_rules;
     mod pcf_selection_tests;
     mod policy_triggers;
     mod qos_flows;
     mod qos_notification;
+    mod remote_anchor;
     mod restored;
+    pub(crate) mod secondary_auth;
     mod serving_smf_change;
     mod session_modification;
     mod session_release;
@@ -22408,18 +22567,6 @@ mod tests {
         send_sm_context_status_notification(None, "RELEASED", None).await;
     }
 
-    /// The path portion is extracted from an absolute AMF callback URI.
-    #[test]
-    fn uri_path_extraction() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
-        assert_eq!(
-            uri_path("http://amf.example:7777/namf-comm/v1/ue-contexts/imsi-1/sm-context-status/7"),
-            "/namf-comm/v1/ue-contexts/imsi-1/sm-context-status/7"
-        );
-        assert_eq!(uri_path("/already/a/path"), "/already/a/path");
-        assert_eq!(uri_path("https://amf:443"), "/");
-    }
-
     // ==================================================================
     // #77: UE-initiated N1 5GSM procedures, ePCO, SSC, DNN labels.
     // ==================================================================
@@ -22476,6 +22623,7 @@ mod tests {
                         easdf: None,
                         easdf_dns_server: None,
                         easdf_dns_server_v6: None,
+                        easdf_dns_security: Vec::new(),
                         mapped_eps_bearer_id: None,
                         first_ue_modification_pending: false,
                         easdf_reported_eas: Vec::new(),
@@ -24769,7 +24917,7 @@ mod tests {
         let spawners: [fn(); 9] = [
             || {
                 let binding = context::PolicyBinding::snapshot_default();
-                spawn_release_side_effects("cut-off", binding)
+                spawn_release_side_effects("cut-off", binding, true)
             },
             || spawn_create_udm_rollback("imsi-001010000009122", 5, None),
             || spawn_abandoned_create_release("cut-off".into()),
@@ -31388,11 +31536,10 @@ mod tests {
             .map(|p| p.data.to_vec())
     }
 
-    /// **#1471.** This SMF runs no secondary or service-level authentication, so a
-    /// PDU SESSION AUTHENTICATION COMPLETE (0xC6) or a SERVICE-LEVEL
-    /// AUTHENTICATION COMPLETE (0xD9) answers a command it never sent.
-    /// - TS 24.501 §7.4: with no PTI it is a message type not implemented,
-    ///   answered with 5GSM STATUS #97.
+    /// **#1471.** A PDU SESSION AUTHENTICATION COMPLETE (0xC6) or a SERVICE-LEVEL
+    /// AUTHENTICATION COMPLETE (0xD9) for a session that waits for none.
+    /// - TS 24.501 §7.4: with no PTI, the first is late (#2670), and the second is a
+    ///   message type not implemented, answered with 5GSM STATUS #97.
     /// - §7.3.1 b): with an assigned PTI, 5GSM STATUS #81.
     /// - §7.3.1 d): with the reserved PTI, ignored.
     ///
@@ -31417,6 +31564,19 @@ mod tests {
                 (9, policy::gsm_cause::INVALID_PTI_VALUE),
             ] {
                 let resp = handle_n1_sm_message(reference, &n1(6, pti, mt, &eap)).await;
+                if (pti, mt)
+                    == (
+                        0,
+                        gsm_build::message_type::PDU_SESSION_AUTHENTICATION_COMPLETE,
+                    )
+                {
+                    assert_eq!(
+                        (resp.status, answered_n1(&resp)),
+                        (204, None),
+                        "too late (#2670)"
+                    );
+                    continue;
+                }
                 assert_eq!(resp.status, 200, "{mt:#04x} PTI {pti}");
                 assert_eq!(
                     answered_n1(&resp),
@@ -33258,6 +33418,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn event_subscriptions_are_a_real_resource_with_get_put_and_a_404() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = event_exposure::lock_store();
         event_exposure::clear_for_test();
 
@@ -33394,6 +33555,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn an_event_subscription_is_managed_only_by_its_creator_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = event_exposure::lock_store();
         event_exposure::clear_for_test();
         let resp = smf_sbi_request_handler(events_request(
@@ -44359,6 +44521,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_activated_after_the_subscription_is_provisioned_1390() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _q = qos_mon::TEST_LOCK.lock().await;
         let _seeded = crate::context::SeededState::track();
@@ -44644,7 +44807,7 @@ mod tests {
         assert!(qos_mon::active_on(&reference));
         cancel_gsm_timer(&reference, timer::SmfTimerId::T3591);
         let binding = lookup_policy_binding(&reference).unwrap();
-        spawn_release_side_effects_with(&reference, binding, false);
+        spawn_release_side_effects(&reference, binding, false);
         assert!(!qos_mon::active_on(&reference), "forgotten at release");
         qos_mon::quiesce_for_test().await;
         cancel_gsm_timer_for_test(&reference);
@@ -45487,6 +45650,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pdu_resource_setup_response_provisions_a_waiting_subscription_1390() {
+        nextgcore_sbi::test_support::use_dev_profile();
         use base64::Engine as _;
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _q = qos_mon::TEST_LOCK.lock().await;

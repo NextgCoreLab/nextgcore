@@ -536,6 +536,8 @@ pub fn parse_ml_model_prov_subsc_with(
         Some(u) if !u.is_empty() => u.to_string(),
         _ => return Err("notifUri is a mandatory IE".to_string()),
     };
+    nextgcore_sbi::callback::CallbackUri::new(&notif_uri)
+        .map_err(|why| format!("notifUri is {why}"))?;
 
     let event_subs = match body.get("mLEventSubscs").and_then(|v| v.as_array()) {
         Some(arr) if !arr.is_empty() => arr,
@@ -905,6 +907,7 @@ mod tests {
     /// optional `notifCorreId`, and the distinct `mLEvent`s.
     #[test]
     fn test_parse_ml_prov_subsc_ok() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let body = json!({
             "notifUri": "http://anlf.local/ml-cb",
             "notifCorreId": "corr-7",
@@ -1026,6 +1029,7 @@ mod tests {
     /// value is dropped. Any other producer answers as before.
     #[test]
     fn the_model_metric_needs_federated_learning() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let cond = json!({ "modelMetric": "MSE" });
         for (offered, supported, metric, feats) in [
             (Some("1"), MLMODELPROVISION_FL_FEATURES, Some("MSE"), "1"),
@@ -1053,6 +1057,7 @@ mod tests {
     /// `mlAccuracyThreshold` is kept only with ModelProvisionExt, and checked.
     #[test]
     fn the_accuracy_threshold_needs_the_feature_and_a_valid_value() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let t = json!({ "mlAccuracyThreshold": 70 });
         let with = parse_ml_model_prov_subsc(&subsc(Some("8"), t.clone())).unwrap();
         assert_eq!(with.accuracy_thresholds.len(), 1);

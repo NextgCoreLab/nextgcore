@@ -780,8 +780,9 @@ pub fn read_context(body: &Value) -> Result<EasdfDnsContext, Refused> {
     rules.sort_by_key(|r| r.precedence);
 
     match &data.notify_uri {
-        Some(uri) if crate::split_uri(uri).is_none() => {
-            return Err(incorrect("notifyUri cannot be read"))
+        Some(uri) => {
+            nextgcore_sbi::callback::CallbackUri::new(uri)
+                .map_err(|why| incorrect(format!("notifyUri is {}", why.reason())))?;
         }
         None if rules.iter().any(|r| r.report) => {
             return Err(missing("notifyUri is needed for the action REPORT"))

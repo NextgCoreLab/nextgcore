@@ -430,7 +430,7 @@ fn encode_gprs_timer3_seconds(seconds: u64) -> nextgcore_types::GprsTimer3 {
 /// can express exactly, so the caller omits the IE rather than emitting a wrong
 /// back-off: a UE told to wait the wrong time is worse than one told nothing, because
 /// it acts on the value with full confidence.
-fn encode_gprs_timer2_seconds(seconds: u64) -> Option<nextgcore_types::GprsTimer2> {
+pub(crate) fn encode_gprs_timer2_seconds(seconds: u64) -> Option<nextgcore_types::GprsTimer2> {
     // (unit code in bits 8-6, seconds per tick), coarsest first.
     const UNITS: [(u8, u64); 3] = [(2, 360), (1, 60), (0, 2)];
     if seconds == 0 {
@@ -453,6 +453,9 @@ fn encode_gprs_timer2_seconds(seconds: u64) -> Option<nextgcore_types::GprsTimer
     );
     None
 }
+
+/// Whether IMS voice over a PS session is supported in the registration area of a UE.
+pub(crate) const IMS_VOPS_3GPP: bool = false;
 
 pub fn build_registration_accept(amf_ue: &AmfUe) -> Option<Vec<u8>> {
     build_registration_accept_for_sessions(amf_ue, None, None, 0)
@@ -529,6 +532,11 @@ pub fn build_registration_accept_for_sessions(
     // the length octet; one TAC -> num-elements field 0, matching encode_tai_list.
     let tai_list = Some(registration_area(amf_ue));
 
+    let equivalent_plmns: Vec<_> = crate::context::equivalent_plmns(amf_ue, &amf_ue.nr_tai.plmn_id)
+        .iter()
+        .map(to_nextgcore_plmn)
+        .collect();
+
     // Allowed NSSAI; omitted when empty. The Requested NSSAI is never sent in its place
     // (#2794): it is what the UE asks for, not what it is allowed.
     //
@@ -594,7 +602,7 @@ pub fn build_registration_accept_for_sessions(
             // IMS voice over PS is not offered by this core: there is no IMS leg, and
             // claiming it would have a UE attempt voice over a PS session that cannot
             // carry it. Omitted as false rather than left unstated.
-            ims_vops_3gpp: false,
+            ims_vops_3gpp: IMS_VOPS_3GPP,
         })
     } else {
         None
@@ -605,7 +613,7 @@ pub fn build_registration_accept_for_sessions(
             registration_result,
             presencemask: 0,
             guti,
-            equivalent_plmns: None,
+            equivalent_plmns: (!equivalent_plmns.is_empty()).then_some(equivalent_plmns),
             tai_list,
             allowed_nssai,
             // #1942, #2794: the S-NSSAIs that NSAC or the slice selection rejected.
@@ -808,7 +816,7 @@ pub fn build_registration_reject_with_backoff(
         if gmm_cause != GmmCause::Congestion {
             log::warn!(
                 "T3346 back-off of {secs}s attached to Registration Reject cause #{} rather \
-                 than #22 (Congestion); TS 24.501 §5.3.5 pairs the back-off with congestion",
+                 than #22 (Congestion); TS 24.501 §5.3.9 pairs the back-off with congestion",
                 gmm_cause as u8
             );
         }

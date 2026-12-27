@@ -23,6 +23,8 @@ mod agent_oauth; // nextgsim#485: deny by default for AFs
 #[cfg(feature = "amf-mobility")]
 pub mod amf_mobility; // nextgsim#466: UE_MOBILITY from AMF LOCATION_REPORT events
 pub mod analytics;
+#[cfg(test)]
+mod callback_uri_tests;
 mod context;
 pub mod federation;
 pub mod ml_service;
@@ -2429,6 +2431,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_routing_mlmodelprovision_subscriptions_post_routed() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let mut req = SbiRequest::post("/nnwdaf-mlmodelprovision/v1/subscriptions")
             .with_json_body(&serde_json::json!({

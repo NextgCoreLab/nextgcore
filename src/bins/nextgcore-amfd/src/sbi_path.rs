@@ -1219,7 +1219,8 @@ pub fn amf_sess_have_session_release_pending(_sess: &AmfSess) -> bool {
 /// SM Context Create response from SMF
 #[derive(Debug, Default)]
 pub struct SmContextCreateResponse {
-    /// N1 SM message (NAS PDU Session Establishment Accept)
+    /// N1 SM message (NAS PDU Session Establishment Accept). Empty, as `n2_sm_info` then,
+    /// when the SMF has not decided yet.
     pub n1_sm_msg: Vec<u8>,
     /// N2 SM Information (UPF tunnel endpoint)
     pub n2_sm_info: Vec<u8>,
@@ -2327,11 +2328,19 @@ pub async fn call_smf_create_sm_context(
     // tunnel info) from the SMF response: multipart 5gnas/ngap binary parts
     // (smfd-01) or, from a legacy SMF, base64-in-JSON. `extract_binary_ref`
     // accepts both.
-    let n1_sm_msg = extract_binary_ref(&response, &response_body, "n1SmMsg")
-        .ok_or_else(|| SbiError::ResponseParseError("SMF response missing n1SmMsg".to_string()))?;
-
-    let n2_sm_info = extract_binary_ref(&response, &response_body, "n2SmInfo")
-        .ok_or_else(|| SbiError::ResponseParseError("SMF response missing n2SmInfo".to_string()))?;
+    // Without both, the accept or the reject comes later (TS 23.502 §4.3.2.2.1 steps 5, 11).
+    let decided = ["n1SmMsg", "n2SmInfo"]
+        .iter()
+        .any(|name| !response_body[*name].is_null());
+    let binary = |name: &str| {
+        if !decided {
+            return Ok(Vec::new());
+        }
+        extract_binary_ref(&response, &response_body, name)
+            .ok_or_else(|| SbiError::ResponseParseError(format!("SMF response missing {name}")))
+    };
+    let n1_sm_msg = binary("n1SmMsg")?;
+    let n2_sm_info = binary("n2SmInfo")?;
 
     log::info!(
         "SMF SM Context Created: ref={}, n1_len={}, n2_len={}",
@@ -4591,7 +4600,7 @@ impl LmfSelectionInput {
     fn tai_json(&self) -> serde_json::Value {
         serde_json::json!({
             "plmnId": { "mcc": self.mcc, "mnc": self.mnc },
-            "tac": format!("{:06X}", self.tac),
+            "tac": crate::namf_server::tac_hex(self.tac),
         })
     }
 }
@@ -5392,22 +5401,25 @@ pub async fn notify_amf_status_change(status_change: &str) {
                 "statusChange": status_change,
             }]
         });
-        let Some((host, port, path)) = split_absolute_uri(&sub.amf_status_uri) else {
-            log::warn!(
-                "AMFStatusChangeNotify: cannot address amfStatusUri {}",
-                nextgcore_sbi::log_redact::redact_last_segment(&sub.amf_status_uri)
-            );
-            continue;
+        let callback = match nextgcore_sbi::callback::CallbackUri::new(&sub.amf_status_uri) {
+            Ok(callback) => callback,
+            Err(why) => {
+                log::warn!(
+                    "AMFStatusChangeNotify: cannot address amfStatusUri {}: {why}",
+                    nextgcore_sbi::log_redact::redact_last_segment(&sub.amf_status_uri)
+                );
+                continue;
+            }
         };
         let client = crate::attach_oauth2(
-            capped_client(&host, port, MAX_SMALL_RESPONSE_BODY),
+            crate::namf_server::notify_client(&callback),
             nextgcore_sbi::types::NfType::Nrf,
         );
         match tokio::time::timeout(
             std::time::Duration::from_secs(2),
             client.notify_json(
                 nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_AMF_STATUS_CHANGE,
-                &path,
+                callback.path(),
                 &body,
             ),
         )
@@ -5432,32 +5444,6 @@ pub async fn notify_amf_status_change(status_change: &str) {
             ),
         }
     }
-}
-
-/// Split an absolute `http[s]://host[:port]/path` into its dialable parts.
-///
-/// The `amfStatusUri` is a `Uri` supplied by the consumer, so it is absolute; a
-/// relative one cannot be dialled and yields `None` rather than a guessed host.
-fn split_absolute_uri(uri: &str) -> Option<(String, u16, String)> {
-    let (scheme_default_port, rest) = if let Some(rest) = uri.strip_prefix("https://") {
-        (443u16, rest)
-    } else if let Some(rest) = uri.strip_prefix("http://") {
-        (80u16, rest)
-    } else {
-        return None;
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().ok()?),
-        None => (authority.to_string(), scheme_default_port),
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some((host, port, path.to_string()))
 }
 
 /// Base URL (`http://{advertised_sbi_addr}:{port}`) the AMF advertises for its
@@ -5661,7 +5647,7 @@ fn tai_list_of(served: &[crate::context::ServedTai]) -> Vec<serde_json::Value> {
         for (plmn, tac) in of_plmn.chain(others) {
             let tai = serde_json::json!({
                 "plmnId": { "mcc": plmn.mcc(), "mnc": plmn.mnc() },
-                "tac": format!("{tac:06x}"),
+                "tac": crate::namf_server::tac_hex(tac),
             });
             if !list.contains(&tai) {
                 list.push(tai);
@@ -6810,7 +6796,7 @@ pub async fn call_udm_uecm_deregistration(
         return Ok(());
     }
     if !response.is_success() {
-        return Err(status_failure("UECM deregistration", &response));
+        return Err(peer_status("UECM deregistration", &response));
     }
     log::info!(
         "[{ue}] Nudm_UECM amf-3gpp-access purge OK",
@@ -7081,7 +7067,7 @@ pub struct EpsHandoverCreate {
     pub guami: Option<serde_json::Value>,
     /// `servingNetwork` as (mcc, mnc).
     pub serving_plmn: Option<(String, String)>,
-    /// `ueEpsPdnConnection` — the MME's PDN Connection IE contents.
+    /// `ueEpsPdnConnection` — the MME's PDN Connection IE, with its header.
     pub ue_eps_pdn_connection: Vec<u8>,
     /// `targetId` — TS 29.571 `NgRanTargetId` (step 4: *"Target ID corresponds to Target ID
     /// provided by the MME"*).
@@ -10054,7 +10040,7 @@ mod tests_amf_info_2035 {
         let tai = |mnc: &str, tac: &str| serde_json::json!({ "plmnId": { "mcc": "001", "mnc": mnc }, "tac": tac });
         let wanted = [
             tai("01", "000001"),
-            tai("01", "abcdef"),
+            tai("01", "ABCDEF"),
             tai("001", "000007"),
         ];
         assert_eq!(list, wanted, "each once");

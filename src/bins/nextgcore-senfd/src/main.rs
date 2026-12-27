@@ -84,6 +84,8 @@ mod area; // TS 29.572 polygons for sensing areas
 mod area_events; // nextgsim#469 C5: S-E ENTERING/LEAVING with a 1.5 m band
 mod assistance; // nextgsim#469 C5: the AF's ground truth for validation (demo d442a)
 mod authz; // TS 23.137 §5.1.2: AF authorisation (Table 5.1.2-1 modelled)
+#[cfg(test)]
+mod callback_uri_tests;
 mod capture; // nextgsim#469: the demo's SEN2 capture (d442a-gated)
 mod demos; // nextgsim#458: the demos this build registers, and /metrics
 mod geo; // nextgsim#469 C4b: the tracking frame's WGS-84 origin

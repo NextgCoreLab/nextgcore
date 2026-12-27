@@ -9,7 +9,8 @@
 use super::*;
 use crate::context::Tai5gs;
 use crate::namf_server::handover_to_amf::{
-    is_elsewhere, may_arrive, stays, HandoverAway, NotPrepared, Offer, TargetAmf, IN_TARGET,
+    derives_kamf, is_elsewhere, may_arrive, stays, HandedKeys, HandoverAway, NotPrepared, Offer,
+    TargetAmf, IN_TARGET,
 };
 use crate::namf_server::inter_amf_handover::{Prepared, Refusal};
 use crate::ngap_types::{
@@ -112,9 +113,10 @@ fn obstacle(state: &UeNasContext) -> Option<(CauseRadioNetwork, &'static str)> {
             "it is not registered, or has no SUPI or no NAS security context",
         ));
     }
-    if ue.as_kamf.is_some() {
+    if ue.as_kamf.is_some() && !derives_kamf() && state.as_key_for_next_gnb().is_none() {
         // The gNB has its keys of another K_AMF than the one that would be given, so the
-        // {NH, NCC} would not belong to it (TS 33.501 §6.9.2.3.3).
+        // {NH, NCC} would not belong to it, and there is no K_gNB to give in its place (TS
+        // 33.501 §6.9.2.3.3).
         return Some((
             OTHER_PROCEDURE,
             "its gNB has no key of the K_AMF in use yet",
@@ -310,20 +312,31 @@ impl NgapServer {
                 .await;
         }
         let away = HandoverAway::to(&amf);
-        // TS 33.501 §6.9.2.3.3: a fresh {NH, NCC} for each request, and the downlink NAS COUNT
-        // goes on by one, whatever becomes of the handover.
+        // TS 33.501 §6.9.2.3.3: a fresh {NH, NCC} for each request, or a K_gNB when the gNB has
+        // no key of the K_AMF that is given. The downlink NAS COUNT goes on by one, whatever
+        // becomes of the handover. The keys of the UE here stay: it has no others when the
+        // handover fails.
+        let derives = derives_kamf();
         let given = self.ue_auth_state.with_mut(id, |s| {
+            let new_as_key = s.as_key_for_next_gnb();
             let ue = &mut s.amf_ue;
-            ue.advance_next_hop();
+            let keys = match new_as_key {
+                _ if derives => HandedKeys::derived(ue),
+                Some(key) => HandedKeys::NewAsKey(*key.kgnb),
+                None => {
+                    ue.advance_next_hop();
+                    HandedKeys::InUse
+                }
+            };
             ue.handover_away = Some(Box::new(away.clone()));
             let given = ue.clone();
             ue.dl_count = ue.dl_count.wrapping_add(1);
-            (given, (ue.dl_count, ue.nhcc))
+            ((given, keys), (ue.dl_count, ue.nhcc))
         });
         let offer = given.zip(target_of(&departure.required));
-        let offer = offer.and_then(|((ue, counters), (target, _))| {
+        let offer = offer.and_then(|(((ue, keys), counters), (target, _))| {
             Some((
-                Offer::new(&ue, &away, &departure.required, target)?,
+                Offer::new(&ue, &keys, &away, &departure.required, target)?,
                 counters,
             ))
         });

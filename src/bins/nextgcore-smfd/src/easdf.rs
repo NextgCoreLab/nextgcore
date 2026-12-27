@@ -149,6 +149,9 @@ pub struct DnsContext {
     pub dns_server: Option<Ipv4Addr>,
     /// And `easdfIpv6Addr`, for a session with IPv6 (#3052).
     pub dns_server_v6: Option<Ipv6Addr>,
+    /// What a UE needs to ask it over TLS (`dnsSecurityInfo`, #3423). Empty when the UE has no
+    /// address for it.
+    pub dns_security: Vec<String>,
 }
 
 /// The `DnsContextCreateData` (TS 29.556 §6.1.6.2.2) of a session: every DNS response for a
@@ -216,6 +219,7 @@ fn created_context(easdf: Easdf, resp: &nextgcore_sbi::message::SbiResponse) -> 
     Some(DnsContext {
         easdf,
         id: id.to_string(),
+        dns_security: crate::dns_security::of_easdf(&body),
         dns_server: body["easdfIpv4Addr"]
             .as_str()
             .and_then(|a| a.parse().ok())
@@ -340,55 +344,65 @@ pub async fn create_dns_context(
         return None;
     }
 
-    let easdf = discover(None).await.into_iter().next()?;
+    let found = tokio::time::timeout(TIME_FOR_ONE, discover(Which::For(dnn, s_nssai))).await;
+    let found = found.unwrap_or_default();
     let body = create_data(dnn, s_nssai, ue, notify_uri, &cfg.edge_fqdn_patterns);
-
-    let client = easdf_client(&easdf.host, easdf.port);
-    match client
-        .post_json("/neasdf-dnscontext/v1/dns-contexts", &body)
-        .await
-    {
-        Ok(resp) if resp.status == 201 => {
-            let ue_has = ue;
-            let ue = crate::context::log_ue(supi);
-            let Some(context) = created_context(easdf, &resp) else {
-                log::warn!(
-                    "[{ue}] EASDF answered 201 without a usable Location: the context cannot be \
-                     deleted at release, so it is not recorded"
-                );
-                return None;
-            };
-            log::info!(
-                "[{ue}] EASDF DNS context created: id={} psi={pdu_session_id} dnn={dnn}",
-                context.id
-            );
-            if !(ue_has.v4.is_some() && context.dns_server.is_some()
-                || ue_has.v6.is_some() && context.dns_server_v6.is_some())
-            {
-                log::warn!(
-                    "[{ue}] EASDF gave no address that the UE can reach: its DNS servers are those of \
-                     smf.dns, so the DNS context may never be used"
-                );
+    let ue_has = ue;
+    let ue = crate::context::log_ue(supi);
+    for easdf in found.into_iter().take(MOST_TRIED) {
+        let at = easdf.nf_instance_id.clone().unwrap_or_default();
+        let resp = match ask_for_context(&easdf, &body).await {
+            Ok(resp) => resp,
+            Err(why) => {
+                log::warn!("[{ue}] EASDF {at} gave no DNS context: {why}");
+                continue;
             }
-            Some(context)
-        }
-        Ok(resp) => {
+        };
+        let Some(context) = created_context(easdf, &resp) else {
             log::warn!(
-                "[{supi}] EASDF refused the DNS context ({}); the session proceeds without edge \
-                 DNS steering",
-                resp.status,
-                supi = crate::context::log_ue(&supi)
+                "[{ue}] EASDF {at} answered 201 without a usable Location: the context cannot be \
+                 deleted at release, so it is not recorded"
             );
-            None
-        }
-        Err(e) => {
+            return None;
+        };
+        log::info!(
+            "[{ue}] EASDF DNS context created: id={} psi={pdu_session_id} dnn={dnn}",
+            context.id
+        );
+        if !(ue_has.v4.is_some() && context.dns_server.is_some()
+            || ue_has.v6.is_some() && context.dns_server_v6.is_some())
+        {
             log::warn!(
-                "[{supi}] EASDF DNS context create failed: {e}; the session proceeds without \
-                 edge DNS steering",
-                supi = crate::context::log_ue(&supi)
+                "[{ue}] EASDF gave no address that the UE can reach: its DNS servers are those of \
+                 smf.dns, so the DNS context may never be used"
             );
-            None
         }
+        return Some(context);
+    }
+    log::warn!(
+        "[{ue}] no EASDF for DNN {dnn} gave a DNS context: the session proceeds without edge DNS \
+         steering"
+    );
+    None
+}
+
+/// How many EASDFs are asked for the context of a session, and the time for each: the UE waits
+/// 16 s for the answer to its request (T3580, TS 24.501 Table 10.3.1).
+const MOST_TRIED: usize = 3;
+const TIME_FOR_ONE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The 201 of `easdf` to a create with `body`, or what it did in its place.
+async fn ask_for_context(
+    easdf: &Easdf,
+    body: &Value,
+) -> Result<nextgcore_sbi::message::SbiResponse, String> {
+    let client = easdf_client(&easdf.host, easdf.port);
+    let asking = client.post_json("/neasdf-dnscontext/v1/dns-contexts", body);
+    match tokio::time::timeout(TIME_FOR_ONE, asking).await {
+        Ok(Ok(resp)) if resp.status == 201 => Ok(resp),
+        Ok(Ok(resp)) => Err(format!("status {}", resp.status)),
+        Ok(Err(e)) => Err(nextgcore_sbi::log_redact::SendFailure::of(&e).to_string()),
+        Err(_) => Err("no answer in time".to_string()),
     }
 }
 
@@ -433,7 +447,7 @@ pub async fn delete_dns_context(easdf: Option<&Easdf>, id: &str, again: bool) ->
         let found = match easdf {
             Some(held) if again => held.present_address().await,
             Some(_) => None,
-            None => discover(None).await.into_iter().next(),
+            None => discover(Which::Any).await.into_iter().next(),
         };
         let Some(easdf) = found.as_ref().or(easdf) else {
             return Deletion::NoEasdf;
@@ -473,20 +487,59 @@ impl Easdf {
             let found = e.nf_instance_id.as_deref();
             found.is_some_and(|found| found.eq_ignore_ascii_case(id))
         };
-        discover(Some(id)).await.into_iter().find(same)
+        discover(Which::Instance(id)).await.into_iter().find(same)
+    }
+}
+
+/// The EASDFs that are looked for.
+#[derive(Debug, Clone, Copy)]
+enum Which<'a> {
+    Any,
+    /// The NF instance with this ID.
+    Instance(&'a str),
+    /// Those for a session with this DNN and S-NSSAI.
+    For(&'a str, (u8, Option<&'a str>)),
+}
+
+/// Whether the EASDF of `profile` is for sessions with `dnn` on the slice (TS 29.510
+/// §6.1.6.2.77 to §6.1.6.2.79, #3060). Without an EasdfInfo it is for every DNN, and the
+/// S-NSSAIs of an EasdfInfo prevail over those of the profile.
+fn serves(profile: &Value, dnn: &str, (sst, sd): (u8, Option<&str>)) -> bool {
+    let of_slice = |of: &Value| crate::policy::profile_serves_snssai(of, None, sst, sd);
+    let has_dnn = |item: &Value| {
+        let dnns = item["dnnEasdfInfoList"].as_array().into_iter().flatten();
+        let mut dnns = dnns.filter_map(|d| d["dnn"].as_str());
+        dnns.any(|d| d == "*" || crate::event_exposure::same_dnn(d, dnn))
+    };
+    let has_both = |info: &Value| match info["sNssaiEasdfInfoList"].as_array() {
+        Some(items) => items
+            .iter()
+            .any(|item| of_slice(&json!({ "sNssais": [item["sNssai"]] })) && has_dnn(item)),
+        None => of_slice(profile),
+    };
+    match profile["easdfInfoList"]
+        .as_object()
+        .filter(|l| !l.is_empty())
+    {
+        Some(list) => list.values().any(has_both),
+        None => of_slice(profile),
     }
 }
 
 /// The EASDFs with a `neasdf-dnscontext` service that the NRF knows (TS 29.510 NF discovery), in
-/// the order to take them; with `id` only that instance.
+/// the order to take them; of these `which`.
 ///
 /// Empty when the leg is off, and when no EASDF is registered, which is the normal state in a
 /// deployment that does not run one: logged at debug, not warn, for exactly that reason.
-async fn discover(id: Option<&str>) -> Vec<Easdf> {
+async fn discover(which: Which<'_>) -> Vec<Easdf> {
     let Some(cfg) = config() else {
         return Vec::new();
     };
-    let found = ask_nrf(&cfg.nrf_uri, id).await.unwrap_or_default();
+    let mut found = ask_nrf(&cfg.nrf_uri, which).await.unwrap_or_default();
+    if let Which::For(dnn, s_nssai) = which {
+        // An NRF may not compare the EasdfInfo.
+        found.retain(|profile| serves(profile, dnn, s_nssai));
+    }
     // #3050: each session keeps its EASDF, so the sessions can be shared by capacity.
     let found = nextgcore_sbi::selection::order_profiles(
         &found,
@@ -501,15 +554,26 @@ async fn discover(id: Option<&str>) -> Vec<Easdf> {
 }
 
 /// The NFProfiles of the discovery answer.
-async fn ask_nrf(nrf_uri: &str, id: Option<&str>) -> Option<Vec<Value>> {
+async fn ask_nrf(nrf_uri: &str, which: Which<'_>) -> Option<Vec<Value>> {
     // #1617: the NRF is dialled with the NRF client TLS (https + this NF's
     // certificate) whenever the URI is https or the profile is production.
     let client = SbiClient::for_nrf_uri(nrf_uri)?;
     let mut request = SbiRequest::get("/nnrf-disc/v1/nf-instances");
     request.http.set_param("target-nf-type", "EASDF");
     request.http.set_param("requester-nf-type", "SMF");
-    if let Some(id) = id {
-        request.http.set_param("target-nf-instance-id", id);
+    match which {
+        Which::Any => {}
+        Which::Instance(id) => request.http.set_param("target-nf-instance-id", id),
+        Which::For(dnn, (sst, sd)) => {
+            let mut s_nssai = json!({ "sst": sst });
+            if let Some(sd) = sd {
+                s_nssai["sd"] = json!(sd);
+            }
+            request
+                .http
+                .set_param("snssais", json!([s_nssai]).to_string());
+            request.http.set_param("dnn", dnn);
+        }
     }
     let resp = client.send_request(request).await.ok()?;
     if resp.status != 200 {

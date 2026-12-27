@@ -1530,6 +1530,50 @@ sub case_charging_kept {
     show(kept => $told->('chf2', 'release', $used), again => $told->('chf2', 'release', $again));
 }
 
+# Online traffic: the UPF stops it until the CHF gives a quota, and after a quota is used up and
+# the CHF gives no other one.
+sub case_charging_online {
+    charged_rule();
+    @{ $pcf_decision->{chgDecs}{c1} }{qw(offline online)} = (\'false', \'true');
+    my %of = (ratingGroup => 10);
+    role(chf => sub { my ($r) = @_;
+        return [201, { multipleUnitInformation => [{ %of, resultCode => 'SUCCESS', grantedUnit => { totalVolume => 5000 },
+            volumeQuotaThreshold => 1000 }] }, 'location', '/nchf-convergedcharging/v3/chargingdata/1'] if $r->{path} =~ m{/chargingdata$};
+        return $r->{path} =~ m{/update$} ? [200, { multipleUnitInformation => [{ %of, resultCode => 'QUOTA_LIMIT_REACHED' }] }] : [204];
+    });
+    chfs_at_nrf(chf => undef);
+    start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n");
+    my $s = session(2737, 5);
+    my ($gate, $traffic); # the URR with a quota, and that of the usage
+    my $quotas = sub { # the volume quotas that the UPF got, in order
+        my @got;
+        for my $urr (map { ies($_) } map { (@{ $_->{ie}{6} || [] }, @{ $_->{ie}{13} || [] }) } got('psa', 50), got('psa', 52)) {
+            my $id = unpack 'N', $urr->{81}[0];
+            if ($urr->{73}) { $gate = $id; push @got, unpack 'x Q>', $urr->{73}[0] }
+            elsif ($id != 1 && !$urr->{31}) { $traffic = $id }
+        }
+        return join(',', @got) || 'none';
+    };
+    run(5, sub { $quotas->() =~ /,/ });
+    my $asks = sub { my ($op) = @_;
+        my @all = map { @{ $_->{json}{multipleUnitUsage} || [] } } seen('chf', qr{/$op$});
+        return join(',', map { $_->{requestedUnit} ? 'yes' : 'no' } @all) || 'none';
+    };
+    show(create_asks => $asks->('chargingdata'), quotas => $quotas->());
+    my $usage = sub { my ($type, $urr, $n, $octets, $why) = @_;
+        return ie($type, ie(81, pack 'N', $urr // 257), ie(104, pack 'N', $n), ie(63, $why), ie(66, pack 'CQ>Q>', 5, $octets, $octets));
+    };
+    $upf{psa}{queried} = $usage->(78, $traffic, 0, 5000, "\x80\0\0");
+    $upf{psa}{socket}->send(pfcp(56, $s->{n4}{cp}, $next_seq++, ie(39, "\2") . $usage->(80, $gate, 0, 5000, "\0\1\0")), 0, $upf{psa}{smf});
+    run(8, sub { seen('chf', qr{/update$}) });
+    delete $upf{psa}{queried};
+    run(5, sub { $quotas->() =~ /,.*,/ });
+    my @used = map { my $u = $_; map { "$u->{ratingGroup}:$_->{totalVolume}:$_->{triggers}[0]{triggerType}:$_->{quotaManagementIndicator}" }
+        @{ $u->{usedUnitContainer} || [] } } map { @{ $_->{json}{multipleUnitUsage} || [] } } seen('chf', qr{/update$});
+    show(used => join(',', @used) || 'none', asks => $asks->('update'), quotas => $quotas->());
+    release($s);
+}
+
 sub case_pcf_choice {
     my %serves = (pcf => ['ims'], pcf2 => ['internet']); # the first has the better priority
     my $nrf = 200;

@@ -44,6 +44,7 @@ use crate::context::{
     NwdafContext, SNssai, SeenLevel,
 };
 use crate::reporting::Method;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -124,8 +125,18 @@ pub(crate) fn nrf_client(nrf_uri: &str) -> Option<SbiClient> {
     })
 }
 
+/// The client for the callback URI of a consumer: its scheme decides on TLS (#3265).
+pub(crate) fn callback_client(uri: &CallbackUri) -> SbiClient {
+    with_timeouts(uri.client_config())
+}
+
+/// The client for another NF at `host:port`, with the notification timeouts.
 pub(crate) fn notify_client(host: &str, port: u16) -> SbiClient {
-    let config = nextgcore_sbi::security::sbi_peer_client_config(host, port)
+    with_timeouts(nextgcore_sbi::security::sbi_peer_client_config(host, port))
+}
+
+fn with_timeouts(config: nextgcore_sbi::client::SbiClientConfig) -> SbiClient {
+    let config = config
         .with_connect_timeout(Duration::from_secs(NOTIFY_CONNECT_TIMEOUT_SECS))
         .with_request_timeout(Duration::from_secs(NOTIFY_REQUEST_TIMEOUT_SECS));
     SbiClient::new(config)
@@ -703,14 +714,17 @@ enum Outcome {
 async fn post_report(sub: &AnalyticsSubscription, body: &Value) -> Outcome {
     let uri = nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri);
     let id = &sub.subscription_id;
-    let Some((host, port, path)) = parse_notify_uri(&sub.notification_uri) else {
-        log::warn!("dispatch: invalid notificationUri '{uri}' for sub={id}");
-        return Outcome::Failed;
+    let to = match CallbackUri::new(&sub.notification_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!("dispatch: notificationUri '{uri}' for sub={id} is {why}");
+            return Outcome::Failed;
+        }
     };
-    match notify_client(&host, port)
+    match callback_client(&to)
         .notify_json(
             nextgcore_sbi::callback::Callback::NNWDAF_EVENTS,
-            &path,
+            to.path(),
             body,
         )
         .await
@@ -821,11 +835,11 @@ pub(crate) async fn dispatch_ml_prov_notifications_as(
             continue;
         };
 
-        let (host, port, path) = match parse_notify_uri(&sub.notif_uri) {
-            Some(t) => t,
-            None => {
+        let to = match CallbackUri::new(&sub.notif_uri) {
+            Ok(to) => to,
+            Err(why) => {
                 log::warn!(
-                    "dispatch: invalid ML-prov notifUri '{}' for sub={}",
+                    "dispatch: ML-prov notifUri '{}' for sub={} is {why}",
                     nextgcore_sbi::log_redact::redact_last_segment(&sub.notif_uri),
                     sub.subscription_id
                 );
@@ -833,11 +847,11 @@ pub(crate) async fn dispatch_ml_prov_notifications_as(
             }
         };
 
-        let client = notify_client(&host, port);
+        let client = callback_client(&to);
         match client
             .notify_json(
                 nextgcore_sbi::callback::Callback::NNWDAF_ML_MODEL_PROVISION,
-                &path,
+                to.path(),
                 &body,
             )
             .await
@@ -893,18 +907,21 @@ async fn notify_termination(
     cause: crate::context::TerminationCause,
 ) -> bool {
     let id = &sub.subscription_id;
-    let Some((host, port, path)) = parse_notify_uri(&sub.notification_uri) else {
-        log::warn!(
-            "dispatch: invalid notificationUri '{}' for terminating sub={id}",
-            nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri)
-        );
-        return true;
+    let to = match CallbackUri::new(&sub.notification_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!(
+                "dispatch: notificationUri '{}' for terminating sub={id} is {why}",
+                nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri)
+            );
+            return true;
+        }
     };
     let body = build_termination_callback_body(sub, cause);
-    match notify_client(&host, port)
+    match callback_client(&to)
         .notify_json(
             nextgcore_sbi::callback::Callback::NNWDAF_EVENTS,
-            &path,
+            to.path(),
             &body,
         )
         .await
@@ -1972,8 +1989,8 @@ mod ml_prov_version_tests {
 
     #[tokio::test]
     async fn a_new_model_version_is_notified_once_and_the_old_url_keeps_its_bytes() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port, seen) = consumer().await;
         let ctx = mtlf(port, "mlsub-468-a");
@@ -2046,8 +2063,8 @@ mod ml_prov_version_tests {
     /// ML-provision subscriptions; the same context as an MTLF does.
     #[tokio::test]
     async fn an_anlf_role_dispatches_no_ml_provision_notifies() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port, seen) = consumer().await;
         let ctx = mtlf(port, "mlsub-468-role");
@@ -2094,8 +2111,8 @@ mod ml_prov_version_tests {
     /// TS 29.500 §6.2.3. The next tick sends nothing to it.
     #[tokio::test]
     async fn a_notify_answered_404_removes_the_ml_provision_subscription() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         for (status, body) in [
             (404, None),
@@ -2133,8 +2150,8 @@ mod ml_prov_version_tests {
     /// pending and the next tick notifies it again.
     #[tokio::test]
     async fn a_notify_answered_500_or_another_400_is_retried() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         for (status, body) in [
             (500, None),
@@ -2220,8 +2237,8 @@ mod ml_prov_version_tests {
     /// and the next tick sends nothing to it.
     #[tokio::test]
     async fn an_events_notify_answered_404_removes_the_subscription() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         for (i, (status, body)) in [
             (404, None),
@@ -2277,8 +2294,8 @@ mod ml_prov_version_tests {
     /// events subscription stays and is notified again, but not at once (#2891).
     #[tokio::test]
     async fn an_events_notify_answered_5xx_or_another_4xx_is_retried() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         for (status, body) in [
             (500, None),

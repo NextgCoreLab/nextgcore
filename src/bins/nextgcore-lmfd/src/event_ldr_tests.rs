@@ -610,6 +610,7 @@ fn request(ldr_type: &str, event: Value) -> Value {
 /// #3098: what a request needs, and what it may have.
 #[test]
 fn an_event_request_is_checked() {
+    nextgcore_sbi::test_support::use_dev_profile();
     for ldr_type in [
         ldr_type::ENTERING_INTO_AREA,
         ldr_type::LEAVING_FROM_AREA,
@@ -735,6 +736,7 @@ async fn a_long_list_of_areas_goes_only_to_a_ue_that_can_read_it() {
 /// last: without it amfd has nowhere to send the reports.
 #[tokio::test]
 async fn the_subscription_of_an_active_event_is_kept() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let ctx = crate::context::LmfContext::new();
     let amf = namf_client::DiscoveredAmf {
         host: "10.0.0.1".to_string(),

@@ -32,10 +32,16 @@ fn bitmap(rats: &[String], positions: &[&str]) -> u8 {
         .fold(0, |bits, (n, _)| bits | (0x80 >> n))
 }
 
-/// The list for one UE, in its serving PLMN: the AMF has no equivalent ones.
+/// The list for one UE.
+///
+/// The subscription is the one for the serving PLMN. Its restrictions of RATs and of the EPC are
+/// for the equivalent PLMNs too, or a handover to one would end them. Its tracking areas are
+/// those of the serving PLMN.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MobilityRestrictionList {
     serving_plmn: PlmnId,
+    /// As in the UE's REGISTRATION ACCEPT.
+    equivalent_plmns: Vec<PlmnId>,
     /// The NID of the serving SNPN (TS 23.501 §5.30).
     serving_nid: Option<String>,
     /// RAT Restriction Information. An NG-RAN node that knows `rats_by_role` ignores it.
@@ -86,6 +92,7 @@ impl MobilityRestrictionList {
             }
         }
         Self {
+            equivalent_plmns: crate::context::equivalent_plmns(ue, &serving_plmn),
             serving_plmn,
             serving_nid: ue.snpn_nid.clone().filter(|nid| !nid.trim().is_empty()),
             rats,
@@ -108,6 +115,7 @@ impl MobilityRestrictionList {
         *self
             != Self {
                 serving_plmn: self.serving_plmn.clone(),
+                equivalent_plmns: Vec::new(),
                 serving_nid: None,
                 rats: 0,
                 rats_by_role: None,
@@ -120,7 +128,9 @@ impl MobilityRestrictionList {
     /// The IE's value.
     pub(crate) fn to_ngap(&self) -> ngap_gen::MobilityRestrictionList {
         use ngap_gen::MobilityRestrictionListIE_Extensions_EntryExtensionValue as Extension;
-        let plmn = || ngap_gen::PLMNIdentity(encode_plmn_id(&self.serving_plmn).to_vec());
+        let identity = |plmn: &PlmnId| ngap_gen::PLMNIdentity(encode_plmn_id(plmn).to_vec());
+        let plmn = || identity(&self.serving_plmn);
+        let equivalent = || self.equivalent_plmns.iter().map(identity);
         let tacs = |tacs: &[u32]| -> Vec<ngap_gen::TAC> {
             let octets = tacs.iter().map(|tac| tac.to_be_bytes()[1..].to_vec());
             octets.map(ngap_gen::TAC).collect()
@@ -141,6 +151,26 @@ impl MobilityRestrictionList {
                     ngap_gen::CNTypeRestrictionsForServing::EPC_FORBIDDEN,
                 )),
             ));
+            let of_equivalent: Vec<_> = equivalent()
+                .map(
+                    |plmn_identity| ngap_gen::CNTypeRestrictionsForEquivalentItem {
+                        plmn_identity,
+                        cn_type: ngap_gen::CNTypeRestrictionsForEquivalentItemCn_Type(
+                            ngap_gen::CNTypeRestrictionsForEquivalentItemCn_Type::EPC_FORBIDDEN,
+                        ),
+                        ie_extensions: None,
+                    },
+                )
+                .collect();
+            if !of_equivalent.is_empty() {
+                extensions.push(entry(
+                    ngap_gen::ID_CN_TYPE_RESTRICTIONS_FOR_EQUIVALENT,
+                    ngap_gen::Criticality::IGNORE,
+                    Extension::Id_CNTypeRestrictionsForEquivalent(
+                        ngap_gen::CNTypeRestrictionsForEquivalent(of_equivalent),
+                    ),
+                ));
+            }
         }
         let nid = self.serving_nid.as_deref();
         if let Some(nid) = nid.and_then(|nid| u64::from_str_radix(nid, 16).ok()) {
@@ -159,16 +189,19 @@ impl MobilityRestrictionList {
         }
         ngap_gen::MobilityRestrictionList {
             serving_plmn: plmn(),
-            equivalent_plm_ns: None,
+            equivalent_plm_ns: (!self.equivalent_plmns.is_empty())
+                .then(|| ngap_gen::EquivalentPLMNs(equivalent().collect())),
             rat_restrictions: (self.rats != 0 || self.rats_by_role.is_some()).then(|| {
-                ngap_gen::RATRestrictions(vec![ngap_gen::RATRestrictions_Item {
-                    plmn_identity: plmn(),
+                let in_plmn = |plmn_identity| ngap_gen::RATRestrictions_Item {
+                    plmn_identity,
                     rat_restriction_information: ngap_gen::RATRestrictionInformation(low_bits(
                         self.rats.into(),
                         8,
                     )),
                     ie_extensions: self.rats_by_role.map(extended_rats),
-                }])
+                };
+                let plmns = std::iter::once(plmn()).chain(equivalent());
+                ngap_gen::RATRestrictions(plmns.map(in_plmn).collect())
             }),
             forbidden_area_information: (!self.forbidden_tacs.is_empty()).then(|| {
                 ngap_gen::ForbiddenAreaInformation(vec![ngap_gen::ForbiddenAreaInformation_Item {

@@ -73,8 +73,10 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `plmn_support[].s_nssai` | list | empty list | Slices for the PLMN. |
 | `plmn_support[].s_nssai[].sst` | u8 | `1` | Slice/Service Type. |
 | `plmn_support[].s_nssai[].sd` | u32 | none | Slice Differentiator (optional; omitted = no SD). |
+| `plmn_support[].equivalent_plmns` | list of `{ mcc, mnc }` | empty list | The PLMNs that are equivalent to this one (#3522), 15 at most. A UE that it serves gets them in the Registration Accept, and its gNB in the Mobility Restriction List, so that both may take the UE there. The subscription's RAT restrictions and an EPC restriction are told to the gNB for each of them; forbidden areas and service areas are of the serving PLMN only. A UE in an SNPN gets none (TS 24.501 §5.5.1.2.4). The PLMN of the entry itself, one named twice, more than 15, and an incomplete or malformed one **fail the load**. |
 | `security.integrity_order` | list of strings | empty list | NAS integrity preference order. Recognized: `NIA0`–`NIA3` (with or without `128-` prefix); unknown names fall back to `0` (NIA0). |
 | `security.ciphering_order` | list of strings | empty list | NAS ciphering preference order. Recognized: `NEA0`–`NEA3`; unknown names fall back to `0` (NEA0). |
+| `security.horizontal_derivation_at_handover` | bool | `false` | In a handover to another AMF, give it a K_AMF derived from the one in use and not that one itself (TS 33.501 §6.9.2.3.3, #3578). See [below](#from-this-amf-to-another-one-2839). |
 | `sbi.client.nrf` | list of `{uri}` | none | NRF client endpoints. Only the **first** entry's `uri` is used, seeded into the SBI context for NF registration. |
 | `sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (producer token verification + outbound Bearer-token attach; code comments cite TS 33.501 §13.4.1, TS 29.510 §5.4.2). Parsed root-key-agnostically: true if any top-level section sets it. `NEXTGCORE_SBI_OAUTH2_REQUIRE` env var takes precedence. With enforcement on but no NRF URI configured, the server fails closed (503). |
 | `nas.use_nextgcore_security` | bool | `false` | NAS-security canary knob. Default off keeps the legacy byte-for-byte NAS path. The `AMF_NAS_SECURITY` env var overrides this YAML value. |
@@ -131,7 +133,8 @@ At `info` and above the log names no subscriber (#2656): a UE is written as `ue-
 | `AMF_GUTI_REALLOCATION` | Truthy (`1`/`true`/`yes`/`on`): a UE gets a new 5G-GUTI also after a Service Request that answers no page. Default off. A registration, a registration update and a Service Request that answers a page always give one (TS 33.501 §6.12.3). |
 | `AMF_T3513_SECS` | Paging timer T3513, default `5` s. |
 | `AMF_MOBILE_REACHABLE_SECS` / `AMF_IMPLICIT_DEREG_SECS` | Override the mobile-reachable timer (default T3512 + 240 s) and implicit-deregistration timer (default 240 s). `0` disables a timer. A disabled mobile-reachable timer arms no supervision at a release, but the CM-IDLE `CONNECTIVITY_STATE_REPORT` still fires (#1701). |
-| `AMF_NAS_CONGESTION_THRESHOLD` / `AMF_T3346_SECS` | Registered-UE count above which NAS congestion is declared (unset or `0` = off), and the T3346 back-off imposed while congested. |
+| `AMF_NAS_CONGESTION_THRESHOLD` / `AMF_T3346_SECS` | Registered-UE count from which NAS congestion is declared (unset or `0` = off), and the T3346 back-off imposed while congested, default `60` s. A registration is not refused (TS 24.501 §5.3.9) when it is for emergency services, when the UE connected with RRC cause emergency, mt-Access, highPriorityAccess, mps-PriorityAccess or mcs-PriorityAccess, when the UE is paged, and when the integrity of the request is verified and the UE holds an MPS/MCX subscription. |
+| `AMF_T3346_SPREAD_PERCENT` | How far T3346 may be from `AMF_T3346_SECS`, in percent of it: `0` (every UE gets the same value) to `100`, default `25`. Each refused UE gets a random one of the values in that range that the timer can have (2 s steps up to 62 s, minutes up to 31, then 6-minute steps), so that they do not come back together. |
 | `AMF_MAX_UNAUTHENTICATED_UES` | How many UEs that have not authenticated yet the AMF holds at once, default `4096` (about 35 MiB). When one more connects, the oldest of them is released, and `amf_unauthenticated_ue_dropped` counts it. Registered and authenticated UEs are not counted and never dropped; emergency registrations have the limit below. `0` or an invalid value is logged and the default used. |
 | `AMF_MAX_UNAUTHENTICATED_EMERGENCY_UES` | The same for UEs registered for emergency services unauthenticated, counted apart, default `4096` (about 35 MiB). The oldest without a PDU session is released, and `amf_unauthenticated_emergency_ue_dropped` counts it. One with a PDU session is never dropped, and a new emergency registration is always served; the limit is then exceeded, which is logged. |
 | `AMF_OVERLOAD_REDUCE_PERCENT` | Traffic reduction requested in NGAP Overload Start while congested, default `50`. Each gNB is told on its own: one whose message could not be sent is told again after 1 s, and one that sets NG up during the congestion right after the NG SETUP RESPONSE (#2680). |
@@ -153,6 +156,7 @@ At `info` and above the log names no subscriber (#2656): a UE is written as `ue-
 - **PLMN digits are strings (#2115):** write `mcc` and `mnc` quoted (`mcc: "001"`, `mnc: "070"`). A YAML number is refused at load, even one that lost nothing (`mcc: 999`): once a value is a number its leading zeros are gone (a YAML 1.1 re-dump turns `"001"` into `1`), the AMF cannot know which PLMN was meant, and MNC 70 and 070 are different PLMNs (TS 23.003 §2.2). The AMF used to accept the number and read its digits from the left, so `mcc: 1` configured MCC 100. A 2-digit MNC is encoded with the filler digit per standard PLMN encoding. The Helm chart refuses a numeric `global.plmn` on the deploy side with the same rule and renders it quoted (#2069).
 - **Empty security lists:** if `security` is omitted, the integrity/ciphering preference lists in the AMF context stay empty; supply explicit orders (as in the example) for deterministic algorithm selection.
 - **Policy associations end at the PCF that holds them (#2835).** When a UE is deregistered, or its AM or UE policy association is terminated or replaced, the AMF deletes the association at the PCF it was created at. If the PCF does not answer, or answers with a 5xx or 429, the AMF tries again up to four times (after 1, 2, 4 and 8 s, or after the `Retry-After` of a 429 or 503, at most 10 s), then logs a warning. Deletes that are still waiting are lost when the AMF stops.
+- **The UDM purge is repeated (#3415).** When a UE is deregistered, or its registration ends early, the AMF ends its registration at the UDM (Nudm_UECM_Deregistration). After a failure it tries again as for the policy associations above. When the UE registers again meanwhile, the AMF makes no further try, and the new registration replaces the old one at the UDM.
 - **Multiple NRF entries** in `sbi.client.nrf` are parsed but only the first is used — additional entries are currently inert.
 - `amf.ngap.server[0]` and `amf.sbi.server[0]` are the NGAP and SBI listen addresses (#1311). `--ngap-addr` and `AMF_SBI_ADDR`/`AMF_SBI_PORT` override them; with neither, loopback (#1308). There is no `amf.metrics.server` (#1312); the metrics endpoint is `NEXTGCORE_METRICS_BIND`:`AMF_METRICS_PORT`.
 - **N2 needs DTLS or IPsec.** By default the AMF runs NGAP over plain SCTP. TS 33.501 §9.2 asks for confidentiality, integrity and replay protection on N2. Without it, keys such as the K_gNB can be read on the path, and any host that reaches the port can act as a gNB. The AMF logs a warning at the start when it listens without DTLS on an address other than loopback. `amf.ngap.security` (#2688) has the settings; an unknown key in it stops the start.
@@ -296,10 +300,16 @@ In the `dev` profile there is no mutual TLS. A verified access token names the o
 
 `nasDownlinkCount` in the context is taken as the next downlink NAS COUNT to use (TS 24.501 §4.4.3.1). An AMF that sends the last one it used makes this AMF use a COUNT twice, and the UE discards that message.
 
+The UE can come with other keys than its gNB has, or need other NAS algorithms (#3578, TS 33.501 §6.9.2.3.3):
+
+- **A derived K_AMF** (`keyAmfHDerivationInd`). The AMF makes a NAS container from which the UE derives the same K_AMF. The NAS COUNTs start at zero.
+- **A K_AMF that the gNB has no key of** (`keyAmfChangeInd`). The target gNB gets the new key with NCC 0 and the New Security Context Indicator.
+- **NAS algorithms that are not allowed here.** The AMF selects others that the UE supports, as for a Security Mode Command, and tells the UE in the NAS container.
+
 What is refused, with `403` and the cause `HANDOVER_FAILURE`:
 
-- A K_AMF that the UE or its gNB does not have yet (`keyAmfHDerivationInd`, `keyAmfChangeInd`). The horizontal derivation of K_AMF is not supported.
-- NAS algorithms that are not in `security.integrity_order` or `security.ciphering_order`.
+- A UE that has no NAS algorithm of `security.integrity_order` or `security.ciphering_order`.
+- A derived K_AMF (`keyAmfHDerivationInd`) without `keyAmfChangeInd`, and a changed one with an `ncc` other than 0.
 - A target gNB that is not connected here, a TAI that is not in `tai`, and a UE without a slice that is served here.
 - A UE that is connected to this AMF, or that a third AMF is handing over.
 
@@ -310,8 +320,9 @@ A PDU session on a slice that is not served here stays behind, and the other AMF
 When a gNB asks for a handover to a gNB that is not connected to this AMF, the AMF looks for the one that serves the target cell. The NRF has to name it for the TAI of the target cell: an AMF of a PLMN in `guami`, registered, with the service `namf-comm`. An AMF that lists tracking areas in its profile goes before one that lists none, and then the `priority` decides. This AMF puts the areas of `tai` into its own profile (`amfInfo.taiList`). So `tai` has to cover all gNBs of the AMF: for a cell outside of it no other AMF finds this one.
 
 - **Who gets the keys.** The request goes directly to the AMF, never through an SCP, and follows no redirect. In the `production` profile the certificate of the other AMF has to have the NF instance ID that the NRF names and the NF type AMF. If not, nothing is sent, and the handover fails. In the `dev` profile there is no such check, and the keys go in clear text.
+- **Which keys.** The other AMF gets the K_AMF in use. With `security.horizontal_derivation_at_handover: true` it gets a derived one, so that it cannot read what this AMF and the UE have sent before. The other AMF, the gNB and the UE all have to support that: the UE gets the change in a NAS container of the handover command, and a UE that cannot use it loses the connection. When the gNB has no key of the K_AMF in use yet, the other AMF gets a new K_gNB with `keyAmfChangeInd` (#3578).
 - **Time.** The NRF has 1 s, and the other AMF 7 s. The timer of the gNB for the preparation (TNGRELOCprep) has to be longer than 8 s.
-- **When it does not start.** While a NAS procedure runs or the answer of an SMF is open, and while the gNB does not have a key of the K_AMF in use yet, the gNB gets the cause `interaction-with-other-procedure`. A message to the UE during the preparation ends it with the same cause, because the other AMF goes on with the NAS COUNT that it was given.
+- **When it does not start.** While a NAS procedure runs or the answer of an SMF is open, the gNB gets the cause `interaction-with-other-procedure`. A message to the UE during the preparation ends it with the same cause, because the other AMF goes on with the NAS COUNT that it was given.
 - **When it fails.** The gNB gets the cause of the other AMF, `unknown-targetID` when the NRF names no AMF, else `ho-failure-in-target-5GC-ngran-node-or-target-system`. When the other AMF gave no answer that can be used, it is told to release the UE. The UE stays here.
 - **Meanwhile.** An N1N2MessageTransfer and an EBI assignment for the UE get `409` with `TEMPORARY_REJECT_HANDOVER_ONGOING`.
 - **After the HANDOVER COMMAND.** The UE gets no NAS message from this AMF. A deregistration, a configuration update, a message of an SMF or LMF, and the answer to a late message of the UE wait. They are sent when the UE stays, and dropped when it has arrived at the other AMF.
@@ -482,6 +493,12 @@ With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP selects the SMF, from the profile
 - The SMF is the one that the answer names. When it names none, the session is refused with #90, and `amf_sbi_producer_not_named` counts it. The SCP of this project always names it.
 
 A deployment with one SMF whose profile states no slices works as before, and so does one without an NRF, with `SMF_SBI_ADDR` and `SMF_SBI_PORT`. An smfd with `SMF_PGW_FQDN` set needs its other slices in [`smf.served_slices`](./smf.md): without them it is selected for the EPS interworking slice only.
+
+### A session that the SMF accepts later
+
+An SMF can make the SM context first and accept or reject the PDU session later, after an exchange with the UE (TS 23.502 §4.3.2.2.1, steps 5 and 11). The AMF waits up to 90 seconds for it, then it releases the SM context.
+
+Known deviation: while the AMF waits, it drops the request that the UE sends again. TS 24.501 §5.4.5.2.5 a) 12) has the AMF release the session and start again for each "initial request" with a PDU session ID that it holds. The UE repeats its request every 16 seconds (T3580, §6.4.1.6 a)), so no exchange longer than that would come to its end. Only the same 5GSM message with the same request type, S-NSSAI and DNN is dropped. For any other request, and for a session that is accepted, the AMF does what the clause says.
 
 ## Unauthenticated emergency service
 

@@ -292,17 +292,17 @@ senf:
         assert_eq!(check(v, None), Err(Denied::AfNotAllowed));
 
         let mut v = sub::s_p();
-        v["notificationTargetAddress"] = json!("http://evil.example:8080/n");
+        v["notificationTargetAddress"] = json!("https://evil.example:8080/n");
         assert_eq!(check(v, None), Err(Denied::NotificationTargetNotAllowed));
         let mut v = sub::s_p();
-        v["notificationTargetAddress"] = json!("http://af.local:9999/n");
+        v["notificationTargetAddress"] = json!("https://af.local:9999/n");
         assert_eq!(
             check(v, None),
             Err(Denied::NotificationTargetNotAllowed),
             "wrong port"
         );
         let mut v = sub::s_p();
-        v["notificationTargetAddress"] = json!("http://10.0.0.5:1234/n");
+        v["notificationTargetAddress"] = json!("https://10.0.0.5:1234/n");
         assert_eq!(
             check(v, None),
             Ok(()),
@@ -311,7 +311,7 @@ senf:
 
         let mut v = sub::s_p();
         v["afId"] = json!("af-detect-only");
-        v["notificationTargetAddress"] = json!("http://af.local/n");
+        v["notificationTargetAddress"] = json!("https://af.local/n");
         assert_eq!(
             check(v.clone(), Some("5a1c0de0-0000-4000-8000-000000000001")),
             Err(Denied::SensingTypeNotAllowed)

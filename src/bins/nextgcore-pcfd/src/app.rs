@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -5844,7 +5845,7 @@ async fn route_policy_authorization(
 /// `events` is required with at least one entry, and each `AfEventSubscription`
 /// requires `event`. A subscription naming no event would be stored and then
 /// never match anything.
-fn refuse_events_subsc(body: &serde_json::Value) -> Option<SbiResponse> {
+pub(crate) fn refuse_events_subsc(body: &serde_json::Value) -> Option<SbiResponse> {
     let events_ok = body
         .get("events")
         .and_then(|v| v.as_array())
@@ -5854,6 +5855,14 @@ fn refuse_events_subsc(body: &serde_json::Value) -> Option<SbiResponse> {
                     .iter()
                     .all(|e| e.get("event").and_then(|v| v.as_str()).is_some())
         });
+    // Without one of its own, the events go to the notifUri of the app session.
+    let own_uri = body.get("notifUri").and_then(|v| v.as_str());
+    if let Some(Err(why)) = own_uri.map(CallbackUri::new) {
+        return Some(send_bad_request(
+            &format!("EventsSubscReqData.notifUri is {}", why.reason()),
+            Some("OPTIONAL_IE_INCORRECT"),
+        ));
+    }
     crate::af_events::log_not_reported(body);
     (!events_ok).then(|| {
         send_bad_request(
@@ -14238,6 +14247,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn policy_associations_and_app_sessions_are_managed_by_their_creator_1937() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -14462,6 +14472,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn an_event_exposure_subscription_is_managed_only_by_its_creator_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -14582,6 +14593,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn event_exposure_subscription_crud_round_trips() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -14717,6 +14729,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn event_exposure_refuses_only_unserviceable_subscriptions() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());

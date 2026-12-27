@@ -236,13 +236,17 @@ pub fn ask_about_due(now: i64) {
 }
 
 /// Send one question and act on the answer.
-async fn ask(batch: Batch) {
+pub(crate) async fn ask(batch: Batch) {
     let shown = nextgcore_sbi::log_redact::redact_last_segment(&batch.uri);
-    let Some((host, port, path)) = crate::split_notify_uri(&batch.uri) else {
-        return;
+    let to = match nextgcore_sbi::callback::CallbackUri::new(&batch.uri) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!("no stale binding check at {shown}: {why}");
+            return;
+        }
     };
     let client = nextgcore_sbi::client::SbiClient::new(
-        nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+        to.client_config()
             .with_connect_timeout(Duration::from_secs(2))
             .with_request_timeout(Duration::from_secs(3)),
     );
@@ -250,7 +254,7 @@ async fn ask(batch: Batch) {
     let answer = match client
         .notify_json(
             nextgcore_sbi::callback::Callback::NBSF_MANAGEMENT_STALE_REGISTRATION,
-            &path,
+            to.path(),
             &body,
         )
         .await

@@ -247,7 +247,7 @@ async fn the_other_nfs_get_an_e_utra_location_2690() {
     assert!(location.get("nrLocation").is_none(), "{location}");
     let of_eutra = &location["eutraLocation"];
     assert_eq!(of_eutra["ecgi"], cell);
-    assert_eq!(of_eutra["tai"]["tac"], "0002");
+    assert_eq!(of_eutra["tai"]["tac"], "000002");
     assert!(of_eutra["ueLocationTimestamp"].is_string());
 
     let sm = build_sm_context_identity(Some(&state), None);

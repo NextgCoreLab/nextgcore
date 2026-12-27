@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::callback::Callback;
+use crate::callback::{Callback, CallbackUri};
 use crate::client::SbiClient;
 use crate::message::SbiRequest;
 use crate::types::NfType;
@@ -134,18 +134,16 @@ impl Tell {
 
     /// The status of the answer. The errors do not have the URI, which may have a token.
     async fn send(&self, uri: &str) -> Result<u16, String> {
-        let invalid = "its callback URI is not valid";
-        let authority = uri.find("://").ok_or(invalid)? + 3;
-        let path = uri[authority..]
-            .find('/')
-            .map_or("/", |at| &uri[authority + at..]);
-        let (_, host, port) = crate::nrf_tls::parse_nrf_uri(uri).ok_or(invalid)?;
+        let to =
+            CallbackUri::new(uri).map_err(|why| format!("its callback URI is {}", why.reason()))?;
         let client = SbiClient::new(
-            crate::security::sbi_peer_client_config(&host, port)
+            to.client_config()
                 .with_connect_timeout(Duration::from_secs(2))
                 .with_request_timeout(Duration::from_secs(3)),
         );
-        let answer = client.notify_json(self.callback, path, &self.body).await;
+        let answer = client
+            .notify_json(self.callback, to.path(), &self.body)
+            .await;
         client.close().await;
         answer.map(|a| a.status).map_err(|_| "no answer".into())
     }
@@ -204,7 +202,20 @@ mod tests {
         let tell = Tell::new(NfType::Udr, TYPES, callback, json!({}));
         for uri in ["", "/cb/secret", "ftp://nf/secret", "http://:x/secret"] {
             let error = tell.send(uri).await.expect_err(uri);
-            assert_eq!(error, "its callback URI is not valid");
+            assert_eq!(
+                error,
+                "its callback URI is not an absolute http or https URI"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn the_scheme_of_the_callback_uri_decides_on_tls_3666() {
+        crate::test_support::the_scheme_decides_on_tls(|uri| async move {
+            let callback = Callback::NUDR_DATA_RESTORATION;
+            let tell = Tell::new(NfType::Udr, TYPES, callback, json!({}));
+            assert!(tell.send(&uri).await.is_err(), "the consumer hangs up");
+        })
+        .await;
     }
 }

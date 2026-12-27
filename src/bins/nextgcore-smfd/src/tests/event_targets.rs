@@ -110,6 +110,7 @@ async fn a_consumer_hears_only_of_the_sessions_it_asked_for_2718() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn an_unusable_target_stores_nothing_2718() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     // No UDM, so no groups (#3211).

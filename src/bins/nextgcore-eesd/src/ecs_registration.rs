@@ -329,7 +329,8 @@ pub fn start_ecs_registration(
 
 impl EcsRegistration {
     /// End the task and remove the registration (TS 29.558 §6.2.2.4), within `budget`.
-    /// What the ECS keeps after a failure ends at its `expTime`.
+    /// What the ECS keeps after a failure ends at its `expTime`. The request has a priority
+    /// above the default: a `Retry-After` of the ECS does not hold it back (#3415).
     pub async fn deregister(self, budget: Duration) {
         self.task.abort();
         let id = self
@@ -346,6 +347,8 @@ impl EcsRegistration {
             let client = global_context().get_client(&host, port).await;
             client.delete(&path).await
         };
+        let priority = Some(nextgcore_sbi::message_priority::SHUTDOWN_PRIORITY);
+        let delete = nextgcore_sbi::message_priority::with_priority(priority, delete);
         match tokio::time::timeout(budget, delete).await {
             Ok(Ok(r)) if (200..300).contains(&r.status) => {
                 log::info!("EES deregistered from the ECS")
@@ -657,6 +660,51 @@ mod tests {
         assert_eq!(last.0, "DELETE");
         assert_eq!(last.1, "/eecs-eesregistration/v1/registrations/reg-7");
         assert!(start_ecs_registration(None, "ees1", false, "10.0.0.5", 7814).is_none());
+    }
+
+    /// #3415: the ECS asked for a pause, which holds back requests of the default priority.
+    /// The deregistration of an EES that stops goes all the same.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn a_retry_after_does_not_hold_back_the_deregistration() {
+        let _g = crate::context::PROCESS_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let seen: Arc<StdMutex<Vec<(String, Option<u8>)>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let (server, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(
+            move |req: nextgcore_sbi::message::SbiRequest| {
+                let method = req.header.method.clone();
+                let response = match method.as_str() {
+                    "DELETE" => nextgcore_sbi::message::SbiResponse::with_status(204),
+                    _ => nextgcore_sbi::message::SbiResponse::with_status(503)
+                        .with_header("Retry-After", "10"),
+                };
+                let priority = nextgcore_sbi::message_priority::stated_priority(&req.http);
+                sink.lock().expect("seen").push((method, priority));
+                async move { response }
+            },
+        )
+        .await;
+        let ecs_uri = format!("http://{addr}");
+        let body = build_ees_registration("ees1", &ep());
+        for sent in [1, 1] {
+            assert!(register_once(&ecs_uri, &body).await.is_err());
+            assert_eq!(seen.lock().expect("seen").len(), sent, "then held back");
+        }
+        let registration = EcsRegistration {
+            ecs_uri,
+            registration_id: Arc::new(Mutex::new(Some("reg-1".to_string()))),
+            task: tokio::spawn(async {}),
+        };
+        registration.deregister(Duration::from_secs(5)).await;
+        let seen = seen.lock().expect("seen").clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].0, "DELETE");
+        let priority = seen[1].1.expect("a priority");
+        assert!(priority < nextgcore_sbi::message_priority::DEFAULT_PRIORITY);
+        server.stop().await.expect("stop");
     }
 
     /// The jitter shortens a delay by a fifth at most.

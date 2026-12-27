@@ -151,7 +151,7 @@ easdf:
 - The answers, the source rule and the limits are those of TCP. A connection counts from before its handshake, which may take 10 s.
 - A query that goes on to an upstream server leaves the EASDF unprotected.
 - The NRF profile then names it, see below.
-- The SMF gets the protocol, the port and `server_name` in the answer to a DNS context create (`dnsSecurityInfo`, TS 29.556 V19.4.0), for the UE. smfd does not pass them on yet (#3059). The UE needs the root certificate from elsewhere.
+- The SMF gets the protocol, the port and `server_name` in the answer to a DNS context create (`dnsSecurityInfo`, TS 29.556 V19.4.0), for the UE. smfd passes them on to a UE that says in its request that it takes them (#3423). The UE needs the root certificate from elsewhere.
 
 Under `production` a DNS listener without `tls` gives a warning.
 
@@ -159,9 +159,11 @@ Under `production` a DNS listener without `tls` gives a warning.
 
 With `dns-udp` the profile has an `easdfInfoList` (TS 29.510 §6.1.6.2.77) with an entry for each
 listener: its address (`easdfN6IpAddressList`), its slice and DNN, and `dnsSecurityProtocols: ["TLS"]`
-with `easdf.dns.tls`. A wildcard address stands for `advertise_addresses`, and a loopback address is
+with `easdf.dns.tls`. smfd selects by it: a session gets an EASDF only if a listener is for its slice and
+DNN, or the profile has no such list (#3060). A wildcard address stands for `advertise_addresses`, and a loopback address is
 left out. A listener with a `dnn` and no `s_nssai` is left out with a warning, since the
-profile cannot say that. smfd does not use the address yet (#3059).
+profile cannot say that: give both, or smfd finds the EASDF only for its other listeners. smfd takes the
+address from the answer to the create, not from here.
 
 ## SBI security profile (#1677)
 

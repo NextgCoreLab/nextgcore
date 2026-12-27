@@ -141,6 +141,8 @@ pub struct SubscribedSmData {
     pub ethernet: Option<crate::ethernet::Subscribed>,
     /// The address that the UE always gets (#2732).
     pub static_address: crate::static_address::StaticAddress,
+    /// `secondaryAuth`: a DN-AAA server has to authenticate the UE (#2670).
+    pub secondary_auth: bool,
 }
 
 /// `SubscribedDefaultQos` (TS 29.571 §5.5.4.2), read from the subscription and sent to the
@@ -303,6 +305,8 @@ pub enum SmDataError {
     SscNotSubscribed { allowed: u8 },
     /// Integrity protection is required (#2666) and the UE has none on NR.
     IntegrityRateTooLow,
+    /// The DN-AAA server did not authenticate the UE (#2670), with its EAP Failure.
+    NotAuthenticated(Option<crate::secondary_auth::EapResult>),
 }
 
 /// Whether `odbPacketServices` in an `sm-data` body bars the session (#2973, TS 29.571
@@ -333,6 +337,40 @@ fn barred(json: &serde_json::Value, supi: &str, serving_plmn: Option<(&str, &str
                 false
             }
         })
+}
+
+/// The configuration for `dnn` in an entry of `sm-data`. The wildcard DNN is a permitted key
+/// (TS 29.503). A match wins.
+fn dnn_configuration<'a>(entry: &'a serde_json::Value, dnn: &str) -> Option<&'a serde_json::Value> {
+    let configs = &entry["dnnConfigurations"];
+    let same = |key: &str| crate::event_exposure::same_dnn(key, dnn);
+    let named = || Some(configs.as_object()?.iter().find(|(key, _)| same(key))?.1);
+    configs.get(dnn).or_else(named).or_else(|| configs.get("*"))
+}
+
+/// Whether the subscriber needs a secondary authentication for `dnn` on one of its slices
+/// (#2670). `Err` when that cannot be read.
+pub(crate) async fn secondary_auth_subscribed(supi: &str, dnn: &str) -> Result<bool, ()> {
+    if !enabled() {
+        return Ok(false);
+    }
+    // It comes from the UE, and goes into a URI.
+    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.');
+    if dnn.is_empty() || !dnn.chars().all(safe) {
+        return Err(());
+    }
+    let json = match get_sm_data(supi, dnn).await {
+        Ok(json) => json,
+        Err(SmDataError::Unavailable) => return Err(()),
+        // No subscription to 5GS sessions there.
+        Err(_) => return Ok(false),
+    };
+    let entries = match &json {
+        serde_json::Value::Array(entries) => entries.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    let needs = |entry| dnn_configuration(entry, dnn).is_some_and(|c| c["secondaryAuth"] == true);
+    Ok(entries.iter().any(needs))
 }
 
 /// Extract the enforceable subscription values for `dnn` out of an `sm-data` body.
@@ -380,20 +418,7 @@ pub fn parse_sm_data(
         })
         .ok_or(SmDataError::SliceNotSubscribed)?;
 
-    let configs = &entry["dnnConfigurations"];
-    // TS 29.503: the wildcard DNN is a permitted key. A match wins.
-    let config = configs
-        .get(dnn)
-        .or_else(|| {
-            let mut named = configs.as_object()?.iter();
-            Some(
-                named
-                    .find(|(key, _)| crate::event_exposure::same_dnn(key, dnn))?
-                    .1,
-            )
-        })
-        .or_else(|| configs.get("*"))
-        .ok_or(SmDataError::DnnNotSubscribed)?;
+    let config = dnn_configuration(entry, dnn).ok_or(SmDataError::DnnNotSubscribed)?;
 
     let types = &config["pduSessionTypes"];
     let pdu_session_types = std::iter::once(&types["defaultSessionType"])
@@ -458,6 +483,7 @@ pub fn parse_sm_data(
         up_security,
         ethernet: crate::ethernet::Subscribed::of(config),
         static_address,
+        secondary_auth: config["secondaryAuth"] == true,
     })
 }
 
@@ -513,6 +539,38 @@ pub async fn fetch_sm_data(
     if !enabled() || crate::context::is_pei(supi) {
         return Ok(None);
     }
+    let json = get_sm_data(supi, dnn).await?;
+    if barred(&json, supi, serving_plmn) {
+        return Err(SmDataError::Barred);
+    }
+    let data = match parse_sm_data(&json, dnn, sst, sd) {
+        Ok(data) => data,
+        Err(e) => {
+            log::warn!(
+                "[{supi}] sm-data has nothing usable for DNN {dnn} on S-NSSAI[SST:{sst} \
+                 SD:{sd:?}]: {e:?}",
+                supi = crate::context::log_ue(&supi)
+            );
+            return Err(e);
+        }
+    };
+    if data.is_empty() {
+        log::info!(
+            "[{supi}] sm-data carried no enforceable values for DNN {dnn}: the \
+             subscription states no session-AMBR or default 5QI override",
+            supi = crate::context::log_ue(&supi)
+        );
+    } else {
+        log::info!(
+            "[{supi}] subscribed SM data for DNN {dnn}: {data:?}",
+            supi = crate::context::log_ue(&supi)
+        );
+    }
+    Ok(Some(data))
+}
+
+/// The `sm-data` of the subscriber for one DNN, as the UDM has it.
+async fn get_sm_data(supi: &str, dnn: &str) -> Result<serde_json::Value, SmDataError> {
     let Some(udm) = crate::discover_udm_sdm_endpoint(supi).await else {
         log::warn!(
             "[{supi}] no UDM nudm-sdm endpoint: sm-data cannot be read",
@@ -552,43 +610,16 @@ pub async fn fetch_sm_data(
         });
     }
     let body = response.http.content.as_deref().unwrap_or_default();
-    let json: serde_json::Value = match serde_json::from_str(body) {
-        Ok(j) => j,
+    match serde_json::from_str(body) {
+        Ok(json) => Ok(json),
         Err(e) => {
             log::warn!(
                 "[{supi}] sm-data is not valid JSON: {e}",
                 supi = crate::context::log_ue(&supi)
             );
-            return Err(SmDataError::Unavailable);
+            Err(SmDataError::Unavailable)
         }
-    };
-    if barred(&json, supi, serving_plmn) {
-        return Err(SmDataError::Barred);
     }
-    let data = match parse_sm_data(&json, dnn, sst, sd) {
-        Ok(data) => data,
-        Err(e) => {
-            log::warn!(
-                "[{supi}] sm-data has nothing usable for DNN {dnn} on S-NSSAI[SST:{sst} \
-                 SD:{sd:?}]: {e:?}",
-                supi = crate::context::log_ue(&supi)
-            );
-            return Err(e);
-        }
-    };
-    if data.is_empty() {
-        log::info!(
-            "[{supi}] sm-data carried no enforceable values for DNN {dnn}: the \
-             subscription states no session-AMBR or default 5QI override",
-            supi = crate::context::log_ue(&supi)
-        );
-    } else {
-        log::info!(
-            "[{supi}] subscribed SM data for DNN {dnn}: {data:?}",
-            supi = crate::context::log_ue(&supi)
-        );
-    }
-    Ok(Some(data))
 }
 
 /// `EpsInterworkingIndication` (TS 29.502 `SmContextCreateData.epsInterworkingInd`).

@@ -21,6 +21,8 @@ pub mod app;
 pub mod bsf_bindings; // #2870 #3158 #2869: what the BSF holds of each session
 pub mod bsf_cleanup; // #3009: tells the BSF which bindings are still valid
 pub mod bsf_reconcile; // #1877: failed BSF binding deregistrations, retried until delivered
+#[cfg(test)]
+mod callback_uri_tests;
 /// nextgsim#465: the User Data Congestion Session-AMBR controller (demo-only).
 #[cfg(feature = "demo-d441a-congestion-loop")]
 pub mod congestion_loop;

@@ -156,7 +156,8 @@ impl NgapServer {
         let answer = match judged {
             Err((cause, ies)) => {
                 log::warn!(
-                    "NG Removal Request from association {association_id} refused: {cause:?},                      IEs {ies:?}"
+                    "NG Removal Request from association {association_id} refused: {cause:?}, \
+                     IEs {ies:?}"
                 );
                 build_ng_removal_failure(cause, &ies)
             }

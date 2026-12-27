@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::message::SbiResponse;
 
 use crate::context::{lmf_self, LdrContext, NotifyOwner};
@@ -105,6 +106,8 @@ pub fn plan(input: &InputData, ldr_type: &str) -> Result<Plan, Box<SbiResponse>>
         .hgmlc_call_back_uri
         .clone()
         .ok_or_else(|| missing("hgmlcCallBackURI"))?;
+    CallbackUri::new(&hgmlc_uri)
+        .map_err(|why| incorrect(&format!("hgmlcCallBackURI is {}", why.reason())))?;
     let ue_context_id = input
         .supi
         .clone()
