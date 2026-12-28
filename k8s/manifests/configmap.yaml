@@ -150,6 +150,8 @@ data:
       # start-up, none remembered, and no NRF answer saying none is deployed (#1639).
       # true: refused (fail closed, production). false: the local default policy
       # (fail open, dev/sim/compose). Not a boolean: start-up fails.
+      # It is not for an NRF that answers and lists no UDR: the local default
+      # policy then applies with either value, and the PCF warns once (#3607).
       policy:
         udr_required: true
 
