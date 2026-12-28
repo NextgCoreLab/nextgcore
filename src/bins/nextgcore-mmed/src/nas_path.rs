@@ -922,6 +922,12 @@ pub fn nas_eps_send_esm_information_request(
     // afresh, under the next downlink NAS COUNT, rather than replaying one. The
     // bearer guard is released before `protect_esm` takes the UE pool's, so the
     // two locks are never nested.
+    // The PTI is the one of the UE's request (TS 24.301 §6.6.1.2.2): it ignores another (§7.3.1 e).
+    let pti = ctx
+        .bearer_find_by_id(bearer_id)
+        .and_then(|b| ctx.sess_find_by_id(b.sess_id))
+        .map(|s| s.pti)
+        .ok_or(NasError::InvalidParameter)?;
     let plain = {
         let mut pool = ctx
             .bearer_pool
@@ -931,7 +937,7 @@ pub fn nas_eps_send_esm_information_request(
         bearer
             .t3489
             .pkbuf
-            .get_or_insert_with(|| esm_build::build_esm_information_request(0))
+            .get_or_insert_with(|| esm_build::build_esm_information_request(pti))
             .clone()
     };
 
@@ -945,7 +951,6 @@ pub fn nas_eps_send_esm_information_request(
 /// * `sess` - Session context
 /// * `mme_ue` - MME UE context
 /// * `enb_ue` - eNB UE context
-/// * `create_action` - GTP create action
 ///
 /// # Returns
 /// * `Ok(())` - Message sent successfully
@@ -956,7 +961,6 @@ pub fn nas_eps_send_activate_default_bearer_context_request(
     sess: &MmeSess,
     mme_ue: &MmeUe,
     enb_ue: &EnbUe,
-    create_action: GtpCreateAction,
 ) -> NasResult<()> {
     if mme_ue.id == 0 {
         log::error!("UE(mme-ue) context has already been removed");
@@ -968,11 +972,10 @@ pub fn nas_eps_send_activate_default_bearer_context_request(
         return Err(NasError::EnbUeNotFound);
     }
 
-    let esm_message = protect_esm(
-        ctx,
-        mme_ue.id,
-        &esm_build::build_activate_default_bearer_context_request(sess, create_action),
-    )?;
+    let action = esm_build::CreateAction::InPdnConnectivityRequest;
+    let plain =
+        esm_build::build_activate_default_bearer_context_request_with_params(sess, bearer, action);
+    let esm_message = protect_esm(ctx, mme_ue.id, &plain)?;
 
     // Build S1AP E-RAB setup request (APER via nextgcore-s1ap). The ESM message
     // is carried inside it, so transmit the PDU (issue #42).
@@ -1309,7 +1312,6 @@ mod tests {
             &ctx.sess_find_by_id(sess_id).unwrap(),
             &ctx.mme_ue_find_by_id(mme_ue_id).unwrap(),
             &ctx.enb_ue_find_by_id(enb_ue_id).unwrap(),
-            GtpCreateAction::InPdnConnectivity,
         )
         .expect("sent");
         let ambr = crate::s1ap_path::take_tapped_for_test(enb_id)

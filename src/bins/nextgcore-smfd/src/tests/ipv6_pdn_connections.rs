@@ -14,8 +14,8 @@ use crate::pfcp_path::stand_in;
 use nextgcore_gtp::v2::ie::Gtp2Ie;
 use nextgcore_gtp::v2::ProtocolOptions;
 use nextgcore_gtp::v2::{
-    Gtp2ApnIe, Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2FTeidIe, Gtp2Header, Gtp2IeType,
-    Gtp2IndicationIe, Gtp2Message, Gtp2PaaIe,
+    Gtp2ApnIe, Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2Header,
+    Gtp2IeType, Gtp2IndicationIe, Gtp2Message, Gtp2PaaIe,
 };
 use policy::pdu_session_type::{IPV4, IPV4V6, IPV6};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -56,7 +56,13 @@ impl Sgw {
         }
     }
 
-    async fn ask(&self, kind: u8, teid: u32, fill: impl FnOnce(&mut Gtp2Message)) -> Gtp2Message {
+    /// A request, and the next message of the PGW-C, which has its sequence number.
+    pub(super) async fn ask(
+        &self,
+        kind: u8,
+        teid: u32,
+        fill: impl FnOnce(&mut Gtp2Message),
+    ) -> Gtp2Message {
         let sequence = self.sequence.replace(self.sequence.get() + 1);
         let mut msg = Gtp2Message::new(Gtp2Header::new(kind, teid, sequence));
         fill(&mut msg);
@@ -82,6 +88,28 @@ impl Sgw {
         let got = tokio::time::timeout(wait, self.socket.recv_from(&mut buf)).await;
         let (len, _) = got.expect("a request").unwrap();
         Gtp2Message::decode(&mut bytes::Bytes::copy_from_slice(&buf[..len])).unwrap()
+    }
+
+    /// The answer to `asked`, which is for the bearer `ebi`: it is accepted.
+    pub(super) async fn accepts(
+        &self,
+        asked: &Gtp2Message,
+        teid: u32,
+        ebi: u8,
+        sgw_u: (u32, Ipv4Addr),
+    ) {
+        let answer = asked.header.message_type + 1;
+        let mut msg = Gtp2Message::new(Gtp2Header::new(answer, teid, asked.header.sequence_number));
+        msg.add_ie(Gtp2CauseIe::new(16).to_ie(0));
+        let mut bearer = Gtp2BearerContextIe::new();
+        bearer.set_ebi(ebi);
+        bearer.set_cause(&Gtp2CauseIe::new(16));
+        if asked.header.message_type == kind::CREATE_BEARER_REQUEST {
+            bearer.set_fteid(2, &Gtp2FTeidIe::new_ipv4(4, sgw_u.0, sgw_u.1.octets()));
+        }
+        msg.add_bearer_context(0, &bearer);
+        let to = self.pgw.local_addr();
+        self.socket.send_to(&msg.encode(), to).await.unwrap();
     }
 
     /// Whether the PGW-C has asked for nothing more.

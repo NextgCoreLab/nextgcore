@@ -416,12 +416,25 @@ fn first_id(restored: &[u32], mut random: impl FnMut() -> u32) -> u32 {
     first
 }
 
+/// The Charging IDs that a DN-AAA server knows, of sessions that are charged or not.
+fn ids_of_servers<'a>(bindings: impl Iterator<Item = &'a PolicyBinding>) -> Vec<u32> {
+    let known = bindings.filter_map(|b| b.dn_aaa.as_ref());
+    known.map(|by| by.id.charging_id).collect()
+}
+
+/// The Charging ID of a new session.
+pub(crate) fn next_id() -> u32 {
+    let last = LAST_ID.get_or_init(|| AtomicU32::new(nextgcore_random32()));
+    last.fetch_add(1, Relaxed)
+}
+
 impl ChargingSession {
     fn new(b: &PolicyBinding) -> Self {
-        let last = LAST_ID.get_or_init(|| AtomicU32::new(nextgcore_random32()));
         let settings = charging::settings();
         let now = now_ms();
-        let charging_id = last.fetch_add(1, Relaxed);
+        // #3682: the one that a DN-AAA server knows.
+        let known = b.dn_aaa.as_ref().map(|by| by.id.charging_id);
+        let charging_id = known.unwrap_or_else(next_id);
         Self {
             charging_id,
             token: Token(CallbackToken::mint()),
@@ -1141,7 +1154,7 @@ pub(crate) fn restored() {
         })
         .collect();
     let all_ended = ended.len() as u32;
-    let mut sessions: Vec<(String, u64, u32, bool)> = {
+    let (mut sessions, mut in_use): (Vec<(String, u64, u32, bool)>, Vec<u32>) = {
         let ctx = smf_self();
         let Ok(ctx) = ctx.read() else { return };
         let Ok(bindings) = ctx.policy_bindings.read() else {
@@ -1152,7 +1165,7 @@ pub(crate) fn restored() {
             let found = session.chf_for.named_by_pcf.is_none() && !session.over;
             Some((r.clone(), b.usage.smf_seid, session.charging_id, found))
         });
-        charged.collect()
+        (charged.collect(), ids_of_servers(bindings.values()))
     };
     let going = sessions.len();
     sessions.extend(ended);
@@ -1162,8 +1175,8 @@ pub(crate) fn restored() {
     if sessions.iter().any(|(.., found)| *found) {
         chf::was_there_before();
     }
-    let ids: Vec<u32> = sessions.iter().map(|(_, _, id, _)| *id).collect();
-    LAST_ID.get_or_init(|| AtomicU32::new(first_id(&ids, nextgcore_random32)));
+    in_use.extend(sessions.iter().map(|(_, _, id, _)| *id));
+    LAST_ID.get_or_init(|| AtomicU32::new(first_id(&in_use, nextgcore_random32)));
     for (n, (r, smf_seid, ..)) in sessions.into_iter().enumerate() {
         // It may have been on its way when the SMF stopped.
         change(smf_seid, |s| {
@@ -2067,6 +2080,22 @@ mod tests {
             hear(handling("CONTINUE")).0,
             Some(FailureHandling::Continue)
         );
+    }
+
+    #[test]
+    fn a_dn_aaa_server_knows_the_charging_id_3682() {
+        let mut binding = PolicyBinding::snapshot_default();
+        let id = crate::dn_aaa::SessionId::new();
+        binding.dn_aaa = Some(crate::dn_aaa::Authenticated {
+            id,
+            server: std::net::Ipv4Addr::LOCALHOST.into(),
+            user_name: Vec::new(),
+        });
+        let session = ChargingSession::new(&binding);
+        assert_eq!(session.charging_id, id.charging_id);
+        assert_eq!(ids_of_servers([&binding].into_iter()), [id.charging_id]);
+        let other = ChargingSession::new(&PolicyBinding::snapshot_default());
+        assert_ne!(other.charging_id, id.charging_id);
     }
 
     /// A new session does not get the Charging ID of a restored one.

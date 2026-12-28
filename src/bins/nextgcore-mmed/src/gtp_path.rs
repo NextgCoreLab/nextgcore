@@ -189,14 +189,21 @@ pub fn take_pending_create(seq: u32) -> Option<PendingCreate> {
 /// [`take_pending_create`] for the Create Session Request of a UE that came from 5GS (#3703);
 /// the record of another procedure stays.
 pub fn take_pending_move(seq: u32) -> Option<PendingCreate> {
+    use GtpCreateAction::{HandoverFrom5gs, TrackingAreaUpdate};
+    take_pending_for(seq, &[TrackingAreaUpdate, HandoverFrom5gs])
+}
+
+/// [`take_pending_create`] for a further PDN connection of an attached UE (#3778).
+pub fn take_pending_further(seq: u32) -> Option<PendingCreate> {
+    take_pending_for(seq, &[GtpCreateAction::UplinkNasTransport])
+}
+
+fn take_pending_for(seq: u32, actions: &[GtpCreateAction]) -> Option<PendingCreate> {
     let mut map = pending_creates().lock().ok()?;
-    let moved = map.get(&seq).is_some_and(|p| {
-        matches!(
-            p.create_action,
-            GtpCreateAction::TrackingAreaUpdate | GtpCreateAction::HandoverFrom5gs
-        )
-    });
-    moved.then(|| map.remove(&seq)).flatten()
+    let found = map
+        .get(&seq)
+        .is_some_and(|p| actions.contains(&p.create_action));
+    found.then(|| map.remove(&seq)).flatten()
 }
 
 /// Serialises every test that installs the process-wide S11 server, touches the MME
@@ -473,6 +480,10 @@ impl GtpcServer {
                             if let Some(pending) = take_pending_move(xact.sequence_number) {
                                 let ctx = crate::context::mme_self();
                                 crate::moved_ue::answered(ctx, pending.sess_id, None);
+                            }
+                            if let Some(pending) = take_pending_further(xact.sequence_number) {
+                                let ctx = crate::context::mme_self();
+                                crate::pdn_connection::answered(ctx, 0, pending.sess_id, None);
                             }
                             // #1103: a detach (or a re-attach's Create Session)
                             // does not wait on a Serving GW that does not answer:
@@ -2013,6 +2024,24 @@ pub fn send_modify_bearer_request_for_service_request(
     ctx: &MmeContext,
     mme_ue_id: u64,
 ) -> GtpPathResult<u32> {
+    modify_bearers(ctx, mme_ue_id, |b| b.enb_s1u_teid != 0)
+}
+
+/// Modify Bearer Request for the default bearer `ebi` of a further PDN connection (#3778, TS
+/// 23.401 §5.10.2 step 13). Returns the sequence number.
+pub fn send_modify_bearer_request_for_bearer(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    ebi: u8,
+) -> GtpPathResult<u32> {
+    modify_bearers(ctx, mme_ue_id, |b| b.ebi == ebi && b.enb_s1u_teid != 0)
+}
+
+fn modify_bearers(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    which: impl Fn(&crate::context::MmeBearer) -> bool,
+) -> GtpPathResult<u32> {
     let mme_ue = ctx
         .mme_ue_find_by_id(mme_ue_id)
         .ok_or(GtpPathError::ContextNotFound)?;
@@ -2021,7 +2050,7 @@ pub fn send_modify_bearer_request_for_service_request(
         .ok_or(GtpPathError::ContextNotFound)?;
     let bearers: Vec<crate::context::MmeBearer> = bearers_of_ue(ctx, mme_ue_id)
         .into_iter()
-        .filter(|b| b.enb_s1u_teid != 0)
+        .filter(which)
         .collect();
     if bearers.is_empty() {
         return Err(GtpPathError::InvalidState(

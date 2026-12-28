@@ -99,9 +99,9 @@ fn holds(server: &NgapServer, ue: u64) -> Option<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accept_can_come_after_the_answer_2670() {
     let _q = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
-    let _paging_map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let (_smf, port, calls) = undecided_smf(serde_json::json!({})).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
+    let _paging_map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let mut server = capturing_ngap_server().await;
     let (ue, ran, supi) = (26_700_001u64, 26_701, "imsi-001010026700001");
     ue_ready_for_sessions(&mut server, ue, ran);
@@ -289,9 +289,9 @@ async fn another_sm_context_ends_the_wait_2670() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_the_smf_has_lost_ends_with_the_wait_2670() {
     let _q = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
-    let _paging_map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let (_smf, port, calls) = undecided_smf(serde_json::json!({ "lost": true })).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
+    let _paging_map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let mut server = capturing_ngap_server().await;
     let (ue, ran, supi) = (26_700_012u64, 26_714, "imsi-001010026700012");
     ue_ready_for_sessions(&mut server, ue, ran);
@@ -425,9 +425,9 @@ async fn the_status_of_the_ue_does_not_release_a_waiting_session_2670() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_session_outlives_a_handover_2670() {
     let _q = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
-    let _paging_map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let (_smf, port, calls) = undecided_smf(serde_json::json!({})).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
+    let _paging_map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let mut server = capturing_ngap_server().await;
     let (ue, ran, supi) = (26_700_007u64, 26_707, "imsi-001010026700007");
     let (_other_smf, other_port, _steps) = handover_smf().await;

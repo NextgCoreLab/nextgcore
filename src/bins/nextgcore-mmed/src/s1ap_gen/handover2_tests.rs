@@ -553,6 +553,7 @@ fn handover_ctx() -> (MmeContext, u64, u64, u32) {
         let b = pool.get_mut(&bearer_id).unwrap();
         b.ebi = 5;
         b.sgw_s1u_teid = 0x5555;
+        b.enb_s1u_teid = 0x6666;
         b.sgw_s1u_ip.ipv4 = Some([10, 0, 0, 2]);
         b.qos.qci = 9;
         b.qos.arp.priority_level = 8;

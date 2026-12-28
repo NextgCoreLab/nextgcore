@@ -118,6 +118,8 @@ pub fn expire_nas_timers(ctx: &MmeContext, now: Instant) {
     crate::bearer_deactivation::sweep(ctx, now);
     // #641: T3485 of the network-initiated dedicated bearer activations.
     crate::bearer_activation::sweep(ctx, now);
+    // #3778: T3485 of the further PDN connections.
+    crate::pdn_connection::sweep(ctx, now);
     let expired: Vec<(u64, NasTimer)> = {
         let pool = ctx.mme_ue_pool.read().unwrap();
         pool.iter()

@@ -1761,6 +1761,9 @@ pub struct PolicyBinding {
     pub qos_not_guaranteed: std::collections::BTreeMap<u8, u32>,
     /// #2740: the PCC rules the UE asked for, which it may modify and delete.
     pub ue_created_rules: std::collections::BTreeSet<String>,
+    /// #3682: which DN-AAA server authenticated the session, and the ID that it has for it.
+    /// `None` without a secondary authentication, and in an older snapshot.
+    pub dn_aaa: Option<crate::dn_aaa::Authenticated>,
     /// SM context status URI provided by the AMF (TS 29.502)
     pub sm_context_status_uri: Option<String>,
     /// #1860: the verified NF Instance ID of the serving AMF, the one consumer
@@ -2172,6 +2175,7 @@ impl PolicyBinding {
             pcc_sdf_flow: None,
             pcc_sdf_unconfirmed: Default::default(),
             usage: Default::default(),
+            dn_aaa: None,
             sm_context_status_uri: None,
             serving_amf: None,
             serving_amf_writer: 0,
@@ -7489,6 +7493,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// #3232: two writers can overlap, the thread and the shutdown. Of two changes of a
+    /// session the file keeps the later one, whichever is written last; a write that is
+    /// not needed any more is no error, and the next one is written again.
+    #[test]
+    fn an_older_state_does_not_replace_a_newer_one_3232() {
+        let path = temp_state_path("order-3232");
+        let _ = std::fs::remove_file(&path);
+        let mut ctx = SmfContext::new();
+        ctx.init(100, 200, 400);
+        ctx.set_state_file(path.clone()).expect("armed");
+        let change = |to: u64| {
+            let mut sessions = ctx.pfcp_sessions.write().unwrap();
+            sessions.insert("3232".to_string(), to);
+            drop(sessions);
+            ctx.state_to_write().expect("a state file")
+        };
+        let on_file = || {
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).expect("a file")).expect("JSON");
+            doc["pfcpSessions"]["3232"].as_u64()
+        };
+        let (older, newer) = (change(1), change(2));
+        newer.write().expect("written");
+        let first = on_file();
+        older.write().expect("nothing to do");
+        let second = on_file();
+        change(3).write().expect("written");
+        let third = on_file();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((first, second, third), (Some(2), Some(2), Some(3)));
     }
 
     /// The smfd sources, as (file, text).

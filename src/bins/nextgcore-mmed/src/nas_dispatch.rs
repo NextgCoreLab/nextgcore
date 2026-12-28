@@ -834,7 +834,9 @@ pub fn modify_bearer_after_attach(ctx: &MmeContext, enb_ue_id: u64, mme_ue_id: u
         return;
     }
     // Step 20 is in when every bearer of the UE has the eNB's S1-U TEID.
-    let bearers = gtp_path::bearers_of_ue(ctx, mme_ue_id);
+    // An APN of the subscription that the UE does not use has no bearer at the SGW (#3778).
+    let mut bearers = gtp_path::bearers_of_ue(ctx, mme_ue_id);
+    bearers.retain(|b| b.sgw_s1u_teid != 0);
     if bearers.is_empty() || bearers.iter().any(|b| b.enb_s1u_teid == 0) {
         return;
     }
@@ -2098,24 +2100,38 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
     let message_type = esm[2];
     let body = &esm[3..];
 
-    // TS 24.301 §7.3.2 g): an ACTIVATE DEDICATED EPS BEARER CONTEXT ACCEPT or
+    // TS 24.301 §7.3.2 g): an ACTIVATE DEDICATED (or DEFAULT) EPS BEARER CONTEXT ACCEPT or
     // REJECT naming no existing EPS bearer context is ignored; it must not fall
     // through to the PDN connection's default bearer below. A late ACCEPT for
     // an activation already refused gets the bearer deactivated (#641 follow-up).
     if matches!(
         message_type,
-        esm_type::ACTIVATE_DEDICATED_BEARER_ACCEPT | esm_type::ACTIVATE_DEDICATED_BEARER_REJECT
+        esm_type::ACTIVATE_DEDICATED_BEARER_ACCEPT
+            | esm_type::ACTIVATE_DEDICATED_BEARER_REJECT
+            | esm_type::ACTIVATE_DEFAULT_BEARER_ACCEPT
+            | esm_type::ACTIVATE_DEFAULT_BEARER_REJECT
     ) && ctx.bearer_find_by_ebi(mme_ue.id, ebi).is_none()
     {
-        if message_type == esm_type::ACTIVATE_DEDICATED_BEARER_ACCEPT {
+        if matches!(
+            message_type,
+            esm_type::ACTIVATE_DEDICATED_BEARER_ACCEPT | esm_type::ACTIVATE_DEFAULT_BEARER_ACCEPT
+        ) {
             crate::bearer_activation::on_unknown_accept(ctx, mme_ue.id, ebi);
         } else {
             log::warn!(
-                "[{}] ACTIVATE DEDICATED EPS BEARER CONTEXT REJECT for EBI {ebi}, which has no \
+                "[{}] ACTIVATE EPS BEARER CONTEXT REJECT for EBI {ebi}, which has no \
                  bearer; ignored (TS 24.301 §7.3.2 g)",
                 mme_ue.imsi_bcd
             );
         }
+        return;
+    }
+
+    // #3778: the attach is over, so this asks for a further PDN connection.
+    if message_type == esm_type::PDN_CONNECTIVITY_REQUEST
+        && !crate::bearer_activation::attach_in_progress(mme_ue)
+    {
+        crate::pdn_connection::request(ctx, enb_ue, mme_ue, pti, body);
         return;
     }
 
@@ -2146,21 +2162,13 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
 
     match message_type {
         esm_type::PDN_CONNECTIVITY_REQUEST => {
-            // The create action follows the EMM procedure that carried the
-            // container; a standalone request stands on its own.
-            let create_action = match mme_ue.nas_eps.type_ {
-                MmeEpsType::AttachRequest => CreateAction::InAttachRequest,
-                MmeEpsType::TauRequest => CreateAction::InTauRequest,
-                _ => CreateAction::InPdnConnectivityRequest,
-            };
-
             match esm_handler::handle_pdn_connectivity_request(
                 enb_ue,
                 mme_ue,
                 &sess,
                 &bearer,
                 body,
-                create_action,
+                CreateAction::InAttachRequest,
             ) {
                 Ok(parsed) => {
                     log::info!(
@@ -2192,14 +2200,7 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                     // Before, it was sent from here, ahead of the ULR, with no IMSI
                     // and no subscribed APN to pair with. The attach path now
                     // activates once both the request and the subscription exist.
-                    if create_action == CreateAction::InAttachRequest {
-                        activate_attach_pdn(ctx, mme_ue.id);
-                        return;
-                    }
-                    // #329: send the Create Session Request for a standalone PDN
-                    // connectivity request (or TAU), which already has the
-                    // subscription.
-                    send_s11_create_session(ctx, enb_ue.id, sess_id, create_action, mme_ue);
+                    activate_attach_pdn(ctx, mme_ue.id);
                 }
                 Err(e) => {
                     log::warn!(
@@ -2212,16 +2213,9 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                         }
                         _ => EsmCause::InvalidMandatoryInformation,
                     };
-                    let gtp_action = match create_action {
-                        CreateAction::InAttachRequest => GtpCreateAction::InAttachRequest,
-                        CreateAction::InTauRequest => GtpCreateAction::InTau,
-                        CreateAction::InHandover => GtpCreateAction::InHandover,
-                        CreateAction::InPdnConnectivityRequest => {
-                            GtpCreateAction::InPdnConnectivity
-                        }
-                    };
+                    let action = GtpCreateAction::InAttachRequest;
                     if let Err(e) = nas_path::nas_eps_send_pdn_connectivity_reject(
-                        ctx, &sess, mme_ue, enb_ue, esm_cause, gtp_action,
+                        ctx, &sess, mme_ue, enb_ue, esm_cause, action,
                     ) {
                         log::error!("PDN Connectivity Reject send failed: {e}");
                     }
@@ -2257,26 +2251,9 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                     if let Some(bearer) = ctx.bearer_pool.write().unwrap().get_mut(&bearer_id) {
                         bearer.t3489.pkbuf = None;
                     }
-                    // #329: the deferred half of the PDN Connectivity Request. The UE
-                    // withheld its APN and sent it here (TS 24.301 §6.5.1.2), so this
-                    // is where that session finally has enough to ask the SGW.
-                    //
-                    // The create action is re-derived from the EMM procedure rather
-                    // than carried from the PDN Connectivity Request: the ESM
-                    // Information Response arrives on the same EMM procedure, and
-                    // re-reading it keeps one rule for both sites instead of a stored
-                    // copy that can go stale.
-                    let create_action = match mme_ue.nas_eps.type_ {
-                        MmeEpsType::AttachRequest => CreateAction::InAttachRequest,
-                        MmeEpsType::TauRequest => CreateAction::InTauRequest,
-                        _ => CreateAction::InPdnConnectivityRequest,
-                    };
-                    // As above: an attach's session is activated after the ULA.
-                    if create_action == CreateAction::InAttachRequest {
-                        activate_attach_pdn(ctx, mme_ue.id);
-                        return;
-                    }
-                    send_s11_create_session(ctx, enb_ue.id, sess_id, create_action, mme_ue);
+                    // The UE withheld its APN and sent it here (TS 24.301 §6.5.1.2). The
+                    // flag for this is in the attach alone (§8.3.20.2).
+                    activate_attach_pdn(ctx, mme_ue.id);
                 }
                 Err(e) => log::warn!(
                     "[{}] ESM Information Response rejected: {e}",
@@ -2288,11 +2265,14 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
             match esm_handler::handle_activate_default_bearer_context_accept(
                 enb_ue, mme_ue, &sess, &bearer, body,
             ) {
-                Ok(()) => log::info!(
-                    "[{}] Default EPS bearer (ebi={}) activated by the UE",
-                    mme_ue.imsi_bcd,
-                    bearer.ebi
-                ),
+                Ok(()) => {
+                    log::info!(
+                        "[{}] Default EPS bearer (ebi={}) activated by the UE",
+                        mme_ue.imsi_bcd,
+                        bearer.ebi
+                    );
+                    crate::pdn_connection::on_accept(ctx, mme_ue.id, bearer.ebi);
+                }
                 Err(e) => log::warn!(
                     "[{}] Activate Default accept rejected: {e}",
                     mme_ue.imsi_bcd
@@ -2303,10 +2283,13 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
             match esm_handler::handle_activate_default_bearer_context_reject(
                 enb_ue, mme_ue, &sess, &bearer, body,
             ) {
-                Ok(cause) => log::warn!(
-                    "[{}] Default EPS bearer rejected by the UE: {cause:?}",
-                    mme_ue.imsi_bcd
-                ),
+                Ok(cause) => {
+                    log::warn!(
+                        "[{}] Default EPS bearer rejected by the UE: {cause:?}",
+                        mme_ue.imsi_bcd
+                    );
+                    crate::pdn_connection::on_reject(ctx, mme_ue.id, bearer.ebi);
+                }
                 Err(e) => log::warn!(
                     "[{}] Activate Default reject malformed: {e}",
                     mme_ue.imsi_bcd
@@ -2551,7 +2534,7 @@ fn locate_session(ctx: &MmeContext, mme_ue_id: u64, pti: u8, ebi: u8) -> Option<
 
 /// The protocol configuration options of a message of the UE (#3775). It sends one of the two
 /// IEs; the extended one counts when it sends both.
-fn ue_options(pco: Option<&[u8]>, epco: Option<&[u8]>) -> Option<ProtocolOptions> {
+pub(crate) fn ue_options(pco: Option<&[u8]>, epco: Option<&[u8]>) -> Option<ProtocolOptions> {
     let extended = epco.and_then(|epco| ProtocolOptions::new(true, epco));
     extended.or_else(|| ProtocolOptions::new(false, pco?))
 }
@@ -2675,13 +2658,14 @@ pub(crate) fn activate_attach_pdn(ctx: &MmeContext, mme_ue_id: u64) {
     }
 }
 
-fn send_s11_create_session(
+/// `false` when it is neither sent nor held.
+pub(crate) fn send_s11_create_session(
     ctx: &MmeContext,
     enb_ue_id: u64,
     sess_id: u64,
     create_action: CreateAction,
     mme_ue: &MmeUe,
-) {
+) -> bool {
     let gtp_action = match create_action {
         CreateAction::InAttachRequest => S11CreateAction::AttachRequest,
         CreateAction::InTauRequest => S11CreateAction::TrackingAreaUpdate,
@@ -2705,9 +2689,10 @@ fn send_s11_create_session(
              Requests are answered",
             mme_ue.imsi_bcd
         );
-        return;
+        return true;
     }
-    match gtp_path::send_create_session_request(ctx, enb_ue_id, sess_id, gtp_action) {
+    let sent = gtp_path::send_create_session_request(ctx, enb_ue_id, sess_id, gtp_action);
+    match &sent {
         Ok(xact) => log::info!(
             "[{}] S11 Create Session Request sent to the SGW (action={gtp_action:?}, \
              local S11 TEID {:#x})",
@@ -2720,6 +2705,7 @@ fn send_s11_create_session(
             mme_ue.imsi_bcd
         ),
     }
+    sent.is_ok()
 }
 
 /// Send ESM INFORMATION REQUEST, arming T3489's retransmission buffer.
@@ -2838,6 +2824,7 @@ mod tests {
         let bearer_id = ctx.bearer_add(sess_id, mme_ue_id);
         if let Some(b) = ctx.bearer_pool.write().unwrap().get_mut(&bearer_id) {
             b.ebi = 5;
+            b.sgw_s1u_teid = 0x0505;
         }
         ctx.sess_pool
             .write()
@@ -2896,6 +2883,7 @@ mod tests {
         let bearer_id = ctx.bearer_add(sess_id, mme_ue_id);
         if let Some(b) = ctx.bearer_pool.write().unwrap().get_mut(&bearer_id) {
             b.ebi = 5;
+            b.sgw_s1u_teid = 0x0505;
         }
         ctx.sess_pool
             .write()
@@ -2967,6 +2955,7 @@ mod tests {
         let bearer_id = ctx.bearer_add(sess_id, mme_ue_id);
         if let Some(b) = ctx.bearer_pool.write().unwrap().get_mut(&bearer_id) {
             b.ebi = 5;
+            b.sgw_s1u_teid = 0x0505;
             b.enb_s1u_teid = 0x1122_3344; // the ICS response is already in
         }
         ctx.sess_pool
@@ -4187,6 +4176,10 @@ mod tests {
         let enb_ue_id = enb_with_connection(&ctx);
         let mme_ue_id = ue_with_vector(&ctx, enb_ue_id);
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &authentication_response()));
+
+        if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+            ue.nas_eps.type_ = MmeEpsType::AttachRequest;
+        }
 
         // A standalone ESM message under a security header: the outer header
         // carries the EMM protocol discriminator, the inner message ESM's

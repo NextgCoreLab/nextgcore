@@ -92,7 +92,6 @@ fn kinds(rig: &mut Rig) -> (Vec<u8>, bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_deregistration_ends_the_registration_2807() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     let ways = [
         "request",
         "switch off",
@@ -185,7 +184,6 @@ async fn every_deregistration_ends_the_registration_2807() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deregistration_ends_nothing_of_another_2807() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     let cases = [
         "another AMF",
         "another record",
@@ -235,7 +233,6 @@ async fn a_deregistration_ends_nothing_of_another_2807() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_ue_is_paged_to_be_deregistered_2806() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     for (n, by) in (2860u32..).zip(["service request", "update"]) {
         let (_nf, port, seen) = peers(&mut rig, "").await;
         let x = registered_everywhere(&mut rig, n, At::Idle, port);
@@ -299,7 +296,6 @@ async fn an_idle_ue_is_paged_to_be_deregistered_2806() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_ue_is_deregistered_here_2806() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     for (n, why) in (2870u32..).zip(["no answer", "not reachable"]) {
         let (_nf, port, seen) = peers(&mut rig, "").await;
         let x = registered_everywhere(&mut rig, n, At::Idle, port);
@@ -331,7 +327,6 @@ async fn an_unreachable_ue_is_deregistered_here_2806() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_deregistration_follows_its_ue_2806() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     let (_nf, port, _) = peers(&mut rig, "").await;
     let x = registered_everywhere(&mut rig, 2880, At::Idle, port);
     is_to_be_deregistered(&mut rig, x.id, false).await;
@@ -355,7 +350,6 @@ async fn a_held_deregistration_follows_its_ue_2806() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_deregistration_waits_for_other_procedures_2806() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     let (_nf, port, _) = peers(&mut rig, "").await;
     let runs = [
         "handover",
