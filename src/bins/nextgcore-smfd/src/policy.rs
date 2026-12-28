@@ -1105,6 +1105,8 @@ impl NsacfEndpoint {
 ///   than ending the resolution.
 /// - An SD that is not 6 hex digits (TS 29.571 §5.4.4.2 Snssai `sd`) is neither asked
 ///   for nor cached.
+///
+/// #3008: with `smf.nsac_service_area` the NRF is asked for the NSACFs of that area.
 pub async fn resolve_nsacf_endpoint(
     sst: u8,
     sd: Option<&str>,
@@ -1127,6 +1129,9 @@ pub async fn resolve_nsacf_endpoint(
     let nrf_uri = nextgcore_sbi::context::global_context()
         .get_nrf_uri()
         .await?;
+    if let Some(area) = crate::nsac_area::own() {
+        return crate::nsac_area::nsacf_of(area, &nrf_uri, sst, sd, plmn).await;
+    }
     let key = nsacf_cache_key(&nrf_uri, sst, sd, plmn);
     if let Some(cached) = cached_nsacf(&key) {
         return Some(cached);
@@ -1348,6 +1353,7 @@ fn cached_nsacf(key: &str) -> Option<NsacfEndpoint> {
 /// transaction, so the next resolution asks the NRF again -- after an NSACF failover
 /// the NRF names the new one.
 fn forget_cached_nsacf(endpoint: &NsacfEndpoint) {
+    nextgcore_sbi::nsacf_selection::did_not_answer(&endpoint.host, endpoint.port);
     if let Some(map) = NSACF_DISCOVERY_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1419,21 +1425,7 @@ pub async fn nsac_pdu_session_admit(
     sst: u8,
     sd: Option<&str>,
 ) -> NsacAdmission {
-    let mut snssai = serde_json::json!({ "sst": sst });
-    if let Some(sd) = sd {
-        snssai["sd"] = serde_json::json!(sd);
-    }
-    // TS 29.536 §6.1.6.2.7/.10/.5 nested PduACRequestData.
-    let body = serde_json::json!({
-        "nfId": nf_id,
-        "pduACRequestInfo": [{
-            "supi": supi,
-            "anType": "3GPP_ACCESS",
-            "pduSessionId": psi,
-            "acuOperationList": [{ "updateFlag": "INCREASE", "snssai": snssai }],
-        }],
-    });
-
+    let body = crate::nsac_area::request("INCREASE", nf_id, supi, psi, sst, sd);
     let client = nsacf.client();
     let resp = match client.post_json("/nnsacf-nsac/v1/slices/pdus", &body).await {
         Ok(r) => r,
@@ -1544,21 +1536,7 @@ async fn nsac_decrease(
     sd: Option<&str>,
     precautionary: bool,
 ) -> bool {
-    let mut snssai = serde_json::json!({ "sst": sst });
-    if let Some(sd) = sd {
-        snssai["sd"] = serde_json::json!(sd);
-    }
-    // Mirror nsac_pdu_session_admit's nested PduACRequestData, with a DECREASE
-    // op, posted to the same conformant /slices/pdus resource (TS 29.536).
-    let body = serde_json::json!({
-        "nfId": nf_id,
-        "pduACRequestInfo": [{
-            "supi": supi,
-            "anType": "3GPP_ACCESS",
-            "pduSessionId": psi,
-            "acuOperationList": [{ "updateFlag": "DECREASE", "snssai": snssai }],
-        }],
-    });
+    let body = crate::nsac_area::request("DECREASE", nf_id, supi, psi, sst, sd);
     let client = nsacf.client();
     let result = client.post_json("/nnsacf-nsac/v1/slices/pdus", &body).await;
     client.close().await;
