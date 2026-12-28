@@ -79,6 +79,12 @@ pub const CALLBACK_TOKEN_SEGMENTS: [&str; 34] = [
     "amf-context-status",
 ];
 
+/// Collections whose NEXT segment is an ID that is a secret for a time: a data
+/// subscription that a DCCF took over belongs to the first consumer that uses its
+/// URI (#3321). Only `Ndccf_DataManagement` has a collection of this name, so the
+/// paths of other services are logged as before.
+const SECRET_ID_COLLECTIONS: [&str; 1] = ["data-subscriptions"];
+
 /// What a redacted segment is replaced with.
 pub const REDACTED: &str = "<redacted>";
 
@@ -195,7 +201,7 @@ fn has_identity(text: &str) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 enum Next {
     Plain,
-    /// A callback token.
+    /// A callback token or a secret ID.
     Token,
     /// The version of a service in [`UE_FIRST_SERVICES`].
     Version,
@@ -205,7 +211,8 @@ enum Next {
 
 /// `uri` (an absolute URI, a path, or a text with one in it) as a log line may
 /// show it. [`REDACTED`] replaces
-/// - the segment after each of [`CALLBACK_TOKEN_SEGMENTS`],
+/// - the segment after each of [`CALLBACK_TOKEN_SEGMENTS`] and of the collections with
+///   secret IDs,
 /// - a segment or query value with a SUPI, SUCI, GPSI, PEI or 5G-GUTI in it,
 ///   percent-encoded or not, and
 /// - the segment or query value where a service carries the identity of a UE,
@@ -235,7 +242,8 @@ pub fn redact_uri(uri: &str) -> String {
             next = Next::Ue;
             continue;
         }
-        let is_token_segment = CALLBACK_TOKEN_SEGMENTS.contains(&name);
+        let is_token_segment =
+            CALLBACK_TOKEN_SEGMENTS.contains(&name) || SECRET_ID_COLLECTIONS.contains(&name);
         let hidden = match next {
             Next::Token => true,
             Next::Version | Next::Ue => !is_token_segment && !RESOURCES_BESIDE_A_UE.contains(&name),
@@ -446,6 +454,16 @@ impl std::fmt::Display for SendFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_id_of_a_data_subscription_is_hidden_3321() {
+        let api = "http://dccf/ndccf-datamanagement/v1/data-subscriptions";
+        assert_eq!(
+            redact_uri(&format!("{api}/1-2-3")),
+            format!("{api}/<redacted>")
+        );
+        assert_eq!(redact_uri(api), api);
+    }
 
     /// #2656: one name for one identity, with nothing of the identity in it.
     #[test]

@@ -32,6 +32,10 @@ pub struct DccfSubscription {
     /// read, replace or delete it. Never the self-declared `nfId`. `None` when
     /// created with no verified identity (`dev`).
     pub owner: Option<String>,
+    /// #3321: the DCCF that transferred it here, while its consumer has not used it yet.
+    /// There is no `owner` then ([`crate::transfer`]).
+    #[serde(default)]
+    pub transferred_by: Option<String>,
     /// #2906: how the consent of its users was checked.
     #[serde(default)]
     pub consent: crate::consent::Checked,
@@ -158,6 +162,7 @@ pub fn dccf_context_add_subscription_with_uri(sub_id: String, notify_uri: String
             ..Default::default()
         },
         owner: None,
+        transferred_by: None,
         consent: Default::default(),
     })
 }
@@ -179,7 +184,7 @@ pub fn dccf_context_store_subscription(sub: DccfSubscription) -> bool {
         // disclosure defect #112 names.
         log::warn!(
             "[DCCF] subscription {} names no event: it gets nothing",
-            sub.id
+            log_id(&sub.id)
         );
     }
     c.subscription_map.insert(sub.id.clone(), sub.clone());
@@ -196,18 +201,37 @@ pub enum Replacement {
     Gone,
     /// Another update was applied meanwhile.
     Changed,
+    /// It belongs to another NF meanwhile (#3321).
+    Taken,
 }
 
-/// Replace a subscription that still exists with the scope `seen`, in one step
-/// (#2908): a `PUT` never brings a deleted subscription back.
+impl DccfSubscription {
+    /// Whether it is still in the hands that it was in when `seen` was read.
+    fn held_as(&self, seen: &Self) -> bool {
+        self.owner == seen.owner && self.transferred_by == seen.transferred_by
+    }
+}
+
+/// How a log line names a subscription: the ID of one that was transferred is a secret until
+/// its consumer uses it (#3321). The same in all lines of this process.
+pub fn log_id(sub_id: &str) -> String {
+    static KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+    let key = KEY.get_or_init(Default::default);
+    let hash = std::hash::BuildHasher::hash_one(key, sub_id);
+    format!("#{:08x}", hash as u32)
+}
+
+/// Replace a subscription that still exists, with the scope and the owner of `seen`, in one
+/// step (#2908): a `PUT` never brings a deleted subscription back.
 pub fn dccf_context_replace_subscription(
-    seen: &SubscriptionScope,
+    seen: &DccfSubscription,
     sub: DccfSubscription,
 ) -> Replacement {
     let mut c = ctx().lock().unwrap();
     match c.subscription_map.get_mut(&sub.id) {
         None => Replacement::Gone,
-        Some(stored) if stored.scope != *seen => Replacement::Changed,
+        Some(stored) if !stored.held_as(seen) => Replacement::Taken,
+        Some(stored) if stored.scope != seen.scope => Replacement::Changed,
         Some(stored) => {
             *stored = sub;
             drop(c);
@@ -232,6 +256,21 @@ pub fn dccf_context_remove_subscription(sub_id: &str) -> bool {
         crate::state::changed();
     }
     removed
+}
+
+/// Remove a subscription for the NF that may do so as of `seen`, in one step.
+pub fn dccf_context_remove_held(seen: &DccfSubscription) -> Replacement {
+    let mut c = ctx().lock().unwrap();
+    match c.subscription_map.get(&seen.id) {
+        None => return Replacement::Gone,
+        Some(stored) if !stored.held_as(seen) => return Replacement::Taken,
+        Some(_) => {}
+    }
+    c.subscription_map.remove(&seen.id);
+    c.subscriptions.remove(&seen.id);
+    drop(c);
+    crate::state::changed();
+    Replacement::Done
 }
 
 /// Remove the subscriptions for which `ends` holds, and return them.

@@ -19,6 +19,7 @@ async fn the_scheme_of_the_callback_uri_decides_on_tls_3666() {
             scope: Default::default(),
             resource,
             owner: None,
+            transferred_by: None,
             consent: Default::default(),
         };
         send_to_consumer(sub, json!({}));
@@ -34,7 +35,7 @@ fn refusal(uri: &str) -> Option<String> {
         "anaSub": { "eventSubscriptions": [{ "event": "NF_LOAD" }] },
     });
     let request = SbiRequest::post("/").with_body(body.to_string(), "application/json");
-    let refused = parse_subsc(Collection::Analytics, &request, None).err()?;
+    let refused = parse_subsc(Collection::Analytics, &request).err()?;
     refused.http.content
 }
 

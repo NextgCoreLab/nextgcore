@@ -5,7 +5,7 @@ use crate::state;
 use std::path::PathBuf;
 
 /// A path for a state file, in a directory of its own.
-fn new_file() -> PathBuf {
+pub(super) fn new_file() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dccfd-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     dir.join("state.json")
@@ -13,14 +13,14 @@ fn new_file() -> PathBuf {
 
 /// This process is gone, without a word, and another one starts with the file. Returned is
 /// what that one has to end.
-fn restarted_with(path: &std::path::Path) -> context::Held {
+pub(super) fn restarted_with(path: &std::path::Path) -> context::Held {
     state::detach();
     dccf_context_take_all();
     profiles::clear();
     state::attach(path.to_path_buf()).expect("the file is read")
 }
 
-fn remove(path: &std::path::Path) {
+pub(super) fn remove(path: &std::path::Path) {
     state::detach();
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

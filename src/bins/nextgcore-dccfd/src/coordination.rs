@@ -308,7 +308,6 @@ pub async fn ensure_producer_subscription(
         cfg,
         claim,
         target.unwrap_or_default(),
-        consumer_id.to_string(),
         notify_token,
         source,
         spec,
@@ -327,7 +326,6 @@ async fn create_producer_subscription(
     cfg: CoordinationConfig,
     claim: InFlightClaim,
     target: String,
-    consumer_id: String,
     notify_token: CallbackToken,
     source: DataSource,
     spec: serde_json::Value,
@@ -343,7 +341,8 @@ async fn create_producer_subscription(
         let body = source.subscribe_body(
             spec,
             &producer_notify_uri(&cfg.own_api_root, &notify_token),
-            &format!("dccf-{consumer_id}"),
+            // Not the ID of a consumer's subscription: others can read this at the producer.
+            &format!("dccf-{}", uuid::Uuid::new_v4()),
             &cfg.nf_instance_id,
         );
         post_producer_subscription(&api_root, service, &body)

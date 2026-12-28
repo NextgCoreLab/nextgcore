@@ -725,6 +725,39 @@ pub async fn verified_nf_type_with(
     }
 }
 
+/// The verified identity of a caller whose access token was verified and that is shown to be
+/// of another type than `nf_type`, by the rule of [`verified_nf_type`] (#3321). `Err` says
+/// why not, also when the NRF does not answer. Without `production`, a caller without a
+/// token can have a certificate that names its type.
+pub async fn verified_as_other_than(
+    request: &SbiRequest,
+    nf_type: crate::types::NfType,
+) -> Result<String, String> {
+    let required = identity_required();
+    let id = verified_consumer_id_with(request, required)?
+        .ok_or("the requester has no verified identity")?;
+    let types = &request.peer_cert_nf_types;
+    let own_certificate = !types.is_empty() && !is_relay_certificate(types);
+    if own_certificate
+        && types
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(nf_type.to_str()))
+    {
+        return Err(format!("the requester is an {}", nf_type.to_str()));
+    }
+    let token = request.oauth2_subject.as_deref().map(str::trim);
+    match token.filter(|t| !t.is_empty()) {
+        None if required => Err("the requester sent no access token".to_string()),
+        None if own_certificate => Ok(id),
+        None => Err("nothing shows the type of the requester".to_string()),
+        Some(_) if own_certificate => Ok(id),
+        Some(subject) => match nrf_lists_nf_type(subject, nf_type).await? {
+            true => Err(format!("the requester is an {}", nf_type.to_str())),
+            false => Ok(id),
+        },
+    }
+}
+
 /// The `403` for a caller that may not use `operation` because it is not a
 /// verified `expected` NF, or `None` to go on (#2082): the gate an NF-type-only
 /// route (Nudm_UEAU's AUSF, the NSACF's local-configs update) runs before it
@@ -1591,5 +1624,43 @@ mod tests {
         assert_ne!(x, y);
         assert_eq!(x.len(), 32);
         assert!(x.chars().all(|c| c.is_ascii_hexdigit()), "{x}");
+    }
+
+    /// #3321: the caller is someone, and not a DCCF.
+    #[tokio::test]
+    async fn another_type_is_shown_by_the_certificate_or_the_nrf_3321() {
+        const NWDAF: &str = "33213321-0000-4000-8000-0000000000a1";
+        const DCCF: &str = "33213321-0000-4000-8000-0000000000d1";
+        const UNKNOWN: &str = "33213321-0000-4000-8000-0000000000e1";
+        seed_nf_type_for_test(NWDAF, NfType::Nwdaf);
+        seed_nf_type_for_test(DCCF, NfType::Dccf);
+        let call = |cert: Option<&str>, types: &[&str], token: Option<&str>| {
+            let mut r = SbiRequest::get("/x");
+            r.peer_cert_nf_instance_id = cert.map(str::to_string);
+            r.peer_cert_nf_types = types.iter().map(|t| t.to_string()).collect();
+            r.oauth2_subject = token.map(str::to_string);
+            r
+        };
+        for (cert, types, token, want) in [
+            (None, &[][..], Some(NWDAF), true),
+            (Some(NWDAF), &["NWDAF"][..], Some(NWDAF), true),
+            // Through an SCP the token decides.
+            (Some(UNKNOWN), &["SCP"][..], Some(NWDAF), true),
+            (Some(UNKNOWN), &["SCP"][..], Some(DCCF), false),
+            (None, &[][..], Some(DCCF), false),
+            (Some(DCCF), &["DCCF"][..], Some(DCCF), false),
+            (Some(NWDAF), &["NWDAF", "dccf"][..], Some(NWDAF), false),
+            // No NRF answers for this one.
+            (None, &[][..], Some(UNKNOWN), false),
+            (Some(NWDAF), &["NWDAF"][..], Some(DCCF), false),
+            (None, &[][..], None, false),
+        ] {
+            let got = verified_as_other_than(&call(cert, types, token), NfType::Dccf).await;
+            assert_eq!(got.is_ok(), want, "{cert:?} {types:?} {token:?}: {got:?}");
+        }
+        // No token: only outside production.
+        let request = call(Some(NWDAF), &["NWDAF"], None);
+        let got = verified_as_other_than(&request, NfType::Dccf).await;
+        assert_eq!(got.is_ok(), !identity_required());
     }
 }
