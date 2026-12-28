@@ -137,6 +137,9 @@ async fn without_the_primary_the_share_stays_3008() {
         "{waited:?}, below the limit {below:?}"
     );
 
+    // The last of them asked for itself when the first request was lost. That is over after a
+    // second too, and must not see the link as it is from here.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     // Each of these is a request of its own.
     link.hold(Duration::ZERO);
     link.lead_to_nothing();
@@ -179,6 +182,23 @@ async fn a_request_after_a_lost_answer_counts_once_3008() {
     assert_eq!(limits(&link_a), [5, 5], "the primary NSACF gave it once");
     assert_eq!(fill(&b, "b", 0).await, 5, "the rest is there for others");
     assert_eq!(fill(&a, "a-", 0).await, 4);
+}
+
+/// It came while the request of another UE waited for an answer that is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ue_asks_itself_when_the_request_before_is_lost_3008() {
+    let p = Nsacf::start("joined-p", P, &primary(10, 0, 5)).await;
+    let link = Link::to(&p).await;
+    let a = Nsacf::start("joined-a", A, &distributed(&link)).await;
+    link.hold(Duration::from_secs(60));
+    let first = tokio::spawn(a.request("INCREASE", "a0"));
+    link.answered(1).await;
+    link.hold(Duration::ZERO);
+    // The first request has a second for its answer, and this UE half of its own after that.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(a.ue("INCREASE", "a1").await.0, ADMITTED);
+    assert_eq!(first.await.unwrap().0, REFUSED);
+    assert_eq!(limits(&link), [5, 5]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

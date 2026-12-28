@@ -63,10 +63,30 @@ pub static SETTINGS: OnceLock<Settings> = OnceLock::new();
 // Distributed
 // ------------------------------------------------------------------------------------------
 
-/// How the last request for a slice ended.
+/// The last request for a slice.
 #[derive(Default)]
 struct Asked {
-    last: Option<(Instant, bool)>,
+    last: Option<Ended>,
+}
+
+#[derive(Clone, Copy)]
+struct Ended {
+    started: Instant,
+    ended: Instant,
+    /// Whether the primary NSACF gave more. `None`: it did not help.
+    more: Option<bool>,
+}
+
+impl Ended {
+    /// What it says for one that wants more since `asked_at`. A request without an answer had a
+    /// part of its time only for one that came later: that one asks for itself.
+    fn result_for(&self, asked_at: Instant) -> Option<bool> {
+        match self.more {
+            Some(more) if self.ended >= asked_at => Some(more),
+            None if self.started >= asked_at => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// One request at a time for each slice and count: those that wait meanwhile use its result.
@@ -132,16 +152,21 @@ async fn more(
     let Ok(mut asked) = tokio::time::timeout_at(until, asked.lock_owned()).await else {
         return false;
     };
-    if let Some((_, more)) = asked.last.filter(|(ended, _)| *ended >= asked_at) {
+    if let Some(more) = asked.last.and_then(|last| last.result_for(asked_at)) {
         return more;
     }
     // On its own: it goes on for those that wait when the consumer of this UE has gone.
     let request = tokio::spawn(async move {
+        let started = Instant::now();
         let answer = ask(&slice, counted, info).await;
         note(&slice, counted, &answer, "The limit counts as reached");
-        let more = answer.unwrap_or(false);
-        asked.last = Some((Instant::now(), more));
-        more
+        let more = answer.ok();
+        asked.last = Some(Ended {
+            started,
+            ended: Instant::now(),
+            more,
+        });
+        more == Some(true)
     });
     matches!(tokio::time::timeout_at(until, request).await, Ok(Ok(true)))
 }
