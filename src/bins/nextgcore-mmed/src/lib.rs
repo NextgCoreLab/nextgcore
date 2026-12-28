@@ -35,6 +35,7 @@ pub mod s1ap_gen;
 pub mod s1ap_handler;
 pub mod s1ap_path;
 pub mod s6a_handler;
+pub mod s6a_queue;
 pub mod sbc_handler;
 pub mod sbc_message;
 pub mod sbcap_handler;

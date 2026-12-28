@@ -40,6 +40,7 @@ pub(crate) fn accepts(apns: &[&str]) -> UlaMessage {
     UlaMessage {
         result_code: SUCCESS,
         experimental_result_code: None,
+        error_diagnostic: None,
         ula_flags: 0,
         subscription_data: SubscriptionData {
             ambr_uplink: 30_000_000,
