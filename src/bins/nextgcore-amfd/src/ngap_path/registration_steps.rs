@@ -604,7 +604,7 @@ async fn udm_by(
 }
 
 /// The endpoint of `service`, or the default when none is found by `until`.
-async fn endpoint(
+pub(super) async fn endpoint(
     until: tokio::time::Instant,
     service: crate::sbi_path::SbiServiceType,
 ) -> (String, u16) {
@@ -825,6 +825,7 @@ async fn complete_with_subscription(
         &supi,
         &am_data.nssai,
         known,
+        &nsac_area::slices_elsewhere(ue, &supi),
         until,
         &mut done.slices,
     )
@@ -858,12 +859,14 @@ async fn complete_with_subscription(
 
 /// Select the slices of the registration, or registration update, of `ue`, whose record names
 /// what it requested: `slices` is what is allowed and rejected, and the answer what the NSACF
-/// admitted of it. `known` is what the NSSF has answered in this registration already.
+/// admitted of it. `known` is what the NSSF has answered in this registration already, and
+/// `elsewhere` the slices that the UE had at another AMF.
 async fn select_slices(
     ue: &crate::context::AmfUe,
     supi: &str,
     subscription: &crate::slice_selection::Subscription,
     known: Option<&crate::slice_selection::NssfAnswer>,
+    elsewhere: &[SNssai],
     until: tokio::time::Instant,
     slices: &mut crate::slice_selection::Selection,
 ) -> std::result::Result<crate::nsac::Admitted, GmmCause> {
@@ -975,19 +978,12 @@ async fn select_slices(
     // Network Slice Admission Control (TS 29.536 / TS 23.501 §5.15.11): the NSACF is
     // asked for each Allowed S-NSSAI. An NSACF that does not answer in time blocks no
     // registration, as one that is not reachable does not.
-    let nsacf = endpoint(until, crate::sbi_path::SbiServiceType::NnsacfNsac).await;
+    let asked = nsac_area::asked(allowed, &ue.nr_tai.plmn_id, elsewhere, until).await;
     // #1876: counted in, and on a denial counted out again; an S-NSSAI the UE no longer has
     // in its Allowed NSSAI is counted out too.
     let admitted = tokio::time::timeout_at(
         until,
-        crate::nsac::admit_registration(
-            supi,
-            nsac_access_type(ue.access_type),
-            allowed,
-            &nsacf.0,
-            nsacf.1,
-            &nf_id,
-        ),
+        crate::nsac::admit_registration(supi, nsac_access_type(ue.access_type), &asked, &nf_id),
     )
     .await
     .unwrap_or_else(|_| {
@@ -1017,11 +1013,13 @@ pub(super) struct Reselected {
 }
 
 /// Select the slices of a registration update. `ue` is a copy of its record with what it
-/// requests now. `None` when its subscribed slices are not known.
+/// requests now, and `elsewhere` the slices it had at another AMF. `None` when its subscribed
+/// slices are not known.
 async fn reselect_slices(
     ue: Box<crate::context::AmfUe>,
     supi: String,
     udm: Option<(String, u16)>,
+    elsewhere: Vec<SNssai>,
     until: tokio::time::Instant,
 ) -> Option<Box<Reselected>> {
     let (subscription, am_data, smf_select_data) = match &ue.am_data {
@@ -1045,7 +1043,16 @@ async fn reselect_slices(
         }
     };
     let mut slices = crate::slice_selection::Selection::default();
-    let outcome = select_slices(&ue, &supi, &subscription, None, until, &mut slices).await;
+    let selected = select_slices(
+        &ue,
+        &supi,
+        &subscription,
+        None,
+        &elsewhere,
+        until,
+        &mut slices,
+    );
+    let outcome = selected.await;
     Some(Box::new(Reselected {
         supi,
         access_type: nsac_access_type(ue.access_type),
@@ -1144,6 +1151,7 @@ impl NgapServer {
         {
             return false;
         }
+        let elsewhere = nsac_area::slices_elsewhere(&state, &supi);
         let mut ue = Box::new(state.amf_ue);
         ue.requested_nssai = requested.to_vec();
         let udm = self.pinned_udm();
@@ -1151,7 +1159,7 @@ impl NgapServer {
             amf_ue_ngap_id,
             StepKind::Slices,
             move |deadline| async move {
-                StepResult::Slices(reselect_slices(ue, supi, udm, deadline.into()).await)
+                StepResult::Slices(reselect_slices(ue, supi, udm, elsewhere, deadline.into()).await)
             },
         );
         true

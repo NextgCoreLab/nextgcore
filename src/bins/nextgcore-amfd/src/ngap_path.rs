@@ -440,6 +440,7 @@ mod location_reporting;
 mod mbs_broadcast;
 mod mobility_restriction_list;
 mod ng_interface;
+mod nsac_area;
 /// The target side of a handover between AMFs.
 mod peer_handover;
 /// The registrations that go on at another AMF.
@@ -1648,6 +1649,8 @@ pub struct UeNasContext {
     arrived_from_eps: bool,
     /// Whether another AMF handed the UE over (TS 23.502 §4.9.1.3).
     from_amf: peer_handover::FromAmf,
+    /// The slices it had at that AMF, for the NSACF.
+    slices_elsewhere: Option<Box<nsac_area::SlicesElsewhere>>,
     /// The name of the AMF that passed the registration on to this one, until the gNB is told.
     first_amf: Option<Box<str>>,
     /// UDM SDM subscription ID (from Nudm_SDM_Subscribe)
@@ -2493,6 +2496,7 @@ impl UeNasContext {
             sessions_moved_in: None,
             arrived_from_eps: false,
             from_amf: peer_handover::FromAmf::No,
+            slices_elsewhere: None,
             first_amf: None,
             restored: false,
             protected_registration_request: None,
@@ -7259,6 +7263,8 @@ impl NgapServer {
 
         // This request names the UE afresh, so what an earlier one claimed is gone.
         state.drop_claim();
+        state.slices_elsewhere =
+            nsac_area::SlicesElsewhere::in_registration(state.slices_elsewhere.take());
 
         state.amf_ue.registration_type = req.registration_type;
         state.amf_ue.nas_ue_tsc = req.tsc;
@@ -10486,6 +10492,7 @@ impl NgapServer {
                     s.registration_accept_sent = true;
                     s.left_cm_idle = false;
                     let from_amf = std::mem::replace(&mut s.from_amf, peer_handover::FromAmf::No);
+                    s.slices_elsewhere = None;
                     std::mem::take(&mut s.arrived_from_eps)
                         || from_amf == peer_handover::FromAmf::Arrived
                 })
@@ -29892,6 +29899,8 @@ mod tests {
     mod ng_setup_timeout_tests;
     /// #2340: security-protected uplink NAS for a UE with no NAS security context.
     mod no_security_context_tests;
+    /// #3008: the NSACFs of an AMF in an NSAC service area.
+    mod nsac_area_tests;
     mod off_task_smf_tests;
     mod operator_barring_tests;
     mod peer_handover_tests;

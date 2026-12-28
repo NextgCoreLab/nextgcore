@@ -38,6 +38,9 @@ amf:
   # Ask the NSSF about the slices of each UE, not only for a slice that is not served here.
   # The slice groups (NSAG, TS 23.501 5.15.14) need it to reach most UEs.
   # ask_nssf: always
+  # The NSAC service area of this AMF, when the network has several (TS 29.536 4.1A). Then set
+  # it at every AMF.
+  # nsac_service_area: north
   # The priorities of the slice groups, 0 the highest. A group that is not named has 255.
   # slice_group_priority:
   #   - { nsag_id: 1, priority: 10 }

@@ -107,7 +107,7 @@ nsacf:
       role: distributed
 ```
 
-Then name the NSACF of its area to each AMF (`NSACF_SBI_ADDR`, `NSACF_SBI_PORT`) and each SMF (`NSACF_URI`). An AMF or SMF that finds the NSACF with the NRF does not know the areas yet, and may take the primary.
+Then give each AMF the name of its area with [`amf.nsac_service_area`](amf.md#nsac-service-area-3008): it finds the NSACF of the area with the NRF. Name the NSACF of its area to each SMF (`NSACF_URI`): an SMF that finds the NSACF with the NRF does not know the areas yet, and may take the primary or one of another area. So does an AMF without the setting.
 
 The NSACF does not start when these settings do not fit together:
 
@@ -122,7 +122,7 @@ A slice that is in the state file and no longer in the configuration has no role
 
 To take a share back, the primary subscribes at `/nnsacf-slice-ee/v1/subscriptions` for one immediate report, sends the new limit to `/slices/local-configs/update`, and asks for the numbers again: what came in meanwhile stays given. A distributed NSACF writes the new limit into its state file before it answers.
 
-Not there yet: our AMF does not send `ueRegInd`, and the primary reports only its own counts to the consumers of `Nnsacf_SliceEventExposure`. The admission modes for roaming are not supported.
+Our AMF sends `ueRegInd` when it has an area. Not there yet: our SMF does not know its area, and the primary reports only its own counts to the consumers of `Nnsacf_SliceEventExposure`. The admission modes for roaming are not supported.
 
 ### Parsed-but-inert / decorative YAML fields
 
