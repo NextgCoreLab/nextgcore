@@ -7,8 +7,8 @@
 //! has the callback URI of before. It is kept while it waits, also past its expiry at the UDM.
 //!
 //! A UDR sends its own notification to the same URI, as it tells each of its consumers. The
-//! UDM knows when it is the turn of the events, so the one of the UDR is not acted on. A
-//! subscription at an AMF is not in a UDR.
+//! UDM knows when it is the turn of the events, so the one of the UDR is about the UE ID
+//! mappings only ([`mapping_restoration`]). A subscription at an AMF is not in a UDR.
 
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -27,7 +27,7 @@ use crate::context::{
     nef_self, now_unix_secs, NefMonitoringSubscription, SouthboundProducer, SouthboundRef,
 };
 use crate::producer::{self, ue_of};
-use crate::{SouthboundSubscribe, SouthboundTarget};
+use crate::{mapping_restoration, SouthboundSubscribe, SouthboundTarget};
 
 /// The path segment before the token of the callback URI, one of
 /// `nextgcore_sbi::log_redact::CALLBACK_TOKEN_SEGMENTS`.
@@ -39,8 +39,12 @@ static TOKEN: LazyLock<CallbackToken> = LazyLock::new(CallbackToken::mint);
 static PACE: OnceLock<Pace> = OnceLock::new();
 
 /// The subscriptions to restore, by ID.
-static RUN: LazyLock<Arc<Run<String>>> =
-    LazyLock::new(|| Run::new(PACE.get().copied().unwrap_or_default()));
+static RUN: LazyLock<Arc<Run<String>>> = LazyLock::new(|| Run::new(pace()));
+
+/// That of the configuration.
+pub(crate) fn pace() -> Pace {
+    PACE.get().copied().unwrap_or_default()
+}
 
 /// Apply `nef.udm_restoration` of the configuration, before the first use.
 pub(crate) fn configure(config: &serde_yaml::Value) -> Result<(), String> {
@@ -54,6 +58,15 @@ pub(crate) fn configure(config: &serde_yaml::Value) -> Result<(), String> {
     };
     let _ = PACE.set(pace);
     Ok(())
+}
+
+/// No random start in a test.
+#[cfg(test)]
+pub(crate) fn start_at_once_for_test() {
+    let _ = PACE.set(Pace {
+        starts_within: std::time::Duration::ZERO,
+        ..Pace::default()
+    });
 }
 
 /// `profile` with the default subscription, once the base of the callback URIs is known.
@@ -85,11 +98,6 @@ pub(crate) fn handle_notification(token: &str, request: &SbiRequest) -> SbiRespo
     if !TOKEN.matches(token) {
         return send_not_found("no such callback", None);
     }
-    let callback = request.http.get_header("3gpp-sbi-callback");
-    if callback.is_some_and(|name| name.starts_with("Nudr_")) {
-        log::info!("A data loss at the UDR: the UDM says when the events are to be restored");
-        return SbiResponse::no_content();
-    }
     let body = request.http.content.as_deref().unwrap_or_default();
     let Ok(body) = serde_json::from_str(body) else {
         return send_bad_request(
@@ -97,11 +105,16 @@ pub(crate) fn handle_notification(token: &str, request: &SbiRequest) -> SbiRespo
             Some("INVALID_MSG_FORMAT"),
         );
     };
-    match DataLoss::of(body) {
-        Ok(loss) => {
-            drop(crate::spawn_detached(begin(loss)));
-            SbiResponse::no_content()
-        }
+    let callback = request.http.get_header("3gpp-sbi-callback");
+    let begun = if callback.is_some_and(|name| name.starts_with("Nudr_")) {
+        log::info!("A data loss at the UDR: the UDM says when the events are to be restored");
+        mapping_restoration::Loss::of(body)
+            .map(|loss| drop(crate::spawn_detached(mapping_restoration::begin(loss))))
+    } else {
+        DataLoss::of(body).map(|loss| drop(crate::spawn_detached(begin(loss))))
+    };
+    match begun {
+        Ok(()) => SbiResponse::no_content(),
         Err(why) => send_bad_request(&why, Some("OPTIONAL_IE_INCORRECT")),
     }
 }

@@ -69,6 +69,7 @@ mod consent;
 mod context;
 mod location_accuracy; // #2323: T8 accuracy -> AMF locationFilterList, under nef.cell_location_afs
 mod location_info; // #2636: AMF UserLocation -> TS 29.122 LocationInfo, under the negotiated features
+mod mapping_restoration; // #3675: the UE ID mappings go to the UDR again after a data loss there
 mod nnef_events; // #3019: the subscriptions of TS 29.591 Nnef_EventExposure
 mod nnef_ueid;
 mod northbound_token; // #2637: an AF's presented token, verified when the listener requires none
@@ -4167,6 +4168,7 @@ fn render_prometheus() -> String {
     af_delivery::GIVEN_UP.render(&mut out);
     southbound_reconcile::render(&mut out);
     udm_restoration::render(&mut out);
+    mapping_restoration::render(&mut out);
     ueid::render_metrics(&mut out);
     out
 }
