@@ -1010,7 +1010,7 @@ impl PfcpMessageBuilder {
         self.add_u32(pfcp_ie::QUOTA_VALIDITY_TIME, seconds)
     }
 
-    /// Add SDF Filter IE
+    /// Add Redirect Information IE with a URL (TS 29.244 §8.2.20)
     pub fn add_redirect_url(&mut self, url: &str) -> &mut Self {
         const URL: u8 = 2;
         let length = (url.len() as u16).to_be_bytes();

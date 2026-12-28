@@ -420,7 +420,6 @@ smf:
 | `keep_hours` | 24 | How long such a session is kept. |
 | `without_quota` | `stop` | What happens to online traffic for which the CHF gives no quota without saying what follows: `stop` or `pass`. With `pass` it goes on and its usage is reported. |
 | `quota_holding_seconds` | 0 | A quota is given back after this time without traffic, unless the CHF says a time itself. 0 is never. |
-
 | `filter_lists` | none | Filter rules by name, for a `filterId` of the CHF: what stays accessible after the last quota, see [below](#after-the-last-quota). |
 | `redirect_addresses` | none | The IP addresses and prefixes of the pages that the CHF redirects to, if it names them by a host name. |
 
