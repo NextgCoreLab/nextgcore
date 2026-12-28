@@ -22,8 +22,10 @@
 //! pinned against TS 29.274 Table 8.22-1 by
 //! `n26_fteid_interface_types_match_ts29274_table_8_22_1`.
 
+use crate::context::PlmnId;
 use crate::context::{EpsGuti, MmeUe};
 use bytes::{BufMut, Bytes, BytesMut};
+use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_gtp::v2::{
     Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2Header, Gtp2Ie, Gtp2IeType,
     Gtp2IndicationIe, Gtp2Message, Gtp2MessageType, Gtp2MmContextIe, Gtp2PdnConnectionIe,
@@ -112,7 +114,7 @@ pub const TARGET_TYPE_EXTENDED_MACRO_ENODEB: u8 = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnbTarget {
     /// The eNB's PLMN, from octets 6-8.
-    pub plmn_id: crate::context::PlmnId,
+    pub plmn_id: PlmnId,
     /// The eNB id, right-aligned.
     pub enb_id: u32,
     /// The id's length in bits: 20 (macro), 18 (short macro) or 21 (long macro).
@@ -139,8 +141,7 @@ pub fn parse_enb_target_identification(body: &[u8]) -> Result<EnbTarget, String>
             body.len()
         ));
     }
-    let plmn_id = crate::s11_build::decode_plmn_bcd(&body[1..4])
-        .ok_or_else(|| "Target Identification carries an undecodable PLMN".to_string())?;
+    let plmn_id = PlmnId::from_nas_octets([body[1], body[2], body[3]]);
     let low = u32::from(u16::from_be_bytes([body[5], body[6]]));
     let (enb_id, enb_id_bits) = match body[0] {
         TARGET_TYPE_MACRO_ENODEB => ((u32::from(body[4] & 0x0F) << 16) | low, 20),
@@ -299,15 +300,9 @@ pub fn build_context_acknowledge(sequence_number: u32, amf_teid: u32, cause: u8)
 /// | 8-9 | MME Group ID |
 /// | 10 | MME Code |
 /// | 11.. | M-TMSI |
-///
-/// The PLMN encoding is delegated to [`nextgcore_nas::common::types::PlmnId::to_nas_octets`]
-/// rather than re-nibbled here: it is the same MCC/MNC layout TS 24.008 §10.5.1.13
-/// defines and this tree already has one implementation of, and a second would be free
-/// to disagree about the two-digit-MNC `1111` filler that §8.47 calls out
-/// (`29274-j60.txt:29115-29116`).
 pub fn encode_guti_ie(guti: &EpsGuti, instance: u8) -> Gtp2Ie {
     let mut value = BytesMut::new();
-    value.put_slice(&crate::s11_build::encode_plmn_bcd(&guti.plmn_id));
+    value.put_slice(&guti.plmn_id.to_nas_octets());
     value.put_u16(guti.mme_gid);
     value.put_u8(guti.mme_code);
     value.put_u32(guti.m_tmsi);
@@ -323,7 +318,7 @@ pub fn parse_guti_ie(value: &Bytes) -> Option<EpsGuti> {
     if value.len() < 10 {
         return None;
     }
-    let plmn_id = crate::s11_build::decode_plmn_bcd(&value[0..3])?;
+    let plmn_id = PlmnId::from_nas_octets([value[0], value[1], value[2]]);
     Some(EpsGuti {
         plmn_id,
         mme_gid: u16::from_be_bytes([value[3], value[4]]),
@@ -887,8 +882,8 @@ pub const S5S8_PGW_GTP_U: u8 = 5;
 /// AMF does not resolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GnbTarget {
-    /// PLMN of the Global gNB ID, TBCD (the same octets S1AP and GTPv2-C use).
-    pub plmn: [u8; 3],
+    /// PLMN of the Global gNB ID. S1AP and GTPv2-C have its digits in different orders.
+    pub plmn: PlmnDigits,
     /// gNB ID, right-aligned.
     pub gnb_id: u32,
     /// gNB ID length in bits, 22..=32.
@@ -903,7 +898,7 @@ pub struct GnbTarget {
 pub fn encode_gnb_target_identification(target: &GnbTarget) -> Gtp2Ie {
     let mut v = BytesMut::with_capacity(12);
     v.put_u8(TARGET_TYPE_GNODEB);
-    v.put_slice(&target.plmn);
+    v.put_slice(&target.plmn.to_nas_octets());
     v.put_u8(target.gnb_id_len & 0x3F);
     v.put_u32(target.gnb_id);
     v.put_slice(&target.tac);
@@ -1276,7 +1271,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::context::PlmnId;
 
     fn plmn() -> PlmnId {
         PlmnId::new("001", "01")

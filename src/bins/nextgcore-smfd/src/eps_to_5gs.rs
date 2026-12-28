@@ -2305,6 +2305,7 @@ async fn handle_cancelled_inner(sm_context_ref: &str) -> SbiResponse {
                     s.sm_context_status_uri = before.status_uri;
                 }
                 s.handover = context::HandoverInfo::default();
+                s.asked_for_eps_at = None;
             });
         }
     }

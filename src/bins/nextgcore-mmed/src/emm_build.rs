@@ -2,7 +2,7 @@
 //!
 //! Port of src/mme/emm-build.c - EMM message building functions
 
-use crate::context::{EpsTai, MmeUe, PlmnId};
+use crate::context::{EpsTai, MmeUe};
 
 // ============================================================================
 // EMM Cause Codes (3GPP TS 24.301)
@@ -472,7 +472,7 @@ pub fn build_attach_accept(
         buf.write_u8(11); // Length
         buf.write_u8(0xf6); // Odd/even + type
                             // PLMN ID
-        let plmn = encode_plmn_id(&mme_ue.next.guti.plmn_id);
+        let plmn = mme_ue.next.guti.plmn_id.to_nas_octets();
         buf.write_bytes(&plmn);
         // MME Group ID
         buf.write_u16(mme_ue.next.guti.mme_gid);
@@ -668,7 +668,7 @@ pub fn build_tau_accept(
         buf.write_u8(0x50); // GUTI IEI
         buf.write_u8(11); // Length
         buf.write_u8(0xf6); // Odd/even + type
-        let plmn = encode_plmn_id(&mme_ue.next.guti.plmn_id);
+        let plmn = mme_ue.next.guti.plmn_id.to_nas_octets();
         buf.write_bytes(&plmn);
         buf.write_u16(mme_ue.next.guti.mme_gid);
         buf.write_u8(mme_ue.next.guti.mme_code);
@@ -771,7 +771,7 @@ pub fn build_guti_reallocation_command(mme_ue: &MmeUe, tai_list: &[EpsTai]) -> V
     // unconditionally rather than gated on `next.m_tmsi` the way the accepts are.
     buf.write_u8(11); // Length
     buf.write_u8(0xf6); // Odd/even + type = GUTI
-    let plmn = encode_plmn_id(&mme_ue.next.guti.plmn_id);
+    let plmn = mme_ue.next.guti.plmn_id.to_nas_octets();
     buf.write_bytes(&plmn);
     buf.write_u16(mme_ue.next.guti.mme_gid);
     buf.write_u8(mme_ue.next.guti.mme_code);
@@ -884,26 +884,13 @@ pub fn build_emm_information(
 // Helper Functions
 // ============================================================================
 
-/// Encode PLMN ID to 3 bytes
-fn encode_plmn_id(plmn: &PlmnId) -> [u8; 3] {
-    let mut bytes = [0u8; 3];
-    bytes[0] = (plmn.mcc2 << 4) | plmn.mcc1;
-    if plmn.mnc3 == 0x0f {
-        bytes[1] = 0xf0 | plmn.mcc3;
-    } else {
-        bytes[1] = (plmn.mnc3 << 4) | plmn.mcc3;
-    }
-    bytes[2] = (plmn.mnc2 << 4) | plmn.mnc1;
-    bytes
-}
-
 /// Encode TAI list (TS 24.301 §9.9.3.33, partial tracking area identity list).
 ///
 /// Octet 1 of each partial list: spare (bit 8) + type of list (bits 7-6) +
 /// number of elements minus one (bits 5-1).
 /// - Type "00": one PLMN, list of TACs (used when all TAIs share a PLMN)
 /// - Type "10": explicit list of TAIs (used for mixed PLMNs)
-fn encode_tai_list(tai_list: &[EpsTai]) -> Vec<u8> {
+pub(crate) fn encode_tai_list(tai_list: &[EpsTai]) -> Vec<u8> {
     if tai_list.is_empty() {
         return vec![];
     }
@@ -912,10 +899,10 @@ fn encode_tai_list(tai_list: &[EpsTai]) -> Vec<u8> {
     let count = tai_list.len().min(16);
     let entries = &tai_list[..count];
 
-    let first_plmn = encode_plmn_id(&entries[0].plmn_id);
+    let first_plmn = entries[0].plmn_id.to_nas_octets();
     let same_plmn = entries
         .iter()
-        .all(|tai| encode_plmn_id(&tai.plmn_id) == first_plmn);
+        .all(|tai| tai.plmn_id.to_nas_octets() == first_plmn);
 
     if same_plmn {
         // Type of list "00": one PLMN, non-consecutive TAC values
@@ -929,7 +916,7 @@ fn encode_tai_list(tai_list: &[EpsTai]) -> Vec<u8> {
         // Type of list "10": explicit list of TAIs
         buf.push(0x40 | ((count as u8) - 1));
         for tai in entries {
-            buf.extend_from_slice(&encode_plmn_id(&tai.plmn_id));
+            buf.extend_from_slice(&tai.plmn_id.to_nas_octets());
             buf.push((tai.tac >> 8) as u8);
             buf.push(tai.tac as u8);
         }
@@ -971,6 +958,7 @@ fn encode_time_zone(offset_quarters: i8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::PlmnId;
 
     // ================================================================
     // #46: the accept messages say what the negotiated procedure produced
@@ -1177,7 +1165,7 @@ mod tests {
             },
         ];
         let encoded = encode_tai_list(&tai_list);
-        let plmn_bytes = encode_plmn_id(&plmn);
+        let plmn_bytes = plmn.to_nas_octets();
         // Octet 1: spare=0, type=00, number of elements = 2-1 = 1
         assert_eq!(encoded[0], 0x01);
         assert_eq!(&encoded[1..4], &plmn_bytes);
@@ -1204,9 +1192,9 @@ mod tests {
         let encoded = encode_tai_list(&tai_list);
         // Octet 1: spare=0, type=10, number of elements = 2-1 = 1
         assert_eq!(encoded[0], 0x41);
-        assert_eq!(&encoded[1..4], &encode_plmn_id(&plmn_a));
+        assert_eq!(&encoded[1..4], &plmn_a.to_nas_octets());
         assert_eq!(&encoded[4..6], &[0x00, 0x01]);
-        assert_eq!(&encoded[6..9], &encode_plmn_id(&plmn_b));
+        assert_eq!(&encoded[6..9], &plmn_b.to_nas_octets());
         assert_eq!(&encoded[9..11], &[0x00, 0x02]);
         assert_eq!(encoded.len(), 11);
     }
@@ -1303,15 +1291,6 @@ mod tests {
         assert_eq!(msg[0], NAS_PROTOCOL_DISCRIMINATOR_EMM);
         assert_eq!(msg[1], NasEpsMessageType::ServiceReject as u8);
         assert_eq!(msg[2], EmmCause::Congestion as u8);
-    }
-
-    #[test]
-    fn test_encode_plmn_id() {
-        let plmn = PlmnId::new("310", "410");
-        let encoded = encode_plmn_id(&plmn);
-        // MCC=310, MNC=410 -> bytes should be [0x13, 0xf0, 0x14]
-        assert_eq!(encoded[0], 0x13); // MCC2=1, MCC1=3
-        assert_eq!(encoded[1] & 0x0f, 0x00); // MCC3=0
     }
 
     #[test]

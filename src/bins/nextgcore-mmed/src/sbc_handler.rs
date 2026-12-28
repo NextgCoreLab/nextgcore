@@ -829,7 +829,7 @@ mod tests {
         ctx.pws_record_active_warning(&elsewhere);
 
         let mut sent: Vec<(u64, Vec<u8>)> = Vec::new();
-        let plmn = crate::s1ap_build::decode_plmn_id(&TEST_PLMN);
+        let plmn = crate::context::PlmnId::from_ran_octets(TEST_PLMN);
         // #858 review, MINOR D: a Home eNB of the same value is a different eNB and
         // gets nothing.
         let home_twin = ctx.enb_add("127.0.0.2:36412".parse().unwrap());
@@ -878,7 +878,7 @@ mod tests {
         ctx.pws_record_active_warning(&pws);
 
         let mut sent = 0usize;
-        let plmn = crate::s1ap_build::decode_plmn_id(&TEST_PLMN);
+        let plmn = crate::context::PlmnId::from_ran_octets(TEST_PLMN);
         let resent = handle_pws_restart_indication_with(
             &ctx,
             &plmn,

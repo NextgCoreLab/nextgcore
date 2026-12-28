@@ -1277,7 +1277,7 @@ impl Drop for PdnDeletionClaim {
 /// comes after the connection is gone, sends nothing. Two PFCP Session Deletions for
 /// one session could otherwise reach a PGW-U that already reused the F-SEID for the
 /// replacement session.
-async fn delete_pdn_connection_locally(sess: &crate::context::SmfSess, reason: &str) {
+pub(crate) async fn delete_pdn_connection_locally(sess: &crate::context::SmfSess, reason: &str) {
     let Some(_claim) = PdnDeletionClaim::take(sess.id) else {
         log::debug!(
             "PDN connection {} ({reason}): already being deleted by another procedure",
@@ -1297,7 +1297,7 @@ async fn delete_pdn_connection_locally(sess: &crate::context::SmfSess, reason: &
             "PDN connection {} ends with its SM context: {reason}",
             sess.id
         );
-        crate::release_context(&reference, crate::Release::ByNetwork).await;
+        crate::release_context(&reference, crate::Release::BySgw).await;
         return;
     }
     if sess.upf_n4_seid != 0 {
@@ -2261,7 +2261,7 @@ async fn delete_session(
     // SGW-C has its answer; the rest can take longer.
     if let Some(reference) = sm_context_of(&sess) {
         let _running = crate::SideEffectsRunning::begin();
-        let release = crate::release_context(&reference, crate::Release::ByNetwork);
+        let release = crate::release_context(&reference, crate::Release::BySgw);
         let answer = answer_delete_session(server, sequence_number, &sess, &req, peer);
         tokio::join!(Box::pin(release), answer);
         return;

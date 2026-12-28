@@ -665,12 +665,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "nextgcore-smfd/src/main.rs",
-        "resume_interrupted_releases",
-        1,
-        LOCAL,
-    ),
-    (
-        "nextgcore-smfd/src/main.rs",
         "retry_n1n2_after_paging_conflict",
         1,
         PROCEDURE,

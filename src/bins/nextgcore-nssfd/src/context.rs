@@ -69,23 +69,6 @@ impl PlmnId {
             mnc: mnc.to_string(),
         }
     }
-
-    /// Create from raw bytes (3 bytes)
-    pub fn from_bytes(bytes: &[u8; 3]) -> Self {
-        let mcc = format!(
-            "{}{}{}",
-            bytes[0] & 0x0F,
-            (bytes[0] >> 4) & 0x0F,
-            bytes[1] & 0x0F
-        );
-        let mnc2 = (bytes[1] >> 4) & 0x0F;
-        let mnc = if mnc2 == 0x0F {
-            format!("{}{}", bytes[2] & 0x0F, (bytes[2] >> 4) & 0x0F)
-        } else {
-            format!("{}{}{}", bytes[2] & 0x0F, (bytes[2] >> 4) & 0x0F, mnc2)
-        };
-        Self { mcc, mnc }
-    }
 }
 
 /// 5GS TAI (Tracking Area Identity)

@@ -1055,6 +1055,9 @@ pub struct SmfSess {
     /// #3698, #3701: a session with an SM context that is a PDN connection at an SGW-C now,
     /// from its first Modify Bearer Request until it is back in 5GS.
     pub moved_to_eps: bool,
+    /// #3760: when an MME last got the PDN connection of this session. While it is in 5GS, it may
+    /// be on its way to EPS. `None` once the UE has shown that it is not.
+    pub asked_for_eps_at: Option<std::time::Instant>,
     /// #582: the FARs this SMF created for the additional NG-U tunnels of a split PDU
     /// session (dual connectivity, TS 38.413 §8.2.5), replaced on the next indication.
     pub dc_tunnel_fars: Vec<u32>,
@@ -1260,6 +1263,7 @@ impl SmfSess {
             sm_data: SmData::default(),
             epc: false,
             moved_to_eps: false,
+            asked_for_eps_at: None,
             dc_tunnel_fars: Vec::new(),
             dedicated_dl_ebis: Vec::new(),
             smpolicycontrol_features: 0,
@@ -2393,6 +2397,8 @@ pub struct SmfContext {
     pub served_slices: Vec<crate::served_slices::ServedSlice>,
     /// #3724: `smf.nsi_list`, checked.
     pub nsi_list: Vec<String>,
+    /// #3008: `smf.nsac_service_area`, checked.
+    pub nsac_service_area: Option<String>,
 
     // Lists
     /// SMF UE list (by pool ID)
@@ -2639,6 +2645,7 @@ impl SmfContext {
             up_security: Vec::new(),
             served_slices: Vec::new(),
             nsi_list: Vec::new(),
+            nsac_service_area: None,
             always_on: Vec::new(),
             emergency_dnns: crate::emergency_dnns::default(),
             secondary_auth: Vec::new(),

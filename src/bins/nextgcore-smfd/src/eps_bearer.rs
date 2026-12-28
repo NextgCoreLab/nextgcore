@@ -1045,7 +1045,7 @@ async fn send_delete_bearer_failure(
 
 /// The SGW-C's S5/S8-C endpoint for an Initial message of this PGW-C (TS 29.274
 /// §4.2.1.1: its address, port 2123).
-fn sgw_peer(sess: &SmfSess) -> Option<std::net::SocketAddr> {
+pub(crate) fn sgw_peer(sess: &SmfSess) -> Option<std::net::SocketAddr> {
     sess.sgw_s5c_ip
         .ipv4
         .map(std::net::IpAddr::V4)

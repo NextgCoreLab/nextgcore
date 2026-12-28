@@ -1017,7 +1017,7 @@ fn a_handover_required_to_a_gnb_decodes_its_target() {
     assert_eq!(
         msg.target,
         crate::n26_build::GnbTarget {
-            plmn: PLMN,
+            plmn: nextgcore_core::plmn::PlmnDigits::from_ran_octets(PLMN),
             gnb_id: GNB_ID,
             gnb_id_len: 24,
             tac: [0, 0, 1],

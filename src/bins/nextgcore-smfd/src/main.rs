@@ -83,6 +83,7 @@ mod ipv6_pools; // #2668: a /64 for each IPv6 session
 mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
 mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
 mod moved_to_5gs; // #3584: a session that came from EPS, at the UDM
+mod nsac_area; // #3008: the NSAC service area of this SMF
 mod pcc_qos_mon; // #2208: the PCF's QoS monitoring policy (qosMonDecs / refQosMon) at the PSA
 mod pcc_sdf; // #2315: the PCF's PCC rules enforced at the UPF (SDF PDRs and QERs)
 mod pcf_selection; // #2725, #2726: the PCF for a new session
@@ -97,6 +98,7 @@ mod qos_mon; // #1390: QOS_MON through per QoS flow QoS monitoring (N4 SRR, N2 i
 mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can again
 mod quota; // #2737: the quota of a rating group
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
+mod release_in_eps; // #3760: the network ends a session that is in EPS
 mod remote_anchor; // #2738: a create for a session whose anchor is another SMF
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
 mod revalidation; // #2727: the time by which the PCF wants to be asked again
@@ -934,6 +936,8 @@ struct SmfSection {
     served_slices: Option<Vec<served_slices::ServedSliceYaml>>,
     /// #3724: the network slice instances that the NRF is told.
     nsi_list: Option<Vec<String>>,
+    /// #3008: the NSAC service area that this SMF belongs to (TS 29.536 §4.1A).
+    nsac_service_area: Option<String>,
     /// #619: PCC rules this PGW-C activates locally as dedicated EPS bearers.
     pcc_rules: Option<Vec<eps_bearer::LocalPccRule>>,
     /// #1502: N6 delay measurement provisioned at the UPFs (TS 29.244 §5.33.8.2).
@@ -1039,6 +1043,8 @@ struct SmfConfig {
     served_slices: Vec<served_slices::ServedSlice>,
     /// `smf.nsi_list`.
     nsi_list: Vec<String>,
+    /// `smf.nsac_service_area`.
+    nsac_service_area: Option<String>,
     /// S5/S8 GTP-C bind address, from `smf.gtpc.server[0]` (#52). `None` leaves the
     /// PGW-C role unbound, which is what every deployment before #52 had.
     gtpc_addr: Option<String>,
@@ -1089,6 +1095,7 @@ impl Default for SmfConfig {
             secondary_auth: Vec::new(),
             served_slices: Vec::new(),
             nsi_list: Vec::new(),
+            nsac_service_area: None,
             pools: Default::default(),
             session_types: Vec::new(),
             ethernet: Vec::new(),
@@ -1212,6 +1219,8 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.served_slices {e}"))?;
         config.nsi_list = served_slices::parse_nsi_list(smf.nsi_list.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.nsi_list {e}"))?;
+        config.nsac_service_area = nsac_area::parse(smf.nsac_service_area)
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.nsac_service_area {e}"))?;
         // #1538: a non-GBR rule's MBR/GBR is dropped here, with one WARN per rule.
         config.pcc_rules = eps_bearer::checked_pcc_rules(smf.pcc_rules.unwrap_or_default());
         // #1502: an invalid block fails startup rather than leaving the measurement
@@ -1645,6 +1654,7 @@ async fn main() -> Result<()> {
         }
         ctx.served_slices = config.served_slices.clone();
         ctx.nsi_list = config.nsi_list.clone();
+        ctx.nsac_service_area = config.nsac_service_area.clone();
         let warning = served_slices::warning(&ctx.served_slices, udm::configured_pgw_fqdn());
         if let Some(text) = warning {
             log::warn!("{text}");
@@ -8148,8 +8158,11 @@ fn mark_up_cnx_state(sm_context_ref: &str, state: context::UpCnxState) {
         ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
             sess.up_cnx_state = state;
             sess.up_cnx_restored = false;
-            if state == context::UpCnxState::Activated && sess.moved_to_eps {
-                sess.is_in_5gs();
+            if state == context::UpCnxState::Activated {
+                sess.asked_for_eps_at = None;
+                if sess.moved_to_eps {
+                    sess.is_in_5gs();
+                }
             }
         });
         if let Ok(mut bindings) = ctx.policy_bindings.write() {
@@ -11057,9 +11070,15 @@ fn terminate_sm_policy_association(sm_context_ref: &str) -> Option<tokio::task::
 /// #719: the UPF-restart reactivation release (#667/#672) reaches the end of the
 /// release only through here, and before this it never told the PCF: every UPF
 /// restart left one dead SM policy association, and its BSF binding, per session.
+///
+/// #3760: a session that is in EPS ends at its SGW-C too.
 fn complete_sm_context_release(sm_context_ref: &str) -> Option<String> {
     let association = take_sm_policy(sm_context_ref);
+    let at_sgw = release_in_eps::Request::of(sm_context_ref);
     let status_uri = release_sm_context_locally(sm_context_ref);
+    if let Some(request) = at_sgw {
+        spawn_gsm_release(request.send());
+    }
     if let Some(association) = association {
         spawn_sm_policy_delete(association);
     }
@@ -11138,8 +11157,12 @@ async fn end_older_sessions_with(routes: &FramedRoutes, supi: &str, sm_context_r
              ref={sm_context_ref}, with its framed routes",
             binding.psi
         );
+        // The new session waits for the UPF, so not for a move of this one.
+        if release_in_eps::released(&reference, &command).await {
+            continue;
+        }
         release_user_plane(&reference).await;
-        spawn_gsm_release(async move { run_network_release(&reference, &command).await });
+        spawn_network_release(reference, command);
     }
 }
 
@@ -12064,6 +12087,9 @@ pub(crate) async fn release_after_path_failure(a: &up_path::Affected, reason: &s
         let Some(binding) = lookup_policy_binding(reference) else {
             return false;
         };
+        if reactivated_in_eps(reference).await {
+            return true;
+        }
         release_user_plane(reference).await;
         match binding.sm_context_status_uri.as_deref() {
             Some(amf_uri) => {
@@ -12179,9 +12205,38 @@ pub(crate) async fn release_for_reactivation(
     send_release_command(sm_context_ref, amf_uri, supi, psi, &n1_cmd, false).await;
 }
 
+/// What [`release_for_reactivation`] is for a session that is in EPS (#3760): it ends there, with
+/// the cause "Reactivation requested". `false` when it is not. A move in progress is not waited
+/// for: the user plane is lost, and no move succeeds without it.
+async fn reactivated_in_eps(sm_context_ref: &str) -> bool {
+    let cause = policy::gsm_cause::REACTIVATION_REQUESTED;
+    let psi = lookup_policy_binding(sm_context_ref).map_or(0, |b| b.psi);
+    let command = policy::build_release_command(psi, PTI_UNASSIGNED, cause);
+    release_in_eps::released(sm_context_ref, &command).await
+}
+
+/// [`run_network_release`] in a task of its own, for which a graceful shutdown waits.
+fn spawn_network_release(sm_context_ref: String, command: Vec<u8>) {
+    let running = SideEffectsRunning::begin();
+    tokio::spawn(async move {
+        let _running = running;
+        run_network_release(&sm_context_ref, &command).await;
+    });
+}
+
 /// The release of a PDU session by the PCF, or one a restart interrupted (#2735): TS
 /// 23.502 §4.3.4.2 steps 2 to 11 with `command`, which [`record_release`] holds.
+///
+/// #3760: a move between the systems ends first. Then a session that is in EPS is released there.
 async fn run_network_release(sm_context_ref: &str, command: &[u8]) {
+    let moved = release_in_eps::after_move(sm_context_ref).await;
+    // The wait above has no turn, so that a few moves do not hold the other releases.
+    let Ok(_permit) = gsm_expiry_permits().clone().acquire_owned().await else {
+        return;
+    };
+    if release_in_eps::released_as(moved, sm_context_ref, command).await {
+        return;
+    }
     release_user_plane(sm_context_ref).await;
     // The AMF may have released the context meanwhile.
     let Some(binding) = lookup_policy_binding(sm_context_ref) else {
@@ -12227,7 +12282,7 @@ fn resume_interrupted_releases() {
         );
     }
     for (reference, command) in interrupted {
-        spawn_gsm_release(async move { run_network_release(&reference, &command).await });
+        spawn_network_release(reference, command);
     }
 }
 
@@ -14418,6 +14473,8 @@ enum Release<'a> {
     ByAmf,
     /// The network ends it.
     ByNetwork,
+    /// The SGW-C has ended the PDN connection, or no longer has it, and so is not told (#3760).
+    BySgw,
     /// The create with this `smContextStatusUri` replaces it (#2729). The old AMF callback
     /// is told only if it is another one, since the new session is under the same URI
     /// otherwise.
@@ -14442,6 +14499,7 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
         (seid, n4_release::Deletion::begin(smf_n4_seid, seid, ue_ip))
     });
     let is_announced = moved_to_5gs::is_announced(sm_context_ref);
+    let at_sgw = release_in_eps::Request::of(sm_context_ref).filter(|_| why != Release::BySgw);
     let Some(binding) = take_sm_context(sm_context_ref) else {
         log::warn!("SM Context Release ref={sm_context_ref}: already released by another path");
         return SbiResponse::with_status(204);
@@ -14473,6 +14531,11 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
             });
         }
         f.dispatch(&ev);
+    }
+
+    // TS 23.401 §5.4.4.1: first the SGW-C.
+    if let Some(request) = at_sgw {
+        request.send().await;
     }
 
     // Step 2: N4 Session Release.
@@ -14511,7 +14574,7 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
             )
             .await
         }
-        Release::ByNetwork => {
+        Release::ByNetwork | Release::BySgw => {
             // #3700: under the URI of a newer session, the AMF would end that one.
             let newer = match &binding {
                 Some(b) => successor_of(b).await,
@@ -14548,7 +14611,7 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
         // The AMF may have given this EBI to the new session of the same ID.
         let given_again = match why {
             Release::MovedAway { .. } => true,
-            Release::ByNetwork if binding.mapped_eps_bearer_id.is_some() => {
+            Release::ByNetwork | Release::BySgw if binding.mapped_eps_bearer_id.is_some() => {
                 let newer = successor_of(&binding).await;
                 newer.is_some_and(|n| n.mapped_eps_bearer_id == binding.mapped_eps_bearer_id)
             }
@@ -14895,7 +14958,9 @@ fn retrieve_sm_context(
             "No SM context for this smContextRef",
         );
     };
-    let connection = match binding.filter(|_| !asked.other_type) {
+    // #3760: one that is being released does not move.
+    let moves = |b: &context::PolicyBinding| !asked.other_type && b.release_command.is_none();
+    let connection = match binding.filter(moves) {
         Some(b) => eps_transfer::pdn_connection(&sess, &b, uplink, pgw_c, asked),
         None => Ok(None),
     };
@@ -14904,6 +14969,10 @@ fn retrieve_sm_context(
             use base64::Engine as _;
             let mut bytes = bytes::BytesMut::new();
             ie.encode(&mut bytes);
+            if let Ok(ctx) = smf_self().read() {
+                let now = std::time::Instant::now();
+                ctx.sess_modify(sess.id, |s| s.asked_for_eps_at = Some(now));
+            }
             base64::engine::general_purpose::STANDARD.encode(&bytes)
         }
         // Mandatory, and empty when there is no PDN connection in the answer.
@@ -16450,6 +16519,9 @@ fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool
     let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
         let _running = running;
+        if reactivated_in_eps(&reference).await {
+            return;
+        }
         release_user_plane(&reference).await;
         match amf_uri {
             Some(amf_uri) => release_for_reactivation(&reference, &amf_uri, &supi, psi).await,
@@ -16888,8 +16960,7 @@ fn start_network_release(
         "ref={sm_context_ref} (PSI {}): the session is released: {why}",
         binding.psi
     );
-    let reference = sm_context_ref.to_string();
-    spawn_gsm_release(async move { run_network_release(&reference, &command).await });
+    spawn_network_release(sm_context_ref.to_string(), command);
 }
 
 /// The 5GSM cause (TS 24.501 §9.11.4.2) told to the UE for the PCF's
@@ -17046,6 +17117,7 @@ mod tests {
     mod moves_back_to_5gs;
     mod moves_through_the_epc;
     mod moves_to_eps;
+    mod network_release_in_eps;
     mod non_allowed_area;
     mod online_charging;
     mod pcc_rules;

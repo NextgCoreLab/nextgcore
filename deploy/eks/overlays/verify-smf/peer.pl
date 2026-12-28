@@ -1171,12 +1171,15 @@ sub case_two_pcfs {
                 versions => [{ apiVersionInUri => 'v1', apiFullVersion => '1.0.0' }],
                 ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{$_}{port} }] }] } } @pcfs] }];
     });
-    start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n  nsi_list: ['Slice A, 1', nsi-2]\n", PCF_URI => undef);
+    start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n  nsi_list: ['Slice A, 1', nsi-2]\n  nsac_service_area: north\n", PCF_URI => undef);
     my ($profile) = grep { $_->{method} eq 'PUT' } seen('nrf', qr{/nf-instances/});
     show(nsi_list => join(';', map { tr/ /_/r } @{ $profile->{json}{nsiList} // [] }) || 'none');
     my @s = map { session($_, 5) } 1 .. 20;
     my $connections = $role{pcf}{connections};
     show(sessions => scalar(seen('pcf', qr{/sm-policies$})), connections => $connections <= 4 ? 'kept' : $connections);
+    my (%sai, @sai); # the NSAC service areas that the NRF is asked for
+    $_->{path} =~ /[?&]nsac-sai=([^&]*)/ && !$sai{$1}++ && push @sai, $1 for seen('nrf', qr{target-nf-type=NSACF});
+    show(nsac_sai => join(',', @sai) || 'none');
     @listed = reverse @listed;
     my $ends = sub { my ($op, $since) = @_; # where such a request went
         return join(',', map { my $n = $_; map { $n } seen($n, qr{/$op$}, $since) } qw(pcf pcf2 pcf3)) || 'none';

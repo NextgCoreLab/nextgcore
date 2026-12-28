@@ -25,7 +25,7 @@ pub(super) const SGW_U: (u32, Ipv4Addr) = (0x3542, Ipv4Addr::LOCALHOST);
 
 /// An SGW-C, and the PGW-C it talks to.
 pub(super) struct Sgw {
-    pgw: Arc<S5S8Server>,
+    pub(super) pgw: Arc<S5S8Server>,
     socket: tokio::net::UdpSocket,
     sequence: std::cell::Cell<u32>,
     /// Its control TEID in a Modify Bearer Request, for a connection that it takes over.
@@ -65,6 +65,27 @@ impl Sgw {
         let answer = Gtp2Message::decode(&mut bytes::Bytes::copy_from_slice(&buf[..len])).unwrap();
         assert_eq!(answer.header.sequence_number, sequence);
         answer
+    }
+
+    pub(super) fn port(&self) -> u16 {
+        self.socket.local_addr().unwrap().port()
+    }
+
+    /// The next request of the PGW-C.
+    pub(super) async fn is_asked(&self) -> Gtp2Message {
+        let mut buf = [0u8; 4096];
+        let wait = Duration::from_secs(5);
+        let got = tokio::time::timeout(wait, self.socket.recv_from(&mut buf)).await;
+        let (len, _) = got.expect("a request").unwrap();
+        Gtp2Message::decode(&mut bytes::Bytes::copy_from_slice(&buf[..len])).unwrap()
+    }
+
+    /// Whether the PGW-C has asked for nothing more.
+    pub(super) async fn has_no_request(&self) -> bool {
+        let mut buf = [0u8; 4096];
+        let wait = Duration::from_millis(100);
+        let got = tokio::time::timeout(wait, self.socket.recv_from(&mut buf)).await;
+        got.is_err()
     }
 
     /// A Create Session Request of the UE `ue` for its bearer 5.

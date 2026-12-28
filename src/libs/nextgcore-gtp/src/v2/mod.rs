@@ -43,16 +43,15 @@ pub use types::cause;
 pub use types::{
     Gtp2Ambr, Gtp2ApnRestriction, Gtp2Arp, Gtp2Cause, Gtp2DaylightSavingTime,
     Gtp2ExtensionHeaderType, Gtp2FTeid, Gtp2FTeidInterfaceType, Gtp2NodeType, Gtp2PduType,
-    Gtp2PlmnId, Gtp2RatType, Gtp2SelectionMode, Gtp2UeTimeZone, Gtp2UliEcgi, Gtp2UliFlags,
-    Gtp2UliTai, GTP2_F_TEID_HDR_LEN, GTP2_F_TEID_IPV4V6_LEN, GTP2_F_TEID_IPV4_LEN,
-    GTP2_F_TEID_IPV6_LEN, GTP2_MAX_EXTENSION_HEADER_LEN, GTP2_MAX_INDIRECT_TUNNEL,
-    GTP2_NUM_OF_EXTENSION_HEADER,
+    Gtp2RatType, Gtp2SelectionMode, Gtp2UeTimeZone, Gtp2UliFlags, GTP2_F_TEID_HDR_LEN,
+    GTP2_F_TEID_IPV4V6_LEN, GTP2_F_TEID_IPV4_LEN, GTP2_F_TEID_IPV6_LEN,
+    GTP2_MAX_EXTENSION_HEADER_LEN, GTP2_MAX_INDIRECT_TUNNEL, GTP2_NUM_OF_EXTENSION_HEADER,
 };
 
 // Re-export builder functions and types
 pub use builder::{
     build_create_session_request, build_delete_session_request, build_modify_bearer_request,
-    Ambr as BuilderAmbr, FTeid as BuilderFTeid, Uli,
+    Ambr as BuilderAmbr, FTeid as BuilderFTeid,
 };
 
 // Re-export the TS 23.007 §18 Restart counter comparison
