@@ -216,6 +216,8 @@ pub(crate) struct DefaultFlow<'a> {
     pub ambr_dl_bps: u64,
     /// Whether the uplink F-TEID is known, on which the uplink PDRs detect.
     pub uplink: bool,
+    /// The UE's, of an IP session.
+    pub address: SessionAddress,
     /// #3509: of an Ethernet session, whose flow descriptions are those of frames.
     pub ethernet: Option<&'a ethernet::Session>,
 }
@@ -1212,14 +1214,11 @@ impl Direction {
 /// `FailureCode` and why it is not enforced.
 type Checked = Result<(String, bool), (Option<&'static str>, String)>;
 
-fn checked_ip(desc: &str) -> Checked {
+fn checked_ip(desc: &str, address: SessionAddress) -> Checked {
     match nextgcore_ipfw::compile_rule(desc) {
-        // #2315 review MAJOR 1: this session serves IPv4 only, so an IPv6 filter
-        // matches none of its traffic. (Before #2419, upfd compared IPv4 only and
-        // an IPv6 filter matched every IPv4 packet; it now matches IPv6 only.)
-        Ok(r) if r.ipv6_src || r.ipv6_dst => Err((
+        Ok(r) if !address.can_match(&r) => Err((
             None,
-            "an IPv6 filter, and this session serves IPv4 only".to_string(),
+            "it is for an IP version that the session does not have".to_string(),
         )),
         Ok(r) => Ok((desc.to_string(), is_match_all(&r))),
         // Never sent: a UPF that cannot read it could take the PDR as a match-all.
@@ -1376,7 +1375,7 @@ fn judge(
     for info in infos {
         let (shown, checked) = match flow.ethernet {
             None => match info.get("flowDescription").and_then(Value::as_str) {
-                Some(desc) => (desc, checked_ip(desc)),
+                Some(desc) => (desc, checked_ip(desc, flow.address)),
                 None => continue,
             },
             // Without its MAC addresses in the log.
@@ -1507,6 +1506,7 @@ mod tests {
     fn with_flow<T>(f: impl FnOnce(&DefaultFlow) -> T) -> T {
         let arp = arp();
         f(&DefaultFlow {
+            address: [10, 45, 0, 2].into(),
             ethernet: None,
             qfi: 5,
             five_qi: 9,
@@ -1622,6 +1622,7 @@ mod tests {
     fn without_the_default_arp_only_the_indication_binds_2315() {
         let mut d = decisions(&[("A", 101, &[(AF, "DOWNLINK")], json!({}))]);
         let flow = DefaultFlow {
+            address: [10, 45, 0, 2].into(),
             ethernet: None,
             qfi: 5,
             five_qi: 9,
@@ -1806,6 +1807,7 @@ mod tests {
             }));
             with_flow(|f| {
                 let f = DefaultFlow {
+                    address: [10, 45, 0, 2].into(),
                     ethernet: None,
                     qfi: 5,
                     uplink: false,
@@ -1932,19 +1934,38 @@ mod tests {
         }
     }
 
-    /// #2315 review MAJOR 1: an IPv6 flow description is excluded (never sent to the
-    /// IPv4-only UPF matcher), alone or beside an IPv4 flow of a dual-stack service.
+    /// A flow description of an IP version that the session does not have is not enforced, alone
+    /// or beside one of a version that it has.
     #[test]
-    fn an_ipv6_flow_description_is_not_enforced_2315() {
+    fn a_flow_of_another_ip_version_is_not_enforced_2315() {
         let v6 = "permit out ip from 2001:db8::1 to assigned";
-        assert!(matches!(
-            verdict(json!({}), &[(v6, "DOWNLINK")]),
-            Verdict::NotEnforced(_, w) if w.contains("no flow description")
-        ));
-        assert_eq!(
-            verdict(json!({}), &[(v6, "DOWNLINK"), (AF, "DOWNLINK")]),
-            enforced(&[AF], &[])
-        );
+        let prefix = "2001:db8:45::".parse().ok();
+        let (four, six) = ([10, 45, 0, 2], [0; 4]);
+        for (address, enforced) in [
+            (SessionAddress::of(four, None), vec![AF]),
+            (SessionAddress::of(six, prefix), vec![v6]),
+            (SessionAddress::of(four, prefix), vec![v6, AF]),
+        ] {
+            let got = |flows: &[(&str, &str)]| {
+                let d = decisions(&[("A", 101, flows, json!({}))]);
+                let rule = d.pcc_rules["A"].as_object().unwrap();
+                with_flow(|f| judge("A", "ref", rule, &d, &DefaultFlow { address, ..*f }))
+            };
+            match got(&[(v6, "DOWNLINK"), (AF, "DOWNLINK")]) {
+                Verdict::Enforce(e) => assert_eq!(e.dl_flows, enforced),
+                other => panic!("{other:?}"),
+            }
+            for one in [v6, AF] {
+                match got(&[(one, "DOWNLINK")]) {
+                    Verdict::Enforce(e) => assert_eq!(e.dl_flows, [one]),
+                    Verdict::NotEnforced(code, _) => {
+                        assert!(!enforced.contains(&one), "{one}");
+                        assert_eq!(code, "INCOR_FLOW_INFO");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
     }
 
     /// #2315 review m1: a single rule enforces at most `MAX_FLOWS_PER_RULE` (8)

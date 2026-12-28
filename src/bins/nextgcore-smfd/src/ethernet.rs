@@ -810,7 +810,7 @@ impl Flow {
         if let Some(ip) = &flow.ip {
             let rule = nextgcore_ipfw::compile_rule(ip).ok()?;
             if !crate::pcc_sdf::is_match_all(&rule) {
-                components.extend(crate::qos_flow::ip_components(&rule)?);
+                components.extend(crate::qos_flow::ip_components(&rule));
             }
         }
         (!components.is_empty()).then_some(PacketFilterContent { components })

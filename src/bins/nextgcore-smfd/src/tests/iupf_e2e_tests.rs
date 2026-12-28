@@ -2083,10 +2083,11 @@ async fn the_create_answer_s_pcc_rule_is_enforced_at_upfd_2315() {
 /// description (`2001:db8::1`) is excluded before N4, so a real upfd never installs
 /// a PDR whose empty IPv4 filter would take every IPv4 packet (`[1]`, not `[0x200, 1]`).
 ///
-/// REVERT-VERIFIED before #2419: without the `r.ipv6_src || r.ipv6_dst` exclusion in
+/// REVERT-VERIFIED before #2419: without the exclusion of IPv6 in
 /// `pcc_sdf::judge`, upfd matched the IPv4 packet with `[0x200, 1]`. Since #2419 upfd
 /// matches an IPv6 filter against IPv6 packets only, so this test pins the end result
-/// and the exclusion is pinned by `an_ipv6_flow_description_is_not_enforced_2315`.
+/// and the exclusion, on a session without IPv6, by
+/// `a_flow_of_another_ip_version_is_not_enforced_2315`.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ipv6_flow_description_is_not_matched_against_ipv4_at_upfd_2315() {

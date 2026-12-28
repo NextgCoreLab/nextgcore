@@ -7512,6 +7512,7 @@ async fn establish_sm_context(
                     ambr_ul_bps: decision.sess_ambr_ul_bps,
                     ambr_dl_bps: decision.sess_ambr_dl_bps,
                     uplink: true,
+                    address: ue,
                     ethernet: ethernet.as_ref(),
                 },
                 &sm_context_ref,
@@ -16370,6 +16371,7 @@ async fn pcc_sdf_at_upf(
         ambr_ul_bps: dec.sess_ambr_ul_bps,
         ambr_dl_bps: dec.sess_ambr_dl_bps,
         uplink: uplink.is_some(),
+        address: binding.ue_address(),
         ethernet: binding.ethernet.as_ref(),
     };
     let first = pcc_sdf::plan(&dec.pcc_decisions, &default_flow, sm_context_ref);
@@ -17151,6 +17153,7 @@ mod tests {
     mod framed_routes;
     mod gbr_default_flow;
     mod ipv6_dedicated_bearers;
+    mod ipv6_pcc_rules;
     mod ipv6_pdn_connections;
     mod ipv6_sessions;
     mod limits;

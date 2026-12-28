@@ -398,13 +398,9 @@ fn downlink_descriptions(filters: &[PacketFilter]) -> Vec<String> {
         .collect()
 }
 
-/// Whether a packet of a UE with `address` can match the filter: it names no address, or ones of an
-/// IP version that the UE has. One that cannot be read is for the TFT's encoder to refuse.
+/// [`SessionAddress::can_match`]. A filter that cannot be read is for the TFT's encoder to refuse.
 fn can_match(address: SessionAddress, flow_description: &str) -> bool {
-    nextgcore_ipfw::compile_rule(flow_description).map_or(true, |r| {
-        let (v4, v6) = (r.ipv4_src || r.ipv4_dst, r.ipv6_src || r.ipv6_dst);
-        (!v4 || address.v4.is_some()) && (!v6 || address.v6.is_some())
-    })
+    nextgcore_ipfw::compile_rule(flow_description).map_or(true, |r| address.can_match(&r))
 }
 
 /// The Outer Header Creation toward the bearer's SGW S5/S8-U endpoint, IPv4 or IPv6
