@@ -2292,6 +2292,13 @@ pub fn handle_ue_context_release_request(
     };
 
     log::info!("UE Context Release Request (cause {:?})", msg.cause);
+    if crate::handover_from_5gs::waits_for(ctx, mme_ue_id) {
+        // #3706: the eNB gives up the UE that it waits for. The UE is still in 5GS.
+        let release = s1_release_command(ctx, enb_ue_id);
+        use crate::handover_from_5gs::{end_and_send, Why};
+        end_and_send(ctx, mme_ue_id, Why::ConnectionLost);
+        return release;
+    }
     release_to_ecm_idle(ctx, enb_ue_id, mme_ue_id)
 }
 
@@ -2530,6 +2537,12 @@ fn release_s1_connection(ctx: &MmeContext, enb_ue_id: u64) {
         }
     }
     if let Some(mme_ue_id) = idle_ue {
+        // #3706: a UE that was still to come from 5GS stays there.
+        use crate::handover_from_5gs::{end_and_send, Why};
+        end_and_send(ctx, mme_ue_id, Why::ConnectionLost);
+        if ctx.enb_ue_find_by_id(enb_ue_id).is_none() {
+            return;
+        }
         leave_s1_connection(ctx, enb_ue_id, mme_ue_id);
     }
     ctx.enb_ue_remove(enb_ue_id);
@@ -2787,15 +2800,7 @@ pub fn handle_handover_required_reporting(
         );
     };
 
-    let erab_list: Vec<ErabToBeSetupItemHoReq> = ue_bearers(ctx, source_ue.mme_ue_id)
-        .iter()
-        .map(|bearer| ErabToBeSetupItemHoReq {
-            erab_id: bearer.ebi,
-            transport_layer_address: s1ap_build::ip_to_transport_address(&bearer.sgw_s1u_ip),
-            gtp_teid: bearer.sgw_s1u_teid,
-            erab_qos: s1ap_build::erab_qos_from_bearer(bearer),
-        })
-        .collect();
+    let erab_list = erabs_for_target(ctx, source_ue.mme_ue_id);
     if erab_list.is_empty() {
         return handover_preparation_failure(
             enb_id,
@@ -2835,6 +2840,59 @@ pub fn handle_handover_required_reporting(
                 radio_network_cause::UNSPECIFIED,
                 notify,
             )
+        }
+    }
+}
+
+/// The E-RABs of `mme_ue_id` that a HANDOVER REQUEST asks the target eNB for.
+fn erabs_for_target(ctx: &MmeContext, mme_ue_id: u64) -> Vec<ErabToBeSetupItemHoReq> {
+    ue_bearers(ctx, mme_ue_id)
+        .iter()
+        .map(|bearer| ErabToBeSetupItemHoReq {
+            erab_id: bearer.ebi,
+            transport_layer_address: s1ap_build::ip_to_transport_address(&bearer.sgw_s1u_ip),
+            gtp_teid: bearer.sgw_s1u_teid,
+            erab_qos: s1ap_build::erab_qos_from_bearer(bearer),
+        })
+        .collect()
+}
+
+/// The HANDOVER REQUEST for a UE that comes from 5GS (#3706, TS 23.401 §5.5.1.2.2 step 5), with
+/// the source gNB's `container` and the {NH, NCC} pair of the source AMF (TS 33.501 §8.3.2 step
+/// 4). `None` when the UE has nothing to hand over.
+pub(crate) fn handover_request_from_5gs(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    container: Vec<u8>,
+) -> Option<S1apSend> {
+    let mme_ue = ctx.mme_ue_find_by_id(mme_ue_id)?;
+    let target_ue = ctx.enb_ue_find_by_id(mme_ue.enb_ue_id)?;
+    let erab_list = erabs_for_target(ctx, mme_ue_id);
+    if erab_list.is_empty() {
+        log::warn!("UE {mme_ue_id}: no PDN connection from 5GS is at the Serving GW");
+        return None;
+    }
+    let request = HandoverRequest {
+        mme_ue_s1ap_id: target_ue.mme_ue_s1ap_id,
+        handover_type: S1apHandoverType::FiveGsToEps,
+        cause: Cause::RadioNetwork(CauseRadioNetwork::HandoverDesirableForRadioReason),
+        ue_ambr: s1ap_build::ue_ambr_of(ctx, &mme_ue),
+        erab_list,
+        source_to_target_container: container,
+        ue_security_capabilities: ue_security_capabilities_from(&mme_ue),
+        security_context: SecurityContext {
+            next_hop_chaining_count: mme_ue.nhcc,
+            next_hop_parameter: mme_ue.nh,
+        },
+    };
+    match crate::s1ap_gen::build_handover_request(&request) {
+        Ok(pdu) => Some(S1apSend {
+            enb_id: target_ue.enb_id,
+            pdu,
+        }),
+        Err(e) => {
+            log::error!("UE {mme_ue_id}: failed to build Handover Request: {e}");
+            None
         }
     }
 }
@@ -3185,6 +3243,10 @@ pub fn handle_handover_request_acknowledge(
         }
     }
 
+    if target_ue.came_from_5gs() {
+        return crate::handover_from_5gs::target_admitted(ctx, &target_ue, msg);
+    }
+
     let Some(source_ue) = ctx.enb_ue_find_by_id(target_ue.source_ue_id) else {
         log::error!("Handover Request Acknowledge without a linked source UE");
         return Vec::new();
@@ -3465,6 +3527,10 @@ pub fn handle_handover_failure(
         Ok(target) => target,
         Err(out) => return out,
     };
+    if target_ue.came_from_5gs() {
+        use crate::handover_from_5gs::{end, Why};
+        return end(ctx, target_ue.mme_ue_id, Why::Refused);
+    }
     let target_ue_id = target_ue.id;
     // #48: the target reported the failure itself, so it is releasing its own
     // resources -- no release command, but the supervision must be disarmed before the
@@ -3606,9 +3672,10 @@ pub fn handle_handover_notify_at(
                 teid: bearer.target_s1u_teid,
                 ip: bearer.target_s1u_ip.clone(),
             });
-        } else if bearer.enb_s1u_teid != 0 {
+        } else if bearer.enb_s1u_teid != 0 || n26_arrival {
             // Active on the source and not admitted by the target (it was in
-            // the Handover Command's E-RABs To Release List).
+            // the Handover Command's E-RABs To Release List). A UE from 5GS had all
+            // of them there.
             omitted.push(bearer.ebi);
         }
         if let Some(b) = ctx.bearer_pool.write().unwrap().get_mut(&bearer.id) {
@@ -3826,7 +3893,7 @@ pub fn handle_handover_cancel_reporting(
     // are gone.
     let mut sends = Vec::new();
     if target_ue_id != NEXTGCORE_INVALID_POOL_ID {
-        if let Some(release) = release_prepared_target(ctx, target_ue_id, "handover cancelled") {
+        if let Some(release) = release_prepared_target(ctx, target_ue_id, HANDOVER_IS_CANCELLED) {
             sends.push(release);
         }
         ctx.enb_ue_remove(target_ue_id);
@@ -3856,13 +3923,21 @@ pub fn handle_handover_cancel_reporting(
     }
 }
 
+/// Reasons of [`release_prepared_target`].
+pub(crate) const HANDOVER_IS_CANCELLED: &str = "handover cancelled";
+pub(crate) const PREPARATION_TIMED_OUT: &str = "preparation timed out";
+
 /// Tell a prepared target eNB to release the resources it reserved for a handover that
 /// is not going to complete, and disarm the preparation supervision.
 ///
-/// `HANDOVER_CANCELLED` on an explicit cancel and `TS1_RELOCOVERALL_EXPIRY` on a
+/// `HANDOVER_CANCELLED` for [`HANDOVER_IS_CANCELLED`] and `TS1_RELOCOVERALL_EXPIRY` on a
 /// timeout, since those are what §9.2.1.3 provides and they tell the target which of
 /// the two happened -- a distinction it needs for its own counters.
-fn release_prepared_target(ctx: &MmeContext, target_ue_id: u64, reason: &str) -> Option<S1apSend> {
+pub(crate) fn release_prepared_target(
+    ctx: &MmeContext,
+    target_ue_id: u64,
+    reason: &str,
+) -> Option<S1apSend> {
     let target_ue = ctx.enb_ue_find_by_id(target_ue_id)?;
     {
         let mut pool = ctx.enb_ue_pool.write().unwrap();
@@ -3884,7 +3959,7 @@ fn release_prepared_target(ctx: &MmeContext, target_ue_id: u64, reason: &str) ->
         return None;
     }
 
-    let cause_value = if reason == "handover cancelled" {
+    let cause_value = if reason == HANDOVER_IS_CANCELLED {
         radio_network_cause::HANDOVER_CANCELLED
     } else {
         radio_network_cause::TS1_RELOCOVERALL_EXPIRY
@@ -3937,8 +4012,13 @@ pub fn expire_handover_preparations(ctx: &MmeContext, now: std::time::Instant) -
         .collect();
 
     for target_ue_id in expired {
-        let source_ue_id = ctx
-            .enb_ue_find_by_id(target_ue_id)
+        let target_ue = ctx.enb_ue_find_by_id(target_ue_id);
+        if let Some(target_ue) = target_ue.as_ref().filter(|ue| ue.came_from_5gs()) {
+            use crate::handover_from_5gs::{end, Why};
+            sends.extend(end(ctx, target_ue.mme_ue_id, Why::TooLate));
+            continue;
+        }
+        let source_ue_id = target_ue
             .map(|ue| ue.source_ue_id)
             .unwrap_or(NEXTGCORE_INVALID_POOL_ID);
 
@@ -3947,7 +4027,7 @@ pub fn expire_handover_preparations(ctx: &MmeContext, now: std::time::Instant) -
              {}s; releasing the target",
             HANDOVER_PREPARATION_SUPERVISION.as_secs()
         );
-        if let Some(send) = release_prepared_target(ctx, target_ue_id, "preparation timed out") {
+        if let Some(send) = release_prepared_target(ctx, target_ue_id, PREPARATION_TIMED_OUT) {
             sends.push(send);
         }
         if source_ue_id != NEXTGCORE_INVALID_POOL_ID {

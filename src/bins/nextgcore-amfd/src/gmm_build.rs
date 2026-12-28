@@ -583,11 +583,17 @@ pub fn build_registration_accept_for_sessions(
     //
     // A poisoned context lock falls back to the historical 9 minutes rather
     // than dropping a mandatory-for-this-message IE.
-    let t3512_seconds = crate::context::amf_self()
-        .read()
-        .map(|ctx| ctx.t3512_value)
-        .unwrap_or(540);
-    let t3512_value = Some(encode_gprs_timer3_seconds(t3512_seconds));
+    let t3512_of_all = || {
+        crate::context::amf_self()
+            .read()
+            .map(|ctx| ctx.t3512_value)
+            .unwrap_or(540)
+    };
+    let t3512 = match amf_ue.mico {
+        Some(mico) => mico.t3512.ie(),
+        None => encode_gprs_timer3_seconds(t3512_of_all()),
+    };
+    let t3512_value = Some(t3512);
 
     // 5GS network feature support (IEI 0x21, TS 24.501 §9.11.3.5), carrying IWK N26.
     //
@@ -629,6 +635,7 @@ pub fn build_registration_accept_for_sessions(
                 let cause = GmmCause::RestrictedServiceArea as u8;
                 restricted.flat_map(|psi| [psi, cause]).collect()
             }),
+            mico_indication: crate::power_saving::indication(amf_ue),
             service_area_list: crate::mobility_restrictions::service_area_list(amf_ue),
             t3512_value,
             t3502_value: None,

@@ -55,6 +55,7 @@ mod peer_amf; // the keys of a UE from another AMF (TS 33.501 §6.9.2.3.3)
 pub(crate) mod peer_end; // requests that end something at a peer, tried again (#3699)
 pub(crate) mod policy_end; // the end of AM and UE policy associations (TS 23.502 §4.16.3.2)
 pub mod positioning; // LCS: LMF positioning relay (NRPPa N2 / LPP N1) — TS 23.273
+pub mod power_saving; // MICO mode (TS 23.501 §5.4.1.3)
 pub mod racs; // #570: RACS on the AMF (TS 23.501 §5.4.4.1a, TS 29.673)
 pub(crate) mod sbi_offload; // #796: SBI work off the NGAP task
 pub mod sbi_path;
@@ -525,6 +526,8 @@ struct AmfSection {
     time: Option<TimeYaml>,
     emergency: Option<EmergencyYaml>,
     paging: Option<PagingYaml>,
+    /// MICO mode for the UEs that ask for it (#3632).
+    mico: Option<power_saving::Settings>,
     /// How fast the UEs are restored at the UDM after a data loss (#3567).
     udm_restoration: Option<nextgcore_sbi::restoration_run::Pace>,
 }
@@ -1235,6 +1238,10 @@ impl AmfApp {
         ctx.default_dnn = default_dnns(amf_section.default_dnn.as_deref().unwrap_or_default())?;
         ctx.always_ask_nssf = always_ask_nssf(amf_section.ask_nssf.as_deref())?;
         ctx.nsac_service_area = nsac_service_area(amf_section.nsac_service_area.as_deref())?;
+        ctx.mico = amf_section.mico.clone().unwrap_or_default();
+        if let Err(why) = ctx.mico.check() {
+            anyhow::bail!("amf.mico: {why}");
+        }
         let priorities = amf_section.slice_group_priority.as_deref();
         ctx.slice_group_priority = slice_group_priorities(priorities.unwrap_or_default())?;
         // #2033: the emergency S-NSSAI. SST 0 is no slice (TS 23.501 §5.15.2.2), refused
@@ -2953,6 +2960,7 @@ mod tests {
              s_nssai: { sst: 1, sd: 8243 }\n  default_dnn:\n    \
              - { s_nssai: { sst: 2 }, dnn: ims }\n  ask_nssf: always\n  \
              nsac_service_area: ' north '\n  \
+             mico: { enabled: false, max_t3512: 7200 }\n  \
              slice_group_priority:\n    - { nsag_id: 7, priority: 0 }\n    \
              - { nsag_id: 0, priority: 255 }\n",
         );
@@ -3006,9 +3014,22 @@ mod tests {
             ctx.nsac_service_area.clone()
         };
         assert_eq!(area().as_deref(), Some("north"));
+        // #3632
+        let mico = || {
+            let ctx = context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.mico.clone()
+        };
+        let set = power_saving::Settings {
+            enabled: false,
+            max_t3512: 7200,
+        };
+        assert_eq!(mico(), set);
         for (setting, wrong) in [
             ("nsac_service_area", "nsac_service_area: ' '"),
             ("nsac_service_area", "nsac_service_area: ENTIRE_PLMN"),
+            ("mico", "mico: { max_t3512: 3601 }"),
+            ("mico", "mico: { max_t3512: 0 }"),
             ("ask_nssf", "ask_nssf: sometimes"),
             ("ask_nssf", "ask_nssf: ''"),
             (

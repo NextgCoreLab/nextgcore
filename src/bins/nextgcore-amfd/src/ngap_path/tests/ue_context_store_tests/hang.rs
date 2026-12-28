@@ -11,12 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-const LIMITS: &str = "serverSelectionTimeoutMS=300&socketTimeoutMS=300";
+pub(super) const LIMITS: &str = "serverSelectionTimeoutMS=300&socketTimeoutMS=300";
 const HERE: &str = "00000000-0000-4000-8000-000000003164";
 
 /// What a MongoDB does with the commands of the AMF.
 #[derive(Default)]
-struct Documents(Mutex<BTreeMap<String, Document>>, AtomicI64);
+pub(super) struct Documents(pub(super) Mutex<BTreeMap<String, Document>>, AtomicI64);
 
 fn at<'a>(document: &'a Document, path: &str) -> Option<&'a Bson> {
     match path.split_once('.') {
@@ -61,12 +61,12 @@ fn a_run_number(command: &Document) -> Option<Document> {
 }
 
 /// Whether `command` raises the counter of the runs.
-fn raises_runs(command: &Document) -> bool {
+pub(super) fn raises_runs(command: &Document) -> bool {
     command.get_str("update") == Ok("amf_ue_context_runs")
 }
 
 impl Documents {
-    fn with(rec: &StoredUeContext) -> Arc<Self> {
+    pub(super) fn with(rec: &StoredUeContext) -> Arc<Self> {
         let documents = Self::default();
         documents.0.lock().unwrap().insert(
             rec.supi.clone(),
@@ -79,7 +79,7 @@ impl Documents {
     }
 
     /// The document of `supi` that is no tombstone.
-    fn get(&self, supi: &str) -> Option<Document> {
+    pub(super) fn get(&self, supi: &str) -> Option<Document> {
         let held = self.0.lock().unwrap().get(supi).cloned();
         held.filter(|d| d.contains_key("record"))
     }
@@ -88,7 +88,7 @@ impl Documents {
         Some(self.get(supi)?.get_str("amf_instance_id").ok()?.to_string())
     }
 
-    fn run(&self, command: &Document) -> Option<Document> {
+    pub(super) fn run(&self, command: &Document) -> Option<Document> {
         if command.contains_key("findAndModify") {
             let last = self.1.fetch_add(1, Ordering::SeqCst) + 1;
             return Some(doc! { "ok": 1, "value": { "_id": "runs", "last": last } });
@@ -270,7 +270,7 @@ async fn a_claim_without_an_answer_is_read_again_3164() {
     let backend = Arc::new(backend.await.unwrap());
     let claim = |to: &'static str| {
         let backend = Arc::clone(&backend);
-        tokio::task::spawn_blocking(move || backend.take_over(s_tmsi, to))
+        tokio::task::spawn_blocking(move || backend.take_over(s_tmsi, to, &|_| true))
     };
     let taken = claim(HERE).await.unwrap().expect("claimed").expect("found");
     assert_eq!(taken.amf_instance_id, HERE);
@@ -400,9 +400,9 @@ async fn a_write_done_late_does_not_replace_a_newer_one_3164() {
 
 /// A backend that waits for `open` at each write.
 #[derive(Default)]
-struct Gate {
-    inner: MemoryBackend,
-    open: AtomicBool,
+pub(super) struct Gate {
+    pub(super) inner: MemoryBackend,
+    pub(super) open: AtomicBool,
 }
 
 impl Gate {
@@ -414,6 +414,10 @@ impl Gate {
 }
 
 impl UeContextBackend for Gate {
+    fn claim(&self, rec: &StoredUeContext) -> Result<(), String> {
+        self.wait();
+        self.inner.claim(rec)
+    }
     fn put(&self, rec: &StoredUeContext) -> Result<Written, String> {
         self.wait();
         self.inner.put(rec)
@@ -432,8 +436,9 @@ impl UeContextBackend for Gate {
         &self,
         s_tmsi: super::super::super::ue_context_store::STmsi,
         to_instance: &str,
+        verifies: &dyn Fn(&StoredUeContext) -> bool,
     ) -> Result<Option<StoredUeContext>, String> {
-        self.inner.take_over(s_tmsi, to_instance)
+        self.inner.take_over(s_tmsi, to_instance, verifies)
     }
 }
 
@@ -574,7 +579,7 @@ async fn a_late_write_does_not_bring_a_deleted_ue_back_3164() {
                 let ours = next == "ours";
                 let restored = here.load(HERE).unwrap().len();
                 assert_eq!(restored, usize::from(ours), "{what}");
-                let taken = there.take_over(s_tmsi, THERE).unwrap();
+                let taken = there.take_over(s_tmsi, THERE, &|_| true).unwrap();
                 assert_eq!(taken.is_some(), ours, "{what}");
                 assert_eq!(there.put(&theirs), Ok(Written::Stored), "{what}");
             }
@@ -600,14 +605,14 @@ async fn a_late_write_after_a_takeover_changes_nothing_3164() {
         slow.holds_back(true);
         assert!(here.put(&rec).is_err());
         slow.holds_back(false);
-        assert!(there.take_over(s_tmsi, THERE).unwrap().is_some());
+        assert!(there.take_over(s_tmsi, THERE, &|_| true).unwrap().is_some());
         there.delete(supi, THERE).unwrap();
         slow.catches_up();
         assert_eq!(there.owner(supi), Ok(None), "the write of the AMF before");
 
         assert_eq!(here.put(&rec), Ok(Written::Stored));
         slow.holds_back(true);
-        assert!(there.take_over(s_tmsi, THERE).is_err());
+        assert!(there.take_over(s_tmsi, THERE, &|_| true).is_err());
         slow.holds_back(false);
         for of in there.take_unsure() {
             there.delete(&of, THERE).unwrap();

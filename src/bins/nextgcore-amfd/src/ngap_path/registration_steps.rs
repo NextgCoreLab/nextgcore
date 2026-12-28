@@ -1409,6 +1409,7 @@ impl NgapServer {
         else {
             return Ok(());
         };
+        self.claim_stored_context(&supi);
         let gnb_has = crate::am_policy::for_gnb(&state.amf_ue);
         if let UecmRegistration::Yes { token, guami } = uecm {
             state.amf_ue.uecm_dereg_token = token;

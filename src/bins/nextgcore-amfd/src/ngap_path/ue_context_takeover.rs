@@ -20,10 +20,14 @@
 //! - **Lookup.** An initial SERVICE REQUEST, or an integrity-protected REGISTRATION
 //!   REQUEST, that names a 5G-S-TMSI / 5G-GUTI of this AMF Set which no UE here holds is
 //!   looked up in the storage entity, off the NGAP task.
+//! - **Verify.** The message is verified with a copy of the stored 5G NAS security context
+//!   (TS 33.501 §6.9.3). A UE whose message is not verified has no context here: the record
+//!   stays as it is, and the message is processed as one with an unknown 5G-S-TMSI.
 //! - **Claim.** A record another AMF instance wrote is claimed by compare-and-set on the
-//!   writer instance (Annex C item 3), restored as a registered CM-IDLE UE, and the
+//!   record that was read (Annex C item 3), restored as a registered CM-IDLE UE, and the
 //!   Initial UE Message is processed again.
-//! - **Verify.** Integrity checking runs under the stored context as for any CM-IDLE UE.
+//! - **Registration.** A UE that registers here has its record here from then on, whichever AMF
+//!   wrote the one before (`claim_stored_context`).
 //! - **Peer updates.** Once the message is verified, this AMF:
 //!   - registers with the UDM as the serving AMF (Nudm_UECM_Registration, TS 29.503
 //!     §5.3.2.2.2), under its own nfInstanceId and a new `deregCallbackUri`;
@@ -45,7 +49,7 @@
 //!     to an AMF with another GUAMI within the AMF set" update them, and §5.21.2.3 has
 //!     "the new AMF update[] the peer NFs ... with the new AMF information".
 
-use super::ue_context_store::{off_thread, STmsi, StoredUeContext};
+use super::ue_context_store::{is_from_ue_of, off_thread, STmsi, StoredUeContext};
 use super::*;
 use nextgcore_sbi::log_redact::log_ue;
 
@@ -55,6 +59,14 @@ pub(super) const MAX_HELD_MESSAGES: usize = 8;
 /// The most lookups at a time (#3164).
 const MAX_LOOKUPS: usize = 1024;
 
+/// An Initial UE Message that waits for the lookup of its 5G-S-TMSI.
+#[derive(Clone)]
+pub(super) struct HeldMessage {
+    association_id: u64,
+    message: Vec<u8>,
+    nas: Vec<u8>,
+}
+
 /// What a takeover lookup found, applied on the NGAP task.
 #[derive(Debug)]
 pub(crate) struct TakeoverAnswer {
@@ -62,6 +74,8 @@ pub(crate) struct TakeoverAnswer {
     /// once the lookup is applied (`NgapServer::pending_takeovers`).
     pub(crate) s_tmsi: STmsi,
     pub(crate) record: Option<Box<StoredUeContext>>,
+    /// How many of the held messages the lookup verified. More can have come since.
+    pub(crate) checked: usize,
 }
 
 /// Subscription data of a UE that another AMF handed over, read at the UDM.
@@ -229,8 +243,9 @@ impl NgapServer {
         (!held).then_some(s_tmsi)
     }
 
-    /// Look `s_tmsi` up in the store and claim it, off the NGAP task. The outcome
-    /// re-processes `initial_ue_message`, with or without a context.
+    /// Look `s_tmsi` up in the store and claim the record that verifies `nas`, the NAS message
+    /// of `initial_ue_message`, off the NGAP task. The outcome re-processes
+    /// `initial_ue_message`, with or without a context.
     ///
     /// `false`: too many messages wait already (#3164), and the caller processes this one
     /// as if no context was stored. So the UE gets an answer in any case.
@@ -238,6 +253,7 @@ impl NgapServer {
         &mut self,
         association_id: u64,
         initial_ue_message: Vec<u8>,
+        nas: &[u8],
         s_tmsi: STmsi,
     ) -> bool {
         // #1185 review m2: a second Initial UE Message for an identity being looked up
@@ -259,17 +275,15 @@ impl NgapServer {
             }
             return false;
         }
+        let held = HeldMessage {
+            association_id,
+            message: initial_ue_message,
+            nas: nas.to_vec(),
+        };
         if let Some(waiting) = waiting {
-            waiting.push((association_id, initial_ue_message));
+            waiting.push(held);
             return true;
         }
-        let Some(store) = self.ue_context_store.as_ref() else {
-            return false;
-        };
-        let backend = Arc::clone(&store.backend);
-        self.pending_takeovers
-            .insert(s_tmsi, vec![(association_id, initial_ue_message)]);
-        let instance = self.amf_instance();
         log::info!(
             "Initial UE Message names 5G-S-TMSI {:#05x}/{:#04x}/{:#010x} of this AMF Set, held \
              by no UE here: looking for its stored context (TS 23.501 §5.21.2.3)",
@@ -277,8 +291,27 @@ impl NgapServer {
             s_tmsi.1,
             s_tmsi.2
         );
+        self.look_up_stored_context(s_tmsi, vec![held])
+    }
+
+    /// Look for the stored context that one of the messages `held` for `s_tmsi` is verified with.
+    /// `false`: there is no store.
+    fn look_up_stored_context(&mut self, s_tmsi: STmsi, held: Vec<HeldMessage>) -> bool {
+        let Some(store) = self.ue_context_store.as_ref() else {
+            return false;
+        };
+        let backend = Arc::clone(&store.backend);
+        let instance = self.amf_instance();
+        let messages: Vec<Vec<u8>> = held.iter().map(|m| m.nas.clone()).collect();
+        let checked = messages.len();
+        self.pending_takeovers.insert(s_tmsi, held);
         self.sbi_offload.spawn(async move {
-            let record = match off_thread(move || backend.take_over(s_tmsi, &instance)).await {
+            let look_up = move || {
+                backend.take_over(s_tmsi, &instance, &|rec| {
+                    messages.iter().any(|nas| is_from_ue_of(rec, nas))
+                })
+            };
+            let record = match off_thread(look_up).await {
                 Ok(record) => record.map(Box::new),
                 Err(e) => {
                     log::warn!("Stored UE context lookup failed: {e}");
@@ -288,14 +321,31 @@ impl NgapServer {
             Some(crate::sbi_offload::SbiOutcome::Takeover(TakeoverAnswer {
                 s_tmsi,
                 record,
+                checked,
             }))
         });
         true
     }
 
     /// Restore the claimed context, if any, as a registered CM-IDLE UE owed the takeover's
-    /// peer updates, then process the Initial UE Message as if it had just arrived.
+    /// peer updates, then process the Initial UE Messages as if they had just arrived. The ones
+    /// that the context does not verify go first: for them there is none.
     pub(super) async fn apply_takeover(&mut self, answer: TakeoverAnswer) -> Result<()> {
+        let mut waiting = self
+            .pending_takeovers
+            .remove(&answer.s_tmsi)
+            .unwrap_or_default();
+        let later = waiting.split_off(answer.checked.min(waiting.len()));
+        let (verified, others): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|m| {
+            let rec = answer.record.as_deref();
+            rec.is_some_and(|rec| is_from_ue_of(rec, &m.nas))
+        });
+        self.process_held(others).await;
+        if answer.record.is_none() && !later.is_empty() {
+            // The UE's own message can be among them.
+            self.look_up_stored_context(answer.s_tmsi, later);
+            return Ok(());
+        }
         if let Some(rec) = answer.record {
             let held = self
                 .ue_auth_state
@@ -325,20 +375,21 @@ impl NgapServer {
         } else {
             log::info!("No stored context claimed for the Initial UE Message; processed as is");
         }
-        let waiting = self
-            .pending_takeovers
-            .remove(&answer.s_tmsi)
-            .unwrap_or_default();
-        // Each held message is processed; one that fails does not drop the others.
-        for (association_id, message) in waiting {
+        self.process_held(verified).await;
+        self.process_held(later).await;
+        Ok(())
+    }
+
+    /// Each held message is processed; one that fails does not drop the others.
+    async fn process_held(&mut self, held: Vec<HeldMessage>) {
+        for held in held {
             if let Err(e) = self
-                .handle_initial_ue_message_with(association_id, &message, false)
+                .handle_initial_ue_message_with(held.association_id, &held.message, false)
                 .await
             {
                 log::warn!("A held Initial UE Message was not processed: {e}");
             }
         }
-        Ok(())
     }
 
     /// The takeover's peer updates for UE `amf_ue_ngap_id`, once its message verified
@@ -854,6 +905,7 @@ impl NgapServer {
         }
         let read_subscription_at = answer.read_subscription_at.take();
         if let Some((id, _)) = self.ue_auth_state.find_by_supi(&answer.supi) {
+            self.claim_stored_context(&answer.supi);
             self.ue_auth_state.with_mut(id, |s| {
                 s.amf_ue.uecm_dereg_token = Some(answer.token.clone());
                 s.amf_ue.uecm_guami = Some(answer.guami.clone());

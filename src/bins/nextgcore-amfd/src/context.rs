@@ -576,6 +576,8 @@ pub struct AmfContext {
     pub always_ask_nssf: bool,
     /// `amf.nsac_service_area`: the NSAC service area of this AMF (#3008).
     pub nsac_service_area: Option<String>,
+    /// `amf.mico`.
+    pub mico: crate::power_saving::Settings,
     /// `amf.slice_group_priority`.
     pub slice_group_priority: crate::slice_information::Priorities,
     /// #2033: the S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501
@@ -1801,6 +1803,7 @@ impl AmfContext {
             default_dnn: Vec::new(),
             always_ask_nssf: false,
             nsac_service_area: None,
+            mico: Default::default(),
             slice_group_priority: Default::default(),
             emergency_s_nssai: None,
             default_reject_cause: 0,
@@ -5597,6 +5600,10 @@ pub struct AmfUe {
     /// The new Configured NSSAI that the next Registration Accept has. As
     /// [`Self::rejected_nssai_in_plmn`].
     pub configured_nssai: Option<Box<crate::configured_nssai::ConfiguredNssai>>,
+    /// The power saving that the registration request asks for.
+    pub power_saving_asked: crate::power_saving::Asked,
+    /// MICO mode, as the last Registration Accept gave it.
+    pub mico: Option<crate::power_saving::Mico>,
     /// What the NSSF said last about the UE's slices.
     pub slice_information: Option<Box<crate::slice_information::SliceInformation>>,
     /// Policy association
@@ -5878,6 +5885,8 @@ impl std::fmt::Debug for AmfUe {
         d.field("rejected_nssai", &self.rejected_nssai);
         d.field("rejected_nssai_in_plmn", &self.rejected_nssai_in_plmn);
         d.field("configured_nssai", &self.configured_nssai);
+        d.field("power_saving_asked", &self.power_saving_asked);
+        d.field("mico", &self.mico);
         d.field("slice_information", &self.slice_information);
         d.field("policy_association", &self.policy_association);
         d.field("ue_policy_association", &self.ue_policy_association);
@@ -6432,6 +6441,8 @@ impl AmfUe {
             rejected_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai_in_plmn: Vec::new(),
             configured_nssai: None,
+            power_saving_asked: Default::default(),
+            mico: None,
             slice_information: None,
             policy_association: PolicyAssociation::default(),
             ue_policy_association: PolicyAssociation::default(),

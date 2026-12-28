@@ -5952,7 +5952,8 @@ pub struct AmDataResponse {
 /// AMF acts on when they change. A data change notification
 /// (TS 29.503 §5.2.2.5.2) that changes any other member is refused as a whole, so
 /// the UDM is never told a change was applied that the AMF ignored.
-pub const AM_DATA_APPLIED_MEMBERS: [&str; 13] = [
+pub const AM_DATA_APPLIED_MEMBERS: [&str; 14] = [
+    crate::power_saving::MEMBER,
     crate::event_targets::GROUPS,
     "subscribedUeAmbr",
     "gpsis",

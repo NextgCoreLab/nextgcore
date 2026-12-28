@@ -25,7 +25,7 @@ fn idle_ue(server: &mut NgapServer, ue: u64, ran: u32, supi: &str) {
 }
 
 /// An LMF's N1N2MessageTransfer with an LPP message and a UE-associated NRPPa PDU.
-fn positioning_transfer(supi: &str) -> nextgcore_sbi::SbiRequest {
+pub(super) fn positioning_transfer(supi: &str) -> nextgcore_sbi::SbiRequest {
     positioning_transfer_notifying(supi, None)
 }
 

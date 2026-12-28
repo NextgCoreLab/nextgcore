@@ -81,6 +81,8 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (producer token verification + outbound Bearer-token attach; code comments cite TS 33.501 §13.4.1, TS 29.510 §5.4.2). Parsed root-key-agnostically: true if any top-level section sets it. `NEXTGCORE_SBI_OAUTH2_REQUIRE` env var takes precedence. With enforcement on but no NRF URI configured, the server fails closed (503). |
 | `nas.use_nextgcore_security` | bool | `false` | NAS-security canary knob. Default off keeps the legacy byte-for-byte NAS path. The `AMF_NAS_SECURITY` env var overrides this YAML value. |
 | `time.t3512.value` | u64 (seconds) | `540` | Periodic registration update timer sent to the UE in the Registration Accept (GPRS Timer 3). The mobile-reachable timer is derived from it (T3512 + 240 s) unless `AMF_MOBILE_REACHABLE_SECS` overrides it. |
+| `mico.enabled` | bool | `true` | Give MICO mode to the UEs that ask for it. See [MICO mode](#mico-mode-3632). |
+| `mico.max_t3512` | u64 (seconds) | `86400` | The longest T3512 that a UE in MICO mode gets. A value that GPRS timer 3 (TS 24.008 §10.5.7.4a) cannot have, or an unknown key under `mico`, stops the start. |
 | `time.t3502.value` | u64 (seconds) | none | Parsed and stored, but not yet signalled to the UE. |
 | `emergency.allow_unauthenticated` | bool | **`true`** | Whether an EMERGENCY registration the network could not authenticate (e.g. the AUSF is unreachable) proceeds as an unauthenticated, emergency-only registration, or is refused. **This is a regulatory setting** — see [Unauthenticated emergency service](#unauthenticated-emergency-service) below. `AMF_EMERGENCY_ALLOW_UNAUTHENTICATED` overrides it. |
 | `inter_amf_handover` | bool | `true` | Hand UEs over to the gNBs of other AMFs of the PLMN, and take UEs from them. The same for registrations that go on at another AMF. See [Handover between AMFs](#handover-between-amfs-2823) and [Registration with AMF re-allocation](#registration-with-amf-re-allocation-3274). |
@@ -334,6 +336,26 @@ Under `recommended-first` and `nwdaf-mobility`, every PAGING carries an *Assista
 - **Next Paging Area Scope**: `changed` when this attempt pages fewer gNBs than the registration area (a recommended or predicted first attempt), since the next attempt pages the whole area. Otherwise `same`. It is left out on the last attempt, after which there is no next one.
 
 Each attempt is a single PDU sent to every gNB paged in that attempt, so they all receive the same value (TS 23.502 §4.2.3.3). Both values stay within INTEGER (1..16). The default `registration-area` strategy sends no Assistance Data for Paging, and its PAGING is unchanged.
+
+## MICO mode (#3632)
+
+A UE that wants to save power can ask for MICO mode in its Registration Request (TS 24.501 §5.3.6).
+Then it can be reached only while it is connected, and for the active time (T3324) after that, if it has
+asked for one. After it the UE sleeps until it sends something or its T3512 ends.
+
+- **Who gets it:** a UE that asks, in each registration again. Not one whose subscription has
+  `micoAllowed: false`, nor one that is registered for emergency services or has an emergency session.
+  Such a session also ends MICO mode when it starts later, until the next registration.
+- **T3512:** the one that the UE asks for, but not shorter than `time.t3512.value` and not longer than
+  `mico.max_t3512`. If `time.t3512.value` is 0, no UE gets MICO mode.
+- **While it sleeps** the UE is not paged. N1N2MessageTransfer and EnableUEReachability are answered with
+  504 `UE_NOT_REACHABLE`. A request with `extBufSupport` also gets `maxWaitingTime`, the seconds until the
+  UE has to register. Subscribers to `REACHABILITY_REPORT` hear `UNREACHABLE` when it falls asleep.
+- **A UE that does not register** by T3512 is deregistered 4 minutes later (`AMF_IMPLICIT_DEREG_SECS`). Only then do subscribers hear
+  `LOSS_OF_CONNECTIVITY`. `AMF_MOBILE_REACHABLE_SECS` does not count for a UE in MICO mode.
+
+The "all PLMN" registration area and the strictly periodic registration timer are not used, and the answer
+to the UE says so.
 
 ## Handover between AMFs (#2823)
 

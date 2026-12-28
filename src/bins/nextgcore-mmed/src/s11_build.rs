@@ -107,6 +107,8 @@ pub enum GtpCreateAction {
     UplinkNasTransport,
     PathSwitchRequest,
     TrackingAreaUpdate,
+    /// A PDN connection that exists already is prepared for a handover from 5GS (#3706).
+    HandoverFrom5gs,
 }
 
 /// Delete session action types
@@ -375,7 +377,10 @@ pub fn build_create_session_request(
     local_s11_addr: std::net::SocketAddr,
 ) -> S11BuildResult<Gtp2Message> {
     log::debug!("Build Create Session Request for APN={}", sess.apn);
-    let moved = create_action == GtpCreateAction::TrackingAreaUpdate;
+    // TS 23.401 §5.5.1.2.2 step 4: before the UE is here, the PDN GW does not hear of it, so the
+    // Operation Indication is not set, and the cell is not known.
+    let prepared = create_action == GtpCreateAction::HandoverFrom5gs;
+    let moved = prepared || create_action == GtpCreateAction::TrackingAreaUpdate;
     let mut msg = new_message(
         message_type::CREATE_SESSION_REQUEST,
         sgw_ue.sgw_s11_teid,
@@ -442,7 +447,10 @@ pub fn build_create_session_request(
     // MME→SGW-C→PGW chain cannot complete while they are absent, however conformant the
     // first hop looks on its own.
     msg.add_ie(serving_network_ie(mme_ue));
-    msg.add_ie(uli_ie(mme_ue)?);
+    msg.add_ie(match prepared {
+        true => tai_ie(mme_ue),
+        false => uli_ie(mme_ue)?,
+    });
 
     // Indication (C, §8.12): Change Reporting Support Indication. TS 23.401 §5.9.2:
     // the MME says in the Create Session Request whether it supports location
@@ -451,7 +459,7 @@ pub fn build_create_session_request(
     // which the PGW gives one IP version. This MME hands no UE over to an SGSN.
     let indication = Gtp2IndicationIe {
         crsi: true,
-        oi: moved,
+        oi: moved && !prepared,
         daf: sess.ue_request_pdn_type == crate::esm_build::PdnType::Ipv4v6,
         ..Default::default()
     };
@@ -794,6 +802,14 @@ pub(crate) fn uli_ie(mme_ue: &MmeUe) -> S11BuildResult<Gtp2Ie> {
     value.extend_from_slice(&mme_ue.e_cgi.plmn_id.to_nas_octets());
     value.extend_from_slice(&mme_ue.e_cgi.cell_id.to_be_bytes());
     Ok(Gtp2Ie::from_slice(Gtp2IeType::Uli as u8, 0, &value))
+}
+
+/// User Location Information (§8.21) with the TAI only.
+fn tai_ie(mme_ue: &MmeUe) -> Gtp2Ie {
+    let mut value = vec![0x08];
+    value.extend_from_slice(&mme_ue.tai.plmn_id.to_nas_octets());
+    value.extend_from_slice(&mme_ue.tai.tac.to_be_bytes());
+    Gtp2Ie::from_slice(Gtp2IeType::Uli as u8, 0, &value)
 }
 
 /// Build Update Bearer Response (TS 29.274 §7.2.16)

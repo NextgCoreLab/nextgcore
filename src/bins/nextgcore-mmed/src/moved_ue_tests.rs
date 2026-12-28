@@ -24,7 +24,7 @@ const KASME: [u8; 32] = [0x37; 32];
 const UL_COUNT: u32 = 0x0105;
 const DL_COUNT: u32 = 0x0207;
 /// The S11 TEID the stand-in Serving GW gives.
-const SGW_TEID: u32 = 0x3703_0011;
+pub(crate) const SGW_TEID: u32 = 0x3703_0011;
 const PGW: [u8; 4] = [10, 37, 0, 3];
 const UE_IPV4: [u8; 4] = [10, 45, 37, 3];
 
@@ -76,7 +76,7 @@ impl Drop for Moved {
 
 /// A PDN connection of the Context Response: the default bearer first in `ebis`. `pgw` is the PDN
 /// GW's control plane TEID, 0 for none.
-fn connection(ebis: &[u8], pgw: u32) -> Gtp2PdnConnectionIe {
+pub(crate) fn connection(ebis: &[u8], pgw: u32) -> Gtp2PdnConnectionIe {
     let mut pdn = Gtp2PdnConnectionIe::new();
     pdn.add_ie(Gtp2ApnIe::from_string(&format!("apn{}", ebis[0])).to_ie(0));
     pdn.add_ie(Gtp2Ie::from_slice(Gtp2IeType::IpAddress as u8, 0, &UE_IPV4));
@@ -96,11 +96,11 @@ fn connection(ebis: &[u8], pgw: u32) -> Gtp2PdnConnectionIe {
     pdn
 }
 
-fn pgw_u(ebi: u8) -> u32 {
+pub(crate) fn pgw_u(ebi: u8) -> u32 {
     0x3703_5000 + u32::from(ebi)
 }
 
-fn sgw_u(ebi: u8) -> u32 {
+pub(crate) fn sgw_u(ebi: u8) -> u32 {
     0x3703_1000 + u32::from(ebi)
 }
 
@@ -154,39 +154,44 @@ fn start_now(ue: &Moved) -> MovedTau {
     tau
 }
 
-fn setup() -> (UdpSocket, S11TestRoute) {
+pub(crate) fn setup() -> (UdpSocket, S11TestRoute) {
     mme_self().init();
     clear_for_test();
     crate::gtp_path::clear_pending_creates_for_test();
     sgw(Gtp2XactConfig::default())
 }
 
-fn ie(msg: &Gtp2Message, kind: Gtp2IeType, instance: u8) -> Vec<u8> {
+pub(crate) fn ie(msg: &Gtp2Message, kind: Gtp2IeType, instance: u8) -> Vec<u8> {
     let ie = msg.get_ie(kind as u8, instance);
     ie.unwrap_or_else(|| panic!("IE {kind:?} at instance {instance}"))
         .value
         .to_vec()
 }
 
-fn bearers(msg: &Gtp2Message) -> Vec<Gtp2BearerContextIe> {
+pub(crate) fn bearers(msg: &Gtp2Message) -> Vec<Gtp2BearerContextIe> {
     let all = msg.ies.iter();
     all.filter(|ie| ie.ie_type == Gtp2IeType::BearerContext as u8 && ie.instance == 0)
         .map(|ie| Gtp2BearerContextIe::decode(&ie.value).unwrap())
         .collect()
 }
 
-fn lbi(msg: &Gtp2Message) -> u8 {
+pub(crate) fn lbi(msg: &Gtp2Message) -> u8 {
     ie(msg, Gtp2IeType::Ebi, 0)[0]
 }
 
-fn oi(msg: &Gtp2Message) -> bool {
+pub(crate) fn oi(msg: &Gtp2Message) -> bool {
     let indication = bytes::Bytes::from(ie(msg, Gtp2IeType::Indication, 0));
     Gtp2IndicationIe::decode(&indication).unwrap().oi
 }
 
 /// The Serving GW answers `request` with `cause`; `created` bearers have a user plane, the other
 /// ones of the request not.
-fn answer(sgw: &UdpSocket, request: &(Gtp2Message, SocketAddr), cause: u8, created: &[u8]) {
+pub(crate) fn answer(
+    sgw: &UdpSocket,
+    request: &(Gtp2Message, SocketAddr),
+    cause: u8,
+    created: &[u8],
+) {
     let (msg, from) = request;
     let sender = bytes::Bytes::from(ie(msg, Gtp2IeType::FTeid, 0));
     let mme_teid = Gtp2FTeidIe::decode(&sender).unwrap().teid;
@@ -212,13 +217,13 @@ fn answer(sgw: &UdpSocket, request: &(Gtp2Message, SocketAddr), cause: u8, creat
 }
 
 /// Read `n` Create Session Requests, in the order of their default bearers.
-fn creates(sgw: &UdpSocket, n: usize) -> Vec<(Gtp2Message, SocketAddr)> {
+pub(crate) fn creates(sgw: &UdpSocket, n: usize) -> Vec<(Gtp2Message, SocketAddr)> {
     let mut all: Vec<_> = (0..n).map(|_| recv(sgw, CREATE)).collect();
     all.sort_by_key(|(msg, _)| lbi(msg));
     all
 }
 
-fn nothing_more(sgw: &UdpSocket) {
+pub(crate) fn nothing_more(sgw: &UdpSocket) {
     sgw.set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     let mut buf = [0u8; 2048];
@@ -227,7 +232,7 @@ fn nothing_more(sgw: &UdpSocket) {
     sgw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
 }
 
-fn wait_until(what: &str, done: impl Fn() -> bool) {
+pub(crate) fn wait_until(what: &str, done: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(10);
     while !done() {
         assert!(Instant::now() < end, "{what}");
@@ -235,7 +240,7 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-fn downlink_nas(pdu: &g::S1AP_PDU) -> Option<Vec<u8>> {
+pub(crate) fn downlink_nas(pdu: &g::S1AP_PDU) -> Option<Vec<u8>> {
     let g::S1AP_PDU::InitiatingMessage(g::InitiatingMessage {
         value: g::InitiatingMessageValue::Id_downlinkNASTransport(dl),
         ..

@@ -142,7 +142,7 @@ pub(super) async fn cancel(reference: &str, sess: &SmfSess, before: &AmfBefore) 
         let undone = pfcp_undo_preparation(
             crate::smf_n4_seid_for(reference),
             upf_seid,
-            None,
+            &[],
             &handover.dedicated_ebis,
             &handover.forwarding_ids,
         );
