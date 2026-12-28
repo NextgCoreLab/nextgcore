@@ -178,7 +178,7 @@ When the UDR tells the NEF of a data loss (TS 29.504 §5.2.2.9, TS 23.527 §6.7.
 - With `udrRediscoveryInd: true` the NEF first asks the NRF for the UDRs again.
 - **A mapping that took the place of a lost one stays.** The UDR refuses the lost one with 403. The NEF tries it again when it has stored others, because an older state of one of them can be in the way. After that it gives the mapping up, with a warning in the log. The provisioning stays at the NEF, and the AF can change or delete it.
 - The mappings are sent one after the other, at `per_second` of `nef.udm_restoration`, and several of them start at a random time within its `starts_within_secs`. While the UDR does not take them they wait, with a pause from 1 s up to 60 s between two tries. When the NEF restarts, those that still wait are not sent.
-- `nef_udr_restoration_waiting_mappings` is the number that waits, `nef_udr_restoration_mappings_total{result}` counts `restored` and `given_up`.
+- `nef_udr_restoration_waiting_mappings` is the number that waits, `nef_udr_restoration_mappings_total{result}` counts `restored` and `given_up`. The NEF serves `/metrics` only in a build with the feature `demo-d445a-fl-t8` while that demo is on; the log has the same facts.
 
 ## Nnef_EventExposure
 
