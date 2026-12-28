@@ -173,10 +173,7 @@ async fn settled() {
 fn with_nef<F: std::future::Future<Output = ()>>(test: impl FnOnce() -> F) {
     let _guard = lock_globals();
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
-    let _ = PACE.set(Pace {
-        starts_within: Duration::ZERO,
-        ..Pace::default()
-    });
+    start_at_once_for_test();
     southbound_reconcile::clear_for_test();
     reset_context();
     block_on(test());
