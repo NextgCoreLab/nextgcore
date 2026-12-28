@@ -2082,7 +2082,6 @@ mod tests {
         );
     }
 
-    /// A new session does not get the Charging ID of a restored one.
     #[test]
     fn a_dn_aaa_server_knows_the_charging_id_3682() {
         let mut binding = PolicyBinding::snapshot_default();
@@ -2099,6 +2098,7 @@ mod tests {
         assert_ne!(other.charging_id, id.charging_id);
     }
 
+    /// A new session does not get the Charging ID of a restored one.
     #[test]
     fn the_charging_ids_begin_beside_the_restored_ones_2737() {
         let mut random = [90, u32::MAX - 5, 101, 7].into_iter();

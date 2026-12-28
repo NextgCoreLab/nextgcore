@@ -895,7 +895,7 @@ smf:
 - **Checked when they are there**: User-Name, Called-Station-Id, Calling-Station-Id, Framed-IP-Address and Framed-IPv6-Prefix have to be those of the session (else 503), NAS-Identifier and NAS-IP-Address those of the SMF (else 403).
 - **Class, Acct-Terminate-Cause and Proxy-State** are allowed. Any other attribute, one of 3GPP such as the 3GPP-Teardown-Indicator too, gets a Disconnect-NAK with "Unsupported Attribute" (401).
 - **A CoA-Request** gets a CoA-NAK with "Unsupported Extension" (406).
-- **After a restart** of an SMF with a state file, the server can end the restored sessions as before. The state file has the identity of the UE for that. Sessions of an earlier release cannot be ended in this way.
+- **After a restart** of an SMF with a state file, the server can end the restored sessions as before. The state file has the identity of the UE for that. Sessions of an earlier release cannot be ended in this way. If the SMF stops between the Access-Accept and the accept for the UE, a release that the server has asked for in that moment is lost, although it got the ACK.
 - Open the port to the DN-AAA servers only, for example with a NetworkPolicy. The shipped manifests do not publish it.
 
 ## Parsed-but-inert YAML sections
