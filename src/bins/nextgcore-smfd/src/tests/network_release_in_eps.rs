@@ -268,6 +268,57 @@ async fn the_network_ends_a_moved_session_at_its_sgw_3760() {
     net.stop().await;
 }
 
+/// The DN-AAA server changes the Session-AMBR of a session that has moved to EPS (#3682): the
+/// UPF has it, and the UE gets no command in 5GS, as one that is there does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_session_gets_no_modification_command_3682() {
+    use super::dn_authorization::{ambr, asked, enforced};
+    alone!(_state);
+    let net = Net::new().await;
+    std::env::remove_var("PCF_URI");
+    let rates = ambr("30 Mbps", "60 Mbps");
+    for (n, moves) in (1u8..).zip([true, false]) {
+        let supi = format!("imsi-00101000036828{n}");
+        let (reference, teid) = net.session(&supi).await;
+        crate::session_modification::update_binding(&reference, |b| {
+            b.dn_aaa = Some(crate::dn_aaa::Authenticated {
+                id: crate::dn_aaa::SessionId::new(),
+                server: [127, 0, 0, 1].into(),
+                user_name: vec![],
+                authorization: Default::default(),
+            });
+        });
+        let _set = super::secondary_auth::Set::revoking();
+        if moves {
+            net.moves_to_eps(&reference, teid).await;
+        }
+        assert_eq!(asked(&reference, n, &[(26, &rates)]).await, (44, None));
+        let has_it = || enforced(&reference) == (30_000_000, 60_000_000);
+        until("the Session-AMBR", has_it).await;
+        // One after the other: the change is done with now.
+        assert!(follow_authorization(&reference).await);
+        let runs = gsm_timer_armed(&reference, timer::SmfTimerId::T3591);
+        assert_eq!(runs, !moves, "moved to EPS: {moves}");
+        if moves {
+            side_effects_settled().await;
+            assert_eq!(net.commands(), 0);
+        } else {
+            until("the command", || net.commands() == 1).await;
+        }
+        crate::dn_aaa::end(&reference, &contexts_of(&supi).remove(0).1);
+        if moves {
+            assert_eq!(net.sgw.is_asked().await.header.message_type, 99);
+        } else {
+            until("the release", || net.commands() == 2).await;
+            abandon_gsm_procedure_for_test(&reference).await;
+        }
+        until("it ends", || contexts_of(&supi).is_empty()).await;
+        ends_settled().await;
+        net.sgw.pgw.abandon_outstanding_for_test().await;
+    }
+    net.stop().await;
+}
+
 /// The UPF has lost the session, alone or with all others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moved_session_that_the_upf_lost_ends_at_its_sgw_3760() {

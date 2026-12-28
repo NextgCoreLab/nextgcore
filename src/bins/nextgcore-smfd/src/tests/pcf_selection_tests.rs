@@ -17,7 +17,7 @@ const SET: &str = "set2725.pcfset.5gc.mnc001.mcc001";
 const POLICIES: &str = "/npcf-smpolicycontrol/v1/sm-policies";
 
 /// One answer: status, headers, body.
-type Answer = (u16, Vec<(&'static str, String)>, Value);
+pub(super) type Answer = (u16, Vec<(&'static str, String)>, Value);
 
 fn status(status: u16) -> Answer {
     (status, Vec::new(), json!({}))
@@ -40,15 +40,15 @@ fn to(status: u16, location: String) -> Answer {
 }
 
 /// A PCF that gives the queued answers, then grants everything.
-struct Pcf {
+pub(super) struct Pcf {
     server: SbiServer,
-    port: u16,
+    pub(super) port: u16,
     answers: Arc<Mutex<VecDeque<Answer>>>,
-    seen: Arc<Mutex<Vec<(String, Value)>>>,
+    pub(super) seen: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 impl Pcf {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let answers = Arc::new(Mutex::new(VecDeque::<Answer>::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (next, log) = (answers.clone(), seen.clone());
@@ -87,7 +87,7 @@ impl Pcf {
         }
     }
 
-    fn gives(&self, answers: &[Answer]) {
+    pub(super) fn gives(&self, answers: &[Answer]) {
         *self.answers.lock().unwrap() = answers.iter().cloned().collect();
         self.seen.lock().unwrap().clear();
     }
@@ -739,7 +739,7 @@ fn subscribed(five_qi: u8, arp: u8, ambr: &str) -> (u16, String) {
 }
 
 /// The UDM's notification that the subscription of the session changed.
-async fn changed(reference: &str, supi: &str) -> SbiResponse {
+pub(super) async fn changed(reference: &str, supi: &str) -> SbiResponse {
     let token = lookup_policy_binding(reference).and_then(|b| b.sdm_notify_token);
     let mut request = sdm_notify(reference, supi);
     let token = token.expect("one for each create");

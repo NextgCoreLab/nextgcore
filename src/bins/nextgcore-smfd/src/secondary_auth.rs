@@ -11,6 +11,7 @@
 
 use crate::address_pools::{rank, Slice, SnssaiYaml};
 use crate::dn_aaa::{Authenticated, Named, SessionId};
+use crate::dn_authorization::{self, Authorization};
 use crate::event_exposure::same_dnn;
 use crate::gsm_build::message_type as mt;
 use crate::{context, gsm_ies, policy, Release};
@@ -685,15 +686,27 @@ impl Waiting {
             }
             _ => return Err(fails(Outcome::NotPossible)),
         };
-        let mut conversation = client.conversation(identity.clone(), attributes);
+        let conversation = client.conversation(identity.clone(), attributes);
+        let mut conversation = conversation.begins_with(dn_authorization::supported_features());
         for _ in 0..ROUNDS {
             let request = match conversation.send(&response).await {
-                Ok(Answer::Accept { eap, .. }) => {
+                Ok(Answer::Accept { eap, attributes }) => {
+                    let authorization = Authorization::of_accept(&attributes).map_err(|e| {
+                        log::warn!(
+                            "ref={}: the DN-AAA server authorizes with a value of the \
+                             attribute {} that cannot be used, so there is no session",
+                            self.reference,
+                            e.0
+                        );
+                        fails(Outcome::Rejected)
+                    })?;
+                    let named = dn_authorization::user_name(&attributes);
                     if let Some(server) = conversation.server() {
                         let _ = self.authenticated.set(Authenticated {
                             id: self.id,
                             server: server.ip().to_canonical(),
-                            user_name: identity,
+                            user_name: named.map_or(identity, <[u8]>::to_vec),
+                            authorization,
                         });
                     }
                     context::interleave("dn_aaa_accepted");
@@ -852,6 +865,14 @@ pub(crate) fn revoke_waiting(
             state.revoked |= open;
         });
         open.then_some(Ok(()))
+    })
+}
+
+/// Whether the UE of `sm_context_ref` still waits for its accept.
+pub(crate) fn waits(sm_context_ref: &str) -> bool {
+    waiting(sm_context_ref).is_some_and(|waiting| {
+        let state = waiting.state.borrow();
+        !state.settled && !state.over
     })
 }
 

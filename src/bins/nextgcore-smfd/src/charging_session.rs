@@ -2090,6 +2090,7 @@ mod tests {
             id,
             server: std::net::Ipv4Addr::LOCALHOST.into(),
             user_name: Vec::new(),
+            authorization: Default::default(),
         });
         let session = ChargingSession::new(&binding);
         assert_eq!(session.charging_id, id.charging_id);

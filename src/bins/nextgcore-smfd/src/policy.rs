@@ -1685,16 +1685,16 @@ pub(crate) fn pdu_session_type_name(t: u8) -> &'static str {
 }
 
 /// The Npcf_SMPolicyControl features this SMF supports (TS 29.512 §5.8, TS 29.571
-/// §5.2.2 SupportedFeatures) by default: feature 5, UMC (#3157), and feature 9,
-/// PCSCF-Restoration-Enhancement (#1398).
-pub const SMF_SM_POLICY_SUPPORTED_FEATURES: &str = "110";
+/// §5.2.2 SupportedFeatures) by default: feature 5, UMC (#3157), feature 9,
+/// PCSCF-Restoration-Enhancement (#1398), and feature 27, DN-Authorization (#3682).
+pub const SMF_SM_POLICY_SUPPORTED_FEATURES: &str = "4000110";
 
 /// [`SMF_SM_POLICY_SUPPORTED_FEATURES`] with the PCF's QoS monitoring policy
 /// enabled (#2208, `smf.qos_monitoring.pcc: true`): also feature 24, QosMonitoring
 /// (`qosMonDecs`, `refQosMon` and the QOS_MONITORING report, §4.2.3.25 and
 /// §4.2.4.24), and feature 73, PacketDelayFailureReport (`pdmf`, which requires
 /// QosMonitoring).
-pub const SMF_SM_POLICY_SUPPORTED_FEATURES_QOS_MON: &str = "1000000000000800110";
+pub const SMF_SM_POLICY_SUPPORTED_FEATURES_QOS_MON: &str = "1000000000004800110";
 
 /// The features this SMF offers in an SM policy create.
 pub fn sm_policy_supported_features() -> &'static str {
@@ -1774,8 +1774,6 @@ async fn create_at(
         "dnn": ctx.dnn,
         "notificationUri": ctx.notification_uri,
         "sliceInfo": slice_info,
-        // #1398: PCSCF-Restoration-Enhancement (TS 29.512 Table 5.8-1 feature 9,
-        // bit 8), acted on in `handle_sm_policy_notify`. Nothing else.
         "suppFeat": sm_policy_supported_features(),
     });
     if let Some(ip) = ctx.ue.v4 {
@@ -1812,6 +1810,10 @@ async fn create_at(
     // pre-#310 behaviour, now the documented fallback rather than the only case.
     if let Some(ambr) = ctx.subscribed.and_then(subs_sess_ambr_json) {
         body["subsSessAmbr"] = ambr;
+    }
+    // #3682: of a DN-AAA server.
+    if let Some(profile) = ctx.subscribed.and_then(|s| s.auth_profile.as_deref()) {
+        body["authProfIndex"] = profile.into();
     }
     if let Some(qos) = ctx.subscribed.and_then(|s| s.default_qos.as_ref()) {
         body["subsDefQos"] = serde_json::json!(qos);
@@ -4000,7 +4002,7 @@ mod tests {
             // #1398: the SMF offers PCSCF-Restoration-Enhancement (feature 9), so a
             // PCF can ask it to restore a P-CSCF (TS 29.512 §4.2.3.18).
             // #2208 review M1: byte for byte what it was before, by default.
-            assert_eq!(body["suppFeat"], "110", "body was {body}");
+            assert_eq!(body["suppFeat"], "4000110", "body was {body}");
 
             // Only one direction stated: nothing is reported, because `Ambr` cannot
             // express half a pair and a defaulted zero would bound the subscriber to
@@ -4414,16 +4416,21 @@ mod tests {
 
     /// TS 29.571 §5.2.2: feature n is bit (n-1) of the hex string, the last
     /// character holding features 1-4. Pinned against TS 29.512 Table 5.8-1: 5
-    /// UMC, 9 PCSCF-Restoration-Enhancement, 24 QosMonitoring, 73 PacketDelayFailureReport.
+    /// UMC, 9 PCSCF-Restoration-Enhancement, 24 QosMonitoring, 27 DN-Authorization, 73
+    /// PacketDelayFailureReport.
     #[test]
     fn supported_features_are_read_by_bit_2208() {
         let ours = SMF_SM_POLICY_SUPPORTED_FEATURES_QOS_MON;
         let set: Vec<u32> = (1..=80).filter(|n| supports_feature(ours, *n)).collect();
-        assert_eq!(set, vec![5, 9, 24, FEATURE_PACKET_DELAY_FAILURE_REPORT]);
+        assert_eq!(set, vec![5, 9, 24, 27, FEATURE_PACKET_DELAY_FAILURE_REPORT]);
         let default: Vec<u32> = (1..=80)
             .filter(|n| supports_feature(SMF_SM_POLICY_SUPPORTED_FEATURES, *n))
             .collect();
-        assert_eq!(default, vec![5, 9], "the default offers no QoS monitoring");
+        assert_eq!(
+            default,
+            vec![5, 9, 27],
+            "the default offers no QoS monitoring"
+        );
         assert_eq!(FEATURE_QOS_MONITORING, 24);
         assert_eq!(FEATURE_PACKET_DELAY_FAILURE_REPORT, 73);
         assert!(supports_feature("1", 1) && !supports_feature("1", 2));

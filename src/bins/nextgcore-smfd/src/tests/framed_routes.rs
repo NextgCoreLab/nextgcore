@@ -22,7 +22,7 @@ fn routes(texts: &[&str]) -> FramedRoutes {
 }
 
 /// As the UDM has them.
-fn lists(v4: &[&str], v6: &[&str]) -> Value {
+pub(super) fn lists(v4: &[&str], v6: &[&str]) -> Value {
     let of = |member: &str, texts: &[&str]| -> Vec<Value> {
         texts.iter().map(|t| json!({ member: t })).collect()
     };

@@ -1,10 +1,12 @@
 //! What a DN-AAA server asks of a session that is up (#3682, TS 29.561 §11.2.3, RFC 5176).
 //!
 //! It names the session by the Acct-Session-Id of its Access-Request. A Disconnect-Request ends
-//! the whole PDU session: this SMF gives the server no ID of a single QoS flow.
+//! the whole PDU session: this SMF gives the server no ID of a single QoS flow. A CoA-Request
+//! changes its Session-AMBR (§11.2.4).
 //!
 //! An identity and a value of an attribute are never logged.
 
+use crate::dn_authorization::Authorization;
 use crate::event_exposure::same_dnn;
 use crate::secondary_auth::{self, Trusted};
 use crate::{context, policy};
@@ -56,8 +58,10 @@ impl fmt::Display for SessionId {
 pub struct Authenticated {
     pub(crate) id: SessionId,
     pub(crate) server: IpAddr,
-    /// The User-Name of the Access-Request.
+    /// That of the Access-Accept, else of the Access-Request.
     pub(crate) user_name: Vec<u8>,
+    #[serde(default)]
+    pub(crate) authorization: Authorization,
 }
 
 impl Authenticated {
@@ -87,13 +91,14 @@ pub(crate) struct Named<'a> {
 
 const USER_NAME: u8 = 1;
 const NAS_IP_ADDRESS: u8 = 4;
+const SERVICE_TYPE: u8 = 6;
 const FRAMED_IP_ADDRESS: u8 = 8;
 const CLASS: u8 = 25;
 const ACCT_TERMINATE_CAUSE: u8 = 49;
 const FRAMED_IPV6_PREFIX: u8 = 97;
 
-/// What can be in a Disconnect-Request here. All others are refused, those of 3GPP too, as each
-/// attribute is mandatory (RFC 5176 §2.3). The Class and the Acct-Terminate-Cause are for the
+/// What can be in a request here, but for what a CoA-Request changes. All others are refused,
+/// those of 3GPP too, as each attribute is mandatory (RFC 5176 §2.3). The Class and the Acct-Terminate-Cause are for the
 /// accounting, which there is not.
 const SUPPORTED: [u8; 10] = [
     USER_NAME,
@@ -145,13 +150,19 @@ impl Named<'_> {
     }
 }
 
-/// Ends the session that `request` names, `trusted` being the servers that it can be from.
+/// Ends or changes the session that `request` names, `trusted` being the servers that it can be from.
 pub(crate) fn decide(request: &Request, trusted: &[Trusted]) -> Result<(), ErrorCause> {
-    if request.kind != Kind::Disconnect {
-        return Err(ErrorCause::UnsupportedExtension);
-    }
-    let unknown = |a: &radius::Attribute| !SUPPORTED.contains(&a.kind);
-    if request.attributes.iter().any(unknown) {
+    let unknown = |a: &&radius::Attribute| !SUPPORTED.contains(&a.kind);
+    let other: Vec<_> = request.attributes.iter().filter(unknown).collect();
+    // Read before the session is looked for, so that this answer says nothing of it.
+    let is_change = request.kind == Kind::ChangeOfAuthorization;
+    if is_change {
+        // "Authorize Only" is for a server that is asked again, which is not done here.
+        if other.iter().any(|a| a.kind == SERVICE_TYPE) {
+            return Err(ErrorCause::UnsupportedService);
+        }
+        Authorization::default().changed(&other)?;
+    } else if !other.is_empty() {
         return Err(ErrorCause::UnsupportedAttribute);
     }
     match request.values(radius::ACCT_SESSION_ID).count() {
@@ -160,15 +171,90 @@ pub(crate) fn decide(request: &Request, trusted: &[Trusted]) -> Result<(), Error
         _ => return Err(ErrorCause::InvalidRequest),
     }
     // First the ones on their way: one that ends its way meanwhile has its binding by then.
-    if let Some(done) = secondary_auth::revoke_waiting(request, trusted) {
-        return done;
+    if !is_change {
+        if let Some(done) = secondary_auth::revoke_waiting(request, trusted) {
+            return done;
+        }
     }
     let (reference, binding) = bound(request, trusted).ok_or(ErrorCause::SessionContextNotFound)?;
     if !named(&binding).is_some_and(|n| n.is_at(request)) {
         return Err(ErrorCause::NasIdentificationMismatch);
     }
+    if is_change {
+        return change(&reference, &other);
+    }
     end(&reference, &binding);
     Ok(())
+}
+
+/// The session gets what `attributes` authorize, after this. Not one that is going, or whose UE
+/// does not have it yet.
+fn change(sm_context_ref: &str, attributes: &[&radius::Attribute]) -> Result<(), ErrorCause> {
+    let gone = ErrorCause::SessionContextNotFound;
+    if secondary_auth::waits(sm_context_ref)
+        || crate::session_modification::release_running(sm_context_ref).is_some()
+    {
+        return Err(gone);
+    }
+    {
+        let ctx = context::smf_self();
+        let ctx = ctx.read().map_err(|_| gone)?;
+        {
+            let mut bindings = ctx.policy_bindings.write().map_err(|_| gone)?;
+            let binding = bindings.get_mut(sm_context_ref);
+            let by = binding.and_then(|b| b.dn_aaa.as_mut()).ok_or(gone)?;
+            by.authorization = by.authorization.changed(attributes)?;
+        }
+        ctx.persist();
+    }
+    log::info!("ref={sm_context_ref}: the DN-AAA server changes the Session-AMBR");
+    tokio::spawn(follow(sm_context_ref.to_string()));
+    Ok(())
+}
+
+/// Before a change that the PCF or the UPF did not take is tried again.
+#[cfg(not(test))]
+const AGAIN: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+    Duration::from_secs(240),
+];
+#[cfg(test)]
+const AGAIN: [Duration; 4] = [Duration::from_millis(50); 4];
+
+/// Give the session what its server authorizes now.
+async fn follow(sm_context_ref: String) {
+    for pause in AGAIN.map(Some).into_iter().chain([None]) {
+        if crate::follow_authorization(&sm_context_ref).await {
+            return;
+        }
+        if let Some(pause) = pause {
+            tokio::time::sleep(pause).await;
+        }
+    }
+    log::error!(
+        "ref={sm_context_ref}: the Session-AMBR of the DN-AAA server is not in force: the \
+         session keeps the one it has"
+    );
+}
+
+/// After a restart: a change that was on its way goes on.
+pub(crate) fn resume() {
+    let ctx = context::smf_self();
+    let Ok(ctx) = ctx.read() else {
+        return;
+    };
+    let Ok(bindings) = ctx.policy_bindings.read() else {
+        return;
+    };
+    let is_authorized = |b: &context::PolicyBinding| {
+        let by = b.dn_aaa.as_ref();
+        by.is_some_and(|by| by.authorization.has_ambr())
+    };
+    for (reference, _) in bindings.iter().filter(|(_, b)| is_authorized(b)) {
+        tokio::spawn(follow(reference.clone()));
+    }
 }
 
 /// Release the session, with the cause of a UE that is not authenticated (any more).
@@ -383,6 +469,7 @@ mod tests {
             id,
             server: Ipv4Addr::LOCALHOST.into(),
             user_name: b"nemo-3682".to_vec(),
+            authorization: Authorization::default(),
         };
         let shown = format!("{by:?}");
         assert_eq!(shown, "Authenticated(0A00000700001234 by 127.0.0.1)");

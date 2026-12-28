@@ -11,6 +11,7 @@ mod client;
 mod packet;
 mod secret;
 mod server;
+mod vendor;
 
 pub use client::{fits_as_user_name, Answer, Client, Conversation, Error, Server, Timing};
 pub use packet::{

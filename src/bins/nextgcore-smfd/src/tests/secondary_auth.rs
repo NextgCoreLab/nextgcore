@@ -33,12 +33,13 @@ pub(super) fn attribute(packet: &[u8], kind: u8) -> Option<Vec<u8>> {
 }
 
 /// RFC 2865 §3, RFC 3579 §3.2.
-fn signed(code: u8, request: &[u8], eap: &[u8]) -> Vec<u8> {
+fn signed(code: u8, request: &[u8], eap: &[u8], more: &[u8]) -> Vec<u8> {
     let attributes = [
         &[79, eap.len() as u8 + 2][..],
         eap,
         &[24, 7],
         b"state",
+        more,
         &[80, 18],
         &[0; 16],
     ]
@@ -60,11 +61,19 @@ pub(super) type Seen = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 /// A server that challenges each identity, accepts [`RESPONSE`] and rejects any other. The
 /// requests that it got.
 pub(super) async fn server() -> (SocketAddr, Seen) {
-    server_with(CHALLENGE.to_vec(), Duration::ZERO).await
+    server_authorizing(&[]).await
 }
 
-/// One that answers an identity with `first`, a challenge or an EAP Success, after `delay`.
-async fn server_with(first: Vec<u8>, delay: Duration) -> (SocketAddr, Seen) {
+/// [`server`] with `attributes` in its Access-Accept.
+pub(super) async fn server_authorizing(attributes: &[(u8, &[u8])]) -> (SocketAddr, Seen) {
+    let one = |(kind, value): &(u8, &[u8])| [&[*kind, value.len() as u8 + 2], *value].concat();
+    let more = attributes.iter().flat_map(one).collect();
+    server_with(CHALLENGE.to_vec(), Duration::ZERO, more).await
+}
+
+/// One that answers an identity with `first`, a challenge or an EAP Success, after `delay`. Its
+/// Access-Accept has `more`.
+async fn server_with(first: Vec<u8>, delay: Duration, more: Vec<u8>) -> (SocketAddr, Seen) {
     let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let address = socket.local_addr().unwrap();
     let seen = Seen::default();
@@ -76,10 +85,10 @@ async fn server_with(first: Vec<u8>, delay: Duration) -> (SocketAddr, Seen) {
             let request = buffer[..length].to_vec();
             let eap = attribute(&request, 79).unwrap();
             let answer = match eap[4] {
-                1 if first == SUCCESS => signed(2, &request, &first),
-                1 => signed(11, &request, &first),
-                _ if eap == RESPONSE => signed(2, &request, &SUCCESS),
-                _ => signed(3, &request, &FAILURE),
+                1 if first == SUCCESS => signed(2, &request, &first, &more),
+                1 => signed(11, &request, &first, &[]),
+                _ if eap == RESPONSE => signed(2, &request, &SUCCESS, &more),
+                _ => signed(3, &request, &FAILURE, &[]),
             };
             sink.lock().unwrap().push(request);
             let socket = socket.clone();
@@ -421,7 +430,7 @@ async fn a_late_answer_of_the_server_does_nothing_2670() {
     rig!(upf);
     let (srv, port, posts) = amf((200, "N1_N2_TRANSFER_INITIATED")).await;
     let delay = Duration::from_millis(250);
-    let (address, seen) = server_with(SUCCESS.to_vec(), delay).await;
+    let (address, seen) = server_with(SUCCESS.to_vec(), delay, Vec::new()).await;
     let _set = Set::new("always", address);
     let supi = "imsi-001010000026710";
     let before = addresses();
