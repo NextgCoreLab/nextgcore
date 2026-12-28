@@ -555,8 +555,8 @@ pub struct EpsToFivegsPreparation {
     pub mme_peer: SocketAddr,
     /// The MME's control-plane TEID, from its Sender's F-TEID.
     pub mme_teid: u32,
-    /// `imsi-<digits>`, when the request carried an IMSI.
-    pub supi: Option<String>,
+    /// `imsi-<digits>`.
+    pub supi: String,
     /// `imeisv-<digits>`, from the MM Context's MEI.
     pub pei: Option<String>,
     /// The EPS security context as received.
@@ -735,40 +735,35 @@ fn preparations_in_progress(
 /// record: a Relocation Cancel Request for it was queued for the NGAP layer instead of
 /// marking it (TS 23.502 §4.11.1.2.2.3), and a third Forward Relocation Request was no
 /// longer refused as concurrent (#755).
-pub(crate) struct PreparationGuard(Option<(String, u64)>);
+pub(crate) struct PreparationGuard(String, u64);
 
 impl PreparationGuard {
     /// `None` when a preparation for `supi` is already in progress (#755): a second one
     /// must not overwrite its record -- that un-cancelled a cancelled preparation and let
     /// whichever guard dropped first remove the other's -- and the caller refuses it.
-    pub(crate) fn start(supi: Option<&String>, mme_teid: u32) -> Option<Self> {
-        if let Some(supi) = supi {
-            let mut in_progress = preparations_in_progress();
-            if in_progress.contains_key(supi) {
-                return None;
-            }
-            let id = NEXT_PREPARATION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            in_progress.insert(
-                supi.clone(),
-                PreparationInProgress {
-                    mme_teid,
-                    cancelled: false,
-                    id,
-                },
-            );
-            return Some(Self(Some((supi.clone(), id))));
+    pub(crate) fn start(supi: &str, mme_teid: u32) -> Option<Self> {
+        let mut in_progress = preparations_in_progress();
+        if in_progress.contains_key(supi) {
+            return None;
         }
-        Some(Self(None))
+        let id = NEXT_PREPARATION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        in_progress.insert(
+            supi.to_string(),
+            PreparationInProgress {
+                mme_teid,
+                cancelled: false,
+                id,
+            },
+        );
+        Some(Self(supi.to_string(), id))
     }
 }
 
 impl Drop for PreparationGuard {
     fn drop(&mut self) {
-        if let Some((supi, id)) = &self.0 {
-            let mut in_progress = preparations_in_progress();
-            if in_progress.get(supi).is_some_and(|p| p.id == *id) {
-                in_progress.remove(supi);
-            }
+        let mut in_progress = preparations_in_progress();
+        if in_progress.get(&self.0).is_some_and(|p| p.id == self.1) {
+            in_progress.remove(&self.0);
         }
     }
 }
@@ -806,11 +801,7 @@ pub(crate) fn hand_over_unless_cancelled(
     prep: EpsToFivegsPreparation,
 ) -> Option<EpsToFivegsPreparation> {
     let mut in_progress = preparations_in_progress();
-    let cancelled = prep
-        .supi
-        .as_ref()
-        .and_then(|s| in_progress.remove(s))
-        .is_some_and(|p| p.cancelled);
+    let cancelled = in_progress.remove(&prep.supi).is_some_and(|p| p.cancelled);
     if cancelled {
         return Some(prep);
     }
@@ -1285,9 +1276,8 @@ impl N26Server {
         let refuse =
             |cause: u8| eps::build_forward_relocation_response_refusal(seq, mme_teid, cause);
         // #592: a Relocation Cancel Request may arrive while this task waits on the SMFs.
-        let in_progress_supi = request.imsi.as_ref().map(|d| format!("imsi-{d}"));
-        let Some(_in_progress) = PreparationGuard::start(in_progress_supi.as_ref(), mme_teid)
-        else {
+        let supi = format!("imsi-{}", request.imsi);
+        let Some(_in_progress) = PreparationGuard::start(&supi, mme_teid) else {
             // #755: a second Forward Relocation Request for a UE whose preparation is still
             // running (not a retransmission: that is answered or dropped above). TS 29.274
             // §7.3.2 names "Relocation failure" as this response's message-specific cause;
@@ -1295,7 +1285,7 @@ impl N26Server {
             log::warn!(
                 "N26 Forward Relocation Request from MME {peer} (seq={seq}) for \
                  {} while a preparation for it is in progress; refused",
-                log_name(in_progress_supi.as_deref())
+                log_name(Some(&supi))
             );
             self.send(peer, &refuse(eps::CAUSE_RELOCATION_FAILURE))
                 .await;
@@ -1351,7 +1341,6 @@ impl N26Server {
                 "tac": format!("{:06x}", target.tac),
             },
         });
-        let supi = request.imsi.as_ref().map(|d| format!("imsi-{d}"));
         let pei = (!request.security.mei.is_empty())
             .then(|| format!("imeisv-{}", eps::tbcd_to_digits(&request.security.mei)));
         let serving_nf_id = nextgcore_sbi::context::global_context()
@@ -1385,7 +1374,6 @@ impl N26Server {
 
         // Steps 3-7, one PDN connection at a time.
         let status_key = crate::sbi_path::new_callback_token();
-        let named = supi.as_deref().or(pei.as_deref()).unwrap_or("unknown");
         let mut sessions = Vec::new();
         for pdn in &request.pdn_connections {
             let pgw_ip = pdn
@@ -1431,7 +1419,7 @@ impl N26Server {
             let no_psi = crate::sbi_path::NO_PSI;
             let token =
                 crate::sbi_path::sm_context_status_token(&status_key, no_psi, &status_nonce);
-            let status_uri = crate::sbi_path::sm_context_status_uri(named, no_psi, Some(&token));
+            let status_uri = crate::sbi_path::sm_context_status_uri(&supi, no_psi, Some(&token));
             match crate::sbi_path::call_smf_create_sm_context_eps_handover(
                 &smf_host,
                 smf_port,

@@ -2742,6 +2742,7 @@ pub fn handle_handover_required_reporting(
         if let Some(target) = pool.get_mut(&target_ue_id) {
             target.source_ue_id = source_ue_id;
             target.mme_ue_id = source_ue.mme_ue_id;
+            target.authentication_due = source_ue.authentication_due;
             target.handover_type = ho_type_from_s1ap(msg.handover_type);
             // #48: arm the preparation supervision. Without this a UE that never
             // arrives at the target leaks this context for the life of the process.
@@ -2885,6 +2886,13 @@ pub fn handle_handover_required_to_5gs(
     let Some(mme_ue_before) = ctx.mme_ue_find_by_id(mme_ue_id) else {
         return fail(radio_network_cause::UNKNOWN_MME_UE_S1AP_ID);
     };
+    if !mme_ue_before.imsi_authenticated || source_ue.authentication_due {
+        log::warn!(
+            "Handover Required from eNB {enb_id} to gNB {:#x}: the UE is not authenticated yet",
+            msg.target.gnb_id
+        );
+        return fail(radio_network_cause::INTERACTION_WITH_OTHER_PROCEDURE);
+    }
     let pdn_connections: Vec<_> = mme_ue_before
         .sess_list
         .iter()
@@ -5399,7 +5407,14 @@ mod tests {
             direct_forwarding_path_availability: None,
             source_to_target_container: vec![0],
         };
+        let source = ctx.enb_ue_find_by_mme_ue_s1ap_id(mme_ue_s1ap_id).unwrap();
+        if let Some(source) = ctx.enb_ue_pool.write().unwrap().get_mut(&source) {
+            source.authentication_due = true;
+        }
         let out = handle_handover_required(&ctx, source_enb, &required);
+        let prepared = ctx.enb_ue_find_by_id(source).unwrap().target_ue_id;
+        let prepared = ctx.enb_ue_find_by_id(prepared).unwrap();
+        assert!(prepared.authentication_due, "as at the source");
         let ambr = out
             .iter()
             .filter(|o| o.enb_id == target)

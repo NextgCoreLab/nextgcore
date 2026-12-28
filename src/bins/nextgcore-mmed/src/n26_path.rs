@@ -1655,6 +1655,8 @@ fn install_transferred_context(
         n26_build::apply_mm_context(mme_ue, mm_context);
         if let Some(imsi) = &data.imsi_bcd {
             mme_ue.set_imsi(imsi);
+            mme_ue.imsi_authenticated = true;
+            ctx.enb_ue_is_authenticated(mme_ue.enb_ue_id);
         }
         if let Some(mei) = (!mm_context.mei.is_empty()).then_some(&mm_context.mei) {
             let len = mei.len().min(mme_ue.imeisv.len());
@@ -2460,6 +2462,9 @@ mod tests {
         let enb_id = ctx.enb_add("127.0.0.1:36412".parse().unwrap());
         let enb_ue_id = ctx.enb_ue_add(enb_id, 0x347);
         let mme_ue_id = ctx.mme_ue_add(enb_ue_id);
+        if let Some(enb_ue) = ctx.enb_ue_pool.write().unwrap().get_mut(&enb_ue_id) {
+            enb_ue.authentication_due = true;
+        }
 
         // Through the PRODUCTION install path, not a test reimplementation of it.
         install_transferred_context_for_test(ctx, mme_ue_id, &data)
@@ -2477,6 +2482,8 @@ mod tests {
             mme_ue.imsi_bcd, IMSI,
             "the transferred IMSI must be readable from the MME's UE context"
         );
+        assert!(mme_ue.imsi_authenticated, "by the AMF");
+        assert!(!ctx.enb_ue_find_by_id(enb_ue_id).unwrap().authentication_due);
 
         // 2. The mapped EPS security context, against an INDEPENDENT derivation. A stubbed,
         //    zeroed or copied-from-K_AMF key fails here and nowhere else.

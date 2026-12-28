@@ -359,3 +359,82 @@ async fn a_session_in_the_eps_is_not_released_3746() {
     assert_eq!(session.eps_move, EpsMove::No);
     server.forget_ue(ue);
 }
+
+/// How this AMF ends the sessions of a UE that it has no use for any more.
+#[derive(Debug, Clone, Copy)]
+enum Ends {
+    /// The procedure that the UE came back with is aborted.
+    Abort,
+    /// The UDM ends the sessions, as the subscription does not allow them any more.
+    Subscription,
+    /// The gNB releases the connection before the UE is registered again.
+    AnRelease,
+    /// The gNB resets the connection in a de-registration by the network.
+    Reset,
+}
+
+/// None of these ends a session that is in the EPS, and each ends the other one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_end_releases_a_session_in_the_eps_3746() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    crate::test_support::init_context();
+    let (_smf, port, calls) = activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    let ends = [
+        Ends::Abort,
+        Ends::Subscription,
+        Ends::AnRelease,
+        Ends::Reset,
+    ];
+    for (index, end) in (0..).zip(ends) {
+        let ue = 3_746_801 + index;
+        let ran = 60 + index as u32;
+        secured_registered_ue(&mut server, ue, ran);
+        hold_session(&mut server, ue, 1, "ref-3746-moved", port);
+        hold_session(&mut server, ue, 2, "ref-3746-here", port);
+        crate::n26_moved::offer(ue, &[1]);
+        crate::n26_moved::has_moved(ue, None);
+        calls.lock().unwrap().clear();
+        match end {
+            Ends::Abort => server.offload_release_held_sessions(ue),
+            Ends::Subscription => server.release_sessions_by_subscription(ue),
+            Ends::AnRelease => {
+                server.ue_auth_state.with_mut(ue, |s| s.registered = false);
+                use crate::ngap_types as t;
+                let request =
+                    crate::gnb_pdus::ue_context_release_request(&t::UeContextReleaseRequest {
+                        amf_ue_ngap_id: ue,
+                        ran_ue_ngap_id: ran,
+                        cause: t::Cause::RadioNetwork(t::CauseRadioNetwork::UserInactivity),
+                    });
+                let handled = server.handle_ue_context_release(ASSOC, &request).await;
+                handled.expect("handled");
+            }
+            Ends::Reset => {
+                server.ue_auth_state.with_mut(ue, |s| {
+                    s.retx = Some(NasRetx {
+                        timer: NasProcTimer::T3522,
+                        deadline: Instant::now() + Duration::from_secs(60),
+                        retries: 0,
+                        ngap_pdu: vec![0x00],
+                        nas: RetxNas::Plain,
+                    });
+                });
+                let (_, work) = server.release_ng_connections(vec![ue]).await;
+                assert!(!server.ue_auth_state.contains(ue), "it is de-registered");
+                for call in work {
+                    server.offload_ng_reset_smf_call(call);
+                }
+            }
+        }
+        server.sbi_offload.settle().await;
+        let asked: Vec<String> = {
+            let calls = calls.lock().unwrap();
+            calls.iter().map(|(uri, _)| uri.clone()).collect()
+        };
+        assert_eq!(asked.len(), 1, "{end:?}: {asked:?}");
+        assert!(asked[0].contains("/ref-3746-here/"), "{end:?}: {asked:?}");
+        server.forget_ue(ue);
+        take_sent_ngap(&mut server);
+    }
+}

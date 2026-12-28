@@ -5581,7 +5581,10 @@ impl NgapServer {
                 // de-registration aborts it and the network enters 5GMM-DEREGISTERED. The
                 // NG connection is gone, so no UE Context Release Command either.
                 Some(ConnectionEnd::Deregistered) => {
-                    smf_work.extend(sm_contexts.into_iter().map(|(psi, sm_ref, smf)| {
+                    let in_eps = deregistration::sessions_in_eps(amf_ue_ngap_id);
+                    let sm_contexts = sm_contexts.into_iter();
+                    let sm_contexts = sm_contexts.filter(|(psi, ..)| !in_eps.contains(psi));
+                    smf_work.extend(sm_contexts.map(|(psi, sm_ref, smf)| {
                         NgResetSmfCall::Release {
                             priority: self.sbi_offload.priority_for((amf_ue_ngap_id, psi)),
                             amf_ue_ngap_id,
@@ -14269,31 +14272,8 @@ impl NgapServer {
     /// Durable, keyed on (owner, PSI): forgetting `owner` must not drop a release,
     /// or the context leaks at the SMF and UPF.
     fn offload_superseded_releases(&mut self, owner: u64, new_ue: u64) {
-        let releases: Vec<(u8, String, Option<SessionSmf>)> = {
-            let ctx = crate::context::amf_self();
-            let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
-            let amf_ue_id = guard
-                .ran_ue_find_by_amf_ue_ngap_id(owner)
-                .map(|ran_ue| ran_ue.amf_ue_id)
-                .unwrap_or(owner);
-            guard
-                .sess_list_for_ue(amf_ue_id)
-                .iter()
-                // One that went to the EPS is not this AMF's any more (#3746).
-                .filter(|sess| sess.eps_move != EpsMove::Moved)
-                .filter_map(|sess| {
-                    let sm_ref = sess.sm_context_ref.clone()?;
-                    // #669: each context is released at the SMF that holds it.
-                    // #2385: or the one a UE context transfer named.
-                    let smf = self
-                        .sm_context_smfs
-                        .get(&(owner, sess.psi))
-                        .cloned()
-                        .or_else(|| named_smf(sess));
-                    Some((sess.psi, sm_ref, smf))
-                })
-                .collect()
-        };
+        // #669, #2385: each context is released at the SMF that holds it.
+        let releases = self.releasable_sessions(owner);
         if releases.is_empty() {
             return;
         }
@@ -19971,31 +19951,7 @@ impl NgapServer {
     /// It reaches the SMF whatever the UE does next (the callers forget the UE right
     /// after), and before any later exchange for the session.
     async fn release_all_pdu_sessions(&mut self, amf_ue_ngap_id: u64) {
-        // Collect SM context refs from the global AMF context (copy out under
-        // the lock, then call SBI without holding it)
-        let sm_context_refs: Vec<(u8, String)> = {
-            let mut refs = Vec::new();
-            let ctx = crate::context::amf_self();
-            if let Ok(context) = ctx.read() {
-                let amf_ue_id = context
-                    .ran_ue_find_by_amf_ue_ngap_id(amf_ue_ngap_id)
-                    .map(|ran_ue| ran_ue.amf_ue_id)
-                    .unwrap_or(amf_ue_ngap_id);
-                for sess in context.sess_list_for_ue(amf_ue_id).iter() {
-                    if sess.eps_move == EpsMove::Moved {
-                        continue;
-                    }
-                    if let Some(ref r) = sess.sm_context_ref {
-                        refs.push((sess.psi, r.clone()));
-                    }
-                }
-            }
-            refs
-        };
-
-        for (psi, sm_context_ref) in sm_context_refs {
-            // #669: each context is released at the SMF that holds it.
-            let owner = self.recorded_smf(amf_ue_ngap_id, psi);
+        for (psi, sm_context_ref, owner) in self.releasable_sessions(amf_ue_ngap_id) {
             self.sbi_offload
                 .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
                     let smf_dialled = smf_or_selected(owner).await;
@@ -20736,21 +20692,7 @@ impl NgapServer {
     /// the SMF discovery selects, and skipped with a log when there is none rather
     /// than sent to a guessed address.
     fn offload_release_held_sessions(&mut self, amf_ue_ngap_id: u64) {
-        let mut held: std::collections::BTreeMap<u8, String> = self
-            .sm_context_refs
-            .iter()
-            .filter(|((ue, _), _)| *ue == amf_ue_ngap_id)
-            .map(|((_, psi), r)| (*psi, r.clone()))
-            .collect();
-        {
-            let ctx = crate::context::amf_self();
-            let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
-            for sess in guard.sess_list_for_ue(amf_ue_ngap_id) {
-                if let Some(r) = sess.sm_context_ref {
-                    held.entry(sess.psi).or_insert(r);
-                }
-            }
-        }
+        let held = self.releasable_sessions(amf_ue_ngap_id);
         if held.is_empty() {
             return;
         }
@@ -20759,8 +20701,7 @@ impl NgapServer {
              PDU session(s) at the SMF first (TS 23.502 §4.2.2.3.2)",
             held.len()
         );
-        for (psi, sm_ref) in held {
-            let owner = self.recorded_smf(amf_ue_ngap_id, psi);
+        for (psi, sm_ref, owner) in held {
             self.sbi_offload
                 .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
                     let smf_dialled = match owner {
@@ -23379,7 +23320,7 @@ pub(crate) fn eps_handover_target_association(
 /// and resolvable by SUPI before it registers.
 pub(crate) fn seed_eps_to_5gs_ue(ue: &mut AmfUe, prep: &crate::n26_path::EpsToFivegsPreparation) {
     let m = &prep.mapped;
-    ue.supi = prep.supi.clone();
+    ue.supi = Some(prep.supi.clone());
     ue.pei = prep.pei.clone();
     ue.sm_context_status_key = Some(prep.status_key.clone());
     ue.kamf = m.kamf;
@@ -26541,28 +26482,8 @@ impl NgapServer {
             }
         }
 
-        // Look up active sessions for this UE via AMF UE NGAP ID -> RanUe -> amf_ue_id -> sessions
-        // Collect session refs under the read lock, then release lock before async SMF calls
-        let sm_context_refs: Vec<(u8, String)> = {
-            let mut refs = Vec::new();
-            if let Some(ngap_id) = amf_ue_ngap_id {
-                let ctx = crate::context::amf_self();
-                let context = ctx.read();
-                if let Ok(context) = context {
-                    let amf_ue_id = context
-                        .ran_ue_find_by_amf_ue_ngap_id(ngap_id)
-                        .map(|ran_ue| ran_ue.amf_ue_id)
-                        .unwrap_or(ngap_id);
-
-                    for sess in context.sess_list_for_ue(amf_ue_id).iter() {
-                        if let Some(ref r) = sess.sm_context_ref {
-                            refs.push((sess.psi, r.clone()));
-                        }
-                    }
-                }
-            }
-            refs
-        };
+        let sm_context_refs = amf_ue_ngap_id.map(|id| self.releasable_sessions(id));
+        let sm_context_refs = sm_context_refs.unwrap_or_default();
 
         if sm_context_refs.is_empty() {
             log::debug!("No PDU sessions to release for UE context release");
@@ -26592,9 +26513,9 @@ impl NgapServer {
         // has the AMF's SMF interaction, step 5, after the release, steps 2-4). Each
         // goes to the SMF holding the context (#669).
         if let Some(ngap_id) = amf_ue_ngap_id {
-            for (psi, sm_context_ref) in sm_context_refs {
+            for (psi, sm_context_ref, smf) in sm_context_refs {
                 log::info!("Releasing SMF SM Context: PSI={psi}, ref={sm_context_ref}");
-                let session_smf = self.smf_target_for(ngap_id, psi);
+                let session_smf = smf.unwrap_or_else(|| Self::smf_sbi_target().into());
                 self.sbi_offload
                     .spawn_keyed_durable((ngap_id, psi), move || async move {
                         let smf_dialled = session_smf.dial().await;
@@ -57448,6 +57369,64 @@ mod eps_to_5gs_tests {
         restore_guami(previous_guami);
     }
 
+    /// The AMF goes on with the record of a UE with an authenticated IMSI only (TS 29.274
+    /// Table 7.3.1-1: the IMSI, and the UIMSI flag). Another one is refused before an SMF is
+    /// asked for anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_ue_without_an_authenticated_imsi_is_refused_3746() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        crate::test_support::init_context();
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _ = crate::n26_path::drain_eps_to_5gs_preparations();
+        let previous_guami = serve_guami_999_70();
+        let (_smf, smf_port, mut smf_rx) = start_smf().await;
+        let (_nrf, nrf_port, _nrf_rx) = start_nrf(smf_port, PGW_FQDN).await;
+        crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
+            "http://127.0.0.1:{nrf_port}"
+        )));
+        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
+            .await
+            .expect("N26 socket");
+        let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // The Indication as TS 29.274 Figure 8.12-1 has it: UIMSI is bit 7 of octet 6.
+        const NO_FLAG: [u8; 2] = [0x00, 0x00];
+        const UIMSI: [u8; 2] = [0x00, 0x40];
+        const ALL_BUT_UIMSI: [u8; 2] = [0xff, 0xbf];
+        let request = |seq: u32, has_imsi: bool, flags: [u8; 2]| {
+            let mut bytes = bytes::Bytes::from(forward_relocation_request([127, 0, 0, 1]));
+            let mut msg = Gtp2Message::decode(&mut bytes).expect("decodes");
+            msg.header.sequence_number = seq;
+            let replaced = |ie: &Gtp2Ie| {
+                ie.ie_type == Gtp2IeType::Indication as u8
+                    || (!has_imsi && ie.ie_type == Gtp2IeType::Imsi as u8)
+            };
+            msg.ies.retain(|ie| !replaced(ie));
+            msg.add_ie(Gtp2Ie::from_slice(Gtp2IeType::Indication as u8, 0, &flags));
+            msg.encode().to_vec()
+        };
+        for (seq, has_imsi, flags) in [(SEQ + 1, false, NO_FLAG), (SEQ + 2, true, UIMSI)] {
+            let request = request(seq, has_imsi, flags);
+            mme.send_to(&request, n26.local_addr()).await.unwrap();
+            let refusal = recv_gtp(&mme).await;
+            let header = (refusal.header.message_type, refusal.header.sequence_number);
+            assert_eq!(header, (134, seq));
+            assert_eq!(refusal.header.teid, Some(MME_TEID));
+            let cause = refusal.get_ie(Gtp2IeType::Cause as u8, 0).unwrap();
+            let relocation_failure = 81;
+            assert_eq!(cause.value[0], relocation_failure, "IMSI: {has_imsi}");
+        }
+        assert!(smf_rx.try_recv().is_err(), "no SMF was asked");
+
+        let request = request(SEQ + 3, true, ALL_BUT_UIMSI);
+        mme.send_to(&request, n26.local_addr()).await.unwrap();
+        let (_, body, _) = recv_smf(&mut smf_rx).await;
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["supi"], "imsi-001010000004180");
+        assert_eq!(drained_preparation().await.supi, "imsi-001010000004180");
+        crate::sbi_path::set_pgw_discovery_nrf_for_test(None);
+        restore_guami(previous_guami);
+    }
+
     /// **#755 (review of #851, MAJOR 1).** A second Forward Relocation Request for the same
     /// UE under a NEW sequence number -- not a retransmission -- while the first still waits
     /// on a slow SMF is refused at once with "Relocation failure" (TS 29.274 §7.3.2), starts
@@ -57597,11 +57576,11 @@ mod eps_to_5gs_tests {
     #[test]
     fn a_finished_preparations_guard_leaves_the_next_preparation_alone() {
         let supi = "imsi-001010001274001".to_string();
-        let first = crate::n26_path::PreparationGuard::start(Some(&supi), 0x1274_0001)
+        let first = crate::n26_path::PreparationGuard::start(&supi, 0x1274_0001)
             .expect("the first preparation starts");
         // It finished and was handed over; its guard is not dropped yet.
         crate::n26_path::hand_over_record_for_test(&supi);
-        let second = crate::n26_path::PreparationGuard::start(Some(&supi), 0x1274_0002)
+        let second = crate::n26_path::PreparationGuard::start(&supi, 0x1274_0002)
             .expect("the next preparation for the UE starts");
         drop(first);
         assert_eq!(
@@ -57644,10 +57623,10 @@ mod eps_to_5gs_tests {
         .unwrap();
         let _create = recv_smf(&mut smf_rx).await;
         let prep = drained_preparation().await;
-        let supi = prep.supi.clone().expect("supi");
+        let supi = prep.supi.clone();
 
         // The N26 leg's state while the SMF round trips run.
-        let in_progress = crate::n26_path::PreparationGuard::start(Some(&supi), MME_TEID)
+        let in_progress = crate::n26_path::PreparationGuard::start(&supi, MME_TEID)
             .expect("no preparation in progress for this SUPI");
         let routed = crate::n26_path::route_relocation_cancel(crate::n26_path::EpsToFivegsCancel {
             server: Arc::clone(&prep.server),

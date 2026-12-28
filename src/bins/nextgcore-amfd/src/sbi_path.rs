@@ -7105,7 +7105,7 @@ pub(crate) fn adopt_discovered_instance(
 #[derive(Debug, Clone, Default)]
 pub struct EpsHandoverCreate {
     /// `supi`.
-    pub supi: Option<String>,
+    pub supi: String,
     /// `pei`, when the MM Context carried a MEI.
     pub pei: Option<String>,
     /// `servingNfId` — the initial AMF ID (step 4: *"initial AMF ID"*).
@@ -7148,6 +7148,7 @@ pub fn build_eps_handover_create_request(
         "smContextStatusUri": status_uri,
         "anType": "3GPP_ACCESS",
         "ratType": "NR",
+        "supi": create.supi,
         "hoState": "PREPARING",
         "ueEpsPdnConnection":
             base64::engine::general_purpose::STANDARD.encode(&create.ue_eps_pdn_connection),
@@ -7157,9 +7158,6 @@ pub fn build_eps_handover_create_request(
         "supportedFeatures": PDU_SESSION_FEATURES,
     });
     let obj = body.as_object_mut().expect("json! built an object");
-    if let Some(supi) = &create.supi {
-        obj.insert("supi".to_string(), serde_json::json!(supi));
-    }
     if let Some(pei) = &create.pei {
         obj.insert("pei".to_string(), serde_json::json!(pei));
     }
@@ -9677,7 +9675,7 @@ mod eps_handover_sbi_tests {
     #[test]
     fn the_eps_to_5gs_create_request_follows_ts29502_table_6_1_6_2_2_1() {
         let create = EpsHandoverCreate {
-            supi: Some("imsi-001010000004180".to_string()),
+            supi: "imsi-001010000004180".to_string(),
             serving_nf_id: Some("amf-418".to_string()),
             ue_eps_pdn_connection: vec![0x47, 0x00, 0x09, 0x00],
             target_id: serde_json::json!({ "tai": { "tac": "000001" } }),
