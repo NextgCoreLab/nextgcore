@@ -61,7 +61,7 @@ pub(crate) async fn after_move(sm_context_ref: &str) -> Option<u64> {
     let id = session_of(sm_context_ref)?.id;
     let limit = move_limit();
     let deadline = tokio::time::Instant::now() + limit;
-    while session_now(id).is_some_and(|s| is_moving(&s, limit)) {
+    while session_now(id).is_some_and(|s| moves_within(&s, limit)) {
         if tokio::time::Instant::now() >= deadline {
             log::warn!(
                 "ref={sm_context_ref}: its move has not ended in {limit:?}; released where it is"
@@ -73,12 +73,12 @@ pub(crate) async fn after_move(sm_context_ref: &str) -> Option<u64> {
     Some(id)
 }
 
-/// Whether the session is between the systems.
-pub(crate) fn is_moving_now(sess: &SmfSess) -> bool {
-    is_moving(sess, move_limit())
+/// Whether the session is on its way to the other system.
+pub(crate) fn is_moving(sess: &SmfSess) -> bool {
+    moves_within(sess, move_limit())
 }
 
-fn is_moving(sess: &SmfSess, limit: Duration) -> bool {
+fn moves_within(sess: &SmfSess, limit: Duration) -> bool {
     match sess.in_eps() {
         true => sess.handover.eps_to_5gs,
         false => {

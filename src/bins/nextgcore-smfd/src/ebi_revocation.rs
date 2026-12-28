@@ -45,7 +45,7 @@ pub(crate) async fn revoke(sm_context_ref: &str, asked: &[u8]) -> Result<(), Sbi
         .ok()
         .and_then(|ctx| ctx.sess_find_by_sm_context_ref(sm_context_ref));
     // The identities are the MME's then.
-    if (sess.as_ref()).is_some_and(|s| s.in_eps() || release_in_eps::is_moving_now(s)) {
+    if (sess.as_ref()).is_some_and(|s| s.in_eps() || release_in_eps::is_moving(s)) {
         let detail = "the PDU session is in EPS or on its way";
         return Err(sm_context_error(403, "HO_TAU_IN_PROGRESS", detail));
     }

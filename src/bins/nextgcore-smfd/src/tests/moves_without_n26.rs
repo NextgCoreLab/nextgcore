@@ -26,12 +26,12 @@ const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const NOT_FOUND: u8 = 64;
 
 /// The SUPI of the UE `ue` of [`Sgw::create`], whose two digits are swapped in the IMSI IE.
-fn supi(ue: u8) -> String {
+pub(super) fn supi(ue: u8) -> String {
     format!("imsi-90197000004532{}{}", ue & 15, ue >> 4)
 }
 
 /// The PCO of a UE that has given the session the ID `psi`.
-fn pco(psi: u8) -> [u8; 5] {
+pub(super) fn pco(psi: u8) -> [u8; 5] {
     [0x80, 0x00, 0x1A, 1, psi]
 }
 
