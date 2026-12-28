@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::net::Ipv4Addr;
 
 /// The downlink endpoint of the target gNB.
-const GNB: (u32, [u8; 4]) = (0x3698, [127, 0, 0, 8]);
+pub(super) const GNB: (u32, [u8; 4]) = (0x3698, [127, 0, 0, 8]);
 
 /// The PDN connection as the MME has it, from the AMF, and the PGW-C's TEID in it.
 pub(super) fn connection(reference: &str) -> (Vec<u8>, u32) {
@@ -90,7 +90,7 @@ async fn refuse(reference: &str) {
 }
 
 /// The rule IDs in the IEs `ie` (grouped, with the ID first) of a modification.
-fn ids(body: &[u8], ie: u16) -> Vec<u16> {
+pub(super) fn ids(body: &[u8], ie: u16) -> Vec<u16> {
     let (mut at, mut found) = (body, vec![]);
     while at.len() >= 4 {
         let kind = u16::from_be_bytes([at[0], at[1]]);
@@ -103,8 +103,8 @@ fn ids(body: &[u8], ie: u16) -> Vec<u16> {
     }
     found
 }
-const CREATE_PDR: u16 = 1;
-const REMOVE_PDR: u16 = 15;
+pub(super) const CREATE_PDR: u16 = 1;
+pub(super) const REMOVE_PDR: u16 = 15;
 
 /// A session goes to EPS and back, twice: it keeps its SM context, its ID and its addresses, and
 /// the UPF only moves the downlink.

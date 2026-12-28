@@ -943,7 +943,7 @@ pub fn handover_mm_context(mme_ue: &MmeUe, nh: [u8; 32], ncc: u8) -> Gtp2MmConte
 }
 
 /// One PDN connection as `MME/SGSN/AMF UE EPS PDN Connections` (TS 29.274
-/// Table 7.3.1-2): APN, the UE's IPv4 address when it has one, the Linked EBI,
+/// Table 7.3.1-2): APN, the UE's IPv4 and IPv6 addresses that it has, the Linked EBI,
 /// the SMF+PGW-C's S5/S8 control F-TEID, the APN-AMBR (kbps) and one Bearer
 /// Context per bearer (EBI, the UPF+PGW-U's S5/S8 user-plane F-TEID at
 /// instance 1, Bearer QoS) -- the parts TS 23.502 §4.11.1.2.2.2 step 3 names.
@@ -962,6 +962,13 @@ pub fn handover_pdn_connection(
             Gtp2IeType::IpAddress as u8,
             0,
             Bytes::copy_from_slice(&sess.paa.addr),
+        ));
+    }
+    if sess.paa.addr6 != [0; 16] {
+        pdn.add_ie(Gtp2Ie::new(
+            Gtp2IeType::IpAddress as u8,
+            1,
+            Bytes::copy_from_slice(&sess.paa.addr6),
         ));
     }
     pdn.add_ie(nextgcore_gtp::v2::Gtp2EbiIe::new(linked_ebi).to_ie(0));
@@ -1235,6 +1242,33 @@ pub fn apply_mm_context(mme_ue: &mut MmeUe, ctx: &Gtp2MmContextIe) {
 
 #[cfg(test)]
 mod tests {
+    /// Table 7.3.1-2: each address that the UE has, IPv4 at instance 0 and IPv6 at instance 1.
+    #[test]
+    fn a_pdn_connection_names_both_addresses_of_the_ue_3542() {
+        let four = [10, 45, 0, 7];
+        let mut six = [0u8; 16];
+        six[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        six[15] = 2;
+        let bearer = crate::context::MmeBearer {
+            ebi: 5,
+            ..Default::default()
+        };
+        for (v4, v6) in [
+            (Some(four), None),
+            (None, Some(six)),
+            (Some(four), Some(six)),
+        ] {
+            let mut sess = crate::context::MmeSess {
+                apn: "internet".into(),
+                ..Default::default()
+            };
+            sess.paa.addr = v4.unwrap_or_default();
+            sess.paa.addr6 = v6.unwrap_or_default();
+            let pdn = handover_pdn_connection(&sess, std::slice::from_ref(&bearer)).unwrap();
+            assert_eq!((pdn.ipv4_address(), pdn.ipv6_address()), (v4, v6));
+        }
+    }
+
     /// #476, strict peer: the Forward Relocation Response this MME builds is read by amfd's
     /// REAL parser with the F-Container's Container Type octet stripped — so the source gNB gets
     /// the target eNB's container byte for byte, without a spurious leading `0x03`.

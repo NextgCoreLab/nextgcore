@@ -24,6 +24,7 @@
 //!   is left exactly as EPS was using it.
 
 mod back;
+pub(crate) mod limit;
 
 use crate::context::{self, smf_self, SmfSess};
 use crate::eps_iwk;
@@ -39,6 +40,9 @@ const N3_UL_PDR_ID: u16 = 3;
 /// The FAR the EPS establishment created for the downlink (FAR 2), which execution switches
 /// to the target NG-RAN.
 const DL_FAR_ID: u32 = 2;
+/// #3542: the PDR for the UE's solicitations in the N3 uplink tunnel of a session from EPS. The one
+/// in the S5/S8-U tunnel is [`crate::TO_ROUTER_PDR_ID`].
+const N3_TO_ROUTER_PDR_ID: u16 = 0x12;
 /// The EPS establishment's uplink FAR (FAR 1, to the data network) and its URR.
 const UL_FAR_ID: u32 = 1;
 
@@ -223,7 +227,7 @@ fn build_handover_setup_request_transfer(
         })
         .collect();
     crate::n2_transfer::setup_request_transfer(&SetupRequest {
-        pdu_session_type: crate::policy::pdu_session_type::IPV4,
+        pdu_session_type: sess.address().pdu_session_type(),
         ambr: (sess.session_ambr.downlink > 0 || sess.session_ambr.uplink > 0)
             .then_some((sess.session_ambr.downlink, sess.session_ambr.uplink)),
         ul_tunnel: n3_ul,
@@ -239,28 +243,34 @@ fn build_handover_setup_request_transfer(
 ///
 /// The new PDR forwards through the EPS session's existing uplink FAR, QER and URR, so the
 /// traffic arriving over N3 is policed and counted exactly as it was over S5/S8-U.
+///
+/// `has_router` (#3542): the UE's solicitations have their PDR in the new tunnel too.
 async fn pfcp_create_n3_uplink(
     smf_n4_seid: u64,
     upf_seid: u64,
-    ue_ip: [u8; 4],
+    address: crate::session_address::SessionAddress,
+    has_router: bool,
     qfi: u8,
 ) -> anyhow::Result<(u32, [u8; 4])> {
     use crate::n4_build::{PdrParams, SessionModificationParams};
+    let uplink = PdrParams {
+        pdr_id: N3_UL_PDR_ID,
+        // #2314: the default flow's match-all, as PDR 1 is.
+        precedence: crate::n4_build::MATCH_ALL_PDR_PRECEDENCE,
+        source_interface: 0, // Access
+        f_teid: (!has_router).then_some(crate::n4_build::CHOOSE_F_TEID),
+        f_teid_choose: has_router.then_some(crate::pcc_sdf::UPLINK_CHOOSE_ID),
+        ue_ip_address: address.pdi(true),
+        outer_header_removal: Some(0), // GTP-U/UDP/IPv4
+        far_id: Some(1),
+        qer_id: Some(1),
+        qfi: Some(qfi),
+        urr_ids: vec![crate::SESSION_URR_ID],
+        ..Default::default()
+    };
+    let to_router = has_router.then(|| crate::to_router_pdr(N3_TO_ROUTER_PDR_ID));
     let params = SessionModificationParams {
-        create_pdrs: vec![PdrParams {
-            pdr_id: N3_UL_PDR_ID,
-            // #2314: the default flow's match-all, as PDR 1 is.
-            precedence: crate::n4_build::MATCH_ALL_PDR_PRECEDENCE,
-            source_interface: 0, // Access
-            f_teid: Some(crate::n4_build::CHOOSE_F_TEID),
-            ue_ip_address: Some((Some(ue_ip), None, true)),
-            outer_header_removal: Some(0), // GTP-U/UDP/IPv4
-            far_id: Some(1),
-            qer_id: Some(1),
-            qfi: Some(qfi),
-            urr_ids: vec![crate::SESSION_URR_ID],
-            ..Default::default()
-        }],
+        create_pdrs: std::iter::once(uplink).chain(to_router).collect(),
         ..Default::default()
     };
     let body = crate::pfcp_modify_with(smf_n4_seid, upf_seid, &params).await?;
@@ -286,7 +296,8 @@ async fn pfcp_create_n3_uplink(
 /// their downlink PDR would otherwise keep sending the TFT's traffic to the source SGW
 /// ahead of the new QoS flow's PDR.
 ///
-/// `keeps_uplink` (#3698): the session had one uplink tunnel in EPS and in 5GS, which stays.
+/// `old_uplink`: the PDRs of the uplink tunnel in EPS. Empty when the session had one tunnel in
+/// EPS and in 5GS, which stays (#3698).
 async fn pfcp_switch_to_ngran(
     sm_context_ref: &str,
     upf_seid: u64,
@@ -295,7 +306,7 @@ async fn pfcp_switch_to_ngran(
     ue_ip: Option<[u8; 4]>,
     dedicated_dl: &[(u8, Vec<String>)],
     eps_rules: &[(u8, bool)],
-    keeps_uplink: bool,
+    old_uplink: &[u16],
 ) -> anyhow::Result<()> {
     use crate::n4_build::SessionModificationParams;
     let mut params = SessionModificationParams {
@@ -309,10 +320,7 @@ async fn pfcp_switch_to_ngran(
             .map(|dscp| (DL_FAR_ID, Some(dscp)))
             .into_iter()
             .collect(),
-        remove_pdr_ids: (!keeps_uplink)
-            .then_some(S5U_UL_PDR_ID)
-            .into_iter()
-            .collect(),
+        remove_pdr_ids: old_uplink.to_vec(),
         create_pdrs: dedicated_dl
             .iter()
             .map(|(ebi, filters)| dedicated_dl_pdr(*ebi, filters, ue_ip, DL_FAR_ID))
@@ -366,10 +374,11 @@ pub(crate) fn dedicated_dl_pdr_id(ebi: u8) -> u16 {
 async fn pfcp_remove_n3_uplink(
     smf_n4_seid: u64,
     upf_seid: u64,
+    has_router: bool,
     dedicated_ebis: &[u8],
     forwarding_ids: &[u8],
 ) -> anyhow::Result<()> {
-    let uplink = Some(N3_UL_PDR_ID);
+    let uplink = &[N3_UL_PDR_ID, N3_TO_ROUTER_PDR_ID][..1 + usize::from(has_router)];
     pfcp_undo_preparation(
         smf_n4_seid,
         upf_seid,
@@ -380,17 +389,17 @@ async fn pfcp_remove_n3_uplink(
     .await
 }
 
-/// The same; `uplink` is `None` when the preparation has not created one (#3698).
+/// The same; `uplink` is empty when the preparation has not created one (#3698).
 async fn pfcp_undo_preparation(
     smf_n4_seid: u64,
     upf_seid: u64,
-    uplink: Option<u16>,
+    uplink: &[u16],
     dedicated_ebis: &[u8],
     forwarding_ids: &[u8],
 ) -> anyhow::Result<()> {
     use crate::n4_build::SessionModificationParams;
     let mut params = SessionModificationParams {
-        remove_pdr_ids: (uplink.into_iter())
+        remove_pdr_ids: (uplink.iter().copied())
             .chain(
                 dedicated_ebis
                     .iter()
@@ -1139,13 +1148,14 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
             );
         }
     }
-    let Some(ue_ip) = sess.ipv4_addr.map(|a| a.octets()) else {
+    let (address, has_router) = (sess.address(), sess.router.is_some());
+    if address.is_none() {
         return sm_context_error(
             500,
             "SYSTEM_FAILURE",
-            "the PDN connection holds no IPv4 address",
+            "the PDN connection holds no IP address",
         );
-    };
+    }
     let bearers = session_bearers(&sess);
     let Some(default_bearer) = bearers
         .iter()
@@ -1208,7 +1218,14 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
     };
     let n3_ul = match existing {
         Some(endpoint) => endpoint,
-        None => match pfcp_create_n3_uplink(smf_n4_seid, upf_seid, ue_ip, default_bearer.ebi).await
+        None => match pfcp_create_n3_uplink(
+            smf_n4_seid,
+            upf_seid,
+            address,
+            has_router,
+            default_bearer.ebi,
+        )
+        .await
         {
             Ok(endpoint) => endpoint,
             Err(e) => {
@@ -1252,7 +1269,8 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                 dedicated.iter().map(|b| b.ebi).collect::<Vec<_>>(),
                 supi = crate::context::log_ue(&supi)
             );
-            if let Err(e) = pfcp_remove_n3_uplink(smf_n4_seid, upf_seid, &[], &[]).await {
+            if let Err(e) = pfcp_remove_n3_uplink(smf_n4_seid, upf_seid, has_router, &[], &[]).await
+            {
                 log::warn!(
                     "[{supi}] and the N3 uplink PDR was not removed: {e}",
                     supi = crate::context::log_ue(&supi)
@@ -1314,7 +1332,9 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
             // for a preparation that now fails; nothing would ever remove them.
             if existing.is_none() {
                 let ebis: Vec<u8> = dedicated.iter().map(|b| b.ebi).collect();
-                if let Err(e) = pfcp_remove_n3_uplink(smf_n4_seid, upf_seid, &ebis, &[]).await {
+                if let Err(e) =
+                    pfcp_remove_n3_uplink(smf_n4_seid, upf_seid, has_router, &ebis, &[]).await
+                {
                     log::warn!(
                         "[{supi}] and the step-6 rules were not removed: {e}",
                         supi = crate::context::log_ue(&supi)
@@ -1413,7 +1433,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         group_ids,
                         psi,
                         pti: 0,
-                        pdu_session_type: crate::policy::pdu_session_type::IPV4,
+                        pdu_session_type: address.pdu_session_type(),
                         either_ip_allowed: crate::session_types::Allowed::configured(
                             &ctx.session_types,
                             &dnn,
@@ -1421,8 +1441,9 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         )
                         .has_either(),
                         ssc_mode: 1,
-                        ue_ip,
-                        ue_ipv6: None,
+                        ue_ip: address.v4_octets(),
+                        ue_ipv6: address.v6,
+                        // The session has it until the move is complete (#3542).
                         router: None,
                         ethernet: None,
                         framed_routes: Default::default(),
@@ -1528,6 +1549,7 @@ fn preparing(
 ) -> SbiResponse {
     use nextgcore_sbi::constants::content_type;
     use nextgcore_sbi::message::SbiPart;
+    limit::start(sm_context_ref);
     let mut snssai = serde_json::json!({ "sst": sess.s_nssai.sst });
     if let Some(sd) = sess.s_nssai.sd {
         snssai["sd"] = format!("{sd:06x}").into();
@@ -2035,6 +2057,11 @@ async fn handle_completed_inner(
                 .collect();
             (s.ipv4_addr.map(|a| a.octets()), dedicated)
         });
+        let old_uplink: &[u16] = match sess.as_ref().is_some_and(|s| s.router.is_some()) {
+            _ if is_back => &[],
+            true => &[S5U_UL_PDR_ID, crate::TO_ROUTER_PDR_ID],
+            false => &[S5U_UL_PDR_ID],
+        };
         dedicated_dl_ebis = dedicated_dl.iter().map(|(ebi, _)| *ebi).collect();
         pfcp_switch_to_ngran(
             sm_context_ref,
@@ -2044,7 +2071,7 @@ async fn handle_completed_inner(
             ue_ip,
             &dedicated_dl,
             &eps_rules,
-            is_back,
+            old_uplink,
         )
         .await
     } else {
@@ -2128,6 +2155,19 @@ async fn handle_completed_inner(
                     (b.pgw_s5u_addr, b.pgw_s5u_addr6) = (None, None);
                 });
             }
+            // #3542: a session in 5GS has its tunnel to the UPF in the binding.
+            // One lock at a time.
+            let mut is_in_binding = false;
+            if let (Some(ends), Ok(mut bindings)) = (sess.router, ctx.policy_bindings.write()) {
+                if let Some(b) = bindings.get_mut(sm_context_ref) {
+                    b.router = Some(ends);
+                    is_in_binding = true;
+                }
+            }
+            if is_in_binding {
+                ctx.sess_modify(sess.id, |s| s.router = None);
+            }
+            ctx.persist();
         }
     }
     crate::udm_restoration::is_active(sm_context_ref);
@@ -2137,8 +2177,6 @@ async fn handle_completed_inner(
         // The QoS flows that had no EPS bearer have ended, and the PCF is told.
         let accepted = prepared.map(|h| h.accepted_qfis).unwrap_or_default();
         crate::session_modification::handed_over(sm_context_ref, &accepted);
-        // As after the move to EPS (#3542).
-        crate::advertise_prefix(sm_context_ref).await;
     } else if was_eps {
         crate::moved_to_5gs::announce(sm_context_ref);
         // Execution step 10: *"If the SMF has not yet registered for this PDU Session ID, then
@@ -2153,6 +2191,10 @@ async fn handle_completed_inner(
         if let Some(h) = prepared.filter(|h| h.target_dl_known) {
             crate::session_modification::handed_over(sm_context_ref, &h.accepted_qfis);
         }
+    }
+    if was_eps {
+        // As after the move to EPS (#3542).
+        crate::advertise_prefix(sm_context_ref).await;
     }
     if !forwarding_ids.is_empty() {
         // EPS→5GS execution step 7 (*"If indirect forwarding is used, a timer in SMF+PGW-C
@@ -2177,6 +2219,15 @@ pub(crate) async fn handle_cancelled(sm_context_ref: &str) -> SbiResponse {
 
 async fn handle_cancelled_inner(sm_context_ref: &str) -> SbiResponse {
     let _procedure = handover_lock(sm_context_ref).await;
+    end_preparation(sm_context_ref).await;
+    SbiResponse::with_status(200).with_body(
+        serde_json::json!({ "hoState": "CANCELLED" }).to_string(),
+        "application/json",
+    )
+}
+
+/// End the handover that is prepared for `sm_context_ref`. The caller has its lock.
+async fn end_preparation(sm_context_ref: &str) {
     let sess = smf_self()
         .read()
         .ok()
@@ -2191,6 +2242,7 @@ async fn handle_cancelled_inner(sm_context_ref: &str) -> SbiResponse {
                 if let Err(e) = pfcp_remove_n3_uplink(
                     crate::smf_n4_seid_for(sm_context_ref),
                     upf_seid,
+                    sess.router.is_some(),
                     &sess.handover.dedicated_ebis,
                     &sess.handover.forwarding_ids,
                 )
@@ -2309,10 +2361,6 @@ async fn handle_cancelled_inner(sm_context_ref: &str) -> SbiResponse {
             });
         }
     }
-    SbiResponse::with_status(200).with_body(
-        serde_json::json!({ "hoState": "CANCELLED" }).to_string(),
-        "application/json",
-    )
 }
 
 /// Whether a request body asks to drive the handover state machine without N2 SM

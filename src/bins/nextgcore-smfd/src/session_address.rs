@@ -46,6 +46,16 @@ impl SessionAddress {
         self.v4.map_or([0; 4], |a| a.octets())
     }
 
+    /// The type of an IP session with them.
+    pub fn pdu_session_type(&self) -> u8 {
+        use crate::policy::pdu_session_type::{IPV4, IPV4V6, IPV6};
+        match (self.v4, self.v6) {
+            (Some(_), Some(_)) => IPV4V6,
+            (None, Some(_)) => IPV6,
+            _ => IPV4,
+        }
+    }
+
     /// The UE IP Address of a PDI ([`crate::n4_build::PdrParams::ue_ip_address`]).
     pub fn pdi(&self, source: bool) -> Option<(Option<[u8; 4]>, Option<[u8; 16]>, bool)> {
         let (v4, v6) = (self.v4.map(|a| a.octets()), self.v6.map(|a| a.octets()));

@@ -3845,6 +3845,20 @@ const TO_ROUTER_PDR_ID: u16 = 0x10;
 const TO_ROUTER_FAR_ID: u32 = 0x10;
 const FROM_ROUTER_PDR_ID: u16 = 0x11;
 
+/// The PDR `pdr_id` for the solicitations. It is in the uplink tunnel of the same message that has
+/// [`pcc_sdf::UPLINK_CHOOSE_ID`].
+fn to_router_pdr(pdr_id: u16) -> n4_build::PdrParams {
+    n4_build::PdrParams {
+        pdr_id,
+        source_interface: 0, // Access
+        f_teid_choose: Some(pcc_sdf::UPLINK_CHOOSE_ID),
+        outer_header_removal: Some(0),
+        sdf_filters: ndp::TO_ROUTER.map(String::from).to_vec(),
+        far_id: Some(TO_ROUTER_FAR_ID),
+        ..Default::default()
+    }
+}
+
 /// The UPF chosen for a session with IPv6, and this SMF's end of the tunnel to it.
 struct RouterSide {
     upf: Arc<pfcp_path::PfcpClient>,
@@ -4204,14 +4218,8 @@ async fn pfcp_session_establish_with(
     // #2668: before every other rule, and not counted.
     if let Some(router) = router {
         let to = PdrParams {
-            pdr_id: TO_ROUTER_PDR_ID,
-            source_interface: 0,
-            f_teid_choose: Some(pcc_sdf::UPLINK_CHOOSE_ID),
             source_interface_type: uplink.source_interface_type,
-            outer_header_removal: Some(0),
-            sdf_filters: ndp::TO_ROUTER.map(String::from).to_vec(),
-            far_id: Some(TO_ROUTER_FAR_ID),
-            ..Default::default()
+            ..to_router_pdr(TO_ROUTER_PDR_ID)
         };
         let from = PdrParams {
             f_teid: Some(n4_build::CHOOSE_F_TEID),
@@ -10083,6 +10091,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     );
                     // #540: the gNB holds the session's user plane again -- after
                     // establishment, a Service Request re-activation or a path switch.
+                    Box::pin(eps_to_5gs::limit::end_leftover(sm_context_ref)).await;
                     mark_up_cnx_state(sm_context_ref, context::UpCnxState::Activated);
                     // #1390: a QOS_MON subscription covering the session, not yet
                     // installed on it, is now. After an Xn path switch the new gNB
@@ -17115,6 +17124,7 @@ mod tests {
     mod log_identities;
     mod modification_command;
     mod moves_back_to_5gs;
+    mod moves_from_eps;
     mod moves_through_the_epc;
     mod moves_to_eps;
     mod network_release_in_eps;
