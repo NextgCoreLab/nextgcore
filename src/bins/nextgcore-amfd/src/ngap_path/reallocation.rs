@@ -81,7 +81,7 @@ pub(super) struct OnItsWay {
     /// The NF instance ID of that AMF.
     amf: String,
     /// The context that the old AMF of the UE gave.
-    pending: Option<PendingContextTransfer>,
+    pending: Option<Box<PendingContextTransfer>>,
 }
 
 /// Which AMF a registration goes on at. It is asked once in a registration.
@@ -407,9 +407,9 @@ impl NgapServer {
             }
         }
         let pending = on_its_way.and_then(|on_its_way| on_its_way.pending);
-        let give_back = |pending: Option<PendingContextTransfer>| {
+        let give_back = |pending: Option<Box<PendingContextTransfer>>| {
             if let Some(pending) = pending {
-                spawn_registration_status_update(pending, false);
+                spawn_registration_status_update(*pending, false);
             }
         };
         let Some((association_id, ran_ue_ngap_id)) = connection else {
@@ -567,14 +567,16 @@ impl NgapServer {
             state.guti_was_used(guti.tmsi);
             state.amf_ue.old_guti = guti;
         }
-        state.pending_context_transfer = received.old_amf.map(|old| PendingContextTransfer {
-            peer_host: old.host,
-            peer_port: old.port,
-            presented: old.guti,
-            supi: received.supi.clone(),
-            ue_context: received.ue_context,
-            to_release: Vec::new(),
-            own_updates: Arc::default(),
+        state.pending_context_transfer = received.old_amf.map(|old| {
+            Box::new(PendingContextTransfer {
+                peer_host: old.host,
+                peer_port: old.port,
+                presented: old.guti,
+                supi: received.supi.clone(),
+                ue_context: received.ue_context,
+                to_release: Vec::new(),
+                own_updates: Arc::default(),
+            })
         });
         state.first_amf = Some(received.first_amf_name.into());
         let now = Instant::now();

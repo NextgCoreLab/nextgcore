@@ -457,9 +457,7 @@ async fn the_questions_are_spread() {
         server.forget_ue(*id);
     }
 
-    let mut state = nssf.state.lock().expect("state");
-    (state.answer, state.takes) = (None, Duration::ZERO);
-    drop(state);
+    *nssf.state.lock().expect("state") = State::default();
     server.ue_auth_state.with_mut(ids[0], |s| s.retx = None);
     changed_in(&[tac_of(ids[0])]);
     let before = server.ue_auth_state.get(ids[0]).expect("the UE").amf_ue;

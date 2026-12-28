@@ -382,7 +382,7 @@ fn a_registered_ue_has_other_groups_or_not() {
     let steps: [(&[SliceGroup], bool); 6] = [
         (&[a.clone(), b.clone()], true),
         (&[b.clone(), a.clone()], false),
-        (&[a.clone()], true),
+        (std::slice::from_ref(&a), true),
         (&[a.clone(), b.clone()], true),
         (&[], true),
         (&[], false),

@@ -1640,7 +1640,7 @@ pub struct UeNasContext {
     /// refused registration, a release) tells the old AMF NOT_TRANSFERRED and takes nothing over, since
     /// step 10 has the old AMF continue "as if the UE context transfer service
     /// operation was never received".
-    pending_context_transfer: Option<PendingContextTransfer>,
+    pending_context_transfer: Option<Box<PendingContextTransfer>>,
     /// `Some` from the takeover of the UE's PDU sessions from the old AMF to the
     /// REGISTRATION ACCEPT, which reports them: whether some were not taken over.
     sessions_moved_in: Option<bool>,
@@ -1952,7 +1952,7 @@ fn put_back_reauthentication(
     kept: UeNasContext,
     requested_capability_id: Option<Vec<u8>>,
     authenticated: bool,
-) -> Option<PendingContextTransfer> {
+) -> Option<Box<PendingContextTransfer>> {
     if authenticated {
         take_nas_security_context(&mut live.amf_ue, &kept.amf_ue);
     }
@@ -7876,7 +7876,7 @@ impl NgapServer {
                 pending.peer_host,
                 pending.peer_port
             );
-            spawn_registration_status_update(pending, false);
+            spawn_registration_status_update(*pending, false);
         }
     }
 
@@ -7922,7 +7922,7 @@ impl NgapServer {
             pending.peer_port
         );
         pending.to_release = to_release;
-        spawn_registration_status_update(pending, true);
+        spawn_registration_status_update(*pending, true);
     }
 
     /// While UE `amf_ue_ngap_id` only claims an identity and holds a copy of the claimed
@@ -8073,7 +8073,7 @@ impl NgapServer {
                 // §4.2.2.2.2 step 10 has the old AMF continue "as if the UE context
                 // transfer service operation was never received" (`23502-k20.txt:
                 // 4180-4185`). A retried registration replaces it.
-                s.pending_context_transfer.replace(pending)
+                s.pending_context_transfer.replace(Box::new(pending))
             })
             .flatten();
         // #1731: a retried registration that names a DIFFERENT context (another
@@ -8085,7 +8085,7 @@ impl NgapServer {
                 || replaced.peer_host != peer_host
                 || replaced.peer_port != peer_port
             {
-                spawn_registration_status_update(replaced, false);
+                spawn_registration_status_update(*replaced, false);
             }
         }
 
@@ -13968,7 +13968,7 @@ impl NgapServer {
             })
             .flatten();
         if let Some(pending) = started {
-            spawn_registration_status_update(pending, false);
+            spawn_registration_status_update(*pending, false);
         }
         true
     }
@@ -14212,7 +14212,7 @@ impl NgapServer {
             state.log_lost_information();
         }
         if let Some(pending) = removed.and_then(|s| s.pending_context_transfer) {
-            spawn_registration_status_update(pending, false);
+            spawn_registration_status_update(*pending, false);
         }
     }
 

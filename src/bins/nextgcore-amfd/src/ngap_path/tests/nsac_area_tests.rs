@@ -163,10 +163,10 @@ fn supi(id: u64) -> String {
 }
 
 /// What an old AMF transferred for the UE `of`, which had `allowed`.
-fn transferred(of: u64, allowed: Value) -> PendingContextTransfer {
+fn transferred(of: u64, allowed: Value) -> Box<PendingContextTransfer> {
     let request = super::guti_registration_request(MOBILITY_UPDATING, 0x0759_3008);
     let guti = parse_registration_request_pdu(&request).and_then(|r| r.guti);
-    PendingContextTransfer {
+    Box::new(PendingContextTransfer {
         peer_host: "127.0.0.1".to_string(),
         peer_port: 1,
         presented: guti.expect("a 5G-GUTI"),
@@ -180,7 +180,7 @@ fn transferred(of: u64, allowed: Value) -> PendingContextTransfer {
         }),
         to_release: Vec::new(),
         own_updates: Arc::default(),
-    }
+    })
 }
 
 /// A registration of UE `id` with both slices, at an AMF whose NSACFs are in `nsacfs` and,
@@ -193,7 +193,7 @@ async fn register(
     in_an_area: bool,
     nsacfs: Vec<Value>,
     configured: Option<u16>,
-    pending: Option<PendingContextTransfer>,
+    pending: Option<Box<PendingContextTransfer>>,
 ) -> Vec<SNssai> {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let nssai = json!({ "defaultSingleNssais": [{ "sst": 1 }, { "sst": 2, "sd": "00000A" }] });

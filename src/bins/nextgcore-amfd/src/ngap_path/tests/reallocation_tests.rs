@@ -1069,7 +1069,7 @@ impl Rig {
         let old = pending(self.port, ue, ue as u32);
         self.server
             .ue_auth_state
-            .with_mut(ue, |s| s.pending_context_transfer = Some(old));
+            .with_mut(ue, |s| s.pending_context_transfer = Some(old.into()));
         self.completes_security(ue, &nas).await;
         self.server.settle_steps().await;
         self.at_gnb()
@@ -1139,7 +1139,7 @@ async fn the_old_amf_is_told_the_outcome_once_3274() {
     let old = pending(rig.port, ue, ue as u32);
     rig.server
         .ue_auth_state
-        .with_mut(ue, |s| s.pending_context_transfer = Some(old));
+        .with_mut(ue, |s| s.pending_context_transfer = Some(old.into()));
     rig.completes_security(ue, &nas).await;
     rig.asked(CALLBACK, 1).await;
     assert!(rig.server.is_passed_on(ue));
