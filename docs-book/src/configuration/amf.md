@@ -426,7 +426,7 @@ A UE has eleven EPS bearer identities. When none is free, a QoS flow that needs 
 move to EPS. With `AMF_EBI_REVOCATION=1` amfd takes one from a less important flow (TS 23.502 §4.11.1.4.1 steps 3 to 6, #3807):
 
 - The ARP of the asking flow has to say `MAY_PREEMPT`, and that of the other flow `PREEMPTABLE` and a lower priority. The lowest priority goes
-  first. The session that asks never loses the identity of its default QoS flow.
+  first. The session that asks loses none.
 - The SMF of the other session is asked first (`revokeEbiList`). The identity is assigned again only when it has agreed, or does not have the
   session any more. After 2 s without an answer the request gets no identity; a late answer still frees it.
 - Not taken from: a session for emergency services, and one that moves to EPS.

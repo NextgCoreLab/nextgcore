@@ -104,16 +104,12 @@ fn a_free_ebi_comes_first_3807() {
     assert_eq!(revoked(&current, &two), [(3, vec![10])]);
 }
 
-/// The session that asks may lose an EBI too, but not the first one, of its default QoS flow.
+/// TS 23.502 §4.11.1.4.3: the EBIs of "another PDU Session".
 #[test]
-fn the_asking_session_keeps_its_default_ebi_3807() {
-    let current = all_but(&[
-        (13, arp(15, false, true)),
-        (14, arp(10, false, true)),
-        (15, arp(11, false, true)),
-    ]);
-    let asked = wants(5, vec![arp(3, true, false); 3]);
-    assert_eq!(revoked(&current, &asked), [(5, vec![15, 14])]);
+fn the_asking_session_loses_no_ebi_3807() {
+    let current = all_but(&[(8, arp(10, false, true)), (15, arp(15, false, true))]);
+    let asked = wants(5, vec![arp(3, true, false); 2]);
+    assert_eq!(revoked(&current, &asked), [(2, vec![8])]);
 }
 
 /// The EBI goes to the flow that it was revoked for, not to one that may not pre-empt.
@@ -334,21 +330,4 @@ async fn some_sessions_are_not_asked_3807() {
         forget(ue);
     }
     assert!(asked.lock().unwrap().is_empty());
-}
-
-/// An EBI of the session that asks: its SMF learns it from the answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_asking_session_is_told_of_its_own_ebi_3807() {
-    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _on = OnForTest::new();
-    let (_smf, port, asked) = smf(SbiResponse::no_content, Duration::ZERO).await;
-    let ue = ue_without_a_free_ebi(port);
-    let wanted = arp_json(&arp(2, true, false));
-    let (status, answer) = assign_ebi(json!({ "pduSessionId": 2, "arpList": [wanted] })).await;
-    assert_eq!(status, 200, "{answer}");
-    assert_eq!(answer["releasedEbiList"], json!([8]));
-    assert_eq!(answer["assignedEbiList"][0]["epsBearerId"], 8);
-    assert!(asked.lock().unwrap().is_empty());
-    assert_eq!(owner(ue, 8), Some(2));
-    forget(ue);
 }

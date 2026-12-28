@@ -76,11 +76,12 @@ fn may_take(asking: &EbiArp, held: &EbiArp) -> bool {
 }
 
 /// Which of the EBIs `current` to revoke for `asked`. `None` when that is not needed, or would
-/// help none of its flows. `may_lose` says which other PDU sessions can be asked.
+/// help none of its flows. `may_lose` says which PDU sessions can be asked; the one that asks
+/// loses none (§4.11.1.4.3: "revoke EBI(s) for another PDU Session").
 ///
 /// "Revokes EBIs with a higher value of the ARP priority level first." Of equal ones, that which
 /// was assigned last: the first one of a session is that of its default QoS flow, without which
-/// it has none at all. The session that asks keeps that one in any case.
+/// it has none at all.
 fn plan(
     current: &[AssignedEbi],
     asked: &EbiRequest,
@@ -98,10 +99,7 @@ fn plan(
     let free = EBI_ASSIGNABLE.count().saturating_sub(held.len());
     let (met, unmet) = asked.wanted.split_at_checked(free)?;
 
-    if let Some(default) = held.iter().position(own) {
-        held.remove(default);
-    }
-    held.retain(|e| own(e) || may_lose(e.pdu_session_id));
+    held.retain(|e| !own(e) && may_lose(e.pdu_session_id));
 
     let mut plan = Plan {
         order: met.to_vec(),
@@ -133,8 +131,7 @@ fn may_lose_ebis(sess: &AmfSess) -> bool {
 }
 
 /// Revoke EBIs of UE `ue_id` where `asked` needs more than are free. The caller assigns what is
-/// free then. An EBI of the PDU session that asks is added to those that `asked` releases, by
-/// which its SMF is told (`releasedEbiList` of `AssignedEbiData`, TS 29.518 §6.1.6.2.6).
+/// free then.
 pub(crate) async fn make_room(ue_id: u64, asked: &mut EbiRequest) {
     let (plan, sessions) = {
         let ctx = amf_self();
@@ -151,9 +148,7 @@ pub(crate) async fn make_room(ue_id: u64, asked: &mut EbiRequest) {
     asked.wanted = plan.order;
     let mut asking = Vec::new();
     for (psi, ebis) in plan.revoked {
-        if psi == asked.pdu_session_id {
-            asked.released.extend(ebis);
-        } else if let Some(sess) = sessions.iter().find(|s| s.psi == psi) {
+        if let Some(sess) = sessions.iter().find(|s| s.psi == psi) {
             // On its own, so that a late answer counts too.
             asking.push(tokio::spawn(revoke(ue_id, sess.clone(), ebis)));
         }
