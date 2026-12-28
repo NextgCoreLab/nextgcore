@@ -291,7 +291,7 @@ fn diagnostics_for(
 /// One served GUMMEI, in the MME context's terms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServedGummei {
-    /// Served PLMNs, already TBCD-encoded.
+    /// Served PLMNs, as PLMN Identity octets.
     pub plmns: Vec<[u8; 3]>,
     /// MME Group IDs.
     pub group_ids: Vec<u16>,
@@ -2515,8 +2515,9 @@ fn gnb_target_from(t: &g::TargetNgRanNode_ID) -> Result<Option<crate::n26_build:
     ) else {
         return Ok(None);
     };
+    let plmn = nextgcore_core::plmn::PlmnDigits::from_ran_octets(plmn);
     let len = id.0.len();
-    if !(22..=32).contains(&len) {
+    if !(22..=32).contains(&len) || !plmn.is_valid() {
         return Ok(None);
     }
     Ok(Some(crate::n26_build::GnbTarget {
@@ -5111,3 +5112,6 @@ mod unmatched_tests;
 
 #[cfg(test)]
 mod eps_procs_tests;
+
+#[cfg(test)]
+mod plmn_octets_tests;

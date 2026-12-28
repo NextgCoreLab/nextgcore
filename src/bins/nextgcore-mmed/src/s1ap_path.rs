@@ -535,15 +535,13 @@ mod tests {
         // --- S1 Setup Request in, over PPID 18 ---
         let request = S1SetupRequest {
             global_enb_id: GlobalEnbId {
-                plmn_identity: crate::s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 enb_id: nextgcore_s1ap::EnbId::Macro(0x1234),
             },
             enb_name: Some("wire-test-enb".to_string()),
             supported_tas: vec![SupportedTaItem {
                 tac: 1,
-                broadcast_plmns: vec![crate::s1ap_build::encode_plmn_id(&PlmnId::new(
-                    "310", "410",
-                ))],
+                broadcast_plmns: vec![PlmnId::new("310", "410").to_ran_octets()],
             }],
             default_paging_drx: PagingDrx::V64,
         };

@@ -107,35 +107,10 @@ pub mod misc_cause {
 // Context Type <-> nextgcore-s1ap Type Conversions
 // ============================================================================
 
-/// Encode PLMN ID to 3 bytes (TS 36.413 §9.2.3.8 TBCD encoding)
-pub fn encode_plmn_id(plmn: &PlmnId) -> [u8; 3] {
-    let mut bytes = [0u8; 3];
-    bytes[0] = (plmn.mcc2 << 4) | plmn.mcc1;
-    if plmn.mnc3 == 0x0f {
-        bytes[1] = 0xf0 | plmn.mcc3;
-    } else {
-        bytes[1] = (plmn.mnc3 << 4) | plmn.mcc3;
-    }
-    bytes[2] = (plmn.mnc2 << 4) | plmn.mnc1;
-    bytes
-}
-
-/// Decode PLMN ID from 3 bytes
-pub fn decode_plmn_id(bytes: &[u8; 3]) -> PlmnId {
-    PlmnId {
-        mcc1: bytes[0] & 0x0f,
-        mcc2: (bytes[0] >> 4) & 0x0f,
-        mcc3: bytes[1] & 0x0f,
-        mnc3: (bytes[1] >> 4) & 0x0f,
-        mnc1: bytes[2] & 0x0f,
-        mnc2: (bytes[2] >> 4) & 0x0f,
-    }
-}
-
 /// Convert context TAI into the nextgcore-s1ap TAI
 pub fn tai_to_s1ap(tai: &EpsTai) -> Tai {
     Tai {
-        plmn_identity: encode_plmn_id(&tai.plmn_id),
+        plmn_identity: tai.plmn_id.to_ran_octets(),
         tac: tai.tac,
     }
 }
@@ -143,7 +118,7 @@ pub fn tai_to_s1ap(tai: &EpsTai) -> Tai {
 /// Convert nextgcore-s1ap TAI into the context TAI
 pub fn tai_from_s1ap(tai: &Tai) -> EpsTai {
     EpsTai {
-        plmn_id: decode_plmn_id(&tai.plmn_identity),
+        plmn_id: PlmnId::from_ran_octets(tai.plmn_identity),
         tac: tai.tac,
     }
 }
@@ -151,7 +126,7 @@ pub fn tai_from_s1ap(tai: &Tai) -> EpsTai {
 /// Convert context E-CGI into the nextgcore-s1ap EUTRAN-CGI
 pub fn ecgi_to_s1ap(ecgi: &ECgi) -> EutranCgi {
     EutranCgi {
-        plmn_identity: encode_plmn_id(&ecgi.plmn_id),
+        plmn_identity: ecgi.plmn_id.to_ran_octets(),
         cell_identity: ecgi.cell_id & 0x0fff_ffff,
     }
 }
@@ -159,7 +134,7 @@ pub fn ecgi_to_s1ap(ecgi: &ECgi) -> EutranCgi {
 /// Convert nextgcore-s1ap EUTRAN-CGI into the context E-CGI
 pub fn ecgi_from_s1ap(cgi: &EutranCgi) -> ECgi {
     ECgi {
-        plmn_id: decode_plmn_id(&cgi.plmn_identity),
+        plmn_id: PlmnId::from_ran_octets(cgi.plmn_identity),
         cell_id: cgi.cell_identity & 0x0fff_ffff,
     }
 }
@@ -332,7 +307,7 @@ fn served_gummeis(ctx: &MmeContext) -> Vec<crate::s1ap_gen::ServedGummei> {
     ctx.served_gummei
         .iter()
         .map(|gummei| crate::s1ap_gen::ServedGummei {
-            plmns: gummei.plmn_id.iter().map(encode_plmn_id).collect(),
+            plmns: gummei.plmn_id.iter().map(PlmnId::to_ran_octets).collect(),
             group_ids: gummei.mme_gid.clone(),
             codes: gummei.mme_code.clone(),
         })
@@ -397,7 +372,7 @@ pub(crate) fn hand_written_build_setup_response(ctx: &MmeContext) -> S1apResult<
         .served_gummei
         .iter()
         .map(|gummei| nextgcore_s1ap::ServedGummeiItem {
-            served_plmns: gummei.plmn_id.iter().map(encode_plmn_id).collect(),
+            served_plmns: gummei.plmn_id.iter().map(PlmnId::to_ran_octets).collect(),
             served_group_ids: gummei.mme_gid.clone(),
             served_mmec_codes: gummei.mme_code.clone(),
         })
@@ -987,14 +962,6 @@ mod tests {
     }
 
     #[test]
-    fn test_plmn_id_roundtrip() {
-        let plmn = test_plmn();
-        let encoded = encode_plmn_id(&plmn);
-        let decoded = decode_plmn_id(&encoded);
-        assert_eq!(plmn, decoded);
-    }
-
-    #[test]
     fn test_ue_identity_index_imsi_mod_1024() {
         // TS 36.304 §7.1: UE_ID = IMSI mod 1024 (IMSI as decimal integer)
         assert_eq!(
@@ -1047,7 +1014,7 @@ mod tests {
                 assert_eq!(rsp.served_gummeis.len(), 1);
                 assert_eq!(
                     rsp.served_gummeis[0].served_plmns[0],
-                    encode_plmn_id(&test_plmn())
+                    test_plmn().to_ran_octets()
                 );
                 assert_eq!(rsp.served_gummeis[0].served_group_ids, vec![2]);
                 assert_eq!(rsp.served_gummeis[0].served_mmec_codes, vec![1]);

@@ -203,7 +203,7 @@ fn the_handover_command_round_trips_with_schema_criticalities() {
 }
 
 fn targets() -> Vec<TargetId> {
-    let plmn = [0x13, 0x00, 0x14];
+    let plmn = [0x13, 0x40, 0x01];
     let tai = nextgcore_s1ap::Tai {
         plmn_identity: plmn,
         tac: 0xFFFE,
@@ -464,14 +464,14 @@ fn a_gnb_target_is_an_eps_to_5gs_handover_not_a_decode_error() {
             *t = g::TargetID::TargetgNgRanNode_ID(g::TargetNgRanNode_ID {
                 global_ran_node_id: g::Global_RAN_NODE_ID::GNB(g::GNB {
                     global_g_nb_id: g::Global_GNB_ID {
-                        plmn_identity: g::TBCD_STRING(vec![0x13, 0x00, 0x14]),
+                        plmn_identity: g::TBCD_STRING(vec![0x13, 0x40, 0x01]),
                         gnb_id: g::GNB_Identity::GNB_ID(g::GNB_ID(u32_to_bits(1, 22))),
                         ie_extensions: None,
                     },
                     ie_extensions: None,
                 }),
                 selected_tai: g::FiveGSTAI {
-                    plm_nidentity: g::TBCD_STRING(vec![0x13, 0x00, 0x14]),
+                    plm_nidentity: g::TBCD_STRING(vec![0x13, 0x40, 0x01]),
                     five_gstac: g::FiveGSTAC(vec![0, 0, 1]),
                     ie_extensions: None,
                 },
@@ -558,7 +558,7 @@ fn handover_ctx() -> (MmeContext, u64, u64, u32) {
         b.qos.arp.priority_level = 8;
     }
     let target = ctx.enb_add("127.0.0.8:36412".parse().unwrap());
-    ctx.enb_set_s1_connected_for_test(target, &[0x13, 0x00, 0x14], EnbId::Macro(0x2222));
+    ctx.enb_set_s1_connected_for_test(target, &[0x13, 0x40, 0x01], EnbId::Macro(0x2222));
     (ctx, source, target, mme)
 }
 
@@ -570,11 +570,11 @@ fn required_for(mme: u32) -> Vec<u8> {
         cause: Cause::RadioNetwork(CauseRadioNetwork::HandoverDesirableForRadioReason),
         target_id: TargetId::TargetEnbId {
             global_enb_id: GlobalEnbId {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 enb_id: EnbId::Macro(0x2222),
             },
             selected_tai: nextgcore_s1ap::Tai {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 tac: 2,
             },
         },

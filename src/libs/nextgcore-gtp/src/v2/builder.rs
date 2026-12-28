@@ -208,58 +208,6 @@ impl FTeid {
     }
 }
 
-/// ULI (User Location Information) IE structure
-#[derive(Debug, Clone, Default)]
-pub struct Uli {
-    pub tai: Option<Tai>,
-    pub ecgi: Option<Ecgi>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Tai {
-    pub mcc: u16,
-    pub mnc: u16,
-    pub tac: u16,
-}
-
-#[derive(Debug, Clone)]
-pub struct Ecgi {
-    pub mcc: u16,
-    pub mnc: u16,
-    pub eci: u32,
-}
-
-impl Uli {
-    /// Encode ULI to bytes
-    pub fn encode(&self) -> Vec<u8> {
-        let mut buf = BytesMut::new();
-        let mut flags = 0u8;
-        if self.tai.is_some() {
-            flags |= 0x01;
-        }
-        if self.ecgi.is_some() {
-            flags |= 0x02;
-        }
-        buf.put_u8(flags);
-
-        if let Some(ref tai) = self.tai {
-            // Encode TAI (5 bytes)
-            let plmn = encode_plmn(tai.mcc, tai.mnc);
-            buf.put_slice(&plmn);
-            buf.put_u16(tai.tac);
-        }
-
-        if let Some(ref ecgi) = self.ecgi {
-            // Encode ECGI (7 bytes)
-            let plmn = encode_plmn(ecgi.mcc, ecgi.mnc);
-            buf.put_slice(&plmn);
-            buf.put_u32(ecgi.eci);
-        }
-
-        buf.to_vec()
-    }
-}
-
 /// AMBR (Aggregate Maximum Bit Rate) IE structure
 #[derive(Debug, Clone)]
 pub struct Ambr {
@@ -289,26 +237,6 @@ impl Ambr {
             downlink: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
         })
     }
-}
-
-/// Encode PLMN identity (MCC/MNC)
-fn encode_plmn(mcc: u16, mnc: u16) -> [u8; 3] {
-    let mcc1 = (mcc / 100) % 10;
-    let mcc2 = (mcc / 10) % 10;
-    let mcc3 = mcc % 10;
-    let mnc1 = (mnc / 100) % 10;
-    let mnc2 = (mnc / 10) % 10;
-    let mnc3 = mnc % 10;
-
-    let byte0 = ((mcc2 as u8) << 4) | (mcc1 as u8);
-    let byte1 = if mnc > 99 {
-        ((mnc3 as u8) << 4) | (mcc3 as u8)
-    } else {
-        0xF0 | (mcc3 as u8)
-    };
-    let byte2 = ((mnc2 as u8) << 4) | (mnc1 as u8);
-
-    [byte0, byte1, byte2]
 }
 
 #[cfg(test)]
