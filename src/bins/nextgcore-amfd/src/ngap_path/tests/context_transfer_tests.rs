@@ -216,7 +216,7 @@ async fn move_in(id: u64, how: Move, sessions: impl FnOnce(u16) -> Value) -> Mov
         state.association_id = association;
         state.registered = false;
         state.registration_session_ies = how.ies;
-        state.pending_context_transfer = Some(old);
+        state.pending_context_transfer = Some(Box::new(old));
         state.amf_ue.supi = Some(supi);
         state.amf_ue.registration_type = how.registration_type;
         state.amf_ue.requested_nssai = vec![SNssai { sst: 1, sd: None }];

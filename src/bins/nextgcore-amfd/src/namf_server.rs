@@ -915,7 +915,10 @@ pub(crate) fn ue_pageable(ue: &AmfUe) -> bool {
         .ok()
         .and_then(|g| g.ue_store().get(ue.id))
         .is_some_and(|state| {
-            state.is_registered() && state.is_cm_idle() && state.has_registration_area()
+            state.is_registered()
+                && state.is_cm_idle()
+                && state.has_registration_area()
+                && state.sleeps_for().is_none()
         })
 }
 
@@ -926,6 +929,18 @@ fn has_paging_identity(ue: &AmfUe) -> bool {
     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
     let state = guard.ue_store().get(ue.id);
     state.is_none_or(|state| state.has_paging_identity())
+}
+
+/// How long `ue` sleeps at most in MICO mode, in seconds; `None` if it does not sleep.
+fn sleeps_for(ue: &AmfUe) -> Option<u64> {
+    let ctx = amf_self();
+    let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+    guard.ue_store().get(ue.id)?.sleeps_for()
+}
+
+/// The longest wait for the UE, if `request` has `extBufSupport` (TS 29.518 §5.2.2.3.1).
+fn max_waiting_time(ue: &AmfUe, request: &Value) -> Option<u64> {
+    sleeps_for(ue).filter(|_| request["extBufSupport"] == true)
 }
 
 /// Whether `transfer` has an N1 message for which a UE in CM-IDLE is not paged (`skipInd`).
@@ -5757,6 +5772,24 @@ fn ue_not_reachable_error() -> SbiResponse {
     n1n2_transfer_error_504("UE_NOT_REACHABLE", "UE is not reachable")
 }
 
+/// [`ue_not_reachable_error`] with the longest wait for the UE, for a consumer that buffers.
+fn ue_sleeps_error(max_waiting_time: Option<u64>) -> SbiResponse {
+    let resp = ue_not_reachable_error();
+    let body = resp
+        .http
+        .content
+        .as_deref()
+        .and_then(|b| serde_json::from_str::<Value>(b).ok());
+    let (Some(secs), Some(mut body)) = (max_waiting_time, body) else {
+        return resp;
+    };
+    body["errInfo"] = json!({ "maxWaitingTime": secs });
+    match SbiResponse::with_status(504).with_json_body(&body) {
+        Ok(resp) => resp.with_header("content-type", "application/problem+json"),
+        Err(_) => resp,
+    }
+}
+
 /// A 504 N1N2MessageTransferError (TS 29.518 Table 6.1.3.5.3.1-3) whose
 /// ProblemDetails `cause` is `cause`: UE_NOT_REACHABLE or UE_NOT_RESPONDING, the
 /// two application errors of Table 6.1.7.3-1 for a 504 (§5.2.2.3.1, 5xx cases).
@@ -7105,8 +7138,17 @@ pub fn handle_n1_n2_message_transfer_request(
     }
 
     let cm_idle = ue_cm_idle(&ue);
-    if cm_idle && !may_be_skipped(&req_data) && !has_paging_identity(&ue) {
-        return ue_not_reachable_error();
+    if cm_idle && !may_be_skipped(&req_data) {
+        if sleeps_for(&ue).is_some() {
+            log::info!(
+                "UE {}: asleep in MICO mode, not paged for PDU session {psi}",
+                ue.id
+            );
+            return ue_sleeps_error(max_waiting_time(&ue, &body));
+        }
+        if !has_paging_identity(&ue) {
+            return ue_not_reachable_error();
+        }
     }
     let result = namf_handler::handle_n1_n2_message_transfer(
         &ue,
@@ -9356,7 +9398,18 @@ async fn handle_enable_ue_reachability(ue_context_id: &str, request: &SbiRequest
         } else {
             return reachable(state);
         };
-        return send_error(504, "Gateway Timeout", detail, Some(cause));
+        let resp = send_error(504, "Gateway Timeout", detail, Some(cause));
+        let problem = resp.http.content.as_deref();
+        let problem = problem.and_then(|b| serde_json::from_str::<Value>(b).ok());
+        let (Some(secs), Some(mut problem)) = (max_waiting_time(&ue, &body), problem) else {
+            return resp;
+        };
+        // TS 29.518 §6.3.6.2.5: beside the members of the ProblemDetails.
+        problem["maxWaitingTime"] = secs.into();
+        return match SbiResponse::with_status(504).with_json_body(&problem) {
+            Ok(resp) => resp.with_header("content-type", "application/problem+json"),
+            Err(_) => resp,
+        };
     }
     reachable(state)
 }

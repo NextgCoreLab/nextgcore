@@ -345,6 +345,8 @@ pub struct RegistrationAccept {
     /// PDU session reactivation result error cause (IEI 0x72, TS 24.501 §9.11.3.43): a PDU
     /// session identity and a 5GMM cause for each session, as the octets of the IE's value.
     pub pdu_session_reactivation_result_error_cause: Option<Vec<u8>>,
+    /// MICO indication (IEI B-, TS 24.501 §9.11.3.31).
+    pub mico_indication: Option<MicoIndication>,
     /// Service area list (IEI 0x27, TS 24.501 §9.11.3.49), the octets of the IE's value.
     pub service_area_list: Option<Vec<u8>>,
     /// T3512 value
@@ -411,6 +413,9 @@ impl RegistrationAccept {
             buf.put_u8(0x72); // IEI
             buf.put_u16(causes.len() as u16);
             buf.put_slice(causes);
+        }
+        if let Some(mico) = self.mico_indication {
+            buf.put_u8(0xB0 | mico.encode());
         }
         if let Some(ref areas) = self.service_area_list {
             buf.put_u8(0x27); // IEI
@@ -547,6 +552,10 @@ impl RegistrationAccept {
                         &mut msg.pdu_session_reactivation_result_error_cause,
                         Some(opaque_tlv_e(buf)?),
                     );
+                }
+                0xB0..=0xBF => {
+                    buf.skip(1)?;
+                    set_first(&mut msg.mico_indication, Some(MicoIndication::decode(iei)));
                 }
                 0x27 => {
                     buf.skip(1)?;
