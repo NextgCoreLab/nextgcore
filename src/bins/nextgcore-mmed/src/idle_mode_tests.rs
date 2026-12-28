@@ -2607,6 +2607,138 @@ fn a_request_for_a_ue_that_cannot_be_paged_leaves_no_record_3809() {
     release(&ue);
 }
 
+/// At `point` of the next request the UE connects by itself; `then` runs after that.
+fn connects_at(ue: &Ue, point: crate::paging::Point, then: impl FnOnce(u64) + Send + 'static) {
+    let (enb_id, mme_ue_id) = (ue.enb_id, ue.mme_ue_id);
+    let run = move || {
+        let ctx = mme_self();
+        let enb_ue = ctx.enb_ue_add(enb_id, 38_090);
+        ctx.enb_ue_associate_mme_ue(enb_ue, mme_ue_id);
+        then(mme_ue_id);
+    };
+    *crate::paging::INTERLEAVE.lock().unwrap() = Some((mme_ue_id, point, Box::new(run)));
+}
+
+fn goes_idle(ue: &Ue) {
+    let enb_ue = current_enb_ue(ue);
+    mme_self().enb_ue_deassociate_mme_ue(enb_ue.id, ue.mme_ue_id);
+    mme_self().enb_ue_remove(enb_ue.id);
+}
+
+/// The dedicated bearer that the request at `seq` asks for is set up, without a paging.
+fn is_set_up(ue: &Ue, sgw: &UdpSocket, seq: u32) {
+    let ebi = wait_pdu(ue.enb_id, erab_setup)[0].0;
+    erab_setup_response(ue, &[ebi], &[]);
+    ue_esm(ue, ebi, &[0xc6]);
+    assert_eq!(create_bearer_response(sgw, seq).0, 16);
+    assert_eq!(crate::bearer_activation::pending_count(), 0);
+}
+
+/// The PDN connection with the default bearer `ebi` is ended as the request at `seq` asks.
+fn is_ended(ue: &Ue, sgw: &UdpSocket, ebi: u8, seq: u32) {
+    wait_pdu(ue.enb_id, is_erab_release_command);
+    let ctx = mme_self();
+    assert!(crate::bearer_deactivation::on_accept(
+        ctx,
+        ue.mme_ue_id,
+        ebi
+    ));
+    assert_eq!(delete_bearer_response(sgw), (16, seq));
+    assert_eq!(crate::bearer_deactivation::pending_count(), 0);
+}
+
+fn is_not_paged(ue: &Ue) {
+    let mme_ue = mme_self().mme_ue_find_by_id(ue.mme_ue_id).unwrap();
+    assert!(!mme_ue.t3413.is_running());
+    assert_eq!(mme_ue.paging.type_, crate::context::PagingType::None);
+}
+
+/// #3809: the UE connects by itself and its request is signalled, just before a paging that no eNB
+/// can send. The request that is running is not taken back.
+#[test]
+fn a_running_request_is_not_taken_back_when_the_paging_fails_3809() {
+    let _guard = lock_s11();
+    crate::bearer_activation::clear_for_test();
+    crate::bearer_deactivation::clear_for_test();
+    let (sgw, route) = sgw(Gtp2XactConfig::default());
+    let mme = route.server.local_addr();
+    let ctx = mme_self();
+    let ue = attached(0x380c);
+    add_pdn(&ue, 7);
+    crate::s1ap_path::tap_enb_for_test(ue.enb_id);
+    if let Some(u) = ctx.mme_ue_pool.write().unwrap().get_mut(&ue.mme_ue_id) {
+        u.tai.tac = 0x380d; // no eNB serves it
+    }
+    let up = |id| {
+        crate::bearer_deactivation::on_connected(mme_self(), id);
+        crate::bearer_activation::on_connected(mme_self(), id);
+    };
+
+    goes_idle(&ue);
+    connects_at(&ue, crate::paging::Point::BeforePaging, up);
+    sgw.send_to(&cbr(ue.local_teid, 0x380a), mme).unwrap();
+    is_set_up(&ue, &sgw, 0x380a);
+
+    goes_idle(&ue);
+    connects_at(&ue, crate::paging::Point::BeforePaging, up);
+    sgw.send_to(&dbr_reactivation(ue.local_teid, 7, 0x380b), mme)
+        .unwrap();
+    is_ended(&ue, &sgw, 7, 0x380b);
+    release(&ue);
+}
+
+/// #3809: the UE connected between the look at its connection and the record, so nothing found the
+/// request. It goes on at once, or when the user plane is up if that is being set up.
+#[test]
+fn a_request_of_a_ue_that_just_connected_goes_on_without_paging_3809() {
+    let _guard = lock_s11();
+    crate::bearer_activation::clear_for_test();
+    crate::bearer_deactivation::clear_for_test();
+    let (sgw, route) = sgw(Gtp2XactConfig::default());
+    let mme = route.server.local_addr();
+    let ctx = mme_self();
+    let ue = attached(0x380e);
+    add_pdn(&ue, 7);
+    add_pdn(&ue, 8);
+    crate::s1ap_path::tap_enb_for_test(ue.enb_id);
+
+    goes_idle(&ue);
+    connects_at(&ue, crate::paging::Point::Parked, |_| ());
+    sgw.send_to(&cbr(ue.local_teid, 0x380c), mme).unwrap();
+    is_set_up(&ue, &sgw, 0x380c);
+    is_not_paged(&ue);
+
+    goes_idle(&ue);
+    connects_at(&ue, crate::paging::Point::Parked, |_| ());
+    sgw.send_to(&dbr_reactivation(ue.local_teid, 7, 0x380d), mme)
+        .unwrap();
+    is_ended(&ue, &sgw, 7, 0x380d);
+    is_not_paged(&ue);
+
+    let user_plane = |id, coming| {
+        let mut pool = mme_self().mme_ue_pool.write().unwrap();
+        pool.get_mut(&id).unwrap().service_request_ics_pending = coming;
+    };
+    let waits = |request: &[u8]| {
+        goes_idle(&ue);
+        connects_at(&ue, crate::paging::Point::Parked, move |id| {
+            user_plane(id, true)
+        });
+        sgw.send_to(request, mme).unwrap();
+        assert!(quiet(&sgw), "the user plane is not up");
+        assert!(crate::s1ap_path::take_tapped_for_test(ue.enb_id).is_empty());
+        is_not_paged(&ue);
+        user_plane(ue.mme_ue_id, false);
+    };
+    waits(&cbr(ue.local_teid, 0x380e));
+    crate::bearer_activation::on_connected(ctx, ue.mme_ue_id);
+    is_set_up(&ue, &sgw, 0x380e);
+    waits(&dbr_reactivation(ue.local_teid, 8, 0x380f));
+    crate::bearer_deactivation::on_connected(ctx, ue.mme_ue_id);
+    is_ended(&ue, &sgw, 8, 0x380f);
+    release(&ue);
+}
+
 /// #641 follow-up, TS 24.301 §7.3.2 g): the UE accepts the dedicated bearer only
 /// after the MME refused it to the Serving GW (here the answer budget ran out).
 /// The ACCEPT names no bearer: it does not touch the default bearer, and the UE

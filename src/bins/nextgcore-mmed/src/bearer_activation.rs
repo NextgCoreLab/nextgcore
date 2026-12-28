@@ -550,6 +550,18 @@ fn park_or_signal(
         let (peer, seq, ebis) = (p.peer, p.seq, ebis_of(&p));
         p.parked = Parked::Paging;
         pending().push(p);
+        match crate::paging::reach(ctx, ue.id) {
+            crate::paging::Reach::Idle => {}
+            crate::paging::Reach::BeingConnected => return,
+            crate::paging::Reach::Connected => {
+                // `on_connected` ran before the request was parked, or takes it now.
+                let now = ctx.mme_ue_find_by_id(ue.id);
+                if let (Some(ue), Some(p)) = (now, take_back(peer, seq)) {
+                    park_or_signal(ctx, &ue, p, paging);
+                }
+                return;
+            }
+        }
         let paging_now = ctx
             .mme_ue_find_by_id(ue.id)
             .is_some_and(|ue| ue.t3413.is_running());
@@ -1136,10 +1148,13 @@ fn signal(ctx: &MmeContext, mut p: PendingActivation) {
     }
 }
 
-/// Take back the record of the request from `peer` at `seq`: its UE was not paged.
+/// Take back the record of the request from `peer` at `seq` that waits for a paging. `None` when
+/// the UE connected meanwhile and [`on_connected`] signalled the request.
 fn take_back(peer: SocketAddr, seq: u32) -> Option<PendingActivation> {
     let mut list = pending();
-    let i = list.iter().position(|p| p.peer == peer && p.seq == seq)?;
+    let i = list
+        .iter()
+        .position(|p| p.peer == peer && p.seq == seq && p.parked == Parked::Paging)?;
     Some(list.remove(i))
 }
 

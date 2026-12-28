@@ -22,12 +22,76 @@ use crate::s1ap_build;
 use crate::s1ap_path;
 use nextgcore_s1ap::CnDomain;
 
+/// What a request that was just parked for a UE has to wait for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// The UE is ECM-IDLE: a paging.
+    Idle,
+    /// The UE connected by itself and its user plane is being set up: the modules'
+    /// `on_connected` runs when that is done.
+    BeingConnected,
+    /// The UE is connected and nothing else comes: the request goes on now.
+    Connected,
+}
+
+/// Where `mme_ue_id` is. To be asked after a request is parked: a UE that connected before that
+/// did not find the request (#3809).
+pub fn reach(ctx: &MmeContext, mme_ue_id: u64) -> Reach {
+    #[cfg(test)]
+    interleave(ctx, mme_ue_id, Point::Parked);
+    let Some(ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
+        return Reach::Idle;
+    };
+    let connected = ctx
+        .enb_ue_find_by_id(ue.enb_ue_id)
+        .is_some_and(|e| e.mme_ue_id == mme_ue_id);
+    match (connected, ue.service_request_ics_pending) {
+        (false, _) => Reach::Idle,
+        (true, true) => Reach::BeingConnected,
+        (true, false) => Reach::Connected,
+    }
+}
+
+/// Where a test lets the main loop run while the S11 thread carries out a request.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Point {
+    /// The request is parked; the state of the UE is not read yet.
+    Parked,
+    /// The UE was found ECM-IDLE and is about to be paged.
+    BeforePaging,
+}
+
+#[cfg(test)]
+type Interleaved = (u64, Point, Box<dyn FnOnce() + Send>);
+
+/// What runs once at a [`Point`] for a UE of the process context. Tests hold
+/// `gtp_path::S11_TEST_LOCK`.
+#[cfg(test)]
+pub(crate) static INTERLEAVE: std::sync::Mutex<Option<Interleaved>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn interleave(ctx: &MmeContext, mme_ue_id: u64, point: Point) {
+    if !std::ptr::eq(ctx, crate::context::mme_self()) {
+        return;
+    }
+    let due = INTERLEAVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|(ue, at, _)| (*ue, *at) == (mme_ue_id, point));
+    if let Some((_, _, run)) = due {
+        run();
+    }
+}
+
 /// Page a UE for `paging_type`, returning how many eNBs were sent a PAGING.
 ///
 /// Zero means no eNB serves the UE's tracking area, which is reported rather than
 /// treated as success: the UE cannot be reached and whatever triggered the paging
 /// needs to know.
 pub fn page_ue(ctx: &MmeContext, mme_ue_id: u64, paging_type: PagingType) -> usize {
+    #[cfg(test)]
+    interleave(ctx, mme_ue_id, Point::BeforePaging);
     let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
         log::warn!("Paging skipped: UE {mme_ue_id} is gone");
         return 0;
