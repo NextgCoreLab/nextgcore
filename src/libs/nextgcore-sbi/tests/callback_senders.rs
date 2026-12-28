@@ -13,6 +13,7 @@ use source_scan::{functions, functions_of_the_nfs};
 /// File, function, and why its POST has no `3gpp-Sbi-Callback`.
 const NO_CALLBACK: &[(&str, &str, &str)] = &[
     ("amfd/nrf_subscription.rs", "subscribe_with", SERVICE),
+    ("amfd/nssf_subscription.rs", "subscribe", SERVICE),
     ("amfd/racs.rs", "ucmf_assign", SERVICE),
     ("amfd/racs.rs", "ucmf_subscribe", SERVICE),
     (
