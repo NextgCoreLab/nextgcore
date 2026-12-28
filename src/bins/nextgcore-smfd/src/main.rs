@@ -9978,9 +9978,9 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
     }
 
     // #3807
-    let revoked = match ebi_revocation::asked(&req_body) {
-        Ok(ebis) => ebis,
-        Err(answer) => return answer,
+    let Some(revoked) = ebi_revocation::asked(&req_body) else {
+        let detail = "revokeEbiList is not a list of EPS bearer identities";
+        return eps_to_5gs::sm_context_error(400, "OPTIONAL_IE_INCORRECT", detail);
     };
 
     let n2_sm_info_type = req_body["n2SmInfoType"].as_str().unwrap_or("");

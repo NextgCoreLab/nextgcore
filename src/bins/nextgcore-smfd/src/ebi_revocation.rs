@@ -16,21 +16,18 @@ use crate::{eps_flows, lookup_policy_binding, policy_apply_locks, release_in_eps
 const LOCK_LIMIT: Duration = Duration::from_secs(2);
 
 /// The `revokeEbiList` of an `SmContextUpdateData` (TS 29.502 §6.1.6.2.4), empty without one.
-/// `Err` with the answer to one that is not `array(EpsBearerId)`, 1..N.
-pub(crate) fn asked(body: &Value) -> Result<Vec<u8>, SbiResponse> {
+/// `None` for one that is not `array(EpsBearerId)`, 1..N.
+pub(crate) fn asked(body: &Value) -> Option<Vec<u8>> {
     let list = &body["revokeEbiList"];
     if list.is_null() {
-        return Ok(Vec::new());
+        return Some(Vec::new());
     }
     let ebi = |e: &Value| {
         let ebi = e.as_u64().and_then(|e| u8::try_from(e).ok());
         ebi.filter(|e| *e <= 15)
     };
     let ebis: Option<Vec<u8>> = list.as_array().and_then(|l| l.iter().map(ebi).collect());
-    ebis.filter(|l| !l.is_empty()).ok_or_else(|| {
-        let detail = "revokeEbiList is not a list of EPS bearer identities";
-        sm_context_error(400, "OPTIONAL_IE_INCORRECT", detail)
-    })
+    ebis.filter(|l| !l.is_empty())
 }
 
 /// Take the `asked` identities from the session, and tell the UE and the NG-RAN. Those that it
