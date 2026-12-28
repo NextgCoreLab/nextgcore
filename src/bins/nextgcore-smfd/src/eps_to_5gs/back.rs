@@ -9,14 +9,12 @@
 //! offered to the target, and ends at the execution.
 
 use super::{
-    dedicated_dl_pdr_id, pfcp_create_dedicated_uplinks, pfcp_undo_preparation, preparing,
-    remove_dedicated_uplinks, session_bearers, sm_context_error, supersede_forwarding,
-    DEDICATED_RULE_BASE,
+    pfcp_create_dedicated_uplinks, pfcp_undo_preparation, preparing, remove_dedicated_uplinks,
+    session_bearers, sm_context_error, supersede_forwarding,
 };
 use crate::context::{self, smf_self, AmfBefore, HandoverInfo, Qos, SmfBearer, SmfSess};
 use crate::eps_iwk;
 use crate::n2_transfer::{setup_request_transfer, QosFlowSetup, SetupRequest};
-use crate::n4_build::SessionModificationParams;
 use nextgcore_sbi::message::SbiResponse;
 use serde_json::Value;
 
@@ -123,36 +121,6 @@ pub(super) async fn prepare(
         .filter_map(|f| Some(eps_iwk::ebi_arp_mapping(f.e_rab_id?, &arp_of(f))))
         .collect();
     preparing(&reference, &sess, body, &allocated, n2)
-}
-
-/// The flows of `sess` from an earlier time in EPS whose identity the AMF has revoked since
-/// (#3807) have ended: they go, with their rules at the UPF.
-pub(super) async fn end_revoked(sess: &SmfSess, upf_seid: u64) {
-    let mut bearers = session_bearers(sess);
-    bearers.retain(|b| b.is_ebi_revoked);
-    if bearers.is_empty() {
-        return;
-    }
-    let mut params = SessionModificationParams::default();
-    for ebi in bearers.iter().map(|b| b.ebi) {
-        let id = DEDICATED_RULE_BASE + ebi;
-        params.remove_pdr_ids.push(id.into());
-        params.remove_qer_ids.push(id.into());
-        if sess.dedicated_dl_ebis.contains(&ebi) {
-            params.remove_pdr_ids.push(dedicated_dl_pdr_id(ebi));
-        }
-    }
-    if let Err(e) = crate::pfcp_modify_with(sess.smf_n4_seid, upf_seid, &params).await {
-        log::warn!("The UPF keeps the rules of QoS flows that did not come back: {e}");
-    }
-    if let Ok(ctx) = smf_self().read() {
-        for bearer in &bearers {
-            ctx.bearer_remove(bearer.id);
-        }
-        ctx.sess_modify(sess.id, |s| {
-            (s.dedicated_dl_ebis).retain(|e| !bearers.iter().any(|b| b.ebi == *e));
-        });
-    }
 }
 
 fn arp_of(flow: &QosFlowSetup) -> Qos {

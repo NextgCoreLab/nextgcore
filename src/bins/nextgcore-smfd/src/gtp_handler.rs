@@ -24,6 +24,7 @@
 
 use crate::address_pools::NoAddress;
 use crate::context::{SmfBearer, SmfSess, SmfUe};
+use crate::eps_to_5gs::EndedFlows;
 use crate::gtp_build::{gtp2_rat_type, BearerQos, FTeid, Gtp2Cause, Paa};
 use crate::pdn_type::Asked;
 use crate::session_types::{self, Shortage};
@@ -2495,6 +2496,7 @@ async fn modify_bearer(
             .bearer_ids
             .iter()
             .filter_map(|&id| ctx.bearer_find_by_id(id))
+            .filter(|b| !b.is_ebi_revoked)
             .collect(),
         Err(_) => Vec::new(),
     };
@@ -2598,12 +2600,16 @@ async fn modify_bearer(
             // default bearer, whatever the order of the request (#3703). FAR 2 is its FAR; the
             // dedicated bearers of a session from 5GS share it, but for those of its QoS flows.
             let changed = (bearers.iter()).filter(|b| bearers_to_modify.contains(&b.id));
-            let others = (of_flows.as_mut())
+            let mut others = (of_flows.as_mut())
                 .map(|f| f.change(changed, end_marker))
                 .unwrap_or_default();
             let default = (bearers.first()).filter(|b| bearers_to_modify.contains(&b.id));
             let tunnel = default.and_then(|b| Some((b.sgw_s5u_teid, b.sgw_s5u_ip.ipv4?)));
             let (seid, upf_seid) = (sess.smf_n4_seid, sess.upf_n4_seid);
+            // #3807: the session arrives in EPS.
+            let ended = tunnel
+                .is_some()
+                .then(|| EndedFlows::new(&sess, |b| b.is_ebi_revoked, &mut others));
             let changed = match tunnel {
                 Some((teid, addr)) => {
                     let to = (teid, addr.octets());
@@ -2632,6 +2638,9 @@ async fn modify_bearer(
                 )
                 .await;
                 return;
+            }
+            if let Some(ended) = ended {
+                ended.done();
             }
             if tunnel.is_some() {
                 is_served = true;

@@ -24,10 +24,12 @@
 //!   is left exactly as EPS was using it.
 
 mod back;
+mod ended_flows;
 pub(crate) mod limit;
 
 use crate::context::{self, smf_self, SmfSess};
 use crate::eps_iwk;
+pub(crate) use ended_flows::EndedFlows;
 use nextgcore_sbi::callback_auth::CallbackToken;
 use nextgcore_sbi::message::SbiResponse;
 
@@ -2184,9 +2186,6 @@ async fn handle_completed_inner(
         crate::mark_up_cnx_state(sm_context_ref, context::UpCnxState::Activated);
         log::info!("SM Context Update (COMPLETED) for ref={sm_context_ref}: back from EPS");
         // The QoS flows that had no EPS bearer have ended, and the PCF is told.
-        if let Some(sess) = &sess {
-            back::end_revoked(sess, upf_seid).await;
-        }
         let accepted = prepared.map(|h| h.accepted_qfis).unwrap_or_default();
         crate::session_modification::handed_over(sm_context_ref, &accepted);
     } else if was_eps {
