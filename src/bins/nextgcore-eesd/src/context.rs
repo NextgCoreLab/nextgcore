@@ -13,6 +13,7 @@ use crate::acrevents::{
     ACRCompleteEventInfo, ACREventsSubscription, ACRInfoNotification, TargetInfo,
     ACREVENTS_PATCHABLE_FIELDS,
 };
+use crate::disc_notify::{self, Ask};
 use crate::eec::{
     unfulfill_reason, AcProfile, AcServiceKpis, EecRegistration, UnfulfilledAcProfile,
 };
@@ -301,6 +302,91 @@ fn disc_sub_fields(sub: &EasDiscoverySubscription) -> String {
         log_token(Some(&sub.eas_event_type)),
         log_token(sub.exp_time.as_deref())
     )
+}
+
+/// An `EasDiscoveryNotification` that is built and not enqueued yet.
+struct PendingDiscovery {
+    uri: String,
+    sub_id: String,
+    event: String,
+    eas_id: String,
+    status_val: Option<String>,
+    body: serde_json::Value,
+}
+
+impl PendingDiscovery {
+    /// The notification of `change` to the subscription `id`, whose UE is `at` this position.
+    fn of(
+        id: &str,
+        sub: &EasDiscoverySubscription,
+        change: &EasChange<'_>,
+        at: &UePosition,
+    ) -> Option<Self> {
+        // #105: `notificationDestination` is OPTIONAL, so a subscription may
+        // carry no callback at all. Skipping it is right -- there is nowhere
+        // to POST -- and it must not be an empty-string URI, which would be
+        // a delivery attempt to nowhere.
+        let uri = sub.notification_destination.clone()?;
+        let profile = sub.notification_profile(change, at)?;
+        let eas_id = profile.eas_id.clone();
+        let status_val = profile.status_val.clone();
+        // nextgsim#472: the subscription that triggered this EAS hears
+        // it is instantiated, once. A pending subscription has never
+        // matched the EAS, so this is its first, enabled, profile (a
+        // DISABLED one only follows a match).
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        let eas_inst_infos = crate::instantiation::inst_infos_for(id, &eas_id);
+        #[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+        let eas_inst_infos = None;
+        let notif = EasDiscoveryNotification {
+            sub_id: id.to_string(),
+            event_type: sub.eas_event_type.clone(),
+            discovered_eas: vec![DiscoveredEas::of(profile)],
+            eas_inst_infos,
+        };
+        let body = serde_json::to_value(&notif).ok()?;
+        Some(Self {
+            uri,
+            sub_id: notif.sub_id,
+            event: notif.event_type,
+            eas_id,
+            status_val,
+            body,
+        })
+    }
+
+    /// With no lock of the context held.
+    fn enqueue(self) {
+        // #2541: a seq per notification, shared by this line and the
+        // notifier's delivery line. Availability changes at INFO; dynamic
+        // information (coalesced by the notifier) at DEBUG.
+        let seq = DISC_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let coalesce = self.event == crate::types::EAS_DYNAMIC_INFO_CHANGE;
+        let line = disc_notify_line(
+            &self.sub_id,
+            seq,
+            &self.event,
+            &self.eas_id,
+            self.status_val.as_deref(),
+            &nextgcore_sbi::log_redact::redact_last_segment(&self.uri),
+        );
+        if coalesce {
+            log::debug!("{line}");
+        } else {
+            log::info!("{line}");
+        }
+        crate::notifier::enqueue_with_meta(
+            self.uri,
+            self.body,
+            "EasDiscoveryNotification",
+            crate::notifier::NotifyMeta {
+                sub_id: self.sub_id,
+                seq,
+                eas_id: self.eas_id,
+                coalesce,
+            },
+        );
+    }
 }
 
 /// #2541: the line an EAS discovery notification is enqueued with. `subId`
@@ -1299,6 +1385,11 @@ impl EesContext {
             .cloned()
     }
 
+    #[cfg(test)]
+    pub(crate) fn forget_disc_subs_for_test(&self) {
+        self.disc_subscriptions.write().unwrap().clear();
+    }
+
     pub fn disc_sub_list(&self) -> Vec<EasDiscoverySubscription> {
         self.disc_subscriptions
             .read()
@@ -1376,18 +1467,14 @@ impl EesContext {
     /// which take an instantiation slot mutex. The order is always
     /// `disc_subscriptions`, then the slot; the demo never takes an
     /// `EesContext` lock while it holds a slot.
+    ///
+    /// #3709: a notification that depends on where the UE is waits for the NEF
+    /// ([`disc_notify`]). The count is of those enqueued now.
     pub fn notify_discovery_subscribers(&self, change: &EasChange<'_>) -> usize {
         let now = crate::types::now_epoch();
-        // (uri, subscriptionId, eventType, easId, statusVal, body)
-        type Pending = (
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            serde_json::Value,
-        );
-        let mut pending: Vec<Pending> = Vec::new();
+        let mut pending: Vec<PendingDiscovery> = Vec::new();
+        // Whose owner is still to be compared, which takes other locks.
+        let mut located: Vec<(String, EasDiscoverySubscription, Ask)> = Vec::new();
         {
             let subs = match self.disc_subscriptions.read() {
                 Ok(s) => s,
@@ -1410,77 +1497,80 @@ impl EesContext {
                         );
                     }
                 }
-                // #105: `notificationDestination` is OPTIONAL, so a subscription may
-                // carry no callback at all. Skipping it is right -- there is nowhere
-                // to POST -- and it must not be an empty-string URI, which would be
-                // a delivery attempt to nowhere.
-                let Some(uri) = sub.notification_destination.clone() else {
-                    continue;
-                };
-                let Some(profile) = sub.notification_profile(change) else {
-                    continue;
-                };
-                let eas_id = profile.eas_id.clone();
-                let status_val = profile.status_val.clone();
-                // nextgsim#472: the subscription that triggered this EAS hears
-                // it is instantiated, once. A pending subscription has never
-                // matched the EAS, so this is its first, enabled, profile (a
-                // DISABLED one only follows a match).
-                #[cfg(feature = "demo-d443b-eas-lifecycle")]
-                let eas_inst_infos = crate::instantiation::inst_infos_for(id, &eas_id);
-                #[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
-                let eas_inst_infos = None;
-                let notif = EasDiscoveryNotification {
-                    sub_id: id.clone(),
-                    event_type: sub.eas_event_type.clone(),
-                    discovered_eas: vec![DiscoveredEas::of(profile)],
-                    eas_inst_infos,
-                };
-                if let Ok(body) = serde_json::to_value(&notif) {
-                    pending.push((
-                        uri,
-                        notif.sub_id,
-                        notif.event_type,
-                        eas_id,
-                        status_val,
-                        body,
+                let ask = disc_notify::location_needed(sub, change)
+                    .filter(|ask| crate::ue_location::can_locate(&ask.ue));
+                if let Some(ask) = ask {
+                    located.push((id.clone(), sub.clone(), ask));
+                } else if !disc_notify::wait(id, change, None) {
+                    pending.extend(PendingDiscovery::of(
+                        id,
+                        sub,
+                        change,
+                        &UePosition::default(),
                     ));
                 }
             }
         }
-        let matched = pending.len();
-        for (uri, sub_id, event, eas_id, status_val, body) in pending {
-            // #2541: a seq per notification, shared by this line and the
-            // notifier's delivery line. Availability changes at INFO; dynamic
-            // information (coalesced by the notifier) at DEBUG.
-            let seq = DISC_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
-            let coalesce = event == crate::types::EAS_DYNAMIC_INFO_CHANGE;
-            let line = disc_notify_line(
-                &sub_id,
-                seq,
-                &event,
-                &eas_id,
-                status_val.as_deref(),
-                &nextgcore_sbi::log_redact::redact_last_segment(&uri),
-            );
-            if coalesce {
-                log::debug!("{line}");
-            } else {
-                log::info!("{line}");
+        for (id, sub, ask) in located {
+            // Only the EEC of the UE gets a choice by its location, as in a discovery.
+            let owner = Actor::owner(self.owner_of(Owned::DiscoverySubscription, &id));
+            let ask = Some(ask).filter(|ask| self.is_eec_of(&owner, &sub.eec_id, &[&ask.ue]));
+            if !disc_notify::wait(&id, change, ask) {
+                pending.extend(PendingDiscovery::of(
+                    &id,
+                    &sub,
+                    change,
+                    &UePosition::default(),
+                ));
             }
-            crate::notifier::enqueue_with_meta(
-                uri,
-                body,
-                "EasDiscoveryNotification",
-                crate::notifier::NotifyMeta {
-                    sub_id,
-                    seq,
-                    eas_id,
-                    coalesce,
-                },
-            );
         }
+        let matched = pending.len();
+        pending.into_iter().for_each(PendingDiscovery::enqueue);
         matched
+    }
+
+    /// Notify a `change` that waited in [`disc_notify`]. Nothing for a subscription that is
+    /// gone, or that is of another UE than `ue`, the one that was located.
+    pub fn notify_waiting(
+        &self,
+        subscription_id: &str,
+        change: &EasChange<'_>,
+        ue: Option<&str>,
+        at: Option<&UePosition>,
+    ) {
+        let pending = {
+            let Ok(subs) = self.disc_subscriptions.read() else {
+                return;
+            };
+            let Some(sub) = subs.get(subscription_id) else {
+                return;
+            };
+            if is_expired(sub.exp_time.as_deref(), crate::types::now_epoch())
+                || (ue.is_some() && sub.ue_id.as_deref() != ue)
+            {
+                return;
+            }
+            let anywhere = UePosition::default();
+            let place = at.unwrap_or(&anywhere);
+            // TS 24.558 §5.3.2.4.2: without the location "the notification will not be sent".
+            // That is about finding an EAS for the UE; an EEC still hears of one that is gone,
+            // or it would keep a dead one.
+            let kept_back = sub
+                .notification_profile(change, place)
+                .filter(|eas| at.is_none() && !eas.is_disabled());
+            if let Some(eas) = kept_back {
+                log::info!(
+                    "EAS discovery notification subId={subscription_id} easId={:?} is not sent: \
+                     the network gave no location of the UE",
+                    eas.eas_id
+                );
+                return;
+            }
+            PendingDiscovery::of(subscription_id, sub, change, place)
+        };
+        if let Some(pending) = pending {
+            pending.enqueue();
+        }
     }
 
     // ---- eesd-12: expTime lifecycle sweep ------------------------------------
