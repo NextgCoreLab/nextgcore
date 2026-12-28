@@ -74,9 +74,17 @@ fn taken_on_ipv6(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_secs(1)).is_ok()
 }
 
+/// A stand-in that bound a port by itself, and has stopped, can have left it held down. A new one
+/// there would come after every other one.
+fn is_held_down(port: u16) -> bool {
+    crate::context::global_context().endpoint_held_down("127.0.0.1", port)
+}
+
 /// Record that `port` is handed out: false if it was before, or cannot be used.
 fn issue(port: u16) -> bool {
-    !taken_on_ipv6(port) && issued_ports().lock().expect("issued lock").insert(port)
+    !taken_on_ipv6(port)
+        && !is_held_down(port)
+        && issued_ports().lock().expect("issued lock").insert(port)
 }
 
 /// Reserve a loopback port for a test server, never handing the same port to
@@ -624,6 +632,18 @@ mod tests {
     use super::*;
     use std::collections::HashSet as Set;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A port that another stand-in has left held down is not handed out.
+    #[test]
+    fn a_port_that_is_held_down_is_not_issued() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let context = crate::context::global_context();
+        context.note_endpoint_failure("127.0.0.1", port, true);
+        assert!(!issue(port));
+        context.clear_endpoint_failure("127.0.0.1", port);
+        assert!(issue(port));
+    }
 
     /// #1640: a port the kernel hands back after its first listener closed is
     /// refused, and the caller gets a fresh one. The binder offers a port that was issued
