@@ -1201,6 +1201,8 @@ pub struct MmeUe {
     /// Re-synchronization-Info in the next Authentication-Information-Request,
     /// which `fd_path::mme_s6a_send_air` already accepts.
     pub resync_auts: Option<[u8; NEXTGCORE_AUTS_LEN]>,
+    /// The last answer of the UE to a challenge was a synch failure.
+    pub synch_failure: bool,
     /// Can restore context flag
     pub can_restore_context: bool,
     /// Memento for context backup
@@ -1417,6 +1419,7 @@ impl std::fmt::Debug for MmeUe {
         );
         d.field("mac_failed", &self.mac_failed);
         d.field("resync_auts", &"<redacted>");
+        d.field("synch_failure", &self.synch_failure);
         d.field("can_restore_context", &self.can_restore_context);
         d.field("memento", &self.memento);
         d.field("ue_network_capability", &self.ue_network_capability);

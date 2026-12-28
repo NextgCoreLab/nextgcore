@@ -2536,17 +2536,16 @@ fn release_s1_connection(ctx: &MmeContext, enb_ue_id: u64) {
 }
 
 /// The UE has no connection any more. An attach that the UE is not authenticated for ends with it
-/// (TS 24.301 §5.5.1.2.7 a); any other UE is ECM-IDLE.
+/// (TS 24.301 §5.5.1.2.7 a), whatever else the UE sent since, and so does a context that another
+/// first message made and that has no security context. Any other UE is ECM-IDLE.
 pub(crate) fn leave_s1_connection(ctx: &MmeContext, enb_ue_id: u64, mme_ue_id: u64) {
     ctx.enb_ue_deassociate_mme_ue(enb_ue_id, mme_ue_id);
-    let attach_ends = ctx.mme_ue_find_by_id(mme_ue_id).filter(|ue| {
-        ue.nas_eps.type_ == crate::context::MmeEpsType::AttachRequest
-            && ue.attach_request.is_some()
-            && !ue.imsi_authenticated
+    let ends = ctx.mme_ue_find_by_id(mme_ue_id).filter(|ue| {
+        (ue.attach_request.is_some() || !ue.security_context_available) && !ue.imsi_authenticated
     });
-    if let Some(ue) = attach_ends {
+    if let Some(ue) = ends {
         log::info!(
-            "UE {mme_ue_id}: the connection is gone before the authentication; attach ended"
+            "UE {mme_ue_id}: the connection is gone before the authentication; context removed"
         );
         ctx.mme_ue_remove(mme_ue_id);
         ctx.sgw_ue_remove(ue.sgw_ue_id);
@@ -6162,6 +6161,9 @@ mod tests {
         let enb_ue_id = ctx.enb_ue_add(enb_id, 100);
         let mme_ue_id = ctx.mme_ue_add(enb_ue_id);
         ctx.enb_ue_associate_mme_ue(enb_ue_id, mme_ue_id);
+        if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+            ue.security_context_available = true;
+        }
         let mme_ue_s1ap_id = ctx.enb_ue_find_by_id(enb_ue_id).unwrap().mme_ue_s1ap_id;
         {
             let mut pool = ctx.mme_ue_pool.write().unwrap();
@@ -7769,12 +7771,10 @@ mod tests {
             let enb_ue_id = ctx.enb_ue_add(enb_id, s1ap_id);
             let mme_ue_id = mme_ue_id.unwrap_or_else(|| ctx.mme_ue_add(enb_ue_id));
             ctx.enb_ue_associate_mme_ue(enb_ue_id, mme_ue_id);
-            ctx.mme_ue_pool
-                .write()
-                .unwrap()
-                .get_mut(&mme_ue_id)
-                .unwrap()
-                .ics_pending_on = enb_ue_id;
+            if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+                ue.security_context_available = true;
+                ue.ics_pending_on = enb_ue_id;
+            }
             let mme_ue_s1ap_id = ctx.enb_ue_find_by_id(enb_ue_id).unwrap().mme_ue_s1ap_id;
             (enb_ue_id, mme_ue_id, mme_ue_s1ap_id)
         };

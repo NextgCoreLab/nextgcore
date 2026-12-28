@@ -602,6 +602,7 @@ fn context_for_attach(
     body: &[u8],
 ) -> Option<u64> {
     let ue = ctx.mme_ue_find_by_id(mme_ue_id)?;
+    // Not after another EMM request of the UE, such as a DETACH REQUEST: that ended the attach.
     let runs = ue.attach_request.is_some()
         && ue.nas_eps.type_ == MmeEpsType::AttachRequest
         && !ue.attach_completed;
@@ -1015,7 +1016,17 @@ fn emm_authentication_failure(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, 
             // TS 24.301 §5.4.2.7 e, TS 33.401 §6.1.1: the AUTS goes to the HSS as
             // Re-synchronization-Info in a fresh AIR, with the RAND of this challenge, and
             // the vector it returns restarts authentication.
-            if let Some(mme_ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+            {
+                let mut pool = ctx.mme_ue_pool.write().unwrap();
+                let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
+                    return;
+                };
+                if std::mem::replace(&mut mme_ue.synch_failure, true) {
+                    // Note 3 there: the network may end the procedure at the second one.
+                    log::warn!("UE {mme_ue_id}: second synch failure in a row; rejecting");
+                    reject_authentication(ctx, enb_ue, mme_ue);
+                    return;
+                }
                 mme_ue.resync_auts = Some(*auts);
             }
             authenticate(ctx, enb_ue, mme_ue_id);
@@ -1025,6 +1036,9 @@ fn emm_authentication_failure(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, 
             // the identification procedure and authenticate the UE it names,
             // which is the only branch that can make progress without the HSS.
             log::warn!("MAC failure reported for UE {mme_ue_id}; re-identifying");
+            if let Some(mme_ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+                mme_ue.synch_failure = false;
+            }
             request_identity(ctx, enb_ue, mme_ue_id);
         }
         emm_handler::AuthenticationFailure::Other(cause) => {
@@ -1889,7 +1903,10 @@ fn complete_ue_detach(ctx: &MmeContext, pending: crate::gtp_path::PendingDetach)
         mark_ue_context_release(ctx, enb_ue.id, nas_cause::DETACH);
     }
     // Also drops whatever Delete Session records of this detach remain.
+    let sgw_ue_id = (ctx.mme_ue_find_by_id(pending.mme_ue_id)).map(|ue| ue.sgw_ue_id);
     ctx.mme_ue_remove(pending.mme_ue_id);
+    // The gateways have answered.
+    ctx.sgw_ue_remove(sgw_ue_id.unwrap_or(NEXTGCORE_INVALID_POOL_ID));
     if let Some(enb_ue) = enb_ue {
         release_ue_context(ctx, &enb_ue);
     }

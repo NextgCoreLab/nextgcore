@@ -325,8 +325,68 @@ fn a_synch_failure_asks_the_hss_again() {
     // The answer to the first request comes twice.
     answer_air(&ctx, ue.id, first.s6a_request);
     assert_eq!(context_of(&ctx, connection).xres_len, 0);
-    authenticate_ue(&ctx, connection);
-    assert_eq!(context_of(&ctx, connection).resync_auts, None);
+    // After a MAC failure it is the first one again.
+    answer_air(&ctx, ue.id, ue.s6a_request);
+    nas_eps_handle_uplink(&ctx, uplink(connection, &authentication_failure(20, None)));
+    let identity = identity_response(&imsi_identity());
+    nas_eps_handle_uplink(&ctx, uplink(connection, &identity));
+    let number = context_of(&ctx, connection).s6a_request;
+    answer_air(&ctx, ue.id, number);
+    nas_eps_handle_uplink(&ctx, uplink(connection, &failure));
+    assert_eq!(context_of(&ctx, connection).s6a_request, number + 1);
+    // The UE takes the next one, or it is rejected at the second one in a row.
+    answer_air(&ctx, ue.id, number + 1);
+    let second = another_connection(&ctx, connection);
+    nas_eps_handle_uplink(&ctx, uplink(connection, &failure));
+    let rejected = context_of(&ctx, connection);
+    assert_eq!(rejected.s6a_request, number + 1, "the HSS is not asked");
+    released(&ctx, connection);
+    assert_eq!(ctx.mme_ue_find_by_id(ue.id).map(|ue| ue.id), None);
+
+    nas_eps_handle_uplink(&ctx, uplink(second, &attach_request(&imsi_identity(), &[])));
+    let ue = context_of(&ctx, second);
+    answer_air(&ctx, ue.id, ue.s6a_request);
+    nas_eps_handle_uplink(&ctx, uplink(second, &failure));
+    authenticate_ue(&ctx, second);
+    assert_eq!(context_of(&ctx, second).resync_auts, None);
+}
+
+/// It ends with its connection too when the UE has sent another request since, and so does what
+/// such a request alone has made. An attach after that request is a new one.
+#[test]
+fn another_request_does_not_keep_an_attach() {
+    let ctx = test_ctx();
+    let enb_ue_id = enb_with_connection(&ctx);
+    let mut tau = vec![0x07, NasEpsMessageType::TauRequest as u8, 0x70];
+    tau.extend_from_slice(&[11, 0xf6, 0x00, 0xf1, 0x10, 0x00, 0x02, 1, 0, 0, 0, 9]);
+    let mut detach = vec![0x07, NasEpsMessageType::DetachRequest as u8, 0x79];
+    detach.extend_from_slice(&tau[3..]);
+    let extended = vec![0x07, NasEpsMessageType::ExtendedServiceRequest as u8, 0x71];
+    let attach = attach_request(&imsi_identity(), &[]);
+    for request in [tau, detach, extended] {
+        for (attaches_first, attaches_again) in [(true, false), (false, false), (true, true)] {
+            let what = format!("{:#x} {attaches_first} {attaches_again}", request[1]);
+            let connection = another_connection(&ctx, enb_ue_id);
+            let mut first = None;
+            if attaches_first {
+                nas_eps_handle_uplink(&ctx, uplink(connection, &attach));
+                first = Some(context_of(&ctx, connection).id);
+            }
+            nas_eps_handle_uplink(&ctx, uplink(connection, &request));
+            if attaches_again {
+                nas_eps_handle_uplink(&ctx, uplink(connection, &attach));
+                let ue = context_of(&ctx, connection);
+                assert_eq!(ue.nas_eps.type_, MmeEpsType::AttachRequest, "{what}");
+                // The MME does not take a plain EXTENDED SERVICE REQUEST: the attach goes on.
+                let is_taken = request[1] != NasEpsMessageType::ExtendedServiceRequest as u8;
+                assert_eq!(first != Some(ue.id), is_taken, "{what}");
+            }
+            if ctx.enb_ue_find_by_id(connection).is_some() {
+                released(&ctx, connection);
+            }
+            assert_eq!(contexts(&ctx), (0, 0), "{what}");
+        }
+    }
 }
 
 /// §5.4.2.7 c: after a MAC failure the UE may name another IMSI. The answers of the HSS for the
