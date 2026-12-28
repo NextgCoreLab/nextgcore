@@ -1466,8 +1466,7 @@ pub async fn on_session_report(smf_seid: u64, payload: &[u8]) {
         return;
     }
     // The SEID the UPF echoes is the CP F-SEID the PFCP session was established
-    // with, `smf_n4_seid_for(ref)`, not what `sess_find_by_seid` indexes (as #540
-    // found for Downlink Data Reports).
+    // with, `smf_n4_seid_for(ref)`.
     let refs: Vec<String> = crate::context::smf_self()
         .read()
         .ok()

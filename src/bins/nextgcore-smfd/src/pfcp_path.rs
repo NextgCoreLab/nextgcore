@@ -2685,6 +2685,7 @@ impl PfcpClient {
         }
         if retained {
             crate::n4_release::spawn_retry(self);
+            crate::unknown_downlink::spawn_retry(self);
         }
         Ok(())
     }
@@ -2989,8 +2990,7 @@ pub fn holds_session_seid(seid: u64) -> bool {
                 .any(|r| m.get(r).is_none_or(|v| *v == seid))
         });
     let five_g = held_inherited || held_derived;
-    // A session's own SEID (EPC, and what `sess_find_by_seid` indexes), as the
-    // report handlers resolve it.
+    // A session's own SEID, as the report handlers resolve it.
     five_g || ctx.sess_find_by_seid(seid).is_some()
 }
 

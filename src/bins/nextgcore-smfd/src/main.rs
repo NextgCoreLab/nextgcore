@@ -129,6 +129,7 @@ mod udm_restoration; // #3567: the sessions are registered again after a data lo
 mod ue_access; // #2722, #2727: the access of a session, for the PCF
 mod ue_reachability; // #1707: UE unreachable after paging (TS 23.502 §4.2.3.3 steps 3a, 3c)
 mod ue_request; // #2740: the QoS a UE asks for
+mod unknown_downlink; // #3817: a downlink that the UPF has not confirmed
 mod up_path; // #994: PFCP Node Report, user plane path failure and recovery
 mod up_security; // #2666: the User Plane Security Enforcement information
 mod usage_mon; // #3157: usage monitoring control
@@ -4566,10 +4567,13 @@ async fn pfcp_session_modify_with(
     if sm_context_ref.is_some_and(eps_takeover::has_left_5gs) {
         anyhow::bail!("the UE has taken the session to EPS");
     }
+    let not_associated = || anyhow::Error::new(pfcp_path::PfcpRequestError::NotAssociated);
     let client = pfcp_path::client_for_session(smf_n4_seid)
-        .ok_or_else(|| anyhow::anyhow!("PFCP client not initialised"))?;
+        .ok_or_else(|| not_associated().context("PFCP client not initialised"))?;
     if !client.is_associated().await {
-        anyhow::bail!("no established PFCP association with {}", client.peer());
+        let peer = client.peer();
+        let why = format!("no established PFCP association with {peer}");
+        return Err(not_associated().context(why));
     }
 
     log::info!(
@@ -4595,11 +4599,12 @@ async fn pfcp_session_modify_with(
     let dscp = sm_context_ref.and_then(transport_marking::of_session);
     (params.far_dscp).extend(dscp.map(|dscp| (DL_FAR_ID, Some(dscp))));
     // #619 review: a split session's additional tunnels collapse onto FAR 2.
-    let split = smf_self()
+    let sess = smf_self()
         .read()
         .ok()
-        .and_then(|ctx| ctx.sess_find_by_seid(smf_n4_seid))
-        .filter(|s| !s.dc_tunnel_fars.is_empty());
+        .and_then(|ctx| ctx.sess_find_by_seid(smf_n4_seid));
+    let reference = sess.as_ref().and_then(|s| s.sm_context_ref.clone());
+    let split = sess.filter(|s| !s.dc_tunnel_fars.is_empty());
     if let Some(sess) = split.as_ref() {
         split_collapse(sess, &mut params);
         log::info!(
@@ -4619,7 +4624,7 @@ async fn pfcp_session_modify_with(
             &payload,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("PFCP Session Modification failed: {e}"))?;
+        .map_err(|e| pfcp_request_error("Session Modification", e))?;
 
     if resp_type != pfcp_path::pfcp_message_type::SESSION_MODIFICATION_RESPONSE {
         anyhow::bail!("unexpected PFCP response type {resp_type} to Session Modification");
@@ -4629,6 +4634,9 @@ async fn pfcp_session_modify_with(
             log::info!("PFCP Session Modification successful");
             if let Some(back) = back {
                 back.done();
+            }
+            if let Some(reference) = &reference {
+                unknown_downlink::confirmed(reference, sm_context_ref.is_some());
             }
             if let Some(sess) = split {
                 if let Ok(ctx) = smf_self().read() {
@@ -4647,10 +4655,10 @@ async fn pfcp_session_modify_with(
             if restoration::cause_means_session_gone(cause) {
                 restoration::reconcile_session_not_found(upf_seid).await;
             }
-            anyhow::bail!(
-                "PFCP Session Modification rejected: cause {cause} ({})",
-                pfcp_path::cause_name(cause)
-            )
+            Err(pfcp_request_error(
+                "Session Modification",
+                pfcp_path::rejection(cause, &resp_body),
+            ))
         }
         None => anyhow::bail!("PFCP Session Modification Response missing mandatory Cause IE"),
     }
@@ -8027,6 +8035,7 @@ async fn establish_sm_context(
                     emergency: is_emergency_request(&req_body),
                     ue_unreachable: None,
                     dl_data_pending: false,
+                    downlink_unknown: false,
                     // #1713 review: held only when a DNS context was created with it.
                     easdf_report_token: easdf_dns_context_id
                         .is_some()
@@ -12748,33 +12757,7 @@ async fn trigger_network_initiated_service_request(seid: u64, qfi: Option<u8>) {
     let Some((sm_context_ref, supi, psi, amf_uri, up_deactivated)) = ({
         let handle = smf_self();
         handle.read().ok().and_then(|ctx| {
-            // #540: the SEID the UPF echoes is the F-SEID the PFCP session was
-            // established with, `smf_n4_seid_for(ref)` -- not the session's own
-            // `smf_n4_seid`, which is all `sess_find_by_seid` indexes. Without this
-            // fallback every Downlink Data Report "matched no SM context" and an
-            // idle UE was never paged for buffered downlink data.
-            // The derivation of `smf_n4_seid_for`, against the guard already held
-            // (calling it would re-take `smf_self()` under this read guard).
-            let inherited = ctx
-                .cp_n4_seids
-                .read()
-                .ok()
-                .map(|m| m.clone())
-                .unwrap_or_default();
-            let pfcp_seid = |r: &str| {
-                inherited
-                    .get(r)
-                    .copied()
-                    .unwrap_or_else(|| context::derive_cp_n4_seid(r))
-            };
-            let sess = ctx.sess_find_by_seid(seid).or_else(|| {
-                ctx.sess_find_by(|s| {
-                    s.sm_context_ref
-                        .as_deref()
-                        .is_some_and(|r| pfcp_seid(r) == seid)
-                })
-            });
-            let Some(sess) = sess else {
+            let Some(sess) = ctx.sess_find_by_seid(seid) else {
                 // #1230: an SM context restored from the snapshot has its PFCP session,
                 // policy binding and uplink endpoint, and no in-memory session. Its
                 // binding names the UE, the PDU session and the AMF. Its user plane is
@@ -12786,7 +12769,7 @@ async fn trigger_network_initiated_service_request(seid: u64, qfi: Option<u8>) {
                     .read()
                     .ok()?
                     .keys()
-                    .find(|r| pfcp_seid(r) == seid)
+                    .find(|r| smf_n4_seid_in(&ctx, r) == seid)
                     .cloned()?;
                 let binding = ctx
                     .policy_bindings
@@ -23133,6 +23116,7 @@ mod tests {
                         emergency: false,
                         ue_unreachable: None,
                         dl_data_pending: false,
+                        downlink_unknown: false,
                         easdf_report_token: Some(test_callback_token(&format!(
                             "eas-{sm_context_ref}"
                         ))),
