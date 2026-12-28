@@ -5,7 +5,7 @@ use crate::context::{mme_self, Bitrate, MmeEpsType, SessionData};
 use crate::gtp_path::lock_s11;
 use crate::idle_mode_tests::{
     attached, cbr_for, dl_nas, erab_setup, is_erab_release_command, quiet, recv, release, sgw,
-    tau_accept_status, tau_request_with, wait_pdu, wait_signalled, Ue, SGW_S11_TEID,
+    tau_accept_status, tau_request_with, wait_pdu, Ue, SGW_S11_TEID,
 };
 use nextgcore_gtp::v2::xact::Gtp2XactConfig;
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2IeType, Gtp2Message};
@@ -987,7 +987,7 @@ fn a_tau_leaves_the_apn_that_is_not_used_3790() {
     // A dedicated bearer, before the UE has it.
     sgw.send_to(&cbr_for(ue.local_teid, 0x3795, 5), mme)
         .unwrap();
-    assert_eq!(wait_signalled(ue.enb_id, erab_setup)[0].0, 7);
+    assert_eq!(wait_pdu(ue.enb_id, erab_setup)[0].0, 7);
     tau(&ue, 4, 1 << 5 | 1 << 6);
     assert!(quiet(&sgw));
     crate::bearer_activation::clear_for_test();

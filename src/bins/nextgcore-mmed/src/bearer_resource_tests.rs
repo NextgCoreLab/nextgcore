@@ -5,8 +5,8 @@
 use crate::context::mme_self;
 use crate::gtp_path::lock_s11;
 use crate::idle_mode_tests::{
-    attached, dl_nas, erab_setup, quiet, recv, release, sgw, wait_pdu, wait_signalled,
-    with_dedicated, Ue, DEDICATED_SGW_S1U,
+    attached, dl_nas, erab_setup, quiet, recv, release, sgw, wait_pdu, with_dedicated, Ue,
+    DEDICATED_SGW_S1U,
 };
 use nextgcore_gtp::v2::xact::Gtp2XactConfig;
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2Ie, Gtp2IeType, Gtp2Message};
@@ -167,7 +167,7 @@ fn an_allocation_request_goes_on_as_a_bearer_resource_command() {
 
     sgw.send_to(&triggered_cbr(ue.local_teid, seq, 7), mme)
         .unwrap();
-    let items = wait_signalled(ue.enb_id, |pdu| {
+    let items = wait_pdu(ue.enb_id, |pdu| {
         erab_setup(pdu).filter(|i| i.first().is_some_and(|(_, _, n)| n.get(8) == Some(&0xc5)))
     });
     let (erab, _, nas) = &items[0];

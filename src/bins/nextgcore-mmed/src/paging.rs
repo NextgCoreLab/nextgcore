@@ -53,17 +53,18 @@ pub fn page_ue(ctx: &MmeContext, mme_ue_id: u64, paging_type: PagingType) -> usi
         return 0;
     }
 
-    for enb_id in &targets {
-        s1ap_path::s1ap_send_pdu(*enb_id, pdu.clone());
-    }
-
     // Arm T3413 with the message, so the sweep can retransmit it: the UE may be
-    // asleep and miss the first page (TS 24.301 §5.6.2.2).
+    // asleep and miss the first page (TS 24.301 §5.6.2.2). Before the message goes
+    // out: the UE answers to another thread (#3809).
     if let Some(mme_ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
         mme_ue.paging.type_ = paging_type;
         mme_ue.paging.failed = false;
-        mme_ue.t3413.pkbuf = Some(pdu);
+        mme_ue.t3413.pkbuf = Some(pdu.clone());
         mme_ue.t3413.start(crate::nas_timer::T3413_DURATION);
+    }
+
+    for enb_id in &targets {
+        s1ap_path::s1ap_send_pdu(*enb_id, pdu.clone());
     }
 
     log::info!(
