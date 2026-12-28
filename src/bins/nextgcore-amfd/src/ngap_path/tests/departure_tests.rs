@@ -143,6 +143,7 @@ struct Rig {
     _guamis: ServedGuamiGuard,
     _queue: tokio::sync::MutexGuard<'static, ()>,
     _env: super::SmfEnvGuard,
+    _downlinks: tokio::sync::MutexGuard<'static, ()>,
     _ctx: tokio::sync::MutexGuard<'static, ()>,
 }
 
@@ -169,6 +170,7 @@ fn hex(key: &[u8]) -> String {
 /// A gNB, and an AMF that takes PDU session 1.
 async fn rig() -> Rig {
     let ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let downlinks = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let peers: Shared = Arc::new(std::sync::Mutex::new(Peers {
         nrf: Ok(Vec::new()),
@@ -208,6 +210,7 @@ async fn rig() -> Rig {
         _guamis: serve_only_local_guami(),
         _queue: queue,
         _env: env,
+        _downlinks: downlinks,
         _ctx: ctx,
     }
 }
@@ -1221,7 +1224,6 @@ impl Rig {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ue_that_is_sent_away_gets_no_nas_message_2839() {
     let mut rig = rig().await;
-    let _downlinks = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
     let _positioning = crate::test_support::POSITIONING_DL_LOCK.lock().await;
     let _ambr = crate::test_support::UE_AMBR_MODIFICATION_LOCK.lock().await;
     use Wants::*;
@@ -1330,7 +1332,6 @@ async fn nothing_waits_for_the_other_amf_2839() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ue_that_comes_back_is_answered_2839() {
     let mut rig = rig().await;
-    let _downlinks = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
     let ue = 28_391_650;
     let tmsi = 0x2839_1650;
     rig.commanded(ue).await;

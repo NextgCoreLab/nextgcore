@@ -466,9 +466,9 @@ async fn only_an_authenticated_ue_sets_the_pause_3717() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_update_under_the_current_context_tells_the_ue_once_3717() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _env = super::SmfEnvGuard::acquire(1).await;
     let (mut rig, _n26) = (rig().await, N26::on());
     let _guamis = super::serve_only_local_guami();
-    let _env = super::SmfEnvGuard::acquire(1).await;
     for (n, kind) in [(30, MOBILITY_UPDATING), (31, PERIODIC_UPDATING)] {
         let ue = ue_on(&mut rig, n);
         rig.server.ue_auth_state.with_mut(ue.id, |s| {
@@ -512,9 +512,9 @@ async fn an_update_under_the_current_context_tells_the_ue_once_3717() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_update_for_disaster_roaming_starts_no_control_3717() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _env = super::SmfEnvGuard::acquire(1).await;
     let (mut rig, _n26) = (rig().await, N26::on());
     let _guamis = super::serve_only_local_guami();
-    let _env = super::SmfEnvGuard::acquire(1).await;
     const DISASTER_UPDATING: u8 = 6;
     for (n, kind) in [(35, DISASTER_UPDATING), (36, MOBILITY_UPDATING)] {
         let ue = ue_on(&mut rig, n);
@@ -698,9 +698,9 @@ async fn a_late_answer_only_ends_the_pause_3717() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_that_crosses_an_update_is_answered_first_3717() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _env = super::SmfEnvGuard::acquire(1).await;
     let (mut rig, _n26) = (rig().await, N26::on());
     let _guamis = super::serve_only_local_guami();
-    let _env = super::SmfEnvGuard::acquire(1).await;
     let ue = ue_on(&mut rig, 44);
     let first = ue.state(&rig).amf_ue.ul_count + 1;
     let request = ue.request(MOBILITY_UPDATING, S1_IES);
@@ -722,9 +722,9 @@ async fn a_command_that_crosses_an_update_is_answered_first_3717() {
 async fn an_update_ends_the_second_control_3717() {
     let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _env = super::SmfEnvGuard::acquire(1).await;
     let (mut rig, _n26) = (rig().await, N26::on());
     let _guamis = super::serve_only_local_guami();
-    let _env = super::SmfEnvGuard::acquire(1).await;
     let ue = ue_on(&mut rig, 42);
     let count = ue.state(&rig).amf_ue.ul_count + 1;
     let request = ue.request(MOBILITY_UPDATING, S1_IES);

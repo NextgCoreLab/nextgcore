@@ -168,8 +168,8 @@ async fn a_phone_without_a_usim_gets_its_emergency_session_2803_2730() {
     crate::context::amf_context_init(64, 1024, 4096);
     let _guami = ServeOneGuami::install();
     let (_smf, port, creates) = smf().await;
-    let _env = SmfEnvGuard::acquire(port).await;
     let _queue = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
+    let _env = SmfEnvGuard::acquire(port).await;
     let mut server = capturing_ngap_server().await;
     let (first, second, third, subscriber) = (28_030_001, 28_030_002, 28_030_003, 28_030_004);
 
