@@ -2801,7 +2801,7 @@ pub fn handle_handover_required_reporting(
         );
     };
 
-    let erab_list = erabs_for_target(ctx, source_ue.mme_ue_id);
+    let erab_list = erabs_for_target(&bearers_at_enb(ctx, source_ue.mme_ue_id));
     if erab_list.is_empty() {
         return handover_preparation_failure(
             enb_id,
@@ -2845,9 +2845,17 @@ pub fn handle_handover_required_reporting(
     }
 }
 
-/// The E-RABs of `mme_ue_id` that a HANDOVER REQUEST asks the target eNB for.
-fn erabs_for_target(ctx: &MmeContext, mme_ue_id: u64) -> Vec<ErabToBeSetupItemHoReq> {
-    ue_bearers(ctx, mme_ue_id)
+/// The bearers of a UE in EPS that have an E-RAB at its eNB: a handover moves these (#3778). One
+/// of an APN that the UE does not use has none, nor has one that is not activated yet.
+fn bearers_at_enb(ctx: &MmeContext, mme_ue_id: u64) -> Vec<crate::context::MmeBearer> {
+    let mut bearers = ue_bearers(ctx, mme_ue_id);
+    bearers.retain(|b| b.sgw_s1u_teid != 0 && b.enb_s1u_teid != 0 && !b.released_by_enb);
+    bearers
+}
+
+/// The E-RABs that a HANDOVER REQUEST asks the target eNB for.
+fn erabs_for_target(bearers: &[crate::context::MmeBearer]) -> Vec<ErabToBeSetupItemHoReq> {
+    bearers
         .iter()
         .map(|bearer| ErabToBeSetupItemHoReq {
             erab_id: bearer.ebi,
@@ -2868,7 +2876,9 @@ pub(crate) fn handover_request_from_5gs(
 ) -> Option<S1apSend> {
     let mme_ue = ctx.mme_ue_find_by_id(mme_ue_id)?;
     let target_ue = ctx.enb_ue_find_by_id(mme_ue.enb_ue_id)?;
-    let erab_list = erabs_for_target(ctx, mme_ue_id);
+    let mut bearers = ue_bearers(ctx, mme_ue_id);
+    bearers.retain(|b| b.sgw_s1u_teid != 0);
+    let erab_list = erabs_for_target(&bearers);
     if erab_list.is_empty() {
         log::warn!("UE {mme_ue_id}: no PDN connection from 5GS is at the Serving GW");
         return None;
@@ -2968,20 +2978,7 @@ pub fn handle_handover_required_to_5gs(
         );
         return fail(radio_network_cause::INTERACTION_WITH_OTHER_PROCEDURE);
     }
-    let pdn_connections: Vec<_> = mme_ue_before
-        .sess_list
-        .iter()
-        .filter_map(|sess_id| ctx.sess_find_by_id(*sess_id))
-        .filter_map(|sess| {
-            let mut bearers: Vec<_> = sess
-                .bearer_list
-                .iter()
-                .filter_map(|id| ctx.bearer_find_by_id(*id))
-                .collect();
-            bearers.sort_by_key(|b| b.ebi);
-            crate::n26_build::handover_pdn_connection(&sess, &bearers)
-        })
-        .collect();
+    let (pdn_connections, given_ebis) = pdn_connections_for_5gs(ctx, &mme_ue_before);
     if pdn_connections.is_empty() {
         return fail(radio_network_cause::UNKNOWN_E_RAB_ID);
     }
@@ -2992,8 +2989,9 @@ pub fn handle_handover_required_to_5gs(
         return fail(radio_network_cause::UNSPECIFIED);
     };
     let mm_context = crate::n26_build::handover_mm_context(&mme_ue, nh, ncc);
+    let source = (mme_ue_id, source_ue.id);
     let sent =
-        crate::n26_path::send_eps_to_5gs_relocation(ctx, mme_ue_id, source_ue.id, |seq, fteid| {
+        crate::n26_path::send_eps_to_5gs_relocation(ctx, source, given_ebis, |seq, fteid| {
             crate::n26_build::build_eps_to_5gs_forward_relocation_request(
                 seq,
                 &mme_ue.imsi_bcd,
@@ -3019,6 +3017,30 @@ pub fn handle_handover_required_to_5gs(
         source.direct_forwarding_available = msg.direct_forwarding;
     }
     Vec::new()
+}
+
+/// The PDN connections of `mme_ue` that the AMF is given in a handover to 5GS, and the default EBIs
+/// of them (bit n for EBI n): those with an E-RAB.
+pub(crate) fn pdn_connections_for_5gs(
+    ctx: &MmeContext,
+    mme_ue: &crate::context::MmeUe,
+) -> (Vec<nextgcore_gtp::v2::Gtp2PdnConnectionIe>, u16) {
+    let active = bearers_at_enb(ctx, mme_ue.id);
+    let mut given_ebis = 0;
+    let sessions = mme_ue.sess_list.iter();
+    let connections = sessions.filter_map(|sess_id| {
+        let sess = ctx.sess_find_by_id(*sess_id)?;
+        let mut bearers = active.clone();
+        bearers.retain(|b| b.sess_id == sess.id);
+        let default = ctx.default_ebi(&sess)?;
+        if !bearers.iter().any(|b| b.ebi == default) {
+            return None;
+        }
+        given_ebis |= 1 << default;
+        crate::n26_build::handover_pdn_connection(&sess, &bearers)
+    });
+    let connections = connections.collect();
+    (connections, given_ebis)
 }
 
 /// The HANDOVER COMMAND an accepted EPS→5GS Forward Relocation Response gets
@@ -3050,7 +3072,7 @@ pub fn eps_to_5gs_handover_command(
         return Vec::new();
     };
     let erab_to_release_list = match &response.set_up_ebis {
-        Some(set_up) => ue_bearers(ctx, record.mme_ue_id)
+        Some(set_up) => bearers_at_enb(ctx, record.mme_ue_id)
             .iter()
             .filter(|b| !set_up.contains(&b.ebi))
             .map(|b| nextgcore_s1ap::ErabItem {
@@ -3104,7 +3126,8 @@ pub fn eps_to_5gs_preparation_failed(
 /// Release the source side once the UE is in NG-RAN (TS 23.502
 /// §4.11.1.2.2.3 step 13 = TS 23.401 §5.5.1.2.2 steps 19-20): the source
 /// Serving GW's sessions are deleted with Operation Indication NOT set (the
-/// SMF+PGW-C keeps them as PDU sessions), the source eNB gets UE CONTEXT
+/// SMF+PGW-C keeps them as PDU sessions). One that the AMF was not given is
+/// deleted at the SMF+PGW-C too (#3778). The source eNB gets UE CONTEXT
 /// RELEASE COMMAND (successful-handover), and the MME's EPS context for the
 /// UE -- now served by the AMF -- is removed.
 pub fn release_after_eps_to_5gs(
@@ -3114,12 +3137,26 @@ pub fn release_after_eps_to_5gs(
     let mme_ue = ctx.mme_ue_find_by_id(record.mme_ue_id);
     if let Some(mme_ue) = &mme_ue {
         for sess_id in &mme_ue.sess_list {
+            let sess = ctx.sess_find_by_id(*sess_id);
+            let Some(ebi) = sess.and_then(|sess| ctx.default_ebi(&sess)) else {
+                continue;
+            };
+            let bearer = ctx.bearer_of_ue_by_ebi(record.mme_ue_id, ebi);
+            let bearer = bearer.and_then(|id| ctx.bearer_find_by_id(id));
+            if bearer.is_none_or(|b| b.sgw_s1u_teid == 0) {
+                // An APN that the UE does not use: the Serving GW does not know it.
+                continue;
+            }
+            let action = match record.given_ebis & 1 << ebi {
+                0 => crate::s11_build::GtpDeleteAction::NoAction,
+                _ => crate::s11_build::GtpDeleteAction::InEpsTo5gsHandover,
+            };
             if let Err(e) = crate::gtp_path::send_delete_session_request(
                 ctx,
                 Some(record.source_enb_ue_id),
                 mme_ue.sgw_ue_id,
                 *sess_id,
-                crate::s11_build::GtpDeleteAction::InEpsTo5gsHandover,
+                action,
             ) {
                 log::warn!(
                     "[{}] EPS to 5GS handover complete, but the source Serving GW session {} \
@@ -6549,6 +6586,7 @@ mod tests {
             let bearer = pool.get_mut(&bearer_id).unwrap();
             bearer.ebi = 5;
             bearer.sgw_s1u_teid = 0x5555;
+            bearer.enb_s1u_teid = 0x6666;
             bearer.sgw_s1u_ip.ipv4 = Some([10, 0, 0, 2]);
             bearer.qos.qci = 9;
             bearer.qos.arp.priority_level = 8;
@@ -6666,6 +6704,7 @@ mod tests {
             let bearer = pool.get_mut(&bearer_id).unwrap();
             bearer.ebi = 5;
             bearer.sgw_s1u_teid = 0x5555;
+            bearer.enb_s1u_teid = 0x6666;
             bearer.sgw_s1u_ip.ipv4 = Some([10, 0, 0, 2]);
             bearer.qos.qci = 9;
             bearer.qos.arp.priority_level = 8;
@@ -6804,6 +6843,7 @@ mod tests {
             let bearer = pool.get_mut(&bearer_id).unwrap();
             bearer.ebi = 5;
             bearer.sgw_s1u_teid = 0x5555;
+            bearer.enb_s1u_teid = 0x6666;
             bearer.sgw_s1u_ip.ipv4 = Some([10, 0, 0, 2]);
             bearer.qos.qci = 9;
             bearer.qos.arp.priority_level = 8;

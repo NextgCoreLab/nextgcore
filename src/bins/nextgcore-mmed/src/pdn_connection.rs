@@ -51,6 +51,8 @@ struct Procedure {
     sess_id: u64,
     ebi: u8,
     step: Step,
+    /// The S1 connection and its eNB that got the E-RAB SETUP REQUEST.
+    sent_on: (u64, u64),
     /// The UE has accepted the bearer.
     accepted: bool,
     /// T3485: how often the request went out again, and when it does next.
@@ -214,6 +216,7 @@ fn start(
         sess_id,
         ebi: ebi.ok_or(EsmCause::NetworkFailure)?,
         step: Step::Create,
+        sent_on: (0, 0),
         accepted: false,
         retries: 0,
         deadline: now,
@@ -330,11 +333,12 @@ pub fn answered(
     crate::s11_handler::store_paa(ctx, sess_id, data);
     let handover = bearer_activation::s1_handover_in_progress(ctx, &ue);
     let now = Instant::now();
-    let step = match handover {
-        true => Step::Handover(ue.enb_ue_id, now),
-        false => Step::Activate,
+    // Without a handover `activate` goes on at once; the time keeps `sweep` from doing it too.
+    let again = match handover {
+        true => now,
+        false => now + T3485_DURATION,
     };
-    change(sess_id, |p| p.step = step);
+    change(sess_id, |p| p.step = Step::Handover(ue.enb_ue_id, again));
     let has_tunnel = ctx
         .bearer_of_ue_by_ebi(ue.id, p.ebi)
         .and_then(|id| ctx.bearer_find_by_id(id))
@@ -387,6 +391,7 @@ fn activate(ctx: &MmeContext, sess_id: u64) {
         end(ctx, sess_id, None);
         return;
     };
+    change(sess_id, |p| p.sent_on = (enb_ue.id, enb_ue.enb_id));
     let (Some(sess), Some(bearer)) = (
         ctx.sess_find_by_id(sess_id),
         ctx.bearer_of_ue_by_ebi(p.mme_ue_id, p.ebi)
@@ -559,6 +564,16 @@ pub fn on_idle(ctx: &MmeContext, mme_ue_id: u64) {
     }
 }
 
+/// Whether the UE is at another eNB than the one that was asked for the E-RAB, and has no E-RAB
+/// there: a handover started before the answer, and moved the other bearers only.
+fn left_its_enb(ctx: &MmeContext, p: &Procedure) -> bool {
+    let bearer = ctx
+        .bearer_of_ue_by_ebi(p.mme_ue_id, p.ebi)
+        .and_then(|id| ctx.bearer_find_by_id(id));
+    bearer.is_some_and(|b| b.enb_s1u_teid == 0)
+        && connection(ctx, p.mme_ue_id).is_some_and(|(_, enb)| p.sent_on != (enb.id, enb.enb_id))
+}
+
 /// T3485 (TS 24.301 §6.4.1.6 a), the end of a handover, and what lasts too long.
 pub fn sweep(ctx: &MmeContext, now: Instant) {
     if !std::ptr::eq(ctx, crate::context::mme_self()) {
@@ -584,6 +599,7 @@ pub fn sweep(ctx: &MmeContext, now: Instant) {
                     activate(ctx, p.sess_id);
                 }
             }
+            Step::Activate if left_its_enb(ctx, &p) => activate(ctx, p.sess_id),
             Step::Activate if p.accepted => finish_if_complete(ctx, p.sess_id),
             Step::Activate if now < p.deadline => {}
             Step::Activate if p.retries >= T3485_RETRANSMISSIONS => end(ctx, p.sess_id, None),
@@ -622,6 +638,7 @@ pub(crate) fn asked_for_test(mme_ue_id: u64, pti: u8, sess_id: u64, ebi: u8) {
         sess_id,
         ebi,
         step: Step::Create,
+        sent_on: (0, 0),
         accepted: false,
         retries: 0,
         deadline: now,

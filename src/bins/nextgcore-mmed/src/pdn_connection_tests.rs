@@ -648,3 +648,224 @@ fn the_esm_information_request_has_the_pti_of_the_ue_3778() {
     assert_eq!(to_ue(&ue), [0x02, 8, 0xd9]);
     release(&ue);
 }
+
+/// Another eNB with the ID `enb`.
+fn another_enb(enb: u32) -> u64 {
+    let ctx = mme_self();
+    let id = ctx.enb_add("127.0.0.8:36412".parse().unwrap());
+    let plmn = crate::context::PlmnId::new("999", "70").to_ran_octets();
+    ctx.enb_set_s1_connected_for_test(id, &plmn, nextgcore_s1ap::EnbId::Macro(enb));
+    crate::s1ap_path::tap_enb_for_test(id);
+    id
+}
+
+/// The eNB of `ue` asks for a handover to the eNB `enb`. What that one is asked for.
+fn handover_required(ue: &Ue, enb: u32) -> nextgcore_s1ap::HandoverRequest {
+    let ctx = mme_self();
+    let source = ctx.enb_ue_find_by_id(ue.enb_ue_id).unwrap();
+    let plmn_identity = crate::context::PlmnId::new("999", "70").to_ran_octets();
+    let sent = crate::s1ap_handler::handle_handover_required(
+        ctx,
+        ue.enb_id,
+        &nextgcore_s1ap::HandoverRequired {
+            mme_ue_s1ap_id: source.mme_ue_s1ap_id,
+            enb_ue_s1ap_id: source.enb_ue_s1ap_id,
+            handover_type: nextgcore_s1ap::HandoverType::IntraLte,
+            cause: nextgcore_s1ap::Cause::RadioNetwork(
+                CauseRadioNetwork::HandoverDesirableForRadioReason,
+            ),
+            target_id: nextgcore_s1ap::TargetId::TargetEnbId {
+                global_enb_id: nextgcore_s1ap::GlobalEnbId {
+                    plmn_identity,
+                    enb_id: nextgcore_s1ap::EnbId::Macro(enb),
+                },
+                selected_tai: nextgcore_s1ap::Tai {
+                    plmn_identity,
+                    tac: 1,
+                },
+            },
+            direct_forwarding_path_availability: None,
+            source_to_target_container: vec![1],
+        },
+    );
+    match crate::s1ap_gen::test_codec::decode_s1ap_pdu(&sent[0].pdu).unwrap() {
+        nextgcore_s1ap::S1apMessage::HandoverRequest(request) => request,
+        other => panic!("HANDOVER REQUEST expected, got {other:?}"),
+    }
+}
+
+fn erabs(request: &nextgcore_s1ap::HandoverRequest) -> Vec<u8> {
+    request.erab_list.iter().map(|e| e.erab_id).collect()
+}
+
+/// TS 36.413 §8.4.2: the target eNB is asked for the E-RABs of the UE, not for an APN of the
+/// subscription that the UE does not use.
+#[test]
+fn a_handover_moves_only_the_connections_in_use_3778() {
+    let (_guard, _sgw, _route, ue) = setup(0x378f);
+    let target = another_enb(0x378f);
+    let request = handover_required(&ue, 0x378f);
+    assert_eq!(erabs(&request), [5]);
+    assert_ne!(request.erab_list[0].gtp_teid, 0);
+
+    // From 5GS there is no source eNB: the endpoint at the Serving GW is enough.
+    let ctx = mme_self();
+    let first = ctx.bearer_find_by_ebi(ue.mme_ue_id, 5).unwrap();
+    let mut pool = ctx.bearer_pool.write().unwrap();
+    pool.get_mut(&first).unwrap().enb_s1u_teid = 0;
+    drop(pool);
+    let sent = crate::s1ap_handler::handover_request_from_5gs(ctx, ue.mme_ue_id, vec![1]);
+    match crate::s1ap_gen::test_codec::decode_s1ap_pdu(&sent.unwrap().pdu).unwrap() {
+        nextgcore_s1ap::S1apMessage::HandoverRequest(request) => assert_eq!(erabs(&request), [5]),
+        other => panic!("HANDOVER REQUEST expected, got {other:?}"),
+    }
+    ctx.enb_remove(target);
+    release(&ue);
+}
+
+/// A handover starts before the eNB has answered the E-RAB SETUP REQUEST (TS 36.413 §8.2.1.4):
+/// the target gets the E-RAB after it, with the NAS message. The source refuses, or is silent.
+#[test]
+fn an_activation_goes_on_at_the_target_of_a_handover_3778() {
+    for (enb, answer) in [
+        (
+            0x3790,
+            Some(CauseRadioNetwork::S1IntraSystemHandoverTriggered),
+        ),
+        (0x3791, None),
+    ] {
+        let (_guard, sgw, _route, ue) = setup(enb as u16);
+        let ctx = mme_self();
+        let target = another_enb(enb);
+        asked(&ue, &sgw);
+        let request = handover_required(&ue, enb);
+        assert_eq!(erabs(&request), [5], "EBI 6 has no E-RAB yet");
+        if answer.is_some() {
+            erab_answer(&ue, answer);
+        }
+        let sweep = || crate::pdn_connection::sweep(ctx, Instant::now());
+        sweep();
+        let mme_ue_s1ap_id = request.mme_ue_s1ap_id;
+        let command = crate::s1ap_handler::handle_handover_request_acknowledge(
+            ctx,
+            target,
+            &nextgcore_s1ap::HandoverRequestAcknowledge {
+                mme_ue_s1ap_id,
+                enb_ue_s1ap_id: 300,
+                erab_admitted_list: vec![nextgcore_s1ap::ErabAdmittedItem {
+                    erab_id: 5,
+                    transport_layer_address: vec![10, 0, 0, 8],
+                    gtp_teid: 0x7705,
+                    dl_transport_layer_address: None,
+                    dl_gtp_teid: None,
+                    ul_transport_layer_address: None,
+                    ul_gtp_teid: None,
+                }],
+                erab_failed_list: vec![],
+                target_to_source_container: vec![2],
+            },
+        );
+        assert_eq!(command.len(), 1);
+        crate::s1ap_handler::handle_handover_notify_at(ctx, target, mme_ue_s1ap_id, 300, None);
+        let (modify, mme) = recv(&sgw, MODIFY_BEARER_REQUEST);
+        assert_eq!(modify.get_ies(Gtp2IeType::BearerContext as u8).len(), 1);
+        sweep();
+        let seq = modify.header.sequence_number;
+        let mut m = Gtp2Message::new(nextgcore_gtp::v2::Gtp2Header::new(35, ue.local_teid, seq));
+        m.add_ie(Gtp2CauseIe::new(16).to_ie(0));
+        let mut bc = Gtp2BearerContextIe::new();
+        bc.set_ebi(5);
+        bc.set_cause(&Gtp2CauseIe::new(16));
+        m.add_bearer_context(0, &bc);
+        sgw.send_to(&m.encode(), mme).unwrap();
+        let limit = Instant::now() + Duration::from_secs(3);
+        while crate::gtp_path::handover_modification_pending(ue.mme_ue_id) {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        sweep();
+        let items = wait_pdu(target, erab_setup);
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].0, items[0].1), (6, SGW_S1U_IMS));
+        assert_eq!(&items[0].2[6..9], &[0x62, 2, 0xc1]);
+        sweep();
+        assert!(crate::s1ap_path::take_tapped_for_test(target).is_empty());
+        erab_answer(&ue, None);
+        from_ue(&ue, &ACCEPT);
+        let (modify, _) = recv(&sgw, MODIFY_BEARER_REQUEST);
+        let bearers = modify.get_ies(Gtp2IeType::BearerContext as u8);
+        assert_eq!(bearers.len(), 1);
+        let bc = Gtp2BearerContextIe::decode(&bearers[0].value).unwrap();
+        assert_eq!(bc.ebi().unwrap(), 6);
+        assert!(!crate::pdn_connection::in_progress(ue.mme_ue_id, 6));
+        let first = ctx.bearer_find_by_ebi(ue.mme_ue_id, 5).unwrap();
+        assert_eq!(ctx.bearer_find_by_id(first).unwrap().enb_s1u_teid, 0x7705);
+        let enb_ue_id = ctx.mme_ue_find_by_id(ue.mme_ue_id).unwrap().enb_ue_id;
+        ctx.enb_ue_remove(enb_ue_id);
+        ctx.enb_remove(target);
+        release(&ue);
+    }
+}
+
+/// TS 23.502 §4.11.1.2.2: the AMF is given the connections in use, and the source eNB is told to
+/// release E-RABs that it has. What the AMF was not given ends at the PDN GW too.
+#[test]
+fn a_handover_to_5gs_gives_the_connections_in_use_3778() {
+    let given = |ue: &Ue| {
+        let mme_ue = mme_self().mme_ue_find_by_id(ue.mme_ue_id).unwrap();
+        let (list, ebis) = crate::s1ap_handler::pdn_connections_for_5gs(mme_self(), &mme_ue);
+        (list.len(), ebis)
+    };
+    for (tac, activating) in [(0x3792, false), (0x3793, true)] {
+        let (_guard, sgw, _route, ue) = setup(tac);
+        let ctx = mme_self();
+        if activating {
+            asked(&ue, &sgw);
+        }
+        assert_eq!(given(&ue), (1, 1 << 5));
+        let record = crate::n26_path::EpsTo5gsRelocation {
+            mme_ue_id: ue.mme_ue_id,
+            source_enb_ue_id: ue.enb_ue_id,
+            sequence: 1,
+            amf_peer: "127.0.0.1:2123".parse().unwrap(),
+            amf_teid: None,
+            given_ebis: 1 << 5,
+        };
+        let response = crate::n26_build::EpsTo5gsRelocationResponse {
+            cause: 16,
+            amf_teid: Some(1),
+            set_up_ebis: Some(vec![5]),
+            target_to_source_container: Some(vec![2]),
+        };
+        let command = crate::s1ap_handler::eps_to_5gs_handover_command(ctx, &record, &response);
+        match crate::s1ap_gen::test_codec::decode_s1ap_pdu(&command[0].pdu).unwrap() {
+            nextgcore_s1ap::S1apMessage::HandoverCommand(command) => {
+                assert!(command.erab_to_release_list.is_empty());
+            }
+            other => panic!("HANDOVER COMMAND expected, got {other:?}"),
+        }
+
+        crate::s1ap_handler::release_after_eps_to_5gs(ctx, &record);
+        // (Linked EBI, Operation Indication): the PDN GW deletes the session too.
+        let deleted = || {
+            let (delete, _) = recv(&sgw, DELETE_SESSION_REQUEST);
+            let ebi = delete.get_ie(Gtp2IeType::Ebi as u8, 0).unwrap().value[0] & 0x0f;
+            let flags = delete.get_ie(Gtp2IeType::Indication as u8, 0).unwrap();
+            (ebi, flags.value[0] & 0x08 != 0)
+        };
+        assert_eq!(deleted(), (5, false));
+        if activating {
+            assert_eq!(deleted(), (6, true));
+        }
+        assert!(quiet(&sgw));
+        release(&ue);
+    }
+
+    let (_guard, sgw, _route, ue) = setup(0x3794);
+    asked(&ue, &sgw);
+    erab_answer(&ue, None);
+    from_ue(&ue, &ACCEPT);
+    assert_eq!(given(&ue), (2, 1 << 5 | 1 << 6));
+    release(&ue);
+}
