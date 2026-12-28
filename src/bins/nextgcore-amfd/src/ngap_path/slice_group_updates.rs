@@ -240,9 +240,7 @@ impl NgapServer {
                 Some(false) if now < until => {}
                 _ => continue,
             }
-            let record = self.slices_to_ask_about(ue);
-            let Some((record, subscription)) = record.filter(|(ue, _)| groups::knows_groups(ue))
-            else {
+            let Some((record, subscription)) = self.slices_to_ask_about(ue) else {
                 continue;
             };
             self.sbi_offload.spawn(async move {
@@ -284,7 +282,7 @@ impl NgapServer {
                 if updates.next_at.is_none_or(|at| at < now + PAUSE / 2) {
                     log::warn!(
                         "The NSSF does not tell the changed slice groups of the UEs: it is asked \
-                     again in {}s",
+                         again in {}s",
                         PAUSE.as_secs()
                     );
                     updates.next_at = Some(now + PAUSE);
