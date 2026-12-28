@@ -46,6 +46,14 @@ async fn answered(peer: &mut NgapServer, nas: &[&[u8]]) -> Vec<Vec<u8>> {
     nas.collect()
 }
 
+/// Whether a request in `seen` has `name` in its path. The end of the old AMF's SDM subscription is
+/// not waited for, so a request for the UE of an earlier case can come at any time.
+fn names(seen: &std::sync::Mutex<Vec<(String, String)>>, name: &str) -> bool {
+    let seen = seen.lock().unwrap();
+    seen.iter()
+        .any(|(path, _)| path.split('/').any(|p| p == name))
+}
+
 /// A message that the stored context does not verify claims nothing: the record stays as it is,
 /// no peer hears of the UE, and the answer is the one to a 5G-S-TMSI that nobody has. The UE's own
 /// message claims it after that.
@@ -62,8 +70,9 @@ async fn a_message_that_is_not_verified_claims_nothing() {
             n += 1;
             let (id, tmsi) = (23_010_000 + u64::from(n), 0x2301_0000 + n);
             let supi = format!("imsi-0010100023010{n:02}");
+            let sm_ref = format!("ref-2301-{n}");
             let (backend, ue, mut peer) =
-                ue_of_a_failed_amf(id, tmsi, &supi, "ref-2301", port, false).await;
+                ue_of_a_failed_amf(id, tmsi, &supi, &sm_ref, port, false).await;
             peer.udm_override = Some(("127.0.0.1".to_string(), udm_port));
             let mut rec = backend.get(&supi).expect("stored");
             rec.security.ul_count = 0x0105;
@@ -96,16 +105,15 @@ async fn a_message_that_is_not_verified_claims_nothing() {
             assert_eq!(answered(&mut peer, &[&bad]).await, expected, "{what}");
             assert!(peer.ue_auth_state.find_by_supi(&supi).is_none(), "{what}");
             assert!(backend.get(&supi) == Some(rec), "{what}: the record");
-            assert!(seen.lock().unwrap().is_empty(), "{what}");
-            assert!(udm_seen.lock().unwrap().is_empty(), "{what}");
+            assert!(!names(&seen, &sm_ref), "{what}: the SMF");
+            assert!(!names(&udm_seen, &supi), "{what}: the UDM");
 
             backend.force(right);
             answered(&mut peer, &[&good]).await;
             let (id, ue) = peer.ue_auth_state.find_by_supi(&supi).expect("claimed");
             assert!(!ue.cm_idle && !ue.taken_over, "{what}");
-            assert!(!udm_seen.lock().unwrap().is_empty(), "{what}");
-            seen.lock().unwrap().clear();
-            udm_seen.lock().unwrap().clear();
+            assert!(names(&seen, &sm_ref), "{what}: the SMF");
+            assert!(names(&udm_seen, &supi), "{what}: the UDM");
             crash(&mut peer, id);
         }
     }
