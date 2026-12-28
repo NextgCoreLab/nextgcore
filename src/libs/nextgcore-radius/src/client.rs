@@ -134,6 +134,7 @@ impl Client {
             user_name,
             attributes: all,
             stage: Stage::New,
+            server: None,
         }
     }
 
@@ -217,6 +218,8 @@ pub struct Conversation {
     user_name: Vec<u8>,
     attributes: Vec<Attribute>,
     stage: Stage,
+    /// Which one answered last.
+    server: Option<usize>,
 }
 
 enum Stage {
@@ -271,9 +274,15 @@ impl Conversation {
                 Err(e) => return Err(e),
             };
             self.client.first.store(server, Ordering::Relaxed);
+            self.server = Some(server);
             return self.take(server, response);
         }
         Err(Error::NoAnswer)
+    }
+
+    /// The server that has answered.
+    pub fn server(&self) -> Option<SocketAddr> {
+        self.server.map(|n| self.client.servers[n].address)
     }
 
     fn take(&mut self, server: usize, response: Response) -> Result<Answer, Error> {

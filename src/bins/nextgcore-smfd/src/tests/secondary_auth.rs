@@ -11,16 +11,16 @@ use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use std::time::Duration;
 
-const SECRET: &[u8] = b"xyzzy5461";
-const IDENTITY: &[u8] = b"nemo-2670@example.org";
+pub(super) const SECRET: &[u8] = b"xyzzy5461";
+pub(super) const IDENTITY: &[u8] = b"nemo-2670@example.org";
 const SUCCESS: [u8; 4] = [3, 7, 0, 4];
 const FAILURE: [u8; 4] = [4, 7, 0, 4];
 /// The server's request, and the response it wants.
 const CHALLENGE: [u8; 6] = [1, 7, 0, 6, 4, 1];
-const RESPONSE: [u8; 6] = [2, 7, 0, 6, 4, 9];
+pub(super) const RESPONSE: [u8; 6] = [2, 7, 0, 6, 4, 9];
 
 /// The value of the first attribute `kind` of a RADIUS packet.
-fn attribute(packet: &[u8], kind: u8) -> Option<Vec<u8>> {
+pub(super) fn attribute(packet: &[u8], kind: u8) -> Option<Vec<u8>> {
     let mut at = 20;
     while at < packet.len() {
         let size = usize::from(packet[at + 1]);
@@ -55,11 +55,11 @@ fn signed(code: u8, request: &[u8], eap: &[u8]) -> Vec<u8> {
     packet
 }
 
-type Seen = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+pub(super) type Seen = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 
 /// A server that challenges each identity, accepts [`RESPONSE`] and rejects any other. The
 /// requests that it got.
-async fn server() -> (SocketAddr, Seen) {
+pub(super) async fn server() -> (SocketAddr, Seen) {
     server_with(CHALLENGE.to_vec(), Duration::ZERO).await
 }
 
@@ -101,6 +101,11 @@ impl Set {
         Self::with(when, &[server], long, whole)
     }
 
+    /// With a server at 127.0.0.1 that may end sessions.
+    pub(crate) fn revoking() -> Self {
+        Self::new("always+true", ([127, 0, 0, 1], 9).into())
+    }
+
     fn with(when: &str, servers: &[SocketAddr], t3590: Duration, whole: Duration) -> Self {
         let file = format!("smf-2670-{}-{}", std::process::id(), servers[0].port());
         let file = std::env::temp_dir().join(file);
@@ -114,8 +119,11 @@ impl Set {
             )
         };
         let servers: Vec<String> = servers.iter().map(one).collect();
+        // #3682: after a `+`, whether they may end a session.
+        let (when, may) = when.split_once('+').unwrap_or((when, "false"));
         let yaml = format!(
-            "[{{dnn: internet, when: {when}, timeout_ms: 500, attempts: 1, servers: [{}]}}]",
+            "[{{dnn: internet, when: {when}, timeout_ms: 500, attempts: 1, servers: [{}], \
+             dynamic_authorization: {may}}}]",
             servers.join(", ")
         );
         let entries = crate::secondary_auth::parse(serde_yaml::from_str(&yaml).unwrap());
@@ -135,7 +143,7 @@ impl Drop for Set {
 }
 
 /// A create of PSI 5, with [`IDENTITY`] in the SM PDU DN request container if `named`.
-fn asks(supi: &str, pti: u8, amf: u16, named: bool) -> SbiRequest {
+pub(super) fn asks(supi: &str, pti: u8, amf: u16, named: bool) -> SbiRequest {
     let mut request = create(supi, 5, pti, amf, "status", "INITIAL_REQUEST");
     if named {
         let ies = [&[0xFF, 0xFF, 0x91, 0x39, IDENTITY.len() as u8], IDENTITY].concat();
@@ -148,7 +156,7 @@ fn asks(supi: &str, pti: u8, amf: u16, named: bool) -> SbiRequest {
 }
 
 /// The reference in an answer without N1 and N2.
-fn early(answer: &SbiResponse) -> String {
+pub(super) fn early(answer: &SbiResponse) -> String {
     assert_eq!((answer.status, answer.http.parts.len()), (201, 0));
     created_sm_context_ref(answer).expect("a Location")
 }
@@ -173,13 +181,13 @@ fn complete(eap: &[u8]) -> Vec<u8> {
     n1(5, 0, mt::PDU_SESSION_AUTHENTICATION_COMPLETE, &ie)
 }
 
-async fn answers(reference: &str, eap: &[u8]) {
+pub(super) async fn answers(reference: &str, eap: &[u8]) {
     let answer = update(reference, serde_json::json!({}), Some(complete(eap))).await;
     assert_eq!((answer.status, answer.http.parts.len()), (204, 0));
 }
 
 /// The 5GSM messages for the UE.
-fn to_ue(posts: &Posts) -> Vec<Vec<u8>> {
+pub(super) fn to_ue(posts: &Posts) -> Vec<Vec<u8>> {
     let messages = sent(posts, "/n1-n2-messages");
     let n1 = |m: &serde_json::Value| serde_json::from_value(m["n1"].clone()).unwrap();
     messages.iter().map(n1).collect()
@@ -190,7 +198,7 @@ fn command(eap: &[u8]) -> Vec<u8> {
     n1(5, 0, mt::PDU_SESSION_AUTHENTICATION_COMMAND, &ie)
 }
 
-async fn until_sent(posts: &Posts, n: usize) -> Vec<Vec<u8>> {
+pub(super) async fn until_sent(posts: &Posts, n: usize) -> Vec<Vec<u8>> {
     until("the messages for the UE", || to_ue(posts).len() >= n).await;
     let messages = to_ue(posts);
     assert_eq!(messages.len(), n, "{messages:02x?}");
