@@ -650,9 +650,12 @@ pub fn build_s5c_create_session_request(
     }
 
     // Indication (C): the MME's Dual Address Bearer Flag (#3542), without which the PGW gives an
-    // IPv4v6 request one IP version, and its Extended PCO Support Indication (#3775).
+    // IPv4v6 request one IP version, its Extended PCO Support Indication (#3775), and that the
+    // UE hands a PDU session over from 5GS (#3707).
     let indication = Gtp2IndicationIe {
         daf: sess.dual_address_bearer,
+        hi: sess.handover_indicated,
+        uimsi: sess.unauthenticated,
         epcosi: sess.extended_options,
         ..Default::default()
     };
@@ -728,6 +731,15 @@ pub fn build_s5c_modify_bearer_request(
         )?
         .to_ie(0),
     );
+
+    // #3707, TS 23.401 §5.3.2.1 step 23a: the PGW sends the downlink here from now on.
+    if sess.hands_over {
+        let indication = Gtp2IndicationIe {
+            hi: true,
+            ..Default::default()
+        };
+        msg.add_ie(indication.to_ie(0));
+    }
 
     // Bearer Contexts to be modified (C, instance 0)
     let mut bearer_count = 0;

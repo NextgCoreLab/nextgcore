@@ -312,7 +312,7 @@ pub fn answered(
     let ue = running
         .as_ref()
         .and_then(|p| ctx.mme_ue_find_by_id(p.mme_ue_id));
-    let (Some(p), Some(_), Some(ue)) = (running, sess, ue) else {
+    let (Some(p), Some(sess), Some(ue)) = (running, sess, ue) else {
         take(sess_id);
         if let Some(data) = accepted {
             delete_unwanted(ctx, local_teid, data);
@@ -321,7 +321,7 @@ pub fn answered(
     };
     let Some(data) = accepted else {
         let cause = data.map_or(EsmCause::NetworkFailure, |d| {
-            crate::s11_handler::esm_cause_for_gtp(d.cause)
+            crate::without_n26::esm_cause(&sess, d.cause)
         });
         end(ctx, sess_id, Some(cause));
         return;
@@ -542,6 +542,25 @@ fn end(ctx: &MmeContext, sess_id: u64, cause: Option<EsmCause>) {
         }
     }
     crate::bearer_deactivation::delete_now(ctx, p.mme_ue_id, &[p.ebi], Some(sess_id));
+}
+
+/// The PDN connection `sess_id` with the default bearer `ebi`, which the UE has accepted, is of no
+/// use: it ends at the UE, the eNB and the Serving GW.
+pub(crate) fn undo(ctx: &MmeContext, mme_ue_id: u64, sess_id: u64, ebi: u8) {
+    let now = Instant::now();
+    procedures().push(Procedure {
+        mme_ue_id,
+        pti: esm_build::PTI_UNASSIGNED,
+        sess_id,
+        ebi,
+        step: Step::Activate,
+        sent_on: (0, 0),
+        accepted: true,
+        retries: 0,
+        deadline: now,
+        started: now,
+    });
+    end(ctx, sess_id, None);
 }
 
 /// The PDN GW deletes the PDN connection with the default bearer `ebi`: that procedure tells the

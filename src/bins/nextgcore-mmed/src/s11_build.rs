@@ -460,6 +460,8 @@ pub fn build_create_session_request(
     let indication = Gtp2IndicationIe {
         crsi: true,
         oi: moved && !prepared,
+        // #3707, TS 23.502 §4.11.2.2: a PDU session comes from 5GS without N26.
+        hi: crate::without_n26::indicated_at_create(sess, create_action),
         daf: sess.ue_request_pdn_type == crate::esm_build::PdnType::Ipv4v6,
         epcosi: supports_extended_options(mme_ue, sess),
         ..Default::default()

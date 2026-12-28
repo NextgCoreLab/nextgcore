@@ -1232,10 +1232,11 @@ pub fn send_modify_bearer_request(
     // `uli_presence` is not acted on: the builder does not encode ULI (a stated
     // ceiling of #730).
     let _ = uli_presence;
-    let msg = s11_build::build_modify_bearer_request(&mme_ue, &sgw_ue, &bearer_refs, &[], seq)
+    let mut msg = s11_build::build_modify_bearer_request(&mme_ue, &sgw_ue, &bearer_refs, &[], seq)
         .map_err(|e| GtpPathError::BuildError(e.to_string()))?;
     let xact_id = ctx.next_pool_id();
     record_mbr_endpoints(seq, mme_ue_id, &bearer_refs);
+    crate::without_n26::indicate(ctx, mme_ue_id, &bearers, seq, &mut msg);
     if let Err(e) = send_to_sgwc(ctx, &msg, xact_id) {
         drop_mbr_endpoints(seq);
         return Err(e);
@@ -1869,6 +1870,7 @@ fn record_mbr_endpoints(seq: u32, mme_ue_id: u64, bearers: &[&crate::context::Mm
 
 /// Forget the Modify Bearer Request at `seq` (unsent, or unanswered after N3).
 fn drop_mbr_endpoints(seq: u32) {
+    crate::without_n26::forget(seq);
     pending_mbr_endpoints()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2041,7 +2043,7 @@ pub fn send_modify_bearer_request_for_service_request(
     ctx: &MmeContext,
     mme_ue_id: u64,
 ) -> GtpPathResult<u32> {
-    modify_bearers(ctx, mme_ue_id, |b| b.enb_s1u_teid != 0)
+    modify_bearers(ctx, mme_ue_id, false, |b| b.enb_s1u_teid != 0)
 }
 
 /// Modify Bearer Request for the default bearer `ebi` of a further PDN connection (#3778, TS
@@ -2051,12 +2053,16 @@ pub fn send_modify_bearer_request_for_bearer(
     mme_ue_id: u64,
     ebi: u8,
 ) -> GtpPathResult<u32> {
-    modify_bearers(ctx, mme_ue_id, |b| b.ebi == ebi && b.enb_s1u_teid != 0)
+    modify_bearers(ctx, mme_ue_id, true, |b| {
+        b.ebi == ebi && b.enb_s1u_teid != 0
+    })
 }
 
+/// `is_new`: it is the first one of a PDN connection.
 fn modify_bearers(
     ctx: &MmeContext,
     mme_ue_id: u64,
+    is_new: bool,
     which: impl Fn(&crate::context::MmeBearer) -> bool,
 ) -> GtpPathResult<u32> {
     let mme_ue = ctx
@@ -2076,9 +2082,12 @@ fn modify_bearers(
     }
     let refs: Vec<&crate::context::MmeBearer> = bearers.iter().collect();
     let seq = sequence()?;
-    let msg = s11_build::build_modify_bearer_request(&mme_ue, &sgw_ue, &refs, &[], seq)
+    let mut msg = s11_build::build_modify_bearer_request(&mme_ue, &sgw_ue, &refs, &[], seq)
         .map_err(|e| GtpPathError::BuildError(e.to_string()))?;
     record_mbr_endpoints(seq, mme_ue_id, &refs);
+    if is_new {
+        crate::without_n26::indicate(ctx, mme_ue_id, &bearers, seq, &mut msg);
+    }
     if let Err(e) = send_to_sgwc(ctx, &msg, mme_ue_id) {
         drop_mbr_endpoints(seq);
         return Err(e);

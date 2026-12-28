@@ -159,6 +159,15 @@ With N26 on, an idle UE that comes from 5GS keeps its PDU sessions as PDN connec
 - A PDN connection that the SGW-C refuses, does not answer in time, or that has no F-TEID of its PDN GW is given up. An answer that comes later is deleted at the gateways. The UE sets the connection up again.
 - Update `sgwcd` before `mmed`: an older `sgwcd` takes the request for a new PDN connection.
 
+### Without N26
+
+A UE takes an IPv4 PDU session to EPS by itself: it attaches, or asks for a further PDN connection, with the request type "handover" and the PDU session ID in its protocol configuration options (TS 23.502 §4.11.2.2, #3707). There is nothing to configure for it.
+
+- `mmed` sets the Handover Indication in the Create Session Request, and again in the Modify Bearer Request once the UE has its bearer. `sgwcd` gives both to the PDN GW, `smfd`. The IP address stays, and the downlink moves with the second one.
+- When `smfd` has no such session, the UE gets the ESM cause #54 "PDN connection does not exist". In an attach that is an ATTACH REJECT with the EMM cause #19 "ESM failure". It gets no new connection instead.
+- When the downlink does not move, the PDN connection ends: a further one is deactivated, and a UE that has no other is detached with "re-attach required". The session is still in 5GS.
+- Update `smfd` first, then `sgwcd`, then `mmed`. As long as one of them is older, the UE gets a new PDN connection with another address.
+
 ## Not supported
 
 - **A handover from 5GS (#3706).** The Forward Relocation Request of an AMF is answered "Relocation failure", and the UE stays in 5GS. An idle UE moves, and so does a UE that goes from EPS to 5GS by a handover.
