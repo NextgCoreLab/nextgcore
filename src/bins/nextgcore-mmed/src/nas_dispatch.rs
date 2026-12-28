@@ -1155,7 +1155,7 @@ fn emm_tau_request(
     // happens today. Obtaining that context IS this procedure.
     //
     // After a handover (#3706) the context is here already, and the UE protects its TAU REQUEST
-    // with it (TS 23.502 §4.11.1.2.1 step 18): it is a TAU like after any other handover.
+    // with it (TS 23.502 §4.11.1.2.1 step 18, TS 33.501 §8.3.2).
     let handed_over = enb_ue.came_from_5gs();
     if handed_over && !integrity_verified {
         log::warn!(
