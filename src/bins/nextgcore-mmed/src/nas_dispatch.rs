@@ -1105,7 +1105,12 @@ fn request_subscription_data(ctx: &MmeContext, mme_ue_id: u64) {
         mme_ue.imsi_bcd
     );
     mme_ue.s6a_request += 1;
-    crate::fd_path::queue_update_location(mme_ue_id, mme_ue.s6a_request, initial_attach);
+    crate::fd_path::queue_update_location(
+        mme_ue_id,
+        mme_ue.s6a_request,
+        mme_ue.enb_ue_id,
+        initial_attach,
+    );
 }
 
 fn emm_tau_request(
@@ -1962,7 +1967,11 @@ fn authenticate(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64) {
             mme_ue.imsi_bcd
         );
         mme_ue.s6a_request += 1;
-        crate::fd_path::queue_authentication_information(mme_ue_id, mme_ue.s6a_request);
+        crate::fd_path::queue_authentication_information(
+            mme_ue_id,
+            mme_ue.s6a_request,
+            mme_ue.enb_ue_id,
+        );
         return;
     }
 
@@ -3088,6 +3097,7 @@ mod tests {
         let aia = crate::fd_path::AiaMessage {
             result_code: 2001,
             experimental_result_code: None,
+            error_diagnostic: None,
             e_utran_vector: crate::fd_path::EUtranVector {
                 rand: [0x11; 16],
                 xres: vec![0xaa; 8],
@@ -4454,14 +4464,16 @@ mod tests {
 
     #[test]
     fn test_update_location_queue_helper_reports_a_dropped_request() {
-        assert!(!crate::fd_path::queue_update_location(4242, 1, true));
+        assert!(!crate::fd_path::queue_update_location(4242, 1, 1, true));
     }
 
     #[test]
     fn test_queue_helper_reports_a_dropped_request() {
         // The sync side must never fail its caller's procedure, so an absent
         // queue is a `false` return and a log line, not a panic.
-        assert!(!crate::fd_path::queue_authentication_information(4242, 1));
+        assert!(!crate::fd_path::queue_authentication_information(
+            4242, 1, 1
+        ));
     }
 
     #[test]

@@ -22,6 +22,7 @@ use crate::fd_path::{experimental_result, DiameterResult, UlaMessage};
 use crate::moved_ue::{MovedTau, LIMIT};
 use crate::nas_dispatch::TauAnswer;
 use crate::s11_build::GtpDeleteAction;
+use crate::s6a_handler::emm_cause_from_diameter;
 
 /// The HSS is not asked more often than this for one UE.
 const ASK_AGAIN: Duration = Duration::from_secs(30);
@@ -147,17 +148,15 @@ pub fn expire(ctx: &MmeContext, now: Instant) {
 /// The refusal of a subscriber as an EMM cause (TS 29.272 Table A.1). `None`: the HSS did not
 /// decide about the subscriber.
 fn refusal(ula: &UlaMessage) -> Option<EmmCause> {
-    match ula.experimental_result_code? {
-        experimental_result::DIAMETER_ERROR_USER_UNKNOWN => {
-            Some(EmmCause::EpsAndNonEpsServicesNotAllowed)
-        }
-        experimental_result::DIAMETER_ERROR_ROAMING_NOT_ALLOWED => Some(EmmCause::PlmnNotAllowed),
-        experimental_result::DIAMETER_ERROR_UNKNOWN_EPS_SUBSCRIPTION
-        | experimental_result::DIAMETER_ERROR_RAT_NOT_ALLOWED => {
-            Some(EmmCause::NoSuitableCellsInTa)
-        }
-        _ => None,
-    }
+    let experimental = ula.experimental_result_code;
+    matches!(
+        experimental?,
+        experimental_result::DIAMETER_ERROR_USER_UNKNOWN
+            | experimental_result::DIAMETER_ERROR_ROAMING_NOT_ALLOWED
+            | experimental_result::DIAMETER_ERROR_UNKNOWN_EPS_SUBSCRIPTION
+            | experimental_result::DIAMETER_ERROR_RAT_NOT_ALLOWED
+    )
+    .then(|| emm_cause_from_diameter(ula.result_code, experimental, ula.error_diagnostic))
 }
 
 /// The answer to the Update Location Request `number` of `mme_ue_id`.

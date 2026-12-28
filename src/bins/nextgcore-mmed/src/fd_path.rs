@@ -17,6 +17,7 @@ use nextgcore_diameter::transport::DiameterClient;
 
 use crate::context::MmeUe;
 use crate::emm_build::EmmCause;
+use crate::s6a_queue::S6aQueue;
 
 // ============================================================================
 // Diameter Constants
@@ -136,6 +137,15 @@ pub mod avp_code {
     pub const CLR_FLAGS: u32 = 1638;
     pub const IDR_FLAGS: u32 = 1490;
     pub const PUA_FLAGS: u32 = 1442;
+    pub const ERROR_DIAGNOSTIC: u32 = 1614;
+}
+
+/// Error-Diagnostic values (TS 29.272 §7.3.128)
+pub mod error_diagnostic {
+    pub const NO_GPRS_DATA_SUBSCRIBED: u32 = 1;
+    pub const ODB_ALL_APN: u32 = 2;
+    pub const ODB_HPLMN_APN: u32 = 3;
+    pub const ODB_VPLMN_APN: u32 = 4;
 }
 
 /// ULR Flags
@@ -186,6 +196,8 @@ pub struct AiaMessage {
     pub result_code: u32,
     /// Experimental result code (if any)
     pub experimental_result_code: Option<u32>,
+    /// Error-Diagnostic (TS 29.272 §7.3.128), if any
+    pub error_diagnostic: Option<u32>,
     /// E-UTRAN vector
     pub e_utran_vector: EUtranVector,
 }
@@ -197,6 +209,8 @@ pub struct UlaMessage {
     pub result_code: u32,
     /// Experimental result code (if any)
     pub experimental_result_code: Option<u32>,
+    /// Error-Diagnostic (TS 29.272 §7.3.128), if any
+    pub error_diagnostic: Option<u32>,
     /// ULA flags
     pub ula_flags: u32,
     /// Subscription data
@@ -432,7 +446,7 @@ fn s6a_client() -> &'static Mutex<Option<S6aClientState>> {
 /// before any session exists — and it must not hold the state lock while dialling.
 static S6A_CONFIG: OnceLock<Mutex<Option<(DiameterConfig, SocketAddr)>>> = OnceLock::new();
 
-fn s6a_config() -> &'static Mutex<Option<(DiameterConfig, SocketAddr)>> {
+pub(crate) fn s6a_config() -> &'static Mutex<Option<(DiameterConfig, SocketAddr)>> {
     S6A_CONFIG.get_or_init(|| Mutex::new(None))
 }
 
@@ -645,6 +659,11 @@ pub(crate) fn visited_plmn_id(mme_ue: &MmeUe) -> [u8; 3] {
     mme_ue.tai.plmn_id.to_nas_octets()
 }
 
+/// The Error-Diagnostic of an answer (TS 29.272 §7.3.128).
+fn error_diagnostic(answer: &nextgcore_diameter::message::DiameterMessage) -> Option<u32> {
+    answer.find_avp(avp_code::ERROR_DIAGNOSTIC)?.as_u32()
+}
+
 /// Send Authentication Information Request
 ///
 /// Builds and sends a Diameter AIR to the HSS, returning the parsed AIA.
@@ -729,6 +748,7 @@ pub async fn mme_s6a_send_air(
     Ok(AiaMessage {
         result_code,
         experimental_result_code,
+        error_diagnostic: error_diagnostic(&answer),
         e_utran_vector,
     })
 }
@@ -812,6 +832,7 @@ pub async fn mme_s6a_send_ulr(mme_ue: &MmeUe, initial_attach: bool) -> DiameterR
     Ok(UlaMessage {
         result_code,
         experimental_result_code,
+        error_diagnostic: error_diagnostic(&answer),
         ula_flags,
         subscription_data,
     })
@@ -1062,43 +1083,6 @@ pub async fn mme_fd_recv_inbound(
 // Helper Functions
 // ============================================================================
 
-/// Convert Diameter result code to EMM cause
-pub fn emm_cause_from_diameter(
-    result_code: Option<u32>,
-    experimental_result_code: Option<u32>,
-) -> EmmCause {
-    // Check experimental result first
-    if let Some(exp_code) = experimental_result_code {
-        return match exp_code {
-            experimental_result::DIAMETER_ERROR_USER_UNKNOWN => EmmCause::ImsiUnknownInHss,
-            experimental_result::DIAMETER_ERROR_ROAMING_NOT_ALLOWED => {
-                EmmCause::RoamingNotAllowedInTa
-            }
-            experimental_result::DIAMETER_ERROR_UNKNOWN_EPS_SUBSCRIPTION => {
-                EmmCause::NoSuitableCellsInTa
-            }
-            experimental_result::DIAMETER_ERROR_RAT_NOT_ALLOWED => EmmCause::RoamingNotAllowedInTa,
-            experimental_result::DIAMETER_ERROR_EQUIPMENT_UNKNOWN => EmmCause::IllegalUe,
-            experimental_result::DIAMETER_AUTHENTICATION_DATA_UNAVAILABLE => {
-                EmmCause::NetworkFailure
-            }
-            _ => EmmCause::NetworkFailure,
-        };
-    }
-
-    // Check result code
-    if let Some(code) = result_code {
-        return match code {
-            result_code::DIAMETER_SUCCESS => EmmCause::RequestAccepted,
-            result_code::DIAMETER_AUTHORIZATION_REJECTED => EmmCause::EpsServicesNotAllowed,
-            result_code::DIAMETER_UNABLE_TO_COMPLY => EmmCause::NetworkFailure,
-            _ => EmmCause::NetworkFailure,
-        };
-    }
-
-    EmmCause::NetworkFailure
-}
-
 // ============================================================================
 // Pending Request Queue
 // ============================================================================
@@ -1117,6 +1101,8 @@ pub enum PendingS6aRequest {
         mme_ue_id: u64,
         /// [`MmeUe::s6a_request`]
         number: u64,
+        /// The S1 connection of the attach
+        enb_ue_id: u64,
     },
     /// Register this MME as the subscriber's serving node and fetch the
     /// subscription data (ULR/ULA, TS 29.272 §5.2.1.1).
@@ -1125,6 +1111,8 @@ pub enum PendingS6aRequest {
         mme_ue_id: u64,
         /// [`MmeUe::s6a_request`]
         number: u64,
+        /// The S1 connection of the attach
+        enb_ue_id: u64,
         /// Whether this is an initial attach, which sets the ULR-Flags bit the
         /// HSS uses to decide whether to cancel a previous MME's registration
         initial_attach: bool,
@@ -1149,10 +1137,10 @@ static REQUEST_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<PendingS6aRequest
 ///
 /// Returns `None` when a queue is already installed, so a second call cannot
 /// orphan the first.
-pub fn install_request_queue() -> Option<tokio::sync::mpsc::UnboundedReceiver<PendingS6aRequest>> {
+pub fn install_request_queue() -> Option<S6aQueue> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     match REQUEST_TX.set(tx) {
-        Ok(()) => Some(rx),
+        Ok(()) => Some(S6aQueue::new(rx, crate::s6a_queue::MAX_OPEN)),
         Err(_) => None,
     }
 }
@@ -1163,12 +1151,16 @@ pub fn install_request_queue() -> Option<tokio::sync::mpsc::UnboundedReceiver<Pe
 /// procedure. `false` means the request was dropped because no queue is
 /// installed (a unit test, or a daemon whose init did not run) — which is logged,
 /// and leaves the UE without a vector exactly as before.
-pub fn queue_authentication_information(mme_ue_id: u64, number: u64) -> bool {
+pub fn queue_authentication_information(mme_ue_id: u64, number: u64, enb_ue_id: u64) -> bool {
     let Some(tx) = REQUEST_TX.get() else {
         log::warn!("S6a request dropped: no queue installed (mme_ue_id={mme_ue_id})");
         return false;
     };
-    match tx.send(PendingS6aRequest::AuthenticationInformation { mme_ue_id, number }) {
+    match tx.send(PendingS6aRequest::AuthenticationInformation {
+        mme_ue_id,
+        number,
+        enb_ue_id,
+    }) {
         Ok(()) => {
             log::debug!("S6a AIR queued for UE {mme_ue_id}");
             true
@@ -1184,7 +1176,12 @@ pub fn queue_authentication_information(mme_ue_id: u64, number: u64) -> bool {
 ///
 /// Same contract as [`queue_authentication_information`]: safe from synchronous
 /// code, never fails the caller's procedure.
-pub fn queue_update_location(mme_ue_id: u64, number: u64, initial_attach: bool) -> bool {
+pub fn queue_update_location(
+    mme_ue_id: u64,
+    number: u64,
+    enb_ue_id: u64,
+    initial_attach: bool,
+) -> bool {
     let Some(tx) = REQUEST_TX.get() else {
         log::warn!("S6a request dropped: no queue installed (mme_ue_id={mme_ue_id})");
         return false;
@@ -1192,6 +1189,7 @@ pub fn queue_update_location(mme_ue_id: u64, number: u64, initial_attach: bool) 
     match tx.send(PendingS6aRequest::UpdateLocation {
         mme_ue_id,
         number,
+        enb_ue_id,
         initial_attach,
     }) {
         Ok(()) => {
@@ -1216,75 +1214,36 @@ pub fn queue_moved_update_location(mme_ue_id: u64, number: u64) -> bool {
     queued
 }
 
-/// Run every queued S6a request that is ready, without waiting for more.
-///
-/// Called from the main loop beside the NAS timer sweep. Each request is a full
-/// exchange with the HSS, so this awaits them one at a time: the S6a
-/// multiplexer (#149) makes concurrent requests possible, but serialising here
-/// keeps the ordering a UE observes intact and is not a bottleneck at the rate
-/// attaches arrive.
-pub async fn poll_pending(
-    ctx: &'static crate::context::MmeContext,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<PendingS6aRequest>,
-) {
-    while let Ok(request) = rx.try_recv() {
-        match request {
-            PendingS6aRequest::AuthenticationInformation { mme_ue_id, number } => {
-                run_authentication_information(ctx, mme_ue_id, number).await;
-            }
-            PendingS6aRequest::UpdateLocation {
-                mme_ue_id,
-                number,
-                initial_attach,
-            } => {
-                run_update_location(ctx, mme_ue_id, number, initial_attach).await;
-            }
-            PendingS6aRequest::MovedUpdateLocation { mme_ue_id, number } => {
-                // On its own: the UE is answered in time when the HSS is silent, and the other
-                // UEs do not wait.
-                tokio::spawn(async move {
-                    let answer = match ue_that_asked(ctx, mme_ue_id, number) {
-                        Some(mme_ue) => mme_s6a_send_ulr(&mme_ue, false).await,
-                        None => Err(DiameterError::BuildFailed),
-                    };
-                    crate::moved_subscription::on_answer(ctx, mme_ue_id, number, answer);
-                });
-            }
-        }
-    }
-}
-
-/// AIR/AIA for one UE, then the AUTHENTICATION REQUEST it enables.
-async fn run_authentication_information(
-    ctx: &'static crate::context::MmeContext,
+/// The UE to send the Authentication Information Request `number` for, if it still needs one.
+pub(crate) fn authentication_due(
+    ctx: &crate::context::MmeContext,
     mme_ue_id: u64,
     number: u64,
-) {
+) -> Option<MmeUe> {
     let Some(mme_ue) = ue_that_asked(ctx, mme_ue_id, number) else {
         log::debug!("S6a AIR skipped: UE {mme_ue_id} is gone, or has another one");
-        return;
+        return None;
     };
     if mme_ue.xres_len != 0 {
         // A retransmitted Attach Request queues a second AIR for a context that
-        // already has a vector; a lookup is cheaper than a duplicate exchange.
+        // already has its vector; asking the HSS again would burn a sequence number.
         log::debug!("S6a AIR skipped: UE {mme_ue_id} already holds a vector");
-        return;
+        return None;
     }
     if mme_ue.imsi_bcd.is_empty() {
         log::warn!("S6a AIR skipped: UE {mme_ue_id} has no IMSI to ask about");
-        return;
+        return None;
     }
-
-    // A synch failure (#45) stores the AUTS the HSS needs to resynchronise; it is
-    // consumed by exactly one request (TS 33.401 §6.1.1).
-    let resync_auts = mme_ue.resync_auts;
-    let answer = mme_s6a_send_air(&mme_ue, resync_auts.as_ref()).await;
-    on_authentication_information_answer(ctx, mme_ue_id, number, answer);
+    Some(mme_ue)
 }
 
 /// The UE that waits for the answer to its S6a request `number`. An answer to an older one is for
 /// another IMSI or another challenge.
-fn ue_that_asked(ctx: &crate::context::MmeContext, mme_ue_id: u64, number: u64) -> Option<MmeUe> {
+pub(crate) fn ue_that_asked(
+    ctx: &crate::context::MmeContext,
+    mme_ue_id: u64,
+    number: u64,
+) -> Option<MmeUe> {
     let ue = ctx.mme_ue_find_by_id(mme_ue_id);
     ue.filter(|ue| ue.s6a_request == number)
 }
@@ -1363,38 +1322,32 @@ pub(crate) fn on_authentication_information_answer(
     }
 }
 
-/// ULR/ULA for one UE: register this MME as the serving node and take the
-/// subscription data the Attach Accept is built from.
-async fn run_update_location(
-    ctx: &'static crate::context::MmeContext,
+/// The UE to send the Update Location Request `number` for, if it still needs one.
+pub(crate) fn update_location_due(
+    ctx: &crate::context::MmeContext,
     mme_ue_id: u64,
     number: u64,
-    initial_attach: bool,
-) {
+) -> Option<MmeUe> {
     let Some(mme_ue) = ue_that_asked(ctx, mme_ue_id, number) else {
         log::debug!("S6a ULR skipped: UE {mme_ue_id} is gone, or has another one");
-        return;
+        return None;
     };
     if mme_ue.imsi_bcd.is_empty() {
         log::warn!("S6a ULR skipped: UE {mme_ue_id} has no IMSI");
-        return;
+        return None;
     }
     if mme_ue.num_of_session != 0 {
         // A retransmitted SECURITY MODE COMPLETE queues a second ULR for a
         // context that already holds its subscription, same as the AIR path.
         log::debug!("S6a ULR skipped: UE {mme_ue_id} already holds subscription data");
-        return;
+        return None;
     }
-
-    let answer = mme_s6a_send_ulr(&mme_ue, initial_attach).await;
-    on_update_location_answer(ctx, mme_ue_id, number, answer);
+    Some(mme_ue)
 }
 
 /// Continue the attach from a ULA (or a failed ULR): store the subscription,
 /// materialise its sessions, and activate the UE's PDN connection — the S11
 /// Create Session Request goes out from here (TS 23.401 §5.3.2.1 steps 11-12).
-/// Split from [`run_update_location`] so the continuation is testable without a
-/// Diameter peer.
 pub(crate) fn on_update_location_answer(
     ctx: &crate::context::MmeContext,
     mme_ue_id: u64,
@@ -1560,28 +1513,6 @@ mod tests {
             format!("{}", DiameterError::HssError(5001)),
             "HSS error: 5001"
         );
-    }
-
-    #[test]
-    fn test_emm_cause_from_diameter_success() {
-        let cause = emm_cause_from_diameter(Some(result_code::DIAMETER_SUCCESS), None);
-        assert_eq!(cause, EmmCause::RequestAccepted);
-    }
-
-    #[test]
-    fn test_emm_cause_from_diameter_user_unknown() {
-        let cause =
-            emm_cause_from_diameter(None, Some(experimental_result::DIAMETER_ERROR_USER_UNKNOWN));
-        assert_eq!(cause, EmmCause::ImsiUnknownInHss);
-    }
-
-    #[test]
-    fn test_emm_cause_from_diameter_roaming_not_allowed() {
-        let cause = emm_cause_from_diameter(
-            None,
-            Some(experimental_result::DIAMETER_ERROR_ROAMING_NOT_ALLOWED),
-        );
-        assert_eq!(cause, EmmCause::RoamingNotAllowedInTa);
     }
 
     #[test]
