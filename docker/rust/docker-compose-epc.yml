@@ -128,6 +128,8 @@ services:
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
+      # The NRF of a 5GC with the same subscribers. Empty: the HSS uses no SBI.
+      HSS_NRF_URI: "${HSS_NRF_URI:-}"
     # S6a binds --diameter-addr, loopback by default (#1308): every container
     # interface inside this private network; no port is published.
     command: ["-c", "/etc/nextgcore/hss.yaml", "--diameter-addr", "0.0.0.0"]

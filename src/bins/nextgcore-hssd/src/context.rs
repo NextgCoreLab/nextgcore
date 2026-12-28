@@ -151,6 +151,8 @@ pub struct HssContext {
     pub diam_conf_path: Option<String>,
     /// Diameter configuration
     pub diam_config: DiamConfig,
+    /// The SBI of the HSS as a consumer (`hss.sbi`)
+    pub sbi: SbiYaml,
     /// SMS over IMS server name
     pub sms_over_ims: Option<String>,
     /// Use MongoDB change stream
@@ -185,6 +187,7 @@ impl HssContext {
     pub fn new() -> Self {
         Self {
             diam_conf_path: None,
+            sbi: SbiYaml::default(),
             diam_config: DiamConfig {
                 cnf_port: 3868,     // DIAMETER_PORT
                 cnf_port_tls: 5868, // DIAMETER_SECURE_PORT
@@ -635,6 +638,45 @@ pub struct HssSectionYaml {
     /// deployment can be diagnosed; this daemon does not parse that format.
     #[serde(rename = "freeDiameter")]
     pub free_diameter: Option<String>,
+    pub sbi: Option<SbiYaml>,
+}
+
+/// `hss.sbi`: the NRF, and whether the HSS needs access tokens under the `dev` profile too.
+/// The form is the one of the 5GC NFs.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct SbiYaml {
+    #[serde(default)]
+    client: SbiClientYaml,
+    #[serde(default)]
+    oauth2: SbiOauth2Yaml,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+struct SbiClientYaml {
+    #[serde(default)]
+    nrf: Vec<SbiNrfYaml>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SbiNrfYaml {
+    uri: String,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+struct SbiOauth2Yaml {
+    #[serde(default)]
+    require: bool,
+}
+
+impl SbiYaml {
+    /// The first NRF, as in the 5GC NFs.
+    pub fn nrf_uri(&self) -> Option<String> {
+        Some(self.client.nrf.first()?.uri.clone())
+    }
+
+    pub fn requires_oauth2(&self) -> bool {
+        self.oauth2.require
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -715,6 +757,10 @@ pub fn hss_context_parse_config(config_path: &str) -> Result<(), String> {
             Err(e) => log::warn!("Could not read freeDiameter config '{path}': {e}"),
         }
         ctx.diam_conf_path = Some(path);
+    }
+
+    if let Some(sbi) = section.sbi {
+        ctx.sbi = sbi;
     }
 
     if let Some(diam) = section.diameter {

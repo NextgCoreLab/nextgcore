@@ -11,7 +11,7 @@ use clap::Parser;
 use nextgcore_hssd::{
     hss_context_final, hss_context_init, hss_context_parse_config, hss_cx_final, hss_cx_init,
     hss_fd_final, hss_fd_init, hss_s6a_final, hss_s6a_init, hss_swx_final, hss_swx_init,
-    HssSmContext,
+    udm_client, HssSmContext,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -185,6 +185,9 @@ fn main() -> Result<()> {
     }
     log::info!("S6a interface initialized");
 
+    // Off without an NRF.
+    let udm_client;
+
     // Start the S6a Diameter server (accepts MME connections; answers
     // AIR/ULR/PUR and carries HSS-initiated CLR/IDR on the same connections)
     {
@@ -221,6 +224,7 @@ fn main() -> Result<()> {
         log::info!(
             "HSS S6a Diameter identity: {diam_id} realm: {diam_realm} listen: {diam_addr}:{diam_port}"
         );
+        udm_client = start_udm_client(&diam_id)?;
         // Advertise the applications this HSS actually implements (s6a_path.rs,
         // cx_path.rs, swx_path.rs) so a peer can discover them, and so a peer
         // with none in common is refused DIAMETER_NO_COMMON_APPLICATION instead
@@ -351,6 +355,9 @@ fn main() -> Result<()> {
 
     // Graceful shutdown
     log::info!("Shutting down...");
+    if let Some(udm_client) = udm_client {
+        udm_client.stop();
+    }
 
     // Finalize Diameter interfaces
     hss_swx_final();
@@ -376,6 +383,24 @@ fn main() -> Result<()> {
 
     log::info!("NextGCore HSS stopped");
     Ok(())
+}
+
+/// The client of the UDM, with the NRF of the configuration. `None`: there is none.
+fn start_udm_client(diameter_id: &str) -> Result<Option<udm_client::UdmClient>> {
+    let sbi = {
+        let ctx = nextgcore_hssd::hss_self();
+        let ctx = ctx.read().expect("HSS context lock poisoned");
+        ctx.sbi.clone()
+    };
+    let settings =
+        udm_client::Settings::resolve(&sbi, diameter_id, |name| std::env::var(name).ok())
+            .map_err(|e| anyhow::anyhow!("hss.sbi: {e}"))?;
+    let Some(settings) = settings else {
+        log::info!("No NRF configured: the UDM is not told when a UE registers in EPS");
+        return Ok(None);
+    };
+    let client = udm_client::start(settings).map_err(|e| anyhow::anyhow!("hss.sbi: {e}"))?;
+    Ok(Some(client))
 }
 
 /// How many times startup tries to reach MongoDB before giving up, 2 s apart, so

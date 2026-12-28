@@ -57,6 +57,9 @@ spec:
     metadata:
       labels: *id001
     spec:
+      # The certificate's files are for this group, as in the 5GC's pods (#1617).
+      securityContext:
+        fsGroup: 999
       containers:
       - name: hss
         image: nextgcore-rust/hss:latest
@@ -95,7 +98,17 @@ spec:
         # the new MME's S6a connection right after it was set up.
         - name: EPC_UNTRACKED
           value: mme
+        # Off without the ConfigMap: the NRF (HSS_NRF_URI) of a 5GC with the same subscribers,
+        # and the other SBI settings. See docs-book/src/configuration/hss.md.
+        envFrom:
+        - configMapRef:
+            name: hss-sbi
+            optional: true
         volumeMounts:
+        # Its certificate for that NRF and the UDM: ca.crt, client.crt, client.key.
+        - name: sbi-tls
+          mountPath: /etc/nextgcore/tls
+          readOnly: true
         - name: templates
           mountPath: /epc/templates
           readOnly: true
@@ -119,6 +132,11 @@ spec:
           limits:
             memory: 512Mi
       volumes:
+      - name: sbi-tls
+        secret:
+          secretName: hss-sbi-tls
+          optional: true
+          defaultMode: 0440
       - name: templates
         configMap:
           name: epc-configs

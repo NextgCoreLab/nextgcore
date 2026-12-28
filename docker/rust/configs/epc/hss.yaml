@@ -26,3 +26,11 @@ hss:
   #   realm: epc.mnc001.mcc001.3gppnetwork.org
   #   addr: 172.24.0.8
   #   port: 3868
+  # The NRF of a 5GC that shares its subscribers with this EPC. The HSS registers there and
+  # tells the UDM when a UE registers in EPS, so that the AMF forgets the UE (TS 23.502
+  # 4.11.1.3.2 step 15). Without it the UDM is not told. HSS_NRF_URI overrides it. The
+  # certificate and the token settings: docs-book/src/configuration/hss.md.
+  # sbi:
+  #   client:
+  #     nrf:
+  #       - uri: https://nrf.example.org:7777

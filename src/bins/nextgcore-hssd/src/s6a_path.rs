@@ -1411,6 +1411,9 @@ pub fn dispatch_s6a_request(request: &DiameterMessage) -> Option<DiameterMessage
             ) {
                 Ok(resp) => {
                     diam_stats().s6a.inc_tx_ula();
+                    if ends_5gs_registration(ulr_flags_val) {
+                        crate::udm_client::registered_in_eps(&imsi_bcd);
+                    }
                     Some(build_ula_answer(request, &resp))
                 }
                 Err(failure) => {
@@ -1464,6 +1467,15 @@ pub fn dispatch_s6a_request(request: &DiameterMessage) -> Option<DiameterMessage
             ))
         }
     }
+}
+
+/// Whether an Update Location Request with these ULR-Flags ends the UE's registration at its
+/// AMF (TS 29.272 §7.3.7): it is of an MME, over S6a, that does not say that the UE stays
+/// registered in 5GS.
+fn ends_5gs_registration(ulr_flags: u32) -> bool {
+    const DUAL_REGISTRATION_5G_IND: u32 = 1 << 8;
+    ulr_flags & (s6a::ulr_flags::S6A_S6D_INDICATOR | DUAL_REGISTRATION_5G_IND)
+        == s6a::ulr_flags::S6A_S6D_INDICATOR
 }
 
 /// Async wrapper for [`dispatch_s6a_request`]: runs the blocking MongoDB work
@@ -2320,6 +2332,23 @@ mod tests {
     /// `std::sync::Mutex` rather than tokio's, so the same lock serves the sync and
     /// `#[tokio::test]` tests alike. No guard is held across an `await`.
     static PEER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// #3787: the AMF loses the UE only by a request of an MME without the
+    /// Dual-Registration-5G-Indicator.
+    #[test]
+    fn the_ulr_flags_say_whether_the_ue_leaves_5gs_3787() {
+        for (flags, ends) in [
+            (0x02, true),
+            (0x23, true),
+            (0x223, true),
+            (0x102, false),
+            (0x123, false),
+            (0x00, false),
+            (0x21, false),
+        ] {
+            assert_eq!(ends_5gs_registration(flags), ends, "{flags:#x}");
+        }
+    }
 
     #[test]
     fn test_cancellation_type_from_u32() {
