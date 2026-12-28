@@ -2156,11 +2156,16 @@ async fn handle_completed_inner(
                 });
             }
             // #3542: a session in 5GS has its tunnel to the UPF in the binding.
+            // One lock at a time.
+            let mut is_in_binding = false;
             if let (Some(ends), Ok(mut bindings)) = (sess.router, ctx.policy_bindings.write()) {
                 if let Some(b) = bindings.get_mut(sm_context_ref) {
                     b.router = Some(ends);
-                    ctx.sess_modify(sess.id, |s| s.router = None);
+                    is_in_binding = true;
                 }
+            }
+            if is_in_binding {
+                ctx.sess_modify(sess.id, |s| s.router = None);
             }
             ctx.persist();
         }

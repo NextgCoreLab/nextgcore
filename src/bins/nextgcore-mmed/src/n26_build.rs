@@ -1230,9 +1230,6 @@ pub fn apply_mm_context(mme_ue: &mut MmeUe, ctx: &Gtp2MmContextIe) {
 
 #[cfg(test)]
 mod tests {
-    /// #476, strict peer: the Forward Relocation Response this MME builds is read by amfd's
-    /// REAL parser with the F-Container's Container Type octet stripped — so the source gNB gets
-    /// the target eNB's container byte for byte, without a spurious leading `0x03`.
     /// Table 7.3.1-2: each address that the UE has, IPv4 at instance 0 and IPv6 at instance 1.
     #[test]
     fn a_pdn_connection_names_both_addresses_of_the_ue_3542() {
@@ -1260,6 +1257,9 @@ mod tests {
         }
     }
 
+    /// #476, strict peer: the Forward Relocation Response this MME builds is read by amfd's
+    /// REAL parser with the F-Container's Container Type octet stripped — so the source gNB gets
+    /// the target eNB's container byte for byte, without a spurious leading `0x03`.
     #[test]
     fn amfd_reads_the_target_to_source_container_without_its_type_octet() {
         let response =
