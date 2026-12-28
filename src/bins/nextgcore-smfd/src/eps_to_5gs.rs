@@ -1121,6 +1121,10 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         }
     }
     if sess.moved_to_eps {
+        // #3707: an AMF has it again.
+        if let Ok(ctx) = smf_self().read() {
+            ctx.sess_modify(sess.id, crate::eps_takeover::is_in_5gs);
+        }
         return back::prepare(sm_context_ref, sess, body, forwarding).await;
     }
 

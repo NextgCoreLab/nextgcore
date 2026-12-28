@@ -76,7 +76,10 @@ pub(crate) async fn after_move(sm_context_ref: &str) -> Option<u64> {
 fn is_moving(sess: &SmfSess, limit: Duration) -> bool {
     match sess.in_eps() {
         true => sess.handover.eps_to_5gs,
-        false => sess.asked_for_eps_at.is_some_and(|t| t.elapsed() < limit),
+        false => {
+            sess.asked_for_eps_at.is_some_and(|t| t.elapsed() < limit)
+                || sess.takeover.is_moving(limit)
+        }
     }
 }
 
