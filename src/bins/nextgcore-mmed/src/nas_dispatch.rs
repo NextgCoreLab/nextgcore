@@ -2342,7 +2342,8 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                         bearer.ebi
                     );
                     // #641, TS 23.401 §5.4.1 step 7.
-                    crate::bearer_activation::on_accept(ctx, mme_ue.id, bearer.ebi);
+                    let options = esm_handler::answer_options(body, false);
+                    crate::bearer_activation::on_accept(ctx, mme_ue.id, bearer.ebi, options);
                 }
                 Err(e) => log::warn!(
                     "[{}] Activate Dedicated accept rejected: {e}",
@@ -2360,7 +2361,8 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                         mme_ue.imsi_bcd
                     );
                     // #641, TS 24.301 §6.4.2.5.
-                    crate::bearer_activation::on_reject(ctx, mme_ue.id, bearer.ebi);
+                    let options = esm_handler::answer_options(body, true);
+                    crate::bearer_activation::on_reject(ctx, mme_ue.id, bearer.ebi, options);
                 }
                 Err(e) => log::warn!(
                     "[{}] Activate Dedicated reject malformed: {e}",
@@ -2379,7 +2381,8 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                         bearer.ebi
                     );
                     // #641 Update half, TS 24.301 §6.4.3.3.
-                    crate::bearer_activation::on_modify_accept(ctx, mme_ue.id, bearer.ebi);
+                    let options = esm_handler::answer_options(body, false);
+                    crate::bearer_activation::on_modify_accept(ctx, mme_ue.id, bearer.ebi, options);
                 }
                 Err(e) => log::warn!("[{}] Modify accept rejected: {e}", mme_ue.imsi_bcd),
             }
@@ -2394,7 +2397,8 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                         mme_ue.imsi_bcd
                     );
                     // #641 Update half, TS 24.301 §6.4.3.4.
-                    crate::bearer_activation::on_modify_reject(ctx, mme_ue.id, bearer.ebi);
+                    let options = esm_handler::answer_options(body, true);
+                    crate::bearer_activation::on_modify_reject(ctx, mme_ue.id, bearer.ebi, options);
                 }
                 Err(e) => log::warn!("[{}] Modify reject malformed: {e}", mme_ue.imsi_bcd),
             }
@@ -2412,7 +2416,8 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                     // #734, TS 23.401 §5.4.4.1 step 7: a PDN GW initiated
                     // deactivation completes; the Serving GW is answered when
                     // its last bearer is done.
-                    crate::bearer_deactivation::on_accept(ctx, mme_ue.id, bearer.ebi);
+                    let options = esm_handler::answer_options(body, false);
+                    crate::bearer_deactivation::on_accept(ctx, mme_ue.id, bearer.ebi, options);
                 }
                 Err(e) => log::warn!("[{}] Deactivate accept rejected: {e}", mme_ue.imsi_bcd),
             }
