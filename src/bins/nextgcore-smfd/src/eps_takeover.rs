@@ -403,6 +403,7 @@ fn set_bearers(sess: &SmfSess, binding: &PolicyBinding, ebi: u8, user: (u32, Ipv
         ctx.bearer_modify(id, |b| match Some(id) == default {
             true => {
                 b.ebi = ebi;
+                b.is_ebi_revoked = false;
                 b.sgw_s5u_teid = user.0;
                 b.sgw_s5u_ip.ipv4 = Some(user.1);
             }

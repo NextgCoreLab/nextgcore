@@ -73,6 +73,11 @@ pub(crate) async fn after_move(sm_context_ref: &str) -> Option<u64> {
     Some(id)
 }
 
+/// Whether the session is between the systems.
+pub(crate) fn is_moving_now(sess: &SmfSess) -> bool {
+    is_moving(sess, move_limit())
+}
+
 fn is_moving(sess: &SmfSess, limit: Duration) -> bool {
     match sess.in_eps() {
         true => sess.handover.eps_to_5gs,
