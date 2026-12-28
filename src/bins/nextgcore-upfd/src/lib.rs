@@ -67,6 +67,7 @@ pub mod pfcp_path;
 pub mod pfcp_sm;
 pub mod programmable_plane;
 pub mod qos_flow_mon;
+mod redirect;
 pub mod rule_match;
 pub mod session_metrics;
 pub mod timer;

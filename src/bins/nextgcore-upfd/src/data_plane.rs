@@ -26,6 +26,7 @@ use crate::gtp_path::{
     GtpuHeaderDesc,
 };
 use crate::mac_reports::{MacChanges, MacReports};
+use crate::redirect::Reply;
 
 // ============================================================================
 // Constants
@@ -1023,6 +1024,8 @@ pub struct DataPlaneFar {
     /// The requests for an IP address that match it and that the UPF answers, where it can:
     /// the flags of the Proxying IE (#3554, TS 29.244 §5.13.3, §8.2.97).
     pub proxying: u8,
+    /// The URL that HTTP requests are redirected to (#3626, TS 29.244 §5.4.7).
+    pub redirect: Option<Arc<str>>,
 }
 
 /// Buffering Action Rule (TS 29.244 7.5.2.6) — controls DL buffering
@@ -1057,6 +1060,9 @@ pub enum FarDecision {
         ohc_teid: Option<u32>,
         ohc_addr: Option<IpAddr>,
     },
+    /// FORW with a URL: an uplink packet is answered (#3626, TS 29.244 §5.4.7), a downlink one
+    /// is discarded.
+    Redirect(Arc<str>),
     /// DROP — discard the packet
     Drop,
     /// BUFF — buffer the packet; `nocp` requests a Downlink Data Report
@@ -2874,6 +2880,8 @@ pub struct DataPlaneSession {
     pub pdr_source_types: RwLock<HashMap<u16, u8>>,
     /// #2668: how many packets may still go to the SMF.
     cp_limit: crate::cp_tunnel::Limit,
+    /// The answers to a UE that is redirected (#3626).
+    redirect_limit: crate::cp_tunnel::Limit,
     /// #3509: the switch of the network instance, for an Ethernet PDU session.
     pub(crate) ethernet: Option<Arc<Switch>>,
     /// #2744: this session's keys in [`SessionManager::index_remote_tunnels`]'s index.
@@ -3041,6 +3049,7 @@ impl DataPlaneSession {
             pdr_teids: Default::default(),
             pdr_source_types: RwLock::new(HashMap::new()),
             cp_limit: Default::default(),
+            redirect_limit: Default::default(),
             ethernet: None,
             remote_tunnels: Default::default(),
             framed_routes: Default::default(),
@@ -4017,7 +4026,7 @@ impl DataPlaneSession {
         };
         let fars = self.fars.read().unwrap();
         let to_access = |(id, f): (&u32, &DataPlaneFar)| {
-            (f.destination_interface == SRC_INTF_ACCESS).then_some(*id)
+            (f.destination_interface == SRC_INTF_ACCESS && f.redirect.is_none()).then_some(*id)
         };
         let to_access: HashSet<u32> = fars.iter().filter_map(to_access).collect();
         drop(fars);
@@ -4144,6 +4153,7 @@ impl DataPlaneSession {
         if f.apply_action & FAR_ACTION_DROP != 0
             || f.apply_action & FAR_ACTION_FORW == 0
             || f.destination_interface != toward
+            || f.redirect.is_some()
         {
             return None;
         }
@@ -4211,6 +4221,9 @@ impl DataPlaneSession {
                 return FarDecision::Drop;
             }
             if far.apply_action & FAR_ACTION_FORW != 0 {
+                if let Some(url) = &far.redirect {
+                    return FarDecision::Redirect(url.clone());
+                }
                 return FarDecision::Forward {
                     ohc_teid: far.ohc_teid,
                     ohc_addr: far.ohc_addr,
@@ -4236,7 +4249,7 @@ impl DataPlaneSession {
         let (teid, addr) = match far_id.map(|id| (id, self.apply_far(id))) {
             None => (None, None),
             Some((_, FarDecision::Forward { ohc_teid, ohc_addr })) => (ohc_teid, ohc_addr),
-            Some((_, FarDecision::Drop)) => return DlRoute::Drop,
+            Some((_, FarDecision::Drop | FarDecision::Redirect(_))) => return DlRoute::Drop,
             Some((far_id, FarDecision::Buffer { nocp, bar_id })) => {
                 return DlRoute::Buffer {
                     far_id,
@@ -4512,7 +4525,8 @@ impl DataPlaneSession {
         match self.apply_far(far_id) {
             FarDecision::Drop => Some(0),
             FarDecision::Buffer { .. } => Some(1),
-            FarDecision::Forward { .. } => [onward, SRC_INTF_CP].contains(&to).then_some(2),
+            FarDecision::Forward { .. } => [onward, SRC_INTF_CP].contains(&to).then_some(3),
+            FarDecision::Redirect(_) => Some(2),
         }
     }
 
@@ -4528,8 +4542,9 @@ impl DataPlaneSession {
 
     /// The URRs whose FAR for Quota Action the session does not hold, with its ID.
     pub(crate) fn missing_quota_fars(&self) -> Vec<(u32, u32)> {
-        let fars = self.fars.read().unwrap();
+        // Lock order `urrs` -> `fars`, as in `apply_quota_action`.
         let urrs = self.urrs.read().unwrap();
+        let fars = self.fars.read().unwrap();
         let named = urrs
             .values()
             .filter_map(|u| Some((u.urr_id, u.quota_far_id()?)));
@@ -4834,6 +4849,8 @@ pub enum DropReason {
     UlLinkLocal,
     /// More packets of one session for the SMF than `cp_tunnel::PER_SECOND` (#2668).
     CpLimit,
+    /// More answers to one session that is redirected than `redirect::PER_SECOND` (#3626).
+    RedirectLimit,
     /// An extension header of a type that this UPF does not know and must (#2764).
     ExtensionHeader,
     /// A frame that is cut off, comes from no single MAC address, or is for one that no bridge
@@ -4855,7 +4872,7 @@ pub enum DropReason {
 
 impl DropReason {
     /// Number of reasons (the length of [`DropReason::ALL`]).
-    pub const COUNT: usize = 30;
+    pub const COUNT: usize = 31;
     /// Those from here on are for Ethernet PDU sessions alone.
     const FIRST_ETHERNET: usize = DropReason::EthMalformed as usize;
 
@@ -4884,6 +4901,7 @@ impl DropReason {
         DropReason::QueueFull,
         DropReason::UlLinkLocal,
         DropReason::CpLimit,
+        DropReason::RedirectLimit,
         DropReason::ExtensionHeader,
         DropReason::EthMalformed,
         DropReason::EthSourceTaken,
@@ -4919,6 +4937,7 @@ impl DropReason {
             DropReason::QueueFull => "queue_full",
             DropReason::UlLinkLocal => "ul_link_local",
             DropReason::CpLimit => "cp_limit",
+            DropReason::RedirectLimit => "redirect_limit",
             DropReason::ExtensionHeader => "extension_header",
             DropReason::EthMalformed => "eth_malformed",
             DropReason::EthSourceTaken => "eth_source_taken",
@@ -5856,10 +5875,13 @@ impl DataPlane {
         // anti-spoofing check below does not apply to them and they never reach the TUN.
         // #2759: its QERs, URRs and FAR apply as to any other downlink; they were
         // passed over.
-        let destination = matched
-            .as_ref()
-            .and_then(|m| m.far_id)
-            .and_then(|id| Some(session.fars.read().unwrap().get(&id)?.destination_interface));
+        let destination = matched.as_ref().and_then(|m| m.far_id).and_then(|id| {
+            let fars = session.fars.read().unwrap();
+            // #3626: "to forward the HTTP response message" (TS 29.244 §5.4.7), no relay.
+            fars.get(&id)
+                .filter(|far| far.redirect.is_none())
+                .map(|far| far.destination_interface)
+        });
         let relay = !to_ue && destination == Some(SRC_INTF_ACCESS);
         // #2668: toward the SMF, on the tunnel of the FAR.
         let to_cp = destination == Some(SRC_INTF_CP);
@@ -5950,7 +5972,12 @@ impl DataPlane {
             if let Some(fid) = far_id {
                 match session.apply_far(fid) {
                     FarDecision::Forward { .. } => {}
-                    FarDecision::Drop => {
+                    FarDecision::Redirect(url) if !downlink => {
+                        self.redirect(&session, &m, &url, ip_payload, frame.as_ref())
+                            .await;
+                        return;
+                    }
+                    FarDecision::Drop | FarDecision::Redirect(_) => {
                         self.stats.record_drop(DropReason::FarDrop, || {
                             format!(
                                 "UL TEID 0x{:x} FAR {fid}: {}",
@@ -6522,6 +6549,57 @@ impl DataPlane {
         }
     }
 
+    /// #3626: answer the uplink packet `bytes`, a frame in an Ethernet PDU session, when it is
+    /// HTTP, so that the UE goes to `url`, and discard it (TS 29.244 §5.4.7). It is forwarded
+    /// nowhere, so no URR counts it. The answer goes back in the QoS flow of the packet.
+    async fn redirect(
+        &self,
+        session: &DataPlaneSession,
+        m: &TunnelMatch,
+        url: &str,
+        bytes: &[u8],
+        frame: Option<&(&Arc<Switch>, Frame<'_>)>,
+    ) {
+        let packet = frame.map_or(bytes, |(_, frame)| frame.payload);
+        let drop = |reason| {
+            self.stats.record_drop(reason, || {
+                format!(
+                    "UL SEID 0x{:x} FAR {:?} redirects: {}",
+                    session.upf_seid,
+                    m.far_id,
+                    session.describe(bytes)
+                )
+            })
+        };
+        let mut answer = match crate::redirect::reply(packet, url) {
+            Reply::Answer(answer) => answer,
+            Reply::Taken => return,
+            Reply::Other => return drop(DropReason::FarDrop),
+        };
+        if let Some((_, frame)) = frame {
+            let kind = &bytes[12..bytes.len() - packet.len()];
+            answer = [&frame.source, &frame.destination, kind, &answer].concat();
+        }
+        let now = std::time::Instant::now();
+        let (burst, per_second) = (crate::redirect::BURST, crate::redirect::PER_SECOND);
+        if !session.redirect_limit.allows_of(burst, per_second, now) {
+            return drop(DropReason::RedirectLimit);
+        }
+        let own = m.far_id.and_then(|id| session.far_tunnel(id));
+        let to = own.unwrap_or_else(|| session.dl_tunnel());
+        if to.1.ip().is_unspecified() {
+            return drop(DropReason::NoDlEndpoint);
+        }
+        let Some(gtpu) = &self.gtpu_socket else {
+            return drop(DropReason::NoGtpuSocket);
+        };
+        let m = TunnelMatch {
+            urr_ids: Vec::new(),
+            ..m.clone()
+        };
+        self.send_downlink(session, &answer, gtpu, to, &m).await;
+    }
+
     /// The FAR for Quota Action that buffers the G-PDU `gpdu` of the UE, as the rules are now.
     fn buffers_uplink(&self, session: &DataPlaneSession, gpdu: &[u8]) -> Option<u32> {
         let header = parse_gtpu_header(gpdu).ok()?;
@@ -7037,6 +7115,7 @@ impl DataPlane {
                 bar_id: None,
                 dscp: None,
                 proxying: 0,
+                redirect: None,
             },
         );
         fars.insert(
@@ -7050,6 +7129,7 @@ impl DataPlane {
                 bar_id: None,
                 dscp: None,
                 proxying: 0,
+                redirect: None,
             },
         );
 
@@ -9622,6 +9702,7 @@ mod tests {
                 bar_id: None,
                 dscp: None,
                 proxying: 0,
+                redirect: None,
             },
         );
         drop(fars);
@@ -9643,6 +9724,7 @@ mod tests {
                 bar_id: None,
                 dscp: None,
                 proxying: 0,
+                redirect: None,
             },
         );
         drop(fars);
@@ -9676,6 +9758,7 @@ mod tests {
                 bar_id: Some(1),
                 dscp: None,
                 proxying: 0,
+                redirect: None,
             },
         );
         assert_eq!(
@@ -9724,6 +9807,7 @@ mod tests {
                 bar_id: None,
                 dscp: None,
                 proxying: 0,
+                redirect: None,
             },
         );
 
@@ -10078,6 +10162,7 @@ mod tests {
                 bar_id: Some(1),
                 dscp: None,
                 proxying: 0,
+                redirect: None,
             },
         );
         session.bars.write().unwrap().insert(
@@ -10305,6 +10390,7 @@ mod tests {
                 bar_id: None,
                 dscp: None,
                 proxying: 0,
+                redirect: None,
             },
         );
         let mut qer = DataPlaneQer::new(0x55);
@@ -11986,6 +12072,7 @@ mod tests {
                 bar_id: None,
                 dscp: None,
                 proxying: 0,
+                redirect: None,
             };
             session.fars.write().unwrap().insert(far_id, far);
             dp.sessions.index_remote_tunnels(&session);
@@ -12163,6 +12250,7 @@ mod tests {
                     bar_id: None,
                     dscp: None,
                     proxying: 0,
+                    redirect: None,
                 },
             );
         }
@@ -14806,6 +14894,7 @@ mod tests {
                     bar_id: None,
                     dscp: None,
                     proxying: 0,
+                    redirect: None,
                 },
             );
         }
@@ -15407,6 +15496,204 @@ mod tests {
         let now = std::time::Instant::now();
         rig.dp.expire_buffered_dl(now + 2 * max_age);
         assert_eq!(rig.dp.stats.drops(DropReason::BufferExpired), 2);
+    }
+
+    const HTTP_ACK: u8 = 0x10;
+    const HTTP_GET: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
+
+    impl DropRig {
+        /// FAR 20, which redirects to the portal, as an SMF gives it.
+        fn add_redirect(&self, action: u16) {
+            self.add_far(20, action, SRC_INTF_ACCESS, None);
+            let session = self.session();
+            let mut fars = session.fars.write().unwrap();
+            let url = crate::redirect::tests::PORTAL;
+            fars.get_mut(&20).unwrap().redirect = Some(url.into());
+        }
+        /// A G-PDU of the UE with a TCP segment from `source`.
+        fn tcp_from(&self, source: [u8; 4], port: u16, data: &[u8]) -> Vec<u8> {
+            let ends = (&source[..], &OTHER[..]);
+            let inner = crate::redirect::tests::segment(ends, port, HTTP_ACK, (7, 9), data);
+            encapsulate_dl_gpdu(&inner, RIG_UL_TEID, None)
+        }
+        fn get(&self) -> Vec<u8> {
+            self.tcp_from(self.ue_ip.octets(), 80, HTTP_GET)
+        }
+        /// The next G-PDU at the gNB: its TEID, its QFI and what is in it.
+        async fn at_gnb(&self) -> (u32, Option<u8>, Vec<u8>) {
+            let mut buf = [0u8; 2048];
+            let wait = std::time::Duration::from_secs(5);
+            let received = tokio::time::timeout(wait, self.gnb.recv(&mut buf)).await;
+            let gpdu = &buf[..received.expect("a G-PDU").unwrap()];
+            let header = parse_gtpu_header(gpdu).unwrap();
+            let qfi = extract_qfi_from_gtp_header(gpdu);
+            (header.teid, qfi, gpdu[header.header_len..].to_vec())
+        }
+    }
+
+    /// **#3626** (TS 29.244 §5.4.7, §5.2.2.2.1). Without a quota the HTTP requests of the UE are
+    /// answered with the URL, in the QoS flow that they came in, and nothing else passes. None
+    /// of it is usage. A new quota ends it.
+    #[tokio::test]
+    async fn without_a_quota_a_request_is_redirected_3626() {
+        let rig = drop_rig().await;
+        let mut reports = rig.reports();
+        let urrs = rig.urrs(&[(1, Some(0)), (2, None)]);
+        rig.add_redirect(FAR_ACTION_FORW);
+        urrs[0].set_quota_action(
+            Some(20),
+            Some(exempted("permit out 17 from 8.8.8.8 53 to any")),
+        );
+        let session = rig.session();
+        let mut qer = DataPlaneQer::new(9);
+        qer.set_qfi(5);
+        session.qers.write().unwrap().insert(9, qer);
+        for pdr in session.pdrs.write().unwrap().iter_mut() {
+            let uplink = pdr.source_interface == SRC_INTF_ACCESS;
+            pdr.qer_ids = if uplink { [9].into() } else { [].into() };
+        }
+
+        rig.ul(&rig.get()).await;
+        let (teid, qfi, answer) = rig.at_gnb().await;
+        assert_eq!((teid, qfi), (RIG_DL_TEID, Some(5)));
+        assert_eq!(answer[12..20], [OTHER, rig.ue_ip.octets()].concat());
+        let (_, seq, ack, text) = crate::redirect::tests::read(&answer);
+        assert_eq!((seq, ack), (9, 7 + HTTP_GET.len() as u32));
+        assert!(text.contains("\r\nLocation: http://portal.example/top-up?id=1\r\n"));
+        assert_eq!(exhausted(&mut reports), [1]);
+        assert_eq!(rig.forwarded(), (0, 1), "the answer alone");
+        // A bare acknowledgement is of the same connection, and no lost packet.
+        let ue = rig.ue_ip.octets();
+        rig.ul(&rig.tcp_from(ue, 80, b"")).await;
+        assert_eq!(rig.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
+
+        rig.ul(&rig.tcp_from(ue, 443, b"\x16")).await;
+        rig.ul(&rig.gpdu_to(OTHER)).await;
+        rig.dl(&rig.packet_from(OTHER)).await;
+        rig.assert_only(DropReason::FarDrop, 3);
+        assert_eq!(rig.forwarded(), (0, 1));
+        assert_eq!(urrs[1].usage().total_bytes(), 0);
+        rig.ul(&rig.gpdu_to(EXEMPTED)).await;
+        assert_eq!(rig.forwarded(), (1, 1));
+
+        urrs[0].update_quotas(Some(10_000), None, None, None);
+        rig.ul(&rig.get()).await;
+        assert_eq!(rig.forwarded(), (2, 1));
+    }
+
+    /// **#3626** (TS 29.244 §5.4.7). A PDR's own FAR can redirect. Its Destination Interface is
+    /// Access, and still its packets are those of the UE: their source is checked, and the PDR is
+    /// no relay. The answer takes the tunnel of the FAR, if it has one.
+    #[tokio::test]
+    async fn a_pdr_that_redirects_is_no_relay_3626() {
+        let rig = drop_rig().await;
+        rig.add_redirect(FAR_ACTION_FORW);
+        let session = rig.session();
+        for pdr in session.pdrs.write().unwrap().iter_mut() {
+            pdr.far_id = Some(20);
+        }
+        rig.ul(&rig.tcp_from([10, 45, 13, 46], 80, HTTP_GET)).await;
+        rig.assert_only(DropReason::Spoofed, 1);
+        assert_eq!(rig.forwarded(), (0, 0));
+        rig.ul(&rig.get()).await;
+        assert_eq!(rig.at_gnb().await.0, RIG_DL_TEID);
+        // Nothing comes in for the UE by it.
+        rig.dl(&rig.packet_from(OTHER)).await;
+        assert_eq!(rig.dp.stats.drops(DropReason::FarDrop), 1);
+
+        let edit = |edit: &dyn Fn(&mut DataPlaneFar)| {
+            edit(session.fars.write().unwrap().get_mut(&20).unwrap());
+        };
+        edit(&|far| (far.ohc_teid, far.ohc_addr) = (Some(0x77), Some(rig.gnb_addr.ip())));
+        assert_eq!(session.gtpu_forward(20, true), None);
+        assert!(session.end_marker_tunnels(RIG_UL_TEID).is_empty());
+        edit(&|far| far.ohc_addr = None);
+        rig.ul(&rig.get()).await;
+        assert_eq!(rig.at_gnb().await.0, 0x77);
+
+        // The other actions come first.
+        edit(&|far| far.apply_action = FAR_ACTION_DROP | FAR_ACTION_FORW);
+        assert_eq!(session.apply_far(20), FarDecision::Drop);
+        edit(&|far| far.apply_action = FAR_ACTION_BUFF);
+        assert!(matches!(session.apply_far(20), FarDecision::Buffer { .. }));
+
+        // No answer without a way to the UE.
+        edit(&|far| (far.apply_action, far.ohc_teid) = (FAR_ACTION_FORW, None));
+        session.set_dl_tunnel(RIG_DL_TEID, NO_DL_ENDPOINT);
+        rig.ul(&rig.get()).await;
+        assert_eq!(rig.dp.stats.drops(DropReason::NoDlEndpoint), 1);
+        assert_eq!(rig.forwarded(), (0, 2));
+
+        // What comes from another UPF is for the UE, and gets no answer.
+        session.set_dl_tunnel(RIG_DL_TEID, rig.gnb_addr);
+        let downlink = |p: &DataPlanePdr| p.source_interface == SRC_INTF_CORE;
+        let pdr = session
+            .pdrs
+            .read()
+            .unwrap()
+            .iter()
+            .find(|p| downlink(p))
+            .unwrap()
+            .pdr_id;
+        Arc::make_mut(&mut session.pdr_teids.write().unwrap()).insert(pdr, 0x99);
+        rig.dp.sessions.bind_ul_teid(0x99, RIG_SEID);
+        let mut gpdu = rig.get();
+        gpdu[4..8].copy_from_slice(&0x99u32.to_be_bytes());
+        rig.ul(&gpdu).await;
+        assert_eq!(rig.dp.stats.drops(DropReason::FarDrop), 2);
+        assert_eq!(rig.forwarded(), (0, 2));
+    }
+
+    /// **#3626**. A session gets so many answers, and what needs none does not count.
+    #[tokio::test]
+    async fn the_answers_to_a_session_are_limited_3626() {
+        let rig = drop_rig().await;
+        let urrs = rig.urrs(&[(1, Some(0))]);
+        rig.add_redirect(FAR_ACTION_FORW);
+        urrs[0].set_quota_action(Some(20), None);
+        let ue = rig.ue_ip.octets();
+        for _ in 0..200 {
+            rig.ul(&rig.tcp_from(ue, 80, b"")).await;
+        }
+        let get = rig.get();
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            rig.ul(&get).await;
+        }
+        let most = 60 + 20 * (start.elapsed().as_secs() + 1);
+        let sent = rig.forwarded().1;
+        assert!((60..=most).contains(&sent), "{sent} of at most {most}");
+        rig.assert_only(DropReason::RedirectLimit, 200 - sent);
+    }
+
+    /// **#3626**. Of several FARs for Quota Action, one that redirects lets more through than one
+    /// that buffers, and less than one that forwards.
+    #[tokio::test]
+    async fn the_strictest_far_applies_also_with_a_redirection_3626() {
+        let rig = drop_rig().await;
+        let urrs = rig.urrs(&[(1, Some(0)), (2, Some(0))]);
+        rig.add_redirect(FAR_ACTION_FORW);
+        rig.add_far(21, FAR_ACTION_BUFF, SRC_INTF_CORE, None);
+        rig.add_far(22, FAR_ACTION_FORW, SRC_INTF_CORE, None);
+        rig.add_far(23, FAR_ACTION_FORW, SRC_INTF_ACCESS, None);
+        let session = rig.session();
+        let gpdu = rig.get();
+        let inner = &gpdu[parse_gtpu_header(&gpdu).unwrap().header_len..];
+        for (is_uplink, other, chosen) in [
+            (true, 21, 21),
+            (true, 22, 20),
+            (false, 21, 21),
+            (false, 23, 20),
+        ] {
+            for (first, second) in [(20, other), (other, 20)] {
+                urrs[0].set_quota_action(Some(first), None);
+                urrs[1].set_quota_action(Some(second), None);
+                let mut m = rig.match_of(&rig.packet_from(OTHER));
+                m.by_quota = false;
+                session.apply_quota_action(&mut m, is_uplink, inner);
+                assert_eq!((m.far_id, m.by_quota), (Some(chosen), true), "{other}");
+            }
+        }
     }
 
     #[test]
