@@ -817,6 +817,8 @@ pub struct SmfBearer {
     /// 0). So the rule ids cannot be derived from the EBI as #583's are; they are derived
     /// from this index instead, which is unique among the session's bearers.
     pub eps_rule_index: u8,
+    /// It is the bearer of a QoS flow of a session from 5GS ([`crate::eps_flows`]).
+    pub is_of_qos_flow: bool,
 }
 
 impl SmfBearer {
@@ -849,6 +851,7 @@ impl SmfBearer {
             pf_to_delete: Vec::new(),
             sess_id,
             eps_rule_index: 0,
+            is_of_qos_flow: false,
         }
     }
 
@@ -5088,6 +5091,7 @@ pub(crate) struct AmbientRestore<'held> {
     up_hold: Option<std::time::Duration>,
     no_pcf_listed: crate::pcf_selection::NoPcfListed,
     gbr_default_flows: Vec<crate::default_flow::GbrDefaultFlow>,
+    eps_bearers_per_session: u8,
     _held: &'held TestLockGuard,
 }
 
@@ -5110,6 +5114,7 @@ impl<'held> AmbientRestore<'held> {
             up_hold: crate::up_path::hold_for_test(),
             no_pcf_listed: crate::pcf_selection::no_pcf_listed(),
             gbr_default_flows: crate::default_flow::configured(),
+            eps_bearers_per_session: crate::eps_flows::per_session(),
             _held: held,
         }
     }
@@ -5126,6 +5131,7 @@ impl Drop for AmbientRestore<'_> {
         }
         crate::pcf_selection::set_no_pcf_listed(self.no_pcf_listed);
         crate::default_flow::configure(std::mem::take(&mut self.gbr_default_flows));
+        crate::eps_flows::configure(self.eps_bearers_per_session);
         crate::charging::configure(Default::default());
         crate::udm::set_for_test(self.udm);
         crate::easdf::set_for_test(self.easdf.take());

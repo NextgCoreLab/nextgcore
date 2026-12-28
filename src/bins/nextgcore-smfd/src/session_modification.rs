@@ -373,6 +373,9 @@ impl AnsweredModification {
             let later = qos_flow::InCommand::of(later);
             settled.rules.retain(|id, _| !later.rules.contains_key(id));
             settled.flows.retain(|id, _| !later.flows.contains_key(id));
+            settled
+                .mapped
+                .retain(|id, _| !later.mapped.contains_key(id));
         }
         settled
     }
@@ -403,6 +406,7 @@ pub(crate) fn confirmed_by_ue(sm_context_ref: &str, answered: &AnsweredModificat
         u.ue_default_flow &= !has_default_flow;
         (u.ue_rules).retain(|id| settled.rules.get(id) != now.rules.get(id));
         (u.ue_flows).retain(|id| settled.flows.get(id) != now.flows.get(id));
+        (u.ue_ebis).retain(|id| settled.mapped.get(id) != now.mapped.get(id));
     });
 }
 

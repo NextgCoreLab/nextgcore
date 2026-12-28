@@ -2355,6 +2355,14 @@ async fn modify_bearer(
         sess.upf_n4_seid = seid;
     }
 
+    // #3801: the bearers that the session's QoS flows get by the move to EPS.
+    let asked: Vec<u8> = req.bearer_contexts.iter().map(|b| b.ebi).collect();
+    let mut of_flows = Box::pin(crate::eps_flows::downlinks(&sess, &asked)).await;
+    let was_in_5gs = !sess.in_eps();
+    if let Some(now) = of_flows.as_ref().and_then(|_| session_for_teid(teid)) {
+        sess.bearer_ids = now.bearer_ids;
+    }
+
     // The session's stored bearers, by value: the handlers take `&mut [SmfBearer]` and the
     // context hands out clones, so these are written back explicitly below.
     let mut bearers: Vec<crate::context::SmfBearer> = match crate::context::smf_self().read() {
@@ -2463,44 +2471,48 @@ async fn modify_bearer(
 
             // Re-point the PGW-U's downlink FAR at the endpoint the SGW just gave for the
             // default bearer, whatever the order of the request (#3703). FAR 2 is its FAR; the
-            // dedicated bearers of a session from 5GS share it until they have one of their own.
+            // dedicated bearers of a session from 5GS share it, but for those of its QoS flows.
+            let changed = (bearers.iter()).filter(|b| bearers_to_modify.contains(&b.id));
+            let others = (of_flows.as_mut())
+                .map(|f| f.change(changed, end_marker))
+                .unwrap_or_default();
             let default = (bearers.first()).filter(|b| bearers_to_modify.contains(&b.id));
-            if let Some(bearer) = default {
-                if let (teid_dl, Some(addr)) = (bearer.sgw_s5u_teid, bearer.sgw_s5u_ip.ipv4) {
-                    if let Err(e) = crate::pfcp_session_modify(
-                        sess.smf_n4_seid,
-                        sess.upf_n4_seid,
-                        teid_dl,
-                        addr.octets(),
-                        end_marker,
-                        None,
-                    )
-                    .await
-                    {
-                        // #3700: a failure of the default bearer is one of the request (TS
-                        // 29.274 §7.2.8). Nothing is stored, so the SGW-C can ask again.
-                        log::error!(
-                            "S5/S8 Modify Bearer for TEID {teid_str}: the PGW-U downlink was not \
-                             re-pointed ({e}); refused"
-                        );
-                        reject(
-                            server,
-                            gtp2_message_type::MODIFY_BEARER_RESPONSE,
-                            sess.sgw_s5c_teid,
-                            sequence_number,
-                            peer,
-                            Gtp2Cause::SystemFailure,
-                        )
-                        .await;
-                        return;
-                    }
-                    is_served = true;
-                    if let (Some(ends), Some(tunnel)) =
-                        (router_of(&sess), crate::cp_tunnel::global())
-                    {
-                        // #3542
-                        tunnel.advertise(ends.smf_teid).await;
-                    }
+            let tunnel = default.and_then(|b| Some((b.sgw_s5u_teid, b.sgw_s5u_ip.ipv4?)));
+            let (seid, upf_seid) = (sess.smf_n4_seid, sess.upf_n4_seid);
+            let changed = match tunnel {
+                Some((teid, addr)) => {
+                    let to = (teid, addr.octets());
+                    crate::pfcp_session_modify_with(seid, upf_seid, to, end_marker, None, others)
+                        .await
+                }
+                None if others.create_fars.is_empty() && others.update_fars_activate.is_empty() => {
+                    Ok(())
+                }
+                None => (crate::pfcp_modify_with(seid, upf_seid, &others).await).map(|_| ()),
+            };
+            if let Err(e) = changed {
+                // #3700: a failure of the default bearer is one of the request (TS 29.274
+                // §7.2.8). Nothing is stored, so the SGW-C can ask again.
+                log::error!(
+                    "S5/S8 Modify Bearer for TEID {teid_str}: the PGW-U downlink was not \
+                     re-pointed ({e}); refused"
+                );
+                reject(
+                    server,
+                    gtp2_message_type::MODIFY_BEARER_RESPONSE,
+                    sess.sgw_s5c_teid,
+                    sequence_number,
+                    peer,
+                    Gtp2Cause::SystemFailure,
+                )
+                .await;
+                return;
+            }
+            if tunnel.is_some() {
+                is_served = true;
+                if let (Some(ends), Some(tunnel)) = (router_of(&sess), crate::cp_tunnel::global()) {
+                    // #3542
+                    tunnel.advertise(ends.smf_teid).await;
                 }
             }
             sgw_relocation
@@ -2524,6 +2536,10 @@ async fn modify_bearer(
                 crate::context::merge_changed!(b, bearer, before; sgw_s5u_teid, sgw_s5u_ip, qos);
             });
         }
+    }
+
+    if let Some(of_flows) = of_flows {
+        of_flows.done(is_served && was_in_5gs, &asked);
     }
 
     let outcomes: Vec<(u8, Gtp2Cause)> = (req.bearer_contexts.iter())
