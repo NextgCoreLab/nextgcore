@@ -26,6 +26,21 @@ enum Next {
     Drop,
 }
 
+/// The PDU sessions that the context has for a UE. Takes the context lock.
+fn sessions_of(amf_ue_ngap_id: u64) -> Vec<crate::context::AmfSess> {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let ran_ue = ctx.ran_ue_find_by_amf_ue_ngap_id(amf_ue_ngap_id);
+    ctx.sess_list_for_ue(ran_ue.map_or(amf_ue_ngap_id, |ran_ue| ran_ue.amf_ue_id))
+}
+
+/// The IDs of the PDU sessions of a UE that went to the EPS (#3746). Takes the context lock.
+pub(super) fn sessions_in_eps(amf_ue_ngap_id: u64) -> Vec<u8> {
+    let sessions = sessions_of(amf_ue_ngap_id).into_iter();
+    let in_eps = sessions.filter(|sess| sess.eps_move == EpsMove::Moved);
+    in_eps.map(|sess| sess.psi).collect()
+}
+
 impl NgapServer {
     /// End the registration of a UE this AMF deregisters, for whatever reason: at the UDM,
     /// the PCF, the NSACF and the AUSF, for the subscribers of events, and here. Not its PDU
@@ -76,24 +91,37 @@ impl NgapServer {
         }
     }
 
+    /// The PDU sessions of a UE that this AMF releases when the UE has no use for them: PDU
+    /// session ID, SM context, and the SMF that is recorded for it. Not one that went to the
+    /// EPS, as it is not this AMF's any more (#3746). Takes the context lock.
+    pub(super) fn releasable_sessions(
+        &self,
+        amf_ue_ngap_id: u64,
+    ) -> Vec<(u8, String, Option<SessionSmf>)> {
+        let mut held: std::collections::BTreeMap<u8, String> = sessions_of(amf_ue_ngap_id)
+            .into_iter()
+            .filter_map(|sess| Some((sess.psi, sess.sm_context_ref?)))
+            .collect();
+        // Also one that the context has no record of. PDU session IDs: TS 24.007 §11.2.3.1b.
+        for psi in 1..=15 {
+            if let Some(sm_ref) = self.sm_context_refs.get(&(amf_ue_ngap_id, psi)) {
+                held.insert(psi, sm_ref.clone());
+            }
+        }
+        let in_eps = sessions_in_eps(amf_ue_ngap_id);
+        held.retain(|psi, _| !in_eps.contains(psi));
+        let with_smf = |(psi, sm_ref)| (psi, sm_ref, self.recorded_smf(amf_ue_ngap_id, psi));
+        held.into_iter().map(with_smf).collect()
+    }
+
     /// Release the PDU sessions of a UE, but one for emergency services, as its subscription
     /// does not allow them any more. The SMF tells the UE.
     pub(super) fn release_sessions_by_subscription(&mut self, amf_ue_ngap_id: u64) {
         let (_, emergency) = self.held_and_emergency_sessions(amf_ue_ngap_id);
-        let sessions = {
-            let ctx = crate::context::amf_self();
-            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-            ctx.sess_list_for_ue(amf_ue_ngap_id)
-        };
-        for session in sessions {
-            let psi = session.psi;
-            let Some(sm_context_ref) = session.sm_context_ref else {
-                continue;
-            };
+        for (psi, sm_context_ref, owner) in self.releasable_sessions(amf_ue_ngap_id) {
             if psi < 16 && emergency & (1 << psi) != 0 {
                 continue;
             }
-            let owner = self.recorded_smf(amf_ue_ngap_id, psi);
             self.sbi_offload
                 .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
                     let smf = smf_or_selected(owner).await;

@@ -33,6 +33,7 @@ mod coordination_tests;
 mod data_mgmt;
 mod profiles;
 mod state;
+mod transfer;
 
 pub use context::*;
 
@@ -249,10 +250,7 @@ async fn dccf_request_handler(req: SbiRequest) -> SbiResponse {
         },
         // The feature SubscriptionTransfer.
         ["ndccf-datamanagement", "v1", "transfer-data-sub"] => match method {
-            "POST" => coordination::Refusal::Unsupported(
-                "SubscriptionTransfer is not supported by this DCCF".to_string(),
-            )
-            .response(),
+            "POST" => transfer::handle_transfer(&req).await,
             _ => send_method_not_allowed(method, "transfer-data-sub"),
         },
 
@@ -843,15 +841,15 @@ fn bad_request(detail: &str, cause: &str) -> SbiResponse {
     nextgcore_sbi::server::send_bad_request(detail, Some(cause))
 }
 
-/// Parse and validate the body of a create in `collection`, or of an update of `stored`.
+/// Parse and validate the body of a create or an update in `collection`, all but its time
+/// window ([`check_window`]).
 ///
 /// The error is boxed: `SbiResponse` is ~300 bytes (`clippy::result_large_err`).
 fn parse_subsc(
     collection: Collection,
     req: &SbiRequest,
-    stored: Option<&data_mgmt::DataManagementSubsc>,
 ) -> Result<data_mgmt::DataManagementSubsc, Box<SbiResponse>> {
-    use data_mgmt::{SubscError, WindowError};
+    use data_mgmt::SubscError;
     let Some(body) = req.http.content.as_deref().filter(|b| !b.trim().is_empty()) else {
         return Err(Box::new(bad_request(
             "A request body is required",
@@ -867,7 +865,7 @@ fn parse_subsc(
     })?;
     // #2905: a 201 would tell the consumer that this is done.
     let not_done = |why: String| coordination::Refusal::Unsupported(why).response();
-    let sub = data_mgmt::DataManagementSubsc::parse(collection, &body).map_err(|e| {
+    data_mgmt::DataManagementSubsc::parse(collection, &body).map_err(|e| {
         Box::new(match e {
             SubscError::Missing(name) => {
                 bad_request(&format!("{name} is missing"), "MANDATORY_IE_MISSING")
@@ -893,12 +891,23 @@ fn parse_subsc(
                 Some("MUTING_INSTR_NOT_ACCEPTED"),
             ),
         })
-    })?;
+    })
+}
+
+/// Check the time window of `sub`, which replaces `stored`.
+fn check_window(
+    sub: &data_mgmt::DataManagementSubsc,
+    stored: Option<&data_mgmt::DataManagementSubsc>,
+) -> Result<(), Box<SbiResponse>> {
+    use data_mgmt::WindowError;
     match sub.check_window(epoch_now(), stored) {
-        Ok(()) => Ok(sub),
-        Err(WindowError::Past) => Err(Box::new(not_done(
-            "timePeriod is in the past, and this DCCF has no source of old data".to_string(),
-        ))),
+        Ok(()) => Ok(()),
+        Err(WindowError::Past) => Err(Box::new(
+            coordination::Refusal::Unsupported(
+                "timePeriod is in the past, and this DCCF has no source of old data".to_string(),
+            )
+            .response(),
+        )),
         Err(WindowError::Incorrect) => Err(Box::new(bad_request(
             "timePeriod needs a startTime and a later stopTime",
             "OPTIONAL_IE_INCORRECT",
@@ -916,22 +925,54 @@ async fn handle_dm_subscribe(collection: Collection, req: &SbiRequest) -> SbiRes
             Ok(owner) => owner,
             Err(refused) => return *refused,
         };
-    let mut sub = match parse_subsc(collection, req, None) {
+    let sub = match parse_subsc(collection, req) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    if let Err(refused) = check_window(&sub, None) {
+        return *refused;
+    }
+    let holder = Holder {
+        owner,
+        transferred_by: None,
+    };
+    let (stored, reports) = match create_subscription(req, sub, holder).await {
+        Ok(created) => created,
+        Err(refused) => return *refused,
+    };
+    let location = format!("{}/{}", collection.path(), stored.id);
+    SbiResponse::created()
+        .with_header("Location", location)
+        .with_json_body(&representation(stored, reports))
+        .unwrap_or_else(|_| SbiResponse::created())
+}
+
+/// Whom a new subscription belongs to.
+struct Holder {
+    owner: Option<String>,
+    transferred_by: Option<String>,
+}
+
+/// Create the subscription `sub` of the request `req`, with its data collection. Returned is
+/// what is stored, with the reports that the producer gave with its own answer.
+async fn create_subscription(
+    req: &SbiRequest,
+    mut sub: data_mgmt::DataManagementSubsc,
+    holder: Holder,
+) -> Result<(context::DccfSubscription, serde_json::Value), Box<SbiResponse>> {
     let consent = match consent::check(req, &mut sub).await {
         Ok(checked) => checked,
-        Err(resp) => return *resp,
+        Err(resp) => return Err(resp),
     };
     let scope = match coordination::resolve_scope(&sub).await {
         Ok(scope) => scope,
-        Err(refusal) => return refusal.response(),
+        Err(refusal) => return Err(Box::new(refusal.response())),
     };
     let sub_id = uuid::Uuid::new_v4().to_string();
     log::info!(
-        "[DCCF] {} subscribe sub_id={sub_id} notifCorrId={} notifUri={} events={:?}",
-        collection.segment(),
+        "[DCCF] {} subscribe sub={} notifCorrId={} notifUri={} events={:?}",
+        sub.collection.segment(),
+        context::log_id(&sub_id),
         sub.notif_corr_id,
         nextgcore_sbi::log_redact::redact_last_segment(&sub.notif_uri),
         scope.events
@@ -941,16 +982,17 @@ async fn handle_dm_subscribe(collection: Collection, req: &SbiRequest) -> SbiRes
         id: sub_id.clone(),
         scope: scope.clone(),
         resource: sub.clone(),
-        owner,
+        owner: holder.owner,
+        transferred_by: holder.transferred_by,
         consent: consent.clone(),
     });
     if !stored {
-        return nextgcore_sbi::server::send_error(
+        return Err(Box::new(nextgcore_sbi::server::send_error(
             507,
             "Insufficient Storage",
             "Subscription capacity exhausted",
             Some("INSUFFICIENT_RESOURCES"),
-        );
+        )));
     }
 
     // #1808: from here until the 201 is returned, a cancelled request (the
@@ -972,26 +1014,23 @@ async fn handle_dm_subscribe(collection: Collection, req: &SbiRequest) -> SbiRes
         Err(refusal) => {
             rollback.disarm();
             remove_consumer_subscription(&sub_id).await;
-            return refusal.response();
+            return Err(Box::new(refusal.response()));
         }
     };
 
     if !consent::still_there(&consent) {
-        return consent::not_granted();
+        return Err(Box::new(consent::not_granted()));
     }
     rollback.disarm();
     let Some(stored) = dccf_context_get_subscription(&sub_id) else {
-        return nextgcore_sbi::server::send_error(
+        return Err(Box::new(nextgcore_sbi::server::send_error(
             500,
             "Internal Server Error",
             "The subscription ended while the producer was asked",
             Some("UNSPECIFIED_NF_FAILURE"),
-        );
+        )));
     };
-    SbiResponse::created()
-        .with_header("Location", format!("{}/{sub_id}", collection.path()))
-        .with_json_body(&representation(stored, reports))
-        .unwrap_or_else(|_| SbiResponse::created())
+    Ok((stored, reports))
 }
 
 /// The representation of `stored` for the answer to its consumer, with the `reports` that the
@@ -1036,8 +1075,9 @@ impl Drop for SubscribeRollback {
             return;
         }
         log::info!(
-            "[DCCF] subscribe {sub_id} cancelled before it answered; the subscription is \
-             rolled back"
+            "[DCCF] subscribe {} cancelled before it answered; the subscription is \
+             rolled back",
+            context::log_id(&sub_id)
         );
         spawn_detached(async move {
             remove_consumer_subscription(&sub_id).await;
@@ -1062,17 +1102,17 @@ async fn handle_dm_update(collection: Collection, sub_id: &str, req: &SbiRequest
         return send_not_found("subscription not found", None);
     };
     // #1909: only the consumer that created it, before the body is read.
-    if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
-        existing.owner.as_deref(),
-        req,
-        "DataManagement update",
-    ) {
-        return refused;
-    }
-    let mut sub = match parse_subsc(collection, req, Some(&existing.resource)) {
+    let owner = match transfer::owner_after(&existing, req, "DataManagement update").await {
+        Ok(owner) => owner,
+        Err(refused) => return *refused,
+    };
+    let mut sub = match parse_subsc(collection, req) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    if let Err(refused) = check_window(&sub, Some(&existing.resource)) {
+        return *refused;
+    }
     let consent = match consent::check(req, &mut sub).await {
         Ok(checked) => checked,
         Err(resp) => return *resp,
@@ -1082,7 +1122,8 @@ async fn handle_dm_update(collection: Collection, sub_id: &str, req: &SbiRequest
         Err(refusal) => return refusal.response(),
     };
     log::info!(
-        "[DCCF] DataManagement update sub_id={sub_id} events={:?}",
+        "[DCCF] DataManagement update sub={} events={:?}",
+        context::log_id(sub_id),
         scope.events
     );
     // Whatever happens from here, a claim the subscription does not use is released:
@@ -1097,11 +1138,12 @@ async fn handle_dm_update(collection: Collection, sub_id: &str, req: &SbiRequest
         id: sub_id.to_string(),
         scope,
         resource: sub,
-        // #1909: a replacement keeps its creator.
-        owner: existing.owner,
+        // #1909: a replacement keeps its creator. #3321: a transferred one has its owner now.
+        owner,
+        transferred_by: None,
         consent: consent.clone(),
     };
-    let replaced = dccf_context_replace_subscription(&existing.scope, new.clone());
+    let replaced = dccf_context_replace_subscription(&existing, new.clone());
     match replaced {
         Replacement::Done if !consent::still_there(&consent) => {
             remove_consumer_subscription(sub_id).await;
@@ -1111,6 +1153,7 @@ async fn handle_dm_update(collection: Collection, sub_id: &str, req: &SbiRequest
             .with_json_body(&representation(new, reports))
             .unwrap_or_else(|_| SbiResponse::ok()),
         Replacement::Gone => send_not_found("subscription not found", None),
+        Replacement::Taken => transfer::not_the_consumer("DataManagement update"),
         Replacement::Changed => nextgcore_sbi::server::send_error(
             409,
             "Conflict",
@@ -1164,17 +1207,23 @@ async fn handle_dm_unsubscribe(
     };
     // #1909: only the consumer that created it, before its producer claim is
     // released.
-    if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
-        existing.owner.as_deref(),
-        req,
-        "DataManagement unsubscribe",
-    ) {
-        return refused;
+    let operation = "DataManagement unsubscribe";
+    if !transfer::may_withdraw(&existing, req) {
+        if let Err(refused) = transfer::owner_after(&existing, req, operation).await {
+            return *refused;
+        }
     }
-    if !remove_consumer_subscription(sub_id).await {
-        return send_not_found("subscription not found", None);
+    match context::dccf_context_remove_held(&existing) {
+        Replacement::Done => release_producers(sub_id).await,
+        Replacement::Taken => return transfer::not_the_consumer(operation),
+        Replacement::Gone | Replacement::Changed => {
+            return send_not_found("subscription not found", None)
+        }
     }
-    log::info!("[DCCF] DataManagement subscription deleted sub_id={sub_id}");
+    log::info!(
+        "[DCCF] DataManagement subscription deleted sub={}",
+        context::log_id(sub_id)
+    );
     SbiResponse::no_content()
 }
 
@@ -1185,13 +1234,18 @@ async fn remove_consumer_subscription(sub_id: &str) -> bool {
     if !dccf_context_remove_subscription(sub_id) {
         return false;
     }
+    release_producers(sub_id).await;
+    true
+}
+
+/// Release the producer claims of a subscription that was removed.
+async fn release_producers(sub_id: &str) {
     for orphaned in dccf_context_release_producer_subs(sub_id) {
         // One still being created is deleted when its create completes.
         if let Some(uri) = orphaned.resource_uri.as_deref() {
             coordination::delete_producer_subscription(uri).await;
         }
     }
-    true
 }
 
 /// The producer notify callback, admitted without an OAuth2 bearer when the
@@ -1297,11 +1351,12 @@ fn send_to_consumer(
     notif: serde_json::Value,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let (sub_id, notify_uri) = (sub.id, sub.resource.notif_uri.as_str());
+    let shown_id = context::log_id(&sub_id);
     let to = match CallbackUri::new(notify_uri) {
         Ok(to) => to,
         Err(why) => {
             let shown = nextgcore_sbi::log_redact::redact_last_segment(notify_uri);
-            log::warn!("[DCCF] subscriber {sub_id}: nothing is sent to {shown}: {why}");
+            log::warn!("[DCCF] subscriber {shown_id}: nothing is sent to {shown}: {why}");
             return None;
         }
     };
@@ -1313,13 +1368,13 @@ fn send_to_consumer(
             // 404 to a notification should end it, SUBSCRIPTION_NOT_FOUND, and
             // may for any other 404), so neither does this DCCF.
             Ok(resp) if resp.status == 404 => {
-                log::info!("[DCCF] consumer of {sub_id} answered 404; subscription removed");
+                log::info!("[DCCF] consumer of {shown_id} answered 404; subscription removed");
                 remove_consumer_subscription(&sub_id).await;
             }
             Ok(resp) => {
-                log::debug!("[DCCF] fanout POST {sub_id} -> status={}", resp.status)
+                log::debug!("[DCCF] fanout POST {shown_id} -> status={}", resp.status)
             }
-            Err(e) => log::warn!("[DCCF] fanout POST {sub_id} failed: {e}"),
+            Err(e) => log::warn!("[DCCF] fanout POST {shown_id} failed: {e}"),
         }
     }))
 }
@@ -1341,7 +1396,10 @@ fn end_windows(now: i64) {
     let over = |sub: &DccfSubscription| matches!(sub.resource.time_window(), Ok(Some((_, stop))) if stop <= now);
     let ended = dccf_context_take_where(over);
     for sub in &ended {
-        log::info!("[DCCF] the time window of {} is over", sub.id);
+        log::info!(
+            "[DCCF] the time window of {} is over",
+            context::log_id(&sub.id)
+        );
     }
     end_subscriptions(ended, |_| Vec::new());
 }

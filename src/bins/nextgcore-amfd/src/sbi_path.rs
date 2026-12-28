@@ -5586,11 +5586,16 @@ pub fn advertised_sbi_scheme() -> &'static str {
     }
 }
 
+/// The PDU session ID 0, "no PDU session identity assigned" (TS 24.501 §9.4), in the status URI
+/// of a session that comes from the EPS: the SMF answers the create with its ID.
+pub const NO_PSI: u8 = 0;
+
 /// The absolute `smContextStatusUri` the AMF gives the SMF for PDU session
 /// `psi` of `supi`, or of the PEI of a UE without one (#540, #2730, TS 29.502
 /// §5.2.2.2.1). Routed by `namf_server` at
 /// `POST /namf-callback/v1/{supi}/{psi}/sm-context-status/{token}`, `token` being
-/// [`sm_context_status_token`] of the session (#1518); without one, the token-less
+/// [`sm_context_status_token`] of the session (#1518), and `psi` [`NO_PSI`] where the
+/// AMF does not know it yet (#3747); without a token, the token-less
 /// `POST /namf-callback/v1/{supi}/sm-context-status/{psi}` of before #1518.
 pub fn sm_context_status_uri(supi: &str, psi: u8, token: Option<&str>) -> String {
     match token {
@@ -7114,7 +7119,7 @@ pub(crate) fn adopt_discovered_instance(
 #[derive(Debug, Clone, Default)]
 pub struct EpsHandoverCreate {
     /// `supi`.
-    pub supi: Option<String>,
+    pub supi: String,
     /// `pei`, when the MM Context carried a MEI.
     pub pei: Option<String>,
     /// `servingNfId` — the initial AMF ID (step 4: *"initial AMF ID"*).
@@ -7143,15 +7148,21 @@ pub struct EpsHandoverCreate {
 ///   except during an EPS to 5GS Idle mode mobility or handover using the N26 interface"* —
 ///   the AMF does not know them; the SMF finds the PDU session *"based on EPS Bearer
 ///   Context(s)"* (step 4).
+/// - **`smContextStatusUri`**: `status_uri`, mandatory in every create (#3747).
 /// - **No `n1SmMsg`**: there is no UE-originated PDU Session Establishment Request in a
 ///   handover.
 /// - **`ueEpsPdnConnection`, `hoState: PREPARING`, `targetId`, forwarding flags**: step 4's
 ///   parameter list, with `PREPARING` as the *"HO Preparation Indication (to avoid switching
 ///   the UP path)"*.
-pub fn build_eps_handover_create_request(create: &EpsHandoverCreate) -> SbiRequest {
+pub fn build_eps_handover_create_request(
+    create: &EpsHandoverCreate,
+    status_uri: &str,
+) -> SbiRequest {
     let mut body = serde_json::json!({
+        "smContextStatusUri": status_uri,
         "anType": "3GPP_ACCESS",
         "ratType": "NR",
+        "supi": create.supi,
         "hoState": "PREPARING",
         "ueEpsPdnConnection":
             base64::engine::general_purpose::STANDARD.encode(&create.ue_eps_pdn_connection),
@@ -7161,9 +7172,6 @@ pub fn build_eps_handover_create_request(create: &EpsHandoverCreate) -> SbiReque
         "supportedFeatures": PDU_SESSION_FEATURES,
     });
     let obj = body.as_object_mut().expect("json! built an object");
-    if let Some(supi) = &create.supi {
-        obj.insert("supi".to_string(), serde_json::json!(supi));
-    }
     if let Some(pei) = &create.pei {
         obj.insert("pei".to_string(), serde_json::json!(pei));
     }
@@ -7313,10 +7321,11 @@ pub async fn call_smf_create_sm_context_eps_handover(
     smf_host: &str,
     smf_port: u16,
     create: &EpsHandoverCreate,
+    status_uri: &str,
 ) -> Result<EpsHandoverCreated, String> {
     let client = smf_client(smf_host, smf_port);
     let response = client
-        .send_request(build_eps_handover_create_request(create))
+        .send_request(build_eps_handover_create_request(create, status_uri))
         .await
         .map_err(|e| format!("CreateSMContext to {smf_host}:{smf_port} failed: {e}"))?;
     if !response.is_success() {
@@ -9680,13 +9689,13 @@ mod eps_handover_sbi_tests {
     #[test]
     fn the_eps_to_5gs_create_request_follows_ts29502_table_6_1_6_2_2_1() {
         let create = EpsHandoverCreate {
-            supi: Some("imsi-001010000004180".to_string()),
+            supi: "imsi-001010000004180".to_string(),
             serving_nf_id: Some("amf-418".to_string()),
             ue_eps_pdn_connection: vec![0x47, 0x00, 0x09, 0x00],
             target_id: serde_json::json!({ "tai": { "tac": "000001" } }),
             ..Default::default()
         };
-        let request = build_eps_handover_create_request(&create);
+        let request = build_eps_handover_create_request(&create, "http://amf.example/status");
         let body: serde_json::Value =
             serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
         assert_eq!(
@@ -9700,6 +9709,7 @@ mod eps_handover_sbi_tests {
             vec![0x47, 0x00, 0x09, 0x00],
             "the MME's PDN Connection contents, forwarded byte for byte"
         );
+        assert_eq!(body["smContextStatusUri"], "http://amf.example/status");
         assert_eq!(body["targetId"]["tai"]["tac"], "000001");
         // #3628: AMF-RESYNCHED, feature 39.
         assert_eq!(body["supportedFeatures"], "4000000000");

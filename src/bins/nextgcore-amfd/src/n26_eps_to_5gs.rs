@@ -410,8 +410,8 @@ pub struct InboundPdnConnection {
 /// What a Forward Relocation Request carries for an **EPS→5GS** handover (Table 7.3.1-1).
 #[derive(Debug, Clone)]
 pub struct EpsToFivegsRelocationRequest {
-    /// IMSI digits (conditional; present for every UE that is not UICCless-emergency).
-    pub imsi: Option<String>,
+    /// The digits of the IMSI, which the network authenticated.
+    pub imsi: String,
     /// The source MME's control-plane F-TEID (Sender's F-TEID, **M**, instance 0). Every
     /// later message in the procedure is addressed to its TEID.
     pub mme_fteid: Gtp2FTeidIe,
@@ -599,10 +599,22 @@ pub fn parse_eps_to_5gs_forward_relocation_request(
                 .map_err(|e| RelocationRefusal::new(CAUSE_MANDATORY_IE_INCORRECT, e))
         })?;
 
+    let indication = msg
+        .get_ie(Gtp2IeType::Indication as u8, 0)
+        .and_then(|ie| Gtp2IndicationIe::decode(&ie.value).ok())
+        .unwrap_or_default();
+    // Table 7.3.1-1: a UE without a UICC has no IMSI, and the UIMSI flag says that the one of an
+    // emergency attached UE is not authenticated. This AMF serves neither one after a handover.
     let imsi = msg
         .get_ie(Gtp2IeType::Imsi as u8, 0)
         .map(|ie| tbcd_to_digits(&ie.value))
-        .filter(|s| !s.is_empty());
+        .filter(|digits| !digits.is_empty() && !indication.uimsi)
+        .ok_or_else(|| {
+            RelocationRefusal::new(
+                CAUSE_RELOCATION_FAILURE,
+                "the UE has no authenticated IMSI, so there is no record to go on with",
+            )
+        })?;
 
     let mut pdn_connections = Vec::new();
     for ie in msg.get_ies(Gtp2IeType::PdnConnection as u8) {
@@ -661,11 +673,6 @@ pub fn parse_eps_to_5gs_forward_relocation_request(
                 .map_err(|e| RelocationRefusal::new(CAUSE_MANDATORY_IE_INCORRECT, e))
         })?;
 
-    let direct_forwarding = msg
-        .get_ie(Gtp2IeType::Indication as u8, 0)
-        .and_then(|ie| Gtp2IndicationIe::decode(&ie.value).ok())
-        .is_some_and(|ind| ind.dfi);
-
     Ok(EpsToFivegsRelocationRequest {
         imsi,
         mme_fteid,
@@ -673,7 +680,7 @@ pub fn parse_eps_to_5gs_forward_relocation_request(
         pdn_connections,
         source_to_target_container: container.to_vec(),
         target,
-        direct_forwarding,
+        direct_forwarding: indication.dfi,
     })
 }
 

@@ -34,6 +34,7 @@ pub mod mobility_restriction_list; // what the NG-RAN node is told of them (TS 3
 pub mod mobility_restrictions; // where a UE may register and use services (TS 23.501 §5.3.4.1.1)
 pub mod n26_build; // #408: Forward Relocation build/parse (TS 29.274 §7.3.1-§7.3.4)
 pub mod n26_eps_to_5gs; // #418: EPS→5GS handover, AMF as target (TS 23.502 §4.11.1.2.2)
+pub mod n26_moved; // #3746: the PDU sessions that went to the EPS
 pub mod n26_path; // #347: the N26 leg toward an MME (TS 23.502 §4.11.1.3.2)
 pub mod n2_security; // what protects N2 (TS 33.501 §9.2)
 pub mod namf_handler;

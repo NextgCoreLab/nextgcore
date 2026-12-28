@@ -9,6 +9,9 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
 
+/// #3709
+mod notifications;
+
 const API: &str = "eees-uelocation";
 const CB: &str = "http://eas-3044.example/location";
 
@@ -97,6 +100,7 @@ impl Stack {
     fn new() -> Self {
         let rig = Rig::new();
         ue_location::clear_for_test();
+        disc_notify::clear_for_test();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

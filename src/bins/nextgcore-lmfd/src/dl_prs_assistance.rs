@@ -91,7 +91,8 @@ pub struct Ncgi {
 }
 
 impl Ncgi {
-    /// From an NRPPa `CGI-NR`: a PLMN Identity as that of TS 38.413 §9.3.3.5, and a 36-bit NR cell identity. `None` for a malformed PLMN.
+    /// From an NRPPa `CGI-NR`: a PLMN Identity as that of TS 38.413 §9.3.3.5, and a 36-bit NR
+    /// cell identity. `None` for a malformed PLMN.
     pub fn from_nrppa(c: &nrppa::CGI_NR) -> Option<Self> {
         let octets = <[u8; 3]>::try_from(c.plmn_identity.0.as_slice()).ok()?;
         let plmn = PlmnDigits::from_ran_octets(octets);

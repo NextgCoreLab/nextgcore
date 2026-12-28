@@ -818,6 +818,8 @@ pub struct EnbUe {
     pub enb_id: u64,
     /// Related MME UE pool ID
     pub mme_ue_id: u64,
+    /// The UE is to be authenticated on this connection before it is handed over to 5GS.
+    pub authentication_due: bool,
 
     /// Whether the source eNB reported a DIRECT forwarding path to the target
     /// (TS 36.413 §8.4.1.2), recorded on the SOURCE context from the Handover
@@ -1174,6 +1176,8 @@ pub struct MmeUe {
     pub imsi_len: usize,
     /// IMSI BCD string
     pub imsi_bcd: String,
+    /// The UE authenticated as `imsi_bcd`, here or at the AMF it came from.
+    pub imsi_authenticated: bool,
     /// IMEISV
     pub imeisv: [u8; NEXTGCORE_MAX_IMEISV_LEN],
     /// IMEISV length
@@ -1521,6 +1525,9 @@ impl MmeUe {
     /// was set to the digit count, so the S11 Create Session Request carried
     /// fifteen zero octets as the IMSI.
     pub fn set_imsi(&mut self, imsi_bcd: &str) {
+        if self.imsi_bcd != imsi_bcd {
+            self.imsi_authenticated = false;
+        }
         self.imsi_bcd = imsi_bcd.to_string();
         let tbcd = crate::n26_build::string_to_bcd(imsi_bcd);
         let len = tbcd.len().min(self.imsi.len());
@@ -2690,6 +2697,13 @@ impl MmeContext {
         }
         if let Some(mme_ue) = self.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
             mme_ue.enb_ue_id = enb_ue_id;
+        }
+    }
+
+    /// The UE is authenticated on this connection.
+    pub fn enb_ue_is_authenticated(&self, enb_ue_id: u64) {
+        if let Some(enb_ue) = self.enb_ue_pool.write().unwrap().get_mut(&enb_ue_id) {
+            enb_ue.authentication_due = false;
         }
     }
 

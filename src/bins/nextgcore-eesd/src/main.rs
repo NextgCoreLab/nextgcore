@@ -123,6 +123,7 @@ mod capabilities;
 mod compute_upf; // nextgsim#476: demo d443f-compute-upf (EDN filter by request source)
 mod context;
 mod demos; // X3 (nextgsim#472, #476): the demos this build registers, and their /metrics
+mod disc_notify; // #3709: the location of the UE in the discovery notifications
 mod eas_policy; // ees.eas_policy: who may register which EAS, and where
 mod ecs_registration;
 mod ecs_role; // #107: the ECS role (EDGE-4 provisioning, EDGE-6 registration, discovery)
@@ -1665,11 +1666,9 @@ async fn position_for_choice(
         return stated;
     }
     let areas = candidates.iter().filter_map(|p| p.svc_area.as_ref());
-    let areas: Vec<_> = areas.filter_map(|a| a.top_serv_ar.as_ref()).collect();
-    let Some(ue) = ue.filter(|_| !areas.is_empty()) else {
+    let (Some(ue), Some(cell)) = (ue, types::ServiceArea::cell_needed(areas)) else {
         return UePosition::default();
     };
-    let cell = areas.iter().any(|a| a.ncgis.is_some() || a.ecgis.is_some());
     let location = ue_location::for_choice(request, requester, ue, cell).await;
     let location = location.as_ref().map(UePosition::of_location_info);
     location.unwrap_or_default()

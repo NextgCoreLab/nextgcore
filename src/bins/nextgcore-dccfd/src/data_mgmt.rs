@@ -55,6 +55,7 @@ impl Collection {
 /// The features of TS 29.574 Table 5.1.8-1 that this DCCF has.
 const USER_CONSENT: u32 = 1;
 const TERMINATION_CAUSE: u32 = 4;
+const SUBSCRIPTION_TRANSFER: u32 = 7;
 
 /// The attributes both kinds of subscription have and this DCCF keeps.
 const COMMON_ATTRIBUTES: &[&str] = &[
@@ -175,7 +176,7 @@ impl DataManagementSubsc {
         body.insert(uri_name.to_string(), json!(self.notif_uri));
         body.insert(corr_name.to_string(), json!(self.notif_corr_id));
         if self.supp_feat.is_some() {
-            let common: u32 = [USER_CONSENT, TERMINATION_CAUSE]
+            let common: u32 = [USER_CONSENT, TERMINATION_CAUSE, SUBSCRIPTION_TRANSFER]
                 .into_iter()
                 .filter(|number| self.has_feature(*number))
                 .map(|number| 1 << (number - 1))
@@ -200,6 +201,20 @@ impl DataManagementSubsc {
             }
         }
         None
+    }
+
+    /// The `reports` of the source's answer as the data of a notification, for an answer that
+    /// has no place for them (#3321).
+    pub fn reports_as_data(&self, reports: Value) -> Option<Value> {
+        if reports.is_null() {
+            return None;
+        }
+        let source = data_specification(self).ok()?.0;
+        Some(source.notification(match source {
+            DataSource::Amf => json!({ "reportList": reports }),
+            DataSource::Smf => json!({ "notifId": self.notif_corr_id, "eventNotifs": reports }),
+            DataSource::Nwdaf => json!({ "eventNotifications": reports }),
+        }))
     }
 
     fn has_feature(&self, number: u32) -> bool {
@@ -756,7 +771,14 @@ mod tests {
     /// #3279: only the features both sides have are given back.
     #[test]
     fn the_features_are_negotiated_3279() {
-        for (asked, common) in [("8", "8"), ("1FF", "9"), ("7", "1"), ("6", "0"), ("0", "0")] {
+        for (asked, common) in [
+            ("8", "8"),
+            ("1FF", "49"),
+            ("40", "40"),
+            ("7", "1"),
+            ("6", "0"),
+            ("0", "0"),
+        ] {
             let mut body = data();
             body["suppFeat"] = json!(asked);
             let sub = parsed(Collection::Data, body);

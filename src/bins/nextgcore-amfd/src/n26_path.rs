@@ -348,39 +348,40 @@ fn record_forward_relocation_outcome(amf_ue_ngap_id: u64, outcome: ForwardReloca
 // loop is where it arrives and the NGAP server is what owns the source gNB's association. A
 // reader polled by `ngap_path` would be a second, racier route to the same fact.
 //
-// The map itself is read by `forward_relocation_mme_teid_for_peer` below, which is what addresses
+// The map itself is read by `take_completed_relocation` below, which is what addresses
 // the Forward Relocation Complete Acknowledge.
 
-/// The MME TEID of an accepted relocation toward `peer`, for addressing the Complete
-/// Acknowledge.
-fn forward_relocation_mme_teid_for_peer(peer: SocketAddr) -> Option<u32> {
-    forward_relocation_outcomes()
-        .lock()
-        .ok()?
-        .values()
-        .find_map(|outcome| match outcome {
-            ForwardRelocationOutcome::Accepted {
-                mme_teid,
-                peer: recorded,
-                ..
-            } if *recorded == peer => *mme_teid,
-            _ => None,
-        })
+/// An accepted relocation whose UE has arrived in the EPS.
+struct CompletedRelocation {
+    amf_ue_ngap_id: u64,
+    mme_teid: Option<u32>,
+    admitted_ebis: Vec<u8>,
 }
 
-/// Forget every accepted relocation toward `peer` once its handover has completed.
-///
-/// Called on the Complete Notification, i.e. once the UE has arrived and the acknowledge has
-/// gone out. Dropping it here rather than leaving it to rot matters because a stale record
-/// would let a later notification from the same MME be answered with a previous UE's TEID.
-fn mark_forward_relocation_complete(peer: SocketAddr) {
-    if let Ok(mut map) = forward_relocation_outcomes().lock() {
-        map.retain(|_, outcome| {
-            !matches!(
-                outcome,
-                ForwardRelocationOutcome::Accepted { peer: recorded, .. } if *recorded == peer
-            )
-        });
+/// Take the accepted relocation that `peer` completes: the one of the UE that `teid`, of this
+/// AMF's F-TEID, names. Without a TEID it is the only one toward that MME.
+fn take_completed_relocation(teid: u32, peer: SocketAddr) -> Option<CompletedRelocation> {
+    let mut map = forward_relocation_outcomes().lock().ok()?;
+    let is_of_peer = |outcome: &ForwardRelocationOutcome| matches!(outcome, ForwardRelocationOutcome::Accepted { peer: at, .. } if *at == peer);
+    let of_peer: Vec<u64> = (map.iter())
+        .filter(|(_, outcome)| is_of_peer(outcome))
+        .map(|(ue, _)| *ue)
+        .collect();
+    let ue = match (teid, of_peer.as_slice()) {
+        (0, [only]) => *only,
+        (teid, ues) => *ues.iter().find(|ue| **ue == u64::from(teid))?,
+    };
+    match map.remove(&ue)? {
+        ForwardRelocationOutcome::Accepted {
+            mme_teid,
+            admitted_ebis,
+            ..
+        } => Some(CompletedRelocation {
+            amf_ue_ngap_id: ue,
+            mme_teid,
+            admitted_ebis,
+        }),
+        ForwardRelocationOutcome::Refused { .. } => None,
     }
 }
 
@@ -510,6 +511,8 @@ pub struct EpsHoSession {
     pub apn_ambr_kbps: Option<(u32, u32)>,
     /// What the SMF answered (step 7).
     pub created: crate::sbi_path::EpsHandoverCreated,
+    /// The nonce of the `smContextStatusUri` that the SMF was given (#3747).
+    pub status_nonce: String,
 }
 
 /// #2403: where an EPS→5GS session's handover steps go: the SMF that answered its
@@ -552,8 +555,8 @@ pub struct EpsToFivegsPreparation {
     pub mme_peer: SocketAddr,
     /// The MME's control-plane TEID, from its Sender's F-TEID.
     pub mme_teid: u32,
-    /// `imsi-<digits>`, when the request carried an IMSI.
-    pub supi: Option<String>,
+    /// `imsi-<digits>`.
+    pub supi: String,
     /// `imeisv-<digits>`, from the MM Context's MEI.
     pub pei: Option<String>,
     /// The EPS security context as received.
@@ -566,6 +569,8 @@ pub struct EpsToFivegsPreparation {
     pub source_to_target_container: Vec<u8>,
     /// The PDN connections that were prepared.
     pub sessions: Vec<EpsHoSession>,
+    /// The UE's `sm_context_status_key`, of which the tokens of `sessions` are (#3747).
+    pub status_key: String,
 }
 
 impl std::fmt::Debug for EpsToFivegsPreparation {
@@ -730,40 +735,35 @@ fn preparations_in_progress(
 /// record: a Relocation Cancel Request for it was queued for the NGAP layer instead of
 /// marking it (TS 23.502 §4.11.1.2.2.3), and a third Forward Relocation Request was no
 /// longer refused as concurrent (#755).
-pub(crate) struct PreparationGuard(Option<(String, u64)>);
+pub(crate) struct PreparationGuard(String, u64);
 
 impl PreparationGuard {
     /// `None` when a preparation for `supi` is already in progress (#755): a second one
     /// must not overwrite its record -- that un-cancelled a cancelled preparation and let
     /// whichever guard dropped first remove the other's -- and the caller refuses it.
-    pub(crate) fn start(supi: Option<&String>, mme_teid: u32) -> Option<Self> {
-        if let Some(supi) = supi {
-            let mut in_progress = preparations_in_progress();
-            if in_progress.contains_key(supi) {
-                return None;
-            }
-            let id = NEXT_PREPARATION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            in_progress.insert(
-                supi.clone(),
-                PreparationInProgress {
-                    mme_teid,
-                    cancelled: false,
-                    id,
-                },
-            );
-            return Some(Self(Some((supi.clone(), id))));
+    pub(crate) fn start(supi: &str, mme_teid: u32) -> Option<Self> {
+        let mut in_progress = preparations_in_progress();
+        if in_progress.contains_key(supi) {
+            return None;
         }
-        Some(Self(None))
+        let id = NEXT_PREPARATION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        in_progress.insert(
+            supi.to_string(),
+            PreparationInProgress {
+                mme_teid,
+                cancelled: false,
+                id,
+            },
+        );
+        Some(Self(supi.to_string(), id))
     }
 }
 
 impl Drop for PreparationGuard {
     fn drop(&mut self) {
-        if let Some((supi, id)) = &self.0 {
-            let mut in_progress = preparations_in_progress();
-            if in_progress.get(supi).is_some_and(|p| p.id == *id) {
-                in_progress.remove(supi);
-            }
+        let mut in_progress = preparations_in_progress();
+        if in_progress.get(&self.0).is_some_and(|p| p.id == self.1) {
+            in_progress.remove(&self.0);
         }
     }
 }
@@ -801,11 +801,7 @@ pub(crate) fn hand_over_unless_cancelled(
     prep: EpsToFivegsPreparation,
 ) -> Option<EpsToFivegsPreparation> {
     let mut in_progress = preparations_in_progress();
-    let cancelled = prep
-        .supi
-        .as_ref()
-        .and_then(|s| in_progress.remove(s))
-        .is_some_and(|p| p.cancelled);
+    let cancelled = in_progress.remove(&prep.supi).is_some_and(|p| p.cancelled);
     if cancelled {
         return Some(prep);
     }
@@ -1122,6 +1118,18 @@ impl N26Server {
             // "5GS to EPS Mobility" — the UDM is the authority on which core serves the UE,
             // and an AMF that dropped the context here would race that notification and
             // could lose a UE that never completed the move.
+            let cause = msg.get_ie(Gtp2IeType::Cause as u8, 0);
+            if cause.and_then(|ie| ie.value.first().copied()) != Some(CAUSE_REQUEST_ACCEPTED) {
+                log::warn!(
+                    "N26 Context Acknowledge from MME {peer} (seq={seq}): the MME did not take \
+                     the UE; its PDU sessions stay in the 5GS"
+                );
+                return;
+            }
+            // The TEID is the one that the Context Response gave: the UE's.
+            if let Some(teid) = msg.header.teid {
+                crate::n26_moved::has_moved(u64::from(teid), None);
+            }
             log::info!(
                 "N26 Context Acknowledge from MME {peer} (seq={seq}): the transfer is \
                  complete. This AMF keeps the UE context until the UDM notifies \
@@ -1268,9 +1276,8 @@ impl N26Server {
         let refuse =
             |cause: u8| eps::build_forward_relocation_response_refusal(seq, mme_teid, cause);
         // #592: a Relocation Cancel Request may arrive while this task waits on the SMFs.
-        let in_progress_supi = request.imsi.as_ref().map(|d| format!("imsi-{d}"));
-        let Some(_in_progress) = PreparationGuard::start(in_progress_supi.as_ref(), mme_teid)
-        else {
+        let supi = format!("imsi-{}", request.imsi);
+        let Some(_in_progress) = PreparationGuard::start(&supi, mme_teid) else {
             // #755: a second Forward Relocation Request for a UE whose preparation is still
             // running (not a retransmission: that is answered or dropped above). TS 29.274
             // §7.3.2 names "Relocation failure" as this response's message-specific cause;
@@ -1278,7 +1285,7 @@ impl N26Server {
             log::warn!(
                 "N26 Forward Relocation Request from MME {peer} (seq={seq}) for \
                  {} while a preparation for it is in progress; refused",
-                log_name(in_progress_supi.as_deref())
+                log_name(Some(&supi))
             );
             self.send(peer, &refuse(eps::CAUSE_RELOCATION_FAILURE))
                 .await;
@@ -1334,7 +1341,6 @@ impl N26Server {
                 "tac": format!("{:06x}", target.tac),
             },
         });
-        let supi = request.imsi.as_ref().map(|d| format!("imsi-{d}"));
         let pei = (!request.security.mei.is_empty())
             .then(|| format!("imeisv-{}", eps::tbcd_to_digits(&request.security.mei)));
         let serving_nf_id = nextgcore_sbi::context::global_context()
@@ -1367,6 +1373,7 @@ impl N26Server {
         );
 
         // Steps 3-7, one PDN connection at a time.
+        let status_key = crate::sbi_path::new_callback_token();
         let mut sessions = Vec::new();
         for pdn in &request.pdn_connections {
             let pgw_ip = pdn
@@ -1407,8 +1414,17 @@ impl N26Server {
                 direct_forwarding,
                 indirect_forwarding: !direct_forwarding,
             };
+            // The SMF says which PDU session it is only in the answer.
+            let status_nonce = crate::sbi_path::new_callback_token();
+            let no_psi = crate::sbi_path::NO_PSI;
+            let token =
+                crate::sbi_path::sm_context_status_token(&status_key, no_psi, &status_nonce);
+            let status_uri = crate::sbi_path::sm_context_status_uri(&supi, no_psi, Some(&token));
             match crate::sbi_path::call_smf_create_sm_context_eps_handover(
-                &smf_host, smf_port, &create,
+                &smf_host,
+                smf_port,
+                &create,
+                &status_uri,
             )
             .await
             {
@@ -1430,6 +1446,7 @@ impl N26Server {
                         linked_ebi: pdn.linked_ebi,
                         apn_ambr_kbps: pdn.apn_ambr_kbps,
                         created,
+                        status_nonce,
                     });
                 }
                 Err(e) => log::warn!(
@@ -1463,6 +1480,7 @@ impl N26Server {
             target,
             source_to_target_container: request.source_to_target_container,
             sessions,
+            status_key,
         };
         if let Some(cancelled) = hand_over_unless_cancelled(prep) {
             self.abandon_cancelled_preparation(cancelled).await;
@@ -1736,14 +1754,15 @@ impl N26Server {
     /// has left.
     async fn handle_forward_relocation_complete_notification(
         &self,
-        _msg: &Gtp2Message,
+        msg: &Gtp2Message,
         seq: u32,
         peer: SocketAddr,
     ) {
         // Answered FIRST, before any local state is touched: the MME is waiting on this to
         // release, and a local failure must not leave it waiting. Table 7.3.4-1 makes only the
         // Cause mandatory.
-        let mme_teid = forward_relocation_mme_teid_for_peer(peer);
+        let completed = take_completed_relocation(msg.header.teid.unwrap_or(0), peer);
+        let mme_teid = completed.as_ref().and_then(|c| c.mme_teid);
         if mme_teid.is_none() {
             log::warn!(
                 "N26 Forward Relocation Complete Notification from {peer} (seq={seq}) matches \
@@ -1767,7 +1786,9 @@ impl N26Server {
              Context Release Command (step 21)."
         );
 
-        mark_forward_relocation_complete(peer);
+        if let Some(completed) = completed {
+            crate::n26_moved::has_moved(completed.amf_ue_ngap_id, Some(&completed.admitted_ebis));
+        }
     }
 
     /// Answer an MME's **Context Request** (TS 29.274 §7.3.5 → §7.3.6).
@@ -1876,7 +1897,7 @@ impl N26Server {
         };
 
         // Steps 5a/5c: ask each EBI-bearing session's SMF for its EPS PDN connection.
-        let pdn_connections = self.retrieve_pdn_connections(&ue).await;
+        let (psis, pdn_connections) = self.retrieve_pdn_connections(&ue).await;
 
         if pdn_connections.is_empty() {
             // §7.3.6 (`29274-j60.txt:19935-19936`): the source AMF *"shall reject the
@@ -1906,6 +1927,7 @@ impl N26Server {
             ue.log_name(),
             pdn_connections.len()
         );
+        crate::n26_moved::offer(ue.id, &psis);
         self.send(peer, &response).await;
     }
 
@@ -1917,11 +1939,16 @@ impl N26Server {
     /// EPS due to no EBI allocated"*. Sending one anyway would name an EPS bearer identity
     /// the UE was never told about, and the MME would install a bearer the UE cannot
     /// address.
-    pub(crate) async fn retrieve_pdn_connections(&self, ue: &crate::context::AmfUe) -> Vec<Gtp2Ie> {
+    ///
+    /// Returns the PDU session IDs, and the PDN Connection IE of each.
+    pub(crate) async fn retrieve_pdn_connections(
+        &self,
+        ue: &crate::context::AmfUe,
+    ) -> (Vec<u8>, Vec<Gtp2Ie>) {
         let ctx = amf_self();
         let sessions: Vec<crate::context::AmfSess> = {
             let Ok(guard) = ctx.read() else {
-                return Vec::new();
+                return Default::default();
             };
             guard.sess_list_for_ue(ue.id)
         };
@@ -1967,7 +1994,7 @@ impl N26Server {
             };
             match crate::sbi_path::call_smf_retrieve_sm_context(&smf, sm_ref).await {
                 Ok(Some(container)) => match pdn_connection_ie(&container) {
-                    Some(pdn) => out.push(pdn),
+                    Some(pdn) => out.push((sess.psi, pdn)),
                     None => log::warn!(
                         "N26: the SMF's ueEpsPdnConnection for PDU session {} is no PDN \
                              Connection of TS 29.274 Table 7.3.6-2 that an MME could use; excluded",
@@ -1985,7 +2012,7 @@ impl N26Server {
                 ),
             }
         }
-        out
+        out.into_iter().unzip()
     }
 }
 
@@ -2065,7 +2092,7 @@ pub async fn send_forward_relocation_request(
     // idle-mode direction -- TS 23.502 §4.11.1.2.1 step 2a-2c and §4.11.1.3.2 step 5a both
     // have the AMF fetch the mapped EPS bearer contexts from the SMF+PGW-C, so a second
     // retrieval path here would be two answers to one question.
-    let pdn_connections = server.retrieve_pdn_connections(&ue).await;
+    let (psis, pdn_connections) = server.retrieve_pdn_connections(&ue).await;
     if pdn_connections.is_empty() {
         return Err(format!(
             "UE {ue_id} has no transferable PDU session (no EBI assigned, or every SMF \
@@ -2125,6 +2152,7 @@ pub async fn send_forward_relocation_request(
         },
     );
 
+    crate::n26_moved::offer(ue.id, &psis);
     server.send(peer, &msg).await;
     log::info!(
         "N26 Forward Relocation Request sent to MME {peer} (seq={seq}) for UE \
@@ -2465,6 +2493,84 @@ mod tests {
         let xact = server.xact.lock().await;
         assert_eq!(xact.mgr.cached_response_count(), 1);
         assert!(xact.mgr.lookup_cached_response(peer, 0x7554).is_some());
+    }
+
+    /// The Forward Relocation Complete Notification is of the UE that its TEID names, also when
+    /// the MME takes two at once. The sessions that the MME admitted are in the EPS then, and no
+    /// other one (#3746).
+    #[tokio::test]
+    async fn the_admitted_sessions_are_in_the_eps_3746() {
+        use crate::n26_moved::EpsMove;
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        crate::test_support::init_context();
+        clear_forward_relocation_state_for_test();
+        let server = N26Server::open("127.0.0.1:0".parse().unwrap(), 1).await;
+        let server = server.expect("N26 socket");
+        let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = mme.local_addr().unwrap();
+        let ctx = amf_self();
+        let ues = [37_460_001u64, 37_460_002];
+        for ue_id in ues {
+            let mut ue = AmfUe::new(ue_id, 1);
+            for psi in 1..=3 {
+                ue.assigned_ebis.push(crate::context::AssignedEbi {
+                    ebi: 4 + psi,
+                    pdu_session_id: psi,
+                    arp: crate::context::EbiArp {
+                        priority_level: 8,
+                        preempt_cap: "NOT_PREEMPT".into(),
+                        preempt_vuln: "PREEMPTABLE".into(),
+                    },
+                });
+            }
+            {
+                let ctx = ctx.read().unwrap();
+                ctx.amf_ue_publish(&ue, 1, 1);
+                for psi in 1..=3 {
+                    ctx.sess_add(ue_id, psi).expect("a session");
+                }
+            }
+            // Session 3 is not given to the MME, and session 2 not admitted.
+            crate::n26_moved::offer(ue_id, &[1, 2]);
+            let accepted = ForwardRelocationOutcome::Accepted {
+                mme_teid: Some(ue_id as u32 + 100),
+                peer,
+                target_to_source_container: vec![1],
+                admitted_ebis: vec![5, 7],
+                dl_count_used: 0,
+            };
+            record_forward_relocation_outcome(ue_id, accepted);
+        }
+        let states = |ue: u64| {
+            let ctx = ctx.read().unwrap();
+            [1, 2, 3].map(|psi| ctx.sess_find_by_psi(ue, psi).unwrap().eps_move)
+        };
+        let before = [EpsMove::Offered, EpsMove::Offered, EpsMove::No];
+        let after = [EpsMove::Moved, EpsMove::Offered, EpsMove::No];
+        for (index, expected) in [(1, [before, after]), (0, [after, after])] {
+            let kind = Gtp2MessageType::ForwardRelocationCompleteNotification as u8;
+            let header = Gtp2Header::new(kind, ues[index] as u32, 20 + index as u32);
+            let notification = Gtp2Message::new(header).encode();
+            mme.send_to(&notification, server.local_addr())
+                .await
+                .unwrap();
+            let mut buf = [0u8; 256];
+            let len = tokio::time::timeout(std::time::Duration::from_secs(10), mme.recv(&mut buf));
+            let len = len.await.expect("an acknowledge").unwrap();
+            let mut answer = bytes::Bytes::copy_from_slice(&buf[..len]);
+            let answer = Gtp2Message::decode(&mut answer).unwrap();
+            assert_eq!(answer.header.teid, Some(ues[index] as u32 + 100));
+            for _ in 0..200 {
+                if ues.map(states) == expected {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(ues.map(states), expected);
+        }
+        for ue in ues {
+            ctx.read().unwrap().amf_ue_remove(ue);
+        }
     }
 
     /// **#755 (review of #851, MINOR A).** The response cache is purged where in-flight
