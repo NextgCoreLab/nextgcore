@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use crate::context::{smf_self, PduSessionType, PolicyBinding, SmfBearer, SmfSess, UpCnxState};
 use crate::gtp_build::{FTeid, Gtp2Cause};
 use crate::gtp_handler::{CreateSessionRequest, ModifyBearerRequest};
+use crate::qos_in_eps::AtMme;
+use crate::session_modification::DefaultQos;
 use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, up_security};
 
 /// How long the UE has between the two requests. No specification gives a value; it is longer than
@@ -48,6 +50,8 @@ pub struct Prepared {
     ebi: u8,
     /// The session as the SGW knows it.
     view: SmfSess,
+    /// #3799: the QoS that the MME gets with it.
+    qos: AtMme,
 }
 
 impl Prepared {
@@ -180,6 +184,7 @@ pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result
         user,
         ebi: asked.ebi,
         view: view.clone(),
+        qos: AtMme::of(&DefaultQos::of(&binding)),
     };
     Ok(Offer {
         view,
@@ -364,6 +369,7 @@ pub(crate) async fn switch(
         s.sgw_s5c_ip = view.sgw_s5c_ip.clone();
         s.sgw_restart_counter = view.sgw_restart_counter;
         s.sgw_attached_at = view.sgw_attached_at;
+        s.qos_changes.at_mme = Some(prepared.qos.clone());
         in_eps = Some(s.clone());
     });
     let Some(in_eps) = in_eps else {

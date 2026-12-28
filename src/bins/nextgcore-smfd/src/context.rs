@@ -1063,6 +1063,8 @@ pub struct SmfSess {
     pub asked_for_eps_at: Option<std::time::Instant>,
     /// #3707: its move to EPS without N26.
     pub takeover: crate::eps_takeover::Takeover,
+    /// #3799: the changes of its QoS that an MME, or the UE in 5GS, has yet to get.
+    pub qos_changes: crate::qos_in_eps::Changes,
     /// #582: the FARs this SMF created for the additional NG-U tunnels of a split PDU
     /// session (dual connectivity, TS 38.413 §8.2.5), replaced on the next indication.
     pub dc_tunnel_fars: Vec<u32>,
@@ -1271,6 +1273,7 @@ impl SmfSess {
             moved_to_eps: false,
             asked_for_eps_at: None,
             takeover: Default::default(),
+            qos_changes: Default::default(),
             dc_tunnel_fars: Vec::new(),
             dedicated_dl_ebis: Vec::new(),
             smpolicycontrol_features: 0,

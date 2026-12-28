@@ -285,6 +285,17 @@ impl TransportDelayLegHeld {
 }
 
 /// #2270 follow-up: whether a task owns session `r`'s IE 271 leg.
+/// A QoS Monitoring Request of the session is held back.
+#[cfg(test)]
+pub(crate) fn hold_back_for_test(r: &str) {
+    with(|m| m.entry(r.to_string()).or_default().n2_deferred = true);
+}
+
+#[cfg(test)]
+pub(crate) fn is_held_back_for_test(r: &str) -> bool {
+    with(|m| m.get(r).is_some_and(|s| s.n2_deferred))
+}
+
 #[cfg(test)]
 pub(crate) fn leg_owned_for_test(r: &str) -> bool {
     with(|m| m.get(r).is_some_and(|s| s.tdr_busy))
