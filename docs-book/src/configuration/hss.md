@@ -1,6 +1,6 @@
 # HSS Configuration
 
-The HSS (Home Subscriber Server, `nextgcore-hssd`) is the central subscriber database of the 4G/EPS side of the dual 5G+4G core. Its one real wire interface is **S6a**: a Diameter server (application ID 16777251) that accepts MME connections and answers AIR (Authentication-Information), ULR (Update-Location) and PUR (Purge-UE) requests, and carries HSS-initiated CLR (Cancel-Location) and IDR (Insert-Subscriber-Data) on the same connections — per TS 29.272 and RFC 6733 as cited throughout `src/bins/nextgcore-hssd/src/s6a_path.rs`. Authentication vectors are generated with Milenage, including real AUTS re-synchronisation (TS 33.102 §6.3.5 per code comments) and per-vector random RAND (TS 33.401 per code comment). **Cx** (IMS, application ID 16777216) and **SWx** (non-3GPP AAA, TS 29.273 per the `swx_path.rs` header) exist as handler libraries (`handle_uar`/`handle_mar`/`handle_sar`/`handle_lir` in `cx_path.rs`, `handle_mar`/`handle_sar` in `swx_path.rs`), and both applications are advertised in the S6a server's capabilities exchange, but no request dispatch reaches those handlers: only S6a requests are answered. The HSS speaks no SBI, S1AP or GTP.
+The HSS (Home Subscriber Server, `nextgcore-hssd`) is the central subscriber database of the 4G/EPS side of the dual 5G+4G core. Its one real wire interface is **S6a**: a Diameter server (application ID 16777251) that accepts MME connections and answers AIR (Authentication-Information), ULR (Update-Location) and PUR (Purge-UE) requests, and carries HSS-initiated CLR (Cancel-Location) and IDR (Insert-Subscriber-Data) on the same connections — per TS 29.272 and RFC 6733 as cited throughout `src/bins/nextgcore-hssd/src/s6a_path.rs`. Authentication vectors are generated with Milenage, including real AUTS re-synchronisation (TS 33.102 §6.3.5 per code comments) and per-vector random RAND (TS 33.401 per code comment). **Cx** (IMS, application ID 16777216) and **SWx** (non-3GPP AAA, TS 29.273 per the `swx_path.rs` header) exist as handler libraries (`handle_uar`/`handle_mar`/`handle_sar`/`handle_lir` in `cx_path.rs`, `handle_mar`/`handle_sar` in `swx_path.rs`), and both applications are advertised in the S6a server's capabilities exchange, but no request dispatch reaches those handlers: only S6a requests are answered. With an NRF configured the HSS is also an SBI **consumer**: it tells the UDM when a UE registers in EPS (see [The UDM of a 5GC](#the-udm-of-a-5gc)). It has no SBI server, and speaks no S1AP or GTP.
 
 Configuration comes from a YAML file (default `/etc/nextgcore/hss.yaml`, `-c/--config`), CLI flags and a few environment variables. Unlike the 5GC NFs, an **unreadable or invalid YAML file stops startup** (`hss_context_parse_config` in `context.rs`): a silently ignored file would revert the node's Diameter identity to a different PLMN. A file with no `hss.diameter` block (the shipped one) is fine and keeps the defaults. The subscriber store (MongoDB, via `nextgcore-dbi`) is opened at startup and is mandatory (#478): with no `--db-uri` and no `db_uri` in the file the daemon exits.
 
@@ -45,6 +45,8 @@ hss:
 | `hss.diameter.port_tls`, `.no_fwd` | u16, bool | none | Parsed into the Diameter config. |
 | `hss.diameter.timer_tc` | i32 (s) | `1` (applied as `.max(1)`) | Tc timer (RFC 6733 §12). |
 | `hss.diameter.connections[]` | list | empty | Peers: `identity`, `addr`, `port`, `timer_tc`. |
+| `hss.sbi.client.nrf[0].uri` | URI | none | The NRF of a 5GC with the same subscribers, `http://` or `https://`. Without it the HSS uses no SBI. `HSS_NRF_URI` overrides it. A URI that cannot be read stops startup. |
+| `hss.sbi.oauth2.require` | bool | `false` | Present access tokens under the `dev` SBI profile too; the `production` profile always does. `NEXTGCORE_SBI_OAUTH2_REQUIRE` overrides it. |
 | `hss.freeDiameter` | path | none | Recorded for diagnosis only; this daemon does not parse freeDiameter `.conf` files. |
 
 The `--diameter-id`/`--diameter-realm`/`--diameter-addr`/`--diameter-port` flags override the YAML values.
@@ -76,6 +78,40 @@ From the clap `Args` struct in `src/bins/nextgcore-hssd/src/main.rs`:
 | `--db-uri` | string | unset | Subscriber-store MongoDB URI; wins over the YAML `db_uri`. One of the two is required. |
 | `--db-name` | string | `nextgcore` | Parsed but not passed anywhere; the database comes from the URI. |
 
+## The UDM of a 5GC
+
+A UE that moves from 5GS to EPS stays registered at its AMF until the UDM ends that registration (TS 23.502 §4.11.1.3.2 step 15). An HSS that has an NRF asks the UDM for that, as long as the MME did not say that the UE stays registered in both systems (the Dual-Registration-5G-Indicator of the ULR-Flags, TS 29.272 §7.3.7):
+
+1. At start the HSS registers at the NRF as an NF of type `HSS` without services, and sends heartbeats. It deregisters when it ends.
+2. After each successful Update Location of an MME it searches the NRF for a UDM with `nudm-uecm` that serves the subscriber, and sends `POST /nudm-uecm/v1/{supi}/registrations/amf-3gpp-access/dereg-amf` with `5GS_TO_EPS_MOBILITY` (TS 29.503 §5.3.2.9). The UDM's `204`, and its `404` for a UE without a registration at an AMF, are both fine.
+
+The answer to the MME does not wait for any of this. A request that reached no UDM is made once more after 1 s. Everything ends 5 s after the Update Location: later the UE can be back at an AMF. A failure is one warning in the log, without the subscriber.
+
+| Setting | Meaning |
+|---|---|
+| `HSS_NRF_URI` | The NRF, before `hss.sbi.client.nrf` |
+| `NEXTGCORE_SBI_PROFILE` | `production` (default): mutual TLS and access tokens. `dev`: plain HTTP/2 to the UDM, tokens only with `hss.sbi.oauth2.require` |
+| `NEXTGCORE_HSS_INSTANCE_ID` | The NF instance ID. It has to be the one in the certificate |
+| `NEXTGCORE_NRF_TLS_*`, `NEXTGCORE_SBI_TLS_*` | The CA, the client certificate and its key, see the [overview](overview.md). Without them the files `ca.crt`, `client.crt` and `client.key` in `/etc/nextgcore/tls` are used |
+
+The certificate needs the subjectAltName `urn:uuid:<NF instance ID>` and the NF type `HSS` (TS 33.310 §6.1.3c.3). For a development 5GC, `docker/rust/certs/generate-dev-certs.sh` issues it as `hss.crt`. The UDM's `allowed_nf_types` has to have `HSS`, as it has by default.
+
+In the EPC of `deploy/eks/profiles/epc` (EKS and OpenShift) the HSS reads an optional ConfigMap and an optional Secret; restart its Deployment after a change:
+
+```bash
+kubectl -n nextg-epc create configmap hss-sbi \
+  --from-literal=HSS_NRF_URI=https://nrf.nextg-system.svc.cluster.local:7777 \
+  --from-literal=NEXTGCORE_NRF_TLS_SERVER_NAME=nrf \
+  --from-literal=NEXTGCORE_SBI_PROFILE=dev \
+  --from-literal=NEXTGCORE_HSS_INSTANCE_ID=6b1d7e3c-0000-4000-8000-000000000550
+kubectl -n nextg-epc create secret generic hss-sbi-tls \
+  --from-file=ca.crt --from-file=client.crt=hss.crt --from-file=client.key=hss.key
+```
+
+`dev` is for a 5GC whose UDM has no TLS, as in the shipped manifests. The certificate has to be of the same CA as the NRF's. The shipped manifests have no NetworkPolicy; where there is one, it has to allow the HSS to reach the NRF and the UDM (TCP 7777). With `docker-compose-epc.yml` set `HSS_NRF_URI`, mount the certificate at `/etc/nextgcore/tls`, and connect the container to the 5GC's network. The Helm chart and `k8s/` have no HSS.
+
+**Do not turn this on in a network without N26 that has UEs which use both systems at the same time.** mmed does not send the Dual-Registration-5G-Indicator yet, so the HSS would end the 5GS registration of such a UE.
+
 ## Behavior notes
 
 - **S6a failure model** (TS 29.272 §7.4 + RFC 6733 §7.1 per code comments, `S6aFailure` in `s6a_path.rs`): missing mandatory AVPs → Result-Code 5005 (`DIAMETER_MISSING_AVP`); unknown command → 3001 with the E-bit set (protocol error, RFC 6733 §7.2 per code comment); unknown subscriber → Experimental-Result 5001 (`ERROR_USER_UNKNOWN`, vendor 10415); failed AUTS resync → Experimental 4181 (`AUTHENTICATION_DATA_UNAVAILABLE`); subscriber without any APN configuration → Experimental 5420 (`ERROR_UNKNOWN_EPS_SUBSCRIPTION`, TS 29.272 §5.2.1.1.3 per code comment) unless the ULR sets Skip-Subscriber-Data; any other internal error → 5012 (`DIAMETER_UNABLE_TO_COMPLY`). User-Name (IMSI) is enforced on every request; AIR additionally requires Visited-PLMN-Id and Requested-EUTRAN-Authentication-Info; ULR requires Visited-PLMN-Id, RAT-Type and ULR-Flags (TS 29.272 Tables 7.2.5/1, 7.2.3/1 per code comments).
@@ -88,4 +124,4 @@ From the clap `Args` struct in `src/bins/nextgcore-hssd/src/main.rs`:
 - **3GPP-Charging-Characteristics (#56).** Encoded as the TS 29.061 §16.4.7.2 **4-character hexadecimal UTF8String**, not the raw 2-octet OctetString this tree used to emit — two octets round-trip against themselves and against nothing else. Both encodings are **accepted** on parse, so a peer still sending the legacy form keeps working. The value is now sourced from the subscriber record (per-APN `charging_characteristics` first, then subscriber-level) instead of the hardcoded `None` it used to be; a provisioned value that is not 4 hex characters is **omitted with a warning** naming the subscriber, because a wrong charging class is a billing error. *Verification limit: TS 29.061 is not vendored in this tree, so the 4-hex-char form rests on TS 29.272 Table 7.3.1/2's deferral to it plus issue #56's citation, not on a quotable local source — which is why the parser accepts both.*
 - **Subscriber-change watching is OFF by default (#56).** `HSS_SUBSCRIBER_WATCH=1` enables a 5 s poll of the subscriber collection that drives IDR on a changed subscription and CLR (`SUBSCRIPTION_WITHDRAWAL`) on a deleted one (TS 29.272 §5.2.2.1.1, §5.2.1.2.1). Issue #56's suggested approach was to wire this into "the existing DB change-poll loop"; **there was no such loop** — the event loop was a 100 ms `sleep` with comments describing what a full implementation would do — so it was built. Off by default because it is the one part whose MongoDB read no test in this tree can verify, and a misfiring watcher does not merely fail to notify: it sends unsolicited Cancel Locations that **detach live UEs**. Deliberate design points: an inter-MME move sends nothing (that Cancel Location is `handle_ulr`'s, and acting here too would cancel the same UE twice); a newly attached subscriber sends nothing (its data came in the ULA); the fingerprint covers only the fields that reach Subscription-Data, so an SQN increment — which happens on *every* authentication — does not fire an IDR; and a failed read keeps the previous view rather than reading as "every subscriber was deleted".
 - **Process model**: the main thread runs a 100 ms polling loop that watches the shutdown flag and state-machine health, sweeps the outstanding HSS-initiated request table every 5 s, and (when enabled) polls for subscriber changes every 5 s; the S6a server runs on its own single-threaded tokio runtime in a dedicated `hss-s6a-diameter` thread, with MongoDB-touching dispatch pushed to the blocking pool. MongoDB change-stream integration in `sm.rs` is placeholder-level ("Note: Call …" comments); #56's watcher polls instead. There are no state files, but there is a running marker (see restart restoration above).
-- **Environment variables**: `HSS_SUBSCRIBER_WATCH` (`1`/`true`/`yes`/`on` enables subscriber-change watching, #56) and `HSS_RUNTIME_DIR` (directory for the running marker, default `/var/run/nextgcore`, #56). `OTEL_EXPORTER_OTLP_ENDPOINT` has no effect: no exporter is built in. `RUST_LOG` overrides `-e/--log-level` when set.
+- **Environment variables**: `HSS_NRF_URI` and the SBI settings (see [The UDM of a 5GC](#the-udm-of-a-5gc)), `HSS_SUBSCRIBER_WATCH` (`1`/`true`/`yes`/`on` enables subscriber-change watching, #56) and `HSS_RUNTIME_DIR` (directory for the running marker, default `/var/run/nextgcore`, #56). `OTEL_EXPORTER_OTLP_ENDPOINT` has no effect: no exporter is built in. `RUST_LOG` overrides `-e/--log-level` when set.

@@ -16,6 +16,7 @@ pub mod sm;
 pub mod subscriber_watch;
 pub mod swx_path;
 pub mod timer;
+pub mod udm_client;
 
 // Re-export commonly used types
 pub use context::{
