@@ -585,6 +585,7 @@ async fn pfcp_create_indirect_forwarding(
             outer_header_creation: Some((0x0100, target.0, Some(target.1), None)),
             network_instance: None,
             proxying: 0,
+            redirect: None,
         }],
         create_qers: flows
             .iter()
@@ -652,6 +653,7 @@ async fn pfcp_create_n3_indirect_forwarding(
             outer_header_creation: Some((0x0100, target.0, Some(target.1), None)),
             network_instance: None,
             proxying: 0,
+            redirect: None,
         }],
         create_qers: qfis
             .iter()

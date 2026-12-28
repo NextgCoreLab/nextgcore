@@ -13,22 +13,22 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 /// All traffic in rating group 10, with a quota.
-fn online() -> Value {
+pub(super) fn online() -> Value {
     let online = json!({ "chgDecs": { "c": { "online": true, "offline": false } } });
     merged(all_traffic(), online)
 }
 
 /// What a CHF says of rating group 10.
-fn of_ten(information: Value) -> Value {
+pub(super) fn of_ten(information: Value) -> Value {
     json!({ "multipleUnitInformation": [merged(json!({ "ratingGroup": 10 }), information)] })
 }
 
-fn granted(octets: u64) -> Value {
+pub(super) fn granted(octets: u64) -> Value {
     of_ten(json!({ "resultCode": "SUCCESS", "grantedUnit": { "totalVolume": octets } }))
 }
 
 /// Settings with which only the CHF stops traffic, and a request is repeated for long.
-fn patient() -> charging::Settings {
+pub(super) fn patient() -> charging::Settings {
     charging::Settings {
         attempts: 1000,
         ..limits(0)
@@ -36,14 +36,14 @@ fn patient() -> charging::Settings {
 }
 
 /// Whether `body` asks for a quota for `group`.
-fn asks(body: &Value, group: u32) -> bool {
+pub(super) fn asks(body: &Value, group: u32) -> bool {
     let usage = body["multipleUnitUsage"].as_array().into_iter().flatten();
     let mut of_group = usage.filter(|u| u["ratingGroup"] == group);
     of_group.any(|u| u["requestedUnit"].is_object())
 }
 
 /// The triggers of the containers of group 10 in `body`.
-fn why(body: &Value) -> Vec<String> {
+pub(super) fn why(body: &Value) -> Vec<String> {
     let containers = containers(body, 10);
     let all = containers.iter().flat_map(|c| triggers(c));
     all.map(str::to_string).collect()
@@ -55,7 +55,7 @@ fn octets(chf: &Chf, groups: [u32; 2]) -> [u64; 2] {
 }
 
 /// The UPF has each gate that the SMF wants.
-async fn settled(net: &Net) {
+pub(super) async fn settled(net: &Net) {
     until("the gate at the UPF", || {
         let b = net.binding();
         let session = b.usage.charging.as_deref().expect("charged");
@@ -65,7 +65,7 @@ async fn settled(net: &Net) {
 }
 
 /// The answer to request number `n` is taken, and the UPF has the gate.
-async fn answered(chf: &Chf, net: &Net, n: usize) {
+pub(super) async fn answered(chf: &Chf, net: &Net, n: usize) {
     chf.until("the request", |g| g.requests.len() >= n).await;
     until("its answer", || {
         let b = net.binding();
@@ -76,7 +76,7 @@ async fn answered(chf: &Chf, net: &Net, n: usize) {
     settled(net).await;
 }
 
-async fn session(chf: &Chf, psi: u8, created: Value) -> Net {
+pub(super) async fn session(chf: &Chf, psi: u8, created: Value) -> Net {
     let net = Net::new(psi, created).await;
     answered(chf, &net, 1).await;
     net

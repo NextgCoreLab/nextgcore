@@ -4,7 +4,7 @@
 //! Without a CHF the traffic of a charged PCC rule is carried, and nobody hears of its usage.
 //! That is logged once for each PCF and DNN, and each such rule is counted.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -41,6 +41,11 @@ pub struct Settings {
     /// A quota is given back after this time without traffic, when the CHF does not say one; 0
     /// is never.
     pub quota_holding_seconds: u32,
+    /// The filter rules that a `filterId` of the CHF names: what stays accessible after the last
+    /// quota (#3626).
+    pub filter_lists: BTreeMap<String, Vec<String>>,
+    /// The addresses and prefixes of the redirect servers that the CHF names by their host name.
+    pub redirect_addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -99,6 +104,8 @@ impl Default for Settings {
             keep_hours: 24,
             without_quota: WithoutQuota::Stop,
             quota_holding_seconds: 0,
+            filter_lists: BTreeMap::new(),
+            redirect_addresses: Vec::new(),
         }
     }
 }
@@ -107,6 +114,21 @@ static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 
 /// Whether `settings` can be used.
 pub fn check(settings: &Settings) -> Result<(), String> {
+    for (id, rules) in &settings.filter_lists {
+        let not_read = |r: &&String| crate::final_unit::flow_description(r).is_none();
+        if let Some(rule) = rules.iter().find(not_read) {
+            return Err(format!(
+                "filter_lists: {rule:?} of {id:?} is not a filter rule such as \"permit out 6 from \
+                 192.0.2.1 443 to assigned\""
+            ));
+        }
+    }
+    let addresses = &settings.redirect_addresses;
+    if let Some(a) = (addresses.iter()).find(|a| crate::final_unit::all_of(a).is_none()) {
+        return Err(format!(
+            "redirect_addresses: {a:?} is not an IP address or a prefix"
+        ));
+    }
     match settings.chf.as_deref() {
         Some(uri) if crate::chf::api_root(uri).is_none() => {
             Err(format!("chf {uri:?} is not an http or https URI"))
@@ -245,16 +267,16 @@ pub fn needs_pdrs(decisions: &PccDecisions, id: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum About {
     NotCharged,
-    /// The final unit action, in place of the PCF.
+    /// Why the final unit action is not done, in place of the PCF.
     Action,
 }
 
-/// The CHF gave a `finalUnitAction` that is not supported.
-pub(crate) fn action_not_done(action: &str, dnn: &str) {
-    if first_for(About::Action, action, dnn) {
+/// A `finalUnitAction` of the CHF is not done, or not all of it.
+pub(crate) fn action_not_done(why: &str, dnn: &str) {
+    if first_for(About::Action, why, dnn) {
         log::warn!(
-            "The CHF wants {action} for traffic of DNN {dnn} without a quota, which is not \
-             supported: the traffic is stopped. This is logged once for a DNN."
+            "The final unit action of the CHF for traffic of DNN {dnn} without a quota: {why}. \
+             This is logged once for a DNN."
         );
     }
 }

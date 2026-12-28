@@ -425,6 +425,7 @@ fn downlink_rules(
             outer_header_creation: Some((ohc, bearer.sgw_s5u_teid, v4, v6)),
             network_instance: None,
             proxying: 0,
+            redirect: None,
         },
         crate::n4_build::PdrParams {
             pdr_id: dl,
