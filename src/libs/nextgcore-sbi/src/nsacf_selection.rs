@@ -248,15 +248,24 @@ fn known() -> MutexGuard<'static, HashMap<Key, Known>> {
     KNOWN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The NSACF that is known for `key`.
+fn found_for(key: &Key) -> Option<Nsacf> {
+    let all = known();
+    let (nsacf, _) = all.get(key)?.found.as_ref()?;
+    Some(nsacf.clone())
+}
+
 /// The NSACF for `wanted`, from the NRF at `nrf_uri`, whose client is `nrf`. `requester` is the
 /// type of this NF. `None`: there is none for the area.
 ///
-/// When the NRF does not answer, what it said before stays.
+/// The caller waits no longer than `wait`. After that, and when the NRF does not answer, what it
+/// said before stays. The search goes on, and its answer is there for the next caller.
 pub async fn nsacf_for(
     nrf_uri: &str,
     nrf: &SbiClient,
-    requester: &str,
+    requester: &'static str,
     wanted: &Wanted,
+    wait: Duration,
 ) -> Option<Nsacf> {
     let key = (nrf_uri.to_string(), wanted.clone());
     let turn = {
@@ -274,21 +283,38 @@ pub async fn nsacf_for(
         }
         entry.turn.clone()
     };
-    let _turn = turn.lock().await;
-    {
-        let now = Instant::now();
-        let mut all = known();
-        let entry = all.get_mut(&key)?;
-        if now < entry.until {
-            return entry.found.as_ref().map(|(nsacf, _)| nsacf.clone());
+    let searched = async {
+        let turn = turn.lock_owned().await;
+        {
+            let now = Instant::now();
+            let mut all = known();
+            let entry = all.get_mut(&key)?;
+            if now < entry.until {
+                return None;
+            }
+            // Until the search ends the others go on with what is known.
+            (entry.asked, entry.until) = (now, now + PAUSE);
         }
-        // Also when this search is given up. Until it ends the others go on with what is known.
-        (entry.asked, entry.until) = (now, now + PAUSE);
-    }
+        let (nrf, key) = (nrf.clone(), key.clone());
+        let search = tokio::spawn(async move {
+            search_for(&nrf, requester, &key).await;
+            drop(turn);
+        });
+        search.await.ok()
+    };
+    let _ = tokio::time::timeout(wait, searched).await;
+    found_for(&key)
+}
+
+/// Search, and keep what is found.
+async fn search_for(nrf: &SbiClient, requester: &str, key: &Key) {
+    let wanted = &key.1;
     let answer = tokio::time::timeout(SEARCH_WAIT, searches(nrf, requester, wanted)).await;
     let answer = answer.unwrap_or_else(|_| Err("no answer in time".into()));
     let mut all = known();
-    let entry = all.get_mut(&key)?;
+    let Some(entry) = all.get_mut(key) else {
+        return;
+    };
     match answer {
         Ok((found, validity)) => {
             let longest = match &found {
@@ -307,7 +333,6 @@ pub async fn nsacf_for(
             wanted.snssai()
         ),
     }
-    entry.found.as_ref().map(|(nsacf, _)| nsacf.clone())
 }
 
 /// Once for each change, not for each UE.

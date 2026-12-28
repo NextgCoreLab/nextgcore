@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
 use crate::message::SbiResponse;
@@ -121,6 +121,8 @@ struct Nrf {
     nsacfs: Arc<Mutex<Vec<Value>>>,
     asked: Arc<Mutex<Vec<String>>>,
     fails: Arc<AtomicBool>,
+    /// Milliseconds until it answers.
+    slow: Arc<AtomicU64>,
 }
 
 impl Nrf {
@@ -129,7 +131,9 @@ impl Nrf {
         let nsacfs = Arc::new(Mutex::new(nsacfs));
         let asked = Arc::new(Mutex::new(Vec::new()));
         let fails = Arc::new(AtomicBool::new(false));
+        let slow = Arc::new(AtomicU64::new(50));
         let (held, seen, down) = (nsacfs.clone(), asked.clone(), fails.clone());
+        let time = slow.clone();
         let (server, addr) = sbi_server_on_free_port(move |request: SbiRequest| {
             let param = |name: &str| request.http.get_param(name).cloned().unwrap_or_default();
             assert_eq!(param("target-nf-type"), "NSACF");
@@ -147,8 +151,9 @@ impl Nrf {
                 .collect();
             seen.lock().unwrap().push(area);
             let fails = down.load(Ordering::SeqCst);
+            let time = Duration::from_millis(time.load(Ordering::SeqCst));
             async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(time).await;
                 if fails {
                     return SbiResponse::with_status(503);
                 }
@@ -164,11 +169,16 @@ impl Nrf {
             nsacfs,
             asked,
             fails,
+            slow,
         }
     }
 
     async fn nsacf_for(&self, area: &str) -> Option<u16> {
-        let found = nsacf_for(&self.uri, &self.client, "AMF", &wanted(area)).await;
+        self.nsacf_in(area, Duration::from_secs(10)).await
+    }
+
+    async fn nsacf_in(&self, area: &str, wait: Duration) -> Option<u16> {
+        let found = nsacf_for(&self.uri, &self.client, "AMF", &wanted(area), wait).await;
         found.map(|nsacf| nsacf.port)
     }
 
@@ -245,31 +255,26 @@ async fn what_the_nrf_said_stays_while_it_does_not_answer_3008() {
     assert_eq!(nrf.nsacf_for("south").await, Some(22));
 }
 
+/// The callers do not wait for it, and its answer is there for the next one.
 #[tokio::test]
-async fn a_search_that_is_given_up_counts_as_one_3008() {
-    use_dev_profile();
-    let hole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = hole.local_addr().unwrap().port();
-    let connections = Arc::new(AtomicUsize::new(0));
-    let seen = connections.clone();
-    let held = tokio::spawn(async move {
-        let mut open = Vec::new();
-        while let Ok((c, _)) = hole.accept().await {
-            seen.fetch_add(1, Ordering::SeqCst);
-            open.push(c);
-        }
-    });
-    let uri = format!("http://127.0.0.1:{port}");
-    let patience = Duration::from_millis(100);
-    for n in 0..3 {
-        let client = SbiClient::new(sbi_peer_client_config("127.0.0.1", port));
-        let wanted = wanted("north");
-        let found = nsacf_for(&uri, &client, "AMF", &wanted);
-        let answer = tokio::time::timeout(patience, found).await;
-        assert_eq!(answer.is_err(), n == 0, "only the first one waits");
-    }
-    assert_eq!(connections.load(Ordering::SeqCst), 1);
-    held.abort();
+async fn a_slow_answer_is_for_the_next_caller_3008() {
+    let nrf = Nrf::with(vec![nsacf(31, of(json!(["north"])), json!({}))]).await;
+    let (short, long) = (Duration::from_millis(100), Duration::from_secs(10));
+    nrf.slow.store(700, Ordering::SeqCst);
+    assert_eq!(nrf.nsacf_in("north", short).await, None);
+    // Another one meanwhile makes no search of its own, also after the pause.
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!(nrf.nsacf_in("north", long).await, Some(31));
+    assert_eq!(nrf.nsacf_in("north", Duration::ZERO).await, Some(31));
+    assert_eq!(nrf.asked(), ["north"]);
+
+    // What is known is for the caller that searches too.
+    nrf.slow.store(60_000, Ordering::SeqCst);
+    has_changed("30080000-0000-4000-8000-000000000031");
+    let started = Instant::now();
+    assert_eq!(nrf.nsacf_in("north", short).await, Some(31));
+    assert!(started.elapsed() >= short, "it did not wait");
+    assert_eq!(nrf.asked(), ["north"]);
 }
 
 #[test]

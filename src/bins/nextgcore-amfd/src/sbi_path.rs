@@ -6622,11 +6622,12 @@ pub(crate) fn nsac_service_area() -> Option<String> {
 }
 
 /// The NSACF for `slice` in the NSAC service area `area` of this AMF (#3008): from the NRF, or
-/// the one of `NSACF_SBI_ADDR` when the NRF knows none for the area.
+/// the one of `NSACF_SBI_ADDR` when the NRF knows none for the area, or names none within `wait`.
 pub(crate) async fn nsacf_of_area(
     area: &str,
     slice: &crate::context::SNssai,
     plmn: &crate::context::PlmnId,
+    wait: std::time::Duration,
 ) -> Option<(String, u16)> {
     let slice = crate::slice_selection::normal(slice);
     let wanted = nextgcore_sbi::nsacf_selection::Wanted {
@@ -6637,7 +6638,7 @@ pub(crate) async fn nsacf_of_area(
     };
     if let Some(uri) = global_context().get_nrf_uri().await {
         if let Some(nrf) = capped_nrf_client(&uri, MAX_NRF_RESPONSE_BODY) {
-            let found = nextgcore_sbi::nsacf_selection::nsacf_for(&uri, &nrf, "AMF", &wanted);
+            let found = nextgcore_sbi::nsacf_selection::nsacf_for(&uri, &nrf, "AMF", &wanted, wait);
             if let Some(nsacf) = found.await {
                 return Some((nsacf.host, nsacf.port));
             }

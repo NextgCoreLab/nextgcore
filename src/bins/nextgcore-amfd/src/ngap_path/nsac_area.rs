@@ -86,13 +86,14 @@ pub(super) async fn asked(
         };
         return allowed.iter().map(one).collect();
     };
-    let until = until.min(tokio::time::Instant::now() + DISCOVERY_WAIT);
+    let left = until.saturating_duration_since(tokio::time::Instant::now());
+    let wait = left.min(DISCOVERY_WAIT);
     // At the same time: a slow search is not to use up the wait of the others.
     let mut searches = tokio::task::JoinSet::new();
     for (n, snssai) in allowed.iter().enumerate() {
         let (area, snssai, plmn) = (area.clone(), snssai.clone(), plmn.clone());
         searches.spawn(async move {
-            let nsacf = crate::sbi_path::nsacf_of_area(&area, &snssai, &plmn).await;
+            let nsacf = crate::sbi_path::nsacf_of_area(&area, &snssai, &plmn, wait).await;
             (n, nsacf)
         });
     }
@@ -102,7 +103,7 @@ pub(super) async fn asked(
         was_elsewhere: elsewhere.iter().any(|s| normal(s) == normal(snssai)),
     };
     let mut asked: Vec<Asked> = allowed.iter().map(one).collect();
-    while let Ok(Some(found)) = tokio::time::timeout_at(until, searches.join_next()).await {
+    while let Some(found) = searches.join_next().await {
         if let Ok((n, nsacf)) = found {
             asked[n].nsacf = nsacf;
         }

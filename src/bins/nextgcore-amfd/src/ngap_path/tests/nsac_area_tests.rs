@@ -119,12 +119,16 @@ struct Nrf {
     _server: SbiServer,
     _back: NrfUriBack,
     nsacfs: Bodies,
+    /// It takes the requests and does not answer.
+    hangs: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Nrf {
     async fn with(nsacfs: Vec<Value>) -> Self {
         let nsacfs = Arc::new(std::sync::Mutex::new(nsacfs));
         let known = nsacfs.clone();
+        let hangs = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let silent = hangs.clone();
         let (server, addr) = sbi_server_on_free_port(move |request: SbiRequest| {
             let is_ours = request.http.get_param("target-nf-type").map(String::as_str);
             let found = if is_ours == Some("NSACF") {
@@ -133,7 +137,13 @@ impl Nrf {
                 Vec::new()
             };
             let body = json!({ "validityPeriod": 60, "nfInstances": found });
-            async move { SbiResponse::ok().with_json_body(&body).expect("json") }
+            let is_silent = silent.load(std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if is_silent {
+                    std::future::pending::<()>().await;
+                }
+                SbiResponse::ok().with_json_body(&body).expect("json")
+            }
         })
         .await;
         let back = NrfUriBack(global_context().get_nrf_uri().await);
@@ -143,6 +153,7 @@ impl Nrf {
             _server: server,
             _back: back,
             nsacfs,
+            hangs,
         }
     }
 }
@@ -309,6 +320,41 @@ async fn without_an_nsacf_there_is_no_address_3008() {
     assert_eq!(asked.await, [of(S1, false), of(S2A, true)]);
 }
 
+/// An NRF that takes the request and does not answer: the UE that makes the search is counted at
+/// the NSACF that is known, and without one at that of `NSACF_SBI_ADDR`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_nrf_leaves_no_ue_uncounted_3008() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _env = super::SmfEnvGuard::acquire(1).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _north = North::set();
+    let (known, configured) = (Nsacf::start().await, Nsacf::start().await);
+    let _nsacf = NssfEnv::set(configured.port);
+    let profile = known.of(json!(["north"]), 1);
+    let nrf = Nrf::with(vec![profile.clone()]).await;
+    let plmn = PlmnId::new("001", "01");
+    let ports = |slices: Vec<SNssai>| {
+        let plmn = plmn.clone();
+        async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(10);
+            let asked = super::nsac_area::asked(&slices, &plmn, &[], until).await;
+            let port = |asked: crate::nsac::Asked| asked.nsacf.map(|(_, port)| port);
+            asked.into_iter().map(port).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(ports(vec![S1]).await, [Some(known.port)]);
+    nrf.hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = profile["nfInstanceId"].as_str().expect("an ID").to_string();
+    let change = crate::nrf_subscription::NotifyAction::Evict(id);
+    let _ = crate::nrf_subscription::apply_notification("NSACF", &change).await;
+    let started = std::time::Instant::now();
+    let both = ports(vec![S1, S2A]).await;
+    assert_eq!(both, [Some(known.port), Some(configured.port)]);
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_secs(2), "no search: {waited:?}");
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+}
+
 /// `ueRegInd` is for the slices in the Allowed NSSAI of the old AMF, of this UE and for this
 /// access, when the UE moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -399,7 +445,7 @@ async fn an_nsacf_that_is_gone_is_replaced_3008() {
     let mut dead = told.of(json!(["north"]), 1);
     dead["nfServices"][0]["ipEndPoints"][0]["port"] = gone.into();
     dead["nfInstanceId"] = "30080000-0000-4000-8000-0000000000dd".into();
-    let find = || crate::sbi_path::nsacf_of_area("north", &S1, &plmn);
+    let find = || crate::sbi_path::nsacf_of_area("north", &S1, &plmn, Duration::from_secs(5));
     let env = super::SmfEnvGuard::acquire(1).await;
     let nrf = Nrf::with(vec![told.of(json!(["north"]), 1)]).await;
     assert_eq!(find().await, at(told.port));
