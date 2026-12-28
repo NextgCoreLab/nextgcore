@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 mod hang;
 mod mongo;
+mod verified_claim;
 
 const SLICE_SD: u32 = 0x00_0686;
 
@@ -1449,6 +1450,10 @@ impl RecordingBackend {
 }
 
 impl UeContextBackend for RecordingBackend {
+    fn claim(&self, rec: &StoredUeContext) -> Result<(), String> {
+        self.ops.lock().unwrap().push(("claim", rec.supi.clone()));
+        self.inner.claim(rec)
+    }
     fn put(&self, rec: &StoredUeContext) -> Result<Written, String> {
         self.ops.lock().unwrap().push(("put", rec.supi.clone()));
         self.inner.put(rec)
@@ -1467,8 +1472,9 @@ impl UeContextBackend for RecordingBackend {
         &self,
         s_tmsi: super::super::ue_context_store::STmsi,
         to_instance: &str,
+        verifies: &dyn Fn(&StoredUeContext) -> bool,
     ) -> Result<Option<StoredUeContext>, String> {
-        self.inner.take_over(s_tmsi, to_instance)
+        self.inner.take_over(s_tmsi, to_instance, verifies)
     }
 }
 
@@ -1931,17 +1937,20 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         changed.guti.tmsi,
     );
     assert!(backend
-        .take_over((s_tmsi.0, s_tmsi.1, s_tmsi.2 + 1), PEER)
+        .take_over((s_tmsi.0, s_tmsi.1, s_tmsi.2 + 1), PEER, &|_| true)
         .expect("lookup")
         .is_none());
     let claimed = backend
-        .take_over(s_tmsi, PEER)
+        .take_over(s_tmsi, PEER, &|_| true)
         .expect("lookup")
         .expect("claimed");
     assert_eq!(claimed.amf_instance_id, PEER);
     assert!(claimed.security == changed.security, "the stored context");
     assert!(
-        backend.take_over(s_tmsi, PEER).expect("lookup").is_none(),
+        backend
+            .take_over(s_tmsi, PEER, &|_| true)
+            .expect("lookup")
+            .is_none(),
         "once"
     );
     assert_eq!(
@@ -1979,7 +1988,10 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         late.put(&rec).expect("a tombstone is there");
         assert_eq!(late.owner(&rec.supi), Ok(None));
     }
-    assert!(backend.take_over(s_tmsi, PEER).expect("lookup").is_none());
+    assert!(backend
+        .take_over(s_tmsi, PEER, &|_| true)
+        .expect("lookup")
+        .is_none());
     let (mut theirs, mut long) = (
         changed.clone(),
         MongoBackend::connect(&uri).expect("connects"),
@@ -1987,6 +1999,13 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
     theirs.amf_instance_id = PEER.to_string();
     long.runs_for_long();
     assert_eq!(long.put(&theirs), Ok(Written::Stored), "another AMF");
+    assert_eq!(restarted.put(&changed), Ok(Written::Lost));
+    // The UE registers there: the record is that AMF's, and the other one's write is lost.
+    assert_eq!(restarted.claim(&changed), Ok(()));
+    let owner = restarted.owner(&rec.supi).expect("owner");
+    assert_eq!(owner, Some(rec.amf_instance_id.clone()));
+    assert_eq!(long.put(&theirs), Ok(Written::Lost));
+    assert_eq!(long.claim(&theirs), Ok(()));
     assert_eq!(restarted.put(&changed), Ok(Written::Lost));
     long.delete(&rec.supi, PEER).expect("delete");
     assert_eq!(long.owner(&rec.supi), Ok(None));
@@ -2055,6 +2074,12 @@ impl FlakyBackend {
 }
 
 impl UeContextBackend for FlakyBackend {
+    fn claim(&self, rec: &StoredUeContext) -> Result<(), String> {
+        if rec.supi == FLAKY_SUPI {
+            self.refuse()?;
+        }
+        self.inner.claim(rec)
+    }
     fn put(&self, rec: &StoredUeContext) -> Result<Written, String> {
         if rec.supi == FLAKY_SUPI {
             self.refuse()?;
@@ -2077,8 +2102,9 @@ impl UeContextBackend for FlakyBackend {
         &self,
         s_tmsi: super::super::ue_context_store::STmsi,
         to_instance: &str,
+        verifies: &dyn Fn(&StoredUeContext) -> bool,
     ) -> Result<Option<StoredUeContext>, String> {
-        self.inner.take_over(s_tmsi, to_instance)
+        self.inner.take_over(s_tmsi, to_instance, verifies)
     }
 }
 
@@ -2342,27 +2368,27 @@ async fn a_takeover_claims_another_instance_s_record_and_without_one_nothing_cha
     const ME: &str = "00000000-0000-4000-8000-0000000000a1";
     assert!(
         backend
-            .take_over((0x155, 0x2A, tmsi + 1), ME)
+            .take_over((0x155, 0x2A, tmsi + 1), ME, &|_| true)
             .expect("lookup")
             .is_none(),
         "another 5G-S-TMSI"
     );
     assert!(
         backend
-            .take_over((0x155, 0x2B, tmsi), ME)
+            .take_over((0x155, 0x2B, tmsi), ME, &|_| true)
             .expect("lookup")
             .is_none(),
         "another AMF Pointer"
     );
     let claimed = backend
-        .take_over((0x155, 0x2A, tmsi), ME)
+        .take_over((0x155, 0x2A, tmsi), ME, &|_| true)
         .expect("lookup")
         .expect("the failed AMF's record");
     assert_eq!(claimed.amf_instance_id, ME);
     assert_eq!(backend.get(supi).expect("stored").amf_instance_id, ME);
     assert!(
         backend
-            .take_over((0x155, 0x2A, tmsi), ME)
+            .take_over((0x155, 0x2A, tmsi), ME, &|_| true)
             .expect("lookup")
             .is_none(),
         "its own record is not taken over again"
@@ -2624,51 +2650,6 @@ async fn ue_of_a_failed_amf(
     (backend, original, peer)
 }
 
-/// **#1185 review m1.** A taken-over UE whose message does not verify is restored idle
-/// (it was CM-CONNECTED at the AMF that failed) and supervised, and is owed its peer
-/// updates still: no UDM registration and no SMF update went out for it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_taken_over_ue_whose_message_fails_integrity_is_idle_and_owed_its_updates() {
-    let (_smf, port, seen) = fake_activating_smf().await;
-    let (_udm, udm_port, udm_seen) = fake_activating_smf().await;
-    let _env = SmfEnvGuard::acquire(port).await;
-    crate::context::amf_context_init(64, 1024, 4096);
-    let (tmsi, supi) = (0x0686_1301u32, "imsi-001010000686131");
-    let (_backend, original, mut peer) =
-        ue_of_a_failed_amf(6_861_301, tmsi, supi, "ref-686-v", port, true).await;
-    peer.udm_override = Some(("127.0.0.1".to_string(), udm_port));
-    peer.sent_ngap = Some(Vec::new());
-    let mut nas =
-        protected_idle_service_request(&original.amf_ue, tmsi, original.amf_ue.ul_count + 1);
-    nas[2] ^= 0xFF; // the MAC fails
-    peer.handle_initial_ue_message(1, &service_request_initial_ue(nas))
-        .await
-        .expect("handled");
-    for _ in 0..3 {
-        settle_offloaded_sbi(&mut peer).await;
-    }
-    let (id, ue) = peer.ue_auth_state.find_by_supi(supi).expect("taken over");
-    assert!(
-        ue.cm_idle,
-        "idle here, whatever it was at the AMF that failed"
-    );
-    assert!(ue.reachability.is_some(), "its mobile reachable timer runs");
-    assert!(ue.taken_over, "the peer updates are still owed");
-    assert!(
-        udm_seen.lock().unwrap().is_empty(),
-        "no UECM registration yet"
-    );
-    assert!(
-        !seen
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, b)| b.contains("servingNfId")),
-        "no SMF update yet"
-    );
-    crash(&mut peer, id);
-}
-
 /// **#1185 review m1.** The UDM refuses the takeover's UECM registration: the UE keeps
 /// the token it had (the UDM's registration is still the old one, #753).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2821,7 +2802,7 @@ async fn a_live_old_amf_forgets_a_taken_over_ue_without_releasing_it() {
     // A peer of the set claims both.
     for t in [tmsi, tmsi2] {
         backend
-            .take_over((0x155, 0x2A, t), PEER)
+            .take_over((0x155, 0x2A, t), PEER, &|_| true)
             .expect("lookup")
             .expect("claimed");
     }
@@ -2911,7 +2892,7 @@ async fn an_implicit_deregistration_of_a_taken_over_ue_releases_nothing() {
     );
     store_now(&mut old).await;
     backend
-        .take_over((0x155, 0x2A, moved.1), PEER)
+        .take_over((0x155, 0x2A, moved.1), PEER, &|_| true)
         .expect("lookup")
         .expect("claimed");
     for id in [moved.0, kept.0] {
