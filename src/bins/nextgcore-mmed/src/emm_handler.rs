@@ -192,6 +192,7 @@ pub fn handle_attach_request(
     let mut last_visited_tai = None;
     let mut ms_network_capability = None;
     let mut additional_security_capability = None;
+    let mut registered_in_5gs = false;
 
     while offset < data.len() {
         let iei = data[offset];
@@ -230,6 +231,23 @@ pub fn handle_attach_request(
                     }
                 }
             }
+            IEI_UE_STATUS => {
+                // TLV with one octet of contents, as in the TRACKING AREA UPDATE REQUEST.
+                if offset < data.len() {
+                    let len = data[offset] as usize;
+                    offset += 1;
+                    if len > 0 && offset < data.len() {
+                        registered_in_5gs = data[offset] & UE_STATUS_N1_MODE_REG_BIT != 0;
+                    }
+                    offset += len;
+                }
+            }
+            // The type 3 IEs of Table 8.2.4.1 have no length octet: old P-TMSI signature, DRX
+            // parameter, old location area identification, additional information requested.
+            0x19 => offset += 3,
+            0x5C => offset += 2,
+            0x13 => offset += 5,
+            0x17 => offset += 1,
             _ => {
                 // Skip unknown IE
                 if iei & 0x80 != 0 {
@@ -247,6 +265,7 @@ pub fn handle_attach_request(
 
     // Update MME UE context
     mme_ue.nas_eps.attach_type = attach_type;
+    mme_ue.registered_in_5gs = registered_in_5gs;
     mme_ue.nas_eps.mme_ksi.ksi = nas_ksi;
     mme_ue.nas_eps.mme_ksi.tsc = tsc;
     mme_ue.ue_network_capability.eea = ue_network_capability.eea;
@@ -1081,6 +1100,50 @@ fn parse_additional_security_capability(data: &[u8]) -> UeAdditionalSecurityCapa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3787: the UE says in the ATTACH REQUEST that it is registered in 5GS, whatever optional
+    /// IEs come before (TS 24.301 Table 8.2.4.1), and the next attach says it anew.
+    #[test]
+    fn an_attach_request_says_whether_the_ue_is_registered_in_5gs_3787() {
+        // Attach type and KSI, the IMSI 001010000003787, UE network capability, ESM container.
+        let mandatory = [
+            0x71, 0x08, 0x09, 0x10, 0x10, 0x00, 0x00, 0x30, 0x87, 0x07, 0x02, 0xe0, 0xe0, 0x00,
+            0x04, 0x02, 0x01, 0xd0, 0x11,
+        ];
+        let mut ue = MmeUe::default();
+        let mut says = |optional: &[u8]| {
+            let body = [&mandatory[..], optional].concat();
+            handle_attach_request(&EnbUe::default(), &mut ue, &body).expect("an attach");
+            ue.registered_in_5gs
+        };
+        let registered: [&[u8]; 9] = [
+            &[0x6d, 0x01, 0x02],
+            &[0x6d, 0x01, 0x03],
+            // Old P-TMSI signature, DRX parameter, old LAI, additional information requested.
+            &[0x19, 0x7f, 0x7f, 0x7f, 0x6d, 0x01, 0x02],
+            &[0x5c, 0x0a, 0x00, 0x6d, 0x01, 0x02],
+            &[0x13, 0x00, 0xf1, 0x10, 0x00, 0x01, 0x6d, 0x01, 0x02],
+            &[0x17, 0x01, 0x6d, 0x01, 0x02],
+            // Last visited TAI, additional update type, voice domain preference.
+            &[0x52, 0x00, 0xf1, 0x10, 0x00, 0x01, 0x6d, 0x01, 0x02],
+            &[0xf2, 0xe1, 0x6d, 0x01, 0x02],
+            &[0x5d, 0x01, 0x00, 0x6d, 0x01, 0x02, 0x32, 0x01, 0x00],
+        ];
+        let not: [&[u8]; 6] = [
+            &[],
+            &[0x6d, 0x01, 0x00],
+            &[0x6d, 0x01, 0x01],
+            &[0x6d],
+            &[0x6d, 0x00],
+            &[0x6d, 0x01],
+        ];
+        for optional in registered {
+            assert!(says(optional), "{optional:02x?}");
+            for optional in not {
+                assert!(!says(optional), "{optional:02x?}");
+            }
+        }
+    }
 
     #[test]
     fn test_decode_imsi() {
