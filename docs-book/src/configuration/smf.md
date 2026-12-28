@@ -1010,12 +1010,10 @@ a deactivated connection, and paging a connected UE is a spurious service reques
 
 **Limits worth knowing:**
 
-- `ueEpsPdnConnection` is the minimal PDN-connection descriptor derivable from the
-  5GS session (APN, PDN type, UE address, default-bearer QCI). It is **not** a mapped
-  EPS bearer-context list, because this tree has no EBI assignment and no Mapped EPS
-  bearer context IE at all — that is #117. A fabricated bearer list would be worse
-  than a minimal descriptor: the AMF would forward it to an MME that would then try
-  to use bearers this SMF never established.
+- `ueEpsPdnConnection` is the PDN Connection IE of TS 29.274 Table 7.3.1-2, with the
+  default bearer and a dedicated bearer for each QoS flow that has an EPS bearer identity
+  (`smf.policy.eps_bearers_per_session`). A change of the PCC rules while the UE is in EPS
+  does not change its bearers yet (#3805).
 - `vsmfReleaseOnly` is parsed and **logged, not honoured**: this SMF has no
   V-SMF/H-SMF split on the `sm-contexts` path, so acting on the flag would mean
   pretending to a split that does not exist.
