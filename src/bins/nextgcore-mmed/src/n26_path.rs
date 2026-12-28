@@ -1030,7 +1030,7 @@ fn handle_forward_relocation_request(
     peer: SocketAddr,
 ) {
     if crate::handover_from_5gs::works_on(peer, seq) {
-        log::info!("N26 Forward Relocation Request (seq={seq}) from {peer} repeated; it goes on");
+        log::info!("N26 Forward Relocation Request (seq={seq}) repeated; it goes on");
         return;
     }
     let data = match n26_build::parse_forward_relocation_request(msg) {

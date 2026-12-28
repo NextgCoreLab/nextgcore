@@ -76,8 +76,8 @@ impl Request {
         );
         if let Err(e) = self.server.send_response(self.peer, &response) {
             log::error!(
-                "N26 Forward Relocation Response to {} failed: {e}",
-                self.peer
+                "N26 Forward Relocation Response (seq={}) not sent: {e}",
+                self.seq
             );
         }
     }
@@ -125,8 +125,7 @@ pub fn start(
     }
     if let Err(why) = crate::n26_path::install_transferred_context(ctx, mme_ue_id, data) {
         log::error!(
-            "N26 Forward Relocation Request from {} (seq={}) refused: {why}",
-            request.peer,
+            "N26 Forward Relocation Request (seq={}) refused: {why}",
             request.seq
         );
         crate::network_detach::delete_pdn_connections_locally(ctx, mme_ue_id);
@@ -140,8 +139,7 @@ pub fn start(
         mme_ue.tai.tac = target.tac;
     }
     log::info!(
-        "UE {mme_ue_id}: the source AMF {} prepares a handover from 5GS (seq={})",
-        request.peer,
+        "UE {mme_ue_id}: the source AMF prepares a handover from 5GS (seq={})",
         request.seq
     );
     let source = ForwardRelocationSource {
@@ -189,9 +187,8 @@ pub fn target_admitted(
         enb_ue.handover_prep_deadline = Some(Instant::now() + UE_LIMIT);
     }
     log::info!(
-        "UE {mme_ue_id}: the target eNB admitted bearers {admitted:?}; the source AMF {} may \
-         send the UE",
-        request.peer
+        "UE {mme_ue_id}: the target eNB admitted bearers {admitted:?}; the source AMF may send \
+         the UE"
     );
     request.answer(
         n26_build::CAUSE_REQUEST_ACCEPTED,
