@@ -4592,18 +4592,23 @@ mod tests {
         sock: &tokio::net::UdpSocket,
         msg_type: u8,
     ) -> (nextgcore_gtp::v2::Gtp2Message, std::net::SocketAddr) {
+        // Longer than T3 of the bearer requests (15 s), so a lost datagram is sent again.
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut others = Vec::new();
         let mut buf = vec![0u8; 4096];
         loop {
-            let (len, from) =
-                tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv_from(&mut buf))
-                    .await
-                    .unwrap_or_else(|_| panic!("no message type {msg_type} arrived"))
-                    .expect("recv");
+            let (len, from) = tokio::time::timeout_at(end, sock.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("no message type {msg_type} arrived, but the types {others:?}")
+                })
+                .expect("recv");
             let mut b = bytes::Bytes::copy_from_slice(&buf[..len]);
             let msg = nextgcore_gtp::v2::Gtp2Message::decode(&mut b).expect("decode");
             if msg.header.message_type == msg_type {
                 return (msg, from);
             }
+            others.push(msg.header.message_type);
         }
     }
 
