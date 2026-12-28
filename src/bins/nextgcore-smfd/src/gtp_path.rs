@@ -713,7 +713,7 @@ impl GtpPathManager {
         let xact_id =
             self.create_local_xact(gtp2_message_type::UPDATE_BEARER_REQUEST, Some(sess.id));
 
-        let message = build_update_bearer_request(sess, bearer, pti, tft, include_qos);
+        let message = build_update_bearer_request(sess, bearer, pti, tft, include_qos, None);
 
         self.set_xact_request(xact_id, message.clone());
 

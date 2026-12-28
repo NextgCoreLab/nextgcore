@@ -533,9 +533,10 @@ pub fn build_create_session_request(
 }
 
 /// Whether the UE supports the extended PCO, as this MME does: it says so (TS 24.301 §9.9.3.34),
-/// or it sent one.
+/// or it sent one, which the PDN GW answered with one.
 pub(crate) fn supports_extended_options(mme_ue: &MmeUe, sess: &MmeSess) -> bool {
-    mme_ue.ue_network_capability.epco || sess.ue_options.as_ref().is_some_and(|o| o.extended())
+    let mut known = sess.ue_options.iter().chain(&sess.pgw_options);
+    mme_ue.ue_network_capability.epco || known.any(|o| o.extended())
 }
 
 fn missing(what: &str) -> S11BuildError {
@@ -644,6 +645,15 @@ pub fn build_modify_bearer_request(
     msg.add_ie(typed_ie(|buf| {
         Gtp2RatTypeIe::new(mme_ue.rat_type).encode(buf, 0)
     })?);
+
+    // Extended PCO Support Indication (#3811): without it the PGW takes it that there is none.
+    if mme_ue.ue_network_capability.epco {
+        let indication = Gtp2IndicationIe {
+            epcosi: true,
+            ..Default::default()
+        };
+        msg.add_ie(indication.to_ie(0));
+    }
 
     Ok(msg)
 }
@@ -1397,6 +1407,43 @@ mod tests {
             assert!(msg.get_ie(Gtp2IeType::Ebi as u8, 0).is_none());
             let bearer = msg.bearer_context(0).unwrap().unwrap();
             assert!(bearer.fteid(3).unwrap().is_none());
+        }
+    }
+
+    /// #3811: the SGW, and the PGW behind it, hear that the extended PCO is supported, also by a UE
+    /// that is only known for having one.
+    #[test]
+    fn the_support_of_extended_options_is_said_3811() {
+        let supports = |epco| {
+            let mut ue = MmeUe::default();
+            ue.ue_network_capability.epco = epco;
+            ue
+        };
+        let epcosi = |msg: Gtp2Message| {
+            let ie = msg.get_ie(Gtp2IeType::Indication as u8, 0)?;
+            Some(Gtp2IndicationIe::decode(&ie.value).unwrap().epcosi)
+        };
+        let enb = crate::context::IpAddr {
+            ipv4: Some([192, 0, 2, 7]),
+            ..Default::default()
+        };
+        let bearer = MmeBearer {
+            ebi: 5,
+            enb_s1u_teid: 0x3811,
+            enb_s1u_ip: enb,
+            ..Default::default()
+        };
+        for (epco, said) in [(true, Some(true)), (false, None)] {
+            let sgw = SgwUe::default();
+            let msg = build_modify_bearer_request(&supports(epco), &sgw, &[&bearer], &[], 1);
+            assert_eq!(epcosi(msg.expect("build")), said);
+        }
+        for extended in [true, false] {
+            let sess = MmeSess {
+                pgw_options: ProtocolOptions::new(extended, &[0x80, 0, 0x0d, 0]),
+                ..Default::default()
+            };
+            assert_eq!(supports_extended_options(&supports(false), &sess), extended);
         }
     }
 

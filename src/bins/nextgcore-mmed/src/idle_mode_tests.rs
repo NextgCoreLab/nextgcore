@@ -3703,3 +3703,138 @@ fn an_s1_release_procedure_sends_one_release_access_bearers_request() {
     assert_eq!(again, 0, "no second Release Access Bearers Request");
     release(&ue);
 }
+
+/// `request` with `ies` (type and value) at the end of its Bearer Context, or of the message.
+fn with_options(request: &[u8], of_bearer: &[(u8, &[u8])], of_message: &[(u8, &[u8])]) -> Vec<u8> {
+    use nextgcore_gtp::v2::Gtp2Ie;
+    let mut msg = Gtp2Message::decode(&mut bytes::Bytes::copy_from_slice(request)).unwrap();
+    let mut bearer = msg.bearer_context(0).unwrap().unwrap();
+    for (kind, value) in of_bearer {
+        bearer.add_ie(Gtp2Ie::from_slice(*kind, 0, value));
+    }
+    msg.ies
+        .retain(|ie| ie.ie_type != Gtp2IeType::BearerContext as u8);
+    msg.add_bearer_context(0, &bearer);
+    for (kind, value) in of_message {
+        msg.add_ie(Gtp2Ie::from_slice(*kind, 0, value));
+    }
+    msg.encode().to_vec()
+}
+
+const PCO: &[u8] = &[0x80, 0, 0x1d, 1, 7];
+const EPCO: &[u8] = &[0x80, 0, 0x1f, 2, 8, 9];
+/// They are as they come: the MME reads none of it.
+const IN_PCO: &[u8] = &[0x27, 5, 0x80, 0, 0x1d, 1, 7];
+const IN_EPCO: &[u8] = &[0x7b, 0, 6, 0x80, 0, 0x1f, 2, 8, 9];
+
+fn supports_epco(ue: &Ue, supports: bool) {
+    let mut pool = mme_self().mme_ue_pool.write().unwrap();
+    let ue = pool.get_mut(&ue.mme_ue_id).unwrap();
+    ue.ue_network_capability.epco = supports;
+}
+
+/// The options that the PDN GW sends with a new bearer reach the UE at the end of its message (TS
+/// 24.301 §8.3.3): those of the bearer before those of the message, and the extended ones only if
+/// it supports them.
+#[test]
+fn the_ue_gets_the_options_of_a_new_bearer_3811() {
+    let _guard = lock_s11();
+    crate::bearer_activation::clear_for_test();
+    let (sgw, route) = sgw(Gtp2XactConfig::default());
+    type Ies<'a> = &'a [(u8, &'a [u8])];
+    let cases: [(bool, Ies, Ies, &[u8]); 5] = [
+        (false, &[], &[], &[]),
+        (false, &[(78, PCO)], &[], IN_PCO),
+        (false, &[], &[(78, PCO)], IN_PCO),
+        (true, &[(197, EPCO)], &[(78, PCO)], IN_EPCO),
+        (false, &[(197, EPCO)], &[], &[]),
+    ];
+    for (n, (supports, of_bearer, of_message, expected)) in (0u32..).zip(cases) {
+        let ue = attached(0x3811 + n as u16);
+        supports_epco(&ue, supports);
+        crate::s1ap_path::tap_enb_for_test(ue.enb_id);
+        let seq = 0x3811 + n;
+        let request = with_options(&cbr(ue.local_teid, seq), of_bearer, of_message);
+        sgw.send_to(&request, route.server.local_addr()).unwrap();
+        let (_, _, nas) = &wait_pdu(ue.enb_id, erab_setup)[0];
+        assert_eq!(&nas[6..9], &[0x62, 0x00, 0xc5], "case {n}");
+        assert_eq!(&nas[16..23], &[6, 0x21, 0x31, 0x00, 0x02, 0x30, 0x11]);
+        assert_eq!(&nas[23..], expected, "case {n}");
+        erab_setup_response(&ue, &[6], &[]);
+        ue_esm(&ue, 6, &[0xc6]);
+        assert_eq!(create_bearer_response(&sgw, seq).0, 16);
+        release(&ue);
+    }
+}
+
+/// The same for a bearer that changes (§8.3.18). Options alone are a change for the UE, also for
+/// one in ECM-IDLE and with a change of the ARP alone, and none for the eNB.
+#[test]
+fn the_ue_gets_the_options_of_a_changed_bearer_3811() {
+    let _guard = lock_s11();
+    crate::bearer_activation::clear_for_test();
+    let (sgw, route) = sgw(Gtp2XactConfig::default());
+    let mme = route.server.local_addr();
+    let ue = attached(0x3821);
+    supports_epco(&ue, true);
+    with_dedicated(&ue, 6);
+    crate::s1ap_path::tap_enb_for_test(ue.enb_id);
+
+    // With the APN-AMBR, after it.
+    let request = ubr(ue.local_teid, 0x3821, 6, false, false, Some(2000));
+    let request = with_options(&request, &[(78, PCO)], &[]);
+    sgw.send_to(&request, mme).unwrap();
+    let (items, _) = wait_pdu(ue.enb_id, erab_modify);
+    let nas = &items[0].1[6..];
+    assert_eq!(&nas[..4], &[0x62, 0x00, 0xc9, 0x5e]);
+    assert_eq!(&nas[5 + usize::from(nas[4])..], IN_PCO);
+    erab_modify_response(&ue, &[6]);
+    ue_esm(&ue, 6, &[0xca]);
+    assert_eq!(update_bearer_response(&sgw, 0x3821), (16, vec![(6, 16)]));
+
+    // Alone.
+    let request = ubr(ue.local_teid, 0x3822, 6, false, false, Some(2000));
+    let request = with_options(&request, &[(197, EPCO)], &[]);
+    sgw.send_to(&request, mme).unwrap();
+    let modify = |p: &g::S1AP_PDU| dl_nas(p).filter(|n| n.get(2) == Some(&0xc9));
+    let nas = wait_pdu(ue.enb_id, modify);
+    assert_eq!(&nas[3..], IN_EPCO);
+    let enb = crate::s1ap_path::take_tapped_for_test(ue.enb_id);
+    let mut enb = enb
+        .iter()
+        .filter_map(|p| nextgcore_s1ap_gen::decode(p).ok());
+    assert!(enb.all(|p| erab_modify(&p).is_none()));
+    ue_esm(&ue, 6, &[0xca]);
+    assert_eq!(update_bearer_response(&sgw, 0x3822), (16, vec![(6, 16)]));
+
+    // The extended ones for a UE that does not support them are no change.
+    supports_epco(&ue, false);
+    let request = ubr(ue.local_teid, 0x3823, 6, false, false, Some(2000));
+    let request = with_options(&request, &[(197, EPCO)], &[]);
+    sgw.send_to(&request, mme).unwrap();
+    assert_eq!(update_bearer_response(&sgw, 0x3823), (16, vec![(6, 16)]));
+
+    // In ECM-IDLE.
+    let complete = release_to_command(&ue, &sgw);
+    let ctx = mme_self();
+    crate::s1ap_handler::handle_ue_context_release_complete(ctx, ue.enb_id, &complete);
+    let _ = crate::s1ap_path::take_tapped_for_test(ue.enb_id);
+    let ambr = ctx.sess_find_by_id(ue.sess_id).unwrap().ambr;
+    if let Some(sess) = ctx.sess_pool.write().unwrap().get_mut(&ue.sess_id) {
+        sess.ambr = crate::context::Bitrate {
+            downlink: 1_000_000,
+            uplink: 1_000_000,
+        };
+    }
+    assert_eq!(ambr.downlink, 2_000_000);
+    let qos = ctx.bearer_find_by_ebi(ue.mme_ue_id, 6).unwrap();
+    if let Some(bearer) = ctx.bearer_pool.write().unwrap().get_mut(&qos) {
+        (bearer.qos.mbr.downlink, bearer.qos.mbr.uplink) = (128_000, 128_000);
+    }
+    let request = with_options(&ubr_arp(ue.local_teid, 0x3824, 6, 5), &[(78, PCO)], &[]);
+    sgw.send_to(&request, mme).unwrap();
+    wait_pdu(ue.enb_id, is_paging);
+    crate::bearer_activation::on_paging_failed(ctx, ue.mme_ue_id);
+    assert_eq!(update_bearer_response(&sgw, 0x3824), (90, vec![(6, 90)]));
+    release(&ue);
+}
