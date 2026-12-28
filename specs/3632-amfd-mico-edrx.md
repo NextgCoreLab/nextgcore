@@ -54,13 +54,24 @@ and 2 do not need it: they use the octets of the messages.
 - MICO mode is on by default: only a UE that asks gets it, and TS 29.503 has `micoAllowed` as an
   optional member, so its absence does not forbid it.
 - T3512 is not shorter than that of the other UEs, so that a UE cannot raise the signalling load.
-- Values are rounded down to one that GPRS timer 3 can have, and the AMF counts with the rounded one.
+- Values are rounded down to one that GPRS timer 3 can have, and the AMF counts with the rounded one. Only the
+  subscribed active time is rounded up, but not above T3512: somebody needs the UE for all of it.
 - They are kept as that one octet: a UE record has to stay within 3 KiB
   (`the_default_limit_is_worth_the_memory_it_says`), and every UE has these fields.
 - After an emergency session the UE has its long T3512 still. `Mico::is_over` keeps it for the mobile
   reachable timer.
-- A UE context that goes to another AMF at a handover does not have MICO mode in it. The UE has to
-  register at the new AMF, which negotiates again.
+- The subscribed `subsRegTimer` and `activeTime` come before what the UE asks for: an AF sets them by the
+  longest time that it can wait for the UE (TS 23.502 §4.15.6.3a). They are the one request for
+  reachability that MICO mode could break. Subscribers to the reachability and deferred location requests
+  wait until the UE is back.
+- `UeContext` and `MmContext` of TS 29.518 (release 20) have no member for MICO mode, so a UE context that
+  goes to another AMF does not have it. The UE has to register at the new AMF, which negotiates again. An
+  AMF of the same set that takes the UE from the stored contexts gets it.
+- Every page starts at one of these places, and each asks first whether the UE sleeps:
+  `namf_server::ue_pageable` (LPP, NRPPa, UE policy, EnableUEReachability, location, deferred location),
+  the SM transfer, a queued transfer of a UE that became idle, the network-initiated deregistration
+  (deregisters the UE here at once) and the information of the UDM for the UE (waits). A configuration
+  update never pages. SMS over NAS is not in the AMF.
 
 ## Stays out
 
