@@ -12,8 +12,8 @@ use crate::session_modification::update_binding;
 use crate::{eps_flows, lookup_policy_binding, policy_apply_locks, release_in_eps, SmContextLock};
 
 /// How long a change of the session's policy can hold the revocation. Such a change can wait for
-/// this AMF, which waits here.
-const LOCK_LIMIT: Duration = Duration::from_secs(2);
+/// this AMF, which waits here, for 2 s if it is amfd.
+const LOCK_LIMIT: Duration = Duration::from_secs(1);
 
 /// The `revokeEbiList` of an `SmContextUpdateData` (TS 29.502 §6.1.6.2.4), empty without one.
 /// `None` for one that is not `array(EpsBearerId)`, 1..N.
