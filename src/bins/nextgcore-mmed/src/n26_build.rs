@@ -936,7 +936,7 @@ pub fn handover_mm_context(mme_ue: &MmeUe, nh: [u8; 32], ncc: u8) -> Gtp2MmConte
 }
 
 /// One PDN connection as `MME/SGSN/AMF UE EPS PDN Connections` (TS 29.274
-/// Table 7.3.1-2): APN, the UE's IPv4 address when it has one, the Linked EBI,
+/// Table 7.3.1-2): APN, the UE's IPv4 and IPv6 addresses that it has, the Linked EBI,
 /// the SMF+PGW-C's S5/S8 control F-TEID, the APN-AMBR (kbps) and one Bearer
 /// Context per bearer (EBI, the UPF+PGW-U's S5/S8 user-plane F-TEID at
 /// instance 1, Bearer QoS) -- the parts TS 23.502 §4.11.1.2.2.2 step 3 names.
@@ -955,6 +955,13 @@ pub fn handover_pdn_connection(
             Gtp2IeType::IpAddress as u8,
             0,
             Bytes::copy_from_slice(&sess.paa.addr),
+        ));
+    }
+    if sess.paa.addr6 != [0; 16] {
+        pdn.add_ie(Gtp2Ie::new(
+            Gtp2IeType::IpAddress as u8,
+            1,
+            Bytes::copy_from_slice(&sess.paa.addr6),
         ));
     }
     pdn.add_ie(nextgcore_gtp::v2::Gtp2EbiIe::new(linked_ebi).to_ie(0));
