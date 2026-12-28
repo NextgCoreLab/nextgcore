@@ -157,6 +157,7 @@ pub mod ulr_flags {
     pub const NODE_TYPE_IND: u32 = 1 << 4;
     pub const INITIAL_ATTACH_IND: u32 = 1 << 5;
     pub const PS_LCS_NOT_SUPPORTED_BY_UE: u32 = 1 << 6;
+    pub const DUAL_REGISTRATION_5G_IND: u32 = 1 << 8;
 }
 
 /// RAT Types
@@ -753,6 +754,22 @@ pub async fn mme_s6a_send_air(
     })
 }
 
+/// The ULR-Flags (TS 29.272 §7.3.7) for `mme_ue`.
+///
+/// Without the Dual-Registration-5G-Indicator the HSS+UDM ends the UE's registration at its AMF.
+/// The UE keeps that one when it says in the ATTACH REQUEST that it comes from 5GS and the MME
+/// interworks without N26 (TS 23.502 §4.11.2.4.1 step 8). With N26 a UE has one registration.
+fn update_location_flags(mme_ue: &MmeUe, initial_attach: bool, n26: bool) -> u32 {
+    let mut flags = s6a::ulr_flags::S6A_S6D_INDICATOR | s6a::ulr_flags::SINGLE_REGISTRATION_IND;
+    if initial_attach {
+        flags |= s6a::ulr_flags::INITIAL_ATTACH_IND;
+    }
+    if mme_ue.registered_in_5gs && !n26 {
+        flags |= ulr_flags::DUAL_REGISTRATION_5G_IND;
+    }
+    flags
+}
+
 /// Send Update Location Request
 ///
 /// Builds and sends a Diameter ULR to the HSS, returning the parsed ULA.
@@ -771,11 +788,7 @@ pub async fn mme_s6a_send_ulr(mme_ue: &MmeUe, initial_attach: bool) -> DiameterR
 
     let visited_plmn = visited_plmn_id(mme_ue);
 
-    // Build ULR flags
-    let mut flags = s6a::ulr_flags::S6A_S6D_INDICATOR | s6a::ulr_flags::SINGLE_REGISTRATION_IND;
-    if initial_attach {
-        flags |= s6a::ulr_flags::INITIAL_ATTACH_IND;
-    }
+    let flags = update_location_flags(mme_ue, initial_attach, crate::n26_path::enabled());
 
     log::debug!(
         "[{}] Sending Update-Location-Request (initial_attach={}, flags=0x{:04x})",
@@ -1502,6 +1515,24 @@ pub async fn poll_inbound() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3787: the HSS+UDM leaves the AMF alone only for a UE that comes from 5GS without N26.
+    #[test]
+    fn the_update_location_request_says_who_stays_registered_in_5gs_3787() {
+        let flags = |registered_in_5gs, initial_attach, n26| {
+            let ue = MmeUe {
+                registered_in_5gs,
+                ..Default::default()
+            };
+            update_location_flags(&ue, initial_attach, n26)
+        };
+        assert_eq!(flags(true, true, false), 0x123);
+        for n26 in [false, true] {
+            assert_eq!(flags(false, true, n26), 0x23, "an attach, N26 {n26}");
+        }
+        assert_eq!(flags(true, true, true), 0x23, "an attach from 5GS with N26");
+        assert_eq!(flags(false, false, true), 0x03, "a move with N26");
+    }
 
     #[test]
     fn test_diameter_error_display() {

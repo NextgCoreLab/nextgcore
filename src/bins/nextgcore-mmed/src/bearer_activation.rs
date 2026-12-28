@@ -545,22 +545,39 @@ fn park_or_signal(
         .enb_ue_find_by_id(ue.enb_ue_id)
         .is_some_and(|e| e.mme_ue_id == ue.id);
     if !connected {
-        // Step 3: page the ECM-IDLE UE; the request is signalled once it answers.
-        let paging_now = ue.t3413.is_running();
+        // Step 3: page the ECM-IDLE UE; the request is signalled once it answers. It is
+        // recorded first: the answer comes in on another thread (#3809).
+        let (peer, seq, ebis) = (p.peer, p.seq, ebis_of(&p));
+        p.parked = Parked::Paging;
+        pending().push(p);
+        match crate::paging::reach(ctx, ue.id) {
+            crate::paging::Reach::Idle => {}
+            crate::paging::Reach::BeingConnected => return,
+            crate::paging::Reach::Connected => {
+                // `on_connected` ran before the request was parked, or takes it now.
+                let now = ctx.mme_ue_find_by_id(ue.id);
+                if let (Some(ue), Some(p)) = (now, take_back(peer, seq)) {
+                    park_or_signal(ctx, &ue, p, paging);
+                }
+                return;
+            }
+        }
+        let paging_now = ctx
+            .mme_ue_find_by_id(ue.id)
+            .is_some_and(|ue| ue.t3413.is_running());
         if !paging_now && crate::paging::page_ue(ctx, ue.id, paging) == 0 {
             log::warn!("[{}] {what}: the ECM-IDLE UE cannot be paged", ue.imsi_bcd);
-            fail_unsignalled(&mut p, GtpCause::UnableToPageUe);
-            answer(ctx, &p);
+            if let Some(mut p) = take_back(peer, seq) {
+                fail_unsignalled(&mut p, GtpCause::UnableToPageUe);
+                answer(ctx, &p);
+            }
             return;
         }
         log::info!(
-            "[{}] {what} for EBIs {:?}: the UE is ECM-IDLE and paged (TS 23.401 §5.4.1 step 3, \
-             §5.4.2.1)",
-            ue.imsi_bcd,
-            ebis_of(&p)
+            "[{}] {what} for EBIs {ebis:?}: the UE is ECM-IDLE and paged (TS 23.401 §5.4.1 step \
+             3, §5.4.2.1)",
+            ue.imsi_bcd
         );
-        p.parked = Parked::Paging;
-        pending().push(p);
         return;
     }
     if attach_in_progress(ue) || crate::pdn_connection::in_progress(ue.id, p.linked_ebi) {
@@ -590,8 +607,7 @@ fn park_or_signal(
         pending().push(p);
         return;
     }
-    signal(ctx, &mut p);
-    finish_or_keep(ctx, p);
+    signal(ctx, p);
 }
 
 /// An Update Bearer Response (TS 29.274 §7.2.16) refusing every Bearer Context
@@ -880,22 +896,26 @@ fn handle_update_at(raw: &[u8], seq: u32, peer: SocketAddr, received: Instant) {
     park_or_signal(ctx, &ue, p, crate::context::PagingType::UpdateBearer);
 }
 
+/// Messages that are ready to be sent: the eNB (its pool id) and the S1AP PDU.
+type Messages = Vec<(u64, Vec<u8>)>;
+
 /// TS 23.401 §5.4.2.1 step 4 / §5.4.3 step 4: per bearer, the MODIFY EPS BEARER
 /// CONTEXT REQUEST, in an E-RAB MODIFY REQUEST or a DOWNLINK NAS TRANSPORT; T3486
 /// armed (TS 24.301 §6.4.3.2, 8 s like T3485).
-fn signal_modify(ctx: &MmeContext, p: &mut PendingActivation) {
+fn prepare_modify(ctx: &MmeContext, p: &mut PendingActivation) -> Messages {
     p.parked = Parked::No;
     let Some(mme_ue) = ctx.mme_ue_find_by_id(p.mme_ue_id) else {
         fail_unsignalled(p, GtpCause::ContextNotFound);
-        return;
+        return Vec::new();
     };
     let Some(enb_ue) = ctx
         .enb_ue_find_by_id(mme_ue.enb_ue_id)
         .filter(|e| e.mme_ue_id == p.mme_ue_id)
     else {
         fail_unsignalled(p, GtpCause::UeNotResponding);
-        return;
+        return Vec::new();
     };
+    let mut messages = Vec::new();
     for item in p
         .items
         .iter_mut()
@@ -913,7 +933,7 @@ fn signal_modify(ctx: &MmeContext, p: &mut PendingActivation) {
         let ue_ambr = m
             .apn_ambr
             .map(|_| crate::s1ap_build::ue_ambr_of(ctx, &mme_ue));
-        let sent = crate::nas_path::protect_esm(ctx, p.mme_ue_id, &plain)
+        let built = crate::nas_path::protect_esm(ctx, p.mme_ue_id, &plain)
             .map_err(|e| format!("not protected: {e:?}"))
             .and_then(|esm| {
                 if erab {
@@ -921,22 +941,18 @@ fn signal_modify(ctx: &MmeContext, p: &mut PendingActivation) {
                         &enb_ue, &bearer, &esm, ue_ambr,
                     )
                     .map_err(|e| format!("E-RAB Modify Request not built: {e:?}"))
-                    .and_then(|pdu| {
-                        crate::nas_path::nas_eps_send_to_enb(&mme_ue, &enb_ue, pdu)
-                            .map_err(|e| format!("not sent: {e:?}"))
-                    })
-                    .map(|_| esm)
                 } else {
-                    crate::nas_path::nas_eps_send_to_downlink_nas_transport(&enb_ue, esm.clone())
-                        .map_err(|e| format!("not sent: {e:?}"))
-                        .map(|_| esm)
+                    crate::s1ap_build::build_downlink_nas_transport(&enb_ue, &esm)
+                        .map_err(|e| format!("Downlink NAS Transport not built: {e:?}"))
                 }
+                .map(|pdu| (esm, pdu))
             });
-        match sent {
-            Ok(esm) => {
+        match built {
+            Ok((esm, pdu)) => {
                 item.pkbuf = esm;
                 item.retries = 0;
                 item.deadline = Instant::now() + T3485_DURATION;
+                messages.push((enb_ue.enb_id, pdu));
             }
             Err(e) => {
                 log::error!(
@@ -954,6 +970,7 @@ fn signal_modify(ctx: &MmeContext, p: &mut PendingActivation) {
         mme_ue.imsi_bcd,
         ebis_of(p)
     );
+    messages
 }
 
 /// TS 23.401 §5.4.2.1 step 8: the Update Bearer Response (TS 29.274 §7.2.16), each
@@ -1048,24 +1065,24 @@ fn fail_unsignalled(p: &mut PendingActivation, cause: GtpCause) {
 }
 
 /// Step 4: one E-RAB SETUP REQUEST per bearer, carrying its ACTIVATE DEDICATED EPS
-/// BEARER CONTEXT REQUEST; T3485 armed.
-fn signal(ctx: &MmeContext, p: &mut PendingActivation) {
+/// BEARER CONTEXT REQUEST; T3485 armed. The messages are returned, not sent.
+fn prepare(ctx: &MmeContext, p: &mut PendingActivation) -> Messages {
     if p.op == Op::Update {
-        signal_modify(ctx, p);
-        return;
+        return prepare_modify(ctx, p);
     }
     p.parked = Parked::No;
     let Some(mme_ue) = ctx.mme_ue_find_by_id(p.mme_ue_id) else {
         fail_unsignalled(p, GtpCause::ContextNotFound);
-        return;
+        return Vec::new();
     };
     let Some(enb_ue) = ctx
         .enb_ue_find_by_id(mme_ue.enb_ue_id)
         .filter(|e| e.mme_ue_id == p.mme_ue_id)
     else {
         fail_unsignalled(p, GtpCause::UeNotResponding);
-        return;
+        return Vec::new();
     };
+    let mut messages = Vec::new();
     // Only the bearers not signalled yet: after a handover pause some of a
     // request's bearers may already be out (#641 follow-up).
     for item in p
@@ -1082,23 +1099,19 @@ fn signal(ctx: &MmeContext, p: &mut PendingActivation) {
             p.linked_ebi,
             p.pti,
         );
-        let sent = crate::nas_path::protect_esm(ctx, p.mme_ue_id, &plain)
+        let built = crate::nas_path::protect_esm(ctx, p.mme_ue_id, &plain)
             .map_err(|e| format!("not protected: {e:?}"))
             .and_then(|esm| {
                 crate::s1ap_build::build_e_rab_setup_request(&enb_ue, &bearer, &esm, None)
                     .map_err(|e| format!("E-RAB Setup Request not built: {e:?}"))
                     .map(|pdu| (esm, pdu))
-            })
-            .and_then(|(esm, pdu)| {
-                crate::nas_path::nas_eps_send_to_enb(&mme_ue, &enb_ue, pdu)
-                    .map_err(|e| format!("not sent: {e:?}"))
-                    .map(|_| esm)
             });
-        match sent {
-            Ok(esm) => {
+        match built {
+            Ok((esm, pdu)) => {
                 item.pkbuf = esm;
                 item.retries = 0;
                 item.deadline = Instant::now() + T3485_DURATION;
+                messages.push((enb_ue.enb_id, pdu));
             }
             Err(e) => {
                 log::error!(
@@ -1117,15 +1130,32 @@ fn signal(ctx: &MmeContext, p: &mut PendingActivation) {
         ebis_of(p),
         p.linked_ebi
     );
+    messages
 }
 
-/// Answer and drop `p` when every bearer is settled, else keep it pending.
-fn finish_or_keep(ctx: &MmeContext, p: PendingActivation) {
+/// Signal `p`. The request is recorded before its messages go out: the eNB and the UE answer
+/// to another thread (#3809). When every bearer is settled already, `p` is answered instead.
+fn signal(ctx: &MmeContext, mut p: PendingActivation) {
+    let messages = prepare(ctx, &mut p);
     if p.items.iter().all(|i| i.outcome().is_some()) {
         answer(ctx, &p);
-    } else {
-        pending().push(p);
+        return;
     }
+    pending().push(p);
+    for (enb_id, pdu) in messages {
+        // One that is not queued is lost like one on the radio: the timer repeats the NAS message.
+        crate::s1ap_path::s1ap_send_pdu(enb_id, pdu);
+    }
+}
+
+/// Take back the record of the request from `peer` at `seq` that waits for a paging. `None` when
+/// the UE connected meanwhile and [`on_connected`] signalled the request.
+fn take_back(peer: SocketAddr, seq: u32) -> Option<PendingActivation> {
+    let mut list = pending();
+    let i = list
+        .iter()
+        .position(|p| p.peer == peer && p.seq == seq && p.parked == Parked::Paging)?;
+    Some(list.remove(i))
 }
 
 /// Settle what `f` changes on the activation of `mme_ue_id` holding `ebi`, then answer it
@@ -1273,18 +1303,16 @@ fn take_parked(mme_ue_id: u64, why: Parked) -> Vec<PendingActivation> {
 /// `mme_ue_id` is ECM-CONNECTED again after paging: its parked activations are
 /// signalled now (step 3 → 4).
 pub fn on_connected(ctx: &MmeContext, mme_ue_id: u64) {
-    for mut p in take_parked(mme_ue_id, Parked::Paging) {
-        signal(ctx, &mut p);
-        finish_or_keep(ctx, p);
+    for p in take_parked(mme_ue_id, Parked::Paging) {
+        signal(ctx, p);
     }
 }
 
 /// The ATTACH COMPLETE of `mme_ue_id` arrived: activations held for it are signalled
 /// (Annex F NOTE 2).
 pub fn on_attach_complete(ctx: &MmeContext, mme_ue_id: u64) {
-    for mut p in take_parked(mme_ue_id, Parked::Attach) {
-        signal(ctx, &mut p);
-        finish_or_keep(ctx, p);
+    for p in take_parked(mme_ue_id, Parked::Attach) {
+        signal(ctx, p);
     }
 }
 
@@ -1299,9 +1327,8 @@ pub fn on_pdn_active(ctx: &MmeContext, mme_ue_id: u64, linked_ebi: u8) {
         *list = kept;
         held
     };
-    for mut p in held {
-        signal(ctx, &mut p);
-        finish_or_keep(ctx, p);
+    for p in held {
+        signal(ctx, p);
     }
 }
 
@@ -1583,9 +1610,8 @@ pub fn sweep(ctx: &MmeContext, now: Instant) {
     for p in done {
         answer(ctx, &p);
     }
-    for mut p in to_signal {
-        signal(ctx, &mut p);
-        finish_or_keep(ctx, p);
+    for p in to_signal {
+        signal(ctx, p);
     }
     // Deferred Update Bearer Requests past the budget are refused.
     replay_deferred(0);

@@ -4908,7 +4908,9 @@ mod tests {
             nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &authentication_response()));
 
             let ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
-            let mut esm = vec![0x02, 7, 0xd0, 0x11];
+            // #3707: every second one asks for a handover (TS 24.301 §9.9.4.14).
+            let handover = n % 2 == 1;
+            let mut esm = vec![0x02, 7, 0xd0, if handover { 0x12 } else { 0x11 }];
             match information {
                 Some(_) => esm.push(0xd1),
                 None => esm.extend_from_slice(APN),
@@ -4949,6 +4951,7 @@ mod tests {
             assert!(got.get_ie(78, 0).is_none() || got.get_ie(197, 0).is_none());
             let flags = Gtp2IndicationIe::decode(&got.get_ie(77, 0).unwrap().value).unwrap();
             assert_eq!(flags.epcosi, flag, "case {n}");
+            assert_eq!(flags.hi, handover, "case {n}");
         }
         crate::gtp_path::clear_pending_creates_for_test();
     }
