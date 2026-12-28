@@ -184,6 +184,7 @@ pub fn start(
         crate::s1ap_build::ue_ambr_of(ctx, &probe)
     });
     let mut waiting = Vec::new();
+    let mut commands = Vec::new();
     for ebi in ebis {
         let plain =
             crate::esm_build::build_deactivate_bearer_context_request_with_params(*ebi, pti, cause);
@@ -216,12 +217,7 @@ pub fn start(
             nas_pdu: Some(esm.clone()),
         };
         match crate::s1ap_gen::build_erab_release_command(&cmd) {
-            Ok(pdu) => {
-                crate::s1ap_path::s1ap_send(crate::s1ap_handler::S1apSend {
-                    enb_id: enb_ue.enb_id,
-                    pdu,
-                });
-            }
+            Ok(pdu) => commands.push(pdu),
             Err(e) => {
                 log::error!(
                     "[{}] E-RAB Release Command for EBI {ebi} not built: {e}; the bearer is \
@@ -242,13 +238,8 @@ pub fn start(
     if waiting.is_empty() {
         return false;
     }
-    log::info!(
-        "[{}] Delete Bearer Request: E-RAB RELEASE COMMAND with DEACTIVATE EPS BEARER CONTEXT \
-         REQUEST for EBIs {:?}, T3495 armed; the Delete Bearer Response waits (TS 23.401 \
-         §5.4.4.1 steps 4c-8)",
-        mme_ue.imsi_bcd,
-        waiting.iter().map(|w| w.ebi).collect::<Vec<_>>()
-    );
+    let signalled: Vec<u8> = waiting.iter().map(|w| w.ebi).collect();
+    // Recorded before the commands go out: the UE answers to another thread (#3809).
     pending().push(PendingDeactivation {
         mme_ue_id,
         peer,
@@ -262,6 +253,17 @@ pub fn start(
         repaged: false,
         pti,
     });
+    for pdu in commands {
+        // One that is not queued is lost like one on the radio: T3495 repeats it.
+        crate::s1ap_path::s1ap_send_pdu(enb_ue.enb_id, pdu);
+    }
+    log::info!(
+        "[{}] Delete Bearer Request: E-RAB RELEASE COMMAND with DEACTIVATE EPS BEARER CONTEXT \
+         REQUEST for EBIs {:?}, T3495 armed; the Delete Bearer Response waits (TS 23.401 \
+         §5.4.4.1 steps 4c-8)",
+        mme_ue.imsi_bcd,
+        signalled
+    );
     true
 }
 
@@ -281,18 +283,7 @@ fn park_and_page(
     ebis: &[u8],
     pti: u8,
 ) -> bool {
-    let paging = ctx
-        .mme_ue_find_by_id(mme_ue_id)
-        .is_some_and(|ue| ue.t3413.is_running());
-    if !paging
-        && crate::paging::page_ue(ctx, mme_ue_id, crate::context::PagingType::DeleteBearer) == 0
-    {
-        return false;
-    }
-    log::info!(
-        "UE {mme_ue_id}: Delete Bearer Request with cause reactivation requested while ECM-IDLE: \
-         paged; EBIs {ebis:?} are deactivated once it answers (TS 23.401 §5.4.4.1 step 4b)"
-    );
+    // Recorded before the paging: the UE answers to another thread (#3809).
     pending().push(PendingDeactivation {
         mme_ue_id,
         peer,
@@ -306,7 +297,42 @@ fn park_and_page(
         repaged: false,
         pti,
     });
+    match crate::paging::reach(ctx, mme_ue_id) {
+        crate::paging::Reach::Idle => {}
+        crate::paging::Reach::BeingConnected => return true,
+        crate::paging::Reach::Connected => {
+            // `on_connected` ran before the request was parked, or takes it now.
+            return take_back(peer, seq).is_none_or(|p| {
+                start(
+                    ctx, mme_ue_id, peer, seq, sgw_teid, p.answer, sess_id, ebis, true, pti,
+                )
+            });
+        }
+    }
+    let paging = ctx
+        .mme_ue_find_by_id(mme_ue_id)
+        .is_some_and(|ue| ue.t3413.is_running());
+    if !paging
+        && crate::paging::page_ue(ctx, mme_ue_id, crate::context::PagingType::DeleteBearer) == 0
+    {
+        // Taken back, the caller answers; else the request goes on.
+        return take_back(peer, seq).is_none();
+    }
+    log::info!(
+        "UE {mme_ue_id}: Delete Bearer Request with cause reactivation requested while ECM-IDLE: \
+         paged; EBIs {ebis:?} are deactivated once it answers (TS 23.401 §5.4.4.1 step 4b)"
+    );
     true
+}
+
+/// Take back the record of the request from `peer` at `seq` that waits for a paging. `None` when
+/// the UE connected meanwhile and [`on_connected`] signalled the request.
+fn take_back(peer: SocketAddr, seq: u32) -> Option<PendingDeactivation> {
+    let mut list = pending();
+    let i = list
+        .iter()
+        .position(|p| p.peer == peer && p.seq == seq && !p.parked.is_empty())?;
+    Some(list.remove(i))
 }
 
 /// Take the deactivations of `mme_ue_id` that wait for its paging.

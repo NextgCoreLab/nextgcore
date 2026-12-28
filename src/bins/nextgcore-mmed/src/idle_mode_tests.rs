@@ -160,19 +160,6 @@ pub(crate) fn wait_pdu<T>(enb_id: u64, mut pick: impl FnMut(&g::S1AP_PDU) -> Opt
     panic!("no matching S1AP PDU reached eNB {enb_id}");
 }
 
-/// [`wait_pdu`] for what `bearer_activation` signals from the S11 thread. It signals first and
-/// records the request then, so this waits for the record as well: the test answers as the eNB and
-/// the UE at once.
-pub(crate) fn wait_signalled<T>(enb_id: u64, pick: impl FnMut(&g::S1AP_PDU) -> Option<T>) -> T {
-    let found = wait_pdu(enb_id, pick);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while crate::bearer_activation::pending_count() == 0 {
-        assert!(Instant::now() < deadline, "the request is not recorded");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    found
-}
-
 pub(crate) fn is_release_command(pdu: &g::S1AP_PDU) -> Option<()> {
     matches!(
         pdu,
@@ -2058,7 +2045,7 @@ fn a_create_bearer_request_activates_the_dedicated_bearer() {
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
 
     sgw.send_to(&cbr(ue.local_teid, 0x0641), mme).unwrap();
-    let items = wait_signalled(ue.enb_id, erab_setup);
+    let items = wait_pdu(ue.enb_id, erab_setup);
     assert_eq!(items.len(), 1);
     let (erab, teid, nas) = &items[0];
     assert_eq!(
@@ -2132,7 +2119,7 @@ fn a_dedicated_bearer_the_ue_rejects_is_refused_and_released() {
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, 0x0642), route.server.local_addr())
         .unwrap();
-    let _ = wait_signalled(ue.enb_id, erab_setup);
+    let _ = wait_pdu(ue.enb_id, erab_setup);
     erab_setup_response(&ue, &[6], &[]);
     ue_esm(&ue, 6, &[0xc7, 31]);
     let (cause, bcs) = create_bearer_response(&sgw, 0x0642);
@@ -2162,7 +2149,7 @@ fn an_erab_the_enb_fails_refuses_the_bearer_and_the_ues_pti_is_kept() {
     ));
     sgw.send_to(&req.encode(), route.server.local_addr())
         .unwrap();
-    let items = wait_signalled(ue.enb_id, erab_setup);
+    let items = wait_pdu(ue.enb_id, erab_setup);
     assert_eq!(items[0].2[7], 7, "the UE's PTI");
     erab_setup_response(&ue, &[], &[6]);
     let (cause, bcs) = create_bearer_response(&sgw, 0x0647);
@@ -2185,7 +2172,7 @@ fn a_dedicated_bearer_the_ue_never_answers_fails_after_five_t3485_expiries() {
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, 0x0643), route.server.local_addr())
         .unwrap();
-    let _ = wait_signalled(ue.enb_id, erab_setup);
+    let _ = wait_pdu(ue.enb_id, erab_setup);
     erab_setup_response(&ue, &[6], &[]);
     for _ in 0..4 {
         crate::bearer_activation::expire_for_test(ue.mme_ue_id);
@@ -2213,7 +2200,7 @@ fn paged_cbr(ue: &Ue, seq: u32, sgw: &UdpSocket, mme: std::net::SocketAddr) {
     crate::s1ap_handler::handle_ue_context_release_complete(ctx, ue.enb_id, &complete);
     let _ = crate::s1ap_path::take_tapped_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, seq), mme).unwrap();
-    wait_signalled(ue.enb_id, is_paging);
+    wait_pdu(ue.enb_id, is_paging);
     assert_eq!(crate::bearer_activation::pending_count(), 1, "parked");
 }
 
@@ -2408,7 +2395,7 @@ fn an_activation_for_a_ue_registered_by_tau_is_not_held() {
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, 0x1218), route.server.local_addr())
         .unwrap();
-    let items = wait_signalled(ue.enb_id, erab_setup);
+    let items = wait_pdu(ue.enb_id, erab_setup);
     assert_eq!(items[0].0, 6, "signalled, attach_completed notwithstanding");
     crate::bearer_activation::clear_for_test();
     release(&ue);
@@ -2470,7 +2457,7 @@ fn an_activation_is_answered_within_the_serving_gws_transaction() {
     let ue = attached(0x121a);
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, 0x121a), mme).unwrap();
-    let _ = wait_signalled(ue.enb_id, erab_setup);
+    let _ = wait_pdu(ue.enb_id, erab_setup);
     erab_setup_response(&ue, &[6], &[]);
     let just_under = crate::bearer_activation::answer_budget() - Duration::from_millis(500);
     crate::bearer_activation::age_for_test(ue.mme_ue_id, just_under);
@@ -2526,6 +2513,232 @@ pub(crate) fn dl_nas(pdu: &g::S1AP_PDU) -> Option<Vec<u8>> {
     })
 }
 
+/// #3809: the eNB and the UE answer before the S11 thread that sent the message goes on. Each
+/// request is recorded by then.
+#[test]
+fn an_answer_that_comes_at_once_finds_its_request_3809() {
+    use std::sync::atomic::Ordering;
+    let _guard = lock_s11();
+    crate::bearer_activation::clear_for_test();
+    crate::bearer_deactivation::clear_for_test();
+    let (sgw, route) = sgw(Gtp2XactConfig::default());
+    let mme = route.server.local_addr();
+    let ctx = mme_self();
+    let ue = attached(0x3809);
+    add_pdn(&ue, 7);
+    crate::s1ap_path::tap_enb_for_test(ue.enb_id);
+    crate::s1ap_path::SLOW_ENB.store(ue.enb_id, Ordering::SeqCst);
+
+    sgw.send_to(&cbr(ue.local_teid, 0x3801), mme).unwrap();
+    wait_pdu(ue.enb_id, erab_setup);
+    erab_setup_response(&ue, &[6], &[]);
+    ue_esm(&ue, 6, &[0xc6]);
+    assert_eq!(create_bearer_response(&sgw, 0x3801).0, 16);
+
+    sgw.send_to(&ubr(ue.local_teid, 0x3802, 6, true, false, Some(1000)), mme)
+        .unwrap();
+    wait_pdu(ue.enb_id, erab_modify);
+    erab_modify_response(&ue, &[6]);
+    ue_esm(&ue, 6, &[0xca]);
+    assert_eq!(update_bearer_response(&sgw, 0x3802).0, 16);
+
+    // A TFT alone goes in a DOWNLINK NAS TRANSPORT.
+    sgw.send_to(&ubr(ue.local_teid, 0x3803, 6, false, true, Some(1000)), mme)
+        .unwrap();
+    wait_pdu(ue.enb_id, |p| dl_nas(p).filter(|n| n.get(2) == Some(&0xc9)));
+    ue_esm(&ue, 6, &[0xca]);
+    assert_eq!(update_bearer_response(&sgw, 0x3803).0, 16);
+
+    sgw.send_to(&dbr_reactivation(ue.local_teid, 7, 0x3804), mme)
+        .unwrap();
+    wait_pdu(ue.enb_id, is_erab_release_command);
+    assert!(crate::bearer_deactivation::on_accept(ctx, ue.mme_ue_id, 7));
+    assert_eq!(delete_bearer_response(&sgw), (16, 0x3804));
+
+    // The PAGING of an idle UE, for both kinds.
+    ctx.enb_ue_deassociate_mme_ue(ue.enb_ue_id, ue.mme_ue_id);
+    ctx.enb_ue_remove(ue.enb_ue_id);
+    sgw.send_to(&cbr(ue.local_teid, 0x3805), mme).unwrap();
+    wait_pdu(ue.enb_id, is_paging);
+    let paged_for = crate::paging::answered(ctx, ue.mme_ue_id);
+    assert_eq!(paged_for, crate::context::PagingType::CreateBearer);
+    crate::bearer_activation::on_paging_failed(ctx, ue.mme_ue_id);
+    assert_eq!(create_bearer_response(&sgw, 0x3805).0, 90);
+
+    add_pdn(&ue, 8);
+    sgw.send_to(&dbr_reactivation(ue.local_teid, 8, 0x3806), mme)
+        .unwrap();
+    wait_pdu(ue.enb_id, is_paging);
+    crate::bearer_deactivation::on_paging_failed(ctx, ue.mme_ue_id);
+    assert_eq!(delete_bearer_response(&sgw), (16, 0x3806));
+    crate::s1ap_path::SLOW_ENB.store(0, Ordering::SeqCst);
+    release(&ue);
+}
+
+/// #3809: the record of a request whose UE cannot be paged is taken back, and the Serving GW has
+/// its answer at once.
+#[test]
+fn a_request_for_a_ue_that_cannot_be_paged_leaves_no_record_3809() {
+    let _guard = lock_s11();
+    crate::bearer_activation::clear_for_test();
+    crate::bearer_deactivation::clear_for_test();
+    let (sgw, route) = sgw(Gtp2XactConfig::default());
+    let mme = route.server.local_addr();
+    let ctx = mme_self();
+    let ue = attached(0x380a);
+    with_dedicated(&ue, 6);
+    add_pdn(&ue, 7);
+    ctx.enb_ue_deassociate_mme_ue(ue.enb_ue_id, ue.mme_ue_id);
+    ctx.enb_ue_remove(ue.enb_ue_id);
+    if let Some(u) = ctx.mme_ue_pool.write().unwrap().get_mut(&ue.mme_ue_id) {
+        u.tai.tac = 0x380b; // no eNB serves it
+    }
+
+    sgw.send_to(&cbr(ue.local_teid, 0x3807), mme).unwrap();
+    assert_eq!(create_bearer_response(&sgw, 0x3807).0, 90);
+    sgw.send_to(&ubr(ue.local_teid, 0x3808, 6, false, true, Some(1000)), mme)
+        .unwrap();
+    assert_eq!(update_bearer_response(&sgw, 0x3808), (90, vec![(6, 90)]));
+    sgw.send_to(&dbr_reactivation(ue.local_teid, 7, 0x3809), mme)
+        .unwrap();
+    assert_eq!(delete_bearer_response(&sgw), (16, 0x3809));
+    assert_eq!(crate::bearer_activation::pending_count(), 0);
+    assert_eq!(crate::bearer_deactivation::pending_count(), 0);
+    release(&ue);
+}
+
+/// At `point` of the next request the UE connects by itself; `then` runs after that.
+fn connects_at(ue: &Ue, point: crate::paging::Point, then: impl FnOnce(u64) + Send + 'static) {
+    let (enb_id, mme_ue_id) = (ue.enb_id, ue.mme_ue_id);
+    let run = move || {
+        let ctx = mme_self();
+        let enb_ue = ctx.enb_ue_add(enb_id, 38_090);
+        ctx.enb_ue_associate_mme_ue(enb_ue, mme_ue_id);
+        then(mme_ue_id);
+    };
+    *crate::paging::INTERLEAVE.lock().unwrap() = Some((mme_ue_id, point, Box::new(run)));
+}
+
+fn goes_idle(ue: &Ue) {
+    let enb_ue = current_enb_ue(ue);
+    mme_self().enb_ue_deassociate_mme_ue(enb_ue.id, ue.mme_ue_id);
+    mme_self().enb_ue_remove(enb_ue.id);
+}
+
+/// The dedicated bearer that the request at `seq` asks for is set up, without a paging.
+fn is_set_up(ue: &Ue, sgw: &UdpSocket, seq: u32) {
+    let ebi = wait_pdu(ue.enb_id, erab_setup)[0].0;
+    erab_setup_response(ue, &[ebi], &[]);
+    ue_esm(ue, ebi, &[0xc6]);
+    assert_eq!(create_bearer_response(sgw, seq).0, 16);
+    assert_eq!(crate::bearer_activation::pending_count(), 0);
+}
+
+/// The PDN connection with the default bearer `ebi` is ended as the request at `seq` asks.
+fn is_ended(ue: &Ue, sgw: &UdpSocket, ebi: u8, seq: u32) {
+    wait_pdu(ue.enb_id, is_erab_release_command);
+    let ctx = mme_self();
+    assert!(crate::bearer_deactivation::on_accept(
+        ctx,
+        ue.mme_ue_id,
+        ebi
+    ));
+    assert_eq!(delete_bearer_response(sgw), (16, seq));
+    assert_eq!(crate::bearer_deactivation::pending_count(), 0);
+}
+
+fn is_not_paged(ue: &Ue) {
+    let mme_ue = mme_self().mme_ue_find_by_id(ue.mme_ue_id).unwrap();
+    assert!(!mme_ue.t3413.is_running());
+    assert_eq!(mme_ue.paging.type_, crate::context::PagingType::None);
+}
+
+/// #3809: the UE connects by itself and its request is signalled, just before a paging that no eNB
+/// can send. The request that is running is not taken back.
+#[test]
+fn a_running_request_is_not_taken_back_when_the_paging_fails_3809() {
+    let _guard = lock_s11();
+    crate::bearer_activation::clear_for_test();
+    crate::bearer_deactivation::clear_for_test();
+    let (sgw, route) = sgw(Gtp2XactConfig::default());
+    let mme = route.server.local_addr();
+    let ctx = mme_self();
+    let ue = attached(0x380c);
+    add_pdn(&ue, 7);
+    crate::s1ap_path::tap_enb_for_test(ue.enb_id);
+    if let Some(u) = ctx.mme_ue_pool.write().unwrap().get_mut(&ue.mme_ue_id) {
+        u.tai.tac = 0x380d; // no eNB serves it
+    }
+    let up = |id| {
+        crate::bearer_deactivation::on_connected(mme_self(), id);
+        crate::bearer_activation::on_connected(mme_self(), id);
+    };
+
+    goes_idle(&ue);
+    connects_at(&ue, crate::paging::Point::BeforePaging, up);
+    sgw.send_to(&cbr(ue.local_teid, 0x380a), mme).unwrap();
+    is_set_up(&ue, &sgw, 0x380a);
+
+    goes_idle(&ue);
+    connects_at(&ue, crate::paging::Point::BeforePaging, up);
+    sgw.send_to(&dbr_reactivation(ue.local_teid, 7, 0x380b), mme)
+        .unwrap();
+    is_ended(&ue, &sgw, 7, 0x380b);
+    release(&ue);
+}
+
+/// #3809: the UE connected between the look at its connection and the record, so nothing found the
+/// request. It goes on at once, or when the user plane is up if that is being set up.
+#[test]
+fn a_request_of_a_ue_that_just_connected_goes_on_without_paging_3809() {
+    let _guard = lock_s11();
+    crate::bearer_activation::clear_for_test();
+    crate::bearer_deactivation::clear_for_test();
+    let (sgw, route) = sgw(Gtp2XactConfig::default());
+    let mme = route.server.local_addr();
+    let ctx = mme_self();
+    let ue = attached(0x380e);
+    add_pdn(&ue, 7);
+    add_pdn(&ue, 8);
+    crate::s1ap_path::tap_enb_for_test(ue.enb_id);
+
+    goes_idle(&ue);
+    connects_at(&ue, crate::paging::Point::Parked, |_| ());
+    sgw.send_to(&cbr(ue.local_teid, 0x380c), mme).unwrap();
+    is_set_up(&ue, &sgw, 0x380c);
+    is_not_paged(&ue);
+
+    goes_idle(&ue);
+    connects_at(&ue, crate::paging::Point::Parked, |_| ());
+    sgw.send_to(&dbr_reactivation(ue.local_teid, 7, 0x380d), mme)
+        .unwrap();
+    is_ended(&ue, &sgw, 7, 0x380d);
+    is_not_paged(&ue);
+
+    let user_plane = |id, coming| {
+        let mut pool = mme_self().mme_ue_pool.write().unwrap();
+        pool.get_mut(&id).unwrap().service_request_ics_pending = coming;
+    };
+    let waits = |request: &[u8]| {
+        goes_idle(&ue);
+        connects_at(&ue, crate::paging::Point::Parked, move |id| {
+            user_plane(id, true)
+        });
+        sgw.send_to(request, mme).unwrap();
+        assert!(quiet(&sgw), "the user plane is not up");
+        assert!(crate::s1ap_path::take_tapped_for_test(ue.enb_id).is_empty());
+        is_not_paged(&ue);
+        user_plane(ue.mme_ue_id, false);
+    };
+    waits(&cbr(ue.local_teid, 0x380e));
+    crate::bearer_activation::on_connected(ctx, ue.mme_ue_id);
+    is_set_up(&ue, &sgw, 0x380e);
+    waits(&dbr_reactivation(ue.local_teid, 8, 0x380f));
+    crate::bearer_deactivation::on_connected(ctx, ue.mme_ue_id);
+    is_ended(&ue, &sgw, 8, 0x380f);
+    release(&ue);
+}
+
 /// #641 follow-up, TS 24.301 §7.3.2 g): the UE accepts the dedicated bearer only
 /// after the MME refused it to the Serving GW (here the answer budget ran out).
 /// The ACCEPT names no bearer: it does not touch the default bearer, and the UE
@@ -2540,7 +2753,7 @@ fn a_late_accept_for_a_refused_bearer_deactivates_it_at_the_ue() {
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, 0x1241), route.server.local_addr())
         .unwrap();
-    let _ = wait_signalled(ue.enb_id, erab_setup);
+    let _ = wait_pdu(ue.enb_id, erab_setup);
     erab_setup_response(&ue, &[6], &[]);
     crate::bearer_activation::age_for_test(ue.mme_ue_id, crate::bearer_activation::answer_budget());
     crate::bearer_activation::sweep(ctx, Instant::now());
@@ -2584,14 +2797,14 @@ fn a_refused_ebi_is_not_reused_while_held() {
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     let mme = route.server.local_addr();
     sgw.send_to(&cbr(ue.local_teid, 0x1261), mme).unwrap();
-    let items = wait_signalled(ue.enb_id, erab_setup);
+    let items = wait_pdu(ue.enb_id, erab_setup);
     assert_eq!(items[0].0, 6);
     crate::bearer_activation::age_for_test(ue.mme_ue_id, crate::bearer_activation::answer_budget());
     crate::bearer_activation::sweep(ctx, Instant::now());
     let (cause, _) = create_bearer_response(&sgw, 0x1261);
     assert_eq!(cause, 87, "refused after the UE was signalled");
     sgw.send_to(&cbr(ue.local_teid, 0x1262), mme).unwrap();
-    let items = wait_signalled(ue.enb_id, erab_setup);
+    let items = wait_pdu(ue.enb_id, erab_setup);
     assert_eq!(items[0].0, 7, "EBI 6 is held for the UE's late answer");
     crate::bearer_activation::clear_for_test();
     release(&ue);
@@ -2673,7 +2886,7 @@ fn an_erab_refused_for_a_handover_is_reattempted_after_it() {
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, 0x1243), route.server.local_addr())
         .unwrap();
-    let _ = wait_signalled(ue.enb_id, erab_setup);
+    let _ = wait_pdu(ue.enb_id, erab_setup);
     let enb_ue = ctx.enb_ue_find_by_id(ue.enb_ue_id).unwrap();
     crate::s1ap_handler::handle_erab_setup_response(
         ctx,
@@ -2738,7 +2951,7 @@ fn an_activation_whose_pdn_goes_ends_locally() {
 
     // The PGW deletes the PDN of LBI 5 while EBI 7 is being activated on it.
     sgw.send_to(&cbr(ue.local_teid, 0x1244), mme).unwrap();
-    let items = wait_signalled(ue.enb_id, erab_setup);
+    let items = wait_pdu(ue.enb_id, erab_setup);
     assert_eq!(items[0].0, 7);
     crate::s11_handler::dispatch_initial(
         &dbr_reactivation(ue.local_teid, 5, 0x1245),
@@ -2758,7 +2971,7 @@ fn an_activation_whose_pdn_goes_ends_locally() {
     let ue = attached(0x1246);
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, 0x1246), mme).unwrap();
-    let _ = wait_signalled(ue.enb_id, erab_setup);
+    let _ = wait_pdu(ue.enb_id, erab_setup);
     let enb_ue = current_enb_ue(&ue);
     let mme_ue = ctx.mme_ue_find_by_id(ue.mme_ue_id).unwrap();
     crate::nas_dispatch::handle_esm_message(ctx, &enb_ue, &mme_ue, &[0x02, 0x01, 0xd2, 0x05]);
@@ -2837,7 +3050,7 @@ fn an_ipv6_enb_s1u_is_answered_in_the_create_bearer_response() {
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, 0x121c), route.server.local_addr())
         .unwrap();
-    let _ = wait_signalled(ue.enb_id, erab_setup);
+    let _ = wait_pdu(ue.enb_id, erab_setup);
     let v6: [u8; 16] = [
         0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09,
     ];
@@ -2993,7 +3206,7 @@ fn an_update_bearer_request_modifies_the_bearer_qos() {
         route.server.local_addr(),
     )
     .unwrap();
-    let (items, ambr) = wait_signalled(ue.enb_id, erab_modify);
+    let (items, ambr) = wait_pdu(ue.enb_id, erab_modify);
     assert_eq!(items.len(), 1);
     assert!(!ambr, "the APN-AMBR did not change");
     let (erab, nas) = &items[0];
@@ -3031,7 +3244,7 @@ fn a_tft_only_update_goes_in_downlink_nas_transport() {
         route.server.local_addr(),
     )
     .unwrap();
-    let nas = wait_signalled(ue.enb_id, |p| dl_nas(p).filter(|n| n.get(2) == Some(&0xc9)));
+    let nas = wait_pdu(ue.enb_id, |p| dl_nas(p).filter(|n| n.get(2) == Some(&0xc9)));
     assert_eq!(&nas[..3], &[0x62, 0x00, 0xc9]);
     assert_eq!(
         &nas[3..],
@@ -3072,7 +3285,7 @@ fn a_rejected_update_keeps_the_bearer_as_it_was() {
         route.server.local_addr(),
     )
     .unwrap();
-    let (items, ambr) = wait_signalled(ue.enb_id, erab_modify);
+    let (items, ambr) = wait_pdu(ue.enb_id, erab_modify);
     assert!(ambr, "the APN-AMBR change updates the UE-AMBR");
     assert!(
         items[0]
@@ -3115,7 +3328,7 @@ fn an_update_for_an_idle_ue_pages_it() {
     let _ = crate::s1ap_path::take_tapped_for_test(ue.enb_id);
     sgw.send_to(&ubr(ue.local_teid, 0x1274, 6, false, true, Some(1000)), mme)
         .unwrap();
-    wait_signalled(ue.enb_id, is_paging);
+    wait_pdu(ue.enb_id, is_paging);
     assert!(quiet(&sgw), "the answer waits for the paging");
     crate::bearer_activation::on_paging_failed(ctx, ue.mme_ue_id);
     assert_eq!(update_bearer_response(&sgw, 0x1274), (90, vec![(6, 90)]));
@@ -3211,7 +3424,7 @@ fn overlapping_updates_of_one_bearer_run_one_after_the_other() {
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     sgw.send_to(&ubr(ue.local_teid, 0x1282, 6, true, false, Some(1000)), mme)
         .unwrap();
-    let _ = wait_signalled(ue.enb_id, erab_modify);
+    let _ = wait_pdu(ue.enb_id, erab_modify);
     sgw.send_to(&ubr(ue.local_teid, 0x1283, 6, false, true, Some(1000)), mme)
         .unwrap();
     std::thread::sleep(Duration::from_millis(200));
@@ -3254,7 +3467,7 @@ fn an_update_during_the_activation_waits_for_it() {
     }
     crate::s1ap_path::tap_enb_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, 0x1284), mme).unwrap();
-    let _ = wait_signalled(ue.enb_id, erab_setup);
+    let _ = wait_pdu(ue.enb_id, erab_setup);
     sgw.send_to(&ubr(ue.local_teid, 0x1285, 6, false, true, Some(1000)), mme)
         .unwrap();
     assert!(quiet(&sgw), "held, not answered");
@@ -3312,7 +3525,7 @@ fn an_update_bearer_request_as_smfd_builds_it_is_carried_out() {
     raw[4..8].copy_from_slice(&ue.local_teid.to_be_bytes());
     assert_eq!(raw.len(), 4 + 0x47);
     sgw.send_to(&raw, route.server.local_addr()).unwrap();
-    let (items, ue_ambr) = wait_signalled(ue.enb_id, erab_modify);
+    let (items, ue_ambr) = wait_pdu(ue.enb_id, erab_modify);
     assert!(ue_ambr, "the APN-AMBR change updates the UE-AMBR");
     let nas = &items[0].1[6..];
     assert_eq!(
@@ -3383,7 +3596,7 @@ fn a_create_bearer_request_waits_for_paging_and_for_the_attach() {
     crate::s1ap_handler::handle_ue_context_release_complete(ctx, ue.enb_id, &complete);
     let _ = crate::s1ap_path::take_tapped_for_test(ue.enb_id);
     sgw.send_to(&cbr(ue.local_teid, 0x0644), mme).unwrap();
-    wait_signalled(ue.enb_id, is_paging);
+    wait_pdu(ue.enb_id, is_paging);
     assert!(quiet(&sgw), "the answer waits for the paging");
     crate::bearer_activation::on_paging_failed(ctx, ue.mme_ue_id);
     let (cause, _) = create_bearer_response(&sgw, 0x0644);
