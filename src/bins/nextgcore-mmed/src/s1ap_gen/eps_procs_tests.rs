@@ -179,7 +179,7 @@ fn a_path_switch_request_without_cgi_tai_or_security_capabilities_is_acknowledge
     let new_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let old_enb = ctx.enb_add(addr(&old_sock));
     let (_, mme_ue_id, mme_ue_s1ap_id, _, ids) = ue_with_bearers(ctx, old_enb);
-    let sgw_ue_id = ctx.sgw_ue_add(mme_ue_id);
+    let sgw_ue_id = ctx.mme_ue_find_by_id(mme_ue_id).expect("the UE").sgw_ue_id;
     ctx.mme_ue_pool
         .write()
         .unwrap()
@@ -1229,10 +1229,7 @@ fn an_eps_to_5gs_handover_runs_against_the_amfs_own_n26_codec() {
     else {
         panic!("expected UE CONTEXT RELEASE COMMAND");
     };
-    assert!(
-        ctx.mme_ue_find_by_id(mme_ue_id).is_none(),
-        "the AMF serves the UE now"
-    );
+    assert!(ctx.mme_ue_is_gone(mme_ue_id), "the AMF serves the UE now");
     assert!(crate::n26_path::complete_eps_to_5gs_relocation(&ctx, &notification).is_none());
 
     // --- A refusing AMF: HANDOVER PREPARATION FAILURE --------------------------

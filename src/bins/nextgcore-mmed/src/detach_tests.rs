@@ -190,7 +190,7 @@ fn a_ue_initiated_detach_deletes_every_pdn_connection_then_accepts() {
     while ctx.mme_ue_find_by_id(ue.mme_ue_id).is_some() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(ctx.mme_ue_find_by_id(ue.mme_ue_id).is_none(), "removed");
+    assert!(ctx.mme_ue_is_gone(ue.mme_ue_id), "removed");
     assert_eq!(
         ctx.enb_ue_find_by_id(ue.enb_ue_id)
             .unwrap()
@@ -224,7 +224,7 @@ fn a_switch_off_detach_deletes_the_pdn_connection_without_a_detach_accept() {
     while ctx.mme_ue_find_by_id(ue.mme_ue_id).is_some() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(ctx.mme_ue_find_by_id(ue.mme_ue_id).is_none(), "removed");
+    assert!(ctx.mme_ue_is_gone(ue.mme_ue_id), "removed");
     assert_eq!(
         ctx.enb_ue_find_by_id(ue.enb_ue_id)
             .unwrap()
@@ -267,7 +267,7 @@ fn an_unanswered_delete_session_request_does_not_block_the_detach() {
     while ctx.mme_ue_find_by_id(ue.mme_ue_id).is_some() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(ctx.mme_ue_find_by_id(ue.mme_ue_id).is_none(), "removed");
+    assert!(ctx.mme_ue_is_gone(ue.mme_ue_id), "removed");
     assert!(
         crate::gtp_path::DELETE_SESSION_TIMEOUTS_TOTAL.load(Ordering::Relaxed) > timeouts0,
         "the timeout is counted"
@@ -328,7 +328,7 @@ fn a_re_attach_deletes_the_replaced_contexts_pdn_connections() {
         seen,
         vec![(Some(SGW_S11_TEID), 5, true), (Some(SGW_S11_TEID), 6, true)]
     );
-    assert!(ctx.mme_ue_find_by_id(ue.mme_ue_id).is_none(), "replaced");
+    assert!(ctx.mme_ue_is_gone(ue.mme_ue_id), "replaced");
     assert!(
         ctx.sess_find_by_id(ue.sess_id).is_none(),
         "its sessions do not linger locally"

@@ -928,6 +928,9 @@ fn emm_authentication_response(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64,
             return;
         }
         mme_ue.imsi_authenticated = true;
+        // A synch failure in a later authentication is the first one again (TS 24.301
+        // §5.4.2.7 e).
+        mme_ue.synch_failure = false;
         mme_ue.imsi_bcd.clone()
     };
     ctx.enb_ue_is_authenticated(enb_ue.id);
@@ -1903,10 +1906,7 @@ fn complete_ue_detach(ctx: &MmeContext, pending: crate::gtp_path::PendingDetach)
         mark_ue_context_release(ctx, enb_ue.id, nas_cause::DETACH);
     }
     // Also drops whatever Delete Session records of this detach remain.
-    let sgw_ue_id = (ctx.mme_ue_find_by_id(pending.mme_ue_id)).map(|ue| ue.sgw_ue_id);
     ctx.mme_ue_remove(pending.mme_ue_id);
-    // The gateways have answered.
-    ctx.sgw_ue_remove(sgw_ue_id.unwrap_or(NEXTGCORE_INVALID_POOL_ID));
     if let Some(enb_ue) = enb_ue {
         release_ue_context(ctx, &enb_ue);
     }
@@ -1987,10 +1987,6 @@ fn end_context(ctx: &MmeContext, ue: &MmeUe) {
     crate::network_detach::delete_pdn_connections_locally(ctx, ue.id);
     let connection = ctx.enb_ue_find_by_id(ue.enb_ue_id);
     ctx.mme_ue_remove(ue.id);
-    if ue.sess_list.is_empty() {
-        // No gateway answers for it any more.
-        ctx.sgw_ue_remove(ue.sgw_ue_id);
-    }
     if let Some(enb_ue) = connection.filter(|enb_ue| enb_ue.mme_ue_id == ue.id) {
         release_ue_context(ctx, &enb_ue);
     }
@@ -3367,7 +3363,7 @@ mod tests {
             NasEpsMessageType::DetachAccept as u8,
         ];
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &accept));
-        assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
+        assert!(ctx.mme_ue_is_gone(mme_ue_id));
     }
 
     /// TS 24.301 §4.4.3.2: a message that is not accepted does not prepare the way for the next one.
@@ -3745,7 +3741,7 @@ mod tests {
             second_enb_ue
         );
         assert!(
-            ctx.mme_ue_find_by_id(first_mme_ue).is_none(),
+            ctx.mme_ue_is_gone(first_mme_ue),
             "the stale context must be implicitly detached"
         );
     }
@@ -4288,7 +4284,7 @@ mod tests {
         ];
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &pdu));
 
-        assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
+        assert!(ctx.mme_ue_is_gone(mme_ue_id));
         assert!(ctx.mme_ue_find_by_imsi(TEST_IMSI).is_none());
         assert_eq!(
             ctx.enb_ue_find_by_id(enb_ue_id).unwrap().ue_ctx_rel_action,
@@ -4328,7 +4324,7 @@ mod tests {
                 ],
             ),
         );
-        assert!(ctx.mme_ue_find_by_id(old).is_none());
+        assert!(ctx.mme_ue_is_gone(old));
 
         let enb_id = ctx.enb_add("127.0.0.2:36412".parse().unwrap());
         let new_conn = ctx.enb_ue_add(enb_id, 101);
@@ -4366,7 +4362,7 @@ mod tests {
         ];
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &pdu));
 
-        assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
+        assert!(ctx.mme_ue_is_gone(mme_ue_id));
         assert!(ctx.mme_ue_find_by_imsi(TEST_IMSI).is_none());
         assert_eq!(
             ctx.enb_ue_find_by_id(enb_ue_id).unwrap().ue_ctx_rel_action,

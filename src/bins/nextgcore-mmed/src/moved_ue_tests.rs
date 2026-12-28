@@ -40,6 +40,10 @@ impl Moved {
         mme_self().mme_ue_find_by_id(self.mme_ue_id)
     }
 
+    fn is_gone(&self) -> bool {
+        mme_self().mme_ue_is_gone(self.mme_ue_id)
+    }
+
     /// The default EBIs of the PDN connections the UE has.
     fn connections(&self) -> Vec<u8> {
         let ctx = mme_self();
@@ -465,7 +469,7 @@ fn a_lost_s1_connection_ends_the_pdn_connections_3703() {
     answer(&sgw, &asked[0], 16, &[5]);
     let (delete, _) = recv(&sgw, DELETE);
     assert_eq!((lbi(&delete), oi(&delete)), (5, true));
-    wait_until("the context goes", || ue.ue().is_none());
+    wait_until("the context goes", || ue.is_gone());
 }
 
 /// The UE detaches during the wait: the PDN connection the Serving GW has is deleted at once, the
@@ -566,7 +570,8 @@ fn a_repeated_tau_request_starts_nothing_3703() {
 }
 
 /// The MME still had the UE from before: the older context goes, without a deletion that would
-/// hit the PDN connection that moves. One that the UE does not have any more is deleted.
+/// hit the PDN connection that moves: the one with another EBI now is deleted at the Serving GW
+/// only. One that the UE does not have any more is deleted.
 #[test]
 fn an_older_context_of_the_ue_goes_3703() {
     let _guard = lock_s11();
@@ -580,9 +585,32 @@ fn an_older_context_of_the_ue_goes_3703() {
     }
     wait_accept(&old);
     let new = installed(10, vec![connection(&[7], 0xA5)]);
-    assert!(old.ue().is_none());
+    assert!(old.is_gone());
     assert_eq!(ctx.mme_ue_find_by_imsi(&new.imsi), Some(new.mme_ue_id));
-    let (delete, _) = recv(&sgw, DELETE);
-    assert_eq!((lbi(&delete), oi(&delete)), (6, true));
+    let mut deleted: Vec<(u8, bool)> = (0..2)
+        .map(|_| recv(&sgw, DELETE).0)
+        .map(|delete| (lbi(&delete), oi(&delete)))
+        .collect();
+    deleted.sort_unstable();
+    assert_eq!(deleted, [(5, false), (6, true)]);
     nothing_more(&sgw);
+}
+
+/// A connection that moves with its EBI is replaced by the Serving GW, also one that the PDN GW has
+/// under another TEID now.
+#[test]
+fn a_connection_with_the_same_ebi_is_not_deleted_3703() {
+    let _guard = lock_s11();
+    let (sgw, _route) = setup();
+    for (n, teid) in [(11, 0xA5), (12, 0xB5)] {
+        let old = installed(n, vec![connection(&[5], 0xA5)]);
+        start_now(&old);
+        for asked in creates(&sgw, 1) {
+            answer(&sgw, &asked, 16, &[5]);
+        }
+        wait_accept(&old);
+        let _new = installed(n, vec![connection(&[5], teid)]);
+        assert!(old.is_gone());
+        nothing_more(&sgw);
+    }
 }

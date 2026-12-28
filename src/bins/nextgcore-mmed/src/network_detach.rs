@@ -373,7 +373,7 @@ mod tests {
 
         // DETACH ACCEPT completes it: the context goes.
         assert!(complete_mme_initiated_detach(&ctx, mme_ue_id));
-        assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
+        assert!(ctx.mme_ue_is_gone(mme_ue_id));
         let _ = enb_ue_id;
     }
 
@@ -402,7 +402,7 @@ mod tests {
         let out = mme_initiated_detach(&ctx, mme_ue_id, DetachTypeToUe::ReAttachRequired, "t");
 
         assert_eq!(out, DetachOutcome::ImplicitlyDetached);
-        assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
+        assert!(ctx.mme_ue_is_gone(mme_ue_id));
         assert!(ctx.mme_ue_find_by_imsi("999700000000001").is_none());
         assert!(ctx.sess_find_by_id(sess_id).is_none());
     }
@@ -435,10 +435,7 @@ mod tests {
         assert_eq!(ue.nas_eps.type_, MmeEpsType::DetachRequestToUe);
         let nas = ue.t3422.pkbuf.expect("DETACH REQUEST");
         assert_eq!(&nas[nas.len() - 5..nas.len() - 2], &[0x07, 0x45, 0x01]);
-        assert!(
-            ctx.mme_ue_find_by_id(idle_on_sgw).is_none(),
-            "idle: implicit"
-        );
+        assert!(ctx.mme_ue_is_gone(idle_on_sgw), "idle: implicit");
         let ue = ctx.mme_ue_find_by_id(attaching).unwrap();
         assert_eq!(ue.sess_list.len(), 1, "an attach in flight is left alone");
 

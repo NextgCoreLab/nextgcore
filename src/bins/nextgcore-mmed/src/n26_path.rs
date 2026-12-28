@@ -2919,7 +2919,7 @@ mod tests {
             }
         };
         let released = |id: u64| {
-            ctx.mme_ue_find_by_id(id).is_none()
+            ctx.mme_ue_is_gone(id)
                 && !forward_relocation_in_flight(id)
                 && !ctx
                     .sess_pool

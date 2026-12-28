@@ -2411,12 +2411,14 @@ impl MmeContext {
         id
     }
 
-    /// Remove an MME UE
+    /// Remove an MME UE, and its context for the Serving GW with it.
     pub fn mme_ue_remove(&self, id: u64) -> bool {
-        if let Some(ue) = self.mme_ue_pool.write().unwrap().remove(&id) {
+        let removed = self.mme_ue_pool.write().unwrap().remove(&id);
+        if let Some(ue) = removed {
+            self.sgw_ue_remove(ue.sgw_ue_id);
             // #1103 review: nothing is left waiting on behalf of a context that
-            // is gone (a detach to complete, a held Create Session Request). The records are the process context's, so
-            // only its removals touch them (a test context's ids overlap).
+            // is gone (a detach to complete, a held Create Session Request). The records are the
+            // process context's, so only its removals touch them (a test context's ids overlap).
             if std::ptr::eq(self, mme_self()) {
                 crate::gtp_path::forget_ue(id);
             }
@@ -2440,6 +2442,13 @@ impl MmeContext {
         } else {
             false
         }
+    }
+
+    /// Whether nothing is left of the UE context `id`, also not for the Serving GW.
+    #[cfg(test)]
+    pub(crate) fn mme_ue_is_gone(&self, id: u64) -> bool {
+        let sgw_ues = self.sgw_ue_pool.read().unwrap();
+        self.mme_ue_find_by_id(id).is_none() && sgw_ues.values().all(|ue| ue.mme_ue_id != id)
     }
 
     /// Find MME UE by pool ID
