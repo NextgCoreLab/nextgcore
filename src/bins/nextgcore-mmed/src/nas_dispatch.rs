@@ -1390,6 +1390,7 @@ pub(crate) fn accept_tau(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, answe
         .sess_list
         .iter()
         .filter_map(|sess_id| ctx.sess_find_by_id(*sess_id))
+        .filter(|sess| !crate::gtp_path::is_unused(ctx, sess))
         .flat_map(|sess| {
             sess.bearer_list
                 .iter()
@@ -1453,6 +1454,9 @@ pub(crate) fn accept_tau(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, answe
 /// deactivates a default bearer only when its PDN connection is not the last.
 /// The first PDN connection of the UE is the one kept when the UE reports every
 /// default bearer inactive.
+///
+/// Only an active bearer can be lost (#3790): not one of a subscribed APN that the UE does not
+/// use, and not one whose activation the UE has not accepted yet.
 fn reported_inactive(
     ctx: &MmeContext,
     mme_ue: &crate::context::MmeUe,
@@ -1465,13 +1469,19 @@ fn reported_inactive(
         .iter()
         .filter_map(|sess_id| {
             let sess = ctx.sess_find_by_id(*sess_id)?;
+            let default = ctx.default_ebi(&sess)?;
+            if crate::gtp_path::is_unused(ctx, &sess)
+                || crate::pdn_connection::in_progress(mme_ue.id, default)
+            {
+                return None;
+            }
             let ebis: Vec<u8> = sess
                 .bearer_list
                 .iter()
                 .filter_map(|id| ctx.bearer_find_by_id(*id))
                 .map(|b| b.ebi)
                 .collect();
-            Some((ebis, ctx.default_ebi(&sess)?))
+            Some((ebis, default))
         })
         .collect();
     // Every default bearer reported inactive: the first PDN connection stays.

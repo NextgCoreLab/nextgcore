@@ -5,7 +5,7 @@ use crate::context::{mme_self, Bitrate, MmeEpsType, SessionData};
 use crate::gtp_path::lock_s11;
 use crate::idle_mode_tests::{
     attached, cbr_for, dl_nas, erab_setup, is_erab_release_command, quiet, recv, release, sgw,
-    wait_pdu, Ue, SGW_S11_TEID,
+    tau_accept_status, tau_request_with, wait_pdu, Ue, SGW_S11_TEID,
 };
 use nextgcore_gtp::v2::xact::Gtp2XactConfig;
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2IeType, Gtp2Message};
@@ -18,6 +18,7 @@ const CREATE_SESSION_REQUEST: u8 = 32;
 const MODIFY_BEARER_REQUEST: u8 = 34;
 const DELETE_SESSION_REQUEST: u8 = 36;
 const CREATE_BEARER_RESPONSE: u8 = 96;
+const RELEASE_ACCESS_BEARERS_REQUEST: u8 = 170;
 const SGW_S1U_IMS: u32 = 0x3778_0006;
 
 fn subscribed(name: &str, qci: u8) -> SessionData {
@@ -867,5 +868,125 @@ fn a_handover_to_5gs_gives_the_connections_in_use_3778() {
     erab_answer(&ue, None);
     from_ue(&ue, &ACCEPT);
     assert_eq!(given(&ue), (2, 1 << 5 | 1 << 6));
+    release(&ue);
+}
+
+/// The UE sends its TAU REQUEST number `count` with the EPS bearer context status `status`. The
+/// status in the TAU ACCEPT.
+fn tau(ue: &Ue, count: u8, status: u16) -> u16 {
+    let ctx = mme_self();
+    if let Some(e) = ctx.enb_ue_pool.write().unwrap().get_mut(&ue.enb_ue_id) {
+        e.saved.tai = ue.tai.clone();
+    }
+    let [low, high] = status.to_le_bytes();
+    let nas_pdu = tau_request_with(count, count.into(), &[0x57, 2, low, high]);
+    let uplink = crate::nas_dispatch::UplinkNas {
+        enb_ue_id: ue.enb_ue_id,
+        nas_pdu: &nas_pdu,
+        s_tmsi: None,
+    };
+    crate::nas_dispatch::nas_eps_handle_uplink(ctx, uplink);
+    wait_pdu(ue.enb_id, tau_accept_status).expect("an EPS bearer context status")
+}
+
+fn sessions(ue: &Ue) -> Vec<u64> {
+    let ue = mme_self().mme_ue_find_by_id(ue.mme_ue_id).unwrap();
+    ue.sess_list
+}
+
+/// TS 24.301 §5.5.3.2.4: a UE that uses one of two subscribed APNs has one active bearer, and both
+/// sides say so. The other APN can be used afterwards. A bearer whose activation is under way is
+/// not lost either.
+#[test]
+fn a_tau_leaves_the_apn_that_is_not_used_3790() {
+    let (_guard, sgw, _route, ue) = setup(0x3795);
+    let both = sessions(&ue);
+    assert_eq!(tau(&ue, 0, 1 << 5), 1 << 5);
+    // The last connection stays also when the UE does not name it, in any order of the list.
+    let change = |list: Vec<u64>| {
+        let mut pool = mme_self().mme_ue_pool.write().unwrap();
+        pool.get_mut(&ue.mme_ue_id).unwrap().sess_list = list;
+    };
+    change(both.iter().rev().copied().collect());
+    assert_eq!(tau(&ue, 1, 0), 1 << 5);
+    change(both.clone());
+    assert!(quiet(&sgw), "nothing is lost");
+    assert_eq!(sessions(&ue), both);
+
+    let mme = asked(&ue, &sgw);
+    tau(&ue, 2, 1 << 5);
+    assert!(quiet(&sgw), "the UE has not accepted EBI 6 yet");
+    assert_eq!(sessions(&ue), both);
+    erab_answer(&ue, None);
+    from_ue(&ue, &ACCEPT);
+    let (modify, _) = recv(&sgw, MODIFY_BEARER_REQUEST);
+    let bc = modify.get_ie(Gtp2IeType::BearerContext as u8, 0).unwrap();
+    let bc = Gtp2BearerContextIe::decode(&bc.value).unwrap();
+    assert_eq!(bc.ebi().unwrap(), 6);
+    assert_eq!(tau(&ue, 3, 1 << 5 | 1 << 6), 1 << 5 | 1 << 6);
+
+    // A dedicated bearer, before the UE has it.
+    sgw.send_to(&cbr_for(ue.local_teid, 0x3795, 5), mme)
+        .unwrap();
+    assert_eq!(wait_pdu(ue.enb_id, erab_setup)[0].0, 7);
+    tau(&ue, 4, 1 << 5 | 1 << 6);
+    assert!(quiet(&sgw));
+    crate::bearer_activation::clear_for_test();
+
+    // An active connection that the UE does not have is lost.
+    assert_eq!(tau(&ue, 5, 1 << 5), 1 << 5);
+    deleted_ebis(&sgw, &[6]);
+    assert_eq!(sessions(&ue), [ue.sess_id]);
+    release(&ue);
+}
+
+/// The Serving GW gets Delete Session Requests for the default bearers `ebis`, and nothing more.
+fn deleted_ebis(sgw: &UdpSocket, ebis: &[u8]) {
+    for ebi in ebis {
+        let (delete, _) = recv(sgw, DELETE_SESSION_REQUEST);
+        let lbi = delete.get_ie(Gtp2IeType::Ebi as u8, 0).unwrap();
+        assert_eq!(lbi.value[0] & 0x0f, *ebi);
+    }
+    assert!(quiet(sgw));
+}
+
+/// A detach deletes what the Serving GW has, or will have when it answers.
+#[test]
+fn a_detach_deletes_no_apn_that_is_not_used_3790() {
+    let (_guard, sgw, _route, ue) = setup(0x3796);
+    let detach = |ue: &Ue| {
+        let action = crate::s11_build::GtpDeleteAction::NoAction;
+        crate::gtp_path::send_delete_all_sessions(mme_self(), None, ue.mme_ue_id, action).unwrap()
+    };
+    assert_eq!(detach(&ue).len(), 1);
+    deleted_ebis(&sgw, &[5]);
+    release(&ue);
+
+    let ue = attached_ue(0x3797);
+    from_ue(&ue, &pdn_request(2, "ims"));
+    create_request(&sgw);
+    assert_eq!(detach(&ue).len(), 2);
+    deleted_ebis(&sgw, &[5, 6]);
+    release(&ue);
+}
+
+/// TS 23.401 §5.3.4.3: downlink data for a UE whose S1-U the Serving GW released, in a
+/// notification without an EBI: the S1 release begins.
+#[test]
+fn a_notification_is_not_about_an_apn_that_is_not_used_3790() {
+    let (_guard, sgw, _route, ue) = setup(0x3798);
+    let ctx = mme_self();
+    let first = ctx.bearer_find_by_ebi(ue.mme_ue_id, 5).unwrap();
+    let notify = || {
+        let notify = crate::s11_handler::downlink_data_notification_for_bearer;
+        notify(ctx, ue.local_teid, None).1
+    };
+    assert_eq!(notify(), crate::s11_build::GtpCause::RequestAccepted);
+    assert!(quiet(&sgw), "the Serving GW does not have the endpoint yet");
+    if let Some(b) = ctx.bearer_pool.write().unwrap().get_mut(&first) {
+        b.enb_s1u_at_sgw = Some((b.enb_s1u_teid, b.enb_s1u_ip.clone()));
+    }
+    assert_eq!(notify(), crate::s11_build::GtpCause::RequestAccepted);
+    recv(&sgw, RELEASE_ACCESS_BEARERS_REQUEST);
     release(&ue);
 }

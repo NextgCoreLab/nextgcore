@@ -1285,7 +1285,7 @@ fn stale_s1u_release_allowed(ctx: &crate::context::MmeContext, mme_ue_id: u64) -
 /// - no S1 handover in preparation or execution;
 ///
 /// and the Serving GW did hold them: every bearer the notification is for
-/// (`ebi`, else every bearer of the UE) has an eNB S1-U F-TEID that an
+/// (`ebi`, else every bearer of the UE at the Serving GW) has an eNB S1-U F-TEID that an
 /// accepted Modify Bearer or Create Bearer Response gave the Serving GW.
 ///
 /// [`UeCtxRelAction`]: crate::context::UeCtxRelAction
@@ -1316,7 +1316,8 @@ fn s1u_released_at_sgw(
     }
     let bearers: Vec<crate::context::MmeBearer> = crate::gtp_path::bearers_of_ue(ctx, mme_ue.id)
         .into_iter()
-        .filter(|b| ebi.is_none_or(|e| b.ebi == e))
+        // Without an EBI it is about the bearers that the Serving GW has.
+        .filter(|b| ebi.map_or(b.sgw_s1u_teid != 0, |e| b.ebi == e))
         .collect();
     !bearers.is_empty()
         && bearers.iter().all(|b| {
