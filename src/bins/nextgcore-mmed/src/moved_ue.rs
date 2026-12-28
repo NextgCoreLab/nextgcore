@@ -121,9 +121,9 @@ fn book() -> MutexGuard<'static, Book> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether a procedure of `mme_ue_id` waits for the Serving GW.
+/// Whether a procedure of `mme_ue_id` waits for the Serving GW or for the HSS.
 pub fn waits(mme_ue_id: u64) -> bool {
-    book().waiting.contains_key(&mme_ue_id)
+    book().waiting.contains_key(&mme_ue_id) || crate::moved_subscription::waits(mme_ue_id)
 }
 
 /// Whether the answer to a Create Session Request that was given up is still to come for the UE
@@ -298,6 +298,7 @@ pub fn answered(ctx: &MmeContext, sess_id: u64, answer: Option<&CreateSessionRes
 
 /// Answer every UE whose TAU REQUEST waited too long with what there is.
 pub fn expire(ctx: &MmeContext, now: Instant) {
+    crate::moved_subscription::expire(ctx, now);
     let late: Vec<_> = {
         let mut book = book();
         let over: Vec<_> = book
@@ -334,6 +335,7 @@ pub fn stop(ctx: &MmeContext, mme_ue_id: u64) {
     if !std::ptr::eq(ctx, mme_self()) {
         return;
     }
+    crate::moved_subscription::forget(mme_ue_id);
     let waiting = book().give_up(mme_ue_id);
     for sess_id in waiting.iter().flat_map(|w| &w.unanswered) {
         remove_session(ctx, mme_ue_id, *sess_id);
@@ -342,6 +344,7 @@ pub fn stop(ctx: &MmeContext, mme_ue_id: u64) {
 
 /// The context of `mme_ue_id` is gone. Called with the UE pool locked.
 pub fn forget(mme_ue_id: u64) {
+    crate::moved_subscription::forget(mme_ue_id);
     book().give_up(mme_ue_id);
 }
 
@@ -405,8 +408,25 @@ pub fn replace_older_context(ctx: &MmeContext, mme_ue_id: u64, connections: &[(u
     ctx.mme_ue_set_imsi(mme_ue_id, &imsi);
 }
 
-/// Every PDN connection has its answer, or the time is over: answer the UE.
+/// Every PDN connection has its answer, or the time is over: the HSS is next, then the UE.
 fn answer_ue(ctx: &MmeContext, mme_ue_id: u64, tau: MovedTau, ul_count: u32) {
+    let ue = ctx.mme_ue_find_by_id(mme_ue_id);
+    let has_connections = ue.is_some_and(|ue| !ue.sess_list.is_empty());
+    let held = crate::moved_subscription::Held::Moved { tau, ul_count };
+    let held = Some(held).filter(|_| !tau.too_late(Instant::now()));
+    if has_connections && crate::moved_subscription::ask(ctx, mme_ue_id, held) {
+        return;
+    }
+    answer_with_what_there_is(ctx, mme_ue_id, tau, ul_count);
+}
+
+/// Answer the UE now.
+pub(crate) fn answer_with_what_there_is(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    tau: MovedTau,
+    ul_count: u32,
+) {
     let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
         return;
     };

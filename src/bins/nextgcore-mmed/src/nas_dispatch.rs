@@ -1165,6 +1165,11 @@ fn emm_tau_request(
         );
         return;
     }
+    if integrity_verified && crate::moved_subscription::waits(mme_ue_id) {
+        // TS 24.301 §5.5.3.2.6 e.
+        log::info!("UE {mme_ue_id}: TAU Request repeated; the first one goes on");
+        return;
+    }
     if parsed.five_gmm_registered && !handed_over {
         let Some(guti) = parsed.old_guti.as_ref().map(|g| EpsGuti {
             plmn_id: g.plmn_id.clone(),
@@ -1316,38 +1321,44 @@ fn emm_tau_request(
         false
     };
     let restore_user_plane = verified && (parsed.active_flag || paged_for_data);
-    drop(pool);
-    accept_tau(
-        ctx,
-        enb_ue,
-        mme_ue_id,
-        TauAnswer {
-            restore_user_plane,
-            why: if paged_for_data {
-                "paging answered"
-            } else {
-                "active flag"
-            },
-            bearer_status: parsed.eps_bearer_context_status,
-            ul_count: None,
+    let answer = TauAnswer {
+        restore_user_plane,
+        why: if paged_for_data {
+            "paging answered"
+        } else {
+            "active flag"
         },
-    );
+        bearer_status: parsed.eps_bearer_context_status,
+        ul_count: mme_ue.ul_count,
+    };
+    drop(pool);
+    // A UE from 5GS whose subscription is not here: the HSS is asked first (#3786).
+    let held = crate::moved_subscription::Held::Tau {
+        enb_ue_id: enb_ue.id,
+        received: std::time::Instant::now(),
+        answer,
+    };
+    if verified && crate::moved_subscription::ask(ctx, mme_ue_id, Some(held)) {
+        return;
+    }
+    accept_tau(ctx, enb_ue, mme_ue_id, answer);
 }
 
 /// What the TAU ACCEPT brings.
-struct TauAnswer {
+#[derive(Clone, Copy)]
+pub struct TauAnswer {
     /// The user plane, in an Initial Context Setup Request, because `why`.
     restore_user_plane: bool,
     why: &'static str,
     /// The UE's EPS bearer context status.
     bearer_status: Option<u16>,
-    /// The uplink NAS COUNT of the TAU REQUEST, when the UE's may have moved on.
-    ul_count: Option<u32>,
+    /// The uplink NAS COUNT of the TAU REQUEST. The UE's may have moved on.
+    ul_count: u32,
 }
 
 /// Send the TAU ACCEPT, with the user plane when the UE gets it back, and tell the core which
 /// bearers the UE does not have any more.
-fn accept_tau(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, answer: TauAnswer) {
+pub(crate) fn accept_tau(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, answer: TauAnswer) {
     // TS 24.301 §5.5.3.2.4: the TAU accept may reallocate the GUTI, and rotating it
     // on mobility is what keeps the temporary identity temporary (#46).
     //
@@ -1393,8 +1404,7 @@ fn accept_tau(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, answer: TauAnswe
     // (`service_request_ics_pending`), as for a SERVICE REQUEST.
     let restore = answer.restore_user_plane && bearers.iter().any(|b| b.sgw_s1u_teid != 0);
     if restore {
-        let ul_count = answer.ul_count.unwrap_or(mme_ue.ul_count);
-        mme_ue.kenb = nextgcore_crypt::kdf::nextgcore_kdf_kenb(&mme_ue.kasme, ul_count);
+        mme_ue.kenb = nextgcore_crypt::kdf::nextgcore_kdf_kenb(&mme_ue.kasme, answer.ul_count);
         mme_ue.nhcc = 0;
         mme_ue.nh = [0; 32];
     }
@@ -1518,7 +1528,7 @@ pub(crate) fn answer_moved_tau(
         restore_user_plane: tau.active_flag,
         why: "active flag",
         bearer_status: tau.bearer_status,
-        ul_count: Some(ul_count),
+        ul_count,
     };
     accept_tau(ctx, enb_ue, mme_ue_id, answer);
 }

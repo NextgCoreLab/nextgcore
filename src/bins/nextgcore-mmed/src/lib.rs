@@ -16,6 +16,7 @@ pub mod fd_path;
 pub mod gtp_path;
 pub mod handover_from_5gs;
 pub mod handover_switch;
+pub mod moved_subscription;
 pub mod moved_ue;
 pub mod n26_build;
 pub mod n26_path;
