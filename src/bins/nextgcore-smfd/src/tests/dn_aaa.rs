@@ -60,6 +60,8 @@ async fn session(supi: &str, port: u16, posts: &Posts) -> (String, Vec<u8>) {
     let accept = &until_sent(posts, 2).await[1];
     let kind = mt::PDU_SESSION_ESTABLISHMENT_ACCEPT;
     assert_eq!(accept[3], kind, "{accept:02x?}");
+    // Until the AMF's answer is there, a server ends it as one that is on its way.
+    until("it is up", || !crate::secondary_auth::waits(&reference)).await;
     posts.lock().unwrap().clear();
     let id = {
         let seen = seen.lock().unwrap();
