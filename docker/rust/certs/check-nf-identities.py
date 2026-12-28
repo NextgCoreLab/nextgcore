@@ -76,8 +76,14 @@ compose files in step:
    - the key is mode 0400 or 0440, and a nextgcore image (non-root) reading it
      gets it through the pod's fsGroup with 0440;
    - the NRF's nrf.yaml serves TLS from its Secret with client_auth optional;
-   - a container that names an NRF URI mounts an nf-tls Secret, and no NRF
-     URI is http://;
+   - a container that names an NRF URI outside a comment mounts an nf-tls
+     Secret, or its own (next), and no NRF URI is http://;
+   - an NF whose NRF is in another deployment (the hss of the EPC profile,
+     OWN_SBI) takes the settings from the ConfigMap <name>-sbi (envFrom) and the
+     certificate from the Secret <name>-sbi-tls at /etc/nextgcore/tls. Both are
+     made by hand, so both are optional and neither is committed; <name> is a
+     table row, the key is readable as above, and settings that an overlay does
+     render pin the row's ID and NEXTGCORE_NRF_TLS_SERVER_NAME=nrf;
    - nothing committed is an nf-tls Secret or holds a ca.key.
    Rule 5 also covers every file under k8s/, deploy/eks and deploy/helm,
    including scripts that curl the NRF (http://nrf..., any http://
@@ -142,6 +148,11 @@ HELM_VERSION = '0123456789abcdef'
 UUID4 = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
 CCA_DIR = '/etc/nextgcore/cca'
 K8S_SECRET = re.compile(r'^nf-tls-([a-z0-9-]+)$')
+OWN_SBI = {'hss': 'deploy/eks/profiles/epc'}
+OWN_SBI_DIR = '/etc/nextgcore/tls'
+OWN_SBI_CONFIG = re.compile(r'^([a-z0-9-]+)-sbi$')
+OWN_SBI_SECRET = re.compile(r'^([a-z0-9-]+)-sbi-tls$')
+COMMENT_LINE = re.compile(r'^[ \t]*#.*$', re.M)
 K8S_URI = re.compile(r'(https?)://([^\s"\'/]*nrf[^\s"\'/]*)', re.I)
 # nextgsim#485: D446C's agent C (id, nf_instance_id) sends a token it made itself. It
 # has no certificate and no row, because the demo shows that such a caller is refused.
@@ -574,8 +585,11 @@ def k8s_texts(container, pod, configmaps):
     """What one container configures, as a list of texts: env (with ConfigMap
     refs), args, command, and the ConfigMap keys it reads -- directly, or
     through an emptyDir that an init container fills from a ConfigMap (the
-    rewrite-advertise-addr / resolve-dns pattern)."""
+    rewrite-advertise-addr / resolve-dns pattern). Of a volume with `items` it
+    reads those keys only."""
     parts = []
+    for ref in env_from(container):
+        parts += [str(x) for x in (configmaps.get(ref.get('name')) or {}).values()]
     for e in container.get('env') or []:
         if 'value' in e:
             parts.append(str(e['value']))
@@ -592,6 +606,8 @@ def k8s_texts(container, pod, configmaps):
         if not cm:
             return []
         data = configmaps.get(cm.get('name')) or {}
+        if cm.get('items'):
+            data = {i.get('path'): data.get(i.get('key'), '') for i in cm['items']}
         key = subpath or mount.get('subPath')
         return [str(data.get(key, ''))] if key else [str(x) for x in data.values()]
     for m in container.get('volumeMounts') or []:
@@ -606,6 +622,11 @@ def k8s_texts(container, pod, configmaps):
                 for x in ims:
                     parts += cm_keys(x, m.get('subPath') if not x.get('subPath') else None)
     return parts
+
+
+def env_from(container):
+    """The configMapRefs of the container's envFrom."""
+    return [e['configMapRef'] for e in container.get('envFrom') or [] if e.get('configMapRef')]
 
 
 def k8s_text(container, pod, configmaps):
@@ -636,6 +657,71 @@ def check_cca(where, env, mounted, cca, fs_group):
     return errors
 
 
+def own_sbi(container, pod):
+    """({row: configMapRef}, {row: (secret, mount)}) of an NF that has the settings for the NRF
+    of another deployment in <row>-sbi and its certificate in <row>-sbi-tls."""
+    configs, secrets = {}, {}
+    for ref in env_from(container):
+        m = OWN_SBI_CONFIG.match(ref.get('name') or '')
+        if m:
+            configs[m.group(1)] = ref
+    vols = {v.get('name'): v.get('secret') or {} for v in pod.get('volumes') or []}
+    for mount in container.get('volumeMounts') or []:
+        secret = vols.get(mount.get('name')) or {}
+        m = OWN_SBI_SECRET.match(secret.get('secretName') or '')
+        if m:
+            secrets[m.group(1)] = (secret, mount)
+    return configs, secrets
+
+
+def check_own_sbi(where, table, container, pod, configmaps):
+    errors = []
+    configs, secrets = own_sbi(container, pod)
+    fs_group = (pod.get('securityContext') or {}).get('fsGroup')
+    for row in sorted(set(configs) | set(secrets)):
+        w = '%s (%s-sbi)' % (where, row)
+        if row not in table:
+            errors.append('%s: no row %s in certs/nf-identities.txt' % (w, row))
+            continue
+        if row not in configs or row not in secrets:
+            errors.append('%s: the settings %s-sbi and the certificate %s-sbi-tls go together'
+                          % (w, row, row))
+            continue
+        ref, (secret, mount) = configs[row], secrets[row]
+        if not ref.get('optional') or not secret.get('optional'):
+            errors.append('%s: both are made by hand, so both are optional' % w)
+        if mount.get('mountPath') != OWN_SBI_DIR or not mount.get('readOnly'):
+            errors.append('%s: the certificate is not mounted readOnly at %s' % (w, OWN_SBI_DIR))
+        if secret.get('defaultMode') != 0o440 or secret.get('items') or fs_group is None:
+            errors.append('%s: the key is not mode 0440 for the pod\'s fsGroup' % w)
+        settings = configmaps.get(ref.get('name'))
+        if settings is None:
+            continue
+        env = dict({k: str(v) for k, v in settings.items()}, **k8s_env(container))
+        want = table[row][1]
+        ids = {u.lower() for t in k8s_texts(container, pod, configmaps) for u in UUID.findall(t)}
+        if ids != {want}:
+            errors.append('%s configures the IDs %s, but its certificate names urn:uuid:%s'
+                          % (w, sorted(ids), want))
+        if env.get('NEXTGCORE_NRF_TLS_SERVER_NAME') != 'nrf':
+            errors.append('%s: NEXTGCORE_NRF_TLS_SERVER_NAME is %r, not nrf'
+                          % (w, env.get('NEXTGCORE_NRF_TLS_SERVER_NAME')))
+    return errors
+
+
+def missing_own_sbi(renders):
+    """The rows of OWN_SBI that their kustomization does not have as that rule wants them."""
+    errors = []
+    for row, fname in sorted(OWN_SBI.items()):
+        pods = [((d.get('spec') or {}).get('template') or {}).get('spec') or {}
+                for d in renders.get(fname) or [] if d.get('kind') in POD_KINDS]
+        found = [own_sbi(c, pod) for pod in pods for c in pod.get('containers') or []]
+        if not any(row in configs and row in secrets for configs, secrets in found):
+            errors.append('%s: no container reads %s-sbi and mounts %s-sbi-tls (OWN_SBI)'
+                          % (fname, row, row))
+    return errors
+
+
 def check_k8s(table, fname, docs):
     """Rule 6 for one rendered kustomization (a list of documents)."""
     errors = []
@@ -645,10 +731,12 @@ def check_k8s(table, fname, docs):
             configmaps[d['metadata']['name']] = d.get('data') or {}
         if d.get('kind') == 'Secret':
             name = d['metadata'].get('name', '')
-            if K8S_SECRET.match(name) or 'ca.key' in (d.get('data') or {}) \
+            if K8S_SECRET.match(name) or OWN_SBI_SECRET.match(name) \
+                    or 'ca.key' in (d.get('data') or {}) \
                     or 'ca.key' in (d.get('stringData') or {}):
                 errors.append('%s: Secret %s is committed; nf-tls Secrets are issued at deploy '
-                              'time (k8s/nf-tls-secrets.sh) and no CA key is ever a Secret'
+                              'time (k8s/nf-tls-secrets.sh; <name>-sbi-tls by hand) and no CA key is '
+                              'ever a Secret'
                               % (fname, name))
     for d in docs:
         if d.get('kind') not in POD_KINDS:
@@ -668,15 +756,17 @@ def check_k8s(table, fname, docs):
         for c in (pod.get('containers') or []) + (pod.get('initContainers') or []):
             where = '%s container %s' % (where0, c.get('name'))
             text = k8s_text(c, pod, configmaps)
-            for scheme, host in K8S_URI.findall(text):
+            uris = K8S_URI.findall(COMMENT_LINE.sub('', text))
+            for scheme, host in uris:
                 if scheme.lower() == 'http':
                     errors.append('%s: NRF URI http://%s over plaintext (the NRF serves TLS, '
                                   '#1617)' % (where, host))
             mounted = [(secrets[m['name']], m) for m in c.get('volumeMounts') or []
                        if m.get('name') in secrets]
+            errors += check_own_sbi(where, table, c, pod, configmaps)
             if not mounted:
                 # An init container that only copies a config is not a client.
-                if c in (pod.get('containers') or []) and K8S_URI.search(text):
+                if c in (pod.get('containers') or []) and uris and not own_sbi(c, pod)[1]:
                     errors.append('%s names an NRF URI but mounts no nf-tls Secret (its '
                                   'certificate, or nf-tls-ca to discover only)' % where)
                 continue
@@ -1456,6 +1546,72 @@ def self_test():
     for edit, needle in cases6:
         errs = broken6(edit)
         assert any(needle in e for e in errs), (needle, errs)
+
+    # A ConfigMap that several NFs share: each has the keys of its `items` only, and an example
+    # in a comment configures nothing. The EPC profile, whose hss has an NRF only from
+    # hss-sbi and its certificate from hss-sbi-tls.
+    te = dict(t6, hss=('HSS', '6b1d7e3c-0000-4000-8000-000000000550'))
+    nrf_uri = 'nrf:\n  - uri: https://nrf.ns.svc:7777\n'
+
+    def epc_dep(name, volumes=(), **more):
+        cfg = {'name': 't', 'configMap': {'name': 'epc', 'items': [
+            {'key': name + '.yaml', 'path': name + '.yaml'}]}}
+        c = {'name': name, 'image': 'nextgcore-rust/%s:latest' % name,
+             'volumeMounts': [{'name': 't', 'mountPath': '/t'}]}
+        c['volumeMounts'] += more.pop('volumeMounts', [])
+        return dep(name, [dict(c, **more)], [cfg] + list(volumes))
+    epc = [{'kind': 'ConfigMap', 'metadata': {'name': 'epc'}, 'data': {
+               'mme.yaml': 'mme: {}\n# uri: https://nrf.ns.svc:7777\n', 'hss.yaml': '# nrf:\n  #   - uri: https://nrf.ns.svc:7777\n'}},
+           epc_dep('mme'),
+           epc_dep('hss', [{'name': 'sbi-tls', 'secret': {
+                       'secretName': 'hss-sbi-tls', 'optional': True, 'defaultMode': 0o440}}],
+                   envFrom=[{'configMapRef': {'name': 'hss-sbi', 'optional': True}}],
+                   volumeMounts=[{'name': 'sbi-tls', 'mountPath': OWN_SBI_DIR, 'readOnly': True}])]
+    settings = {'kind': 'ConfigMap', 'metadata': {'name': 'hss-sbi'}, 'data': {
+        'HSS_NRF_URI': 'https://nrf.ns.svc:7777', 'NEXTGCORE_NRF_TLS_SERVER_NAME': 'nrf',
+        'NEXTGCORE_HSS_INSTANCE_ID': te['hss'][1]}}
+
+    def epc_with(edit=None, more=()):
+        docs = copy.deepcopy(epc + list(more))
+        if edit:
+            edit(docs)
+        return check_k8s(te, 'e', docs)
+
+    def hss(docs):
+        return docs[2]['spec']['template']['spec']
+    assert epc_with() == [], epc_with()
+    assert epc_with(more=[settings]) == [], epc_with(more=[settings])
+    assert missing_own_sbi({OWN_SBI['hss']: epc}) == []
+    for docs in ([], epc[:2]):
+        assert len(missing_own_sbi({OWN_SBI['hss']: docs})) == 1, docs
+    # An NRF in one NF's file is that NF's, not its neighbour's.
+    errs = epc_with(lambda d: d[0]['data'].update({'mme.yaml': nrf_uri}))
+    assert len(errs) == 1 and 'container mme names an NRF URI but mounts no' in errs[0], errs
+    errs = epc_with(lambda d: d[0]['data'].update({'hss.yaml': nrf_uri}))
+    assert errs == [], errs
+    epc_cases = [
+        (lambda d: hss(d)['containers'][0].pop('envFrom'), (), 'go together'),
+        (lambda d: hss(d)['containers'][0]['volumeMounts'].pop(), (), 'go together'),
+        (lambda d: hss(d)['volumes'][1]['secret'].pop('optional'), (), 'both are optional'),
+        (lambda d: hss(d)['containers'][0]['envFrom'][0]['configMapRef'].pop('optional'), (),
+         'both are optional'),
+        (lambda d: hss(d)['volumes'][1]['secret'].update(defaultMode=0o444), (), 'mode 0440'),
+        (lambda d: hss(d).pop('securityContext'), (), 'fsGroup'),
+        (lambda d: hss(d)['containers'][0]['volumeMounts'][1].update(mountPath='/x'), (),
+         'not mounted readOnly at'),
+        (lambda d: hss(d)['volumes'][1]['secret'].update(secretName='zzz-sbi-tls'), (), 'no row zzz'),
+        (lambda d: d[3]['data'].update(NEXTGCORE_HSS_INSTANCE_ID=t6['amf'][1]), [settings],
+         'its certificate names'),
+        (lambda d: d[3]['data'].pop('NEXTGCORE_HSS_INSTANCE_ID'), [settings], 'its certificate names'),
+        (lambda d: d[3]['data'].pop('NEXTGCORE_NRF_TLS_SERVER_NAME'), [settings], 'SERVER_NAME'),
+        (lambda d: d[3]['data'].update(HSS_NRF_URI='http://nrf.ns.svc:7777'), [settings],
+         'over plaintext'),
+        (lambda d: d.append({'kind': 'Secret', 'metadata': {'name': 'hss-sbi-tls'}, 'data': {}}), (),
+         'is committed'),
+    ]
+    for edit, more, needle in epc_cases:
+        errs = epc_with(edit, more)
+        assert any(needle in e for e in errs), (needle, errs)
     # #2931: the key for assertions, beside the NF's own certificate.
     def with_cca(d):
         spec = d[1]['spec']['template']['spec']
@@ -1696,6 +1852,8 @@ def main(argv):
     renders = k8s_renders() if '--k8s' in flags else {}
     for d, docs in sorted(renders.items()):
         errors += check_k8s(table, d, docs)
+    if renders:
+        errors += missing_own_sbi(renders)
     if '--helm' in flags:
         errors += helm_checks(table)
     for e in errors:
