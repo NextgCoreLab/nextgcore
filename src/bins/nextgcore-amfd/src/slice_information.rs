@@ -107,12 +107,26 @@ pub(crate) fn has_groups(ue: &AmfUe) -> bool {
 
 /// The IDs of the network slice instances that the NSSF selected for `slice` of `ue`.
 pub(crate) fn instance_ids(ue: &AmfUe, slice: &SNssai) -> Vec<String> {
-    let mut ids = Vec::new();
+    of_instances(ue, slice, |one| one.id.clone())
+}
+
+/// The NRFs to discover the NFs of these instances at, as the NSSF names them.
+pub(crate) fn instance_nrfs(ue: &AmfUe, slice: &SNssai) -> Vec<String> {
+    of_instances(ue, slice, |one| one.nrf.clone())
+}
+
+/// What `get` finds in the instances for `slice` of `ue`, each once.
+fn of_instances(
+    ue: &AmfUe,
+    slice: &SNssai,
+    get: impl Fn(&SliceInstance) -> Option<String>,
+) -> Vec<String> {
+    let mut all = Vec::new();
     let held = ue.slice_information.iter().flat_map(|held| &held.instances);
     for one in held.filter(|one| normal(&one.s_nssai) == normal(slice)) {
-        ids.extend(one.id.clone().filter(|id| !ids.contains(id)));
+        all.extend(get(one).filter(|v| !all.contains(v)));
     }
-    ids
+    all
 }
 
 /// The `nsInstanceList` of the UE context (TS 29.518 Table 6.1.6.2.34-1): the IDs for the slices

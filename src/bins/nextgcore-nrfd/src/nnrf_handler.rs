@@ -13,7 +13,8 @@ use crate::selection::{
     infos, keep_only_slices, plmn_eq, served_slices, serves_dnn, service_serves, snssai_eq,
 };
 use crate::serving_area::{
-    has_bounds, profile_serves, serves_access, serves_tai, tac_patterns, tai_eq,
+    has_bounds, profile_serves, serves_access, serves_nsac_area, serves_tai, tac_patterns, tai_eq,
+    ENTIRE_PLMN,
 };
 use crate::timer::deadline_after;
 use nextgcore_sbi::service_list::{self, services_of, set_services};
@@ -2227,6 +2228,8 @@ pub struct DiscoveryQuery {
     pub tai: Option<serde_json::Value>,
     /// access-type: the `AccessType` that the SMF must support.
     pub access_type: Option<String>,
+    /// nsac-sai: the NSAC service area that the NSACF must serve.
+    pub nsac_sai: Option<String>,
     /// limit (minimum 1)
     pub limit: Option<usize>,
     /// supi — select the UDM/UDR/AUSF instance whose `supiRanges` cover this
@@ -2545,16 +2548,24 @@ fn profile_matches<'a>(
         }
     }
 
-    // tai, access-type: one info object must serve both, if the profile has any.
+    // tai, access-type, nsac-sai: one info object must serve all, if the profile has any.
     let tai = query.tai.as_ref();
     if tai.is_some() && too_many_tac_patterns(doc) {
         return None;
     }
     let access_type = query.access_type.as_deref();
     let nf_type = doc["nfType"].as_str().unwrap_or_default();
+    let is_nsacf = nf_type.eq_ignore_ascii_case("NSACF");
+    let nsac_sai = query.nsac_sai.as_deref().filter(|_| is_nsacf);
     let serves_ue = |info: &serde_json::Value| {
-        query.mbs.is_served(nf_type, info, tai) && serves_access(info, access_type)
+        query.mbs.is_served(nf_type, info, tai)
+            && serves_access(info, access_type)
+            && nsac_sai.is_none_or(|area| serves_nsac_area(info, area, slices.as_deref()))
     };
+    // An NSACF without data does not say that it is for the entire PLMN.
+    if nsac_sai == Some(ENTIRE_PLMN) && infos(doc, "nsacfInfo").is_empty() {
+        return None;
+    }
     if !query.mbs.is_for(doc) {
         return None;
     }

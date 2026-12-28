@@ -152,6 +152,128 @@ fn a_network_slice_instance_is_matched_with_the_nsi_list() {
     ));
 }
 
+// #3008 --------------------------------------------------------------------
+
+/// The five profiles of TS 29.510 §6.1.6.2.81, and one of an NSACF without data.
+#[test]
+fn an_nsacf_is_found_by_its_nsac_service_area_3008() {
+    let [one, two, three] = ["19CDE1", "19CDE2", "19CDE3"].map(|sd| json!({"sst": 255, "sd": sd}));
+    let other = json!({"sst": 1});
+    let of = |info: Value| json!({"sNssais": [one, two, three], "nsacfInfo": info});
+    let areas = json!(["AREA A", "AREA B"]);
+    let independent = of(json!({"nsacSaiList": areas}));
+    let central = of(json!({"nsacSaiList": ["ENTIRE_PLMN"]}));
+    let primary = of(json!({
+        "nsacSaiList": ["ENTIRE_PLMN"], "snssaiListForEntirePlmn": [one, two, three],
+    }));
+    let both = of(json!({"nsacSaiList": areas, "snssaiListForEntirePlmn": [one, two]}));
+    let unnamed = of(json!({}));
+    let without = json!({});
+    // The area, the slices, and which of the NSACFs are found.
+    for (area, slices_of_query, expected) in [
+        (None, json!([]), [true; 6]),
+        (
+            Some("AREA A"),
+            json!([]),
+            [true, false, false, true, true, true],
+        ),
+        (
+            Some("AREA B"),
+            json!([three]),
+            [true, false, false, true, true, true],
+        ),
+        (
+            Some("AREA C"),
+            json!([]),
+            [false, false, false, false, true, true],
+        ),
+        (
+            Some("area a"),
+            json!([]),
+            [false, false, false, false, true, true],
+        ),
+        (
+            Some("AREA A"),
+            json!([other]),
+            [false, false, false, false, false, true],
+        ),
+        (
+            Some("ENTIRE_PLMN"),
+            json!([]),
+            [false, true, true, true, false, false],
+        ),
+        (
+            Some("ENTIRE_PLMN"),
+            json!([two]),
+            [false, true, true, true, false, false],
+        ),
+        // The fourth is a distributed NSACF for this one.
+        (
+            Some("ENTIRE_PLMN"),
+            json!([three]),
+            [false, true, true, false, false, false],
+        ),
+        (
+            Some("ENTIRE_PLMN"),
+            json!([three, one]),
+            [false, true, true, true, false, false],
+        ),
+        (Some("ENTIRE_PLMN"), json!([other]), [false; 6]),
+    ] {
+        let asked = DiscoveryQuery {
+            nsac_sai: area.map(String::from),
+            ..slices(query("NSACF"), slices_of_query.clone())
+        };
+        let profiles = [&independent, &central, &primary, &both, &unnamed, &without];
+        let answers = profiles.map(|more| found(&nf("NSACF", more.clone()), &asked));
+        assert_eq!(answers, expected, "{area:?} {slices_of_query}");
+    }
+
+    // A primary NSACF that takes any SD, and one that is primary only for a slice it no longer serves.
+    let any_sd =
+        json!({"nsacfInfo": {"snssaiListForEntirePlmn": [{"sst": 255, "wildcardSd": true}]}});
+    let gone = json!({"sNssais": [one], "nsacfInfo": {"snssaiListForEntirePlmn": [two]}});
+    let asked = DiscoveryQuery {
+        nsac_sai: Some("ENTIRE_PLMN".to_string()),
+        ..slices(query("NSACF"), json!([one, two]))
+    };
+    assert!(found(&nf("NSACF", any_sd), &asked));
+    assert!(!found(&nf("NSACF", gone), &asked));
+}
+
+/// One of the `nsacfInfo` objects has to serve the area and the TAI. The parameter is for an NSACF.
+#[test]
+fn one_nsacf_info_serves_the_area_and_the_tai_3008() {
+    let tai = |tac: &str| json!({"plmnId": {"mcc": "001", "mnc": "01"}, "tac": tac});
+    let two = nf(
+        "NSACF",
+        json!({"nsacfInfoList": {
+            "1": {"nsacSaiList": ["north"], "taiList": [tai("000001")]},
+            "2": {"nsacSaiList": ["south"], "taiList": [tai("000002")]},
+        }}),
+    );
+    let asking = |nf_type: &str, area: &str, tac: Option<&str>| DiscoveryQuery {
+        nsac_sai: Some(area.to_string()),
+        tai: tac.map(tai),
+        ..query(nf_type)
+    };
+    for (area, tac, expected) in [
+        ("south", None, true),
+        ("south", Some("000002"), true),
+        ("south", Some("000001"), false),
+        ("west", None, false),
+        ("ENTIRE_PLMN", None, false),
+    ] {
+        assert_eq!(
+            found(&two, &asking("NSACF", area, tac)),
+            expected,
+            "{area} {tac:?}"
+        );
+    }
+    let smf = nf("SMF", json!({"smfInfo": {}}));
+    assert!(found(&smf, &asking("SMF", "ENTIRE_PLMN", None)));
+}
+
 // #2708 --------------------------------------------------------------------
 
 fn slices(mut query: DiscoveryQuery, snssais: Value) -> DiscoveryQuery {

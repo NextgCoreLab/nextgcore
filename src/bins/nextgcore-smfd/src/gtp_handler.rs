@@ -516,6 +516,7 @@ pub fn handle_modify_bearer_request(
     // Update SGW S5C TEID if present
     let sgw_relocation = if let Some(ref f_teid) = req.sender_f_teid {
         sess.sgw_s5c_teid = f_teid.teid;
+        sess.sgw_s5c_interface_type = f_teid.interface_type;
         let before = (sess.sgw_s5c_ip.ipv4, sess.sgw_s5c_ip.ipv6);
         if let Some(addr) = f_teid.ipv4_addr {
             sess.sgw_s5c_ip.ipv4 = Some(addr);
@@ -1284,11 +1285,19 @@ async fn delete_pdn_connection_locally(sess: &crate::context::SmfSess, reason: &
         );
         return;
     };
-    let present = crate::context::smf_self()
-        .read()
-        .is_ok_and(|ctx| ctx.sess_find_by_id(sess.id).is_some());
-    if !present {
-        log::debug!("PDN connection {} ({reason}): already deleted", sess.id);
+    let now = (crate::context::smf_self().read().ok()).and_then(|ctx| ctx.sess_find_by_id(sess.id));
+    // One that was found in EPS can be in 5GS by its turn.
+    let Some(sess) = now.as_ref().filter(|s| s.in_eps()) else {
+        log::debug!("PDN connection {} ({reason}): already gone", sess.id);
+        return;
+    };
+    // #3701: with an SM context, as after a move from 5GS, that goes too.
+    if let Some(reference) = sm_context_of(sess) {
+        log::info!(
+            "PDN connection {} ends with its SM context: {reason}",
+            sess.id
+        );
+        crate::release_context(&reference, crate::Release::ByNetwork).await;
         return;
     }
     if sess.upf_n4_seid != 0 {
@@ -1309,6 +1318,33 @@ async fn delete_pdn_connection_locally(sess: &crate::context::SmfSess, reason: &
         sess.id,
         sess.session_name
     );
+}
+
+/// The SM context of a PDN connection that has one.
+fn sm_context_of(sess: &SmfSess) -> Option<String> {
+    (sess.sm_context_ref.clone())
+        .filter(|reference| crate::lookup_policy_binding(reference).is_some())
+}
+
+/// Delete a PDN connection that a Create Session Request collides with. It is gone here when this
+/// returns. With an SM context (#3701) the UPF and the other NFs are not waited for.
+async fn delete_collided(sess: SmfSess, reason: &'static str) {
+    if sm_context_of(&sess).is_none() {
+        delete_pdn_connection_locally(&sess, reason).await;
+        return;
+    }
+    let running = crate::SideEffectsRunning::begin();
+    let mut deletion = Box::pin(async move {
+        let _running = running;
+        delete_pdn_connection_locally(&sess, reason).await;
+    });
+    // The context is taken before the first wait.
+    tokio::select! {
+        biased;
+        () = &mut deletion => return,
+        () = std::future::ready(()) => {}
+    }
+    tokio::spawn(deletion);
 }
 
 /// PDN connection deletions of restarted SGW-Cs still running (#1198 review MAJOR).
@@ -1361,7 +1397,7 @@ pub(crate) fn stale_pdn_connections_of_sgw(
         return Vec::new();
     };
     ctx.sess_find_all_by(|s| {
-        s.epc
+        s.in_eps()
             && match sgw {
                 std::net::IpAddr::V4(a) => s.sgw_s5c_ip.ipv4 == Some(a),
                 std::net::IpAddr::V6(a) => s.sgw_s5c_ip.ipv6 == Some(a),
@@ -1446,11 +1482,12 @@ async fn delete_colliding_contexts(req: &CreateSessionRequest, peer: std::net::S
     let found: Vec<(crate::context::SmfSess, Option<crate::context::SmfBearer>)> =
         match crate::context::smf_self().read() {
             Ok(ctx) => {
-                let Some(ue) = ctx.ue_find_by_imsi(&req.imsi) else {
-                    return;
-                };
+                // A UE has one record for its sessions from 5GS and one for those from EPS.
+                let supi = format!("imsi-{}", buffer_to_bcd(&req.imsi));
+                let records = [ctx.ue_find_by_imsi(&req.imsi), ctx.ue_find_by_supi(&supi)];
+                let is_its = |id| records.iter().flatten().any(|ue| ue.id == id);
                 ctx.sess_find_all_by(|s| {
-                    s.epc && s.smf_ue_id == ue.id && Some(s.sgw_s5c_interface_type) == interface
+                    s.in_eps() && is_its(s.smf_ue_id) && Some(s.sgw_s5c_interface_type) == interface
                 })
                 .into_iter()
                 .filter_map(|sess| {
@@ -1471,8 +1508,7 @@ async fn delete_colliding_contexts(req: &CreateSessionRequest, peer: std::net::S
                      default bearer of PDN connection {}: deleted first (TS 29.274 §7.2.1)",
                     sess.id
                 );
-                delete_pdn_connection_locally(&sess, "a Create Session Request collided with it")
-                    .await;
+                delete_collided(sess, "a Create Session Request collided with it").await;
             }
             Some(bearer) => {
                 log::warn!(
@@ -1484,8 +1520,8 @@ async fn delete_colliding_contexts(req: &CreateSessionRequest, peer: std::net::S
                 if !crate::eps_bearer::delete_dedicated_bearer_locally(&sess, &bearer).await {
                     // Rules this PGW-C did not install here cannot be removed one by one;
                     // the connection goes rather than leave them steering traffic.
-                    delete_pdn_connection_locally(
-                        &sess,
+                    delete_collided(
+                        sess,
                         "a Create Session Request collided with a dedicated bearer whose \
                          PGW-U rules are not this PGW-C's own",
                     )
@@ -2223,9 +2259,7 @@ async fn delete_session(
     // #3700: with an SM context, as after a move from 5GS, that goes too, and with it the policy
     // association, the registration at the UDM and the router's tunnel. It is taken before the
     // SGW-C has its answer; the rest can take longer.
-    let sm_context = (sess.sm_context_ref.clone())
-        .filter(|reference| crate::lookup_policy_binding(reference).is_some());
-    if let Some(reference) = sm_context {
+    if let Some(reference) = sm_context_of(&sess) {
         let _running = crate::SideEffectsRunning::begin();
         let release = crate::release_context(&reference, crate::Release::ByNetwork);
         let answer = answer_delete_session(server, sequence_number, &sess, &req, peer);
@@ -2354,6 +2388,7 @@ async fn modify_bearer(
     // #2291: what was read, against which the write-back below tells what changed.
     let (sess_before, bearers_before) = (sess.clone(), bearers.clone());
     let result = handle_modify_bearer_request(&mut sess, &mut bearers, &req);
+    let mut is_served = false;
     let sgw_relocation = match result {
         ModifyBearerResult::Rejected(cause) => {
             log::warn!("S5/S8 Modify Bearer Request from {peer} rejected: {cause:?}");
@@ -2462,6 +2497,7 @@ async fn modify_bearer(
                         .await;
                         return;
                     }
+                    is_served = true;
                     if let (Some(ends), Some(tunnel)) =
                         (router_of(&sess), crate::cp_tunnel::global())
                     {
@@ -2482,8 +2518,9 @@ async fn modify_bearer(
     if let Ok(ctx) = crate::context::smf_self().read() {
         ctx.sess_modify(sess.id, |s| {
             crate::context::merge_changed!(s, sess, sess_before;
-                sgw_s5c_teid, sgw_s5c_ip, sgw_restart_counter, sgw_attached_at,
-                qos_flow_to_modify_list);
+                sgw_s5c_teid, sgw_s5c_interface_type, sgw_s5c_ip, sgw_restart_counter,
+                sgw_attached_at, qos_flow_to_modify_list);
+            s.moved_to_eps |= is_served && !s.epc && s.sm_context_ref.is_some();
         });
         for (bearer, before) in bearers.iter().zip(&bearers_before) {
             ctx.bearer_modify(bearer.id, |b| {

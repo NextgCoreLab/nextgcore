@@ -384,13 +384,30 @@ async fn the_nrf_is_asked_for_an_smf_of_the_instance_3619() {
             "own",
             false,
             Refuses,
-            vec![with, without.clone()],
+            vec![with.clone(), without.clone()],
             [0, 1],
         ),
         (6, comma, true, Has, vec![without.clone()], [0, 1]),
         (7, comma, false, Has, vec![without], [0, 1]),
         (8, "x", true, Has, vec![], [1, 0]),
+        // It had none, or failed: it is not asked again at once while there is another SMF.
+        (20, "own", true, HasNone, vec![with.clone()], [1, 0]),
+        (21, "own", true, Has, vec![], [1, 0]),
+        (
+            22,
+            "x2",
+            true,
+            Refuses,
+            vec![Some("x2".to_string())],
+            [1, 0],
+        ),
+        (23, "x3", true, Has, vec![], [1, 0]),
+        // Without another one it is.
+        (24, "own", false, Has, vec![with.clone()], [0, 1]),
     ] {
+        if n < 21 {
+            crate::smf_selection::forget_what_was_asked();
+        }
         for id in ["smf-3619-other", "smf-3619-own"] {
             global_context().remove_nf_instance(id).await;
         }

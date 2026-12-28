@@ -217,7 +217,7 @@ impl Nsacf {
             "acuOperationList": [{ "updateFlag": flag, "snssai": { "sst": 1 } }],
         });
         if flag == "INCREASE" {
-            info["ueRegInd"] = json!(true);
+            info["acuOperationList"][0]["ueRegInd"] = json!(true);
         }
         let body = json!({ "nfId": amf, "ueACRequestInfo": [info] });
         self.post("/nnsacf-nsac/v1/slices/ues", &body).await.0

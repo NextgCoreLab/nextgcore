@@ -16,7 +16,7 @@ use tokio::sync::{oneshot, Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 
 use crate::context::{EacTransition, NsacfContext};
-use crate::primary::{note, request, Answered, Kind, Waiting, PATIENCE};
+use crate::primary::{note, request, Answered, Kind, Waiting, MOVED, PATIENCE};
 use crate::shares::Counted;
 use crate::{with_nsacf_context, AccessSet, AdmissionResult, SNssai, UpdateOutcome};
 
@@ -366,7 +366,7 @@ async fn place(
     slice: SNssai,
     key: (String, String),
     accesses: AccessSet,
-    mut info: Value,
+    info: Value,
     reply: oneshot::Sender<Placed>,
 ) {
     let _turn = turn_of(&slice, &key.0).await;
@@ -375,8 +375,7 @@ async fn place(
     }
     let known = with_nsacf_context(|c| c.at_primary(&slice, |at| at.accesses(&key))).flatten();
     let new = accesses.difference(known.unwrap_or_else(AccessSet::empty));
-    info["ueRegInd"] = json!(true);
-    let answer = request(&slice, Counted::Ues, "INCREASE", info, &key.1).await;
+    let answer = request(&slice, Counted::Ues, MOVED, info, &key.1).await;
     note(&slice, Counted::Ues, &answer, "The limit counts as reached");
     let placed = match answer {
         Ok(Answered::Done) => {

@@ -837,19 +837,32 @@ async fn amf_nrf_discover_qualified_at(
     service_name: &str,
     extra: &[(&str, String)],
 ) -> Result<(), String> {
-    let sbi_ctx = global_context();
-
     // #1617: an NRF named here, or the context's, is dialled with the NRF client
     // TLS; #1674: its answer is capped like every NRF answer.
+    let of_this_amf = nrf_uri.is_none();
     let nrf_uri = match nrf_uri {
         Some(uri) => uri,
-        None => match sbi_ctx.get_nrf_uri().await {
+        None => match global_context().get_nrf_uri().await {
             Some(uri) => uri,
             None => return Ok(()),
         },
     };
     let client = capped_nrf_client(&nrf_uri, MAX_NRF_RESPONSE_BODY).ok_or("Invalid NRF URI")?;
+    let found = amf_nrf_discover_with(&client, target_nf_type, service_name, extra).await?;
+    if of_this_amf && target_nf_type == "SMF" {
+        crate::smf_selection::own_nrf_gave(found).await;
+    }
+    Ok(())
+}
 
+/// [`amf_nrf_discover_qualified`] at the NRF of `client`. The IDs of the instances it found.
+pub(crate) async fn amf_nrf_discover_with(
+    client: &SbiClient,
+    target_nf_type: &str,
+    service_name: &str,
+    extra: &[(&str, String)],
+) -> Result<Vec<String>, String> {
+    let sbi_ctx = global_context();
     let mut path = format!(
         "/nnrf-disc/v1/nf-instances?target-nf-type={target_nf_type}&requester-nf-type=AMF&service-names={service_name}"
     );
@@ -945,6 +958,7 @@ async fn amf_nrf_discover_qualified_at(
             fresh.push(instance);
         }
     }
+    let found = fresh.iter().map(|instance| instance.id.clone()).collect();
     let replace_target = if extra.is_empty() {
         nextgcore_sbi::types::NfType::from_name(target_nf_type)
     } else {
@@ -966,7 +980,7 @@ async fn amf_nrf_discover_qualified_at(
         }
     }
 
-    Ok(())
+    Ok(found)
 }
 
 /// Register [`amf_nrf_discover`] as the SBI client's re-discovery (#664), so a

@@ -357,6 +357,10 @@ fn traffic_descriptor_components_that_exclude_each_other_3106() {
                 high: MAC_9,
             },
         ],
+        vec![
+            Td::SingleRemotePort(80),
+            Td::RemotePortRange { low: 80, high: 90 },
+        ],
         vec![Td::PinId(vec![1]), mac()],
         vec![group(), app()],
     ] {
@@ -586,9 +590,10 @@ fn a_receiver_keeps_what_it_can_use_3106() {
     let good = td_rule(vec![Td::Ethertype(0x0800)]);
     let good_octets = rule_octets(&[0x87, 0x08, 0x00], &SSC_MODE_1);
     for ignored in [
-        &[0x02, 1, 2, 3][..],      // spare identifier
-        &[0x87, 0x08, 0x00, 0x02], // beside a known one
-        &[0x52, 0],                // tuple without a field
+        &[0x50, 0, 80, 0x51, 0, 80, 0, 90][..], // NOTE 6
+        &[0x02, 1, 2, 3],                       // spare identifier
+        &[0x87, 0x08, 0x00, 0x02],              // beside a known one
+        &[0x52, 0],                             // tuple without a field
         &[
             0x81, 2, 0, 0, 0, 0, 1, 0xA1, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9,
         ], // NOTE 7

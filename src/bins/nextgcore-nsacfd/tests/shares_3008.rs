@@ -286,11 +286,14 @@ async fn the_request_has_the_ue_and_not_what_is_of_the_amf_3008() {
             "anType": "3GPP_ACCESS",
             "additionalAnType": "NON_3GPP_ACCESS",
             "plmnId": { "mcc": "001", "mnc": "01" },
-            // Prohibited (TS 29.536 §6.1.6.2.3), and not passed on.
-            "ueRegInd": false,
             "acuOperationList": [
                 { "updateFlag": "INCREASE", "snssai": { "sst": 7 } },
-                { "updateFlag": "INCREASE", "snssai": { "sst": 1, "sd": "00000a" } },
+                {
+                    "updateFlag": "INCREASE",
+                    "snssai": { "sst": 1, "sd": "00000a" },
+                    // Prohibited (TS 29.536 Table 6.1.6.2.5-1), and not passed on.
+                    "ueRegInd": false,
+                },
             ],
         }],
     });

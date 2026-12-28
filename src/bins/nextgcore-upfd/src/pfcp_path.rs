@@ -7810,9 +7810,9 @@ mod tests {
         let decoded = nextgcore_pfcp::types::UpFunctionFeatures::decode(&mut bytes).unwrap();
         assert!(decoded.ftup, "FTUP must be advertised");
         assert!(decoded.empu, "EMPU must be advertised");
-        assert!(decoded.quoac && decoded.quasf, "#3626");
+        assert!(decoded.quoac && decoded.quasf && decoded.treu, "#3626");
         assert!(
-            !decoded.bucp && !decoded.udbc && !decoded.treu && !decoded.trace,
+            !decoded.bucp && !decoded.udbc && !decoded.trace,
             "unimplemented features must not be advertised"
         );
         // Recovery Time Stamp must be present and non-zero
@@ -7864,7 +7864,7 @@ mod tests {
         payload.extend_from_slice(&path_qos_control_ie());
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x29, 0, 0, 0, 0x02, 0, 0x02]);
+        assert_eq!(up_features(&resp), vec![0x94, 0x29, 0, 0, 0, 0x02, 0, 0x02]);
         assert!(!dp.path_qos.lock().unwrap().values().any(|m| m.is_active()));
     }
 
@@ -7911,7 +7911,7 @@ mod tests {
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(
             up_features(&resp),
-            vec![0x14, 0x29, 0, 0, 0x04, 0x02, 0, 0x02]
+            vec![0x94, 0x29, 0, 0, 0x04, 0x02, 0, 0x02]
         );
         assert!(dp.path_qos.lock().unwrap().of(&SMF_NODE_IE).controls()[0].n3);
 
@@ -8112,7 +8112,7 @@ mod tests {
         payload.extend_from_slice(&n6_delay_control_ie(1, [10, 0, 0, 1]));
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x29, 0, 0, 0, 0x02, 0, 0x02]);
+        assert_eq!(up_features(&resp), vec![0x94, 0x29, 0, 0, 0, 0x02, 0, 0x02]);
         assert_eq!(find(&resp, 354), None);
         assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
         let mut upd = crate::n4_build::PfcpMessageBuilder::new();
@@ -8121,7 +8121,7 @@ mod tests {
         upd.extend_from_slice(&n6_delay_control_ie(2, [10, 0, 0, 2]));
         let resp = exchange(&smf, addr, &encode_pfcp(7, None, 2, &upd)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x29, 0, 0, 0, 0x02, 0, 0x02]);
+        assert_eq!(up_features(&resp), vec![0x94, 0x29, 0, 0, 0, 0x02, 0, 0x02]);
         assert_eq!(find(&resp, 354), None);
         assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
     }
@@ -8144,7 +8144,7 @@ mod tests {
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(
             up_features(&resp),
-            vec![0x14, 0x29, 0, 0, 0, 0x02, 0, 0x02, 0, 0x02]
+            vec![0x94, 0x29, 0, 0, 0, 0x02, 0, 0x02, 0, 0x02]
         );
         assert_eq!(find(&resp, 354), Some(vec![0x04]), "STAMP");
         assert_eq!(n6_ids(&dp), vec![1]);
@@ -19949,6 +19949,126 @@ mod tests {
             }
             assert_eq!(dp.dl_buffers.len(upf_seid), buffered);
         }
+    }
+
+    /// A Create or Update FAR body with `parameters` in its (Update) Forwarding Parameters.
+    fn far_with_3626(id: u32, grouped: u16, parameters: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut inner = crate::n4_build::PfcpMessageBuilder::new();
+        for (t, value) in parameters {
+            inner.add_tlv(*t, value);
+        }
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_u32(pfcp_ie::FAR_ID, id);
+        if grouped == pfcp_ie::FORWARDING_PARAMETERS {
+            b.add_tlv(pfcp_ie::APPLY_ACTION, &[0x02]);
+        }
+        b.add_tlv(grouped, &inner.build());
+        b.build()
+    }
+
+    /// **#3626** (TS 29.244 Tables 7.5.2.3-2 and 7.5.4.3-2, §8.2.20). The URL comes in a Create
+    /// FAR, of an establishment and of a modification. An Update FAR changes it, leaves it, or
+    /// takes it away.
+    #[tokio::test]
+    async fn the_redirect_information_comes_over_n4_3626() {
+        use crate::redirect::tests::information;
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let to_access = || (pfcp_ie::DESTINATION_INTERFACE, vec![0]);
+        let url = |url: &str| {
+            (
+                pfcp_ie::REDIRECT_INFORMATION,
+                information(2, url.as_bytes()),
+            )
+        };
+        let created = |id, u| {
+            let far = far_with_3626(id, pfcp_ie::FORWARDING_PARAMETERS, &[to_access(), url(u)]);
+            (pfcp_ie::CREATE_FAR, far)
+        };
+        let updated = |ies: &[(u16, Vec<u8>)]| {
+            let far = far_with_3626(20, pfcp_ie::UPDATE_FORWARDING_PARAMETERS, ies);
+            (pfcp_ie::UPDATE_FAR, far)
+        };
+        let gone = || (pfcp_ie::REDIRECT_INFORMATION, Vec::new());
+        for (n, (ie, expected)) in [
+            (created(20, "http://a/"), Some("http://a/")),
+            (updated(&[to_access()]), Some("http://a/")),
+            (updated(&[url("https://b/")]), Some("https://b/")),
+            (updated(&[gone()]), None),
+            (updated(&[url("http://c/")]), Some("http://c/")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = modify_2392(&smf, addr, upf_seid, 20 + n as u32, &[ie]).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+            let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+            let fars = session.fars.read().unwrap();
+            assert_eq!(fars[&20].redirect.as_deref(), expected, "step {n}");
+            assert_eq!(fars[&20].destination_interface, 0);
+        }
+        let rules = [
+            (pfcp_ie::CREATE_PDR, pdr_body_on(1, 100, 1, 1, 7, 0x3626)),
+            created(1, "http://a/"),
+            (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+            (
+                pfcp_ie::CREATE_URR,
+                urr_with_3626(7, &[volume_quota_3626(0)]),
+            ),
+        ];
+        let resp = establish_2394(&smf, addr, 40, 0x3626, &rules).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        let session = dp.sessions.find_by_ul_teid(0x3626).unwrap();
+        let far = session.fars.read().unwrap()[&1].clone();
+        assert_eq!(far.redirect.as_deref(), Some("http://a/"));
+    }
+
+    /// **#3626** (TS 29.244 §6.3.2.3, §6.3.3.3). A destination that this UPF cannot redirect to
+    /// refuses the message and names the FAR; nothing of it is applied.
+    #[tokio::test]
+    async fn a_redirection_that_cannot_be_applied_is_refused_3626() {
+        use crate::redirect::tests::information;
+        let (_server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let mut seq = 20;
+        for bad in [
+            information(0, b"192.0.2.1"),
+            information(3, b"sip:a@b"),
+            information(2, b"http://a/\r\nX: y"),
+            vec![2, 0, 9],
+        ] {
+            for (ie, grouped, id) in [
+                (pfcp_ie::CREATE_FAR, pfcp_ie::FORWARDING_PARAMETERS, 20),
+                (
+                    pfcp_ie::UPDATE_FAR,
+                    pfcp_ie::UPDATE_FORWARDING_PARAMETERS,
+                    1,
+                ),
+            ] {
+                seq += 1;
+                let ies = [(pfcp_ie::REDIRECT_INFORMATION, bad.clone())];
+                let far = [(ie, far_with_3626(id, grouped, &ies))];
+                let resp = modify_2392(&smf, addr, upf_seid, seq, &far).await;
+                assert_eq!(
+                    (response_cause(&resp), failed_rule_id(&resp)),
+                    (
+                        PfcpCause::RuleCreationModificationFailure as u8,
+                        Some(crate::n4_build::FailedRule::Far(id).encode_value())
+                    ),
+                    "{bad:?}"
+                );
+            }
+        }
+        // An Update FAR takes it away with an empty IE, a Create FAR has nothing to take away.
+        let empty = [(pfcp_ie::REDIRECT_INFORMATION, Vec::new())];
+        let far = far_with_3626(20, pfcp_ie::FORWARDING_PARAMETERS, &empty);
+        let far = [(pfcp_ie::CREATE_FAR, far)];
+        let resp = modify_2392(&smf, addr, upf_seid, seq + 1, &far).await;
+        assert_ne!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        assert!(rx.try_recv().is_err(), "nothing for the data plane");
+        let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+        let fars = session.fars.read().unwrap();
+        assert!(!fars.contains_key(&20) && fars[&1].redirect.is_none());
     }
 
     /// **#3626**. The same in a Create URR, of an establishment and of a modification.

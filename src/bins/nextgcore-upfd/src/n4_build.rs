@@ -95,6 +95,7 @@ pub mod pfcp_ie {
     pub const PDI: u16 = 2;
     pub const CREATE_FAR: u16 = 3;
     pub const FORWARDING_PARAMETERS: u16 = 4;
+    pub const REDIRECT_INFORMATION: u16 = 38;
     pub const CREATE_URR: u16 = 6;
     pub const CREATE_QER: u16 = 7;
     pub const CREATED_PDR: u16 = 8;
@@ -1816,6 +1817,8 @@ pub struct ParsedForwardingParameters {
     pub dscp: Option<u8>,
     /// The flags of the Proxying IE (#3554, §8.2.97).
     pub proxying: Option<u8>,
+    /// The URL of the Redirect Information (#3626, §8.2.20).
+    pub redirect: Option<std::sync::Arc<str>>,
 }
 
 /// The flags of the Proxying IE (TS 29.244 §8.2.97).
@@ -1866,6 +1869,13 @@ fn parse_forwarding_parameters(data: &[u8]) -> Result<ParsedForwardingParameters
         fp.dscp = Some(parse_transport_level_marking(&ie.value)?);
     }
     fp.proxying = proxying_of(&ies);
+    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::REDIRECT_INFORMATION) {
+        if ie.value.is_empty() {
+            return Err("Redirect Information is empty");
+        }
+        // One that is no such URL refuses the rule: see `unapplied_ie`.
+        fp.redirect = crate::redirect::url_of(&ie.value).ok();
+    }
 
     Ok(fp)
 }
@@ -1889,6 +1899,8 @@ pub struct ParsedUpdateFar {
     pub send_end_marker: bool,
     /// The DSCP of the Transport Level Marking (#2757). `Some(None)`: removed.
     pub dscp: Option<Option<u8>>,
+    /// The URL of the Redirect Information (#3626). `Some(None)`: removed (null length).
+    pub redirect: Option<Option<std::sync::Arc<str>>>,
 }
 
 /// Parse an Update FAR IE: see [`ParsedUpdateFar`].
@@ -1932,6 +1944,10 @@ pub fn parse_update_far(data: &[u8]) -> Result<ParsedUpdateFar, &'static str> {
             });
         }
         far.proxying = proxying_of(&fp);
+        if let Some(ie) = ParsedIe::find_ie(&fp, pfcp_ie::REDIRECT_INFORMATION) {
+            // Empty, it takes the URL away; `unapplied_ie` refuses one that is no such URL.
+            far.redirect = Some(crate::redirect::url_of(&ie.value).ok());
+        }
         far.send_end_marker = ParsedIe::find_ie(&fp, pfcp_ie::PFCPSMREQ_FLAGS)
             .and_then(|ie| ie.value.first())
             .is_some_and(|flags| flags & pfcpsmreq_flags::SNDEM != 0);
@@ -2406,6 +2422,7 @@ pub struct OptionalFeatures {
 /// - FRRT: framed routes (#3563, §5.16)
 /// - QUOAC and QUASF: a FAR for the traffic without a quota, and SDF filters of the traffic
 ///   that needs none (#3626, §5.2.2.2.1)
+/// - TREU: the redirection of HTTP requests to a URL (#3626, §5.4.7)
 /// - GPQM, UN6DM and QFQM, only when the operator enabled them ([`OptionalFeatures`]).
 ///
 /// Encoded with the nextgcore-pfcp library codec at minimal length: 8 feature
@@ -2415,6 +2432,7 @@ pub fn upf_function_features(opt: OptionalFeatures) -> Vec<u8> {
     use bytes::BytesMut;
     let features = nextgcore_pfcp::types::UpFunctionFeatures {
         ftup: true,
+        treu: true,
         empu: true,
         dlbd: true,
         dbdm: true,

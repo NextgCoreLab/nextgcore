@@ -960,6 +960,39 @@ pub struct HandoverInfo {
     /// preparation did not see (activated after it) has no such QER at the UPF, and a
     /// PDR naming it is refused (TS 29.244 §6.3.3.3).
     pub dedicated_ebis: Vec<u8>,
+    /// #3698: the session had its SM context before this move from EPS, since it was in 5GS
+    /// earlier. This is what the context held of its AMF then; a cancelled move restores it.
+    pub amf_before: Option<AmfBefore>,
+}
+
+impl HandoverInfo {
+    /// Whether the SM context is there only for this move from EPS, and goes when it is cancelled.
+    pub fn creates_sm_context(&self) -> bool {
+        self.eps_to_5gs && self.amf_before.is_none()
+    }
+
+    /// The target has refused the session. For a move from EPS this keeps what is installed, for
+    /// the cancellation or the next preparation.
+    pub fn refuse(&mut self) {
+        let refused = std::mem::take(self);
+        if refused.eps_to_5gs {
+            *self = Self {
+                eps_to_5gs: true,
+                n3_ul_pdr_id: refused.n3_ul_pdr_id,
+                forwarding_ids: refused.forwarding_ids,
+                dedicated_ebis: refused.dedicated_ebis,
+                amf_before: refused.amf_before,
+                ..Self::default()
+            };
+        }
+    }
+}
+
+/// The AMF that an SM context is bound to, and where it is told of the context's end.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AmfBefore {
+    pub serving_amf: Option<String>,
+    pub status_uri: Option<String>,
 }
 
 /// Charging info
@@ -1019,6 +1052,9 @@ pub struct SmfSess {
     pub sm_data: SmData,
     /// EPC or 5GC mode
     pub epc: bool,
+    /// #3698, #3701: a session with an SM context that is a PDN connection at an SGW-C now,
+    /// from its first Modify Bearer Request until it is back in 5GS.
+    pub moved_to_eps: bool,
     /// #582: the FARs this SMF created for the additional NG-U tunnels of a split PDU
     /// session (dual connectivity, TS 38.413 §8.2.5), replaced on the next indication.
     pub dc_tunnel_fars: Vec<u32>,
@@ -1205,12 +1241,25 @@ pub struct SmfSess {
 }
 
 impl SmfSess {
+    /// Whether an SGW-C has this session as a PDN connection.
+    pub fn in_eps(&self) -> bool {
+        self.epc || self.moved_to_eps
+    }
+
+    /// It is in 5GS now. Its next move to EPS counts as a new one, also through the same SGW-C.
+    pub fn is_in_5gs(&mut self) {
+        (self.epc, self.moved_to_eps) = (false, false);
+        self.sgw_s5c_ip = IpAddr::default();
+        (self.sgw_restart_counter, self.sgw_attached_at) = (None, None);
+    }
+
     pub fn new(id: u64, index: u32, smf_ue_id: u64) -> Self {
         Self {
             id,
             index,
             sm_data: SmData::default(),
             epc: false,
+            moved_to_eps: false,
             dc_tunnel_fars: Vec::new(),
             dedicated_dl_ebis: Vec::new(),
             smpolicycontrol_features: 0,

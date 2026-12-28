@@ -8144,6 +8144,9 @@ fn mark_up_cnx_state(sm_context_ref: &str, state: context::UpCnxState) {
         ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
             sess.up_cnx_state = state;
             sess.up_cnx_restored = false;
+            if state == context::UpCnxState::Activated && sess.moved_to_eps {
+                sess.is_in_5gs();
+            }
         });
         if let Ok(mut bindings) = ctx.policy_bindings.write() {
             if let Some(b) = bindings.get_mut(sm_context_ref) {
@@ -9229,7 +9232,7 @@ fn handover_preparing_response(sm_context_ref: &str, required: Option<&[u8]>) ->
 /// (`HANDOVER_PREP_FAIL`) carrying the target's cause. The session's preparation is
 /// dropped; its user plane stays as it is.
 fn handover_allocation_failed_response(sm_context_ref: &str, alloc_fail: &[u8]) -> SbiResponse {
-    let Some(mut sess) = smf_self()
+    let Some(sess) = smf_self()
         .read()
         .ok()
         .and_then(|ctx| ctx.sess_find_by_sm_context_ref(sm_context_ref))
@@ -9253,9 +9256,8 @@ fn handover_allocation_failed_response(sm_context_ref: &str, alloc_fail: &[u8]) 
             );
         }
     };
-    sess.handover = context::HandoverInfo::default();
     if let Ok(ctx) = smf_self().read() {
-        ctx.sess_modify(sess.id, |s| s.handover = context::HandoverInfo::default());
+        ctx.sess_modify(sess.id, |s| s.handover.refuse());
     }
     log::warn!(
         "SM Context Update (HANDOVER_RES_ALLOC_FAIL) for ref={sm_context_ref}: the target \
@@ -17036,6 +17038,7 @@ mod tests {
     mod limits;
     mod log_identities;
     mod modification_command;
+    mod moves_back_to_5gs;
     mod moves_through_the_epc;
     mod moves_to_eps;
     mod non_allowed_area;
