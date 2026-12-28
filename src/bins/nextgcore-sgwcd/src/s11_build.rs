@@ -228,6 +228,10 @@ pub fn build_create_session_response(
         msg.add_ie(paa.to_ie(0));
     }
 
+    if let Some(options) = &sess.pgw_options {
+        msg.add_ie(options.to_ie());
+    }
+
     // APN Restriction (C, instance 0)
     let mut restriction_buf = bytes::BytesMut::new();
     Gtp2ApnRestrictionIe::new(0).encode(&mut restriction_buf, 0);
@@ -645,14 +649,18 @@ pub fn build_s5c_create_session_request(
         msg.add_ie(paa.to_ie(0));
     }
 
-    // Indication (C): the MME's Dual Address Bearer Flag (#3542). Without it the PGW gives an
-    // IPv4v6 request one IP version.
-    if sess.dual_address_bearer {
-        let indication = Gtp2IndicationIe {
-            daf: true,
-            ..Default::default()
-        };
+    // Indication (C): the MME's Dual Address Bearer Flag (#3542), without which the PGW gives an
+    // IPv4v6 request one IP version, and its Extended PCO Support Indication (#3775).
+    let indication = Gtp2IndicationIe {
+        daf: sess.dual_address_bearer,
+        epcosi: sess.extended_options,
+        ..Default::default()
+    };
+    if indication != Gtp2IndicationIe::default() {
         msg.add_ie(indication.to_ie(0));
+    }
+    if let Some(options) = &sess.ue_options {
+        msg.add_ie(options.to_ie());
     }
 
     // APN-AMBR (C, instance 0)

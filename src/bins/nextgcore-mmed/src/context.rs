@@ -3,6 +3,7 @@
 //! Port of src/mme/mme-context.c, src/mme/mme-context.h - MME context with eNB list, UE list, session list, and hash tables
 
 use nextgcore_core::plmn::PlmnDigits;
+use nextgcore_gtp::v2::ProtocolOptions;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::RwLock;
@@ -309,6 +310,8 @@ pub struct UeNetworkCapability {
     pub uea: u8,
     /// UIA algorithms (bitmap)
     pub uia: u8,
+    /// The extended protocol configuration options IE is supported (octet 8, bit 8)
+    pub epco: bool,
     /// Length
     pub length: u8,
 }
@@ -1574,15 +1577,6 @@ impl MmeUe {
 // MME Session Context
 // ============================================================================
 
-/// Protocol Configuration Options from UE
-#[derive(Debug, Clone, Default)]
-pub struct UePco {
-    /// Length
-    pub length: u16,
-    /// Buffer
-    pub buffer: Vec<u8>,
-}
-
 /// MME session context
 #[derive(Debug, Clone, Default)]
 pub struct MmeSess {
@@ -1613,14 +1607,10 @@ pub struct MmeSess {
     pub session: Option<SessionData>,
     /// PAA (PDN Address Allocation)
     pub paa: Paa,
-    /// UE PCO
-    pub ue_pco: UePco,
-    /// UE Extended PCO
-    pub ue_epco: UePco,
-    /// PGW PCO
-    pub pgw_pco: Vec<u8>,
-    /// PGW Extended PCO
-    pub pgw_epco: Vec<u8>,
+    /// The UE's protocol configuration options, until the PGW has answered (#3775).
+    pub ue_options: Option<ProtocolOptions>,
+    /// Those of the PGW, for the UE.
+    pub pgw_options: Option<ProtocolOptions>,
     /// The PDN GW's last Change Reporting Action for this PDN connection
     /// (TS 29.274 §8.61), from the Create Session Response, a Modify Bearer
     /// Response or a Change Notification Response (#593). It says which

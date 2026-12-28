@@ -504,6 +504,9 @@ pub fn build_esm_information_request(pti: u8) -> Vec<u8> {
     buf.into_vec()
 }
 
+/// The contents of a PCO IE: at most 253 octets with IEI and length (TS 24.008 §10.5.6.3).
+const PCO_MAX_OCTETS: usize = 251;
+
 /// Build activate default EPS bearer context request message (with full parameters)
 pub fn build_activate_default_bearer_context_request_with_params(
     sess: &MmeSess,
@@ -558,10 +561,19 @@ pub fn build_activate_default_bearer_context_request_with_params(
         buf.write_lv(&apn_ambr);
     }
 
-    // Optional: Protocol configuration options
-    if !sess.pgw_pco.is_empty() {
-        buf.write_u8(0x27); // PCO IEI
-        buf.write_lv(&sess.pgw_pco);
+    // Optional: Protocol configuration options, or the extended ones (#3775)
+    match &sess.pgw_options {
+        Some(options) if options.extended() => {
+            buf.write_u8(0x7b);
+            buf.write_u16(options.contents().len() as u16);
+            buf.write_bytes(options.contents());
+        }
+        Some(options) if options.contents().len() <= PCO_MAX_OCTETS => {
+            buf.write_u8(0x27);
+            buf.write_lv(options.contents());
+        }
+        Some(options) => log::warn!("The {options:?} of the PDN GW do not fit in the PCO IE"),
+        None => {}
     }
 
     buf.into_vec()

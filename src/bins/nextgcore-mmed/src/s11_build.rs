@@ -461,9 +461,15 @@ pub fn build_create_session_request(
         crsi: true,
         oi: moved && !prepared,
         daf: sess.ue_request_pdn_type == crate::esm_build::PdnType::Ipv4v6,
+        epcosi: supports_extended_options(mme_ue, sess),
         ..Default::default()
     };
     msg.add_ie(typed_ie(|buf| indication.encode(buf, 0))?);
+
+    // PCO or ePCO (C, #3775): of a new connection only.
+    if let Some(options) = sess.ue_options.as_ref().filter(|_| !moved) {
+        msg.add_ie(options.to_ie());
+    }
 
     // Selection Mode (C)
     msg.add_ie(typed_ie(|buf| Gtp2SelectionModeIe::new(0).encode(buf, 0))?);
@@ -522,6 +528,12 @@ pub fn build_create_session_request(
     }
 
     Ok(msg)
+}
+
+/// Whether the UE supports the extended PCO, as this MME does: it says so (TS 24.301 §9.9.3.34),
+/// or it sent one.
+pub(crate) fn supports_extended_options(mme_ue: &MmeUe, sess: &MmeSess) -> bool {
+    mme_ue.ue_network_capability.epco || sess.ue_options.as_ref().is_some_and(|o| o.extended())
 }
 
 fn missing(what: &str) -> S11BuildError {
@@ -1243,6 +1255,7 @@ mod tests {
         );
     }
     use super::*;
+    use nextgcore_gtp::v2::ProtocolOptions;
 
     #[test]
     fn test_gtp_cause_from_u8() {
@@ -1382,6 +1395,51 @@ mod tests {
             assert!(msg.get_ie(Gtp2IeType::Ebi as u8, 0).is_none());
             let bearer = msg.bearer_context(0).unwrap().unwrap();
             assert!(bearer.fteid(3).unwrap().is_none());
+        }
+    }
+
+    /// #3775: a connection that moves here keeps its options; only a new one asks for them.
+    #[test]
+    fn the_options_go_with_a_new_connection_only_3775() {
+        let mme_ue = MmeUe {
+            imsi_len: 1,
+            ..Default::default()
+        };
+        let v4_address = crate::context::IpAddr {
+            ipv4: Some([192, 0, 2, 7]),
+            ..Default::default()
+        };
+        let bearer = MmeBearer {
+            ebi: 5,
+            pgw_s5u_teid: 0x3776,
+            pgw_s5u_ip: v4_address.clone(),
+            ..Default::default()
+        };
+        let sess = MmeSess {
+            apn: "internet".to_string(),
+            ue_options: ProtocolOptions::new(true, &[0x80, 0, 0x0d, 0]),
+            linked_ebi: Some(5),
+            pgw_s5c_teid: 0x3775,
+            pgw_s5c_ip: v4_address,
+            ..Default::default()
+        };
+        for (action, given) in [
+            (GtpCreateAction::AttachRequest, true),
+            (GtpCreateAction::UplinkNasTransport, true),
+            (GtpCreateAction::TrackingAreaUpdate, false),
+        ] {
+            let msg = build_create_session_request(
+                &sess,
+                &mme_ue,
+                &SgwUe::default(),
+                action,
+                1,
+                &[&bearer],
+                "127.0.0.1:2123".parse().unwrap(),
+            )
+            .expect("build");
+            let options = ProtocolOptions::of(&msg);
+            assert_eq!(options, sess.ue_options.clone().filter(|_| given));
         }
     }
 

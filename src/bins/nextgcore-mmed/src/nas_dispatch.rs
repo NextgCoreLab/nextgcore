@@ -62,6 +62,7 @@ use crate::nas_security::{self, SecurityHeaderTypeFlags};
 use crate::s11_build::GtpCreateAction as S11CreateAction;
 use crate::s1ap_build::{self, nas_cause};
 use crate::s1ap_path;
+use nextgcore_gtp::v2::ProtocolOptions;
 
 /// EMM message types as constants usable in `match` patterns.
 ///
@@ -2175,14 +2176,7 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                         if let Some(apn) = parsed.apn.clone() {
                             sess.apn = apn;
                         }
-                        if let Some(pco) = parsed.pco.as_ref() {
-                            sess.ue_pco.length = pco.len() as u16;
-                            sess.ue_pco.buffer = pco.clone();
-                        }
-                        if let Some(epco) = parsed.epco.as_ref() {
-                            sess.ue_epco.length = epco.len() as u16;
-                            sess.ue_epco.buffer = epco.clone();
-                        }
+                        sess.ue_options = ue_options(parsed.pco.as_deref(), parsed.epco.as_deref());
                     }
 
                     if parsed.esm_info_transfer_flag && parsed.apn.is_none() {
@@ -2253,13 +2247,11 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                         if let Some(apn) = parsed.apn {
                             sess.apn = apn;
                         }
-                        if let Some(pco) = parsed.pco {
-                            sess.ue_pco.length = pco.len() as u16;
-                            sess.ue_pco.buffer = pco;
-                        }
-                        if let Some(epco) = parsed.epco {
-                            sess.ue_epco.length = epco.len() as u16;
-                            sess.ue_epco.buffer = epco;
+                        // TS 24.301 §6.6.1.2.4: they replace those of the request, of
+                        // either kind.
+                        let options = ue_options(parsed.pco.as_deref(), parsed.epco.as_deref());
+                        if options.is_some() {
+                            sess.ue_options = options;
                         }
                     }
                     if let Some(bearer) = ctx.bearer_pool.write().unwrap().get_mut(&bearer_id) {
@@ -2557,6 +2549,13 @@ fn locate_session(ctx: &MmeContext, mme_ue_id: u64, pti: u8, ebi: u8) -> Option<
     Some((sess_id, bearer_id))
 }
 
+/// The protocol configuration options of a message of the UE (#3775). It sends one of the two
+/// IEs; the extended one counts when it sends both.
+fn ue_options(pco: Option<&[u8]>, epco: Option<&[u8]>) -> Option<ProtocolOptions> {
+    let extended = epco.and_then(|epco| ProtocolOptions::new(true, epco));
+    extended.or_else(|| ProtocolOptions::new(false, pco?))
+}
+
 /// Ask the Serving GW to create the session's bearers over S11 (#329,
 /// TS 23.401 §5.3.2.1 step 4).
 ///
@@ -2633,8 +2632,7 @@ pub(crate) fn activate_attach_pdn(ctx: &MmeContext, mme_ue_id: u64) {
             // which is what the Create Session Request and the ESM accept use.
             if let Some(sess) = ctx.sess_pool.write().unwrap().get_mut(&chosen_id) {
                 sess.ue_request_type = requested.ue_request_type;
-                sess.ue_pco = requested.ue_pco.clone();
-                sess.ue_epco = requested.ue_epco.clone();
+                sess.ue_options = requested.ue_options.clone();
             }
             if chosen_id != requested.id {
                 if let Some(bearer_id) = requested_bearer {
@@ -4806,6 +4804,129 @@ mod tests {
     // ------------------------------------------------------------------
     // The attach path's S11 Create Session Request (#329)
     // ------------------------------------------------------------------
+
+    /// #3775, TS 29.274 Table 7.2.1-1: the options of a UE that attaches are in the Create Session
+    /// Request as it sent them, with the flag that it supports the extended ones; those of an ESM
+    /// INFORMATION RESPONSE come in their place (TS 24.301 §6.6.1.2.4).
+    #[test]
+    fn the_options_of_an_attaching_ue_reach_the_sgw_3775() {
+        use nextgcore_gtp::v2::{Gtp2IndicationIe, Gtp2Message};
+        let _guard = crate::gtp_path::lock_s11();
+        crate::gtp_path::clear_pending_creates_for_test();
+        let sgw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sgw.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let config = nextgcore_gtp::v2::xact::Gtp2XactConfig::default();
+        let server = crate::gtp_path::GtpcServer::open("127.0.0.1:0", config, 7).unwrap();
+        let _route = crate::gtp_path::route_s11_for_test(server, sgw.local_addr().unwrap());
+
+        const APN: &[u8] = b"\x28\x09\x08internet";
+        const PCO: &[u8] = &[0x80, 0x00, 0x0d, 0x00];
+        const EPCO: &[u8] = &[0x80, 0x00, 0x10, 0x00];
+        let old: &[u8] = &[0xf0, 0xf0];
+        let new: &[u8] = &[0xf0, 0xf0, 0, 0, 0, 0x80];
+        // The largest PCO, one more than which its length octet has no room for in the answer.
+        let long = [&[0x80, 0xff, 0x00, 247][..], &[7; 247]].concat();
+        let long_ie = [&[0x27, 251][..], &long].concat();
+        // An extended one that only its two-octet length holds.
+        let large = [
+            &[0x80][..],
+            &[0xff, 0x00, 0xff],
+            &[9; 255],
+            &[0xff, 0x01, 200],
+            &[9; 200],
+        ];
+        let large = large.concat();
+        let large_ie = [&[0x7b][..], &(large.len() as u16).to_be_bytes(), &large].concat();
+        let (pco_ie, epco_ie): (&[u8], &[u8]) = (
+            &[0x27, 4, 0x80, 0x00, 0x0d, 0x00],
+            &[0x7b, 0, 4, 0x80, 0x00, 0x10, 0x00],
+        );
+        // The capability; what is in the request; what in the ESM INFORMATION RESPONSE to it;
+        // then the kind and contents that the SGW gets, and the flag.
+        type Sent<'a> = Option<(u8, &'a [u8])>;
+        let cases: [(&[u8], Vec<u8>, Option<&[u8]>, Sent, bool); 10] = [
+            (old, vec![], None, None, false),
+            (old, pco_ie.to_vec(), None, Some((78, PCO)), false),
+            (old, vec![0x27, 0], None, None, false),
+            (old, long_ie, None, Some((78, &long)), false),
+            (new, pco_ie.to_vec(), None, Some((78, PCO)), true),
+            (new, large_ie, None, Some((197, &large)), true),
+            // The device properties, of one octet, come before the extended ones.
+            (
+                new,
+                [&[0xc1], epco_ie].concat(),
+                None,
+                Some((197, EPCO)),
+                true,
+            ),
+            (
+                new,
+                [pco_ie, epco_ie].concat(),
+                None,
+                Some((197, EPCO)),
+                true,
+            ),
+            (new, pco_ie.to_vec(), Some(epco_ie), Some((197, EPCO)), true),
+            (new, pco_ie.to_vec(), Some(&[]), Some((78, PCO)), true),
+        ];
+        for (n, (capability, ies, information, sent, flag)) in cases.into_iter().enumerate() {
+            let mut ctx = test_ctx();
+            ctx.sgwc_list = vec![sgw.local_addr().unwrap()];
+            let enb_ue_id = enb_with_connection(&ctx);
+            let mme_ue_id = ue_with_vector(&ctx, enb_ue_id);
+            let mut attach = vec![0x07, 0x41, 0x71, 8, 0x08, 0x29, 0x43, 0x65, 0x87, 0x09];
+            attach.extend_from_slice(&[0x21, 0x43, capability.len() as u8]);
+            attach.extend_from_slice(capability);
+            attach.extend_from_slice(&[0, 0]);
+            nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &attach));
+            nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &authentication_response()));
+
+            let ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+            let mut esm = vec![0x02, 7, 0xd0, 0x11];
+            match information {
+                Some(_) => esm.push(0xd1),
+                None => esm.extend_from_slice(APN),
+            }
+            esm.extend_from_slice(&ies);
+            nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &protect_uplink(&ue, 1, &esm)));
+            if let Some(ies) = information {
+                let ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+                let esm = [&[0x02, 7, 0xda], APN, ies].concat();
+                nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &protect_uplink(&ue, 2, &esm)));
+            }
+            crate::fd_path::on_update_location_answer(
+                &ctx,
+                mme_ue_id,
+                ctx.mme_ue_find_by_id(mme_ue_id).unwrap().s6a_request,
+                Ok(crate::fd_path::UlaMessage {
+                    result_code: 2001,
+                    subscription_data: crate::fd_path::SubscriptionData {
+                        apn_configs: vec![crate::fd_path::ApnConfiguration {
+                            context_identifier: 1,
+                            service_selection: "internet".to_string(),
+                            qci: 9,
+                            arp_priority_level: 8,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            );
+            let mut buf = [0u8; 4096];
+            let (len, _) = sgw.recv_from(&mut buf).expect("a Create Session Request");
+            let got = Gtp2Message::decode(&mut bytes::Bytes::copy_from_slice(&buf[..len])).unwrap();
+            assert_eq!(got.header.message_type, 32, "case {n}");
+            let contents = |kind| Some((kind, got.get_ie(kind, 0)?.value.to_vec()));
+            let expected = sent.map(|(kind, value)| (kind, value.to_vec()));
+            assert_eq!(contents(78).or(contents(197)), expected, "case {n}");
+            assert!(got.get_ie(78, 0).is_none() || got.get_ie(197, 0).is_none());
+            let flags = Gtp2IndicationIe::decode(&got.get_ie(77, 0).unwrap().value).unwrap();
+            assert_eq!(flags.epcosi, flag, "case {n}");
+        }
+        crate::gtp_path::clear_pending_creates_for_test();
+    }
 
     /// The criterion this issue exists for: driving a real PDN Connectivity Request
     /// through the NAS dispatch makes a Create Session Request reach the wire.

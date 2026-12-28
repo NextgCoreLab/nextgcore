@@ -4,6 +4,7 @@
 
 use crate::s11_build::{ie_type, message_type};
 use nextgcore_gtp::v2::cause as gtp2_cause;
+use nextgcore_gtp::v2::ProtocolOptions;
 use std::net::SocketAddr;
 
 // ============================================================================
@@ -115,8 +116,9 @@ pub struct CreateSessionResponseData {
     pub bearer_contexts: Vec<BearerContextCreated>,
     pub ambr_uplink: u64,
     pub ambr_downlink: u64,
-    pub pco: Option<Vec<u8>>,
-    pub epco: Option<Vec<u8>>,
+    /// The PCO and the extended one of the PDN GW, for the UE.
+    pub pco: Option<ProtocolOptions>,
+    pub epco: Option<ProtocolOptions>,
     /// Change Reporting Action (TS 29.274 §8.61), when the PDN GW sent one.
     pub change_reporting_action: Option<u8>,
 }
@@ -563,6 +565,7 @@ fn apply_create_session_response(
     // `sess.paa`, so an accept built first would carry an unset address and the UE
     // would complete an attach with no usable bearer.
     store_paa(ctx, pending.sess_id, data);
+    store_options(ctx, mme_ue_id, pending.sess_id, data);
 
     match pending.create_action {
         crate::s11_build::GtpCreateAction::AttachRequest => {
@@ -962,6 +965,29 @@ fn store_paa(ctx: &crate::context::MmeContext, sess_id: u64, data: &CreateSessio
         "S11 PAA stored on session {sess_id}: pdn_type={pdn_type:?}, ipv4={:?}",
         data.paa_ipv4
     );
+}
+
+/// Keep the PDN GW's protocol configuration options for the UE (#3775): the extended ones only for
+/// a UE that supports them (TS 24.301 §8.3.6.15), else the PCO.
+fn store_options(
+    ctx: &crate::context::MmeContext,
+    mme_ue_id: u64,
+    sess_id: u64,
+    data: &CreateSessionResponseData,
+) {
+    let Some(ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
+        return;
+    };
+    let Ok(mut pool) = ctx.sess_pool.write() else {
+        return;
+    };
+    let Some(sess) = pool.get_mut(&sess_id) else {
+        return;
+    };
+    let extended = crate::s11_build::supports_extended_options(&ue, sess);
+    let epco = data.epco.clone().filter(|_| extended);
+    sess.pgw_options = epco.or_else(|| data.pco.clone());
+    sess.ue_options = None;
 }
 
 /// Answer the UE that started this attach: Initial Context Setup carrying the Attach
@@ -2135,10 +2161,10 @@ pub fn handle_create_session_response(data: &[u8]) -> S11Result<CreateSessionRes
                     }
                 }
                 ie_type::PCO => {
-                    result.pco = Some(value.to_vec());
+                    result.pco = ProtocolOptions::new(false, value);
                 }
                 ie_type::EPCO => {
-                    result.epco = Some(value.to_vec());
+                    result.epco = ProtocolOptions::new(true, value);
                 }
                 // Bearer Contexts created (M, instance 0; Table 7.2.2-2). Instance 1
                 // is "Bearer Contexts marked for removal", which this MME never asks
@@ -3409,6 +3435,92 @@ mod tests {
             crate::esm_build::PdnType::NonIp
         );
         release_global_ue(mme_ue_id, sess_id, bearer_id);
+        crate::gtp_path::clear_pending_creates_for_test();
+    }
+
+    /// #3775, TS 24.301 §8.3.6.7, §8.3.6.15, §9.9.3.12A: the PDN GW's options are in the ATTACH
+    /// ACCEPT, the extended ones only for a UE that supports them, which is told that the network
+    /// does too.
+    #[test]
+    fn the_options_of_the_pdn_gw_reach_the_ue_3775() {
+        use nextgcore_gtp::v2::ie::Gtp2Ie;
+        let _guard = crate::gtp_path::lock_s11();
+        crate::gtp_path::clear_pending_creates_for_test();
+        const PCO: &[u8] = &[0x80, 0, 0x0d, 4, 9, 9, 9, 9];
+        const EPCO: &[u8] = &[0x80, 0, 0x10, 2, 5, 0x78];
+        const FEATURES: &[u8] = &[0x64, 2, 0, 0x08];
+        let (fits, large) = (vec![1u8; 251], vec![1u8; 252]);
+        let ie = |head: &[u8], value: &[u8]| Some([head, value].concat());
+        let (pco, epco) = (ie(&[0x27, 8], PCO), ie(&[0x7b, 0, 6], EPCO));
+        // The capability of the UE, whether it sent extended options, the IEs of the PDN GW,
+        // and the IE for the UE.
+        type Case<'a> = (bool, bool, Vec<(u8, &'a [u8])>, Option<Vec<u8>>);
+        let cases: [Case; 10] = [
+            (false, false, vec![], None),
+            (false, false, vec![(78, PCO)], pco.clone()),
+            (true, false, vec![(78, PCO)], pco.clone()),
+            (true, false, vec![(197, EPCO)], epco.clone()),
+            (false, true, vec![(197, EPCO)], epco.clone()),
+            (true, false, vec![(78, PCO), (197, EPCO)], epco),
+            (false, false, vec![(78, PCO), (197, EPCO)], pco),
+            (false, false, vec![(197, EPCO)], None),
+            (false, false, vec![(78, &fits)], ie(&[0x27, 251], &fits)),
+            (false, false, vec![(78, &large)], None),
+        ];
+        let ctx = crate::context::mme_self();
+        for (n, (supports, sent_extended, ies, expected)) in cases.into_iter().enumerate() {
+            let (mme_ue_id, enb_ue_id, sess_id, bearer_id, local_teid) = seed_global_ue(5);
+            if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+                ue.ue_network_capability.epco = supports;
+            }
+            if let Some(sess) = ctx.sess_pool.write().unwrap().get_mut(&sess_id) {
+                sess.ue_options = ProtocolOptions::new(sent_extended, &[0x80, 0, 0x0d, 0]);
+            }
+            let xact = 5000 + n as u32;
+            crate::gtp_path::record_pending_create_for_test(
+                xact,
+                crate::gtp_path::PendingCreate {
+                    create_action: GtpCreateAction::AttachRequest,
+                    enb_ue_id,
+                    sess_id,
+                },
+            );
+            // The IEs as they come from the wire.
+            let header = nextgcore_gtp::v2::Gtp2Header::new(33, local_teid, xact);
+            let mut msg = nextgcore_gtp::v2::Gtp2Message::new(header);
+            msg.add_ie(Gtp2Ie::from_slice(2, 0, &[16, 0]));
+            for (kind, value) in ies {
+                msg.add_ie(Gtp2Ie::from_slice(kind, 0, value));
+            }
+            let parsed = handle_create_session_response(&msg.encode()).unwrap();
+            let data = CreateSessionResponseData {
+                pco: parsed.pco,
+                epco: parsed.epco,
+                ..accepted_response(5, [10, 45, 0, 7])
+            };
+            let from = "127.0.0.1:2123".parse().unwrap();
+            apply_create_session_response(&data, local_teid, xact, from);
+
+            let sess = ctx.sess_find_by_id(sess_id).unwrap();
+            assert_eq!(sess.ue_options, None, "case {n}: done with");
+            let bearer = ctx.bearer_find_by_id(bearer_id).unwrap();
+            let build = crate::esm_build::build_activate_default_bearer_context_request_with_params;
+            let action = crate::esm_build::CreateAction::InAttachRequest;
+            let esm = build(&sess, &bearer, action);
+            let without = crate::context::MmeSess {
+                pgw_options: None,
+                ..sess
+            };
+            let plain = build(&without, &bearer, action);
+            // At the end of the message (§8.3.6.1), and nothing else with it.
+            let added = esm.strip_prefix(&plain[..]).expect("the same before it");
+            assert_eq!(added, expected.unwrap_or_default(), "case {n}");
+            let accept = ctx.mme_ue_find_by_id(mme_ue_id).unwrap().t3450.pkbuf;
+            let accept = accept.expect("an ATTACH ACCEPT");
+            assert!(accept.windows(esm.len()).any(|w| w == esm), "case {n}");
+            assert_eq!(accept.ends_with(FEATURES), supports, "case {n}");
+            release_global_ue(mme_ue_id, sess_id, bearer_id);
+        }
         crate::gtp_path::clear_pending_creates_for_test();
     }
 
