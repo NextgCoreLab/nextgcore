@@ -433,6 +433,7 @@ mod deregistration;
 /// #2816: EAP-AKA', between the UE and the AUSF.
 mod eap_authentication;
 mod eps_algorithms;
+mod eps_return;
 mod failed_authentication;
 mod guti;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
@@ -1646,6 +1647,9 @@ pub struct UeNasContext {
     /// `registered` at the HandoverNotify; taken by the first Registration Accept,
     /// which reports the registration and access type this AMF now serves.
     arrived_from_eps: bool,
+    /// The UE is on its way from the EPS by a handover: until it arrives this record is not the
+    /// UE's (#3753).
+    expected_from_eps: bool,
     /// Whether another AMF handed the UE over (TS 23.502 §4.9.1.3).
     from_amf: peer_handover::FromAmf,
     /// The name of the AMF that passed the registration on to this one, until the gNB is told.
@@ -2298,6 +2302,10 @@ impl crate::ue_store::UeIdentity for UeNasContext {
         UeNasContext::is_provisional(self)
     }
 
+    fn is_registered(&self) -> bool {
+        self.registered
+    }
+
     /// Not registered, no authentication and no integrity check gave the UE an identity, and
     /// it does not ask for emergency services. A provisional copy is one too, until it is
     /// committed.
@@ -2320,9 +2328,11 @@ impl UeNasContext {
     /// security mode control succeed: identity lookups, event reports, the census and
     /// the context store skip it.
     ///
-    /// So is the record of a UE that another AMF is handing over, until it arrives.
+    /// So is the record of a UE that another AMF or an MME is handing over, until it arrives.
     pub(crate) fn is_provisional(&self) -> bool {
-        self.pending_idle_move.is_some() || self.from_amf == peer_handover::FromAmf::Prepared
+        self.pending_idle_move.is_some()
+            || self.from_amf == peer_handover::FromAmf::Prepared
+            || self.expected_from_eps
     }
 
     /// The record with the 5G NAS security context that the UE has in use. After another
@@ -2492,6 +2502,7 @@ impl UeNasContext {
             pending_context_transfer: None,
             sessions_moved_in: None,
             arrived_from_eps: false,
+            expected_from_eps: false,
             from_amf: peer_handover::FromAmf::No,
             first_amf: None,
             restored: false,
@@ -7220,7 +7231,7 @@ impl NgapServer {
                 .ue_auth_state
                 .get(amf_ue_ngap_id)
                 .is_some_and(|s| s.amf_ue.security_context_available && s.registered);
-            if has_live_context && integrity_protected {
+            if has_live_context && integrity_protected && !self.was_in_eps(amf_ue_ngap_id) {
                 log::info!("Periodic Registration Update from UE {amf_ue_ngap_id}");
                 let then = eps_algorithms::AfterControl::Update {
                     requested: Vec::new(),
@@ -7242,8 +7253,8 @@ impl NgapServer {
                 return Ok(());
             }
             log::info!(
-                "Periodic Registration Update from UE {amf_ue_ngap_id} did not pass integrity \
-                 check: re-authenticating (TS 24.501 §4.4.4.3)"
+                "Periodic Registration Update from UE {amf_ue_ngap_id} not integrity protected \
+                 (TS 24.501 §4.4.4.3), or the first one after the EPS: re-authenticating"
             );
         }
 
@@ -7437,6 +7448,8 @@ impl NgapServer {
                         == crate::gmm_build::registration_type::MOBILITY_UPDATING
                     && state.registered
                     && state.amf_ue.security_context_available
+                    // The UDM has the MME as the serving node: all of the registration is due.
+                    && state.amf_ue.eps_stay == Default::default()
                     && (req.guti.as_ref() == Some(&state.amf_ue.current_guti)
                         // Handed over, it has the 5G-GUTI of the other AMF. The security
                         // context is the one in use, whichever AMF named the UE.
@@ -11523,6 +11536,9 @@ impl NgapServer {
             })
             .flatten()
         else {
+            if !service_request {
+                self.resume_earlier_registration(amf_ue_ngap_id).await;
+            }
             return Ok(true);
         };
         if self
@@ -17945,6 +17961,13 @@ impl NgapServer {
                 self.drop_moved_ue(item.amf_ue_ngap_id, moved).await;
                 continue;
             }
+            if item.to_eps {
+                if self.is_back_from_eps(item.amf_ue_ngap_id) {
+                    continue;
+                }
+                // So the MME has the sessions that it was given, also when it has not said so.
+                crate::n26_moved::has_moved(item.amf_ue_ngap_id, None);
+            }
             if item.local {
                 // #1185 review M1: with the UE context store, the UE may have been
                 // taken over by another AMF of the set: its context, sessions and
@@ -22896,6 +22919,7 @@ impl NgapServer {
             // The source gNB of a handover from another AMF is that AMF's to release.
             .filter(|_| !self.peer_handovers.contains_key(&notify.amf_ue_ngap_id));
         self.arrive_from_peer_amf(notify.amf_ue_ngap_id).await;
+        self.arrive_from_eps(notify.amf_ue_ngap_id).await;
 
         // #2397: an N1 mode to N1 mode handover (intra- or inter-AMF), not an inter-system
         // change from S1 mode.
@@ -23935,6 +23959,7 @@ impl NgapServer {
                 guard.sess_update(&amf_sess);
             }
         }
+        state.expected_from_eps = true;
         self.ue_auth_state.insert(amf_ue_ngap_id, state);
         self.eps_ho_in_flight.insert(amf_ue_ngap_id, in_flight);
 
@@ -29861,6 +29886,7 @@ mod tests {
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
     mod emergency_pei_tests;
     mod eps_algorithms_tests;
+    mod eps_return_tests;
     // #2690: UEs in the E-UTRA cells of an ng-eNB.
     mod eutra_location_tests;
     /// #2833: event subscriptions for a group of UEs.
@@ -36338,6 +36364,7 @@ mod tests {
                 reregistration_required: true,
                 gmm_cause: None,
                 local: false,
+                to_eps: false,
             });
         }
 

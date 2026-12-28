@@ -123,6 +123,10 @@ pub trait UeIdentity {
     fn is_provisional(&self) -> bool {
         false
     }
+    /// The UE is registered with this record.
+    fn is_registered(&self) -> bool {
+        false
+    }
     /// A record of a UE that has proved nothing yet, of which only so many are held.
     fn is_unauthenticated(&self) -> bool {
         false
@@ -416,15 +420,15 @@ impl<T: Clone + UeIdentity> UeStore<T> {
 
     /// The AMF-UE-NGAP-ID and record of the UE with this SUPI.
     ///
-    /// Derived by scanning, which is the whole point — see the module docs. The
-    /// SUPI is unique per registered UE (TS 23.501 §5.9.2), so the first match is
-    /// the only match; ties would mean the store already held two records for one
-    /// subscriber, which is a bug this cannot paper over.
+    /// Derived by scanning, which is the whole point — see the module docs. While a
+    /// registration runs the subscriber can have two records: the one it is registered
+    /// with is given then, and of two such the later one (#3753).
     pub fn find_by_supi(&self, supi: &str) -> Option<(u64, T)> {
         self.read()
             .ues
             .iter()
-            .find(|(_, ue)| !ue.is_provisional() && ue.amf_ue().supi.as_deref() == Some(supi))
+            .filter(|(_, ue)| !ue.is_provisional() && ue.amf_ue().supi.as_deref() == Some(supi))
+            .max_by_key(|(id, ue)| (ue.is_registered(), **id))
             .map(|(id, ue)| (*id, ue.clone()))
     }
 

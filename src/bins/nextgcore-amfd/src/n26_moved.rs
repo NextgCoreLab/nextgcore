@@ -19,10 +19,32 @@ pub enum EpsMove {
     Moved,
 }
 
+/// Whether the registration at the UDM is the one of the UE (#3753). When the UE is in the EPS,
+/// the UDM ends it, and says so whenever it can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EpsStay {
+    /// It is.
+    #[default]
+    No,
+    /// An MME was given the UE.
+    There,
+    /// The UE is back, and is registered again with its next registration.
+    Back,
+}
+
+impl EpsStay {
+    fn end(&mut self) {
+        if *self == Self::There {
+            *self = Self::Back;
+        }
+    }
+}
+
 /// The MME is given the sessions `psis` of the UE, and no other one.
 pub(crate) fn offer(ue_id: u64, psis: &[u8]) {
     let ctx = amf_self();
     let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    ctx.amf_ue_with_mut(ue_id, |ue| ue.eps_stay = EpsStay::There);
     ctx.sess_for_ue_with_mut(ue_id, |sess| {
         sess.eps_move = if psis.contains(&sess.psi) {
             EpsMove::Offered
@@ -62,4 +84,21 @@ pub(crate) fn is_in_5gs(ue_id: u64) {
     let ctx = amf_self();
     let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
     ctx.sess_for_ue_with_mut(ue_id, |sess| sess.eps_move = EpsMove::No);
+    ctx.amf_ue_with_mut(ue_id, |ue| ue.eps_stay.end());
+}
+
+/// The UE `new` came from the EPS with these sessions of the UE `old`, also if the MME did not say
+/// that it had them.
+pub(crate) fn came_along(old: u64, new: u64) {
+    let ctx = amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let here = ctx.sess_list_for_ue(new);
+    ctx.sess_for_ue_with_mut(old, |sess| {
+        let is_it = |s: &crate::context::AmfSess| {
+            s.psi == sess.psi && s.sm_context_ref == sess.sm_context_ref
+        };
+        if here.iter().any(is_it) {
+            sess.eps_move = EpsMove::Moved;
+        }
+    });
 }

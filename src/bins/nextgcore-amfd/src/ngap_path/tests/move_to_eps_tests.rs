@@ -260,6 +260,7 @@ enum Then {
 async fn a_session_in_the_eps_is_not_released_3746() {
     let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
     let _env = crate::test_support::SMF_ENV_LOCK.lock().await;
+    let _ausf = crate::test_support::AUSF_ENV_LOCK.lock().await;
     let _paging_map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     crate::test_support::init_context();
     let _guami = ServeFixtureGuami::install();
@@ -338,6 +339,11 @@ async fn a_session_in_the_eps_is_not_released_3746() {
             Then::ServiceRequest | Then::Update => {
                 assert!(server.ue_auth_state.contains(new), "{then:?}: it is back");
                 assert!(released().is_empty(), "{then:?}");
+                if then == Then::Update {
+                    // The registration ends well, after another authentication.
+                    let accept = server.send_registration_accept(ASSOC, new, 1).await;
+                    accept.expect("accepted");
+                }
                 server.implicit_deregistration(new).await;
             }
             Then::Deregisters => {}
