@@ -23,6 +23,8 @@
 //! - **CANCELLED:** release the N3 uplink PDR and forget the SM context; the PDN connection
 //!   is left exactly as EPS was using it.
 
+mod back;
+
 use crate::context::{self, smf_self, SmfSess};
 use crate::eps_iwk;
 use nextgcore_sbi::callback_auth::CallbackToken;
@@ -137,25 +139,39 @@ fn find_eps_session(supi: &str, pdn: &eps_iwk::EpsPdnConnection) -> Option<SmfSe
     };
     if let Some((teid, _)) = pdn.pgw_c_control_fteid {
         if let Some(sess) = ctx.sess_find_by_teid(teid) {
-            if sess.epc && owned_by_supi(&sess) {
+            if sess.in_eps() && owned_by_supi(&sess) {
                 return Some(sess);
             }
         }
     }
     let linked = pdn.linked_ebi?;
-    let ue = ctx
-        .ue_find_by_imsi_bcd(digits)
-        .or_else(|| ctx.ue_find_by_supi(supi))?;
-    ue.sess_ids
-        .iter()
+    // A UE has one record for its sessions from EPS and one for those from 5GS.
+    let records = [ctx.ue_find_by_imsi_bcd(digits), ctx.ue_find_by_supi(supi)];
+    (records.iter().flatten())
+        .flat_map(|ue| &ue.sess_ids)
         .filter_map(|&id| ctx.sess_find_by_id(id))
         .find(|sess| {
-            sess.epc
+            sess.in_eps()
                 && sess.bearer_ids.iter().any(|&b| {
                     ctx.bearer_find_by_id(b)
                         .is_some_and(|bearer| bearer.ebi == linked)
                 })
         })
+}
+
+/// The session as it is now.
+fn session_now(id: u64) -> Option<SmfSess> {
+    smf_self().read().ok()?.sess_find_by_id(id)
+}
+
+/// The QFI in 5GS of a session's EPS bearer: its EBI for a PDN connection that moves for the first
+/// time, and the QFI that the UE and the UPF know for one that was in 5GS before (#3698).
+fn qfi_in_5gs(sess: &SmfSess, bearer: &context::SmfBearer) -> u8 {
+    match bearer.qfi {
+        0 => bearer.ebi,
+        _ if sess.handover.creates_sm_context() => bearer.ebi,
+        qfi => qfi,
+    }
 }
 
 /// The EPS bearers of a session, default first.
@@ -269,6 +285,8 @@ async fn pfcp_create_n3_uplink(
 /// (`eps_rules`, their rule indexes): their uplink tunnel is gone with the S5/S8-U, and
 /// their downlink PDR would otherwise keep sending the TFT's traffic to the source SGW
 /// ahead of the new QoS flow's PDR.
+///
+/// `keeps_uplink` (#3698): the session had one uplink tunnel in EPS and in 5GS, which stays.
 async fn pfcp_switch_to_ngran(
     sm_context_ref: &str,
     upf_seid: u64,
@@ -277,6 +295,7 @@ async fn pfcp_switch_to_ngran(
     ue_ip: Option<[u8; 4]>,
     dedicated_dl: &[(u8, Vec<String>)],
     eps_rules: &[(u8, bool)],
+    keeps_uplink: bool,
 ) -> anyhow::Result<()> {
     use crate::n4_build::SessionModificationParams;
     let mut params = SessionModificationParams {
@@ -290,7 +309,10 @@ async fn pfcp_switch_to_ngran(
             .map(|dscp| (DL_FAR_ID, Some(dscp)))
             .into_iter()
             .collect(),
-        remove_pdr_ids: vec![S5U_UL_PDR_ID],
+        remove_pdr_ids: (!keeps_uplink)
+            .then_some(S5U_UL_PDR_ID)
+            .into_iter()
+            .collect(),
         create_pdrs: dedicated_dl
             .iter()
             .map(|(ebi, filters)| dedicated_dl_pdr(*ebi, filters, ue_ip, DL_FAR_ID))
@@ -347,9 +369,28 @@ async fn pfcp_remove_n3_uplink(
     dedicated_ebis: &[u8],
     forwarding_ids: &[u8],
 ) -> anyhow::Result<()> {
+    let uplink = Some(N3_UL_PDR_ID);
+    pfcp_undo_preparation(
+        smf_n4_seid,
+        upf_seid,
+        uplink,
+        dedicated_ebis,
+        forwarding_ids,
+    )
+    .await
+}
+
+/// The same; `uplink` is `None` when the preparation has not created one (#3698).
+async fn pfcp_undo_preparation(
+    smf_n4_seid: u64,
+    upf_seid: u64,
+    uplink: Option<u16>,
+    dedicated_ebis: &[u8],
+    forwarding_ids: &[u8],
+) -> anyhow::Result<()> {
     use crate::n4_build::SessionModificationParams;
     let mut params = SessionModificationParams {
-        remove_pdr_ids: std::iter::once(N3_UL_PDR_ID)
+        remove_pdr_ids: (uplink.into_iter())
             .chain(
                 dedicated_ebis
                     .iter()
@@ -527,13 +568,13 @@ async fn pfcp_create_dedicated_uplinks(
 /// Tunnel Info for data forwarding"*.
 ///
 /// Per bearer: a PDR on a UPF-chosen F-TEID (the tunnel the SGW forwards that bearer into)
-/// and a QER with QFI = EBI; all share one FAR toward the target NG-RAN's DL forwarding
-/// tunnel. Returns the UPF's F-TEID per EBI.
+/// and a QER with the bearer's QFI; all share one FAR toward the target NG-RAN's DL forwarding
+/// tunnel. `flows` is `(EBI, QFI)`. Returns the UPF's F-TEID per EBI.
 async fn pfcp_create_indirect_forwarding(
     smf_n4_seid: u64,
     upf_seid: u64,
     target: (u32, [u8; 4]),
-    ebis: &[u8],
+    flows: &[(u8, u8)],
 ) -> Result<Vec<(u8, (u32, [u8; 4]))>, ForwardingError> {
     use crate::n4_build::{FarParams, PdrParams, QerParams, SessionModificationParams};
     let params = SessionModificationParams {
@@ -545,19 +586,19 @@ async fn pfcp_create_indirect_forwarding(
             network_instance: None,
             proxying: 0,
         }],
-        create_qers: ebis
+        create_qers: flows
             .iter()
-            .map(|&ebi| QerParams {
+            .map(|&(ebi, qfi)| QerParams {
                 qer_id: u32::from(FORWARDING_RULE_BASE + ebi),
                 gate_status: (0, 0),
                 mbr: None,
                 gbr: None,
-                qfi: Some(ebi),
+                qfi: Some(qfi),
             })
             .collect(),
-        create_pdrs: ebis
+        create_pdrs: flows
             .iter()
-            .map(|&ebi| PdrParams {
+            .map(|&(ebi, _)| PdrParams {
                 pdr_id: u16::from(FORWARDING_RULE_BASE + ebi),
                 precedence: FORWARDING_PRECEDENCE,
                 source_interface: 0, // Access: from the source SGW
@@ -574,8 +615,9 @@ async fn pfcp_create_indirect_forwarding(
         .await
         .map_err(ForwardingError::NotAccepted)?;
     let created = created_pdr_fteids(&body);
-    ebis.iter()
-        .map(|&ebi| {
+    flows
+        .iter()
+        .map(|&(ebi, _)| {
             created
                 .iter()
                 .find(|(id, ..)| *id == u16::from(FORWARDING_RULE_BASE + ebi))
@@ -1046,6 +1088,31 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         );
     };
 
+    // One preparation of a PDN connection at a time.
+    let _create = handover_lock(&format!("create-{}", sess.id)).await;
+    // #3698: a session that was in 5GS before has its SM context, and a repeated preparation
+    // that of the first one (NOTE 2 of §5.2.2.2.3).
+    // #1860: a new reference is unguessable, like every other one.
+    let sm_context_ref = session_now(sess.id)
+        .and_then(|s| s.sm_context_ref)
+        .unwrap_or_else(|| context::mint_sm_context_ref(sess.index));
+    // #894 review m1: serialised with PREPARED, COMPLETED and CANCELLED of the same SM
+    // context, and the session re-read under the lock.
+    let _procedure = handover_lock(&sm_context_ref).await;
+    match session_now(sess.id).filter(SmfSess::in_eps) {
+        Some(now) => sess = now,
+        None => {
+            return sm_context_error(
+                404,
+                "CONTEXT_NOT_FOUND",
+                "the PDN connection has ended or is in 5GS already",
+            )
+        }
+    }
+    if sess.moved_to_eps {
+        return back::prepare(sm_context_ref, sess, body, forwarding).await;
+    }
+
     // Step 4 / TS 29.502 §5.2.2.2.3 step 2b: no PDU session ID was received for this PDN
     // connection, so seamless continuity is not supported for it.
     let Some(psi) = sess.eps_psi else {
@@ -1091,18 +1158,6 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         );
     };
 
-    // #1860: unguessable, like every other SM context reference.
-    let sm_context_ref = context::mint_sm_context_ref(sess.index);
-    // #894 review m1: serialised with PREPARED, COMPLETED and CANCELLED of the same SM
-    // context, and the session re-read under the lock.
-    let _procedure = handover_lock(&sm_context_ref).await;
-    if let Some(fresh) = smf_self()
-        .read()
-        .ok()
-        .and_then(|ctx| ctx.sess_find_by_id(sess.id))
-    {
-        sess = fresh;
-    }
     let (smf_n4_seid, upf_seid) = (sess.smf_n4_seid, sess.upf_n4_seid);
 
     // Step 6. NOTE 2 of §5.2.2.2.3: a POST colliding with an existing SM context for the same
@@ -1282,7 +1337,9 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
     // The PDN connection becomes PDU session `psi`, still `epc` until execution completes.
     sess.psi = psi;
     sess.sm_context_ref = Some(sm_context_ref.clone());
-    sess.sm_context_status_uri = body["smContextStatusUri"].as_str().map(str::to_string);
+    let status_uri = body["smContextStatusUri"].as_str().map(str::to_string);
+    sess.sm_context_status_uri =
+        status_uri.or(sess.sm_context_status_uri.filter(|_| existing.is_some()));
     sess.full_dnn = sess.session_name.clone();
     sess.handover.eps_to_5gs = true;
     if existing.is_none() {
@@ -1334,7 +1391,14 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
             if let Ok(mut m) = ctx.upf_ul_endpoints.write() {
                 m.insert(sm_context_ref.clone(), n3_ul);
             }
-            if let Ok(mut m) = ctx.policy_bindings.write() {
+            if existing.is_some() {
+                // The binding is the first preparation's.
+                if let Ok(mut m) = ctx.policy_bindings.write() {
+                    if let Some(b) = m.get_mut(&sm_context_ref) {
+                        b.sm_context_status_uri = sess.sm_context_status_uri.clone();
+                    }
+                }
+            } else if let Ok(mut m) = ctx.policy_bindings.write() {
                 let mut fsm = crate::gsm_sm::GsmFsm::new(u64::from(sess.index));
                 fsm.init();
                 m.insert(
@@ -1434,22 +1498,6 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         .iter()
         .map(|b| eps_iwk::ebi_arp_mapping(b.ebi, &b.qos))
         .collect();
-    let mut snssai = serde_json::json!({ "sst": sess.s_nssai.sst });
-    if let Some(sd) = sd_hex {
-        snssai["sd"] = serde_json::json!(sd);
-    }
-    let mut root = serde_json::json!({
-        "smContextRef": sm_context_ref,
-        "pduSessionId": psi,
-        "sNssai": snssai,
-        "hoState": "PREPARING",
-        "allocatedEbiList": allocated,
-        "n2SmInfo": { "contentId": "n2SmInfo" },
-        "n2SmInfoType": "PDU_RES_SETUP_REQ",
-    });
-    if let Some(features) = crate::udm_restoration::common_features(body) {
-        root["supportedFeatures"] = features.into();
-    }
     log::info!(
         "[{supi}] EPS→5GS step 7: PDN connection APN '{dnn}' answered as PDU session {psi} \
          (ref {sm_context_ref}), EBIs {:?}, N3 UL TEID 0x{:08x}, forwarding: {}",
@@ -1464,8 +1512,36 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         },
         supi = crate::context::log_ue(&supi)
     );
+    preparing(&sm_context_ref, &sess, body, &allocated, n2)
+}
+
+/// The 201 of step 7: the PDU session of the PDN connection, its EPS bearer identities
+/// (`allocated`) and the N2 SM information for the target.
+fn preparing(
+    sm_context_ref: &str,
+    sess: &SmfSess,
+    body: &serde_json::Value,
+    allocated: &[serde_json::Value],
+    n2: Vec<u8>,
+) -> SbiResponse {
     use nextgcore_sbi::constants::content_type;
     use nextgcore_sbi::message::SbiPart;
+    let mut snssai = serde_json::json!({ "sst": sess.s_nssai.sst });
+    if let Some(sd) = sess.s_nssai.sd {
+        snssai["sd"] = format!("{sd:06x}").into();
+    }
+    let mut root = serde_json::json!({
+        "smContextRef": sm_context_ref,
+        "pduSessionId": sess.psi,
+        "sNssai": snssai,
+        "hoState": "PREPARING",
+        "allocatedEbiList": allocated,
+        "n2SmInfo": { "contentId": "n2SmInfo" },
+        "n2SmInfoType": "PDU_RES_SETUP_REQ",
+    });
+    if let Some(features) = crate::udm_restoration::common_features(body) {
+        root["supportedFeatures"] = features.into();
+    }
     SbiResponse::with_status(201)
         .with_body(root.to_string(), content_type::APPLICATION_JSON)
         .with_part(SbiPart::with_content(
@@ -1473,7 +1549,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
             content_type::APPLICATION_NGAP,
             bytes::Bytes::from(n2),
         ))
-        .with_header("Location", crate::sm_context_resource_uri(&sm_context_ref))
+        .with_header("Location", crate::sm_context_resource_uri(sm_context_ref))
 }
 
 /// TS 29.502 §5.2.2.3.4.2 step 3 → 4a: the target NG-RAN's acknowledge, relayed in a
@@ -1537,16 +1613,15 @@ async fn handle_prepared_inner(sm_context_ref: &str, transfer: &[u8]) -> SbiResp
     if eps {
         // TS 23.502 §4.11.1.2.2.2 step 12: *"The EPS Bearer Setup list is a list of EPS bearer
         // Identifiers successfully handover to 5GC, which is generated based on the list of
-        // accepted QFI(s)"* — QFI = EBI on this path, so an accepted QFI names its bearer.
-        let set_up: Vec<u8> = session_bearers(&sess)
-            .iter()
-            .filter(|b| accepted.contains(&b.ebi))
-            .map(|b| b.ebi)
+        // accepted QFI(s)"*.
+        let flows: Vec<(u8, u8)> = (session_bearers(&sess).iter())
+            .filter_map(|b| Some((b.assigned_ebi()?, qfi_in_5gs(&sess, b))))
+            .filter(|(_, qfi)| accepted.contains(qfi))
             .collect();
-        let forwarded: Vec<u8> = set_up
-            .iter()
-            .copied()
-            .filter(|ebi| ack.forwarding_accepted_qfis.contains(ebi))
+        let set_up: Vec<u8> = flows.iter().map(|&(ebi, _)| ebi).collect();
+        let forwarded: Vec<u8> = (flows.iter())
+            .filter(|(_, qfi)| ack.forwarding_accepted_qfis.contains(qfi))
+            .map(|&(ebi, _)| ebi)
             .collect();
         let mut tunnels: Vec<(u8, BearerForwarding)> = Vec::new();
         if sess.handover.direct_data_forwarding {
@@ -1577,13 +1652,17 @@ async fn handle_prepared_inner(sm_context_ref: &str, transfer: &[u8]) -> SbiResp
                     // #894 review B1: the intent is recorded BEFORE the request, so a
                     // PREPARED that never resumes (or whose answer is lost) still leaves
                     // CANCELLED and step 14 the rules to remove.
+                    // #3698: the tunnels of an earlier move hold the same rule IDs.
+                    release_pending_forwarding(sm_context_ref).await;
                     sess.handover.forwarding_ids = indirect.clone();
                     record_forwarding_intent(sm_context_ref, sess.id, &indirect);
                     match pfcp_create_indirect_forwarding(
                         crate::smf_n4_seid_for(sm_context_ref),
                         upf_seid,
                         target,
-                        &indirect,
+                        &(flows.iter().copied())
+                            .filter(|(ebi, _)| indirect.contains(ebi))
+                            .collect::<Vec<_>>(),
                     )
                     .await
                     {
@@ -1877,6 +1956,8 @@ async fn handle_completed_inner(
         })
     });
     let was_eps = sess.as_ref().is_some_and(|s| s.handover.eps_to_5gs);
+    // #3698: it was in 5GS before, and the others know it.
+    let is_back = was_eps && !(sess.as_ref()).is_some_and(|s| s.handover.creates_sm_context());
     let prepared = sess.as_ref().map(|s| s.handover.clone());
     let target = transfer_endpoint.or(stored);
     let upf_seid = crate::lookup_upf_seid(sm_context_ref);
@@ -1961,6 +2042,7 @@ async fn handle_completed_inner(
             ue_ip,
             &dedicated_dl,
             &eps_rules,
+            is_back,
         )
         .await
     } else {
@@ -2006,11 +2088,15 @@ async fn handle_completed_inner(
         // AN release DEACTIVATED it mid-handover (#805, the #738 ordering). Left
         // DEACTIVATED, a Downlink Data Report would page a connected UE.
         sess.up_cnx_state = context::UpCnxState::Activated;
+        sess.handover.amf_before = None;
         if was_eps {
             // The PDN connection is a PDU session now; its S5/S8 leg was released above.
-            sess.epc = false;
+            sess.is_in_5gs();
             sess.establishment_accept_sent = true;
-            sess.dedicated_dl_ebis = dedicated_dl_ebis.clone();
+            // After an earlier move the bearers of that one still have theirs.
+            sess.dedicated_dl_ebis
+                .retain(|e| is_back && !dedicated_dl_ebis.contains(e));
+            sess.dedicated_dl_ebis.extend(&dedicated_dl_ebis);
         }
         // The switch removed their S5/S8-U tunnels, so an MME must not get these again when
         // the UE goes back to EPS (#3703).
@@ -2025,11 +2111,12 @@ async fn handle_completed_inner(
                 s.handover.n3_ul_pdr_id = None;
                 s.handover.forwarding_ids.clear();
                 s.handover.dedicated_ebis.clear();
+                s.handover.amf_before = None;
                 s.up_cnx_state = context::UpCnxState::Activated;
                 if was_eps {
-                    s.epc = false;
+                    s.is_in_5gs();
                     s.establishment_accept_sent = true;
-                    s.dedicated_dl_ebis = dedicated_dl_ebis.clone();
+                    s.dedicated_dl_ebis = sess.dedicated_dl_ebis.clone();
                 }
             });
             for bearer in &without_tunnel {
@@ -2042,7 +2129,15 @@ async fn handle_completed_inner(
         }
     }
     crate::udm_restoration::is_active(sm_context_ref);
-    if was_eps {
+    if is_back {
+        crate::mark_up_cnx_state(sm_context_ref, context::UpCnxState::Activated);
+        log::info!("SM Context Update (COMPLETED) for ref={sm_context_ref}: back from EPS");
+        // The QoS flows that had no EPS bearer have ended, and the PCF is told.
+        let accepted = prepared.map(|h| h.accepted_qfis).unwrap_or_default();
+        crate::session_modification::handed_over(sm_context_ref, &accepted);
+        // As after the move to EPS (#3542).
+        crate::advertise_prefix(sm_context_ref).await;
+    } else if was_eps {
         crate::moved_to_5gs::announce(sm_context_ref);
         // Execution step 10: *"If the SMF has not yet registered for this PDU Session ID, then
         // the SMF registers with the UDM using Nudm_UECM_Registration"*.
@@ -2085,7 +2180,10 @@ async fn handle_cancelled_inner(sm_context_ref: &str) -> SbiResponse {
         .ok()
         .and_then(|ctx| ctx.sess_find_by_sm_context_ref(sm_context_ref));
     if let Some(mut sess) = sess {
-        if sess.handover.eps_to_5gs {
+        let amf_before = sess.handover.amf_before.clone();
+        if let Some(before) = &amf_before {
+            back::cancel(sm_context_ref, &sess, before).await;
+        } else if sess.handover.eps_to_5gs {
             if let Some(upf_seid) = crate::lookup_upf_seid(sm_context_ref) {
                 // #2395: what step 6 installed, not "every bearer but the first".
                 if let Err(e) = pfcp_remove_n3_uplink(
@@ -2200,6 +2298,9 @@ async fn handle_cancelled_inner(sm_context_ref: &str) -> SbiResponse {
                 if gave_up_5g {
                     s.psi = 0;
                     s.sm_context_ref = None;
+                }
+                if let Some(before) = amf_before {
+                    s.sm_context_status_uri = before.status_uri;
                 }
                 s.handover = context::HandoverInfo::default();
             });

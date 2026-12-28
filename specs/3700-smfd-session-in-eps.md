@@ -26,7 +26,8 @@ session, and the SMF its SM context, for good.
 
 ## Not here
 
-- A restart of the SGW-C, and a Create Session Request that collides with such a session (#3701).
+- A restart of the SGW-C, a Create Session Request that collides with such a session (#3701), and the way
+  back to 5GS (#3698): `3698-smfd-moved-session-back-to-5gs.md`.
 - mmed and sgwcd (#3703).
 
 ## Tests
