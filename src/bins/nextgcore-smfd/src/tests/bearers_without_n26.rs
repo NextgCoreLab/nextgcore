@@ -256,3 +256,78 @@ async fn the_limit_counts_without_n26_3801() {
     release(&reference).await;
     end(net).await;
 }
+
+/// What a session or its flow is when the answer of the MME comes, so that the bearer has no use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_bearer_has_no_use_3801() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let net = Net::new(with(&[voice(20)])).await;
+    let refused = without_bearer("mme");
+    type Change = (fn(&mut context::SmfSess), fn(&mut context::PolicyBinding));
+    let cases: [(&str, Change); 5] = [
+        ("back in 5GS", (|s| s.is_in_5gs(), |_| ())),
+        (
+            "on its way back",
+            (|s| s.handover.eps_to_5gs = true, |_| ()),
+        ),
+        ("another SGW", (|s| s.sgw_s5c_teid += 1, |_| ())),
+        (
+            "being released",
+            (|_| (), |b| b.release_command = Some(vec![])),
+        ),
+        ("has one", (|_| (), |b| b.qos_flows[0].ebi = Some(9))),
+    ];
+    for (what, (session, policy)) in cases {
+        let (reference, teid) = in_eps(&net, SUPI).await;
+        let asked = net.sgw.is_asked().await;
+        let id = session_of(&reference).id;
+        let ctx = smf_self();
+        ctx.read().unwrap().sess_modify(id, session);
+        crate::session_modification::update_binding(&reference, policy);
+        let before = ebis(&reference);
+        net.upf.clear_seen();
+        net.sgw.accepts(&asked, teid, 7, (0x3807, HERE)).await;
+        let deleted = net.sgw.is_asked().await;
+        assert_eq!(deleted.header.message_type, DELETE_BEARER, "{what}");
+        net.sgw.accepts(&deleted, teid, 7, (0, HERE)).await;
+        assert!(net.upf.modification_bodies().is_empty(), "{what}");
+        assert_eq!(ebis(&reference), before, "{what}");
+        assert_eq!(listed(&reference), [5], "{what}");
+        release_context(&reference, Release::ByAmf).await;
+        ends_settled().await;
+        net.sgw.pgw.abandon_outstanding_for_test().await;
+        while !net.sgw.has_no_request().await {}
+    }
+    assert_eq!(without_bearer("mme"), refused, "nothing was refused");
+    end(net).await;
+}
+
+/// An MME that assigns an identity twice: the second bearer goes. With that of the default bearer
+/// nothing may be deleted, since that would end the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_identity_that_is_in_use_3801() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let third = rule("third", 40, 5010, (6, 9), json!({}));
+    let net = Net::new(with(&[voice(20), video(30), third])).await;
+    let refused = without_bearer("mme");
+    let (reference, teid) = in_eps(&net, SUPI).await;
+    let asked = net.sgw.is_asked().await;
+    net.sgw.accepts(&asked, teid, 7, (0x3807, HERE)).await;
+    let asked = net.sgw.is_asked().await;
+    net.sgw.accepts(&asked, teid, 5, (0x3808, HERE)).await;
+    let asked = net.sgw.is_asked().await;
+    assert_eq!(asked.header.message_type, CREATE_BEARER);
+    net.sgw.accepts(&asked, teid, 7, (0x3809, HERE)).await;
+    let deleted = net.sgw.is_asked().await;
+    assert_eq!(deleted.header.message_type, DELETE_BEARER);
+    net.sgw.accepts(&deleted, teid, 7, (0, HERE)).await;
+    until("both are counted", || without_bearer("mme") == refused + 2).await;
+    assert_eq!(listed(&reference), [5, 7]);
+    release_context(&reference, Release::ByAmf).await;
+    ends_settled().await;
+    end(net).await;
+}
