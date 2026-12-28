@@ -237,6 +237,9 @@ pub struct SgwcSess {
     pub dual_address_bearer: bool,
     /// It was set up elsewhere and moved to this SGW-C (#3703): the MME named its PGW.
     pub moved_here: bool,
+    /// Since when it is prepared here for a handover (#3706): the UE and the PGW use it elsewhere,
+    /// until the MME's Modify Bearer Request.
+    pub handover_prepared: Option<std::time::Instant>,
     /// APN-AMBR uplink (bps, TS 29.274 Section 8.7)
     pub ambr_ul: u32,
     /// APN-AMBR downlink (bps)
@@ -281,6 +284,7 @@ impl SgwcSess {
             requested_paa: None,
             dual_address_bearer: false,
             moved_here: false,
+            handover_prepared: None,
             ambr_ul: 0,
             ambr_dl: 0,
             bearer_ids: Vec::new(),
@@ -994,6 +998,15 @@ impl SgwcContext {
                 .collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// The sessions that `wanted` picks, by id.
+    pub fn sess_ids_where(&self, wanted: impl Fn(&SgwcSess) -> bool) -> Vec<u64> {
+        let Ok(list) = self.sess_list.read() else {
+            return Vec::new();
+        };
+        let ids = list.iter().filter(|(_, sess)| wanted(sess));
+        ids.map(|(id, _)| *id).collect()
     }
 
     /// Every session, cloned (#1010 review: restored on a restarted SGW-U).
