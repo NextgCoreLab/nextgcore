@@ -1226,6 +1226,11 @@ impl UrspRule {
             }
         }
         let any = |is: fn(&C) -> bool| td.iter().any(is);
+        if any(|c| matches!(c, C::SingleRemotePort(_)))
+            && any(|c| matches!(c, C::RemotePortRange { .. }))
+        {
+            return refused("a remote port and a remote port range (NOTE 6)");
+        }
         if any(|c| matches!(c, C::DestinationMac(_)))
             && any(|c| matches!(c, C::DestinationMacRange { .. }))
         {
@@ -2593,7 +2598,6 @@ mod tests {
                     prefix_len: 64,
                 },
                 TrafficDescriptorComponent::ProtocolIdentifier(17),
-                TrafficDescriptorComponent::SingleRemotePort(5060),
                 TrafficDescriptorComponent::RemotePortRange { low: 80, high: 443 },
                 TrafficDescriptorComponent::DestinationFqdn("example.com".into()),
                 TrafficDescriptorComponent::OsIdOsAppId {

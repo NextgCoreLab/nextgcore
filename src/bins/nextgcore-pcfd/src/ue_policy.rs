@@ -3,6 +3,7 @@
 //! Implements URSP (UE Route Selection Policy) rule generation,
 //! Traffic Descriptor matching, and Route Selection Descriptor provisioning.
 
+use crate::ursp_components::{self, RouteComponents, TrafficComponents};
 use std::collections::HashMap;
 
 /// Traffic Descriptor component types (TS 24.526 §5.2)
@@ -52,11 +53,17 @@ pub enum TrafficDescriptorComponent {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TrafficDescriptor {
     pub components: Vec<TrafficDescriptorComponent>,
+    /// The components that `components` has no type for (#3106).
+    #[serde(default)]
+    pub more: TrafficComponents,
 }
 
 impl TrafficDescriptor {
     pub fn new(components: Vec<TrafficDescriptorComponent>) -> Self {
-        Self { components }
+        Self {
+            components,
+            more: TrafficComponents::default(),
+        }
     }
 
     /// Creates a simple DNN-based descriptor
@@ -95,6 +102,9 @@ pub struct RouteSelectionDescriptor {
     pub ssc_mode: u8,
     /// Preferred access type (3GPP or non-3GPP)
     pub access_type: Option<AccessType>,
+    /// The components without a field above (#3106).
+    #[serde(default)]
+    pub more: RouteComponents,
 }
 
 /// Access type for PDU session
@@ -114,6 +124,7 @@ impl RouteSelectionDescriptor {
             pdu_type: RouteSelectionPduType::Ipv4v6,
             ssc_mode: 1,
             access_type: Some(AccessType::ThreeGpp),
+            more: RouteComponents::default(),
         }
     }
 
@@ -126,6 +137,7 @@ impl RouteSelectionDescriptor {
             pdu_type: RouteSelectionPduType::Ipv4v6,
             ssc_mode: 1,
             access_type: Some(AccessType::ThreeGpp),
+            more: RouteComponents::default(),
         }
     }
 }
@@ -139,6 +151,10 @@ pub struct UrspRule {
     pub traffic_descriptors: Vec<TrafficDescriptor>,
     /// Route selection descriptors (ordered by precedence)
     pub route_selection_descriptors: Vec<RouteSelectionDescriptor>,
+    /// Whether the UE has to report that it enforced the rule
+    /// (TS 24.526 Figure 5.2.4A). Only a UE that supports it gets the indication.
+    #[serde(default)]
+    pub report_enforcement: bool,
 }
 
 impl UrspRule {
@@ -150,7 +166,17 @@ impl UrspRule {
                 TrafficDescriptor::new(vec![]), // empty TD matches all
             ],
             route_selection_descriptors: vec![RouteSelectionDescriptor::default_internet()],
+            report_enforcement: false,
         }
+    }
+
+    fn has_port_and_port_range(&self) -> bool {
+        use TrafficDescriptorComponent::{RemotePortRange, SingleRemotePort};
+        self.traffic_descriptors.iter().any(|td| {
+            let has = |is: fn(&TrafficDescriptorComponent) -> bool| td.components.iter().any(is);
+            has(|c| matches!(c, SingleRemotePort(_)))
+                && has(|c| matches!(c, RemotePortRange { .. }))
+        })
     }
 
     /// Creates an IMS voice rule
@@ -159,6 +185,7 @@ impl UrspRule {
             precedence: 10,
             traffic_descriptors: vec![TrafficDescriptor::for_dnn("ims")],
             route_selection_descriptors: vec![RouteSelectionDescriptor::ims_voice()],
+            report_enforcement: false,
         }
     }
 }
@@ -363,6 +390,10 @@ pub struct UePolicyAssociation {
     /// The UE has confirmed sections that the UDR was not told of yet (#2862).
     #[serde(default)]
     pub store_pending: bool,
+    /// The UE said in its UE policy classmark that it reports the enforcement of
+    /// URSP rules (TS 24.501 Table D.6.5.1, SupportRURE).
+    #[serde(default)]
+    pub reports_enforcement: bool,
     /// #1992: when a restored association without an owner is removed.
     #[serde(default)]
     pub ownerless_until: Option<i64>,
@@ -573,6 +604,7 @@ pub fn ue_policy_add(supi: &str, notification_uri: &str, supp_feat: &str) -> UeP
         owner: None,
         sections: Vec::new(),
         store_pending: false,
+        reports_enforcement: false,
         ownerless_until: None,
         callback_tokens: UePolicyCallbackTokens::mint(),
     };
@@ -1015,6 +1047,7 @@ pub fn apply_ue_policy_ul_container(pol_asso_id: &str, container: &[u8]) -> UePo
             let Ok(indication) = nas_updp::UeStateIndication::decode(container) else {
                 return UePolicyResultOutcome::Undecodable;
             };
+            set_reports_enforcement(pol_asso_id, &indication.classmark);
             let reported = flatten_upsi_list(&indication.upsi_list);
             log::info!(
                 "[{pol_asso_id}] UE policy: UE STATE INDICATION (PTI={:#04x}) reports {} \
@@ -1343,6 +1376,15 @@ pub(crate) fn ue_policy_clear_connectivity_subscription_id(pol_asso_id: &str) {
     }
 }
 
+fn set_reports_enforcement(pol_asso_id: &str, classmark: &nas_updp::UePolicyClassmark) {
+    if let Ok(mut m) = ue_policy_store().lock() {
+        if let Some(a) = m.get_mut(pol_asso_id) {
+            a.reports_enforcement = classmark.rure_supported;
+            changed();
+        }
+    }
+}
+
 /// Record the UPSIs a UE reported as installed. No-op once the association is gone,
 /// like every other setter here. The list is complete, so a section it does not name
 /// is no longer at the UE.
@@ -1414,6 +1456,14 @@ impl Policy {
             rules,
             sections: Vec::new(),
         }
+    }
+
+    /// The policy for a UE that does, or does not, report the enforcement of rules.
+    pub fn for_ue(mut self, reports_enforcement: bool) -> Self {
+        for rule in &mut self.rules {
+            rule.report_enforcement &= reports_enforcement;
+        }
+        self
     }
 
     /// The code of its first section. Sections made of rules are numbered from 1.
@@ -1578,6 +1628,7 @@ pub fn ingest_ue_policy_request(pol_asso_id: &str, ue_pol_req_b64: &str) -> Opti
         log::warn!("[{pol_asso_id}] uePolReq UE STATE INDICATION did not decode; ignoring");
         return None;
     };
+    set_reports_enforcement(pol_asso_id, &indication.classmark);
     let reported = flatten_upsi_list(&indication.upsi_list);
     log::info!(
         "[{pol_asso_id}] uePolReq: UE reports {} installed UPSI(s) {reported:?}; the next \
@@ -1637,7 +1688,9 @@ pub fn default_wire_rules() -> Vec<UrspRule> {
             pdu_type: RouteSelectionPduType::Ipv4v6,
             ssc_mode: 1,
             access_type: None, // vector (a) has no preferred-access component
+            more: RouteComponents::default(),
         }],
+        report_enforcement: false,
     }]
 }
 
@@ -1729,7 +1782,8 @@ pub fn map_pcfd_rule_to_wire(rule: &UrspRule) -> Result<nas_updp::UrspRule, Stri
         }
     };
 
-    let traffic_descriptor = if td.components.is_empty() {
+    let more = td.more.to_wire()?;
+    let traffic_descriptor = if td.components.is_empty() && more.is_empty() {
         // Empty component set == "match all" (TS 24.526 Table 5.2.1 match-all).
         vec![nas_updp::TrafficDescriptorComponent::MatchAll]
     } else {
@@ -1737,6 +1791,7 @@ pub fn map_pcfd_rule_to_wire(rule: &UrspRule) -> Result<nas_updp::UrspRule, Stri
         for c in &td.components {
             out.push(map_td_component(c)?);
         }
+        out.extend(more);
         out
     };
 
@@ -1750,7 +1805,7 @@ pub fn map_pcfd_rule_to_wire(rule: &UrspRule) -> Result<nas_updp::UrspRule, Stri
         precedence: rule.precedence,
         traffic_descriptor,
         route_selection_descriptors,
-        ureri: None,
+        ureri: rule.report_enforcement.then_some(true),
     })
 }
 
@@ -1821,6 +1876,12 @@ fn map_td_component(
 
 fn map_rsd(rsd: &RouteSelectionDescriptor) -> Result<nas_updp::RouteSelectionDescriptor, String> {
     use nas_updp::RouteSelectionDescriptorComponent as C;
+    if let Some(offload) = rsd.more.offload() {
+        return Ok(nas_updp::RouteSelectionDescriptor {
+            precedence: rsd.precedence,
+            components: vec![offload],
+        });
+    }
     let ssc = match rsd.ssc_mode {
         1 => nextgcore_nas::fiveg::ie::SscMode::SscMode1,
         2 => nextgcore_nas::fiveg::ie::SscMode::SscMode2,
@@ -1853,6 +1914,7 @@ fn map_rsd(rsd: &RouteSelectionDescriptor) -> Result<nas_updp::RouteSelectionDes
             AccessType::NonThreeGpp => nas_updp::PreferredAccessType::NonThreeGpp,
         }));
     }
+    components.extend(rsd.more.to_wire()?);
     Ok(nas_updp::RouteSelectionDescriptor {
         precedence: rsd.precedence,
         components,
@@ -2138,8 +2200,9 @@ pub(crate) fn parse_plmn(
 /// }]
 /// ```
 /// Maps to the pcfd [`UrspRule`] model (then to wire via
-/// [`map_pcfd_rule_to_wire`]). Strict: unknown fields/values are errors so a
-/// half-parsed rule set never reaches the wire.
+/// [`map_pcfd_rule_to_wire`]). A wrong value is an error, so a half-parsed rule
+/// set never reaches the wire; an unknown member is named in a warning. The
+/// members of [`crate::ursp_components`] can be used too.
 pub fn parse_ursp_rules_json(json: &str) -> Result<Vec<UrspRule>, String> {
     let v: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -2158,7 +2221,17 @@ pub fn parse_ursp_rules_value(v: &serde_json::Value) -> Result<Vec<UrspRule>, St
         .ok_or("URSP rules must be a JSON array of rule objects")?;
     let mut rules = Vec::with_capacity(arr.len());
     for (i, r) in arr.iter().enumerate() {
-        rules.push(parse_one_rule(r).map_err(|e| format!("rule[{i}]: {e}"))?);
+        let rule = parse_one_rule(r).map_err(|e| format!("rule[{i}]: {e}"))?;
+        // TS 24.526 Table 5.2.1 NOTE 6: the UE ignores such a rule.
+        if rule.has_port_and_port_range() {
+            log::warn!(
+                "URSP rule[{i}] (precedence {}) is left out: it has a remotePort and a \
+                 remotePortRange",
+                rule.precedence
+            );
+            continue;
+        }
+        rules.push(rule);
     }
     validate_rule_precedences(&rules)?;
     Ok(rules)
@@ -2205,11 +2278,59 @@ fn parse_one_rule(v: &serde_json::Value) -> Result<UrspRule, String> {
     for rsd in rsds_json {
         route_selection_descriptors.push(parse_rsd(rsd)?);
     }
-    Ok(UrspRule {
+    let report_enforcement = match v.get("reportEnforcement") {
+        None => false,
+        Some(report) => report
+            .as_bool()
+            .ok_or("'reportEnforcement' must be true or false")?,
+    };
+    warn_of_unknown_members(
+        v,
+        "rule",
+        &[&[
+            "precedence",
+            "trafficDescriptor",
+            "routeSelectionDescriptors",
+            "reportEnforcement",
+        ]],
+    );
+    let newer = report_enforcement
+        || td.more != TrafficComponents::default()
+        || route_selection_descriptors
+            .iter()
+            .any(|rsd| rsd.more != RouteComponents::default());
+    let rule = UrspRule {
         precedence,
         traffic_descriptors: vec![td],
         route_selection_descriptors,
-    })
+        report_enforcement,
+    };
+    if newer {
+        // What the codec refuses is found here, not at each delivery.
+        let wire = map_pcfd_rule_to_wire(&rule)?;
+        nas_updp::encode_ursp_rules(std::slice::from_ref(&wire)).map_err(|e| e.to_string())?;
+    }
+    Ok(rule)
+}
+
+/// One warning with the members of `object` that no rule has, such as a typing
+/// error: without its component the rule matches other traffic than intended.
+fn warn_of_unknown_members(object: &serde_json::Value, what: &str, known: &[&[&str]]) {
+    let unknown = unknown_members(object, known);
+    if !unknown.is_empty() {
+        log::warn!("URSP {what}: unknown members {unknown:?} are ignored");
+    }
+}
+
+pub(crate) fn unknown_members<'a>(
+    object: &'a serde_json::Value,
+    known: &[&[&str]],
+) -> Vec<&'a str> {
+    let names = object.as_object().into_iter().flat_map(|o| o.keys());
+    names
+        .map(String::as_str)
+        .filter(|name| !known.iter().any(|names| names.contains(name)))
+        .collect()
 }
 
 /// Parse a provisioned traffic descriptor into the pcfd model.
@@ -2312,8 +2433,16 @@ fn parse_td(v: &serde_json::Value) -> Result<TrafficDescriptor, String> {
         components.push(TrafficDescriptorComponent::RemotePortRange { low, high });
     }
 
+    let more = ursp_components::read::<TrafficComponents>(v, &TrafficComponents::MEMBERS)
+        .map_err(|e| format!("trafficDescriptor: {e}"))?;
+    warn_of_unknown_members(
+        v,
+        "trafficDescriptor",
+        &[&TRAFFIC_MEMBERS, &TrafficComponents::MEMBERS],
+    );
+
     if match_all {
-        if !components.is_empty() {
+        if !components.is_empty() || more.is_some() {
             return Err(
                 "trafficDescriptor combines matchAll with other components; Table 5.2.1 \
                  forbids it"
@@ -2324,16 +2453,41 @@ fn parse_td(v: &serde_json::Value) -> Result<TrafficDescriptor, String> {
         // `map_pcfd_rule_to_wire` turns into the explicit match-all component.
         return Ok(TrafficDescriptor::new(vec![]));
     }
-    if components.is_empty() {
-        return Err(
-            "unknown trafficDescriptor (expected matchAll, or one or more of dnn / fqdn / \
-             osAppId / ipv4RemoteAddress / ipv6RemoteAddress / protocol / remotePort / \
-             remotePortRange)"
-                .into(),
-        );
+    if components.is_empty() && more.is_none() {
+        return Err(format!(
+            "unknown trafficDescriptor (expected matchAll, or one or more of {} / {})",
+            TRAFFIC_MEMBERS[1..].join(" / "),
+            TrafficComponents::MEMBERS.join(" / ")
+        ));
     }
-    Ok(TrafficDescriptor::new(components))
+    Ok(TrafficDescriptor {
+        components,
+        more: more.unwrap_or_default(),
+    })
 }
+
+/// The members of a `trafficDescriptor` that [`parse_td`] reads itself.
+const TRAFFIC_MEMBERS: [&str; 9] = [
+    "matchAll",
+    "dnn",
+    "fqdn",
+    "osAppId",
+    "ipv4RemoteAddress",
+    "ipv6RemoteAddress",
+    "protocol",
+    "remotePort",
+    "remotePortRange",
+];
+
+/// The members of a route selection descriptor that [`parse_rsd`] reads itself.
+const ROUTE_MEMBERS: [&str; 6] = [
+    "precedence",
+    "sscMode",
+    "snssai",
+    "dnn",
+    "pduSessionType",
+    "preferredAccess",
+];
 
 /// Parse an RFC 4122 UUID string into its 16 octets.
 ///
@@ -2413,6 +2567,24 @@ fn parse_rsd(v: &serde_json::Value) -> Result<RouteSelectionDescriptor, String> 
         Some("non-3gpp") => Some(AccessType::NonThreeGpp),
         Some(other) => return Err(format!("unknown preferredAccess '{other}'")),
     };
+    let more = ursp_components::read::<RouteComponents>(v, &RouteComponents::MEMBERS)
+        .map_err(|e| format!("route selection descriptor: {e}"))?
+        .unwrap_or_default();
+    warn_of_unknown_members(
+        v,
+        "route selection descriptor",
+        &[&ROUTE_MEMBERS, &RouteComponents::MEMBERS],
+    );
+    if more.offload().is_some() {
+        let alone = RouteComponents {
+            non_seamless_non3gpp_offload: more.non_seamless_non3gpp_offload,
+            prose_layer3_relay_offload: !more.non_seamless_non3gpp_offload,
+            ..RouteComponents::default()
+        };
+        if more != alone || ROUTE_MEMBERS[1..].iter().any(|name| v.get(name).is_some()) {
+            return Err("an offload indication has only 'precedence' beside it".into());
+        }
+    }
     Ok(RouteSelectionDescriptor {
         precedence,
         dnn,
@@ -2420,6 +2592,7 @@ fn parse_rsd(v: &serde_json::Value) -> Result<RouteSelectionDescriptor, String> 
         pdu_type,
         ssc_mode,
         access_type,
+        more,
     })
 }
 
@@ -2611,6 +2784,7 @@ mod tests {
             precedence: 5,
             traffic_descriptors: vec![TrafficDescriptor::for_app("com.example.app")],
             route_selection_descriptors: vec![RouteSelectionDescriptor::default_internet()],
+            report_enforcement: false,
         };
         assert!(map_pcfd_rule_to_wire(&rule).is_err());
         assert!(build_manage_ue_policy_command(0x80, 1, "001", "01", &[rule]).is_err());
@@ -2627,6 +2801,7 @@ mod tests {
                 TrafficDescriptor::for_dnn("internet"),
             ],
             route_selection_descriptors: vec![RouteSelectionDescriptor::default_internet()],
+            report_enforcement: false,
         };
         assert!(map_pcfd_rule_to_wire(&rule).is_err());
     }
@@ -3132,7 +3307,9 @@ mod tests {
                     pdu_type: RouteSelectionPduType::Ipv4v6,
                     ssc_mode: 1,
                     access_type: None,
+                    more: RouteComponents::default(),
                 }],
+                report_enforcement: false,
             },
             UrspRule {
                 precedence: 20,
@@ -3144,7 +3321,9 @@ mod tests {
                     pdu_type: RouteSelectionPduType::Ipv4v6,
                     ssc_mode: 1,
                     access_type: None,
+                    more: RouteComponents::default(),
                 }],
+                report_enforcement: false,
             },
         ]
     }

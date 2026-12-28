@@ -2450,6 +2450,8 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         );
         return;
     }
+    let reports = ue_policy::ue_policy_find(&id).is_some_and(|a| a.reports_enforcement);
+    let policy = policy.for_ue(reports);
     let held = ue_policy::ue_policy_held_sections(&id, &mcc, &mnc);
     let built = ue_policy::build_policy_delta(pti, &mcc, &mnc, &policy, &held);
     let (pdu, command) = match built {
