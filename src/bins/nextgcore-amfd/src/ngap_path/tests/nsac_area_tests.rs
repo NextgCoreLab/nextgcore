@@ -211,7 +211,7 @@ async fn register(
     secured_registered_ue(&mut server, id, 61);
     server.ue_auth_state.with_mut(id, |state| {
         state.registered = false;
-        state.pending_context_transfer = pending.clone();
+        state.pending_context_transfer = pending.clone().map(Box::new);
         state.amf_ue.supi = Some(supi(id));
         state.amf_ue.registration_type = kind;
         state.amf_ue.requested_nssai = vec![S1, S2A];
@@ -410,14 +410,14 @@ fn a_transferred_list_is_read_up_to_its_limit_3008() {
     let mut ue = UeNasContext::new(1, 1, 1, crate::context::nas_security_canary());
     ue.amf_ue.registration_type = MOBILITY_UPDATING;
     let many: Vec<Value> = (1..=200).map(|sst| json!({ "sst": sst })).collect();
-    ue.pending_context_transfer = Some(transferred(7, many.into()));
+    ue.pending_context_transfer = Some(Box::new(transferred(7, many.into())));
     let read: Vec<u8> = slices_elsewhere(&ue, &supi(7))
         .iter()
         .map(|s| s.sst)
         .collect();
     assert_eq!(read, [1, 2, 3, 4, 5, 6, 7, 8]);
     for wrong in [json!("1"), json!([1, { "sst": 256 }, { "sd": "000001" }])] {
-        ue.pending_context_transfer = Some(transferred(7, wrong));
+        ue.pending_context_transfer = Some(Box::new(transferred(7, wrong)));
         assert_eq!(slices_elsewhere(&ue, &supi(7)), []);
     }
 }
