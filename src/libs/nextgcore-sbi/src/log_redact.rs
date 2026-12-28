@@ -79,9 +79,10 @@ pub const CALLBACK_TOKEN_SEGMENTS: [&str; 34] = [
     "amf-context-status",
 ];
 
-/// Collections whose NEXT segment is an ID that is a secret for a time: a data subscription
-/// that a DCCF took over belongs to the first consumer that uses its URI (#3321). Only `Ndccf_DataManagement` has a collection of this
-/// name, so the paths of other services are logged as before.
+/// Collections whose NEXT segment is an ID that is a secret for a time: a data
+/// subscription that a DCCF took over belongs to the first consumer that uses its
+/// URI (#3321). Only `Ndccf_DataManagement` has a collection of this name, so the
+/// paths of other services are logged as before.
 const SECRET_ID_COLLECTIONS: [&str; 1] = ["data-subscriptions"];
 
 /// What a redacted segment is replaced with.

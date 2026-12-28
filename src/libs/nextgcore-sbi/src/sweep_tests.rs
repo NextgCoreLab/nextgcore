@@ -369,7 +369,6 @@ const ONE_RESOLVED_PEER: &str =
 const ALLOWED: &[(&str, &str, usize, &str)] = &[
     // #3008: the pass is `release_owed`, on `sweep`.
     ("nextgcore-nsacfd/src/moved.rs", "release_later", 1, TIMER),
-    // #2909: every request goes to the NRF, and the round ends when it fails.
     // The producer claims of one subscription that ends.
     (
         "nextgcore-dccfd/src/main.rs",
@@ -377,6 +376,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         PROCEDURE,
     ),
+    // #2909: every request goes to the NRF, and the round ends when it fails.
     (
         "nextgcore-dccfd/src/coordination.rs",
         "sweep_profiles",
