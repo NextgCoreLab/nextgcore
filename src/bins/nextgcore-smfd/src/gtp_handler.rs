@@ -2451,6 +2451,9 @@ async fn modify_bearer(
                     crate::gtp_build::build_modify_bearer_response(&sess, &bearers, None, true);
                 let response = with_sequence_number(response, sequence_number);
                 server.send_response_public(peer, &response).await;
+                if let Some(reference) = &sess.sm_context_ref {
+                    Box::pin(crate::eps_flows::activate(server, reference)).await;
+                }
             }
             Err((cause, why)) => {
                 log::warn!("S5/S8 Modify Bearer Request from {peer} for a session of 5GS: {why}");
