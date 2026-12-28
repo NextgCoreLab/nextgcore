@@ -53,6 +53,7 @@ pub(crate) mod intent_loop;
 #[cfg_attr(not(feature = "intent-loop"), allow(dead_code))]
 mod intent_policy;
 pub mod metrics;
+mod no_udr; // #3607: policies made without a UDR, told once
 pub mod npcf_eventexposure; // TS 29.523: policy-control event exposure
 pub mod npcf_handler;
 pub mod nudr_handler;
