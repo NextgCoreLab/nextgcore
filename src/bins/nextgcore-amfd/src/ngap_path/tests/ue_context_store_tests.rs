@@ -1873,6 +1873,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         sdm_notify_token: None,
         am_data: None,
         smf_select_data: None,
+        mico: None,
         slice_information: None,
         policy_association: Default::default(),
         ue_policy_association: Default::default(),

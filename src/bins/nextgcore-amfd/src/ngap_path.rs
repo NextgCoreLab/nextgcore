@@ -439,6 +439,7 @@ mod guti;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
 mod location_reporting;
 mod mbs_broadcast;
+mod mico;
 mod mobility_restriction_list;
 mod ng_interface;
 mod nsac_area;
@@ -1560,6 +1561,10 @@ enum ReachabilityPhase {
     MobileReachable,
     /// Implicit deregistration timer running; on expiry the UE is deregistered.
     ImplicitDeregistration,
+    /// MICO mode (TS 24.501 §5.3.6): the active timer runs, and the UE can be paged.
+    ActiveTime,
+    /// MICO mode: the UE sleeps until T3512 ends. The implicit deregistration timer is next.
+    Asleep,
 }
 
 /// A running reachability timer for one idle UE.
@@ -2426,6 +2431,24 @@ impl UeNasContext {
         } else {
             crate::namf_server::reachable_state(&self.amf_ue)
         }
+    }
+
+    /// How long the UE sleeps at most, in seconds: it is idle in MICO mode, and cannot be
+    /// paged. `None` for any other UE.
+    pub(crate) fn sleeps_for(&self) -> Option<u64> {
+        if !self.cm_idle || !self.mobile_reachable_expired {
+            return None;
+        }
+        crate::power_saving::in_use(&self.amf_ue)?;
+        // A UE that is late can come at any time. It is waited for until it is deregistered,
+        // and for the usual four minutes at most.
+        const LATE: Duration = Duration::from_secs(4 * 60);
+        let left = |r: Reachability| r.deadline.saturating_duration_since(Instant::now());
+        let left = match self.reachability {
+            Some(r) if r.phase == ReachabilityPhase::Asleep => left(r),
+            late => late.map_or(LATE, left).min(LATE),
+        };
+        Some(crate::power_saving::longest_wait(left))
     }
 
     /// Whether the UE is registered: the record a CM-IDLE UE is paged by (#1087).
@@ -7237,6 +7260,9 @@ impl NgapServer {
                 .is_some_and(|s| s.amf_ue.security_context_available && s.registered);
             if has_live_context && integrity_protected && !self.was_in_eps(amf_ue_ngap_id) {
                 log::info!("Periodic Registration Update from UE {amf_ue_ngap_id}");
+                self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+                    s.amf_ue.power_saving_asked = req.power_saving;
+                });
                 let then = eps_algorithms::AfterControl::Update {
                     requested: Vec::new(),
                 };
@@ -9314,6 +9340,7 @@ impl NgapServer {
             // The Requested NSSAI comes from the integrity-protected replay only (TS 24.501
             // §4.4.6). Without one the subscription and the PLMN decide.
             state.amf_ue.requested_nssai.clear();
+            state.amf_ue.power_saving_asked = Default::default();
             state.procedure.placement = placement;
             // The UE is authenticated, so it has the 5G-GUTI its request named.
             let named = match &whole_request {
@@ -10296,6 +10323,7 @@ impl NgapServer {
             let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
             crate::slice_information::accept_ie(&state.amf_ue, &ctx.slice_group_priority)
         };
+        self.negotiate_mico(&mut state, amf_ue_ngap_id);
         let Some(mut plain) = registration_accept_once(
             &mut state.amf_ue,
             reconciled.as_ref().and_then(|r| r.pdu_session_status),
@@ -10315,6 +10343,8 @@ impl NgapServer {
             amf_ue_ngap_id,
             emergency,
         ));
+        let active_time = crate::power_saving::active_time_ie(&state.amf_ue);
+        plain.extend(active_time.into_iter().flatten());
         // #570: the UE radio capability ID, or its deletion indication, for a UE that
         // set the RACS bit (TS 24.501 §5.5.1.2.4). T3550 is armed below in every case.
         let racs_ies = crate::racs::nas_ies_for(
@@ -14129,8 +14159,10 @@ impl NgapServer {
             .filter(|s| s.registered || s.amf_ue.supi.is_some())
         {
             crate::namf_server::fire_registration_state_report(&state.amf_ue, false);
-            // Lost already, and reported, when the mobile reachable timer expired.
-            if !state.mobile_reachable_expired {
+            // Lost already, and reported, when the mobile reachable timer expired. That timer
+            // does not run for a UE in MICO mode.
+            let is_mico = crate::power_saving::in_use(&state.amf_ue).is_some();
+            if !state.mobile_reachable_expired || is_mico {
                 crate::namf_server::fire_loss_of_connectivity(&state.amf_ue, "DEREGISTERED");
             }
         }
@@ -16349,11 +16381,11 @@ impl NgapServer {
     ) {
         use crate::context::ConnectedN2;
         use crate::namf_handler::PagedN2;
-        let named = |s: &mut UeNasContext| s.has_paging_identity();
-        if self.ue_auth_state.with_mut(amf_ue.id, named) == Some(false) {
+        let pageable = |s: &mut UeNasContext| s.has_paging_identity() && s.sleeps_for().is_none();
+        if self.ue_auth_state.with_mut(amf_ue.id, pageable) == Some(false) {
             log::info!(
-                "UE {}: went CM-IDLE without a 5G-GUTI of this AMF: its N1N2 transfer for PSI {} \
-                 is not delivered",
+                "UE {}: went CM-IDLE in MICO mode or without a 5G-GUTI of this AMF: its N1N2 \
+                 transfer for PSI {} is not delivered",
                 amf_ue.id,
                 item.pdu_session_id
             );
@@ -16798,6 +16830,7 @@ impl NgapServer {
                 dnn.unwrap_or(&emergency_dnn)
             );
         }
+        self.end_mico_with_emergency(amf_ue_ngap_id);
 
         if resp.n1_sm_msg.is_empty() && resp.n2_sm_info.is_empty() {
             let request = waited.and_then(|p| p.transport);
@@ -19708,6 +19741,10 @@ impl NgapServer {
     /// release. Before #1701 the report fired only once the timer was armed, so with
     /// the timer off a subscriber never heard IDLE.
     async fn start_reachability_supervision(&mut self, amf_ue_ngap_id: u64) {
+        self.end_mico_with_emergency(amf_ue_ngap_id);
+        if self.supervise_mico(amf_ue_ngap_id) {
+            return;
+        }
         let timer = match self.timer_configs.get(AmfTimerId::MobileReachable) {
             Some(config) if config.enabled => Some(config.duration),
             Some(_) => {
@@ -19716,6 +19753,13 @@ impl NgapServer {
             }
             None => None,
         };
+        // A T3512 of its own, from MICO mode that has ended, can be longer.
+        let own_t3512 = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| s.amf_ue.mico)
+            .flatten()
+            .map(|mico| Duration::from_secs(mico.t3512.secs() + 4 * 60));
+        let timer = timer.map(|d| own_t3512.map_or(d, |own| own.max(d)));
         let deadline = timer.map(|d| Instant::now() + d);
         // Await-free, so the arming happens under one lock acquisition: a
         // get-then-write-back would leave a window in which a release lands and the
@@ -19850,6 +19894,8 @@ impl NgapServer {
                     );
                     self.deregister_unreachable_ue(amf_ue_ngap_id).await;
                 }
+                ReachabilityPhase::ActiveTime => self.falls_asleep(amf_ue_ngap_id),
+                ReachabilityPhase::Asleep => self.is_late(amf_ue_ngap_id),
             }
         }
         Ok(())
@@ -27531,6 +27577,8 @@ struct ParsedRegistrationRequest {
     /// write-never and the AMF could not obey §5.5.1.2.4 — which makes signalling
     /// `IWK N26` conditional on exactly this bit.
     s1_mode: bool,
+    /// MICO mode, with the timers for it.
+    power_saving: crate::power_saving::Asked,
     /// The S1 UE network capability IE (IEI 0x17, TS 24.501 §9.11.3.48).
     s1_capability: Option<crate::context::UeNetworkCapability>,
     /// It supports slice groups (NSSRG, §9.11.3.1 octet 7 bit 1). `None` without the IE.
@@ -27584,6 +27632,7 @@ impl ParsedRegistrationRequest {
         // EPC NAS support, from the UE's 5GMM capability IE (§9.11.3.1 octet 3 bit 1): the
         // Registration Accept indicates IWK N26 only to a UE that has it (§5.5.1.2.4).
         ue.gmm_capability.s1_mode = self.s1_mode;
+        ue.power_saving_asked = self.power_saving;
         if let Some(capability) = &self.s1_capability {
             ue.ue_network_capability = capability.clone();
         }
@@ -28674,6 +28723,7 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                 if b & 0xF0 == 0x80 {
                     req.payload_container_type = Some(b & 0x0F);
                 }
+                req.power_saving.mico |= b & 0xF0 == 0xB0;
                 pos += 1;
             }
             // Bits 5 to 8 zero: "comprehension required" (TS 24.007 §11.2.4), and no element
@@ -28696,6 +28746,9 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                     _ => {}
                 }
                 let len = nas[pos + 1] as usize;
+                if let Some(value) = nas.get(pos + 2..pos + 2 + len) {
+                    req.power_saving.read(iei, value);
+                }
                 pos += 2 + len;
             }
         }
@@ -29913,6 +29966,8 @@ mod tests {
     mod location_reporting_tests;
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
+    /// #3632: a UE in MICO mode.
+    mod mico_tests;
     pub(super) mod mobility_restriction_tests;
     mod move_to_eps_tests;
     mod n2_dtls_tests;
