@@ -6,8 +6,8 @@
 //! whether the UE has what it asked for. If not, the request is rejected.
 //!
 //! One `ueInitResReq` is one operation on one PCC rule, so a request with more is rejected
-//! with #32, as is a packet filter that no flow description can carry here (IPv6, IPsec SPI,
-//! type of service, flow label, Ethernet, RTP).
+//! with #32, as is a packet filter that no flow description can carry here (IPsec SPI, type
+//! of service, flow label, Ethernet, RTP).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -248,6 +248,17 @@ fn flow_description(contents: &[(u8, Vec<u8>)]) -> Result<String, u8> {
             }
             _ => return Err(gsm_cause::SERVICE_OPTION_NOT_SUPPORTED),
         }
+    }
+    let has = |kinds: [u8; 2]| contents.iter().any(|(kind, _)| kinds.contains(kind));
+    if has([
+        component::IPV4_REMOTE_ADDRESS,
+        component::IPV4_LOCAL_ADDRESS,
+    ]) && has([
+        component::IPV6_REMOTE_ADDRESS,
+        component::IPV6_LOCAL_ADDRESS,
+    ]) {
+        // No packet has addresses of both versions.
+        return Err(gsm_cause::SYNTACTICAL_ERROR_IN_PACKET_FILTER);
     }
     // TCP, UDP, DCCP, SCTP, UDP-Lite: the others have no ports.
     let has_ports = !local.1.is_empty() || !remote.1.is_empty();
@@ -765,6 +776,12 @@ mod tests {
         ]
         .concat();
         assert_eq!(flow(&two), Err(45));
+        // An IPv4 address at one end and an IPv6 address at the other, in both directions.
+        let v4 = |kind: u8| [&[kind][..], &[10, 45, 0, 2], &[255; 4]].concat();
+        for (four, six) in [(0x10, 0x23), (0x11, 0x21)] {
+            let mixed = [v4(four), address(six, 64)].concat();
+            assert_eq!(flow(&mixed), Err(45), "{four:#x} {six:#x}");
+        }
     }
 
     #[test]
