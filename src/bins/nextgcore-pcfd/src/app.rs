@@ -417,6 +417,10 @@ pub async fn run() -> Result<()> {
             "authorised from the local default policy"
         }
     );
+    log::info!(
+        "While the NRF answers and lists no UDR, a policy create is authorised from the local \
+         default policy with either value of pcf.policy.udr_required"
+    );
     // #1402 review M1: logged from the global the paths read, not from the parsed
     // local, so the line proves the value is IN FORCE (the start-up test reads it).
     let in_force = crate::session_ambr_cap::get();
@@ -10850,6 +10854,56 @@ mod tests {
             "6. nothing known: {:?}",
             resp.http.content
         );
+        nrf.stop().await.ok();
+        drop(down);
+    }
+
+    /// #3607: while the NRF answers and lists no UDR, AM and SM policies are made from the local
+    /// default with either value of `pcf.policy.udr_required`. The log has it once, and again
+    /// after there was a UDR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // it serializes the PCF context and the NRF URI
+    async fn with_no_udr_listed_the_default_policy_is_used_and_told_once_3607() {
+        use crate::no_udr::{told, Why};
+        use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ues = cleanup_1621((36071u64..=36076).map(|n| format!("imsi-0010100000{n}")));
+        crate::test_support::init_context();
+        let down = nextgcore_sbi::test_support::down_port();
+        let mock = std::sync::Arc::new(NrfMock1621 {
+            udr_port: std::sync::Arc::new(AtomicU16::new(0)),
+            profile: AtomicU16::new(PROFILE_GONE_1621),
+            delay_ms: AtomicU64::new(0),
+            validity_s: AtomicU64::new(3600),
+        });
+        let (nrf, _nrf_guard) = start_mock_nrf_1621(mock.clone()).await;
+        crate::sbi_path::forget_udr();
+        assert_eq!(told(), []);
+        let am = |n: u64| async move {
+            let create = am_create_1613(&format!("imsi-0010100000{n}"));
+            pcf_sbi_request_handler(create).await.status
+        };
+        for (required, n) in [(true, 36071), (false, 36073)] {
+            let _required = crate::test_support::udr_required(required);
+            assert_eq!(am(n).await, 201, "AM, {required}");
+            let supi = format!("imsi-0010100000{}", n + 1);
+            let sm = sm_create_1639(&supi, "internet", &format!("10.36.7.{}", n % 100));
+            let resp = pcf_sbi_request_handler(sm).await;
+            assert_eq!(resp.status, 201, "SM, {required}: {:?}", resp.http.content);
+            assert_eq!(told(), [Why::NoneListed], "once for all of them");
+        }
+        let _required = crate::test_support::udr_required(true);
+        // A UDR that is listed and does not answer is refused, and it is a UDR.
+        mock.udr_port.store(down.port(), Ordering::SeqCst);
+        assert_eq!(am(36075).await, 500);
+        assert_eq!(told(), []);
+        // It deregisters.
+        mock.udr_port.store(0, Ordering::SeqCst);
+        assert_eq!(am(36076).await, 201);
+        assert_eq!(told(), [Why::NoneListed]);
+        crate::sbi_path::forget_udr();
         nrf.stop().await.ok();
         drop(down);
     }

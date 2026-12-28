@@ -660,7 +660,7 @@ mod tests {
         let mme_ue_id = ctx.mme_ue_add(source_ue_id);
         ctx.enb_ue_associate_mme_ue(source_ue_id, mme_ue_id);
         let mme_ue_s1ap_id = ctx.enb_ue_find_by_id(source_ue_id).unwrap().mme_ue_s1ap_id;
-        let sgw_ue_id = ctx.sgw_ue_add(mme_ue_id);
+        let sgw_ue_id = ctx.mme_ue_find_by_id(mme_ue_id).expect("the UE").sgw_ue_id;
         ctx.sgw_ue_pool
             .write()
             .unwrap()

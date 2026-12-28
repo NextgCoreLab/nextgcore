@@ -21,6 +21,11 @@
 //! never read the UDR (TS 29.512 §4.2.2.2, `pcf.policy.emergency_dnns`), so this
 //! setting cannot refuse an emergency session.
 //!
+//! So `true` does not mean that every policy is from a UDR (#3607). The NRF also lists none
+//! while the UDR is SUSPENDED or not registered yet, and a PCF that has not seen that UDR
+//! cannot tell this from a network without one. The log tells when it happens
+//! (`crate::no_udr`).
+//!
 //! Anything but a YAML boolean is an error, and start-up fails on it.
 
 use std::sync::atomic::{AtomicBool, Ordering};

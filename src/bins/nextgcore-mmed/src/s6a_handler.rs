@@ -1590,7 +1590,7 @@ mod tests {
             assert!(crate::network_detach::complete_mme_initiated_detach(
                 ctx, mme_ue_id
             ));
-            assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
+            assert!(ctx.mme_ue_is_gone(mme_ue_id));
         }
     }
 
@@ -1617,7 +1617,7 @@ mod tests {
         const IMSI: &str = "999990000000828";
         let mme_ue_id = seed_connected_ue(IMSI, 828);
         let ctx = crate::context::mme_self();
-        let sgw_ue_id = ctx.sgw_ue_add(mme_ue_id);
+        let sgw_ue_id = ctx.mme_ue_find_by_id(mme_ue_id).expect("the UE").sgw_ue_id;
         ctx.sgw_ue_pool
             .write()
             .unwrap()
@@ -1729,7 +1729,7 @@ mod tests {
             ),
         ] {
             let mme_ue_id = seed_connected_ue(imsi, s1ap_id);
-            let sgw_ue_id = ctx.sgw_ue_add(mme_ue_id);
+            let sgw_ue_id = ctx.mme_ue_find_by_id(mme_ue_id).expect("the UE").sgw_ue_id;
             ctx.sgw_ue_pool
                 .write()
                 .unwrap()
@@ -1775,10 +1775,7 @@ mod tests {
                 }
             }
             assert_eq!(seen, expected, "cancellation type {cancellation}");
-            assert!(
-                ctx.mme_ue_find_by_id(mme_ue_id).is_none(),
-                "context removed"
-            );
+            assert!(ctx.mme_ue_is_gone(mme_ue_id), "context removed");
             ctx.sess_remove(sess_id);
             ctx.bearer_pool.write().unwrap().remove(&bearer_id);
             ctx.sgw_ue_pool.write().unwrap().remove(&sgw_ue_id);
@@ -1863,7 +1860,7 @@ mod tests {
         mme_s6a_process_inbound(&clr(IMSI, cancellation_type::MME_UPDATE_PROCEDURE))
             .expect("a known UE must be applied");
 
-        assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
+        assert!(ctx.mme_ue_is_gone(mme_ue_id));
         assert_eq!(ctx.mme_ue_find_by_imsi(IMSI), None);
     }
 

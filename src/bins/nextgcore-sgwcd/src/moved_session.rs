@@ -10,8 +10,15 @@
 //!
 //! A connection that fails on the way is deleted at the PDN GW too. The MME cannot do it: it
 //! reaches the PDN GW only through a Serving GW that has the connection.
+//!
+//! Without the Operation Indication the UE comes with a handover (#3706, TS 23.401 §5.5.1.2.2
+//! step 4, TS 23.502 §4.11.1.2.1). Until then it uses the connection where it is, so the PDN GW
+//! hears nothing of the preparation, nor of its end. The MME's Modify Bearer Request says that
+//! the UE is here (steps 15 to 17): the SGW-U gets the eNB's F-TEIDs, then the PDN GW gets
+//! those of this Serving GW, then the MME gets its answer.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2IeType, Gtp2Message};
 
@@ -25,6 +32,10 @@ use crate::{s11_build, sxa_response};
 
 /// The port of GTP-C (TS 29.274 §4.2.1).
 const GTPC_PORT: u16 = 2123;
+
+/// How long a prepared handover waits for the UE. The MME ends it before that; this is for an MME
+/// that restarted or is gone.
+pub(crate) const PREPARATION_LIMIT: Duration = Duration::from_secs(120);
 
 /// Where the PDN GW with these S5/S8-C addresses is reached: the configured one if it is that
 /// one, so that its port counts, and else the address itself.
@@ -51,7 +62,7 @@ impl MovedConnection {
 
 /// End a connection at its PDN GW that never got a session here.
 pub(crate) fn refuse(parsed: &ParsedCreateSessionRequest, why: &str) {
-    let Some(moved) = parsed.moved.as_ref() else {
+    let Some(moved) = parsed.moved.as_ref().filter(|m| !m.handover_prepared) else {
         return;
     };
     if let Some(pgw) = moved.pgw() {
@@ -60,13 +71,15 @@ pub(crate) fn refuse(parsed: &ParsedCreateSessionRequest, why: &str) {
 }
 
 /// Store what the MME knows of the connection. From here on, whoever abandons the session also
-/// ends it at the PDN GW. `false` when the session is gone.
+/// ends it at the PDN GW, but not one whose handover is prepared only. `false` when the session
+/// is gone.
 pub(crate) fn take_over(sess_id: u64, parsed: &ParsedCreateSessionRequest) -> bool {
     let Some(moved) = parsed.moved.as_ref() else {
         return true;
     };
     let stored = sgwc_self().sess_modify(sess_id, |s| {
         s.moved_here = true;
+        s.handover_prepared = moved.handover_prepared.then(Instant::now);
         s.pgw_s5c_teid = moved.pgw_c.teid;
         s.pgw_addr = moved.pgw_c.ipv4_addr.map(Ipv4Addr::from);
         s.pgw_addr6 = moved.pgw_c.ipv6_addr.map(Ipv6Addr::from);
@@ -115,39 +128,81 @@ pub(crate) fn add_bearers(
     Ok(())
 }
 
+/// The MME says that the UE is here, at `uli`. The time of a prepared handover starts again: the
+/// SGW-U and the PDN GW are still to answer.
+pub(crate) fn ue_arrives(sess_id: u64, uli: Option<&Vec<u8>>) {
+    sgwc_self().sess_modify(sess_id, |s| {
+        if s.handover_prepared.is_some() {
+            s.handover_prepared = Some(Instant::now());
+            s.uli = uli.cloned().or(s.uli.take());
+        }
+    });
+}
+
+/// End the preparations that nobody ended, here and at the SGW-U.
+pub(crate) fn end_late_preparations(now: Instant) {
+    let late = sgwc_self().sess_ids_where(|s| {
+        let since = s.handover_prepared;
+        since.is_some_and(|at| now.saturating_duration_since(at) >= PREPARATION_LIMIT)
+    });
+    for sess_id in late {
+        gtp_path::abandon_established_session(sess_id, "the UE of its handover did not come");
+    }
+}
+
+/// The SGW-U switched the bearers of `sess_id` for the Modify Bearer Request `join`. When the UE
+/// came with a handover its PDN GW is told now, and `true` says that the MME waits for that.
+pub(crate) fn ue_arrived(join: u64, sess_id: u64) -> bool {
+    let sess = sgwc_self().sess_find_by_id(sess_id);
+    let Some(sess) = sess.filter(|s| s.handover_prepared.is_some()) else {
+        return false;
+    };
+    tell_pgw(&sess, S11Continuation::ModifyBearer { join, sess_id });
+    true
+}
+
+/// The PDN GW does not send the connection's downlink here.
+fn failed(sess_id: u64, continuation: S11Continuation, cause: u8, why: &str) {
+    match continuation {
+        S11Continuation::CreateSession { peer, seq, teid } => {
+            sxa_response::create_session_failed(sess_id, (peer, seq, teid), cause, why)
+        }
+        // The MME has the connection and ends it (TS 23.401 §5.5.1.2.2 step 17).
+        S11Continuation::ModifyBearer { join, .. } => {
+            log::warn!("Session {sess_id} after the handover: {why} (cause {cause})");
+            sxa_response::modify_bearer_session_done(join, sess_id, Some(cause));
+        }
+        _ => {}
+    }
+}
+
 /// The SGW-U has the rules: tell the PDN GW where the downlink goes now. Its answer, or its
-/// silence, continues the MME's request at `mme`.
-pub(crate) fn tell_pgw(sess: &SgwcSess, mme: (SocketAddr, u32, u32)) {
-    let failed = |cause, why: &str| sxa_response::create_session_failed(sess.id, mme, cause, why);
+/// silence, continues the MME's request.
+pub(crate) fn tell_pgw(sess: &SgwcSess, continuation: S11Continuation) {
     let (Some(server), Some(pgw)) = (
         gtp_path::s11_server(),
         pgw_at(sess.pgw_addr, sess.pgw_addr6),
     ) else {
-        return failed(gtp_cause::SYSTEM_FAILURE, "there is no way to its PDN GW");
+        let why = "there is no way to its PDN GW";
+        return failed(sess.id, continuation, gtp_cause::SYSTEM_FAILURE, why);
     };
     let seq = server.alloc_sequence();
     let msg = match s11_build::build_s5c_modify_bearer_request(sess, seq) {
         Ok(msg) => msg,
         Err(e) => {
             log::error!("S5/S8 Modify Bearer Request: {e}");
-            return failed(gtp_cause::SYSTEM_FAILURE, "its request was not built");
+            let why = "its request was not built";
+            return failed(sess.id, continuation, gtp_cause::SYSTEM_FAILURE, why);
         }
-    };
-    let (peer, s11_seq, teid) = mme;
-    let continuation = S11Continuation::CreateSession {
-        peer,
-        seq: s11_seq,
-        teid,
     };
     // Before the request goes out: the answer can be faster than this thread.
     gtp_path::register_pending_s5c(seq, sess.id, continuation);
     if let Err(e) = server.send_request(pgw, &msg, sess.id) {
         log::error!("S5/S8 Modify Bearer Request of session {}: {e}", sess.id);
-        if gtp_path::take_pending_s5c(seq).is_some() {
-            failed(
-                gtp_cause::REMOTE_PEER_NOT_RESPONDING,
-                "its PDN GW could not be told",
-            );
+        if let Some((sess_id, continuation)) = gtp_path::take_pending_s5c(seq) {
+            let why = "its PDN GW could not be told";
+            let cause = gtp_cause::REMOTE_PEER_NOT_RESPONDING;
+            failed(sess_id, continuation, cause, why);
         }
     }
 }
@@ -158,15 +213,6 @@ pub(crate) fn pgw_answered(seq: u32, answer: Option<&Gtp2Message>) {
         log::debug!("S5/S8 Modify Bearer Response seq={seq} answers no request of this node");
         return;
     };
-    let S11Continuation::CreateSession {
-        peer,
-        seq: s11_seq,
-        teid,
-    } = continuation
-    else {
-        return;
-    };
-    let mme = (peer, s11_seq, teid);
     let cause = match answer {
         Some(msg) => msg
             .get_ie(Gtp2IeType::Cause as u8, 0)
@@ -180,23 +226,28 @@ pub(crate) fn pgw_answered(seq: u32, answer: Option<&Gtp2Message>) {
     ];
     if !accepted.contains(&cause) {
         let why = format!("its PDN GW did not take the new Serving GW (cause {cause})");
-        return sxa_response::create_session_failed(sess_id, mme, cause, &why);
+        return failed(sess_id, continuation, cause, &why);
     }
     let refused = answer.map(refused_bearers).unwrap_or_default();
     let default = sgwc_self().default_bearer_in_sess(sess_id).map(|b| b.ebi);
     if default.is_some_and(|ebi| refused.contains(&ebi)) {
         let why = "its PDN GW refused the default bearer";
-        return sxa_response::create_session_failed(
-            sess_id,
-            mme,
-            gtp_cause::REQUEST_REJECTED_REASON_NOT_SPECIFIED,
-            why,
-        );
+        let cause = gtp_cause::REQUEST_REJECTED_REASON_NOT_SPECIFIED;
+        return failed(sess_id, continuation, cause, why);
     }
     for ebi in refused {
         remove_bearer(sess_id, ebi);
     }
-    sxa_response::answer_created(sess_id, mme);
+    match continuation {
+        S11Continuation::CreateSession { peer, seq, teid } => {
+            sxa_response::answer_created(sess_id, (peer, seq, teid))
+        }
+        S11Continuation::ModifyBearer { join, .. } => {
+            sgwc_self().sess_modify(sess_id, |s| s.handover_prepared = None);
+            sxa_response::modify_bearer_session_done(join, sess_id, None);
+        }
+        _ => {}
+    }
 }
 
 /// The bearers that the PDN GW did not modify: Table 7.2.8-2 has a cause for each, and Table

@@ -2816,7 +2816,7 @@ mod tests {
         let enb_id = ctx.enb_add("127.0.0.1:36412".parse().unwrap());
         let enb_ue_id = ctx.enb_ue_add(enb_id, 300);
         let mme_ue_id = ctx.mme_ue_add(enb_ue_id);
-        let sgw_ue_id = ctx.sgw_ue_add(mme_ue_id);
+        let sgw_ue_id = ctx.mme_ue_find_by_id(mme_ue_id).expect("the UE").sgw_ue_id;
         let local_teid = ctx
             .mme_ue_find_by_id(mme_ue_id)
             .expect("the UE just added")

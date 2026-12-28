@@ -17,6 +17,7 @@ use nextgcore_sbi::types::{NfType, SbiServiceType, UriScheme};
 // #92: the serving-AMF GUAMI (`AmfGuami`) and the association store the three Namf
 // UE-policy legs read to target it.
 use crate::context::pcf_self;
+use crate::no_udr;
 use crate::sm_notify::{self, SmNotify};
 use crate::ue_policy;
 
@@ -2365,6 +2366,7 @@ pub(crate) async fn udr_send(udr: &Producer, request: SbiRequest) -> SbiResult<S
         let id = answer.http.producer_nf_instance_id();
         remember_udr(&nrf_uri, id.as_deref(), &ep, None);
         *NRF_SAID_NO_UDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        no_udr::is_over();
     }
     Ok(answer)
 }
@@ -2677,6 +2679,7 @@ fn note_udr_search(nrf_uri: &str, json: &serde_json::Value) -> (Vec<FoundUdr>, u
         *udr_cache() = listed.iter().map(cached).collect();
     }
     *NRF_SAID_NO_UDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    no_udr::is_over();
     (listed, others)
 }
 
@@ -2701,6 +2704,7 @@ pub(crate) fn cached_udr_until() -> Option<std::time::Instant> {
 pub fn forget_udr() {
     udr_cache().clear();
     *NRF_SAID_NO_UDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    no_udr::forget();
 }
 
 /// What the NRF says of a remembered UDR instance it no longer lists (#1621
@@ -2795,7 +2799,8 @@ fn profile_not_found(body: Option<&str>) -> UdrProfile {
 ///   that no UDR is deployed, `Ok(None)`. When the NRF failed with no such answer
 ///   (never discovered a UDR since start-up, or what was learned expired), per
 ///   `pcf.policy.udr_required`: `true` an `Err` (the create is refused, 500),
-///   `false` `Ok(None)`, the local default. Both logged.
+///   `false` `Ok(None)`, the local default. A refusal is logged each time, the local
+///   default once until a UDR is found ([`no_udr`]).
 async fn discover_create_udr(
     supi: &str,
     deadline: tokio::time::Instant,
@@ -2846,7 +2851,7 @@ async fn udr_when_none_is_found(
                 true => "",
                 false => ", and the NRF said before that there is none",
             };
-            log::warn!("{why}{before}; local default");
+            no_udr::default_is_used(no_udr::Why::NoneListed, &format!("{why}{before}"));
             return Ok(None);
         }
         if crate::udr_required::get() {
@@ -2854,7 +2859,8 @@ async fn udr_when_none_is_found(
                 "{why}, and no UDR is known (pcf.policy.udr_required: true)"
             )));
         }
-        log::warn!("{why}, and no UDR is known; local default (pcf.policy.udr_required: false)");
+        let details = format!("{why}, and no UDR is known");
+        no_udr::default_is_used(no_udr::Why::NrfSilent, &details);
         return Ok(None);
     };
     let (host, port) = (cached.ep.host.clone(), cached.ep.port);

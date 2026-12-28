@@ -428,7 +428,7 @@ mod tests {
         }
         force_expiry(&ctx, mme_ue_id, NasTimer::T3422);
         expire_nas_timers(&ctx, Instant::now());
-        assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
+        assert!(ctx.mme_ue_is_gone(mme_ue_id));
     }
 
     /// #732: once the detach is no longer the UE's procedure, T3422 neither
@@ -505,7 +505,7 @@ mod tests {
         force_expiry(&ctx, mme_ue_id, NasTimer::T3422);
         expire_nas_timers(&ctx, Instant::now());
         assert!(
-            ctx.mme_ue_find_by_id(mme_ue_id).is_none(),
+            ctx.mme_ue_is_gone(mme_ue_id),
             "the detach is completed: EMM-DEREGISTERED"
         );
     }
@@ -544,7 +544,7 @@ mod tests {
             force_expiry(&ctx, mme_ue_id, NasTimer::T3422);
             expire_nas_timers(&ctx, Instant::now());
             assert_eq!(
-                ctx.mme_ue_find_by_id(mme_ue_id).is_none(),
+                ctx.mme_ue_is_gone(mme_ue_id),
                 expect_removed,
                 "aborted={aborted}"
             );

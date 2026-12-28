@@ -699,7 +699,7 @@ pub fn build_s5c_modify_bearer_request(
         sequence_number,
     );
 
-    // #3703: a TAU with a change of the SGW (TS 23.401 §5.3.3.1 step 9). What the MME said of
+    // #3703: a TAU with a change of the SGW (TS 23.401 §5.3.3.1 step 9), or a handover (#3706). What the MME said of
     // the UE's place goes on as it is.
     let mut relay = |kind: Gtp2IeType, value: Option<&[u8]>| {
         if let Some(value) = value {

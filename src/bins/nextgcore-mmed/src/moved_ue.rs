@@ -273,7 +273,8 @@ pub fn forget(mme_ue_id: u64) {
 /// The old AMF gave the context of a UE that this MME has already, in `mme_ue_id`'s place: the
 /// older context goes. A PDN connection that the UE still has is moved, so only one that is not
 /// among `connections` (default EBI and PDN GW TEID) is deleted at the gateways. The Serving GW
-/// replaces a connection with the same EBI by itself.
+/// replaces a connection with the same EBI by itself. One that moves under another EBI is deleted
+/// at the Serving GW only: the PDN GW has it once.
 pub fn replace_older_context(ctx: &MmeContext, mme_ue_id: u64, connections: &[(u8, u32)]) {
     let Some(imsi) = ctx
         .mme_ue_find_by_id(mme_ue_id)
@@ -294,11 +295,13 @@ pub fn replace_older_context(ctx: &MmeContext, mme_ue_id: u64, connections: &[(u
                 continue;
             };
             let ebi = ctx.default_ebi(&sess);
-            let kept = connections
-                .iter()
-                .any(|(e, teid)| Some(*e) == ebi || *teid == sess.pgw_s5c_teid);
-            if !kept {
-                let action = GtpDeleteAction::NoAction;
+            let is_replaced = connections.iter().any(|(e, _)| Some(*e) == ebi);
+            let moves = (connections.iter()).any(|(_, teid)| *teid == sess.pgw_s5c_teid);
+            if !is_replaced {
+                let action = match moves {
+                    true => GtpDeleteAction::AtServingGwOnly,
+                    false => GtpDeleteAction::NoAction,
+                };
                 if let Err(e) = crate::gtp_path::send_delete_session_request(
                     ctx,
                     None,
