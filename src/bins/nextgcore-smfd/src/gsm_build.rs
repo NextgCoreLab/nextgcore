@@ -843,7 +843,7 @@ fn eps_qos(qos: &Qos) -> Vec<u8> {
 
 /// A bit rate in its octet of an EPS QoS IE, and in its "extended" and "extended-2" ones, which
 /// are 0 when the one before has it (TS 24.301 Table 9.9.4.3.1). At most 10 Gbit/s.
-fn eps_bit_rate(kbps: u64) -> [u8; 3] {
+pub(crate) fn eps_bit_rate(kbps: u64) -> [u8; 3] {
     let steps = |above: u64, step: u64, base: u64| (base + (kbps - above).div_ceil(step)) as u8;
     match kbps {
         0 => [0xFF, 0, 0],

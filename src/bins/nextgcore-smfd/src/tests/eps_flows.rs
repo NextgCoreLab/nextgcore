@@ -1242,6 +1242,39 @@ fn a_flow_is_a_bearer_with_its_own_precedences_3801() {
     );
 }
 
+/// The bit rates of EPS QoS at the ends of each range (TS 24.301 Table 9.9.4.3.1), in kbit/s. One
+/// between two values is the higher one.
+#[test]
+fn the_bit_rates_of_eps_qos_are_encoded_3801() {
+    for (kbps, octets) in [
+        (0, [0xFF, 0, 0]),
+        (1, [1, 0, 0]),
+        (63, [63, 0, 0]),
+        (64, [0x40, 0, 0]),
+        (65, [0x41, 0, 0]),
+        (568, [0x7F, 0, 0]),
+        (569, [0x80, 0, 0]),
+        (576, [0x80, 0, 0]),
+        (640, [0x81, 0, 0]),
+        (8640, [0xFE, 0, 0]),
+        (8700, [0xFE, 1, 0]),
+        (16_000, [0xFE, 0x4A, 0]),
+        (17_000, [0xFE, 0x4B, 0]),
+        (128_000, [0xFE, 0xBA, 0]),
+        (130_000, [0xFE, 0xBB, 0]),
+        (256_000, [0xFE, 0xFA, 0]),
+        (260_000, [0xFE, 0xFA, 1]),
+        (500_000, [0xFE, 0xFA, 0x3D]),
+        (510_000, [0xFE, 0xFA, 0x3E]),
+        (1_500_000, [0xFE, 0xFA, 0xA1]),
+        (1_600_000, [0xFE, 0xFA, 0xA2]),
+        (10_000_000, [0xFE, 0xFA, 0xF6]),
+        (u64::MAX, [0xFE, 0xFA, 0xF6]),
+    ] {
+        assert_eq!(gsm_build::eps_bit_rate(kbps), octets, "{kbps}");
+    }
+}
+
 /// `smf.policy.eps_bearers_per_session`: 4 when it is not there.
 #[test]
 fn the_number_of_bearers_is_configured_3801() {
