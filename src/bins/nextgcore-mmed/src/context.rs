@@ -1190,6 +1190,8 @@ pub struct MmeUe {
     pub imsi_authenticated: bool,
     /// The IEs of the ATTACH REQUEST that this context is for. Another attach has its own context.
     pub attach_request: Option<Vec<u8>>,
+    /// The ATTACH REQUEST says that the UE is registered in 5GS (UE status IE, `N1 mode reg`).
+    pub registered_in_5gs: bool,
     /// The number of the last S6a request. The answer to an older one is not used.
     pub s6a_request: u64,
     /// IMEISV

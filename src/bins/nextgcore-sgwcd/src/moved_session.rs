@@ -16,6 +16,11 @@
 //! hears nothing of the preparation, nor of its end. The MME's Modify Bearer Request says that
 //! the UE is here (steps 15 to 17): the SGW-U gets the eNB's F-TEIDs, then the PDN GW gets
 //! those of this Serving GW, then the MME gets its answer.
+//!
+//! A UE that takes a PDU session from 5GS without N26 (#3707, TS 23.502 §4.11.2.2) gets a new
+//! connection here, and its PDN GW a Create Session Request, both with the Handover Indication.
+//! The PDN GW sends no downlink yet. The MME's Modify Bearer Request with the indication goes on
+//! to the PDN GW in the same way (TS 23.401 §5.3.2.1 steps 23 to 24).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -128,14 +133,17 @@ pub(crate) fn add_bearers(
     Ok(())
 }
 
-/// The MME says that the UE is here, at `uli`. The time of a prepared handover starts again: the
+/// The MME says that the UE is here, at `uli`, and whether its connection is handed over from
+/// 5GS without N26. The time of a prepared handover starts again: the
 /// SGW-U and the PDN GW are still to answer.
-pub(crate) fn ue_arrives(sess_id: u64, uli: Option<&Vec<u8>>) {
+pub(crate) fn ue_arrives(sess_id: u64, uli: Option<&Vec<u8>>, handover: bool) {
     sgwc_self().sess_modify(sess_id, |s| {
         if s.handover_prepared.is_some() {
             s.handover_prepared = Some(Instant::now());
             s.uli = uli.cloned().or(s.uli.take());
         }
+        // Until the PDN GW is told: a second request can come before that.
+        s.hands_over |= handover;
     });
 }
 
@@ -151,10 +159,15 @@ pub(crate) fn end_late_preparations(now: Instant) {
 }
 
 /// The SGW-U switched the bearers of `sess_id` for the Modify Bearer Request `join`. When the UE
-/// came with a handover its PDN GW is told now, and `true` says that the MME waits for that.
+/// came with a handover, from 5GS too, its PDN GW is told now, and `true` says that the MME waits
+/// for that.
 pub(crate) fn ue_arrived(join: u64, sess_id: u64) -> bool {
-    let sess = sgwc_self().sess_find_by_id(sess_id);
-    let Some(sess) = sess.filter(|s| s.handover_prepared.is_some()) else {
+    let sess = sgwc_self().sess_modify(sess_id, |s| {
+        let before = s.clone();
+        s.hands_over = false;
+        before
+    });
+    let Some(sess) = sess.filter(|s| s.handover_prepared.is_some() || s.hands_over) else {
         return false;
     };
     tell_pgw(&sess, S11Continuation::ModifyBearer { join, sess_id });
@@ -179,10 +192,7 @@ fn failed(sess_id: u64, continuation: S11Continuation, cause: u8, why: &str) {
 /// The SGW-U has the rules: tell the PDN GW where the downlink goes now. Its answer, or its
 /// silence, continues the MME's request.
 pub(crate) fn tell_pgw(sess: &SgwcSess, continuation: S11Continuation) {
-    let (Some(server), Some(pgw)) = (
-        gtp_path::s11_server(),
-        pgw_at(sess.pgw_addr, sess.pgw_addr6),
-    ) else {
+    let (Some(server), Some(pgw)) = (gtp_path::s11_server(), sgwc_self().pgw_peer_of(sess)) else {
         let why = "there is no way to its PDN GW";
         return failed(sess.id, continuation, gtp_cause::SYSTEM_FAILURE, why);
     };

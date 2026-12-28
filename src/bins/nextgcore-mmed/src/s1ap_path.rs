@@ -81,6 +81,10 @@ pub fn s1ap_send(message: S1apSend) -> bool {
     {
         pdus.push(message.pdu.clone());
     }
+    #[cfg(test)]
+    if SLOW_ENB.load(std::sync::atomic::Ordering::SeqCst) == message.enb_id {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     let Some(tx) = SEND_TX.get() else {
         log::warn!(
             "S1AP send dropped: transport not initialised (enb_id={}, {} bytes)",
@@ -102,6 +106,11 @@ pub fn s1ap_send(message: S1apSend) -> bool {
         }
     }
 }
+
+/// The eNB (its pool id) that has a PDU already while [`s1ap_send`] is still running, 0 for none:
+/// its answer comes before the sender goes on (#3809). Tests hold `gtp_path::S11_TEST_LOCK`.
+#[cfg(test)]
+pub(crate) static SLOW_ENB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// PDUs queued for each tapped eNB, so a test sees what an S1AP procedure sent
 /// from a thread it does not own (#730: the S11 receive thread answers a Path
