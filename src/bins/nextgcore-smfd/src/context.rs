@@ -2393,6 +2393,8 @@ pub struct SmfContext {
     pub served_slices: Vec<crate::served_slices::ServedSlice>,
     /// #3724: `smf.nsi_list`, checked.
     pub nsi_list: Vec<String>,
+    /// #3008: `smf.nsac_service_area`, checked.
+    pub nsac_service_area: Option<String>,
 
     // Lists
     /// SMF UE list (by pool ID)
@@ -2639,6 +2641,7 @@ impl SmfContext {
             up_security: Vec::new(),
             served_slices: Vec::new(),
             nsi_list: Vec::new(),
+            nsac_service_area: None,
             always_on: Vec::new(),
             emergency_dnns: crate::emergency_dnns::default(),
             secondary_auth: Vec::new(),

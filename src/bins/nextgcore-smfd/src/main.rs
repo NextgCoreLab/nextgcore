@@ -83,6 +83,7 @@ mod ipv6_pools; // #2668: a /64 for each IPv6 session
 mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
 mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
 mod moved_to_5gs; // #3584: a session that came from EPS, at the UDM
+mod nsac_area; // #3008: the NSAC service area of this SMF
 mod pcc_qos_mon; // #2208: the PCF's QoS monitoring policy (qosMonDecs / refQosMon) at the PSA
 mod pcc_sdf; // #2315: the PCF's PCC rules enforced at the UPF (SDF PDRs and QERs)
 mod pcf_selection; // #2725, #2726: the PCF for a new session
@@ -934,6 +935,8 @@ struct SmfSection {
     served_slices: Option<Vec<served_slices::ServedSliceYaml>>,
     /// #3724: the network slice instances that the NRF is told.
     nsi_list: Option<Vec<String>>,
+    /// #3008: the NSAC service area that this SMF belongs to (TS 29.536 §4.1A).
+    nsac_service_area: Option<String>,
     /// #619: PCC rules this PGW-C activates locally as dedicated EPS bearers.
     pcc_rules: Option<Vec<eps_bearer::LocalPccRule>>,
     /// #1502: N6 delay measurement provisioned at the UPFs (TS 29.244 §5.33.8.2).
@@ -1039,6 +1042,8 @@ struct SmfConfig {
     served_slices: Vec<served_slices::ServedSlice>,
     /// `smf.nsi_list`.
     nsi_list: Vec<String>,
+    /// `smf.nsac_service_area`.
+    nsac_service_area: Option<String>,
     /// S5/S8 GTP-C bind address, from `smf.gtpc.server[0]` (#52). `None` leaves the
     /// PGW-C role unbound, which is what every deployment before #52 had.
     gtpc_addr: Option<String>,
@@ -1089,6 +1094,7 @@ impl Default for SmfConfig {
             secondary_auth: Vec::new(),
             served_slices: Vec::new(),
             nsi_list: Vec::new(),
+            nsac_service_area: None,
             pools: Default::default(),
             session_types: Vec::new(),
             ethernet: Vec::new(),
@@ -1212,6 +1218,8 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.served_slices {e}"))?;
         config.nsi_list = served_slices::parse_nsi_list(smf.nsi_list.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.nsi_list {e}"))?;
+        config.nsac_service_area = nsac_area::parse(smf.nsac_service_area)
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.nsac_service_area {e}"))?;
         // #1538: a non-GBR rule's MBR/GBR is dropped here, with one WARN per rule.
         config.pcc_rules = eps_bearer::checked_pcc_rules(smf.pcc_rules.unwrap_or_default());
         // #1502: an invalid block fails startup rather than leaving the measurement
@@ -1645,6 +1653,7 @@ async fn main() -> Result<()> {
         }
         ctx.served_slices = config.served_slices.clone();
         ctx.nsi_list = config.nsi_list.clone();
+        ctx.nsac_service_area = config.nsac_service_area.clone();
         let warning = served_slices::warning(&ctx.served_slices, udm::configured_pgw_fqdn());
         if let Some(text) = warning {
             log::warn!("{text}");

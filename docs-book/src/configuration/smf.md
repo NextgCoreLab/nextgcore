@@ -131,7 +131,7 @@ Every refused datagram increments `smf_pfcp_unauthorized_messages_total`. This i
 | `SMF_UE_UNREACHABLE_HOLD_SECS` | `3600` | How long an unreachable record holds with no reachability report (#1707). This bounds the record when an AMF loses the subscription; the subscription's `expiry` is the same. With an Estimated Maximum Wait time from the AMF the record ends after that time, if it is shorter (#3241). |
 | `UDM_SBI_ADDR` / `UDM_SBI_PORT` | unset / `7777` | UDM address for `Nudm_SDM_Get(smf-select-data)`, used only to resolve the **subscribed default DNN** (#204). Tried **after** NRF discovery, so it is the fallback for a deployment with no NRF. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds the UDM ([Discovery by the SCP](overview.md#discovery-by-the-scp)). With neither available, a `SmContextCreateData` carrying no `dnn` is refused with `500 SYSTEM_FAILURE` (`504 PEER_NOT_RESPONDING` when the UDM does not answer). |
 | `NRF_URI` | unset | NRF URI, used when the YAML names none. |
-| `PCF_URI` / `NSACF_URI` | unset | PCF / NSACF endpoint, tried before NRF discovery. With no NSACF configured or discoverable, slice admission control is skipped. |
+| `PCF_URI` / `NSACF_URI` | unset | PCF / NSACF endpoint, tried before NRF discovery. With no NSACF configured or discoverable, slice admission control is skipped. See [NSAC service area](#nsac-service-area-3008) for a network with several NSACFs for one slice. |
 | `SMF_METRICS_PORT` | `9090` | Prometheus endpoint port: the shared families, the PDU session establishment counters (#1368) and the SMF gauges; see the Observability chapter. |
 | `NEXTGCORE_METRICS_BIND` | `127.0.0.1` | Host the unauthenticated `/metrics` listener binds to (#837). The compose files and manifests set `0.0.0.0` inside the private container/pod network. |
 | `SMF_UDM` | off | `1`/`true` turns on the UDM interaction of TS 23.502 §4.3.2.2.1 step 4 (UECM registration, SM-data subscription, #79). Off by default because the E2E harness has no conformant UDM. With it on, the `sm-data` entry used is the one for the session's own S-NSSAI, its SD compared in either case (TS 29.571 §5.4.4.2; FFFFFF is no SD). When the UDM answers only with entries for other slices, the create is refused 403 `SNSSAI_DENIED` with 5GSM cause #70 (#1878). Before #1878 it took the first entry, so the session got another slice's AMBR and 5QI. Since #2731 a session needs a subscription: without one for the DNN or `*` the create is refused 403 `DNN_DENIED` (#27), for a subscriber the UDM does not know `SUBSCRIPTION_DENIED` (#33), without an IPv4 session type `PDUTYPE_DENIED` (#28 or #51), without the SSC mode `SSC_DENIED` (#68), and with a UDM that cannot be reached or read 500 `SYSTEM_FAILURE` (#38). A subscriber the operator bars (`odbPacketServices`, #2973) is refused 403 `SUBSCRIPTION_DENIED` with #8, and a bar set later releases the sessions with #8; `ROAMER_ACCESS_VPLMN_AP` does so only in a network that is not the subscriber's own, and `ROAMER_ACCESS_HPLMN_AP` has no effect, as this SMF has no home-routed sessions. Emergency sessions are not checked. A session that moves from EPS over N26 is registered, and subscribes to its data, when the move is complete; the move does not wait for the UDM (#3584). |
@@ -242,6 +242,23 @@ With an NSACF configured (`NSACF_URI`) or discoverable, every PDU session is cou
 - **Shutdown and boot.** A shutdown that releases the association counts out every session still admitted, alongside the #39 fan-out and the Association Release, within the shutdown deadline. A durable shutdown counts nothing out: the sessions continue. At boot, a snapshot session that cannot be restored is counted out.
 
 `smf_nsac_decrease_failures_total` counts the DECREASEs the NSACF refused or did not answer, the reconciler's retries included. Precautionary DECREASEs are not counted. (Before #1875 each such session stayed counted at the NSACF for good; that no longer holds.)
+
+### NSAC service area (#3008)
+
+A network can have several NSACFs for one slice, each for a part of the network, the NSAC service area (TS 29.536 §4.1A, see [Several NSACFs for one slice](nsacf.md#several-nsacfs-for-one-slice)). With `nsac_service_area` the SMF counts its PDU sessions at the NSACFs of that area, also those that come from EPS:
+
+```yaml
+smf:
+  nsac_service_area: north
+```
+
+- **Selection.** `NSACF_URI` goes first when it is set. Without it the SMF asks the NRF for the NSACFs of the S-NSSAI with `nsac-sai`. One that names the area goes first, then one that names no area. The primary or central NSACF (`ENTIRE_PLMN`) is the last choice, and the SMF logs a warning. **An NSACF that has only other areas is never taken.** When the NRF knows no other, the session is counted nowhere, and a warning names the area and the slice. The warnings come once, not for each session.
+- **Cache.** The answer is kept as long as the NRF says, for one hour at most. The last choice, and that there is no NSACF, are kept for one minute at most. The NRF is asked again before that when the NSACF does not answer, or answers with a 5xx status, but not less than 5 seconds after the last search started. A session waits up to 2 seconds for the NRF. After that, and while the NRF does not answer, the SMF goes on with the NSACF that it knows; without one the session is not counted. An answer that comes later is there for the next session.
+- **Requests.** Each request has the area in `nsacServiceArea`. A session is counted out at the NSACF that counted it in.
+
+An empty name and `ENTIRE_PLMN` stop the start.
+
+**In a network with several areas set this at every SMF**, and [`amf.nsac_service_area`](amf.md#nsac-service-area-3008) at every AMF. An SMF without the setting takes the first NSACF that serves the slice, and it can be one of any area.
 
 ## Release-cleanup reconciler (#1875)
 
