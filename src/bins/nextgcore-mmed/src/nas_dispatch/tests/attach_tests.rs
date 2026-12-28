@@ -161,7 +161,7 @@ fn the_older_context_stays_until_the_authentication() {
             if is_right {
                 nas_eps_handle_uplink(&ctx, uplink(connection, &authentication_response()));
                 assert_eq!(ctx.mme_ue_find_by_imsi(TEST_IMSI), Some(new.id), "{what}");
-                assert!(ctx.mme_ue_find_by_id(older.id).is_none(), "{what}");
+                assert!(ctx.mme_ue_is_gone(older.id), "{what}");
                 assert!(ctx.sess_find_by_id(older.sess_list[0]).is_none(), "{what}");
                 assert_eq!(context_of(&ctx, connection).id, new.id, "{what}");
                 let of = |id| ctx.enb_ue_find_by_id(id).unwrap().ue_ctx_rel_action;
@@ -231,7 +231,7 @@ fn a_repeated_attach_request_has_the_same_challenge() {
     nas_eps_handle_uplink(&ctx, uplink(connection, &attach));
     let new = context_of(&ctx, connection);
     assert_ne!(new.id, asked.id);
-    assert!(ctx.mme_ue_find_by_id(asked.id).is_none());
+    assert!(ctx.mme_ue_is_gone(asked.id));
     // The answer to the older attach, and the response to its challenge.
     answer_air(&ctx, asked.id, asked.s6a_request);
     nas_eps_handle_uplink(&ctx, uplink(connection, &authentication_response()));
@@ -306,6 +306,25 @@ fn a_vector_is_for_one_challenge() {
     }
 }
 
+/// §5.4.2.7 e: once the UE is authenticated, a synch failure in its next authentication is the
+/// first one again.
+#[test]
+fn a_right_response_ends_the_count_of_synch_failures() {
+    let ctx = test_ctx();
+    let connection = enb_with_connection(&ctx);
+    let attach = attach_request(&imsi_identity(), &[]);
+    nas_eps_handle_uplink(&ctx, uplink(connection, &attach));
+    let ue = context_of(&ctx, connection);
+    answer_air(&ctx, ue.id, ue.s6a_request);
+    let failure = authentication_failure(21, Some(0x5a));
+    nas_eps_handle_uplink(&ctx, uplink(connection, &failure));
+    assert!(context_of(&ctx, connection).synch_failure);
+    answer_air(&ctx, ue.id, ue.s6a_request + 1);
+    nas_eps_handle_uplink(&ctx, uplink(connection, &authentication_response()));
+    let ue = context_of(&ctx, connection);
+    assert!(ue.imsi_authenticated && !ue.synch_failure);
+}
+
 /// §5.4.2.7 e: the AUTS of the UE goes to the HSS, whose new vector is the next challenge.
 #[test]
 fn a_synch_failure_asks_the_hss_again() {
@@ -341,7 +360,7 @@ fn a_synch_failure_asks_the_hss_again() {
     let rejected = context_of(&ctx, connection);
     assert_eq!(rejected.s6a_request, number + 1, "the HSS is not asked");
     released(&ctx, connection);
-    assert_eq!(ctx.mme_ue_find_by_id(ue.id).map(|ue| ue.id), None);
+    assert!(ctx.mme_ue_is_gone(ue.id));
 
     nas_eps_handle_uplink(&ctx, uplink(second, &attach_request(&imsi_identity(), &[])));
     let ue = context_of(&ctx, second);

@@ -2543,12 +2543,11 @@ pub(crate) fn leave_s1_connection(ctx: &MmeContext, enb_ue_id: u64, mme_ue_id: u
     let ends = ctx.mme_ue_find_by_id(mme_ue_id).filter(|ue| {
         (ue.attach_request.is_some() || !ue.security_context_available) && !ue.imsi_authenticated
     });
-    if let Some(ue) = ends {
+    if ends.is_some() {
         log::info!(
             "UE {mme_ue_id}: the connection is gone before the authentication; context removed"
         );
         ctx.mme_ue_remove(mme_ue_id);
-        ctx.sgw_ue_remove(ue.sgw_ue_id);
         return;
     }
     // #891, TS 23.401 §5.3.5 step 2: the UE is ECM-IDLE, so the Serving GW must

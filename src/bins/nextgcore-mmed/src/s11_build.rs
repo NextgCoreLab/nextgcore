@@ -125,6 +125,9 @@ pub enum GtpDeleteAction {
     /// only, because the SMF+PGW-C keeps the PDN connection as a PDU session.
     /// So Operation Indication is NOT set.
     InEpsTo5gsHandover,
+    /// The PDN connection goes on under another EPS bearer identity: only the Serving GW ends
+    /// what it has under this one, so Operation Indication is not set either.
+    AtServingGwOnly,
 }
 
 /// Modify bearer action types
@@ -633,7 +636,7 @@ pub fn build_delete_session_request(
     _mme_ue: &MmeUe,
     sgw_ue: &SgwUe,
     linked_bearer_ebi: u8,
-    _action: GtpDeleteAction,
+    action: GtpDeleteAction,
     sequence_number: u32,
 ) -> S11BuildResult<Gtp2Message> {
     log::debug!("Build Delete Session Request for LBI={linked_bearer_ebi}");
@@ -662,7 +665,10 @@ pub fn build_delete_session_request(
     // not initiate a delete procedure towards the PDN GW" -- the PDN connection
     // now lives on as a PDU session at the SMF+PGW-C.
     let mut indication = Gtp2IndicationIe::default();
-    indication.oi = _action != GtpDeleteAction::InEpsTo5gsHandover;
+    indication.oi = !matches!(
+        action,
+        GtpDeleteAction::InEpsTo5gsHandover | GtpDeleteAction::AtServingGwOnly
+    );
     msg.add_ie(typed_ie(|buf| indication.encode(buf, 0))?);
 
     Ok(msg)
