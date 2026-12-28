@@ -442,6 +442,28 @@ async fn a_new_ue_that_does_not_answer_registers_at_the_next_attempt_3717() {
     assert_eq!(sent_keys(&mut rig.server, ue.id).len(), 1, "it goes on");
 }
 
+/// A second command that waits for an N2 procedure until its time runs out was not sent: the UE
+/// did not refuse anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_was_never_sent_sets_no_pause_3717() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (mut rig, _n26) = (rig().await, N26::on());
+    let _guamis = super::serve_only_local_guami();
+    let ue = ue_on(&mut rig, 29);
+    ue.authenticates(&mut rig, &[]).await;
+    rig.server.ue_auth_state.with_mut(ue.id, |s| {
+        s.initial_context_setup_request_sent = true;
+        s.initial_context_setup_response_received = false;
+    });
+    ue.completes(&mut rig, 0, Some(S1_IES)).await;
+    let state = ue.state(&rig);
+    assert!(state.eps_algorithms.second_runs());
+    assert!(state.retx.expect("a timer").ngap_pdu.is_empty(), "it waits");
+    t3560_runs_out(&mut rig, &ue, false).await;
+    assert_eq!(rig.server.eps_algorithms_refused.len(), 0);
+}
+
 /// An unauthenticated emergency registration sets no pause for the subscriber that it names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_an_authenticated_ue_sets_the_pause_3717() {
