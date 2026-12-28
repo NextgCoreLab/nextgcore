@@ -162,7 +162,8 @@ fn the_affected_mappings_are_stored_again_3675() {
         let of_the_first = json!([{ "start": digits(1), "end": digits(5) }]);
         let of_nobody = json!([{ "start": "1", "end": "2" }]);
         // The SUPI of a mapping is not known, so it does not exclude it.
-        restored_after(json!({ "gpsiRanges": of_the_first, "supiRanges": of_nobody })).await;
+        let supis = json!([{ "pattern": "^imsi-00101$" }]);
+        restored_after(json!({ "gpsiRanges": of_the_first, "supiRanges": supis })).await;
         assert_eq!(udr.has("a"), Some(info("app-a", 1)));
         assert_eq!(udr.lose(), ["a", "b"]);
         assert_eq!(udr.puts.load(SeqCst), 2);
@@ -190,7 +191,9 @@ fn the_affected_mappings_are_stored_again_3675() {
         restored_after(recovered).await;
         assert!(udr.lose().is_empty());
 
-        assert_eq!(tell(OF_THE_UDR, json!({ "gpsiRanges": 1 })).await, 400);
+        for ranges in ["supiRanges", "gpsiRanges"] {
+            assert_eq!(tell(OF_THE_UDR, json!({ ranges: 1 })).await, 400);
+        }
         udr.server.stop().await.ok();
     });
 }
@@ -246,6 +249,7 @@ fn a_mapping_is_stored_as_it_is_then_3675() {
         assert_eq!(tell(OF_THE_UDR, json!({})).await, 204);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(run().count(), 3);
+        assert_eq!(udr.puts.load(SeqCst), 1, "one run at a time");
 
         nef_self().read().unwrap().ueid_provisioning_remove("a");
         hold("b", info("app-changed", 2));
@@ -255,6 +259,43 @@ fn a_mapping_is_stored_as_it_is_then_3675() {
         assert_eq!(udr.lose(), ["b", "c"], "the deleted one does not come back");
         udr.server.stop().await.ok();
     });
+}
+
+/// The turns, when another loss is told while a mapping is sent or refused.
+#[test]
+fn each_mapping_has_one_turn_for_each_loss_3675() {
+    let usual = Duration::from_millis(20);
+    let (a, b) = (|| "a".to_string(), || "b".to_string());
+    let mut run = Run::new();
+    run.add(a());
+    assert_eq!((run.next(), run.count()), (Some(a()), 1));
+    run.add(a());
+    assert_eq!(run.note(a(), Again::Refused, usual), usual);
+    assert_eq!(run.count(), 1);
+    assert_eq!(run.next(), Some(a()));
+    run.note(a(), Again::Refused, usual);
+    run.add(a());
+    assert_eq!(run.count(), 1);
+
+    // One that failed goes behind the others.
+    run.add(b());
+    let mut waits = Vec::new();
+    for expected in [a(), b()].into_iter().cycle().take(8) {
+        assert_eq!(run.next(), Some(expected.clone()));
+        assert_eq!(run.count(), 2);
+        let wait = run.note(expected, Again::Failed(String::new()), usual);
+        waits.push(wait.as_secs());
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+    assert_eq!(run.next(), Some(a()));
+    assert_eq!(run.note(a(), Again::Gone, usual), usual);
+    assert_eq!(run.next(), Some(b()));
+    let wait = run.note(b(), Again::Failed(String::new()), usual);
+    assert_eq!(wait, FIRST_PAUSE);
+    assert_eq!(run.next(), Some(b()));
+    run.note(b(), Again::Stored, usual);
+    assert_eq!((run.next(), run.count()), (None, 0));
+    assert_eq!((run.restored, run.given_up), (1, 0));
 }
 
 /// "UDR rediscovery is required due to subscriber reallocation in a different UDR group".

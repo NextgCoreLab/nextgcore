@@ -80,24 +80,31 @@ struct Run {
     /// One is sent now. It is in neither list, so another loss adds it again.
     sending: bool,
     running: bool,
+    /// The last one, when the UDR did not take a mapping.
+    pause: Option<Duration>,
     restored: u64,
     given_up: u64,
 }
 
-static RUN: Mutex<Run> = Mutex::new(Run {
-    waiting: VecDeque::new(),
-    refused: Vec::new(),
-    sending: false,
-    running: false,
-    restored: 0,
-    given_up: 0,
-});
+static RUN: Mutex<Run> = Mutex::new(Run::new());
 
 fn run() -> MutexGuard<'static, Run> {
     RUN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Run {
+    const fn new() -> Self {
+        Self {
+            waiting: VecDeque::new(),
+            refused: Vec::new(),
+            sending: false,
+            running: false,
+            pause: None,
+            restored: 0,
+            given_up: 0,
+        }
+    }
+
     fn add(&mut self, id: String) {
         self.refused.retain(|other| *other != id);
         if !self.waiting.contains(&id) {
@@ -122,6 +129,32 @@ impl Run {
             log::info!("The restoration of the UE ID mappings at the UDR has ended");
         }
         next
+    }
+
+    /// What came of `id`. How long to wait before the next one, `usual` when the UDR answered.
+    fn note(&mut self, id: String, again: Again, usual: Duration) -> Duration {
+        self.sending = false;
+        let last = self.pause.take();
+        match again {
+            Again::Stored => {
+                self.restored += 1;
+                self.waiting.extend(self.refused.drain(..));
+            }
+            Again::Gone => {}
+            // Another loss was told meanwhile.
+            Again::Refused if self.waiting.contains(&id) => {}
+            Again::Refused => self.refused.push(id),
+            Again::Failed(why) => {
+                self.add(id);
+                if last.is_none() {
+                    log::warn!("The UDR does not take the UE ID mappings now, they wait: {why}");
+                }
+                let next = last.map_or(FIRST_PAUSE, |last| (last * 2).min(LONGEST_PAUSE));
+                self.pause = Some(next);
+                return next;
+            }
+        }
+        usual
     }
 
     fn count(&self) -> usize {
@@ -168,37 +201,13 @@ async fn work_off(several: bool) {
         // Not all NFs start together.
         tokio::time::sleep(pace.starts_within.mul_f64(rand::random())).await;
     }
-    let mut pause = None;
+    let usual = Duration::from_secs_f64(1.0 / pace.per_second);
     loop {
         // The guard is not held over the request.
         let next = run().next();
         let Some(id) = next else { return };
         let again = ueid_mapping::store_again(&id).await;
-        {
-            let mut run = run();
-            run.sending = false;
-            match &again {
-                Again::Stored => {
-                    run.restored += 1;
-                    let refused = std::mem::take(&mut run.refused);
-                    run.waiting.extend(refused);
-                }
-                Again::Gone => {}
-                Again::Refused if run.waiting.contains(&id) => {}
-                Again::Refused => run.refused.push(id),
-                Again::Failed(_) => run.add(id),
-            }
-        }
-        let wait = if let Again::Failed(why) = again {
-            if pause.is_none() {
-                log::warn!("The UDR does not take the UE ID mappings now, they wait: {why}");
-            }
-            let next = pause.map_or(FIRST_PAUSE, |last: Duration| (last * 2).min(LONGEST_PAUSE));
-            *pause.insert(next)
-        } else {
-            pause = None;
-            Duration::from_secs_f64(1.0 / pace.per_second)
-        };
+        let wait = run().note(id, again, usual);
         tokio::time::sleep(wait).await;
     }
 }

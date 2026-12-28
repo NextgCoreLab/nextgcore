@@ -630,6 +630,12 @@ mod tests {
             .to_string();
         assert_eq!(body(&resp), m);
         assert_eq!(docs.lock().unwrap().get(&pp), Some(&m), "stored in the UDR");
+        let held = nef_self().read().unwrap().ueid_provisioning_find(&pp);
+        let at = held.unwrap().synchronized_at;
+        assert!(
+            at.is_some_and(|at| (now().unwrap() - 60..=now().unwrap()).contains(&at)),
+            "#3675: {at:?}"
+        );
         assert_eq!(body(&call(AF1, AF1, "GET", None, None).await), json!([m]));
 
         let patch = mapping("ue-a-2260", "msisdn-22260");
