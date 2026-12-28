@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,8 @@ use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::types::NfType;
 use serde_json::{json, Value};
 
-use crate::context::Tai5gs;
+use crate::context::{ServedArea, Tai5gs};
+use crate::nssf_availability;
 use crate::sbi_path::{SbiError, SbiResult, SbiServiceType};
 
 /// Where the NSSF sends its notifications, followed by `/{token}`.
@@ -34,7 +36,7 @@ const EVENT: &str = "SNSSAI_STATUS_CHANGE_REPORT";
 
 /// ONSSAI and EANAN (TS 29.531 Table 6.2.8-1): an entry can be of several areas, and an empty
 /// list says that no area has a slice.
-const SUPPORTED_FEATURES: &str = "5";
+pub(crate) const SUPPORTED_FEATURES: &str = "5";
 
 /// The lifetime that is asked for. The NSSF can make it shorter.
 const LIFETIME: Duration = Duration::from_secs(3600);
@@ -166,14 +168,58 @@ pub(crate) fn is_from_an_nssf(request: &SbiRequest) -> bool {
     is_nssf || is_scp
 }
 
-/// Why there is no new subscription.
+/// Why the NSSF did not do what it was asked.
 #[derive(Debug)]
-enum Failure {
+pub(crate) enum Failure {
     /// No NSSF is configured or known.
     NoNssf,
     /// The NSSF answered 404 or 501: it does not have the service.
     NoService(u16),
     Other(String),
+}
+
+/// When the NSSF is asked again after a failure.
+#[derive(Debug, Default)]
+pub(crate) struct Attempts {
+    failures: u32,
+    /// Not to be tried before.
+    next_try: Option<Instant>,
+    /// The failure that the log has already.
+    logged: Option<std::mem::Discriminant<Failure>>,
+}
+
+impl Attempts {
+    pub(crate) fn are_due(&self, now: Instant) -> bool {
+        self.next_try.is_none_or(|at| now >= at)
+    }
+
+    /// `what` failed, with this effect.
+    pub(crate) fn failed(&mut self, what: &str, failure: &Failure, now: Instant) {
+        let doubled = FIRST_WAIT.saturating_mul(1 << self.failures.min(8));
+        self.failures += 1;
+        let wait = match failure {
+            Failure::NoService(_) => WAIT_WITHOUT_SERVICE,
+            _ => doubled.min(LONGEST_WAIT),
+        };
+        self.next_try = Some(now + wait);
+        let kind = std::mem::discriminant(failure);
+        let is_new = self.logged.replace(kind) != Some(kind);
+        let level = match failure {
+            Failure::Other(_) | Failure::NoService(_) if is_new => log::Level::Warn,
+            _ => log::Level::Debug,
+        };
+        let why = match failure {
+            Failure::NoNssf => "no NSSF is configured or known".to_string(),
+            Failure::NoService(status) => format!("the NSSF has no such service ({status})"),
+            Failure::Other(why) => why.clone(),
+        };
+        log::log!(
+            level,
+            "{what}: {why}. The next attempt is in {}s, and is not logged when it fails in the \
+             same way",
+            wait.as_secs()
+        );
+    }
 }
 
 /// The subscription that the NSSF has.
@@ -193,11 +239,7 @@ struct Held {
 pub(crate) struct NssfSubscription {
     held: Option<Held>,
     told: Shared,
-    failures: u32,
-    /// Not to be tried before.
-    next_try: Option<Instant>,
-    /// The failure that the log has already.
-    logged: Option<std::mem::Discriminant<Failure>>,
+    attempts: Attempts,
 }
 
 impl NssfSubscription {
@@ -221,7 +263,7 @@ impl NssfSubscription {
             self.end().await;
             return Vec::new();
         }
-        if self.next_try.is_some_and(|at| now < at) {
+        if !self.attempts.are_due(now) {
             self.drop_expired(now);
             return Vec::new();
         }
@@ -239,43 +281,27 @@ impl NssfSubscription {
                     held.areas.len()
                 );
                 self.held = Some(held);
-                (self.failures, self.next_try, self.logged) = (0, None, None);
+                self.attempts = Attempts::default();
                 lock(&self.told).update(&data)
             }
             Err(failure) => {
-                self.failed(&failure, now);
+                self.attempts.failed(
+                    "No subscription to the slices of the tracking areas, so registered UEs do \
+                     not hear of changed slice groups",
+                    &failure,
+                    now,
+                );
                 self.drop_expired(now);
                 Vec::new()
             }
         }
     }
 
-    fn failed(&mut self, failure: &Failure, now: Instant) {
-        let doubled = FIRST_WAIT.saturating_mul(1 << self.failures.min(8));
-        self.failures += 1;
-        let wait = match failure {
-            Failure::NoService(_) => WAIT_WITHOUT_SERVICE,
-            _ => doubled.min(LONGEST_WAIT),
-        };
-        self.next_try = Some(now + wait);
-        let kind = std::mem::discriminant(failure);
-        let is_new = self.logged.replace(kind) != Some(kind);
-        let level = match failure {
-            Failure::Other(_) | Failure::NoService(_) if is_new => log::Level::Warn,
-            _ => log::Level::Debug,
-        };
-        let why = match failure {
-            Failure::NoNssf => "no NSSF is configured or known".to_string(),
-            Failure::NoService(status) => format!("the NSSF has no such service ({status})"),
-            Failure::Other(why) => why.clone(),
-        };
-        log::log!(
-            level,
-            "No subscription to the slices of the tracking areas: {why}. Registered UEs do not \
-             hear of changed slice groups. The next attempt is in {}s, and is not logged when \
-             it fails in the same way",
-            wait.as_secs()
-        );
+    /// Make a new subscription, for its answer.
+    fn make_again(&mut self, now: Instant) {
+        if let Some(held) = &mut self.held {
+            held.renew_at = now;
+        }
     }
 
     fn drop_expired(&mut self, now: Instant) {
@@ -300,7 +326,7 @@ impl NssfSubscription {
     }
 }
 
-async fn send(nssf: &Producer, request: SbiRequest) -> Result<SbiResponse, Failure> {
+pub(crate) async fn send(nssf: &Producer, request: SbiRequest) -> Result<SbiResponse, Failure> {
     let client = crate::sbi_path::producer_client(nssf, NfType::Nssf);
     match tokio::time::timeout(REQUEST_TIMEOUT, client.send_request(request)).await {
         Ok(Ok(response)) => Ok(response),
@@ -310,6 +336,14 @@ async fn send(nssf: &Producer, request: SbiRequest) -> Result<SbiResponse, Failu
             "no answer in {}s",
             REQUEST_TIMEOUT.as_secs()
         ))),
+    }
+}
+
+/// The NSSF answered `status`.
+pub(crate) fn refused(status: u16) -> Failure {
+    match status {
+        404 | 501 => Failure::NoService(status),
+        _ => Failure::Other(format!("the NSSF answered {status}")),
     }
 }
 
@@ -336,10 +370,8 @@ async fn subscribe(
         .with_json_body(&body)
         .map_err(|e| Failure::Other(e.to_string()))?;
     let response = send(nssf, request).await?;
-    match response.status {
-        201 => {}
-        status @ (404 | 501) => return Err(Failure::NoService(status)),
-        status => return Err(Failure::Other(format!("the NSSF answered {status}"))),
+    if response.status != 201 {
+        return Err(refused(response.status));
     }
     let content = response.http.content.as_deref().unwrap_or_default();
     let mut created: Value = serde_json::from_str(content).unwrap_or_default();
@@ -368,13 +400,6 @@ async fn subscribe(
     Ok((held, data))
 }
 
-/// The tracking areas of the connected gNBs.
-fn served_areas() -> Vec<Tai5gs> {
-    let ctx = crate::context::amf_self();
-    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-    ctx.served_areas()
-}
-
 /// Hand the areas with other groups to the NGAP task.
 pub(crate) fn groups_changed_in(areas: Vec<Tai5gs>) {
     if areas.is_empty() {
@@ -390,7 +415,41 @@ fn of_this_amf() -> &'static tokio::sync::Mutex<NssfSubscription> {
     OURS.get_or_init(Default::default)
 }
 
-/// Keep the subscription, on a task of its own.
+static NSSF_HAS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// The NRF told of a change of an NSSF. It can have been started again, without what it knew.
+pub(crate) fn nssf_has_changed() {
+    NSSF_HAS_CHANGED.store(true, Ordering::Relaxed);
+}
+
+/// Bring the report, if there is to be one, and the subscription up to date. The areas whose
+/// groups changed.
+async fn pass<F: Future<Output = SbiResult<Producer>>>(
+    ours: &mut NssfSubscription,
+    report: Option<&mut nssf_availability::Report>,
+    served: Vec<ServedArea>,
+    nssf_has_changed: bool,
+    own: (&str, &str),
+    now: Instant,
+    find: impl Fn() -> F,
+) -> Vec<Tai5gs> {
+    if nssf_has_changed {
+        ours.make_again(now);
+    }
+    if let Some(report) = report {
+        if nssf_has_changed {
+            report.make_again(now);
+        }
+        // The NSSF does not notify an AMF of its own change (TS 29.531 §5.3.2.3.1).
+        if report.maintain(&served, own.0, now, &find).await {
+            ours.make_again(now);
+        }
+    }
+    let areas = served.into_iter().map(|one| one.area).collect();
+    ours.maintain(areas, own, now, &find).await
+}
+
+/// Keep the report of the slices served here and the subscription, on a task of its own.
 pub fn spawn_maintainer() {
     tokio::spawn(async {
         let nf_id = nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Amf).to_string();
@@ -401,20 +460,30 @@ pub fn spawn_maintainer() {
             tick.tick().await;
             let find = || crate::sbi_path::producer(SbiServiceType::NnssfNssaiavailability);
             let own = (nf_id.as_str(), notify_base.as_str());
+            let (served, reports) = {
+                let ctx = crate::context::amf_self();
+                let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+                (ctx.served_areas(), ctx.report_slices)
+            };
             let mut ours = of_this_amf().lock().await;
-            let changed = ours
-                .maintain(served_areas(), own, Instant::now(), find)
-                .await;
+            let mut report = nssf_availability::of_this_amf().lock().await;
+            let report = reports.then_some(&mut *report);
+            let has_changed = NSSF_HAS_CHANGED.swap(false, Ordering::Relaxed);
+            let now = Instant::now();
+            let changed = pass(&mut ours, report, served, has_changed, own, now, find).await;
             groups_changed_in(changed);
         }
     });
 }
 
-/// End the subscription when this AMF ends.
+/// End the subscription and the report when this AMF ends.
 pub async fn shutdown() {
-    let end = async { of_this_amf().lock().await.end().await };
+    let end = async {
+        of_this_amf().lock().await.end().await;
+        nssf_availability::of_this_amf().lock().await.end().await;
+    };
     if tokio::time::timeout(REQUEST_TIMEOUT, end).await.is_err() {
-        log::warn!("The subscription at the NSSF was not ended; it expires there");
+        log::warn!("The NSSF was not told that this AMF ends");
     }
 }
 

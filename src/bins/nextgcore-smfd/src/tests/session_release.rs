@@ -363,7 +363,7 @@ async fn a_release_by_the_pcf_always_ends_2735() {
     let durable = serde_json::to_value(lookup_policy_binding(&r).unwrap()).unwrap();
     let back: context::PolicyBinding = serde_json::from_value(durable).unwrap();
     assert_eq!(back.release_command, Some(command.clone()));
-    resume_interrupted_releases();
+    resume_interrupted();
     until("the resumed release command", || {
         !sent(&posts, "/n1-n2-messages").is_empty()
     })

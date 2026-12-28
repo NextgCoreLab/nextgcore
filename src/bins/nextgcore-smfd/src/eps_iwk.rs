@@ -515,37 +515,38 @@ pub mod pco_container {
     pub const NW_SESSION_AMBR: u16 = 0x001D;
     /// Network to MS: the QoS flow descriptions for the QoS flow corresponding to the bearer.
     pub const NW_QOS_FLOW_DESCRIPTIONS: u16 = 0x001F;
+    /// The request, empty, and the address of one server.
+    pub const DNS_SERVER_IPV6: u16 = 0x0003;
+    pub const DNS_SERVER_IPV4: u16 = 0x000D;
+    /// The request, empty, and the MTU.
+    pub const IPV4_LINK_MTU: u16 = 0x0010;
 }
 
-/// Walk an (e)PCO value (TS 24.008 §10.5.6.3, TS 24.301 §9.9.4.26) and return the contents
-/// of the first container with `container_id`.
+/// The first container `id` of the (e)PCO contents that a UE sent (TS 24.008 §10.5.6.3).
 ///
-/// Octet 1 is `ext | spare | configuration protocol`; protocol/container entries follow as
-/// `id (2) | length | contents`. The ePCO is the same structure with a **two**-octet length
-/// (TS 24.301 §9.9.4.26: *"the length of container identifier contents ... 2 octets"*),
-/// selected by `extended`. A length running past the buffer ends the walk with `None`
-/// rather than reading the next IE as contents.
-pub fn pco_container(pco: &[u8], extended: bool, container_id: u16) -> Option<Vec<u8>> {
-    let mut off = 1usize; // skip the configuration-protocol octet
-    let len_size = if extended { 2 } else { 1 };
-    while off + 2 + len_size <= pco.len() {
-        let id = u16::from_be_bytes([pco[off], pco[off + 1]]);
-        let len = if extended {
-            u16::from_be_bytes([pco[off + 2], pco[off + 3]]) as usize
+/// Octet 1 is `ext | spare | configuration protocol`; protocol and container entries follow as
+/// `id (2) | length | contents`. The ePCO is coded the same (§10.5.6.3A). A length past the end
+/// ends the walk with `None`, so that nothing else is read as contents.
+pub fn pco_container(options: &[u8], id: u16) -> Option<&[u8]> {
+    /// Those with a length of two octets from the MS to the network (Figure 10.5.136 NOTE).
+    const LONG: [u16; 4] = [0x0041, 0x0051, 0x0056, 0x0061];
+    let mut rest = options.get(1..)?;
+    loop {
+        let (head, after) = rest.split_first_chunk::<2>()?;
+        let found = u16::from_be_bytes(*head);
+        let (len, after) = if LONG.contains(&found) {
+            let (len, after) = after.split_first_chunk::<2>()?;
+            (usize::from(u16::from_be_bytes(*len)), after)
         } else {
-            pco[off + 2] as usize
+            let (len, after) = after.split_first()?;
+            (usize::from(*len), after)
         };
-        let start = off + 2 + len_size;
-        let end = start.checked_add(len)?;
-        if end > pco.len() {
-            return None;
+        let contents = after.get(..len)?;
+        if found == id {
+            return Some(contents);
         }
-        if id == container_id {
-            return Some(pco[start..end].to_vec());
-        }
-        off = end;
+        rest = &after[len..];
     }
-    None
 }
 
 /// The PDU session ID a UE sent for a PDN connection, from its PCO or ePCO (#475).
@@ -557,14 +558,13 @@ pub fn pco_container(pco: &[u8], extended: bool, container_id: u16) -> Option<Ve
 /// identity of TS 24.007 §11.2.3.1b — one octet, 1..15 for an allocated identity. Any other
 /// value is not an identity this SMF can use, and is answered as "none was sent".
 pub fn pdu_session_id_from_pco(pco: Option<&[u8]>, epco: Option<&[u8]>) -> Option<u8> {
-    let from = |value: &[u8], extended: bool| {
-        pco_container(value, extended, pco_container::MS_PDU_SESSION_ID)
+    let from = |value: &[u8]| {
+        pco_container(value, pco_container::MS_PDU_SESSION_ID)
             .filter(|c| c.len() == 1)
             .map(|c| c[0])
             .filter(|psi| (1..=15).contains(psi))
     };
-    epco.and_then(|e| from(e, true))
-        .or_else(|| pco.and_then(|p| from(p, false)))
+    epco.and_then(from).or_else(|| pco.and_then(from))
 }
 
 /// The S-NSSAI this PGW-C+SMF assigns to a PDN connection the UE can move to 5GS (#475).
@@ -592,52 +592,86 @@ pub fn interworking_snssai() -> crate::context::SNssai {
         .unwrap_or(crate::context::SNssai { sst: 1, sd: None })
 }
 
-/// Build the network-to-MS PCO carrying the mapped 5GS parameters of a PDN connection
-/// (#475): S-NSSAI with its PLMN, Session-AMBR, and the QoS rule and QoS flow description of
-/// the QoS flow the default EPS bearer maps onto.
+/// A container of the (e)PCO to the UE: its identifier and contents.
+pub type Container = (u16, Vec<u8>);
+
+/// The mapped 5GS parameters of a PDN connection (#475): S-NSSAI with its PLMN, Session-AMBR, and
+/// the QoS rule and QoS flow description of the QoS flow the default EPS bearer maps onto.
 ///
 /// TS 23.502 §4.11.1.1 has the PGW-C+SMF provide these at PDN connection establishment so a
 /// later move to 5GS has them; §4.11.1.2.2.2 names *"mapped 5GS parameters were not provided
 /// to the UE"* as a reason continuity is not supported. Each container's contents are the
 /// value part (no IEI, no length) of the TS 24.501 IE TS 24.008 Table 10.5.154 names.
-///
-/// Octet 1 is `0x80`: extension bit set, configuration protocol 0 (PPP with IP PDP type),
-/// which is the only protocol TS 24.008 defines. `extended` selects the ePCO form, whose
-/// container lengths are two octets (TS 24.301 §9.9.4.26); it is answered in whichever form
-/// the UE used.
-pub fn build_mapped_5gs_pco(
+pub fn mapped_5gs_containers(
     snssai: &crate::context::SNssai,
     plmn: [u8; 3],
     ambr_dl_bps: u64,
     ambr_ul_bps: u64,
     flow: &crate::context::SmfBearer,
-    extended: bool,
-) -> Vec<u8> {
-    let mut out = vec![0x80];
-    let mut push = |id: u16, contents: &[u8]| {
-        out.extend_from_slice(&id.to_be_bytes());
-        if extended {
-            out.extend_from_slice(&(contents.len() as u16).to_be_bytes());
-        } else {
-            out.push(contents.len() as u8);
-        }
-        out.extend_from_slice(contents);
-    };
-    let mut snssai_contents = crate::gsm_build::encode_snssai(snssai);
+) -> Vec<Container> {
+    use crate::gsm_build as gsm;
+    let mut snssai_contents = gsm::encode_snssai(snssai);
     snssai_contents.extend_from_slice(&plmn);
-    push(pco_container::NW_S_NSSAI, &snssai_contents);
-    // `encode_session_ambr` writes the TS 24.501 IE's length octet first; the PCO wants the
-    // value part only.
-    let ambr = crate::gsm_build::encode_session_ambr(ambr_dl_bps, ambr_ul_bps);
-    push(pco_container::NW_SESSION_AMBR, &ambr[1..]);
-    let rules =
-        crate::gsm_build::encode_qos_rules(&[crate::gsm_build::encode_default_qos_rule(flow)]);
-    push(pco_container::NW_QOS_RULES, &rules);
-    let descriptions = crate::gsm_build::encode_qos_flow_descriptions(&[
-        crate::gsm_build::encode_default_qos_flow_description(flow),
-    ]);
-    push(pco_container::NW_QOS_FLOW_DESCRIPTIONS, &descriptions);
-    out
+    // `encode_session_ambr` writes the length octet of the TS 24.501 IE first.
+    let ambr = gsm::encode_session_ambr(ambr_dl_bps, ambr_ul_bps).split_off(1);
+    let rules = gsm::encode_qos_rules(&[gsm::encode_default_qos_rule(flow)]);
+    let description = gsm::encode_default_qos_flow_description(flow);
+    vec![
+        (pco_container::NW_S_NSSAI, snssai_contents),
+        (pco_container::NW_SESSION_AMBR, ambr),
+        (pco_container::NW_QOS_RULES, rules),
+        (
+            pco_container::NW_QOS_FLOW_DESCRIPTIONS,
+            gsm::encode_qos_flow_descriptions(&[description]),
+        ),
+    ]
+}
+
+/// What the UE asked for in `options` and this PGW has (#3775, TS 24.008 Table 10.5.154): the
+/// addresses of DNS servers and the link MTU. The rest is ignored, as the PGW does with what it
+/// does not support; an empty container is the request.
+pub fn requested_containers(
+    options: &[u8],
+    dns: &[std::net::IpAddr],
+    mtu: Option<u16>,
+) -> Vec<Container> {
+    use std::net::IpAddr;
+    let asked = |id| pco_container(options, id).is_some();
+    let mut answer: Vec<Container> = Vec::new();
+    for server in dns {
+        let (id, address) = match server {
+            IpAddr::V4(a) => (pco_container::DNS_SERVER_IPV4, a.octets().to_vec()),
+            IpAddr::V6(a) => (pco_container::DNS_SERVER_IPV6, a.octets().to_vec()),
+        };
+        if asked(id) {
+            answer.push((id, address));
+        }
+    }
+    let mtu = mtu.filter(|mtu| *mtu > 0 && asked(pco_container::IPV4_LINK_MTU));
+    answer.extend(mtu.map(|mtu| (pco_container::IPV4_LINK_MTU, mtu.to_be_bytes().to_vec())));
+    answer
+}
+
+/// The contents of the PCO, or of the ePCO, with `containers`; `None` without any. Octet 1 is the
+/// extension bit and configuration protocol 0, the only one TS 24.008 defines. A container that
+/// does not fit in the PCO IE (253 octets with IEI and length) is left out.
+pub fn build_options(containers: &[Container], extended: bool) -> Option<Vec<u8>> {
+    const PCO_MAX_OCTETS: usize = 251;
+    let mut out = vec![0x80];
+    for (id, contents) in containers {
+        let Ok(len) = u8::try_from(contents.len()) else {
+            log::warn!("The (e)PCO container {id:#06x} is too long");
+            continue;
+        };
+        if !extended && out.len() + 3 + contents.len() > PCO_MAX_OCTETS {
+            log::warn!("The PCO has no room for the container {id:#06x}");
+            continue;
+        }
+        out.extend_from_slice(&id.to_be_bytes());
+        out.push(len);
+        out.extend_from_slice(contents);
+    }
+    (out.len() > 1).then_some(out)
 }
 
 /// TS 29.571 `ArpPriorityLevel`/`PreemptionCapability`/`PreemptionVulnerability` from an EPS

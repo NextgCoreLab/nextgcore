@@ -10,6 +10,7 @@ use nextgcore_gtp::v2::ie::{
     Gtp2FTeidIe, Gtp2Ie, Gtp2IeType, Gtp2IndicationIe, Gtp2PaaIe,
 };
 use nextgcore_gtp::v2::message::Gtp2Message;
+use nextgcore_gtp::v2::ProtocolOptions;
 
 use crate::s11_handler::gtp_cause;
 
@@ -101,6 +102,8 @@ pub struct ParsedCreateSessionRequest {
     /// `ConditionalIeMissing` — so a relay that dropped them would be refused by the very
     /// anchor it was built to reach. Found by building the anchor, not by inspection.
     pub serving_network: Option<Vec<u8>>,
+    /// The UE's protocol configuration options, relayed as they are (#3775).
+    pub options: Option<ProtocolOptions>,
     pub uli: Option<Vec<u8>>,
 }
 
@@ -182,6 +185,7 @@ pub fn parse_create_session_request(
         ambr,
         indication,
         serving_network,
+        options: ProtocolOptions::of(msg),
         uli,
     })
 }

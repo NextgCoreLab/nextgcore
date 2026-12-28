@@ -146,6 +146,8 @@ pub struct SubscribedSmData {
     pub unusable_routes: crate::framed_routes::Unusable,
     /// `secondaryAuth`: a DN-AAA server has to authenticate the UE (#2670).
     pub secondary_auth: bool,
+    /// Not of the subscription: the DN authorization profile index of a DN-AAA server (#3682).
+    pub auth_profile: Option<String>,
 }
 
 /// `SubscribedDefaultQos` (TS 29.571 §5.5.4.2), read from the subscription and sent to the
@@ -490,6 +492,7 @@ pub fn parse_sm_data(
         framed_routes,
         unusable_routes,
         secondary_auth: config["secondaryAuth"] == true,
+        auth_profile: None,
     })
 }
 

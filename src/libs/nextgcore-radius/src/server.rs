@@ -32,7 +32,9 @@ pub enum ErrorCause {
     MissingAttribute = 402,
     NasIdentificationMismatch = 403,
     InvalidRequest = 404,
+    UnsupportedService = 405,
     UnsupportedExtension = 406,
+    InvalidAttributeValue = 407,
     SessionContextNotFound = 503,
 }
 

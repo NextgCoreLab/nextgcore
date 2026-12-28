@@ -182,7 +182,7 @@ async fn only_a_request_that_fits_ends_a_session_3682() {
     let mut answered = Answered::default();
     let vendor: (u8, &[u8]) = (26, &[0, 0, 0x28, 0xAF, 19, 3, 1]);
     for (n, (code, cause, attributes)) in (0..).zip([
-        (43, 406, vec![id]),
+        (43, 402, vec![id]),
         (40, 402, vec![(1, IDENTITY)]),
         (40, 404, vec![id, id]),
         (40, 401, vec![id, vendor]),

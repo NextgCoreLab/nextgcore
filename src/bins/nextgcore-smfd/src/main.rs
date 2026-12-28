@@ -47,6 +47,7 @@ mod demo_d443a; // nextgsim#471: N6 delays on QOS_MON (demo d443a-edge-budget)
 #[cfg(feature = "demo-d443f-compute-upf")]
 mod demo_d443f; // nextgsim#476: UPF load and selection lines (demo d443f-compute-upf)
 mod dn_aaa;
+mod dn_authorization;
 mod dns_security;
 mod easdf; // #114: EASDF selection + DNS-context lifecycle (TS 23.501 §5.6.7)
 mod emergency_dnns; // #2670: the DNNs of emergency services, for EPS
@@ -1990,7 +1991,7 @@ async fn main() -> Result<()> {
     drop(sdm_renewal::spawn());
     // #1028 review m2: paths still failed at the last shutdown are held again.
     up_path::rearm_restored_holds();
-    resume_interrupted_releases();
+    resume_interrupted();
     revalidation::restored();
     usage_mon::restored();
     charging_session::restored();
@@ -7184,6 +7185,10 @@ async fn establish_sm_context(
             match Box::pin(later.authenticate(&candidate)).await {
                 Ok(eap) => {
                     eap_success = eap;
+                    let mut checked = checked;
+                    if let Some(by) = later.authenticated() {
+                        checked.0 = by.authorization.over(checked.0);
+                    }
                     Ok(checked)
                 }
                 Err(eap_failure) => Err(udm::SmDataError::NotAuthenticated(eap_failure)),
@@ -12343,8 +12348,9 @@ async fn run_network_release(sm_context_ref: &str, command: &[u8]) {
     }
 }
 
-/// Resume, after a restart, the releases it interrupted (#2735).
-fn resume_interrupted_releases() {
+/// Resume, after a restart, what it interrupted: releases (#2735), and changes by a DN-AAA
+/// server (#3682).
+fn resume_interrupted() {
     let interrupted: Vec<(String, Vec<u8>)> = smf_self()
         .read()
         .ok()
@@ -12367,6 +12373,7 @@ fn resume_interrupted_releases() {
     for (reference, command) in interrupted {
         spawn_network_release(reference, command);
     }
+    dn_aaa::resume();
 }
 
 /// Release the context here and tell the AMF.
@@ -15698,6 +15705,15 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         );
         return;
     }
+    let ctx = smf_self();
+    let session = ctx
+        .read()
+        .ok()
+        .and_then(|ctx| ctx.sess_find_by_sm_context_ref(sm_context_ref));
+    if session.is_some_and(|s| s.in_eps()) {
+        log::info!("ref={sm_context_ref}: in EPS; no PDU Session Modification toward the UE");
+        return;
+    }
     // #1385 review M2: not while another 5GSM procedure owns the session. During a
     // release (T3592 armed until RELEASE COMPLETE) a MODIFICATION COMMAND would be
     // sent for a session going away, and arming T3591 would REPLACE T3592: the release
@@ -16740,9 +16756,49 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     follow_sm_data(sm_context_ref, binding).await
 }
 
+/// The locks of [`follow_sm_data`] and [`follow_authorization`]: the PCF of a session is told
+/// one change after the other. It can notify the session meanwhile, so these are not the
+/// [`policy_apply_locks`].
+fn followed_locks() -> &'static SmContextLockMap {
+    static LOCKS: std::sync::OnceLock<SmContextLockMap> = std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The DN-AAA server of the session may have authorized another Session-AMBR (#3682). The rest
+/// is as the PCF was told last. `false` when the PCF or the UPF did not take it.
+pub(crate) async fn follow_authorization(sm_context_ref: &str) -> bool {
+    let _following = SmContextLock::acquire(followed_locks(), sm_context_ref).await;
+    let Some(binding) = lookup_policy_binding(sm_context_ref) else {
+        return true;
+    };
+    let Some(by) = &binding.dn_aaa else {
+        return true;
+    };
+    if binding.release_command.is_some() {
+        return true;
+    }
+    let told = binding.told_pcf.clone().unwrap_or_default();
+    let enforced = (binding.ambr_ul_bps, binding.ambr_dl_bps);
+    let (uplink, downlink) = told.sess_ambr.unwrap_or(enforced);
+    let now = udm::SubscribedSmData {
+        sess_ambr_ul_bps: Some(uplink),
+        sess_ambr_dl_bps: Some(downlink),
+        default_5qi: Some(binding.five_qi),
+        arp_priority_level: Some(binding.arp_priority_level),
+        default_qos: told.default_qos,
+        ..Default::default()
+    };
+    let now = by.authorization.over(Some(now)).unwrap_or_default();
+    let followed = apply_sm_data(sm_context_ref, &binding, &now).await;
+    matches!(followed, Followed::Yes)
+}
+
 /// The subscription of the session `binding` may have changed: read it, and apply it as
 /// described at [`handle_sdm_notification`].
 async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -> SbiResponse {
+    let _following = SmContextLock::acquire(followed_locks(), sm_context_ref).await;
+    // As it is after the wait.
+    let binding = lookup_policy_binding(sm_context_ref).unwrap_or(binding);
     // Scoped to the DNN *and* the S-NSSAI the session was created for: `sm-data` is
     // one entry per S-NSSAI, so a guessed slice would apply another slice's
     // session-AMBR to this session.
@@ -16779,6 +16835,11 @@ async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -
     };
 
     event_exposure::groups_are(sm_context_ref, &subscribed.group_ids);
+    // #3682: what a DN-AAA server has authorized goes before the subscription.
+    let subscribed = match &binding.dn_aaa {
+        Some(by) => by.authorization.over(Some(subscribed)).unwrap_or_default(),
+        None => subscribed,
+    };
     if subscribed
         .static_address
         .differs_from(&binding.ue_address())
@@ -16798,24 +16859,43 @@ async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -
         start_network_release(sm_context_ref, &binding, cause, why);
         return SbiResponse::with_status(204);
     }
+    match apply_sm_data(sm_context_ref, &binding, &subscribed).await {
+        Followed::UpfFailed => SbiResponse::with_status(504),
+        Followed::Yes | Followed::PcfFailed => SbiResponse::with_status(204),
+    }
+}
 
+/// What became of a change of the subscribed values.
+enum Followed {
+    /// It is in force, or there is none.
+    Yes,
+    PcfFailed,
+    UpfFailed,
+}
+
+/// Bring the session `binding` to the QoS of `subscribed`, by its PCF if it has one.
+async fn apply_sm_data(
+    sm_context_ref: &str,
+    binding: &context::PolicyBinding,
+    subscribed: &udm::SubscribedSmData,
+) -> Followed {
     // Rebuild the same decision the establishment path would build now, so one code
     // path decides what a subscription means (`apply_subscribed_baseline` over the
     // config default) rather than two.
-    let mut decision = default_flow::local_decision(&binding.dnn, Some(&subscribed));
+    let mut decision = default_flow::local_decision(&binding.dnn, Some(subscribed));
     let unchanged = || {
         log::info!(
             "[{}] SM data notification for ref={sm_context_ref} changes nothing this \
              session depends on",
             crate::context::log_ue(&binding.supi)
         );
-        SbiResponse::with_status(204)
+        Followed::Yes
     };
 
     // ---- #310: with a PCF, REPORT the change; the PCF decides ----
     let mut answer = None;
     if let Some(association) = binding.sm_policy() {
-        let triggers = changes_for_pcf(&binding, &subscribed);
+        let triggers = changes_for_pcf(binding, subscribed);
         if triggers.is_empty() {
             return unchanged();
         }
@@ -16827,7 +16907,7 @@ async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -
             association.sm_policy_id,
             subscribed.for_pcf(),
         );
-        let reported = policy::sm_policy_update(&association, &triggers, None, Some(&subscribed));
+        let reported = policy::sm_policy_update(&association, &triggers, None, Some(subscribed));
         answer = match reported.await {
             Ok(json) => Some(json),
             Err(e) => {
@@ -16843,7 +16923,7 @@ async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -
                      {e} — the session keeps the QoS the PCF last authorised",
                     crate::context::log_ue(&binding.supi)
                 );
-                return SbiResponse::with_status(204);
+                return Followed::PcfFailed;
             }
         };
         // Only now, so that a report that failed is made again with the next notification.
@@ -16919,7 +16999,7 @@ async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -
     // decision, so there is one apply path rather than two.
     let mut pcc_sdf = PccSdfOutcome::default();
     if let Some(seid) = lookup_upf_seid(sm_context_ref) {
-        let enforced = sdm_sdf_binding.as_ref().unwrap_or(&binding);
+        let enforced = sdm_sdf_binding.as_ref().unwrap_or(binding);
         if let Err(e) = pfcp_update_session_qos(
             smf_n4_seid_for(sm_context_ref),
             seid,
@@ -16930,7 +17010,16 @@ async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -
         .await
         {
             log::error!("Failed to apply subscription-updated QoS: {e}");
-            return SbiResponse::with_status(504);
+            // The PCF is told again with the next change, which is no change else.
+            if let Ok(ctx) = smf_self().read() {
+                if let Ok(mut bindings) = ctx.policy_bindings.write() {
+                    if let Some(b) = bindings.get_mut(sm_context_ref) {
+                        b.told_pcf = binding.told_pcf.clone();
+                    }
+                }
+                ctx.persist();
+            }
+            return Followed::UpfFailed;
         }
         if let Some(ref enf) = sdm_sdf_binding {
             pcc_sdf = apply_pcc_sdf(sm_context_ref, enf, &decision, seid).await;
@@ -16986,9 +17075,9 @@ async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -
     }
 
     // #1385: as the PCF-notify path, through the same function.
-    signal_policy_change(sm_context_ref, &binding);
+    signal_policy_change(sm_context_ref, binding);
 
-    SbiResponse::with_status(204)
+    Followed::Yes
 }
 
 /// Handle SM Policy Termination Notification (from PCF, TS 29.512 §4.2.3.3):
@@ -17189,6 +17278,7 @@ mod tests {
     mod callback_uri;
     mod charged_sessions;
     pub(crate) mod dn_aaa;
+    mod dn_authorization;
     mod easdf_context;
     mod easdf_selection;
     mod emergency_without_supi;
@@ -25256,7 +25346,7 @@ mod tests {
                 start_network_release("cut-off-udm", &binding, cause, "test")
             },
             // The release that the one above recorded.
-            resume_interrupted_releases,
+            resume_interrupted,
             || {
                 let binding = lookup_policy_binding("cut-off-udm").unwrap();
                 assert!(restore_pcscf("cut-off-udm", &binding));

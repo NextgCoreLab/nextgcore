@@ -490,7 +490,16 @@ pub fn build_attach_accept(
         buf.write_u8(EmmCause::CsDomainNotAvailable as u8);
     }
 
+    write_network_feature_support(&mut buf, mme_ue);
     Ok(buf.into_vec())
+}
+
+/// The EPS network feature support IE (TS 24.301 §9.9.3.12A), for a UE that supports the extended
+/// protocol configuration options: so does this MME (§5.5.1.2.4, #3775). It says nothing else.
+fn write_network_feature_support(buf: &mut NasBuffer, mme_ue: &MmeUe) {
+    if mme_ue.ue_network_capability.epco {
+        buf.write_bytes(&[0x64, 2, 0, 0x08]);
+    }
 }
 
 /// Build attach reject message
@@ -694,6 +703,7 @@ pub fn build_tau_accept(
         buf.write_u8((eps_bearer_status >> 8) as u8);
     }
 
+    write_network_feature_support(&mut buf, mme_ue);
     buf.into_vec()
 }
 
@@ -1062,6 +1072,11 @@ mod tests {
         assert_eq!(status, (1 << 5) | (1 << 6));
 
         let msg = build_tau_accept(&ue, 600, &[], status);
+        // #3775: a UE with extended protocol configuration options hears that the MME has them.
+        let mut with_options = ue.clone();
+        with_options.ue_network_capability.epco = true;
+        let told = build_tau_accept(&with_options, 600, &[], status);
+        assert_eq!(told, [&msg[..], &[0x64, 2, 0, 0x08]].concat());
         let iei = msg
             .windows(2)
             .position(|w| w[0] == 0x57)

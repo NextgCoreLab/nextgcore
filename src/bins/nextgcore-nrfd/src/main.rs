@@ -7835,6 +7835,29 @@ mod tests {
         assert_eq!(granted, vec!["nudm-sdm".to_string()]);
     }
 
+    /// #3787: an HSS gets the token for Nudm_UECM of a UDM, with the profiles that both
+    /// register with, and none for a service that TS 29.503 does not give to an HSS.
+    #[test]
+    fn an_hss_gets_a_token_for_the_uecm_service_of_a_udm_3787() {
+        let id = "11111111-1111-1111-1111-111111111111";
+        let hss = nextgcore_hssd::udm_client::nf_profile(id, "hss.example.org");
+        let hss = NfProfile::from_json(&hss).expect("the profile of the HSS");
+        let udm = nextgcore_udmd::sbi_path::build_udm_nf_profile(
+            "22222222-2222-2222-2222-222222222222",
+            "192.0.2.1",
+            7777,
+            nextgcore_sbi::types::UriScheme::Https,
+            &Default::default(),
+        );
+        let udm = [NfProfile::from_json(&udm).expect("the profile of the UDM")];
+        let asks = |scope: &str| {
+            authorize_access_token(&hss, "HSS", "UDM", &[scope.into()], &udm, &[], &[])
+        };
+        assert_eq!(asks("nudm-uecm"), Ok(vec!["nudm-uecm".to_string()]));
+        let refused = asks("nudm-ueau").expect_err("a service for the AUSF only");
+        assert_eq!(refused.0, "unauthorized_client");
+    }
+
     /// #1811: a UDR as udrd registers it -- nudr-dr open to UDM, PCF and NEF,
     /// with `allowedOperationsPerNfType` granting the TS 29.505
     /// AuthenticationSubscription scopes to the UDM alone.

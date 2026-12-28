@@ -294,14 +294,7 @@ fn take_over(
     sess.pti = pti;
     sess.ue_request_type = asked.request_type;
     sess.ue_request_pdn_type = asked.pdn_type;
-    if let Some(pco) = asked.pco {
-        sess.ue_pco.length = pco.len() as u16;
-        sess.ue_pco.buffer = pco;
-    }
-    if let Some(epco) = asked.epco {
-        sess.ue_epco.length = epco.len() as u16;
-        sess.ue_epco.buffer = epco;
-    }
+    sess.ue_options = crate::nas_dispatch::ue_options(asked.pco.as_deref(), asked.epco.as_deref());
     Some(sess.clone())
 }
 
@@ -335,6 +328,7 @@ pub fn answered(
     };
     crate::s11_handler::store_created_session(ctx, ue.id, data);
     crate::s11_handler::store_paa(ctx, sess_id, data);
+    crate::s11_handler::store_options(ctx, ue.id, sess_id, data);
     let handover = bearer_activation::s1_handover_in_progress(ctx, &ue);
     let now = Instant::now();
     // Without a handover `activate` goes on at once; the time keeps `sweep` from doing it too.

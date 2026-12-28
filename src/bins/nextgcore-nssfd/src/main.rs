@@ -4631,6 +4631,50 @@ mod tests {
         let _ = with_nssf_context(|c| c.remove_nssai_availability(nf_id));
     }
 
+    /// #3716: an AMF without areas deletes its document, for one with an empty list is refused.
+    /// The areas of the others stay. Without any document no area is without slices.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn an_amf_without_areas_deletes_its_document_3716() {
+        let _guard = context::nssf_test_guard(512);
+        with_nssf_context(|c| c.set_plmn_supported_snssais(None));
+        let put = |nf_id: &'static str, tacs: &[&str]| {
+            let entry = |tac: &&str| {
+                json!({
+                    "tai": {"plmnId": {"mcc": "999", "mnc": "70"}, "tac": tac},
+                    "supportedSnssaiList": [{"sst": 1}]
+                })
+            };
+            let entries: Vec<_> = tacs.iter().map(entry).collect();
+            let body = json!({ "supportedNssaiAvailabilityData": entries });
+            let request = authenticated_availability_request("PUT", nf_id, Some(&body));
+            async move {
+                handle_nssai_availability_update(nf_id, &request)
+                    .await
+                    .status
+            }
+        };
+        let slices_in = |tac: &str| {
+            let tai = json!({"plmnId": {"mcc": "999", "mnc": "70"}, "tac": tac});
+            let tai = context::tai_from_json(&tai).expect("a TAI");
+            with_nssf_context(|c| c.get_supported_snssai_for_tai(&tai).len()).expect("a context")
+        };
+        let (one, other) = ("amf-3716-one", "amf-3716-other");
+        assert_eq!(put(one, &["003716"]).await, 200);
+        assert_eq!(put(other, &["003717"]).await, 200);
+        assert_eq!(put(one, &[]).await, 400);
+        assert_eq!((slices_in("003716"), slices_in("003717")), (1, 1), "kept");
+        for (nf_id, has_data) in [(one, true), (other, false)] {
+            let request = authenticated_availability_request("DELETE", nf_id, None);
+            let answer = handle_nssai_availability_delete(nf_id, &request).await;
+            assert_eq!(answer.status, 204);
+            assert_eq!(slices_in("003716"), 0);
+            assert_eq!(slices_in("003717"), usize::from(has_data));
+            let limits = with_nssf_context(|c| c.has_availability_data());
+            assert_eq!(limits, Some(has_data));
+        }
+    }
+
     /// (d) PATCH producing an unsupported S-NSSAI -> 403; original doc
     /// unchanged.
     #[tokio::test]

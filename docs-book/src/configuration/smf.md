@@ -71,9 +71,9 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 | `smf.sbi.server[0].port` | u16 | `7777` | SBI server port. The callback base URI and the NRF NFProfile use the advertised host: `NEXTGCORE_SBI_ADVERTISE`, else `smf.sbi.server[0].advertise`, else the address when it is not a wildcard (#1322). With a wildcard and nothing to advertise (and no `SMF_SBI_ADVERTISE_URI`), smfd refuses to start; it used to swap in `127.0.0.1`, and passed `::` through. |
 | `smf.sbi.client.nrf[0].uri` | string | none | NRF base URI; seeded into the SBI context for NF registration. Without it the SMF operates NRF-less. |
 | `smf.gtpc.server[0].address` / `.port` | string / u16 | unset / `2123` | S5/S8 GTPv2-C bind address for the PGW-C role (#52). Unset leaves the PGW-C role unbound; a second entry is named in a warning and ignored. The EPC compose runs a dedicated smfd as PGW-C with `docker/rust/configs/epc/pgwc.yaml`. |
-| `smf.dns` | list of strings | none | DNS servers signalled to the UE in the Establishment Accept's ePCO. A UE is told the servers of the IP versions its session has: IPv4 ones in container 000DH, IPv6 ones in 0003H and in the Router Advertisement (its first three). With an EASDF DNS context the address of the EASDF comes first (#3059). |
+| `smf.dns` | list of strings | none | DNS servers signalled to the UE in the Establishment Accept's ePCO. A UE is told the servers of the IP versions its session has: IPv4 ones in container 000DH, IPv6 ones in 0003H and in the Router Advertisement (its first three). With an EASDF DNS context the address of the EASDF comes first (#3059). A UE in EPS gets those that it asked for in its PCO or extended PCO (#3775). |
 | `smf.gtpu.server[0].address` | IPv4 address | none | Where the UPFs send what is for the SMF itself, UDP port 2152. Read only when [IPv6](#pdu-session-types-smfpdu_session_types) is on. |
-| `smf.mtu` | u16 | none | IPv4 link MTU signalled in the same ePCO. A session with IPv6 is told it in the Router Advertisement too, from 1280 on. An [Ethernet session](#ethernet-sessions-smfethernet) is told 22 octets less, as the MTU of the payload of its frames. |
+| `smf.mtu` | u16 | none | IPv4 link MTU signalled in the same ePCO. A session with IPv6 is told it in the Router Advertisement too, from 1280 on. An [Ethernet session](#ethernet-sessions-smfethernet) is told 22 octets less, as the MTU of the payload of its frames. A UE in EPS gets it when it asks in its PCO or extended PCO (#3775). |
 | `smf.policy.pcc_sdf_enforcement` | bool | `true` | Enforce PCF PCC rules as SDF PDRs, downlink and uplink, and per-rule QERs at the UPF (#2315, #2665). A rule whose 5QI, ARP or other binding parameter is not that of the default QoS flow gets a QoS flow, which the UPF, the NG-RAN and the UE are told of; rules with the same parameters share it. A UE can ask for a QoS rule, change it and delete it; the PCF decides (#2740). On by default since #2507; `false` accepts the rules and enforces none. Only standardised 5QIs are supported: a rule with another one is not enforced (WARN, and reported to the PCF). Logged at startup (`smf.policy.pcc_sdf_enforcement=<bool>`). Failure counter: `smf_pcc_sdf_rule_failures_total{op,reason}`. A rule whose `flowStatus` closes a gate is always installed, and the UPF drops its packets in that direction (#2877). If its other direction can be bound to no QoS flow, the rule is reported `INACTIVE` (`NO_QOS_FLOW_BOUND`). With this on, smfd also reports the rules a PCF asks about with `SUCC_RES_ALLO` as `ACTIVE` once the UPF has them (#3155). |
 | `smf.policy.transport_marking` | list | empty | DSCP of the GTP-U packets of a QoS flow, sent to the UPF as Transport Level Marking (TS 29.244 §5.4.13, #2757). Each entry has `five_qi`, `dscp` (0 to 63) and, optionally, `arp_priority_level_max` (1 to 15: only flows with this ARP priority level or a lower number). The first entry that fits is used, then the standard one: 46 for 5QI 1, 65, 82, 83, 85 to 88; 34 for 2, 84, 89, 90; 26 for 3, 66; 24 for 4; 18 for 6; 10 for 7; 0 for 5, 8, 9. For any other 5QI none is sent and upfd uses its `--default-dscp`. An invalid entry stops the start. |
 | `smf.policy.revalidation_lead_seconds` | integer | `10` | How long before its `revalidationTime` the PCF is asked for the policy again, when it provisioned the trigger `RE_TIMEOUT` (TS 29.512 §4.2.4.3, #2727). A time that is nearer than twice this is asked for halfway. Each session asks up to the same time again earlier, at random, and at most 32 requests are open at a time, so that many sessions with one time do not ask at once. Align it with the PCF: from then on it should answer with the policy for after that time. The time is in the state file; one that passed while smfd was down is asked for at the start. |
@@ -553,7 +553,7 @@ The keys `at_once`, `per_second`, `per_second_at_most` and `starts_within_secs` 
 
 ## P-CSCF restoration (#1398)
 
-The SMF offers `suppFeat` `"110"` on the SM policy create: usage monitoring control (UMC) and PCSCF-Restoration-Enhancement, TS 29.512 Table 5.8-1 features 5 and 9. With `smf.qos_monitoring.pcc` it also offers QosMonitoring and PacketDelayFailureReport. When the PCF's UpdateNotify carries `smPolicyDecision.pcscfRestIndication: true` (TS 29.512 §4.2.3.18), the SMF answers 204 and then releases the PDU session for reactivation. The release is the same one a UPF restart triggers:
+The SMF offers `suppFeat` `"4000110"` on the SM policy create: usage monitoring control (UMC), PCSCF-Restoration-Enhancement and DN-Authorization (#3682), TS 29.512 Table 5.8-1 features 5, 9 and 27. With `smf.qos_monitoring.pcc` it also offers QosMonitoring and PacketDelayFailureReport. When the PCF's UpdateNotify carries `smPolicyDecision.pcscfRestIndication: true` (TS 29.512 §4.2.3.18), the SMF answers 204 and then releases the PDU session for reactivation. The release is the same one a UPF restart triggers:
 - the SM policy association is terminated;
 - the N4 session is deleted;
 - the PDU SESSION RELEASE COMMAND with 5GSM cause #39 "reactivation requested" goes out with the N2 Release Command, under T3592.
@@ -836,7 +836,7 @@ A data network can want to authenticate the UE itself, with a DN-AAA server, bef
 | `servers` | The DN-AAA servers, each with `address` (an IP address), `port` (1812) and `secret_file`. The next one is asked when one does not answer. |
 | `timeout_ms` | How long the first wait for an answer is, 100 to 10000 (2000). Each next wait is twice as long, up to 16 s. |
 | `attempts` | How often one server gets a request, 1 to 5 (3). |
-| `dynamic_authorization` | `true`: the servers of the entry may end a session, see [below](#a-dn-aaa-server-ends-a-session-3682) (`false`). |
+| `dynamic_authorization` | `true`: the servers of the entry may end or change a session, see [below](#a-dn-aaa-server-ends-or-changes-a-session-3682) (`false`). |
 
 ```yaml
 smf:
@@ -866,16 +866,30 @@ smf:
   | PDN connection (EPS) | refused, "User authentication failed" | **let through**, with a warning in the log for the DNN, at most one in ten minutes |
 
   So give each data network that needs the authentication an entry, also with `when: subscribed`. Without `SMF_UDM=1` no subscription is read, and only `always` has an effect.
-- **What the server gets**: User-Name, NAS-Identifier (`nextgcore-smfd`), Called-Station-Id, Calling-Station-Id, Acct-Session-Id, EAP-Message, Message-Authenticator, and the State that it sent.
-- **Not supported**: the 3GPP attributes of TS 29.561, authorization data from the server (addresses, Session-AMBR, routes), a new authentication while the session is up, accounting, RADIUS over TLS, and Diameter (#3682).
+- **What the server gets**: User-Name, NAS-Identifier (`nextgcore-smfd`), Called-Station-Id, Calling-Station-Id, Acct-Session-Id, EAP-Message, Message-Authenticator, the State that it sent, and in the first request 3GPP-Supported-Features.
+- **Not supported**: the other 3GPP attributes of TS 29.561, authorization data for an Ethernet session (MAC addresses, VLAN tags), L2TP, a new authentication while the session is up, accounting, RADIUS over TLS, and Diameter (#3682).
 - The setting holds for sessions established after the start of the SMF. A restart ends an authentication that runs; the UE asks again.
 - An unknown key or value, a missing one, a secret file that cannot be read or is empty, and two entries for the same DNN and slice stop the start with an error that names the entry.
 
 `smf_secondary_authentication_total{result}` counts how they end (see [Observability](../observability.md)).
 
-### A DN-AAA server ends a session (#3682)
+### What the server authorizes (#3682)
 
-With `dynamic_authorization: true` the servers of an entry can end a session that they have authenticated, with a RADIUS Disconnect-Request (TS 29.561 §11.2.3, RFC 5176). The SMF then listens on UDP port 3799 of all its IPv4 addresses, or on the address and port in `smf.dynamic_authorization_listen`. Without such an entry the port is closed, and `smf.dynamic_authorization_listen` alone stops the start.
+The Access-Accept can have authorization data for the session (TS 23.501 §5.6.6, TS 29.561 §11.3). They go before those of the subscription, also when the subscription changes later:
+
+| Attribute | Effect |
+|---|---|
+| 3GPP-Session-AMBR-v2 (26/10415/116), 3GPP-Session-AMBR (114) | The Session-AMBR: for the PCF as `subsSessAmbr`, and the PCF decides; without a PCF it is that of the session. The first one is used when both are there. A direction that it does not have comes from the subscription. |
+| Framed-IP-Address (8), Framed-IPv6-Prefix (97, a /64) | The address of the UE, as a static one of the subscription. `255.255.255.254` and `255.255.255.255` are none: the SMF chooses. |
+| Framed-Route (22), Framed-IPv6-Route (99) | The networks behind the UE, as framed routes of the subscription. The gateway and the metrics in it are not used. |
+| 3GPP-Authorization-Reference (112) | For the PCF as `authProfIndex`. Without a PCF it has no effect, nor with the PCF of this repository, which has no such profiles. |
+| User-Name (1) | The name that the server uses for the session from then on. |
+
+An AMBR, an address or a reference that cannot be used, or an address that another session has, refuses the session with the 5GSM cause #29, or #26 for the address in use. A route that cannot be used is left out, with a warning. Other attributes have no effect. The first Access-Request has 3GPP-Supported-Features (117) with `eSessionAMBR`.
+
+### A DN-AAA server ends or changes a session (#3682)
+
+With `dynamic_authorization: true` the servers of an entry can end a session that they have authenticated, with a RADIUS Disconnect-Request, and change its Session-AMBR, with a CoA-Request (TS 29.561 §11.2.3, §11.2.4, RFC 5176). The SMF then listens on UDP port 3799 of all its IPv4 addresses, or on the address and port in `smf.dynamic_authorization_listen`. Without such an entry the port is closed, and `smf.dynamic_authorization_listen` alone stops the start.
 
 ```yaml
 smf:
@@ -889,15 +903,15 @@ smf:
           secret_file: /etc/nextg/dn-aaa/secret
 ```
 
-- **What happens.** The server gets a Disconnect-ACK, and the SMF releases the PDU session with the 5GSM cause #29. One that has moved to EPS ends with a Delete Bearer Request. A UE whose accept is still on its way gets the accept first.
-- **The session** is named by the Acct-Session-Id (44) of the Access-Request: the address of the SMF (the one of its CP F-SEID) and the Charging ID, in hexadecimal. It is required. The request ends the whole PDU session, never a single QoS flow.
+- **A Disconnect-Request.** The server gets a Disconnect-ACK, and the SMF releases the PDU session with the 5GSM cause #29. One that has moved to EPS ends with a Delete Bearer Request. A UE whose accept is still on its way gets the accept first.
+- **A CoA-Request** has a 3GPP-Session-AMBR-v2 or a 3GPP-Session-AMBR. The server gets the CoA-ACK when the SMF has it. The SMF then tells the PCF (`SE_AMBR_CH`), and gives the UPF, the NG-RAN and the UE what the PCF decides. If the PCF or the UPF does not take it, the SMF tries it again after 5 s, 15 s, 1 min and 4 min; then the log has an error, and the session keeps what it has. No other authorization can be changed. For a session that has moved to EPS the PCF and the UPF get the change, but the MME and the UE do not (#3799). A session whose UE has no accept yet, or that ends, is "Session Context Not Found" (503).
+- **The session** is named by the Acct-Session-Id (44) of the Access-Request: the address of the SMF (the one of its CP F-SEID) and the Charging ID, in hexadecimal. It is required. A Disconnect-Request ends the whole PDU session, never a single QoS flow.
 - **Who may.** The request has to come from the address of a server of the entry, with the secret of that server. A server reaches only the sessions that it has authenticated itself; any other one is "Session Context Not Found" (503) for it, also when another server of the same entry has authenticated it.
 - **Required in each request**: Message-Authenticator (80) and Event-Timestamp (55). The time may be 300 s from the clock of the SMF at most, so both need the right time.
 - **Dropped without an answer**: an unknown address, a wrong secret or no Message-Authenticator, and a wrong or missing time. Only `smf_dn_aaa_requests_total{result}` and the log tell them apart.
-- **Checked when they are there**: User-Name, Called-Station-Id, Calling-Station-Id, Framed-IP-Address and Framed-IPv6-Prefix have to be those of the session (else 503), NAS-Identifier and NAS-IP-Address those of the SMF (else 403).
-- **Class, Acct-Terminate-Cause and Proxy-State** are allowed. Any other attribute, one of 3GPP such as the 3GPP-Teardown-Indicator too, gets a Disconnect-NAK with "Unsupported Attribute" (401).
-- **A CoA-Request** gets a CoA-NAK with "Unsupported Extension" (406).
-- **After a restart** of an SMF with a state file, the server can end the restored sessions as before. The state file has the identity of the UE for that. Sessions of an earlier release cannot be ended in this way. If the SMF stops between the Access-Accept and the accept for the UE, a release that the server has asked for in that moment is lost, although it got the ACK.
+- **Checked when they are there**: User-Name (the one of the Access-Accept, if it had one), Called-Station-Id, Calling-Station-Id, Framed-IP-Address and Framed-IPv6-Prefix have to be those of the session (else 503), NAS-Identifier and NAS-IP-Address those of the SMF (else 403).
+- **Class, Acct-Terminate-Cause and Proxy-State** are allowed. Any other attribute, one of 3GPP such as the 3GPP-Teardown-Indicator too, gets a NAK with "Unsupported Attribute" (401). A CoA-Request without a Session-AMBR gets 402, one with a value that cannot be used 407, and one with a Service-Type, such as "Authorize Only", 405.
+- **After a restart** of an SMF with a state file, the server can end the restored sessions as before. The state file has the identity of the UE and what the server has authorized for that. Sessions of an earlier release cannot be ended in this way. If the SMF stops between the Access-Accept and the accept for the UE, a release that the server has asked for in that moment is lost, although it got the ACK.
 - Open the port to the DN-AAA servers only, for example with a NetworkPolicy. The shipped manifests do not publish it.
 
 ## Parsed-but-inert YAML sections

@@ -38,6 +38,10 @@ amf:
   # Ask the NSSF about the slices of each UE, not only for a slice that is not served here.
   # The slice groups (NSAG, TS 23.501 5.15.14) need it to reach most UEs.
   # ask_nssf: always
+  # Tell the NSSF which slices are served in which tracking area (TS 29.531 5.3.2.2), with the
+  # slice groups of the gNBs. Set it at all AMFs of a network together, or at none: UEs in the
+  # areas of an AMF that is left out are refused their slices.
+  # report_slices: true
   # The NSAC service area of this AMF, when the network has several (TS 29.536 4.1A). Then set
   # it at every AMF.
   # nsac_service_area: north

@@ -17,6 +17,7 @@ const QUERIES: &[(&str, &str, &str)] = &[
     ("amfd/sbi_path.rs", "peer_amf_from_nrf", "the AMF of a GUAMI, which has the UE context"),
     ("ausfd/app.rs", "discover_nf_from_nrf", NOT_WITH_THE_SETTING),
     ("dccfd/coordination.rs", "discover_producer", "the choice needs the profiles: one NF, or one of a set"),
+    ("hssd/udm_client.rs", "udm_for", NOT_WITH_THE_SETTING),
     ("lmfd/namf_client.rs", "discover_amf", "the serving AMF, which has the subscriptions of the LMF"),
     ("lmfd/nnef_client.rs", "discovered_nef", NOT_WITH_THE_SETTING),
     ("mbsmfd/namf_client.rs", "discover", "known before a ContextCreate: one per TMGI at a time"),

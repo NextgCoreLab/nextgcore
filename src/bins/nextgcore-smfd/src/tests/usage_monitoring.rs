@@ -34,7 +34,7 @@ impl Pcf {
         let body: Value = serde_json::from_str(body).unwrap_or_default();
         let uri = req.header.uri.as_str();
         if uri.ends_with("/sm-policies") {
-            assert_eq!(body["suppFeat"], "110", "UMC is offered");
+            assert_eq!(body["suppFeat"], "4000110", "UMC is offered");
             return SbiResponse::with_status(201)
                 .with_header("Location", "/npcf-smpolicycontrol/v1/sm-policies/pol-3157")
                 .with_body(self.created.to_string(), "application/json");

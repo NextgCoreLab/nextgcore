@@ -213,6 +213,8 @@ pub fn handle_pdn_connectivity_request(
             0xd0..=0xdf => {
                 result.esm_info_transfer_flag = (iei & 0x01) != 0;
             }
+            // Another IE of one octet, as the device properties (TS 24.007 §11.2.4)
+            0x80..=0xff => {}
             // Access point name
             0x28 => {
                 if offset >= data.len() {
