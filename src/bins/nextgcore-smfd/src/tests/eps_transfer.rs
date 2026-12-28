@@ -260,7 +260,14 @@ async fn a_dedicated_bearer_has_its_context_2736() {
     if let Ok(ctx) = smf_self().read() {
         let sess = ctx.sess_find_by_sm_context_ref(&reference).unwrap();
         // 6 is the default one, 8 has no TFT and 9 no QCI: both would be refused by the MME.
-        for (ebi, qci, with_tft) in [(6, 9, false), (7, 1, true), (8, 1, false), (9, 82, true)] {
+        let bearers = [
+            (6, 9, false),
+            (7, 1, true),
+            (8, 1, false),
+            (9, 86, true),
+            (10, 82, true),
+        ];
+        for (ebi, qci, with_tft) in bearers {
             let bearer = ctx.bearer_add(sess.id).unwrap();
             ctx.bearer_modify(bearer.id, |b| {
                 b.ebi = ebi;
@@ -286,7 +293,9 @@ async fn a_dedicated_bearer_has_its_context_2736() {
     let resp = retrieve_sm_context(&reference, &Asked::default(), PGW_C);
     let bearers = decoded(&container(&resp)).bearer_contexts().unwrap();
     let ebis: Vec<u8> = bearers.iter().map(|b| b.ebi().unwrap()).collect();
-    assert_eq!(ebis, [6, 7]);
+    assert_eq!(ebis, [6, 7, 10]);
+    let delay_critical = bearers[2].bearer_qos().unwrap().unwrap();
+    assert_eq!((delay_critical.qci, delay_critical.gbr_dl), (82, 96));
     let tft = bearers[1].get_ie(Gtp2IeType::BearerTft as u8, 0).unwrap();
     // "Create new TFT" with one filter: its identifier, precedence and 14 octets of contents.
     assert_eq!((tft.value[0], tft.value[2], tft.value[3]), (0x21, 10, 14));
@@ -297,7 +306,7 @@ async fn a_dedicated_bearer_has_its_context_2736() {
     assert_eq!((qos.mbr_ul, qos.mbr_dl), (128, 256));
     assert_eq!((qos.gbr_ul, qos.gbr_dl), (64, 96));
 
-    let without = asked(json!({ "notToTransferEbiList": [7] }));
+    let without = asked(json!({ "notToTransferEbiList": [7, 10] }));
     let resp = retrieve_sm_context(&reference, &without, PGW_C);
     let bearers = decoded(&container(&resp)).bearer_contexts().unwrap();
     assert_eq!(bearers.len(), 1);
