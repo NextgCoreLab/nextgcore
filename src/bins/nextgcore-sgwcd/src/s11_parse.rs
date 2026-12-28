@@ -73,6 +73,9 @@ pub struct MovedConnection {
     pub pgw_c: Gtp2FTeidIe,
     /// The bearers besides the default one.
     pub dedicated: Vec<ParsedBearerToCreate>,
+    /// Without the Operation Indication: the UE comes with a handover, which is prepared only
+    /// (#3706, TS 29.274 §8.12). The PGW is told when the UE is here.
+    pub handover_prepared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -83,7 +86,7 @@ pub struct ParsedCreateSessionRequest {
     pub apn: String,
     /// The default bearer.
     pub bearer: ParsedBearerToCreate,
-    /// With the Operation Indication: the SGW asks the PGW to modify, not to create.
+    /// The PGW has the connection: the SGW asks it to modify, not to create.
     pub moved: Option<MovedConnection>,
     pub pdn_type: Option<u8>,
     pub paa: Option<Gtp2PaaIe>,
@@ -158,8 +161,11 @@ pub fn parse_create_session_request(
         .get_ie(Gtp2IeType::Indication as u8, 0)
         .and_then(|ie| Gtp2IndicationIe::decode(&ie.value).ok());
     let mut moved = None;
-    if indication.as_ref().is_some_and(|i| i.oi) {
-        let (default, connection) = moved_connection(msg)?;
+    // Table 7.2.1-1: for a new connection the TEID of the PGW is 0.
+    let has_pgw = pgw_control_fteid(msg).is_some_and(|f| f.teid != 0);
+    let at_once = indication.as_ref().is_some_and(|i| i.oi);
+    if at_once || has_pgw {
+        let (default, connection) = moved_connection(msg, !at_once)?;
         bearer = default;
         moved = Some(connection);
     }
@@ -195,15 +201,22 @@ fn bearer_to_create(ie: &Gtp2Ie) -> Result<ParsedBearerToCreate, IeError> {
     Ok(ParsedBearerToCreate { ebi, qos, pgw_u })
 }
 
+/// The PGW S5/S8 Address for Control Plane.
+fn pgw_control_fteid(msg: &Gtp2Message) -> Option<Gtp2FTeidIe> {
+    let ie = msg.get_ie(Gtp2IeType::FTeid as u8, 1)?;
+    Gtp2FTeidIe::decode(&ie.value).ok()
+}
+
 /// The default bearer of a connection that exists, and the rest of it. Nothing is guessed: the
 /// PGW is known only from its F-TEIDs, and the default bearer from the Linked EPS Bearer ID.
 /// Without the latter the connection has one bearer.
-fn moved_connection(msg: &Gtp2Message) -> Result<(ParsedBearerToCreate, MovedConnection), IeError> {
+fn moved_connection(
+    msg: &Gtp2Message,
+    handover_prepared: bool,
+) -> Result<(ParsedBearerToCreate, MovedConnection), IeError> {
     let names_a_tunnel =
         |f: &Gtp2FTeidIe| f.teid != 0 && (f.ipv4_addr.is_some() || f.ipv6_addr.is_some());
-    let pgw_c = msg
-        .get_ie(Gtp2IeType::FTeid as u8, 1)
-        .and_then(|ie| Gtp2FTeidIe::decode(&ie.value).ok())
+    let pgw_c = pgw_control_fteid(msg)
         .filter(names_a_tunnel)
         .ok_or_else(|| IeError::missing_conditional(Gtp2IeType::FTeid))?;
     let mut bearers = Vec::new();
@@ -236,6 +249,7 @@ fn moved_connection(msg: &Gtp2Message) -> Result<(ParsedBearerToCreate, MovedCon
     let connection = MovedConnection {
         pgw_c,
         dedicated: bearers,
+        handover_prepared,
     };
     Ok((default, connection))
 }
@@ -254,6 +268,8 @@ pub struct ParsedModifyBearerRequest {
     /// removes by a separate procedure (Table 7.2.7-1 NOTE 3). Not modified.
     pub to_remove: Vec<u8>,
     pub indication: Option<Gtp2IndicationIe>,
+    /// User Location Information, for the PGW of a UE that came with a handover (#3706).
+    pub uli: Option<Vec<u8>>,
 }
 
 pub fn parse_modify_bearer_request(
@@ -292,6 +308,7 @@ pub fn parse_modify_bearer_request(
         bearers,
         to_remove,
         indication,
+        uli: (msg.get_ie(Gtp2IeType::Uli as u8, 0)).map(|ie| ie.value.to_vec()),
     })
 }
 

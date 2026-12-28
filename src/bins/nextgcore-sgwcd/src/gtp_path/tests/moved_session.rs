@@ -12,11 +12,11 @@ use super::*;
 use crate::pfcp_path::ProcessStateGuard;
 use crate::sxa_handler::pfcp_cause;
 
-const PGW_C_TEID: u32 = 0x0BEE_0001;
-const ESTABLISHMENT: u8 = 50;
-const DELETION: u8 = 54;
+pub(super) const PGW_C_TEID: u32 = 0x0BEE_0001;
+pub(super) const ESTABLISHMENT: u8 = 50;
+pub(super) const DELETION: u8 = 54;
 /// Of the PDN connection: the default bearer, and a dedicated one.
-const EBIS: [u8; 2] = [6, 7];
+pub(super) const EBIS: [u8; 2] = [6, 7];
 
 /// The answer of the stand-in PGW: `cause`, and `refused` as a bearer it did not modify.
 pub(super) fn modify_response(request: &Gtp2Message, cause: u8, refused: u8) -> Gtp2Message {
@@ -39,12 +39,12 @@ pub(super) fn modify_response(request: &Gtp2Message, cause: u8, refused: u8) -> 
     msg
 }
 
-fn f_teid(msg: &Gtp2Message, instance: u8) -> Option<Gtp2FTeidIe> {
+pub(super) fn f_teid(msg: &Gtp2Message, instance: u8) -> Option<Gtp2FTeidIe> {
     let ie = msg.get_ie(Gtp2IeType::FTeid as u8, instance)?;
     Gtp2FTeidIe::decode(&ie.value).ok()
 }
 
-fn bearers(msg: &Gtp2Message) -> Vec<(u8, Gtp2BearerContextIe)> {
+pub(super) fn bearers(msg: &Gtp2Message) -> Vec<(u8, Gtp2BearerContextIe)> {
     msg.get_ies(Gtp2IeType::BearerContext as u8)
         .into_iter()
         .map(|ie| Gtp2BearerContextIe::decode(&ie.value).unwrap())
@@ -58,7 +58,7 @@ fn pgw_u_teid(ebi: u8) -> u32 {
 
 /// The MME's request for a UE that comes with a TAU. The dedicated bearer stands first, so only
 /// the Linked EPS Bearer ID tells which one is the default.
-fn moves_here(seq: u32, imsi: &[u8], pgw_c_teid: u32) -> Gtp2Message {
+pub(super) fn moves_here(seq: u32, imsi: &[u8], pgw_c_teid: u32) -> Gtp2Message {
     let mut msg = csr(seq, imsi);
     msg.ies.retain(|ie| {
         ie.ie_type != Gtp2IeType::BearerContext as u8 && ie.ie_type != Gtp2IeType::Paa as u8
@@ -82,16 +82,16 @@ fn moves_here(seq: u32, imsi: &[u8], pgw_c_teid: u32) -> Gtp2Message {
     msg
 }
 
-struct Setup {
+pub(super) struct Setup {
     ambient: ProcessStateGuard,
-    sgwu: StandInSgwu,
-    pgw: StandInPgw,
-    server: GtpcServer,
-    mme: UdpSocket,
+    pub(super) sgwu: StandInSgwu,
+    pub(super) pgw: StandInPgw,
+    pub(super) server: GtpcServer,
+    pub(super) mme: UdpSocket,
 }
 
 impl Setup {
-    async fn new(sgwu_cause: u8) -> Self {
+    pub(super) async fn new(sgwu_cause: u8) -> Self {
         let ambient = crate::pfcp_path::process_state_test_guard().await;
         let sgwu = stand_in_sgwu(&ambient, sgwu_cause, Duration::ZERO).await;
         let pgw = with_stand_in_pgw().await;
@@ -106,12 +106,12 @@ impl Setup {
         }
     }
 
-    fn send(&self, msg: &Gtp2Message) {
+    pub(super) fn send(&self, msg: &Gtp2Message) {
         let to = self.server.local_addr();
         self.mme.send_to(&msg.encode(), to).unwrap();
     }
 
-    async fn ask(&self, msg: &Gtp2Message) -> Gtp2Message {
+    pub(super) async fn ask(&self, msg: &Gtp2Message) -> Gtp2Message {
         self.send(msg);
         let answer = recv_s11(&self.mme).await.expect("the MME is answered");
         let kind = Gtp2MessageType::CreateSessionResponse as u8;
@@ -121,7 +121,7 @@ impl Setup {
         answer
     }
 
-    fn pgw_got(&self, kind: Gtp2MessageType) -> Vec<Gtp2Message> {
+    pub(super) fn pgw_got(&self, kind: Gtp2MessageType) -> Vec<Gtp2Message> {
         pgw_got(&self.pgw, kind)
     }
 
@@ -132,14 +132,14 @@ impl Setup {
         assert!(sgwc_self().ue_find_by_imsi(imsi).is_none());
     }
 
-    fn close(self) {
+    pub(super) fn close(self) {
         sgwc_self().set_pgw_s5c_peer(None);
         self.server.close();
         drop(self.ambient);
     }
 }
 
-fn imsi(last: u8) -> [u8; 7] {
+pub(super) fn imsi(last: u8) -> [u8; 7] {
     [0x31, 0x31, 0x31, 0x31, 0x37, 0x03, last]
 }
 
@@ -243,7 +243,7 @@ async fn a_move_that_fails_ends_the_connection_at_the_pgw_3703() {
     setup.close();
 }
 
-async fn until(done: impl Fn() -> bool) {
+pub(super) async fn until(done: impl Fn() -> bool) {
     for _ in 0..300 {
         if done() {
             return;

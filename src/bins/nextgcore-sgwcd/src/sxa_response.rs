@@ -93,7 +93,10 @@ pub fn dispatch(
                     } else {
                         Some(gtp_cause::SYSTEM_FAILURE)
                     };
-                    modify_bearer_session_done(join, sess_id, outcome);
+                    // #3706: the PGW of a UE that came with a handover is told first.
+                    if outcome.is_some() || !crate::moved_session::ue_arrived(join, sess_id) {
+                        modify_bearer_session_done(join, sess_id, outcome);
+                    }
                 }
                 // #607: a refusal is "System failure", as for the other installs.
                 S11Continuation::CreateBearer { join } => crate::dedicated_bearer::installed(
@@ -645,9 +648,11 @@ fn establishment_response(sess_id: u64, continuation: S11Continuation, body: &[u
         return;
     }
 
-    // #3703: a session that moved here is not finished before its PGW knows of this SGW.
-    if let Some(sess) = ctx.sess_find_by_id(sess_id).filter(|s| s.moved_here) {
-        crate::moved_session::tell_pgw(&sess, (peer, seq, teid));
+    // #3703: a session that moved here is not finished before its PGW knows of this SGW. #3706:
+    // one whose handover is prepared is.
+    let moved = |s: &crate::context::SgwcSess| s.moved_here && s.handover_prepared.is_none();
+    if let Some(sess) = ctx.sess_find_by_id(sess_id).filter(moved) {
+        crate::moved_session::tell_pgw(&sess, continuation);
         return;
     }
     log::debug!("SGW-U session {up_f_seid:#x} accepted for session {sess_id}");

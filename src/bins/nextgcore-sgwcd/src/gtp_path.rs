@@ -224,6 +224,7 @@ impl GtpcServer {
                         // #1285 review: held Create Bearer Requests nothing else
                         // settles (session gone, establishment never answered).
                         crate::dedicated_bearer::sweep_held();
+                        moved_session::end_late_preparations(Instant::now());
                         for (peer, encoded) in poll.retransmits {
                             log::warn!("S11 T3 expiry: retransmitting to {peer}");
                             if let Err(e) = inner.socket.send_to(&encoded, peer) {
@@ -2014,7 +2015,8 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
         teid: ue.mme_s11_teid,
     };
 
-    // #3703: this one is anchored already. The SGW-U comes first, then the PGW.
+    // #3703: this one is anchored already. The SGW-U comes first, then the PGW (#3706: when the
+    // UE is here).
     if parsed.moved.is_some() {
         if let Err(e) =
             pfcp_path::send_session_establishment_request(&sess, seq as u64, None, 0, continuation)
@@ -2658,6 +2660,7 @@ fn dispatch_modify_bearer_request(server: &GtpcServer, msg: &Gtp2Message, peer: 
     }
     let join = crate::sxa_response::park_modify_bearer(pending);
     for (sess_id, switched) in &per_session {
+        moved_session::ue_arrives(*sess_id, parsed.uli.as_ref());
         let bearer_ids: Vec<u64> = switched.iter().map(|b| b.bearer_id).collect();
         let bearer_ids = &bearer_ids;
         let continuation = pfcp_path::S11Continuation::ModifyBearer {
@@ -3113,6 +3116,8 @@ pub(crate) fn abandon_established_session(sess_id: u64, why: &str) {
         }
     }
     match ctx.pgw_peer_of(&sess) {
+        // #3706: the UE did not come, and uses the connection where it is.
+        _ if sess.handover_prepared.is_some() => {}
         Some(pgw) => abandon_pgw_session_at(pgw, sess.pgw_s5c_teid, lbi, why),
         None => abandon_pgw_session(sess.pgw_s5c_teid, lbi, why),
     }
@@ -3260,6 +3265,10 @@ fn release_replaced_session(
                 old.id
             ),
         }
+    }
+    // #3706: the UE uses it elsewhere.
+    if old.handover_prepared.is_some() {
+        return;
     }
     // #1208: the old PGW's address in the family the S5/S8 peer uses, else
     // whichever it has.
@@ -4214,6 +4223,7 @@ fn delete_released_bearers(msg: &Gtp2Message, cause: u8, sess_id: u64) {
 #[cfg(test)]
 mod tests {
     mod moved_session;
+    mod prepared_handover;
 
     use super::*;
     use nextgcore_gtp::v2::ie::{
