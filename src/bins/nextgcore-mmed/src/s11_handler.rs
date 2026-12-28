@@ -335,6 +335,7 @@ pub fn dispatch_triggered(raw: &[u8], msg_type: u8, sequence_number: u32, peer: 
                     sequence_number,
                     &data,
                 );
+                crate::without_n26::answered(crate::context::mme_self(), sequence_number, &data);
                 // #730: a Path Switch Request (or a completed S1 handover)
                 // waits on this response (TS 23.401 §5.5.1.1.2 step 5).
                 if let Some(pending) =
@@ -869,7 +870,7 @@ fn reject_create_session(
         );
         return;
     };
-    let esm_cause = esm_cause_for_gtp(gtp_cause);
+    let esm_cause = crate::without_n26::esm_cause(&sess, gtp_cause);
 
     let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
         return;

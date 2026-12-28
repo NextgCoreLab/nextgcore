@@ -14,6 +14,9 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
+#[path = "without_n26_tests.rs"]
+mod without_n26_tests;
+
 const CREATE_SESSION_REQUEST: u8 = 32;
 const MODIFY_BEARER_REQUEST: u8 = 34;
 const DELETE_SESSION_REQUEST: u8 = 36;

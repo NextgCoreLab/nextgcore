@@ -1947,6 +1947,9 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
     }
     sess.requested_paa = parsed.paa.clone();
     sess.dual_address_bearer = parsed.indication.as_ref().is_some_and(|i| i.daf);
+    // #3707
+    sess.handover_indicated = parsed.indication.as_ref().is_some_and(|i| i.hi);
+    sess.unauthenticated = parsed.indication.as_ref().is_some_and(|i| i.uimsi);
     // #3775
     sess.extended_options = parsed.indication.as_ref().is_some_and(|i| i.epcosi);
     sess.ue_options = parsed.options.clone();
@@ -1963,6 +1966,8 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
         s.paa.pdn_type = sess.paa.pdn_type;
         s.requested_paa = sess.requested_paa.clone();
         s.dual_address_bearer = sess.dual_address_bearer;
+        s.handover_indicated = sess.handover_indicated;
+        s.unauthenticated = sess.unauthenticated;
         s.extended_options = sess.extended_options;
         s.ue_options = sess.ue_options.clone();
         s.ambr_ul = sess.ambr_ul;
@@ -2677,7 +2682,8 @@ fn dispatch_modify_bearer_request(server: &GtpcServer, msg: &Gtp2Message, peer: 
     }
     let join = crate::sxa_response::park_modify_bearer(pending);
     for (sess_id, switched) in &per_session {
-        moved_session::ue_arrives(*sess_id, parsed.uli.as_ref());
+        let handover = parsed.indication.as_ref().is_some_and(|i| i.hi);
+        moved_session::ue_arrives(*sess_id, parsed.uli.as_ref(), handover);
         let bearer_ids: Vec<u64> = switched.iter().map(|b| b.bearer_id).collect();
         let bearer_ids = &bearer_ids;
         let continuation = pfcp_path::S11Continuation::ModifyBearer {
@@ -4239,6 +4245,7 @@ fn delete_released_bearers(msg: &Gtp2Message, cause: u8, sess_id: u64) {
 
 #[cfg(test)]
 mod tests {
+    mod handed_over;
     mod moved_session;
     mod prepared_handover;
 
