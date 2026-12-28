@@ -1713,8 +1713,11 @@ impl PfcpClient {
     }
 
     #[cfg(test)]
-    pub(crate) async fn set_features_for_test(&self, features: UpFunctionFeatures) {
-        self.assoc.write().await.up_function_features = Some(features);
+    pub(crate) async fn set_features_for_test(
+        &self,
+        features: impl Into<Option<UpFunctionFeatures>>,
+    ) {
+        self.assoc.write().await.up_function_features = features.into();
     }
 
     /// A client toward `peer` with an established association, for a test that

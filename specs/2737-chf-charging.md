@@ -133,8 +133,8 @@ TS 32.290 §5.4, TS 32.255 §5.2.1.8, TS 32.291 §6.1.6.2.1.8. The code is in `q
 - **Holding time.** upfd refuses the Quota Holding Time IE, so the SMF has the timer and asks the UPF
   whether there was traffic. The quota is then given back (QHT), and the next packet asks for
   another one (START_OF_SERVICE_DATA_FLOW). That packet is dropped, unless `sdfHandl` is true.
-- **Final units.** TERMINATE stops the traffic of the group. REDIRECT and RESTRICT_ACCESS need rules
-  that the UPF does not have (it refuses Redirect Information); they stop it, too.
+- **Final units.** TERMINATE stops the traffic of the group. REDIRECT and RESTRICT_ACCESS
+  stopped it, too, until `3626-smfd-final-unit-action.md`.
 - **No quota and no action**: the setting `without_quota`, the Default Termination Action.
 - **No CHF answers**: the group keeps what it has. With `CONTINUE` its traffic then goes on without a
   quota and is counted. A group that a CHF has stopped stays so.
@@ -222,7 +222,6 @@ they are what a CHF parses:
 Flow based per QoS flow (QBC) and roaming; Nchf_OfflineOnlyCharging and `offlineChOnly`; the string
 charging identifier (feature SMF_Charging_Id); triggers of functions this SMF does not have
 (presence reporting areas, PS data off, I-SMF, MA PDU, MBS, satellite), handover start and cancel;
-tariff time change (the UPF has no Monitoring Time); redirection and restricted access after the
-final units; service specific units; a quota per UPF; event based metering; sessions moved from EPS,
+tariff time change (the UPF has no Monitoring Time); service specific units; a quota per UPF; event based metering; sessions moved from EPS,
 whose rules are not at the UPF in this form (as for usage monitoring); the spending limits of the
 PCF (Nchf_SpendingLimitControl).

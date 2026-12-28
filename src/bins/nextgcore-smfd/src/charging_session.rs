@@ -31,6 +31,7 @@ use tokio::sync::Notify;
 use crate::charging::{self, FailureHandling, Key};
 use crate::chf::{self, Chf, NoChf};
 use crate::context::{log_ue, PolicyBinding};
+use crate::final_unit::FinalUnit;
 use crate::n4_build::SessionModificationParams;
 use crate::policy::{format_bitrate, pdu_session_type_name, PolicyDecision};
 use crate::quota::{
@@ -488,6 +489,23 @@ impl ChargingSession {
         groups
             .filter(move |(id, g)| g.has_quota() && quotas || g.has_gate() && in_use(id))
             .map(|(id, g)| (*id, g.gate))
+    }
+
+    /// What follows the last quota of each rating group.
+    pub(crate) fn final_units(&self) -> Vec<(u32, FinalUnit)> {
+        let groups = self.groups.iter();
+        let of = |(id, g): (&u32, &Group)| Some((*id, g.final_unit()?.clone()));
+        groups.filter_map(of).collect()
+    }
+
+    /// The UPF refused what was to follow the last quotas of `groups`.
+    pub(crate) fn drop_final_units(&mut self, groups: &[u32]) {
+        for group in groups {
+            if let Some(group) = self.groups.get_mut(group) {
+                group.drop_final_unit();
+                group.renew_if_changed(self.opened);
+            }
+        }
     }
 
     /// The UPF reported on the URR of rating group `group`, with the gate `at_upf`.
@@ -1689,12 +1707,9 @@ impl Sending {
                     request.containers.len()
                 );
                 for (group, answered) in answered {
-                    if let Answered::Stopped(why, action) = answered {
+                    if let Answered::Stopped(why) = answered {
                         GROUPS_STOPPED.fetch_add(1, Relaxed);
                         log::info!("Charging ID {id}: rating group {group} gets no quota: {why}");
-                        if let (Some(action), Some(b)) = (action, lookup_policy_binding(r)) {
-                            charging::action_not_done(&action, &b.dnn);
-                        }
                     }
                 }
                 if changed || kind == Kind::Termination {

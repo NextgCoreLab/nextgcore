@@ -146,7 +146,7 @@ pub fn nas_eps_handle_uplink(ctx: &MmeContext, uplink: UplinkNas<'_>) {
         return;
     }
 
-    let Some(mme_ue_id) = resolve_mme_ue(ctx, &enb_ue, uplink.s_tmsi) else {
+    let Some(mme_ue_id) = resolve_mme_ue(ctx, &enb_ue, &uplink) else {
         return;
     };
 
@@ -181,7 +181,7 @@ pub fn nas_eps_handle_uplink(ctx: &MmeContext, uplink: UplinkNas<'_>) {
 
 /// Find the `MmeUe` this PDU belongs to, creating one if the S1 connection has
 /// no UE context yet.
-fn resolve_mme_ue(ctx: &MmeContext, enb_ue: &EnbUe, s_tmsi: Option<(u8, u32)>) -> Option<u64> {
+fn resolve_mme_ue(ctx: &MmeContext, enb_ue: &EnbUe, uplink: &UplinkNas<'_>) -> Option<u64> {
     // An established S1 connection already names its UE context.
     if enb_ue.mme_ue_id != NEXTGCORE_INVALID_POOL_ID
         && ctx.mme_ue_find_by_id(enb_ue.mme_ue_id).is_some()
@@ -195,7 +195,10 @@ fn resolve_mme_ue(ctx: &MmeContext, enb_ue: &EnbUe, s_tmsi: Option<(u8, u32)>) -
     //
     // `current.m_tmsi` is the GUTI committed at ATTACH COMPLETE / TAU COMPLETE
     // / GUTI REALLOCATION COMPLETE (#46, #956).
-    if let Some((mme_code, m_tmsi)) = s_tmsi {
+    //
+    // An ATTACH REQUEST has a context of its own, and the older one stays until the UE is
+    // authenticated (TS 24.301 §5.5.1.2.7 f).
+    if let Some((mme_code, m_tmsi)) = uplink.s_tmsi.filter(|_| !is_attach_request(uplink.nas_pdu)) {
         if let Some(mme_ue_id) = ctx.mme_ue_find_by_s_tmsi(mme_code, m_tmsi) {
             log::info!(
                 "S-TMSI (mmec={mme_code}, m_tmsi=0x{m_tmsi:08x}) re-associated with UE context \
@@ -262,6 +265,15 @@ fn unverifiable_but_processable(security_header_type: u8, pdu: &[u8]) -> Option<
     let plain = &pdu[6..];
     (plain[0] == NAS_PROTOCOL_DISCRIMINATOR_EMM && may_be_sent_unprotected(plain[1]))
         .then(|| plain.to_vec())
+}
+
+/// An ATTACH REQUEST that can be read without a security context.
+fn is_attach_request(pdu: &[u8]) -> bool {
+    let message_type = match pdu[0] >> 4 {
+        0 => Some(pdu[1]),
+        header_type => unverifiable_but_processable(header_type, pdu).map(|plain| plain[1]),
+    };
+    message_type == Some(emm_type::ATTACH_REQUEST)
 }
 
 fn dispatch_emm(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, pdu: &[u8]) {
@@ -496,9 +508,7 @@ fn decode_protected(
     let mme_ue = pool.get_mut(&mme_ue_id)?;
 
     // TS 24.301 §4.4.4.2: a protected message can only be processed against an
-    // existing NAS security context. `nas_eps_security_decode` answers `Ok` for
-    // a context-less UE with the security header still attached, so without
-    // this guard the header bytes would be misread as the message body.
+    // existing NAS security context.
     if !mme_ue.security_context_available {
         // TS 24.301 §4.4.4.3: ATTACH REQUEST and the other listed messages are
         // processed even without a secure exchange, because a UE can send them
@@ -541,7 +551,6 @@ fn decode_protected(
         return None;
     }
 
-    let count_before = mme_ue.ul_count;
     let decoded = nas_security::nas_eps_security_decode(mme_ue, flags, &mut message);
 
     // TS 24.301 §4.4.4.3: a message that fails the integrity check is discarded.
@@ -574,7 +583,7 @@ fn decode_protected(
 
     // EIA0 "verifies" every message: it is no integrity protection.
     let verified = !mac_failed && mme_ue.selected_int_algorithm != 0;
-    if verified && mme_ue.ul_count > count_before {
+    if verified {
         ctx.enb_ue_is_authenticated(enb_ue_id);
     }
     Some((message, verified))
@@ -584,13 +593,62 @@ fn decode_protected(
 // EMM procedures
 // ============================================================================
 
+/// The context for an ATTACH REQUEST with the IEs `body` on a connection that has the context
+/// `mme_ue_id`: this one if it is new. `None` when the attach runs already.
+fn context_for_attach(
+    ctx: &MmeContext,
+    enb_ue: &EnbUe,
+    mme_ue_id: u64,
+    body: &[u8],
+) -> Option<u64> {
+    let ue = ctx.mme_ue_find_by_id(mme_ue_id)?;
+    // Not after another EMM request of the UE, such as a DETACH REQUEST: that ended the attach.
+    let runs = ue.attach_request.is_some()
+        && ue.nas_eps.type_ == MmeEpsType::AttachRequest
+        && !ue.attach_completed;
+    if runs && ue.attach_request.as_deref() == Some(body) {
+        // TS 24.301 §5.5.1.2.7 e and d: the attach goes on, and an ATTACH ACCEPT is sent again.
+        log::info!("UE {mme_ue_id}: ATTACH REQUEST repeated; the first one goes on");
+        let mut pool = ctx.mme_ue_pool.write().unwrap();
+        let t3450 = &mut pool.get_mut(&mme_ue_id)?.t3450;
+        if let Some(accept) = t3450.pkbuf.clone().filter(|_| t3450.is_running()) {
+            t3450.start(crate::nas_timer::T3450_DURATION);
+            if let Err(e) = nas_path::nas_eps_send_to_downlink_nas_transport(enb_ue, accept) {
+                log::error!("UE {mme_ue_id}: ATTACH ACCEPT not sent again: {e}");
+            }
+        }
+        return None;
+    }
+    if runs {
+        // The same clause: other IEs abort that attach.
+        log::info!("UE {mme_ue_id}: another ATTACH REQUEST; the attach is aborted");
+        ctx.enb_ue_deassociate_mme_ue(enb_ue.id, mme_ue_id);
+        end_context(ctx, &ue);
+    } else if ue.imsi_authenticated || ue.security_context_available || ue.attach_request.is_some()
+    {
+        // §5.5.1.2.7 f: the older context stays as it is until the UE is authenticated.
+        crate::s1ap_handler::leave_s1_connection(ctx, enb_ue.id, mme_ue_id);
+    } else {
+        return Some(mme_ue_id);
+    }
+    let new = ctx.mme_ue_add(enb_ue.id);
+    ctx.enb_ue_associate_mme_ue(enb_ue.id, new);
+    // The handover to 5GS asks the new context.
+    ctx.enb_ue_is_authenticated(enb_ue.id);
+    Some(new)
+}
+
 fn emm_attach_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, body: &[u8]) {
+    let Some(mme_ue_id) = context_for_attach(ctx, enb_ue, mme_ue_id, body) else {
+        return;
+    };
     let parsed = {
         let mut pool = ctx.mme_ue_pool.write().unwrap();
         let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
             return;
         };
         mme_ue.nas_eps.type_ = MmeEpsType::AttachRequest;
+        mme_ue.attach_request = Some(body.to_vec());
 
         match emm_handler::handle_attach_request(enb_ue, mme_ue, body) {
             Ok(parsed) => {
@@ -675,7 +733,6 @@ fn emm_attach_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, body: &[
             parsed.attach_type,
             enb_ue.enb_ue_s1ap_id
         );
-        index_imsi(ctx, mme_ue_id, imsi);
         authenticate(ctx, enb_ue, mme_ue_id);
         return;
     }
@@ -700,7 +757,9 @@ fn emm_attach_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, body: &[
                 "Attach Request: GUTI m_tmsi=0x{:08x} resolves to IMSI[{imsi}]",
                 guti.m_tmsi
             );
-            index_imsi(ctx, mme_ue_id, &imsi);
+            if let Some(mme_ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+                mme_ue.set_imsi(&imsi);
+            }
             authenticate(ctx, enb_ue, mme_ue_id);
             return;
         }
@@ -805,11 +864,15 @@ pub fn modify_bearer_after_attach(ctx: &MmeContext, enb_ue_id: u64, mme_ue_id: u
 }
 
 fn emm_identity_response(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, body: &[u8]) {
-    let imsi = {
+    {
         let mut pool = ctx.mme_ue_pool.write().unwrap();
         let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
             return;
         };
+        if !mme_ue.t3470.is_running() {
+            log::warn!("UE {mme_ue_id}: Identity Response without a request ignored");
+            return;
+        }
         if let Err(e) = emm_handler::handle_identity_response(enb_ue, mme_ue, body) {
             log::warn!(
                 "Identity Response from enb_ue_s1ap_id={} rejected: {e}",
@@ -817,93 +880,107 @@ fn emm_identity_response(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, body:
             );
             return;
         }
+        // Only the IMSI was asked for (TS 24.301 §9.9.3.12: type of identity 1).
+        if body.get(1).is_none_or(|octet| octet & 0x07 != 1) {
+            log::warn!(
+                "Identity Response on enb_ue_s1ap_id={} carried no IMSI; it is asked for again",
+                enb_ue.enb_ue_s1ap_id
+            );
+            return;
+        }
         // TS 24.301 §5.4.4.3: the identification procedure completed (issue #45).
         mme_ue.t3470.stop();
-        // `handle_identity_response` writes `imsi_bcd` only for an IMSI
-        // identity; an IMEI/IMEISV answer leaves it untouched.
-        mme_ue.imsi_bcd.clone()
-    };
-
-    if imsi.is_empty() {
-        log::warn!(
-            "Identity Response on enb_ue_s1ap_id={} carried no IMSI; cannot continue the \
-             procedure",
-            enb_ue.enb_ue_s1ap_id
-        );
-        return;
     }
-
-    index_imsi(ctx, mme_ue_id, &imsi);
     authenticate(ctx, enb_ue, mme_ue_id);
 }
 
 fn emm_authentication_response(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, body: &[u8]) {
-    let mut pool = ctx.mme_ue_pool.write().unwrap();
-    let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
-        return;
-    };
-
-    match emm_handler::handle_authentication_response(enb_ue, mme_ue, body) {
-        Ok(true) => {
-            mme_ue.imsi_authenticated = true;
-            ctx.enb_ue_is_authenticated(enb_ue.id);
-            // TS 24.301 §5.4.3.2: authentication done, take the NAS security
-            // context into use. TS 33.401 §7.2.4.3: the algorithms are chosen
-            // here, from the UE's advertised capabilities and the MME's ordered
-            // preference, and the NAS keys are derived from KASME for exactly
-            // those algorithms (Annex A.7) — so both must happen before the
-            // Security Mode Command is built with them.
-            let Some(selected) = nas_security::select_nas_algorithms(
-                &ctx.integrity_order,
-                &ctx.ciphering_order,
-                &mme_ue.ue_network_capability,
-            ) else {
-                log::warn!(
-                    "[{}] No NAS integrity algorithm in common with the UE; rejecting the attach",
-                    mme_ue.imsi_bcd
-                );
-                if let Err(e) = nas_path::nas_eps_send_attach_reject(
-                    ctx,
-                    enb_ue,
-                    mme_ue,
-                    EmmCause::UeSecurityCapabilitiesMismatch,
-                    None,
-                ) {
-                    log::error!("Attach Reject send failed: {e}");
-                }
-                return;
-            };
-            nas_security::derive_nas_keys(mme_ue, selected);
-
-            // TS 24.301 §5.4.2.3 / §5.4.3.3: the procedure completed, so T3460
-            // stops and its retransmission buffer goes with it (issue #45).
-            mme_ue.t3460.stop();
-            if let Err(e) = nas_path::nas_eps_send_security_mode_command(mme_ue, enb_ue) {
-                log::error!(
-                    "[{}] Security Mode Command send failed: {e}",
-                    mme_ue.imsi_bcd
-                );
-            }
+    let imsi = {
+        let mut pool = ctx.mme_ue_pool.write().unwrap();
+        let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
+            return;
+        };
+        if mme_ue.xres_len == 0 {
+            log::warn!("UE {mme_ue_id}: Authentication Response without a challenge ignored");
+            return;
         }
-        Ok(false) => {
-            // TS 24.301 §5.4.2.7 (c): RES mismatch on a UE identified by IMSI
+        let is_right = match emm_handler::handle_authentication_response(enb_ue, mme_ue, body) {
+            Ok(is_right) => is_right,
+            Err(e) => {
+                log::warn!(
+                    "[{}] Authentication Response rejected: {e}",
+                    mme_ue.imsi_bcd
+                );
+                return;
+            }
+        };
+        mme_ue.take_challenge();
+        // TS 24.301 §5.4.2.4: the MME stops T3460.
+        mme_ue.t3460.stop();
+        if !is_right {
+            // TS 24.301 §5.4.2.5: RES mismatch on a UE identified by IMSI
             // aborts authentication with AUTHENTICATION REJECT.
             log::warn!(
                 "[{}] Authentication Response mismatch; rejecting",
                 mme_ue.imsi_bcd
             );
-            if let Err(e) = nas_path::nas_eps_send_authentication_reject(mme_ue, enb_ue) {
-                log::error!(
-                    "[{}] Authentication Reject send failed: {e}",
-                    mme_ue.imsi_bcd
-                );
-            }
+            reject_authentication(ctx, enb_ue, mme_ue);
+            return;
         }
-        Err(e) => log::warn!(
-            "[{}] Authentication Response rejected: {e}",
+        mme_ue.imsi_authenticated = true;
+        mme_ue.imsi_bcd.clone()
+    };
+    ctx.enb_ue_is_authenticated(enb_ue.id);
+    index_imsi(ctx, mme_ue_id, &imsi);
+
+    let mut pool = ctx.mme_ue_pool.write().unwrap();
+    let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
+        return;
+    };
+    // TS 24.301 §5.4.3.2: authentication done, take the NAS security
+    // context into use. TS 33.401 §7.2.4.3: the algorithms are chosen
+    // here, from the UE's advertised capabilities and the MME's ordered
+    // preference, and the NAS keys are derived from KASME for exactly
+    // those algorithms (Annex A.7) — so both must happen before the
+    // Security Mode Command is built with them.
+    let Some(selected) = nas_security::select_nas_algorithms(
+        &ctx.integrity_order,
+        &ctx.ciphering_order,
+        &mme_ue.ue_network_capability,
+    ) else {
+        log::warn!(
+            "[{}] No NAS integrity algorithm in common with the UE; rejecting the attach",
             mme_ue.imsi_bcd
-        ),
+        );
+        if let Err(e) = nas_path::nas_eps_send_attach_reject(
+            ctx,
+            enb_ue,
+            mme_ue,
+            EmmCause::UeSecurityCapabilitiesMismatch,
+            None,
+        ) {
+            log::error!("Attach Reject send failed: {e}");
+        }
+        return;
+    };
+    nas_security::derive_nas_keys(mme_ue, selected);
+    if let Err(e) = nas_path::nas_eps_send_security_mode_command(mme_ue, enb_ue) {
+        log::error!(
+            "[{}] Security Mode Command send failed: {e}",
+            mme_ue.imsi_bcd
+        );
     }
+}
+
+/// Send AUTHENTICATION REJECT and release the connection: the attach has ended.
+fn reject_authentication(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe) {
+    if let Err(e) = nas_path::nas_eps_send_authentication_reject(mme_ue, enb_ue) {
+        log::error!(
+            "[{}] Authentication Reject send failed: {e}",
+            mme_ue.imsi_bcd
+        );
+    }
+    release_ue_context_with_cause(ctx, enb_ue, nas_cause::AUTHENTICATION_FAILURE);
 }
 
 /// Handle AUTHENTICATION FAILURE (TS 24.301 §5.4.2.7).
@@ -913,6 +990,10 @@ fn emm_authentication_failure(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, 
         let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
             return;
         };
+        if !mme_ue.take_challenge() {
+            log::warn!("UE {mme_ue_id}: Authentication Failure without a challenge ignored");
+            return;
+        }
         // The authentication procedure is over either way, so T3460 stops and
         // the challenge is not retransmitted.
         mme_ue.t3460.stop();
@@ -924,9 +1005,7 @@ fn emm_authentication_failure(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, 
                     "[{}] Authentication Failure malformed: {e}; rejecting",
                     mme_ue.imsi_bcd
                 );
-                if let Err(e) = nas_path::nas_eps_send_authentication_reject(mme_ue, enb_ue) {
-                    log::error!("Authentication Reject send failed: {e}");
-                }
+                reject_authentication(ctx, enb_ue, mme_ue);
                 return;
             }
         }
@@ -934,38 +1013,31 @@ fn emm_authentication_failure(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, 
 
     match outcome {
         emm_handler::AuthenticationFailure::SynchFailure(auts) => {
-            // TS 33.401 §6.1.1: the AUTS goes to the HSS as
-            // Re-synchronization-Info in a fresh AIR, and the vector it returns
-            // restarts authentication. `fd_path::mme_s6a_send_air` already takes
-            // the AUTS and `s6a::add_resync_info` already encodes it — what is
-            // missing is the connected S6a peer, so the AUTS is stored for that
-            // request rather than dropped or pretended to be sent.
-            let mut pool = ctx.mme_ue_pool.write().unwrap();
-            let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
-                return;
-            };
-            mme_ue.resync_auts = Some(*auts);
-            mme_ue.xres_len = 0;
-            log::warn!(
-                "[{}] Synch failure: AUTS stored for a re-synchronisation AIR, which needs \
-                 mmed's S6a peer to be connected",
-                mme_ue.imsi_bcd
-            );
+            // TS 24.301 §5.4.2.7 e, TS 33.401 §6.1.1: the AUTS goes to the HSS as
+            // Re-synchronization-Info in a fresh AIR, with the RAND of this challenge, and
+            // the vector it returns restarts authentication.
+            {
+                let mut pool = ctx.mme_ue_pool.write().unwrap();
+                let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
+                    return;
+                };
+                if std::mem::replace(&mut mme_ue.synch_failure, true) {
+                    // Note 3 there: the network may end the procedure at the second one.
+                    log::warn!("UE {mme_ue_id}: second synch failure in a row; rejecting");
+                    reject_authentication(ctx, enb_ue, mme_ue);
+                    return;
+                }
+                mme_ue.resync_auts = Some(*auts);
+            }
+            authenticate(ctx, enb_ue, mme_ue_id);
         }
         emm_handler::AuthenticationFailure::MacFailure => {
             // TS 24.301 §5.4.2.7 e): on MAC failure the network may re-initiate
             // the identification procedure and authenticate the UE it names,
             // which is the only branch that can make progress without the HSS.
             log::warn!("MAC failure reported for UE {mme_ue_id}; re-identifying");
-            {
-                // The vector the UE rejected must not be reused. `imsi_bcd` is
-                // deliberately left in place: clearing it would strand the
-                // context's entry in the IMSI index, which is keyed by that
-                // string, and the Identity Response re-indexes it anyway.
-                let mut pool = ctx.mme_ue_pool.write().unwrap();
-                if let Some(mme_ue) = pool.get_mut(&mme_ue_id) {
-                    mme_ue.xres_len = 0;
-                }
+            if let Some(mme_ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+                mme_ue.synch_failure = false;
             }
             request_identity(ctx, enb_ue, mme_ue_id);
         }
@@ -1011,7 +1083,8 @@ fn emm_security_mode_complete(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, 
 
 /// Ask the HSS to register this MME and return the subscriber's data.
 fn request_subscription_data(ctx: &MmeContext, mme_ue_id: u64) {
-    let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
+    let mut pool = ctx.mme_ue_pool.write().unwrap();
+    let Some(mme_ue) = pool.get_mut(&mme_ue_id) else {
         return;
     };
     if mme_ue.num_of_session != 0 {
@@ -1026,7 +1099,8 @@ fn request_subscription_data(ctx: &MmeContext, mme_ue_id: u64) {
         "[{}] Requesting subscription data from the HSS (initial_attach={initial_attach})",
         mme_ue.imsi_bcd
     );
-    crate::fd_path::queue_update_location(mme_ue_id, initial_attach);
+    mme_ue.s6a_request += 1;
+    crate::fd_path::queue_update_location(mme_ue_id, mme_ue.s6a_request, initial_attach);
 }
 
 fn emm_tau_request(
@@ -1472,7 +1546,6 @@ fn emm_service_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, pdu: &[
     // MME has no security context for cannot be admitted.
     let mut message = pdu.to_vec();
     let flags = SecurityHeaderTypeFlags::from_header_type(SERVICE_REQUEST_HEADER_TYPE);
-    let count_before = mme_ue.ul_count;
     if let Err(e) = nas_security::nas_eps_security_decode(mme_ue, flags, &mut message) {
         // TS 24.301 §5.6.1.5: with no context to verify against, the MME
         // rejects with EMM cause #9 so the UE re-attaches.
@@ -1500,9 +1573,7 @@ fn emm_service_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, pdu: &[
         return;
     }
 
-    if mme_ue.ul_count > count_before {
-        ctx.enb_ue_is_authenticated(enb_ue.id);
-    }
+    ctx.enb_ue_is_authenticated(enb_ue.id);
 
     if let Err(e) = emm_handler::handle_service_request(enb_ue, mme_ue, &message[1..]) {
         log::warn!("[{}] SERVICE REQUEST rejected: {e}", mme_ue.imsi_bcd);
@@ -1832,7 +1903,10 @@ fn complete_ue_detach(ctx: &MmeContext, pending: crate::gtp_path::PendingDetach)
         mark_ue_context_release(ctx, enb_ue.id, nas_cause::DETACH);
     }
     // Also drops whatever Delete Session records of this detach remain.
+    let sgw_ue_id = (ctx.mme_ue_find_by_id(pending.mme_ue_id)).map(|ue| ue.sgw_ue_id);
     ctx.mme_ue_remove(pending.mme_ue_id);
+    // The gateways have answered.
+    ctx.sgw_ue_remove(sgw_ue_id.unwrap_or(NEXTGCORE_INVALID_POOL_ID));
     if let Some(enb_ue) = enb_ue {
         release_ue_context(ctx, &enb_ue);
     }
@@ -1855,7 +1929,8 @@ fn authenticate(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64) {
             "[{}] Requesting authentication vectors from the HSS",
             mme_ue.imsi_bcd
         );
-        crate::fd_path::queue_authentication_information(mme_ue_id);
+        mme_ue.s6a_request += 1;
+        crate::fd_path::queue_authentication_information(mme_ue_id, mme_ue.s6a_request);
         return;
     }
 
@@ -1878,43 +1953,47 @@ fn request_identity(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64) {
     }
 }
 
-/// Index a UE context by IMSI, implicitly detaching any older context holding
-/// the same identity.
-///
-/// Ordering matters: `mme_ue_remove` deletes the IMSI index entry belonging to
-/// the *removed* context, so indexing the survivor first would drop the fresh
-/// mapping on the floor.
+/// The UE authenticated with this IMSI: from now on it is found by it, and an older context of the
+/// UE is implicitly detached (TS 24.301 §5.5.1.2.4, §5.5.1.2.7 f). Until then a lookup by the IMSI
+/// finds the older one.
 fn index_imsi(ctx: &MmeContext, mme_ue_id: u64, imsi_bcd: &str) {
-    if let Some(stale_id) = ctx
+    let older = ctx
         .mme_ue_find_by_imsi(imsi_bcd)
         .filter(|id| *id != mme_ue_id)
-    {
-        // TS 24.301 §5.5.1.2.4: an Attach Request from a UE the MME already
-        // holds context for implies an implicit detach of the old context.
-        log::info!("[{imsi_bcd}] Re-attach: implicitly detaching stale UE context {stale_id}");
-        let stale_enb_ue = ctx
-            .mme_ue_find_by_id(stale_id)
-            .map(|ue| ue.enb_ue_id)
-            .filter(|id| *id != NEXTGCORE_INVALID_POOL_ID);
-        // TS 23.401 §5.3.2.1 step 4 (#1103): "the new MME deletes these bearer
-        // contexts by sending Delete Session Request messages to the GWs
-        // involved". Before #1103 the old context was only forgotten, so every
-        // re-attach leaked a PDN connection at the SGW and the PGW. The new
-        // attach proceeds; only its Create Session Request waits for them
-        // (`gtp_path::defer_create_while_replaced`).
-        if let Err(e) =
-            crate::gtp_path::send_delete_all_sessions_for_replaced(ctx, stale_id, imsi_bcd)
-        {
-            log::warn!("[{imsi_bcd}] Re-attach: Delete Session Requests not all sent: {e}");
-        }
-        crate::network_detach::delete_pdn_connections_locally(ctx, stale_id);
-        ctx.mme_ue_remove(stale_id);
-        if let Some(stale_enb_ue) = stale_enb_ue.and_then(|id| ctx.enb_ue_find_by_id(id)) {
-            release_ue_context(ctx, &stale_enb_ue);
-        }
+        .and_then(|id| ctx.mme_ue_find_by_id(id));
+    if let Some(older) = older {
+        log::info!(
+            "[{imsi_bcd}] Re-attach: implicitly detaching stale UE context {}",
+            older.id
+        );
+        end_context(ctx, &older);
     }
-
     ctx.mme_ue_set_imsi(mme_ue_id, imsi_bcd);
+}
+
+/// End a UE context that an attach replaces: its PDN connections, the context itself, and its
+/// connection.
+fn end_context(ctx: &MmeContext, ue: &MmeUe) {
+    // TS 23.401 §5.3.2.1 step 4 (#1103): "the new MME deletes these bearer
+    // contexts by sending Delete Session Request messages to the GWs
+    // involved". Before #1103 the old context was only forgotten, so every
+    // re-attach leaked a PDN connection at the SGW and the PGW. The new
+    // attach proceeds; only its Create Session Request waits for them
+    // (`gtp_path::defer_create_while_replaced`).
+    let imsi = &ue.imsi_bcd;
+    if let Err(e) = crate::gtp_path::send_delete_all_sessions_for_replaced(ctx, ue.id, imsi) {
+        log::warn!("[{imsi}] Re-attach: Delete Session Requests not all sent: {e}");
+    }
+    crate::network_detach::delete_pdn_connections_locally(ctx, ue.id);
+    let connection = ctx.enb_ue_find_by_id(ue.enb_ue_id);
+    ctx.mme_ue_remove(ue.id);
+    if ue.sess_list.is_empty() {
+        // No gateway answers for it any more.
+        ctx.sgw_ue_remove(ue.sgw_ue_id);
+    }
+    if let Some(enb_ue) = connection.filter(|enb_ue| enb_ue.mme_ue_id == ue.id) {
+        release_ue_context(ctx, &enb_ue);
+    }
 }
 
 /// Ask the eNB to release a UE-associated logical S1 connection.
@@ -2653,6 +2732,9 @@ fn send_esm_information_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe
 // ============================================================================
 
 #[cfg(test)]
+pub(crate) use tests::authenticate_ue as authenticate_for_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::emm_build::NasEpsMessageType;
@@ -2908,6 +2990,8 @@ mod tests {
         );
     }
 
+    mod attach_tests;
+
     fn test_ctx() -> MmeContext {
         let ctx = MmeContext::new();
         ctx.init();
@@ -2970,6 +3054,36 @@ mod tests {
         pdu.extend_from_slice(&(esm_container.len() as u16).to_be_bytes());
         pdu.extend_from_slice(esm_container);
         pdu
+    }
+
+    /// The UE context of a connection.
+    fn context_of(ctx: &MmeContext, enb_ue_id: u64) -> MmeUe {
+        let mme_ue_id = ctx.enb_ue_find_by_id(enb_ue_id).unwrap().mme_ue_id;
+        ctx.mme_ue_find_by_id(mme_ue_id).unwrap()
+    }
+
+    /// The HSS answers the S6a request `number` of a UE with a vector, whose XRES is the one of
+    /// [`authentication_response`].
+    fn answer_air(ctx: &MmeContext, mme_ue_id: u64, number: u64) {
+        let aia = crate::fd_path::AiaMessage {
+            result_code: 2001,
+            experimental_result_code: None,
+            e_utran_vector: crate::fd_path::EUtranVector {
+                rand: [0x11; 16],
+                xres: vec![0xaa; 8],
+                autn: [0x22; 16],
+                kasme: [0x44; 32],
+            },
+        };
+        crate::fd_path::on_authentication_information_answer(ctx, mme_ue_id, number, Ok(aia));
+    }
+
+    /// The HSS answers the last request, and the UE answers the challenge.
+    pub(crate) fn authenticate_ue(ctx: &MmeContext, enb_ue_id: u64) {
+        let ue = context_of(ctx, enb_ue_id);
+        answer_air(ctx, ue.id, ue.s6a_request);
+        nas_eps_handle_uplink(ctx, uplink(enb_ue_id, &authentication_response()));
+        assert!(context_of(ctx, enb_ue_id).imsi_authenticated);
     }
 
     fn uplink(enb_ue_id: u64, nas_pdu: &[u8]) -> UplinkNas<'_> {
@@ -3144,7 +3258,7 @@ mod tests {
         );
         assert_eq!(ue.network_detach_type, None);
         assert_eq!(
-            ue.nas_eps.type_,
+            context_of(&ctx, enb_ue_id).nas_eps.type_,
             MmeEpsType::AttachRequest,
             "the attach is progressed"
         );
@@ -3256,6 +3370,58 @@ mod tests {
         assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
     }
 
+    /// TS 24.301 §4.4.3.2: a message that is not accepted does not prepare the way for the next one.
+    #[test]
+    fn a_refused_message_leaves_the_nas_count() {
+        const S_TMSI: (u8, u32) = (1, 0xc0ff_ee01);
+        let ctx = test_ctx();
+        let first = enb_with_connection(&ctx);
+        let mme_ue_id = ue_with_vector(&ctx, first);
+        nas_eps_handle_uplink(&ctx, uplink(first, &authentication_response()));
+        if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+            ue.security_context_available = true;
+            (ue.ul_count, ue.ul_count_established) = (5, true);
+            ue.current.m_tmsi = Some(S_TMSI.1);
+            ue.current.guti.mme_code = S_TMSI.0;
+        }
+        let ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+        let status = [
+            NAS_PROTOCOL_DISCRIMINATOR_EMM,
+            NasEpsMessageType::EmmStatus as u8,
+            0x6f,
+        ];
+        let sent = |header_type: u8, count: u8| {
+            let mut pdu = protect_uplink(&ue, count, &status);
+            pdu[0] = header_type << 4 | NAS_PROTOCOL_DISCRIMINATOR_EMM;
+            pdu
+        };
+        let mut wrong_mac = sent(3, 1);
+        wrong_mac[1] ^= 1;
+        for refused in [[wrong_mac, sent(1, 2)], [sent(3, 0), sent(1, 1)]] {
+            let enb_id = ctx.enb_ue_find_by_id(first).unwrap().enb_id;
+            let enb_ue_id = ctx.enb_ue_add(enb_id, 101);
+            let from_ue = |nas_pdu: &[u8]| {
+                let uplink = UplinkNas {
+                    enb_ue_id,
+                    nas_pdu,
+                    s_tmsi: Some(S_TMSI),
+                };
+                nas_eps_handle_uplink(&ctx, uplink);
+                let enb_ue = ctx.enb_ue_find_by_id(enb_ue_id).unwrap();
+                assert_eq!(enb_ue.mme_ue_id, mme_ue_id);
+                let ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+                (enb_ue.authentication_due, ue.ul_count)
+            };
+            for nas_pdu in &refused {
+                assert_eq!(from_ue(nas_pdu), (true, 5), "{nas_pdu:02x?}");
+            }
+            assert_eq!(from_ue(&sent(1, 6)), (false, 6));
+            if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+                ue.ul_count = 5;
+            }
+        }
+    }
+
     /// The radio network cause of the HANDOVER PREPARATION FAILURE that a handover to 5GS of the UE
     /// on `enb_ue_id` gets. It has no bearers here, which is found after the check of its IMSI.
     fn refused_handover_to_5gs(ctx: &MmeContext, enb_ue_id: u64) -> i64 {
@@ -3324,118 +3490,9 @@ mod tests {
         let mut other = imsi_identity();
         *other.last_mut().unwrap() ^= 0x10;
         attach(&other);
-        let ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
-        assert_ne!(ue.imsi_bcd, TEST_IMSI);
+        let ue = context_of(&ctx, enb_ue_id);
+        assert_ne!((ue.id, ue.imsi_bcd.as_str()), (mme_ue_id, TEST_IMSI));
         assert_eq!(handover(), INTERACTION_WITH_OTHER_PROCEDURE);
-    }
-
-    /// A UE that attaches with the GUTI of its stored context.
-    #[test]
-    fn a_ue_that_attaches_with_its_guti_is_handed_over_3746() {
-        use crate::s1ap_build::radio_network_cause::{
-            INTERACTION_WITH_OTHER_PROCEDURE, UNKNOWN_E_RAB_ID,
-        };
-        let _guard = crate::gtp_path::lock_s11();
-        let mut ctx = test_ctx();
-        ctx.served_gummei = vec![crate::context::ServedGummei {
-            num_of_plmn_id: 1,
-            plmn_id: vec![crate::context::PlmnId::new("001", "01")],
-            num_of_mme_gid: 1,
-            mme_gid: vec![2],
-            num_of_mme_code: 1,
-            mme_code: vec![1],
-        }];
-        ctx.num_of_served_gummei = 1;
-        let first = enb_with_connection(&ctx);
-        let stored = ue_with_vector(&ctx, first);
-        nas_eps_handle_uplink(&ctx, uplink(first, &authentication_response()));
-        assert!(ctx.allocate_guti(stored));
-        ctx.commit_staged_guti(stored);
-        let current = ctx.mme_ue_find_by_id(stored).unwrap().current;
-        let m_tmsi = current.m_tmsi.expect("committed");
-        let guti = guti_identity(current.guti.mme_gid, current.guti.mme_code, m_tmsi);
-
-        let attach = attach_request(&guti, &[]);
-
-        const LAST_COUNT: u8 = 5;
-        let named = |nas_pdu: &[u8]| {
-            if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&stored) {
-                ue.security_context_available = true;
-                ue.ul_count = u32::from(LAST_COUNT);
-            }
-            let enb_ue_id = enb_with_connection(&ctx);
-            let s_tmsi = Some((current.guti.mme_code, m_tmsi));
-            let uplink = UplinkNas {
-                enb_ue_id,
-                nas_pdu,
-                s_tmsi,
-            };
-            nas_eps_handle_uplink(&ctx, uplink);
-            assert_eq!(ctx.enb_ue_find_by_id(enb_ue_id).unwrap().mme_ue_id, stored);
-            enb_ue_id
-        };
-        let ue = ctx.mme_ue_find_by_id(stored).unwrap();
-        let verified = protect_uplink(&ue, LAST_COUNT + 1, &attach);
-        let mut not_verified = verified.clone();
-        not_verified[1] ^= 1;
-        let service_request = |count: u8| {
-            let mut pdu = vec![0xc7, count];
-            let mac = nas_security::nas_mac_calculate(
-                ue.selected_int_algorithm,
-                &ue.knas_int,
-                u32::from(count),
-                nas_security::NAS_SECURITY_BEARER,
-                nas_security::NAS_SECURITY_UPLINK_DIRECTION,
-                &pdu,
-            );
-            pdu.extend_from_slice(&mac[2..]);
-            pdu
-        };
-        for (what, nas_pdu, is_verified) in [
-            ("verified", verified, true),
-            ("plain", attach.clone(), false),
-            ("not verified", not_verified, false),
-            ("service request", service_request(LAST_COUNT + 1), true),
-        ] {
-            let enb_ue_id = named(&nas_pdu);
-            let handover = || refused_handover_to_5gs(&ctx, enb_ue_id);
-            let expected = match is_verified {
-                true => UNKNOWN_E_RAB_ID,
-                false => INTERACTION_WITH_OTHER_PROCEDURE,
-            };
-            assert_eq!(handover(), expected, "{what}");
-            nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &authentication_response()));
-            assert_eq!(handover(), UNKNOWN_E_RAB_ID, "{what}: authenticated");
-        }
-
-        let third = enb_with_connection(&ctx);
-        nas_eps_handle_uplink(&ctx, uplink(third, &attach));
-        let mme_ue_id = ctx.enb_ue_find_by_id(third).unwrap().mme_ue_id;
-        assert_ne!(mme_ue_id, stored);
-        let handover = || refused_handover_to_5gs(&ctx, third);
-        assert_eq!(handover(), INTERACTION_WITH_OTHER_PROCEDURE);
-        let identity = imsi_identity();
-        let mut pdu = vec![
-            NAS_PROTOCOL_DISCRIMINATOR_EMM,
-            NasEpsMessageType::IdentityResponse as u8,
-            identity.len() as u8,
-        ];
-        pdu.extend_from_slice(&identity);
-        nas_eps_handle_uplink(&ctx, uplink(third, &pdu));
-        assert_eq!(
-            ctx.mme_ue_find_by_id(mme_ue_id).unwrap().imsi_bcd,
-            TEST_IMSI
-        );
-        assert_eq!(handover(), INTERACTION_WITH_OTHER_PROCEDURE);
-        // The vector of the HSS.
-        if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
-            ue.xres[..8].copy_from_slice(&[0xaa; 8]);
-            ue.xres_len = 8;
-            ue.ue_network_capability.eea = 0xf0;
-            ue.ue_network_capability.eia = 0xf0;
-        }
-        nas_eps_handle_uplink(&ctx, uplink(third, &authentication_response()));
-        assert_eq!(handover(), UNKNOWN_E_RAB_ID);
     }
 
     /// #828: a CS fallback EXTENDED SERVICE REQUEST (service type 0) during a
@@ -3556,12 +3613,11 @@ mod tests {
 
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &pdu));
 
-        // The EMM attach handler ran: the identity was parsed onto a UE context
-        // and indexed, and the ESM container was held for the security context.
-        let mme_ue_id = ctx
-            .mme_ue_find_by_imsi(TEST_IMSI)
-            .expect("attach request must index the UE by IMSI");
-        let mme_ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+        // The EMM attach handler ran: the identity was parsed onto a UE context,
+        // and the ESM container was held for the security context.
+        let mme_ue = context_of(&ctx, enb_ue_id);
+        let mme_ue_id = mme_ue.id;
+        assert_eq!(mme_ue.imsi_bcd, TEST_IMSI);
         assert_eq!(mme_ue.nas_eps.type_, MmeEpsType::AttachRequest);
         assert_eq!(mme_ue.nas_eps.attach_type, 1);
         assert_eq!(mme_ue.ue_network_capability.eea, 0xf0);
@@ -3578,31 +3634,24 @@ mod tests {
         // No vector, so no challenge went out and no identity was requested.
         assert!(mme_ue.t3460.pkbuf.is_none());
         assert!(mme_ue.t3470.pkbuf.is_none());
+        // The UE is found by the IMSI when it is authenticated.
+        assert!(ctx.mme_ue_find_by_imsi(TEST_IMSI).is_none());
+        authenticate_ue(&ctx, enb_ue_id);
+        assert_eq!(ctx.mme_ue_find_by_imsi(TEST_IMSI), Some(mme_ue_id));
     }
 
     #[test]
     fn test_attach_request_with_a_vector_sends_authentication_request() {
         let ctx = test_ctx();
         let enb_ue_id = enb_with_connection(&ctx);
-        // A UE context that already holds an HSS vector, as
-        // `mme_s6a_handle_aia` would leave it.
-        let mme_ue_id = ctx.mme_ue_add(enb_ue_id);
-        ctx.enb_ue_associate_mme_ue(enb_ue_id, mme_ue_id);
-        {
-            let mut pool = ctx.mme_ue_pool.write().unwrap();
-            let mme_ue = pool.get_mut(&mme_ue_id).unwrap();
-            mme_ue.xres[..8].copy_from_slice(&[0xaa; 8]);
-            mme_ue.xres_len = 8;
-            mme_ue.rand = [0x11; 16];
-            mme_ue.autn = [0x22; 16];
-        }
         let pdu = attach_request(&imsi_identity(), &pdn_connectivity_request(1, false));
-
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &pdu));
+        let mme_ue = context_of(&ctx, enb_ue_id);
 
-        let mme_ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+        answer_air(&ctx, mme_ue.id, mme_ue.s6a_request);
+
         assert_eq!(
-            emm_message_type(&mme_ue.t3460.pkbuf),
+            emm_message_type(&context_of(&ctx, enb_ue_id).t3460.pkbuf),
             Some(NasEpsMessageType::AuthenticationRequest as u8),
             "an Authentication Request must be armed on T3460"
         );
@@ -3675,12 +3724,15 @@ mod tests {
         let first_enb_ue = enb_with_connection(&ctx);
         let pdu = attach_request(&imsi_identity(), &pdn_connectivity_request(1, false));
         nas_eps_handle_uplink(&ctx, uplink(first_enb_ue, &pdu));
+        authenticate_ue(&ctx, first_enb_ue);
         let first_mme_ue = ctx.mme_ue_find_by_imsi(TEST_IMSI).unwrap();
 
         // The same subscriber attaches again on a fresh S1 connection.
         let enb_id = ctx.enb_ue_find_by_id(first_enb_ue).unwrap().enb_id;
         let second_enb_ue = ctx.enb_ue_add(enb_id, 101);
         nas_eps_handle_uplink(&ctx, uplink(second_enb_ue, &pdu));
+        assert_eq!(ctx.mme_ue_find_by_imsi(TEST_IMSI), Some(first_mme_ue));
+        authenticate_ue(&ctx, second_enb_ue);
 
         // The index must point at the surviving context, not be left dangling by
         // the stale context's removal.
@@ -3711,34 +3763,18 @@ mod tests {
         let first_enb_ue = enb_with_connection(ctx);
         let attach = attach_request(&imsi_identity(), &pdn_connectivity_request(1, false));
         nas_eps_handle_uplink(ctx, uplink(first_enb_ue, &attach));
-        let first_mme_ue = ctx.mme_ue_find_by_imsi(TEST_IMSI).unwrap();
-        {
-            // The first attach had taken a context into use.
-            let mut pool = ctx.mme_ue_pool.write().unwrap();
-            pool.get_mut(&first_mme_ue)
-                .unwrap()
-                .security_context_available = true;
-        }
+        // The first attach takes a context into use.
+        authenticate_ue(ctx, first_enb_ue);
+        assert!(context_of(ctx, first_enb_ue).security_context_available);
 
         let enb_id = ctx.enb_ue_find_by_id(first_enb_ue).unwrap().enb_id;
         let second_enb_ue = ctx.enb_ue_add(enb_id, 102);
         nas_eps_handle_uplink(ctx, uplink(second_enb_ue, &attach));
-        let mme_ue_id = ctx.mme_ue_find_by_imsi(TEST_IMSI).unwrap();
-        assert_ne!(
-            mme_ue_id, first_mme_ue,
-            "the old context is implicitly detached"
-        );
-        {
-            // A fresh vector for the re-attach, as the AIA would deliver.
-            let mut pool = ctx.mme_ue_pool.write().unwrap();
-            let mme_ue = pool.get_mut(&mme_ue_id).unwrap();
-            assert!(!mme_ue.security_context_available);
-            mme_ue.xres[..8].copy_from_slice(&[0xaa; 8]);
-            mme_ue.xres_len = 8;
-            mme_ue.rand = [0x11; 16];
-            mme_ue.autn = [0x22; 16];
-            mme_ue.kasme = [0x44; 32];
-        }
+        // A fresh vector for the re-attach.
+        let mme_ue = context_of(ctx, second_enb_ue);
+        let mme_ue_id = mme_ue.id;
+        assert!(!mme_ue.security_context_available);
+        answer_air(ctx, mme_ue_id, mme_ue.s6a_request);
         (second_enb_ue, mme_ue_id)
     }
 
@@ -3842,10 +3878,11 @@ mod tests {
 
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &pdu));
 
-        let mme_ue_id = ctx
-            .mme_ue_find_by_imsi(TEST_IMSI)
-            .expect("the protected Attach Request must be processed (TS 24.301 4.4.4.3)");
-        let mme_ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+        let mme_ue = context_of(&ctx, enb_ue_id);
+        assert_eq!(
+            mme_ue.imsi_bcd, TEST_IMSI,
+            "the protected Attach Request must be processed (TS 24.301 4.4.4.3)"
+        );
         assert_eq!(mme_ue.nas_eps.type_, MmeEpsType::AttachRequest);
         assert!(
             !mme_ue.security_context_available,
@@ -3867,7 +3904,7 @@ mod tests {
 
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &pdu));
 
-        assert!(ctx.mme_ue_find_by_imsi(TEST_IMSI).is_none());
+        assert!(context_of(&ctx, enb_ue_id).imsi_bcd.is_empty());
     }
 
     /// Only the §4.4.4.3 list, only integrity-protected headers, only whole PDUs.
@@ -3925,13 +3962,15 @@ mod tests {
 
         // TS 24.301 §4.4.4.3: an ATTACH REQUEST that fails the integrity check is
         // processed, and the MME authenticates before going further (#481).
+        let attaching = context_of(&ctx, enb_ue_id);
         assert_eq!(
-            ctx.mme_ue_find_by_imsi(TEST_IMSI),
-            Some(mme_ue_id),
+            attaching.imsi_bcd, TEST_IMSI,
             "a MAC-failed Attach Request must still be processed"
         );
+        assert_eq!(attaching.nas_eps.type_, MmeEpsType::AttachRequest);
+        assert_ne!(attaching.id, mme_ue_id);
         let mme_ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
-        assert_eq!(mme_ue.nas_eps.type_, MmeEpsType::AttachRequest);
+        assert!(mme_ue.security_context_available, "the older context stays");
         assert!(
             !mme_ue.mac_failed,
             "the failure flag must not leak into the next message"
@@ -3942,6 +3981,8 @@ mod tests {
     fn test_identity_response_indexes_the_imsi() {
         let ctx = test_ctx();
         let enb_ue_id = enb_with_connection(&ctx);
+        let attach = attach_request(&guti_identity(2, 1, 0xc0ff_ee01), &[]);
+        nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &attach));
         let identity = imsi_identity();
         let mut pdu = vec![
             NAS_PROTOCOL_DISCRIMINATOR_EMM,
@@ -3951,6 +3992,8 @@ mod tests {
         pdu.extend_from_slice(&identity);
 
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &pdu));
+        assert_eq!(context_of(&ctx, enb_ue_id).imsi_bcd, TEST_IMSI);
+        authenticate_ue(&ctx, enb_ue_id);
 
         assert!(
             ctx.mme_ue_find_by_imsi(TEST_IMSI).is_some(),
@@ -4298,6 +4341,7 @@ mod tests {
                 s_tmsi: Some((1, 0x689)),
             },
         );
+        authenticate_ue(&ctx, new_conn);
         let fresh = ctx
             .mme_ue_find_by_imsi(TEST_IMSI)
             .expect("re-attach indexed");
@@ -4343,8 +4387,7 @@ mod tests {
         // exactly as it was rather than half-advancing the procedure.
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &pdu));
 
-        let mme_ue_id = ctx.mme_ue_find_by_imsi(TEST_IMSI).expect("UE indexed");
-        let mme_ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+        let mme_ue = context_of(&ctx, enb_ue_id);
         assert_eq!(mme_ue.xres_len, 0, "no vector may be invented");
         assert!(
             mme_ue.t3460.pkbuf.is_none(),
@@ -4387,14 +4430,14 @@ mod tests {
 
     #[test]
     fn test_update_location_queue_helper_reports_a_dropped_request() {
-        assert!(!crate::fd_path::queue_update_location(4242, true));
+        assert!(!crate::fd_path::queue_update_location(4242, 1, true));
     }
 
     #[test]
     fn test_queue_helper_reports_a_dropped_request() {
         // The sync side must never fail its caller's procedure, so an absent
         // queue is a `false` return and a log line, not a panic.
-        assert!(!crate::fd_path::queue_authentication_information(4242));
+        assert!(!crate::fd_path::queue_authentication_information(4242, 1));
     }
 
     #[test]
@@ -4852,6 +4895,7 @@ mod tests {
         crate::fd_path::on_update_location_answer(
             &ctx,
             mme_ue_id,
+            ctx.mme_ue_find_by_id(mme_ue_id).unwrap().s6a_request,
             Ok(crate::fd_path::UlaMessage {
                 result_code: 2001,
                 subscription_data: crate::fd_path::SubscriptionData {

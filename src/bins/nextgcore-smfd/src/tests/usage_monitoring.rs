@@ -190,7 +190,6 @@ impl Net {
     /// The UE sends `packets` of 1000 octets to `server`.
     pub(super) async fn uplink(&self, server: [u8; 4], packets: usize) {
         let b = self.binding();
-        let (teid, _) = lookup_upf_ul_endpoint(&self.reference).expect("the uplink F-TEID");
         let mut inner = vec![0u8; 1000];
         inner[0] = 0x45;
         inner[2..4].copy_from_slice(&1000u16.to_be_bytes());
@@ -198,6 +197,15 @@ impl Net {
         inner[9] = 17;
         inner[12..16].copy_from_slice(&b.ue_ip);
         inner[16..20].copy_from_slice(&server);
+        for _ in 0..packets {
+            self.ue_sends(&inner).await;
+        }
+    }
+
+    /// The UE sends the IP packet `inner`.
+    pub(super) async fn ue_sends(&self, inner: &[u8]) {
+        let b = self.binding();
+        let (teid, _) = lookup_upf_ul_endpoint(&self.reference).expect("the uplink F-TEID");
         let container = nextgcore_gtp::v1::types::PduSessionContainer::Ul(
             nextgcore_gtp::v1::types::UlPduSessionInformation {
                 qfi: b.qfi,
@@ -206,10 +214,43 @@ impl Net {
         );
         let container = container.encode_content();
         let gpdu =
-            nextgcore_upfd::data_plane::build_relay_gpdu(teid, Some(&container), &inner).unwrap();
-        for _ in 0..packets {
-            self.n3.1.send_to(&gpdu, self.n3.0).await.unwrap();
+            nextgcore_upfd::data_plane::build_relay_gpdu(teid, Some(&container), inner).unwrap();
+        self.n3.1.send_to(&gpdu, self.n3.0).await.unwrap();
+    }
+
+    /// The downlink of the session goes to the socket of the gNB.
+    pub(super) fn has_downlink(&self) {
+        let gnb = self.n3.1.local_addr().unwrap();
+        self.session().set_dl_tunnel(0x77, gnb);
+    }
+
+    /// The next IP packet that the UE gets.
+    pub(super) async fn ue_gets(&self) -> Vec<u8> {
+        let mut buf = [0; 2048];
+        loop {
+            let packet = self.n3.1.recv(&mut buf);
+            let n = tokio::time::timeout(std::time::Duration::from_secs(10), packet);
+            let n = n.await.expect("a packet for the UE").unwrap();
+            // A G-PDU with a PDU Session Container of 4 octets.
+            if buf[1] == 0xff {
+                return buf[16..n].to_vec();
+            }
         }
+    }
+
+    /// What the UPF dropped.
+    pub(super) fn dropped(&self) -> u64 {
+        let dropped = &self.upf.dp.stats.dropped_packets;
+        dropped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn fars_and_urrs(&self) -> (Vec<u32>, Vec<u32>) {
+        let session = self.session();
+        let mut fars: Vec<u32> = session.fars.read().unwrap().keys().copied().collect();
+        let mut urrs: Vec<u32> = session.urrs.read().unwrap().keys().copied().collect();
+        fars.sort();
+        urrs.sort();
+        (fars, urrs)
     }
 
     /// The URRs of the PDR that takes a downlink packet of `server`.

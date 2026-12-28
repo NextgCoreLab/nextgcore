@@ -469,6 +469,7 @@ pub fn nas_eps_security_encode(
     if new_security_context {
         mme_ue.dl_count = 0;
         mme_ue.ul_count = 0;
+        mme_ue.ul_count_established = false;
     }
 
     // Disable ciphering/integrity if algorithm is 0
@@ -541,28 +542,32 @@ pub fn nas_eps_security_encode(
 // NAS Security Decode
 // ============================================================================
 
-/// UL count structure for tracking overflow
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UlCount {
-    /// Sequence number (8 bits)
-    pub sqn: u8,
-    /// Overflow counter (16 bits)
-    pub overflow: u16,
+/// The uplink NAS COUNT of a message that carries only the low bits of it (TS 24.301 §4.4.3.1):
+/// the next one from `stored` on that ends in `received`. `bits` is the mask of those bits.
+fn estimated_ul_count(stored: u32, received: u8, bits: u32) -> u32 {
+    let received = u32::from(received) & bits;
+    let overflow = if received < stored & bits {
+        bits + 1
+    } else {
+        0
+    };
+    ((stored & !bits) + overflow + received) & 0x00ff_ffff
 }
 
-impl UlCount {
-    /// Get 32-bit count value
-    pub fn to_u32(&self) -> u32 {
-        ((self.overflow as u32) << 8) | (self.sqn as u32)
+/// Whether a message with the uplink NAS COUNT `count` is not accepted a second time (TS 24.301
+/// §4.4.3.2): with this security context a message with the same or a higher one was accepted. Marks
+/// `mac_failed` then.
+fn is_used_ul_count(mme_ue: &mut MmeUe, count: u32) -> bool {
+    let is_used = mme_ue.ul_count_established && count <= mme_ue.ul_count;
+    if is_used {
+        log::warn!(
+            "NAS message with the uplink COUNT 0x{count:06x} discarded: the last one had \
+             0x{:06x}",
+            mme_ue.ul_count
+        );
+        mme_ue.mac_failed = true;
     }
-
-    /// Set from 32-bit value
-    pub fn from_u32(value: u32) -> Self {
-        Self {
-            sqn: (value & 0xff) as u8,
-            overflow: ((value >> 8) & 0xffff) as u16,
-        }
-    }
+    is_used
 }
 
 /// Decode and verify NAS message security
@@ -575,6 +580,10 @@ impl UlCount {
 /// # Returns
 /// * `Ok(())` - Message decoded successfully (check mme_ue.mac_failed for MAC status)
 /// * `Err(&str)` - On error
+///
+/// The uplink NAS COUNT is stored after the message is verified, so a message that is not leaves the
+/// UE's record as it was, but for `mac_failed` (TS 24.301 §4.4.3.3). Without a security context
+/// nothing can be verified, which is an error.
 pub fn nas_eps_security_decode(
     mme_ue: &mut MmeUe,
     security_header_type: SecurityHeaderTypeFlags,
@@ -584,21 +593,16 @@ pub fn nas_eps_security_decode(
     if security_header_type.service_request {
         return decode_service_request(mme_ue, message);
     }
-
-    // If no security context, disable security processing
     let mut flags = security_header_type;
+    if !flags.integrity_protected {
+        // A plain message is the message.
+        return Ok(());
+    }
     if !mme_ue.security_context_available {
-        flags.integrity_protected = false;
-        flags.new_security_context = false;
-        flags.ciphered = false;
+        return Err("No NAS security context");
     }
 
-    // Reset UL count for new security context
-    if flags.new_security_context {
-        mme_ue.ul_count = 0;
-    }
-
-    // Disable ciphering/integrity if algorithm is 0
+    // EIA0 and EEA0: nothing to verify or to decipher, but the NAS COUNT goes on.
     if mme_ue.selected_enc_algorithm == 0 {
         flags.ciphered = false;
     }
@@ -606,84 +610,82 @@ pub fn nas_eps_security_decode(
         flags.integrity_protected = false;
     }
 
-    if flags.ciphered || flags.integrity_protected {
-        // Need at least 6 bytes for security header
-        if message.len() < 6 {
-            return Err("Message too short for security header");
+    if message.len() < 6 {
+        return Err("Message too short for security header");
+    }
+    let header = NasEpsSecurityHeader::decode(message).ok_or("Failed to decode security header")?;
+
+    // A header for a new security context is the one of the first message with it, the SECURITY MODE
+    // COMPLETE. The NAS COUNT began at 0 with the SECURITY MODE COMMAND ([`nas_eps_security_encode`]).
+    if flags.new_security_context && flags.integrity_protected && mme_ue.ul_count_established {
+        log::warn!(
+            "NAS message for a new security context discarded: the context is in use (uplink COUNT \
+             0x{:06x})",
+            mme_ue.ul_count
+        );
+        mme_ue.mac_failed = true;
+        return Err("NAS security context is not new");
+    }
+    let stored = match flags.new_security_context {
+        true => 0,
+        false => mme_ue.ul_count,
+    };
+    let ul_count = estimated_ul_count(stored, header.sequence_number, 0xff);
+
+    if flags.integrity_protected {
+        if is_used_ul_count(mme_ue, ul_count) {
+            return Err("NAS COUNT was used before");
         }
-
-        // Parse security header
-        let header =
-            NasEpsSecurityHeader::decode(message).ok_or("Failed to decode security header")?;
-
-        // Update UL count
-        let ul_count = UlCount::from_u32(mme_ue.ul_count);
-        let mut new_ul_count = ul_count;
-        if ul_count.sqn > header.sequence_number {
-            new_ul_count.overflow = new_ul_count.overflow.wrapping_add(1);
+        let calculated_mac = nas_mac_calculate(
+            mme_ue.selected_int_algorithm,
+            &mme_ue.knas_int,
+            ul_count,
+            NAS_SECURITY_BEARER,
+            NAS_SECURITY_UPLINK_DIRECTION,
+            &message[5..], // the sequence number and the NAS message
+        );
+        let received_mac = header.message_authentication_code.to_be_bytes();
+        if !nextgcore_crypt::ct::ct_eq(&calculated_mac, &received_mac) {
+            log::warn!("NAS MAC verification failed (uplink COUNT 0x{ul_count:06x})");
+            // TS 24.301 §4.4.4.3: a message that fails the integrity check
+            // is discarded and must not be processed further. The flag is
+            // kept for the caller's diagnostics, but the error is what makes
+            // that impossible to ignore: this used to strip the header,
+            // decrypt, and answer Ok.
+            mme_ue.mac_failed = true;
+            return Err("NAS integrity check failed");
         }
-        new_ul_count.sqn = header.sequence_number;
-        mme_ue.ul_count = new_ul_count.to_u32();
+        mme_ue.ul_count_established = true;
+    }
+    mme_ue.ul_count = ul_count;
 
-        // Verify MAC if integrity protected
-        if flags.integrity_protected {
-            // Build message for MAC calculation (sequence number + payload)
-            let msg_for_mac = &message[5..]; // Skip first 5 bytes (header without sqn)
+    // Strip security header (6 bytes)
+    *message = message[6..].to_vec();
 
-            let calculated_mac = nas_mac_calculate(
-                mme_ue.selected_int_algorithm,
-                &mme_ue.knas_int,
-                mme_ue.ul_count,
-                NAS_SECURITY_BEARER,
-                NAS_SECURITY_UPLINK_DIRECTION,
-                msg_for_mac,
-            );
-
-            let calculated_mac_u32 = ((calculated_mac[0] as u32) << 24)
-                | ((calculated_mac[1] as u32) << 16)
-                | ((calculated_mac[2] as u32) << 8)
-                | (calculated_mac[3] as u32);
-
-            if header.message_authentication_code != calculated_mac_u32 {
-                log::warn!(
-                    "NAS MAC verification failed (0x{:08x} != 0x{:08x})",
-                    header.message_authentication_code,
-                    calculated_mac_u32
-                );
-                // TS 24.301 §4.4.4.3: a message that fails the integrity check
-                // is discarded and must not be processed further. The flag is
-                // kept for the caller's diagnostics, but the error is what makes
-                // that impossible to ignore: this used to strip the header,
-                // decrypt, and answer Ok.
-                mme_ue.mac_failed = true;
-                return Err("NAS integrity check failed");
-            }
+    // Decrypt if ciphered
+    if flags.ciphered {
+        if message.is_empty() {
+            return Err("Cannot decrypt empty message");
         }
-
-        // Strip security header (6 bytes)
-        *message = message[6..].to_vec();
-
-        // Decrypt if ciphered
-        if flags.ciphered {
-            if message.is_empty() {
-                return Err("Cannot decrypt empty message");
-            }
-            nas_encrypt(
-                mme_ue.selected_enc_algorithm,
-                &mme_ue.knas_enc,
-                mme_ue.ul_count,
-                NAS_SECURITY_BEARER,
-                NAS_SECURITY_UPLINK_DIRECTION,
-                message,
-            );
-        }
+        nas_encrypt(
+            mme_ue.selected_enc_algorithm,
+            &mme_ue.knas_enc,
+            ul_count,
+            NAS_SECURITY_BEARER,
+            NAS_SECURITY_UPLINK_DIRECTION,
+            message,
+        );
     }
 
     Ok(())
 }
 
-/// Decode service request with short MAC
-fn decode_service_request(mme_ue: &mut MmeUe, message: &mut Vec<u8>) -> Result<(), &'static str> {
+/// Verify a SERVICE REQUEST: 5 bits of the sequence number (TS 24.301 §9.9.3.19) and a short MAC
+/// (§9.9.3.28).
+fn decode_service_request(mme_ue: &mut MmeUe, message: &[u8]) -> Result<(), &'static str> {
+    if !mme_ue.security_context_available {
+        return Err("No NAS security context");
+    }
     if mme_ue.selected_int_algorithm == 0 {
         log::warn!("Integrity algorithm is not defined");
         return Err("Integrity algorithm not defined");
@@ -693,55 +695,28 @@ fn decode_service_request(mme_ue: &mut MmeUe, message: &mut Vec<u8>) -> Result<(
         return Err("Service request message too short");
     }
 
-    // Extract KSI and sequence number from byte 1
-    let ksi_and_sqn = message[1];
-    let estimated_sqn = ksi_and_sqn & 0x1f;
-
-    // Calculate full sequence number
-    let ul_count = UlCount::from_u32(mme_ue.ul_count);
-    let sqn_high_3bit = ul_count.sqn & 0xe0;
-    let mut new_sqn = estimated_sqn + sqn_high_3bit;
-    if (ul_count.sqn & 0x1f) > estimated_sqn {
-        new_sqn = new_sqn.wrapping_add(0x20);
+    let ul_count = estimated_ul_count(mme_ue.ul_count, message[1], 0x1f);
+    if is_used_ul_count(mme_ue, ul_count) {
+        return Err("NAS COUNT was used before");
     }
-
-    let mut new_ul_count = ul_count;
-    if ul_count.sqn > new_sqn {
-        new_ul_count.overflow = new_ul_count.overflow.wrapping_add(1);
-    }
-    new_ul_count.sqn = new_sqn;
-    mme_ue.ul_count = new_ul_count.to_u32();
-
-    // Save original MAC
-    let original_mac = [message[2], message[3]];
-
-    // Trim message for MAC calculation (first 2 bytes only)
-    let msg_for_mac = message[..2].to_vec();
-
-    // Calculate MAC
     let calculated_mac = nas_mac_calculate(
         mme_ue.selected_int_algorithm,
         &mme_ue.knas_int,
-        mme_ue.ul_count,
+        ul_count,
         NAS_SECURITY_BEARER,
         NAS_SECURITY_UPLINK_DIRECTION,
-        &msg_for_mac,
+        &message[..2],
     );
-
-    // Compare short MAC (last 2 bytes)
-    if calculated_mac[2] != original_mac[0] || calculated_mac[3] != original_mac[1] {
-        log::warn!(
-            "NAS MAC verification failed ({:02x}{:02x} != {:02x}{:02x})",
-            calculated_mac[2],
-            calculated_mac[3],
-            original_mac[0],
-            original_mac[1]
-        );
+    // The short MAC is the last two octets.
+    if !nextgcore_crypt::ct::ct_eq(&calculated_mac[2..], &message[2..4]) {
+        log::warn!("SERVICE REQUEST: MAC verification failed (uplink COUNT 0x{ul_count:06x})");
         // TS 24.301 §4.4.4.3, as on the full-MAC path: a SERVICE REQUEST whose
         // short MAC does not verify is discarded, not admitted.
         mme_ue.mac_failed = true;
         return Err("NAS integrity check failed");
     }
+    mme_ue.ul_count = ul_count;
+    mme_ue.ul_count_established = true;
 
     Ok(())
 }
@@ -800,17 +775,24 @@ mod tests {
         assert!(flags.service_request);
     }
 
+    /// The next COUNT that ends in the received bits, also over a wrap of them.
     #[test]
-    fn test_ul_count() {
-        let count = UlCount {
-            sqn: 0x12,
-            overflow: 0x0034,
-        };
-        assert_eq!(count.to_u32(), 0x003412);
-
-        let count2 = UlCount::from_u32(0x003412);
-        assert_eq!(count2.sqn, 0x12);
-        assert_eq!(count2.overflow, 0x0034);
+    fn the_uplink_count_is_estimated_from_its_low_bits() {
+        for (stored, received, bits, count) in [
+            (0x0000, 0x00, 0xff, 0x0000),
+            (0x12fe, 0xff, 0xff, 0x12ff),
+            (0x12ff, 0x00, 0xff, 0x1300),
+            (0x12f0, 0x03, 0xff, 0x1303),
+            (0x1203, 0x05, 0x1f, 0x1205),
+            (0x121f, 0x00, 0x1f, 0x1220),
+            (0x12ff, 0x02, 0x1f, 0x1302),
+            // The KSI in the high bits is not part of it.
+            (0x1203, 0xe5, 0x1f, 0x1205),
+            (0xff_ffff, 0x00, 0xff, 0),
+        ] {
+            let estimated = estimated_ul_count(stored, received, bits);
+            assert_eq!(estimated, count, "{stored:#x} {received:#x} {bits:#x}");
+        }
     }
 
     #[test]
@@ -1130,5 +1112,174 @@ mod tests {
 
         assert!(result.is_err());
         assert!(ue.mac_failed);
+    }
+
+    fn secured_ue() -> MmeUe {
+        MmeUe {
+            security_context_available: true,
+            selected_int_algorithm: 2,
+            knas_int: [0x33; 16],
+            selected_enc_algorithm: 2,
+            knas_enc: [0x44; 16],
+            ..Default::default()
+        }
+    }
+
+    const TAU_COMPLETE: [u8; 2] = [0x07, 0x4a];
+
+    fn mac_of(ue: &MmeUe, count: u32, octets: &[u8]) -> [u8; 4] {
+        let (bearer, up) = (NAS_SECURITY_BEARER, NAS_SECURITY_UPLINK_DIRECTION);
+        nas_mac_calculate(
+            ue.selected_int_algorithm,
+            &ue.knas_int,
+            count,
+            bearer,
+            up,
+            octets,
+        )
+    }
+
+    /// The message of the UE with this header type and NAS COUNT.
+    fn sent(ue: &MmeUe, header_type: u8, count: u32) -> Vec<u8> {
+        let mut message = TAU_COMPLETE.to_vec();
+        if matches!(header_type, 2 | 4) {
+            let (bearer, up) = (NAS_SECURITY_BEARER, NAS_SECURITY_UPLINK_DIRECTION);
+            nas_encrypt(
+                ue.selected_enc_algorithm,
+                &ue.knas_enc,
+                count,
+                bearer,
+                up,
+                &mut message,
+            );
+        }
+        message.insert(0, count as u8);
+        let mut pdu = vec![header_type << 4 | 7];
+        pdu.extend_from_slice(&mac_of(ue, count, &message));
+        pdu.extend_from_slice(&message);
+        pdu
+    }
+
+    fn sent_service_request(ue: &MmeUe, count: u32) -> Vec<u8> {
+        let mut pdu = vec![0xc7, 0x20 | (count & 0x1f) as u8];
+        let mac = mac_of(ue, count, &pdu);
+        pdu.extend_from_slice(&mac[2..]);
+        pdu
+    }
+
+    fn accepted(ue: &mut MmeUe, pdu: &[u8]) -> bool {
+        let flags = SecurityHeaderTypeFlags::from_header_type(pdu[0] >> 4);
+        let mut message = pdu.to_vec();
+        let decoded = nas_eps_security_decode(ue, flags, &mut message).is_ok();
+        if decoded && !flags.service_request {
+            assert_eq!(message, TAU_COMPLETE);
+        }
+        decoded
+    }
+
+    /// What a message changes in the record: not `mac_failed`, which the caller takes.
+    fn state(ue: &MmeUe) -> (u32, bool, u32) {
+        (ue.ul_count, ue.ul_count_established, ue.dl_count)
+    }
+
+    /// TS 24.301 §4.4.3.2: a NAS COUNT is accepted at most one time, and only if the integrity is
+    /// verified. A message that is not accepted changes nothing.
+    #[test]
+    fn a_nas_count_is_accepted_once() {
+        let mut ue = secured_ue();
+        // The COUNT of the context in use before.
+        (ue.ul_count, ue.ul_count_established) = (9, true);
+        nas_eps_security_encode(
+            &mut ue,
+            SecurityHeaderType::IntegrityProtectedNewContext,
+            &[0x07, 0x5d],
+        );
+        assert_eq!(state(&ue), (0, false, 1));
+        let complete = sent(&ue, 4, 0);
+        let mut wrong = complete.clone();
+        wrong[1] ^= 1;
+        assert!(!accepted(&mut ue, &wrong));
+        assert_eq!(state(&ue), (0, false, 1));
+        assert!(accepted(&mut ue, &complete));
+        assert_eq!(state(&ue), (0, true, 1));
+        // The context is not new any more.
+        let second = sent(&ue, 4, 1);
+        assert!(!accepted(&mut ue, &second) && std::mem::take(&mut ue.mac_failed));
+        assert_eq!(state(&ue), (0, true, 1));
+
+        // Messages in between were lost, and the sequence number wraps twice.
+        for count in [1, 9, 0xff, 0x100, 0x1f0, 0x203] {
+            let next = sent(&ue, 2, count);
+            let mut wrong = next.clone();
+            wrong[1] ^= 1;
+            let before = state(&ue);
+            assert!(!accepted(&mut ue, &wrong) && std::mem::take(&mut ue.mac_failed));
+            assert_eq!(state(&ue), before);
+            assert!(accepted(&mut ue, &next), "{count:#x}");
+            assert_eq!(state(&ue), (count, true, 1));
+            for again in [next, complete.clone(), sent(&ue, 1, count - 1)] {
+                assert!(!accepted(&mut ue, &again), "{count:#x}");
+                assert!(std::mem::take(&mut ue.mac_failed));
+                assert_eq!(state(&ue), (count, true, 1));
+            }
+        }
+    }
+
+    /// The same for the 5 bits of a SERVICE REQUEST.
+    #[test]
+    fn a_nas_count_of_a_service_request_is_accepted_once() {
+        let mut ue = secured_ue();
+        (ue.ul_count, ue.ul_count_established) = (0xfd, true);
+        for count in [0xfe, 0xff, 0x100, 0x11f, 0x120, 0x13a] {
+            let next = sent_service_request(&ue, count);
+            let mut wrong = next.clone();
+            wrong[3] ^= 1;
+            let before = state(&ue);
+            assert!(!accepted(&mut ue, &wrong) && std::mem::take(&mut ue.mac_failed));
+            assert_eq!(state(&ue), before);
+            assert!(accepted(&mut ue, &next), "{count:#x}");
+            assert_eq!(state(&ue), (count, true, 0));
+            assert!(!accepted(&mut ue, &next) && std::mem::take(&mut ue.mac_failed));
+            assert_eq!(state(&ue), (count, true, 0));
+        }
+    }
+
+    /// The first uplink message with a repeated SECURITY MODE COMMAND has the COUNT 1, as the UE
+    /// counts its lost SECURITY MODE COMPLETE too.
+    #[test]
+    fn a_repeated_security_mode_complete_is_accepted() {
+        let mut ue = secured_ue();
+        let complete = sent(&ue, 4, 1);
+        assert!(accepted(&mut ue, &complete));
+        assert_eq!(state(&ue), (1, true, 0));
+    }
+
+    /// Replay protection is not applicable when EIA0 is used (TS 24.301 §4.4.3.2).
+    #[test]
+    fn eia0_has_no_replay_protection() {
+        for (encryption, header_type) in [(0, 1), (2, 2)] {
+            let mut ue = secured_ue();
+            (ue.selected_int_algorithm, ue.selected_enc_algorithm) = (0, encryption);
+            for count in [3, 3, 4] {
+                let message = sent(&ue, header_type, count);
+                assert!(accepted(&mut ue, &message));
+                assert_eq!(state(&ue), (count, false, 0));
+            }
+        }
+    }
+
+    /// Nothing is verified without a security context.
+    #[test]
+    fn a_protected_message_needs_a_security_context() {
+        let mut ue = secured_ue();
+        ue.security_context_available = false;
+        for pdu in [
+            sent(&ue, 1, 1),
+            sent(&ue, 4, 0),
+            sent_service_request(&ue, 1),
+        ] {
+            assert!(!accepted(&mut ue, &pdu));
+            assert_eq!(state(&ue), (0, false, 0));
+        }
     }
 }

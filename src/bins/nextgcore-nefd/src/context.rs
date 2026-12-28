@@ -463,6 +463,10 @@ pub struct NefUeIdProvisioning {
     pub owner_id: Option<String>,
     /// The `UeIdMappingInfo` as provisioned.
     pub info: serde_json::Value,
+    /// When the UDR got the mapping last, in UNIX seconds (#3675). `None`: not known, for one
+    /// of an older version.
+    #[serde(default)]
+    pub synchronized_at: Option<i64>,
 }
 
 impl NefUeIdProvisioning {
@@ -1036,9 +1040,17 @@ impl NefContext {
 
     /// #2260: every provisioning made for `af_id`.
     pub fn ueid_provisionings_of(&self, af_id: &str) -> Vec<NefUeIdProvisioning> {
+        self.ueid_provisionings_where(|p| p.af_id == af_id)
+    }
+
+    /// The provisionings that are `wanted`.
+    pub fn ueid_provisionings_where(
+        &self,
+        wanted: impl Fn(&NefUeIdProvisioning) -> bool,
+    ) -> Vec<NefUeIdProvisioning> {
         self.ueid_provisionings
             .read()
-            .map(|m| m.values().filter(|p| p.af_id == af_id).cloned().collect())
+            .map(|m| m.values().filter(|p| wanted(p)).cloned().collect())
             .unwrap_or_default()
     }
 

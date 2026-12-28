@@ -1115,12 +1115,16 @@ pub enum PendingS6aRequest {
     AuthenticationInformation {
         /// MME UE pool id the vectors are for
         mme_ue_id: u64,
+        /// [`MmeUe::s6a_request`]
+        number: u64,
     },
     /// Register this MME as the subscriber's serving node and fetch the
     /// subscription data (ULR/ULA, TS 29.272 §5.2.1.1).
     UpdateLocation {
         /// MME UE pool id the subscription is for
         mme_ue_id: u64,
+        /// [`MmeUe::s6a_request`]
+        number: u64,
         /// Whether this is an initial attach, which sets the ULR-Flags bit the
         /// HSS uses to decide whether to cancel a previous MME's registration
         initial_attach: bool,
@@ -1152,12 +1156,12 @@ pub fn install_request_queue() -> Option<tokio::sync::mpsc::UnboundedReceiver<Pe
 /// procedure. `false` means the request was dropped because no queue is
 /// installed (a unit test, or a daemon whose init did not run) — which is logged,
 /// and leaves the UE without a vector exactly as before.
-pub fn queue_authentication_information(mme_ue_id: u64) -> bool {
+pub fn queue_authentication_information(mme_ue_id: u64, number: u64) -> bool {
     let Some(tx) = REQUEST_TX.get() else {
         log::warn!("S6a request dropped: no queue installed (mme_ue_id={mme_ue_id})");
         return false;
     };
-    match tx.send(PendingS6aRequest::AuthenticationInformation { mme_ue_id }) {
+    match tx.send(PendingS6aRequest::AuthenticationInformation { mme_ue_id, number }) {
         Ok(()) => {
             log::debug!("S6a AIR queued for UE {mme_ue_id}");
             true
@@ -1173,13 +1177,14 @@ pub fn queue_authentication_information(mme_ue_id: u64) -> bool {
 ///
 /// Same contract as [`queue_authentication_information`]: safe from synchronous
 /// code, never fails the caller's procedure.
-pub fn queue_update_location(mme_ue_id: u64, initial_attach: bool) -> bool {
+pub fn queue_update_location(mme_ue_id: u64, number: u64, initial_attach: bool) -> bool {
     let Some(tx) = REQUEST_TX.get() else {
         log::warn!("S6a request dropped: no queue installed (mme_ue_id={mme_ue_id})");
         return false;
     };
     match tx.send(PendingS6aRequest::UpdateLocation {
         mme_ue_id,
+        number,
         initial_attach,
     }) {
         Ok(()) => {
@@ -1206,23 +1211,28 @@ pub async fn poll_pending(
 ) {
     while let Ok(request) = rx.try_recv() {
         match request {
-            PendingS6aRequest::AuthenticationInformation { mme_ue_id } => {
-                run_authentication_information(ctx, mme_ue_id).await;
+            PendingS6aRequest::AuthenticationInformation { mme_ue_id, number } => {
+                run_authentication_information(ctx, mme_ue_id, number).await;
             }
             PendingS6aRequest::UpdateLocation {
                 mme_ue_id,
+                number,
                 initial_attach,
             } => {
-                run_update_location(ctx, mme_ue_id, initial_attach).await;
+                run_update_location(ctx, mme_ue_id, number, initial_attach).await;
             }
         }
     }
 }
 
 /// AIR/AIA for one UE, then the AUTHENTICATION REQUEST it enables.
-async fn run_authentication_information(ctx: &'static crate::context::MmeContext, mme_ue_id: u64) {
-    let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
-        log::debug!("S6a AIR skipped: UE {mme_ue_id} is gone");
+async fn run_authentication_information(
+    ctx: &'static crate::context::MmeContext,
+    mme_ue_id: u64,
+    number: u64,
+) {
+    let Some(mme_ue) = ue_that_asked(ctx, mme_ue_id, number) else {
+        log::debug!("S6a AIR skipped: UE {mme_ue_id} is gone, or has another one");
         return;
     };
     if mme_ue.xres_len != 0 {
@@ -1240,7 +1250,27 @@ async fn run_authentication_information(ctx: &'static crate::context::MmeContext
     // consumed by exactly one request (TS 33.401 §6.1.1).
     let resync_auts = mme_ue.resync_auts;
     let answer = mme_s6a_send_air(&mme_ue, resync_auts.as_ref()).await;
+    on_authentication_information_answer(ctx, mme_ue_id, number, answer);
+}
 
+/// The UE that waits for the answer to its S6a request `number`. An answer to an older one is for
+/// another IMSI or another challenge.
+fn ue_that_asked(ctx: &crate::context::MmeContext, mme_ue_id: u64, number: u64) -> Option<MmeUe> {
+    let ue = ctx.mme_ue_find_by_id(mme_ue_id);
+    ue.filter(|ue| ue.s6a_request == number)
+}
+
+/// Challenge the UE with the vector of the AIA, or reject its attach.
+pub(crate) fn on_authentication_information_answer(
+    ctx: &crate::context::MmeContext,
+    mme_ue_id: u64,
+    number: u64,
+    answer: DiameterResult<AiaMessage>,
+) {
+    let Some(mme_ue) = ue_that_asked(ctx, mme_ue_id, number) else {
+        log::info!("UE {mme_ue_id}: AIA not used: the UE is gone, or has another request");
+        return;
+    };
     let Some(enb_ue) = ctx
         .enb_ue_find_by_id(mme_ue.enb_ue_id)
         .filter(|enb_ue| enb_ue.id != 0)
@@ -1309,10 +1339,11 @@ async fn run_authentication_information(ctx: &'static crate::context::MmeContext
 async fn run_update_location(
     ctx: &'static crate::context::MmeContext,
     mme_ue_id: u64,
+    number: u64,
     initial_attach: bool,
 ) {
-    let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
-        log::debug!("S6a ULR skipped: UE {mme_ue_id} is gone");
+    let Some(mme_ue) = ue_that_asked(ctx, mme_ue_id, number) else {
+        log::debug!("S6a ULR skipped: UE {mme_ue_id} is gone, or has another one");
         return;
     };
     if mme_ue.imsi_bcd.is_empty() {
@@ -1327,7 +1358,7 @@ async fn run_update_location(
     }
 
     let answer = mme_s6a_send_ulr(&mme_ue, initial_attach).await;
-    on_update_location_answer(ctx, mme_ue_id, answer);
+    on_update_location_answer(ctx, mme_ue_id, number, answer);
 }
 
 /// Continue the attach from a ULA (or a failed ULR): store the subscription,
@@ -1338,9 +1369,11 @@ async fn run_update_location(
 pub(crate) fn on_update_location_answer(
     ctx: &crate::context::MmeContext,
     mme_ue_id: u64,
+    number: u64,
     answer: DiameterResult<UlaMessage>,
 ) {
-    let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
+    let Some(mme_ue) = ue_that_asked(ctx, mme_ue_id, number) else {
+        log::info!("UE {mme_ue_id}: ULA not used: the UE is gone, or has another request");
         return;
     };
     let enb_ue = ctx

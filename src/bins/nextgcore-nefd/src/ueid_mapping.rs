@@ -54,7 +54,7 @@ use nextgcore_sbi::server::{send_bad_request, send_method_not_allowed, send_not_
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde_json::Value;
 
-use crate::context::{nef_self, NefUeIdProvisioning};
+use crate::context::{nef_self, now_unix_secs, NefUeIdProvisioning};
 use crate::producer::{self, Peer};
 
 /// The provisioning's resource URI (Table 5.25.2.2.3.2-4).
@@ -361,6 +361,44 @@ pub async fn route(
     }
 }
 
+/// What came of [`store_again`].
+pub(crate) enum Again {
+    Stored,
+    /// The AF deleted the provisioning meanwhile.
+    Gone,
+    /// Another mapping has the ID or the GPSI (1:1).
+    Refused,
+    /// The UDR could not be reached or failed.
+    Failed(String),
+}
+
+/// Store the mapping of the provisioning `id` at the UDR again, as the AF wants it now (#3675).
+pub(crate) async fn store_again(id: &str) -> Again {
+    let udr = match producer::of_mappings().await {
+        Ok(udr) => udr,
+        Err(why) => return Again::Failed(why.to_string()),
+    };
+    let _w = WRITES.lock().await;
+    let find = |nef: &crate::context::NefContext| nef.ueid_provisioning_find(id);
+    let Some(mut pp) = nef_self().read().ok().and_then(|c| find(&c)) else {
+        return Again::Gone;
+    };
+    pp.synchronized_at = now();
+    match udr_put(&udr, id, &pp.info).await {
+        Ok(()) => {}
+        Err(UdrWrite::Conflict) => return Again::Refused,
+        Err(UdrWrite::Failed(why)) => return Again::Failed(why),
+    }
+    // It has its place already, so the limit does not refuse it.
+    let _ = nef_self().read().map(|c| c.ueid_provisioning_put(pp));
+    Again::Stored
+}
+
+/// For [`NefUeIdProvisioning::synchronized_at`], taken before the request.
+fn now() -> Option<i64> {
+    i64::try_from(now_unix_secs()).ok()
+}
+
 /// Write `info` to the UDR under `id`, then hold the provisioning, and answer
 /// `status` (201 with a Location for a create, 200 for an update). `previous`
 /// is an update's mapping before, put back if the provisioning cannot be held.
@@ -373,6 +411,7 @@ async fn store(
     previous: Option<Value>,
     status: u16,
 ) -> SbiResponse {
+    let synchronized_at = now();
     match udr_put(udr, id, &info).await {
         Ok(()) => {}
         Err(UdrWrite::Conflict) => {
@@ -392,6 +431,7 @@ async fn store(
         af_id: af_id.to_string(),
         owner_id: owner.map(str::to_string),
         info: info.clone(),
+        synchronized_at,
     };
     let held = nef_self()
         .read()
@@ -590,6 +630,12 @@ mod tests {
             .to_string();
         assert_eq!(body(&resp), m);
         assert_eq!(docs.lock().unwrap().get(&pp), Some(&m), "stored in the UDR");
+        let held = nef_self().read().unwrap().ueid_provisioning_find(&pp);
+        let at = held.unwrap().synchronized_at;
+        assert!(
+            at.is_some_and(|at| (now().unwrap() - 60..=now().unwrap()).contains(&at)),
+            "#3675: {at:?}"
+        );
         assert_eq!(body(&call(AF1, AF1, "GET", None, None).await), json!([m]));
 
         let patch = mapping("ue-a-2260", "msisdn-22260");

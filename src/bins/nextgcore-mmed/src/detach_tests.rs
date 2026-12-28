@@ -313,6 +313,12 @@ fn a_re_attach_deletes_the_replaced_contexts_pdn_connections() {
         },
     );
 
+    assert!(
+        ctx.mme_ue_find_by_id(ue.mme_ue_id).is_some(),
+        "until the authentication"
+    );
+    crate::nas_dispatch::authenticate_for_test(ctx, new_conn);
+
     let mut seen: Vec<_> = delete_sessions(&sgw, 2)
         .iter()
         .map(|(m, _)| delete_session(m))

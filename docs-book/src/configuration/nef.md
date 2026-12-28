@@ -134,7 +134,7 @@ Everything else is configured by flags.
 When a UDR has lost data, the UDM tells the NEF which UEs may be affected (TS 23.527 §6.7.2, #3628). The NEF then makes its event subscriptions of these UEs at the UDM again, with the same callback URI and with the number of reports that is left. An AF sees nothing of it. **Update the UDM before the NEF:** an older UDM ignores that a subscription is a restoration.
 
 - A UDM of nextgcore tells the NEF of a UE when its AMF is registered again, because it subscribes most events there. It tells the NEF of all UEs when no more AMF registrations are restored, see [the UDM](udm.md#behavior-notes).
-- The UDR also notifies the NEF directly. The NEF answers `204` and waits for the UDM. Its subscriptions at an AMF are not in a UDR and stay as they are.
+- The UDR also notifies the NEF directly. For its event subscriptions the NEF waits for the UDM; the [UE ID mappings](#restoration-of-the-mappings-3675) it stores again itself. Its subscriptions at an AMF are not in a UDR and stay as they are.
 - `nef.udm_restoration` has the keys, the defaults and the pauses of [`amf.udm_restoration`](amf.md#restoration-at-the-udm).
 - A subscription that waits is not refreshed, and is kept also when it expires at the UDM meanwhile. It ends when the AF deletes it or at its `monitorExpireTime`.
 - When the UDM makes a new subscription, the NEF deletes the old one there.
@@ -169,6 +169,16 @@ Only one UDR can see that every mapping is 1:1, and a mapping is also looked up 
 - of these, the one with `anyUeInd: true` in its `udrInfo`, if there is one (TS 29.510 `UdrInfo`, NOTE 3).
 
 When UDRs of several groups are left, nothing says which one has the mappings. The requests then fail, and the log asks for `--udr-uri`. At the UDR of nextgcore set `udr.served_subscribers.any_ue: true` in one group (#3602). When mappings exist already, choose the group that has them: they are not moved.
+
+### Restoration of the mappings (#3675)
+
+When the UDR tells the NEF of a data loss (TS 29.504 §5.2.2.9, TS 23.527 §6.7.2), the NEF stores the mappings of its provisionings there again, as they are by then. The AF does nothing.
+
+- The notification can name ranges of GPSIs and the time of the loss. A mapping outside of them is not sent. With `anyUeInd: true`, as the UDR of nextgcore sends it, the ranges do not count, because that UDR has all mappings.
+- With `udrRediscoveryInd: true` the NEF first asks the NRF for the UDRs again.
+- **A mapping that took the place of a lost one stays.** The UDR refuses the lost one with 403. The NEF tries it again when it has stored others, because an older state of one of them can be in the way. After that it gives the mapping up, with a warning in the log. The provisioning stays at the NEF, and the AF can change or delete it.
+- The mappings are sent one after the other, at `per_second` of `nef.udm_restoration`, and several of them start at a random time within its `starts_within_secs`. While the UDR does not take them they wait, with a pause from 1 s up to 60 s between two tries. When the NEF restarts, those that still wait are not sent.
+- `nef_udr_restoration_waiting_mappings` is the number that waits, `nef_udr_restoration_mappings_total{result}` counts `restored` and `given_up`. The NEF serves `/metrics` only in a build with the feature `demo-d445a-fl-t8` while that demo is on; the log has the same facts.
 
 ## Nnef_EventExposure
 
