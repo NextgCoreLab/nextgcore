@@ -21,7 +21,7 @@ impl UeNasContext {
 
     /// Whether a Configuration Update Command has to tell the UE something.
     pub(super) fn has_update_owed(&self) -> bool {
-        self.guti_reallocation_owed || self.service_area_owed
+        self.guti_reallocation_owed || self.service_area_owed || self.slice_groups_owed.is_some()
     }
 
     /// Whether `guti` is one of the valid ones.

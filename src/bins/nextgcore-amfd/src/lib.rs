@@ -48,6 +48,7 @@ pub mod ngap_sm;
 pub mod ngap_types; // #417 B3.1: NGAP domain values (moved from nextgcore-ngap)
 pub mod nrf_subscription; // #668: NF status subscriptions at the NRF (TS 29.510 §5.2.2.5)
 pub mod nsac; // #1876: NSAC UE counts out as well as in, with a reconciler
+pub mod nssf_subscription; // changed slice groups (TS 29.531 §5.3.2.3)
 pub mod nwdaf_mobility; // nextgsim#464: UE Mobility analytics for paging (TS 23.501 §5.4.3.1)
 mod operator_barring; // the operator determined barring of packet services (TS 23.015)
 mod peer_amf; // the keys of a UE from another AMF (TS 33.501 §6.9.2.3.3)
@@ -1821,6 +1822,7 @@ impl AmfApp {
         // handing this profile to consumers instead of waiting out its
         // supervision timer. Only the async path can do it — the sync
         // `shutdown()` above cannot await, and has no caller.
+        nssf_subscription::shutdown().await;
         // #668: NFStatusUnsubscribe before NFDeregister, bounded.
         nrf_subscription::shutdown().await;
 
@@ -2221,6 +2223,8 @@ pub async fn run() -> Result<()> {
     if let Err(e) = sbi_path::amf_nrf_discover("SMF", "nsmf-pdusession").await {
         log::warn!("SMF discovery failed (will retry on demand): {e}");
     }
+
+    nssf_subscription::spawn_maintainer();
 
     // #570: subscribe to the UCMF's dictionary notifications (TS 29.673 §5.2.2.4),
     // so deleted or out-of-version UE radio capability IDs are not put in NGAP and

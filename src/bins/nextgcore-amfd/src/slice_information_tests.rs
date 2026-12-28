@@ -364,3 +364,51 @@ fn the_instances_go_to_another_amf() {
         assert!(is_in_a_new_area(&to), "{allowed} {ids}");
     }
 }
+
+/// #3716: the groups of a registered UE are compared with the ones it has, in any order. New
+/// ones stay to be told, also when another answer repeats them.
+#[test]
+fn a_registered_ue_has_other_groups_or_not() {
+    let with = |groups: &[SliceGroup]| {
+        Box::new(SliceInformation {
+            asked_in: tai(1),
+            groups: groups.to_vec(),
+            ..Default::default()
+        })
+    };
+    let (a, b) = (group(1, &[1], &[]), group(2, &[1], &[1]));
+    let mut ue = ue();
+    assert!(!renew(&mut ue, with(&[])));
+    let steps: [(&[SliceGroup], bool); 6] = [
+        (&[a.clone(), b.clone()], true),
+        (&[b.clone(), a.clone()], false),
+        (&[a.clone()], true),
+        (&[a.clone(), b.clone()], true),
+        (&[], true),
+        (&[], false),
+    ];
+    for (n, (groups, is_new)) in steps.into_iter().enumerate() {
+        assert_eq!(renew(&mut ue, with(groups)), is_new, "step {n}");
+        let held = ue.slice_information.as_ref().expect("held");
+        assert_eq!((&held.groups[..], held.due), (groups, true), "step {n}");
+    }
+    told(&mut ue);
+    assert!(!renew(&mut ue, with(&[])));
+    assert!(!ue.slice_information.as_ref().expect("held").due);
+}
+
+/// TS 24.501 Table 8.2.19.1.1: the IE has another IEI in a CONFIGURATION UPDATE COMMAND.
+#[test]
+fn the_ie_of_a_configuration_update_command() {
+    let priorities = Priorities::from([(7, 3)]);
+    let mut ue = ue();
+    assert_eq!(update_ie(&ue, &priorities), None);
+    ue.slice_information = Some(Box::new(SliceInformation {
+        groups: vec![group(7, &[1], &[])],
+        ..Default::default()
+    }));
+    let wanted = vec![0x73, 0, 6, 5, 7, 2, 1, 1, 3];
+    assert_eq!(update_ie(&ue, &priorities), Some(wanted));
+    ue.gmm_capability.nsag = false;
+    assert_eq!(update_ie(&ue, &priorities), None);
+}

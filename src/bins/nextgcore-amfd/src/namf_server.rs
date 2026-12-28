@@ -172,6 +172,13 @@ pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2Callback
             format!("{}/{{token}}", crate::nrf_subscription::NOTIFY_PATH),
             |cb| crate::nrf_subscription::token_nf_type(cb.token).is_some(),
         ),
+        // Nnssf_NSSAIAvailability Notify (TS 29.531 §5.3.2.5): the token is of this AMF's
+        // subscription, and the handler checks the sender.
+        OAuth2CallbackExemption::new(
+            "POST",
+            format!("{}/{{token}}", crate::nssf_subscription::NOTIFY_PATH),
+            |cb| crate::nssf_subscription::holds_token(cb.token),
+        ),
         // Nudm_UECM DeregistrationNotification (TS 29.503 §5.3.2.3.2), #1522.
         OAuth2CallbackExemption::for_verified_peer(
             "POST",
@@ -555,6 +562,14 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
             if parts.len() == 4 && parts[2] == "nf-status-notify" && method == "POST" =>
         {
             handle_nf_status_notify_callback(parts[3], &request).await
+        }
+        // Namf_Callback: Nnssf_NSSAIAvailability Notify (#3716).
+        //   POST /namf-callback/v1/nssai-availability-notify/{token}
+        "namf-callback"
+            if parts.len() == 4 && parts[2] == "nssai-availability-notify" && method == "POST" =>
+        {
+            let production = nextgcore_sbi::security::SbiProfile::resolve().is_production();
+            handle_nssai_availability_callback(parts[3], &request, production)
         }
         // Namf_Callback: Nudm_UECM DataRestorationNotification (#3567), POSTed to the
         // default notification subscription in this AMF's NRF profile.
@@ -1041,6 +1056,45 @@ pub(crate) async fn handle_nf_status_notify_callback_in(
         Err(NotifyError::Missing(attr)) => mandatory_ie_missing(attr),
         Err(NotifyError::Incorrect(attr, detail)) => mandatory_ie_incorrect(attr, &detail),
     }
+}
+
+/// Nnssf_NSSAIAvailability Notify (TS 29.531 §5.3.2.5, #3716), on the subscription that `token`
+/// is of. Under `production` only an NSSF may send it, or an SCP that passes it on.
+pub(crate) fn handle_nssai_availability_callback(
+    token: &str,
+    request: &SbiRequest,
+    production: bool,
+) -> SbiResponse {
+    use crate::nssf_subscription::{groups_changed_in, holds_token, is_from_an_nssf, notified};
+    let unknown = || {
+        log::debug!("A notification of an NSSF on a subscription that this AMF does not have");
+        SbiResponse::with_status(404)
+    };
+    if !holds_token(token) {
+        return unknown();
+    }
+    if production && !is_from_an_nssf(request) {
+        log::debug!("A notification of changed slices refused: its sender is no NSSF");
+        return nextgcore_sbi::server::send_forbidden(
+            "only the NSSF, directly or through an SCP, sends this notification",
+            None,
+        );
+    }
+    let Some(body) = parse_json_body(request) else {
+        return malformed_body();
+    };
+    if body.get("subscriptionId").is_none() {
+        return mandatory_ie_missing("subscriptionId");
+    }
+    let data = body.get("authorizedNssaiAvailabilityData");
+    if data.is_some_and(|data| !data.is_array()) {
+        return mandatory_ie_incorrect("authorizedNssaiAvailabilityData", "no list");
+    }
+    let Some(changed) = notified(token, &body) else {
+        return unknown();
+    };
+    groups_changed_in(changed);
+    SbiResponse::no_content()
 }
 
 /// Nudm_UECM DeregistrationNotification callback (WSB-4, TS 29.503 §5.3.2.3.2).
@@ -15108,6 +15162,7 @@ mod tests {
                 "POST /namf-callback/v1/n1-message-notify/{token}",
                 "POST /namf-callback/v1/{var}/{var}/sm-context-status/{token}",
                 "POST /namf-callback/v1/nf-status-notify/{token}",
+                "POST /namf-callback/v1/nssai-availability-notify/{token}",
                 "POST /namf-callback/v1/{var}/dereg-notify/{token}",
                 "POST /namf-callback/v1/{var}/sdmsubscription-notify/{token}",
                 "POST /namf-callback/v1/data-restoration-notify/{token}"

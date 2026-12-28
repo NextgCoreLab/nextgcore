@@ -19,7 +19,10 @@ const MAX_TAIS: usize = 16;
 /// The most S-NSSAIs of a group: they are of the Configured NSSAI.
 const MAX_SLICES: usize = 16;
 
-const NSAG_INFORMATION_IEI: u8 = 0x7C;
+/// The IEI of the NSAG information in a REGISTRATION ACCEPT, and in a CONFIGURATION UPDATE
+/// COMMAND (TS 24.501 Tables 8.2.7.1.1 and 8.2.19.1.1).
+const ACCEPT_IEI: u8 = 0x7C;
+const UPDATE_IEI: u8 = 0x73;
 
 /// The priority of a group that `amf.slice_group_priority` does not name: the lowest, so that
 /// the ones that it names go first.
@@ -229,6 +232,16 @@ pub(crate) fn put(ue: &mut AmfUe, new: Option<Box<SliceInformation>>) {
     ue.slice_information = Some(now);
 }
 
+/// Put the `new` information on the record of a registered `ue`. Whether it has other groups now.
+pub(crate) fn renew(ue: &mut AmfUe, mut new: Box<SliceInformation>) -> bool {
+    let before = ue.slice_information.take().unwrap_or_default();
+    let has_all = |a: &[SliceGroup], b: &[SliceGroup]| b.iter().all(|group| a.contains(group));
+    let is_same = has_all(&before.groups, &new.groups) && has_all(&new.groups, &before.groups);
+    new.due = before.due || !is_same;
+    ue.slice_information = Some(new);
+    !is_same
+}
+
 /// The groups of one `NsagInfo`, one for each NSAG ID. None when it has no slice of
 /// `configured`, is not valid where the UE is, or is malformed.
 fn groups_of(info: &Value, here: &Tai5gs, configured: &[SNssai]) -> Vec<SliceGroup> {
@@ -297,12 +310,23 @@ pub(crate) fn accept_ie(ue: &AmfUe, priorities: &Priorities) -> Option<Vec<u8>> 
         }
         groups.retain(|group| !group.slices.is_empty());
     }
-    let value = nsag_information(&groups, priorities);
-    let length = u16::try_from(value.len()).ok().filter(|n| *n > 0)?;
-    Some([&[NSAG_INFORMATION_IEI], &length.to_be_bytes()[..], &value].concat())
+    information_ie(ACCEPT_IEI, &groups, priorities)
 }
 
-/// The REGISTRATION ACCEPT with the groups is made.
+/// The NSAG information IE for a CONFIGURATION UPDATE COMMAND, the last one of it. The UE
+/// replaces the groups it has (§4.6.2.2). `None` when `ue` has none.
+pub(crate) fn update_ie(ue: &AmfUe, priorities: &Priorities) -> Option<Vec<u8>> {
+    let held = ue.slice_information.as_ref().filter(|_| knows_groups(ue))?;
+    information_ie(UPDATE_IEI, &held.groups, priorities)
+}
+
+fn information_ie(iei: u8, groups: &[SliceGroup], priorities: &Priorities) -> Option<Vec<u8>> {
+    let value = nsag_information(groups, priorities);
+    let length = u16::try_from(value.len()).ok().filter(|n| *n > 0)?;
+    Some([&[iei], &length.to_be_bytes()[..], &value].concat())
+}
+
+/// The UE has the groups, or the REGISTRATION ACCEPT with them is made.
 pub(crate) fn told(ue: &mut AmfUe) {
     if let Some(held) = ue.slice_information.as_mut() {
         held.due = false;

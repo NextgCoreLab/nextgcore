@@ -242,7 +242,15 @@ An answer has the same effect on the Allowed NSSAI in both cases. When the NSSF 
 - `slice_group_priority` gives the priorities. A group that it does not name has 255, the lowest one, so that the named ones go first.
 - At most 32 groups fit, and 4 of them with tracking areas. The groups with the lowest priority are left out, with a warning.
 - A `taiRangeList` cannot be told to a UE. It gets the tracking area it is in instead.
-- A change at the NSSF reaches a UE with its next question, not at once.
+- When the NSSF changes the groups of a tracking area, registered UEs get them too, see below.
+
+**Changed slice groups of registered UEs (#3716).** With an NSSF configured or found, the AMF subscribes there to the slices of the tracking areas of its gNBs (Nnssf_NSSAIAvailability, TS 29.531 §5.3.2.3). Nothing has to be set. When a notification has other groups for an area than the last one, the AMF asks the NSSF again about each UE there that supports the groups and has had an answer of the NSSF before, or about each that supports them with `ask_nssf: always`.
+
+- A UE whose groups are the same is told nothing. A connected UE with other ones gets a Configuration Update Command at once. An idle UE is not paged: it is told on its next connection.
+- The questions are spread: one each 20 ms, at most 4 without an answer at a time. 10,000 UEs take more than 3 minutes. When the NSSF does not answer, the AMF waits 30 s, and gives up on a UE after 5 minutes.
+- The subscription lasts an hour and is made again before. An NSSF that lost its subscriptions says so to nobody, so a change can be missed until then. The answer to the new one tells it.
+- An NSSF that answers 404 or 501 does not have the service. The AMF logs that once and asks again after an hour. After another failure it asks again after 30 s, then after 1, 2, 4 and 8 minutes, and then every 10 minutes.
+- The notification comes to `/namf-callback/v1/nssai-availability-notify/{token}`. The token names the subscription (404 otherwise). Under the `production` SBI profile the sender must also have the client certificate of an NSSF and of no other NF type, or of an SCP that relays it.
 
 **Network slice instances (NSI, TS 23.501 §5.15.5.2.1, #3619).** The AMF keeps the `nsiInformationList` that comes with each allowed S-NSSAI, also over a restart. It uses the NSI IDs to select the SMF of a new PDU session, see [SMF selection](#smf-selection). The UE is not told. When the UE moves to another AMF, the UE context names the IDs without their S-NSSAI (`nsInstanceList`), so the new AMF uses them only when the UE is allowed a single S-NSSAI, and otherwise has none until it asks the NSSF itself. The `nrfId` of an instance is the NRF to find its SMF at, see [SMF selection](#smf-selection). It does not go to another AMF in the UE context, which has no place for it.
 

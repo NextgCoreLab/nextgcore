@@ -779,6 +779,10 @@ pub struct AmfContext {
     ue_ambr_modification_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The UEs whose service area restriction in use changed, for the NGAP task.
     service_area_update_queue: RwLock<std::collections::BTreeSet<u64>>,
+    /// The tracking areas whose slice groups changed, for the NGAP task (#3716).
+    slice_groups_changed: RwLock<Vec<Tai5gs>>,
+    /// The tracking areas of the connected gNBs, as the NGAP task has them.
+    served_areas: RwLock<Vec<Tai5gs>>,
     /// UEs that a notification of the UDM has information for (#3494), for the NGAP task.
     ue_information_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The UEs whose SMFs are to be told that this AMF serves them still, each with the bits
@@ -1856,6 +1860,8 @@ impl AmfContext {
             connected_downlink_queue: RwLock::new(Vec::new()),
             ue_ambr_modification_queue: RwLock::new(std::collections::BTreeSet::new()),
             service_area_update_queue: RwLock::new(std::collections::BTreeSet::new()),
+            slice_groups_changed: RwLock::default(),
+            served_areas: RwLock::default(),
             ue_information_queue: RwLock::new(std::collections::BTreeSet::new()),
             smf_correction_queue: RwLock::new(std::collections::BTreeMap::new()),
             association_rat: RwLock::new(HashMap::new()),
@@ -3230,6 +3236,33 @@ impl AmfContext {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q).into_iter().collect()
+    }
+
+    /// The tracking areas of the connected gNBs.
+    pub fn served_areas(&self) -> Vec<Tai5gs> {
+        let areas = self.served_areas.read();
+        areas.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn set_served_areas(&self, areas: Vec<Tai5gs>) {
+        *self.served_areas.write().unwrap_or_else(|e| e.into_inner()) = areas;
+    }
+
+    /// Queue the tracking areas whose slice groups changed for the NGAP task.
+    pub fn slice_groups_changed_add(&self, areas: Vec<Tai5gs>) {
+        let queue = self.slice_groups_changed.write();
+        let mut queue = queue.unwrap_or_else(|e| e.into_inner());
+        for area in areas {
+            if !queue.contains(&area) {
+                queue.push(area);
+            }
+        }
+    }
+
+    /// Take what [`Self::slice_groups_changed_add`] queued.
+    pub fn slice_groups_changed_drain(&self) -> Vec<Tai5gs> {
+        let queue = self.slice_groups_changed.write();
+        std::mem::take(&mut *queue.unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Queue the UE for the NGAP task, to send it what the UDM has for it.

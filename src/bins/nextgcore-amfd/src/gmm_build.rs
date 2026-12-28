@@ -237,6 +237,8 @@ pub struct ConfigurationUpdateCommandParam {
     pub service_area: bool,
     /// Include the registration area
     pub tai_list: bool,
+    /// The new Configured NSSAI
+    pub configured_nssai: Option<nextgcore_nas::fiveg::ie::Nssai>,
 }
 
 // ============================================================================
@@ -1229,7 +1231,7 @@ pub fn build_configuration_update_command(
             universal_time_and_local_time_zone: None,
             network_daylight_saving_time: None,
             ladn_information: None,
-            configured_nssai: None,
+            configured_nssai: param.configured_nssai.clone(),
             rejected_nssai: None,
         },
     );
@@ -2148,6 +2150,7 @@ mod tests {
             guti: true,
             service_area: false,
             tai_list: false,
+            configured_nssai: None,
         };
         let mut expected = vec![0x7e, 0x00, 0x54, 0xd3];
         let g = encode_guti(&ue.next_guti);
