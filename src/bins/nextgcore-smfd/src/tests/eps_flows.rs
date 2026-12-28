@@ -16,7 +16,7 @@ use crate::pfcp_path::stand_in::{self, StandInUpf};
 use crate::qos_flow::QosFlow;
 use n2_transfer::golden;
 use n4_build::pfcp_ie as ie;
-use nextgcore_gtp::v2::{Gtp2IeType, Gtp2PdnConnectionIe};
+use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2IeType, Gtp2PdnConnectionIe};
 use nextgcore_ngap_gen::generated as g;
 use policy::pdu_session_type::{IPV4, IPV6};
 use serde_json::{json, Value};
@@ -351,13 +351,16 @@ fn moved(reference: &str, asked: &Asked) -> BTreeMap<u8, (Vec<u8>, Option<Vec<u8
     let octets = container(&retrieve_sm_context(reference, asked, PGW_C));
     let ie = Gtp2PdnConnectionIe::from_container(&octets).unwrap();
     let pdn = Gtp2PdnConnectionIe::decode(&ie.value).unwrap();
-    let all = pdn.bearer_contexts().unwrap().into_iter();
-    all.map(|b| {
+    let all = pdn.bearer_contexts().unwrap();
+    let count = all.len();
+    let bearer = |b: Gtp2BearerContextIe| {
         let of = |kind: Gtp2IeType| b.get_ie(kind as u8, 0).map(|ie| ie.value.to_vec());
         let tft = of(Gtp2IeType::BearerTft);
         (b.ebi().unwrap(), (of(Gtp2IeType::BearerQos).unwrap(), tft))
-    })
-    .collect()
+    };
+    let bearers: BTreeMap<_, _> = all.into_iter().map(bearer).collect();
+    assert_eq!(bearers.len(), count, "each once");
+    bearers
 }
 
 /// The FAR that a request gives each PDR of the kind `ie` (Create or Update PDR).
@@ -536,6 +539,11 @@ async fn the_downlink_of_a_flow_follows_its_bearer_3801() {
         assert!(goes_to(&bodies[0], 0x3816, HERE));
         assert!(fars(&bodies[0], ie::CREATE_FAR).is_empty());
         assert!(far_of(&bodies[0], ie::UPDATE_PDR).is_empty());
+        // And for the default one alone: the others stay.
+        let one = [(5, 0x3805, HERE)];
+        let (cause, _) = net.sgw.asked_to_modify_bearers(teid, &one).await;
+        assert_eq!((cause, tunnels().len()), (16, 3));
+        assert!(ebis(&reference).iter().all(Option::is_some));
         // From EPS on to another MME: each bearer once.
         let bearers = moved(&reference, &Asked::default());
         assert_eq!(bearers.into_keys().collect::<Vec<_>>(), [5, 6, 7]);
@@ -643,7 +651,7 @@ async fn a_flow_without_its_bearer_goes_on_over_the_default_one_3801() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delete_bearer_command_ends_the_bearer_of_a_flow_3801() {
     use crate::gtp_build::gtp2_message_type as kind;
-    use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2Header, Gtp2Ie, Gtp2Message};
+    use nextgcore_gtp::v2::{Gtp2Header, Gtp2Ie, Gtp2Message};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _seeded = crate::context::SeededState::track();
@@ -772,6 +780,9 @@ async fn the_most_important_flows_get_the_bearers_3801() {
     assert_eq!(ebis(&reference), [None; 3]);
     assert!(mapped(&n1).is_empty());
     net.amf.asked();
+    net.amf.has.store(11, Ordering::SeqCst);
+    net.notify(&reference, voice(50)).await;
+    assert_eq!(ebis(&reference), [None; 4]);
     release(&reference).await;
     assert!(net.amf.asked().is_empty(), "there is nothing to give back");
     net.end().await;
@@ -864,6 +875,18 @@ async fn the_bearer_follows_the_rules_in_5gs_3801() {
     assert_eq!(operations(&n1), [(7, 1)]);
     answers(n1, complete).await;
     assert!(binding(&reference).qos_unsynced.ue_flows.is_empty());
+    // Three commands, the first with what is true in the end. The UE has to take the second one
+    // after it.
+    let mut commands = Vec::new();
+    for rate in ["6 Mbps", "8 Mbps", "6 Mbps"] {
+        let rates = json!({ "qosDecs": { "q-voice": { "gbrDl": rate } } });
+        net.notify(&reference, rates).await;
+        commands.push(net.amf.transfer().await.0);
+    }
+    for (command, expected) in commands.into_iter().zip([&[7][..], &[7], &[]]) {
+        answers(command, complete).await;
+        assert_eq!(unconfirmed(), expected);
+    }
 
     // The default flow becomes a GBR one, so nothing of the session goes to EPS, and back. The
     // PCF's rule for all packets is on a flow of its own then.
@@ -881,6 +904,19 @@ async fn the_bearer_follows_the_rules_in_5gs_3801() {
     let plain = json!({ "5qi": 9, "arp": { "priorityLevel": 8 } });
     net.notify(&reference, default(plain)).await;
     assert_eq!(ebis(&reference), [Some(6)]);
+    // An AMF that assigns an identity again that the session has.
+    net.amf.held.lock().unwrap().remove(&5);
+    net.amf.asked();
+    let third = rule("third", 40, 5004, (6, 6), json!({}));
+    net.notify(&reference, third).await;
+    assert_eq!(binding(&reference).eps_bearer_ids(), [5, 6]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(net.amf.asked().len(), 1, "it stays the session's");
+    let mut without = binding(&reference);
+    without.drop_eps_bearer_ids(&[4, 6]);
+    assert_eq!(without.eps_bearer_ids(), [5]);
+    without.drop_eps_bearer_ids(&[5]);
+    assert!(without.eps_bearer_ids().is_empty());
     release(&reference).await;
     assert!(net.amf.held().is_empty());
     net.end().await;
@@ -1171,15 +1207,10 @@ fn a_flow_is_a_bearer_with_its_own_precedences_3801() {
     let mut downlink_only = rule("down", 10, 7000, (6, 4), json!({}));
     downlink_only["pccRules"]["down"]["flowInfos"][0]["flowDirection"] = json!("DOWNLINK");
     let no_qci = rule("other", 11, 7002, (69, 4), json!({}));
-    let last = rule("last", 254, 7004, (5, 4), json!({}));
-    let mut twice = rule("again", 254, 7006, (5, 4), json!({}));
-    let more = json!({ "flowDescription": "permit out 17 from 192.0.2.1 7008 to assigned",
-        "flowDirection": "BIDIRECTIONAL" });
-    twice["pccRules"]["again"]["flowInfos"]
-        .as_array_mut()
-        .unwrap()
-        .push(more);
-    let (rules, mut flows) = planned(&[voice(20), video(20), downlink_only, no_qci, last, twice]);
+    // Three packet filters from precedence 254 on, of which there are two.
+    let last = and_port(rule("last", 254, 7004, (5, 4), json!({})), "last", 7006);
+    let last = and_port(last, "last", 7008);
+    let (rules, mut flows) = planned(&[voice(20), video(21), downlink_only, no_qci, last]);
     let all: Vec<_> = (bearers(&rules, &flows).iter())
         .map(|b| (b.qci, b.filters.clone()))
         .collect();
@@ -1190,6 +1221,7 @@ fn a_flow_is_a_bearer_with_its_own_precedences_3801() {
         .map(|f| f.precedence)
         .collect();
     let count = precedences.len();
+    assert_eq!(count, 6);
     precedences.sort();
     precedences.dedup();
     assert_eq!(precedences.len(), count);
