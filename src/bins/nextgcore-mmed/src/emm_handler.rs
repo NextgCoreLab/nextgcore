@@ -93,6 +93,8 @@ pub struct UeNetworkCapability {
     pub uea: u8,
     /// UIA algorithms
     pub uia: u8,
+    /// The extended protocol configuration options IE is supported
+    pub epco: bool,
 }
 
 /// MS network capability
@@ -251,6 +253,7 @@ pub fn handle_attach_request(
     mme_ue.ue_network_capability.eia = ue_network_capability.eia;
     mme_ue.ue_network_capability.uea = ue_network_capability.uea;
     mme_ue.ue_network_capability.uia = ue_network_capability.uia;
+    mme_ue.ue_network_capability.epco = ue_network_capability.epco;
 
     if let Some(ref imsi_str) = imsi {
         mme_ue.set_imsi(imsi_str);
@@ -796,6 +799,9 @@ pub fn handle_tau_request(
 
     // Update MME UE context
     mme_ue.nas_eps.update_type = update_type;
+    if let Some(capability) = &ue_network_capability {
+        mme_ue.ue_network_capability.epco = capability.epco;
+    }
     mme_ue.nas_eps.mme_ksi.ksi = nas_ksi;
     mme_ue.nas_eps.mme_ksi.tsc = tsc;
     mme_ue.tai = enb_ue.saved.tai.clone();
@@ -1036,6 +1042,8 @@ pub(crate) fn parse_ue_network_capability(data: &[u8]) -> UeNetworkCapability {
     if data.len() > 3 {
         cap.uia = data[3] & 0x7f;
     }
+    // TS 24.301 Figure 9.9.3.34.1: octet 8 of the IE.
+    cap.epco = data.get(5).is_some_and(|octet| octet & 0x80 != 0);
 
     cap
 }
@@ -1099,8 +1107,12 @@ mod tests {
 
     #[test]
     fn test_parse_ue_network_capability() {
+        // #3775: the ePCO bit is octet 8, bit 8.
+        let epco = |data: &[u8]| parse_ue_network_capability(data).epco;
+        assert!(epco(&[0, 0, 0, 0, 0, 0x80]) && !epco(&[0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]));
         let data = [0xff, 0x7f, 0x00, 0x00];
         let cap = parse_ue_network_capability(&data);
+        assert!(!cap.epco);
         assert_eq!(cap.eea, 0xff);
         assert_eq!(cap.eia, 0x7f);
         assert_eq!(cap.uea, 0x00);

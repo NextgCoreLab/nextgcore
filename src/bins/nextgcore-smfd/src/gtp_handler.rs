@@ -55,6 +55,8 @@ pub struct CreateSessionRequest {
     pub pdn_type: u8,
     /// #3542: the Dual Address Bearer Flag of the Indication IE.
     pub dual_address_bearer: bool,
+    /// #3775: its Extended PCO Support Indication: the UE, the MME and the SGW support it.
+    pub extended_options: bool,
     /// PAA (PDN Address Allocation)
     pub paa: Option<Paa>,
     /// AMBR
@@ -789,11 +791,6 @@ use nextgcore_gtp::v2::{
     Gtp2Message, Gtp2PaaIe,
 };
 
-/// Extended PCO (TS 29.274 §8.128). Read by numeric type because the shared library's
-/// `Gtp2IeType` does not model it; the alternative was to drop an IE the SGW-C may
-/// legitimately send.
-const EXTENDED_PCO_IE_TYPE: u8 = 197;
-
 /// Decode a Create Session Request off the wire into this module's own struct.
 ///
 /// The IEs are decoded by the shared, round-trip-tested library and mapped onto
@@ -857,10 +854,12 @@ fn parse_create_session_request(msg: &Gtp2Message) -> Result<CreateSessionReques
         .and_then(|ie| ie.value.first().copied())
         .map(|v| v & 0x07)
         .unwrap_or(1);
-    req.dual_address_bearer = msg
+    let flags = msg
         .get_ie(Gtp2IeType::Indication as u8, 0)
         .and_then(|ie| Gtp2IndicationIe::decode(&ie.value).ok())
-        .is_some_and(|flags| flags.daf);
+        .unwrap_or_default();
+    req.dual_address_bearer = flags.daf;
+    req.extended_options = flags.epcosi;
 
     // The PAA the SGW-C sends is a REQUEST, not an assignment: TS 23.401 §5.3.2.1
     // makes address allocation a PGW function. It is parsed so the handler's
@@ -923,7 +922,7 @@ fn parse_create_session_request(msg: &Gtp2Message) -> Result<CreateSessionReques
         .get_ie(Gtp2IeType::Pco as u8, 0)
         .map(|ie| ie.value.to_vec());
     req.epco = msg
-        .get_ie(EXTENDED_PCO_IE_TYPE, 0)
+        .get_ie(Gtp2IeType::Epco as u8, 0)
         .map(|ie| ie.value.to_vec());
     req.uli = msg
         .get_ie(Gtp2IeType::Uli as u8, 0)
@@ -961,7 +960,7 @@ fn parse_delete_session_request(msg: &Gtp2Message) -> DeleteSessionRequest {
             .get_ie(Gtp2IeType::Pco as u8, 0)
             .map(|ie| ie.value.to_vec()),
         epco: msg
-            .get_ie(EXTENDED_PCO_IE_TYPE, 0)
+            .get_ie(Gtp2IeType::Epco as u8, 0)
             .map(|ie| ie.value.to_vec()),
         indication: msg
             .get_ie(Gtp2IeType::Indication as u8, 0)
@@ -1537,6 +1536,27 @@ pub fn dispatch_s5s8_response(msg_type: u8, _raw: &[u8], peer: std::net::SocketA
     log::info!("S5/S8 response type={msg_type} from {peer} correlated");
 }
 
+/// TS 29.274 Table 7.2.2-1: the answer has the ePCO when the UE, the MME and the SGW support it,
+/// which a request with one shows too, else the PCO.
+fn answers_extended(req: &CreateSessionRequest) -> bool {
+    req.extended_options || req.epco.is_some()
+}
+
+/// The contents of the (e)PCO for a UE with the addresses `ue`: `containers`, then what it asked
+/// for of the DNS servers and the MTU in `config`.
+fn answered_options(
+    req: &CreateSessionRequest,
+    mut containers: Vec<crate::eps_iwk::Container>,
+    ue: crate::SessionAddress,
+    (dns, mtu): (&[std::net::IpAddr], Option<u16>),
+) -> Option<Vec<u8>> {
+    if let Some(asked) = req.epco.as_deref().or(req.pco.as_deref()) {
+        let dns = crate::dns_servers_for_ue(ue, Default::default(), dns);
+        containers.extend(crate::eps_iwk::requested_containers(asked, &dns, mtu));
+    }
+    crate::eps_iwk::build_options(&containers, answers_extended(req))
+}
+
 /// Terminate a Create Session Request: allocate the PDN Address, provision the PGW-U
 /// over N4, and answer from what actually happened (#52 criterion 2).
 ///
@@ -1919,17 +1939,16 @@ async fn create_session(
     // were installed with above.
     bearer.qfi = bc.ebi;
     let eps_psi = crate::eps_iwk::pdu_session_id_from_pco(req.pco.as_deref(), req.epco.as_deref());
-    let mapped_pco = eps_psi.map(|psi| {
+    let extended = answers_extended(&req);
+    let mapped = eps_psi.map(|psi| {
         sess.eps_psi = Some(psi);
         sess.s_nssai = crate::eps_iwk::interworking_snssai();
-        let extended = req.epco.is_some();
-        let pco = crate::eps_iwk::build_mapped_5gs_pco(
+        let mapped = crate::eps_iwk::mapped_5gs_containers(
             &sess.s_nssai,
             req.serving_network.unwrap_or_default(),
             sess.session_ambr.downlink,
             sess.session_ambr.uplink,
             &bearer,
-            extended,
         );
         log::info!(
             "S5/S8 Create Session Request from {peer}: the UE allocated PDU session ID {psi} for \
@@ -1940,7 +1959,7 @@ async fn create_session(
             bearer.qfi,
             if extended { "ePCO" } else { "PCO" }
         );
-        (pco, extended)
+        mapped
     });
     // From here on the UE's solicitations are answered.
     let opened = router.zip(n4.router).zip(prefix);
@@ -1999,23 +2018,22 @@ async fn create_session(
         std::net::IpAddr::V4(v4) => Some(v4),
         std::net::IpAddr::V6(_) => None,
     };
-    // #475: when the UE allocated a PDU session ID, its (e)PCO is ANSWERED with the mapped
-    // 5GS parameters rather than echoed: a container identifier means something different in
-    // each direction (TS 24.008 Table 10.5.154 -- 001AH is "PDU session ID" from the MS and
-    // "reserved" towards it), so an echo is not an answer.
-    let (pco, epco) = match mapped_pco.as_ref() {
-        Some((mapped, true)) => (req.pco.as_deref(), Some(mapped.as_slice())),
-        Some((mapped, false)) => (Some(mapped.as_slice()), req.epco.as_deref()),
-        None => (req.pco.as_deref(), req.epco.as_deref()),
-    };
+    // #475, #3775: the UE's (e)PCO is answered, never sent back. A container means something else
+    // in each direction (TS 24.008 Table 10.5.154).
+    let options = answered_options(
+        &req,
+        mapped.unwrap_or_default(),
+        sess.address(),
+        crate::epco_config(),
+    );
     let response = crate::gtp_build::build_create_session_response(
         &sess,
         std::slice::from_ref(&bearer),
         local_ipv4,
         None,
-        pco,
-        req.apco.as_deref(),
-        epco,
+        options.as_deref().filter(|_| !extended),
+        None,
+        options.as_deref().filter(|_| extended),
         true,
         true,
         accept_cause,
@@ -2259,7 +2277,7 @@ async fn delete_session(
     if let Some(reference) = sm_context_of(&sess) {
         let _running = crate::SideEffectsRunning::begin();
         let release = crate::release_context(&reference, crate::Release::BySgw);
-        let answer = answer_delete_session(server, sequence_number, &sess, &req, peer);
+        let answer = answer_delete_session(server, sequence_number, &sess, peer);
         tokio::join!(Box::pin(release), answer);
         return;
     }
@@ -2277,21 +2295,17 @@ async fn delete_session(
     if let Ok(ctx) = crate::context::smf_self().read() {
         ctx.sess_remove(sess.id);
     }
-    answer_delete_session(server, sequence_number, &sess, &req, peer).await;
+    answer_delete_session(server, sequence_number, &sess, peer).await;
 }
 
 async fn answer_delete_session(
     server: &crate::gtp_path::S5S8Server,
     sequence_number: u32,
     sess: &crate::context::SmfSess,
-    req: &DeleteSessionRequest,
     peer: std::net::SocketAddr,
 ) {
-    let response = crate::gtp_build::build_delete_session_response(
-        sess.sgw_s5c_teid,
-        req.pco.as_deref(),
-        req.epco.as_deref(),
-    );
+    // No PCO: that of the request is no answer (#3775).
+    let response = crate::gtp_build::build_delete_session_response(sess.sgw_s5c_teid, None, None);
     let response = with_sequence_number(response, sequence_number);
     server.send_response_public(peer, &response).await;
     log::info!(
@@ -7613,5 +7627,85 @@ mod tests {
         );
         assert_eq!(bearer.pgw_s5u_teid, pgw_u_teid, "and so did the uplink");
         server.close();
+    }
+
+    /// #3775, TS 24.008 Table 10.5.154: the UE gets what it asked for and this PGW has, for the
+    /// addresses that it has, and nothing of its own request back.
+    #[test]
+    fn a_ue_gets_the_options_it_asked_for_3775() {
+        use crate::SessionAddress;
+        let dns: Vec<std::net::IpAddr> = ["192.0.2.53", "2001:db8::53", "192.0.2.54"]
+            .map(|a| a.parse().unwrap())
+            .to_vec();
+        let six = "2001:db8:1::1".parse().unwrap();
+        let v4 = SessionAddress {
+            v4: Some([10, 45, 0, 2].into()),
+            ..Default::default()
+        };
+        let both = SessionAddress {
+            v6: Some(six),
+            ..v4
+        };
+        // PAP with a password, the P-CSCF, both kinds of DNS server, the MTU.
+        let asked = b"\x80\xc0\x23\x06secret\x00\x01\x00\x00\x03\x00\x00\x0d\x00\x00\x10\x00";
+        let of = |epco: bool, flag, asked: &[u8], ue, mtu| {
+            let asked = Some(asked.to_vec());
+            let (pco, epco) = if epco { (None, asked) } else { (asked, None) };
+            let req = CreateSessionRequest {
+                pco,
+                epco,
+                extended_options: flag,
+                ..Default::default()
+            };
+            let options = answered_options(&req, Vec::new(), ue, (&dns, mtu));
+            (answers_extended(&req), options)
+        };
+        let servers = [0x80, 0, 0x0d, 4, 192, 0, 2, 53, 0, 0x0d, 4, 192, 0, 2, 54];
+        let link = [0, 0x10, 2, 0x05, 0x78];
+        let four = [&servers[..], &link].concat();
+        assert_eq!(
+            of(false, false, asked, v4, Some(1400)),
+            (false, Some(four.clone()))
+        );
+        // The ePCO has the same coding.
+        assert_eq!(
+            of(true, false, asked, v4, Some(1400)),
+            (true, Some(four.clone()))
+        );
+        assert_eq!(of(false, true, asked, v4, Some(1400)), (true, Some(four)));
+        let mut dual = servers[..8].to_vec();
+        dual.extend_from_slice(&[0, 0x03, 16, 0x20, 0x01, 0x0d, 0xb8]);
+        dual.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53]);
+        dual.extend_from_slice(&servers[8..]);
+        assert_eq!(of(false, false, asked, both, None), (false, Some(dual)));
+        // One thing asked; nothing that this PGW has; and unusable options.
+        let one = [&[0x80][..], &link].concat();
+        assert_eq!(
+            of(false, false, &[0x80, 0, 0x10, 0], v4, Some(1400)).1,
+            Some(one)
+        );
+        assert_eq!(of(false, false, &[0x80, 0, 0x10, 0], v4, None).1, None);
+        for unusable in [
+            &[][..],
+            &[0x80],
+            &[0x80, 0],
+            &[0x80, 0, 0x0d],
+            &[0x80, 0, 1, 9],
+        ] {
+            assert_eq!(of(false, false, unusable, v4, Some(1400)).1, None);
+        }
+    }
+
+    /// #3775: a PCO has 251 octets at most, and the ePCO no such limit.
+    #[test]
+    fn a_pco_does_not_get_too_long_3775() {
+        use crate::eps_iwk::build_options;
+        let containers = vec![(1u16, vec![1; 200]), (2, vec![2; 45]), (3, vec![3; 44])];
+        let pco = build_options(&containers, false).unwrap();
+        assert_eq!((pco.len(), &pco[204..207]), (251, &[0, 3, 44][..]));
+        let epco = build_options(&containers, true).unwrap();
+        assert_eq!(epco.len(), 1 + 203 + 48 + 47);
+        assert_eq!(build_options(&[(1, vec![0; 256])], true), None);
+        assert_eq!(build_options(&[], false), None);
     }
 }

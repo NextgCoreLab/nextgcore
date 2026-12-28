@@ -392,7 +392,8 @@ impl GtpcServer {
             std::thread::Builder::new()
                 .name("mme-s11-recv".into())
                 .spawn(move || {
-                    let mut buf = [0u8; 4096];
+                    // The largest datagram: an extended PCO has no small limit (#3775).
+                    let mut buf = vec![0u8; usize::from(u16::MAX)];
                     while inner.running.load(Ordering::SeqCst) {
                         match inner.socket.recv_from(&mut buf) {
                             Ok((len, peer)) => handle_datagram(&inner, &buf[..len], peer),
@@ -3213,6 +3214,23 @@ mod tests {
                 &buf[..len]
             );
         }
+        server.close();
+    }
+
+    /// #3775: a message longer than 4096 octets, as one with a large extended PCO, is read whole.
+    #[test]
+    fn a_long_message_is_read_whole_3775() {
+        let _guard = lock_s11();
+        let (server, peer, _) = spawn_server_and_peer(Gtp2XactConfig::default());
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut echo = Gtp2Message::echo_request(12);
+        echo.add_ie(nextgcore_gtp::v2::ie::Gtp2Ie::from_slice(
+            255, 0, &[0; 6000],
+        ));
+        peer.send_to(&echo.encode(), server.local_addr()).unwrap();
+        let mut buf = [0u8; 4096];
+        peer.recv_from(&mut buf).expect("an Echo Response");
+        assert_eq!(buf[1], Gtp2MessageType::EchoResponse as u8);
         server.close();
     }
 

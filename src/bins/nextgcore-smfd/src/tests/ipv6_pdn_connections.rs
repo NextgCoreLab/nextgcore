@@ -12,6 +12,7 @@ use crate::gtp_build::gtp2_message_type as kind;
 use crate::gtp_path::S5S8Server;
 use crate::pfcp_path::stand_in;
 use nextgcore_gtp::v2::ie::Gtp2Ie;
+use nextgcore_gtp::v2::ProtocolOptions;
 use nextgcore_gtp::v2::{
     Gtp2ApnIe, Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2Header,
     Gtp2IeType, Gtp2IndicationIe, Gtp2Message, Gtp2PaaIe,
@@ -30,6 +31,8 @@ pub(super) struct Sgw {
     sequence: std::cell::Cell<u32>,
     /// Its control TEID in a Modify Bearer Request, for a connection that it takes over.
     pub(super) takes_over: std::cell::Cell<Option<u32>>,
+    /// Its options are the extended ones; whether it says that it supports them (#3775).
+    extended: std::cell::Cell<(bool, bool)>,
 }
 
 /// An accepted Create Session Response.
@@ -49,6 +52,7 @@ impl Sgw {
             socket: tokio::net::UdpSocket::bind(any).await.unwrap(),
             sequence: 1.into(),
             takes_over: None.into(),
+            extended: (false, false).into(),
         }
     }
 
@@ -134,7 +138,10 @@ impl Sgw {
             add(Gtp2IeType::Uli, &uli);
             add(Gtp2IeType::PdnType, &[pdn_type]);
             if !pco.is_empty() {
-                add(Gtp2IeType::Pco, pco);
+                match self.extended.get().0 {
+                    true => add(Gtp2IeType::Epco, pco),
+                    false => add(Gtp2IeType::Pco, pco),
+                }
             }
             let mut apn = bytes::BytesMut::new();
             Gtp2ApnIe::from_string("internet").encode(&mut apn, 0);
@@ -143,6 +150,7 @@ impl Sgw {
             msg.add_ie(Gtp2PaaIe::ipv4([0; 4]).to_ie(0));
             let flags = Gtp2IndicationIe {
                 daf: dual,
+                epcosi: self.extended.get().1,
                 ..Default::default()
             };
             msg.add_ie(flags.to_ie(0));
@@ -198,8 +206,12 @@ impl Sgw {
     pub(super) async fn delete(&self, teid: u32) {
         let answer = self.ask(kind::DELETE_SESSION_REQUEST, teid, |msg| {
             msg.add_ie(Gtp2Ie::from_slice(Gtp2IeType::Ebi as u8, 0, &[5]));
+            msg.add_ie(Gtp2Ie::from_slice(78, 0, &[0x80, 0, 0x0d, 0]));
         });
-        assert_eq!(cause(&answer.await), 16);
+        let answer = answer.await;
+        assert_eq!(cause(&answer), 16);
+        // #3775: what the UE sent is no answer to it.
+        assert_eq!(ProtocolOptions::of(&answer), None);
     }
 }
 
@@ -494,6 +506,52 @@ async fn a_pdn_connection_of_each_type_can_move_to_5gs_3542() {
         assert_eq!((cause(&answer), session(&answer).eps_psi), (16, Some(7)));
         let given = answer.get_ie(Gtp2IeType::Pco as u8, 0).expect("a PCO");
         assert_ne!(given.value[..], pco, "the 5GS parameters");
+    }
+}
+
+/// #3775: the UE's options do not come back to it. It gets the mapped 5GS parameters for its PDU
+/// session ID, in an ePCO when it can have one (TS 29.274 Table 7.2.2-1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_options_of_the_ue_do_not_come_back_3775() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let _stand_in = stand_in::associated_upf().await;
+    smf_context_init(64, 256, 512);
+    let _config = Configured::new(POOLS, BOTH);
+    let sgw = Sgw::new().await;
+    // PAP (C023H), a DNS server, and the PDU session ID 7.
+    let without = [&[0x80, 0xc0, 0x23, 3][..], b"pap", &[0, 0x0d, 0]].concat();
+    let with = [&without[..], &[0, 0x1a, 1, 7]].concat();
+    // Longer than the 4096 octets that were read of a request before.
+    let fill = [&[0xff, 0x00, 0xff][..], &[0; 255]].concat().repeat(20);
+    let long = [&without[..], &fill, &[0, 0x1a, 1, 7]].concat();
+    for (n, (options, as_epco, flag, answered)) in [
+        (&without, false, false, None),
+        (&without, true, true, None),
+        (&with, false, false, Some(false)),
+        (&with, false, true, Some(true)),
+        (&with, true, false, Some(true)),
+        (&long, true, true, Some(true)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sgw.extended.set((as_epco, flag));
+        let ue = 0x71 + n as u8;
+        let answer = sgw.create(ue, IPV4, false, SGW_U, options).await;
+        assert_eq!(cause(&answer), 16, "case {n}");
+        let given = ProtocolOptions::of(&answer);
+        let kind = given.as_ref().map(|o| o.extended());
+        assert_eq!(kind, answered, "case {n}");
+        if let Some(given) = given {
+            // The S-NSSAI (0x1b), the Session-AMBR, the QoS rules and flow descriptions.
+            let contents = given.contents();
+            let has = |id| crate::eps_iwk::pco_container(contents, id).is_some();
+            assert_eq!([0x1b, 0x1d, 0x1c, 0x1f].map(has), [true; 4], "case {n}");
+            assert_eq!([0xc023, 0x0d, 0x1a].map(has), [false; 3], "case {n}");
+        }
+        sgw.delete(teid_of(&answer)).await;
     }
 }
 

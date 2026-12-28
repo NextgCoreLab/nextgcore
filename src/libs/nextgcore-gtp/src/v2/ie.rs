@@ -74,6 +74,7 @@ pub enum Gtp2IeType {
     Ti = 137,
     Arp = 155,
     NodeIdentifier = 176,
+    Epco = 197,
 }
 
 impl TryFrom<u8> for Gtp2IeType {
@@ -145,6 +146,7 @@ impl TryFrom<u8> for Gtp2IeType {
             137 => Ok(Self::Ti),
             155 => Ok(Self::Arp),
             176 => Ok(Self::NodeIdentifier),
+            197 => Ok(Self::Epco),
             _ => Err(GtpError::InvalidIeType(value)),
         }
     }
@@ -1199,11 +1201,11 @@ impl Gtp2BearerContextIe {
     }
 }
 
-/// Indication IE flags (TS 29.274 Section 8.12, octets 5-7)
+/// Indication IE flags (TS 29.274 Section 8.12, octets 5-7, and one of octet 10)
 ///
-/// Decode tolerates longer values (later flag octets are ignored) and
+/// Decode tolerates longer values (other later flags are ignored) and
 /// missing trailing octets (their flags read as false). Encode always emits
-/// the three flag octets covered here.
+/// octets 5-7, and octets 8-10 with `epcosi`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Gtp2IndicationIe {
     // Octet 5
@@ -1257,6 +1259,9 @@ pub struct Gtp2IndicationIe {
     pub israu: bool,
     /// CSG Change Reporting Support Indication
     pub ccrsi: bool,
+    // Octet 10
+    /// Extended PCO Support Indication
+    pub epcosi: bool,
 }
 
 impl Gtp2IndicationIe {
@@ -1294,6 +1299,9 @@ impl Gtp2IndicationIe {
         buf.put_u8(octet5);
         buf.put_u8(octet6);
         buf.put_u8(octet7);
+        if self.epcosi {
+            buf.put_slice(&[0, 0, 0x40]);
+        }
     }
 
     /// Convert to a generic IE
@@ -1304,10 +1312,7 @@ impl Gtp2IndicationIe {
     }
 
     pub fn encode(&self, buf: &mut BytesMut, instance: u8) {
-        buf.put_u8(Gtp2IeType::Indication as u8);
-        buf.put_u16(3); // Length: 3 flag octets
-        buf.put_u8(instance & 0x0F);
-        self.encode_value(buf);
+        self.to_ie(instance).encode(buf);
     }
 
     pub fn decode(value: &Bytes) -> GtpResult<Self> {
@@ -1347,6 +1352,7 @@ impl Gtp2IndicationIe {
             mbmdt: (octet7 >> 2) & 0x01 != 0,
             israu: (octet7 >> 1) & 0x01 != 0,
             ccrsi: octet7 & 0x01 != 0,
+            epcosi: value.get(5).is_some_and(|octet10| octet10 & 0x40 != 0),
         })
     }
 }

@@ -917,7 +917,8 @@ impl S5S8Server {
         {
             let server = server.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
+                // The largest datagram: an extended PCO has no small limit (#3775).
+                let mut buf = vec![0u8; usize::from(u16::MAX)];
                 while server.running.load(Ordering::SeqCst) {
                     match server.socket.recv_from(&mut buf).await {
                         Ok((len, peer)) => {

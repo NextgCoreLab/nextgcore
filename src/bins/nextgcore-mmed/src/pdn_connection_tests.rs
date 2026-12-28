@@ -265,6 +265,56 @@ fn an_attached_ue_gets_a_further_pdn_connection_3778() {
     }
 }
 
+/// #3775: the options of the UE are in the Create Session Request of the further connection, and
+/// those of the PDN GW reach the UE; a request without any gets nothing of the one before.
+#[test]
+fn the_options_of_a_further_pdn_connection_go_both_ways_3775() {
+    const ASKED: &[u8] = &[0x80, 0x00, 0x0d, 0x00];
+    const GIVEN: &[u8] = &[0x80, 0x00, 0x0d, 4, 9, 9, 9, 9];
+    const EXTENDED: &[u8] = &[0x80, 0x00, 0x10, 0x02, 0x05, 0x78];
+    let kinds = [Gtp2IeType::Pco as u8, Gtp2IeType::Epco as u8];
+    for (tac, last, supports) in [
+        (0x377b, MmeEpsType::AttachRequest, false),
+        (0x377c, MmeEpsType::TauRequest, true),
+    ] {
+        let (_guard, sgw, _route, ue) = setup(tac);
+        if let Some(mme_ue) = mme_self()
+            .mme_ue_pool
+            .write()
+            .unwrap()
+            .get_mut(&ue.mme_ue_id)
+        {
+            mme_ue.nas_eps.type_ = last;
+            mme_ue.ue_network_capability.epco = supports;
+        }
+        let given = if supports { EXTENDED } else { GIVEN };
+        let ie = match supports {
+            true => [&[0x7b, 0, 6], EXTENDED].concat(),
+            false => [&[0x27, 8], GIVEN].concat(),
+        };
+        let mut request = pdn_request(2, "ims");
+        request.extend([0x27, 4]);
+        request.extend(ASKED);
+        from_ue(&ue, &request);
+        let (create, ebi, mme) = create_request(&sgw);
+        assert_eq!(create.get_ie(kinds[0], 0).unwrap().value, ASKED);
+        let accepted = create_accepted(&ue, create.header.sequence_number, ebi);
+        let mut answer = Gtp2Message::decode(&mut accepted.into()).unwrap();
+        let kind = kinds[usize::from(supports)];
+        answer.add_ie(nextgcore_gtp::v2::ie::Gtp2Ie::from_slice(kind, 0, given));
+        sgw.send_to(&answer.encode(), mme).unwrap();
+        let nas = &wait_pdu(ue.enb_id, erab_setup)[0].2;
+        assert!(nas.ends_with(&ie), "{nas:02x?}");
+
+        from_ue(&ue, &REJECT);
+        deleted(&ue, &sgw);
+        from_ue(&ue, &pdn_request(3, "ims"));
+        let (create, ..) = create_request(&sgw);
+        assert!(kinds.iter().all(|k| create.get_ie(*k, 0).is_none()));
+        release(&ue);
+    }
+}
+
 /// The UE can answer before the eNB does.
 #[test]
 fn the_answers_of_the_ue_and_the_enb_come_in_either_order_3778() {

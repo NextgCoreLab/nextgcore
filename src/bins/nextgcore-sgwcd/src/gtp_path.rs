@@ -21,6 +21,7 @@ use nextgcore_gtp::v2::ie::{
 };
 use nextgcore_gtp::v2::message::Gtp2Message;
 use nextgcore_gtp::v2::xact::{Gtp2XactConfig, Gtp2XactMgr};
+use nextgcore_gtp::v2::ProtocolOptions;
 
 use crate::context::{sgwc_self, SgwcBearer};
 use crate::s11_build;
@@ -185,7 +186,8 @@ impl GtpcServer {
             std::thread::Builder::new()
                 .name("sgwc-s11-recv".into())
                 .spawn(move || {
-                    let mut buf = [0u8; 4096];
+                    // The largest datagram: an extended PCO has no small limit (#3775).
+                    let mut buf = vec![0u8; usize::from(u16::MAX)];
                     while inner.running.load(Ordering::SeqCst) {
                         match inner.socket.recv_from(&mut buf) {
                             Ok((len, peer)) => {
@@ -1945,6 +1947,9 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
     }
     sess.requested_paa = parsed.paa.clone();
     sess.dual_address_bearer = parsed.indication.as_ref().is_some_and(|i| i.daf);
+    // #3775
+    sess.extended_options = parsed.indication.as_ref().is_some_and(|i| i.epcosi);
+    sess.ue_options = parsed.options.clone();
     if let Some(ref ambr) = parsed.ambr {
         sess.ambr_ul = ambr.uplink;
         sess.ambr_dl = ambr.downlink;
@@ -1958,6 +1963,8 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
         s.paa.pdn_type = sess.paa.pdn_type;
         s.requested_paa = sess.requested_paa.clone();
         s.dual_address_bearer = sess.dual_address_bearer;
+        s.extended_options = sess.extended_options;
+        s.ue_options = sess.ue_options.clone();
         s.ambr_ul = sess.ambr_ul;
         s.ambr_dl = sess.ambr_dl;
         s.serving_network = sess.serving_network.clone();
@@ -2282,6 +2289,8 @@ pub struct S5cCreateSessionAnswer {
     pub pgw_u: Option<Gtp2FTeidIe>,
     /// The PDN address the PGW allocated.
     pub paa: Option<Gtp2PaaIe>,
+    /// The protocol configuration options for the UE.
+    pub options: Option<ProtocolOptions>,
 }
 
 /// F-TEID interface type 32, S2b PGW GTP-C (TS 29.274 §8.22).
@@ -2318,6 +2327,7 @@ pub fn parse_s5c_create_session_response(msg: &Gtp2Message) -> S5cCreateSessionA
         paa: msg
             .get_ie(Gtp2IeType::Paa as u8, 0)
             .and_then(|ie| Gtp2PaaIe::decode(&ie.value).ok()),
+        options: ProtocolOptions::of(msg),
     }
 }
 
@@ -2360,7 +2370,14 @@ fn dispatch_s5c_create_session_response(msg: &Gtp2Message, peer: SocketAddr) {
         pgw_c,
         pgw_u,
         paa,
+        options,
     } = parse_s5c_create_session_response(msg);
+
+    // #3775: "If SGW receives the PCO IE, SGW shall forward it to MME/SGSN" (Table 7.2.2-1).
+    ctx.sess_modify(sess_id, |sess| {
+        sess.ue_options = None;
+        sess.pgw_options = options;
+    });
 
     // ---- criterion 5: the SGW-C stops inventing the answer ----
     //
@@ -4763,6 +4780,8 @@ mod tests {
         s5u_ipv6: std::sync::Arc<std::sync::Mutex<Option<[u8; 16]>>>,
         /// Every message received, decoded (#607).
         msgs: std::sync::Arc<std::sync::Mutex<Vec<Gtp2Message>>>,
+        /// What the Create Session Response has besides (#3775).
+        create_ies: std::sync::Arc<std::sync::Mutex<Vec<Gtp2Ie>>>,
         /// When set, the Create Session Response carries no PAA (#1208 review).
         omit_paa: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// The cause a Modify Bearer Request is answered with, 0 for no answer (#3703).
@@ -4802,6 +4821,8 @@ mod tests {
         let s5u_v6 = s5u_ipv6.clone();
         let omit_paa = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let no_paa = omit_paa.clone();
+        let create_ies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let more_ies = create_ies.clone();
         let creates_seen = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (dels, answer_dels) = (deletes.clone(), answer_deletes.clone());
         let (del_cause, create_delay) = (delete_cause.clone(), create_delay_ms.clone());
@@ -4911,6 +4932,9 @@ mod tests {
                 };
                 bc.set_fteid(2, &s5u);
                 resp.add_bearer_context(0, &bc);
+                for ie in more_ies.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    resp.add_ie(Gtp2Ie::clone(ie));
+                }
 
                 let _ = handle.send_to(&resp.encode(), from).await;
             }
@@ -4925,6 +4949,7 @@ mod tests {
             create_cause,
             s5u_ipv6,
             msgs,
+            create_ies,
             omit_paa,
             modify_cause,
             refused_ebi,
@@ -7206,6 +7231,64 @@ mod tests {
         .unwrap();
         let (third, _) = next_csr(&pgw);
         assert_eq!(recovery(&third), None, "the PGW has it");
+        sgwc_self().set_pgw_s5c_peer(None);
+        server.close();
+    }
+
+    /// #3775, TS 29.274 Tables 7.2.1-1 and 7.2.2-1: the options of the UE go to the PGW and its
+    /// answer to the MME, as they are, and the flag for the extended ones when the MME set it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_options_go_through_both_ways_3775() {
+        use nextgcore_gtp::v2::Gtp2IndicationIe;
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let sock = client();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let small = |extended, id| ProtocolOptions::new(extended, &[0x80, 0, id, 0]);
+        // More than 4096 octets, in a datagram that a loopback still carries.
+        let large = ProtocolOptions::new(true, &[0x5a; 6000]);
+        let cases = [
+            (None, None, false),
+            (small(false, 0x0d), small(false, 0x10), false),
+            (small(false, 0x0d), small(true, 0x10), true),
+            (large.clone(), small(true, 0x10), true),
+            // It asked, and gets no answer; and one that did not ask, an answer.
+            (small(true, 0x0d), None, true),
+            (None, small(false, 0x0d), false),
+        ];
+        for (n, (asked, answered, epcosi)) in cases.into_iter().enumerate() {
+            let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x37, 0x70 + n as u8];
+            let mut request = csr(0x3775 + n as u32, &imsi);
+            let flags = Gtp2IndicationIe {
+                crsi: true,
+                epcosi,
+                ..Default::default()
+            };
+            request.add_ie(flags.to_ie(0));
+            request.ies.extend(asked.iter().map(|o| o.to_ie()));
+            *pgw.create_ies.lock().unwrap() = answered.iter().map(|o| o.to_ie()).collect();
+            sock.send_to(&request.encode(), server.local_addr())
+                .unwrap();
+            let answer = recv_s11(&sock).await.expect("create session response");
+            assert_eq!(ProtocolOptions::of(&answer), answered, "case {n}");
+            let at_pgw = pgw_wait(&pgw, Gtp2MessageType::CreateSessionRequest, n + 1).await;
+            assert_eq!(ProtocolOptions::of(&at_pgw[n]), asked, "case {n}");
+            let flags = at_pgw[n].get_ie(Gtp2IeType::Indication as u8, 0);
+            let flags = flags.map(|ie| Gtp2IndicationIe::decode(&ie.value).unwrap());
+            assert_eq!(flags.is_some_and(|f| f.epcosi), epcosi, "case {n}");
+            // They can hold a password: kept no longer than needed.
+            let at_s5 = Gtp2FTeidIe::decode(&at_pgw[n].get_ie(87, 0).unwrap().value).unwrap();
+            let sess = sgwc_self().sess_find_by_teid(at_s5.teid);
+            assert_eq!(sess.expect("the session").ue_options, None);
+        }
         sgwc_self().set_pgw_s5c_peer(None);
         server.close();
     }

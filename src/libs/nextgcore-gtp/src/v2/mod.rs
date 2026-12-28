@@ -6,6 +6,7 @@ pub mod builder;
 pub mod header;
 pub mod ie;
 pub mod message;
+pub mod options;
 pub mod recovery;
 pub mod teid_pool;
 pub mod types;
@@ -25,6 +26,8 @@ pub use message::{
     ModifyBearerRequest, ModifyBearerResponse, ReleaseAccessBearersRequest,
     ReleaseAccessBearersResponse,
 };
+
+pub use options::ProtocolOptions;
 
 // Re-export IE types
 pub use ie::{

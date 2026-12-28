@@ -1229,6 +1229,7 @@ pub fn apply_mm_context(mme_ue: &mut MmeUe, ctx: &Gtp2MmContextIe) {
         mme_ue.ue_network_capability.eia = parsed.eia;
         mme_ue.ue_network_capability.uea = parsed.uea;
         mme_ue.ue_network_capability.uia = parsed.uia;
+        mme_ue.ue_network_capability.epco = parsed.epco;
         mme_ue.ue_network_capability.length =
             ctx.ue_network_capability.len().min(u8::MAX as usize) as u8;
     }

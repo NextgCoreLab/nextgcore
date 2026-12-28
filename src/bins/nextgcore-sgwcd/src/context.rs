@@ -235,6 +235,12 @@ pub struct SgwcSess {
     pub requested_paa: Option<nextgcore_gtp::v2::Gtp2PaaIe>,
     /// The Dual Address Bearer Flag of the MME's Create Session Request (#3542), for S5/S8.
     pub dual_address_bearer: bool,
+    /// The UE and the MME support the extended PCO (#3775), for S5/S8.
+    pub extended_options: bool,
+    /// The UE's protocol configuration options, until the PGW has answered.
+    pub ue_options: Option<nextgcore_gtp::v2::ProtocolOptions>,
+    /// Those of the PGW's answer, for the UE.
+    pub pgw_options: Option<nextgcore_gtp::v2::ProtocolOptions>,
     /// It was set up elsewhere and moved to this SGW-C (#3703): the MME named its PGW.
     pub moved_here: bool,
     /// Since when it is prepared here for a handover (#3706): the UE and the PGW use it elsewhere,
@@ -283,6 +289,9 @@ impl SgwcSess {
             paa: Paa::default(),
             requested_paa: None,
             dual_address_bearer: false,
+            extended_options: false,
+            ue_options: None,
+            pgw_options: None,
             moved_here: false,
             handover_prepared: None,
             ambr_ul: 0,

@@ -2917,8 +2917,8 @@ mod tests {
         std::env::set_var("SMF_INDIRECT_FORWARDING_TIMER_MS", "1500");
         let answered_pco = answered_pco.expect("the PGW-C answers the PCO");
         assert_eq!(
-            eps_iwk::pco_container(&answered_pco, false, eps_iwk::pco_container::NW_S_NSSAI),
-            Some(vec![0x01, 0x99, 0xf9, 0x07]),
+            eps_iwk::pco_container(&answered_pco, eps_iwk::pco_container::NW_S_NSSAI),
+            Some(&[0x01, 0x99, 0xf9, 0x07][..]),
             "mapped S-NSSAI (SST 1) with the PLMN it relates to"
         );
         upf.clear_seen();
@@ -5176,12 +5176,17 @@ mod tests {
             eps_iwk::pdu_session_id_from_pco(Some(&pco_with_psi(5)), None),
             Some(5)
         );
-        // ePCO: two-octet container length.
-        let epco = [0x80, 0x00, 0x1A, 0x00, 0x01, 0x07];
+        // The ePCO is coded the same (TS 24.008 §10.5.6.3A).
+        let epco = [0x80, 0x00, 0x1A, 0x01, 0x07];
         assert_eq!(eps_iwk::pdu_session_id_from_pco(None, Some(&epco)), Some(7));
         // After another container (P-CSCF IPv4 request, empty).
         let pco = [0x80, 0x00, 0x0C, 0x00, 0x00, 0x1A, 0x01, 0x03];
         assert_eq!(eps_iwk::pdu_session_id_from_pco(Some(&pco), None), Some(3));
+        // After one with a length of two octets (0041H, Figure 10.5.136 NOTE).
+        let long = [
+            0x80, 0x00, 0x41, 0x00, 0x02, 0x00, 0x1A, 0x00, 0x1A, 0x01, 0x04,
+        ];
+        assert_eq!(eps_iwk::pdu_session_id_from_pco(None, Some(&long)), Some(4));
         // 0 and 16 are not allocatable PDU session identities (TS 24.007 §11.2.3.1b).
         assert_eq!(
             eps_iwk::pdu_session_id_from_pco(Some(&pco_with_psi(0)), None),
@@ -5224,14 +5229,14 @@ mod tests {
             },
             ..Default::default()
         };
-        let pco = eps_iwk::build_mapped_5gs_pco(
+        let containers = eps_iwk::mapped_5gs_containers(
             &context::SNssai { sst: 1, sd: None },
             [0x99, 0xf9, 0x07],
             100_000_000,
             50_000_000,
             &flow,
-            false,
         );
+        let pco = eps_iwk::build_options(&containers, false).unwrap();
         assert_eq!(
             pco,
             [
@@ -5240,27 +5245,8 @@ mod tests {
                 0x05, 0x00, 0x1F, 0x06, 0x05, 0x20, 0x41, 0x01, 0x01, 0x09,
             ]
         );
-        // The ePCO form differs only in its two-octet container lengths.
-        let epco = eps_iwk::build_mapped_5gs_pco(
-            &context::SNssai { sst: 1, sd: None },
-            [0x99, 0xf9, 0x07],
-            100_000_000,
-            50_000_000,
-            &flow,
-            true,
-        );
-        assert_eq!(
-            &epco[..8],
-            &[0x80, 0x00, 0x1B, 0x00, 0x04, 0x01, 0x99, 0xF9]
-        );
-        assert_eq!(
-            eps_iwk::pco_container(
-                &epco,
-                true,
-                eps_iwk::pco_container::NW_QOS_FLOW_DESCRIPTIONS
-            ),
-            Some(vec![0x05, 0x20, 0x41, 0x01, 0x01, 0x09])
-        );
+        // The ePCO is coded the same, with one octet for these lengths.
+        assert_eq!(eps_iwk::build_options(&containers, true), Some(pco));
     }
 
     #[test]
