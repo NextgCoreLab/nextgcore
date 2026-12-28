@@ -10,17 +10,20 @@
 //! An identity and an EAP packet are never logged.
 
 use crate::address_pools::{rank, Slice, SnssaiYaml};
+use crate::dn_aaa::{Authenticated, Named, SessionId};
 use crate::event_exposure::same_dnn;
 use crate::gsm_build::message_type as mt;
 use crate::{context, gsm_ies, policy, Release};
-use nextgcore_radius::{Answer, Attribute, Client, Error, Secret, Server, Timing};
+use nextgcore_radius::{
+    Answer, Attribute, Client, Error, ErrorCause, Request, Secret, Server, Timing,
+};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{timeout_at, Instant};
@@ -44,6 +47,9 @@ pub struct SecondaryAuthYaml {
     servers: Vec<ServerYaml>,
     timeout_ms: Option<u64>,
     attempts: Option<u32>,
+    /// #3682: whether its servers may end a session.
+    #[serde(default)]
+    dynamic_authorization: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -66,10 +72,12 @@ pub struct Entry {
     slice: Option<Slice>,
     when: When,
     client: Arc<Client>,
+    /// The servers that may end a session of the entry.
+    may_revoke: Vec<Server>,
 }
 
 /// The name that this SMF has at the servers (RFC 2865 §5.32).
-const NAS_IDENTIFIER: &str = "nextgcore-smfd";
+pub(crate) const NAS_IDENTIFIER: &str = "nextgcore-smfd";
 
 /// Check `smf.secondary_authentication`, and read the secrets.
 pub fn parse(yaml: Vec<SecondaryAuthYaml>) -> Result<Vec<Entry>, String> {
@@ -113,12 +121,17 @@ pub fn parse(yaml: Vec<SecondaryAuthYaml>) -> Result<Vec<Entry>, String> {
             attempts,
             ..default
         };
+        let may_revoke = match entry.dynamic_authorization {
+            true => servers.clone(),
+            false => Vec::new(),
+        };
         let client = Client::new(servers, NAS_IDENTIFIER.to_string(), timing);
         entries.push(Entry {
             dnn: Some(entry.dnn),
             slice,
             when: entry.when,
             client: Arc::new(client),
+            may_revoke,
         });
     }
     Ok(entries)
@@ -127,6 +140,37 @@ pub fn parse(yaml: Vec<SecondaryAuthYaml>) -> Result<Vec<Entry>, String> {
 /// Whether an entry applies only by a subscription.
 pub fn follows_subscription(entries: &[Entry]) -> bool {
     entries.iter().any(|e| e.when == When::Subscribed)
+}
+
+/// Whether a server of `entries` may end a session.
+pub fn has_revocation(entries: &[Entry]) -> bool {
+    entries.iter().any(|e| !e.may_revoke.is_empty())
+}
+
+/// A server that may end the sessions of an entry, by the number of the entry.
+pub(crate) struct Trusted {
+    pub(crate) entry: usize,
+    pub(crate) server: IpAddr,
+    pub(crate) secret: Secret,
+}
+
+/// The servers at `address` that may end a session.
+pub(crate) fn trusted(address: IpAddr) -> Vec<Trusted> {
+    let of = |(entry, e): (usize, Entry)| {
+        let here = move |s: &Server| s.address.ip() == address;
+        let servers = e.may_revoke.into_iter().filter(here);
+        servers.map(move |s| Trusted {
+            entry,
+            server: address,
+            secret: s.secret,
+        })
+    };
+    entries().into_iter().enumerate().flat_map(of).collect()
+}
+
+/// Whether the sessions to `dnn` on `slice` are those of the entry with this number.
+pub(crate) fn is_of(entry: usize, dnn: &str, slice: (u8, Option<&str>)) -> bool {
+    closest(&entries(), dnn, slice).is_some_and(|(n, _)| n == entry)
 }
 
 fn entries() -> Vec<Entry> {
@@ -144,12 +188,21 @@ enum Need {
     NoServer,
 }
 
+/// The entry that names a session most closely, with its number.
+fn closest<'a>(
+    entries: &'a [Entry],
+    dnn: &str,
+    slice: (u8, Option<&str>),
+) -> Option<(usize, &'a Entry)> {
+    let ranked = entries.iter().enumerate().filter_map(|(n, e)| {
+        let rank = rank(&e.dnn, &e.slice, dnn, Some(slice))?;
+        Some((rank, (n, e)))
+    });
+    ranked.max_by_key(|(rank, _)| *rank).map(|(_, found)| found)
+}
+
 fn need(entries: &[Entry], dnn: &str, slice: (u8, Option<&str>), subscribed: bool) -> Need {
-    let closest = entries
-        .iter()
-        .filter_map(|e| Some((rank(&e.dnn, &e.slice, dnn, Some(slice))?, e)))
-        .max_by_key(|(rank, _)| *rank);
-    match closest {
+    match closest(entries, dnn, slice) {
         Some((_, e)) if subscribed || e.when == When::Always => Need::By(Arc::clone(&e.client)),
         None if subscribed => Need::NoServer,
         _ => Need::Nothing,
@@ -163,6 +216,8 @@ enum Warning {
     NoServer,
     /// A PDN connection to it goes on, and nobody knows whether it needs the authentication.
     Unknown,
+    /// A request of a DN-AAA server is dropped.
+    Dropped,
 }
 
 /// Whether to log `what` for `dnn`: once in ten minutes.
@@ -180,6 +235,16 @@ fn may_warn(what: Warning, dnn: &str) -> bool {
         told.insert(key, Instant::now());
     }
     may
+}
+
+/// A request that came from the address of the DN-AAA server `source` is dropped.
+pub(crate) fn warn_of_dropped(source: IpAddr, why: &str) {
+    if may_warn(Warning::Dropped, &format!("{source} {why}")) {
+        log::warn!(
+            "DN-AAA server {source}: a request is dropped ({why}); are the shared secret, the \
+             Message-Authenticator and the clock right?"
+        );
+    }
 }
 
 fn note_no_server(dnn: &str) {
@@ -417,6 +482,10 @@ struct State {
     stop: Option<Stop>,
     /// The UE's accept or reject is on its way. From here on the SM context is as any other.
     closed: bool,
+    /// The DN-AAA server has ended the session before the UE had its accept.
+    revoked: bool,
+    /// The accept is sent, and [`Self::revoked`] read.
+    settled: bool,
     /// Nothing more comes from the establishment.
     over: bool,
 }
@@ -434,6 +503,12 @@ struct Waiting {
     supi: String,
     psi: u8,
     s_nssai: serde_json::Value,
+    dnn: String,
+    gpsi: Option<String>,
+    slice: (u8, Option<String>),
+    id: SessionId,
+    /// Once the server has accepted the UE.
+    authenticated: OnceLock<Authenticated>,
     request: Vec<u8>,
     from_ue: mpsc::Sender<FromUe>,
     state: watch::Sender<State>,
@@ -610,10 +685,20 @@ impl Waiting {
             }
             _ => return Err(fails(Outcome::NotPossible)),
         };
-        let mut conversation = client.conversation(identity, attributes);
+        let mut conversation = client.conversation(identity.clone(), attributes);
         for _ in 0..ROUNDS {
             let request = match conversation.send(&response).await {
-                Ok(Answer::Accept { eap, .. }) => return Ok(eap_result(&eap, EAP_SUCCESS)),
+                Ok(Answer::Accept { eap, .. }) => {
+                    if let Some(server) = conversation.server() {
+                        let _ = self.authenticated.set(Authenticated {
+                            id: self.id,
+                            server: server.ip().to_canonical(),
+                            user_name: identity,
+                        });
+                    }
+                    context::interleave("dn_aaa_accepted");
+                    return Ok(eap_result(&eap, EAP_SUCCESS));
+                }
                 Ok(Answer::Reject { eap }) => {
                     return Err((Outcome::Rejected, eap_result(&eap, EAP_FAILURE)))
                 }
@@ -735,6 +820,41 @@ pub(crate) fn release(sm_context_ref: &str) -> bool {
     waiting(sm_context_ref).is_some_and(|waiting| waiting.stop(Stop::Released))
 }
 
+/// Ends the session that `request` of a DN-AAA server names, if its UE still waits for the
+/// accept: it gets that first, and then the release. `None` when there is no such one.
+pub(crate) fn revoke_waiting(
+    request: &Request,
+    trusted: &[Trusted],
+) -> Option<Result<(), ErrorCause>> {
+    let all: Vec<Arc<Waiting>> = {
+        let all = locked(&WAITING);
+        all.iter().flat_map(HashMap::values).cloned().collect()
+    };
+    all.iter().find_map(|waiting| {
+        let named = Named {
+            by: waiting.authenticated.get()?,
+            dnn: &waiting.dnn,
+            slice: (waiting.slice.0, waiting.slice.1.as_deref()),
+            gpsi: waiting.gpsi.as_deref(),
+            // The server cannot know them yet.
+            ipv4: None,
+            ipv6: None,
+        };
+        if !named.is_meant(request, trusted) {
+            return None;
+        }
+        if !named.is_at(request) {
+            return Some(Err(ErrorCause::NasIdentificationMismatch));
+        }
+        let mut open = false;
+        waiting.state.send_modify(|state| {
+            open = !state.settled && !state.over;
+            state.revoked |= open;
+        });
+        open.then_some(Ok(()))
+    })
+}
+
 /// The AMF that sent the create of `sm_context_ref`.
 pub(crate) fn owner(sm_context_ref: &str) -> Option<String> {
     let waiting = waiting(sm_context_ref)?;
@@ -854,6 +974,11 @@ impl Later {
         }
     }
 
+    /// How the UE was authenticated, if it was.
+    pub(crate) fn authenticated(&self) -> Option<Authenticated> {
+        self.place.as_ref()?.0.authenticated.get().cloned()
+    }
+
     /// Authenticates the UE of `candidate` when its data network wants that. `Ok` has the EAP
     /// Success for the accept, `Err` the EAP Failure for the reject, each if there is one.
     pub(crate) async fn authenticate(
@@ -903,6 +1028,11 @@ impl Later {
             kind: nextgcore_radius::CALLING_STATION_ID,
             value: number.as_bytes().to_vec(),
         }));
+        let id = SessionId::new();
+        attributes.push(Attribute {
+            kind: nextgcore_radius::ACCT_SESSION_ID,
+            value: id.to_string().into_bytes(),
+        });
         let (from_ue, from_ue_here) = mpsc::channel(8);
         let status_uri = candidate.req_body["smContextStatusUri"].as_str();
         let waiting = Arc::new(Waiting {
@@ -910,6 +1040,11 @@ impl Later {
             supi: candidate.supi.to_string(),
             psi: candidate.psi,
             s_nssai: candidate.req_body["sNssai"].clone(),
+            dnn: candidate.dnn.to_string(),
+            gpsi: candidate.gpsi.map(str::to_string),
+            slice: (candidate.slice.0, candidate.slice.1.map(str::to_string)),
+            id,
+            authenticated: OnceLock::new(),
             request: request_of(candidate.n1, candidate.req_body),
             from_ue,
             state: watch::Sender::new(State {
@@ -991,7 +1126,14 @@ impl Later {
         let n1 = part("n1SmMsg").map(|p| p.data.as_ref());
         if established {
             let n2 = part("n2SmInfo").map(|p| p.data.as_ref());
+            context::interleave("dn_aaa_closed");
             let sent = waiting.transfer(n1.unwrap_or_default(), n2).await;
+            let mut revoked = false;
+            waiting.state.send_modify(|state| {
+                state.settled = true;
+                revoked = state.revoked;
+            });
+            context::interleave("dn_aaa_settled");
             // After a 409 it is sent again.
             if !matches!(sent, Some(200..=299 | 409)) {
                 log::warn!(
@@ -999,6 +1141,11 @@ impl Later {
                      releasing the session"
                 );
                 crate::release_context(reference, Release::ByNetwork).await;
+            } else if let Some(binding) = revoked
+                .then(|| crate::lookup_policy_binding(reference))
+                .flatten()
+            {
+                crate::dn_aaa::end(reference, &binding);
             }
             return None;
         }

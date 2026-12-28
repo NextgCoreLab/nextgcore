@@ -824,6 +824,24 @@ impl Gnb {
             .map(|at| buf[at..len].to_vec())
     }
 
+    /// The QFI of the PDU Session Container (TS 38.415 §5.5.2.1) in front of `packet`, once that
+    /// is here on its TEID.
+    pub(super) async fn gets_on_flow(&self, packet: &[u8]) -> u8 {
+        let wait = Duration::from_secs(10);
+        let got = tokio::time::timeout(wait, async {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (len, _) = self.0.recv_from(&mut buf).await.unwrap();
+                let is_ours = buf[1] == 0xff && buf[4..8] == self.2.to_be_bytes();
+                if is_ours && buf[..len].ends_with(packet) {
+                    assert_eq!(buf[11], 0x85, "a PDU Session Container comes first");
+                    return buf[14] & 0x3f;
+                }
+            }
+        });
+        got.await.expect("the packet")
+    }
+
     async fn gets_nothing(&self) {
         let quiet = tokio::time::timeout(Duration::from_millis(400), async {
             while self.next().await.is_none() {}

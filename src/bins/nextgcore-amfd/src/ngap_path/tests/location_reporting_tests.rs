@@ -23,8 +23,8 @@ pub(super) struct Locks {
 pub(super) async fn locks() -> Locks {
     let _context = crate::test_support::CONTEXT_GUARD.lock().await;
     let _pump = [
-        crate::context::DEREG_QUEUE_TEST_LOCK.lock().await,
         crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await,
+        crate::context::DEREG_QUEUE_TEST_LOCK.lock().await,
         crate::test_support::POSITIONING_DL_LOCK.lock().await,
         crate::test_support::UE_AMBR_MODIFICATION_LOCK.lock().await,
         crate::context::PAGING_MAP_TEST_LOCK.lock().await,

@@ -247,6 +247,12 @@ pub mod test_support {
     /// `NgapServer::process_connected_downlinks`). A drain takes EVERY queued item,
     /// so two such tests in parallel steal each other's transfers. A tokio mutex,
     /// because the guard is held across the drain's `.await`s.
+    ///
+    /// A test that takes several locks takes them in this order, or two tests can wait for each
+    /// other: the emergency policy or congestion guard, `REACHABILITY_SWEEP_TEST_LOCK`,
+    /// [`CONTEXT_GUARD`], this one, `NSAC_TEST_LOCK`, `nf_cache_test_lock`, [`SMF_ENV_LOCK`],
+    /// [`AUSF_ENV_LOCK`], `DEREG_QUEUE_TEST_LOCK`, [`POSITIONING_DL_LOCK`],
+    /// [`UE_AMBR_MODIFICATION_LOCK`], `PAGING_MAP_TEST_LOCK`, [`PAGING_STRATEGY_LOCK`].
     pub static CONNECTED_DOWNLINK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// #1776: serialises tests that read or drain the process-global UE-AMBR

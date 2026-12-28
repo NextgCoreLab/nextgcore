@@ -109,8 +109,8 @@ async fn the_first_session_of_a_connection_brings_the_ue_ambr_3501() {
 async fn each_way_to_set_a_session_up_brings_the_ue_ambr_3501() {
     use crate::ngap_asn1::{CxtReqSession, MAX_BIT_RATE, NO_UE_AMBR};
     let (_releasing, port, _) = releasing_smf().await;
-    let _env = super::SmfEnvGuard::acquire(port).await;
     let _q = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
     let _pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
     let (_smf, activating, _) = activating_smf().await;
     let mut server = capturing_ngap_server().await;

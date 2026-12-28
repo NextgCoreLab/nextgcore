@@ -1761,6 +1761,9 @@ pub struct PolicyBinding {
     pub qos_not_guaranteed: std::collections::BTreeMap<u8, u32>,
     /// #2740: the PCC rules the UE asked for, which it may modify and delete.
     pub ue_created_rules: std::collections::BTreeSet<String>,
+    /// #3682: which DN-AAA server authenticated the session, and the ID that it has for it.
+    /// `None` without a secondary authentication, and in an older snapshot.
+    pub dn_aaa: Option<crate::dn_aaa::Authenticated>,
     /// SM context status URI provided by the AMF (TS 29.502)
     pub sm_context_status_uri: Option<String>,
     /// #1860: the verified NF Instance ID of the serving AMF, the one consumer
@@ -2172,6 +2175,7 @@ impl PolicyBinding {
             pcc_sdf_flow: None,
             pcc_sdf_unconfirmed: Default::default(),
             usage: Default::default(),
+            dn_aaa: None,
             sm_context_status_uri: None,
             serving_amf: None,
             serving_amf_writer: 0,
