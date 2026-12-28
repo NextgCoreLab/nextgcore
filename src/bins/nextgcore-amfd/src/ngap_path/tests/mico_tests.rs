@@ -39,7 +39,7 @@ impl Drop for Configured {
     }
 }
 
-fn update(kind: u8, tmsi: u32, ies: &[u8]) -> Vec<u8> {
+pub(super) fn update(kind: u8, tmsi: u32, ies: &[u8]) -> Vec<u8> {
     let guti = super::guti_from(&super::local_guami(), tmsi);
     let mut nas = registration_request_with_guti(&guti, kind);
     nas.extend_from_slice(&[0x2E, 0x02, 0xF0, 0xF0]);
@@ -48,7 +48,7 @@ fn update(kind: u8, tmsi: u32, ies: &[u8]) -> Vec<u8> {
 }
 
 /// The connected UE `x` updates its registration, asking for `ies`: the plain ACCEPT.
-async fn asks(rig: &mut Rig, x: &Subscriber, ies: &[u8], count: u32) -> Vec<u8> {
+pub(super) async fn asks(rig: &mut Rig, x: &Subscriber, ies: &[u8], count: u32) -> Vec<u8> {
     let tmsi = held(rig, x).amf_ue.next_guti.tmsi;
     let request = protected(x, &update(MOBILITY_UPDATING, tmsi, ies), count);
     uplink(&mut rig.server, x.id, x.ran, &request).await;
@@ -60,12 +60,12 @@ async fn asks(rig: &mut Rig, x: &Subscriber, ies: &[u8], count: u32) -> Vec<u8> 
     accept
 }
 
-fn held(rig: &Rig, x: &Subscriber) -> UeNasContext {
+pub(super) fn held(rig: &Rig, x: &Subscriber) -> UeNasContext {
     rig.server.ue_auth_state.get(x.id).expect("the UE")
 }
 
 /// A UE that has registered with `ies` and has gone idle.
-async fn idle_with(rig: &mut Rig, n: u32, ies: &[u8]) -> Subscriber {
+pub(super) async fn idle_with(rig: &mut Rig, n: u32, ies: &[u8]) -> Subscriber {
     let x = registered(rig, n, At::Connected, &[1], 1);
     asks(rig, &x, ies, 5).await;
     end(&mut rig.server, "complete", x.id, x.ran).await;
@@ -92,12 +92,12 @@ fn about(left: Duration, expected: Duration) -> bool {
     left <= expected && left + Duration::from_secs(60) > expected
 }
 
-fn json_of(resp: &SbiResponse) -> Value {
+pub(super) fn json_of(resp: &SbiResponse) -> Value {
     serde_json::from_str(resp.http.content.as_deref().unwrap_or("null")).expect("JSON")
 }
 
 /// The SMF has downlink data for PDU session 1.
-async fn downlink_data(ext_buf_support: Option<bool>) -> SbiResponse {
+pub(super) async fn downlink_data(ext_buf_support: Option<bool>) -> SbiResponse {
     let mut body = json!({
         "pduSessionId": 1,
         "n2InfoContainer": {
@@ -115,7 +115,7 @@ async fn downlink_data(ext_buf_support: Option<bool>) -> SbiResponse {
     namf(SbiRequest::post(uri).with_json_body(&body).expect("json")).await
 }
 
-async fn enable_reachability(ext_buf_support: Option<bool>) -> SbiResponse {
+pub(super) async fn enable_reachability(ext_buf_support: Option<bool>) -> SbiResponse {
     let mut body = json!({ "reachability": "REACHABLE" });
     if let Some(support) = ext_buf_support {
         body["extBufSupport"] = json!(support);
@@ -125,7 +125,7 @@ async fn enable_reachability(ext_buf_support: Option<bool>) -> SbiResponse {
 }
 
 /// Whether a page for the UE is out, which is taken away.
-fn is_paged(x: &Subscriber) -> bool {
+pub(super) fn is_paged(x: &Subscriber) -> bool {
     let ctx = crate::context::amf_self();
     let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
     let paged = ctx.paging_find(x.id).is_some();

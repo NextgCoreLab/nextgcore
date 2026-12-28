@@ -550,3 +550,35 @@ async fn the_ue_is_told_of_a_cancellation() {
     assert_eq!(plain_nas_sent(&mut ngap, ue), Vec::<Vec<u8>>::new());
     ngap.forget_ue(ue);
 }
+
+/// A UE between two Paging Time Windows is waited for with a page, which goes out later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deferred_request_waits_for_the_window_3632() {
+    use crate::extended_drx::tests::{drx, tmsi_with};
+    let _locks = locks().await;
+    let mut ngap = capturing_ngap_server().await;
+    let peers = Peers::new().await;
+    let (ue, supi) = (36_320_001u64, "imsi-001010000363201");
+    idle(&mut ngap, ue, supi);
+    let long = drx(12, Some(16));
+    let tmsi = tmsi_with(long, |w| w.is_some_and(|w| w > Duration::from_secs(3600)));
+    ngap.ue_auth_state.with_mut(ue, |s| {
+        s.amf_ue.current_guti.tmsi = tmsi;
+        s.amf_ue.next_guti = s.amf_ue.current_guti.clone();
+        s.amf_ue.extended_drx = Some(long);
+    });
+    let body = peers.request("MOTION", "0a1b", json!({ "motionEventInfo": {} }));
+    assert_eq!(provide_pos_info(supi, body).await.status, 204);
+    paged(ue).await;
+    ngap.process_paging_with(Duration::ZERO).await;
+    assert!(page(ue).expect("it waits").last_sent.is_none());
+    assert_eq!(cancel(supi, "0a1b", json!({})).await.status, 204);
+
+    // The UE is told of a cancellation in the same way.
+    let ctx = crate::context::amf_self();
+    ctx.read().expect("ctx").paging_remove(ue);
+    let stored = ngap.ue_auth_state.get(ue).expect("the UE");
+    crate::deferred_location::cancel_in_ue(&stored.amf_ue, "0a1b", "http://hgmlc/cb");
+    assert!(page(ue).is_some());
+    ngap.forget_ue(ue);
+}

@@ -9,7 +9,7 @@
 use crate::context::{amf_self, AmfUe, PendingPositioningDl, PositioningDlKind};
 use crate::namf_server::{
     find_ue_by_context_id, mandatory_ie_incorrect, mandatory_ie_missing, notify_client,
-    parse_http_uri, ue_ng_connected, ue_pageable,
+    parse_http_uri, ue_can_wait_for_page, ue_ng_connected,
 };
 use crate::sbi_path::LmfAnswer;
 use nextgcore_sbi::callback::CallbackUri;
@@ -265,7 +265,7 @@ async fn wait_for_ue(request: &Request, changed: &Arc<Notify>, limits: Limits) -
                 return Waited::Connected(Box::new(ue));
             }
             seen = Instant::now();
-            if page.is_none() && !unaware && ue_pageable(&ue) {
+            if page.is_none() && !unaware && ue_can_wait_for_page(&ue) {
                 page = Some(crate::namf_handler::page_idle_ue_and_watch(&ue));
             }
         }
@@ -464,7 +464,7 @@ pub(crate) fn cancel_in_ue(ue: &AmfUe, reference: &str, hgmlc: &str) {
         return;
     };
     if !ue_ng_connected(ue) {
-        if !ue_pageable(ue) {
+        if !ue_can_wait_for_page(ue) {
             log::info!("UE {}: not reachable, so not told of a cancellation", ue.id);
             return;
         }

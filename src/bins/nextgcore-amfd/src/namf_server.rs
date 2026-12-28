@@ -925,9 +925,15 @@ pub(crate) fn ue_ng_connected(ue: &AmfUe) -> bool {
     }
 }
 
-/// Whether the UE can be paged: its live NGAP record says registered and CM-IDLE,
+/// Whether the UE can be paged now: its live NGAP record says registered and CM-IDLE,
 /// so it holds the 5G-S-TMSI and the registration area paging needs.
 pub(crate) fn ue_pageable(ue: &AmfUe) -> bool {
+    ue_can_wait_for_page(ue) && sleeps_for(ue).is_none()
+}
+
+/// Whether a page for the UE makes sense: as [`ue_pageable`], or the page waits for the next
+/// Paging Time Window of the UE.
+pub(crate) fn ue_can_wait_for_page(ue: &AmfUe) -> bool {
     amf_self()
         .read()
         .ok()
@@ -936,8 +942,30 @@ pub(crate) fn ue_pageable(ue: &AmfUe) -> bool {
             state.is_registered()
                 && state.is_cm_idle()
                 && state.has_registration_area()
-                && state.sleeps_for().is_none()
+                && state.mico_sleep().is_none()
         })
+}
+
+/// How long until the UE `id` can be paged, if it uses extended DRX.
+pub(crate) fn window_wait(id: u64) -> Option<std::time::Duration> {
+    let ctx = amf_self();
+    let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+    guard.ue_store().get(id)?.window_wait()
+}
+
+/// The idle UE `id` can be paged from now on. One that has been back was reported then.
+pub(crate) fn fire_reachable_for_paging(id: u64) {
+    let state = {
+        let ctx = amf_self();
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        guard.ue_store().get(id)
+    };
+    let Some(ue) = state.filter(|s| s.is_cm_idle()).map(|s| s.amf_ue) else {
+        return;
+    };
+    if ue_pageable(&ue) {
+        fire_reachability(&ue, reachable_state(&ue), true);
+    }
 }
 
 /// Whether a page can name the UE. One that another AMF handed over and that has no 5G-GUTI of
@@ -949,7 +977,7 @@ fn has_paging_identity(ue: &AmfUe) -> bool {
     state.is_none_or(|state| state.has_paging_identity())
 }
 
-/// How long `ue` sleeps at most in MICO mode, in seconds; `None` if it does not sleep.
+/// How long it takes at most until `ue` can be paged, in seconds; `None` if it does not sleep.
 fn sleeps_for(ue: &AmfUe) -> Option<u64> {
     let ctx = amf_self();
     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -3541,7 +3569,7 @@ fn build_immediate_reports(
                 // #1641: the current state, an idle UE within its mobile reachable timer
                 // being REACHABLE. "UE Reachable for DL Traffic" reports REACHABLE only.
                 let state = current_reachability(&ue);
-                if sub.reachable_for_dl_traffic() && state != "REACHABLE" {
+                if sub.reachable_for_dl_traffic() && !takes_dl_traffic(&ue, state) {
                     return None;
                 }
                 json!({ "reachability": state })
@@ -4171,6 +4199,12 @@ fn current_reachability(ue: &AmfUe) -> &'static str {
     }
 }
 
+/// Whether `ue`, whose reachability is `state`, is reachable for DL traffic: not between two
+/// Paging Time Windows, where the state is REACHABLE still (TS 29.518 §5.3.1 NOTE 4).
+fn takes_dl_traffic(ue: &AmfUe, state: &str) -> bool {
+    state == "REACHABLE" && sleeps_for(ue).is_none()
+}
+
 /// The UE identity the reported reachability is recorded under (#1641).
 fn reachability_key(ue: &AmfUe) -> Option<&str> {
     ue.supi
@@ -4207,7 +4241,7 @@ pub(crate) fn first_reachability_report(
             .cloned()
     } else {
         let state = current_reachability(&ue);
-        (!sub.reachable_for_dl_traffic() || state == "REACHABLE")
+        (!sub.reachable_for_dl_traffic() || takes_dl_traffic(&ue, state))
             .then(|| reachability_report_for(&ue, state))
     };
     if let Some(state) = report.as_ref().and_then(|r| r["reachability"].as_str()) {
@@ -4469,7 +4503,8 @@ impl FirstReachability {
             deliver_reachability_report(sub.clone(), report);
         }
         let state = current_reachability(&self.ue);
-        if sub.reachable_for_dl_traffic() && state != "REACHABLE" {
+        if sub.reachable_for_dl_traffic() && !takes_dl_traffic(&self.ue, state) {
+            crate::extended_drx::report_next_window(&self.ue);
             return;
         }
         let changed = amf_self().read().is_ok_and(|g| {
@@ -7197,10 +7232,8 @@ pub fn handle_n1_n2_message_transfer_request(
     let cm_idle = ue_cm_idle(&ue);
     if cm_idle && !may_be_skipped(&req_data) {
         if sleeps_for(&ue).is_some() {
-            log::info!(
-                "UE {}: asleep in MICO mode, not paged for PDU session {psi}",
-                ue.id
-            );
+            log::info!("UE {}: asleep, not paged for PDU session {psi}", ue.id);
+            crate::extended_drx::report_next_window(&ue);
             return ue_sleeps_error(max_waiting_time(&ue, &body));
         }
         if !has_paging_identity(&ue) {
@@ -9501,6 +9534,7 @@ async fn handle_enable_ue_reachability(ue_context_id: &str, request: &SbiRequest
     }
     if !ue_ng_connected(&ue) {
         let (cause, detail) = if !ue_pageable(&ue) {
+            crate::extended_drx::report_next_window(&ue);
             ("UE_NOT_REACHABLE", "The UE is not reachable for paging")
         } else if crate::namf_handler::reach_by_page(&ue).await.is_none() {
             ("UE_NOT_RESPONDING", "The UE does not respond to paging")
