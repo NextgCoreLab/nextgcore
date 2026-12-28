@@ -7796,12 +7796,9 @@ async fn establish_sm_context(
     //
     // #2741: none for a session with a GBR default QoS flow, which cannot move to EPS
     // (TS 23.501 §5.7.2.7 NOTE 3).
-    //
-    // Nor for one with SSC mode 2 or 3 (TS 23.502 §4.11.1.4.1).
     let stays_in_5gs = up_security::integrity_required(up_security)
         || session_qos.default_rates.is_some()
-        || ethernet.is_some()
-        || selected_ssc != 1;
+        || ethernet.is_some();
     let (mapped_eps_bearer_id, mut assigned_ebis) = match stays_in_5gs {
         true => Default::default(),
         false => {
@@ -8130,6 +8127,8 @@ async fn establish_sm_context(
         decision.arp_priority_level,
         session_qos.default_rates,
     );
+    // The NG-RAN names the flows by it in a handover to EPS (TS 38.413 §8.2.1.2).
+    flows[0].e_rab_id = mapped_eps_bearer_id;
     flows.extend(qos_flows.iter().map(qos_flow::QosFlow::setup));
     let n2_sm_info = match build_setup_request_transfer(
         selected_type,
@@ -17193,6 +17192,7 @@ mod tests {
     mod easdf_context;
     mod easdf_selection;
     mod emergency_without_supi;
+    mod eps_flows;
     pub(crate) mod eps_transfer;
     mod establishment_outcome;
     mod ethernet_sessions;
