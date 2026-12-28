@@ -1061,6 +1061,8 @@ pub struct SmfSess {
     /// #3760: when an MME last got the PDN connection of this session. While it is in 5GS, it may
     /// be on its way to EPS. `None` once the UE has shown that it is not.
     pub asked_for_eps_at: Option<std::time::Instant>,
+    /// #3707: its move to EPS without N26.
+    pub takeover: crate::eps_takeover::Takeover,
     /// #582: the FARs this SMF created for the additional NG-U tunnels of a split PDU
     /// session (dual connectivity, TS 38.413 §8.2.5), replaced on the next indication.
     pub dc_tunnel_fars: Vec<u32>,
@@ -1255,6 +1257,7 @@ impl SmfSess {
     /// It is in 5GS now. Its next move to EPS counts as a new one, also through the same SGW-C.
     pub fn is_in_5gs(&mut self) {
         (self.epc, self.moved_to_eps) = (false, false);
+        crate::eps_takeover::is_in_5gs(self);
         self.sgw_s5c_ip = IpAddr::default();
         (self.sgw_restart_counter, self.sgw_attached_at) = (None, None);
     }
@@ -1267,6 +1270,7 @@ impl SmfSess {
             epc: false,
             moved_to_eps: false,
             asked_for_eps_at: None,
+            takeover: Default::default(),
             dc_tunnel_fars: Vec::new(),
             dedicated_dl_ebis: Vec::new(),
             smpolicycontrol_features: 0,

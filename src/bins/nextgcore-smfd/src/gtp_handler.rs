@@ -57,6 +57,10 @@ pub struct CreateSessionRequest {
     pub dual_address_bearer: bool,
     /// #3775: its Extended PCO Support Indication: the UE, the MME and the SGW support it.
     pub extended_options: bool,
+    /// #3707: its Handover Indication: the UE takes a PDU session from 5GS with it.
+    pub handover: bool,
+    /// Its Unauthenticated IMSI flag.
+    pub unauthenticated: bool,
     /// PAA (PDN Address Allocation)
     pub paa: Option<Paa>,
     /// AMBR
@@ -115,6 +119,8 @@ pub struct ModifyBearerRequest {
     pub bearer_contexts: Vec<BearerContextToModify>,
     /// Indication flags
     pub indication: Option<Vec<u8>>,
+    /// #3707: the Handover Indication among them.
+    pub handover: bool,
     /// User Location Information
     pub uli: Option<Vec<u8>>,
 }
@@ -452,7 +458,7 @@ pub fn handle_create_session_request(
 }
 
 /// Convert binary buffer to BCD string
-fn buffer_to_bcd(buf: &[u8]) -> String {
+pub(crate) fn buffer_to_bcd(buf: &[u8]) -> String {
     let mut result = String::new();
     for byte in buf {
         let low = byte & 0x0f;
@@ -860,6 +866,7 @@ fn parse_create_session_request(msg: &Gtp2Message) -> Result<CreateSessionReques
         .unwrap_or_default();
     req.dual_address_bearer = flags.daf;
     req.extended_options = flags.epcosi;
+    (req.handover, req.unauthenticated) = (flags.hi, flags.uimsi);
 
     // The PAA the SGW-C sends is a REQUEST, not an assignment: TS 23.401 §5.3.2.1
     // makes address allocation a PGW function. It is parsed so the handler's
@@ -988,6 +995,10 @@ fn parse_modify_bearer_request(msg: &Gtp2Message) -> ModifyBearerRequest {
         indication: msg
             .get_ie(Gtp2IeType::Indication as u8, 0)
             .map(|ie| ie.value.to_vec()),
+        handover: msg
+            .get_ie(Gtp2IeType::Indication as u8, 0)
+            .and_then(|ie| Gtp2IndicationIe::decode(&ie.value).ok())
+            .is_some_and(|flags| flags.hi),
         uli: msg
             .get_ie(Gtp2IeType::Uli as u8, 0)
             .map(|ie| ie.value.to_vec()),
@@ -1614,6 +1625,11 @@ async fn create_session(
             delete_pdn_connections_of_sgw(sgw_entity, restart, "the SGW-C restarted");
         }
     }
+    // #3707. An ePDG sets the indication for a PDN connection of its own.
+    if req.handover && req.rat_type != crate::gtp_build::gtp2_rat_type::WLAN {
+        Box::pin(give_to_eps(server, sequence_number, &req, peer)).await;
+        return;
+    }
     // #1194, TS 29.274 §7.2.1: a request for an [IMSI, EBI, interface type] that already
     // has a PDN connection is a request for a new one; the old one is deleted first.
     delete_colliding_contexts(&req, peer).await;
@@ -2061,6 +2077,57 @@ async fn create_session(
     crate::eps_bearer::activate_local_rules(server, sess.id, &apn).await;
 }
 
+/// Answer a Create Session Request with the Handover Indication with the PDU session of the UE
+/// ([`crate::eps_takeover`]).
+async fn give_to_eps(
+    server: &crate::gtp_path::S5S8Server,
+    sequence_number: u32,
+    req: &CreateSessionRequest,
+    peer: std::net::SocketAddr,
+) {
+    let refused = |cause, why| {
+        log::warn!("S5/S8 Create Session Request from {peer} for a session of 5GS refused: {why}");
+        refuse(server, sequence_number, peer, cause)
+    };
+    let offer = match crate::eps_takeover::offer(req, peer).await {
+        Ok(offer) => offer,
+        Err((cause, why)) => return refused(cause, why).await,
+    };
+    delete_colliding_contexts(req, peer).await;
+    if !offer.keep() {
+        let why = "it has ended or moved meanwhile";
+        return refused(Gtp2Cause::ContextNotFound, why).await;
+    }
+    let (view, bearer) = (&offer.view, &offer.bearer);
+    let plmn = req.serving_network.unwrap_or_default();
+    let options = answered_options(
+        req,
+        crate::eps_takeover::mapped_containers(view, bearer, plmn),
+        view.address(),
+        crate::epco_config(),
+    );
+    let extended = answers_extended(req);
+    let own = match server.local_addr().ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    };
+    let response = crate::gtp_build::build_create_session_response(
+        view,
+        std::slice::from_ref(bearer),
+        own,
+        None,
+        options.as_deref().filter(|_| !extended),
+        None,
+        options.as_deref().filter(|_| extended),
+        true,
+        true,
+        offer.cause,
+    );
+    let response = with_sequence_number(response, sequence_number);
+    server.send_response_public(peer, &response).await;
+    log::info!("S5/S8 Create Session Response to {peer}: a session of 5GS, still served there");
+}
+
 /// Find the session an initial S5/S8 message is addressed to.
 ///
 /// GTPv2-C addresses a session by the TEID in the header, which the peer learned from the
@@ -2268,6 +2335,20 @@ async fn delete_session(
         return;
     }
 
+    // #3707: an SGW-C cannot end a session that is in 5GS, only its wish to have it.
+    if !sess.in_eps() {
+        match crate::eps_takeover::withdraw(sess.id, peer) {
+            Some(view) => answer_delete_session(server, sequence_number, &view, peer).await,
+            None => {
+                log::warn!("S5/S8 Delete Session Request from {peer}: the session is in 5GS");
+                let kind = gtp2_message_type::DELETE_SESSION_RESPONSE;
+                let cause = Gtp2Cause::ContextNotFound;
+                reject(server, kind, 0, sequence_number, peer, cause).await;
+            }
+        }
+        return;
+    }
+
     // Record the release on the session the context holds.
     record_eps_release(&mut sess, &req);
 
@@ -2356,6 +2437,33 @@ async fn modify_bearer(
         .await;
         return;
     };
+
+    // #3707: without N26. Over N26 the MME has asked for the session first.
+    let is_takeover = req.handover && sess.asked_for_eps_at.is_none();
+    if !sess.in_eps() && (sess.takeover.is_open() || is_takeover) {
+        match Box::pin(crate::eps_takeover::switch(&sess, &req, peer)).await {
+            Ok(sess) => {
+                let bearers = req.bearer_contexts.iter();
+                let bearers: Vec<_> = bearers
+                    .map(|b| (b.ebi, Gtp2Cause::RequestAccepted))
+                    .collect();
+                let response =
+                    crate::gtp_build::build_modify_bearer_response(&sess, &bearers, None, true);
+                let response = with_sequence_number(response, sequence_number);
+                server.send_response_public(peer, &response).await;
+            }
+            Err((cause, why)) => {
+                log::warn!("S5/S8 Modify Bearer Request from {peer} for a session of 5GS: {why}");
+                let kind = gtp2_message_type::MODIFY_BEARER_RESPONSE;
+                let known = sess.takeover.sgw_teid();
+                let teid = known
+                    .or(req.sender_f_teid.as_ref().map(|f| f.teid))
+                    .unwrap_or(0);
+                reject(server, kind, teid, sequence_number, peer, cause).await;
+            }
+        }
+        return;
+    }
 
     // #3700: a session that came from 5GS has it with its SM context.
     let (from_5gs, reference) = (sess.upf_n4_seid == 0, sess.sm_context_ref.as_deref());

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use nextgcore_mmed::{
     context, fd_path, gtp_path, handover_switch, n26_path, nas_timer, overload, s11_handler,
-    s1ap_handler, s1ap_path, s6a_handler, sbcap_path, sm,
+    s1ap_handler, s1ap_path, s6a_handler, s6a_queue, sbcap_path, sm,
 };
 
 /// NextGCore MME - Mobility Management Entity
@@ -51,7 +51,7 @@ pub struct MmeApp {
     sbcap: Option<sbcap_path::SbcapServer>,
     /// Queued S6a requests from the synchronous NAS dispatch. `None` until
     /// [`MmeApp::init`] installs the queue.
-    s6a_requests: Option<tokio::sync::mpsc::UnboundedReceiver<fd_path::PendingS6aRequest>>,
+    s6a_requests: Option<s6a_queue::S6aQueue>,
 }
 
 /// Where S1-MME binds: `mme.s1ap.server` (its first IPv4 address, else its first
@@ -77,6 +77,14 @@ fn s1ap_bind_addr(ctx: &context::MmeContext) -> std::net::SocketAddr {
 async fn poll_sbcap(sbcap: Option<&mut sbcap_path::SbcapServer>) {
     match sbcap {
         Some(s) => s.poll_once().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next piece of S6a work, or never without a queue.
+async fn next_s6a(s6a: Option<&mut s6a_queue::S6aQueue>) -> s6a_queue::S6aWork {
+    match s6a {
+        Some(s6a) => s6a.next().await,
         None => std::future::pending().await,
     }
 }
@@ -288,6 +296,7 @@ impl MmeApp {
 
         let ctx = context::mme_self();
         while self.running.load(Ordering::SeqCst) {
+            let mut s6a_work = None;
             match self.s1ap.as_mut() {
                 Some(s1ap) => {
                     // Race the S1AP data path against the shutdown tick so a
@@ -296,17 +305,17 @@ impl MmeApp {
                     tokio::select! {
                         () = s1ap.poll_once() => {}
                         () = poll_sbcap(self.sbcap.as_mut()) => {}
+                        work = next_s6a(self.s6a_requests.as_mut()) => s6a_work = Some(work),
                         () = tokio::time::sleep(SHUTDOWN_CHECK) => {}
                     }
                 }
                 None => tokio::time::sleep(SHUTDOWN_CHECK).await,
             }
 
-            // Run the S6a exchanges the NAS dispatch asked for. Each is a full
-            // request/answer with the HSS, which is why it belongs here rather
-            // than inside the synchronous dispatch that queued it.
-            if let Some(rx) = self.s6a_requests.as_mut() {
-                fd_path::poll_pending(ctx, rx).await;
+            // Send the S6a requests that the NAS dispatch asked for and take the answers.
+            // This does not wait for the HSS (#3792).
+            if let Some(s6a) = self.s6a_requests.as_mut() {
+                s6a.run(ctx, s6a_work);
             }
 
             // Apply anything the HSS initiated (CLR/IDR). Also a no-op when no

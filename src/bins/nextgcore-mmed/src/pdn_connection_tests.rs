@@ -5,7 +5,7 @@ use crate::context::{mme_self, Bitrate, MmeEpsType, SessionData};
 use crate::gtp_path::lock_s11;
 use crate::idle_mode_tests::{
     attached, cbr_for, dl_nas, erab_setup, is_erab_release_command, quiet, recv, release, sgw,
-    tau_accept_status, tau_request_with, wait_pdu, Ue, SGW_S11_TEID,
+    tau_accept_status, tau_request_with, wait_pdu, wait_signalled, Ue, SGW_S11_TEID,
 };
 use nextgcore_gtp::v2::xact::Gtp2XactConfig;
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2IeType, Gtp2Message};
@@ -189,11 +189,20 @@ fn deleted(ue: &Ue, sgw: &UdpSocket) {
     gone(ue);
 }
 
+/// Of the connection with EBI 6 nothing is left. The S11 thread sends the Delete Session Request
+/// before it removes the session, so this waits for it.
 fn gone(ue: &Ue) {
     let ctx = mme_self();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < limit
+        && (sessions(ue) != [ue.sess_id]
+            || ctx.bearer_find_by_ebi(ue.mme_ue_id, 6).is_some()
+            || crate::pdn_connection::in_progress(ue.mme_ue_id, 6))
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(ctx.bearer_find_by_ebi(ue.mme_ue_id, 6).is_none());
-    let sessions = ctx.mme_ue_find_by_id(ue.mme_ue_id).unwrap().sess_list;
-    assert_eq!(sessions, [ue.sess_id], "the first connection stays");
+    assert_eq!(sessions(ue), [ue.sess_id], "the first connection stays");
     let first = ctx.sess_find_by_id(ue.sess_id).unwrap();
     assert_eq!(
         (first.apn.as_str(), first.bearer_list.len()),
@@ -978,7 +987,7 @@ fn a_tau_leaves_the_apn_that_is_not_used_3790() {
     // A dedicated bearer, before the UE has it.
     sgw.send_to(&cbr_for(ue.local_teid, 0x3795, 5), mme)
         .unwrap();
-    assert_eq!(wait_pdu(ue.enb_id, erab_setup)[0].0, 7);
+    assert_eq!(wait_signalled(ue.enb_id, erab_setup)[0].0, 7);
     tau(&ue, 4, 1 << 5 | 1 << 6);
     assert!(quiet(&sgw));
     crate::bearer_activation::clear_for_test();

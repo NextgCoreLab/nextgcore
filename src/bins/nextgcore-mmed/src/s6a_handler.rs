@@ -82,8 +82,9 @@ pub fn mme_s6a_handle_aia(mme_ue: &mut MmeUe, aia_message: &AiaMessage) -> S6aRe
             aia_message.result_code
         );
         return Ok(emm_cause_from_diameter(
-            Some(aia_message.result_code),
+            aia_message.result_code,
             aia_message.experimental_result_code,
+            aia_message.error_diagnostic,
         ));
     }
 
@@ -133,8 +134,9 @@ pub fn mme_s6a_handle_ula(mme_ue: &mut MmeUe, ula_message: &UlaMessage) -> S6aRe
     if ula_message.result_code != result_code::DIAMETER_SUCCESS {
         log::error!("Update Location failed [{}]", ula_message.result_code);
         return Ok(emm_cause_from_diameter(
-            Some(ula_message.result_code),
+            ula_message.result_code,
             ula_message.experimental_result_code,
+            ula_message.error_diagnostic,
         ));
     }
 
@@ -619,41 +621,43 @@ pub fn mme_s6a_handle_idr(mme_ue: &mut MmeUe, idr_message: &IdrMessage) -> S6aRe
 // Helper Functions
 // ============================================================================
 
-/// Convert Diameter result code to EMM cause
-fn emm_cause_from_diameter(
-    result_code: Option<u32>,
-    experimental_result_code: Option<u32>,
+/// The EMM cause for an answer of the HSS (TS 29.272 Table A.1).
+pub(crate) fn emm_cause_from_diameter(
+    result: u32,
+    experimental: Option<u32>,
+    diagnostic: Option<u32>,
 ) -> EmmCause {
-    // Check experimental result first
-    if let Some(exp_code) = experimental_result_code {
-        return match exp_code {
-            experimental_result::DIAMETER_ERROR_USER_UNKNOWN => EmmCause::ImsiUnknownInHss,
-            experimental_result::DIAMETER_ERROR_ROAMING_NOT_ALLOWED => {
-                EmmCause::RoamingNotAllowedInTa
-            }
-            experimental_result::DIAMETER_ERROR_UNKNOWN_EPS_SUBSCRIPTION => {
-                EmmCause::NoSuitableCellsInTa
-            }
-            experimental_result::DIAMETER_ERROR_RAT_NOT_ALLOWED => EmmCause::RoamingNotAllowedInTa,
-            experimental_result::DIAMETER_ERROR_EQUIPMENT_UNKNOWN => EmmCause::IllegalUe,
-            experimental_result::DIAMETER_AUTHENTICATION_DATA_UNAVAILABLE => {
-                EmmCause::NetworkFailure
-            }
-            _ => EmmCause::NetworkFailure,
-        };
-    }
-
-    // Check result code
-    if let Some(code) = result_code {
-        return match code {
+    use crate::fd_path::error_diagnostic as why;
+    match (experimental, diagnostic) {
+        (Some(experimental_result::DIAMETER_ERROR_USER_UNKNOWN), _) => {
+            EmmCause::EpsAndNonEpsServicesNotAllowed
+        }
+        (
+            Some(experimental_result::DIAMETER_ERROR_UNKNOWN_EPS_SUBSCRIPTION),
+            Some(why::NO_GPRS_DATA_SUBSCRIBED),
+        ) => EmmCause::EpsServicesNotAllowed,
+        (Some(experimental_result::DIAMETER_ERROR_UNKNOWN_EPS_SUBSCRIPTION), _)
+        | (Some(experimental_result::DIAMETER_ERROR_RAT_NOT_ALLOWED), _) => {
+            EmmCause::NoSuitableCellsInTa
+        }
+        (
+            Some(experimental_result::DIAMETER_ERROR_ROAMING_NOT_ALLOWED),
+            Some(why::ODB_HPLMN_APN | why::ODB_VPLMN_APN),
+        ) => EmmCause::EpsServicesNotAllowedInPlmn,
+        (Some(experimental_result::DIAMETER_ERROR_ROAMING_NOT_ALLOWED), Some(why::ODB_ALL_APN)) => {
+            EmmCause::NoSuitableCellsInTa
+        }
+        (Some(experimental_result::DIAMETER_ERROR_ROAMING_NOT_ALLOWED), _) => {
+            EmmCause::PlmnNotAllowed
+        }
+        (Some(experimental_result::DIAMETER_ERROR_EQUIPMENT_UNKNOWN), _) => EmmCause::IllegalUe,
+        (Some(_), _) => EmmCause::NetworkFailure,
+        (None, _) => match result {
             result_code::DIAMETER_SUCCESS => EmmCause::RequestAccepted,
-            result_code::DIAMETER_AUTHORIZATION_REJECTED => EmmCause::EpsServicesNotAllowed,
-            result_code::DIAMETER_UNABLE_TO_COMPLY => EmmCause::NetworkFailure,
+            result_code::DIAMETER_AUTHORIZATION_REJECTED => EmmCause::NoSuitableCellsInTa,
             _ => EmmCause::NetworkFailure,
-        };
+        },
     }
-
-    EmmCause::NetworkFailure
 }
 
 /// Record the subscribed APN configurations on the UE context.
@@ -909,6 +913,7 @@ mod tests {
         let aia_message = AiaMessage {
             result_code: result_code::DIAMETER_SUCCESS,
             experimental_result_code: None,
+            error_diagnostic: None,
             e_utran_vector: EUtranVector {
                 rand: [1u8; 16],
                 xres: vec![2u8; 8],
@@ -933,6 +938,7 @@ mod tests {
         let aia_message = AiaMessage {
             result_code: result_code::DIAMETER_UNABLE_TO_COMPLY,
             experimental_result_code: None,
+            error_diagnostic: None,
             e_utran_vector: EUtranVector::default(),
         };
 
@@ -949,6 +955,7 @@ mod tests {
         let ula_message = UlaMessage {
             result_code: result_code::DIAMETER_SUCCESS,
             experimental_result_code: None,
+            error_diagnostic: None,
             ula_flags: 0,
             subscription_data: SubscriptionData {
                 ambr_uplink: 50000000,
@@ -2208,16 +2215,39 @@ mod tests {
         assert_eq!(bcd, "12345"); // f is ignored
     }
 
+    /// TS 29.272 Table A.1.
     #[test]
-    fn test_emm_cause_from_diameter_user_unknown() {
-        let cause =
-            emm_cause_from_diameter(None, Some(experimental_result::DIAMETER_ERROR_USER_UNKNOWN));
-        assert_eq!(cause, EmmCause::ImsiUnknownInHss);
-    }
-
-    #[test]
-    fn test_emm_cause_from_diameter_success() {
-        let cause = emm_cause_from_diameter(Some(result_code::DIAMETER_SUCCESS), None);
-        assert_eq!(cause, EmmCause::RequestAccepted);
+    fn the_emm_cause_follows_table_a1_3791() {
+        use EmmCause::*;
+        for (experimental, diagnostic, cause) in [
+            (5001, None, EpsAndNonEpsServicesNotAllowed),
+            (5420, None, NoSuitableCellsInTa),
+            (5420, Some(0), NoSuitableCellsInTa),
+            (5420, Some(1), EpsServicesNotAllowed),
+            (5421, None, NoSuitableCellsInTa),
+            (5004, None, PlmnNotAllowed),
+            (5004, Some(2), NoSuitableCellsInTa),
+            (5004, Some(3), EpsServicesNotAllowedInPlmn),
+            (5004, Some(4), EpsServicesNotAllowedInPlmn),
+            (4181, None, NetworkFailure),
+        ] {
+            // The Result-Code is not in such an answer.
+            let got = emm_cause_from_diameter(0, Some(experimental), diagnostic);
+            assert_eq!(got, cause, "{experimental} {diagnostic:?}");
+        }
+        for (result, cause) in [
+            (2001, RequestAccepted),
+            (5003, NoSuitableCellsInTa),
+            (3002, NetworkFailure),
+            (5001, NetworkFailure),
+            (5004, NetworkFailure),
+            (5012, NetworkFailure),
+        ] {
+            assert_eq!(
+                emm_cause_from_diameter(result, None, None),
+                cause,
+                "{result}"
+            );
+        }
     }
 }

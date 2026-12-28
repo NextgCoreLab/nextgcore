@@ -1180,6 +1180,38 @@ async fn a_session_of_an_older_version_moves_with_one_bearer_3801() {
     net.end().await;
 }
 
+/// A UE that takes its session to EPS without N26 (#3707) gets the default bearer only. The MME
+/// gives the identities there, so those of the AMF do not count any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_taken_over_without_n26_has_one_bearer_3801() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let net = Net::new(with(&[voice(20), video(30)])).await;
+    net.sgw.handover.set((true, false));
+    // The SUPI of the UE 0x50 of `Sgw::create`.
+    let (reference, ..) = established("imsi-9019700000453205", &net.amf).await;
+    assert_eq!(binding(&reference).eps_bearer_ids().len(), 3);
+    net.amf.asked();
+    let pco = [0x80, 0x00, 0x1A, 1, 5];
+    let answer = net.sgw.create(0x50, IPV4, false, (0x3805, HERE), &pco);
+    let teid = super::ipv6_pdn_connections::teid_of(&answer.await);
+    net.upf.clear_seen();
+    let all = [(5, 0x3805, HERE)];
+    assert_eq!(net.sgw.asked_to_modify_bearers(teid, &all).await.0, 16);
+    ends_settled().await;
+    assert_eq!(binding(&reference).eps_bearer_ids(), [5]);
+    // The MME uses one of the others for something else.
+    let all = [(5, 0x3805, HERE), (6, 0x3806, HERE)];
+    let (cause, outcome) = net.sgw.asked_to_modify_bearers(teid, &all).await;
+    assert_eq!((cause, outcome), (17, vec![(5, 16), (6, 64)]));
+    let bodies = net.upf.modification_bodies();
+    assert!(bodies.iter().all(|b| fars(b, ie::CREATE_FAR).is_empty()));
+    release(&reference).await;
+    assert!(net.amf.asked().is_empty());
+    net.end().await;
+}
+
 /// Without interworking the AMF is asked for nothing, at any time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_identity_without_interworking_3801() {

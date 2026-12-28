@@ -33,6 +33,9 @@ pub(super) struct Sgw {
     pub(super) takes_over: std::cell::Cell<Option<u32>>,
     /// Its options are the extended ones; whether it says that it supports them (#3775).
     extended: std::cell::Cell<(bool, bool)>,
+    /// Its Handover Indication, and in a Create Session Request its Unauthenticated IMSI flag
+    /// (#3707).
+    pub(super) handover: std::cell::Cell<(bool, bool)>,
 }
 
 /// An accepted Create Session Response.
@@ -53,6 +56,7 @@ impl Sgw {
             sequence: 1.into(),
             takes_over: None.into(),
             extended: (false, false).into(),
+            handover: (false, false).into(),
         }
     }
 
@@ -156,6 +160,8 @@ impl Sgw {
             let flags = Gtp2IndicationIe {
                 daf: dual,
                 epcosi: self.extended.get().1,
+                hi: self.handover.get().0,
+                uimsi: self.handover.get().1,
                 ..Default::default()
             };
             msg.add_ie(flags.to_ie(0));
@@ -191,6 +197,13 @@ impl Sgw {
             if let Some(own) = self.takes_over.get() {
                 msg.add_ie(Gtp2FTeidIe::new_ipv4(7, own, [127, 0, 0, 1]).to_ie(0));
             }
+            if self.handover.get().0 {
+                let flags = Gtp2IndicationIe {
+                    hi: true,
+                    ..Default::default()
+                };
+                msg.add_ie(flags.to_ie(0));
+            }
             for (ebi, teid, address) in bearers {
                 let mut bearer = Gtp2BearerContextIe::new();
                 bearer.set_ebi(*ebi);
@@ -209,14 +222,19 @@ impl Sgw {
     }
 
     pub(super) async fn delete(&self, teid: u32) {
+        assert_eq!(self.asked_to_delete(teid).await, 16);
+    }
+
+    /// The cause of the answer to a Delete Session Request.
+    pub(super) async fn asked_to_delete(&self, teid: u32) -> u8 {
         let answer = self.ask(kind::DELETE_SESSION_REQUEST, teid, |msg| {
             msg.add_ie(Gtp2Ie::from_slice(Gtp2IeType::Ebi as u8, 0, &[5]));
             msg.add_ie(Gtp2Ie::from_slice(78, 0, &[0x80, 0, 0x0d, 0]));
         });
         let answer = answer.await;
-        assert_eq!(cause(&answer), 16);
         // #3775: what the UE sent is no answer to it.
         assert_eq!(ProtocolOptions::of(&answer), None);
+        cause(&answer)
     }
 }
 
