@@ -56,6 +56,13 @@ impl SessionAddress {
         }
     }
 
+    /// Whether a packet of the UE can match `flow`: it names no address, or ones of an IP version
+    /// that the UE has.
+    pub fn can_match(&self, flow: &nextgcore_ipfw::IpfwRule) -> bool {
+        (self.v4.is_some() || !(flow.ipv4_src || flow.ipv4_dst))
+            && (self.v6.is_some() || !(flow.ipv6_src || flow.ipv6_dst))
+    }
+
     /// The UE IP Address of a PDI ([`crate::n4_build::PdrParams::ue_ip_address`]).
     pub fn pdi(&self, source: bool) -> Option<(Option<[u8; 4]>, Option<[u8; 16]>, bool)> {
         let (v4, v6) = (self.v4.map(|a| a.octets()), self.v6.map(|a| a.octets()));

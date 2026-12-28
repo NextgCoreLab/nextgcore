@@ -9,7 +9,7 @@
 //! with #32, as is a packet filter that no flow description can carry here (IPv6, IPsec SPI,
 //! type of service, flow label, Ethernet, RTP).
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde_json::{json, Value};
 
@@ -231,6 +231,8 @@ fn flow_description(contents: &[(u8, Vec<u8>)]) -> Result<String, u8> {
             component::MATCH_ALL => return Err(gsm_cause::SEMANTIC_ERROR_IN_QOS_OPERATION),
             component::IPV4_REMOTE_ADDRESS => remote.0 = network(v)?,
             component::IPV4_LOCAL_ADDRESS => local.0 = network(v)?,
+            component::IPV6_REMOTE_ADDRESS => remote.0 = network_v6(v)?,
+            component::IPV6_LOCAL_ADDRESS => local.0 = network_v6(v)?,
             component::PROTOCOL_IDENTIFIER => protocol = Some(v[0]),
             component::SINGLE_LOCAL_PORT => local.1 = format!(" {}", port(0)),
             component::SINGLE_REMOTE_PORT => remote.1 = format!(" {}", port(0)),
@@ -257,6 +259,22 @@ fn flow_description(contents: &[(u8, Vec<u8>)]) -> Result<String, u8> {
         "permit out {protocol} from {}{} to {}{}",
         remote.0, remote.1, local.0, local.1
     ))
+}
+
+/// An IPv6 address and its prefix length as `address/length`.
+fn network_v6(v: &[u8]) -> Result<String, u8> {
+    const SYNTAX: u8 = gsm_cause::SYNTACTICAL_ERROR_IN_PACKET_FILTER;
+    let (address, length) = v.split_first_chunk::<16>().ok_or(SYNTAX)?;
+    let address = u128::from_be_bytes(*address);
+    Ok(match length {
+        [0] => "any".to_string(),
+        [128] => Ipv6Addr::from(address).to_string(),
+        [length @ 1..=127] => {
+            let mask = u128::MAX << (128 - length);
+            format!("{}/{length}", Ipv6Addr::from(address & mask))
+        }
+        _ => return Err(SYNTAX),
+    })
 }
 
 /// An IPv4 address and mask as `address/length`.
@@ -719,6 +737,34 @@ mod tests {
         }
         assert_eq!(bit_rate(&[7, 0, 3]), Some(12_000_000));
         assert_eq!(bit_rate(&[1, 0, 3]), Some(3_000));
+    }
+
+    #[test]
+    fn an_ipv6_filter_becomes_a_flow_description_3783() {
+        let address = |kind: u8, length: u8| {
+            let address: Ipv6Addr = "2001:db8:99:ffff::1".parse().unwrap();
+            [&[kind][..], &address.octets(), &[length]].concat()
+        };
+        let flow = |contents: &[u8]| flow_description(&components(contents)?);
+        for (remote, local, expected) in [
+            (128, 64, "2001:db8:99:ffff::1 to 2001:db8:99:ffff::/64"),
+            (49, 0, "2001:db8:99:8000::/49 to any"),
+        ] {
+            let contents = [address(0x21, remote), address(0x23, local)].concat();
+            assert_eq!(
+                flow(&contents),
+                Ok(format!("permit out ip from {expected}"))
+            );
+        }
+        assert_eq!(flow(&address(0x21, 129)), Err(45));
+        assert_eq!(flow(&address(0x21, 64)[..17]), Err(45));
+        // One remote address, of one version.
+        let two = [
+            &address(0x21, 64)[..],
+            &[0x10, 192, 0, 2, 1, 255, 255, 255, 255],
+        ]
+        .concat();
+        assert_eq!(flow(&two), Err(45));
     }
 
     #[test]

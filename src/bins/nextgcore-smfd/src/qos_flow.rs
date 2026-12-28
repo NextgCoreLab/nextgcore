@@ -308,16 +308,13 @@ fn packet_filter(filter: &UeFilter) -> Option<PacketFilterContent> {
         return Flow::packet_filter(&filter.flow, !filter.uplink);
     }
     let r = nextgcore_ipfw::compile_rule(&filter.flow).ok()?;
-    let components = ip_components(&r)?;
+    let components = ip_components(&r);
     (!components.is_empty()).then_some(PacketFilterContent { components })
 }
 
-/// The components for the IP flow `r`; `None` with an IPv6 address.
-pub(crate) fn ip_components(r: &nextgcore_ipfw::IpfwRule) -> Option<Vec<PacketFilterComponent>> {
+/// The components for the IP flow `r`.
+pub(crate) fn ip_components(r: &nextgcore_ipfw::IpfwRule) -> Vec<PacketFilterComponent> {
     use pf_component_type as t;
-    if r.ipv6_src || r.ipv6_dst {
-        return None;
-    }
     let mut components = Vec::new();
     let mut add = |component_type, data| {
         components.push(PacketFilterComponent {
@@ -335,6 +332,18 @@ pub(crate) fn ip_components(r: &nextgcore_ipfw::IpfwRule) -> Option<Vec<PacketFi
     }
     if r.ipv4_dst {
         add(t::IPV4_LOCAL_ADDRESS, address(&r.ip.dst));
+    }
+    // With a prefix length for the mask.
+    let prefix = |a: &nextgcore_ipfw::IpAddrMask| {
+        let mut data: Vec<u8> = a.addr.iter().flat_map(|w| w.to_be_bytes()).collect();
+        data.push(a.mask.iter().map(|w| w.count_ones() as u8).sum());
+        data
+    };
+    if r.ipv6_src {
+        add(t::IPV6_REMOTE_ADDRESS, prefix(&r.ip.src));
+    }
+    if r.ipv6_dst {
+        add(t::IPV6_LOCAL_ADDRESS, prefix(&r.ip.dst));
     }
     if r.proto != 0 {
         add(t::PROTOCOL_IDENTIFIER, vec![r.proto]);
@@ -354,7 +363,7 @@ pub(crate) fn ip_components(r: &nextgcore_ipfw::IpfwRule) -> Option<Vec<PacketFi
             add(several, data);
         }
     }
-    Some(components)
+    components
 }
 
 impl QosFlow {
@@ -745,6 +754,7 @@ mod tests {
     fn bound(id: &str, rule: Value, qos: Value) -> Result<Option<Binding>, &'static str> {
         let arp_ = arp(8);
         let default = DefaultFlow {
+            address: Default::default(),
             ethernet: None,
             qfi: 1,
             five_qi: 9,
@@ -806,7 +816,7 @@ mod tests {
     }
 
     /// TS 24.501 Table 9.11.4.13.1: remote address and mask, protocol, single local port,
-    /// remote port range. A filter with no component, or of IPv6, is none.
+    /// remote port range. IPv6 addresses have a prefix length. A filter with no component is none.
     #[test]
     fn a_flow_description_is_a_packet_filter_2665() {
         let encoded = |flow: &str| {
@@ -832,11 +842,17 @@ mod tests {
                 ),
             ])
         );
-        for none in [
-            "permit out ip from any to assigned",
-            "permit out ip from 2001:db8::1 to assigned",
-            "nonsense",
-        ] {
+        let address = |last: u8, length: u8| {
+            let mut data = vec![0x20, 1, 0x0d, 0xb8];
+            data.resize(15, 0);
+            data.extend([last, length]);
+            data
+        };
+        assert_eq!(
+            encoded("permit out ip from 2001:db8::/33 to 2001:db8::7"),
+            Some(vec![(0x21, address(0, 33)), (0x23, address(7, 128))])
+        );
+        for none in ["permit out ip from any to assigned", "nonsense"] {
             assert_eq!(encoded(none), None, "{none}");
         }
     }
