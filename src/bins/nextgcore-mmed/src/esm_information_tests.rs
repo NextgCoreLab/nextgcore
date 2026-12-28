@@ -14,7 +14,7 @@ fn asked_for_information(tac: u16) -> Ue {
     let ue = attached_ue(tac);
     let ctx = mme_self();
     if let Some(sess) = ctx.sess_pool.write().unwrap().get_mut(&ue.sess_id) {
-        sess.pti = 0;
+        sess.pti = 5;
     }
     // Nothing is at the Serving GW yet.
     for b in ctx.bearer_pool.write().unwrap().values_mut() {
