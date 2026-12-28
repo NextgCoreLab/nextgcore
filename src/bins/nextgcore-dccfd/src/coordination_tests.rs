@@ -10,6 +10,8 @@ use std::sync::Mutex;
 mod consent_tests;
 #[path = "state_tests.rs"]
 mod state_tests;
+#[path = "transfer_tests.rs"]
+mod transfer_tests;
 
 const CONSUMER: &str = "c0c0c0c0-2897-4000-8000-0000000000c0";
 const DCCF: &str = "6b1d7e3c-0000-4000-8000-00000000dccf";
@@ -1237,9 +1239,6 @@ fn both_collections_are_managed_by_their_own_names_3279() {
             let old = "/ndccf-datamanagement/v1/subscriptions";
             let post = call(SbiRequest::post(old), Some(ana("imsi-1"))).await;
             assert_eq!(post.status, 404);
-            let transfer = "/ndccf-datamanagement/v1/transfer-data-sub";
-            let post = call(SbiRequest::post(transfer), Some(json!({}))).await;
-            assert_eq!(post.status, 501);
         },
     );
 }
