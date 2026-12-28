@@ -51,7 +51,10 @@ async fn apply_until(
 }
 
 /// Wait until the stand-in SMF has seen a request whose URI ends with `suffix`.
-async fn until_called(calls: &Arc<std::sync::Mutex<Vec<SmfCall>>>, suffix: &str) -> SmfCall {
+pub(super) async fn until_called<T: Clone>(
+    calls: &Arc<std::sync::Mutex<Vec<(String, T)>>>,
+    suffix: &str,
+) -> (String, T) {
     for _ in 0..300 {
         if let Some(c) = calls
             .lock()

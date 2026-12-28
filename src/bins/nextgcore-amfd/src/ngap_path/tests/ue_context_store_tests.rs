@@ -3133,6 +3133,9 @@ async fn a_takeover_points_the_sdm_subscription_and_the_policy_associations_at_t
         settle_offloaded_sbi(&mut peer).await;
     }
     let instance = nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Amf);
+    // Nothing in the takeover waits for this one.
+    let removed = format!("/sdm-subscriptions/{old_sdm}");
+    super::off_task_smf_tests::until_called(&udm_seen, &removed).await;
 
     let udm = udm_seen.lock().unwrap().clone();
     let at = |suffix: &str| udm.iter().position(|(uri, _)| uri.ends_with(suffix));
