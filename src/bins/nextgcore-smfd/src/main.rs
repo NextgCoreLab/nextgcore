@@ -53,6 +53,7 @@ mod easdf; // #114: EASDF selection + DNS-context lifecycle (TS 23.501 §5.6.7)
 mod emergency_dnns; // #2670: the DNNs of emergency services, for EPS
 mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23.401 §5.4.1)
 mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communication
+mod eps_takeover; // #3707: a session that its UE takes to EPS without N26
 mod eps_tft; // #619: the EPS TFT / TAD coding (TS 24.008 §10.5.6.12)
 mod eps_to_5gs; // #475: EPS→5GS handover over N26, the PGW-C+SMF side (TS 23.502 §4.11.1.2.2)
 mod eps_transfer; // #2736: the EPS PDN connection of a session that moves to EPS
@@ -4520,6 +4521,9 @@ async fn pfcp_session_modify(
 
     // #1707: after any step 3c FAR change in flight (`dl_far_locks`).
     let _far = SmContextLock::acquire(dl_far_locks(), &smf_n4_seid.to_string()).await;
+    if sm_context_ref.is_some_and(eps_takeover::has_left_5gs) {
+        anyhow::bail!("the UE has taken the session to EPS");
+    }
     let client = pfcp_path::client_for_session(smf_n4_seid)
         .ok_or_else(|| anyhow::anyhow!("PFCP client not initialised"))?;
     if !client.is_associated().await {
@@ -8201,6 +8205,13 @@ fn mark_up_cnx_state(sm_context_ref: &str, state: context::UpCnxState) {
     let mut outdated = false;
     if let Ok(ctx) = smf_self().read() {
         ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
+            // #3707: the UE asks for the user plane, so it is in 5GS. Any other word about it is
+            // older than the takeover.
+            match (state, &sess.takeover) {
+                (context::UpCnxState::Activating, _) => eps_takeover::is_in_5gs(sess),
+                (_, eps_takeover::Takeover::Done) => return,
+                _ => {}
+            }
             sess.up_cnx_state = state;
             sess.up_cnx_restored = false;
             if state == context::UpCnxState::Activated {
@@ -12028,7 +12039,9 @@ async fn release_side_effects(
     // #291: the eleven-wide per-UE EBI space (TS 24.301 §9.3.2) otherwise leaks one
     // identity per session lifetime. The AMF's authority is the same
     // `smContextStatusUri` callback root the assignment used.
-    if let Some(ebi) = binding.mapped_eps_bearer_id {
+    // One of a session that has left 5GS without N26 is the MME's (#3707).
+    let of_amf = binding.sm_context_status_uri.is_some();
+    if let Some(ebi) = binding.mapped_eps_bearer_id.filter(|_| of_amf) {
         eps_iwk::release_ebi(
             binding.sm_context_status_uri.as_deref(),
             &binding.supi,
@@ -14933,8 +14946,9 @@ fn sm_context_exists(sm_context_ref: &str) -> bool {
     let Ok(ctx) = handle.read() else {
         return false;
     };
-    if ctx.sess_find_by_sm_context_ref(sm_context_ref).is_some() {
-        return true;
+    if let Some(sess) = ctx.sess_find_by_sm_context_ref(sm_context_ref) {
+        // #3707: the AMF was told that it is released.
+        return !matches!(sess.takeover, eps_takeover::Takeover::Done);
     }
     ctx.policy_bindings
         .read()
@@ -15019,7 +15033,11 @@ fn retrieve_sm_context(
             ie.encode(&mut bytes);
             if let Ok(ctx) = smf_self().read() {
                 let now = std::time::Instant::now();
-                ctx.sess_modify(sess.id, |s| s.asked_for_eps_at = Some(now));
+                ctx.sess_modify(sess.id, |s| {
+                    s.asked_for_eps_at = Some(now);
+                    // It goes over N26 then.
+                    eps_takeover::is_in_5gs(s);
+                });
             }
             base64::engine::general_purpose::STANDARD.encode(&bytes)
         }
@@ -17253,6 +17271,7 @@ mod tests {
     mod moves_from_eps;
     mod moves_through_the_epc;
     mod moves_to_eps;
+    mod moves_without_n26;
     mod network_release_in_eps;
     mod non_allowed_area;
     mod online_charging;

@@ -1,0 +1,527 @@
+//! PDU sessions that their UE takes to EPS without N26 (#3707), over the S5/S8 socket.
+
+use super::ipv6_pdn_connections::{cause, teid_of, Sgw};
+use super::ipv6_sessions::{create, in_use};
+use super::moves_back_to_5gs::{acknowledge, connection, ends, prepare};
+use super::moves_to_eps::{
+    ends_settled, establish, goes_to, session_of, with_dedicated_bearer, Amf,
+};
+use super::secondary_auth::Set;
+use super::session_release::{contexts_of, sent};
+use super::*;
+use crate::eps_takeover::{withdraw, Takeover};
+use crate::pfcp_path::stand_in;
+use crate::session_modification::update_binding;
+use crate::up_security::{Enforcement, Protection, UpSecurity};
+use nextgcore_gtp::v2::{
+    Gtp2AmbrIe, Gtp2BearerContextIe, Gtp2IeType, Gtp2Message, Gtp2PaaIe, ProtocolOptions,
+};
+use policy::pdu_session_type::{IPV4, IPV4V6, IPV6};
+use serde_json::json;
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const NOT_FOUND: u8 = 64;
+
+/// The SUPI of the UE `ue` of [`Sgw::create`], whose two digits are swapped in the IMSI IE.
+fn supi(ue: u8) -> String {
+    format!("imsi-90197000004532{}{}", ue & 15, ue >> 4)
+}
+
+/// The PCO of a UE that has given the session the ID `psi`.
+fn pco(psi: u8) -> [u8; 5] {
+    [0x80, 0x00, 0x1A, 1, psi]
+}
+
+/// A session has everything of this and nothing else after a request that changes nothing.
+fn state(reference: &str) -> (String, String) {
+    let mut sess = session_of(reference);
+    sess.takeover = Takeover::No;
+    let binding = lookup_policy_binding(reference).unwrap();
+    (format!("{sess:?}"), format!("{binding:?}"))
+}
+
+/// The user plane is set up at the gNB, with the endpoint `teid`: the status of the answer.
+async fn gnb_answers(reference: &str, teid: u32) -> u16 {
+    let setup = n2_transfer::golden::setup_response_octets((teid, HERE.octets()), &[1], &[]);
+    let transfer = json!({
+        "n2SmInfoType": "PDU_RES_SETUP_RSP",
+        "n2SmInfo": { "contentId": "n2SmInfo" },
+    });
+    updated(reference, transfer, Some(setup)).await
+}
+
+async fn updated(reference: &str, body: serde_json::Value, n2: Option<Vec<u8>>) -> u16 {
+    let request = ho_update(reference, body, n2);
+    handle_sm_context_update(reference, &request).await.status
+}
+
+fn is_prepared(reference: &str) -> bool {
+    matches!(session_of(reference).takeover, Takeover::Prepared(_))
+}
+
+fn change(reference: &str, change: impl FnOnce(&mut context::SmfSess)) {
+    let ctx = smf_self();
+    let ctx = ctx.read().unwrap();
+    ctx.sess_modify_by_sm_context_ref(reference, change);
+}
+
+/// The UPF has dropped the downlink of a UE that did not answer.
+fn unreachable() -> context::UeUnreachable {
+    context::UeUnreachable {
+        ue_wide: true,
+        regulatory_only: false,
+        since: Instant::now(),
+        notify_token: nextgcore_sbi::callback_auth::CallbackToken::mint(),
+        amf_uri: String::new(),
+        subscription_id: None,
+        upf_action: Some(1),
+        wait: None,
+        is_extended: false,
+        ended: Default::default(),
+    }
+}
+
+/// The bearer in the answer to a Create Session Request.
+fn bearer_of(answer: &Gtp2Message) -> Gtp2BearerContextIe {
+    let ie = answer.get_ie(Gtp2IeType::BearerContext as u8, 0).unwrap();
+    Gtp2BearerContextIe::decode(&ie.value).unwrap()
+}
+
+macro_rules! rig {
+    ($upf:ident, $sgw:ident, $amf:ident) => {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        let _seeded = crate::context::SeededState::track();
+        let $upf = stand_in::associated_upf().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        smf_context_init(64, 256, 512);
+        let $sgw = Sgw::new().await;
+        $sgw.handover.set((true, false));
+        let $amf = Amf::new().await;
+    };
+}
+
+/// The SGW gets the session as it is, and nothing changes until its Modify Bearer Request. Then the
+/// downlink goes to it, the gNB is asked for its resources only if it has some, and the AMF loses the
+/// SM context. With and without an EPS bearer identity of the AMF, which is another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_goes_to_eps_with_its_address_3707() {
+    rig!(upf, sgw, amf);
+    for (ue, interworking, is_active, names_bearer, asked, want) in [
+        (0x10, false, true, false, IPV4, 16),
+        (0x20, true, true, true, IPV4V6, 18),
+        (0x30, true, false, false, IPV4, 16),
+        (0x40, false, false, true, IPV4, 16),
+    ] {
+        eps_iwk::set_for_test(interworking);
+        amf.gives(7);
+        let supi = supi(ue);
+        let (reference, _) = establish(&supi, IPV4, amf.port).await;
+        assert_eq!(gnb_answers(&reference, 0x501).await, 200);
+        if interworking {
+            with_dedicated_bearer(&reference, 5);
+        }
+        if !is_active {
+            let idle = json!({ "upCnxState": "DEACTIVATED" });
+            assert_eq!(updated(&reference, idle, None).await, 200);
+        }
+        // The PCF has changed it since the establishment.
+        update_binding(&reference, |b| b.ambr_ul_bps = 3_000_000).unwrap();
+        ends_settled().await;
+        upf.clear_seen();
+        amf.posts.lock().unwrap().clear();
+        let (before, held) = (state(&reference), in_use());
+        let (_, binding) = contexts_of(&supi).remove(0);
+
+        let user = (0x600 + u32::from(ue), HERE);
+        let answer = sgw.create(ue, asked, false, user, &pco(5)).await;
+        assert_eq!(cause(&answer), want);
+        let teid = teid_of(&answer);
+        assert_eq!(teid, session_of(&reference).smf_n4_teid);
+        let paa = answer.get_ie(Gtp2IeType::Paa as u8, 0).unwrap();
+        let paa = Gtp2PaaIe::decode(&paa.value).unwrap();
+        assert_eq!(paa.ipv4_addr, Some(binding.ue_ip));
+        let ambr = answer.get_ie(Gtp2IeType::Ambr as u8, 0).unwrap();
+        let ambr = Gtp2AmbrIe::decode(&ambr.value).unwrap();
+        let bps = |kbps: u32| u64::from(kbps) * 1000;
+        assert_eq!(bps(ambr.uplink), binding.ambr_ul_bps);
+        assert_eq!(bps(ambr.downlink), binding.ambr_dl_bps);
+        let bearer = bearer_of(&answer);
+        assert_eq!(bearer.ebi().unwrap(), 5);
+        let qos = bearer.bearer_qos().unwrap().unwrap();
+        assert_eq!(
+            (qos.qci, qos.pl),
+            (binding.five_qi, binding.arp_priority_level)
+        );
+        let uplink = bearer.fteid(2).unwrap().unwrap();
+        let of_upf = lookup_upf_ul_endpoint(&reference).unwrap();
+        assert_eq!((uplink.teid, uplink.ipv4_addr), (of_upf.0, Some(of_upf.1)));
+        // The session's S-NSSAI (container 001BH) for its way back.
+        let options = ProtocolOptions::of(&answer).unwrap();
+        let slice = [0x00, 0x1B];
+        assert!(options.contents().windows(2).any(|w| w == slice));
+
+        assert_eq!(state(&reference), before);
+        assert!(is_prepared(&reference) && upf.seen().is_empty());
+        assert!(amf.posts.lock().unwrap().is_empty());
+
+        let moved_to = if names_bearer { 0x777 } else { user.0 };
+        let named = [(5, moved_to, HERE)];
+        let named = if names_bearer { &named[..] } else { &[] };
+        let (cause, outcome) = sgw.asked_to_modify_bearers(teid, named).await;
+        assert_eq!(cause, 16);
+        assert_eq!(outcome, named.iter().map(|b| (b.0, 16)).collect::<Vec<_>>());
+        ends_settled().await;
+        let bodies = upf.modification_bodies();
+        assert_eq!(bodies.len(), 1);
+        assert!(goes_to(&bodies[0], moved_to, HERE));
+        let sess = session_of(&reference);
+        assert!(sess.in_eps() && sess.sgw_s5c_teid == 0x100 + u32::from(ue));
+        assert_eq!(sess.ipv4_addr, Some(binding.ue_ip.into()));
+        assert_eq!(in_use(), held);
+        let bearers = eps_to_5gs::session_bearers(&sess);
+        let ebis: Vec<_> = bearers.iter().filter_map(|b| b.assigned_ebi()).collect();
+        assert_eq!((ebis, bearers[0].sgw_s5u_teid), (vec![5], moved_to));
+
+        let released = sent(&amf.posts, "/n1-n2-messages");
+        assert_eq!(released.len(), usize::from(is_active));
+        for request in released {
+            assert!(request["n1MessageContainer"].is_null());
+            let content = &request["n2InfoContainer"]["smInfo"]["n2InfoContent"];
+            assert_eq!(content["ngapIeType"], "PDU_RES_REL_CMD");
+        }
+        let told = sent(&amf.posts, "/status");
+        let info = json!({ "resourceStatus": "RELEASED", "cause": "PDU_SESSION_HANDED_OVER" });
+        assert_eq!(told, [json!({ "statusInfo": info })]);
+
+        // What is still on its way in 5GS finds no SM context, and takes nothing back.
+        assert_eq!(gnb_answers(&reference, 0x502).await, 404);
+        let release = SbiRequest::post(format!(
+            "/nsmf-pdusession/v1/sm-contexts/{reference}/release"
+        ));
+        let release = handle_sm_context_release(&reference, Some(&release)).await;
+        assert_eq!(release.status, 404);
+        assert_eq!(upf.modification_bodies().len(), 1);
+        assert!(session_of(&reference).in_eps());
+
+        // It ends like any PDN connection. The AMF has nothing to do with it any more.
+        amf.posts.lock().unwrap().clear();
+        assert_eq!(sgw.asked_to_delete(teid).await, 16);
+        ends_settled().await;
+        assert!(contexts_of(&supi).is_empty() && in_use().0 == 0);
+        assert!(amf.posts.lock().unwrap().is_empty());
+    }
+    amf.server.stop().await.ok();
+}
+
+/// A session that is not the UE's, or cannot be a PDN connection: refused before anything happens
+/// to it. Only when there is none is the cause "Context Not Found".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_cannot_go_stays_as_it_is_3707() {
+    rig!(upf, sgw, amf);
+    eps_iwk::set_for_test(false);
+    let (reference, _) = establish(&supi(0x10), IPV4, amf.port).await;
+    assert_eq!(gnb_answers(&reference, 0x501).await, 200);
+    ends_settled().await;
+    let untouched = session_of(&reference);
+    let binding = lookup_policy_binding(&reference).unwrap();
+    let create = |ue, pdn_type, options: Vec<u8>| {
+        let sgw = &sgw;
+        async move {
+            cause(
+                &sgw.create(ue, pdn_type, false, (0x600, HERE), &options)
+                    .await,
+            )
+        }
+    };
+    let own = || pco(5).to_vec();
+    let is_unchanged = |what: &str, before: &(String, String)| {
+        assert_eq!(&state(&reference), before, "{what}");
+        assert!(!is_prepared(&reference), "{what}");
+        assert!(upf.seen().is_empty(), "{what}");
+        assert!(amf.posts.lock().unwrap().is_empty(), "{what}");
+    };
+    upf.clear_seen();
+    amf.posts.lock().unwrap().clear();
+
+    let before = state(&reference);
+    for (what, ue, pdn_type, options, want) in [
+        ("another subscriber", 0x20, IPV4, own(), NOT_FOUND),
+        ("another session", 0x10, IPV4, pco(6).to_vec(), NOT_FOUND),
+        ("no session ID", 0x10, IPV4, vec![0x80], NOT_FOUND),
+        ("no options", 0x10, IPV4, vec![], NOT_FOUND),
+        ("another type", 0x10, IPV6, own(), 83),
+    ] {
+        assert_eq!(create(ue, pdn_type, options).await, want, "{what}");
+        is_unchanged(what, &before);
+    }
+    sgw.handover.set((true, true));
+    assert_eq!(create(0x10, IPV4, own()).await, 92);
+    is_unchanged("not authenticated", &before);
+    sgw.handover.set((true, false));
+    {
+        let _set = Set::new("always", "127.0.0.1:9".parse().unwrap());
+        assert_eq!(create(0x10, IPV4, own()).await, 92);
+        is_unchanged("secondary authentication", &before);
+    }
+
+    let integrity = UpSecurity {
+        up_integr: Protection::Required,
+        up_confid: Protection::Preferred,
+    };
+    type Change = Box<dyn Fn(&mut context::SmfSess, &mut context::PolicyBinding)>;
+    let cases: Vec<(&str, u8, Change)> = vec![
+        (
+            "another DNN",
+            NOT_FOUND,
+            Box::new(|_, b| b.dnn = "ims".into()),
+        ),
+        ("emergency", NOT_FOUND, Box::new(|_, b| b.emergency = true)),
+        (
+            "ends",
+            NOT_FOUND,
+            Box::new(|_, b| b.release_command = Some(vec![1])),
+        ),
+        ("in EPS", NOT_FOUND, Box::new(|s, _| s.moved_to_eps = true)),
+        ("SSC mode 2", 89, Box::new(|_, b| b.ssc_mode = 2)),
+        ("SSC mode 3", 89, Box::new(|_, b| b.ssc_mode = 3)),
+        (
+            "integrity",
+            89,
+            Box::new(move |_, b| b.up_security = Enforcement::new(integrity, None).ok()),
+        ),
+        ("a GBR default flow", 89, Box::new(|_, b| b.five_qi = 1)),
+        ("a 5QI without a QCI", 89, Box::new(|_, b| b.five_qi = 200)),
+        (
+            "IPv6",
+            83,
+            Box::new(|s, _| s.session_type = context::PduSessionType::Ipv6),
+        ),
+    ];
+    for (what, want, alter) in cases {
+        let (mut sess, mut altered) = (untouched.clone(), binding.clone());
+        alter(&mut sess, &mut altered);
+        change(&reference, |s| *s = sess);
+        update_binding(&reference, |b| *b = altered);
+        let before = state(&reference);
+        assert_eq!(create(0x10, IPV4, own()).await, want, "{what}");
+        is_unchanged(what, &before);
+    }
+    change(&reference, |s| *s = untouched);
+    update_binding(&reference, |b| *b = binding);
+    assert_eq!(create(0x10, IPV4, own()).await, 16);
+    amf.server.stop().await.ok();
+}
+
+/// A takeover that does not come to its end leaves the session in 5GS as it was, whatever goes
+/// wrong, and another one can follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_that_fails_leaves_the_session_in_5gs_3707() {
+    rig!(upf, sgw, amf);
+    eps_iwk::set_for_test(false);
+    let (reference, _) = establish(&supi(0x10), IPV4, amf.port).await;
+    assert_eq!(gnb_answers(&reference, 0x501).await, 200);
+    ends_settled().await;
+    amf.posts.lock().unwrap().clear();
+    let before = state(&reference);
+    let id = session_of(&reference).id;
+    let ask = || async {
+        let answer = sgw.create(0x10, IPV4, false, (0x600, HERE), &pco(5)).await;
+        assert_eq!(cause(&answer), 16);
+        upf.clear_seen();
+        teid_of(&answer)
+    };
+    let is_as_before = |what: &str| {
+        assert_eq!(state(&reference), before, "{what}");
+        assert!(amf.posts.lock().unwrap().is_empty(), "{what}");
+    };
+
+    // Not the connection that was asked for.
+    let teid = ask().await;
+    let (cause, _) = sgw.asked_to_modify_bearers(teid, &[(6, 0x600, HERE)]).await;
+    assert_eq!(cause, NOT_FOUND);
+    sgw.takes_over.set(Some(0x999));
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, NOT_FOUND);
+    sgw.takes_over.set(None);
+    sgw.handover.set((false, false));
+    assert_eq!(sgw.asked_to_modify(teid, (0x600, HERE)).await, NOT_FOUND);
+    sgw.handover.set((true, false));
+    assert!(withdraw(id, "192.0.2.1:2123".parse().unwrap()).is_none());
+    assert!(is_prepared(&reference) && upf.seen().is_empty());
+    is_as_before("another connection");
+
+    // The UPF refuses: the SGW can ask again.
+    upf.reject_modification(1);
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 72);
+    assert!(is_prepared(&reference));
+    is_as_before("the UPF refuses");
+
+    // The SGW gives it up: only its wish ends.
+    upf.clear_seen();
+    assert_eq!(sgw.asked_to_delete(teid).await, 16);
+    assert!(!is_prepared(&reference));
+    assert_eq!(sgw.asked_to_delete(teid).await, NOT_FOUND);
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, NOT_FOUND);
+    assert!(upf.seen().is_empty());
+    is_as_before("the SGW gives it up");
+
+    // Too late.
+    let teid = ask().await;
+    let is_moving = || {
+        session_of(&reference)
+            .takeover
+            .is_moving(Duration::from_secs(10))
+    };
+    assert!(is_moving());
+    change(&reference, |s| {
+        let Takeover::Prepared(p) = &mut s.takeover else {
+            panic!("not prepared")
+        };
+        p.at = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+    });
+    assert!(!is_moving());
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, NOT_FOUND);
+    assert!(upf.seen().is_empty());
+    is_as_before("too late");
+
+    // Another session with the same bearer takes its place, so there is one for each bearer.
+    let request = create(&supi(0x10), 6, Some(IPV4), "INITIAL_REQUEST");
+    assert_eq!(handle_sm_context_create(&request).await.status, 201);
+    ends_settled().await;
+    let teid = ask().await;
+    let other = sgw.create(0x10, IPV4, false, (0x601, HERE), &pco(6)).await;
+    assert_eq!(super::ipv6_pdn_connections::cause(&other), 16);
+    assert!(!is_prepared(&reference));
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, NOT_FOUND);
+
+    // The UE is in 5GS again before the request comes.
+    let teid = ask().await;
+    let active = json!({ "upCnxState": "ACTIVATING" });
+    assert_eq!(updated(&reference, active, None).await, 200);
+    assert!(!is_prepared(&reference));
+    assert_eq!(gnb_answers(&reference, 0x503).await, 200);
+    upf.clear_seen();
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, NOT_FOUND);
+    assert!(upf.seen().is_empty() && !session_of(&reference).in_eps());
+
+    // And then it goes.
+    let teid = ask().await;
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 16);
+    assert!(session_of(&reference).in_eps());
+    ends_settled().await;
+    amf.server.stop().await.ok();
+}
+
+/// The gNB answers while the UPF is moving the downlink to the SGW: it does not get it back. The UE
+/// can take the session to 5GS again all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_answer_of_the_gnb_does_not_take_the_downlink_back_3707() {
+    rig!(upf, sgw, amf);
+    eps_iwk::set_for_test(false);
+    let supi = supi(0x10);
+    let (reference, _) = establish(&supi, IPV4, amf.port).await;
+    ends_settled().await;
+    let answer = sgw.create(0x10, IPV4, false, (0x600, HERE), &pco(5)).await;
+    let teid = teid_of(&answer);
+    upf.clear_seen();
+    upf.delay_modifications(400);
+    let late = async {
+        let is_switching = || matches!(session_of(&reference).takeover, Takeover::Switching);
+        super::session_release::until("the switch", is_switching).await;
+        gnb_answers(&reference, 0x504).await
+    };
+    let (switched, late) = tokio::join!(sgw.asked_to_modify_bearers(teid, &[]), late);
+    upf.delay_modifications(0);
+    assert_eq!((switched.0, late), (16, 504));
+    ends_settled().await;
+    let bodies = upf.modification_bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(goes_to(&bodies[0], 0x600, HERE));
+    assert!(session_of(&reference).in_eps());
+    // An SGW cannot ask for it once more.
+    let again = sgw.create(0x10, IPV4, false, (0x606, HERE), &pco(5)).await;
+    assert_eq!(cause(&again), NOT_FOUND);
+    assert!(session_of(&reference).in_eps());
+    // The gNB had begun to set its resources up.
+    assert_eq!(sent(&amf.posts, "/n1-n2-messages").len(), 1);
+
+    let back = create(&supi, 5, Some(IPV4), "EXISTING_PDU_SESSION");
+    assert_eq!(handle_sm_context_create(&back).await.status, 201);
+    assert_eq!(gnb_answers(&reference, 0x505).await, 200);
+    let sess = session_of(&reference);
+    assert!(!sess.in_eps() && matches!(sess.takeover, Takeover::No));
+    assert!(goes_to(
+        upf.modification_bodies().last().unwrap(),
+        0x505,
+        HERE
+    ));
+    ends_settled().await;
+    amf.server.stop().await.ok();
+}
+
+/// With N26 as well: the MME that gets the session from the AMF needs no Handover Indication, even
+/// after an SGW has asked for the session, and a session that has left 5GS without N26 can come back
+/// over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n26_works_beside_it_3707() {
+    rig!(upf, sgw, amf);
+    eps_iwk::set_for_test(true);
+    let (first, second) = (supi(0x10), supi(0x20));
+    let (reference, _) = establish(&first, IPV4, amf.port).await;
+    let answer = sgw.create(0x10, IPV4, false, (0x600, HERE), &pco(5)).await;
+    assert!(cause(&answer) == 16 && is_prepared(&reference));
+    let (_, teid) = connection(&reference);
+    assert!(!is_prepared(&reference));
+    sgw.handover.set((false, false));
+    sgw.modify(teid, (0x601, HERE)).await;
+    let sess = session_of(&reference);
+    assert!(sess.in_eps() && matches!(sess.takeover, Takeover::No));
+    assert!(sent(&amf.posts, "/status").is_empty());
+
+    let (reference, _) = establish(&second, IPV4, amf.port).await;
+    let (octets, _) = connection(&reference);
+    sgw.handover.set((true, false));
+    let answer = sgw.create(0x20, IPV4, false, (0x602, HERE), &pco(5)).await;
+    let teid = teid_of(&answer);
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 16);
+    ends_settled().await;
+    upf.clear_seen();
+    // The end of an unreachability of before does not touch the downlink.
+    ue_reachability::undo(reference.clone(), unreachable()).await;
+    assert!(upf.seen().is_empty());
+
+    let resp = prepare(&second, &octets, json!({})).await;
+    assert_eq!(resp.status, 201);
+    let taken = acknowledge(&reference, (0x603, HERE.octets()), &[(1, false)]).await;
+    assert_eq!(ends(&reference, "COMPLETED").await, 200, "{taken:?}");
+    assert!(!session_of(&reference).in_eps());
+    assert!(goes_to(
+        upf.modification_bodies().last().unwrap(),
+        0x603,
+        HERE
+    ));
+    ends_settled().await;
+    amf.server.stop().await.ok();
+}
+
+/// A release by the network waits for a takeover that is under way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_waits_for_the_takeover_3707() {
+    rig!(upf, sgw, amf);
+    eps_iwk::set_for_test(false);
+    let (reference, _) = establish(&supi(0x10), IPV4, amf.port).await;
+    ends_settled().await;
+    let after_move = || release_in_eps::after_move(&reference);
+    assert!(after_move().await.is_some());
+    let answer = sgw.create(0x10, IPV4, false, (0x600, HERE), &pco(5)).await;
+    let short = Duration::from_millis(300);
+    assert!(tokio::time::timeout(short, after_move()).await.is_err());
+    let teid = teid_of(&answer);
+    let (id, (cause, _)) = tokio::join!(after_move(), sgw.asked_to_modify_bearers(teid, &[]));
+    assert_eq!((id, cause), (Some(session_of(&reference).id), 16));
+    assert!(!upf.modification_bodies().is_empty());
+    ends_settled().await;
+    amf.server.stop().await.ok();
+}

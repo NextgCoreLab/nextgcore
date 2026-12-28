@@ -74,6 +74,10 @@ impl Amf {
         }
     }
 
+    pub(super) fn gives(&self, ebi: u8) {
+        self.gives.store(ebi, Ordering::SeqCst);
+    }
+
     /// The EPS bearer identities that it got back.
     fn got_back(&self) -> Vec<serde_json::Value> {
         let lists = sent(&self.posts, "/assign-ebi").into_iter();

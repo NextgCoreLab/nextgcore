@@ -482,7 +482,7 @@ pub(crate) fn hold_running(token: &str) -> bool {
 fn session_deactivated(sm_context_ref: &str) -> bool {
     crate::smf_self().read().ok().is_some_and(|ctx| {
         ctx.sess_find_by_sm_context_ref(sm_context_ref)
-            .is_some_and(|s| s.up_cnx_state == context::UpCnxState::Deactivated)
+            .is_some_and(|s| !s.in_eps() && s.up_cnx_state == context::UpCnxState::Deactivated)
     })
 }
 
