@@ -343,7 +343,8 @@ asked for one. After it the UE sleeps until it sends something or its T3512 ends
   for none, it gets no MICO mode.
 - **Subscribed times:** an AF can set how long it can wait for the UE, which the UDM gives as `subsRegTimer`
   (T3512) and `activeTime`. `subsRegTimer` replaces what the UE asks for, also when it is shorter than
-  `time.t3512.value`. Of the two active times the longer one counts. A UE that has a subscribed active time
+  `time.t3512.value`. Of the two active times the longer one counts, and the subscribed one is
+  rounded up to a value that T3324 can have. A UE that has a subscribed active time
   and does not ask for one gets no MICO mode, since it cannot be given one. A change of the subscription
   counts from the next registration.
 - **While it sleeps** the UE is not paged. N1N2MessageTransfer and EnableUEReachability are answered with

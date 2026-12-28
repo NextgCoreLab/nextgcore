@@ -82,6 +82,13 @@ impl Timer {
         Self(NonZeroU8::new(octet).unwrap_or(NonZeroU8::MIN))
     }
 
+    /// The timer that is `secs` long, or the next longer one there is.
+    fn at_least(secs: u64) -> Self {
+        let fits = |tick: &u64| secs.div_ceil(*tick) <= 31;
+        let tick = UNITS.iter().map(|(_, tick)| *tick).find(fits);
+        Self::of(tick.map_or(secs, |tick| secs.div_ceil(tick) * tick))
+    }
+
     pub fn secs(self) -> u64 {
         let ie = self.ie();
         let tick = UNITS.iter().find(|(unit, _)| *unit == ie.unit);
@@ -154,9 +161,9 @@ pub fn negotiate(
         // A UE that does not ask for an active time gets none, and somebody relies on it.
         return None;
     }
-    let active_time = asked
-        .active_time
-        .map(|timer| timer.secs().max(subscribed.unwrap_or(0)));
+    // Somebody needs to reach the UE for the whole subscribed time.
+    let subscribed = subscribed.map_or(0, |secs| Timer::at_least(secs).secs());
+    let active_time = asked.active_time.map(|timer| timer.secs().max(subscribed));
     Some(Mico {
         active_time: active_time.map(|secs| Timer::of(secs.min(t3512.secs()))),
         t3512,
@@ -280,7 +287,16 @@ mod tests {
         }
         let active = |secs: u64| json!({ "activeTime": secs });
         assert_eq!(with(day.clone(), active(60)), Some((Some(60), 86_400)));
-        assert_eq!(with(day, active(4)), Some((Some(10), 86_400)));
+        assert_eq!(with(day.clone(), active(4)), Some((Some(10), 86_400)));
+        // The next longer timer that there is, but not longer than T3512.
+        for (secs, timer) in [(100, 120), (1_900, 2_400), (61, 62), (86_399, 86_400)] {
+            let what = with(day.clone(), active(secs));
+            assert_eq!(what, Some((Some(timer), 86_400)), "{secs}");
+        }
+        for (secs, t3512) in [(100, 110), (u64::MAX, 100)] {
+            let data = json!({ "subsRegTimer": t3512, "activeTime": secs });
+            assert_eq!(with(day.clone(), data), Some((Some(90), 90)), "{secs}");
+        }
         assert_eq!(with(asking(None, None), active(60)), None);
     }
 
