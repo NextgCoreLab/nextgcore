@@ -9,7 +9,8 @@
 //! - a subscription: with one at the NEF, renewed every [`RENEW_AFTER`] seconds. So a NEF that
 //!   lost it is noticed, and one that outlives this EES ends soon.
 //!
-//! The choice of an EAS for a UE uses the location too ([`for_choice`]).
+//! The choice of an EAS for a UE uses the location too ([`for_choice`]), and so do the
+//! notifications of a discovery subscription ([`locate`]).
 //!
 //! What the EES may see of whom, and the user consent, is the NEF's to decide (`nef.af_policy`):
 //! the EES does not call the 5GC NFs directly here (TS 29.558 §5.3.2.2.3).
@@ -29,7 +30,8 @@ use nextgcore_sbi::server::{send_bad_request, send_error, send_forbidden, send_n
 use nextgcore_sbi::sweep::{self, SweepLimits, Verdict};
 use nextgcore_sbi::types::{NfType, UriScheme};
 use serde_json::{json, Value};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
+use tokio::time::Instant;
 
 use crate::context::{ees_self, EesContext};
 use crate::served::Actor;
@@ -50,6 +52,16 @@ const RENEW_AFTER: i64 = 300;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the choice of an EAS waits for one. It goes on without.
 const CHOICE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The lookups for notifications at one time, and how old a location for one may be.
+const MAX_LOOKUPS: usize = 8;
+const LOCATION_AGE: Duration = Duration::from_secs(30);
+/// How long a notification waits for a location, with the time until a lookup is free.
+pub const LOCATE_LIMIT: Duration = Duration::from_secs(30);
+/// The time before the second and last try.
+const SECOND_TRY_AFTER: Duration = match cfg!(test) {
+    true => Duration::from_millis(10),
+    false => Duration::from_secs(1),
+};
 const MAX_SUBSCRIPTIONS: usize = 4096;
 /// The requests of one pass to the NEF. After one that it does not answer no more are started.
 const LIMITS: SweepLimits = SweepLimits {
@@ -223,7 +235,24 @@ struct State {
     watches: HashMap<String, Watch>,
     /// The highest [`Watch::number`] given.
     numbers: u64,
+    /// What [`locate`] found, by the GPSI and whether the cell was asked for.
+    located: HashMap<(String, bool), Arc<AsyncMutex<Option<Located>>>>,
 }
+
+/// The end of a lookup.
+struct Located {
+    /// `None`: the NEF gave none.
+    location: Option<Value>,
+    at: Instant,
+}
+
+impl Located {
+    fn is_fresh(&self) -> bool {
+        self.location.is_some() && self.at.elapsed() < LOCATION_AGE
+    }
+}
+
+static LOOKUPS: Semaphore = Semaphore::const_new(MAX_LOOKUPS);
 
 impl State {
     /// Forget the requests at the NEF for the subscription `id` with a number below `below`;
@@ -669,6 +698,63 @@ pub async fn for_choice(
     }
 }
 
+/// Whether [`locate`] can ask for the UE at all: there is a NEF, and it can be named there.
+pub fn can_locate(gpsi: &str) -> bool {
+    service().is_some() && t8_target(gpsi).is_some()
+}
+
+/// The `LocationInfo` of a UE for the notifications to its EEC, with the cell when `cell`:
+/// one that is known here, or else from the NEF, which is asked once for all that wait for
+/// the same UE. `None` if it gives none, after a second try, or not in [`LOCATE_LIMIT`].
+pub async fn locate(gpsi: &str, cell: bool) -> Option<Value> {
+    let service = service()?;
+    let accuracy = cell.then(|| "CGI_ECGI".to_string());
+    if let Some(location) = known(gpsi, &accuracy) {
+        return Some(location);
+    }
+    let since = Instant::now();
+    let located = {
+        let mut held = state();
+        // One that is in use is locked, or somebody waits for it.
+        held.located.retain(|_, l| {
+            Arc::strong_count(l) > 1
+                || l.try_lock()
+                    .is_ok_and(|l| l.as_ref().is_some_and(Located::is_fresh))
+        });
+        let key = (gpsi.to_string(), cell);
+        held.located.entry(key).or_default().clone()
+    };
+    let lookup = async {
+        let mut located = located.lock().await;
+        // Also a failure that came while this one waited.
+        if let Some(l) = located.as_ref().filter(|l| l.is_fresh() || l.at >= since) {
+            return l.location.clone();
+        }
+        let location = ask_twice(&service, gpsi, &accuracy).await;
+        *located = Some(Located {
+            location: location.clone(),
+            at: Instant::now(),
+        });
+        location
+    };
+    tokio::time::timeout(LOCATE_LIMIT, lookup).await.ok()?
+}
+
+async fn ask_twice(service: &Arc<Service>, gpsi: &str, accuracy: &Option<String>) -> Option<Value> {
+    for wait in [Duration::ZERO, SECOND_TRY_AFTER] {
+        tokio::time::sleep(wait).await;
+        let _free = LOOKUPS.acquire().await.ok()?;
+        let report = one_report(service, gpsi.to_string(), accuracy.clone());
+        match tokio::time::timeout(CHOICE_TIMEOUT, report).await {
+            Ok(Ok(location)) => return Some(location),
+            // It would say the same again.
+            Ok(Err(NefFailure::Refused | NefFailure::UnknownUe)) => return None,
+            Ok(Err(NefFailure::Unavailable | NefFailure::Unreachable)) | Err(_) => {}
+        }
+    }
+    None
+}
+
 async fn one_report(
     service: &Arc<Service>,
     gpsi: String,
@@ -1059,4 +1145,48 @@ pub(crate) fn age_for_test(lost: bool) {
     let mut held = state();
     held.watches.values_mut().for_each(|w| w.renew_at = 0);
     held.watches.retain(|_, _| !lost);
+}
+
+/// Tests: the notifications in [`locate`].
+#[cfg(test)]
+pub(crate) fn waiting_for_test() -> usize {
+    let held = state();
+    let users = held.located.values().map(|l| Arc::strong_count(l) - 1);
+    users.sum()
+}
+
+/// Tests: every location for notifications is too old.
+#[cfg(test)]
+pub(crate) fn forget_located_for_test() {
+    state().located.clear();
+}
+
+/// Tests: no lookup is free.
+#[cfg(test)]
+pub(crate) async fn take_lookups_for_test() -> tokio::sync::SemaphorePermit<'static> {
+    LOOKUPS.acquire_many(MAX_LOOKUPS as u32).await.unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_location_is_used_for_thirty_seconds_3709() {
+        let located = |location, at| Located { location, at };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let known = located(Some(json!({})), Instant::now());
+            let failed = located(None, Instant::now());
+            assert!(known.is_fresh() && !failed.is_fresh());
+            tokio::time::advance(Duration::from_secs(29)).await;
+            assert!(known.is_fresh());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(!known.is_fresh());
+        });
+    }
 }

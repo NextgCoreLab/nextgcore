@@ -161,7 +161,12 @@ From the clap `Args` struct in `src/bins/nextgcore-eesd/src/main.rs`:
   - The EES waits 2 s at most. Without a location it chooses as if the UE could be anywhere, and logs a warning when the NEF gave none.
   - Only the network areas of `topServAr` are compared: tracking areas, cells and PLMNs. An EAS that also has a `geoServAr` is never left out.
   - The EASs whose area has the UE come first. When none is left, a discovery is answered **204**, and `determine` as for an application without another EAS (**503**).
-  - A discovery whose filter names an area itself (`svcArea`, `expectedSvcArea`) uses that and not the location. The notifications of a discovery subscription do not use the location yet.
+  - A discovery whose filter names an area itself (`svcArea`, `expectedSvcArea`) uses that and not the location.
+- **The location in the discovery notifications (TS 24.558 §5.3.2.4.2, #3709).** With `ees.ue_location`, a discovery subscription with a `ueId` is not notified of an EAS whose `svcArea` the UE is outside, compared as in a discovery. An area that moves away from the UE is notified as an EAS that is gone (`statusVal: DISABLED`), and one that moves to it as a new one.
+  - The EES asks the NEF only if the subscriber is the EEC of the UE and the EAS has a `topServAr` and no `geoServAr`. In every other case, and without `ees.ue_location`, the EAS is notified wherever the UE is. So it is for a filter that names an area itself.
+  - When the NEF gives no location, also at a second try, the notification is not sent, and a line in the log says so. An EAS that is gone is notified all the same: the clause is about finding an EAS for the UE, and an EEC should not keep a dead one.
+  - The answer to the EAS does not wait for the NEF. At most 8 requests are open there, one for each UE, and a location is used for 30 s. A notification waits 30 s at most. The notifications of one subscription stay in order, and at most 32 changes wait for one: of an EAS that has a newer state, the oldest goes.
+  - A UE that moves is no reason for a notification: only a change of an EAS is.
 - **UE identifiers (`eees-ueidentifier`, TS 29.558 §5.7).** The `edgeUeId` stands for the UE at one EAS: the same for each request, and another one for another EAS. It is an HMAC-SHA-256 of the GPSI and the `easId` with a secret of the deployment, so the phone number cannot be found from it without the secret. `ees.edge_ue_id_key_file` is the path of a file with at least 32 random bytes; white space at its end does not count:
   ```sh
   openssl rand -hex 32 > /etc/nextgcore/edge-ue-id.key   # readable by the EES only

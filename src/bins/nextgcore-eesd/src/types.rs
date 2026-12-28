@@ -8,6 +8,7 @@
 //! other specs (cell and tracking-area identities, geographic areas, PLMN
 //! identities, ...) are carried as `serde_json::Value` and compared as such.
 
+use crate::ue_position::UePosition;
 use serde::{Deserialize, Serialize};
 
 /// TS 29.558 §8.1.5.2.2 `EASRegistration`.
@@ -271,6 +272,11 @@ impl EasProfile {
         p
     }
 
+    /// Whether `statusVal` says that the EAS cannot be used.
+    pub fn is_disabled(&self) -> bool {
+        self.status_val.as_deref() == Some(EAS_STATUS_DISABLED)
+    }
+
     /// Whether the EAS status (`status`/`statusVal`) differs between `self`
     /// and `other`.
     fn status_differs(&self, other: &EasProfile) -> bool {
@@ -381,6 +387,17 @@ pub struct ServiceArea {
     pub top_serv_ar: Option<TopologicalServiceArea>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub geo_serv_ar: Option<GeographicalServiceArea>,
+}
+
+impl ServiceArea {
+    /// Whether the cell of a UE is needed to compare it with `areas`. `None` if none of them
+    /// is topological: no location is needed.
+    pub fn cell_needed<'a>(areas: impl IntoIterator<Item = &'a Self>) -> Option<bool> {
+        let topological = areas.into_iter().filter_map(|a| a.top_serv_ar.as_ref());
+        topological
+            .map(|a| a.ncgis.is_some() || a.ecgis.is_some())
+            .reduce(|one, other| one || other)
+    }
 }
 
 /// TS 29.558 `TopologicalServiceArea`.
@@ -1387,63 +1404,91 @@ impl EasDiscoverySubscription {
     /// `easStatus`. With no `easDynInfoFilter` every registered EAS is
     /// monitored for every flag, as Table 8.5.3.4-2 has it for an absent
     /// endpoint.
-    pub fn notification_profile(&self, change: &EasChange<'_>) -> Option<EasProfile> {
+    ///
+    /// The UE is `at` this position: for an EAS whose service area it is outside
+    /// ([`UePosition::is_outside`]), nothing is notified (TS 24.558 §5.3.2.4.2). An area that
+    /// moves away from the UE, or to it, is an EAS that goes or comes. The default position
+    /// leaves out nothing.
+    pub fn notification_profile(
+        &self,
+        change: &EasChange<'_>,
+        at: &UePosition,
+    ) -> Option<EasProfile> {
+        let serves = |p: &EasProfile| !at.is_outside(p.svc_area.as_ref());
         match self.eas_event_type.as_str() {
-            EAS_AVAILABILITY_CHANGE => match *change {
-                EasChange::Registered(p) => self.filter_matches(p).then(|| p.clone()),
-                EasChange::Removed(p) => self.filter_matches(p).then(|| p.as_disabled()),
-                EasChange::Updated { old, new } => {
-                    match (self.filter_matches(old), self.filter_matches(new)) {
+            EAS_AVAILABILITY_CHANGE => {
+                let selects = |p: &EasProfile| serves(p) && self.filter_matches(p);
+                match *change {
+                    EasChange::Registered(p) => selects(p).then(|| p.clone()),
+                    EasChange::Removed(p) => selects(p).then(|| p.as_disabled()),
+                    EasChange::Updated { old, new } => match (selects(old), selects(new)) {
                         (false, true) => Some(new.clone()),
                         (true, false) => Some(new.as_disabled()),
                         (true, true) if old.status_differs(new) => Some(new.clone()),
                         _ => None,
-                    }
+                    },
                 }
-            },
+            }
             EAS_DYNAMIC_INFO_CHANGE => {
-                let all = [EasDynamicInfoFilterData {
-                    eas_status: Some(true),
-                    eas_ac_ids: Some(true),
-                    eas_pt: Some(true),
-                    eas_feature: Some(true),
-                    eas_schedule: Some(true),
-                    svc_area: Some(true),
-                    svc_kpi: Some(true),
-                    svc_cont: Some(true),
-                    ..Default::default()
-                }];
-                let entries: &[EasDynamicInfoFilterData] = match &self.eas_dyn_info_filter {
-                    Some(f) => &f.dyn_info_filter,
-                    None => &all,
-                };
-                // With no filter, `all` names no EAS: it monitors every one.
-                let monitors = |d: &EasDynamicInfoFilterData, p: &EasProfile| match &self
-                    .eas_dyn_info_filter
-                {
-                    Some(_) => d.monitors(p),
-                    None => true,
-                };
                 let status = |d: &EasDynamicInfoFilterData| d.eas_status.unwrap_or(false);
                 match *change {
-                    EasChange::Registered(p) => entries
-                        .iter()
-                        .any(|d| monitors(d, p) && status(d))
-                        .then(|| p.clone()),
-                    EasChange::Removed(p) => entries
-                        .iter()
-                        .any(|d| monitors(d, p) && status(d))
-                        .then(|| p.as_disabled()),
-                    EasChange::Updated { old, new } => entries
-                        .iter()
-                        .any(|d| {
-                            (monitors(d, old) || monitors(d, new)) && d.flagged_change(old, new)
-                        })
-                        .then(|| new.clone()),
+                    EasChange::Registered(p) => {
+                        (serves(p) && self.monitored(p, status)).then(|| p.clone())
+                    }
+                    EasChange::Removed(p) => {
+                        (serves(p) && self.monitored(p, status)).then(|| p.as_disabled())
+                    }
+                    EasChange::Updated { old, new } => {
+                        let (was, is) = (serves(old), serves(new));
+                        let flagged = |d: &EasDynamicInfoFilterData| {
+                            d.flagged_change(old, new) || (was != is && status(d))
+                        };
+                        if !(was || is)
+                            || !(self.monitored(old, flagged) || self.monitored(new, flagged))
+                        {
+                            return None;
+                        }
+                        Some(if is { new.clone() } else { new.as_disabled() })
+                    }
                 }
             }
             _ => None,
         }
+    }
+
+    /// Whether an entry of `easDynInfoFilter` that is `wanted` monitors the EAS. Without the
+    /// filter every EAS is monitored for every flag.
+    fn monitored(
+        &self,
+        eas: &EasProfile,
+        wanted: impl Fn(&EasDynamicInfoFilterData) -> bool,
+    ) -> bool {
+        let Some(filter) = &self.eas_dyn_info_filter else {
+            return wanted(&EasDynamicInfoFilterData {
+                eas_status: Some(true),
+                eas_ac_ids: Some(true),
+                eas_pt: Some(true),
+                eas_feature: Some(true),
+                eas_schedule: Some(true),
+                svc_area: Some(true),
+                svc_kpi: Some(true),
+                svc_cont: Some(true),
+                ..Default::default()
+            });
+        };
+        let mut entries = filter.dyn_info_filter.iter();
+        entries.any(|d| d.monitors(eas) && wanted(d))
+    }
+
+    /// Whether the subscription is about an EAS that is updated from `old` to `new`, whatever
+    /// changes.
+    pub fn concerns(&self, old: &EasProfile, new: &EasProfile) -> bool {
+        [old, new]
+            .into_iter()
+            .any(|p| match self.eas_event_type.as_str() {
+                EAS_DYNAMIC_INFO_CHANGE => self.monitored(p, |_| true),
+                _ => self.filter_matches(p),
+            })
     }
 }
 
