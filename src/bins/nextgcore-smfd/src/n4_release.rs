@@ -941,6 +941,9 @@ pub fn spawn_retrier() -> tokio::task::JoinHandle<()> {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             timer.tick().await;
+            for client in pfcp_path::n4_clients() {
+                crate::unknown_downlink::spawn_retry(&client);
+            }
             if lock().is_empty() {
                 continue;
             }
