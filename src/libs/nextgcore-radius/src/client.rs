@@ -133,6 +133,7 @@ impl Client {
             client: Arc::clone(self),
             user_name,
             attributes: all,
+            only_first: None,
             stage: Stage::New,
             server: None,
         }
@@ -217,6 +218,7 @@ pub struct Conversation {
     client: Arc<Client>,
     user_name: Vec<u8>,
     attributes: Vec<Attribute>,
+    only_first: Option<Attribute>,
     stage: Stage,
     /// Which one answered last.
     server: Option<usize>,
@@ -235,6 +237,12 @@ enum Stage {
 }
 
 impl Conversation {
+    /// With `attribute` in the first request alone.
+    pub fn begins_with(mut self, attribute: Attribute) -> Self {
+        self.only_first = Some(attribute);
+        self
+    }
+
     /// Sends an EAP response of the peer and waits for what the server says to it. The first
     /// one is the EAP-Response/Identity.
     ///
@@ -251,8 +259,10 @@ impl Conversation {
             _ => {}
         }
         let stage = std::mem::replace(&mut self.stage, Stage::Over);
+        let mut attributes = self.attributes.clone();
         let (servers, state) = match stage {
             Stage::New => {
+                attributes.extend(self.only_first.take());
                 let count = self.client.servers.len();
                 let first = self.client.first.load(Ordering::Relaxed);
                 let order = (0..count).map(|n| (first + n) % count).collect();
@@ -263,7 +273,7 @@ impl Conversation {
         };
         let request = AccessRequest {
             user_name: &self.user_name,
-            attributes: &self.attributes,
+            attributes: &attributes,
             state: state.as_deref(),
             eap,
         };

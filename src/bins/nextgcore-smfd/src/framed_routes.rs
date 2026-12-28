@@ -70,6 +70,10 @@ impl Route {
         Self::new(addr.parse().ok()?, len.parse().ok()?)
     }
 
+    pub fn is_ipv4(&self) -> bool {
+        self.addr.is_ipv4()
+    }
+
     fn contains(&self, ip: IpAddr) -> bool {
         self.addr.is_ipv4() == ip.is_ipv4() && masked(ip, self.len) == self.addr
     }

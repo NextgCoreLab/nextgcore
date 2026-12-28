@@ -1,14 +1,15 @@
 //! The static address of a subscription (`staticIpAddress` of `DnnConfiguration`, TS 29.503
 //! Table 6.1.6.2.9-1, #2732): the UE gets it instead of one of a pool (TS 23.501 §5.8.2.2.1).
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde_json::Value;
 
 use crate::policy::pdu_session_type::{IPV4, IPV4V6, IPV6};
 use crate::session_address::SessionAddress;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct StaticAddress {
     pub v4: Option<Ipv4Addr>,
     /// The /64: a UE gets no longer prefix, and chooses the rest of an address itself.
@@ -36,13 +37,8 @@ impl StaticAddress {
             let text = |name: &str| one[name].as_str();
             if let Some(v4) = text("ipv4Addr") {
                 let v4: Ipv4Addr = v4.parse().map_err(|_| "not an IPv4 address")?;
-                let is_of_a_host = !(v4.is_unspecified()
-                    || v4.is_loopback()
-                    || v4.is_multicast()
-                    || v4.is_broadcast());
-                if !is_of_a_host || found.v4.replace(v4).is_some() {
-                    return Err("not one IPv4 address of a host");
-                }
+                let added = found.add(v4.into());
+                added.ok_or("not one IPv4 address of a host")?;
             } else {
                 let v6 = match (text("ipv6Addr"), text("ipv6Prefix")) {
                     (Some(v6), None) => v6,
@@ -50,15 +46,31 @@ impl StaticAddress {
                     _ => return Err("neither an IPv4 nor an IPv6 address"),
                 };
                 let v6: Ipv6Addr = v6.parse().map_err(|_| "not an IPv6 address")?;
-                let v6 = Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64);
-                let is_of_a_host =
-                    !(v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local());
-                if !is_of_a_host || found.v6.replace(v6).is_some() {
-                    return Err("not one IPv6 prefix of a host");
-                }
+                let added = found.add(v6.into());
+                added.ok_or("not one IPv6 prefix of a host")?;
             }
         }
         Ok(found)
+    }
+
+    /// With `address`, or its /64. `None` when it is not one of a host, or the second one.
+    pub(crate) fn add(&mut self, address: IpAddr) -> Option<()> {
+        let (is_of_a_host, earlier) = match address {
+            IpAddr::V4(v4) => {
+                let is_of_none = v4.is_unspecified()
+                    || v4.is_loopback()
+                    || v4.is_multicast()
+                    || v4.is_broadcast();
+                (!is_of_none, self.v4.replace(v4).is_some())
+            }
+            IpAddr::V6(v6) => {
+                let v6 = Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64);
+                let is_of_none =
+                    v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local();
+                (!is_of_none, self.v6.replace(v6).is_some())
+            }
+        };
+        (is_of_a_host && !earlier).then_some(())
     }
 
     pub fn is_none(&self) -> bool {
