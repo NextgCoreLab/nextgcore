@@ -5129,14 +5129,16 @@ fn split_collapse(sess: &context::SmfSess, params: &mut n4_build::SessionModific
     if sess.dc_tunnel_fars.is_empty() {
         return;
     }
-    let ue_ip = sess.ipv4_addr.map(|a| a.octets());
     params
         .remove_far_ids
         .extend(sess.dc_tunnel_fars.iter().copied());
     for (ebi, filters) in dedicated_dl_flows(sess) {
-        params
-            .replace_pdrs
-            .push(eps_to_5gs::dedicated_dl_pdr(ebi, &filters, ue_ip, 2));
+        params.replace_pdrs.push(eps_to_5gs::dedicated_dl_pdr(
+            ebi,
+            &filters,
+            sess.address(),
+            2,
+        ));
     }
 }
 
@@ -5242,7 +5244,7 @@ async fn split_pdu_session_modification(
     new_fars.sort_unstable();
     new_fars.dedup();
 
-    let ue_ip = sess.as_ref().and_then(|s| s.ipv4_addr).map(|a| a.octets());
+    let address = sess.as_ref().map(|s| s.address()).unwrap_or_default();
     let ohc = |i: usize| Some((0x0100u16, tunnels[i].0, Some(tunnels[i].1), None));
     let ohc_of = |far: u32| ohc((far - DC_TUNNEL_FAR_BASE) as usize);
     let old_fars: Vec<u32> = sess
@@ -5309,7 +5311,7 @@ async fn split_pdu_session_modification(
                     .iter()
                     .find(|(q, _)| q == e)
                     .map_or(2, |&(_, i)| far_of(i));
-                eps_to_5gs::dedicated_dl_pdr(*e, filters, ue_ip, far)
+                eps_to_5gs::dedicated_dl_pdr(*e, filters, address, far)
             })
             .collect(),
         ..Default::default()
@@ -17118,6 +17120,7 @@ mod tests {
     mod final_unit;
     mod framed_routes;
     mod gbr_default_flow;
+    mod ipv6_dedicated_bearers;
     mod ipv6_pdn_connections;
     mod ipv6_sessions;
     mod limits;

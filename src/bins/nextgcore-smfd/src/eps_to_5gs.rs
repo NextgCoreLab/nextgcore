@@ -303,7 +303,7 @@ async fn pfcp_switch_to_ngran(
     upf_seid: u64,
     gnb_teid: u32,
     gnb_addr: [u8; 4],
-    ue_ip: Option<[u8; 4]>,
+    address: crate::session_address::SessionAddress,
     dedicated_dl: &[(u8, Vec<String>)],
     eps_rules: &[(u8, bool)],
     old_uplink: &[u16],
@@ -323,7 +323,7 @@ async fn pfcp_switch_to_ngran(
         remove_pdr_ids: old_uplink.to_vec(),
         create_pdrs: dedicated_dl
             .iter()
-            .map(|(ebi, filters)| dedicated_dl_pdr(*ebi, filters, ue_ip, DL_FAR_ID))
+            .map(|(ebi, filters)| dedicated_dl_pdr(*ebi, filters, address, DL_FAR_ID))
             .collect(),
         ..Default::default()
     };
@@ -347,14 +347,14 @@ async fn pfcp_switch_to_ngran(
 pub(crate) fn dedicated_dl_pdr(
     ebi: u8,
     filters: &[String],
-    ue_ip: Option<[u8; 4]>,
+    address: crate::session_address::SessionAddress,
     far_id: u32,
 ) -> crate::n4_build::PdrParams {
     crate::n4_build::PdrParams {
         pdr_id: dedicated_dl_pdr_id(ebi),
         precedence: DEDICATED_DL_PRECEDENCE,
         source_interface: 1, // Core
-        ue_ip_address: ue_ip.map(|ip| (Some(ip), None, false)),
+        ue_ip_address: address.pdi(false),
         sdf_filters: filters.to_vec(),
         far_id: Some(far_id),
         qer_id: Some(u32::from(DEDICATED_RULE_BASE + ebi)),
@@ -2024,7 +2024,7 @@ async fn handle_completed_inner(
         // bearer but the first": a bearer activated after the preparation has no QER at
         // the UPF, the target NG-RAN was not told of it, and a PDR naming its QER would
         // be refused with the whole switch.
-        let (ue_ip, dedicated_dl) = sess.as_ref().map_or((None, Vec::new()), |s| {
+        let (address, dedicated_dl) = sess.as_ref().map_or((Default::default(), Vec::new()), |s| {
             let prepared = &s.handover.dedicated_ebis;
             let dedicated = session_bearers(s)
                 .iter()
@@ -2055,7 +2055,7 @@ async fn handle_completed_inner(
                     }
                 })
                 .collect();
-            (s.ipv4_addr.map(|a| a.octets()), dedicated)
+            (s.address(), dedicated)
         });
         let old_uplink: &[u16] = match sess.as_ref().is_some_and(|s| s.router.is_some()) {
             _ if is_back => &[],
@@ -2068,7 +2068,7 @@ async fn handle_completed_inner(
             upf_seid,
             teid,
             addr,
-            ue_ip,
+            address,
             &dedicated_dl,
             &eps_rules,
             old_uplink,

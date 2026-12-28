@@ -732,7 +732,7 @@ The same entries decide for a PDN connection on S5/S8 (#3542, TS 23.401 §5.3.1.
 
 - **Address.** As in 5GS the UE makes its own address in its /64. Its Router Solicitations are answered. The SMF is not told when the UE can be reached after an attach, so it also sends three Router Advertisements unasked, each 3 to 16 s after the one before, and one after a change of the downlink.
 - **What the UE is told.** `sgwcd` answers `mmed` with cause 16 for 18 and 19 alike (#3687), so the UE gets "PDN type IPv4 only allowed" or "IPv6 only allowed" and does not ask for the second connection by itself.
-- **Dedicated bearers** are for IPv4 only so far. A connection with IPv6 alone has its default bearer only, and with IPv4v6 all IPv6 packets use the default bearer.
+- **Dedicated bearers** carry the packets of both IP versions, by their filters. A filter without an address is for both. When every filter of a rule in `smf.pcc_rules`, or of a request of the UE, has an address of a version that the connection does not have, there is no bearer: the SMF logs a warning, or refuses the request with cause 76.
 - **Restart of the SMF.** PDN connections do not outlive it, whatever their type. With a state file the next SMF deletes them at the UPF ([Unconfirmed session deletions](#unconfirmed-session-deletions-2658)), and their addresses are free again after that, a prefix 10 minutes later. Without one the UPF deletes them with the new association, before it takes a new session, and their addresses and prefixes can be given out again at once.
 
 ## Ethernet sessions (`smf.ethernet`)
