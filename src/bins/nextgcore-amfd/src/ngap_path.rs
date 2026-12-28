@@ -3023,7 +3023,7 @@ pub struct NgapServer {
     ue_context_store: Option<ue_context_store::UeContextStore>,
     /// #686 PR 2: the Initial UE Messages held for each 5G-S-TMSI whose stored context is
     /// being looked up, as (association, message), in arrival order.
-    pending_takeovers: HashMap<ue_context_store::STmsi, Vec<(u64, Vec<u8>)>>,
+    pending_takeovers: HashMap<ue_context_store::STmsi, Vec<ue_context_takeover::HeldMessage>>,
     /// Test seam (#686): the served GUAMIs a restore checks stored GUTIs against, instead
     /// of the process-global configuration other tests change.
     #[cfg(test)]
@@ -5969,7 +5969,7 @@ impl NgapServer {
         // §5.21.2.3), and this message processed again with whatever was found.
         if allow_takeover {
             if let Some(s_tmsi) = self.takeover_candidate(&nas) {
-                if self.start_takeover(association_id, data.to_vec(), s_tmsi) {
+                if self.start_takeover(association_id, data.to_vec(), &nas, s_tmsi) {
                     return Ok(());
                 }
             }

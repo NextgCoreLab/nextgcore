@@ -7,6 +7,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 enum Op {
     Put(Box<StoredUeContext>),
+    /// The UE registered here: the record is this AMF's, whoever it names.
+    Claim(Box<StoredUeContext>),
     /// With this AMF's instance.
     Delete(String),
 }
@@ -22,6 +24,8 @@ enum Turn {
 struct Queue {
     turns: VecDeque<Turn>,
     ops: HashMap<String, Op>,
+    /// The SUPIs whose claim is not done yet. What is written for them next is a claim too.
+    unclaimed: HashSet<String>,
     closed: bool,
 }
 
@@ -73,12 +77,27 @@ impl UeContextWriter {
         self.enqueue(rec.supi.clone(), Op::Put(Box::new(rec)));
     }
 
+    /// Write the record of a UE that registered here (see [`UeContextBackend::claim`]).
+    pub(super) fn claim(&self, rec: StoredUeContext) {
+        self.enqueue(rec.supi.clone(), Op::Claim(Box::new(rec)));
+    }
+
     pub(super) fn delete(&self, supi: &str, instance: &str) {
         self.enqueue(supi.to_string(), Op::Delete(instance.to_string()));
     }
 
     fn enqueue(&self, supi: String, op: Op) {
         let mut queue = lock(&self.shared.queue);
+        let op = match op {
+            Op::Put(rec) if queue.unclaimed.contains(&supi) => Op::Claim(rec),
+            op => op,
+        };
+        if matches!(op, Op::Claim(_)) {
+            queue.unclaimed.insert(supi.clone());
+            lock(&self.shared.lost).remove(&supi);
+        } else {
+            queue.unclaimed.remove(&supi);
+        }
         if queue.ops.insert(supi.clone(), op).is_none() {
             queue.turns.push_back(Turn::Supi(supi));
         }
@@ -140,9 +159,13 @@ impl Shared {
                     continue;
                 }
             };
+            let is_claim = matches!(op, Some(Op::Claim(_)));
             let done = match op {
+                Some(Op::Claim(rec)) => backend.claim(&rec),
                 Some(Op::Put(rec)) => backend.put(&rec).map(|written| {
-                    if written == Written::Lost {
+                    let queue = lock(&self.queue);
+                    // The UE can have registered here during the write.
+                    if written == Written::Lost && !queue.unclaimed.contains(&supi) {
                         log::info!("A UE context is held by another AMF of the set now");
                         lock(&self.lost).insert(supi.clone());
                     }
@@ -153,6 +176,11 @@ impl Shared {
             match done {
                 Ok(()) => {
                     lock(&self.failed).remove(&supi);
+                    let mut queue = lock(&self.queue);
+                    if is_claim && !matches!(queue.ops.get(&supi), Some(Op::Claim(_))) {
+                        queue.unclaimed.remove(&supi);
+                    }
+                    drop(queue);
                     if std::mem::take(&mut failing) {
                         log::info!("The UE context store works again");
                     }

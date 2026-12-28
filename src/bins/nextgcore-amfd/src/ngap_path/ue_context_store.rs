@@ -321,6 +321,9 @@ pub trait UeContextBackend: Send + Sync + 'static {
     /// Write (insert or replace) the record of `rec.supi`, unless it names another
     /// instance than `rec.amf_instance_id`.
     fn put(&self, rec: &StoredUeContext) -> Result<Written, String>;
+    /// Write the record of a UE that has just registered here, whatever instance the record
+    /// before names: the AMF of the last registration serves the UE (TS 23.502 §4.2.2.2.2).
+    fn claim(&self, rec: &StoredUeContext) -> Result<(), String>;
     /// Delete the record of `supi`, if it names `amf_instance_id`.
     fn delete(&self, supi: &str, amf_instance_id: &str) -> Result<(), String>;
     /// The instance the record of `supi` names, if there is one.
@@ -328,14 +331,17 @@ pub trait UeContextBackend: Send + Sync + 'static {
     /// Every record written by the AMF instance `amf_instance_id`.
     fn load(&self, amf_instance_id: &str) -> Result<Vec<StoredUeContext>, String>;
     /// #686 PR 2, the AMF Set takeover (TS 23.501 §5.21.2.3): the record holding the
-    /// 5G-S-TMSI `s_tmsi` that another AMF instance wrote, claimed for `to_instance`.
-    /// The claim is a compare-and-set on the writer instance (Annex C item 3 leaves
+    /// 5G-S-TMSI `s_tmsi` that another AMF instance wrote, claimed for `to_instance` if
+    /// `verifies` says that a message of the UE is verified with it (TS 33.501 §6.9.3).
+    /// The claim is a compare-and-set on the record that was read (Annex C item 3 leaves
     /// the race to the implementation), so of two AMFs taking one UE over only one gets
-    /// it. `None`: no such record, or another AMF claimed it first.
+    /// it. A record that changed meanwhile is read and verified once more. `None`: no such
+    /// record, or another AMF claimed it first.
     fn take_over(
         &self,
         s_tmsi: STmsi,
         to_instance: &str,
+        verifies: &dyn Fn(&StoredUeContext) -> bool,
     ) -> Result<Option<StoredUeContext>, String>;
     /// The SUPIs of claims that got no answer in time and may still be done, taken. The
     /// next sweep deletes such a record when the UE is not here: with this AMF's name in
@@ -497,12 +503,14 @@ impl MongoBackend {
     }
 
     /// Put `document` in the place of this instance's own older one, of none, or of the
-    /// tombstone of another instance. Else give what is there.
+    /// tombstone of another instance, and with `claims` of the record of another instance.
+    /// Else give what is there.
     fn replace(
         &self,
         supi: &str,
         instance: &str,
         mut document: Document,
+        claims: bool,
     ) -> Result<Option<Document>, DbiError> {
         let (seq, before) = self.next_write();
         document
@@ -520,7 +528,9 @@ impl MongoBackend {
         let held = self.collection.find_one(doc! { "_id": supi }, None)?;
         let changed = || DbiError::ParseError("the record changed meanwhile".to_string());
         let held = held.ok_or_else(changed)?;
-        if held.contains_key("record") || held.get_str("amf_instance_id") == Ok(instance) {
+        if (held.contains_key("record") && !claims)
+            || held.get_str("amf_instance_id") == Ok(instance)
+        {
             return Ok(Some(held));
         }
         self.note_late(supi);
@@ -531,38 +541,48 @@ impl MongoBackend {
             .then_some(None)
             .ok_or_else(changed)
     }
-}
 
-impl UeContextBackend for MongoBackend {
-    fn take_over(
+    /// The records of other instances that can hold one 5G-S-TMSI, of which one is the UE's.
+    const SAME_S_TMSI: usize = 8;
+
+    /// The document and the record of another instance than `to_instance` that `verifies`.
+    fn verified(
         &self,
         (set, pointer, tmsi): STmsi,
         to_instance: &str,
+        verifies: &dyn Fn(&StoredUeContext) -> bool,
+    ) -> Result<Option<(Document, StoredUeContext)>, String> {
+        let found = self.collection.find(doc! {
+            "record.guti.amf_set_id": i32::from(set),
+            "record.guti.amf_pointer": i32::from(pointer),
+            "record.guti.tmsi": i64::from(tmsi),
+            "amf_instance_id": { "$ne": to_instance },
+        });
+        for doc in found.map_err(|e| e.to_string())?.take(Self::SAME_S_TMSI) {
+            let doc = doc.map_err(|e| e.to_string())?;
+            match doc.get("record").cloned().map(from_bson::<StoredUeContext>) {
+                Some(Ok(rec)) if verifies(&rec) => return Ok(Some((doc, rec))),
+                Some(Err(e)) => log::warn!("A stored UE context is unreadable: {e}"),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Make the record `rec`, read as `doc`, the one of `to_instance`. `None`: it changed since.
+    fn claim_verified(
+        &self,
+        doc: &Document,
+        mut rec: StoredUeContext,
+        to_instance: &str,
     ) -> Result<Option<StoredUeContext>, String> {
-        let found = self.collection.find_one(
-            doc! {
-                "record.guti.amf_set_id": i32::from(set),
-                "record.guti.amf_pointer": i32::from(pointer),
-                "record.guti.tmsi": i64::from(tmsi),
-                "amf_instance_id": { "$ne": to_instance },
-            },
-            None,
-        );
-        let Some(doc) = found.map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
         let from = doc
             .get_str("amf_instance_id")
             .unwrap_or_default()
             .to_string();
         let (seq, _) = self.next_write();
-        let mut rec: StoredUeContext = doc
-            .get("record")
-            .cloned()
-            .ok_or_else(|| "stored UE context without a record".to_string())
-            .and_then(|r| from_bson(r).map_err(|e| e.to_string()))?;
         let claimed = self.collection.update_one(
-            exactly(&doc),
+            exactly(doc),
             doc! { "$set": {
                 "amf_instance_id": to_instance,
                 "run": self.run,
@@ -598,10 +618,43 @@ impl UeContextBackend for MongoBackend {
         rec.amf_instance_id = to_instance.to_string();
         Ok(Some(rec))
     }
+}
 
+impl UeContextBackend for MongoBackend {
+    fn take_over(
+        &self,
+        s_tmsi: STmsi,
+        to_instance: &str,
+        verifies: &dyn Fn(&StoredUeContext) -> bool,
+    ) -> Result<Option<StoredUeContext>, String> {
+        for _ in 0..2 {
+            let Some((doc, rec)) = self.verified(s_tmsi, to_instance, verifies)? else {
+                return Ok(None);
+            };
+            if let Some(rec) = self.claim_verified(&doc, rec, to_instance)? {
+                return Ok(Some(rec));
+            }
+        }
+        Ok(None)
+    }
+
+    fn claim(&self, rec: &StoredUeContext) -> Result<(), String> {
+        let record = to_bson(rec).map_err(|e| e.to_string())?;
+        let document = doc! { "record": record };
+        let done = self.replace(&rec.supi, &rec.amf_instance_id, document, true);
+        if done.is_err() {
+            self.note_late(&rec.supi);
+        }
+        done.map(drop).map_err(|e| e.to_string())
+    }
     fn put(&self, rec: &StoredUeContext) -> Result<Written, String> {
         let record = to_bson(rec).map_err(|e| e.to_string())?;
-        match self.replace(&rec.supi, &rec.amf_instance_id, doc! { "record": record }) {
+        match self.replace(
+            &rec.supi,
+            &rec.amf_instance_id,
+            doc! { "record": record },
+            false,
+        ) {
             Ok(None) => Ok(Written::Stored),
             // A newer write of this AMF is there.
             Ok(Some(held)) if held.get_str("amf_instance_id") == Ok(&rec.amf_instance_id) => {
@@ -618,7 +671,7 @@ impl UeContextBackend for MongoBackend {
     fn delete(&self, supi: &str, amf_instance_id: &str) -> Result<(), String> {
         let done = if self.may_be_late(supi) {
             let tombstone = doc! { "deleted_at": DateTime::now() };
-            match self.replace(supi, amf_instance_id, tombstone) {
+            match self.replace(supi, amf_instance_id, tombstone, false) {
                 Ok(Some(held)) if held.get_str("amf_instance_id") != Ok(amf_instance_id) => {
                     // Another AMF has the UE. A late claim of this one no longer matches.
                     let claimed = doc! { "$inc": { "claims": 1 } };
@@ -718,15 +771,22 @@ impl MemoryBackend {
 }
 
 impl UeContextBackend for MemoryBackend {
+    fn claim(&self, rec: &StoredUeContext) -> Result<(), String> {
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        records.insert(rec.supi.clone(), rec.clone());
+        Ok(())
+    }
+
     fn take_over(
         &self,
         s_tmsi: STmsi,
         to_instance: &str,
+        verifies: &dyn Fn(&StoredUeContext) -> bool,
     ) -> Result<Option<StoredUeContext>, String> {
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         Ok(records
             .values_mut()
-            .find(|r| holds(r, s_tmsi) && r.amf_instance_id != to_instance)
+            .find(|r| holds(r, s_tmsi) && r.amf_instance_id != to_instance && verifies(r))
             .map(|r| {
                 r.amf_instance_id = to_instance.to_string();
                 r.clone()
@@ -784,6 +844,8 @@ pub(super) struct UeContextStore {
     pub(super) backend: Arc<dyn UeContextBackend>,
     /// What was last written per SUPI (or restored), compared on each sweep.
     persisted: HashMap<String, StoredUeContext>,
+    /// The SUPIs that registered here since their record was last written.
+    registered: HashSet<String>,
     last_sweep: std::time::Instant,
 }
 
@@ -793,6 +855,7 @@ impl UeContextStore {
             writer,
             backend,
             persisted: HashMap::new(),
+            registered: HashSet::new(),
             last_sweep: std::time::Instant::now(),
         }
     }
@@ -816,6 +879,35 @@ pub struct RestoreSummary {
     /// Of those, the ones CM-CONNECTED when written, whose N2 connection was released.
     pub released: usize,
     pub skipped: usize,
+}
+
+/// Whether the UE of the record `rec` sent the initial NAS message `nas`: it passes the integrity
+/// check under the stored 5G NAS security context, with an uplink NAS COUNT above the stored one
+/// (TS 24.501 §4.4.3.2, §4.4.4.3). 5G-IA0 shows nothing, and nor does a context without a key.
+/// Neither the record nor its context changes.
+pub(super) fn is_from_ue_of(rec: &StoredUeContext, nas: &[u8]) -> bool {
+    use crate::gmm_build::security_header;
+    use crate::nas_security::nas_5gs_security_decode;
+    // The decoder gives a plain message back as it is.
+    let is_protected = matches!(
+        nas,
+        [
+            0x7E,
+            security_header::INTEGRITY_PROTECTED
+                | security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            ..
+        ]
+    );
+    let Some(mut state) = restored_ue(0, rec).filter(|_| is_protected) else {
+        return false;
+    };
+    let ue = &mut state.amf_ue;
+    ue.ul_count_established
+        && ue.selected_int_algorithm != 0
+        && ue.knas_int != [0; 16]
+        && nas.len() > 7
+        && nas_5gs_security_decode(ue, nas[1], nas).is_ok()
+        && !ue.mac_failed
 }
 
 fn key<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
@@ -953,6 +1045,14 @@ impl NgapServer {
         })
     }
 
+    /// The UE `supi` registered here, so this AMF serves it, and the next write of its record
+    /// replaces the one of any other AMF of the set.
+    pub(super) fn claim_stored_context(&mut self, supi: &str) {
+        if let Some(store) = self.ue_context_store.as_mut() {
+            store.registered.insert(supi.to_string());
+        }
+    }
+
     /// Write what changed since the last sweep (#686).
     /// - Every stable UE whose record differs from the one last written is written.
     /// - Every stored SUPI no UE is held under any more is deleted.
@@ -976,7 +1076,9 @@ impl NgapServer {
         let mut sessions = self.stored_sessions_by_ue();
         let mut current: HashMap<String, StoredUeContext> = HashMap::new();
         let mut held: HashSet<String> = HashSet::new();
+        let mut known: HashSet<String> = HashSet::new();
         for (id, state) in self.ue_auth_state.snapshot() {
+            known.extend(state.amf_ue.supi.clone());
             // #2370 review R2 B1: a provisional copy is not the UE (yet).
             if state.is_provisional() {
                 continue;
@@ -996,9 +1098,13 @@ impl NgapServer {
             return summary;
         };
         store.last_sweep = std::time::Instant::now();
+        store.registered.retain(|supi| known.contains(supi));
         for supi in store.writer.take_lost() {
             store.persisted.remove(&supi);
-            summary.lost.push(supi);
+            // It was lost before the UE registered here again.
+            if !store.registered.contains(&supi) {
+                summary.lost.push(supi);
+            }
         }
         // A refused write is written again below (its record no longer matches), and a
         // refused delete of a UE still gone is sent again.
@@ -1015,8 +1121,12 @@ impl NgapServer {
             if summary.lost.contains(&supi) {
                 continue;
             }
-            if store.persisted.get(&supi) != Some(&rec) {
-                store.writer.put(rec.clone());
+            let is_claim = store.registered.remove(&supi);
+            if is_claim || store.persisted.get(&supi) != Some(&rec) {
+                match is_claim {
+                    true => store.writer.claim(rec.clone()),
+                    false => store.writer.put(rec.clone()),
+                }
                 store.persisted.insert(supi, rec);
                 summary.written += 1;
             }
