@@ -202,6 +202,9 @@ fn resolve_mme_ue(ctx: &MmeContext, enb_ue: &EnbUe, s_tmsi: Option<(u8, u32)>) -
                  {mme_ue_id}"
             );
             ctx.enb_ue_associate_mme_ue(enb_ue.id, mme_ue_id);
+            if let Some(enb_ue) = ctx.enb_ue_pool.write().unwrap().get_mut(&enb_ue.id) {
+                enb_ue.authentication_due = true;
+            }
             return Some(mme_ue_id);
         }
         log::debug!(
@@ -294,7 +297,7 @@ fn dispatch_emm(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, pdu: &[u8]) {
         }
         (pdu.to_vec(), false)
     } else {
-        match decode_protected(ctx, mme_ue_id, security_header_type, pdu) {
+        match decode_protected(ctx, enb_ue.id, mme_ue_id, security_header_type, pdu) {
             Some(decoded) => decoded,
             None => return,
         }
@@ -481,6 +484,7 @@ fn dispatch_emm(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, pdu: &[u8]) {
 /// §4.4.4.3 messages processed without a verified MAC report `false`).
 fn decode_protected(
     ctx: &MmeContext,
+    enb_ue_id: u64,
     mme_ue_id: u64,
     security_header_type: u8,
     pdu: &[u8],
@@ -537,6 +541,7 @@ fn decode_protected(
         return None;
     }
 
+    let count_before = mme_ue.ul_count;
     let decoded = nas_security::nas_eps_security_decode(mme_ue, flags, &mut message);
 
     // TS 24.301 §4.4.4.3: a message that fails the integrity check is discarded.
@@ -569,6 +574,9 @@ fn decode_protected(
 
     // EIA0 "verifies" every message: it is no integrity protection.
     let verified = !mac_failed && mme_ue.selected_int_algorithm != 0;
+    if verified && mme_ue.ul_count > count_before {
+        ctx.enb_ue_is_authenticated(enb_ue_id);
+    }
     Some((message, verified))
 }
 
@@ -837,6 +845,8 @@ fn emm_authentication_response(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64,
 
     match emm_handler::handle_authentication_response(enb_ue, mme_ue, body) {
         Ok(true) => {
+            mme_ue.imsi_authenticated = true;
+            ctx.enb_ue_is_authenticated(enb_ue.id);
             // TS 24.301 §5.4.3.2: authentication done, take the NAS security
             // context into use. TS 33.401 §7.2.4.3: the algorithms are chosen
             // here, from the UE's advertised capabilities and the MME's ordered
@@ -1462,6 +1472,7 @@ fn emm_service_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, pdu: &[
     // MME has no security context for cannot be admitted.
     let mut message = pdu.to_vec();
     let flags = SecurityHeaderTypeFlags::from_header_type(SERVICE_REQUEST_HEADER_TYPE);
+    let count_before = mme_ue.ul_count;
     if let Err(e) = nas_security::nas_eps_security_decode(mme_ue, flags, &mut message) {
         // TS 24.301 §5.6.1.5: with no context to verify against, the MME
         // rejects with EMM cause #9 so the UE re-attaches.
@@ -1487,6 +1498,10 @@ fn emm_service_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, pdu: &[
             mme_ue.imsi_bcd
         );
         return;
+    }
+
+    if mme_ue.ul_count > count_before {
+        ctx.enb_ue_is_authenticated(enb_ue.id);
     }
 
     if let Err(e) = emm_handler::handle_service_request(enb_ue, mme_ue, &message[1..]) {
@@ -3239,6 +3254,188 @@ mod tests {
         ];
         nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &accept));
         assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
+    }
+
+    /// The radio network cause of the HANDOVER PREPARATION FAILURE that a handover to 5GS of the UE
+    /// on `enb_ue_id` gets. It has no bearers here, which is found after the check of its IMSI.
+    fn refused_handover_to_5gs(ctx: &MmeContext, enb_ue_id: u64) -> i64 {
+        use nextgcore_s1ap_gen::generated as g;
+        let enb_ue = ctx.enb_ue_find_by_id(enb_ue_id).unwrap();
+        let msg = crate::s1ap_gen::HandoverRequiredTo5gs {
+            mme_ue_s1ap_id: enb_ue.mme_ue_s1ap_id,
+            enb_ue_s1ap_id: enb_ue.enb_ue_s1ap_id,
+            handover_type: nextgcore_s1ap::HandoverType::EpsTo5gs,
+            cause: nextgcore_s1ap::Cause::RadioNetwork(
+                nextgcore_s1ap::CauseRadioNetwork::Unspecified,
+            ),
+            target: crate::n26_build::GnbTarget {
+                plmn: [0x13, 0x00, 0x14],
+                gnb_id: 1,
+                gnb_id_len: 24,
+                tac: [0, 0, 1],
+            },
+            direct_forwarding: false,
+            source_to_target_container: vec![0],
+        };
+        crate::n26_path::set_for_test(true);
+        let sent =
+            crate::s1ap_handler::handle_handover_required_to_5gs(ctx, enb_ue.enb_id, &msg, &[]);
+        crate::n26_path::set_for_test(false);
+        assert_eq!(sent.len(), 1);
+        let Ok(g::S1AP_PDU::UnsuccessfulOutcome(failure)) =
+            nextgcore_s1ap_gen::decode(&sent[0].pdu)
+        else {
+            panic!("HANDOVER PREPARATION FAILURE expected");
+        };
+        let g::UnsuccessfulOutcomeValue::Id_HandoverPreparation(failure) = failure.value else {
+            panic!("HANDOVER PREPARATION FAILURE expected");
+        };
+        let mut ies = failure.protocol_i_es.0.into_iter();
+        let cause = ies.find_map(|ie| match ie.value {
+            g::HandoverPreparationFailureProtocolIEs_EntryValue::Id_Cause(
+                g::Cause::RadioNetwork(cause),
+            ) => Some(i64::from(cause.0)),
+            _ => None,
+        });
+        cause.expect("a radio network cause")
+    }
+
+    /// The Forward Relocation Request names the IMSI, so the UE has to be authenticated with it.
+    #[test]
+    fn a_ue_is_handed_over_with_an_authenticated_imsi_only_3746() {
+        use crate::s1ap_build::radio_network_cause::{
+            INTERACTION_WITH_OTHER_PROCEDURE, UNKNOWN_E_RAB_ID,
+        };
+        let _guard = crate::gtp_path::lock_s11();
+        let ctx = test_ctx();
+        let enb_ue_id = enb_with_connection(&ctx);
+        let mme_ue_id = ue_with_vector(&ctx, enb_ue_id);
+        let handover = || refused_handover_to_5gs(&ctx, enb_ue_id);
+        let attach = |identity: &[u8]| {
+            nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &attach_request(identity, &[])));
+        };
+
+        attach(&imsi_identity());
+        assert_eq!(handover(), INTERACTION_WITH_OTHER_PROCEDURE);
+        nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &authentication_response()));
+        assert_eq!(handover(), UNKNOWN_E_RAB_ID);
+        attach(&imsi_identity());
+        assert_eq!(handover(), UNKNOWN_E_RAB_ID);
+        let mut other = imsi_identity();
+        *other.last_mut().unwrap() ^= 0x10;
+        attach(&other);
+        let ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+        assert_ne!(ue.imsi_bcd, TEST_IMSI);
+        assert_eq!(handover(), INTERACTION_WITH_OTHER_PROCEDURE);
+    }
+
+    /// A UE that attaches with the GUTI of its stored context.
+    #[test]
+    fn a_ue_that_attaches_with_its_guti_is_handed_over_3746() {
+        use crate::s1ap_build::radio_network_cause::{
+            INTERACTION_WITH_OTHER_PROCEDURE, UNKNOWN_E_RAB_ID,
+        };
+        let _guard = crate::gtp_path::lock_s11();
+        let mut ctx = test_ctx();
+        ctx.served_gummei = vec![crate::context::ServedGummei {
+            num_of_plmn_id: 1,
+            plmn_id: vec![crate::context::PlmnId::new("001", "01")],
+            num_of_mme_gid: 1,
+            mme_gid: vec![2],
+            num_of_mme_code: 1,
+            mme_code: vec![1],
+        }];
+        ctx.num_of_served_gummei = 1;
+        let first = enb_with_connection(&ctx);
+        let stored = ue_with_vector(&ctx, first);
+        nas_eps_handle_uplink(&ctx, uplink(first, &authentication_response()));
+        assert!(ctx.allocate_guti(stored));
+        ctx.commit_staged_guti(stored);
+        let current = ctx.mme_ue_find_by_id(stored).unwrap().current;
+        let m_tmsi = current.m_tmsi.expect("committed");
+        let guti = guti_identity(current.guti.mme_gid, current.guti.mme_code, m_tmsi);
+
+        let attach = attach_request(&guti, &[]);
+
+        const LAST_COUNT: u8 = 5;
+        let named = |nas_pdu: &[u8]| {
+            if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&stored) {
+                ue.security_context_available = true;
+                ue.ul_count = u32::from(LAST_COUNT);
+            }
+            let enb_ue_id = enb_with_connection(&ctx);
+            let s_tmsi = Some((current.guti.mme_code, m_tmsi));
+            let uplink = UplinkNas {
+                enb_ue_id,
+                nas_pdu,
+                s_tmsi,
+            };
+            nas_eps_handle_uplink(&ctx, uplink);
+            assert_eq!(ctx.enb_ue_find_by_id(enb_ue_id).unwrap().mme_ue_id, stored);
+            enb_ue_id
+        };
+        let ue = ctx.mme_ue_find_by_id(stored).unwrap();
+        let verified = protect_uplink(&ue, LAST_COUNT + 1, &attach);
+        let mut not_verified = verified.clone();
+        not_verified[1] ^= 1;
+        let service_request = |count: u8| {
+            let mut pdu = vec![0xc7, count];
+            let mac = nas_security::nas_mac_calculate(
+                ue.selected_int_algorithm,
+                &ue.knas_int,
+                u32::from(count),
+                nas_security::NAS_SECURITY_BEARER,
+                nas_security::NAS_SECURITY_UPLINK_DIRECTION,
+                &pdu,
+            );
+            pdu.extend_from_slice(&mac[2..]);
+            pdu
+        };
+        for (what, nas_pdu, is_verified) in [
+            ("verified", verified, true),
+            ("plain", attach.clone(), false),
+            ("not verified", not_verified, false),
+            ("service request", service_request(LAST_COUNT + 1), true),
+        ] {
+            let enb_ue_id = named(&nas_pdu);
+            let handover = || refused_handover_to_5gs(&ctx, enb_ue_id);
+            let expected = match is_verified {
+                true => UNKNOWN_E_RAB_ID,
+                false => INTERACTION_WITH_OTHER_PROCEDURE,
+            };
+            assert_eq!(handover(), expected, "{what}");
+            nas_eps_handle_uplink(&ctx, uplink(enb_ue_id, &authentication_response()));
+            assert_eq!(handover(), UNKNOWN_E_RAB_ID, "{what}: authenticated");
+        }
+
+        let third = enb_with_connection(&ctx);
+        nas_eps_handle_uplink(&ctx, uplink(third, &attach));
+        let mme_ue_id = ctx.enb_ue_find_by_id(third).unwrap().mme_ue_id;
+        assert_ne!(mme_ue_id, stored);
+        let handover = || refused_handover_to_5gs(&ctx, third);
+        assert_eq!(handover(), INTERACTION_WITH_OTHER_PROCEDURE);
+        let identity = imsi_identity();
+        let mut pdu = vec![
+            NAS_PROTOCOL_DISCRIMINATOR_EMM,
+            NasEpsMessageType::IdentityResponse as u8,
+            identity.len() as u8,
+        ];
+        pdu.extend_from_slice(&identity);
+        nas_eps_handle_uplink(&ctx, uplink(third, &pdu));
+        assert_eq!(
+            ctx.mme_ue_find_by_id(mme_ue_id).unwrap().imsi_bcd,
+            TEST_IMSI
+        );
+        assert_eq!(handover(), INTERACTION_WITH_OTHER_PROCEDURE);
+        // The vector of the HSS.
+        if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+            ue.xres[..8].copy_from_slice(&[0xaa; 8]);
+            ue.xres_len = 8;
+            ue.ue_network_capability.eea = 0xf0;
+            ue.ue_network_capability.eia = 0xf0;
+        }
+        nas_eps_handle_uplink(&ctx, uplink(third, &authentication_response()));
+        assert_eq!(handover(), UNKNOWN_E_RAB_ID);
     }
 
     /// #828: a CS fallback EXTENDED SERVICE REQUEST (service type 0) during a

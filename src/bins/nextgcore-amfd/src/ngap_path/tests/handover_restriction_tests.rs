@@ -428,5 +428,11 @@ async fn a_handover_to_the_eps_is_refused_where_it_is_restricted_3521() {
         let heard = tokio::time::timeout(Duration::from_secs(5), mme.recv_from(&mut request));
         heard.await.expect("the MME is asked").expect("received");
         assert_eq!(request[1], FORWARD_RELOCATION_REQUEST, "{what}");
+        let session = {
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap();
+            ctx.sess_find_by_psi(ue, 1).expect("the session")
+        };
+        assert_eq!(session.eps_move, EpsMove::Offered, "{what}");
     }
 }

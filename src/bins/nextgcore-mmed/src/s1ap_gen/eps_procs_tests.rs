@@ -77,6 +77,7 @@ fn ue_with_bearers(ctx: &MmeContext, enb_id: u64) -> (u64, u64, u32, u32, [u64; 
         let mut pool = ctx.mme_ue_pool.write().unwrap();
         let mme_ue: &mut MmeUe = pool.get_mut(&mme_ue_id).unwrap();
         mme_ue.imsi_bcd = "001010123456789".to_string();
+        mme_ue.imsi_authenticated = true;
         mme_ue.sess_list = vec![sess_id];
         mme_ue.kasme = [0x11; 32];
         mme_ue.kenb = [0x22; 32];
@@ -1111,7 +1112,7 @@ fn an_eps_to_5gs_handover_runs_against_the_amfs_own_n26_codec() {
     let frr = recv_fresh(&amf_sock, &mut seen);
     let parsed = amf::parse_eps_to_5gs_forward_relocation_request(&frr)
         .expect("amfd's EPS to 5GS parser accepts mmed's Forward Relocation Request");
-    assert_eq!(parsed.imsi.as_deref(), Some("001010123456789"));
+    assert_eq!(parsed.imsi, "001010123456789");
     assert_eq!(
         parsed.mme_fteid.interface_type,
         crate::n26_build::S10_N26_MME_GTP_C
