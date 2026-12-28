@@ -2592,6 +2592,7 @@ pub(crate) fn leave_s1_connection(ctx: &MmeContext, enb_ue_id: u64, mme_ue_id: u
         }
         crate::gtp_path::clear_enb_endpoints(ctx, mme_ue_id);
     }
+    crate::pdn_connection::on_idle(ctx, mme_ue_id);
     // #961 review: the UE is ECM-IDLE now. An Initial Context Setup of a
     // SERVICE REQUEST that was still outstanding is void, and a Downlink Data
     // Notification that arrived during the release pages the UE now.
@@ -5271,12 +5272,9 @@ pub(crate) fn handle_erab_setup_response(
     }
     // #641, TS 23.401 §5.4.1 step 5: the E-RAB half of a dedicated bearer activation.
     let set_up: Vec<u8> = erab_setup_list.iter().map(|i| i.erab_id).collect();
-    crate::bearer_activation::on_erab_setup(
-        ctx,
-        enb_ue.mme_ue_id,
-        &set_up,
-        &handover_flagged(erab_failed_list),
-    );
+    let failed = handover_flagged(erab_failed_list);
+    crate::bearer_activation::on_erab_setup(ctx, enb_ue.mme_ue_id, &set_up, &failed);
+    crate::pdn_connection::on_erab_setup(ctx, enb_ue.mme_ue_id, &set_up, &failed);
 }
 
 /// #641 follow-up: the failed E-RABs, each with whether its cause is a handover

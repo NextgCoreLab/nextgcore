@@ -26,6 +26,7 @@ pub mod nas_timer;
 pub mod network_detach;
 pub mod overload;
 pub mod paging;
+pub mod pdn_connection;
 pub mod s11_build;
 pub mod s11_handler;
 pub mod s1ap_build;
@@ -49,5 +50,7 @@ mod detach_tests;
 mod idle_mode_tests;
 #[cfg(test)]
 mod move_from_5gs_tests;
+#[cfg(test)]
+mod pdn_connection_tests;
 #[cfg(test)]
 mod property_tests;
