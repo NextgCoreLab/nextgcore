@@ -315,6 +315,9 @@ const RELEASE_FANOUT: usize = 16;
 
 /// Release one PDU session that can no longer be honoured.
 async fn release_one_unrecoverable(sm_context_ref: &str, status_uri: &str, reason: &str) {
+    if crate::reactivated_in_eps(sm_context_ref).await {
+        return;
+    }
     // #667: release the session through the UE, asking it to come back (#39),
     // so the user plane is rebuilt on the restarted UPF. A binding without the
     // UE's identity cannot be addressed that way, and gets the bare RELEASED
@@ -373,6 +376,11 @@ pub async fn release_epc_pdn_connections(reason: &str) -> usize {
     release_epc_pdn_connections_in(reason, None).await
 }
 
+fn has_n4_session(ctx: &crate::context::SmfContext, sm_context_ref: Option<&str>) -> bool {
+    let sessions = ctx.pfcp_sessions.read();
+    sm_context_ref.is_some_and(|r| sessions.is_ok_and(|s| s.contains_key(r)))
+}
+
 /// [`release_epc_pdn_connections`] for the PDN connections in `scope` only (#720).
 pub async fn release_epc_pdn_connections_in(reason: &str, scope: Option<&SessionScope>) -> usize {
     let Some(server) = crate::gtp_path::s5s8_server() else {
@@ -403,7 +411,9 @@ pub async fn release_epc_pdn_connections_scoped(
     let targets: Vec<(crate::context::SmfSess, u8)> = match global.read() {
         Ok(ctx) => ctx
             .sess_find_all_by(|s| {
+                // One with an SM context is among the sessions of that (#3760).
                 s.epc
+                    && !has_n4_session(&ctx, s.sm_context_ref.as_deref())
                     && s.sgw_s5c_teid != 0
                     && s.sgw_s5c_ip.ipv4.is_some()
                     && scope.is_none_or(|sc| sc.epc_sess_ids.contains(&s.id))
