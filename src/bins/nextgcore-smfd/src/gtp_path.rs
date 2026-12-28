@@ -862,6 +862,21 @@ pub fn s5s8_server() -> Option<&'static Arc<S5S8Server>> {
     S5S8_SERVER.get()
 }
 
+/// The server of [`bearer_server`] in a test. Tests that set it hold
+/// [`crate::context::PROCESS_STATE_TEST_LOCK`].
+#[cfg(test)]
+pub(crate) static S5S8_SERVER_FOR_TEST: std::sync::Mutex<Option<Arc<S5S8Server>>> =
+    std::sync::Mutex::new(None);
+
+/// The server for the end of a PDN connection: [`s5s8_server`]. In a test only the one that it
+/// names: the process-wide one would repeat the request into the tests after it.
+pub(crate) fn bearer_server() -> Option<Arc<S5S8Server>> {
+    #[cfg(test)]
+    return S5S8_SERVER_FOR_TEST.lock().unwrap().clone();
+    #[cfg(not(test))]
+    s5s8_server().cloned()
+}
+
 impl S5S8Server {
     /// [`Self::open`] as the process runs it: the paging-dependent bearer Requests
     /// (Create/Update/Delete Bearer) get T3 x (N3 + 1) = 60 s, beyond the SGW's
