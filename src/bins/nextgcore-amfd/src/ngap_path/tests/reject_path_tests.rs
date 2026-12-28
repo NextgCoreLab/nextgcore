@@ -109,6 +109,7 @@ async fn gnb(server: &mut NgapServer) {
             plmn_id: PlmnId::new("999", "70"),
             num_of_s_nssai: 0,
             s_nssai: Vec::new(),
+            slice_groups: vec![],
         }],
     }];
     session.gnb.state.ng_setup_success = true;

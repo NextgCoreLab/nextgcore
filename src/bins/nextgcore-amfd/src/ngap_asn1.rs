@@ -6243,7 +6243,20 @@ pub fn build_path_switch_request_failure_generated(
 /// (TS 23.003 §28.4.2) and is stored as absent, so it compares equal to a
 /// profile that simply omits it.
 fn context_supported_ta_list(list: &ngap_gen::SupportedTAList) -> Vec<crate::context::SupportedTa> {
+    use ngap_gen::BroadcastPLMNItemIE_Extensions_EntryExtensionValue as Extension;
     let octets = |bytes: &[u8]| bytes.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b));
+    let slices = |items: &[ngap_gen::SliceSupportItem]| -> Vec<crate::context::SNssai> {
+        let one = |item: &ngap_gen::SliceSupportItem| crate::context::SNssai {
+            sst: octets(&item.s_nssai.sst.0) as u8,
+            sd: item
+                .s_nssai
+                .sd
+                .as_ref()
+                .map(|sd| octets(&sd.0))
+                .filter(|sd| *sd != 0x00FF_FFFF),
+        };
+        items.iter().map(one).collect()
+    };
     list.0
         .iter()
         .map(|ta| {
@@ -6252,24 +6265,21 @@ fn context_supported_ta_list(list: &ngap_gen::SupportedTAList) -> Vec<crate::con
                 .0
                 .iter()
                 .map(|bp| {
-                    let s_nssai: Vec<crate::context::SNssai> = bp
-                        .tai_slice_support_list
-                        .0
-                        .iter()
-                        .map(|item| crate::context::SNssai {
-                            sst: octets(&item.s_nssai.sst.0) as u8,
-                            sd: item
-                                .s_nssai
-                                .sd
-                                .as_ref()
-                                .map(|sd| octets(&sd.0))
-                                .filter(|sd| *sd != 0x00FF_FFFF),
+                    let s_nssai = slices(&bp.tai_slice_support_list.0);
+                    let extensions = bp.ie_extensions.iter().flat_map(|e| &e.0);
+                    let slice_groups = extensions
+                        .filter_map(|e| match &e.extension_value {
+                            Extension::Id_TAINSAGSupportList(groups) => Some(&groups.0),
+                            _ => None,
                         })
+                        .flatten()
+                        .map(|group| (group.nsag_id.0, slices(&group.nsag_slice_support_list.0)))
                         .collect();
                     crate::context::BplmnEntry {
                         plmn_id: plmn_of(&bp.plmn_identity),
                         num_of_s_nssai: s_nssai.len(),
                         s_nssai,
+                        slice_groups,
                     }
                 })
                 .collect();
@@ -7722,6 +7732,7 @@ pub(crate) mod tests {
                             plmn_id: PlmnId::from_ran_octets(bp.plmn_identity),
                             num_of_s_nssai: s_nssai.len(),
                             s_nssai,
+                            slice_groups: vec![],
                         }
                     })
                     .collect();
@@ -8184,6 +8195,71 @@ pub(crate) mod tests {
 
     pub(crate) fn baseline_request() -> Vec<u8> {
         crate::gnb_pdus::ng_setup_request(&baseline_request_ies())
+    }
+
+    /// TAI NSAG Support List (TS 38.413 §9.3.1.238), an extension of the Broadcast PLMN Item.
+    /// SD 0xFFFFFF is no SD there too.
+    #[test]
+    fn the_slice_groups_of_an_area_are_read_3716() {
+        use super::ngap_gen as g;
+        use g::BroadcastPLMNItemIE_Extensions_EntryExtensionValue as Extension;
+        let slice = |sst: u8, sd: Option<[u8; 3]>| g::SliceSupportItem {
+            s_nssai: g::S_NSSAI {
+                sst: g::SST(vec![sst]),
+                sd: sd.map(|sd| g::SD(sd.to_vec())),
+                ie_extensions: None,
+            },
+            ie_extensions: None,
+        };
+        let group = |id: u8, slices| g::TAINSAGSupportItem {
+            nsag_id: g::NSAG_ID(id),
+            nsag_slice_support_list: g::ExtendedSliceSupportList(slices),
+            ie_extensions: None,
+        };
+        let groups = vec![
+            group(0, vec![slice(1, None)]),
+            group(
+                255,
+                vec![slice(1, Some([0xFF; 3])), slice(2, Some([0, 0, 0xA]))],
+            ),
+        ];
+        let mut pdu: g::NGAP_PDU =
+            nextgcore_ngap_gen::decode(&baseline_request()).expect("the request");
+        let g::NGAP_PDU::InitiatingMessage(message) = &mut pdu else {
+            panic!("an initiating message");
+        };
+        let g::InitiatingMessageValue::Id_NGSetup(request) = &mut message.value else {
+            panic!("an NG SETUP REQUEST");
+        };
+        for ie in &mut request.protocol_i_es.0 {
+            if let g::NGSetupRequestProtocolIEs_EntryValue::Id_SupportedTAList(list) = &mut ie.value
+            {
+                let entry = g::BroadcastPLMNItemIE_Extensions_Entry {
+                    id: g::ProtocolExtensionID(g::ID_TAINSAG_SUPPORT_LIST),
+                    criticality: g::Criticality(g::Criticality::IGNORE),
+                    extension_value: Extension::Id_TAINSAGSupportList(g::TAINSAGSupportList(
+                        groups.clone(),
+                    )),
+                };
+                list.0[0].broadcast_plmn_list.0[0].ie_extensions =
+                    Some(g::BroadcastPLMNItemIE_Extensions(vec![entry]));
+            }
+        }
+        let bytes = nextgcore_ngap_gen::encode(&pdu).expect("encoded");
+        let read = |bytes: &[u8]| match decode_ng_setup_request_asn1(bytes) {
+            NgSetupRequestDecode::Proceed { request, .. } => request.supported_ta_list[0]
+                .bplmn_list[0]
+                .slice_groups
+                .clone(),
+            other => panic!("{other:?}"),
+        };
+        let s = |sst, sd| crate::context::SNssai { sst, sd };
+        let wanted = [
+            (0, vec![s(1, None)]),
+            (255, vec![s(1, None), s(2, Some(0xA))]),
+        ];
+        assert_eq!(read(&bytes), wanted);
+        assert_eq!(read(&baseline_request()), []);
     }
 
     /// `request` with one more protocol IE appended: `id`, criticality octet

@@ -190,6 +190,7 @@ async fn a_gnb_that_is_not_set_up_is_no_target_2678() {
             plmn_id: plmn.clone(),
             num_of_s_nssai: 0,
             s_nssai: vec![],
+            slice_groups: vec![],
         }],
     }];
     let bytes = handover_required_pdu_to(1, 1, &plmn, 0x2678, 24);

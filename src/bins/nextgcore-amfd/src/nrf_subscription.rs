@@ -680,6 +680,9 @@ pub async fn apply_notification(nf_type: &str, action: &NotifyAction) -> NotifyO
     if nf_type == "NSACF" {
         nextgcore_sbi::nsacf_selection::has_changed(id);
     }
+    if nf_type == "NSSF" {
+        crate::nssf_subscription::nssf_has_changed();
+    }
     let ctx = global_context();
     let Some(instance) = ctx.get_nf_instance(id).await else {
         return NotifyOutcome::NotCached;
