@@ -285,6 +285,33 @@ async fn an_acknowledgement_is_of_what_was_sent_3494() {
     nf.stop().await.expect("stop");
 }
 
+/// A UE that sleeps in MICO mode is not paged for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleeping_ue_is_not_paged_for_information_3632() {
+    let _locks = locks().await;
+    let mut server = capturing_ngap_server().await;
+    let id = 3_632_205;
+    let supi = subscribed(&mut server, id);
+    let mut asking = crate::context::AmfUe::new(id, 1);
+    asking.power_saving_asked.mico = true;
+    let mico = crate::power_saving::negotiate(&asking, false, &Default::default(), 540);
+    set(&server, id, |s| {
+        s.cm_idle = true;
+        s.amf_ue.mico = mico;
+    });
+    for (minute, sleeps) in [(1, false), (2, true)] {
+        if sleeps {
+            server.falls_asleep(id);
+        }
+        let new = change(Steering, &at(protected(&supi, &steering(false)), minute));
+        assert_eq!(notify(&supi, &[new]).await, 204);
+        server.process_ue_information().await;
+        assert_eq!(page_of(id).is_some(), !sleeps);
+        end_page(id);
+    }
+    server.forget_ue(id);
+}
+
 /// An idle UE is paged once for new information. A page that is not answered loses nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_ue_is_paged_once_3494() {
