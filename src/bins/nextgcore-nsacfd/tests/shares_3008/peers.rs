@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -75,6 +75,26 @@ impl Files {
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
+    }
+
+    /// Have a file instead of the directory. One that is only missing would be made again.
+    ///
+    /// The NSACF may write its state at the same time: a new file while the directory is
+    /// removed, or the directory again before the file is there. So both steps are repeated.
+    async fn put_a_file_in_the_way(&self) {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let removed = std::fs::remove_dir_all(&self.0);
+            let Err(e) = std::fs::write(&self.0, "in the way") else {
+                return;
+            };
+            assert!(
+                Instant::now() < until,
+                "{:?} is still a directory. Removing it: {removed:?}. The file: {e}",
+                self.0
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -157,9 +177,7 @@ impl Nsacf {
 
     /// Run `test` while the state file cannot be written.
     pub async fn without_directory(&self, test: impl Future<Output = ()>) {
-        // A directory that is only missing would be made again.
-        std::fs::remove_dir_all(&self.files.0).unwrap();
-        std::fs::write(&self.files.0, "in the way").unwrap();
+        self.files.put_a_file_in_the_way().await;
         test.await;
         std::fs::remove_file(&self.files.0).unwrap();
         std::fs::create_dir_all(&self.files.0).unwrap();
