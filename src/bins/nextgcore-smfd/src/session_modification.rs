@@ -211,7 +211,8 @@ pub(crate) async fn refused_by_ran(sm_context_ref: &str) -> SbiResponse {
     cancel_gsm_timer(sm_context_ref, timer::SmfTimerId::T3591);
     log::warn!("ref={sm_context_ref}: the NG-RAN refused the modification, it is aborted");
     if let Some(before) = running.n2.as_ref().and_then(|n2| n2.before.first()) {
-        restore(sm_context_ref, before).await;
+        // On the heap: the future of an update is small (#3451).
+        Box::pin(restore(sm_context_ref, before)).await;
     }
     let pti = policy::parse_n1_sm_header(&running.command).map_or(PTI_UNASSIGNED, |h| h.pti);
     if pti == PTI_UNASSIGNED {
