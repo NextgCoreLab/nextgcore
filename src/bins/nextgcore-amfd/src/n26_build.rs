@@ -34,6 +34,7 @@
 //!    target eNB needs, which an idle-mode move has no target eNB for.
 
 use bytes::{BufMut, Bytes, BytesMut};
+use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_gtp::v2::{
     Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2Header, Gtp2Ie, Gtp2IeType,
     Gtp2IndicationIe, Gtp2Message, Gtp2MessageType, Gtp2MmContextIe, Gtp2PdnConnectionIe,
@@ -545,8 +546,8 @@ pub fn build_forward_relocation_complete_acknowledge(
 /// | long macro (21 bits) | 4 Extended Macro eNodeB ID | `SMeNB=0 \| spare(2) \| id bits 21..17` | 8.51-4 |
 /// | short macro (18 bits) | 4 Extended Macro eNodeB ID | `SMeNB=1 \| spare(2) \| 000 \| id bits 18..17` | 8.51-4 |
 ///
-/// Octets 6-8 are the GlobalNgENB-ID's PLMN (NGAP's PLMNIdentity is already the TS
-/// 24.008 TBCD layout §8.51 uses), octets 10-11 the low 16 id bits, and octets 12-13 the
+/// Octets 6-8 are the GlobalNgENB-ID's PLMN, whose digits have another order here than in the
+/// NGAP `plmn_identity` (#3738), octets 10-11 the low 16 id bits, and octets 12-13 the
 /// 2-octet EPS TAC. An id wider than its alternative is refused, not truncated: a
 /// truncated id names a different eNB.
 pub fn encode_enb_target_identification(
@@ -562,6 +563,10 @@ pub fn encode_enb_target_identification(
             ng_enb_id.bit_len()
         ));
     }
+    let plmn = PlmnDigits::from_ran_octets(*plmn_identity);
+    if !plmn.is_valid() {
+        return Err("the ng-eNB's PLMN Identity holds no PLMN".to_string());
+    }
     let v = ng_enb_id.value();
     let (target_type, octet9) = match ng_enb_id {
         NgEnbId::Macro(_) => (TARGET_TYPE_MACRO_ENODEB, ((v >> 16) & 0x0F) as u8),
@@ -573,7 +578,7 @@ pub fn encode_enb_target_identification(
     };
     let mut value = BytesMut::with_capacity(9);
     value.put_u8(target_type);
-    value.put_slice(plmn_identity);
+    value.put_slice(&plmn.to_nas_octets());
     value.put_u8(octet9);
     value.put_u16(v as u16);
     value.put_slice(&eps_tac);
@@ -590,19 +595,11 @@ pub const TARGET_TYPE_EXTENDED_MACRO_ENODEB: u8 = 4;
 /// a Long Macro eNodeB ID (21 bits).
 pub const SMENB_FLAG: u8 = 0x80;
 
-/// Encode amfd's nibble-packed PLMN as the three TBCD octets every GTPv2-C PLMN field uses.
-///
-/// TS 29.274 §8.51 and §8.47 share the TS 24.008 §10.5.1.13 layout: `MCC2|MCC1`,
-/// `MNC3|MCC3`, `MNC2|MNC1`, with `0xF` in the MNC3 nibble for a two-digit MNC. amfd already
-/// stores `mnc3 == 0x0f` for that case, so no filler logic is needed here — and the encoding
-/// is deliberately written the same way `gmm_build::encode_tai_list` writes it rather than a
-/// second nibble order being invented.
-pub fn encode_plmn_bcd(plmn: &crate::context::PlmnId) -> [u8; 3] {
-    [
-        (plmn.mcc2 << 4) | plmn.mcc1,
-        (plmn.mnc3 << 4) | plmn.mcc3,
-        (plmn.mnc2 << 4) | plmn.mnc1,
-    ]
+/// The Selected PLMN ID of a Forward Relocation Request (TS 29.274 §8.64): of the first served
+/// GUAMI, else of the UE's tracking area.
+pub fn selected_plmn(served: &[crate::context::Guami], tai: &crate::context::Tai5gs) -> [u8; 3] {
+    let plmn = served.first().map_or(&tai.plmn_id, |g| &g.plmn_id);
+    plmn.to_nas_octets()
 }
 
 #[cfg(test)]
@@ -1140,7 +1137,7 @@ mod tests {
             mnc3: 0x0F,
         };
         assert_eq!(
-            encode_plmn_bcd(&plmn),
+            plmn.to_nas_octets(),
             [0x00, 0xF1, 0x10],
             "octet 1 is MCC2|MCC1, octet 2 is MNC3|MCC3 (0xF filler for a two-digit MNC), \
              octet 3 is MNC2|MNC1. A big-endian reading would give [0x00, 0x1F, 0x01]."
@@ -1156,7 +1153,7 @@ mod tests {
             mnc3: 0,
         };
         assert_eq!(
-            encode_plmn_bcd(&three),
+            three.to_nas_octets(),
             [0x13, 0x00, 0x62],
             "a three-digit MNC puts its third digit in the high nibble of octet 2 rather than \
              the 0xF filler"

@@ -199,7 +199,7 @@ async fn a_gnb_that_is_not_set_up_is_no_target_2678() {
         panic!("decodes");
     };
     let from_eps = crate::n26_eps_to_5gs::TargetGnb {
-        plmn_bcd: plmn_id_to_ngap_bytes(&plmn),
+        plmn_bcd: plmn.to_nas_octets(),
         gnb_id: 0x2678,
         gnb_id_len: 24,
         tac: 0x2678,

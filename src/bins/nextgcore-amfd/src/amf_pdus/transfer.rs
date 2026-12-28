@@ -688,15 +688,7 @@ pub(crate) fn pdu_session_resource_setup_response(
 /// 24 bits run on from the PLMN. A context value wider than its field
 /// contributes its low bits ([`Bits::field`] writes the low `n`).
 fn guami(b: &mut Bits, g: &crate::context::Guami) {
-    let p = &g.plmn_id;
-    // PLMNIdentity (§9.3.3.5, TS 24.008 §10.5.1.13): MCC2 MCC1 | MNC3 MCC3 |
-    // MNC2 MNC1, a 2-digit MNC's third digit held as 0xF.
-    let plmn = [
-        p.mcc2 << 4 | p.mcc1,
-        p.mnc3 << 4 | p.mcc3,
-        p.mnc2 << 4 | p.mnc1,
-    ];
-    b.bit(false).bit(false).octets(&plmn);
+    b.bit(false).bit(false).octets(&g.plmn_id.to_ran_octets());
     b.field(u64::from(g.amf_id.region), 8)
         .field(u64::from(g.amf_id.set), 10)
         .field(u64::from(g.amf_id.pointer), 6);

@@ -18455,24 +18455,7 @@ impl NgapServer {
             return Ok(());
         }
 
-        let ran_node_id = match &global_ran_node_id {
-            crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
-                plmn_identity,
-                gnb_id,
-                gnb_id_len,
-            } => crate::namf_server::global_ran_node_id_json(
-                &crate::ngap_asn1::decode_plmn_id(plmn_identity),
-                *gnb_id,
-                *gnb_id_len,
-            ),
-            crate::ngap_types::GlobalRanNodeId::GlobalNgEnbId {
-                plmn_identity,
-                ng_enb_id,
-            } => crate::namf_server::ng_enb_id_json(
-                &crate::ngap_asn1::decode_plmn_id(plmn_identity),
-                ng_enb_id,
-            ),
-        };
+        let ran_node_id = global_ran_node_json(&global_ran_node_id);
 
         // A PWS indication carries no Message Identifier / Serial Number: its IE
         // tables (`38413-j30.txt:15995`, `:16064`) are the cell list and the Global
@@ -22495,12 +22478,7 @@ impl NgapServer {
                 .collect(),
             source_to_target_container: required.source_to_target_container.clone(),
             restrictions: Some(restrictions),
-            guami: crate::ngap_types::Guami {
-                plmn_identity: plmn_id_to_ngap_bytes(&guami_plmn),
-                amf_region_id: amf_region,
-                amf_set_id: amf_set,
-                amf_pointer,
-            },
+            guami: ngap_guami(&guami_plmn, amf_region, amf_set, amf_pointer),
         };
 
         // #417: the GENERATED codec.
@@ -23405,28 +23383,21 @@ impl NwdafFirstAttempt {
 fn session_is_ran_node(session: &GnbSession, id: &crate::ngap_types::GlobalRanNodeId) -> bool {
     use crate::ngap_types::GlobalRanNodeId;
     let gnb = &session.gnb;
-    if !gnb.state.ng_setup_success {
+    let (GlobalRanNodeId::GlobalGnbId { plmn_identity, .. }
+    | GlobalRanNodeId::GlobalNgEnbId { plmn_identity, .. }) = id;
+    if !gnb.state.ng_setup_success || gnb.plmn_id != PlmnId::from_ran_octets(*plmn_identity) {
         return false;
     }
     match id {
         GlobalRanNodeId::GlobalGnbId {
-            plmn_identity,
-            gnb_id,
-            gnb_id_len,
+            gnb_id, gnb_id_len, ..
         } => {
             gnb.ng_enb_id.is_none()
                 && gnb.gnb_id_presence
                 && gnb.gnb_id == *gnb_id
                 && gnb.gnb_id_len == *gnb_id_len
-                && gnb.plmn_id == crate::ngap_asn1::decode_plmn_id(plmn_identity)
         }
-        GlobalRanNodeId::GlobalNgEnbId {
-            plmn_identity,
-            ng_enb_id,
-        } => {
-            gnb.ng_enb_id == Some(*ng_enb_id)
-                && gnb.plmn_id == crate::ngap_asn1::decode_plmn_id(plmn_identity)
-        }
+        GlobalRanNodeId::GlobalNgEnbId { ng_enb_id, .. } => gnb.ng_enb_id == Some(*ng_enb_id),
     }
 }
 
@@ -23440,7 +23411,7 @@ pub(crate) fn eps_handover_target_association(
     sessions: &HashMap<u64, GnbSession>,
     target: &crate::n26_eps_to_5gs::TargetGnb,
 ) -> Option<u64> {
-    let plmn = crate::ngap_asn1::decode_plmn_id(&target.plmn_bcd);
+    let plmn = target.plmn();
     sessions
         .iter()
         .find(|(_, s)| {
@@ -23491,7 +23462,7 @@ pub(crate) fn seed_eps_to_5gs_ue(ue: &mut AmfUe, prep: &crate::n26_path::EpsToFi
     ue.nhcc = crate::n26_eps_to_5gs::STORED_NCC_AFTER_HANDOVER_REQUEST;
     ue.nh = m.stored_nh;
     ue.nr_tai = crate::context::Tai5gs {
-        plmn_id: crate::ngap_asn1::decode_plmn_id(&prep.target.plmn_bcd),
+        plmn_id: prep.target.plmn(),
         tac: prep.target.tac,
     };
     // Step 7: "The AMF stores also the allocated EBI(s) associated to the PDU Session ID."
@@ -28847,14 +28818,7 @@ fn parse_suci_identity(content: &[u8]) -> Option<(String, PlmnId)> {
         // Only IMSI-format SUCI supported here (network-specific NAI deferred)
         return None;
     }
-    let plmn = PlmnId {
-        mcc1: content[1] & 0x0f,
-        mcc2: (content[1] >> 4) & 0x0f,
-        mcc3: content[2] & 0x0f,
-        mnc3: (content[2] >> 4) & 0x0f,
-        mnc1: content[3] & 0x0f,
-        mnc2: (content[3] >> 4) & 0x0f,
-    };
+    let plmn = PlmnId::from_nas_octets([content[1], content[2], content[3]]);
     let (mcc, mnc) = plmn_mcc_mnc_strings(&plmn);
     let routing = decode_bcd_digits(&content[4..6]);
     let scheme = content[6] & 0x0f;
@@ -29149,28 +29113,6 @@ fn ue_caps_to_ngap_for_ue(amf_ue: &AmfUe) -> crate::ngap_types::UeSecurityCapabi
     ue_caps_to_ngap(&amf_ue.ue_security_capability)
 }
 
-/// Encode a PlmnId into the 3-byte NGAP PLMN Identity (TS 23.003 / TS 38.413).
-fn plmn_id_to_ngap_bytes(plmn: &PlmnId) -> [u8; 3] {
-    [
-        (plmn.mcc2 << 4) | plmn.mcc1,
-        (plmn.mnc3 << 4) | plmn.mcc3,
-        (plmn.mnc2 << 4) | plmn.mnc1,
-    ]
-}
-
-/// Decode a 3-byte NGAP PLMN Identity into a PlmnId (inverse of
-/// `plmn_id_to_ngap_bytes`).
-fn plmn_id_from_ngap_bytes(bytes: &[u8; 3]) -> PlmnId {
-    PlmnId {
-        mcc1: bytes[0] & 0x0F,
-        mcc2: bytes[0] >> 4,
-        mcc3: bytes[1] & 0x0F,
-        mnc1: bytes[2] & 0x0F,
-        mnc2: bytes[2] >> 4,
-        mnc3: bytes[1] >> 4,
-    }
-}
-
 /// Store a UE's location from an NGAP `UserLocationInformation`, refreshing BOTH
 /// the tracking area and the cell identity (#406).
 ///
@@ -29316,11 +29258,11 @@ fn apply_user_location(amf_ue: &mut AmfUe, location: &crate::ngap_types::UserLoc
         ),
     };
     amf_ue.nr_cgi = crate::context::NgranCgi {
-        plmn_id: plmn_id_from_ngap_bytes(cell_plmn),
+        plmn_id: PlmnId::from_ran_octets(*cell_plmn),
         cell_id,
         eutra,
     };
-    amf_ue.nr_tai.plmn_id = plmn_id_from_ngap_bytes(tai_plmn);
+    amf_ue.nr_tai.plmn_id = PlmnId::from_ran_octets(*tai_plmn);
     amf_ue.nr_tai.tac =
         ((tai_tac[0] as u32) << 16) | ((tai_tac[1] as u32) << 8) | tai_tac[2] as u32;
     amf_ue.snpn_nid = nid;
@@ -29679,23 +29621,40 @@ fn handover_smf_wait_from_env(var: &str) -> Duration {
     }
 }
 
+fn ngap_guami(plmn: &PlmnId, region: u8, set: u16, pointer: u8) -> crate::ngap_types::Guami {
+    crate::ngap_types::Guami {
+        plmn_identity: plmn.to_ran_octets(),
+        amf_region_id: region,
+        amf_set_id: set,
+        amf_pointer: pointer,
+    }
+}
+
+/// The `GlobalRanNodeId` (TS 29.571) of a gNB or ng-eNB.
+fn global_ran_node_json(node: &crate::ngap_types::GlobalRanNodeId) -> serde_json::Value {
+    use crate::namf_server::{global_ran_node_id_json, ng_enb_id_json};
+    use crate::ngap_types::GlobalRanNodeId::{GlobalGnbId, GlobalNgEnbId};
+    let (GlobalGnbId { plmn_identity, .. } | GlobalNgEnbId { plmn_identity, .. }) = node;
+    let plmn = PlmnId::from_ran_octets(*plmn_identity);
+    match node {
+        GlobalGnbId {
+            gnb_id, gnb_id_len, ..
+        } => global_ran_node_id_json(&plmn, *gnb_id, *gnb_id_len),
+        GlobalNgEnbId { ng_enb_id, .. } => ng_enb_id_json(&plmn, ng_enb_id),
+    }
+}
+
 /// The `NgRanTargetId` (TS 29.571) of an intra-5GS HandoverRequired's target, for the
 /// PREPARING step (#964); `None` for a target that is not a gNB.
 fn handover_target_id_json(target: &crate::ngap_types::TargetId) -> Option<serde_json::Value> {
     let crate::ngap_types::TargetId::TargetRanNodeId {
-        global_ran_node_id:
-            crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
-                plmn_identity,
-                gnb_id,
-                gnb_id_len,
-            },
+        global_ran_node_id: node @ crate::ngap_types::GlobalRanNodeId::GlobalGnbId { .. },
         selected_tai,
     } = target
     else {
         return None;
     };
-    let plmn = crate::ngap_asn1::decode_plmn_id(plmn_identity);
-    let tai_plmn = crate::ngap_asn1::decode_plmn_id(&selected_tai.tai_plmn);
+    let tai_plmn = PlmnId::from_ran_octets(selected_tai.tai_plmn);
     let tac = u32::from_be_bytes([
         0,
         selected_tai.tai_tac[0],
@@ -29703,7 +29662,7 @@ fn handover_target_id_json(target: &crate::ngap_types::TargetId) -> Option<serde
         selected_tai.tai_tac[2],
     ]);
     Some(serde_json::json!({
-        "ranNodeId": crate::namf_server::global_ran_node_id_json(&plmn, *gnb_id, *gnb_id_len),
+        "ranNodeId": global_ran_node_json(node),
         "tai": {
             "plmnId": { "mcc": tai_plmn.mcc(), "mnc": tai_plmn.mnc() },
             "tac": crate::namf_server::tac_hex(tac),
@@ -30003,6 +29962,8 @@ mod tests {
     mod peer_handover_tests;
     /// #2373: a plain 5GMM message on an existing NAS signalling connection.
     mod plain_5gmm_gate_tests;
+    // #3738: the digit order of a PLMN with a 3-digit MNC.
+    mod plmn_octets_tests;
     mod policy_end_tests;
     mod poll_wake_tests;
     mod positioning_reach_tests;
@@ -31823,8 +31784,8 @@ mod tests {
     #[test]
     fn test_plmn_id_ngap_bytes_roundtrip() {
         let plmn = PlmnId::new("999", "70");
-        let bytes = plmn_id_to_ngap_bytes(&plmn);
-        let back = plmn_id_from_ngap_bytes(&bytes);
+        let bytes = plmn.to_ran_octets();
+        let back = PlmnId::from_ran_octets(bytes);
         assert_eq!(back.mcc1, plmn.mcc1);
         assert_eq!(back.mcc2, plmn.mcc2);
         assert_eq!(back.mcc3, plmn.mcc3);
@@ -32010,9 +31971,9 @@ mod tests {
     /// location build their own, with values chosen to contrast.
     fn test_user_location(tac: u32, cell_id: u64) -> crate::ngap_types::UserLocationInformation {
         crate::ngap_types::UserLocationInformation::Nr {
-            nr_cgi_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+            nr_cgi_plmn: PlmnId::new("001", "01").to_ran_octets(),
             nr_cell_identity: cell_id,
-            tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+            tai_plmn: PlmnId::new("001", "01").to_ran_octets(),
             tai_tac: [(tac >> 16) as u8, (tac >> 8) as u8, tac as u8],
             nid: None,
         }
@@ -35332,7 +35293,7 @@ mod tests {
         gnb_id_len: u8,
     ) -> crate::ngap_types::GlobalRanNodeId {
         crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
-            plmn_identity: crate::n26_build::encode_plmn_bcd(&PlmnId::new(mcc, mnc)),
+            plmn_identity: PlmnId::new(mcc, mnc).to_ran_octets(),
             gnb_id,
             gnb_id_len,
         }
@@ -35361,7 +35322,7 @@ mod tests {
             sessions.get_mut(&3_974).expect("ng-eNB").gnb.ng_enb_id = Some(NgEnbId::Macro(0xABC));
         }
         let ng_enb = |ng_enb_id| GlobalRanNodeId::GlobalNgEnbId {
-            plmn_identity: crate::n26_build::encode_plmn_bcd(&PlmnId::new("001", "01")),
+            plmn_identity: PlmnId::new("001", "01").to_ran_octets(),
             ng_enb_id,
         };
         let pdu = pws_warning_pdu(0x2831, 0x1831);
@@ -39219,7 +39180,7 @@ mod tests {
         crate::ngap_types::SupportedTaItem {
             tac: [(tac >> 16) as u8, (tac >> 8) as u8, tac as u8],
             broadcast_plmn_list: vec![crate::ngap_types::BroadcastPlmnItem {
-                plmn_identity: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+                plmn_identity: PlmnId::new("001", "01").to_ran_octets(),
                 tai_slice_support_list: vec![crate::ngap_types::SNssai { sst, sd: None }],
             }],
         }
@@ -39522,7 +39483,7 @@ mod tests {
                 .insert((ue, psi), ("127.0.0.1".to_string(), smf_port).into());
         }
 
-        let plmn = plmn_id_to_ngap_bytes(&PlmnId::new("001", "01"));
+        let plmn = PlmnId::new("001", "01").to_ran_octets();
         let required = crate::gnb_pdus::handover_required(&crate::ngap_types::HandoverRequired {
             amf_ue_ngap_id: ue,
             ran_ue_ngap_id: 9,
@@ -39669,12 +39630,12 @@ mod tests {
             ),
             target_id: crate::ngap_types::TargetId::TargetRanNodeId {
                 global_ran_node_id: crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
-                    plmn_identity: plmn_id_to_ngap_bytes(plmn),
+                    plmn_identity: plmn.to_ran_octets(),
                     gnb_id: target_gnb_id,
                     gnb_id_len: target_gnb_id_len,
                 },
                 selected_tai: crate::ngap_types::TaiListItem {
-                    tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+                    tai_plmn: PlmnId::new("001", "01").to_ran_octets(),
                     tai_tac: [0x00, 0x00, 0x01],
                 },
             },
@@ -39734,7 +39695,7 @@ mod tests {
                 target_id: crate::ngap_types::TargetId::TargetRanNodeId {
                     global_ran_node_id,
                     selected_tai: crate::ngap_types::TaiListItem {
-                        tai_plmn: plmn_id_to_ngap_bytes(&plmn),
+                        tai_plmn: plmn.to_ran_octets(),
                         tai_tac: [0x00, 0x00, 0x01],
                     },
                 },
@@ -39751,7 +39712,7 @@ mod tests {
             }
         };
         let ng_enb = |id| GlobalRanNodeId::GlobalNgEnbId {
-            plmn_identity: plmn_id_to_ngap_bytes(&plmn),
+            plmn_identity: plmn.to_ran_octets(),
             ng_enb_id: id,
         };
         for (target, want) in [
@@ -39760,7 +39721,7 @@ mod tests {
             (ng_enb(NgEnbId::LongMacro(value)), Some(87_604)),
             (
                 GlobalRanNodeId::GlobalNgEnbId {
-                    plmn_identity: plmn_id_to_ngap_bytes(&other_plmn),
+                    plmn_identity: other_plmn.to_ran_octets(),
                     ng_enb_id: NgEnbId::ShortMacro(value),
                 },
                 Some(87_605),
@@ -39768,7 +39729,7 @@ mod tests {
             (ng_enb(NgEnbId::ShortMacro(value + 1)), None),
             (
                 GlobalRanNodeId::GlobalGnbId {
-                    plmn_identity: plmn_id_to_ngap_bytes(&plmn),
+                    plmn_identity: plmn.to_ran_octets(),
                     gnb_id: value,
                     gnb_id_len: 22,
                 },
@@ -39784,7 +39745,7 @@ mod tests {
         }
         // A gNB target of value 0 does not match the ng-eNBs, whose `gnb_id` is unset.
         let zero = target_of(GlobalRanNodeId::GlobalGnbId {
-            plmn_identity: plmn_id_to_ngap_bytes(&plmn),
+            plmn_identity: plmn.to_ran_octets(),
             gnb_id: 0,
             gnb_id_len: 22,
         });
@@ -42052,7 +42013,7 @@ mod tests {
         let mut server = capturing_ngap_server().await;
         let source = 97_441u64;
         seed_gnb_session(&server, source).await;
-        let plmn = plmn_id_to_ngap_bytes(&PlmnId::new("001", "01"));
+        let plmn = PlmnId::new("001", "01").to_ran_octets();
         let base = crate::gnb_pdus::handover_required(&crate::ngap_types::HandoverRequired {
             amf_ue_ngap_id: 7_744_001,
             ran_ue_ngap_id: 44,
@@ -42398,9 +42359,9 @@ mod tests {
             amf_ue_ngap_id: ue_notify,
             ran_ue_ngap_id: 9,
             user_location_info: crate::ngap_types::UserLocationInformation::Nr {
-                nr_cgi_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+                nr_cgi_plmn: PlmnId::new("001", "01").to_ran_octets(),
                 nr_cell_identity: 1,
-                tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+                tai_plmn: PlmnId::new("001", "01").to_ran_octets(),
                 tai_tac: [0x00, 0x00, 0x01],
                 nid: None,
             },
@@ -43525,9 +43486,9 @@ mod tests {
             amf_ue_ngap_id,
             ran_ue_ngap_id,
             user_location_info: crate::ngap_types::UserLocationInformation::Nr {
-                nr_cgi_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+                nr_cgi_plmn: PlmnId::new("001", "01").to_ran_octets(),
                 nr_cell_identity: 0x0000_0042,
-                tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+                tai_plmn: PlmnId::new("001", "01").to_ran_octets(),
                 tai_tac: [0x00, 0x00, 0x01],
                 nid: None,
             },
@@ -44560,9 +44521,9 @@ mod tests {
             ran_ue_ngap_id,
             source_amf_ue_ngap_id: amf_ue_ngap_id,
             user_location_info: crate::ngap_types::UserLocationInformation::Nr {
-                nr_cgi_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+                nr_cgi_plmn: PlmnId::new("001", "01").to_ran_octets(),
                 nr_cell_identity: 7,
-                tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+                tai_plmn: PlmnId::new("001", "01").to_ran_octets(),
                 tai_tac: [0, 0, 1],
                 nid: None,
             },
@@ -48940,9 +48901,9 @@ mod tests {
             ran_ue_ngap_id: 67,
             source_amf_ue_ngap_id: amf_ue_ngap_id,
             user_location_info: crate::ngap_types::UserLocationInformation::Nr {
-                nr_cgi_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+                nr_cgi_plmn: PlmnId::new("001", "01").to_ran_octets(),
                 nr_cell_identity: 7,
-                tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
+                tai_plmn: PlmnId::new("001", "01").to_ran_octets(),
                 tai_tac: [0, 0, 1],
                 nid: None,
             },
@@ -56047,7 +56008,7 @@ mod eps_to_5gs_tests {
             0,
             &[3, 0x40, 0x41, 0x42],
         ));
-        let plmn = crate::n26_build::encode_plmn_bcd(&PlmnId::new("999", "70"));
+        let plmn = PlmnId::new("999", "70").to_nas_octets();
         let mut target = vec![5, plmn[0], plmn[1], plmn[2], 22];
         target.extend_from_slice(&GNB_ID.to_be_bytes());
         target.extend_from_slice(&[0x00, 0x00, 0x01]);
@@ -56501,9 +56462,9 @@ mod eps_to_5gs_tests {
             amf_ue_ngap_id,
             ran_ue_ngap_id: 77,
             user_location_info: crate::ngap_types::UserLocationInformation::Nr {
-                nr_cgi_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("999", "70")),
+                nr_cgi_plmn: PlmnId::new("999", "70").to_ran_octets(),
                 nr_cell_identity: 0x1A2001,
-                tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("999", "70")),
+                tai_plmn: PlmnId::new("999", "70").to_ran_octets(),
                 tai_tac: [0, 0, 1],
                 nid: None,
             },
@@ -56909,9 +56870,9 @@ mod eps_to_5gs_tests {
             amf_ue_ngap_id: ue,
             ran_ue_ngap_id: 78,
             user_location_info: crate::ngap_types::UserLocationInformation::Nr {
-                nr_cgi_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("999", "70")),
+                nr_cgi_plmn: PlmnId::new("999", "70").to_ran_octets(),
                 nr_cell_identity: 0x1A2001,
-                tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("999", "70")),
+                tai_plmn: PlmnId::new("999", "70").to_ran_octets(),
                 tai_tac: [0, 0, 1],
                 nid: None,
             },

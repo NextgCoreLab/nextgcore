@@ -102,7 +102,7 @@ impl NgapServer {
     ) -> MobilityRestrictionList {
         let serving_plmn = match &required.target_id {
             crate::ngap_types::TargetId::TargetRanNodeId { selected_tai, .. } => {
-                plmn_id_from_ngap_bytes(&selected_tai.tai_plmn)
+                PlmnId::from_ran_octets(selected_tai.tai_plmn)
             }
             crate::ngap_types::TargetId::TargetGlobalNgEnbId { .. } => ue.nr_tai.plmn_id.clone(),
         };

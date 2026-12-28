@@ -125,7 +125,7 @@ async fn the_context_goes_to_the_mme_for_the_ues_own_request() {
         },
     );
     let mut guti_ie = bytes::BytesMut::new();
-    guti.plmn_id.encode(&mut guti_ie);
+    guti.plmn_id.put_nas_octets(&mut guti_ie);
     guti_ie.extend_from_slice(&guti.mme_gid.to_be_bytes());
     guti_ie.extend_from_slice(&[guti.mme_code]);
     guti_ie.extend_from_slice(&guti.m_tmsi.to_be_bytes());

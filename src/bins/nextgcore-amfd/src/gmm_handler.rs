@@ -722,14 +722,7 @@ pub fn parse_suci(buffer: &[u8]) -> Option<(String, PlmnId)> {
     }
 
     // Extract PLMN ID (bytes 1-3)
-    let plmn_id = PlmnId {
-        mcc1: buffer[1] & 0x0f,
-        mcc2: (buffer[1] >> 4) & 0x0f,
-        mcc3: buffer[2] & 0x0f,
-        mnc3: (buffer[2] >> 4) & 0x0f,
-        mnc1: buffer[3] & 0x0f,
-        mnc2: (buffer[3] >> 4) & 0x0f,
-    };
+    let plmn_id = PlmnId::from_nas_octets([buffer[1], buffer[2], buffer[3]]);
 
     // Build SUCI string (simplified)
     let suci = format!(
@@ -755,14 +748,7 @@ pub fn parse_guti(buffer: &[u8]) -> Option<Guti5gs> {
         return None;
     }
 
-    let plmn_id = PlmnId {
-        mcc1: buffer[1] & 0x0f,
-        mcc2: (buffer[1] >> 4) & 0x0f,
-        mcc3: buffer[2] & 0x0f,
-        mnc3: (buffer[2] >> 4) & 0x0f,
-        mnc1: buffer[3] & 0x0f,
-        mnc2: (buffer[3] >> 4) & 0x0f,
-    };
+    let plmn_id = PlmnId::from_nas_octets([buffer[1], buffer[2], buffer[3]]);
 
     let amf_region_id = buffer[4];
     let amf_set_id = ((buffer[5] as u16) << 2) | ((buffer[6] >> 6) as u16);

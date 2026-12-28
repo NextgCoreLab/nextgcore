@@ -30,7 +30,7 @@ pub(in crate::ngap_path) struct List {
 }
 
 pub(super) const PLMN_001_01: [u8; 3] = [0x00, 0xF1, 0x10];
-const PLMN_310_410: [u8; 3] = [0x13, 0x00, 0x14];
+const PLMN_310_410: [u8; 3] = [0x13, 0x40, 0x01];
 
 /// The list with the serving PLMN alone.
 pub(in crate::ngap_path) fn only(serving: [u8; 3]) -> List {
@@ -306,10 +306,7 @@ fn read_back(ue: &AmfUe, serving: &PlmnId) -> List {
     );
     let (_, read) = told(&pdu.expect("it encodes")).expect("it decodes");
     let read = read.expect("the list");
-    assert_eq!(
-        list.is_needed(),
-        read != only(plmn_id_to_ngap_bytes(serving))
-    );
+    assert_eq!(list.is_needed(), read != only(serving.to_ran_octets()));
     read
 }
 

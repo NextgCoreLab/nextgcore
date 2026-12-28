@@ -16,6 +16,7 @@
 
 use crate::n4mb_rules::Tunnel;
 use crate::service_info::MbsQosFlow;
+use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_ngap_gen::generated as g;
 use std::net::IpAddr;
 
@@ -324,7 +325,10 @@ pub(crate) fn update_request_transfer(
 
 /// The `MBS-ServiceArea` for a TS 29.571 `MbsServiceArea` that
 /// [`crate::service_info::check_service_area`] has accepted.
-fn service_area(what: &str, area: &serde_json::Value) -> Result<g::MBS_ServiceArea, TransferError> {
+pub(crate) fn service_area(
+    what: &str,
+    area: &serde_json::Value,
+) -> Result<g::MBS_ServiceArea, TransferError> {
     let all = |list: &serde_json::Value| list.as_array().cloned().unwrap_or_default();
     let bad = || {
         TransferError(format!(
@@ -332,9 +336,9 @@ fn service_area(what: &str, area: &serde_json::Value) -> Result<g::MBS_ServiceAr
         ))
     };
     let plmn = |of: &serde_json::Value| {
-        let digits = |name: &str| of["plmnId"][name].as_str().map(str::to_string);
-        let plmn = crate::plmn_bcd(&digits("mcc")?, &digits("mnc")?);
-        Some(g::PLMNIdentity(plmn.to_vec()))
+        let digits = |name: &str| of["plmnId"][name].as_str();
+        let plmn = PlmnDigits::new(digits("mcc")?, digits("mnc")?)?;
+        Some(g::PLMNIdentity(plmn.to_ran_octets().to_vec()))
     };
     let number = |of: &serde_json::Value| u64::from_str_radix(of.as_str()?, 16).ok();
     let tai = |of: &serde_json::Value| {

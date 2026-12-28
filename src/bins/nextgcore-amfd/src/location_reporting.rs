@@ -3,7 +3,7 @@
 //!
 //! The NGAP task sends the requests (`ngap_path/location_reporting.rs`).
 
-use crate::context::{AmfUe, EventArea, EventSubscription, PlmnId};
+use crate::context::{AmfUe, EventArea, EventSubscription};
 use crate::event_targets::EventUe;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -29,14 +29,6 @@ pub(crate) struct AreaCell {
     pub(crate) cell: u64,
 }
 
-fn plmn_octets(p: &PlmnId) -> [u8; 3] {
-    [
-        p.mcc2 << 4 | p.mcc1 & 0x0F,
-        p.mnc3 << 4 | p.mcc3 & 0x0F,
-        p.mnc2 << 4 | p.mnc1 & 0x0F,
-    ]
-}
-
 impl Area {
     /// The area of a subscription as the AMF itself evaluates it: by its tracking areas,
     /// else by its cells. `None` when the AMF does not know what it consists of.
@@ -49,7 +41,7 @@ impl Area {
                 .cells
                 .iter()
                 .map(|c| AreaCell {
-                    plmn: plmn_octets(&c.plmn_id),
+                    plmn: c.plmn_id.to_ran_octets(),
                     eutra: c.eutra,
                     cell: c.cell_id & 0xF_FFFF_FFFF,
                 })
@@ -59,7 +51,7 @@ impl Area {
             let tais: BTreeSet<_> = area
                 .tracking_area_list
                 .iter()
-                .map(|t| (plmn_octets(&t.plmn_id), t.tac & 0xFF_FFFF))
+                .map(|t| (t.plmn_id.to_ran_octets(), t.tac & 0xFF_FFFF))
                 .collect();
             Self::Tais(tais.into_iter().collect())
         })

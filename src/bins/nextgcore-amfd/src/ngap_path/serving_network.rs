@@ -3,6 +3,7 @@
 //! disaster condition (TS 23.501 §5.40).
 
 use super::*;
+use nextgcore_core::plmn::PlmnDigits;
 
 /// Take over what an INITIAL UE MESSAGE says besides its NAS message: where the UE is now,
 /// with the network it selected (TS 38.413 §8.6.1.2), and that it is a RedCap UE. Only the
@@ -33,10 +34,9 @@ pub(super) fn nid_of_nas_ie(value: &[u8]) -> Option<String> {
 
 /// The PLMN of a PLMN identity IE's value (TS 24.501 §9.11.3.85), unless a digit is none.
 pub(super) fn plmn_of_nas_ie(value: &[u8]) -> Option<PlmnId> {
-    let plmn = crate::ngap_asn1::decode_plmn_id(value.get(..3)?);
-    let digits = [plmn.mcc1, plmn.mcc2, plmn.mcc3, plmn.mnc1, plmn.mnc2];
-    let valid = digits.iter().all(|d| *d <= 9) && (plmn.mnc3 <= 9 || plmn.mnc3 == 0x0F);
-    valid.then_some(plmn)
+    let octets = <[u8; 3]>::try_from(value.get(..3)?).ok()?;
+    let plmn = PlmnDigits::from_nas_octets(octets);
+    plmn.is_valid().then(|| plmn.into())
 }
 
 /// The SNPNs this AMF serves: the NIDs in `AMF_SNPN_ALLOWED_NIDS`, separated by commas.

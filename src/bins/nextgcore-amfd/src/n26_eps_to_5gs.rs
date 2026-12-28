@@ -377,6 +377,12 @@ pub struct TargetGnb {
     pub tac: u32,
 }
 
+impl TargetGnb {
+    pub fn plmn(&self) -> crate::context::PlmnId {
+        crate::context::PlmnId::from_nas_octets(self.plmn_bcd)
+    }
+}
+
 /// One PDN connection from the request's `MME/SGSN/AMF UE EPS PDN Connections` (Table
 /// 7.3.1-2).
 #[derive(Debug, Clone)]

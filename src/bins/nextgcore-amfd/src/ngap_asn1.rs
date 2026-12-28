@@ -82,7 +82,7 @@ pub fn build_ng_setup_response_with_diagnostics_asn1(
         .iter()
         .take(ctx.num_of_plmn_support)
         .map(|plmn_support| PLMNSupportItem {
-            plmn_identity: ngap_gen::PLMNIdentity(encode_plmn_id(&plmn_support.plmn_id).to_vec()),
+            plmn_identity: plmn_identity(&plmn_support.plmn_id),
             slice_support_list: SliceSupportList(
                 plmn_support
                     .s_nssai
@@ -441,41 +441,15 @@ fn misc_cause(v: u8) -> CauseMisc {
     CauseMisc::try_from(v as i64).unwrap_or(CauseMisc::Unspecified)
 }
 
-/// Encode PLMN ID to 3-byte format per 3GPP TS 24.501
-pub(crate) fn encode_plmn_id(plmn_id: &crate::context::PlmnId) -> [u8; 3] {
-    let mut bytes = [0u8; 3];
-
-    // Byte 0: MCC digit 2 (high nibble) | MCC digit 1 (low nibble)
-    bytes[0] = (plmn_id.mcc2 << 4) | plmn_id.mcc1;
-
-    // Byte 1: MNC digit 3 (high nibble) | MCC digit 3 (low nibble)
-    // For 2-digit MNC, MNC digit 3 is 0xF
-    bytes[1] = (plmn_id.mnc3 << 4) | plmn_id.mcc3;
-
-    // Byte 2: MNC digit 2 (high nibble) | MNC digit 1 (low nibble)
-    bytes[2] = (plmn_id.mnc2 << 4) | plmn_id.mnc1;
-
-    bytes
+/// The PLMN Identity (TS 38.413 §9.3.3.5) of `plmn`.
+pub(crate) fn plmn_identity(plmn: &crate::context::PlmnId) -> ngap_gen::PLMNIdentity {
+    ngap_gen::PLMNIdentity(plmn.to_ran_octets().to_vec())
 }
 
-/// Decode PLMN ID from 3 bytes
-///
-/// `pub(crate)` for #399: the PWS indication path needs the PLMN out of a PDU's
-/// own Global RAN Node ID IE (TS 38.413 §9.3.1.5) to render a TS 29.571
-/// `GlobalRanNodeId` for the notification.
-pub(crate) fn decode_plmn_id(bytes: &[u8]) -> crate::context::PlmnId {
-    if bytes.len() < 3 {
-        return crate::context::PlmnId::default();
-    }
-
-    crate::context::PlmnId {
-        mcc1: bytes[0] & 0x0F,
-        mcc2: (bytes[0] >> 4) & 0x0F,
-        mcc3: bytes[1] & 0x0F,
-        mnc1: bytes[2] & 0x0F,
-        mnc2: (bytes[2] >> 4) & 0x0F,
-        mnc3: (bytes[1] >> 4) & 0x0F,
-    }
+/// The PLMN of a PLMN Identity.
+fn plmn_of(identity: &ngap_gen::PLMNIdentity) -> crate::context::PlmnId {
+    let octets = <[u8; 3]>::try_from(identity.0.as_slice()).unwrap_or([0xFF; 3]);
+    crate::context::PlmnId::from_ran_octets(octets)
 }
 
 /// How a received NG Setup Request is to be answered.
@@ -582,7 +556,7 @@ pub fn decode_ng_setup_request_asn1(data: &[u8]) -> NgSetupRequestDecode {
     };
     match global_ran_node_id {
         GlobalRANNodeID::GlobalGNB_ID(gnb) => {
-            request.plmn_id = decode_plmn_id(&gnb.plmn_identity.0);
+            request.plmn_id = plmn_of(&gnb.plmn_identity);
             // GNB-ID's choice-Extensions alternative is uninhabited: its
             // object set is empty, so since nextgsim #218 its value type has no
             // variants and a choice extension on the wire fails the decode
@@ -598,7 +572,7 @@ pub fn decode_ng_setup_request_asn1(data: &[u8]) -> NgSetupRequestDecode {
                 .fold(0u32, |id, bit| (id << 1) | u32::from(*bit));
         }
         GlobalRANNodeID::GlobalNgENB_ID(ng_enb) => {
-            request.plmn_id = decode_plmn_id(&ng_enb.plmn_identity.0);
+            request.plmn_id = plmn_of(&ng_enb.plmn_identity);
             // #876: kept with its length, so a handover naming this ng-eNB as its
             // target finds it (TS 38.413 §9.3.1.8).
             request.ng_enb_id = ng_enb_id_variant(&ng_enb.ng_enb_id);
@@ -1032,7 +1006,7 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
         ngap_gen::ID_GUAMI,
         &reject,
         Ie::Id_GUAMI(ngap_gen::GUAMI {
-            plmn_identity: ngap_gen::PLMNIdentity(encode_plmn_id(&served.plmn_id).to_vec()),
+            plmn_identity: plmn_identity(&served.plmn_id),
             amf_region_id: ngap_gen::AMFRegionID(low_bits(u64::from(served.amf_id.region), 8)),
             amf_set_id: ngap_gen::AMFSetID(low_bits(u64::from(served.amf_id.set), 10)),
             amf_pointer: ngap_gen::AMFPointer(low_bits(u64::from(served.amf_id.pointer), 6)),
@@ -1430,7 +1404,7 @@ pub fn build_eps_to_5gs_handover_request_asn1(
             ngap_gen::ID_GUAMI,
             &reject,
             Ie::Id_GUAMI(ngap_gen::GUAMI {
-                plmn_identity: ngap_gen::PLMNIdentity(encode_plmn_id(&served.plmn_id).to_vec()),
+                plmn_identity: plmn_identity(&served.plmn_id),
                 amf_region_id: ngap_gen::AMFRegionID(low_bits(u64::from(served.amf_id.region), 8)),
                 amf_set_id: ngap_gen::AMFSetID(low_bits(u64::from(served.amf_id.set), 10)),
                 amf_pointer: ngap_gen::AMFPointer(low_bits(u64::from(served.amf_id.pointer), 6)),
@@ -3013,7 +2987,7 @@ pub fn paging_assistance_with_cells_aper(
         .take(16)
         .map(|(plmn, nci)| ngap_gen::RecommendedCellItem {
             ngran_cgi: ngap_gen::NGRAN_CGI::NR_CGI(ngap_gen::NR_CGI {
-                plmn_identity: ngap_gen::PLMNIdentity(encode_plmn_id(plmn).to_vec()),
+                plmn_identity: plmn_identity(plmn),
                 nr_cell_identity: ngap_gen::NRCellIdentity(low_bits(*nci, 36)),
                 ie_extensions: None,
             }),
@@ -3083,7 +3057,7 @@ pub fn build_paging_with_assistance_asn1(
             tmsi,
         },
         tai_list: vec![TaiListItem {
-            tai_plmn: encode_plmn_id(plmn_id),
+            tai_plmn: plmn_id.to_ran_octets(),
             tai_tac: [(tac >> 16) as u8, (tac >> 8) as u8, tac as u8],
         }],
         paging_drx: None,
@@ -4095,7 +4069,7 @@ pub(crate) fn recommended_paging_targets(
                 domain_global_ran_node_id(id).map(RecommendedPagingTarget::RanNode)
             }
             ngap_gen::AMFPagingTarget::TAI(tai) => Some(RecommendedPagingTarget::Tai(
-                decode_plmn_id(&tai.plmn_identity.0),
+                plmn_of(&tai.plmn_identity),
                 tai.tac
                     .0
                     .iter()
@@ -4493,7 +4467,7 @@ pub fn build_amf_status_indication(
 /// An AMF-context GUAMI as the generated one.
 fn generated_guami(guami: &crate::context::Guami) -> ngap_gen::GUAMI {
     ngap_gen::GUAMI {
-        plmn_identity: ngap_gen::PLMNIdentity(encode_plmn_id(&guami.plmn_id).to_vec()),
+        plmn_identity: plmn_identity(&guami.plmn_id),
         amf_region_id: ngap_gen::AMFRegionID(low_bits(u64::from(guami.amf_id.region), 8)),
         amf_set_id: ngap_gen::AMFSetID(low_bits(u64::from(guami.amf_id.set), 10)),
         amf_pointer: ngap_gen::AMFPointer(low_bits(u64::from(guami.amf_id.pointer), 6)),
@@ -6293,7 +6267,7 @@ fn context_supported_ta_list(list: &ngap_gen::SupportedTAList) -> Vec<crate::con
                         })
                         .collect();
                     crate::context::BplmnEntry {
-                        plmn_id: decode_plmn_id(&bp.plmn_identity.0),
+                        plmn_id: plmn_of(&bp.plmn_identity),
                         num_of_s_nssai: s_nssai.len(),
                         s_nssai,
                     }
@@ -7560,7 +7534,7 @@ pub(crate) mod tests {
             .take(ctx.num_of_served_guami)
             .map(|g| {
                 (
-                    encode_plmn_id(&g.plmn_id),
+                    g.plmn_id.to_ran_octets(),
                     g.amf_id.region,
                     g.amf_id.set,
                     g.amf_id.pointer,
@@ -7573,7 +7547,7 @@ pub(crate) mod tests {
             .take(ctx.num_of_plmn_support)
             .map(|p| {
                 (
-                    encode_plmn_id(&p.plmn_id),
+                    p.plmn_id.to_ran_octets(),
                     p.s_nssai
                         .iter()
                         .take(p.num_of_s_nssai)
@@ -7712,7 +7686,7 @@ pub(crate) mod tests {
                 gnb_id,
                 gnb_id_len,
             } => {
-                r.plmn_id = decode_plmn_id(plmn_identity);
+                r.plmn_id = crate::context::PlmnId::from_ran_octets(*plmn_identity);
                 r.gnb_id = *gnb_id;
                 r.gnb_id_len = *gnb_id_len;
             }
@@ -7720,7 +7694,7 @@ pub(crate) mod tests {
                 plmn_identity,
                 ng_enb_id,
             } => {
-                r.plmn_id = decode_plmn_id(plmn_identity);
+                r.plmn_id = crate::context::PlmnId::from_ran_octets(*plmn_identity);
                 r.ng_enb_id = Some(*ng_enb_id);
             }
         }
@@ -7745,7 +7719,7 @@ pub(crate) mod tests {
                             })
                             .collect();
                         crate::context::BplmnEntry {
-                            plmn_id: decode_plmn_id(&bp.plmn_identity),
+                            plmn_id: PlmnId::from_ran_octets(bp.plmn_identity),
                             num_of_s_nssai: s_nssai.len(),
                             s_nssai,
                         }
@@ -8273,7 +8247,7 @@ pub(crate) mod tests {
         ] {
             let mut ies = baseline_request_ies();
             ies.global_ran_node_id = GlobalRanNodeId::GlobalGnbId {
-                plmn_identity: [0x13, 0x00, 0x62],
+                plmn_identity: [0x13, 0x20, 0x06],
                 gnb_id,
                 gnb_id_len,
             };
@@ -8320,7 +8294,7 @@ pub(crate) mod tests {
                         ],
                     },
                     BroadcastPlmnItem {
-                        plmn_identity: [0x13, 0x00, 0x62],
+                        plmn_identity: [0x13, 0x20, 0x06],
                         // 0xFFFFFF is "no SD": read back as absent.
                         tai_slice_support_list: vec![crate::ngap_types::SNssai {
                             sst: 2,
@@ -8677,7 +8651,7 @@ pub(crate) mod tests {
     #[test]
     fn test_encode_plmn_id() {
         let plmn = PlmnId::new("999", "70");
-        let bytes = encode_plmn_id(&plmn);
+        let bytes = plmn.to_ran_octets();
 
         // PLMN 999-70 should encode as:
         // Byte 0: MCC2 (9) << 4 | MCC1 (9) = 0x99
@@ -8691,7 +8665,7 @@ pub(crate) mod tests {
     #[test]
     fn test_decode_plmn_id() {
         let bytes = [0x99, 0xF9, 0x70]; // PLMN 999-70
-        let plmn = decode_plmn_id(&bytes);
+        let plmn = PlmnId::from_ran_octets(bytes);
 
         assert_eq!(plmn.mcc1, 9);
         assert_eq!(plmn.mcc2, 9);
@@ -9481,7 +9455,7 @@ pub(crate) mod tests {
         assert_eq!(bits(&guami.amf_pointer.0), 0);
         assert_eq!(
             guami.plmn_identity.0,
-            encode_plmn_id(&PlmnId::new("999", "70"))
+            PlmnId::new("999", "70").to_ran_octets()
         );
         // Allowed NSSAI round-trips with the SD packed as 3 bytes
         let allowed_nssai = allowed_nssai.expect("Allowed NSSAI");
@@ -10247,7 +10221,7 @@ pub(crate) mod tests {
         assert_eq!(
             recommended_paging,
             Some(vec![
-                RecommendedPagingTarget::Tai(decode_plmn_id(&[0x00, 0xF1, 0x10]), 7),
+                RecommendedPagingTarget::Tai(PlmnId::from_ran_octets([0x00, 0xF1, 0x10]), 7),
                 RecommendedPagingTarget::RanNode(GlobalRanNodeId::GlobalGnbId {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     gnb_id: 0x3FFFFF,
@@ -13547,7 +13521,7 @@ pub(crate) mod tests {
         }
         for plmn in [
             [0x00, 0xf1, 0x10],
-            [0x13, 0x00, 0x14],
+            [0x13, 0x40, 0x01],
             [0x99, 0xf9, 0x07],
             [0xff, 0xff, 0xff],
         ] {
@@ -13625,16 +13599,21 @@ pub(crate) mod tests {
         initial_ue_cases().iter().map(initial_ue_bytes).collect()
     }
 
-    /// PLMNIdentity (§9.3.3.5) read by hand: digit pairs, low nibble first --
-    /// MCC1|MCC2, MCC3|MNC3 (F for a two-digit MNC), MNC1|MNC2.
+    /// PLMNIdentity (§9.3.3.5) read by hand: the digits follow each other, low nibble
+    /// first. A two-digit MNC has F before its first digit.
     fn bcd_plmn(o: [u8; 3]) -> PlmnId {
+        let digits = [o[1] >> 4, o[2] & 0x0f, o[2] >> 4];
+        let [mnc1, mnc2, mnc3] = match digits {
+            [0x0f, first, second] => [first, second, 0x0f],
+            three => three,
+        };
         PlmnId {
             mcc1: o[0] & 0x0f,
             mcc2: o[0] >> 4,
             mcc3: o[1] & 0x0f,
-            mnc3: o[1] >> 4,
-            mnc1: o[2] & 0x0f,
-            mnc2: o[2] >> 4,
+            mnc1,
+            mnc2,
+            mnc3,
         }
     }
 
@@ -13730,7 +13709,7 @@ pub(crate) mod tests {
         }
         for (nci, tac) in [(0u64, 0u32), ((1 << 36) - 1, 0xff_ffff)] {
             variants.push(HwUplinkNas {
-                user_location_info: nas_uli([0x13, 0x00, 0x14], nci, tac),
+                user_location_info: nas_uli([0x13, 0x40, 0x01], nci, tac),
                 ..base.clone()
             });
         }
@@ -15862,7 +15841,12 @@ mod ran_configuration_update_tests {
                                 t.bplmn_list
                                     .iter()
                                     .map(|bp| {
-                                        assert_eq!(bp.plmn_id, decode_plmn_id(&[0x99, 0xF9, 0x07]));
+                                        assert_eq!(
+                                            bp.plmn_id,
+                                            crate::context::PlmnId::from_ran_octets([
+                                                0x99, 0xF9, 0x07
+                                            ])
+                                        );
                                         bp.s_nssai.iter().map(|s| (s.sst, s.sd)).collect::<Vec<_>>()
                                     })
                                     .collect::<Vec<_>>(),

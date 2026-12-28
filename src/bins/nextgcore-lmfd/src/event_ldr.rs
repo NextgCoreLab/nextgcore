@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::message::SbiResponse;
 
@@ -288,21 +289,7 @@ fn area(area: &nlmf::ReportingArea) -> Option<Area> {
 
 /// The PLMN in the first 3 octets of an `AreaIdentification`.
 fn plmn_octets(plmn: &nlmf::PlmnId) -> Option<[u8; 3]> {
-    let digits = |text: &str| -> Option<Vec<u8>> {
-        text.chars()
-            .map(|c| c.to_digit(10).map(|d| d as u8))
-            .collect()
-    };
-    let (mcc, mnc) = (digits(&plmn.mcc)?, digits(&plmn.mnc)?);
-    if mcc.len() != 3 || !(2..=3).contains(&mnc.len()) {
-        return None;
-    }
-    let mnc3 = mnc.get(2).copied().unwrap_or(0xf);
-    Some([
-        mcc[1] << 4 | mcc[0],
-        mnc3 << 4 | mcc[2],
-        mnc[1] << 4 | mnc[0],
-    ])
+    PlmnDigits::new(&plmn.mcc, &plmn.mnc).map(PlmnDigits::to_nas_octets)
 }
 
 /// The UE's answer to an invoke.

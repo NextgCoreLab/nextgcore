@@ -27,7 +27,7 @@ use crate::context::{ausf_self, AnchorCounterError};
 use crate::nudm_handler::bytes_to_hex;
 use nextgcore_crypt::kdf::{nextgcore_kdf_sor_mac_iausf, nextgcore_kdf_sor_mac_iue};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
-pub use nextgcore_sbi::ue_containers::{build_sor_header, encode_plmn_id, encode_steering_list};
+pub use nextgcore_sbi::ue_containers::{build_sor_header, encode_steering_list, plmn_nas_octets};
 
 /// Build an RFC 7807 / TS 29.500 ProblemDetails response.
 pub(crate) fn problem(status: u16, cause: &str, detail: &str) -> SbiResponse {
@@ -374,8 +374,8 @@ mod tests {
         ]);
         assert!(encode_steering_list(bad.as_array().unwrap()).is_err());
         // malformed mcc/mnc.
-        assert!(encode_plmn_id("01", "01").is_err());
-        assert!(encode_plmn_id("001", "0x1").is_err());
+        assert!(plmn_nas_octets("01", "01").is_err());
+        assert!(plmn_nas_octets("001", "0x1").is_err());
         // empty accessTechList violates minItems 1.
         let empty_act = serde_json::json!([
             {"plmnId": {"mcc": "001", "mnc": "01"}, "accessTechList": []}

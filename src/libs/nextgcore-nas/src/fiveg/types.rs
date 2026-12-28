@@ -314,7 +314,7 @@ impl Suci {
         let content_len = 1 + 3 + 2 + 1 + 1 + self.scheme_output.len();
         buf.put_u16(content_len as u16);
         buf.put_u8((self.supi_format << 4) | MobileIdentityType::Suci as u8);
-        self.plmn_id.encode(buf);
+        self.plmn_id.put_nas_octets(buf);
         buf.put_slice(&self.routing_indicator);
         buf.put_u8(self.protection_scheme_id);
         buf.put_u8(self.home_network_pki);
@@ -363,7 +363,7 @@ impl Suci {
 
         let first_byte = buf.read_u8()?;
         let supi_format = (first_byte >> 4) & 0x07;
-        let plmn_id = PlmnId::decode(buf)?;
+        let plmn_id = PlmnId::read_nas_octets(buf)?;
         let mut routing_indicator = [0u8; 2];
         buf.read_into(&mut routing_indicator)?;
         let protection_scheme_id = buf.read_u8()?;
@@ -403,7 +403,7 @@ impl FiveGGuti {
         // Length: 1 (type) + 3 (PLMN) + 1 (AMF region) + 2 (AMF set+pointer) + 4 (TMSI) = 11
         buf.put_u16(11);
         buf.put_u8(0xF0 | MobileIdentityType::FiveGGuti as u8);
-        self.plmn_id.encode(buf);
+        self.plmn_id.put_nas_octets(buf);
         buf.put_u8(self.amf_region_id);
         // AMF Set ID (10 bits) + AMF Pointer (6 bits) = 2 bytes
         let amf_id = ((self.amf_set_id & 0x3FF) << 6) | (self.amf_pointer as u16 & 0x3F);
@@ -418,7 +418,7 @@ impl FiveGGuti {
         IeLen::Exact(11).check(length)?;
 
         let _first_byte = buf.read_u8()?; // Type indicator
-        let plmn_id = PlmnId::decode(buf)?;
+        let plmn_id = PlmnId::read_nas_octets(buf)?;
         let amf_region_id = buf.read_u8()?;
         let amf_id = buf.read_u16()?;
         let amf_set_id = (amf_id >> 6) & 0x3FF;
@@ -750,7 +750,7 @@ impl TaiList {
                 TaiListElement::PartialTaiList0 { plmn_id, tacs } => {
                     let num = (tacs.len() - 1) as u8;
                     buf.put_u8(num & 0x1F); // Type 00
-                    plmn_id.encode(buf);
+                    plmn_id.put_nas_octets(buf);
                     for tac in tacs {
                         buf.put_slice(tac);
                     }
@@ -761,7 +761,7 @@ impl TaiList {
                     count,
                 } => {
                     buf.put_u8(0x20 | (count.saturating_sub(1) & 0x1F)); // Type 01
-                    plmn_id.encode(buf);
+                    plmn_id.put_nas_octets(buf);
                     buf.put_slice(tac);
                 }
                 TaiListElement::PartialTaiList2 { tais } => {
@@ -825,7 +825,7 @@ impl TaiList {
                 0 => {
                     // 3-byte PLMN id + num * 3-byte TAC.
                     take(&mut remaining, 3)?;
-                    let plmn_id = PlmnId::decode(buf)?;
+                    let plmn_id = PlmnId::read_nas_octets(buf)?;
                     let mut tacs = Vec::with_capacity(num);
                     for _ in 0..num {
                         take(&mut remaining, 3)?;
@@ -844,7 +844,7 @@ impl TaiList {
                 1 => {
                     // 3-byte PLMN id + single 3-byte TAC.
                     take(&mut remaining, 3)?;
-                    let plmn_id = PlmnId::decode(buf)?;
+                    let plmn_id = PlmnId::read_nas_octets(buf)?;
                     take(&mut remaining, 3)?;
                     if buf.remaining() < 3 {
                         return Err(NasError::BufferTooShort {

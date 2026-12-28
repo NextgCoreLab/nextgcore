@@ -6,6 +6,7 @@
 //! §6.15.2.1 step 5). The UE checks the MAC over what it receives, so both use this one
 //! coding. What cannot be coded exactly is an error.
 
+use nextgcore_core::plmn::{check_digits, PlmnDigits, PlmnPart};
 use nextgcore_crypt::base64;
 use serde_json::Value;
 
@@ -43,23 +44,12 @@ pub fn build_sor_header(ack_requested: bool, list_provided: bool, list_type_plmn
 /// - octet 2: MNC digit 3 (bits 8-5) | MCC digit 3 (bits 4-1)
 ///   (MNC digit 3 coded 0xF for a 2-digit MNC)
 /// - octet 3: MNC digit 2 (bits 8-5) | MNC digit 1 (bits 4-1)
-pub fn encode_plmn_id(mcc: &str, mnc: &str) -> Result<[u8; 3], String> {
-    let digits = |s: &str, what: &str, min: usize, max: usize| -> Result<Vec<u8>, String> {
-        if s.len() < min || s.len() > max || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!(
-                "plmnId.{what} '{s}' is not {min}..{max} decimal digits (TS 29.571 PlmnId)"
-            ));
-        }
-        Ok(s.bytes().map(|b| b - b'0').collect())
-    };
-    let mcc_d = digits(mcc, "mcc", 3, 3)?;
-    let mnc_d = digits(mnc, "mnc", 2, 3)?;
-    let mnc3 = if mnc_d.len() == 3 { mnc_d[2] } else { 0x0F };
-    Ok([
-        (mcc_d[1] << 4) | mcc_d[0],
-        (mnc3 << 4) | mcc_d[2],
-        (mnc_d[1] << 4) | mnc_d[0],
-    ])
+pub fn plmn_nas_octets(mcc: &str, mnc: &str) -> Result<[u8; 3], String> {
+    check_digits("plmnId.mcc", PlmnPart::Mcc, mcc)?;
+    check_digits("plmnId.mnc", PlmnPart::Mnc, mnc)?;
+    PlmnDigits::new(mcc, mnc)
+        .map(PlmnDigits::to_nas_octets)
+        .ok_or_else(|| "plmnId is no PLMN ID".to_string())
 }
 
 /// TS 31.102 §4.2.5 EF_PLMNwAcT access technology identifier (2 octets).
@@ -131,7 +121,7 @@ pub fn encode_steering_list(entries: &[Value]) -> Result<Vec<u8>, String> {
             .get("mnc")
             .and_then(|v| v.as_str())
             .ok_or("SteeringInfo.plmnId.mnc is mandatory")?;
-        out.extend_from_slice(&encode_plmn_id(mcc, mnc)?);
+        out.extend_from_slice(&plmn_nas_octets(mcc, mnc)?);
 
         // accessTechList is optional (only plmnId is required); when present
         // it must carry >= 1 technology. The identifiers OR together — one

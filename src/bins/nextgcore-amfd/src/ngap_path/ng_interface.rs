@@ -423,7 +423,10 @@ impl NgapServer {
     }
 
     /// The association of the RAN node a SON Configuration Transfer is for.
-    async fn association_of_son_target(&self, target: &SonTransferTarget) -> Option<u64> {
+    pub(super) async fn association_of_son_target(
+        &self,
+        target: &SonTransferTarget,
+    ) -> Option<u64> {
         let sessions = self.sessions.read().await;
         let mut found: Vec<u64> = sessions
             .values()
@@ -433,7 +436,7 @@ impl NgapServer {
                     s.gnb.state.ng_setup_success
                         && s.gnb.gnb_id_presence
                         && s.gnb.ng_enb_id.is_none()
-                        && s.gnb.plmn_id == crate::ngap_asn1::decode_plmn_id(plmn)
+                        && s.gnb.plmn_id == PlmnId::from_ran_octets(*plmn)
                         && crate::nwdaf_mobility::gnb_id_of_nci(*nci, s.gnb.gnb_id_len)
                             == Some(s.gnb.gnb_id)
                 }

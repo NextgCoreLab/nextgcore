@@ -1319,7 +1319,7 @@ impl N26Server {
         };
 
         let target = request.target;
-        let target_plmn = crate::ngap_asn1::decode_plmn_id(&target.plmn_bcd);
+        let target_plmn = target.plmn();
         let target_id = serde_json::json!({
             "ranNodeId": {
                 "plmnId": { "mcc": target_plmn.mcc(), "mnc": target_plmn.mnc() },
@@ -2094,11 +2094,7 @@ pub async fn send_forward_relocation_request(
         // shall [include this]". The served GUAMI's PLMN is this AMF's own serving PLMN, which
         // is what the clause means; falling back to the UE's TAI PLMN keeps the IE truthful
         // for a deployment that configured no GUAMI.
-        guard
-            .served_guami
-            .first()
-            .map(|g| crate::n26_build::encode_plmn_bcd(&g.plmn_id))
-            .unwrap_or_else(|| crate::n26_build::encode_plmn_bcd(&ue.nr_tai.plmn_id))
+        crate::n26_build::selected_plmn(&guard.served_guami, &ue.nr_tai)
     };
 
     let seq = {
@@ -2310,7 +2306,7 @@ pub fn parse_guti_ie(value: &bytes::Bytes) -> Option<EpsGuti> {
         return None;
     }
     let mut plmn_bytes = value.slice(0..3);
-    let plmn_id = nextgcore_nas::common::types::PlmnId::decode(&mut plmn_bytes).ok()?;
+    let plmn_id = nextgcore_nas::common::types::PlmnId::read_nas_octets(&mut plmn_bytes).ok()?;
     Some(EpsGuti {
         plmn_id,
         mme_gid: u16::from_be_bytes([value[3], value[4]]),
@@ -2745,7 +2741,7 @@ mod tests {
         };
         // Built the way an MME builds it: PLMN, group id, code, M-TMSI.
         let mut v = bytes::BytesMut::new();
-        guti.plmn_id.encode(&mut v);
+        guti.plmn_id.put_nas_octets(&mut v);
         v.extend_from_slice(&guti.mme_gid.to_be_bytes());
         v.extend_from_slice(&[guti.mme_code]);
         v.extend_from_slice(&guti.m_tmsi.to_be_bytes());

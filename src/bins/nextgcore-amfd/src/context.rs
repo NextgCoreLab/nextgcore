@@ -3,6 +3,7 @@
 //! Port of src/amf/context.c, src/amf/context.h - AMF context with gNB list, UE list, session list, and hash tables
 
 use crate::event_targets::EventUe;
+use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_sbi::log_redact::log_ue;
 use std::collections::HashMap;
 // #341: the derived resolvers read the UE identity off a live-store record.
@@ -123,6 +124,47 @@ impl PlmnId {
             format!("{}{}", self.mnc1, self.mnc2)
         } else {
             format!("{}{}{}", self.mnc1, self.mnc2, self.mnc3)
+        }
+    }
+
+    fn digits(&self) -> PlmnDigits {
+        PlmnDigits {
+            mcc: [self.mcc1, self.mcc2, self.mcc3],
+            mnc: [self.mnc1, self.mnc2, self.mnc3],
+        }
+    }
+
+    /// The PLMN Identity of NGAP. See [`PlmnDigits`] for the two orders.
+    pub fn to_ran_octets(&self) -> [u8; 3] {
+        self.digits().to_ran_octets()
+    }
+
+    /// The PLMN of a PLMN Identity of NGAP. Octets that hold none give digits that no PLMN has.
+    pub fn from_ran_octets(octets: [u8; 3]) -> Self {
+        PlmnDigits::from_ran_octets(octets).into()
+    }
+
+    /// The PLMN of NAS and GTP-C.
+    pub fn to_nas_octets(&self) -> [u8; 3] {
+        self.digits().to_nas_octets()
+    }
+
+    /// The PLMN of NAS or GTP-C octets. Octets that hold none give digits that no PLMN has.
+    pub fn from_nas_octets(octets: [u8; 3]) -> Self {
+        PlmnDigits::from_nas_octets(octets).into()
+    }
+}
+
+impl From<PlmnDigits> for PlmnId {
+    fn from(PlmnDigits { mcc, mnc }: PlmnDigits) -> Self {
+        let ([mcc1, mcc2, mcc3], [mnc1, mnc2, mnc3]) = (mcc, mnc);
+        Self {
+            mcc1,
+            mcc2,
+            mcc3,
+            mnc1,
+            mnc2,
+            mnc3,
         }
     }
 }
