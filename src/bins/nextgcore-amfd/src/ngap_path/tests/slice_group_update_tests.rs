@@ -184,6 +184,14 @@ fn state_of(server: &NgapServer, id: u64) -> (bool, bool) {
     server.ue_auth_state.with(id, read).expect("the UE")
 }
 
+/// Whether the next REGISTRATION ACCEPT of UE `id` has the groups.
+fn accept_tells(server: &NgapServer, id: u64) -> bool {
+    let read = |s: &UeNasContext| {
+        crate::slice_information::accept_ie(&s.amf_ue, &Default::default()).is_some()
+    };
+    server.ue_auth_state.with(id, read).expect("the UE")
+}
+
 /// Other groups go to a connected UE at once, without a new 5G-GUTI, and the same ones do not.
 /// A UE that has none any more gets the Configured NSSAI, with which it deletes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -213,15 +221,43 @@ async fn a_connected_ue_gets_its_new_groups() {
         assert_eq!(got, Vec::from_iter(wanted.clone()), "step {n}");
         assert_eq!(state_of(&server, id), (false, wanted.is_some()), "step {n}");
         if wanted.is_some() {
+            assert_eq!(accept_tells(&server, id), !groups.is_empty(), "step {n}");
             complete(&mut server, id, ran, count).await;
             count += 1;
             assert_eq!(state_of(&server, id), (false, false), "step {n}");
+            assert!(!accept_tells(&server, id), "step {n}: the UE has them");
             assert_eq!(commands(&mut server), Vec::<Vec<u8>>::new(), "step {n}");
         }
         let ue = server.ue_auth_state.get(id).expect("the UE").amf_ue;
         assert_eq!(ue.allowed_nssai, [SNssai { sst: 1, sd: None }]);
     }
     server.forget_ue(id);
+}
+
+/// The Configured NSSAI that deletes the slice groups does not delete the NSSRG information of
+/// a UE that supports it: it goes along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_nssrg_information_goes_with_the_configured_nssai() {
+    let nssf = Nssf::start().await;
+    let _locks = locks(nssf.port).await;
+    let _env = NssfEnv::set(nssf.port);
+    let mut server = capturing_ngap_server().await;
+    nssf.gives(&[]);
+    let nssrg = [0x70, 0, 10, 4, 1, 1, 1, 2, 4, 1, 3, 1, 2];
+    for (id, knows) in [(3_716_601u64, true), (3_716_602, false)] {
+        ue_with(&mut server, id, &[7]);
+        server.ue_auth_state.with_mut(id, |s| {
+            s.amf_ue.gmm_capability.nssrg = knows;
+            let data = s.amf_ue.am_data.as_mut().expect("the subscription");
+            let groups = json!({ "subscribedNsSrgList": ["1", "2"] });
+            data["nssai"]["additionalSnssaiData"] = json!({ "1": groups, "3": groups });
+        });
+        changed_in(&[tac_of(id)]);
+        run(&mut server).await;
+        let wanted = [&CONFIGURED[..], if knows { &nssrg } else { &[] }].concat();
+        assert_eq!(commands(&mut server), [wanted], "knows the groups: {knows}");
+        server.forget_ue(id);
+    }
 }
 
 /// The NSSF is asked about the UEs in the area that support the groups and have an answer of
@@ -354,6 +390,7 @@ async fn a_lost_command_is_sent_again() {
         assert_eq!(state_of(&server, id), (true, true));
         complete(&mut server, id, ran, 0).await;
         assert_eq!(commands(&mut server), [nsag(8)]);
+        assert!(accept_tells(&server, id), "the COMPLETE was not for these");
         complete(&mut server, id, ran, 1).await;
         assert_eq!(state_of(&server, id), (false, false));
         server.forget_ue(id);
