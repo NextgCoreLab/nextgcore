@@ -18464,24 +18464,7 @@ impl NgapServer {
             return Ok(());
         }
 
-        let ran_node_id = match &global_ran_node_id {
-            crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
-                plmn_identity,
-                gnb_id,
-                gnb_id_len,
-            } => crate::namf_server::global_ran_node_id_json(
-                &PlmnId::from_ran_octets(*plmn_identity),
-                *gnb_id,
-                *gnb_id_len,
-            ),
-            crate::ngap_types::GlobalRanNodeId::GlobalNgEnbId {
-                plmn_identity,
-                ng_enb_id,
-            } => crate::namf_server::ng_enb_id_json(
-                &PlmnId::from_ran_octets(*plmn_identity),
-                ng_enb_id,
-            ),
-        };
+        let ran_node_id = global_ran_node_json(&global_ran_node_id);
 
         // A PWS indication carries no Message Identifier / Serial Number: its IE
         // tables (`38413-j30.txt:15995`, `:16064`) are the cell list and the Global
@@ -22504,12 +22487,7 @@ impl NgapServer {
                 .collect(),
             source_to_target_container: required.source_to_target_container.clone(),
             restrictions: Some(restrictions),
-            guami: crate::ngap_types::Guami {
-                plmn_identity: guami_plmn.to_ran_octets(),
-                amf_region_id: amf_region,
-                amf_set_id: amf_set,
-                amf_pointer,
-            },
+            guami: ngap_guami(&guami_plmn, amf_region, amf_set, amf_pointer),
         };
 
         // #417: the GENERATED codec.
@@ -23414,28 +23392,21 @@ impl NwdafFirstAttempt {
 fn session_is_ran_node(session: &GnbSession, id: &crate::ngap_types::GlobalRanNodeId) -> bool {
     use crate::ngap_types::GlobalRanNodeId;
     let gnb = &session.gnb;
-    if !gnb.state.ng_setup_success {
+    let (GlobalRanNodeId::GlobalGnbId { plmn_identity, .. }
+    | GlobalRanNodeId::GlobalNgEnbId { plmn_identity, .. }) = id;
+    if !gnb.state.ng_setup_success || gnb.plmn_id != PlmnId::from_ran_octets(*plmn_identity) {
         return false;
     }
     match id {
         GlobalRanNodeId::GlobalGnbId {
-            plmn_identity,
-            gnb_id,
-            gnb_id_len,
+            gnb_id, gnb_id_len, ..
         } => {
             gnb.ng_enb_id.is_none()
                 && gnb.gnb_id_presence
                 && gnb.gnb_id == *gnb_id
                 && gnb.gnb_id_len == *gnb_id_len
-                && gnb.plmn_id == PlmnId::from_ran_octets(*plmn_identity)
         }
-        GlobalRanNodeId::GlobalNgEnbId {
-            plmn_identity,
-            ng_enb_id,
-        } => {
-            gnb.ng_enb_id == Some(*ng_enb_id)
-                && gnb.plmn_id == PlmnId::from_ran_octets(*plmn_identity)
-        }
+        GlobalRanNodeId::GlobalNgEnbId { ng_enb_id, .. } => gnb.ng_enb_id == Some(*ng_enb_id),
     }
 }
 
@@ -23449,7 +23420,7 @@ pub(crate) fn eps_handover_target_association(
     sessions: &HashMap<u64, GnbSession>,
     target: &crate::n26_eps_to_5gs::TargetGnb,
 ) -> Option<u64> {
-    let plmn = PlmnId::from_nas_octets(target.plmn_bcd);
+    let plmn = target.plmn();
     sessions
         .iter()
         .find(|(_, s)| {
@@ -23500,7 +23471,7 @@ pub(crate) fn seed_eps_to_5gs_ue(ue: &mut AmfUe, prep: &crate::n26_path::EpsToFi
     ue.nhcc = crate::n26_eps_to_5gs::STORED_NCC_AFTER_HANDOVER_REQUEST;
     ue.nh = m.stored_nh;
     ue.nr_tai = crate::context::Tai5gs {
-        plmn_id: PlmnId::from_nas_octets(prep.target.plmn_bcd),
+        plmn_id: prep.target.plmn(),
         tac: prep.target.tac,
     };
     // Step 7: "The AMF stores also the allocated EBI(s) associated to the PDU Session ID."
@@ -29659,22 +29630,39 @@ fn handover_smf_wait_from_env(var: &str) -> Duration {
     }
 }
 
+fn ngap_guami(plmn: &PlmnId, region: u8, set: u16, pointer: u8) -> crate::ngap_types::Guami {
+    crate::ngap_types::Guami {
+        plmn_identity: plmn.to_ran_octets(),
+        amf_region_id: region,
+        amf_set_id: set,
+        amf_pointer: pointer,
+    }
+}
+
+/// The `GlobalRanNodeId` (TS 29.571) of a gNB or ng-eNB.
+fn global_ran_node_json(node: &crate::ngap_types::GlobalRanNodeId) -> serde_json::Value {
+    use crate::namf_server::{global_ran_node_id_json, ng_enb_id_json};
+    use crate::ngap_types::GlobalRanNodeId::{GlobalGnbId, GlobalNgEnbId};
+    let (GlobalGnbId { plmn_identity, .. } | GlobalNgEnbId { plmn_identity, .. }) = node;
+    let plmn = PlmnId::from_ran_octets(*plmn_identity);
+    match node {
+        GlobalGnbId {
+            gnb_id, gnb_id_len, ..
+        } => global_ran_node_id_json(&plmn, *gnb_id, *gnb_id_len),
+        GlobalNgEnbId { ng_enb_id, .. } => ng_enb_id_json(&plmn, ng_enb_id),
+    }
+}
+
 /// The `NgRanTargetId` (TS 29.571) of an intra-5GS HandoverRequired's target, for the
 /// PREPARING step (#964); `None` for a target that is not a gNB.
 fn handover_target_id_json(target: &crate::ngap_types::TargetId) -> Option<serde_json::Value> {
     let crate::ngap_types::TargetId::TargetRanNodeId {
-        global_ran_node_id:
-            crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
-                plmn_identity,
-                gnb_id,
-                gnb_id_len,
-            },
+        global_ran_node_id: node @ crate::ngap_types::GlobalRanNodeId::GlobalGnbId { .. },
         selected_tai,
     } = target
     else {
         return None;
     };
-    let plmn = PlmnId::from_ran_octets(*plmn_identity);
     let tai_plmn = PlmnId::from_ran_octets(selected_tai.tai_plmn);
     let tac = u32::from_be_bytes([
         0,
@@ -29683,7 +29671,7 @@ fn handover_target_id_json(target: &crate::ngap_types::TargetId) -> Option<serde
         selected_tai.tai_tac[2],
     ]);
     Some(serde_json::json!({
-        "ranNodeId": crate::namf_server::global_ran_node_id_json(&plmn, *gnb_id, *gnb_id_len),
+        "ranNodeId": global_ran_node_json(node),
         "tai": {
             "plmnId": { "mcc": tai_plmn.mcc(), "mnc": tai_plmn.mnc() },
             "tac": crate::namf_server::tac_hex(tac),

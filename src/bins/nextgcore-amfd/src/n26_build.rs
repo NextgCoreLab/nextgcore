@@ -595,6 +595,13 @@ pub const TARGET_TYPE_EXTENDED_MACRO_ENODEB: u8 = 4;
 /// a Long Macro eNodeB ID (21 bits).
 pub const SMENB_FLAG: u8 = 0x80;
 
+/// The Selected PLMN ID of a Forward Relocation Request (TS 29.274 §8.64): of the first served
+/// GUAMI, else of the UE's tracking area.
+pub fn selected_plmn(served: &[crate::context::Guami], tai: &crate::context::Tai5gs) -> [u8; 3] {
+    let plmn = served.first().map_or(&tai.plmn_id, |g| &g.plmn_id);
+    plmn.to_nas_octets()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

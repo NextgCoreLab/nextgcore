@@ -1150,16 +1150,21 @@ pub(crate) mod tests {
     /// extension, uE-PagingList and iE-Extensions bits `000`; the area's
     /// extension and iE-Extensions `00`; MBS-AreaTAIList count-1 in four bits
     /// (SIZE(1..16)); then per TAI its extension and iE-Extensions `00` and the
-    /// PLMN and TAC, both `OCTET STRING (SIZE(3))`, aligned with no length.
+    /// PLMN and TAC, both `OCTET STRING (SIZE(3))`, aligned with no length. The digits of
+    /// 123/564 are `21 43 65` in the TMGI and `21 53 46` here (§9.3.3.5, #3738).
     /// More than 16 TACs are cut to the first 16 (maxnoofTAIforPaging), as the
     /// builder does.
     fn derived_group_paging(tmgi: &Tmgi, tacs: &[u32]) -> Vec<u8> {
         let tacs = &tacs[..tacs.len().min(MAX_TAI_FOR_PAGING)];
+        let plmn = match tmgi.plmn_id {
+            [0x21, 0x43, 0x65] => [0x21, 0x53, 0x46],
+            same => same,
+        };
         let mut area = Bits::default();
         area.field(0, 6).field(0, 3).field(0, 2);
         area.field(tacs.len() as u64 - 1, 4);
         for &tac in tacs {
-            area.field(0, 2).octets(&tmgi.plmn_id).octets(&[
+            area.field(0, 2).octets(&plmn).octets(&[
                 (tac >> 16) as u8,
                 (tac >> 8) as u8,
                 tac as u8,

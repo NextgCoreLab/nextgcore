@@ -164,7 +164,7 @@ impl Departure {
 }
 
 /// The target of `required` in JSON, and its tracking area.
-fn target_of(required: &HandoverRequired) -> Option<(serde_json::Value, Tai5gs)> {
+pub(super) fn target_of(required: &HandoverRequired) -> Option<(serde_json::Value, Tai5gs)> {
     let TargetId::TargetRanNodeId { selected_tai, .. } = &required.target_id else {
         return None;
     };

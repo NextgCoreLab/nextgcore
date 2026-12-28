@@ -382,7 +382,7 @@ fn read_arrival(
     })
 }
 
-fn target_id(node: GlobalRanNodeId, plmn: &PlmnId, tac: u32) -> TargetId {
+pub(crate) fn target_id(node: GlobalRanNodeId, plmn: &PlmnId, tac: u32) -> TargetId {
     let [_, a, b, c] = tac.to_be_bytes();
     TargetId::TargetRanNodeId {
         global_ran_node_id: node,

@@ -200,3 +200,151 @@ async fn a_target_gnb_of_the_mme_is_found_3738() {
         assert_eq!(eps_handover_target_association(&sessions, &target), found);
     }
 }
+
+/// What the AMF tells other NFs and the gNBs of a target gNB, both ways.
+#[test]
+fn a_target_gnb_is_the_same_one_in_json_and_in_ngap_3738() {
+    use crate::ngap_types::{GlobalRanNodeId, TargetId};
+    let node = |octets| GlobalRanNodeId::GlobalGnbId {
+        plmn_identity: octets,
+        gnb_id: 3_738,
+        gnb_id_len: 24,
+    };
+    let digits = serde_json::json!({ "mcc": "310", "mnc": "410" });
+    let target = crate::namf_server::inter_amf_handover::target_id(
+        node(NGAP),
+        &PlmnId::new("310", "260"),
+        9,
+    );
+    let TargetId::TargetRanNodeId { selected_tai, .. } = &target else {
+        panic!("a gNB");
+    };
+    assert_eq!(selected_tai.tai_plmn, [0x13, 0x20, 0x06]);
+    let json = handover_target_id_json(&target).expect("a gNB");
+    assert_eq!(json["ranNodeId"]["plmnId"], digits);
+    let tai_plmn = serde_json::json!({ "mcc": "310", "mnc": "260" });
+    assert_eq!(json["tai"]["plmnId"], tai_plmn);
+    let ng_enb = GlobalRanNodeId::GlobalNgEnbId {
+        plmn_identity: NGAP,
+        ng_enb_id: NgEnbId::Macro(1),
+    };
+    assert_eq!(global_ran_node_json(&ng_enb)["plmnId"], digits);
+    assert_eq!(ngap_guami(&plmn(), 1, 1, 1).plmn_identity, NGAP);
+
+    let mut required = ngap_asn1::decode_handover_required_asn1(&handover_required_pdu_to(
+        1,
+        1,
+        &plmn(),
+        3_738,
+        24,
+    ));
+    let ngap_asn1::NasTransportDecode::Proceed { message, .. } = &mut required else {
+        panic!("decodes");
+    };
+    message.target_id = target;
+    let (_, tai) = departure::target_of(message).expect("a target");
+    assert_eq!(tai.plmn_id, PlmnId::new("310", "260"));
+}
+
+/// The gNB of a SON Configuration Transfer, by its ID and by a cell.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_son_target_is_found_3738() {
+    use crate::ngap_asn1::SonTransferTarget;
+    use crate::ngap_types::GlobalRanNodeId;
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let server = capturing_ngap_server().await;
+    let id = 37_384;
+    super::ng_interface_tests::associated(&server, id).await;
+    {
+        let mut sessions = server.sessions.write().await;
+        let gnb = &mut sessions.get_mut(&id).expect("session").gnb;
+        gnb.gnb_id = 3_738;
+        gnb.gnb_id_len = 24;
+        gnb.gnb_id_presence = true;
+        gnb.plmn_id = plmn();
+        gnb.state.ng_setup_success = true;
+    }
+    for (octets, found) in [(NGAP, Some(id)), (GTP_C, None)] {
+        let node = SonTransferTarget::Node(GlobalRanNodeId::GlobalGnbId {
+            plmn_identity: octets,
+            gnb_id: 3_738,
+            gnb_id_len: 24,
+        });
+        let cell = SonTransferTarget::NrCell {
+            plmn: octets,
+            nci: 3_738 << 12 | 1,
+        };
+        for target in [node, cell] {
+            assert_eq!(server.association_of_son_target(&target).await, found);
+        }
+    }
+}
+
+/// An area of interest goes to a gNB with the octets of NGAP.
+#[test]
+fn an_area_of_interest_has_the_order_of_ngap_3738() {
+    use crate::location_reporting::Area;
+    let cells = crate::context::EventArea {
+        cells: vec![NgranCgi {
+            plmn_id: plmn(),
+            cell_id: 7,
+            eutra: false,
+        }],
+        ..Default::default()
+    };
+    let tais = crate::context::EventArea {
+        tracking_area_list: vec![Tai5gs {
+            plmn_id: plmn(),
+            tac: 9,
+        }],
+        ..Default::default()
+    };
+    let Some(Area::Cells(cells)) = Area::of(&cells) else {
+        panic!("cells");
+    };
+    assert_eq!(cells[0].plmn, NGAP);
+    assert!(matches!(Area::of(&tais), Some(Area::Tais(tais)) if tais == [(NGAP, 9)]));
+}
+
+/// What the UE and the MME read keeps the order of NAS and GTP-C.
+#[test]
+fn nas_and_gtp_c_keep_their_order_3738() {
+    use crate::mobility_restrictions::{all_areas_allowed, Restrictions};
+    let tai = Tai5gs {
+        plmn_id: plmn(),
+        tac: 9,
+    };
+    let mut ue = AmfUe::default();
+    ue.nr_tai = tai.clone();
+    assert_eq!(all_areas_allowed(&ue), [0x60, 0x13, 0x00, 0x14]);
+    let area = serde_json::json!({ "serviceAreaRestriction": {
+        "restrictionType": "ALLOWED_AREAS",
+        "areas": [{ "tacs": ["000009"] }],
+    } });
+    let restrictions = Restrictions::of(Some(&area));
+    let list = restrictions.service_area_list(&tai).expect("a list");
+    assert_eq!(list, [0x00, 0x13, 0x00, 0x14, 0, 0, 9]);
+    assert_eq!(crate::gmm_build::encode_tai_list(&tai)[1..4], GTP_C);
+
+    let guami = crate::context::Guami {
+        plmn_id: PlmnId::new("310", "260"),
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::n26_build::selected_plmn(&[guami], &tai),
+        [0x13, 0x00, 0x62]
+    );
+    assert_eq!(crate::n26_build::selected_plmn(&[], &tai), GTP_C);
+
+    // SUCI (type 1) and 5G-GUTI (type 2) of TS 24.501 §9.11.3.4.
+    let suci = [0x01, 0x13, 0x00, 0x14, 0xF0, 0xFF, 0x00, 0x00, 0x21, 0x43];
+    assert_eq!(parse_suci_identity(&suci).expect("a SUCI").1, plmn());
+    assert_eq!(
+        crate::gmm_handler::parse_suci(&suci).expect("a SUCI").1,
+        plmn()
+    );
+    let guti = [0xF2, 0x13, 0x00, 0x14, 1, 0, 0x41, 1, 2, 3, 4];
+    let guti = crate::gmm_handler::parse_guti(&guti).expect("a 5G-GUTI");
+    assert_eq!(guti.plmn_id, plmn());
+}

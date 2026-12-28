@@ -423,7 +423,10 @@ impl NgapServer {
     }
 
     /// The association of the RAN node a SON Configuration Transfer is for.
-    async fn association_of_son_target(&self, target: &SonTransferTarget) -> Option<u64> {
+    pub(super) async fn association_of_son_target(
+        &self,
+        target: &SonTransferTarget,
+    ) -> Option<u64> {
         let sessions = self.sessions.read().await;
         let mut found: Vec<u64> = sessions
             .values()

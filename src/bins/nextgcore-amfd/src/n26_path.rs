@@ -1319,7 +1319,7 @@ impl N26Server {
         };
 
         let target = request.target;
-        let target_plmn = crate::context::PlmnId::from_nas_octets(target.plmn_bcd);
+        let target_plmn = target.plmn();
         let target_id = serde_json::json!({
             "ranNodeId": {
                 "plmnId": { "mcc": target_plmn.mcc(), "mnc": target_plmn.mnc() },
@@ -2094,11 +2094,7 @@ pub async fn send_forward_relocation_request(
         // shall [include this]". The served GUAMI's PLMN is this AMF's own serving PLMN, which
         // is what the clause means; falling back to the UE's TAI PLMN keeps the IE truthful
         // for a deployment that configured no GUAMI.
-        guard
-            .served_guami
-            .first()
-            .map(|g| g.plmn_id.to_nas_octets())
-            .unwrap_or_else(|| ue.nr_tai.plmn_id.to_nas_octets())
+        crate::n26_build::selected_plmn(&guard.served_guami, &ue.nr_tai)
     };
 
     let seq = {
