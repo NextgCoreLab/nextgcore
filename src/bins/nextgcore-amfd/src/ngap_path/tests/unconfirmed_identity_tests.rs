@@ -53,9 +53,11 @@ pub(super) struct Rig {
     _ausf_env: AusfEnvGuard,
     _strategy: tokio::sync::MutexGuard<'static, ()>,
     _pages: tokio::sync::MutexGuard<'static, ()>,
+    _deregistrations: tokio::sync::MutexGuard<'static, ()>,
     _smf: super::SmfEnvGuard,
     _nsac: tokio::sync::MutexGuard<'static, ()>,
     _guamis: super::ServedGuamiGuard,
+    _downlinks: tokio::sync::MutexGuard<'static, ()>,
     _ctx: tokio::sync::MutexGuard<'static, ()>,
     _sweep: tokio::sync::MutexGuard<'static, ()>,
 }
@@ -88,6 +90,7 @@ impl Rig {
     pub(super) async fn new() -> Self {
         let sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
         let ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+        let downlinks = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
         let nsac = crate::nsac::NSAC_TEST_LOCK.lock().await;
         crate::nsac::clear_for_test();
         crate::context::amf_context_init(64, 1024, 4096);
@@ -96,6 +99,7 @@ impl Rig {
         let smf = super::SmfEnvGuard::acquire(nf_port).await;
         let (ausf, ausf_port) = authenticating_ausf().await;
         let ausf_env = AusfEnvGuard::acquire(ausf_port).await;
+        let deregistrations = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
         let pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
         let strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
         let (nsacf, nsacf_port, counted) =
@@ -112,9 +116,11 @@ impl Rig {
             _ausf_env: ausf_env,
             _strategy: strategy,
             _pages: pages,
+            _deregistrations: deregistrations,
             _smf: smf,
             _nsac: nsac,
             _guamis: guamis,
+            _downlinks: downlinks,
             _ctx: ctx,
             _sweep: sweep,
         }

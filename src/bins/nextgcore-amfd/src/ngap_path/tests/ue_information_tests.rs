@@ -21,10 +21,10 @@ async fn locks() -> Locks {
     // The UDM and the AUSF of the tests speak plain HTTP.
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
     Locks {
-        _pages: crate::context::PAGING_MAP_TEST_LOCK.lock().await,
-        _strategy: crate::test_support::PAGING_STRATEGY_LOCK.lock().await,
         // Whoever pumps the queues for the UEs holds it.
         _queues: crate::test_support::UE_AMBR_MODIFICATION_LOCK.lock().await,
+        _pages: crate::context::PAGING_MAP_TEST_LOCK.lock().await,
+        _strategy: crate::test_support::PAGING_STRATEGY_LOCK.lock().await,
     }
 }
 

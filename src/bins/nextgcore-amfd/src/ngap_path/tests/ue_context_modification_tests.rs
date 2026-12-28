@@ -235,15 +235,15 @@ fn the_request_carries_both_ids_and_the_ue_ambr_1776() {
 ///
 /// That step drains the positioning, network-deregistration and connected-downlink
 /// queues too, so their locks are held (in the order their own tests take them:
-/// the dereg lock first, the paging locks last).
+/// the paging locks last).
 ///
 /// REVERT-VERIFIED: with the `process_ue_ambr_modifications` call deleted from the
 /// poll step, and separately with the `send_to_association` call in
 /// `send_ue_ambr_modification` removed, the "one request" assertion fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connected_ues_ue_ambr_change_reaches_its_gnb_1776() {
-    let _dereg = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
     let _connected = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
+    let _dereg = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
     let _positioning = crate::test_support::POSITIONING_DL_LOCK.lock().await;
     let _q = crate::test_support::UE_AMBR_MODIFICATION_LOCK.lock().await;
     let _paging_map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;

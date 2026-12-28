@@ -276,7 +276,6 @@ async fn a_sleeping_ue_is_not_paged_3632() {
 /// comes to the UE after it fell asleep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transfer_that_finds_the_ue_asleep_3632() {
-    let _queue = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
     let mut rig = Rig::new().await;
     let _configured = Configured::set(Settings::default());
     for (n, ies) in [(363_270, &[MICO][..]), (363_271, &[])] {
@@ -412,7 +411,6 @@ async fn a_ue_that_does_not_register_is_lost_3632() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sleeping_ue_is_deregistered_without_a_page_3632() {
     let mut rig = Rig::new().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     let _configured = Configured::set(Settings::default());
     let ies = [&[MICO][..], &ACTIVE_10_S].concat();
     for (n, sleeps) in [(363_246, false), (363_247, true)] {

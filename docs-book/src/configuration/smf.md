@@ -732,7 +732,7 @@ The same entries decide for a PDN connection on S5/S8 (#3542, TS 23.401 §5.3.1.
 
 - **Address.** As in 5GS the UE makes its own address in its /64. Its Router Solicitations are answered. The SMF is not told when the UE can be reached after an attach, so it also sends three Router Advertisements unasked, each 3 to 16 s after the one before, and one after a change of the downlink.
 - **What the UE is told.** `sgwcd` answers `mmed` with cause 16 for 18 and 19 alike (#3687), so the UE gets "PDN type IPv4 only allowed" or "IPv6 only allowed" and does not ask for the second connection by itself.
-- **Dedicated bearers** are for IPv4 only so far. A connection with IPv6 alone has its default bearer only, and with IPv4v6 all IPv6 packets use the default bearer.
+- **Dedicated bearers** carry the packets of both IP versions, by their filters. A filter without an address is for both. When every filter of a rule in `smf.pcc_rules`, or of a request of the UE, has an address of a version that the connection does not have, there is no bearer: the SMF logs a warning, or refuses the request with cause 76.
 - **Restart of the SMF.** PDN connections do not outlive it, whatever their type. With a state file the next SMF deletes them at the UPF ([Unconfirmed session deletions](#unconfirmed-session-deletions-2658)), and their addresses are free again after that, a prefix 10 minutes later. Without one the UPF deletes them with the new association, before it takes a new session, and their addresses and prefixes can be given out again at once.
 
 ## Ethernet sessions (`smf.ethernet`)
@@ -834,6 +834,7 @@ A data network can want to authenticate the UE itself, with a DN-AAA server, bef
 | `servers` | The DN-AAA servers, each with `address` (an IP address), `port` (1812) and `secret_file`. The next one is asked when one does not answer. |
 | `timeout_ms` | How long the first wait for an answer is, 100 to 10000 (2000). Each next wait is twice as long, up to 16 s. |
 | `attempts` | How often one server gets a request, 1 to 5 (3). |
+| `dynamic_authorization` | `true`: the servers of the entry may end a session, see [below](#a-dn-aaa-server-ends-a-session-3682) (`false`). |
 
 ```yaml
 smf:
@@ -863,12 +864,39 @@ smf:
   | PDN connection (EPS) | refused, "User authentication failed" | **let through**, with a warning in the log for the DNN, at most one in ten minutes |
 
   So give each data network that needs the authentication an entry, also with `when: subscribed`. Without `SMF_UDM=1` no subscription is read, and only `always` has an effect.
-- **What the server gets**: User-Name, NAS-Identifier (`nextgcore-smfd`), Called-Station-Id, Calling-Station-Id, EAP-Message, Message-Authenticator, and the State that it sent.
-- **Not supported**: the 3GPP attributes of TS 29.561, authorization data from the server (addresses, Session-AMBR, routes), a new authentication or a revocation while the session is up, accounting, RADIUS over TLS, and Diameter (#3682).
+- **What the server gets**: User-Name, NAS-Identifier (`nextgcore-smfd`), Called-Station-Id, Calling-Station-Id, Acct-Session-Id, EAP-Message, Message-Authenticator, and the State that it sent.
+- **Not supported**: the 3GPP attributes of TS 29.561, authorization data from the server (addresses, Session-AMBR, routes), a new authentication while the session is up, accounting, RADIUS over TLS, and Diameter (#3682).
 - The setting holds for sessions established after the start of the SMF. A restart ends an authentication that runs; the UE asks again.
 - An unknown key or value, a missing one, a secret file that cannot be read or is empty, and two entries for the same DNN and slice stop the start with an error that names the entry.
 
 `smf_secondary_authentication_total{result}` counts how they end (see [Observability](../observability.md)).
+
+### A DN-AAA server ends a session (#3682)
+
+With `dynamic_authorization: true` the servers of an entry can end a session that they have authenticated, with a RADIUS Disconnect-Request (TS 29.561 §11.2.3, RFC 5176). The SMF then listens on UDP port 3799 of all its IPv4 addresses, or on the address and port in `smf.dynamic_authorization_listen`. Without such an entry the port is closed, and `smf.dynamic_authorization_listen` alone stops the start.
+
+```yaml
+smf:
+  dynamic_authorization_listen: 10.0.0.2:3799
+  secondary_authentication:
+    - dnn: enterprise
+      when: always
+      dynamic_authorization: true
+      servers:
+        - address: 10.0.0.5
+          secret_file: /etc/nextg/dn-aaa/secret
+```
+
+- **What happens.** The server gets a Disconnect-ACK, and the SMF releases the PDU session with the 5GSM cause #29. One that has moved to EPS ends with a Delete Bearer Request. A UE whose accept is still on its way gets the accept first.
+- **The session** is named by the Acct-Session-Id (44) of the Access-Request: the address of the SMF (the one of its CP F-SEID) and the Charging ID, in hexadecimal. It is required. The request ends the whole PDU session, never a single QoS flow.
+- **Who may.** The request has to come from the address of a server of the entry, with the secret of that server. A server reaches only the sessions that it has authenticated itself; any other one is "Session Context Not Found" (503) for it, also when another server of the same entry has authenticated it.
+- **Required in each request**: Message-Authenticator (80) and Event-Timestamp (55). The time may be 300 s from the clock of the SMF at most, so both need the right time.
+- **Dropped without an answer**: an unknown address, a wrong secret or no Message-Authenticator, and a wrong or missing time. Only `smf_dn_aaa_requests_total{result}` and the log tell them apart.
+- **Checked when they are there**: User-Name, Called-Station-Id, Calling-Station-Id, Framed-IP-Address and Framed-IPv6-Prefix have to be those of the session (else 503), NAS-Identifier and NAS-IP-Address those of the SMF (else 403).
+- **Class, Acct-Terminate-Cause and Proxy-State** are allowed. Any other attribute, one of 3GPP such as the 3GPP-Teardown-Indicator too, gets a Disconnect-NAK with "Unsupported Attribute" (401).
+- **A CoA-Request** gets a CoA-NAK with "Unsupported Extension" (406).
+- **After a restart** of an SMF with a state file, the server can end the restored sessions as before. The state file has the identity of the UE for that. Sessions of an earlier release cannot be ended in this way. If the SMF stops between the Access-Accept and the accept for the UE, a release that the server has asked for in that moment is lost, although it got the ACK.
+- Open the port to the DN-AAA servers only, for example with a NetworkPolicy. The shipped manifests do not publish it.
 
 ## Parsed-but-inert YAML sections
 
