@@ -63,6 +63,8 @@ async fn session(
     let accept = &until_sent(posts, 2).await[1];
     let kind = mt::PDU_SESSION_ESTABLISHMENT_ACCEPT;
     assert_eq!(accept[3], kind, "{accept:02x?}");
+    // Until the AMF's answer is there, it counts as one on its way.
+    until("it is up", || !crate::secondary_auth::waits(&reference)).await;
     side_effects_settled().await;
     posts.lock().unwrap().clear();
     (reference, seen)
