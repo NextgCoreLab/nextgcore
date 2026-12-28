@@ -300,7 +300,7 @@ pub fn build_context_acknowledge(sequence_number: u32, amf_teid: u32, cause: u8)
 /// | 10 | MME Code |
 /// | 11.. | M-TMSI |
 ///
-/// The PLMN encoding is delegated to [`nextgcore_nas::common::types::PlmnId::encode`]
+/// The PLMN encoding is delegated to [`nextgcore_nas::common::types::PlmnId::to_nas_octets`]
 /// rather than re-nibbled here: it is the same MCC/MNC layout TS 24.008 §10.5.1.13
 /// defines and this tree already has one implementation of, and a second would be free
 /// to disagree about the two-digit-MNC `1111` filler that §8.47 calls out
