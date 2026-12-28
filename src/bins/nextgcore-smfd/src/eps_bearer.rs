@@ -48,6 +48,7 @@ use crate::gtp_handler::{
     CreateBearerResponseResult,
 };
 use crate::gtp_path::S5S8Server;
+use crate::session_address::SessionAddress;
 use nextgcore_gtp::v2::{Gtp2FTeidIe, Gtp2IeType, Gtp2Message};
 use serde::Deserialize;
 
@@ -397,6 +398,15 @@ fn downlink_descriptions(filters: &[PacketFilter]) -> Vec<String> {
         .collect()
 }
 
+/// Whether a packet of a UE with `address` can match the filter: it names no address, or ones of an
+/// IP version that the UE has. One that cannot be read is for the TFT's encoder to refuse.
+fn can_match(address: SessionAddress, flow_description: &str) -> bool {
+    nextgcore_ipfw::compile_rule(flow_description).map_or(true, |r| {
+        let (v4, v6) = (r.ipv4_src || r.ipv4_dst, r.ipv6_src || r.ipv6_dst);
+        (!v4 || address.v4.is_some()) && (!v6 || address.v6.is_some())
+    })
+}
+
 /// The Outer Header Creation toward the bearer's SGW S5/S8-U endpoint, IPv4 or IPv6
 /// (TS 29.244 §8.2.56: GTP-U/UDP/IPv4 is 0x0100, GTP-U/UDP/IPv6 0x0200; IPv4 when the
 /// F-TEID carries both). `None` when the F-TEID carries no address.
@@ -412,7 +422,7 @@ fn sgw_outer_header(bearer: &SmfBearer) -> Option<(u16, Option<[u8; 4]>, Option<
 /// F-TEID and PDR `0x80+k` on the TFT's downlink filters, metered by QER `0x60+k`.
 fn downlink_rules(
     bearer: &SmfBearer,
-    ue_ipv4: std::net::Ipv4Addr,
+    address: SessionAddress,
     dl_filters: Vec<String>,
 ) -> Option<(crate::n4_build::FarParams, crate::n4_build::PdrParams)> {
     let (ohc, v4, v6) = sgw_outer_header(bearer)?;
@@ -431,7 +441,7 @@ fn downlink_rules(
             pdr_id: dl,
             precedence: DEDICATED_DL_PRECEDENCE,
             source_interface: 1, // Core
-            ue_ip_address: Some((Some(ue_ipv4.octets()), None, false)),
+            ue_ip_address: address.pdi(false),
             sdf_filters: dl_filters,
             far_id: Some(u32::from(dl)),
             qer_id: Some(u32::from(ul)),
@@ -597,20 +607,20 @@ pub async fn activate(
                 "the session has no default bearer".into(),
             )
         })?;
-        let ue_ipv4 = sess.ipv4_addr.ok_or_else(|| {
-            NotSent(
-                Gtp2Cause::ServiceNotSupported,
-                "the session has no IPv4 address, and a dedicated bearer is for IPv4 alone".into(),
-            )
-        })?;
-        (sess, peer, linked_ebi, ue_ipv4)
+        (sess, peer, linked_ebi)
     };
-    let (sess, peer, linked_ebi, ue_ipv4) = prepared;
+    let (sess, peer, linked_ebi) = prepared;
 
     if req.filters.is_empty() {
         return Err(NotSent(
             Gtp2Cause::SemanticErrorInTheTadOperation,
             "a dedicated bearer needs at least one packet filter".into(),
+        ));
+    }
+    if !(req.filters.iter()).any(|f| can_match(sess.address(), &f.flow_description)) {
+        return Err(NotSent(
+            Gtp2Cause::SemanticErrorsInPacketFilter,
+            "every packet filter is for an IP version that the PDN connection does not have".into(),
         ));
     }
 
@@ -858,7 +868,7 @@ pub async fn activate(
         );
     } else {
         let (far, pdr) =
-            downlink_rules(&bearer, ue_ipv4, dl_filters).expect("an address, checked above");
+            downlink_rules(&bearer, sess.address(), dl_filters).expect("an address, checked above");
         let params = crate::n4_build::SessionModificationParams {
             create_fars: vec![far],
             create_pdrs: vec![pdr],
@@ -1976,16 +1986,15 @@ pub async fn modify_on_command(
     if qos_changed {
         params.update_qers.push(bearer_qer(ul, &stored.qos));
     }
-    let ue_ipv4 = sess.ipv4_addr.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
     match (dl_before.is_empty(), dl_after.is_empty()) {
         (_, _) if dl_before == dl_after => {}
         (false, false) => {
-            if let Some((_, pdr)) = downlink_rules(&stored, ue_ipv4, dl_after.clone()) {
+            if let Some((_, pdr)) = downlink_rules(&stored, sess.address(), dl_after.clone()) {
                 params.replace_pdrs.push(pdr);
             }
         }
         (true, false) => {
-            if let Some((far, pdr)) = downlink_rules(&stored, ue_ipv4, dl_after.clone()) {
+            if let Some((far, pdr)) = downlink_rules(&stored, sess.address(), dl_after.clone()) {
                 params.create_fars.push(far);
                 params.create_pdrs.push(pdr);
             }

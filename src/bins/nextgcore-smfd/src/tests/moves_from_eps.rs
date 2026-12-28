@@ -22,11 +22,11 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 /// The UE gives the PDU session ID 7.
-const PCO: [u8; 5] = [0x80, 0x00, 0x1a, 0x01, 0x07];
+pub(super) const PCO: [u8; 5] = [0x80, 0x00, 0x1a, 0x01, 0x07];
 const SHORT: Duration = Duration::from_millis(100);
 
 /// The connection that `answer` accepts, as the MME gives it to the AMF, and its UE.
-fn of(answer: &Gtp2Message) -> (Vec<u8>, String) {
+pub(super) fn of(answer: &Gtp2Message) -> (Vec<u8>, String) {
     assert_eq!(cause(answer), 16);
     let mut pdn = Gtp2PdnConnectionIe::new();
     pdn.add_ie(Gtp2ApnIe::from_string("internet").to_ie(0));
@@ -40,7 +40,7 @@ fn of(answer: &Gtp2Message) -> (Vec<u8>, String) {
     (octets.to_vec(), format!("imsi-{}", ue.imsi_bcd))
 }
 
-fn at(answer: &Gtp2Message) -> context::SmfSess {
+pub(super) fn at(answer: &Gtp2Message) -> context::SmfSess {
     let ctx = smf_self();
     let ctx = ctx.read().unwrap();
     ctx.sess_find_by_teid(teid_of(answer)).unwrap()
