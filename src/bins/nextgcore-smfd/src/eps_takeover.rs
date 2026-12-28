@@ -379,6 +379,8 @@ pub(crate) async fn switch(
     crate::session_modification::update_binding(reference, |b| {
         b.sm_context_status_uri = None;
         b.mapped_eps_bearer_id = Some(prepared.ebi);
+        // Those of the other flows were the AMF's.
+        b.qos_flows.iter_mut().for_each(|f| f.ebi = None);
         b.network_paging = None;
         b.dl_data_pending = false;
     });

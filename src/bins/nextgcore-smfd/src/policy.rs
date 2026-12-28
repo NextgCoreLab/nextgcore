@@ -2535,9 +2535,11 @@ pub fn build_establishment_accept_with(
     // It comes before the flow descriptions (Table 8.3.2.1.1): the UE ignores an IE that is
     // out of sequence (§7.6.2).
     // A flow whose 5QI has no QCI has none.
-    let mapped = mapped_eps_bearer_id
-        .and_then(|ebi| crate::gsm_build::encode_mapped_eps_bearer_context(ebi, five_qi));
-    if let Some(mapped) = mapped {
+    let mut mapped = mapped_eps_bearer_id
+        .and_then(|ebi| crate::gsm_build::encode_mapped_eps_bearer_context(ebi, five_qi))
+        .unwrap_or_default();
+    mapped.extend(&own.mapped);
+    if !mapped.is_empty() {
         push_mapped_eps_bearer_contexts(&mut msg, &mapped);
     }
     msg.extend(eap_success.into_iter().flat_map(secondary_auth::eap_ie));
@@ -2953,8 +2955,9 @@ pub fn build_modification_command_with(
         msg.extend_from_slice(&(rules.len() as u16).to_be_bytes());
         msg.extend_from_slice(&rules);
     }
+    let mapped_eps = [mapped_eps, &own.mapped].concat();
     if !mapped_eps.is_empty() {
-        push_mapped_eps_bearer_contexts(&mut msg, mapped_eps);
+        push_mapped_eps_bearer_contexts(&mut msg, &mapped_eps);
     }
     let mut descriptions = own.descriptions;
     if let Some(flow) = flow {

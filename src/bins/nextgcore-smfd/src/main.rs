@@ -52,6 +52,7 @@ mod dns_security;
 mod easdf; // #114: EASDF selection + DNS-context lifecycle (TS 23.501 §5.6.7)
 mod emergency_dnns; // #2670: the DNNs of emergency services, for EPS
 mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23.401 §5.4.1)
+mod eps_flows; // #3801: the EPS bearers of a session's QoS flows
 mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communication
 mod eps_takeover; // #3707: a session that its UE takes to EPS without N26
 mod eps_tft; // #619: the EPS TFT / TAD coding (TS 24.008 §10.5.6.12)
@@ -206,6 +207,7 @@ fn render_metrics() -> String {
     state_writer::render(&mut out);
     cp_tunnel::render(&mut out);
     pcc_sdf::render_metrics(&mut out);
+    eps_flows::render_metrics(&mut out);
     charging::render(&mut out);
     charging_session::render(&mut out);
     udm_restoration::render(&mut out);
@@ -979,6 +981,13 @@ struct PolicySection {
     /// #2741: the DNNs with a GBR default QoS flow, without a PCF ([`mod@default_flow`]).
     #[serde(default)]
     gbr_default_flows: Vec<default_flow::GbrDefaultFlowYaml>,
+    /// #3801: how many EPS bearers a session may have ([`eps_flows`]).
+    #[serde(default = "eps_bearers_per_session_default")]
+    eps_bearers_per_session: u8,
+}
+
+fn eps_bearers_per_session_default() -> u8 {
+    eps_flows::DEFAULT_PER_SESSION
 }
 
 fn revalidation_lead_default() -> u32 {
@@ -1078,6 +1087,8 @@ struct SmfConfig {
     no_pcf_listed: pcf_selection::NoPcfListed,
     /// #2741: `smf.policy.gbr_default_flows`, checked.
     gbr_default_flows: Vec<default_flow::GbrDefaultFlow>,
+    /// #3801: `smf.policy.eps_bearers_per_session`, checked.
+    eps_bearers_per_session: u8,
     /// #2737: `smf.charging`.
     charging: charging::Settings,
     /// `smf.udm_restoration`, checked.
@@ -1121,6 +1132,7 @@ impl Default for SmfConfig {
             revalidation_lead_seconds: revalidation_lead_default(),
             no_pcf_listed: Default::default(),
             gbr_default_flows: Vec::new(),
+            eps_bearers_per_session: eps_flows::DEFAULT_PER_SESSION,
             charging: Default::default(),
             udm_restoration: Default::default(),
         }
@@ -1259,6 +1271,7 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             config.revalidation_lead_seconds = policy.revalidation_lead_seconds;
             config.no_pcf_listed = policy.no_pcf_listed;
             config.gbr_default_flows = default_flow::checked(policy.gbr_default_flows)?;
+            config.eps_bearers_per_session = eps_flows::checked(policy.eps_bearers_per_session)?;
         }
         if let Some(charging) = smf.charging {
             charging::check(&charging)
@@ -1512,6 +1525,7 @@ async fn main() -> Result<()> {
     revalidation::set_lead(config.revalidation_lead_seconds);
     pcf_selection::set_no_pcf_listed(config.no_pcf_listed);
     default_flow::configure(std::mem::take(&mut config.gbr_default_flows));
+    eps_flows::configure(config.eps_bearers_per_session);
     charging::configure(std::mem::take(&mut config.charging));
     udm_restoration::configure(config.udm_restoration);
     pcc_sdf::set_enabled(config.pcc_sdf_enforcement);
@@ -4517,8 +4531,35 @@ async fn pfcp_session_modify(
     end_marker: bool,
     sm_context_ref: Option<&str>,
 ) -> Result<()> {
-    use n4_build::{build_session_modification_request, SessionModificationParams};
+    let (to, others) = ((gnb_teid, gnb_addr), Default::default());
+    pfcp_session_modify_with(
+        smf_n4_seid,
+        upf_seid,
+        to,
+        end_marker,
+        sm_context_ref,
+        others,
+    )
+    .await
+}
 
+/// [`pfcp_session_modify`] with `others` in the same request.
+async fn pfcp_session_modify_with(
+    smf_n4_seid: u64,
+    upf_seid: u64,
+    (gnb_teid, gnb_addr): (u32, [u8; 4]),
+    end_marker: bool,
+    sm_context_ref: Option<&str>,
+    others: n4_build::SessionModificationParams,
+) -> Result<()> {
+    use n4_build::build_session_modification_request;
+
+    let mut params = others;
+    // #3801: before the lock below, as where PCC rules are applied.
+    let back = match sm_context_ref {
+        Some(reference) => eps_flows::back(reference, &mut params).await,
+        None => None,
+    };
     // #1707: after any step 3c FAR change in flight (`dl_far_locks`).
     let _far = SmContextLock::acquire(dl_far_locks(), &smf_n4_seid.to_string()).await;
     if sm_context_ref.is_some_and(eps_takeover::has_left_5gs) {
@@ -4543,20 +4584,15 @@ async fn pfcp_session_modify(
     // Build modification: update FAR 2 (downlink) from BUFF to FORW with outer header creation (GTP-U to gNB)
     // outer_header_creation: (description, teid, ipv4, ipv6)
     // description 0x0100 = GTP-U/UDP/IPv4
-    let mut params = SessionModificationParams {
-        update_fars_activate: vec![(
-            2,                                              // FAR ID 2 (downlink)
-            0,                                              // destination_interface: Access
-            Some((0x0100, gnb_teid, Some(gnb_addr), None)), // outer header creation: GTP-U to gNB
-            end_marker,                                     // SNDEM
-        )],
-        far_dscp: sm_context_ref
-            .and_then(transport_marking::of_session)
-            .map(|dscp| (DL_FAR_ID, Some(dscp)))
-            .into_iter()
-            .collect(),
-        ..Default::default()
-    };
+    let downlink = (
+        DL_FAR_ID,
+        0,                                              // destination_interface: Access
+        Some((0x0100, gnb_teid, Some(gnb_addr), None)), // outer header creation: GTP-U to gNB
+        end_marker,                                     // SNDEM
+    );
+    params.update_fars_activate.insert(0, downlink);
+    let dscp = sm_context_ref.and_then(transport_marking::of_session);
+    (params.far_dscp).extend(dscp.map(|dscp| (DL_FAR_ID, Some(dscp))));
     // #619 review: a split session's additional tunnels collapse onto FAR 2.
     let split = smf_self()
         .read()
@@ -4590,6 +4626,9 @@ async fn pfcp_session_modify(
     match pfcp_path::parse_cause(&resp_body) {
         Some(pfcp_path::pfcp_cause::REQUEST_ACCEPTED) => {
             log::info!("PFCP Session Modification successful");
+            if let Some(back) = back {
+                back.done();
+            }
             if let Some(sess) = split {
                 if let Ok(ctx) = smf_self().read() {
                     ctx.sess_modify(sess.id, |s| {
@@ -7757,9 +7796,9 @@ async fn establish_sm_context(
     // Off by default. Awaited BEFORE the N1 accept is built, because the accept is
     // where the Mapped EPS bearer contexts IE has to appear: an EBI learned after
     // the accept went out could not be conveyed to the UE without a Modification
-    // Command it did not ask for. Non-fatal by construction -- `request_ebi`
-    // returns None for every failure, and a session without an EBI is a working
-    // 5G session that simply cannot be moved to the EPC.
+    // Command it did not ask for. Non-fatal by construction: a session without an EBI is
+    // a working 5G session that simply cannot be moved to the EPC. #3801: the other QoS
+    // flows get theirs with the same request.
     //
     // The AMF's authority is its `smContextStatusUri` callback root, the only
     // address this SMF has for it.
@@ -7769,16 +7808,17 @@ async fn establish_sm_context(
     let stays_in_5gs = up_security::integrity_required(up_security)
         || session_qos.default_rates.is_some()
         || ethernet.is_some();
-    let mapped_eps_bearer_id = match stays_in_5gs {
-        true => None,
+    let (mapped_eps_bearer_id, mut assigned_ebis) = match stays_in_5gs {
+        true => Default::default(),
         false => {
-            eps_iwk::request_ebi(
-                sm_context_status_uri.as_deref(),
-                &supi,
-                pdu_session_id,
-                decision.arp_priority_level,
-            )
-            .await
+            let asking = eps_flows::Asking {
+                amf_uri: sm_context_status_uri.clone(),
+                supi: supi.clone(),
+                psi: pdu_session_id,
+            };
+            let default = (decision.def_five_qi, decision.arp_priority_level);
+            let asked = eps_flows::at_establishment(asking, default, &sdf_rules, &mut qos_flows);
+            Box::pin(asked).await
         }
     };
 
@@ -7997,6 +8037,8 @@ async fn establish_sm_context(
                         .map(udm::SubscribedSmData::for_pcf),
                 },
             );
+            // From here on the release of the session gives them back.
+            assigned_ebis.keep();
         }
         // Issue #191: after the write guard drops (see `SmfContext::persist`).
         context.persist();
@@ -8094,6 +8136,8 @@ async fn establish_sm_context(
         decision.arp_priority_level,
         session_qos.default_rates,
     );
+    // The NG-RAN names the flows by it in a handover to EPS (TS 38.413 §8.2.1.2).
+    flows[0].e_rab_id = mapped_eps_bearer_id;
     flows.extend(qos_flows.iter().map(qos_flow::QosFlow::setup));
     let n2_sm_info = match build_setup_request_transfer(
         selected_type,
@@ -12039,16 +12083,11 @@ async fn release_side_effects(
     // #291: the eleven-wide per-UE EBI space (TS 24.301 §9.3.2) otherwise leaks one
     // identity per session lifetime. The AMF's authority is the same
     // `smContextStatusUri` callback root the assignment used.
-    // One of a session that has left 5GS without N26 is the MME's (#3707).
-    let of_amf = binding.sm_context_status_uri.is_some();
-    if let Some(ebi) = binding.mapped_eps_bearer_id.filter(|_| of_amf) {
-        eps_iwk::release_ebi(
-            binding.sm_context_status_uri.as_deref(),
-            &binding.supi,
-            binding.psi,
-            ebi,
-        )
-        .await;
+    // Those of a session that has left 5GS without N26 are the MME's (#3707).
+    let amf_uri = binding.sm_context_status_uri.as_deref();
+    if amf_uri.is_some() {
+        let ebis = binding.eps_bearer_ids();
+        eps_iwk::release_ebis(amf_uri, &binding.supi, binding.psi, &ebis).await;
     }
     // #79: Nsmf_EventExposure_Notify for PDU_SES_REL (TS 29.508 §4.2.3.2). Not for
     // a create rolled back before it answered: that session was never established.
@@ -14669,18 +14708,17 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
             release_udm_cleanup(binding, entry),
         );
         let mut binding = binding.clone();
-        // The AMF may have given this EBI to the new session of the same ID.
+        // The AMF may have given these EBIs to the new session of the same ID.
+        let ebis = binding.eps_bearer_ids();
         let given_again = match why {
-            Release::MovedAway { .. } => true,
-            Release::ByNetwork | Release::BySgw if binding.mapped_eps_bearer_id.is_some() => {
+            Release::MovedAway { .. } => ebis,
+            Release::ByNetwork | Release::BySgw if !ebis.is_empty() => {
                 let newer = successor_of(&binding).await;
-                newer.is_some_and(|n| n.mapped_eps_bearer_id == binding.mapped_eps_bearer_id)
+                newer.map(|n| n.eps_bearer_ids()).unwrap_or_default()
             }
-            _ => false,
+            _ => Vec::new(),
         };
-        if given_again {
-            binding.mapped_eps_bearer_id = None;
-        }
+        binding.drop_eps_bearer_ids(&given_again);
         release_side_effects(sm_context_ref, &binding, is_announced).await;
     }
 
@@ -16193,6 +16231,8 @@ struct PccSdfOutcome {
     /// once the UPF accepted a modification (which removed them), more after one
     /// timed out.
     unconfirmed: Option<pcc_sdf::Unconfirmed>,
+    /// #3801: the EPS bearer identities that `flows` have got.
+    assigned_ebis: eps_flows::Assigned,
 }
 
 impl PccSdfOutcome {
@@ -16235,6 +16275,7 @@ impl PccSdfOutcome {
                 .note((&b.pcc_sdf, &b.qos_flows), (&rules, &flows));
             b.pcc_sdf = rules;
             b.qos_flows = flows;
+            self.assigned_ebis.keep();
             let flows = &b.qos_flows;
             (b.qos_not_guaranteed).retain(|qfi, _| flows.iter().any(|f| f.qfi == *qfi));
             let rules = &b.pcc_sdf;
@@ -16384,6 +16425,11 @@ async fn apply_pcc_sdf(
         );
         outcome.rule_reports.extend(not_steered);
     }
+    if let Some(rules) = &outcome.installed {
+        let five_qi = dec.def_five_qi;
+        let asked = eps_flows::follow(sm_context_ref, binding, five_qi, rules, &mut outcome.flows);
+        outcome.assigned_ebis = Box::pin(asked).await;
+    }
     outcome
 }
 
@@ -16491,6 +16537,7 @@ async fn pcc_sdf_at_upf(
         });
     }
     let mut params = update.modification(binding.ue_address(), flow, SESSION_URR_ID, uplink);
+    eps_flows::complete(&mut params, &binding.qos_flows, &update);
     usage_mon::count_in_new_pdrs(
         &mut params.create_pdrs,
         &binding.usage,
@@ -17250,6 +17297,7 @@ mod tests {
     mod easdf_context;
     mod easdf_selection;
     mod emergency_without_supi;
+    mod eps_flows;
     pub(crate) mod eps_transfer;
     mod establishment_outcome;
     mod ethernet_sessions;

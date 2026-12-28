@@ -6,7 +6,7 @@
 //!
 //! Port of src/smf/gsm-build.c - GSM message building functions for 5G NAS
 
-use crate::context::{FlowDirection, SmfBearer, SmfPf, SmfSess};
+use crate::context::{FlowDirection, Qos, SmfBearer, SmfPf, SmfSess};
 use bytes::{BufMut, BytesMut};
 
 // ============================================================================
@@ -745,6 +745,8 @@ const MAPPED_EPS_E_PARAMS_INCLUDED: u8 = 1 << 4;
 /// EPS parameter identifier 01H — Mapped EPS QoS parameters, whose contents are
 /// coded per TS 24.301 §9.9.4.3 (QCI first, bit rates optional).
 const EPS_PARAM_MAPPED_EPS_QOS: u8 = 0x01;
+/// Traffic flow template (TS 24.008 §10.5.6.12).
+const EPS_PARAM_TFT: u8 = 0x03;
 
 /// Map a 5QI onto the EPS QCI that means the same thing, or `None`.
 ///
@@ -793,6 +795,70 @@ pub fn encode_mapped_eps_bearer_context(ebi: u8, five_qi: u8) -> Option<Vec<u8>>
     out.push(octet7);
     out.extend_from_slice(&params);
     Some(out)
+}
+
+/// The mapped EPS bearer context of a dedicated bearer (#3801): the QCI and the bit rates of
+/// `qos`, and a TFT with `filters`. `None` for a TFT that does not fit in.
+pub(crate) fn encode_mapped_dedicated_bearer(
+    ebi: u8,
+    qos: &Qos,
+    filters: &[crate::eps_tft::PacketFilter],
+) -> Option<Vec<u8>> {
+    let tft = crate::eps_tft::encode(crate::eps_tft::op::CREATE_NEW_TFT, filters).ok()?;
+    let mut list = Vec::new();
+    for (parameter, contents) in [
+        (EPS_PARAM_MAPPED_EPS_QOS, eps_qos(qos)),
+        (EPS_PARAM_TFT, tft),
+    ] {
+        list.extend([parameter, u8::try_from(contents.len()).ok()?]);
+        list.extend(contents);
+    }
+    let mut out = vec![(ebi & 0x0f) << 4];
+    out.extend_from_slice(&(1 + list.len() as u16).to_be_bytes());
+    out.push(MAPPED_EPS_OP_CREATE | MAPPED_EPS_E_PARAMS_INCLUDED | 2);
+    out.extend(list);
+    Some(out)
+}
+
+/// The value part of an EPS QoS IE (TS 24.301 §9.9.4.3): the QCI and, for a bearer with a
+/// guaranteed bit rate, the rates in kbit/s, rounded up. The extended octets are there when one
+/// of the rates needs them.
+fn eps_qos(qos: &Qos) -> Vec<u8> {
+    let rates = [
+        qos.mbr_uplink,
+        qos.mbr_downlink,
+        qos.gbr_uplink,
+        qos.gbr_downlink,
+    ];
+    let mut out = vec![qos.index];
+    if crate::qos_flow::is_gbr(qos.index) == Some(true) {
+        let octets = rates.map(|bps| eps_bit_rate(bps.div_ceil(1000)));
+        let last = (0..3).rev().find(|i| octets.iter().any(|o| o[*i] != 0));
+        for i in 0..=last.unwrap_or(0) {
+            out.extend(octets.map(|o| o[i]));
+        }
+    }
+    out
+}
+
+/// A bit rate in its octet of an EPS QoS IE, and in its "extended" and "extended-2" ones, which
+/// are 0 when the one before has it (TS 24.301 Table 9.9.4.3.1). At most 10 Gbit/s.
+pub(crate) fn eps_bit_rate(kbps: u64) -> [u8; 3] {
+    let steps = |above: u64, step: u64, base: u64| (base + (kbps - above).div_ceil(step)) as u8;
+    match kbps {
+        0 => [0xFF, 0, 0],
+        1..=63 => [kbps as u8, 0, 0],
+        64..=568 => [steps(64, 8, 0x40), 0, 0],
+        569..=576 => [0x80, 0, 0],
+        577..=8640 => [steps(576, 64, 0x80), 0, 0],
+        8641..=16_000 => [0xFE, steps(8600, 100, 0), 0],
+        16_001..=128_000 => [0xFE, steps(16_000, 1000, 0x4A), 0],
+        128_001..=256_000 => [0xFE, steps(128_000, 2000, 0xBA), 0],
+        256_001..=500_000 => [0xFE, 0xFA, steps(256_000, 4000, 0)],
+        500_001..=1_500_000 => [0xFE, 0xFA, steps(500_000, 10_000, 0x3D)],
+        1_500_001..=10_000_000 => [0xFE, 0xFA, steps(1_500_000, 100_000, 0xA1)],
+        _ => [0xFE, 0xFA, 0xF6],
+    }
 }
 
 /// The IE contents that delete the mapped context of the EPS bearer `ebi` (#3483): no

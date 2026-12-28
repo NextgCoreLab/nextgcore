@@ -12,10 +12,10 @@ use nextgcore_gtp::v2::{
 };
 use serde_json::Value;
 
-use crate::context::{PduSessionType, PolicyBinding, SmfBearer, SmfSess};
+use crate::context::{PduSessionType, PolicyBinding, Qos, SmfBearer, SmfSess};
 use crate::gtp_build::gtp2_f_teid_interface::{S5_S8_PGW_GTP_C, S5_S8_PGW_GTP_U};
 use crate::gtp_build::with_ue_interface_id;
-use crate::{eps_bearer, eps_tft, eps_to_5gs, gsm_build, n2_transfer, up_security};
+use crate::{eps_bearer, eps_flows, eps_tft, eps_to_5gs, gsm_build, n2_transfer, up_security};
 
 /// PDN types without an IP address (TS 29.274 Table 8.34-1).
 const PDN_TYPE_NON_IP: u8 = 4;
@@ -173,8 +173,19 @@ pub(crate) fn pdn_connection(
     };
     let uplink = (uplink.0, Ipv4Addr::from(uplink.1));
     pdn.add_ie(bearer(default_ebi, uplink, &default_qos, None).to_ie(0));
+    // #3801: the QoS flows that the AMF gave an EPS bearer.
+    for b in eps_flows::bearers(&binding.pcc_sdf, &binding.qos_flows) {
+        let Some(ebi) = b.flow.ebi.filter(|e| !asked.keeps_back(*e)) else {
+            continue;
+        };
+        if let Some((qos, tft)) = gtp_qos(&b.qos()).zip(b.tft()) {
+            pdn.add_ie(bearer(ebi, uplink, &qos, Some(&tft)).to_ie(0));
+        }
+    }
     // A session that came from EPS has its dedicated bearers.
-    for b in eps_to_5gs::session_bearers(sess) {
+    let mut bearers = eps_to_5gs::session_bearers(sess);
+    bearers.retain(|b| !b.is_of_qos_flow);
+    for b in bearers {
         let Some(ebi) = b.assigned_ebi().filter(|e| *e != default_ebi) else {
             continue;
         };
@@ -217,21 +228,26 @@ fn bearer(
     context
 }
 
+/// The Bearer QoS of a dedicated bearer. `None` for a 5QI without a QCI.
+fn gtp_qos(qos: &Qos) -> Option<Gtp2BearerQosIe> {
+    Some(Gtp2BearerQosIe {
+        pci: qos.arp_preempt_cap,
+        pl: qos.arp_priority_level.clamp(1, 15),
+        pvi: qos.arp_preempt_vuln,
+        qci: gsm_build::qci_for_5qi(qos.index)?,
+        mbr_ul: kbps(qos.mbr_uplink),
+        mbr_dl: kbps(qos.mbr_downlink),
+        gbr_ul: kbps(qos.gbr_uplink),
+        gbr_dl: kbps(qos.gbr_downlink),
+    })
+}
+
 fn dedicated(b: &SmfBearer, ebi: u8, session: (u32, Ipv4Addr)) -> Option<Gtp2BearerContextIe> {
     let filters = eps_bearer::stored_filters(b);
     let tft = (!filters.is_empty())
         .then(|| eps_tft::encode(eps_tft::op::CREATE_NEW_TFT, &filters))?
         .ok()?;
-    let qos = Gtp2BearerQosIe {
-        pci: b.qos.arp_preempt_cap,
-        pl: b.qos.arp_priority_level.clamp(1, 15),
-        pvi: b.qos.arp_preempt_vuln,
-        qci: gsm_build::qci_for_5qi(b.qos.index)?,
-        mbr_ul: kbps(b.qos.mbr_uplink),
-        mbr_dl: kbps(b.qos.mbr_downlink),
-        gbr_ul: kbps(b.qos.gbr_uplink),
-        gbr_dl: kbps(b.qos.gbr_downlink),
-    };
+    let qos = gtp_qos(&b.qos)?;
     let own = b.pgw_s5u_addr.map(|address| (b.pgw_s5u_teid, address));
     Some(bearer(ebi, own.unwrap_or(session), &qos, Some(&tft)))
 }

@@ -472,6 +472,8 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
                         qfi: flows.len() as u8 + 1,
                         binding,
                         rates,
+                        ebi: None,
+                        has_own_far: false,
                     });
                     flows.len() - 1
                 }

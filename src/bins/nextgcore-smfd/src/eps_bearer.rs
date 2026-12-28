@@ -41,6 +41,7 @@
 //! The handover removes these rules when it completes.
 
 use crate::context::{self, FlowDirection, SmfBearer, SmfSess};
+use crate::eps_flows;
 use crate::eps_tft::{self, PacketFilter};
 use crate::gtp_build::{gtp2_message_type, Gtp2Cause};
 use crate::gtp_handler::{
@@ -406,7 +407,9 @@ fn can_match(address: SessionAddress, flow_description: &str) -> bool {
 /// The Outer Header Creation toward the bearer's SGW S5/S8-U endpoint, IPv4 or IPv6
 /// (TS 29.244 §8.2.56: GTP-U/UDP/IPv4 is 0x0100, GTP-U/UDP/IPv6 0x0200; IPv4 when the
 /// F-TEID carries both). `None` when the F-TEID carries no address.
-fn sgw_outer_header(bearer: &SmfBearer) -> Option<(u16, Option<[u8; 4]>, Option<[u8; 16]>)> {
+pub(crate) fn sgw_outer_header(
+    bearer: &SmfBearer,
+) -> Option<(u16, Option<[u8; 4]>, Option<[u8; 16]>)> {
     match (bearer.sgw_s5u_ip.ipv4, bearer.sgw_s5u_ip.ipv6) {
         (Some(v4), _) => Some((0x0100, Some(v4.octets()), None)),
         (None, Some(v6)) => Some((0x0200, None, Some(v6.octets()))),
@@ -489,6 +492,10 @@ async fn roll_back(sess: &SmfSess, bearer: &SmfBearer, with_dl: bool) {
 /// bearer this module did not install (`eps_rule_index` 0, e.g. one that came over N26):
 /// its rules are not this module's to remove.
 pub(crate) async fn delete_dedicated_bearer_locally(sess: &SmfSess, bearer: &SmfBearer) -> bool {
+    if bearer.is_of_qos_flow {
+        eps_flows::bearer_ended(sess, bearer).await;
+        return true;
+    }
     if bearer.eps_rule_index == 0 {
         return false;
     }
@@ -966,7 +973,7 @@ pub async fn deactivate_on_command(
                 // came over N26 / EPS interworking, with #583's rule ids) is REFUSED, not
                 // deleted locally: its PGW-U rules are not this module's to remove, and
                 // dropping only the store entry would leave them steering its traffic.
-                Some(b) if b.eps_rule_index == 0 => {
+                Some(b) if b.eps_rule_index == 0 && !b.is_of_qos_flow => {
                     refused.push((ebi, Gtp2Cause::RequestRejectedReasonNotSpecified))
                 }
                 Some(b) => bearers.push(b),
@@ -1208,7 +1215,11 @@ async fn delete_bearers(
         }
     };
     for bearer in bearers.iter().filter(|b| !kept.contains(&b.ebi)) {
-        // Every bearer here is one of this module's (`eps_rule_index != 0`).
+        if bearer.is_of_qos_flow {
+            eps_flows::bearer_ended(sess, bearer).await;
+            continue;
+        }
+        // Every other bearer here is one of this module's (`eps_rule_index != 0`).
         // One lock at a time: `stored_filters` takes its own.
         let stored = handle
             .read()
@@ -1308,7 +1319,7 @@ fn pdn_precedences(ctx: &context::SmfContext, sess: &SmfSess) -> Vec<u8> {
 /// requested value when that is free and above the previous filter's; otherwise it gets
 /// the lowest free value above the previous one. So a first rule's `0, 1` stays `0, 1`,
 /// and a second rule asking for `0, 1` gets `2, 3`. `Err` when the 256 values run out.
-fn assign_precedences(filters: &mut [PacketFilter], taken: &[u8]) -> Result<(), String> {
+pub(crate) fn assign_precedences(filters: &mut [PacketFilter], taken: &[u8]) -> Result<(), String> {
     let mut order: Vec<usize> = (0..filters.len()).collect();
     order.sort_by_key(|&i| filters[i].precedence);
     let mut floor: u16 = 0;

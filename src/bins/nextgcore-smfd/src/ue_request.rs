@@ -109,6 +109,12 @@ pub(crate) fn qos_ies(command: &[u8]) -> (&[u8], &[u8]) {
     )
 }
 
+/// The Mapped EPS bearer contexts IE of a PDU SESSION MODIFICATION COMMAND; empty without.
+pub(crate) fn mapped_contexts(command: &[u8]) -> &[u8] {
+    let ie = optional_ie(command, crate::gsm_build::IEI_MAPPED_EPS_BEARER_CONTEXTS);
+    ie.ok().flatten().unwrap_or_default()
+}
+
 /// The Requested QoS rules (TS 24.501 §9.11.4.13), or the 5GSM cause of the error.
 fn rules(value: &[u8]) -> Result<Vec<Rule>, u8> {
     const SYNTAX: u8 = gsm_cause::SYNTACTICAL_ERROR_IN_QOS_OPERATION;

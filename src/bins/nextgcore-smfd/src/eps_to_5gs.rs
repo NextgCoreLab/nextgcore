@@ -336,9 +336,12 @@ async fn pfcp_switch_to_ngran(
             params.remove_far_ids.push(u32::from(dl));
         }
     }
-    crate::pfcp_modify_with(crate::smf_n4_seid_for(sm_context_ref), upf_seid, &params)
-        .await
-        .map(|_| ())
+    let back = crate::eps_flows::back(sm_context_ref, &mut params).await;
+    crate::pfcp_modify_with(crate::smf_n4_seid_for(sm_context_ref), upf_seid, &params).await?;
+    if let Some(back) = back {
+        back.done();
+    }
+    Ok(())
 }
 
 /// A dedicated bearer's downlink PDR (`0x30 + EBI`): its TFT's downlink filters, its QER

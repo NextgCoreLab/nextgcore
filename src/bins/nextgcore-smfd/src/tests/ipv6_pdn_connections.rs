@@ -81,6 +81,11 @@ impl Sgw {
         answer
     }
 
+    pub(super) async fn send(&self, message: &Gtp2Message) {
+        let to = self.pgw.local_addr();
+        self.socket.send_to(&message.encode(), to).await.unwrap();
+    }
+
     pub(super) fn port(&self) -> u16 {
         self.socket.local_addr().unwrap().port()
     }

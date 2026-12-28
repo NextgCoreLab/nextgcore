@@ -24,10 +24,10 @@ use serde_json::{Map, Value};
 
 use crate::ethernet::Flow;
 use crate::gsm_build::{
-    encode_bitrate, encode_qos_flow_descriptions, encode_qos_rules, pf_component_type,
-    pf_direction, qos_flow_description_code, qos_flow_param_id, qos_rule_code,
-    PacketFilterComponent, PacketFilterContent, QosFlowDescription, QosFlowParam, QosRule,
-    QosRulePacketFilter,
+    delete_mapped_eps_bearer_context, encode_bitrate, encode_qos_flow_descriptions,
+    encode_qos_rules, pf_component_type, pf_direction, qos_flow_description_code,
+    qos_flow_param_id, qos_rule_code, PacketFilterComponent, PacketFilterContent,
+    QosFlowDescription, QosFlowParam, QosRule, QosRulePacketFilter,
 };
 use crate::n2_transfer;
 use crate::n4_build::QerParams;
@@ -89,6 +89,12 @@ pub struct QosFlow {
     pub binding: Binding,
     /// The sums over its PCC rules, for a GBR 5QI.
     pub rates: Option<FlowRates>,
+    /// The identity of its EPS bearer ([`crate::eps_flows`]).
+    #[serde(default)]
+    pub ebi: Option<u8>,
+    /// It is in EPS, and its downlink goes through the FAR of that bearer.
+    #[serde(default)]
+    pub has_own_far: bool,
 }
 
 /// A packet filter of a QoS rule: a flow description of the PCC rule and its directions.
@@ -402,7 +408,7 @@ impl QosFlow {
                 pre_emptable: b.arp.preempt_vuln == "PREEMPTABLE",
             },
             gbr: self.rates.map(Into::into),
-            e_rab_id: None,
+            e_rab_id: self.ebi,
             qos_monitoring: None,
             optional: n2_transfer::OptionalQos {
                 priority_level: b.priority_level,
@@ -423,6 +429,7 @@ impl QosFlow {
                 data: w.to_be_bytes().to_vec(),
             });
         }
+        params.extend(self.ebi.map(ebi_param));
         QosFlowDescription {
             identifier: self.qfi,
             code: qos_flow_description_code::CREATE_NEW_QOS_FLOW_DESCRIPTION,
@@ -523,6 +530,10 @@ pub(crate) fn assign(
             None => take_lowest(&mut taken, 1),
         };
         kept.insert(of_rules, f.qfi);
+        // It keeps its EPS bearer too.
+        if let Some(i) = installed_flows.iter().find(|i| i.qfi == f.qfi) {
+            (f.ebi, f.has_own_far) = (i.ebi, i.has_own_far);
+        }
     }
     let refs: BTreeMap<u8, FlowRefs> = flows.iter().map(|f| (f.qfi, f.refs())).collect();
     let mut qris: BTreeSet<u8> = installed_rules
@@ -564,6 +575,8 @@ pub struct Unsynced {
     pub ran_flows: BTreeSet<u8>,
     /// #3658: the default flow and its mapped EPS bearer context, at the UE.
     pub ue_default_flow: bool,
+    /// The identities of mapped EPS bearer contexts besides that one, at the UE.
+    pub ue_ebis: BTreeSet<u8>,
 }
 
 impl Unsynced {
@@ -573,7 +586,10 @@ impl Unsynced {
 
     /// Whether there is something besides the default flow.
     pub(crate) fn has_own_flows(&self) -> bool {
-        !(self.ue_rules.is_empty() && self.ue_flows.is_empty() && self.ran_flows.is_empty())
+        !(self.ue_rules.is_empty()
+            && self.ue_flows.is_empty()
+            && self.ran_flows.is_empty()
+            && self.ue_ebis.is_empty())
     }
 
     /// Add what differs between the rules and flows `before` and `after`.
@@ -606,6 +622,12 @@ impl Unsynced {
                 self.ran_flows.insert(*qfi);
             }
         }
+        // A rule can change the packet filters of another flow's bearer too: no two have the
+        // same precedence.
+        let contexts = |(rules, flows)| crate::eps_flows::contexts(rules, flows);
+        let (old, new) = (contexts(before), contexts(after));
+        let differs = |ebi: &&u8| old.get(ebi) != new.get(ebi);
+        (self.ue_ebis).extend(old.keys().chain(new.keys()).filter(differs));
     }
 }
 
@@ -615,6 +637,8 @@ impl Unsynced {
 pub struct AuthorizedQos {
     pub rules: Vec<QosRule>,
     pub descriptions: Vec<QosFlowDescription>,
+    /// The mapped EPS bearer contexts, encoded, without that of the default flow.
+    pub mapped: Vec<u8>,
 }
 
 /// The QoS rules and QoS flow descriptions in a PDU SESSION MODIFICATION COMMAND, encoded, by
@@ -623,23 +647,26 @@ pub struct AuthorizedQos {
 pub(crate) struct InCommand {
     pub rules: BTreeMap<u8, Vec<u8>>,
     pub flows: BTreeMap<u8, Vec<u8>>,
+    /// The mapped EPS bearer contexts.
+    pub mapped: BTreeMap<u8, Vec<u8>>,
 }
 
 impl InCommand {
     pub(crate) fn of(command: &[u8]) -> Self {
         let (rules, flows) = crate::ue_request::qos_ies(command);
-        Self::read(rules, flows)
+        Self::read(rules, flows, crate::ue_request::mapped_contexts(command))
     }
 
     pub(crate) fn with(qos: &AuthorizedQos) -> Self {
         Self::read(
             &encode_qos_rules(&qos.rules),
             &encode_qos_flow_descriptions(&qos.descriptions),
+            &qos.mapped,
         )
     }
 
-    /// TS 24.501 Figures 9.11.4.13.1 and 9.11.4.12.2.
-    fn read(mut rules: &[u8], mut flows: &[u8]) -> Self {
+    /// TS 24.501 Figures 9.11.4.13.1, 9.11.4.12.2 and 9.11.4.8.2.
+    fn read(mut rules: &[u8], mut flows: &[u8], mut mapped: &[u8]) -> Self {
         let mut all = Self::default();
         while let [id, high, low, ..] = *rules {
             let len = 3 + usize::from(u16::from_be_bytes([high, low]));
@@ -659,6 +686,14 @@ impl InCommand {
             all.flows.insert(id & 0x3F, flow.to_vec());
             flows = rest;
         }
+        while let [id, high, low, ..] = *mapped {
+            let len = 3 + usize::from(u16::from_be_bytes([high, low]));
+            let Some((context, rest)) = mapped.split_at_checked(len) else {
+                break;
+            };
+            all.mapped.insert(id >> 4, context.to_vec());
+            mapped = rest;
+        }
         all
     }
 }
@@ -668,6 +703,10 @@ pub(crate) fn all_for_ue(rules: &[SdfRule], flows: &[QosFlow]) -> AuthorizedQos 
     AuthorizedQos {
         rules: rules.iter().filter_map(ue_rule).collect(),
         descriptions: flows.iter().map(QosFlow::description).collect(),
+        mapped: crate::eps_flows::contexts(rules, flows)
+            .into_values()
+            .flatten()
+            .collect(),
     }
 }
 
@@ -703,7 +742,17 @@ pub(crate) fn changes_for_ue(
             .filter(|id| !now.descriptions.iter().any(|d| d.identifier == **id))
             .map(gone_flow)
             .collect(),
+        mapped: Vec::new(),
     };
+    let contexts = crate::eps_flows::contexts(rules, flows);
+    let is_there = |ebi: &&u8| contexts.contains_key(*ebi);
+    let (set_up, ended): (Vec<&u8>, Vec<&u8>) = unsynced.ue_ebis.iter().partition(is_there);
+    let ended = ended
+        .into_iter()
+        .map(|ebi| delete_mapped_eps_bearer_context(*ebi));
+    out.mapped = ended.flatten().collect();
+    let set_up = set_up.into_iter().filter_map(|ebi| contexts.get(ebi));
+    out.mapped.extend(set_up.flatten());
     out.rules.extend(
         now.rules
             .into_iter()
@@ -898,6 +947,8 @@ mod tests {
                 gfbr_dl: m * 1_000_000,
                 ..Default::default()
             }),
+            ebi: None,
+            has_own_far: false,
         }
     }
 

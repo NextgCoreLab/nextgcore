@@ -86,51 +86,7 @@ pub fn default_flow_arp(priority_level: u8) -> serde_json::Value {
     crate::n2_transfer::Arp::default_flow(priority_level).to_sbi_json()
 }
 
-/// Request one EBI for a session's default QoS flow.
-///
-/// Returns the assigned EBI, or `None` when the leg is off, the AMF is unknown or
-/// unreachable, it refused, or it had none left. `None` always means "this session
-/// proceeds without EPS interworking", never "fail the session".
-///
-/// `amf_uri` is the AMF's callback root, which is the only address the SMF has for
-/// it — the same source `send_n1_n2_message_transfer` uses. A create request that
-/// carried no `smContextStatusUri` therefore cannot get an EBI, and says so.
-pub async fn request_ebi(
-    amf_uri: Option<&str>,
-    supi: &str,
-    pdu_session_id: u8,
-    arp_priority_level: u8,
-) -> Option<u8> {
-    let body = serde_json::json!({
-        "pduSessionId": pdu_session_id,
-        // One ARP entry, so one EBI: this SMF authorises a single default QoS flow
-        // per session on the live path, and asking for more than it has flows for
-        // would burn identities out of an eleven-wide per-UE space.
-        "arpList": [default_flow_arp(arp_priority_level)],
-    });
-
-    let response = post_assign_ebi(amf_uri, supi, pdu_session_id, &body, "assignment").await?;
-    if response.status != 200 {
-        log::warn!(
-            "[{supi}] AMF refused EBI assignment for PSI {pdu_session_id}: status={}. \
-             The session proceeds without EPS interworking.",
-            response.status,
-            supi = crate::context::log_ue(&supi)
-        );
-        return None;
-    }
-
-    parse_assigned_ebi(response.http.content.as_deref().unwrap_or_default()).or_else(|| {
-        log::warn!(
-            "[{supi}] AMF answered 200 to EBI assignment for PSI {pdu_session_id} but \
-             `assignedEbiList` named no usable EPS bearer identity",
-            supi = crate::context::log_ue(&supi)
-        );
-        None
-    })
-}
-
-/// Give an assigned EBI back to the AMF when its PDU session is released
+/// Give assigned EBIs back to the AMF, as when their PDU session is released
 /// (issue #291, TS 29.518 §6.1.6.2.5's `releasedEbiList`).
 ///
 /// The identity space is **eleven wide per UE** — TS 24.301 §9.3.2 reserves 0..=4 —
@@ -139,7 +95,7 @@ pub async fn request_ebi(
 /// side is lowest-free, so the space does not look under pressure until it is gone,
 /// and the twelfth session gets a `403 INSUFFICIENT_RESOURCES` with no live bearers
 /// to account for it. The failure is silent in the direction that matters:
-/// [`request_ebi`] treats every failure as non-fatal, so nothing surfaces except
+/// [`crate::eps_flows`] treats every failure as non-fatal, so nothing surfaces except
 /// that interworking has quietly stopped working for that subscriber.
 ///
 /// Returns `true` when the AMF confirmed the release. A `false` is **not** a session
@@ -149,8 +105,13 @@ pub async fn request_ebi(
 /// The disabled leg returns early and says nothing: `false` would otherwise conflate
 /// "not attempted" with "attempted and lost", and the leak warning below would name a
 /// consequence that a deployment with interworking off cannot have.
-pub async fn release_ebi(amf_uri: Option<&str>, supi: &str, pdu_session_id: u8, ebi: u8) -> bool {
-    if !enabled() {
+pub async fn release_ebis(
+    amf_uri: Option<&str>,
+    supi: &str,
+    pdu_session_id: u8,
+    ebis: &[u8],
+) -> bool {
+    if !enabled() || ebis.is_empty() {
         return false;
     }
     let body = serde_json::json!({
@@ -158,7 +119,7 @@ pub async fn release_ebi(amf_uri: Option<&str>, supi: &str, pdu_session_id: u8, 
         // The AMF frees these BEFORE it allocates anything in the same request, and
         // treats a release of an EBI it does not hold as a success — so this is
         // safely repeatable and cannot strand a retry (`handle_assign_ebi`).
-        "releasedEbiList": [ebi],
+        "releasedEbiList": ebis,
     });
 
     let Some(response) = post_assign_ebi(amf_uri, supi, pdu_session_id, &body, "release").await
@@ -166,8 +127,8 @@ pub async fn release_ebi(amf_uri: Option<&str>, supi: &str, pdu_session_id: u8, 
         // `post_assign_ebi` logs why it could not send; name the consequence here,
         // where the leaked identity is known.
         log::warn!(
-            "[{supi}] EPS bearer identity {ebi} (PSI {pdu_session_id}) could not be \
-             returned to the AMF and is LEAKED until this UE deregisters: the UE has \
+            "[{supi}] EPS bearer identities {ebis:?} (PSI {pdu_session_id}) could not be \
+             returned to the AMF and are LEAKED until this UE deregisters: the UE has \
              eleven per its whole registration, so repeated releases like this one end \
              in a 403 for a session with no live bearers",
             supi = crate::context::log_ue(&supi)
@@ -176,8 +137,8 @@ pub async fn release_ebi(amf_uri: Option<&str>, supi: &str, pdu_session_id: u8, 
     };
     if response.status != 200 {
         log::warn!(
-            "[{supi}] AMF refused to release EPS bearer identity {ebi} (PSI \
-             {pdu_session_id}): status={}. The identity is LEAKED until this UE \
+            "[{supi}] AMF refused to release EPS bearer identities {ebis:?} (PSI \
+             {pdu_session_id}): status={}. They are LEAKED until this UE \
              deregisters.",
             response.status,
             supi = crate::context::log_ue(&supi)
@@ -185,7 +146,7 @@ pub async fn release_ebi(amf_uri: Option<&str>, supi: &str, pdu_session_id: u8, 
         return false;
     }
     log::info!(
-        "[{supi}] EPS bearer identity {ebi} (PSI {pdu_session_id}) returned to the AMF",
+        "[{supi}] EPS bearer identities {ebis:?} (PSI {pdu_session_id}) returned to the AMF",
         supi = crate::context::log_ue(&supi)
     );
     true
@@ -202,7 +163,7 @@ pub async fn release_ebi(amf_uri: Option<&str>, supi: &str, pdu_session_id: u8, 
 /// it — the same source `send_n1_n2_message_transfer` uses. A session whose create
 /// carried no `smContextStatusUri` therefore can neither get an EBI nor give one
 /// back, and says so.
-async fn post_assign_ebi(
+pub(crate) async fn post_assign_ebi(
     amf_uri: Option<&str>,
     supi: &str,
     pdu_session_id: u8,
@@ -254,34 +215,24 @@ async fn post_assign_ebi(
     }
 }
 
-/// Pull the first usable EBI out of an `AssignedEbiData` body.
+/// The identities of an `AssignedEbiData` body with the ARP each was assigned for, `null` for an
+/// entry without one. `assignedEbiList` may be empty.
 ///
-/// Separated from the request so the parse is testable against the shapes a
-/// conformant AMF may send, including the empty `assignedEbiList` that
-/// `minItems: 0` permits and that means "none was assigned".
-///
-/// An EBI outside 5..=15 is REFUSED rather than stored: TS 24.301 §9.3.2 reserves
-/// 0..=4, and putting a reserved identity into a Mapped EPS bearer contexts IE
-/// would tell the UE to build a bearer on it.
-pub fn parse_assigned_ebi(body: &str) -> Option<u8> {
-    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
-    parsed
-        .get("assignedEbiList")?
-        .as_array()?
-        .iter()
-        .filter_map(|entry| entry.get("epsBearerId").and_then(serde_json::Value::as_u64))
-        .find_map(|ebi| {
-            let ebi = u8::try_from(ebi).ok()?;
-            if (5..=15).contains(&ebi) {
-                Some(ebi)
-            } else {
-                log::warn!(
-                    "AMF assigned EPS bearer identity {ebi}, which TS 24.301 §9.3.2 \
-                     reserves; ignoring it"
-                );
-                None
-            }
-        })
+/// One that is not 5 to 15 is left out: TS 24.301 §9.3.2 reserves 0..=4, and a Mapped EPS
+/// bearer contexts IE with it would have the UE build a bearer on it. So is a repeated one.
+pub(crate) fn assigned_ebis(body: &str) -> Vec<(u8, serde_json::Value)> {
+    let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let mut assigned: Vec<(u8, serde_json::Value)> = Vec::new();
+    for entry in parsed["assignedEbiList"].as_array().into_iter().flatten() {
+        let ebi = entry["epsBearerId"].as_u64();
+        let usable = (ebi.and_then(|e| u8::try_from(e).ok()))
+            .filter(|e| (5..=15).contains(e) && !assigned.iter().any(|(a, _)| a == e));
+        match usable {
+            Some(ebi) => assigned.push((ebi, entry["arp"].clone())),
+            None => log::warn!("The AMF assigned the EPS bearer identity {ebi:?}: not usable"),
+        }
+    }
+    assigned
 }
 
 /// Record an assigned EBI on a QoS flow for `sess_id` (#117).
@@ -741,6 +692,25 @@ pub fn ebi_arp_mapping(ebi: u8, qos: &crate::context::Qos) -> serde_json::Value 
     })
 }
 
+/// The identity that a session with nothing but a default QoS flow gets.
+#[cfg(test)]
+pub(crate) async fn request_ebi(
+    amf_uri: Option<&str>,
+    supi: &str,
+    psi: u8,
+    arp_priority_level: u8,
+) -> Option<u8> {
+    let of = crate::eps_flows::Asking {
+        amf_uri: amf_uri.map(str::to_string),
+        supi: supi.to_string(),
+        psi,
+    };
+    let asked = crate::eps_flows::at_establishment(of, (9, arp_priority_level), &[], &mut []);
+    let (ebi, mut assigned) = asked.await;
+    assigned.keep();
+    ebi
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,32 +931,23 @@ mod tests {
     /// is answering "none assigned" in the shape of an assignment, and storing it
     /// would put EBI 0 into a Mapped EPS bearer contexts IE.
     #[test]
-    fn parse_assigned_ebi_takes_the_first_usable_identity() {
-        assert_eq!(
-            parse_assigned_ebi(
-                r#"{"pduSessionId":5,"assignedEbiList":[{"epsBearerId":7,"arp":{"priorityLevel":8}}]}"#
-            ),
-            Some(7)
-        );
+    fn assigned_ebis_are_those_that_can_be_used() {
+        let ebis = |list: serde_json::Value| -> Vec<u8> {
+            let body = serde_json::json!({ "pduSessionId": 5, "assignedEbiList": list });
+            let all = assigned_ebis(&body.to_string()).into_iter();
+            all.map(|(ebi, _)| ebi).collect()
+        };
+        let is = |ebi: u64| serde_json::json!({ "epsBearerId": ebi });
+        assert_eq!(ebis(serde_json::json!([is(7), is(5)])), [7, 5]);
         // minItems: 0 -- an empty list is legal and means none was assigned.
-        assert_eq!(
-            parse_assigned_ebi(r#"{"pduSessionId":5,"assignedEbiList":[]}"#),
-            None
-        );
-        // Reserved identities are skipped, and a usable later entry still wins.
-        assert_eq!(
-            parse_assigned_ebi(
-                r#"{"assignedEbiList":[{"epsBearerId":0},{"epsBearerId":4},{"epsBearerId":5}]}"#
-            ),
-            Some(5)
-        );
-        assert_eq!(
-            parse_assigned_ebi(r#"{"assignedEbiList":[{"epsBearerId":16}]}"#),
-            None,
-            "16 is outside the EpsBearerId range and must not be stored"
-        );
-        assert_eq!(parse_assigned_ebi("not json"), None);
-        assert_eq!(parse_assigned_ebi(r#"{"pduSessionId":5}"#), None);
+        assert!(ebis(serde_json::json!([])).is_empty());
+        let odd = serde_json::json!([is(0), is(4), is(5), is(16), is(261), is(5), {}]);
+        assert_eq!(ebis(odd), [5]);
+        assert!(assigned_ebis("not json").is_empty());
+        assert!(assigned_ebis(r#"{"pduSessionId":5}"#).is_empty());
+        let with_arp = r#"{"assignedEbiList":[{"epsBearerId":7,"arp":{"priorityLevel":8}}]}"#;
+        let arp = serde_json::json!({ "priorityLevel": 8 });
+        assert_eq!(assigned_ebis(with_arp), [(7, arp)]);
     }
 
     /// The ARP this SMF sends carries all three members `Arp` declares required,
