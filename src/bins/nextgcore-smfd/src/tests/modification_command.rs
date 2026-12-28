@@ -73,7 +73,7 @@ async fn a_command_has_the_changed_mapped_context_3483() {
         (1, gbr, Some(DELETED.to_vec()), false),
         (8, json!({}), created(8), true),
         // Without a QCI.
-        (69, json!({}), Some(DELETED.to_vec()), true),
+        (200, json!({}), Some(DELETED.to_vec()), true),
         (5, json!({}), created(5), true),
     ] {
         let (_, _, command, _) = s.notify(default_qos(five_qi, rates)).await;
@@ -141,8 +141,8 @@ fn an_accept_maps_the_default_flow_to_its_bearer_3483() {
         .map(|i| i.0)
         .collect();
     assert_eq!(order, [0x29, 0x22, 0x7B, 0x25]);
-    // 5QI 69 has no QCI, so no context: an empty one is an error to the UE.
-    let without_qci = ies_of_accept(&accept(69, Some(6)));
+    // 5QI 200 has no QCI, so no context: an empty one is an error to the UE.
+    let without_qci = ies_of_accept(&accept(200, Some(6)));
     let order: Vec<u8> = without_qci.iter().map(|i| i.0).collect();
     assert_eq!(order, [0x29, 0x22, 0x79, 0x7B, 0x25]);
 }
@@ -152,7 +152,7 @@ fn an_accept_maps_the_default_flow_to_its_bearer_3483() {
 async fn a_takeover_creates_no_empty_mapped_context_3483() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
-    for (psi, five_qi, context) in [(8, 69, None), (9, 7, created(7))] {
+    for (psi, five_qi, context) in [(8, 200, None), (9, 7, created(7))] {
         let s = Session::new(psi).await;
         update_binding(&s.rig.reference, |b| b.mapped_eps_bearer_id = Some(6));
         s.notify(default_qos(five_qi, json!({}))).await;
@@ -395,12 +395,12 @@ async fn a_later_command_has_the_unconfirmed_default_flow_3658() {
     s.confirmed().await;
 
     // The deletion of the context as well.
-    let (_, _, gone, _) = s.notify(default_qos(69, json!({}))).await;
+    let (_, _, gone, _) = s.notify(default_qos(200, json!({}))).await;
     let (_, _, again, _) = s.notify(ambr("6 Mbps")).await;
     for command in [&gone, &again] {
         let (context, description) = default_flow_in(&s, command);
         assert_eq!(context, Some(DELETED.to_vec()));
-        assert_eq!(description, told(&s, 69).1);
+        assert_eq!(description, told(&s, 200).1);
     }
     s.confirmed().await;
     assert!(!unconfirmed());

@@ -1017,6 +1017,10 @@ a deactivated connection, and paging a connected UE is a spurious service reques
 - `vsmfReleaseOnly` is parsed and **logged, not honoured**: this SMF has no
   V-SMF/H-SMF split on the `sm-contexts` path, so acting on the flag would mean
   pretending to a split that does not exist.
+- A QoS flow is an EPS bearer only when its 5QI has a QCI (#3806). The standardized 5QIs
+  1 to 10, 65 to 67, 69 to 76, 79, 80 and 82 to 85 have the QCI of the same number (TS 23.502
+  Annex C, TS 23.203 Table 6.1.7-A and B). The 5QIs 86 to 90 and the non-standardized ones have
+  none: a session with such a 5QI on its default flow does not move to EPS.
 - The create handler's *success* path is unreachable in this tree's test harness (it
   needs a PFCP-responding UPF, and no test establishes an N4 session), so what tests
   cover is the registration function's invariant plus the rollback contract.
