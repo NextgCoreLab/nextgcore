@@ -1233,6 +1233,33 @@ mod tests {
     /// #476, strict peer: the Forward Relocation Response this MME builds is read by amfd's
     /// REAL parser with the F-Container's Container Type octet stripped — so the source gNB gets
     /// the target eNB's container byte for byte, without a spurious leading `0x03`.
+    /// Table 7.3.1-2: each address that the UE has, IPv4 at instance 0 and IPv6 at instance 1.
+    #[test]
+    fn a_pdn_connection_names_both_addresses_of_the_ue_3542() {
+        let four = [10, 45, 0, 7];
+        let mut six = [0u8; 16];
+        six[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        six[15] = 2;
+        let bearer = crate::context::MmeBearer {
+            ebi: 5,
+            ..Default::default()
+        };
+        for (v4, v6) in [
+            (Some(four), None),
+            (None, Some(six)),
+            (Some(four), Some(six)),
+        ] {
+            let mut sess = crate::context::MmeSess {
+                apn: "internet".into(),
+                ..Default::default()
+            };
+            sess.paa.addr = v4.unwrap_or_default();
+            sess.paa.addr6 = v6.unwrap_or_default();
+            let pdn = handover_pdn_connection(&sess, std::slice::from_ref(&bearer)).unwrap();
+            assert_eq!((pdn.ipv4_address(), pdn.ipv6_address()), (v4, v6));
+        }
+    }
+
     #[test]
     fn amfd_reads_the_target_to_source_container_without_its_type_octet() {
         let response =

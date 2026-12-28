@@ -10091,7 +10091,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     );
                     // #540: the gNB holds the session's user plane again -- after
                     // establishment, a Service Request re-activation or a path switch.
-                    Box::pin(eps_to_5gs::end_leftover(sm_context_ref)).await;
+                    Box::pin(eps_to_5gs::limit::end_leftover(sm_context_ref)).await;
                     mark_up_cnx_state(sm_context_ref, context::UpCnxState::Activated);
                     // #1390: a QOS_MON subscription covering the session, not yet
                     // installed on it, is now. After an Xn path switch the new gNB
@@ -17124,6 +17124,7 @@ mod tests {
     mod log_identities;
     mod modification_command;
     mod moves_back_to_5gs;
+    mod moves_from_eps;
     mod moves_through_the_epc;
     mod moves_to_eps;
     mod network_release_in_eps;

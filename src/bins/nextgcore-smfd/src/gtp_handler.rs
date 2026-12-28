@@ -1919,9 +1919,7 @@ async fn create_session(
     // were installed with above.
     bearer.qfi = bc.ebi;
     let eps_psi = crate::eps_iwk::pdu_session_id_from_pco(req.pco.as_deref(), req.epco.as_deref());
-    // #3542: a move to 5GS would lose the prefix, so the UE is not told that it can move.
-    let stays_in_eps = eps_psi.is_some() && prefix.is_some();
-    let mapped_pco = eps_psi.filter(|_| !stays_in_eps).map(|psi| {
+    let mapped_pco = eps_psi.map(|psi| {
         sess.eps_psi = Some(psi);
         sess.s_nssai = crate::eps_iwk::interworking_snssai();
         let extended = req.epco.is_some();
@@ -2008,7 +2006,6 @@ async fn create_session(
     let (pco, epco) = match mapped_pco.as_ref() {
         Some((mapped, true)) => (req.pco.as_deref(), Some(mapped.as_slice())),
         Some((mapped, false)) => (Some(mapped.as_slice()), req.epco.as_deref()),
-        None if stays_in_eps => (None, None),
         None => (req.pco.as_deref(), req.epco.as_deref()),
     };
     let response = crate::gtp_build::build_create_session_response(

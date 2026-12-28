@@ -448,10 +448,9 @@ async fn the_next_smf_deletes_the_pdn_connections_3542() {
     assert!(!next.ipv6_pool.take(prefix_of(&answer)));
 }
 
-/// Until the prefix goes with a move to 5GS, a UE with one is not told that it can move. One
-/// with IPv4 alone is, as before.
+/// The UE is told that its connection can move to 5GS, whatever the type.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pdn_connection_with_a_prefix_stays_in_eps_3542() {
+async fn a_pdn_connection_of_each_type_can_move_to_5gs_3542() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _seeded = crate::context::SeededState::track();
@@ -462,15 +461,11 @@ async fn a_pdn_connection_with_a_prefix_stays_in_eps_3542() {
     let sgw = Sgw::new().await;
     // The UE's PDU session ID, 7 (TS 24.008 Table 10.5.154: 001AH).
     let pco = [0x80, 0x00, 0x1a, 0x01, 0x07];
-    for (ue, asked, psi) in [
-        (0x41, IPV4, Some(7)),
-        (0x42, IPV4V6, None),
-        (0x43, IPV6, None),
-    ] {
+    for (ue, asked) in [(0x41, IPV4), (0x42, IPV4V6), (0x43, IPV6)] {
         let answer = sgw.create(ue, asked, true, SGW_U, &pco).await;
-        assert_eq!((cause(&answer), session(&answer).eps_psi), (16, psi));
-        let given = answer.get_ie(Gtp2IeType::Pco as u8, 0);
-        assert_eq!(given.is_some(), psi.is_some());
+        assert_eq!((cause(&answer), session(&answer).eps_psi), (16, Some(7)));
+        let given = answer.get_ie(Gtp2IeType::Pco as u8, 0).expect("a PCO");
+        assert_ne!(given.value[..], pco, "the 5GS parameters");
     }
 }
 

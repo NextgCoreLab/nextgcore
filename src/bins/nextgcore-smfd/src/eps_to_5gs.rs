@@ -24,8 +24,7 @@
 //!   is left exactly as EPS was using it.
 
 mod back;
-mod limit;
-pub(crate) use limit::end_leftover;
+pub(crate) mod limit;
 
 use crate::context::{self, smf_self, SmfSess};
 use crate::eps_iwk;

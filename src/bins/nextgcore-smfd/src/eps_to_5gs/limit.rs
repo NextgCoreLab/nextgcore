@@ -29,7 +29,7 @@ pub(super) fn start(reference: &str) {
     start_with(reference, PREPARATION_LIMIT);
 }
 
-pub(super) fn start_with(reference: &str, limit: Duration) {
+pub(crate) fn start_with(reference: &str, limit: Duration) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let this = COUNT.fetch_add(1, Ordering::Relaxed);
     newest().insert(reference.to_string(), this);
