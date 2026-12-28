@@ -285,7 +285,6 @@ async fn only_the_served_snpns_are_registered_from_2937() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_update_from_an_unserved_network_ends_the_registration_2937() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     rig.server.served_nids = vec![NID.to_string()];
     let kinds = [(MOBILITY_UPDATING, Some("00000000000"), 75), (3, None, 15)];
     for (n, (asked, nid, cause)) in (2980u32..).zip(kinds) {

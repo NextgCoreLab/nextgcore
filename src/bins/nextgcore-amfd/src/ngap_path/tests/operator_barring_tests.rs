@@ -128,7 +128,6 @@ async fn an_update_of_a_barred_subscriber_is_refused_2973() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bar_ends_the_registration_or_the_sessions_2973() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     let (server, port, seen) = smf().await;
     for (n, (how, at, deregistered, releases)) in (2_973u32..).zip([
         ("no emergency", At::Connected, true, vec![]),
@@ -193,7 +192,6 @@ async fn a_bar_ends_the_registration_or_the_sessions_2973() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_paged_ue_that_comes_back_for_an_emergency_stays_2973() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     let (server, port, seen) = smf().await;
     let x = registered(&mut rig, 2_983, At::Idle, &[5], port);
     is_barred(&mut rig, x.id, false).await;
@@ -216,7 +214,6 @@ async fn a_paged_ue_that_comes_back_for_an_emergency_stays_2973() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ue_is_paged_anew_after_its_emergency_session_3524() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     let (server, port, _seen) = smf().await;
     let x = registered(&mut rig, 3_530, At::Idle, &[5, 6], port);
     rig.server.ue_auth_state.with_mut(x.id, |s| {
@@ -256,7 +253,6 @@ async fn a_ue_is_paged_anew_after_its_emergency_session_3524() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_barred_ue_is_deregistered_after_its_emergency_session_3524() {
     let mut rig = rig().await;
-    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
     let (server, port, seen) = smf().await;
     for (n, (what, at, deregistered)) in (3_524u32..).zip([
         ("barred", At::Connected, true),

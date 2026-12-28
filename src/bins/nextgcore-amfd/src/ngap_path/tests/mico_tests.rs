@@ -273,7 +273,6 @@ async fn a_sleeping_ue_is_not_paged_3632() {
 /// comes to the UE after it fell asleep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transfer_that_finds_the_ue_asleep_3632() {
-    let _queue = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
     let mut rig = Rig::new().await;
     let _configured = Configured::set(Settings::default());
     for (n, ies) in [(363_270, &[MICO][..]), (363_271, &[])] {
