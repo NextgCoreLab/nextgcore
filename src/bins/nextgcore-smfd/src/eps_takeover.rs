@@ -11,6 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::context::{smf_self, PduSessionType, PolicyBinding, SmfBearer, SmfSess, UpCnxState};
+use crate::eps_to_5gs::EndedFlows;
 use crate::gtp_build::{FTeid, Gtp2Cause};
 use crate::gtp_handler::{CreateSessionRequest, ModifyBearerRequest};
 use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, up_security};
@@ -325,9 +326,12 @@ pub(crate) async fn switch(
         .unwrap_or(prepared.user);
 
     let was_active = crate::up_connection_active(reference);
-    let (teid, address) = (user.0, user.1.octets());
+    let to = (user.0, user.1.octets());
+    // The other bearers had their identities from the AMF, which does not know them any more.
+    let mut others = Default::default();
+    let ended = EndedFlows::new(sess, |_| true, &mut others);
     let seid = sess.smf_n4_seid;
-    let moved = crate::pfcp_session_modify(seid, upf_seid, teid, address, was_active, None).await;
+    let moved = crate::pfcp_session_modify_with(seid, upf_seid, to, was_active, None, others).await;
     if let Err(e) = moved {
         log::error!("ref={reference}: the UPF did not take the downlink to the SGW ({e})");
         modify(&mut |s| {
@@ -340,6 +344,7 @@ pub(crate) async fn switch(
             "the UPF did not take the downlink",
         ));
     }
+    ended.done();
 
     crate::context::interleave("eps_takeover");
     let mut in_eps = None;
@@ -372,7 +377,7 @@ pub(crate) async fn switch(
             "the UE is back in 5GS, or the session has ended",
         ));
     };
-    set_bearers(&in_eps, &binding, prepared.ebi, user);
+    set_default_bearer(&in_eps, &binding, prepared.ebi, user);
 
     crate::session_modification::ended_by_takeover(reference);
     crate::ue_reachability::clear(reference, "the UE has taken the session to EPS");
@@ -389,27 +394,22 @@ pub(crate) async fn switch(
     Ok(in_eps)
 }
 
-/// The MME gives the bearer identities in EPS. The default bearer gets `ebi`; the others had theirs
-/// from the AMF, which does not know them any more. Their packets go over the default bearer.
-fn set_bearers(sess: &SmfSess, binding: &PolicyBinding, ebi: u8, user: (u32, Ipv4Addr)) {
+/// The MME gives the bearer identities in EPS: the default bearer gets `ebi`.
+fn set_default_bearer(sess: &SmfSess, binding: &PolicyBinding, ebi: u8, user: (u32, Ipv4Addr)) {
     let default = eps_to_5gs::session_bearers(sess).first().map(|b| b.id);
     let default = default.or_else(|| {
         let (qfi, five_qi, arp) = (binding.qfi, binding.five_qi, binding.arp_priority_level);
         eps_iwk::record_mapped_eps_bearer(sess.id, ebi, qfi, five_qi, arp, &binding.supi)
     });
+    let Some(id) = default else { return };
     let ctx = smf_self();
     let Ok(ctx) = ctx.read() else { return };
-    for id in sess.bearer_ids.iter().copied().chain(default) {
-        ctx.bearer_modify(id, |b| match Some(id) == default {
-            true => {
-                b.ebi = ebi;
-                b.is_ebi_revoked = false;
-                b.sgw_s5u_teid = user.0;
-                b.sgw_s5u_ip.ipv4 = Some(user.1);
-            }
-            false => b.ebi = 0,
-        });
-    }
+    ctx.bearer_modify(id, |b| {
+        b.ebi = ebi;
+        b.is_ebi_revoked = false;
+        b.sgw_s5u_teid = user.0;
+        b.sgw_s5u_ip.ipv4 = Some(user.1);
+    });
 }
 
 /// Step 14: the NG-RAN releases its resources, if it has any, and no N1 message goes to the UE.

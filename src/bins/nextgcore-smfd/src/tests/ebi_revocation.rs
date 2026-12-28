@@ -5,9 +5,10 @@ use super::eps_flows::{
     with, without_bearer, Net,
 };
 use super::eps_transfer::{container, PGW_C};
+use super::ipv6_dedicated_bearers::{rule as media, SgwPort, FROM_ANY};
 use super::ipv6_pdn_connections::teid_of;
 use super::moves_back_to_5gs::{
-    acknowledge, body_of, connection, ends, ids, prepare, GNB, REMOVE_PDR,
+    acknowledge, body_of, connection, ends, ids, prepare, CREATE_PDR, GNB, REMOVE_PDR,
 };
 use super::moves_to_eps::{ends_settled, session_of, with_dedicated_bearer};
 use super::*;
@@ -21,6 +22,7 @@ use std::time::Duration;
 
 const COMPLETE: u8 = gsm_build::message_type::PDU_SESSION_MODIFICATION_COMPLETE;
 const DELETE: u8 = 2;
+const REMOVE_QER: u16 = 18;
 
 async fn updated(reference: &str, body: Value) -> (u16, Value) {
     let update = ho_update(reference, body, None);
@@ -31,6 +33,22 @@ async fn updated(reference: &str, body: Value) -> (u16, Value) {
 
 async fn revoke(reference: &str, ebis: Value) -> (u16, Value) {
     updated(reference, json!({ "revokeEbiList": ebis })).await
+}
+
+/// The UPF has downlink rules for the flows of the bearers `ebis`.
+fn with_downlink_rules(reference: &str, ebis: &[u8]) {
+    let id = session_of(reference).id;
+    let ctx = smf_self();
+    let ctx = ctx.read().unwrap();
+    ctx.sess_modify(id, |s| s.dedicated_dl_ebis = ebis.to_vec());
+}
+
+/// The PGW-C has a rule for a new bearer of the session `id`, and the SGW-C does `answer`.
+async fn activates_a_bearer(net: &Net, id: u64, answer: impl std::future::Future<Output = ()>) {
+    let _port = SgwPort::of(&net.sgw);
+    net.sgw.pgw.set_local_pcc_rules(vec![media(&[FROM_ANY])]);
+    let activated = crate::eps_bearer::activate_local_rules(&net.sgw.pgw, id, "internet");
+    tokio::join!(activated, answer);
 }
 
 fn operations(n1: &[u8]) -> BTreeMap<u8, u8> {
@@ -290,10 +308,32 @@ async fn a_bearer_from_eps_loses_its_identity_3807() {
     let moves = moved(&reference, &Asked::default());
     assert_eq!(moves.into_keys().collect::<Vec<_>>(), [5, 10]);
 
-    // In EPS the MME can use the identity for another bearer. The flow ended when
-    // the UE went there (TS 24.501 §6.1.4.1).
+    // The session does not get to EPS: the flow stays.
+    with_downlink_rules(&reference, &[8, 10]);
     let (octets, teid) = connection(&reference);
-    net.sgw.modify(teid, (0x3807, Ipv4Addr::LOCALHOST)).await;
+    let sgw_u = |teid| (teid, Ipv4Addr::LOCALHOST);
+    net.sgw.takes_over.set(Some(0x138));
+    net.upf.reject_modification(1);
+    assert_ne!(net.sgw.asked_to_modify(teid, sgw_u(0x3807)).await, 16);
+    assert_eq!(flows(), [(qfi, Some(5)), (8, None), (10, Some(10))]);
+    assert_eq!(session_of(&reference).dedicated_dl_ebis, [8, 10]);
+
+    // Nor with a request that leaves the default bearer out.
+    let other = [(10, 0x380A, Ipv4Addr::LOCALHOST)];
+    net.sgw.asked_to_modify_bearers(teid, &other).await;
+    assert_eq!(flows(), [(qfi, Some(5)), (8, None), (10, Some(10))]);
+
+    // It ends when the UE goes there (TS 24.501 §6.1.4.1), with its rules.
+    net.upf.clear_seen();
+    let all = [5, 8, 10].map(|ebi| (ebi, 0x3800 + u32::from(ebi), Ipv4Addr::LOCALHOST));
+    let (_, outcome) = net.sgw.asked_to_modify_bearers(teid, &all).await;
+    assert_eq!(outcome, [(5, 16), (8, 64), (10, 16)]);
+    let bodies = net.upf.modification_bodies();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(ids(&bodies[0], REMOVE_PDR), [0x18, 0x38]);
+    assert_eq!(ids(&bodies[0], REMOVE_QER), [0x18]);
+    assert_eq!(flows(), [(qfi, Some(5)), (10, Some(10))]);
+    assert_eq!(session_of(&reference).dedicated_dl_ebis, [10]);
     let id = session_of(&reference).id;
     let of = |ebi: u8| {
         let ctx = smf_self();
@@ -301,37 +341,41 @@ async fn a_bearer_from_eps_loses_its_identity_3807() {
         found.is_some()
     };
     assert_eq!((of(8), of(10)), (false, true));
+
+    // The MME gives the identity to a new bearer, which comes back with the session.
+    let new = async {
+        let asked = net.sgw.is_asked().await;
+        net.sgw.accepts(&asked, teid, 8, sgw_u(0x3818)).await;
+    };
+    activates_a_bearer(&net, id, new).await;
+    assert!(of(8));
+    net.upf.clear_seen();
     let resp = prepare(supi, &octets, json!({})).await;
     assert_eq!(resp.status, 201);
     let n2 = test_view::setup_request(&resp.http.parts[0].data);
     let e_rabs: Vec<_> = n2.flows.iter().map(|f| (f.0, f.2)).collect();
-    assert_eq!(e_rabs, [(qfi, Some(5)), (10, Some(10))]);
+    assert_eq!(e_rabs, [(qfi, Some(5)), (10, Some(10)), (8, Some(8))]);
     let allocated = body_of(&resp)["allocatedEbiList"].clone();
     let allocated = allocated.as_array().unwrap().iter();
     let allocated: Vec<_> = allocated.map(|e| e["epsBearerId"].as_u64()).collect();
-    assert_eq!(allocated, [Some(5), Some(10)]);
-    let taken = [(qfi, false), (10, false)];
-    assert_eq!(acknowledge(&reference, GNB, &taken).await, [5, 10]);
-    {
-        let ctx = smf_self();
-        let ctx = ctx.read().unwrap();
-        ctx.sess_modify(id, |s| s.dedicated_dl_ebis = vec![8, 10]);
-    }
-    net.upf.clear_seen();
+    assert_eq!(allocated, [Some(5), Some(10), Some(8)]);
+    let taken = [(qfi, false), (10, false), (8, false)];
+    assert_eq!(acknowledge(&reference, GNB, &taken).await, [5, 10, 8]);
     assert_eq!(ends(&reference, "COMPLETED").await, 200);
     let bodies = net.upf.modification_bodies();
-    let removed: Vec<u16> = bodies.iter().flat_map(|b| ids(b, REMOVE_PDR)).collect();
-    assert_eq!(removed, [0x18, 0x38]);
-    assert_eq!(flows(), [(qfi, Some(5)), (10, Some(10))]);
-    assert_eq!(session_of(&reference).dedicated_dl_ebis, [10]);
+    let all = |ie| -> Vec<u16> { bodies.iter().flat_map(|b| ids(b, ie)).collect() };
+    assert_eq!(all(CREATE_PDR), [0x18, 0x38]);
+    assert_eq!(all(REMOVE_PDR), [0x61, 0x81], "those of the bearer in EPS");
+    assert_eq!(flows(), [(qfi, Some(5)), (10, Some(10)), (8, Some(8))]);
+    assert_eq!(session_of(&reference).dedicated_dl_ebis, [10, 8]);
     ends_settled().await;
     net.amf.asked();
 
     // That of the default flow, and the AMF gets the other one back.
     assert_eq!(revoke(&reference, json!([5])).await.0, 204);
-    assert_eq!(flows(), [(qfi, None), (10, None)]);
+    assert_eq!(flows(), [(qfi, None), (10, None), (8, None)]);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(net.amf.asked()[0]["releasedEbiList"], json!([10]));
+    assert_eq!(net.amf.asked()[0]["releasedEbiList"], json!([8, 10]));
     release(&reference).await;
     net.end().await;
 }
@@ -359,6 +403,45 @@ async fn a_session_without_an_identity_moves_without_n26_3807() {
     ends_settled().await;
     assert_eq!(has(), Some(5));
     assert_eq!(binding(&reference).eps_bearer_ids(), [5]);
+    release(&reference).await;
+    net.end().await;
+}
+
+/// Without N26 the other bearers get no identity in EPS: their flows end with the move, revoked or
+/// not, and the MME can use the numbers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flows_from_eps_end_with_a_move_without_n26_3807() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let net = Net::new(with(&[])).await;
+    net.sgw.handover.set((true, false));
+    let (reference, ..) = established("imsi-9019700000453205", &net.amf).await;
+    with_dedicated_bearer(&reference, 8);
+    with_dedicated_bearer(&reference, 10);
+    with_downlink_rules(&reference, &[10]);
+    assert_eq!(revoke(&reference, json!([8])).await.0, 204);
+    let listed = || -> Vec<u8> {
+        let bearers = eps_to_5gs::session_bearers(&session_of(&reference));
+        bearers.iter().map(|b| b.ebi).collect()
+    };
+    let pco = [0x80, 0x00, 0x1A, 1, 5];
+    let to = (0x3807, Ipv4Addr::LOCALHOST);
+    let teid = teid_of(&net.sgw.create(0x50, IPV4, false, to, &pco).await);
+    net.upf.reject_modification(1);
+    assert_ne!(net.sgw.asked_to_modify(teid, to).await, 16);
+    assert_eq!(listed(), [5, 8, 10]);
+    assert_eq!(session_of(&reference).dedicated_dl_ebis, [10]);
+
+    net.upf.clear_seen();
+    net.sgw.modify(teid, to).await;
+    let bodies = net.upf.modification_bodies();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(ids(&bodies[0], REMOVE_PDR), [0x18, 0x1A, 0x3A]);
+    assert_eq!(ids(&bodies[0], REMOVE_QER), [0x18, 0x1A]);
+    assert_eq!(listed(), [5]);
+    assert!(session_of(&reference).dedicated_dl_ebis.is_empty());
+    ends_settled().await;
     release(&reference).await;
     net.end().await;
 }
