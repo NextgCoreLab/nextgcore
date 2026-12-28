@@ -6,6 +6,9 @@
 //! SMF+PGW-C keeps who asked ([`Prepared`]). The downlink moves with the Modify Bearer Request that
 //! has the indication too, once the UE has its bearer. Only then does 5GS lose the session (step
 //! 14). A UE that does not get that far still has its session there.
+//!
+//! An IPv6 or IPv4v6 session cannot go (#3818). Its UE is told that there is none, so that it asks
+//! for a new connection, and the session in 5GS ends when it has that one ([`end_replaced`]).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -37,6 +40,9 @@ pub enum Takeover {
     Switching,
     /// It is in EPS, and the AMF has no SM context for it any more.
     Done,
+    /// It cannot go. The UE has been told that there is no such session, and has not used it in 5GS
+    /// since.
+    Refused,
 }
 
 /// The PDN connection that a Create Session Request has asked for.
@@ -87,13 +93,14 @@ impl Takeover {
         match self {
             Self::Prepared(p) => p.is_valid() && p.at.elapsed() < limit,
             Self::Switching => true,
-            Self::No | Self::Done => false,
+            Self::No | Self::Done | Self::Refused => false,
         }
     }
 }
 
-/// Why a session is not given to the SGW. Only [`Gtp2Cause::ContextNotFound`] says that there is
-/// none (ESM cause #54 for the UE).
+/// Why a session is not given to the SGW. With [`Gtp2Cause::ContextNotFound`] the UE gets the ESM
+/// cause #54 and asks for a new connection (TS 24.301 §6.5.1.4.3); with another one it may ask for
+/// the handover again.
 pub(crate) type Refusal = (Gtp2Cause, &'static str);
 
 const NOT_FOUND: Refusal = (
@@ -110,7 +117,8 @@ pub(crate) struct Offer {
     prepared: Prepared,
 }
 
-/// The PDU session that `req` of the SGW at `sgw` asks for. Changes nothing.
+/// The PDU session that `req` of the SGW at `sgw` asks for. Changes nothing, but for the note that
+/// a session cannot go because of its type.
 pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result<Offer, Refusal> {
     // Without it, the IMSI is only what the UE has said.
     if req.unauthenticated {
@@ -124,7 +132,15 @@ pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result
         .and_then(|psi| find(&format!("imsi-{imsi}"), psi))
         .filter(|(_, b, _)| crate::event_exposure::same_dnn(&b.dnn, apn))
         .ok_or(NOT_FOUND)?;
-    let qci = may_leave(&sess, &binding)?;
+    if sess.session_type != PduSessionType::Ipv4 || sess.ipv4_addr.is_none() {
+        let ctx = smf_self();
+        if let Ok(ctx) = ctx.read() {
+            ctx.sess_modify(sess.id, |s| s.takeover = Takeover::Refused);
+        }
+        let why = "it is not an IPv4 one, and the UE is to ask for a new connection";
+        return Err((Gtp2Cause::ContextNotFound, why));
+    }
+    let qci = may_leave(&binding)?;
     let cause = match req.pdn_type {
         PDN_TYPE_IPV4 => Gtp2Cause::RequestAccepted,
         PDN_TYPE_IPV4V6 => Gtp2Cause::NewPdnTypeDueToNetworkPreference,
@@ -217,12 +233,8 @@ fn find(supi: &str, psi: u8) -> Option<(SmfSess, PolicyBinding, (u32, [u8; 4]))>
 }
 
 /// The QCI of the default bearer, if the session can be a PDN connection (TS 23.501 §5.17.2).
-fn may_leave(sess: &SmfSess, binding: &PolicyBinding) -> Result<u8, Refusal> {
+fn may_leave(binding: &PolicyBinding) -> Result<u8, Refusal> {
     let denied = |why| Err((Gtp2Cause::ServiceDenied, why));
-    if sess.session_type != PduSessionType::Ipv4 || sess.ipv4_addr.is_none() {
-        let why = "the PDU session is not an IPv4 one";
-        return Err((Gtp2Cause::PreferredPdnTypeNotSupported, why));
-    }
     // TS 23.502 §4.11.2.1: the address is kept with SSC mode 1.
     if binding.ssc_mode != 1 {
         return denied("the PDU session has not SSC mode 1");
@@ -277,6 +289,41 @@ pub(crate) fn withdraw(sess_id: u64, peer: SocketAddr) -> Option<SmfSess> {
         }
         _ => None,
     })?
+}
+
+/// The UE that `req` names has a new PDN connection: its sessions to the same DNN that could not
+/// go end in 5GS (TS 23.502 §4.3.4.2), and not only when the AMF finds the UE gone. The UE has
+/// released them locally (TS 24.501 §6.1.4.2). One that it uses in 5GS again stays.
+pub(crate) fn end_replaced(req: &CreateSessionRequest) {
+    // Without it, the IMSI is only what the UE has said.
+    if req.unauthenticated {
+        return;
+    }
+    let supi = format!("imsi-{}", crate::gtp_handler::buffer_to_bcd(&req.imsi));
+    let apn = req.apn.as_deref().unwrap_or_default();
+    let of_ue: Vec<(String, PolicyBinding)> = {
+        let ctx = smf_self();
+        let Ok(ctx) = ctx.read() else { return };
+        let Ok(bindings) = ctx.policy_bindings.read() else {
+            return;
+        };
+        let is_it =
+            |b: &PolicyBinding| b.supi == supi && crate::event_exposure::same_dnn(&b.dnn, apn);
+        let of_ue = bindings.iter().filter(|(_, b)| is_it(b));
+        of_ue.map(|(r, b)| (r.clone(), b.clone())).collect()
+    };
+    for (reference, binding) in of_ue {
+        let sess = {
+            let ctx = smf_self();
+            let ctx = ctx.read().ok();
+            ctx.and_then(|ctx| ctx.sess_find_by_sm_context_ref(&reference))
+        };
+        if sess.is_some_and(|s| matches!(s.takeover, Takeover::Refused)) {
+            let cause = crate::policy::gsm_cause::REGULAR_DEACTIVATION;
+            let why = "the UE has a new connection in EPS instead";
+            crate::start_network_release(&reference, &binding, cause, why);
+        }
+    }
 }
 
 /// The UE is in 5GS: what an SGW has asked for does not count any more.
