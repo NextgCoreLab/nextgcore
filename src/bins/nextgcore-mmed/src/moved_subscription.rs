@@ -8,7 +8,7 @@
 //!   are.
 //! - The HSS refuses the subscriber: TAU REJECT, and the Serving GW deletes the PDN connections.
 //! - Anything else is no answer: the UE keeps its connections. The next TAU REQUEST or PDN
-//!   CONNECTIVITY REQUEST asks again, after [`ASK_AGAIN`] at the earliest.
+//!   CONNECTIVITY REQUEST asks again, after 30 s at the earliest.
 //!
 //! An answer after the TAU ACCEPT is stored when it accepts, and only logged when it refuses.
 
