@@ -2,48 +2,62 @@
 //!
 //! A QoS flow without an EPS bearer does not go to EPS with the UE (TS 24.501 §6.1.4.1). The rules
 //! of these flows have the bearer identity in their IDs, and in EPS the MME can give it to a new
-//! bearer. So they go with the request that sends the downlink to the SGW: when that fails, the
-//! session is in 5GS as before, with these flows.
+//! bearer. The UPF removes them once the downlink is at the SGW. If it does not, they go before
+//! the session comes back ([`remove_rules`]). They are not in the request that moves the downlink:
+//! without an answer to that one the session is in 5GS, with these flows.
 
 use super::{dedicated_dl_pdr_id, session_bearers, DEDICATED_RULE_BASE};
 use crate::context::{smf_self, SmfBearer, SmfSess};
 use crate::n4_build::SessionModificationParams;
+use crate::{policy_apply_locks, SmContextLock};
 
-pub(crate) struct EndedFlows {
-    sess_id: u64,
-    bearers: Vec<SmfBearer>,
+/// The session has arrived in EPS: end the flows of those bearers that `is_over` names, but the
+/// default one.
+pub(crate) fn end(sess: &SmfSess, is_over: impl Fn(&SmfBearer) -> bool) {
+    let others = session_bearers(sess).into_iter().skip(1);
+    let ended: Vec<_> = others.filter(is_over).collect();
+    let ctx = smf_self();
+    let Ok(ctx) = ctx.read() else { return };
+    for bearer in &ended {
+        ctx.bearer_remove(bearer.id);
+    }
+    ctx.sess_modify(sess.id, |s| {
+        for ebi in ended.iter().map(|b| b.ebi) {
+            let has_downlink = s.dedicated_dl_ebis.contains(&ebi);
+            s.dedicated_dl_ebis.retain(|e| *e != ebi);
+            s.rules_of_ended_flows.push((ebi, has_downlink));
+        }
+    });
 }
 
-impl EndedFlows {
-    /// Those that `is_over` names, but the default one: `params` get the removal of their rules.
-    pub(crate) fn new(
-        sess: &SmfSess,
-        is_over: impl Fn(&SmfBearer) -> bool,
-        params: &mut SessionModificationParams,
-    ) -> Self {
-        let others = session_bearers(sess).into_iter().skip(1);
-        let bearers: Vec<_> = others.filter(is_over).collect();
-        for ebi in bearers.iter().map(|b| b.ebi) {
-            let id = DEDICATED_RULE_BASE + ebi;
-            params.remove_pdr_ids.push(id.into());
-            params.remove_qer_ids.push(id.into());
-            if sess.dedicated_dl_ebis.contains(&ebi) {
-                params.remove_pdr_ids.push(dedicated_dl_pdr_id(ebi));
-            }
-        }
-        let sess_id = sess.id;
-        Self { sess_id, bearers }
-    }
-
-    /// The UPF has made the change.
-    pub(crate) fn done(self) {
+/// Have the UPF remove the rules of the ended flows of the session `sm_context_ref`, if it still
+/// has some. The caller does not hold the lock of its policy.
+pub(crate) async fn remove_rules(sm_context_ref: &str) -> anyhow::Result<()> {
+    let find = || {
         let ctx = smf_self();
-        let Ok(ctx) = ctx.read() else { return };
-        for bearer in &self.bearers {
-            ctx.bearer_remove(bearer.id);
-        }
-        ctx.sess_modify(self.sess_id, |s| {
-            (s.dedicated_dl_ebis).retain(|e| !self.bearers.iter().any(|b| b.ebi == *e));
-        });
+        let sess = ctx.read().ok()?.sess_find_by_sm_context_ref(sm_context_ref);
+        sess.filter(|s| !s.rules_of_ended_flows.is_empty())
+    };
+    if find().is_none() {
+        return Ok(());
     }
+    // One at a time: a removal that is late must not take new rules.
+    let _applying = SmContextLock::acquire(policy_apply_locks(), sm_context_ref).await;
+    let Some((sess, upf_seid)) = find().zip(crate::lookup_upf_seid(sm_context_ref)) else {
+        return Ok(());
+    };
+    let mut params = SessionModificationParams::default();
+    for (ebi, has_downlink) in &sess.rules_of_ended_flows {
+        let id = DEDICATED_RULE_BASE + ebi;
+        params.remove_pdr_ids.push(id.into());
+        params.remove_qer_ids.push(id.into());
+        if *has_downlink {
+            params.remove_pdr_ids.push(dedicated_dl_pdr_id(*ebi));
+        }
+    }
+    crate::pfcp_modify_with(sess.smf_n4_seid, upf_seid, &params).await?;
+    if let Ok(ctx) = smf_self().read() {
+        ctx.sess_modify(sess.id, |s| s.rules_of_ended_flows.clear());
+    }
+    Ok(())
 }

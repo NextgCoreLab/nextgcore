@@ -11,6 +11,7 @@ use super::moves_back_to_5gs::{
     acknowledge, body_of, connection, ends, ids, prepare, CREATE_PDR, GNB, REMOVE_PDR,
 };
 use super::moves_to_eps::{ends_settled, session_of, with_dedicated_bearer};
+use super::session_release::until;
 use super::*;
 use crate::eps_transfer::Asked;
 use crate::n2_transfer::test_view;
@@ -328,10 +329,14 @@ async fn a_bearer_from_eps_loses_its_identity_3807() {
     let all = [5, 8, 10].map(|ebi| (ebi, 0x3800 + u32::from(ebi), Ipv4Addr::LOCALHOST));
     let (_, outcome) = net.sgw.asked_to_modify_bearers(teid, &all).await;
     assert_eq!(outcome, [(5, 16), (8, 64), (10, 16)]);
+    // The rules go after the downlink has moved.
+    until("the removal", || net.upf.modification_bodies().len() == 2).await;
     let bodies = net.upf.modification_bodies();
-    assert_eq!(bodies.len(), 1);
-    assert_eq!(ids(&bodies[0], REMOVE_PDR), [0x18, 0x38]);
-    assert_eq!(ids(&bodies[0], REMOVE_QER), [0x18]);
+    let removed = |b: &[u8]| (ids(b, REMOVE_PDR), ids(b, REMOVE_QER));
+    assert_eq!(removed(&bodies[0]), (vec![], vec![]));
+    assert_eq!(removed(&bodies[1]), (vec![0x18, 0x38], vec![0x18]));
+    let left = || session_of(&reference).rules_of_ended_flows;
+    until("no rules are left", || left().is_empty()).await;
     assert_eq!(flows(), [(qfi, Some(5)), (10, Some(10))]);
     assert_eq!(session_of(&reference).dedicated_dl_ebis, [10]);
     let id = session_of(&reference).id;
@@ -433,15 +438,33 @@ async fn flows_from_eps_end_with_a_move_without_n26_3807() {
     assert_eq!(listed(), [5, 8, 10]);
     assert_eq!(session_of(&reference).dedicated_dl_ebis, [10]);
 
+    // The UPF moves the downlink, and does not remove the rules.
     net.upf.clear_seen();
+    net.upf.reject_modification(2);
     net.sgw.modify(teid, to).await;
+    until("the removal", || net.upf.modification_bodies().len() == 2).await;
     let bodies = net.upf.modification_bodies();
-    assert_eq!(bodies.len(), 1);
-    assert_eq!(ids(&bodies[0], REMOVE_PDR), [0x18, 0x1A, 0x3A]);
-    assert_eq!(ids(&bodies[0], REMOVE_QER), [0x18, 0x1A]);
+    let removed = |b: &[u8]| (ids(b, REMOVE_PDR), ids(b, REMOVE_QER));
+    let all = (vec![0x18, 0x1A, 0x3A], vec![0x18, 0x1A]);
+    assert_eq!(removed(&bodies[0]), (vec![], vec![]));
+    assert_eq!(removed(&bodies[1]), all);
     assert_eq!(listed(), [5]);
     assert!(session_of(&reference).dedicated_dl_ebis.is_empty());
     ends_settled().await;
+
+    // The way back waits for it: new flows can get the IDs.
+    let left = || session_of(&reference).rules_of_ended_flows;
+    let supi = "imsi-9019700000453205";
+    let (octets, _) = connection(&reference);
+    net.upf.clear_seen();
+    net.upf.reject_modification(1);
+    assert_eq!(prepare(supi, &octets, json!({})).await.status, 504);
+    assert_eq!(left(), [(8, false), (10, true)]);
+    assert!(!session_of(&reference).handover.eps_to_5gs);
+    assert_eq!(prepare(supi, &octets, json!({})).await.status, 201);
+    assert!(left().is_empty());
+    let bodies = net.upf.modification_bodies();
+    assert_eq!((bodies.len(), removed(&bodies[1])), (2, all));
     release(&reference).await;
     net.end().await;
 }

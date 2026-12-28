@@ -7,6 +7,7 @@ use super::moves_to_eps::{
     ends_settled, establish, goes_to, session_of, with_dedicated_bearer, Amf,
 };
 use super::secondary_auth::Set;
+use super::session_release::until;
 use super::session_release::{contexts_of, sent};
 use super::*;
 use crate::eps_takeover::{withdraw, Takeover};
@@ -174,9 +175,15 @@ async fn a_session_goes_to_eps_with_its_address_3707() {
         assert_eq!(cause, 16);
         assert_eq!(outcome, named.iter().map(|b| (b.0, 16)).collect::<Vec<_>>());
         ends_settled().await;
+        // The flow of the other bearer ends, and its rules go (#3807).
+        let requests = 1 + usize::from(interworking);
+        until("the requests", || {
+            upf.modification_bodies().len() == requests
+        })
+        .await;
         let bodies = upf.modification_bodies();
-        assert_eq!(bodies.len(), 1);
         assert!(goes_to(&bodies[0], moved_to, HERE));
+        assert!(!bodies[1..].iter().any(|b| goes_to(b, moved_to, HERE)));
         let sess = session_of(&reference);
         assert!(sess.in_eps() && sess.sgw_s5c_teid == 0x100 + u32::from(ue));
         assert_eq!(sess.ipv4_addr, Some(binding.ue_ip.into()));
@@ -203,7 +210,7 @@ async fn a_session_goes_to_eps_with_its_address_3707() {
         ));
         let release = handle_sm_context_release(&reference, Some(&release)).await;
         assert_eq!(release.status, 404);
-        assert_eq!(upf.modification_bodies().len(), 1);
+        assert_eq!(upf.modification_bodies().len(), requests);
         assert!(session_of(&reference).in_eps());
 
         // It ends like any PDN connection. The AMF has nothing to do with it any more.
