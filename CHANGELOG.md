@@ -262,10 +262,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   nextgsim are not affected (#2704).
 - Pin the NF instance ID of an AMF, SMF or SMSF that keeps its state over a restart, or put its
   instances in one NF set. The shipped manifests pin it.
-- scpd: `NEXTGCORE_SBI_OVERLOAD_SHED=off` in the environment of the scpd switches the reduction off
-  (#2931)
+- scpd: `NEXTGCORE_SBI_OVERLOAD_SHED=off` in the environment of the scpd switches off the reduction
+  of requests to an overloaded producer (#2931)
 - scpd: a consumer that looks for 404 or for 502 `NF_DISCOVERY_FAILURE` on delegated discovery has
-  to look for the new answers (#3067)
+  to look for 400 `NF_DISCOVERY_FAILURE` and 502 `NF_DISCOVERY_ERROR` (#3067)
 - scpd: set `scp.plmn_ids` (`--plmn-id`, `SCP_PLMN_IDS`) under the `production` SBI profile. Without
   it a request with `3gpp-Sbi-Discovery-requester-plmn-list`, and one from a SEPP without a client
   credentials assertion, is refused with the name of the setting. An FQDN of the SCP with the PLMN
@@ -277,14 +277,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - seppd under the `production` SBI profile needs `--n32-crl`: a file or a directory with a current
   revocation list of the CA of every peer SEPP. Without it seppd does not start. A peer whose CA has
   no list there, or an expired one, is refused.
-- **seppd, PRINS mode:** upgrade both SEPPs of a pair in one maintenance window. Requests are
-  encrypted now and the form of the N32-f messages has changed (#3270).
+- **seppd, PRINS mode:** upgrade both SEPPs of a pair in one maintenance window. Requests,
+  credentials and the bodies of answers are encrypted now and the form of the N32-f messages has
+  changed, so a SEPP with this version refuses the messages of an older one (#3270).
 - **seppd:** a malformed `--peer-sepp`, two entries for one peer, or more peers than `--max-node`
   stop the start (#3270).
 - seppd: topology hiding is off until it is configured; under the `production` SBI profile the start
   then logs a WARN (#2954)
-- seppd, PRINS mode: a SEPP with this version refuses the messages of one that does not encrypt
-  credentials and answer bodies. Upgrade both SEPPs of a pair in one maintenance window.
 - Set `sor_info` and `upu_info` only when every UDM has this version (#2790)
 - smfd now selects an EASDF by the slices and DNNs in its NF profile. A listener of easdfd with
   `dnn` and no `s_nssai` cannot be there, so with other listeners in the profile its sessions get no
@@ -949,8 +948,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - smfd: the gauge `smf_upf_cp_tunnel_works` shows for each UPF whether IPv6 sessions can use it
   (#2668).
 - smfd: `smf_session_ip_shortages_total` counts sessions that went without IPv4 or IPv6 for lack of
-  an address, a prefix or a UPF with the tunnel. The UE is not told that this lasts, and can ask
-  again (#2668).
+  an address, a prefix or a UPF with the tunnel for the router advertisements of the SMF. The UE is
+  not told that this lasts, and can ask again (#2668).
 - smfd: the PCF gets the IPv6 prefix of a session, and the EASDF gets it with the DNS context; the
   EASDF's IPv6 address is the UE's first IPv6 DNS server (#3052).
 - smfd: `smf.nsac_service_area`: the PDU sessions are counted at the NSACFs of this NSAC service
@@ -1019,10 +1018,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `udrRestartInd` (TS 23.527 §6.7.2). With `lastSynchronizationTime` an NF whose registration is
   older than that of another NF is refused with 403. The UDM stores `registrationTime` with each
   registration. Update the UDM before the AMF and the SMF. (#3567)
-- udmd: a change of them reaches a registered UE at once: the AUSF protects it, and the AMF that is
-  registered for the UE is notified (TS 33.501 §6.14.2.2, §6.15.2.1) (#2790)
-- udmd: the UDM asks for that notification, checks its subscriptions at the UDR when it comes, and
-  forwards it to its consumers (#2979)
+- udmd: a change of the steering of roaming information or of the UE parameters reaches a registered
+  UE at once: the AUSF protects the new data, and the AMF that is registered for the UE is notified
+  (TS 33.501 §6.14.2.2, §6.15.2.1) (#2790)
+- udmd: the UDM asks for the notification that a UDR sends after a data loss
+  (`DataRestorationNotification`), checks its subscriptions at the UDR when it comes, and forwards
+  it to its consumers (#2979)
 - UDR: `ETag`, `If-Match` and `If-None-Match` on its resources. A write whose condition fails is
   answered 412 and changes nothing (#2981).
 - udrd: the Closed Access Groups of a subscriber record (`cag_infos`) are the `cagData` of the
@@ -1083,6 +1084,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   token needs, is the first path segment.
 - sbi: a request URI in a log line shows neither the identity of a subscriber or device (SUPI, SUCI,
   GPSI, PEI, 5G-GUTI) nor the address of a UE; the service and resource names stay (#3168)
+- sbi: a JSON body has at most 64 levels. All NFs answer 400 `INVALID_MSG_FORMAT` to a request with
+  more, and do not use an answer with more (#3385).
+- sbi: a JSON Patch has at most 1024 operations, writes at most 64 levels deep, and copies and moves
+  at most 1 MiB. An operation that fails leaves the document as it was (#3385).
 - **sbi:** a producer that answers 503 or 429 gets less traffic until it accepts requests again, and
   its `Retry-After` is kept for up to 10 s, also when it sends no `3gpp-Sbi-Oci`.
   `NEXTGCORE_SBI_OVERLOAD_SHED=never` switches this off (#2922).
@@ -1751,8 +1756,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - amfd: a gNB that a UE moves to right after a new K_AMF was taken into use gets the key of it with
   the New Security Context Indicator in the PATH SWITCH REQUEST ACKNOWLEDGE or the HANDOVER REQUEST
   (#3469).
-- amfd: a SECURITY MODE REJECT under the keys of before ends the procedure at once, after an initial
-  registration too (#3504).
+- amfd: a SECURITY MODE REJECT that is protected with the keys from before the security mode control
+  procedure ends that procedure at once, after an initial registration too (#3504).
 - amfd: nothing but NG Setup, Error Indication and RAN Configuration Update is processed on an
   association without a successful NG Setup, and a refused gNB is never a target (#2678).
 - amfd: Overload Start and Stop reach every gNB, also after a failed send and after an NG Setup
@@ -2155,8 +2160,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   changed (#2987).
 - nssfd: subscription answers and notifications have each area once, with the S-NSSAIs restricted
   per home PLMN (#2991).
-- nssfd: `nssf.snssai_restrictions` applies to registrations and PDU sessions of UEs of that home
-  PLMN (#2993).
+- nssfd: `nssf.snssai_restrictions` applies to registrations and PDU sessions of UEs of the home
+  PLMN that it names (#2993).
 - nssfd: the allowed S-NSSAIs share a slice group (NSSRG) when the subscription has groups, and the
   Configured NSSAI follows them (#2989).
 - nssfd: a home-routed selection asks an NSSF of the UE's home PLMN (#2982), for the home S-NSSAI
@@ -2227,8 +2232,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   addresses, and an Ethernet session with its MAC address (#2869).
 - pcfd: a subscription to policy control events gets reports only for the slices and DNNs it asked
   for; one for a UE group or a service, which pcfd cannot apply, is refused (#2865).
-- pcfd: `monDur`, `notifMethod`, `repPeriod`, `immRep` and `sampRatio` of such a subscription are
-  applied, and it ends with its last report. An option that is not supported is refused (#2866).
+- pcfd: `monDur`, `notifMethod`, `repPeriod`, `immRep` and `sampRatio` of a subscription to policy
+  control events are applied, and it ends with its last report. An option that is not supported is
+  refused (#2866).
 - pcfd: an access type report to an event consumer has the slice in the format of TS 29.571, the
   SUPI and the UE address (#2867).
 - pcfd: a consumer of policy control events that does not answer no longer delays the answer to the
@@ -2396,8 +2402,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   step 10, §4.3.2.2.1 step 4). (#3584)
 - smfd: a PDU session that moved from 5GS to EPS moves back to 5GS and keeps its address, its PDU
   session ID and its bearers. It was refused with 404 (#3698).
-- smfd: such a session is released everywhere when its SGW-C restarts or a new PDN connection takes
-  its bearer identity (#3701).
+- smfd: a PDU session that moved from 5GS to EPS is released everywhere when its SGW-C restarts or a
+  new PDN connection takes its bearer identity (#3701).
 - smfd: a repeated or refused preparation of a move from EPS to 5GS leaves no second uplink tunnel
   and no second SM context (#3698).
 - smfd: requests about an SM policy association go to the PCF that created it, at the URI it gave,
