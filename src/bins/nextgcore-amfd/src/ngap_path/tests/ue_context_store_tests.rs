@@ -2837,6 +2837,7 @@ async fn a_live_old_amf_forgets_a_taken_over_ue_without_releasing_it() {
             reregistration_required: false,
             gmm_cause: None,
             local: true,
+            to_eps: false,
         });
     }
     old.process_network_deregs().await;

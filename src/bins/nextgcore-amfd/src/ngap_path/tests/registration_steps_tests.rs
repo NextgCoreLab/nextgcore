@@ -672,6 +672,26 @@ async fn the_earlier_dereg_token_rests_during_a_new_registration() {
     nf.stop().await.expect("stop");
 }
 
+/// The UDM has registered the UE when the new registration comes to nothing: the UE has that
+/// registration from now on, also when it was in the EPS before (#3753).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_at_the_udm_that_is_left_over_is_the_ues_3753() {
+    let mut rig = free_rig().await;
+    let (nf, port, seen) = peers(&mut rig, "late put").await;
+    let (id, ran) = (29_071_000u64, 2_907_100u32);
+    let mut ue = registered_before(id, ran, port);
+    ue.amf_ue.eps_stay = crate::n26_moved::EpsStay::There;
+    rig.server.ue_auth_state.insert(id, ue);
+    complete(&mut rig, id, ran).await;
+    udm_is_asked(&seen).await;
+    end(&mut rig.server, "association loss", id, ran).await;
+    apply_until(&mut rig.server, SOON, no_step).await;
+    let ue = rig.server.ue_auth_state.get(id).expect("still registered");
+    assert_ne!(ue.amf_ue.uecm_dereg_token.as_deref(), Some("token-old"));
+    assert_eq!(ue.amf_ue.eps_stay, Default::default());
+    nf.stop().await.expect("stop");
+}
+
 /// The same while a registration is being completed: what the peers did for it is undone
 /// once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

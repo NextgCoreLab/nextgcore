@@ -73,6 +73,7 @@ async fn is_barred(rig: &mut Rig, ue: u64, sessions_only: bool) {
             reregistration_required: false,
             gmm_cause: Some(11),
             local: false,
+            to_eps: false,
             sessions_only,
             moved: None,
         });

@@ -62,7 +62,7 @@ fn timer(rig: &Rig, id: u64) -> Option<NasProcTimer> {
     s.retx.as_ref().map(|r| r.timer)
 }
 
-fn update(kind: u8, tmsi: u32) -> Vec<u8> {
+pub(super) fn update(kind: u8, tmsi: u32) -> Vec<u8> {
     let guti = super::guti_from(&super::local_guami(), tmsi);
     let mut nas = registration_request_with_guti(&guti, kind);
     nas.extend_from_slice(&[0x2E, 0x02, 0xF0, 0xF0]);

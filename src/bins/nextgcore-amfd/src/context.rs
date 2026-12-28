@@ -989,6 +989,8 @@ pub struct PendingNetworkDereg {
     /// N2 context, and drops the UE. Signalling the UE here would reach a UE that
     /// is now registered with the new AMF and make it deregister from it.
     pub local: bool,
+    /// The UDM says that the UE is registered in the EPS. `local` is set too.
+    pub to_eps: bool,
     /// Optional 5GMM cause (TS 24.501 §9.11.3.2), carried as the raw cause
     /// value to keep this container decoupled from `gmm_build::GmmCause`. The
     /// UDM-triggered path passes `None` per TS 23.502 §4.2.2.3.3.
@@ -5409,6 +5411,8 @@ pub struct AmfUe {
     /// The GUAMI of that registration, which ends it (TS 29.503 §6.2.6.2.7).
     pub uecm_guami: Option<UecmGuami>,
     pub udm_synchronization: UdmSynchronization,
+    /// Not in the UE context store: a restored UE is registered with its first message.
+    pub eps_stay: crate::n26_moved::EpsStay,
     /// #1748: the token in the `callbackReference` of this UE's CURRENT Nudm_SDM
     /// subscription (`.../sdmsubscription-notify/{token}`), minted per subscription
     /// and the UE's only once the UDM accepted it (TS 29.503 §5.2.2.3.2). A data
@@ -5785,6 +5789,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("id", &self.id);
         d.field("uecm_dereg_token", &redacted(&self.uecm_dereg_token));
         d.field("uecm_guami", &self.uecm_guami);
+        d.field("eps_stay", &self.eps_stay);
         d.field("udm_synchronization", &self.udm_synchronization);
         d.field("sdm_notify_token", &redacted(&self.sdm_notify_token));
         // The kept am-data carries the GPSIs: only whether it is held.
@@ -6348,6 +6353,7 @@ impl AmfUe {
             uecm_registration_running: false,
             udm_synchronization: UdmSynchronization::default(),
             uecm_guami: None,
+            eps_stay: Default::default(),
             sdm_notify_token: None,
             am_data: None,
             steering: None,

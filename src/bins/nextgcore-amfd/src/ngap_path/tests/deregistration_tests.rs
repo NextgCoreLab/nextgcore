@@ -67,6 +67,7 @@ pub(super) async fn is_to_be_deregistered(rig: &mut Rig, ue: u64, again: bool) {
             reregistration_required: again,
             gmm_cause: None,
             local: false,
+            to_eps: false,
             sessions_only: false,
             moved: None,
         });

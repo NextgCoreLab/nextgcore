@@ -1403,6 +1403,14 @@ impl NgapServer {
             state.amf_ue.uecm_dereg_token = token;
             state.amf_ue.uecm_guami = Some(guami);
             state.amf_ue.udm_synchronization = crate::context::UdmSynchronization::now();
+            let stay = std::mem::take(&mut state.amf_ue.eps_stay);
+            // The UDM may have ended the subscription of before with that registration.
+            if stay != Default::default() && sdm.is_none() {
+                if let Some(old) = state.sdm_subscription_id.take() {
+                    let udm = state.sdm_subscription_udm.take();
+                    self.end_sdm_subscription(&supi, old, udm, None);
+                }
+            }
         }
         // #2370 review: a UE registering again holds the SDM subscription and the AM policy
         // association of its previous registration. The new ones replace them, and the old
@@ -1590,6 +1598,7 @@ impl NgapServer {
                     s.amf_ue.uecm_dereg_token = token;
                     s.amf_ue.uecm_guami = Some(guami);
                     s.amf_ue.udm_synchronization = crate::context::UdmSynchronization::now();
+                    s.amf_ue.eps_stay = Default::default();
                 });
             }
             (UecmRegistration::Yes { guami, .. } | UecmRegistration::Unsure { guami }, None) => {

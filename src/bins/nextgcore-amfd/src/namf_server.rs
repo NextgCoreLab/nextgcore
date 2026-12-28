@@ -1120,6 +1120,7 @@ fn handle_dereg_notify_callback(
 
     if access_type == AccessType::ThreeGppAccess
         && namf_handler::dereg_reason_is_local(dereg_reason)
+        && !namf_handler::dereg_reason_is_to_eps(dereg_reason)
         && wait_for_status_update(ue.id)
     {
         return SbiResponse::no_content();
@@ -1478,6 +1479,7 @@ fn handle_sdm_notify_callback(
             amf_ue_ngap_id: ue.id,
             reregistration_required: false,
             local: false,
+            to_eps: false,
             gmm_cause: Some(cause as u8),
             sessions_only: bar == Bar::Sessions,
             moved: None,
@@ -8395,6 +8397,7 @@ fn complete_move(
         amf_ue_ngap_id: ue_id,
         reregistration_required: false,
         local: true,
+        to_eps: false,
         gmm_cause: None,
         sessions_only: false,
         moved: Some(moved),
@@ -8424,6 +8427,7 @@ fn keep_after_transfer(ue_id: u64) {
             amf_ue_ngap_id: ue_id,
             reregistration_required: false,
             local: true,
+            to_eps: false,
             gmm_cause: None,
             sessions_only: false,
             moved: None,
@@ -16155,8 +16159,8 @@ mod tests {
             ("REREGISTRATION_REQUIRED", true, false),
             ("UE_REGISTRATION_AREA_CHANGE", false, true),
             ("SUBSCRIPTION_WITHDRAWN", false, false),
-            ("5GS_TO_EPS_MOBILITY", false, false),
-            ("5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION", false, false),
+            ("5GS_TO_EPS_MOBILITY", false, true),
+            ("5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION", false, true),
             ("SMF_CONTEXT_TRANSFERRED", false, false),
         ];
         for (wire, expected_rereg, expected_local) in table {

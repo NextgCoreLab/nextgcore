@@ -619,7 +619,9 @@ pub fn dereg_reason_requires_reregistration(reason: DeregistrationReason) -> boo
 /// would make it deregister from the NEW AMF and register again, which can loop.
 ///
 /// `UE_REGISTRATION_AREA_CHANGE` is the same for a mobility registration: the UE is
-/// registered at the new AMF.
+/// registered at the new AMF. And with `5GS_TO_EPS_MOBILITY` the MME serves the UE: "the old
+/// AMF removes the UE context" (TS 23.502 §4.11.1.3.2 step 15, #3753), and the PDU sessions
+/// that moved stay (#3746).
 ///
 /// Operator decision (2026-10-21, on #602): local deregistration.
 pub fn dereg_reason_is_local(reason: DeregistrationReason) -> bool {
@@ -627,6 +629,15 @@ pub fn dereg_reason_is_local(reason: DeregistrationReason) -> bool {
         reason,
         DeregistrationReason::UeInitialRegistration
             | DeregistrationReason::UeRegistrationAreaChange
+    ) || dereg_reason_is_to_eps(reason)
+}
+
+/// The UE is registered in the EPS now.
+pub(crate) fn dereg_reason_is_to_eps(reason: DeregistrationReason) -> bool {
+    matches!(
+        reason,
+        DeregistrationReason::FiveGsToEpsMobility
+            | DeregistrationReason::FiveGsToEpsMobilityUeInitialRegistration
     )
 }
 
@@ -675,6 +686,7 @@ pub fn handle_dereg_notify(amf_ue: &AmfUe, data: &DeregistrationData) -> NamfHan
             reregistration_required,
             gmm_cause: None,
             local,
+            to_eps: dereg_reason_is_to_eps(data.dereg_reason),
             sessions_only: false,
             moved: None,
         });
