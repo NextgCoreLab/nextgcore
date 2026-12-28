@@ -2306,6 +2306,16 @@ mod tests {
         assert!(!msg.is_empty());
     }
 
+    /// The digits of 310/410 in the order of TS 24.501 Figure 9.11.3.4.1.
+    #[test]
+    fn a_guti_has_the_digit_order_of_nas_3738() {
+        let guti = Guti5gs {
+            plmn_id: PlmnId::new("310", "410"),
+            ..Default::default()
+        };
+        assert_eq!(encode_guti(&guti)[1..4], [0x13, 0x00, 0x14]);
+    }
+
     #[test]
     fn test_encode_guti() {
         let guti = Guti5gs {
