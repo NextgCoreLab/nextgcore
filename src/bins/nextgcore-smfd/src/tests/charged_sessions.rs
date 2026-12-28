@@ -1382,6 +1382,7 @@ async fn the_nrf_lists_the_chf_2737() {
     *says.lock().unwrap() = (200, json!({ "nfInstances": [] }));
     chf::look().await;
     assert_eq!(chf::find(&session, None), Err(chf::NoChf::Down));
+    global_context().clear_nrf_uri().await;
     nrf.stop().await.ok();
 }
 
