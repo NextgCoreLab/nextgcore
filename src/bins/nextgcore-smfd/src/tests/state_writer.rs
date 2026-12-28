@@ -163,6 +163,121 @@ async fn a_change_just_before_the_shutdown_is_written_3232() {
     assert!(after.contains("\"pfcpSessions\":{\"3232\":7}"), "{after}");
 }
 
+/// How the process that [`a_kill_during_a_write_loses_no_answered_change_3232`] kills is
+/// told of its file.
+const KILLED_FILE: &str = "SMF_TEST_3232_STATE_FILE";
+
+/// The SMF is killed while it writes. The file is whole then, and has each change of the
+/// session that was answered; the one after it may be there too.
+#[test]
+fn a_kill_during_a_write_loses_no_answered_change_3232() {
+    use std::io::BufRead;
+    let dir = std::env::temp_dir().join(format!("smf-3232-kill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.json");
+    let writes = || {
+        let files = std::fs::read_dir(&dir).unwrap();
+        files.flatten().any(|f| {
+            let name = f.file_name();
+            name.to_string_lossy().ends_with(".tmp")
+        })
+    };
+    let mut wrong = Vec::new();
+    for round in 0..5 {
+        let mut smf = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "state_writer::tests::killed_3232"])
+            .args(["--ignored", "--nocapture"])
+            .env(KILLED_FILE, &path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(smf.stdout.take().unwrap());
+        let (tell, answered) = mpsc::channel::<u64>();
+        let reader = std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                if let Some((_, n)) = line.split_once("answered ") {
+                    let _ = tell.send(n.parse().unwrap());
+                }
+            }
+        });
+        let mut last = 0;
+        while last < 3 {
+            match answered.recv_timeout(Duration::from_secs(60)) {
+                Ok(n) => last = n,
+                Err(e) => {
+                    let _ = smf.kill();
+                    let _ = smf.wait();
+                    panic!("round {round}: no answer after {last}: {e}");
+                }
+            }
+        }
+        let start = std::time::Instant::now();
+        let mut writing = writes();
+        while !writing && start.elapsed() < Duration::from_secs(30) {
+            writing = writes();
+        }
+        smf.kill().unwrap();
+        smf.wait().unwrap();
+        reader.join().unwrap();
+        last = answered.try_iter().last().unwrap_or(last);
+
+        let mut again = crate::context::SmfContext::new();
+        again.init(64, 256, 512);
+        let read = again.set_state_file(path.clone()).map(|_| {
+            let sessions = again.pfcp_sessions.read().unwrap();
+            sessions.get("3232").copied()
+        });
+        let whole = matches!(&read, Ok(Some(n)) if *n == last || *n == last + 1);
+        if !writing || !whole {
+            wrong.push((round, writing, last, format!("{read:?}")));
+        }
+        let _ = std::fs::remove_file(&path);
+        for left in std::fs::read_dir(&dir).unwrap().flatten() {
+            let _ = std::fs::remove_file(left.path());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(wrong, [], "(round, during a write, last answered, read)");
+}
+
+/// Changes one session until it is killed, and says which change was answered.
+#[tokio::test]
+#[ignore = "a_kill_during_a_write_loses_no_answered_change_3232 runs it"]
+async fn killed_3232() {
+    // By hand, with the other ignored tests, it has nothing to do.
+    let Some(path) = std::env::var_os(KILLED_FILE) else {
+        return;
+    };
+    let _state = PROCESS_STATE_TEST_LOCK.lock().await;
+    let _seeded = SeededState::track();
+    smf_context_init(64, 256, 512);
+    let handle = smf_self();
+    {
+        let mut ctx = handle.write().unwrap();
+        ctx.set_state_file(path.into()).unwrap();
+        // So that a write takes a while.
+        let mut sessions = ctx.pfcp_sessions.write().unwrap();
+        sessions.extend((0..20_000).map(|n| (format!("other-{n}"), n)));
+    }
+    let start = std::time::Instant::now();
+    let mut n = 0;
+    // Ends by itself if nobody kills it.
+    while start.elapsed() < Duration::from_secs(120) {
+        n += 1;
+        on_disk(async {
+            let ctx = smf_self();
+            let ctx = ctx.read().unwrap();
+            let mut sessions = ctx.pfcp_sessions.write().unwrap();
+            sessions.insert("3232".to_string(), n);
+            drop(sessions);
+            ctx.persist();
+        })
+        .await;
+        println!("answered {n}");
+    }
+}
+
 /// The histogram is cumulative, and a failed write counts in both families.
 #[test]
 fn a_write_is_measured_3232() {
