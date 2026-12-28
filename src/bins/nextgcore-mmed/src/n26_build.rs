@@ -398,9 +398,7 @@ pub fn parse_context_response(msg: &Gtp2Message) -> Result<ContextResponseData, 
         .map_err(|e| format!("Context Response Cause unparsable: {e}"))?
         .cause;
 
-    let imsi_bcd = msg
-        .get_ie(Gtp2IeType::Imsi as u8, 0)
-        .map(|ie| bcd_to_string(&ie.value));
+    let imsi_bcd = authenticated_imsi(msg);
 
     let mm_context = match msg.get_ie(Gtp2IeType::MmContext as u8, 0) {
         Some(ie) => match Gtp2MmContextIe::decode(&ie.value) {
@@ -441,6 +439,17 @@ pub fn parse_context_response(msg: &Gtp2Message) -> Result<ContextResponseData, 
         pdn_connections,
         amf_fteid,
     })
+}
+
+/// The IMSI of `msg`, when the UE is authenticated for it. With the UIMSI flag (TS 29.274 §8.12)
+/// it is not used as an identifier (Tables 7.3.1-1 and 7.3.6-1).
+fn authenticated_imsi(msg: &Gtp2Message) -> Option<String> {
+    let indication = msg
+        .get_ie(Gtp2IeType::Indication as u8, 0)
+        .and_then(|ie| Gtp2IndicationIe::decode(&ie.value).ok());
+    msg.get_ie(Gtp2IeType::Imsi as u8, 0)
+        .filter(|_| !indication.is_some_and(|i| i.uimsi))
+        .map(|ie| bcd_to_string(&ie.value))
 }
 
 /// Decode a TBCD-encoded identity (TS 29.274 §8.3) to digits.
@@ -715,9 +724,7 @@ pub fn parse_forward_relocation_request(
         .is_some_and(|ind| ind.dfi);
 
     Ok(ForwardRelocationRequestData {
-        imsi_bcd: msg
-            .get_ie(Gtp2IeType::Imsi as u8, 0)
-            .map(|ie| bcd_to_string(&ie.value)),
+        imsi_bcd: authenticated_imsi(msg),
         sender_fteid,
         mm_context,
         pdn_connections,
@@ -1182,6 +1189,11 @@ pub fn apply_mm_context(mme_ue: &mut MmeUe, ctx: &Gtp2MmContextIe) {
     mme_ue.ul_count = ctx.nas_uplink_count;
     // The AMF's is the one of the last message that it verified (TS 24.501 §4.4.3.1).
     mme_ue.ul_count_established = true;
+    // TS 33.501 §8.3.2 step 4: at a handover, the pair for the target eNB.
+    if let Some(nh) = ctx.nh.filter(|_| ctx.nhi) {
+        mme_ue.nh = nh;
+        mme_ue.nhcc = ctx.ncc & 0x07;
+    }
     // §8.6.1: *"The selected EPS NAS algorithms shall be set to the EPS algorithms
     // signalled to the UE by the AMF"*, which is what the MM Context's Used NAS
     // Cipher / Used NAS integrity protection algorithm carry.

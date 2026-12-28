@@ -1,14 +1,17 @@
-//! The PDN connections of a UE that came from 5GS in idle mode, on their way to the Serving GW
-//! (#3703, TS 23.401 §5.3.3.1 steps 8-11, TS 23.502 §4.11.1.3.2 steps 8-14).
+//! The PDN connections of a UE that comes from 5GS, on their way to the Serving GW.
 //!
 //! The old AMF gave the PDN connections. Each one is created at the Serving GW with its own
-//! Create Session Request, and the Serving GW tells the PDN GW. The TRACKING AREA UPDATE ACCEPT
-//! waits for the answers, at most [`LIMIT`] after the TAU REQUEST, and names the bearers that
-//! have a user plane. A PDN connection without one is given up: nobody would carry its packets.
+//! Create Session Request. One without a user plane is given up: nobody would carry its packets.
+//!
+//! - **Idle mode** (#3703, TS 23.401 §5.3.3.1 steps 8-11, TS 23.502 §4.11.1.3.2 steps 8-14). The
+//!   Serving GW tells the PDN GW. The TRACKING AREA UPDATE ACCEPT waits for the answers, at most
+//!   [`LIMIT`] after the TAU REQUEST, and names the bearers that have a user plane.
+//! - **Handover** (#3706, TS 23.401 §5.5.1.2.2 step 4). The Serving GW only prepares. The target
+//!   eNB is asked when all answers are here ([`crate::handover_from_5gs`]).
 //!
 //! An answer that comes when nobody waits any more (the limit passed, the UE detached or came
-//! back on another S1 connection) is a connection that nobody has: it is deleted at the Serving
-//! GW and, through it, at the PDN GW.
+//! back on another S1 connection, the handover ended) is a connection that nobody has: it is
+//! deleted at the Serving GW and, in idle mode, through it at the PDN GW.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -53,12 +56,21 @@ impl MovedTau {
     }
 }
 
-/// A UE whose TAU ACCEPT waits for the Serving GW.
+/// What goes on when the Serving GW has answered.
+#[derive(Clone, Copy)]
+enum Procedure {
+    TrackingAreaUpdate {
+        tau: MovedTau,
+        /// The uplink NAS COUNT of the TAU REQUEST, for K_eNB (TS 33.401 §7.2.6.2). Kept here
+        /// since a repeated TAU REQUEST changes the UE's.
+        ul_count: u32,
+    },
+    Handover,
+}
+
+/// A UE whose procedure waits for the Serving GW.
 struct Waiting {
-    tau: MovedTau,
-    /// The uplink NAS COUNT of the TAU REQUEST, for K_eNB (TS 33.401 §7.2.6.2). Kept here since
-    /// a repeated TAU REQUEST changes the UE's.
-    ul_count: u32,
+    procedure: Procedure,
     /// The sessions without an answer.
     unanswered: HashSet<u64>,
 }
@@ -69,6 +81,10 @@ struct Asked {
     mme_ue_id: u64,
     imsi: String,
     linked_ebi: u8,
+    /// The deletion of a connection that nobody has.
+    ends_with: GtpDeleteAction,
+    /// The request went out. Before, it waits for the deletion of an older connection.
+    sent: bool,
     /// Nobody waits for the answer any more.
     given_up: bool,
 }
@@ -85,6 +101,9 @@ impl Book {
     /// Nobody waits for `mme_ue_id` any more. The sessions that had no answer.
     fn give_up(&mut self, mme_ue_id: u64) -> Option<Waiting> {
         let waiting = self.waiting.remove(&mme_ue_id);
+        // Without a request there is no answer to wait for.
+        self.asked
+            .retain(|_, asked| asked.mme_ue_id != mme_ue_id || asked.sent);
         for asked in self.asked.values_mut() {
             if asked.mme_ue_id == mme_ue_id {
                 asked.given_up = true;
@@ -102,7 +121,7 @@ fn book() -> MutexGuard<'static, Book> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the TAU ACCEPT of `mme_ue_id` waits for the Serving GW.
+/// Whether a procedure of `mme_ue_id` waits for the Serving GW.
 pub fn waits(mme_ue_id: u64) -> bool {
     book().waiting.contains_key(&mme_ue_id)
 }
@@ -122,6 +141,36 @@ pub fn start(ctx: &MmeContext, mme_ue_id: u64, tau: MovedTau) {
     let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
         return;
     };
+    let ul_count = mme_ue.ul_count;
+    let procedure = Procedure::TrackingAreaUpdate { tau, ul_count };
+    create_all(ctx, &mme_ue, tau.enb_ue_id, procedure);
+}
+
+/// Prepare every PDN connection of `mme_ue_id`, which the source AMF gave, at the Serving GW.
+/// [`crate::handover_from_5gs`] goes on when all of them have an answer, and has the limit.
+pub fn prepare(ctx: &MmeContext, mme_ue_id: u64) {
+    if let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) {
+        create_all(ctx, &mme_ue, mme_ue.enb_ue_id, Procedure::Handover);
+    }
+}
+
+fn create_all(
+    ctx: &MmeContext,
+    mme_ue: &crate::context::MmeUe,
+    enb_ue_id: u64,
+    procedure: Procedure,
+) {
+    let mme_ue_id = mme_ue.id;
+    let (action, ends_with) = match procedure {
+        Procedure::TrackingAreaUpdate { .. } => (
+            GtpCreateAction::TrackingAreaUpdate,
+            GtpDeleteAction::NoAction,
+        ),
+        Procedure::Handover => (
+            GtpCreateAction::HandoverFrom5gs,
+            GtpDeleteAction::AtServingGwOnly,
+        ),
+    };
     // All of them before the first request: a fast answer must not look like the last one.
     let asked: Vec<(u64, Asked)> = mme_ue
         .sess_list
@@ -132,14 +181,15 @@ pub fn start(ctx: &MmeContext, mme_ue_id: u64, tau: MovedTau) {
                 mme_ue_id,
                 imsi: mme_ue.imsi_bcd.clone(),
                 linked_ebi: sess.and_then(|s| ctx.default_ebi(&s)).unwrap_or_default(),
+                ends_with,
+                sent: false,
                 given_up: false,
             };
             (*sess_id, asked)
         })
         .collect();
     let waiting = Waiting {
-        tau,
-        ul_count: mme_ue.ul_count,
+        procedure,
         unanswered: mme_ue.sess_list.iter().copied().collect(),
     };
     {
@@ -147,10 +197,20 @@ pub fn start(ctx: &MmeContext, mme_ue_id: u64, tau: MovedTau) {
         book.asked.extend(asked);
         book.waiting.insert(mme_ue_id, waiting);
     }
-    for sess_id in mme_ue.sess_list {
-        let action = GtpCreateAction::TrackingAreaUpdate;
+    for sess_id in mme_ue.sess_list.iter().copied() {
+        // A deletion that is repeated after the new connection could hit that one.
+        if crate::gtp_path::defer_create_while_replaced(
+            &mme_ue.imsi_bcd,
+            mme_ue_id,
+            enb_ue_id,
+            sess_id,
+            action,
+        ) {
+            continue;
+        }
+        request_goes_out(sess_id);
         if let Err(e) =
-            crate::gtp_path::send_create_session_request(ctx, tau.enb_ue_id, sess_id, action)
+            crate::gtp_path::send_create_session_request(ctx, enb_ue_id, sess_id, action)
         {
             log::error!(
                 "UE {mme_ue_id}: a PDN connection from 5GS cannot go to the Serving GW ({e}); it \
@@ -158,6 +218,13 @@ pub fn start(ctx: &MmeContext, mme_ue_id: u64, tau: MovedTau) {
             );
             answered(ctx, sess_id, None);
         }
+    }
+}
+
+/// The Create Session Request of `sess_id` is about to be sent.
+pub fn request_goes_out(sess_id: u64) {
+    if let Some(asked) = book().asked.get_mut(&sess_id) {
+        asked.sent = true;
     }
 }
 
@@ -207,7 +274,7 @@ pub fn answered(ctx: &MmeContext, sess_id: u64, answer: Option<&CreateSessionRes
             answer.map(|data| data.cause)
         );
         remove_session(ctx, mme_ue_id, sess_id);
-        // A refusal needs no deletion: the Serving GW ended the connection at the PDN GW.
+        // A refusal needs no deletion: the Serving GW did what is to do at the PDN GW.
         if let Some(data) = accepted {
             end(ctx, &asked, data.sgw_s11_teid);
         }
@@ -220,26 +287,34 @@ pub fn answered(ctx: &MmeContext, sess_id: u64, answer: Option<&CreateSessionRes
         });
         last.then(|| book.waiting.remove(&mme_ue_id)).flatten()
     };
-    if let Some(waiting) = done {
-        answer_ue(ctx, mme_ue_id, &waiting);
+    match done.map(|waiting| waiting.procedure) {
+        Some(Procedure::TrackingAreaUpdate { tau, ul_count }) => {
+            answer_ue(ctx, mme_ue_id, tau, ul_count);
+        }
+        Some(Procedure::Handover) => crate::handover_from_5gs::serving_gw_is_ready(ctx, mme_ue_id),
+        None => {}
     }
 }
 
-/// Answer every UE whose time is over with what there is.
+/// Answer every UE whose TAU REQUEST waited too long with what there is.
 pub fn expire(ctx: &MmeContext, now: Instant) {
-    let late: Vec<(u64, Waiting)> = {
+    let late: Vec<_> = {
         let mut book = book();
-        let over: Vec<u64> = book
+        let over: Vec<_> = book
             .waiting
             .iter()
-            .filter(|(_, waiting)| waiting.tau.too_late(now))
-            .map(|(id, _)| *id)
+            .filter_map(|(id, waiting)| match waiting.procedure {
+                Procedure::TrackingAreaUpdate { tau, ul_count } if tau.too_late(now) => {
+                    Some((*id, tau, ul_count))
+                }
+                _ => None,
+            })
             .collect();
         over.into_iter()
-            .filter_map(|id| Some((id, book.give_up(id)?)))
+            .filter_map(|(id, tau, ul_count)| Some((id, tau, ul_count, book.give_up(id)?)))
             .collect()
     };
-    for (mme_ue_id, waiting) in late {
+    for (mme_ue_id, tau, ul_count, waiting) in late {
         log::warn!(
             "UE {mme_ue_id}: {} PDN connection(s) from 5GS without an answer of the Serving GW \
              after {} s; given up",
@@ -249,7 +324,7 @@ pub fn expire(ctx: &MmeContext, now: Instant) {
         for sess_id in &waiting.unanswered {
             remove_session(ctx, mme_ue_id, *sess_id);
         }
-        answer_ue(ctx, mme_ue_id, &waiting);
+        answer_ue(ctx, mme_ue_id, tau, ul_count);
     }
 }
 
@@ -284,6 +359,14 @@ pub fn replace_older_context(ctx: &MmeContext, mme_ue_id: u64, connections: &[(u
         return;
     };
     let older = ctx.mme_ue_find_by_imsi(&imsi).filter(|id| *id != mme_ue_id);
+    if let Some(older) = older {
+        // One that waits for the UE of a handover ends as that handover does.
+        crate::handover_from_5gs::end_and_send(
+            ctx,
+            older,
+            crate::handover_from_5gs::Why::Cancelled,
+        );
+    }
     if let Some(older) = older.and_then(|id| ctx.mme_ue_find_by_id(id)) {
         log::info!(
             "UE {mme_ue_id} came from 5GS; its older context {} goes",
@@ -323,13 +406,13 @@ pub fn replace_older_context(ctx: &MmeContext, mme_ue_id: u64, connections: &[(u
 }
 
 /// Every PDN connection has its answer, or the time is over: answer the UE.
-fn answer_ue(ctx: &MmeContext, mme_ue_id: u64, waiting: &Waiting) {
+fn answer_ue(ctx: &MmeContext, mme_ue_id: u64, tau: MovedTau, ul_count: u32) {
     let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
         return;
     };
     let enb_ue = ctx
-        .enb_ue_find_by_id(waiting.tau.enb_ue_id)
-        .filter(|_| mme_ue.enb_ue_id == waiting.tau.enb_ue_id);
+        .enb_ue_find_by_id(tau.enb_ue_id)
+        .filter(|_| mme_ue.enb_ue_id == tau.enb_ue_id);
     let Some(enb_ue) = enb_ue else {
         // The UE did not hear that it is in EPS, and the AMF gave its context away.
         log::warn!(
@@ -349,14 +432,18 @@ fn answer_ue(ctx: &MmeContext, mme_ue_id: u64, waiting: &Waiting) {
         ctx.mme_ue_remove(mme_ue_id);
         return;
     };
-    crate::nas_dispatch::answer_moved_tau(ctx, &enb_ue, mme_ue_id, waiting.tau, waiting.ul_count);
+    crate::nas_dispatch::answer_moved_tau(ctx, &enb_ue, mme_ue_id, tau, ul_count);
 }
 
-/// Delete the connection `asked` was for, which exists under `sgw_s11_teid`, at both gateways.
+/// Delete the connection `asked` was for, which exists under `sgw_s11_teid`.
 fn end(ctx: &MmeContext, asked: &Asked, sgw_s11_teid: u32) {
-    if let Err(e) =
-        crate::gtp_path::delete_unowned_session(ctx, &asked.imsi, sgw_s11_teid, asked.linked_ebi)
-    {
+    if let Err(e) = crate::gtp_path::delete_unowned_session(
+        ctx,
+        &asked.imsi,
+        sgw_s11_teid,
+        asked.linked_ebi,
+        asked.ends_with,
+    ) {
         log::error!(
             "UE {}: Delete Session Request not sent: {e}; the PDN connection stays at the \
              gateways",
@@ -415,4 +502,4 @@ pub(crate) fn clear_for_test() {
 
 #[cfg(test)]
 #[path = "moved_ue_tests.rs"]
-mod tests;
+pub(crate) mod tests;

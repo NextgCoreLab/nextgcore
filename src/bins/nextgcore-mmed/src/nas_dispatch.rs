@@ -1153,7 +1153,17 @@ fn emm_tau_request(
     // *current 5G* context, which this MME does not hold. So the existing check would
     // reject every inter-system TAU as implicitly detached, which is exactly what
     // happens today. Obtaining that context IS this procedure.
-    if parsed.five_gmm_registered {
+    //
+    // After a handover (#3706) the context is here already, and the UE protects its TAU REQUEST
+    // with it (TS 23.502 §4.11.1.2.1 step 18, TS 33.501 §8.3.2).
+    let handed_over = enb_ue.came_from_5gs();
+    if handed_over && !integrity_verified {
+        log::warn!(
+            "UE {mme_ue_id}: TAU Request after a handover from 5GS fails its check; ignored"
+        );
+        return;
+    }
+    if parsed.five_gmm_registered && !handed_over {
         let Some(guti) = parsed.old_guti.as_ref().map(|g| EpsGuti {
             plmn_id: g.plmn_id.clone(),
             mme_gid: g.mme_gid,
@@ -1973,7 +1983,12 @@ fn index_imsi(ctx: &MmeContext, mme_ue_id: u64, imsi_bcd: &str) {
 
 /// End a UE context that an attach replaces: its PDN connections, the context itself, and its
 /// connection.
-fn end_context(ctx: &MmeContext, ue: &MmeUe) {
+pub(crate) fn end_context(ctx: &MmeContext, ue: &MmeUe) {
+    // One that waits for the UE of a handover ends as that handover does.
+    crate::handover_from_5gs::end_and_send(ctx, ue.id, crate::handover_from_5gs::Why::Cancelled);
+    if ctx.mme_ue_find_by_id(ue.id).is_none() {
+        return;
+    }
     // TS 23.401 §5.3.2.1 step 4 (#1103): "the new MME deletes these bearer
     // contexts by sending Delete Session Request messages to the GWs
     // involved". Before #1103 the old context was only forgotten, so every
