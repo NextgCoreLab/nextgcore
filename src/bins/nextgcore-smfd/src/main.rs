@@ -15663,6 +15663,15 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         );
         return;
     }
+    let ctx = smf_self();
+    let session = ctx
+        .read()
+        .ok()
+        .and_then(|ctx| ctx.sess_find_by_sm_context_ref(sm_context_ref));
+    if session.is_some_and(|s| s.in_eps()) {
+        log::info!("ref={sm_context_ref}: in EPS; no PDU Session Modification toward the UE");
+        return;
+    }
     // #1385 review M2: not while another 5GSM procedure owns the session. During a
     // release (T3592 armed until RELEASE COMPLETE) a MODIFICATION COMMAND would be
     // sent for a session going away, and arming T3591 would REPLACE T3592: the release

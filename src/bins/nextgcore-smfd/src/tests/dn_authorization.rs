@@ -25,7 +25,7 @@ fn of_3gpp(kind: u8, value: &[u8]) -> Vec<u8> {
 }
 
 /// A 3GPP-Session-AMBR-v2 with both directions.
-fn ambr(uplink: &str, downlink: &str) -> Vec<u8> {
+pub(super) fn ambr(uplink: &str, downlink: &str) -> Vec<u8> {
     let one = |rate: &str| [&[0, rate.len() as u8], rate.as_bytes()].concat();
     of_3gpp(116, &[&[3][..], &one(uplink), &one(downlink)].concat())
 }
@@ -70,7 +70,7 @@ async fn session(
 
 /// The answer to a CoA-Request with the ID of the session and `attributes`: the code, and the
 /// Error-Cause.
-async fn asked(reference: &str, n: u8, attributes: &[(u8, &[u8])]) -> (u8, Option<u32>) {
+pub(super) async fn asked(reference: &str, n: u8, attributes: &[(u8, &[u8])]) -> (u8, Option<u32>) {
     let binding = lookup_policy_binding(reference).unwrap();
     let id = binding.dn_aaa.unwrap().id.to_string();
     let all = [&[(44, id.as_bytes())], attributes].concat();
@@ -82,7 +82,7 @@ async fn asked(reference: &str, n: u8, attributes: &[(u8, &[u8])]) -> (u8, Optio
     (answer[0], cause)
 }
 
-fn enforced(reference: &str) -> (u64, u64) {
+pub(super) fn enforced(reference: &str) -> (u64, u64) {
     let binding = lookup_policy_binding(reference).unwrap();
     let ctx = smf_self();
     let ctx = ctx.read().unwrap();
