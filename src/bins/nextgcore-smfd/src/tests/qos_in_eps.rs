@@ -136,7 +136,7 @@ async fn the_mme_is_told_a_changed_qos_3799() {
     net.mme_gets(teid, ((30, 60), Some((8, 7))), "the ARP")
         .await;
     // It is no QCI, so the bearer keeps its own. No default bearer has a GBR one either.
-    decides(&reference, flow(69, 7)).await;
+    decides(&reference, flow(200, 7)).await;
     assert!(net.sgw.has_no_request().await, "a 5QI without a QCI");
     assert_eq!(crate::eps_transfer::default_bearer_qos(1, 7), None);
     let mut both = rates(31, 61);

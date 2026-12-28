@@ -576,6 +576,67 @@ async fn the_downlink_of_a_flow_follows_its_bearer_3801() {
     net.end().await;
 }
 
+/// Another Session-AMBR, 5QI and ARP of the default flow in EPS: the MME gets the default bearer
+/// alone, and those of the other flows stay as they are, here and at the UPF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_the_default_flow_leaves_the_other_bearers_3799() {
+    use crate::gtp_path::{set_sgw_port_for_test, S5S8_SERVER_FOR_TEST};
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let net = Net::new(with(&[voice(20), video(30)])).await;
+    net.sgw.takes_over.set(Some(0x3799));
+    set_sgw_port_for_test(Some(net.sgw.port()));
+    *S5S8_SERVER_FOR_TEST.lock().unwrap() = Some(net.sgw.pgw.clone());
+    let (reference, ..) = established("imsi-001010000038099", &net.amf).await;
+    let (_, teid) = connection(&reference);
+    let all = [(5, 0x3805, HERE), (6, 0x3806, HERE), (7, 0x3807, HERE)];
+    let (cause, _) = net.sgw.asked_to_modify_bearers(teid, &all).await;
+    assert_eq!(cause, 16);
+    let others = || {
+        let mut bearers = eps_to_5gs::session_bearers(&session_of(&reference));
+        bearers.retain(|b| b.is_of_qos_flow);
+        assert_eq!(bearers.len(), 2);
+        // The rule that had the QoS of the default flow gets a flow, without a bearer.
+        let mut flows = binding(&reference).qos_flows;
+        flows.retain(|f| f.ebi.is_some());
+        assert_eq!(flows.len(), 2);
+        (format!("{bearers:?}"), flows)
+    };
+    let before = others();
+    let rule = json!({
+        "sessRuleId": "s",
+        "authSessAmbr": { "uplink": "30 Mbps", "downlink": "60 Mbps" },
+        "authDefQos": { "5qi": 8, "arp": { "priorityLevel": 7,
+            "preemptCap": "NOT_PREEMPT", "preemptVuln": "PREEMPTABLE" } },
+    });
+    let decision = json!({ "sessRules": { "s": rule } });
+    net.notify(&reference, decision).await;
+    let asked = net.sgw.is_asked().await;
+    assert_eq!(asked.header.message_type, 97);
+    let named = asked.get_ies(Gtp2IeType::BearerContext as u8).len();
+    let bearer = asked.bearer_context(0).unwrap().unwrap();
+    let qos = bearer.bearer_qos().unwrap().unwrap();
+    assert_eq!(
+        (named, bearer.ebi().unwrap(), qos.qci, qos.pl),
+        (1, 5, 8, 7)
+    );
+    net.sgw.accepts(&asked, teid, 5, (0x3805, HERE)).await;
+    let is_told = || !session_of(&reference).qos_changes.is_told_for_test();
+    until("the answer is taken", is_told).await;
+    assert!(net.sgw.has_no_request().await);
+    assert_eq!(others(), before);
+    for body in net.upf.modification_bodies() {
+        for kind in [ie::CREATE_FAR, ie::UPDATE_FAR, ie::REMOVE_FAR] {
+            assert!(fars(&body, kind).is_empty());
+        }
+        assert!(far_of(&body, ie::UPDATE_PDR).is_empty());
+    }
+    assert_eq!(net.sgw.asked_to_delete(teid).await, 16);
+    ends_settled().await;
+    net.end().await;
+}
+
 /// The MME does not take a bearer, or ends it later: its flow goes on over the default one, with
 /// its rules. A change of the rules in EPS keeps to the tunnels, and asks the AMF for nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
