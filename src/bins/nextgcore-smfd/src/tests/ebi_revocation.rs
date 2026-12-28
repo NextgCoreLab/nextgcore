@@ -280,6 +280,10 @@ async fn a_bearer_from_eps_loses_its_identity_3807() {
     let (n1, n2) = net.amf.transfer().await;
     assert_eq!(operations(&n1), BTreeMap::from([(8, DELETE)]));
     assert_eq!(e_rabs(&n2), BTreeMap::from([(qfi, Some(5)), (8, None)]));
+    // Again.
+    assert_eq!(revoke(&reference, json!([8])).await.0, 204);
+    is_quiet(&net).await;
+    assert_eq!(without_bearer("revoked"), counted + 1);
     let bearers = eps_to_5gs::session_bearers(&session_of(&reference));
     let names: Vec<u8> = bearers.iter().map(|b| b.ebi).collect();
     assert_eq!(names, [5, 8, 10], "the UPF's rules have their IDs by it");
