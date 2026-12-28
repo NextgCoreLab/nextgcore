@@ -3269,7 +3269,7 @@ mod tests {
                 nextgcore_s1ap::CauseRadioNetwork::Unspecified,
             ),
             target: crate::n26_build::GnbTarget {
-                plmn: [0x13, 0x00, 0x14],
+                plmn: nextgcore_core::plmn::PlmnDigits::from_ran_octets([0x13, 0x40, 0x01]),
                 gnb_id: 1,
                 gnb_id_len: 24,
                 tac: [0, 0, 1],
