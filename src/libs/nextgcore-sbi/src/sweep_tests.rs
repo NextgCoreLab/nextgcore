@@ -715,6 +715,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         PROCEDURE,
     ),
     (
+        "nextgcore-smfd/src/unknown_downlink.rs",
+        "spawn_retry",
+        1,
+        ONE_PEER,
+    ),
+    (
         "nextgcore-tsctsf/src/actuation.rs",
         "delete_with_retry",
         1,
