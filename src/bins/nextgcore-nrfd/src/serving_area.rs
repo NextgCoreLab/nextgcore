@@ -2,7 +2,7 @@
 //! 29.510 §6.1.6.2). NF discovery and the subscription conditions both read them here.
 
 use crate::nnrf_handler::range_pattern;
-use crate::selection::{infos, infos_at, list, plmn_eq};
+use crate::selection::{covers, infos, infos_at, list, plmn_eq};
 use serde_json::Value;
 
 /// The `xxxInfo` attribute that has the served TAIs of an NF type, if the type has one.
@@ -65,6 +65,29 @@ pub fn serves_access(info: &Value, access_type: Option<&str>) -> bool {
     access_type.is_none_or(|wanted| {
         list(info, "accessType").is_none_or(|held| held.iter().any(|a| a == wanted))
     })
+}
+
+/// The reserved `NsacSai` of an NSACF for the whole PLMN (TS 29.571 Table 5.2.2-1).
+pub const ENTIRE_PLMN: &str = "ENTIRE_PLMN";
+
+/// Whether an `NsacfInfo` is of an NSACF for the NSAC service area `area` (TS 29.510
+/// §6.1.6.2.81). One without `nsacSaiList` names no area and serves any.
+///
+/// [`ENTIRE_PLMN`] asks for the primary or central NSACF. A primary NSACF is that for its
+/// `snssaiListForEntirePlmn` only: it has to have one of `slices`, if any is asked for. "For an
+/// NSACF acting as a central NSACF" that list "shall not be present" (NOTE 5), so its
+/// `nsacSaiList` has to say it.
+pub fn serves_nsac_area(info: &Value, area: &str, slices: Option<&[Value]>) -> bool {
+    let areas = list(info, "nsacSaiList");
+    if area != ENTIRE_PLMN {
+        return areas.is_none_or(|held| held.iter().any(|a| a == area));
+    }
+    match list(info, "snssaiListForEntirePlmn") {
+        Some(held) => {
+            slices.is_none_or(|wanted| wanted.iter().any(|w| held.iter().any(|h| covers(h, w))))
+        }
+        None => areas.is_some_and(|held| held.iter().any(|a| a == ENTIRE_PLMN)),
+    }
 }
 
 /// Whether one `xxxInfo` object serves a TAI of `wanted`, a `TaiRange` with `start` and

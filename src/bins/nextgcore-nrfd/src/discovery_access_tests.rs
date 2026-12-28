@@ -488,3 +488,50 @@ async fn a_discovery_with_nsi_list_finds_the_nfs_of_these_instances() {
     }
     gone(&[one, two, any]);
 }
+
+/// #3008: the `nsac-sai` of a discovery, as an NSACF asks for its primary one, and wrong values.
+#[tokio::test]
+async fn a_discovery_with_nsac_sai_finds_the_nsacf_of_the_area() {
+    let [north, south, primary] = [
+        "30080000-0000-4000-8000-000000000001",
+        "30080000-0000-4000-8000-000000000002",
+        "30080000-0000-4000-8000-000000000003",
+    ];
+    let slice = json!([{"sst": 208, "sd": "003008"}]);
+    let with = |info: Value| json!({"sNssais": slice, "nsacfInfo": info});
+    stored(north, "NSACF", with(json!({"nsacSaiList": ["north"]})));
+    stored(
+        south,
+        "NSACF",
+        with(json!({"nsacSaiList": ["south & east"]})),
+    );
+    let info = json!({"nsacSaiList": ["ENTIRE_PLMN"], "snssaiListForEntirePlmn": slice});
+    stored(primary, "NSACF", with(info));
+    let params = |area: Option<&str>| {
+        let mut params = vec![
+            ("target-nf-type", "NSACF".to_string()),
+            ("requester-nf-type", "NSACF".to_string()),
+            ("snssais", slice.to_string()),
+        ];
+        params.extend(area.map(|area| ("nsac-sai", area.to_string())));
+        params
+    };
+    for (area, expected) in [
+        (None, vec![north, south, primary]),
+        (Some("north"), vec![north]),
+        (Some("south & east"), vec![south]),
+        (Some("west"), vec![]),
+        (Some("ENTIRE_PLMN"), vec![primary]),
+    ] {
+        let result = search(None, &params(area)).await;
+        assert_eq!(ids(&result), expected, "{area:?}");
+    }
+    for invalid in ["", " "] {
+        let request = get("/nnrf-disc/v1/nf-instances", None, &params(Some(invalid)));
+        let response = handle_nf_discover(&request).await;
+        assert_eq!(response.status, 400, "{invalid:?}");
+        let problem: Value = response.json_body().expect("ProblemDetails");
+        assert_eq!(problem["cause"], "INVALID_QUERY_PARAM");
+    }
+    gone(&[north, south, primary]);
+}
