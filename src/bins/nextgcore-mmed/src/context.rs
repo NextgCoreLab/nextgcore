@@ -860,6 +860,13 @@ pub struct EnbUe {
     pub handover_prep_deadline: Option<std::time::Instant>,
 }
 
+impl EnbUe {
+    /// The UE came, or is to come, with a handover from 5GS.
+    pub fn came_from_5gs(&self) -> bool {
+        self.handover_type == HandoverType::FiveGsToEps
+    }
+}
+
 // ============================================================================
 // SGW UE Context
 // ============================================================================

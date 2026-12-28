@@ -239,7 +239,7 @@ fn forward_relocation_sources() -> &'static Mutex<HashMap<u64, ForwardRelocation
     FORWARD_RELOCATION_SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn record_forward_relocation_source(mme_ue_id: u64, source: ForwardRelocationSource) {
+pub(crate) fn record_forward_relocation_source(mme_ue_id: u64, source: ForwardRelocationSource) {
     if let Ok(mut map) = forward_relocation_sources().lock() {
         map.insert(mme_ue_id, source);
     }
@@ -948,9 +948,7 @@ fn handle_datagram(inner: &Arc<N26Inner>, data: &[u8], peer: SocketAddr) {
 ///   Response (the MME UE id);
 /// - or, with TEID 0 (the AMF had no response yet, §5.5.2), by the IMSI.
 ///
-/// The UE context `handle_forward_relocation_request` installed is released: its bearers,
-/// PDN connections, the eNB UE context and the MME UE. This MME creates no Serving GW
-/// session for an N26 arrival before the UE lands, so there is none to delete. Answered
+/// The preparation ends ([`crate::handover_from_5gs::end`]). Answered
 /// "Request accepted", or "IMSI/IMEI not known" (§7.3.17) when nothing matches.
 pub fn handle_relocation_cancel_request(
     ctx: &MmeContext,
@@ -991,39 +989,8 @@ pub fn handle_relocation_cancel_request(
             n26_build::CAUSE_IMSI_IMEI_NOT_KNOWN,
         );
     };
-    take_forward_relocation_source(mme_ue_id);
-    // By owner, from the pools: what the install added, whether or not it reached the UE's
-    // and the sessions' lists.
-    let bearers: Vec<u64> = ctx
-        .bearer_pool
-        .read()
-        .map(|p| {
-            p.iter()
-                .filter(|(_, b)| b.mme_ue_id == mme_ue_id)
-                .map(|(id, _)| *id)
-                .collect()
-        })
-        .unwrap_or_default();
-    for id in bearers {
-        ctx.bearer_remove(id);
-    }
-    let sessions: Vec<u64> = ctx
-        .sess_pool
-        .read()
-        .map(|p| {
-            p.iter()
-                .filter(|(_, s)| s.mme_ue_id == mme_ue_id)
-                .map(|(id, _)| *id)
-                .collect()
-        })
-        .unwrap_or_default();
-    for id in sessions {
-        ctx.sess_remove(id);
-    }
-    if let Some(ue) = ctx.mme_ue_find_by_id(mme_ue_id) {
-        ctx.enb_ue_remove(ue.enb_ue_id);
-        ctx.mme_ue_remove(mme_ue_id);
-    }
+    use crate::handover_from_5gs::{end_and_send, Why};
+    end_and_send(ctx, mme_ue_id, Why::Cancelled);
     log::info!(
         "N26 Relocation Cancel Request from AMF {peer} (seq={seq}): the 5GS to EPS handover of \
          UE {mme_ue_id} is cancelled; its prepared context and bearers are released \
@@ -1062,6 +1029,10 @@ fn handle_forward_relocation_request(
     seq: u32,
     peer: SocketAddr,
 ) {
+    if crate::handover_from_5gs::works_on(peer, seq) {
+        log::info!("N26 Forward Relocation Request (seq={seq}) from {peer} repeated; it goes on");
+        return;
+    }
     let data = match n26_build::parse_forward_relocation_request(msg) {
         Ok(data) => data,
         Err(e) => {
@@ -1158,178 +1129,48 @@ fn handle_forward_relocation_request(
             return;
         }
     };
-    if !HANDOVER_FROM_5GS_PREPARED.load(Ordering::SeqCst) {
-        log::warn!(
-            "N26 Forward Relocation Request from {peer} (seq={seq}) refused: this MME does not \
-             ask the target eNB for the UE's resources yet, so the UE stays in 5GS"
-        );
-        let reject = n26_build::build_forward_relocation_response(
-            seq,
-            amf_teid,
-            n26_build::CAUSE_RELOCATION_FAILURE,
-            None,
-            &[],
-            &[],
-        );
-        send_response_from(inner, peer, &reject);
-        return;
-    }
-    let enb_ue_id = ctx.enb_ue_add(enb_id, crate::context::INVALID_UE_S1AP_ID);
-    let mme_ue_id = ctx.mme_ue_add(enb_ue_id);
-
-    // The install, through the production path, with the Forward Relocation data mapped onto the
-    // same shape a Context Response produces. `ContextResponseData`'s fields are exactly what
-    // the installer needs, so this is a projection rather than a conversion with judgement in it.
-    let as_context = ContextResponseData {
-        cause: n26_build::CAUSE_REQUEST_ACCEPTED,
-        imsi_bcd: data.imsi_bcd.clone(),
-        mm_context: data.mm_context.clone(),
-        pdn_connections: data.pdn_connections.clone(),
-        amf_fteid: data.sender_fteid.clone(),
-    };
-
-    if let Err(why) = install_transferred_context(ctx, mme_ue_id, &as_context) {
-        log::error!(
-            "N26 Forward Relocation Request from {peer} could not be installed: {why}. Answering \
-             'Relocation failure' and releasing the contexts allocated for it, rather than \
-             accepting a partial context the UE would arrive onto and find unusable."
-        );
-        // Allocated above and now useless: leaving them would leak a UE and an eNB UE context on
-        // every failed relocation.
-        ctx.mme_ue_remove(mme_ue_id);
-        ctx.enb_ue_remove(enb_ue_id);
-        let reject = n26_build::build_forward_relocation_response(
-            seq,
-            amf_teid,
-            crate::n26_build::CAUSE_RELOCATION_FAILURE,
-            None,
-            &[],
-            &[],
-        );
-        send_response_from(inner, peer, &reject);
-        return;
-    }
-
-    // THE DATA-FORWARDING DECISION on this side (#408 criterion 6), and here it is the source's
-    // to make: §8.12 bit 5's DFI is what says direct forwarding applies, and Table 7.3.2-2
-    // conditions the instance-2 forwarding F-TEID on indirect forwarding APPLYING. This tree's
-    // AMF sets neither, so the response offers no forwarding endpoint -- which is consistent
-    // rather than a second ceiling. The state is NAMED so an operator reading the log knows
-    // which bearers carry no forwarded data and whose decision that was.
-    let bearers: Vec<(u8, Option<Gtp2FTeidIe>)> = {
-        let mme_ue = ctx.mme_ue_find_by_id(mme_ue_id);
-        let mut out = Vec::new();
-        if let Some(mme_ue) = mme_ue {
-            for sess_id in &mme_ue.sess_list {
-                if let Some(sess) = ctx.sess_find_by_id(*sess_id) {
-                    for bearer_id in &sess.bearer_list {
-                        if let Some(bearer) = ctx.bearer_find_by_id(*bearer_id) {
-                            // No forwarding endpoint: see below for why, per bearer.
-                            out.push((bearer.ebi, None));
-                        }
-                    }
-                }
-            }
-        }
-        out
-    };
-
-    if data.direct_forwarding {
-        log::info!(
-            "N26 Forward Relocation Request from {peer} set the Direct Forwarding Indication, so \
-             the source RAN will forward straight to the target eNB and this MME establishes no \
-             indirect tunnel -- Table 7.3.2-2 conditions the instance-2 SGW/UPF forwarding \
-             F-TEID on INDIRECT forwarding (29274-j60.txt:19461-19468), so the response \
-             correctly carries none."
-        );
-    } else {
-        log::info!(
-            "N26 Forward Relocation Request from {peer} carries NO Direct Forwarding Indication, \
-             and this MME does not establish an indirect forwarding tunnel for it either. \
-             Consequence, per bearer {:?}: downlink data in flight at the source NG-RAN is \
-             DISCARDED, not forwarded. This is the SOURCE's decision expressed on the wire -- \
-             Table 7.3.1-1 includes the Indication only 'if any one of the applicable flags [is] \
-             set to 1' (29274-j60.txt:17874), so its absence means the source asked for no \
-             forwarding. Offering an endpoint unasked would have the source relay it to an \
-             NG-RAN that was never told to forward into it.",
-            bearers.iter().map(|(ebi, _)| *ebi).collect::<Vec<_>>()
-        );
-    }
-
-    // The local F-TEID: the address this MME's N26 socket is bound to, so the source AMF's
-    // Forward Relocation Complete Acknowledge reaches where this MME listens. The MME UE id is
-    // the TEID, which is the same identity space `send_context_request` uses.
-    let local_fteid = match inner.local_addr.ip() {
-        std::net::IpAddr::V4(v4) => Some(Gtp2FTeidIe::new_ipv4(
-            n26_build::S10_N26_MME_GTP_C,
-            mme_ue_id as u32,
-            v4.octets(),
+    // The target eNB needs both (TS 36.413 §9.1.5.4, TS 33.501 §8.3.2 step 4).
+    let has_nh = (data.mm_context.as_ref()).is_some_and(|mm| mm.nhi && mm.nh.is_some());
+    let missing = match (&data.source_to_target_container, has_nh) {
+        (None, _) => Some((
+            n26_build::CAUSE_CONDITIONAL_IE_MISSING,
+            nextgcore_gtp::v2::Gtp2IeType::FContainer as u8,
         )),
-        std::net::IpAddr::V6(_) => {
-            log::warn!(
-                "the N26 socket is bound to an IPv6 address; TS 29.274 §8.22 allows it but this \
-                 MME builds an IPv4 F-TEID only, so no Sender's F-TEID is offered and the source \
-                 AMF's Complete Acknowledge will land on TEID 0"
-            );
-            None
-        }
+        (_, false) => Some((
+            n26_build::CAUSE_MANDATORY_IE_INCORRECT,
+            nextgcore_gtp::v2::Gtp2IeType::MmContext as u8,
+        )),
+        _ => None,
     };
+    if let Some((cause, ie)) = missing {
+        log::error!(
+            "N26 Forward Relocation Request from {peer} (seq={seq}) refused: IE type {ie} is not \
+             usable for a handover (cause {cause})"
+        );
+        let reject = n26_build::build_forward_relocation_rejection(seq, amf_teid, cause, ie, 0);
+        send_response_from(inner, peer, &reject);
+        return;
+    }
 
-    // The Target-to-Source container the target eNB produces in its S1AP HANDOVER REQUEST
-    // ACKNOWLEDGE is not available yet -- the eNB has not been asked. Answering with an empty
-    // one is what Table 7.3.2-1 permits (the IE is conditional), and it is what a real MME does
-    // before admission completes. Stating it here rather than fabricating a container: TS 38.413
-    // §9.3.1.21 has the source AMF relay these bytes straight to the source gNB, which WOULD
-    // decode them.
-    log::info!(
-        "N26 Forward Relocation Response to AMF {peer} (seq={seq}): ACCEPTED with {} bearer(s) \
-         set up for UE {mme_ue_id}. The Target-to-Source transparent container is EMPTY because \
-         the target eNB has not yet answered a HANDOVER REQUEST -- Table 7.3.2-1 makes that IE \
-         conditional, and a fabricated container would be decoded by the source gNB.",
-        bearers.len()
-    );
-
-    let response = n26_build::build_forward_relocation_response(
+    let request = crate::handover_from_5gs::Request {
+        server: N26Server {
+            inner: inner.clone(),
+        },
+        peer,
         seq,
         amf_teid,
-        n26_build::CAUSE_REQUEST_ACCEPTED,
-        local_fteid.as_ref(),
-        &bearers,
-        &[],
-    );
-    send_response_from(inner, peer, &response);
-
-    // Remember that this UE arrived over N26 and where its source AMF is, so
-    // `notify_forward_relocation_complete` can tell that AMF when the target eNB reports the UE
-    // has landed. Recorded only on the ACCEPT path: a refused relocation produces no arrival, and
-    // a record left behind would have a later intra-LTE handover for a recycled UE id send a
-    // Forward Relocation Complete Notification to an AMF that is not expecting one.
-    record_forward_relocation_source(mme_ue_id, ForwardRelocationSource { peer, amf_teid });
-}
-
-/// Whether a handover from 5GS is prepared. Off: the preparation below neither sends the target
-/// eNB a HANDOVER REQUEST nor gives the PDN connections to the Serving GW, so an accepted one
-/// sent the UE to an eNB that did not expect it. Refused, the UE stays in 5GS. #3706 finishes the
-/// preparation and takes this away; the tests of the finished parts set it.
-static HANDOVER_FROM_5GS_PREPARED: AtomicBool = AtomicBool::new(false);
-
-/// The parts of the preparation that exist run until this drops. Callers hold
-/// [`crate::gtp_path::S11_TEST_LOCK`].
-#[cfg(test)]
-struct HandoverFrom5gsPrepared(bool);
-
-#[cfg(test)]
-impl HandoverFrom5gsPrepared {
-    fn set() -> Self {
-        Self(HANDOVER_FROM_5GS_PREPARED.swap(true, Ordering::SeqCst))
-    }
-}
-
-#[cfg(test)]
-impl Drop for HandoverFrom5gsPrepared {
-    fn drop(&mut self) {
-        HANDOVER_FROM_5GS_PREPARED.store(self.0, Ordering::SeqCst);
-    }
+        container: data.source_to_target_container.unwrap_or_default(),
+    };
+    // The Forward Relocation data in the shape that a Context Response gives: what this MME ends
+    // up with is the same.
+    let as_context = ContextResponseData {
+        cause: n26_build::CAUSE_REQUEST_ACCEPTED,
+        imsi_bcd: data.imsi_bcd,
+        mm_context: data.mm_context,
+        pdn_connections: data.pdn_connections,
+        amf_fteid: data.sender_fteid,
+    };
+    crate::handover_from_5gs::start(ctx, request, enb_id, &target, &as_context);
 }
 
 /// [`FORWARD_RELOCATION_TAC_NOT_ANNOUNCED`] in the Prometheus text format, for the
@@ -1616,7 +1457,7 @@ pub fn install_transferred_context_for_test(
 /// Returns `Err` naming what was wrong rather than installing part of it: a session with
 /// no bearers, or bearers with no security context, is a UE the MME would accept and then
 /// be unable to serve.
-fn install_transferred_context(
+pub(crate) fn install_transferred_context(
     ctx: &MmeContext,
     mme_ue_id: u64,
     data: &ContextResponseData,
@@ -1641,6 +1482,11 @@ fn install_transferred_context(
         );
     }
 
+    // The IMSI is what the PDN connections are found by, and the UE is authenticated for it.
+    let imsi = (data.imsi_bcd.as_ref())
+        .filter(|imsi| !imsi.is_empty())
+        .ok_or_else(|| "it has no IMSI that the UE is authenticated for".to_string())?;
+
     // The security context and identity, under the pool write lock. `&mut` rather than a
     // clone-and-put-back: `mme_ue_find_by_id` hands out a CLONE, and mutating that is the
     // single most repeated defect in this tree (#223, #361).
@@ -1653,11 +1499,9 @@ fn install_transferred_context(
             .get_mut(&mme_ue_id)
             .ok_or_else(|| format!("UE {mme_ue_id} is gone"))?;
         n26_build::apply_mm_context(mme_ue, mm_context);
-        if let Some(imsi) = &data.imsi_bcd {
-            mme_ue.set_imsi(imsi);
-            mme_ue.imsi_authenticated = true;
-            ctx.enb_ue_is_authenticated(mme_ue.enb_ue_id);
-        }
+        mme_ue.set_imsi(imsi);
+        mme_ue.imsi_authenticated = true;
+        ctx.enb_ue_is_authenticated(mme_ue.enb_ue_id);
         if let Some(mei) = (!mm_context.mei.is_empty()).then_some(&mm_context.mei) {
             let len = mei.len().min(mme_ue.imeisv.len());
             mme_ue.imeisv[..len].copy_from_slice(&mei[..len]);
@@ -2076,188 +1920,6 @@ mod tests {
         let mut buf = [0u8; 2048];
         assert!(amf.recv_from(&mut buf).is_err(), "no retransmission");
         server.close();
-    }
-
-    /// A Forward Relocation Request from amfd's real builder, for the cache tests below.
-    fn forward_relocation_request_840(imsi: &str, seq: u32, ebi: u8) -> Gtp2Message {
-        use nextgcore_gtp::v2::{Gtp2AmbrIe, Gtp2ApnIe, Gtp2FTeidIe, Gtp2PdnConnectionIe};
-        let mut amf_ue = nextgcore_amfd::context::AmfUe::new(0x840_0200, 840);
-        amf_ue.supi = Some(format!("imsi-{imsi}"));
-        amf_ue.kamf = [0x84; 32];
-        amf_ue.dl_count = 0x840;
-        amf_ue.nas_ksi = 3;
-        amf_ue.selected_enc_algorithm = 2;
-        amf_ue.selected_int_algorithm = 1;
-        let mm_context = nextgcore_amfd::n26_build::build_handover_mm_context(&amf_ue, 0x840);
-        let mut pdn = Gtp2PdnConnectionIe::new();
-        pdn.add_ie(Gtp2ApnIe::from_string("n26cache").to_ie(0));
-        pdn.add_ie(nextgcore_gtp::v2::Gtp2EbiIe::new(ebi).to_ie(0));
-        pdn.add_ie(Gtp2FTeidIe::new_ipv4(7, 0x0840_0BC1, [10, 8, 4, 47]).to_ie(0));
-        let mut bearer = nextgcore_gtp::v2::Gtp2BearerContextIe::new();
-        bearer.set_ebi(ebi);
-        bearer.set_bearer_qos(&nextgcore_gtp::v2::Gtp2BearerQosIe::new(9, 0, 0, 0, 0));
-        pdn.add_ie(bearer.to_ie(0));
-        pdn.add_ie(Gtp2AmbrIe::new(1_000, 2_000).to_ie(0));
-        nextgcore_amfd::n26_build::build_forward_relocation_request(
-            seq,
-            Some(imsi),
-            &Gtp2FTeidIe::new_ipv4(
-                nextgcore_amfd::n26_path::N26_AMF_GTP_C,
-                0x0840_0200,
-                [10, 8, 4, 1],
-            ),
-            &mm_context,
-            &[pdn.to_ie(0)],
-            &[0xA8, 0x40],
-            &nextgcore_amfd::n26_build::encode_enb_target_identification(
-                &[0x00, 0xF1, 0x10],
-                nextgcore_amfd::ngap_types::NgEnbId::Macro(0x804),
-                [0x00, 0x01],
-            )
-            .expect("a macro eNB id encodes"),
-            &[0x00, 0xF1, 0x10],
-        )
-    }
-
-    /// Send `msg` to `server` and return the next datagram of `answer_type` it sends back.
-    fn exchange(
-        amf: &std::net::UdpSocket,
-        server: &N26Server,
-        msg: &Gtp2Message,
-        answer_type: u8,
-    ) -> Vec<u8> {
-        amf.send_to(&msg.encode(), server.local_addr()).unwrap();
-        let mut buf = [0u8; 4096];
-        loop {
-            let (len, _) = amf.recv_from(&mut buf).expect("an answer");
-            if buf.get(1) == Some(&answer_type) {
-                return buf[..len].to_vec();
-            }
-        }
-    }
-
-    /// #840 follow-up, TS 29.274 §7.6: a retransmitted Forward Relocation Request (the AMF
-    /// lost the response) is answered from the cache with the SAME response and installs no
-    /// second context. Processed again it would allocate a second UE, whose TEID would head a
-    /// different Sender's F-TEID, so the two answers would differ and the IMSI would be held
-    /// twice.
-    #[test]
-    fn a_retransmitted_forward_relocation_request_installs_once_and_is_answered_alike() {
-        let _guard = lock_s11();
-        let _prepared = HandoverFrom5gsPrepared::set();
-        const IMSI: &str = "001010000000840";
-        let ctx = mme_self();
-        ctx.init();
-        let target = ctx.enb_add("127.0.0.1:36412".parse().unwrap());
-        // #858: the Target Identification names this eNB by its Global eNB ID.
-        ctx.enb_set_s1_connected_for_test(
-            target,
-            &[0x00, 0xF1, 0x10],
-            nextgcore_s1ap::EnbId::Macro(0x804),
-        );
-        let amf = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        amf.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
-        let server =
-            N26Server::open("127.0.0.1:0".parse().unwrap(), Gtp2XactConfig::default(), 3).unwrap();
-        let request = forward_relocation_request_840(IMSI, 0x0840, 9);
-        let first = exchange(&amf, &server, &request, 134);
-        let second = exchange(&amf, &server, &request, 134);
-        let held = |imsi: &str| {
-            ctx.mme_ue_pool
-                .read()
-                .unwrap()
-                .iter()
-                .filter(|(_, ue)| ue.imsi_bcd == imsi)
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>()
-        };
-        let installed = held(IMSI);
-        assert_eq!(installed.len(), 1, "one context installed, not two");
-        let response =
-            Gtp2Message::decode(&mut bytes::Bytes::from(first.clone())).expect("decodes");
-        assert_eq!(
-            response
-                .get_ie(nextgcore_gtp::v2::Gtp2IeType::Cause as u8, 0)
-                .map(|ie| ie.value[0]),
-            Some(crate::n26_build::CAUSE_REQUEST_ACCEPTED),
-            "the first request was accepted"
-        );
-        assert_eq!(first, second, "the retransmission gets the same response");
-        server.close();
-        for id in installed {
-            take_forward_relocation_source(id);
-            ctx.mme_ue_remove(id);
-        }
-    }
-
-    /// #840 follow-up: the cache answers a retransmission of the SAME initial message only. A
-    /// different initial message reusing a cached sequence number (the AMF's counter wrapped,
-    /// or a second procedure) is processed: a Forward Relocation Complete Notification on the
-    /// Forward Relocation Request's number is not answered with the Forward Relocation
-    /// Response. And a Notification matching no relocation is answered 'Context not found'
-    /// with header TEID 0 (TS 29.274 §5.5.2), not left to run out the AMF's N3.
-    #[test]
-    fn the_cache_answers_only_its_own_message_type_and_an_unknown_notification_is_refused() {
-        let _guard = lock_s11();
-        let _prepared = HandoverFrom5gsPrepared::set();
-        const IMSI: &str = "001010000000841";
-        let ctx = mme_self();
-        ctx.init();
-        let target = ctx.enb_add("127.0.0.1:36412".parse().unwrap());
-        // #858: the Target Identification names this eNB by its Global eNB ID.
-        ctx.enb_set_s1_connected_for_test(
-            target,
-            &[0x00, 0xF1, 0x10],
-            nextgcore_s1ap::EnbId::Macro(0x804),
-        );
-        let amf = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        amf.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
-        let server =
-            N26Server::open("127.0.0.1:0".parse().unwrap(), Gtp2XactConfig::default(), 3).unwrap();
-        exchange(
-            &amf,
-            &server,
-            &forward_relocation_request_840(IMSI, 0x0841, 10),
-            134,
-        );
-        // Same peer, same sequence number, a TEID no relocation holds.
-        let notification =
-            nextgcore_amfd::n26_eps_to_5gs::build_forward_relocation_complete_notification(
-                0x0841,
-                0x0841_DEAD,
-            );
-        amf.send_to(&notification.encode(), server.local_addr())
-            .unwrap();
-        let mut buf = [0u8; 4096];
-        let (len, _) = amf.recv_from(&mut buf).expect("an answer");
-        let answer = Gtp2Message::decode(&mut bytes::Bytes::copy_from_slice(&buf[..len])).unwrap();
-        assert_eq!(
-            answer.header.message_type,
-            Gtp2MessageType::ForwardRelocationCompleteAcknowledge as u8,
-            "processed as a Notification, not answered with the cached Forward Relocation \
-             Response"
-        );
-        assert_eq!(answer.header.sequence_number, 0x0841);
-        assert_eq!(answer.header.teid, Some(0), "TEID 0 (TS 29.274 §5.5.2)");
-        let cause = answer
-            .get_ie(nextgcore_gtp::v2::Gtp2IeType::Cause as u8, 0)
-            .map(|ie| ie.value[0]);
-        assert_eq!(cause, Some(crate::n26_build::CAUSE_CONTEXT_NOT_FOUND));
-        server.close();
-        let ids: Vec<u64> = ctx
-            .mme_ue_pool
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(_, ue)| ue.imsi_bcd == IMSI)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            take_forward_relocation_source(id);
-            ctx.mme_ue_remove(id);
-        }
     }
 
     /// #840 follow-up: the response hold covers the AMF's whole retransmission schedule,
@@ -2701,7 +2363,6 @@ mod tests {
     fn a_forward_relocation_request_is_answered_per_its_target_identification() {
         use nextgcore_gtp::v2::{Gtp2FTeidIe, Gtp2IeType, Gtp2Message};
         let _guard = lock_s11();
-        let _prepared = HandoverFrom5gsPrepared::set();
         let ctx = mme_self();
         ctx.init();
         // A connected eNB that is NOT the target: before #741 the request would land on it.
@@ -2721,21 +2382,16 @@ mod tests {
         let mme_addr = server.local_addr();
         let mm = nextgcore_gtp::v2::Gtp2MmContextIe {
             kasme: [0x41; 32],
+            nhi: true,
+            nh: Some([0x4e; 32]),
+            ncc: 2,
             ..Default::default()
         };
         // An installable PDN connection, so a request admitted onto the WRONG eNB would be
         // ACCEPTED rather than fail for an unrelated reason.
-        let mut pdn = nextgcore_gtp::v2::Gtp2PdnConnectionIe::new();
-        pdn.add_ie(nextgcore_gtp::v2::Gtp2ApnIe::from_string("n26t741").to_ie(0));
-        pdn.add_ie(nextgcore_gtp::v2::Gtp2EbiIe::new(9).to_ie(0));
-        pdn.add_ie(Gtp2FTeidIe::new_ipv4(7, 0x0741_0BC1, [10, 7, 4, 1]).to_ie(0));
-        let mut bearer = nextgcore_gtp::v2::Gtp2BearerContextIe::new();
-        bearer.set_ebi(9);
-        bearer.set_bearer_qos(&nextgcore_gtp::v2::Gtp2BearerQosIe::new(9, 0, 0, 0, 0));
-        pdn.add_ie(bearer.to_ie(0));
-        pdn.add_ie(nextgcore_gtp::v2::Gtp2AmbrIe::new(1_000, 2_000).to_ie(0));
-        let ask = |seq: u32, target: &[u8]| -> (u8, Option<(u8, u8)>) {
-            let request = nextgcore_amfd::n26_build::build_forward_relocation_request(
+        let pdn = crate::moved_ue::tests::connection(&[9], 0x0741_0BC1);
+        let request = |seq: u32, target: &[u8]| {
+            nextgcore_amfd::n26_build::build_forward_relocation_request(
                 seq,
                 Some("001010000000741"),
                 &Gtp2FTeidIe::new_ipv4(
@@ -2748,8 +2404,11 @@ mod tests {
                 &[0xA7, 0x41],
                 target,
                 &[0x00, 0xF1, 0x10],
-            );
-            amf.send_to(&request.encode(), mme_addr).unwrap();
+            )
+        };
+        let ask = |seq: u32, target: &[u8]| -> (u8, Option<(u8, u8)>) {
+            amf.send_to(&request(seq, target).encode(), mme_addr)
+                .unwrap();
             let mut buf = [0u8; 2048];
             let (n, _) = amf.recv_from(&mut buf).unwrap();
             let mut bytes = bytes::Bytes::copy_from_slice(&buf[..n]);
@@ -2813,20 +2472,18 @@ mod tests {
             [0x00, 0x01],
         )
         .unwrap();
-        assert_eq!(
-            ask(0x7_4105, &named).0,
-            crate::n26_build::CAUSE_REQUEST_ACCEPTED,
-            "the named, connected eNB admits the UE"
-        );
-        // #3703: until a preparation asks the eNB (#3706), it is refused like that too.
-        drop(_prepared);
-        let before = ctx.mme_ue_pool.read().unwrap().len();
-        assert_eq!(
-            ask(0x7_4106, &named).0,
-            crate::n26_build::CAUSE_RELOCATION_FAILURE,
-            "the UE stays in 5GS"
-        );
-        assert_eq!(ctx.mme_ue_pool.read().unwrap().len(), before);
+        let (sgw, _route) = crate::idle_mode_tests::sgw(Gtp2XactConfig::default());
+        amf.send_to(&request(0x7_4105, &named).encode(), mme_addr)
+            .unwrap();
+        // The preparation begins (#3706).
+        crate::idle_mode_tests::recv(&sgw, 32);
+        let ue = ctx.mme_ue_find_by_imsi("001010000000741").unwrap();
+        let enb_ue_id = ctx.mme_ue_find_by_id(ue).unwrap().enb_ue_id;
+        let its_enb = ctx.enb_ue_find_by_id(enb_ue_id).unwrap().enb_id;
+        assert_eq!(its_enb, bystander, "the named, connected eNB");
+        use crate::handover_from_5gs::{end, Why};
+        assert!(end(ctx, ue, Why::Cancelled).is_empty());
+        crate::moved_ue::clear_for_test();
         server.close();
         ctx.enb_remove(bystander);
     }
@@ -2845,9 +2502,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn a_relocation_cancel_from_the_source_amf_releases_the_prepared_context() {
-        use nextgcore_gtp::v2::{Gtp2FTeidIe, Gtp2IeType};
+        use nextgcore_gtp::v2::Gtp2IeType;
         let _guard = lock_s11();
-        let _prepared = HandoverFrom5gsPrepared::set();
         let ctx = mme_self();
         ctx.init();
         clear_forward_relocation_sources_for_test();
@@ -2864,20 +2520,17 @@ mod tests {
         let amf = nextgcore_amfd::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
             .await
             .expect("amfd N26");
+        // It never answers, so the preparation goes on.
+        let (_sgw, _route) = crate::idle_mode_tests::sgw(Gtp2XactConfig::default());
 
         let mm = nextgcore_gtp::v2::Gtp2MmContextIe {
             kasme: [0x63; 32],
+            nhi: true,
+            nh: Some([0x4e; 32]),
+            ncc: 2,
             ..Default::default()
         };
-        let mut pdn = nextgcore_gtp::v2::Gtp2PdnConnectionIe::new();
-        pdn.add_ie(nextgcore_gtp::v2::Gtp2ApnIe::from_string("n26t963").to_ie(0));
-        pdn.add_ie(nextgcore_gtp::v2::Gtp2EbiIe::new(5).to_ie(0));
-        pdn.add_ie(Gtp2FTeidIe::new_ipv4(7, 0x0963_0BC1, [10, 9, 6, 3]).to_ie(0));
-        let mut bearer = nextgcore_gtp::v2::Gtp2BearerContextIe::new();
-        bearer.set_ebi(5);
-        bearer.set_bearer_qos(&nextgcore_gtp::v2::Gtp2BearerQosIe::new(9, 0, 0, 0, 0));
-        pdn.add_ie(bearer.to_ie(0));
-        pdn.add_ie(nextgcore_gtp::v2::Gtp2AmbrIe::new(1_000, 2_000).to_ie(0));
+        let pdn = crate::moved_ue::tests::connection(&[5], 0x0963_0BC1);
         let named = nextgcore_amfd::n26_build::encode_enb_target_identification(
             &[0x00, 0xF1, 0x10],
             nextgcore_amfd::ngap_types::NgEnbId::Macro(0x9_6301),
@@ -2992,6 +2645,7 @@ mod tests {
         server.close();
         ctx.enb_remove(target);
         clear_forward_relocation_sources_for_test();
+        crate::moved_ue::clear_for_test();
     }
 
     /// **#741.** The target is the S1-connected eNB with the named PLMN, ENB-ID alternative

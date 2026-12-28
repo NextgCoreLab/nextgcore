@@ -190,9 +190,12 @@ pub fn take_pending_create(seq: u32) -> Option<PendingCreate> {
 /// the record of another procedure stays.
 pub fn take_pending_move(seq: u32) -> Option<PendingCreate> {
     let mut map = pending_creates().lock().ok()?;
-    let moved = map
-        .get(&seq)
-        .is_some_and(|p| p.create_action == GtpCreateAction::TrackingAreaUpdate);
+    let moved = map.get(&seq).is_some_and(|p| {
+        matches!(
+            p.create_action,
+            GtpCreateAction::TrackingAreaUpdate | GtpCreateAction::HandoverFrom5gs
+        )
+    });
     moved.then(|| map.remove(&seq)).flatten()
 }
 
@@ -1396,6 +1399,25 @@ pub fn send_delete_all_sessions_for_replaced(
     )
 }
 
+/// A handover from 5GS ended before the UE came (#3706): the Serving GW ends what it prepared,
+/// and the PDN GW does not hear of it, since the UE uses its PDN connections in 5GS. A new
+/// preparation waits for the answers.
+pub fn send_delete_all_prepared_sessions(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    imsi: &str,
+) -> GtpPathResult<Vec<GtpXactData>> {
+    delete_all_sessions(
+        ctx,
+        None,
+        mme_ue_id,
+        GtpDeleteAction::AtServingGwOnly,
+        Some(&PendingDelete::Replaced {
+            imsi: imsi.to_string(),
+        }),
+    )
+}
+
 /// Delete a PDN connection that no session here stands for (#3703): the Serving GW has it under
 /// `sgw_s11_teid`, with the default bearer `linked_ebi`. Operation Indication is set, so the PDN
 /// GW ends it too. A new PDN connection of `imsi` waits for it, as for a replaced context's.
@@ -1404,6 +1426,7 @@ pub fn delete_unowned_session(
     imsi: &str,
     sgw_s11_teid: u32,
     linked_ebi: u8,
+    action: GtpDeleteAction,
 ) -> GtpPathResult<()> {
     let sgw_ue = crate::context::SgwUe {
         sgw_s11_teid,
@@ -1415,7 +1438,7 @@ pub fn delete_unowned_session(
         &Default::default(),
         &sgw_ue,
         linked_ebi,
-        GtpDeleteAction::NoAction,
+        action,
         seq,
     )
     .map_err(|e| GtpPathError::BuildError(e.to_string()))?;
@@ -1526,16 +1549,20 @@ pub fn send_deferred_creates(ctx: &MmeContext, imsi: &str) {
         book.deferred.remove(imsi).unwrap_or_default()
     };
     for create in creates {
+        crate::moved_ue::request_goes_out(create.sess_id);
         match send_create_session_request(ctx, create.enb_ue_id, create.sess_id, create.action) {
             Ok(_) => log::info!(
                 "session {}: the replaced context's Delete Session Requests settled; Create \
                  Session Request sent",
                 create.sess_id
             ),
-            Err(e) => log::error!(
-                "session {}: deferred Create Session Request not sent: {e}",
-                create.sess_id
-            ),
+            Err(e) => {
+                log::error!(
+                    "session {}: deferred Create Session Request not sent: {e}",
+                    create.sess_id
+                );
+                crate::moved_ue::answered(ctx, create.sess_id, None);
+            }
         }
     }
 }
@@ -1601,6 +1628,7 @@ pub(crate) fn creates_held_for_test(imsi: &str) -> usize {
 /// (`MmeContext::mme_ue_remove`).
 pub fn forget_ue(mme_ue_id: u64) {
     crate::moved_ue::forget(mme_ue_id);
+    crate::handover_from_5gs::forget(mme_ue_id);
     if let Ok(mut book) = delete_book().lock() {
         book.pending
             .retain(|_, p| !matches!(p, PendingDelete::Detach(d) if d.mme_ue_id == mme_ue_id));
@@ -2422,14 +2450,19 @@ pub fn send_modify_bearer_request_for_handover(
     let seq = sequence()?;
     // The omitted bearers go as "Bearer Contexts to be removed" (Table 7.2.7-1,
     // NOTE 3): the SGW learns that the MME removes them by a separate procedure.
-    let msg = s11_build::build_modify_bearer_request(
+    let build_error = |e: s11_build::S11BuildError| GtpPathError::BuildError(e.to_string());
+    let mut msg = s11_build::build_modify_bearer_request(
         &mme_ue,
         &sgw_ue,
         &bearer_refs,
         &pending.omitted,
         seq,
     )
-    .map_err(|e| GtpPathError::BuildError(e.to_string()))?;
+    .map_err(build_error)?;
+    // #3706: with this request the PDN GW hears that the UE is here, and where.
+    if (ctx.enb_ue_find_by_id(mme_ue.enb_ue_id)).is_some_and(|enb_ue| enb_ue.came_from_5gs()) {
+        msg.add_ie(s11_build::uli_ie(&mme_ue).map_err(build_error)?);
+    }
     // Recorded before the send (the #359 lesson): a response can race the
     // return of `send_to`.
     record_mbr_endpoints(seq, pending.mme_ue_id, &bearer_refs);
