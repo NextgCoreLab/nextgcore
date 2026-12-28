@@ -750,15 +750,17 @@ const EPS_PARAM_TFT: u8 = 0x03;
 
 /// Map a 5QI onto the EPS QCI that means the same thing, or `None`.
 ///
-/// TS 23.501 Table 5.7.4-1 gives the standardised 5QI values 1..=9 the same
-/// numeric QCI, which is what makes 5GS↔EPS QoS mapping possible at all for them.
-/// For any other 5QI — non-standardised, or one of the higher standardised values
-/// with no EPS equivalent — there is **no defined QCI**, and this returns `None`
-/// rather than inventing one, which an MME would enforce. Such a flow gets no mapped EPS
-/// bearer context: one that is created without the mapped EPS QoS parameters is a semantic
-/// error (TS 24.501 §6.3.2.4 a) 4)).
+/// TS 23.502 Annex C: "For standardized 5QIs, the QCI is one to one mapped to the 5QI." The
+/// standardized QCIs are those of TS 23.203 Tables 6.1.7-A and 6.1.7-B (#3806). The 5QIs 86 to
+/// 90 have none there, and for a non-standardized 5QI the QCI is a matter of operator policy,
+/// which this SMF has no setting for. For those this returns `None` rather than inventing a
+/// QCI, which an MME would enforce. Such a flow gets no mapped EPS bearer context: one that is
+/// created without the mapped EPS QoS parameters is a semantic error (TS 24.501 §6.3.2.4 a) 4)).
+///
+/// The way back is the same number (TS 23.502 §4.11.0a.2: "QCI values are mapped into 5QI
+/// values").
 pub fn qci_for_5qi(five_qi: u8) -> Option<u8> {
-    (1..=9).contains(&five_qi).then_some(five_qi)
+    matches!(five_qi, 1..=10 | 65..=67 | 69..=76 | 79 | 80 | 82..=85).then_some(five_qi)
 }
 
 /// Encode the Mapped EPS bearer contexts IE **contents** for one EPS bearer.
@@ -2142,24 +2144,61 @@ mod tests {
         assert!(decode_mapped_eps(&msg).is_none());
     }
 
+    /// #3806: every 5QI of TS 23.501 Table 5.7.4-1 (v20) against the QCIs of TS 23.203 Tables
+    /// 6.1.7-A and 6.1.7-B (v20): the same number where there is one, of the same resource type.
+    #[test]
+    fn a_standardized_5qi_has_the_qci_of_the_same_number_3806() {
+        let gbr = [1, 2, 3, 4, 65, 66, 67, 71, 72, 73, 74, 75, 76];
+        let non_gbr = [5, 6, 7, 8, 9, 10, 69, 70, 79, 80];
+        let delay_critical = [82, 83, 84, 85];
+        let without_a_qci = [86, 87, 88, 89, 90];
+
+        let with_a_qci = [&gbr[..], &non_gbr, &delay_critical].concat();
+        for q in 0..=u8::MAX {
+            let expected = with_a_qci.contains(&q).then_some(q);
+            assert_eq!(qci_for_5qi(q), expected, "5QI {q}");
+
+            let guaranteed = [&gbr[..], &delay_critical, &without_a_qci].concat();
+            let resource_type = (guaranteed.contains(&q).then_some(true))
+                .or_else(|| non_gbr.contains(&q).then_some(false));
+            assert_eq!(crate::qos_flow::is_gbr(q), resource_type, "5QI {q}");
+            if expected.is_some() {
+                let of_the_qci = crate::eps_bearer::qci_resource_type(q);
+                assert_eq!(of_the_qci, resource_type, "QCI {q}");
+            }
+        }
+    }
+
+    /// #3806: the UE is told the EPS bearer of a default flow with a higher 5QI.
+    #[test]
+    fn a_default_flow_with_5qi_70_has_a_mapped_eps_bearer_3806() {
+        let sess = create_test_sess();
+        let msg =
+            build_pdu_session_establishment_accept(&sess, &bearer_with_ebi(5, 70)).expect("builds");
+        let (ebi, _, parameters) = decode_mapped_eps(&msg).expect("a mapped EPS bearer context");
+        assert_eq!(
+            (ebi, parameters),
+            (5, vec![(EPS_PARAM_MAPPED_EPS_QOS, vec![70])])
+        );
+    }
+
     /// A 5QI with no EPS equivalent yields no bearer context, and not an invented QCI.
     ///
-    /// TS 23.501 Table 5.7.4-1 gives 5QIs 1..=9 the same numeric QCI; there is no
-    /// defined QCI for 5QI 82 (a delay-critical GBR one). An MME would *enforce*
+    /// There is no QCI 86 in TS 23.203 Table 6.1.7-B. An MME would *enforce*
     /// whatever QCI it was handed. A context created without the parameter is a
     /// semantic error (TS 24.501 §6.3.2.4 a) 4)).
     #[test]
     fn a_five_qi_with_no_eps_equivalent_has_no_mapped_context() {
         assert_eq!(qci_for_5qi(9), Some(9));
         assert_eq!(qci_for_5qi(1), Some(1));
-        assert_eq!(qci_for_5qi(82), None);
+        assert_eq!(qci_for_5qi(86), None);
         assert_eq!(qci_for_5qi(0), None);
 
-        assert_eq!(encode_mapped_eps_bearer_context(5, 82), None);
+        assert_eq!(encode_mapped_eps_bearer_context(5, 86), None);
 
         let sess = create_test_sess();
         let msg =
-            build_pdu_session_establishment_accept(&sess, &bearer_with_ebi(5, 82)).expect("builds");
+            build_pdu_session_establishment_accept(&sess, &bearer_with_ebi(5, 86)).expect("builds");
         assert!(decode_mapped_eps(&msg).is_none());
     }
 }
