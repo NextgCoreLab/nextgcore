@@ -13,7 +13,7 @@ const REJECTED: [u8; 10] = [0x07, 0x44, 19, 0x78, 0, 4, 0x02, PTI, 0xd1, 53];
 fn asked_for_information(tac: u16) -> Ue {
     let ue = attached_ue(tac);
     let ctx = mme_self();
-    other_session_has(&ue, 0);
+    subscribed_sessions_have(&ue, 0);
     // Nothing is at the Serving GW yet.
     for b in ctx.bearer_pool.write().unwrap().values_mut() {
         if b.mme_ue_id == ue.mme_ue_id {
@@ -33,10 +33,13 @@ fn asked_for_information(tac: u16) -> Ue {
     ue
 }
 
-/// The PTI of the session that the UE does not ask for here.
-fn other_session_has(ue: &Ue, pti: u8) {
+/// The PTI of the subscribed sessions. They have 0 until the UE asks for one.
+fn subscribed_sessions_have(ue: &Ue, pti: u8) {
     let mut pool = mme_self().sess_pool.write().unwrap();
-    pool.get_mut(&ue.sess_id).unwrap().pti = pti;
+    let of_ue = pool.values_mut().filter(|s| s.mme_ue_id == ue.mme_ue_id);
+    for sess in of_ue.filter(|s| s.session.is_some()) {
+        sess.pti = pti;
+    }
 }
 
 fn change(ue: &Ue, f: impl FnOnce(&mut crate::context::MmeUe)) {
@@ -220,13 +223,13 @@ fn an_answer_with_another_pti_is_not_taken_3826() {
     let (_guard, sgw, _route, first) = setup(0x3830);
     release(&first);
     let ue = asked_for_information(0x3831);
-    // No session has PTI 0, so it is refused for its value.
-    other_session_has(&ue, 5);
+    // No session has PTI 0, as before the subscription comes: it is refused for its value.
+    subscribed_sessions_have(&ue, 5);
     for pti in [0, 255] {
         from_ue(&ue, &response(pti, "ims"));
         assert!(tapped(&ue).is_empty());
     }
-    other_session_has(&ue, 0);
+    subscribed_sessions_have(&ue, 0);
     from_ue(&ue, &response(77, "ims"));
     assert_eq!(nas(&ue), [[0x02, 77, 0xe8, 81]]);
     assert!(waits(&ue));
