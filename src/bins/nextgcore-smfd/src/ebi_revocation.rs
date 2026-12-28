@@ -97,7 +97,7 @@ pub(crate) async fn revoke(sm_context_ref: &str, asked: &[u8]) -> Result<(), Sbi
 /// which are QoS flows without a PCC rule here.
 fn listed(sess: &SmfSess) -> Vec<SmfBearer> {
     let mut bearers = session_bearers(sess);
-    bearers.retain(|b| !b.is_of_qos_flow && b.assigned_ebi().is_some());
+    bearers.retain(|b| b.assigned_ebi().is_some());
     bearers
 }
 

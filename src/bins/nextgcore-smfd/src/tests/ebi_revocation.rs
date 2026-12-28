@@ -232,13 +232,22 @@ async fn a_revocation_comes_with_something_else_3807() {
     assert_eq!(now.eps_bearer_ids(), [5, 6]);
     net.amf.transfer().await;
 
-    let body = json!({ "revokeEbiList": [6], "upCnxState": "DEACTIVATED" });
+    // The AMF has registered the UE again. One without a list first.
+    let body = json!({ "amfResynchedInd": true });
+    assert_eq!(updated(&reference, body).await.0, 204);
+    assert_eq!(binding(&reference).eps_bearer_ids(), [5, 6]);
+    let body = json!({ "revokeEbiList": [6], "amfResynchedInd": true });
+    assert_eq!(updated(&reference, body).await.0, 204);
+    assert_eq!(binding(&reference).eps_bearer_ids(), [5]);
+    net.amf.transfer().await;
+
+    let body = json!({ "revokeEbiList": [5], "upCnxState": "DEACTIVATED" });
     let (status, answer) = updated(&reference, body).await;
     assert_eq!(
         (status, &answer["upCnxState"]),
         (200, &json!("DEACTIVATED"))
     );
-    assert_eq!(binding(&reference).eps_bearer_ids(), [5]);
+    assert!(binding(&reference).eps_bearer_ids().is_empty());
     let sess = session_of(&reference);
     assert_eq!(sess.up_cnx_state, context::UpCnxState::Deactivated);
     release(&reference).await;
