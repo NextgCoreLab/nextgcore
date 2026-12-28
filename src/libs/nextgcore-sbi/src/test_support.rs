@@ -626,29 +626,26 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// #1640: a port the kernel hands back after its first listener closed is
-    /// refused, and the caller gets a fresh one. The binder offers the freed port
-    /// first, as the kernel may.
+    /// refused, and the caller gets a fresh one. The binder offers a port that was issued
+    /// before, as the kernel may. It is still held, so no other program can take it meanwhile.
     ///
     /// REVERT-VERIFIED: with `issue_unique` returning the first bind again, the
     /// reissued port comes back.
     #[test]
     fn a_reissued_port_is_never_returned() {
-        let first = bound_listener();
-        let freed = first.port();
-        drop(first);
+        let (first, addr) = bound_listener().into_parts();
+        let issued = addr.port();
+        let mut first = Some(first);
         let mut offers = 0;
         let (listener, port) = issue_unique("a test listener", || {
             offers += 1;
-            let listener = if offers == 1 {
-                TcpListener::bind(("127.0.0.1", freed)).expect("rebind the freed port")
-            } else {
-                TcpListener::bind("127.0.0.1:0").expect("bind")
-            };
+            let again = first.take();
+            let listener = again.unwrap_or_else(|| TcpListener::bind("127.0.0.1:0").expect("bind"));
             let port = listener.local_addr().expect("addr").port();
             (listener, port)
         });
-        assert!(offers >= 2, "the freed port was offered and refused");
-        assert_ne!(port, freed, "a reissued port is never returned");
+        assert!(offers >= 2, "the issued port was offered and refused");
+        assert_ne!(port, issued, "a reissued port is never returned");
         assert_eq!(listener.local_addr().expect("addr").port(), port);
 
         // And the public helpers never repeat a port among themselves.
