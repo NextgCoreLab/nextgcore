@@ -55,6 +55,9 @@ impl Nssf {
                 state.lock().expect("state").waiting -= 1;
                 if let Some((status, body)) = first {
                     let answer = SbiResponse::with_status(status);
+                    if let Some(challenge) = body.as_str() {
+                        return answer.with_header("WWW-Authenticate", challenge);
+                    }
                     return answer.with_json_body(&body).expect("json");
                 }
                 match answer {
@@ -75,7 +78,7 @@ impl Nssf {
         self.state.lock().expect("state").answer = Some(Self::with(ids));
     }
 
-    /// The next question gets this answer.
+    /// The next question gets this answer. A string is the challenge to the token.
     fn first(&self, status: u16, body: Value) {
         let mut state = self.state.lock().expect("state");
         state.first.push_back((status, body));
@@ -574,10 +577,20 @@ async fn a_refused_ue_does_not_hold_up_the_others() {
         }
     }
 
-    for (n, status) in (0u64..).zip([429, 408, 500]) {
+    let invalid = json!(r#"Bearer realm="nssf", error="invalid_token""#);
+    let scope = json!(r#"Bearer realm="nssf", error="insufficient_scope""#);
+    let cases = [
+        (429, json!({})),
+        (408, json!({})),
+        (500, json!({})),
+        (401, json!({})),
+        (401, invalid),
+        (403, scope),
+    ];
+    for (n, (status, body)) in (0u64..).zip(cases) {
         let id = 3_716_800 + n;
         ue_with(&mut server, id, &[7]);
-        nssf.first(status, json!({}));
+        nssf.first(status, body);
         changed_in(&[tac_of(id)]);
         server.slice_group_updates.end_pause();
         server.process_slice_group_updates();
@@ -592,23 +605,27 @@ async fn a_refused_ue_does_not_hold_up_the_others() {
     }
 }
 
-/// The areas for the subscription are those of the gNBs that are set up, in a PLMN that the AMF
-/// serves.
+/// The areas of the gNBs that are set up, in the PLMN of this AMF, with the slices that both
+/// support and the groups that have one of them. What several gNBs say of an area is added up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_areas_of_the_gnbs_are_published() {
     let _context = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _serves = super::slice_selection_tests::Serves::set(&[SNssai { sst: 1, sd: None }]);
+    let slice = |sst: u8| SNssai { sst, sd: None };
+    let _serves = super::slice_selection_tests::Serves::set(&[1, 2, 3].map(slice));
     let mut server = capturing_ngap_server().await;
-    let gnb = |n: u64, ng_setup_success: bool, tas: &[(&str, u32)]| {
+    type Ta<'a> = (&'a str, u32, &'a [u8], &'a [(u8, &'a [u8])]);
+    let gnb = |n: u64, ng_setup_success: bool, tas: &[Ta]| {
         let mut session = GnbSession::new(n, n, "10.9.8.7:38412".parse().expect("address"));
         session.gnb.state.ng_setup_success = ng_setup_success;
-        let ta = |(mnc, tac): &(&str, u32)| crate::context::SupportedTa {
+        let slices = |ssts: &[u8]| Vec::from_iter(ssts.iter().copied().map(slice));
+        let ta = |(mnc, tac, ssts, groups): &Ta| crate::context::SupportedTa {
             tac: *tac,
             num_of_bplmn_list: 1,
             bplmn_list: vec![crate::context::BplmnEntry {
                 plmn_id: PlmnId::new("001", mnc),
-                num_of_s_nssai: 0,
-                s_nssai: vec![],
+                num_of_s_nssai: ssts.len(),
+                s_nssai: slices(ssts),
+                slice_groups: groups.iter().map(|(id, s)| (*id, slices(s))).collect(),
             }],
         };
         session.gnb.supported_ta_list = tas.iter().map(ta).collect();
@@ -616,17 +633,43 @@ async fn the_areas_of_the_gnbs_are_published() {
     };
     server.sessions.write().await.clear();
     server.sessions.write().await.extend([
-        gnb(1, true, &[("01", 5), ("02", 6), ("01", 1)]),
-        gnb(2, false, &[("01", 7)]),
-        gnb(3, true, &[("01", 5), ("01", 3)]),
+        gnb(
+            1,
+            true,
+            &[
+                ("01", 5, &[2, 1, 9], &[(7, &[2, 9]), (8, &[9])]),
+                ("02", 6, &[1], &[]),
+                ("01", 1, &[9], &[]),
+            ],
+        ),
+        gnb(2, false, &[("01", 7, &[1], &[])]),
+        gnb(
+            3,
+            true,
+            &[
+                ("01", 5, &[3, 1], &[(7, &[1]), (4, &[3])]),
+                ("01", 3, &[1], &[]),
+            ],
+        ),
     ]);
     let published = || {
         let ctx = crate::context::amf_self();
         let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-        ctx.served_areas()
+        let ssts = |slices: &[SNssai]| Vec::from_iter(slices.iter().map(|s| s.sst));
+        let short = |one: crate::context::ServedArea| {
+            let groups = one.groups.iter().map(|(id, slices)| (*id, ssts(slices)));
+            assert_eq!(one.area, tai(one.area.tac));
+            (one.area.tac, ssts(&one.slices), Vec::from_iter(groups))
+        };
+        Vec::from_iter(ctx.served_areas().into_iter().map(short))
     };
     server.publish_served_areas().await;
-    assert_eq!(published(), [tai(1), tai(3), tai(5)]);
+    let wanted = [
+        (1, vec![], vec![]),
+        (3, vec![1], vec![]),
+        (5, vec![1, 2, 3], vec![(4, vec![3]), (7, vec![1, 2])]),
+    ];
+    assert_eq!(published(), wanted);
     server.sessions.write().await.clear();
     server.publish_served_areas().await;
     assert_eq!(published().len(), 3, "not all the time");

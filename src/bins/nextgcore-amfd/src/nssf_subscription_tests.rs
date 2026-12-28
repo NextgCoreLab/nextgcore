@@ -169,11 +169,19 @@ async fn the_subscription_is_kept() {
     nssf.maintain(&mut ours, &[], now + after(800)).await;
     assert_eq!(nssf.requests(), Vec::<String>::new());
 
+    // The AMF told the NSSF of other slices: only a new answer says what is in force.
+    ours.make_again(now);
+    nssf.maintain(&mut ours, &[1], now + after(850)).await;
+    assert_eq!(nssf.requests(), ["POST subscriptions"]);
+    ours.make_again(now + after(860));
+    nssf.maintain(&mut ours, &[1], now + after(860)).await;
+    assert_eq!(nssf.requests(), ["POST subscriptions", "DELETE s6"]);
+
     // At the end of the AMF.
     nssf.maintain(&mut ours, &[1], now + after(900)).await;
     let last = token(&ours);
     ours.end().await;
-    assert_eq!(nssf.requests(), ["POST subscriptions", "DELETE s6"]);
+    assert_eq!(nssf.requests(), ["DELETE s7"]);
     assert!(!holds_token(&last));
 }
 
@@ -216,7 +224,7 @@ async fn a_refused_subscription_is_not_asked_for_all_the_time() {
     nssf.answers(201, json!({}));
     nssf.maintain(&mut ours, &[1], start + after(5531)).await;
     assert_eq!(nssf.requests(), ["POST subscriptions"]);
-    assert_eq!((ours.failures, ours.next_try), (0, None));
+    assert_eq!((ours.attempts.failures, ours.attempts.next_try), (0, None));
 
     // No NSSF, or one that cannot be found.
     for error in [SbiError::NfInstanceNotFound, SbiError::Timeout] {
@@ -357,4 +365,55 @@ async fn a_notification_is_checked() {
     drop(token);
     assert_eq!(notify(&old, &request(&["NSSF"], &new(6)), true).status, 404);
     assert_eq!(queued(), []);
+}
+
+/// The report goes first, and a changed one brings a new subscription, whose answer has the
+/// groups in it. So does an NSSF that was started again. Then it gets the whole report too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_nssf_that_was_started_again_gets_everything() {
+    let nssf = Nssf::start().await;
+    let (mut ours, mut report) = (NssfSubscription::default(), Default::default());
+    let start = Instant::now();
+    let served = |sst| {
+        let slices = vec![crate::context::SNssai { sst, sd: None }];
+        vec![ServedArea {
+            area: area(1),
+            slices,
+            ..Default::default()
+        }]
+    };
+    let everything = |old, new| {
+        let subscribe = "POST subscriptions".to_string();
+        let mut all = vec!["PUT amf-3716".to_string(), subscribe];
+        all.extend((old != new).then(|| format!("DELETE s{old}")));
+        all
+    };
+    for (at, sst, reports, has_changed, expected) in [
+        (0, 1, true, false, everything(1, 1)),
+        (10, 1, true, false, vec![]),
+        (20, 1, true, true, everything(1, 2)),
+        (30, 2, true, false, everything(2, 3)),
+        (40, 2, true, false, vec![]),
+        // Without `amf.report_slices`.
+        (50, 3, false, false, vec![]),
+        (60, 3, false, true, everything(3, 4)[1..].to_vec()),
+    ] {
+        let report = reports.then_some(&mut report);
+        let (own, now) = (("amf-3716", "http://192.0.2.7/n"), start + after(at));
+        let find = || async { Ok(nssf.at.clone()) };
+        pass(&mut ours, report, served(sst), has_changed, own, now, find).await;
+        assert_eq!(nssf.requests(), expected, "{at}");
+    }
+
+    use crate::nrf_subscription::{apply_notification, NotifyAction::*};
+    let is_told = || NSSF_HAS_CHANGED.swap(false, Ordering::Relaxed);
+    let one = Evict("nf-3716".to_string());
+    for (nf_type, action, expected) in [
+        ("NSSF", &one, true),
+        ("SMF", &one, false),
+        ("NSSF", &Ignore, false),
+    ] {
+        apply_notification(nf_type, action).await;
+        assert_eq!(is_told(), expected, "{nf_type} {action:?}");
+    }
 }

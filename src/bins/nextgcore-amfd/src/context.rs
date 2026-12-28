@@ -523,6 +523,17 @@ pub struct BplmnEntry {
     pub num_of_s_nssai: usize,
     /// S-NSSAI list
     pub s_nssai: Vec<SNssai>,
+    /// TAI NSAG Support List (TS 38.413 §9.3.1.238): the slice groups and the slices of each.
+    pub slice_groups: Vec<(u8, Vec<SNssai>)>,
+}
+
+/// A tracking area of the connected gNBs, and what both they and this AMF support there.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ServedArea {
+    pub area: Tai5gs,
+    pub slices: Vec<SNssai>,
+    /// The slice groups of the gNBs with a slice of `slices`.
+    pub groups: std::collections::BTreeMap<u8, Vec<SNssai>>,
 }
 
 /// Supported TA entry for gNB
@@ -574,6 +585,8 @@ pub struct AmfContext {
     /// `amf.ask_nssf` is `always`: the NSSF is asked at each initial registration and in each
     /// new tracking area, and not only for a slice that is not served here.
     pub always_ask_nssf: bool,
+    /// `amf.report_slices`: the NSSF is told the slices of the tracking areas (#3716).
+    pub report_slices: bool,
     /// `amf.nsac_service_area`: the NSAC service area of this AMF (#3008).
     pub nsac_service_area: Option<String>,
     /// `amf.mico`.
@@ -784,7 +797,7 @@ pub struct AmfContext {
     /// The tracking areas whose slice groups changed, for the NGAP task (#3716).
     slice_groups_changed: RwLock<Vec<Tai5gs>>,
     /// The tracking areas of the connected gNBs, as the NGAP task has them.
-    served_areas: RwLock<Vec<Tai5gs>>,
+    served_areas: RwLock<Vec<ServedArea>>,
     /// UEs that a notification of the UDM has information for (#3494), for the NGAP task.
     ue_information_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The UEs whose SMFs are to be told that this AMF serves them still, each with the bits
@@ -1802,6 +1815,7 @@ impl AmfContext {
             horizontal_derivation_at_handover: false,
             default_dnn: Vec::new(),
             always_ask_nssf: false,
+            report_slices: false,
             nsac_service_area: None,
             mico: Default::default(),
             slice_group_priority: Default::default(),
@@ -3242,12 +3256,12 @@ impl AmfContext {
     }
 
     /// The tracking areas of the connected gNBs.
-    pub fn served_areas(&self) -> Vec<Tai5gs> {
+    pub fn served_areas(&self) -> Vec<ServedArea> {
         let areas = self.served_areas.read();
         areas.unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub(crate) fn set_served_areas(&self, areas: Vec<Tai5gs>) {
+    pub(crate) fn set_served_areas(&self, areas: Vec<ServedArea>) {
         *self.served_areas.write().unwrap_or_else(|e| e.into_inner()) = areas;
     }
 

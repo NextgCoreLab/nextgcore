@@ -35351,6 +35351,7 @@ mod tests {
                     plmn_id: PlmnId::new(mcc, mnc),
                     num_of_s_nssai: 0,
                     s_nssai: Vec::new(),
+                    slice_groups: vec![],
                 }],
             })
             .collect();
@@ -39240,6 +39241,7 @@ mod tests {
                 plmn_id: PlmnId::new("999", "70"),
                 num_of_s_nssai: 1,
                 s_nssai: vec![SNssai { sst: 1, sd: None }],
+                slice_groups: vec![],
             }],
         }];
         session.gnb.num_of_supported_ta_list = 1;

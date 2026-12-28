@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::configured_nssai::ConfiguredNssai;
-use crate::context::Tai5gs;
+use crate::context::{ServedArea, Tai5gs};
 use crate::slice_information as groups;
 
 /// The most questions that wait for an answer at once. The other work of the UEs shares the
@@ -93,7 +93,7 @@ enum NoGroups {
     /// The NSSF refuses the question about this UE. It would refuse it again, and the ones about
     /// other UEs perhaps not.
     ForThisUe,
-    /// It does not answer, or cannot now.
+    /// It does not answer, or cannot now, or refuses the token of the AMF.
     NoAnswer,
 }
 
@@ -101,7 +101,7 @@ impl NoGroups {
     fn of(error: &crate::sbi_path::SbiError) -> Self {
         match error {
             crate::sbi_path::SbiError::PeerStatus { status, .. }
-                if (400..500).contains(status) && !matches!(status, 408 | 429) =>
+                if (400..500).contains(status) && !matches!(status, 401 | 408 | 429) =>
             {
                 Self::ForThisUe
             }
@@ -160,9 +160,16 @@ impl UeNasContext {
     }
 }
 
+/// Add `more` to `slices`, in an order that does not depend on that of the gNBs.
+fn merge(slices: &mut Vec<SNssai>, more: Vec<SNssai>) {
+    slices.extend(more);
+    slices.sort_unstable_by_key(|s| (s.sst, s.sd));
+    slices.dedup();
+}
+
 impl NgapServer {
     /// Publish the tracking areas of the gNBs that are set up, in the PLMNs that this AMF
-    /// serves, for the subscription at the NSSF.
+    /// serves, and the slices there, for the subscription and the report at the NSSF.
     pub(super) async fn publish_served_areas(&mut self) {
         let published = &mut self.slice_group_updates.published;
         if published.is_some_and(|at| at.elapsed() < PUBLISH_INTERVAL) {
@@ -177,12 +184,30 @@ impl NgapServer {
         for ta in set_up.flat_map(|s| &s.gnb.supported_ta_list) {
             for of_plmn in &ta.bplmn_list {
                 let plmn = &of_plmn.plmn_id;
-                if ctx.plmn_support.iter().any(|p| p.plmn_id == *plmn) {
-                    let area = Tai5gs {
+                let mut of_amf = ctx.plmn_support.iter().filter(|p| p.plmn_id == *plmn);
+                let Some(first) = of_amf.next() else {
+                    continue;
+                };
+                let both = |slices: &[SNssai]| -> Vec<SNssai> {
+                    let ours = of_amf.clone().chain([first]).flat_map(|p| &p.s_nssai);
+                    let ours: Vec<&SNssai> = ours.collect();
+                    let is_ours = |s: &&SNssai| ours.contains(s);
+                    slices.iter().filter(is_ours).cloned().collect()
+                };
+                let key = (plmn.mcc(), plmn.mnc(), ta.tac);
+                let served = areas.entry(key).or_insert_with(|| ServedArea {
+                    area: Tai5gs {
                         plmn_id: plmn.clone(),
                         tac: ta.tac,
-                    };
-                    areas.insert((plmn.mcc(), plmn.mnc(), ta.tac), area);
+                    },
+                    ..Default::default()
+                });
+                merge(&mut served.slices, both(&of_plmn.s_nssai));
+                for (id, slices) in &of_plmn.slice_groups {
+                    let slices = both(slices);
+                    if !slices.is_empty() {
+                        merge(served.groups.entry(*id).or_default(), slices);
+                    }
                 }
             }
         }

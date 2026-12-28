@@ -646,6 +646,7 @@ mod tests {
                     plmn_id: PlmnId::new("001", "01"),
                     num_of_s_nssai: 1,
                     s_nssai: vec![SNssai { sst: 1, sd: None }],
+                    slice_groups: vec![],
                 }],
             }],
             default_paging_drx: 0,
@@ -697,6 +698,7 @@ mod tests {
                     plmn_id: PlmnId::new("002", "02"),
                     num_of_s_nssai: 1,
                     s_nssai: vec![SNssai { sst: 1, sd: None }],
+                    slice_groups: vec![],
                 }],
             }],
             ..Default::default()

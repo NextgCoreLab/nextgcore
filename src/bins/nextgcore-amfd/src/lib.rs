@@ -48,6 +48,7 @@ pub mod ngap_sm;
 pub mod ngap_types; // #417 B3.1: NGAP domain values (moved from nextgcore-ngap)
 pub mod nrf_subscription; // #668: NF status subscriptions at the NRF (TS 29.510 §5.2.2.5)
 pub mod nsac; // #1876: NSAC UE counts out as well as in, with a reconciler
+pub mod nssf_availability; // the slices served here (TS 29.531 §5.3.2.2)
 pub mod nssf_subscription; // changed slice groups (TS 29.531 §5.3.2.3)
 pub mod nwdaf_mobility; // nextgsim#464: UE Mobility analytics for paging (TS 23.501 §5.4.3.1)
 mod operator_barring; // the operator determined barring of packet services (TS 23.015)
@@ -519,6 +520,9 @@ struct AmfSection {
     default_dnn: Option<Vec<DefaultDnnYaml>>,
     /// When the NSSF is asked: `when-needed` (the default) or `always`.
     ask_nssf: Option<String>,
+    /// TS 29.531 §5.3.2.2: tell the NSSF which slices are served in which tracking area. Off
+    /// when absent.
+    report_slices: Option<bool>,
     /// TS 29.536 §4.1A: the NSAC service area that this AMF belongs to.
     nsac_service_area: Option<String>,
     /// TS 23.501 §5.3.4.3.1: the priorities of the slice groups (NSAG), local policy.
@@ -1243,6 +1247,7 @@ impl AmfApp {
         ctx.horizontal_derivation_at_handover = derive_kamf.unwrap_or(false);
         ctx.default_dnn = default_dnns(amf_section.default_dnn.as_deref().unwrap_or_default())?;
         ctx.always_ask_nssf = always_ask_nssf(amf_section.ask_nssf.as_deref())?;
+        ctx.report_slices = amf_section.report_slices.unwrap_or(false);
         ctx.nsac_service_area = nsac_service_area(amf_section.nsac_service_area.as_deref())?;
         ctx.mico = amf_section.mico.clone().unwrap_or_default();
         if let Err(why) = ctx.mico.check() {
@@ -2965,6 +2970,7 @@ mod tests {
              horizontal_derivation_at_handover: true\n  emergency:\n    \
              s_nssai: { sst: 1, sd: 8243 }\n  default_dnn:\n    \
              - { s_nssai: { sst: 2 }, dnn: ims }\n  ask_nssf: always\n  \
+             report_slices: true\n  \
              nsac_service_area: ' north '\n  \
              mico: { enabled: false, max_t3512: 7200 }\n  \
              slice_group_priority:\n    - { nsag_id: 7, priority: 0 }\n    \
@@ -3009,10 +3015,13 @@ mod tests {
         let nssf = || {
             let ctx = context::amf_self();
             let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-            (ctx.always_ask_nssf, ctx.slice_group_priority.clone())
+            (
+                (ctx.always_ask_nssf, ctx.report_slices),
+                ctx.slice_group_priority.clone(),
+            )
         };
         let priorities = slice_information::Priorities::from([(7, 0), (0, 255)]);
-        assert_eq!(nssf(), (true, priorities));
+        assert_eq!(nssf(), ((true, true), priorities));
         // #3008
         let area = || {
             let ctx = context::amf_self();
@@ -3100,7 +3109,7 @@ mod tests {
         assert!(namf_server::inter_amf_handover::is_on());
         assert!(!namf_server::handover_to_amf::derives_kamf());
         assert_eq!(default_dnn(), vec![]);
-        assert_eq!(nssf(), (false, Default::default()));
+        assert_eq!(nssf(), ((false, false), Default::default()));
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai-sst0.yaml",
             "amf:\n  amf_name: amf-2033\n  emergency:\n    s_nssai: { sst: 0 }\n",
