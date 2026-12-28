@@ -8,6 +8,8 @@ use std::time::Duration;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::global_context;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::nsacf_selection::is_primary_of;
+pub use nextgcore_sbi::nsacf_selection::ENTIRE_PLMN;
 use nextgcore_sbi::owner_binding;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde_json::{json, Value};
@@ -31,9 +33,6 @@ const MAX_VALIDITY: Duration = Duration::from_secs(3600);
 
 /// The feature `HNSAC` of Nnsacf_NSAC (TS 29.536 §6.1.8).
 pub const HNSAC: &str = "1";
-
-/// The reserved NSAC service area of a primary NSACF (TS 29.510 §6.2.3.2.3.1, `nsac-sai`).
-pub const ENTIRE_PLMN: &str = "ENTIRE_PLMN";
 
 /// The member of an `AcuOperationItem` with the limit that a distributed NSACF has now. It is
 /// not of TS 29.536, which cannot say that an answer was lost: see `SliceQuota::give`.
@@ -442,7 +441,9 @@ fn primary_in(result: &Value, slice: &SNssai, own_id: &str) -> Option<(String, u
     );
     ordered.into_iter().find_map(|profile| {
         let id = profile["nfInstanceId"].as_str().unwrap_or_default();
-        if owner_binding::same_nf_instance_id(id, own_id) || !is_primary_of(profile, slice) {
+        if owner_binding::same_nf_instance_id(id, own_id)
+            || !is_primary_of(profile, slice.sst, slice.sd)
+        {
             return None;
         }
         endpoint_of(profile, SERVICE)
@@ -456,30 +457,6 @@ pub fn endpoint_of(profile: &Value, service: &str) -> Option<(String, u16)> {
     let host = nextgcore_sbi::nf_addressing::service_host(profile, service)?;
     let port = nextgcore_sbi::nf_addressing::service_port(service);
     Some((host, port.unwrap_or(7813)))
-}
-
-/// Whether the profile names `slice` in a `snssaiListForEntirePlmn` (TS 29.510 §6.1.6.2.81).
-fn is_primary_of(profile: &Value, slice: &SNssai) -> bool {
-    let listed = profile["nsacfInfoList"].as_object();
-    let infos = listed.into_iter().flat_map(|all| all.values());
-    let slices = infos
-        .chain(profile.get("nsacfInfo"))
-        .filter_map(|info| info["snssaiListForEntirePlmn"].as_array())
-        .flatten();
-    let sd_of = |v: &Value| u32::from_str_radix(v.as_str()?, 16).ok();
-    let covers = |ext: &Value| {
-        let in_range = |range: &Value| {
-            let (from, to) = (sd_of(&range["start"]), sd_of(&range["end"]));
-            matches!((from, slice.sd, to), (Some(from), Some(sd), Some(to)) if (from..=to).contains(&sd))
-        };
-        ext["sst"].as_u64() == Some(u64::from(slice.sst))
-            && (ext["wildcardSd"] == true
-                || sd_of(&ext["sd"]) == slice.sd
-                || ext["sdRanges"]
-                    .as_array()
-                    .is_some_and(|all| all.iter().any(in_range)))
-    };
-    slices.into_iter().any(covers)
 }
 
 // ------------------------------------------------------------------------------------------

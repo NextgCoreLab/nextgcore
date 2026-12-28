@@ -382,7 +382,17 @@ impl Admitted {
     }
 }
 
-/// Count a registering UE in at the NSACF on each S-NSSAI of `allowed`, in order
+/// An S-NSSAI of the Allowed NSSAI to count a UE in on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asked {
+    pub snssai: SNssai,
+    /// The host and port of its NSACF. Without one the UE has the slice, and is not counted.
+    pub nsacf: Option<(String, u16)>,
+    /// The UE had the slice at another AMF.
+    pub was_elsewhere: bool,
+}
+
+/// Count a registering UE in at the NSACF on each S-NSSAI of `asked`, in order
 /// (TS 23.502 §4.2.11.2, TS 29.536 §5.2.2.2). #1942: a denial rejects that
 /// S-NSSAI only; the others are still asked for.
 ///
@@ -392,27 +402,30 @@ impl Admitted {
 ///   DECREASE, not parked (a DECREASE of a UE the NSACF does not hold is a no-op);
 /// - when every S-NSSAI is rejected the UE is, so EVERY admission it holds on this
 ///   access is counted out again;
-/// - otherwise an S-NSSAI it held and no longer has in its Allowed NSSAI (`allowed`
+/// - otherwise an S-NSSAI it held and no longer has in its Allowed NSSAI (`asked`
 ///   less the rejected ones) is counted out ("removed from the Allowed NSSAI").
 pub async fn admit_registration(
     supi: &str,
     access_type: &str,
-    allowed: &[SNssai],
-    nsacf_host: &str,
-    nsacf_port: u16,
+    asked: &[Asked],
     nf_id: &str,
 ) -> Admitted {
     let mut granted = false;
     let mut rejected = Vec::new();
     let mut unanswered = Vec::new();
-    for snssai in allowed {
+    for asked in asked {
+        let snssai = &asked.snssai;
+        let Some((nsacf_host, nsacf_port)) = &asked.nsacf else {
+            granted = true;
+            continue;
+        };
         let admission = Admission {
             supi: supi.to_string(),
             access_type: access_type.to_string(),
             snssai: snssai.clone(),
             nf_id: nf_id.to_string(),
-            nsacf_host: nsacf_host.to_string(),
-            nsacf_port,
+            nsacf_host: nsacf_host.clone(),
+            nsacf_port: *nsacf_port,
         };
         // R27 #1940: registered as being admitted BEFORE looking for a DECREASE of
         // the key on the wire, under the admissions lock a DECREASE checks under. A
@@ -432,13 +445,13 @@ pub async fn admit_registration(
         }
         let answer = crate::sbi_path::call_nsacf_ue_admission(
             nsacf_host,
-            nsacf_port,
+            *nsacf_port,
             nf_id,
             supi,
             snssai.sst,
             snssai.sd,
             access_type,
-            true,
+            asked.was_elsewhere,
         )
         .await;
         // The DECREASEs superseded while this INCREASE was out: still owed unless
@@ -480,8 +493,9 @@ pub async fn admit_registration(
             let _ = decrease_once(a).await;
         });
     }
-    let kept: Vec<SNssai> = allowed
+    let kept: Vec<SNssai> = asked
         .iter()
+        .map(|asked| &asked.snssai)
         .filter(|s| !rejected.contains(s))
         .cloned()
         .collect();
@@ -600,7 +614,7 @@ fn spawn_recount(key: Key) {
             live.snssai.sst,
             live.snssai.sd,
             &live.access_type,
-            true,
+            false,
         )
         .await;
         // The DECREASEs superseded while the re-count was out (the UE
@@ -864,6 +878,24 @@ pub(crate) mod tests {
     use nextgcore_sbi::message::{SbiRequest, SbiResponse};
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::Arc;
+
+    /// [`super::admit_registration`] with one NSACF for all slices.
+    pub(crate) async fn admit_registration(
+        supi: &str,
+        access_type: &str,
+        allowed: &[SNssai],
+        nsacf_host: &str,
+        nsacf_port: u16,
+        nf_id: &str,
+    ) -> Admitted {
+        let one = |snssai: &SNssai| Asked {
+            snssai: snssai.clone(),
+            nsacf: Some((nsacf_host.to_string(), nsacf_port)),
+            was_elsewhere: false,
+        };
+        let asked: Vec<Asked> = allowed.iter().map(one).collect();
+        super::admit_registration(supi, access_type, &asked, nf_id).await
+    }
 
     type Seen = Arc<Mutex<Vec<(String, u8)>>>;
 
