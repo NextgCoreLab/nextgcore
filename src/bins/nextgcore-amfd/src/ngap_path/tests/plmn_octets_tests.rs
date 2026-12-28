@@ -337,6 +337,8 @@ fn nas_and_gtp_c_keep_their_order_3738() {
     );
     assert_eq!(crate::n26_build::selected_plmn(&[], &tai), GTP_C);
 
+    // The PLMN with disaster condition (TS 24.501 §9.11.3.85).
+    assert_eq!(serving_network::plmn_of_nas_ie(&GTP_C), Some(plmn()));
     // SUCI (type 1) and 5G-GUTI (type 2) of TS 24.501 §9.11.3.4.
     let suci = [0x01, 0x13, 0x00, 0x14, 0xF0, 0xFF, 0x00, 0x00, 0x21, 0x43];
     assert_eq!(parse_suci_identity(&suci).expect("a SUCI").1, plmn());
