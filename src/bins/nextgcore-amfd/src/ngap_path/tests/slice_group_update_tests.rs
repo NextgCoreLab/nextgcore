@@ -18,6 +18,8 @@ use std::sync::Mutex;
 #[derive(Default)]
 struct State {
     answer: Option<Value>,
+    /// The answers to the next questions, which go before `answer`.
+    first: std::collections::VecDeque<(u16, Value)>,
     asked: usize,
     waiting: usize,
     most_at_once: usize,
@@ -41,15 +43,20 @@ impl Nssf {
                 if !path.starts_with("/nnssf-nsselection/v2/network-slice-information") {
                     return SbiResponse::no_content();
                 }
-                let (answer, takes) = {
+                let (first, answer, takes) = {
                     let mut state = state.lock().expect("state");
                     state.asked += 1;
                     state.waiting += 1;
                     state.most_at_once = state.most_at_once.max(state.waiting);
-                    (state.answer.clone(), state.takes)
+                    let first = state.first.pop_front();
+                    (first, state.answer.clone(), state.takes)
                 };
                 tokio::time::sleep(takes).await;
                 state.lock().expect("state").waiting -= 1;
+                if let Some((status, body)) = first {
+                    let answer = SbiResponse::with_status(status);
+                    return answer.with_json_body(&body).expect("json");
+                }
                 match answer {
                     Some(body) => SbiResponse::ok().with_json_body(&body).expect("json"),
                     None => SbiResponse::with_status(503),
@@ -64,12 +71,23 @@ impl Nssf {
         }
     }
 
-    /// SST 1 and 3 are configured, and `ids` are the groups of SST 1.
     fn gives(&self, ids: &[u8]) {
+        self.state.lock().expect("state").answer = Some(Self::with(ids));
+    }
+
+    /// The next question gets this answer.
+    fn first(&self, status: u16, body: Value) {
+        let mut state = self.state.lock().expect("state");
+        state.first.push_back((status, body));
+    }
+
+    /// SST 1 and 3 are configured, and `ids` are the groups of SST 1. Without groups there is no
+    /// `nsagInfos`, which has one entry at least.
+    fn with(ids: &[u8]) -> Value {
         let groups = ids
             .iter()
             .map(|id| json!({ "nsagIds": [id], "snssaiList": [{ "sst": 1 }] }));
-        self.state.lock().expect("state").answer = Some(json!({
+        let mut answer = json!({
             "allowedNssaiList": [{
                 "allowedSnssaiList": [{ "allowedSnssai": { "sst": 1 } }],
                 "accessType": "3GPP_ACCESS",
@@ -78,8 +96,11 @@ impl Nssf {
                 { "configuredSnssai": { "sst": 1 } },
                 { "configuredSnssai": { "sst": 3 } },
             ],
-            "nsagInfos": groups.collect::<Vec<_>>(),
-        }));
+        });
+        if !ids.is_empty() {
+            answer["nsagInfos"] = groups.collect();
+        }
+        answer
     }
 
     /// How often it was asked since the last time.
@@ -512,6 +533,63 @@ async fn the_questions_are_spread() {
     run(&mut server).await;
     assert_eq!(commands(&mut server), [nsag(9)]);
     server.forget_ue(ids[0]);
+}
+
+/// An answer that is about one UE does not hold up the next one: a refusal, after which the UE
+/// keeps what it has, and an answer without groups. One that is about the NSSF does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_ue_does_not_hold_up_the_others() {
+    let nssf = Nssf::start().await;
+    let _locks = locks(nssf.port).await;
+    let _env = NssfEnv::set(nssf.port);
+    let mut server = capturing_ngap_server().await;
+    nssf.gives(&[8]);
+    let refusal = json!({ "status": 403, "cause": "SNSSAI_NOT_SUPPORTED" });
+    let cases = [
+        (403, refusal, vec![nsag(8)]),
+        (400, json!({}), vec![nsag(8)]),
+        (200, Nssf::with(&[]), vec![CONFIGURED.to_vec(), nsag(8)]),
+    ];
+    for (n, (status, body, wanted)) in (0u64..).zip(cases) {
+        let ids = [3_716_700 + 2 * n, 3_716_701 + 2 * n];
+        for id in ids {
+            ue_with(&mut server, id, &[7]);
+        }
+        nssf.first(status, body);
+        changed_in(&[tac_of(ids[0])]);
+        let start = Instant::now();
+        run(&mut server).await;
+        assert!(start.elapsed() < Duration::from_secs(5), "no pause");
+        assert_eq!(nssf.asked(), 2, "{status}: each once");
+        assert_eq!(commands(&mut server), wanted, "{status}");
+        let kept = |id| {
+            let ue = server.ue_auth_state.get(id).expect("the UE").amf_ue;
+            crate::slice_information::update_ie(&ue, &Default::default())
+        };
+        let kept = ids.map(kept).into_iter().flatten();
+        let kept = kept.filter(|ie| *ie == nsag(7)).count();
+        assert_eq!(kept, usize::from(status != 200), "{status}");
+        for id in ids {
+            server.forget_ue(id);
+        }
+    }
+
+    for (n, status) in (0u64..).zip([429, 408, 500]) {
+        let id = 3_716_800 + n;
+        ue_with(&mut server, id, &[7]);
+        nssf.first(status, json!({}));
+        changed_in(&[tac_of(id)]);
+        server.slice_group_updates.end_pause();
+        server.process_slice_group_updates();
+        server.sbi_offload.settle().await;
+        server.process_sbi_outcomes().await;
+        assert!(!server.slice_group_updates.is_idle(), "{status}");
+        assert!(server.slice_group_updates.is_paused(), "{status}");
+        server.slice_group_updates.end_pause();
+        run(&mut server).await;
+        assert_eq!((nssf.asked(), commands(&mut server)), (2, vec![nsag(8)]));
+        server.forget_ue(id);
+    }
 }
 
 /// The areas for the subscription are those of the gNBs that are set up, in a PLMN that the AMF

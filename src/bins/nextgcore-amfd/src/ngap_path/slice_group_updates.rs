@@ -67,6 +67,11 @@ impl SliceGroupUpdates {
         self.waiting.is_empty() && self.places.available_permits() == AT_ONCE
     }
 
+    pub(super) fn is_paused(&self) -> bool {
+        let end = self.next_at;
+        end.is_some_and(|at| at > Instant::now() + PAUSE / 2)
+    }
+
     pub(super) fn end_pause(&mut self) {
         self.next_at = None;
     }
@@ -83,21 +88,42 @@ impl SliceGroupUpdates {
     }
 }
 
+/// Why there is nothing to tell a UE.
+enum NoGroups {
+    /// The NSSF refuses the question about this UE. It would refuse it again, and the ones about
+    /// other UEs perhaps not.
+    ForThisUe,
+    /// It does not answer, or cannot now.
+    NoAnswer,
+}
+
+impl NoGroups {
+    fn of(error: &crate::sbi_path::SbiError) -> Self {
+        match error {
+            crate::sbi_path::SbiError::PeerStatus { status, .. }
+                if (400..500).contains(status) && !matches!(status, 408 | 429) =>
+            {
+                Self::ForThisUe
+            }
+            _ => Self::NoAnswer,
+        }
+    }
+}
+
 /// The answer of the NSSF for a UE.
 pub(crate) struct GroupsAnswer {
     ue: u64,
     until: Instant,
     /// Where the UE was.
     area: Tai5gs,
-    /// `None` without an answer.
-    answer: Option<Box<registration_steps::InNewArea>>,
+    answer: Result<Box<registration_steps::InNewArea>, NoGroups>,
 }
 
 impl std::fmt::Debug for GroupsAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GroupsAnswer")
             .field("ue", &self.ue)
-            .field("answered", &self.answer.is_some())
+            .field("answered", &self.answer.is_ok())
             .finish()
     }
 }
@@ -214,20 +240,27 @@ impl NgapServer {
                 Some(false) if now < until => {}
                 _ => continue,
             }
-            let Some((record, subscription)) = self.slices_to_ask_about(ue) else {
+            let record = self.slices_to_ask_about(ue);
+            let Some((record, subscription)) = record.filter(|(ue, _)| groups::knows_groups(ue))
+            else {
                 continue;
             };
             self.sbi_offload.spawn(async move {
                 let _place = place;
                 let area = record.nr_tai.clone();
-                let answer = registration_steps::ask_in_area(&record, &subscription).await;
-                let answer = answer.map_err(|e| log::debug!("UE {ue}: no slice groups: {e}"));
+                let answer = match registration_steps::ask_in_area(&record, &subscription).await {
+                    Ok(answer) => answer.ok_or(NoGroups::ForThisUe),
+                    Err(e) => {
+                        log::debug!("UE {ue}: the NSSF does not tell its slice groups: {e}");
+                        Err(NoGroups::of(&e))
+                    }
+                };
                 Some(crate::sbi_offload::SbiOutcome::SliceGroups(Box::new(
                     GroupsAnswer {
                         ue,
                         until,
                         area,
-                        answer: answer.ok().flatten(),
+                        answer,
                     },
                 )))
             });
@@ -242,19 +275,23 @@ impl NgapServer {
             ue,
             until: Some(done.until),
         };
-        let Some(answer) = done.answer else {
-            let now = Instant::now();
-            let updates = &mut self.slice_group_updates;
-            if updates.next_at.is_none_or(|at| at < now + PAUSE / 2) {
-                log::warn!(
-                    "The NSSF does not tell the changed slice groups of the UEs: it is asked \
+        let answer = match done.answer {
+            Ok(answer) => answer,
+            Err(NoGroups::ForThisUe) => return Ok(()),
+            Err(NoGroups::NoAnswer) => {
+                let now = Instant::now();
+                let updates = &mut self.slice_group_updates;
+                if updates.next_at.is_none_or(|at| at < now + PAUSE / 2) {
+                    log::warn!(
+                        "The NSSF does not tell the changed slice groups of the UEs: it is asked \
                      again in {}s",
-                    PAUSE.as_secs()
-                );
-                updates.next_at = Some(now + PAUSE);
+                        PAUSE.as_secs()
+                    );
+                    updates.next_at = Some(now + PAUSE);
+                }
+                updates.waiting.push_back(again);
+                return Ok(());
             }
-            updates.waiting.push_back(again);
-            return Ok(());
         };
         let connection = self.ue_auth_state.with_mut(ue, |s| {
             if s.is_registering() || s.amf_ue.nr_tai != done.area {
