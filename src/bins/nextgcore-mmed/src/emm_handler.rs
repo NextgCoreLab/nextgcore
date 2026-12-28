@@ -924,7 +924,9 @@ pub fn handle_detach_request(
 // ============================================================================
 
 /// Parse mobile identity
-fn parse_mobile_identity(data: &[u8]) -> EmmResult<(Option<String>, Option<ParsedGuti>)> {
+pub(crate) fn parse_mobile_identity(
+    data: &[u8],
+) -> EmmResult<(Option<String>, Option<ParsedGuti>)> {
     if data.is_empty() {
         return Err(EmmError::InvalidMessage("Empty mobile identity".into()));
     }
@@ -944,7 +946,7 @@ fn parse_mobile_identity(data: &[u8]) -> EmmResult<(Option<String>, Option<Parse
             }
 
             let guti = ParsedGuti {
-                plmn_id: decode_plmn_id(&data[1..4]),
+                plmn_id: PlmnId::from_nas_octets([data[1], data[2], data[3]]),
                 mme_gid: ((data[4] as u16) << 8) | (data[5] as u16),
                 mme_code: data[6],
                 m_tmsi: ((data[7] as u32) << 24)
@@ -1001,30 +1003,14 @@ fn decode_imeisv(data: &[u8]) -> EmmResult<String> {
     decode_imsi(data) // Same format as IMSI
 }
 
-/// Decode PLMN ID from 3 bytes
-fn decode_plmn_id(data: &[u8]) -> PlmnId {
-    if data.len() < 3 {
-        return PlmnId::default();
-    }
-
-    PlmnId {
-        mcc1: data[0] & 0x0f,
-        mcc2: (data[0] >> 4) & 0x0f,
-        mcc3: data[1] & 0x0f,
-        mnc1: data[2] & 0x0f,
-        mnc2: (data[2] >> 4) & 0x0f,
-        mnc3: (data[1] >> 4) & 0x0f,
-    }
-}
-
 /// Parse TAI from 5 bytes
-fn parse_tai(data: &[u8]) -> EpsTai {
+pub(crate) fn parse_tai(data: &[u8]) -> EpsTai {
     if data.len() < 5 {
         return EpsTai::default();
     }
 
     EpsTai {
-        plmn_id: decode_plmn_id(&data[0..3]),
+        plmn_id: PlmnId::from_nas_octets([data[0], data[1], data[2]]),
         tac: ((data[3] as u16) << 8) | (data[4] as u16),
     }
 }
@@ -1101,20 +1087,6 @@ mod tests {
         // The decoder extracts: 1 (from high nibble of byte 0)
         // then pairs: 2,3 4,5 6,7 8,9 0,1 2,3 4,5
         assert_eq!(imsi, "123456789012345");
-    }
-
-    #[test]
-    fn test_decode_plmn_id() {
-        // PLMN: MCC=310, MNC=410
-        // Encoded: 0x13 0xf0 0x14
-        let data = [0x13, 0xf0, 0x14];
-        let plmn = decode_plmn_id(&data);
-        assert_eq!(plmn.mcc1, 3);
-        assert_eq!(plmn.mcc2, 1);
-        assert_eq!(plmn.mcc3, 0);
-        assert_eq!(plmn.mnc1, 4);
-        assert_eq!(plmn.mnc2, 1);
-        assert_eq!(plmn.mnc3, 0x0f); // 2-digit MNC
     }
 
     #[test]

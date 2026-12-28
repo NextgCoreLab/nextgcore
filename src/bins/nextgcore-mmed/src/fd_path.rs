@@ -640,13 +640,9 @@ fn ulr_flags_has_subscriber_data(flags: u32) -> bool {
     flags & s6a::ulr_flags::SKIP_SUBSCRIBER_DATA == 0
 }
 
-/// Encode a PlmnId to 3-byte BCD wire format for Diameter Visited-PLMN-Id AVP
-fn encode_plmn_id(plmn: &crate::context::PlmnId) -> [u8; 3] {
-    let mut buf = [0u8; 3];
-    buf[0] = (plmn.mcc2 << 4) | plmn.mcc1;
-    buf[1] = (plmn.mnc3 << 4) | plmn.mcc3;
-    buf[2] = (plmn.mnc2 << 4) | plmn.mnc1;
-    buf
+/// The Visited-PLMN-Id AVP (TS 29.272 §7.3.9).
+pub(crate) fn visited_plmn_id(mme_ue: &MmeUe) -> [u8; 3] {
+    mme_ue.tai.plmn_id.to_nas_octets()
 }
 
 /// Send Authentication Information Request
@@ -672,7 +668,7 @@ pub async fn mme_s6a_send_air(
     // cannot block another subscriber's request.
     let (session, session_id, origin_host, origin_realm) = s6a_begin_request().await?;
 
-    let visited_plmn = encode_plmn_id(&mme_ue.tai.plmn_id);
+    let visited_plmn = visited_plmn_id(mme_ue);
 
     log::debug!(
         "[{}] Sending Authentication-Information-Request (resync={})",
@@ -753,7 +749,7 @@ pub async fn mme_s6a_send_ulr(mme_ue: &MmeUe, initial_attach: bool) -> DiameterR
     // Lock released before the exchange; see `s6a_begin_request`.
     let (session, session_id, origin_host, origin_realm) = s6a_begin_request().await?;
 
-    let visited_plmn = encode_plmn_id(&mme_ue.tai.plmn_id);
+    let visited_plmn = visited_plmn_id(mme_ue);
 
     // Build ULR flags
     let mut flags = s6a::ulr_flags::S6A_S6D_INDICATOR | s6a::ulr_flags::SINGLE_REGISTRATION_IND;
@@ -1101,33 +1097,6 @@ pub fn emm_cause_from_diameter(
     }
 
     EmmCause::NetworkFailure
-}
-
-/// Encode PLMN ID for Diameter
-pub fn encode_visited_plmn_id(mcc: &str, mnc: &str) -> Vec<u8> {
-    let mut plmn = vec![0u8; 3];
-
-    let mcc_digits: Vec<u8> = mcc
-        .chars()
-        .filter_map(|c| c.to_digit(10).map(|d| d as u8))
-        .collect();
-    let mnc_digits: Vec<u8> = mnc
-        .chars()
-        .filter_map(|c| c.to_digit(10).map(|d| d as u8))
-        .collect();
-
-    if mcc_digits.len() >= 3 {
-        plmn[0] = (mcc_digits[1] << 4) | mcc_digits[0];
-        if mnc_digits.len() == 2 {
-            plmn[1] = 0xf0 | mcc_digits[2];
-            plmn[2] = (mnc_digits[1] << 4) | mnc_digits[0];
-        } else if mnc_digits.len() >= 3 {
-            plmn[1] = (mnc_digits[2] << 4) | mcc_digits[2];
-            plmn[2] = (mnc_digits[1] << 4) | mnc_digits[0];
-        }
-    }
-
-    plmn
 }
 
 // ============================================================================
@@ -1554,20 +1523,6 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_visited_plmn_id_3digit_mnc() {
-        let plmn = encode_visited_plmn_id("310", "410");
-        assert_eq!(plmn.len(), 3);
-    }
-
-    #[test]
-    fn test_encode_visited_plmn_id_2digit_mnc() {
-        let plmn = encode_visited_plmn_id("310", "26");
-        assert_eq!(plmn.len(), 3);
-        // MNC filler should be 0xf
-        assert_eq!(plmn[1] & 0xf0, 0xf0);
-    }
-
-    #[test]
     fn test_session_state_default() {
         let state = SessionState::default();
         assert_eq!(state.mme_ue_id, 0);
@@ -1597,32 +1552,6 @@ mod tests {
         assert!(data.msisdn.is_empty());
         assert!(data.apn_configs.is_empty());
         assert_eq!(data.network_access_mode, 0);
-    }
-
-    #[test]
-    fn test_encode_plmn_id_3digit_mnc() {
-        // MCC=310, MNC=410 -> digits: mcc1=3, mcc2=1, mcc3=0, mnc1=4, mnc2=1, mnc3=0
-        let plmn = crate::context::PlmnId::new("310", "410");
-        let encoded = encode_plmn_id(&plmn);
-        // byte[0] = (mcc2<<4)|mcc1 = (1<<4)|3 = 0x13
-        assert_eq!(encoded[0], 0x13);
-        // byte[1] = (mnc3<<4)|mcc3 = (0<<4)|0 = 0x00
-        assert_eq!(encoded[1], 0x00);
-        // byte[2] = (mnc2<<4)|mnc1 = (1<<4)|4 = 0x14
-        assert_eq!(encoded[2], 0x14);
-    }
-
-    #[test]
-    fn test_encode_plmn_id_2digit_mnc() {
-        // MCC=001, MNC=01 -> digits: mcc1=0, mcc2=0, mcc3=1, mnc1=0, mnc2=1, mnc3=0xf
-        let plmn = crate::context::PlmnId::new("001", "01");
-        let encoded = encode_plmn_id(&plmn);
-        // byte[0] = (mcc2<<4)|mcc1 = (0<<4)|0 = 0x00
-        assert_eq!(encoded[0], 0x00);
-        // byte[1] = (mnc3<<4)|mcc3 = (0xf<<4)|1 = 0xf1
-        assert_eq!(encoded[1], 0xf1);
-        // byte[2] = (mnc2<<4)|mnc1 = (1<<4)|0 = 0x10
-        assert_eq!(encoded[2], 0x10);
     }
 
     #[test]

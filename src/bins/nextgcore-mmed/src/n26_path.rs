@@ -2701,7 +2701,7 @@ mod tests {
         let bystander = ctx.enb_add("127.0.0.1:47411".parse().unwrap());
         ctx.enb_set_enb_id(bystander, 0x7_4101);
         if let Some(enb) = ctx.enb_pool.write().unwrap().get_mut(&bystander) {
-            enb.plmn_id = crate::s11_build::decode_plmn_bcd(&[0x00, 0xF1, 0x10]).unwrap();
+            enb.plmn_id = crate::context::PlmnId::new("001", "01");
             enb.enb_id_bits = 20;
             enb.state.s1_setup_success = true;
         }
@@ -2768,7 +2768,7 @@ mod tests {
         // Target Type 5 (gNodeB ID) names no eNB.
         let gnb =
             crate::n26_build::encode_gnb_target_identification(&crate::n26_build::GnbTarget {
-                plmn: [0x00, 0xF1, 0x10],
+                plmn: nextgcore_core::plmn::PlmnDigits::from_ran_octets([0x00, 0xF1, 0x10]),
                 gnb_id: 0x7_4101,
                 gnb_id_len: 22,
                 tac: [0, 0, 1],
@@ -2847,7 +2847,7 @@ mod tests {
         let target = ctx.enb_add("127.0.0.1:49631".parse().unwrap());
         ctx.enb_set_enb_id(target, 0x9_6301);
         if let Some(enb) = ctx.enb_pool.write().unwrap().get_mut(&target) {
-            enb.plmn_id = crate::s11_build::decode_plmn_bcd(&[0x00, 0xF1, 0x10]).unwrap();
+            enb.plmn_id = crate::context::PlmnId::new("001", "01");
             enb.enb_id_bits = 20;
             enb.state.s1_setup_success = true;
         }
@@ -3007,13 +3007,13 @@ mod tests {
             let pool_id = ctx.enb_add(addr.parse().unwrap());
             let request = nextgcore_s1ap::S1SetupRequest {
                 global_enb_id: nextgcore_s1ap::GlobalEnbId {
-                    plmn_identity: crate::s1ap_build::encode_plmn_id(plmn),
+                    plmn_identity: plmn.to_ran_octets(),
                     enb_id,
                 },
                 enb_name: None,
                 supported_tas: vec![nextgcore_s1ap::SupportedTaItem {
                     tac: 1,
-                    broadcast_plmns: vec![crate::s1ap_build::encode_plmn_id(&served)],
+                    broadcast_plmns: vec![served.to_ran_octets()],
                 }],
                 default_paging_drx: nextgcore_s1ap::PagingDrx::V64,
             };
@@ -3046,7 +3046,7 @@ mod tests {
         let other_plmn = PlmnId::new("001", "01");
         let target = |plmn: &PlmnId, id: NgEnbId| {
             let body = nextgcore_amfd::n26_build::encode_enb_target_identification(
-                &crate::s1ap_build::encode_plmn_id(plmn),
+                &plmn.to_ran_octets(),
                 id,
                 [0x00, 0x01],
             )

@@ -13,8 +13,8 @@ use crate::context::{
 };
 use crate::nas_dispatch;
 use crate::s1ap_build::{
-    self, cause_from_s1ap, decode_plmn_id, ecgi_from_s1ap, misc_cause, protocol_cause,
-    radio_network_cause, tai_from_s1ap, transport_address_to_ip, ue_security_capabilities_from,
+    self, cause_from_s1ap, ecgi_from_s1ap, misc_cause, protocol_cause, radio_network_cause,
+    tai_from_s1ap, transport_address_to_ip, ue_security_capabilities_from,
 };
 use nextgcore_s1ap::{
     BroadcastCancelledAreaList, BroadcastCompletedAreaList, Cause, CauseRadioNetwork,
@@ -1525,7 +1525,7 @@ pub fn handle_pws_restart(
     enb_id: u64,
     msg: &crate::s1ap_gen::PwsRestartIndication,
 ) -> bool {
-    let plmn = s1ap_build::decode_plmn_id(&msg.global_enb_id.plmn_identity);
+    let plmn = crate::context::PlmnId::from_ran_octets(msg.global_enb_id.plmn_identity);
     if ctx.enb_find_by_global_enb_id(&plmn, msg.global_enb_id.enb_id) != Some(enb_id) {
         log::warn!(
             "PWS RESTART INDICATION from eNB {enb_id} names Global eNB ID {:?}, which is not \
@@ -1566,7 +1566,7 @@ pub fn handle_pws_failure(
     enb_id: u64,
     msg: &crate::s1ap_gen::PwsFailureIndication,
 ) -> bool {
-    let plmn = s1ap_build::decode_plmn_id(&msg.global_enb_id.plmn_identity);
+    let plmn = crate::context::PlmnId::from_ran_octets(msg.global_enb_id.plmn_identity);
     if ctx.enb_find_by_global_enb_id(&plmn, msg.global_enb_id.enb_id) != Some(enb_id) {
         log::warn!(
             "PWS FAILURE INDICATION from eNB {enb_id} names Global eNB ID {:?}, which is not \
@@ -1677,7 +1677,7 @@ pub fn handle_s1_setup_request_reporting(
     for ta in &msg.supported_tas {
         for plmn in &ta.broadcast_plmns {
             supported_tais.push(EpsTai {
-                plmn_id: decode_plmn_id(plmn),
+                plmn_id: crate::context::PlmnId::from_ran_octets(*plmn),
                 tac: ta.tac,
             });
         }
@@ -1736,7 +1736,7 @@ pub fn handle_s1_setup_request_reporting(
 
     ctx.enb_set_enb_id(enb_id, enb_id_value);
     if let Some(enb) = ctx.enb_pool.write().unwrap().get_mut(&enb_id) {
-        enb.plmn_id = decode_plmn_id(&msg.global_enb_id.plmn_identity);
+        enb.plmn_id = crate::context::PlmnId::from_ran_octets(msg.global_enb_id.plmn_identity);
         enb.enb_id_bits = enb_id_bits;
         enb.supported_ta_list = supported_tais;
         enb.state.s1_setup_success = true;
@@ -1823,7 +1823,7 @@ pub fn handle_enb_configuration_update_reporting(
         for ta in tas {
             for plmn in &ta.broadcast_plmns {
                 tais.push(EpsTai {
-                    plmn_id: decode_plmn_id(plmn),
+                    plmn_id: crate::context::PlmnId::from_ran_octets(*plmn),
                     tac: ta.tac,
                 });
             }
@@ -2678,7 +2678,7 @@ pub fn handle_handover_required_reporting(
         // #741/#882: by the whole Global eNB ID -- PLMN, ENB-ID alternative and value --
         // because a macro and a home eNB, or eNBs of two PLMNs, can share an id value.
         TargetId::TargetEnbId { global_enb_id, .. } => ctx.enb_find_by_global_enb_id(
-            &decode_plmn_id(&global_enb_id.plmn_identity),
+            &crate::context::PlmnId::from_ran_octets(global_enb_id.plmn_identity),
             global_enb_id.enb_id,
         ),
         TargetId::TargetRncId { .. } | TargetId::Cgi { .. } => None,
@@ -5380,7 +5380,7 @@ mod tests {
             .push(sess_id);
         let target = ctx.enb_add("127.0.0.1:36481".parse().unwrap());
         // #858: the target is found by its full Global eNB ID, S1 Setup complete.
-        ctx.enb_set_s1_connected_for_test(target, &[0x13, 0x00, 0x14], EnbId::Macro(0x811));
+        ctx.enb_set_s1_connected_for_test(target, &[0x13, 0x40, 0x01], EnbId::Macro(0x811));
         let required = HandoverRequired {
             mme_ue_s1ap_id,
             enb_ue_s1ap_id: 100,
@@ -5388,11 +5388,11 @@ mod tests {
             cause: Cause::RadioNetwork(CauseRadioNetwork::Unspecified),
             target_id: TargetId::TargetEnbId {
                 global_enb_id: GlobalEnbId {
-                    plmn_identity: [0x13, 0x00, 0x14],
+                    plmn_identity: [0x13, 0x40, 0x01],
                     enb_id: EnbId::Macro(0x811),
                 },
                 selected_tai: nextgcore_s1ap::Tai {
-                    plmn_identity: [0x13, 0x00, 0x14],
+                    plmn_identity: [0x13, 0x40, 0x01],
                     tac: 1,
                 },
             },
@@ -5663,11 +5663,11 @@ mod tests {
                 cause: Cause::RadioNetwork(CauseRadioNetwork::Unspecified),
                 target_id: TargetId::TargetEnbId {
                     global_enb_id: GlobalEnbId {
-                        plmn_identity: [0x13, 0x00, 0x14],
+                        plmn_identity: [0x13, 0x40, 0x01],
                         enb_id: nextgcore_s1ap::EnbId::Macro(0x731),
                     },
                     selected_tai: nextgcore_s1ap::Tai {
-                        plmn_identity: [0x13, 0x00, 0x14],
+                        plmn_identity: [0x13, 0x40, 0x01],
                         tac: 1,
                     },
                 },
@@ -5828,7 +5828,7 @@ mod tests {
             handover_type: S1apHandoverType::EpsTo5gs,
             cause: Cause::RadioNetwork(CauseRadioNetwork::Unspecified),
             target: crate::n26_build::GnbTarget {
-                plmn: [0x13, 0x00, 0x14],
+                plmn: nextgcore_core::plmn::PlmnDigits::from_ran_octets([0x13, 0x40, 0x01]),
                 gnb_id: 1,
                 gnb_id_len: 24,
                 tac: [0, 0, 1],
@@ -5936,11 +5936,11 @@ mod tests {
             enb_ue_s1ap_id: 100,
             nas_pdu: vec![0x07, 0x41, 0x71],
             tai: nextgcore_s1ap::Tai {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 tac: 1,
             },
             eutran_cgi: nextgcore_s1ap::EutranCgi {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 cell_identity: 0x100,
             },
             rrc_establishment_cause: nextgcore_s1ap::RrcEstablishmentCause::MoSignalling,
@@ -6162,13 +6162,13 @@ mod tests {
         let plmn = PlmnId::new("999", "70");
         let request = S1SetupRequest {
             global_enb_id: GlobalEnbId {
-                plmn_identity: s1ap_build::encode_plmn_id(&plmn),
+                plmn_identity: plmn.to_ran_octets(),
                 enb_id: nextgcore_s1ap::EnbId::Macro(0x1234),
             },
             enb_name: Some("configured-enb".to_string()),
             supported_tas: vec![SupportedTaItem {
                 tac: 1,
-                broadcast_plmns: vec![s1ap_build::encode_plmn_id(&plmn)],
+                broadcast_plmns: vec![plmn.to_ran_octets()],
             }],
             default_paging_drx: nextgcore_s1ap::PagingDrx::V64,
         };
@@ -6202,7 +6202,7 @@ mod tests {
         let home_enb = ctx.enb_add("127.0.0.3:36412".parse().unwrap());
         let home = S1SetupRequest {
             global_enb_id: GlobalEnbId {
-                plmn_identity: s1ap_build::encode_plmn_id(&plmn),
+                plmn_identity: plmn.to_ran_octets(),
                 enb_id: nextgcore_s1ap::EnbId::Home(0x1234),
             },
             ..request.clone()
@@ -6219,7 +6219,7 @@ mod tests {
         let elsewhere = S1SetupRequest {
             supported_tas: vec![SupportedTaItem {
                 tac: 999,
-                broadcast_plmns: vec![s1ap_build::encode_plmn_id(&PlmnId::new("310", "410"))],
+                broadcast_plmns: vec![PlmnId::new("310", "410").to_ran_octets()],
             }],
             ..request
         };
@@ -6242,13 +6242,13 @@ mod tests {
 
         let request = S1SetupRequest {
             global_enb_id: GlobalEnbId {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 enb_id: nextgcore_s1ap::EnbId::Macro(0x1234),
             },
             enb_name: Some("test-enb".to_string()),
             supported_tas: vec![SupportedTaItem {
                 tac: 1,
-                broadcast_plmns: vec![s1ap_build::encode_plmn_id(&PlmnId::new("310", "410"))],
+                broadcast_plmns: vec![PlmnId::new("310", "410").to_ran_octets()],
             }],
             default_paging_drx: nextgcore_s1ap::PagingDrx::V64,
         };
@@ -6400,11 +6400,11 @@ mod tests {
             }],
             source_mme_ue_s1ap_id: 0xBEEF,
             eutran_cgi: nextgcore_s1ap::EutranCgi {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 cell_identity: 1,
             },
             tai: nextgcore_s1ap::Tai {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 tac: 1,
             },
             ue_security_capabilities: UeSecurityCapabilities {
@@ -6446,7 +6446,7 @@ mod tests {
         let target_enb_id = ctx.enb_add("127.0.0.8:36412".parse().unwrap());
         ctx.enb_set_s1_connected_for_test(
             target_enb_id,
-            &s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+            &PlmnId::new("310", "410").to_ran_octets(),
             nextgcore_s1ap::EnbId::Macro(0x2222),
         );
         // #882: a home eNB and an eNB of another PLMN with the same id value, set up
@@ -6455,13 +6455,13 @@ mod tests {
         let home_twin = ctx.enb_add("127.0.0.9:36412".parse().unwrap());
         ctx.enb_set_s1_connected_for_test(
             home_twin,
-            &s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+            &PlmnId::new("310", "410").to_ran_octets(),
             nextgcore_s1ap::EnbId::Home(0x2222),
         );
         let plmn_twin = ctx.enb_add("127.0.0.10:36412".parse().unwrap());
         ctx.enb_set_s1_connected_for_test(
             plmn_twin,
-            &s1ap_build::encode_plmn_id(&PlmnId::new("001", "01")),
+            &PlmnId::new("001", "01").to_ran_octets(),
             nextgcore_s1ap::EnbId::Macro(0x2222),
         );
 
@@ -6472,11 +6472,11 @@ mod tests {
             cause: Cause::RadioNetwork(CauseRadioNetwork::HandoverDesirableForRadioReason),
             target_id: TargetId::TargetEnbId {
                 global_enb_id: GlobalEnbId {
-                    plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                    plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                     enb_id: nextgcore_s1ap::EnbId::Macro(0x2222),
                 },
                 selected_tai: nextgcore_s1ap::Tai {
-                    plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                    plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                     tac: 2,
                 },
             },
@@ -6515,11 +6515,11 @@ mod tests {
             cause: Cause::RadioNetwork(CauseRadioNetwork::HandoverDesirableForRadioReason),
             target_id: TargetId::TargetEnbId {
                 global_enb_id: GlobalEnbId {
-                    plmn_identity: [0x13, 0x00, 0x14],
+                    plmn_identity: [0x13, 0x40, 0x01],
                     enb_id: nextgcore_s1ap::EnbId::Macro(0x7777),
                 },
                 selected_tai: nextgcore_s1ap::Tai {
-                    plmn_identity: [0x13, 0x00, 0x14],
+                    plmn_identity: [0x13, 0x40, 0x01],
                     tac: 2,
                 },
             },
@@ -6561,7 +6561,7 @@ mod tests {
         let target_enb_id = ctx.enb_add("127.0.0.8:36412".parse().unwrap());
         ctx.enb_set_s1_connected_for_test(
             target_enb_id,
-            &s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+            &PlmnId::new("310", "410").to_ran_octets(),
             nextgcore_s1ap::EnbId::Macro(0x2222),
         );
 
@@ -6573,11 +6573,11 @@ mod tests {
             cause: Cause::RadioNetwork(CauseRadioNetwork::HandoverDesirableForRadioReason),
             target_id: TargetId::TargetEnbId {
                 global_enb_id: GlobalEnbId {
-                    plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                    plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                     enb_id: nextgcore_s1ap::EnbId::Macro(0x2222),
                 },
                 selected_tai: nextgcore_s1ap::Tai {
-                    plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                    plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                     tac: 2,
                 },
             },
@@ -6632,11 +6632,11 @@ mod tests {
             mme_ue_s1ap_id: target_mme_ue_s1ap_id,
             enb_ue_s1ap_id: 300,
             eutran_cgi: nextgcore_s1ap::EutranCgi {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 cell_identity: 0x99,
             },
             tai: nextgcore_s1ap::Tai {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 tac: 2,
             },
         };
@@ -6699,7 +6699,7 @@ mod tests {
         let target_enb_id = ctx.enb_add("127.0.0.8:36412".parse().unwrap());
         ctx.enb_set_s1_connected_for_test(
             target_enb_id,
-            &s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+            &PlmnId::new("310", "410").to_ran_octets(),
             nextgcore_s1ap::EnbId::Macro(0x2222),
         );
 
@@ -6710,11 +6710,11 @@ mod tests {
             cause: Cause::RadioNetwork(CauseRadioNetwork::HandoverDesirableForRadioReason),
             target_id: TargetId::TargetEnbId {
                 global_enb_id: GlobalEnbId {
-                    plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                    plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                     enb_id: nextgcore_s1ap::EnbId::Macro(0x2222),
                 },
                 selected_tai: nextgcore_s1ap::Tai {
-                    plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                    plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                     tac: 2,
                 },
             },
@@ -7049,11 +7049,11 @@ mod tests {
             enb_ue_s1ap_id: 55,
             nas_pdu: vec![0x07, 0x41, 0x71],
             tai: nextgcore_s1ap::Tai {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 tac: 1,
             },
             eutran_cgi: nextgcore_s1ap::EutranCgi {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 cell_identity: 0x100,
             },
             rrc_establishment_cause: nextgcore_s1ap::RrcEstablishmentCause::MoSignalling,
@@ -7094,11 +7094,11 @@ mod tests {
             enb_ue_s1ap_id: 77,
             nas_pdu: attach_request_pdu(),
             tai: nextgcore_s1ap::Tai {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 tac: 1,
             },
             eutran_cgi: nextgcore_s1ap::EutranCgi {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 cell_identity: 0x100,
             },
             rrc_establishment_cause: nextgcore_s1ap::RrcEstablishmentCause::MoSignalling,
@@ -7137,11 +7137,11 @@ mod tests {
             enb_ue_s1ap_id: 77,
             nas_pdu: attach_request_pdu(),
             eutran_cgi: nextgcore_s1ap::EutranCgi {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 cell_identity: 0x100,
             },
             tai: nextgcore_s1ap::Tai {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 tac: 1,
             },
         };
@@ -7182,11 +7182,11 @@ mod tests {
             enb_ue_s1ap_id: 77,
             nas_pdu: attach_request_pdu(),
             eutran_cgi: nextgcore_s1ap::EutranCgi {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 cell_identity: 0x100,
             },
             tai: nextgcore_s1ap::Tai {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 tac: 1,
             },
         };
@@ -7313,13 +7313,13 @@ mod tests {
 
         let request = S1SetupRequest {
             global_enb_id: GlobalEnbId {
-                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                 enb_id: nextgcore_s1ap::EnbId::Macro(0x1234),
             },
             enb_name: Some("restarted-enb".to_string()),
             supported_tas: vec![SupportedTaItem {
                 tac: 1,
-                broadcast_plmns: vec![s1ap_build::encode_plmn_id(&PlmnId::new("310", "410"))],
+                broadcast_plmns: vec![PlmnId::new("310", "410").to_ran_octets()],
             }],
             default_paging_drx: nextgcore_s1ap::PagingDrx::V64,
         };
@@ -7403,7 +7403,7 @@ mod tests {
             enb_name: Some("reconfigured".to_string()),
             supported_tas: Some(vec![SupportedTaItem {
                 tac: 7,
-                broadcast_plmns: vec![s1ap_build::encode_plmn_id(&PlmnId::new("310", "410"))],
+                broadcast_plmns: vec![PlmnId::new("310", "410").to_ran_octets()],
             }]),
             default_paging_drx: None,
         };
@@ -7476,7 +7476,7 @@ mod tests {
             enb_name: None,
             supported_tas: Some(vec![SupportedTaItem {
                 tac: 999,
-                broadcast_plmns: vec![s1ap_build::encode_plmn_id(&PlmnId::new("310", "410"))],
+                broadcast_plmns: vec![PlmnId::new("310", "410").to_ran_octets()],
             }]),
             default_paging_drx: None,
         };
@@ -7574,15 +7574,11 @@ mod tests {
                     nextgcore_s1ap::BroadcastCompletedAreaList::TaiBroadcast(vec![
                         nextgcore_s1ap::TaiBroadcastItem {
                             tai: nextgcore_s1ap::Tai {
-                                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new(
-                                    "310", "410",
-                                )),
+                                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                                 tac: 1,
                             },
                             completed_cells: vec![nextgcore_s1ap::EutranCgi {
-                                plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new(
-                                    "310", "410",
-                                )),
+                                plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                                 cell_identity: 0x42,
                             }],
                         },
@@ -7601,7 +7597,7 @@ mod tests {
                 nextgcore_s1ap::BroadcastCancelledAreaList::CellIdCancelled(vec![
                     nextgcore_s1ap::CellIdCancelledItem {
                         ecgi: nextgcore_s1ap::EutranCgi {
-                            plmn_identity: s1ap_build::encode_plmn_id(&PlmnId::new("310", "410")),
+                            plmn_identity: PlmnId::new("310", "410").to_ran_octets(),
                             cell_identity: 0x42,
                         },
                         number_of_broadcasts: 3,

@@ -102,18 +102,14 @@ pub const S_NSSAI_NO_SD_VALUE: u32 = 0xffffff;
 // PLMN ID
 // ============================================================================
 
-/// PLMN ID structure (3 bytes)
+/// The MCC and MNC of a PLMN. The octets of the interfaces come from
+/// `nextgcore_core::plmn::PlmnDigits`, not from here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlmnId {
     data: [u8; 3],
 }
 
 impl PlmnId {
-    /// Create a new PLMN ID from raw bytes
-    pub fn from_bytes(bytes: [u8; 3]) -> Self {
-        Self { data: bytes }
-    }
-
     /// Build a PLMN ID from MCC, MNC, and MNC length
     pub fn build(mcc: u16, mnc: u16, mnc_len: u8) -> Self {
         let mut plmn = Self::default();
@@ -169,11 +165,6 @@ impl PlmnId {
         } else {
             3
         }
-    }
-
-    /// Get raw bytes
-    pub fn as_bytes(&self) -> &[u8; 3] {
-        &self.data
     }
 }
 

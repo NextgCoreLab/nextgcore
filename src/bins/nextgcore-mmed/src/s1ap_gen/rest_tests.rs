@@ -160,7 +160,7 @@ fn the_ue_context_modification_request_round_trips_with_schema_criticalities() {
 }
 
 fn areas() -> Vec<Option<WarningAreaList>> {
-    let plmn = [0x13, 0x00, 0x14];
+    let plmn = [0x13, 0x40, 0x01];
     vec![
         None,
         Some(WarningAreaList::CellIdList(vec![
@@ -240,7 +240,7 @@ fn the_decodes_read_as_the_hand_written_parser_reads_them() {
             supported_tas: (mask & 2 != 0).then(|| {
                 vec![SupportedTaItem {
                     tac: 7,
-                    broadcast_plmns: vec![[0x13, 0x00, 0x14], [0x00, 0xF1, 0x10]],
+                    broadcast_plmns: vec![[0x13, 0x40, 0x01], [0x00, 0xF1, 0x10]],
                 }]
             }),
             default_paging_drx: (mask & 4 != 0).then_some(PagingDrx::V256),
@@ -521,11 +521,11 @@ fn the_pws_responses_decode_as_the_hand_written_parser_reads_them() {
         TaiCancelledItem, WriteReplaceWarningResponse,
     };
     let cell = |c: u32| EutranCgi {
-        plmn_identity: [0x13, 0x00, 0x14],
+        plmn_identity: [0x13, 0x40, 0x01],
         cell_identity: c,
     };
     let tai = Tai {
-        plmn_identity: [0x13, 0x00, 0x14],
+        plmn_identity: [0x13, 0x40, 0x01],
         tac: 9,
     };
     let completed = [

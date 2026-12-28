@@ -320,7 +320,7 @@ fn served_ctx() -> MmeContext {
 }
 
 fn shipped_request() -> S1SetupRequest {
-    let plmn = s1ap_build::encode_plmn_id(&PlmnId::new("999", "70"));
+    let plmn = PlmnId::new("999", "70").to_ran_octets();
     S1SetupRequest {
         global_enb_id: GlobalEnbId {
             plmn_identity: plmn,

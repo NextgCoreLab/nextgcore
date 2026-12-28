@@ -63,7 +63,7 @@ fn bits_value(v: &bitvec::vec::BitVec<u8, bitvec::order::Msb0>) -> u32 {
 
 fn plmn_of(t: &g::TBCD_STRING) -> Option<PlmnId> {
     let b: [u8; 3] = t.0.as_slice().try_into().ok()?;
-    Some(crate::s1ap_build::decode_plmn_id(&b))
+    Some(PlmnId::from_ran_octets(b))
 }
 
 fn tai_of(t: &g::TAI) -> Option<EpsTai> {
@@ -76,7 +76,7 @@ fn tai_of(t: &g::TAI) -> Option<EpsTai> {
 
 fn to_tai(t: &EpsTai) -> g::TAI {
     g::TAI {
-        plm_nidentity: g::TBCD_STRING(crate::s1ap_build::encode_plmn_id(&t.plmn_id).to_vec()),
+        plm_nidentity: g::TBCD_STRING(t.plmn_id.to_ran_octets().to_vec()),
         tac: g::TAC(t.tac.to_be_bytes().to_vec()),
         ie_extensions: None,
     }
@@ -114,7 +114,7 @@ fn warning_area_of(w: &g::Warning_Area_List) -> Option<nextgcore_s1ap::WarningAr
                 .map(|t| {
                     let tai = tai_of(t)?;
                     Some(Tai {
-                        plmn_identity: crate::s1ap_build::encode_plmn_id(&tai.plmn_id),
+                        plmn_identity: tai.plmn_id.to_ran_octets(),
                         tac: tai.tac,
                     })
                 })
@@ -674,9 +674,30 @@ mod tests {
 
     fn tai(tac: u16) -> EpsTai {
         EpsTai {
-            plmn_id: crate::s1ap_build::decode_plmn_id(&PLMN),
+            plmn_id: PlmnId::from_ran_octets(PLMN),
             tac,
         }
+    }
+
+    /// SBc-AP has the ASN.1 of S1AP, and its digit order (TS 36.413 §9.2.3.8).
+    #[test]
+    fn a_warning_area_of_a_3_digit_mnc_has_the_order_of_s1ap_3738() {
+        let octets = [0x13, 0x40, 0x01];
+        let tai = EpsTai {
+            plmn_id: PlmnId::new("310", "410"),
+            tac: 7,
+        };
+        let wire = to_tai(&tai);
+        assert_eq!(wire.plm_nidentity.0, octets);
+        assert_eq!(tai_of(&wire), Some(tai));
+        let list = g::TAI_List_for_Warning(vec![wire]);
+        let area = g::Warning_Area_List::Tracking_Area_List_for_Warning(list);
+        let Some(nextgcore_s1ap::WarningAreaList::TrackingAreaListForWarning(tais)) =
+            warning_area_of(&area)
+        else {
+            panic!("tracking areas");
+        };
+        assert_eq!(tais[0].plmn_identity, octets);
     }
 
     fn wire_tai(tac: u16) -> g::TAI {

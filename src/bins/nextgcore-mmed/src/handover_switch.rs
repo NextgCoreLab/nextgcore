@@ -866,11 +866,11 @@ mod tests {
                 .collect(),
             source_mme_ue_s1ap_id: ue.mme_ue_s1ap_id,
             eutran_cgi: EutranCgi {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 cell_identity: 0x42,
             },
             tai: Tai {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 tac: 2,
             },
             ue_security_capabilities: UeSecurityCapabilities {
@@ -1086,11 +1086,11 @@ mod tests {
             mme_ue_s1ap_id: target_mme_ue_s1ap_id,
             enb_ue_s1ap_id: 300,
             eutran_cgi: EutranCgi {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 cell_identity: 0x99,
             },
             tai: Tai {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 tac: 2,
             },
         };
@@ -1304,11 +1304,11 @@ mod tests {
             mme_ue_s1ap_id,
             enb_ue_s1ap_id,
             eutran_cgi: EutranCgi {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 cell_identity: 0x77,
             },
             tai: Tai {
-                plmn_identity: [0x13, 0x00, 0x14],
+                plmn_identity: [0x13, 0x40, 0x01],
                 tac: 7,
             },
         };
@@ -1828,7 +1828,7 @@ mod tests {
         let target = ctx.enb_add(enb_addr());
         ctx.enb_set_s1_connected_for_test(
             target,
-            &[0x13, 0x00, 0x14],
+            &[0x13, 0x40, 0x01],
             nextgcore_s1ap::EnbId::Macro(0x7301),
         );
         crate::s1ap_path::tap_enb_for_test(target);
@@ -1843,11 +1843,11 @@ mod tests {
             cause: Cause::RadioNetwork(CauseRadioNetwork::Unspecified),
             target_id: nextgcore_s1ap::TargetId::TargetEnbId {
                 global_enb_id: nextgcore_s1ap::GlobalEnbId {
-                    plmn_identity: [0x13, 0x00, 0x14],
+                    plmn_identity: [0x13, 0x40, 0x01],
                     enb_id: nextgcore_s1ap::EnbId::Macro(0x7301),
                 },
                 selected_tai: Tai {
-                    plmn_identity: [0x13, 0x00, 0x14],
+                    plmn_identity: [0x13, 0x40, 0x01],
                     tac: 2,
                 },
             },

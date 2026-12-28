@@ -523,54 +523,6 @@ pub enum Gtp2NodeType {
     Sgsn = 1,
 }
 
-/// PLMN ID (3 bytes)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Gtp2PlmnId {
-    pub bytes: [u8; 3],
-}
-
-impl Gtp2PlmnId {
-    /// Create from MCC and MNC
-    pub fn new(mcc: u16, mnc: u16) -> Self {
-        let mut bytes = [0u8; 3];
-        bytes[0] = ((mcc / 10 % 10) << 4) as u8 | (mcc % 10) as u8;
-        let mnc3 = if mnc > 99 { mnc / 100 } else { 0x0F };
-        bytes[1] = ((mnc3 as u8) << 4) | ((mcc / 100) as u8);
-        bytes[2] = ((mnc / 10 % 10) << 4) as u8 | (mnc % 10) as u8;
-        Self { bytes }
-    }
-
-    pub fn encode(&self, buf: &mut BytesMut) {
-        buf.put_slice(&self.bytes);
-    }
-
-    pub fn decode(buf: &mut Bytes) -> GtpResult<Self> {
-        if buf.remaining() < 3 {
-            return Err(GtpError::BufferTooShort {
-                needed: 3,
-                available: buf.remaining(),
-            });
-        }
-        let mut bytes = [0u8; 3];
-        buf.copy_to_slice(&mut bytes);
-        Ok(Self { bytes })
-    }
-}
-
-/// User Location Information - TAI
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Gtp2UliTai {
-    pub plmn_id: Gtp2PlmnId,
-    pub tac: u16,
-}
-
-/// User Location Information - E-CGI
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Gtp2UliEcgi {
-    pub plmn_id: Gtp2PlmnId,
-    pub cell_id: u32,
-}
-
 /// User Location Information flags
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Gtp2UliFlags {

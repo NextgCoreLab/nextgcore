@@ -2,6 +2,7 @@
 //!
 //! Port of src/mme/mme-context.c, src/mme/mme-context.h - MME context with eNB list, UE list, session list, and hash tables
 
+use nextgcore_core::plmn::PlmnDigits;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::RwLock;
@@ -124,6 +125,34 @@ impl PlmnId {
         }
     }
 
+    fn digits(&self) -> PlmnDigits {
+        PlmnDigits {
+            mcc: [self.mcc1, self.mcc2, self.mcc3],
+            mnc: [self.mnc1, self.mnc2, self.mnc3],
+        }
+    }
+
+    /// The PLMN Identity of S1AP and SBc-AP. See [`PlmnDigits`] for the two orders.
+    pub fn to_ran_octets(&self) -> [u8; 3] {
+        self.digits().to_ran_octets()
+    }
+
+    /// The PLMN of a PLMN Identity of S1AP or SBc-AP. Octets that hold none give digits that no
+    /// PLMN has.
+    pub fn from_ran_octets(octets: [u8; 3]) -> Self {
+        PlmnDigits::from_ran_octets(octets).into()
+    }
+
+    /// The PLMN of NAS, GTP-C and Diameter.
+    pub fn to_nas_octets(&self) -> [u8; 3] {
+        self.digits().to_nas_octets()
+    }
+
+    /// The PLMN of NAS or GTP-C octets. Octets that hold none give digits that no PLMN has.
+    pub fn from_nas_octets(octets: [u8; 3]) -> Self {
+        PlmnDigits::from_nas_octets(octets).into()
+    }
+
     /// Convert to BCD string
     pub fn to_bcd(&self) -> String {
         if self.mnc3 == 0xf {
@@ -136,6 +165,20 @@ impl PlmnId {
                 "{}{}{}{}{}{}",
                 self.mcc1, self.mcc2, self.mcc3, self.mnc1, self.mnc2, self.mnc3
             )
+        }
+    }
+}
+
+impl From<PlmnDigits> for PlmnId {
+    fn from(PlmnDigits { mcc, mnc }: PlmnDigits) -> Self {
+        let ([mcc1, mcc2, mcc3], [mnc1, mnc2, mnc3]) = (mcc, mnc);
+        Self {
+            mcc1,
+            mcc2,
+            mcc3,
+            mnc1,
+            mnc2,
+            mnc3,
         }
     }
 }
@@ -2223,7 +2266,7 @@ impl MmeContext {
         self.enb_set_enb_id(id, enb_id.value());
         if let Some(enb) = self.enb_pool.write().unwrap().get_mut(&id) {
             enb.enb_id_bits = enb_id.bit_len();
-            enb.plmn_id = crate::s1ap_build::decode_plmn_id(plmn_identity);
+            enb.plmn_id = crate::context::PlmnId::from_ran_octets(*plmn_identity);
             enb.state.s1_setup_success = true;
         }
     }
@@ -2890,16 +2933,16 @@ mod tests {
         let twin = ctx.enb_add("127.0.0.1:36413".parse().unwrap());
         ctx.enb_set_s1_connected_for_test(
             twin,
-            &[0x13, 0x00, 0x14],
+            &[0x13, 0x40, 0x01],
             nextgcore_s1ap::EnbId::Macro(0x858),
         );
-        let wanted = crate::s1ap_build::decode_plmn_id(&[0x00, 0xF1, 0x10]);
+        let wanted = crate::context::PlmnId::from_ran_octets([0x00, 0xF1, 0x10]);
         assert_eq!(
             ctx.enb_find_by_global_enb_id(&wanted, nextgcore_s1ap::EnbId::Macro(0x858)),
             None,
             "another PLMN's eNB of the same id is not it"
         );
-        let twins_plmn = crate::s1ap_build::decode_plmn_id(&[0x13, 0x00, 0x14]);
+        let twins_plmn = crate::context::PlmnId::from_ran_octets([0x13, 0x40, 0x01]);
         assert_eq!(
             ctx.enb_find_by_global_enb_id(&twins_plmn, nextgcore_s1ap::EnbId::Macro(0x858)),
             Some(twin)
