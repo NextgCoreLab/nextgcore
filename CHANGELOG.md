@@ -21,7 +21,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   longer requests tokens for itself, and keeps cached tokens apart by NF type too. New setting
   `scp.sbi.oauth2.cca_trust_anchors`: the CAs scpd verifies assertions with; set it where requests
   arrive through another SCP. A Model D consumer must now send its instance ID, and without a client
-  certificate an assertion too. No shipped NF sends Model D requests. The client certificate that
+  certificate an assertion too. No shipped NF sends Model D requests unless
+  `NEXTGCORE_SBI_SCP_DISCOVERY=scp` is set. The client certificate that
   scpd verified on the consumer's connection goes with the token request in
   `x-forwarded-client-cert`; an NRF that trusts this SCP as a terminator
   (`nrf.sbi.oauth2.trusted_xfcc_terminators`) authenticates the consumer by it.
@@ -226,6 +227,98 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   does not exist, 403 when another consumer created it. The owner is compared again when a
   notification is sent. Create the session before subscribing to it by `transactionRefId`. Under the
   `dev` profile, sessions created with no verified identity are notified as before.
+- A consumer of Nmbsmf_MBSSession that checks for 400 `CREATION_FAILED` must check for 403
+  `MBS_SESSION_ALREADY_CREATED` and 500 `INSUFFICIENT_RESOURCES`. One that puts its own base URI in
+  front of `Location` must take the URI as it is; it has the address of `--sbi-advertise`.
+- AMF before UDM: an AMF from before #3494 refuses the notification with steering or UE parameters.
+  They then go with the next registration (#2790)
+- amfd: another AMF must send the protected Registration Request when it asks for a UE context. An
+  older amfd gets a 403 and identifies the UE by its SUCI (#2818).
+- An smfd with `SMF_PGW_FQDN` set registers only the EPS interworking slice (`SMF_IWK_SNSSAI`, by
+  default SST 1) unless `smf.served_slices` names the others. amfd selects the SMF by its registered
+  slices now, so set `smf.served_slices` before the upgrade of amfd when the SMF serves more than
+  that slice. smfd logs a warning at the start when the setting is missing (#2813, #3507)
+- helm: `mongodb.externalUri` and `amf.ueContextStore.dbUri` with a user or a password no longer
+  render. Before the upgrade put the URI in a Secret (`kubectl create secret generic mongodb-uri
+  --from-file=uri=<file>`), remove the value and set `mongodb.uriSecret.name` (or
+  `amf.ueContextStore.uriSecret.name`). Then change the password: the Helm history of the release
+  still holds the old one. The PCF image must be of this release, because older ones do not read
+  `DB_URI`. Do not upgrade with `--reuse-values`: it lacks the new values.
+- **nrfd:** upgrade the other NFs before the NRF: a token may name the instance IDs of the producers
+  instead of the NF type. `nrf.serving` is read with quoted digits. The `allowedXxx` lists of
+  registered NFs now have an effect (#2709).
+- **nrfd:** a registration with more than 64 `pattern`s in its TAC ranges, or with one longer than
+  512 bytes, is refused. A status subscription for an area also reports the NFs that name no TAIs.
+  The AMF finds an LMF only if it serves the TAI of the UE, or by `LMF_SBI_ADDR` (#3514).
+- nrfd: a token request with a `targetPlmn` outside `nrf.serving` is refused until `nrf.sepp_uri` or
+  `nrf.other_nrf` is set. nssfd sends one for the NSSF of a home PLMN. Without `nrf.serving` every
+  `targetPlmn` is outside it, and consumers of other PLMNs are refused too. The log line of the
+  refusal names the missing setting (`not set: ...`).
+- nrfd: upgrade the AMF before the NRF, or the UDM does not find `namf-evts` (#2707).
+- nrfd: upgrade the other NFs first and the NRF last. A consumer of status notifications that read
+  only `profileChanges` must read `nfProfile` (#2696).
+- nrfd: a client credentials assertion without an `exp`, or one that lives longer than
+  `nrf.sbi.oauth2.cca_max_lifetime` (600 s by default), gets no token. The NFs of nextgcore and
+  nextgsim are not affected (#2704).
+- Pin the NF instance ID of an AMF, SMF or SMSF that keeps its state over a restart, or put its
+  instances in one NF set. The shipped manifests pin it.
+- scpd: `NEXTGCORE_SBI_OVERLOAD_SHED=off` in the environment of the scpd switches the reduction off
+  (#2931)
+- scpd: a consumer that looks for 404 or for 502 `NF_DISCOVERY_FAILURE` on delegated discovery has
+  to look for the new answers (#3067)
+- scpd: set `scp.plmn_ids` (`--plmn-id`, `SCP_PLMN_IDS`) under the `production` SBI profile. Without
+  it a request with `3gpp-Sbi-Discovery-requester-plmn-list`, and one from a SEPP without a client
+  credentials assertion, is refused with the name of the setting. An FQDN of the SCP with the PLMN
+  in it does the same (#2931)
+- scpd: `3gpp-Sbi-Discovery-requester-*` headers must fit the certificate of the consumer. If not,
+  the answer is 403 `ACCESS_TOKEN_DENIED` or, when no token is needed, 400 `INVALID_CLIENT` (#2931)
+- scpd: the certificate that signs a client credentials assertion must name the NF type, and the
+  assertion may be valid for at most 600 s (#2931)
+- seppd under the `production` SBI profile needs `--n32-crl`: a file or a directory with a current
+  revocation list of the CA of every peer SEPP. Without it seppd does not start. A peer whose CA has
+  no list there, or an expired one, is refused.
+- **seppd, PRINS mode:** upgrade both SEPPs of a pair in one maintenance window. Requests are
+  encrypted now and the form of the N32-f messages has changed (#3270).
+- **seppd:** a malformed `--peer-sepp`, two entries for one peer, or more peers than `--max-node`
+  stop the start (#3270).
+- seppd: topology hiding is off until it is configured; under the `production` SBI profile the start
+  then logs a WARN (#2954)
+- seppd, PRINS mode: a SEPP with this version refuses the messages of one that does not encrypt
+  credentials and answer bodies. Upgrade both SEPPs of a pair in one maintenance window.
+- Set `sor_info` and `upu_info` only when every UDM has this version (#2790)
+- smfd now selects an EASDF by the slices and DNNs in its NF profile. A listener of easdfd with
+  `dnn` and no `s_nssai` cannot be there, so with other listeners in the profile its sessions get no
+  DNS context: set both.
+- smfd: an entry of `smf.pdu_session_types` that allows IPv6 for a DNN and has no `s_nssai` now
+  counts for the APN in EPS too, for every subscriber. A request for one IP type that the APN does
+  not allow is refused with cause 83; an APN without an entry has IPv4 only (#3542).
+- smfd: a subscription with `secondaryAuth: true` for a DNN without an entry in
+  `smf.secondary_authentication` is refused, with 5GSM cause #29. Set a server for the DNN, or take
+  `secondaryAuth` out of the subscription. Set `smf.emergency_dnns` if the emergency APN is not
+  `sos` (#2670).
+- The AMF and the UE simulator (nextgsim) are to be updated together. The AMF no longer reads the
+  private elements 0xA6, 0xA7 and 0xA9 of the REGISTRATION REQUEST; an SNPN, disaster roaming or
+  RedCap registration of an older simulator is rejected with 5GMM cause #96. With
+  `AMF_SNPN_ALLOWED_NIDS` set, the gNB has to send the NID (#2936, #2937)
+- udmd: after the upgrade, SDM subscriptions in the state file whose NF is not registered for the UE
+  end within a day (#2770).
+- UEs now get the 5GSM cause of the SMF (#8, #27, #28, #29, #33, #50, #51, #68, #69, #70, #82 ...)
+  and follow its own rules, and no longer #26 with a back-off timer of 10 s for every refused PDU
+  session. Some of these rules last until the UE is switched off, others 10 or 12 minutes: after a
+  subscription or a DNN is corrected, a UE that was refused may need a restart to ask again. Upgrade
+  smfd before amfd, so that #38 has its timer (#3518)
+- Update smfd before amfd. An smfd from before #3506 cannot read the `ueEpsPdnConnection` that amfd
+  sends now, so a move from EPS to 5GS fails.
+- Update the UDR before the UDM: an older UDR refuses the condition that the UDM now puts on a new
+  SQN, and then no UE can be authenticated (#2782).
+- Update the SMF before the UDM. The UDM looks an SMF up at the NRF when it calls through an SCP or
+  with a token only, and finds it only with the new SMF profile.
+- upfd before smfd: an older upfd does not read the request for an End Marker in the FAR (#2757).
+- upfd: with a data plane, `--gtpu-addr 0.0.0.0` without `--gtpu-advertise-addr` is refused at the
+  start (#2742).
+- #3786 (mmed): mmed asks the HSS for each UE that moves from 5GS to EPS. A UE that the HSS does not
+  know, or does not allow in EPS, is refused with a TAU REJECT. Check that such UEs have an EPS
+  subscription in the HSS too.
 
 ### Added
 - **nrfd logs each refused access token request** (#2620). One WARN line names the RFC 6749 error,
@@ -462,6 +555,770 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     - `reportedSpp`, with the 95 % position and velocity accuracy (non-normative).
   - **Validation hook:** for the sensing story's validation (C5), senfd calls a hook once per
     report, with exactly the objects that report carries, and once when a subscription ends.
+- All NFs: `NEXTGCORE_NRF_OTHER_INSTANCES` lists the NRF instances to which a redirect of the NRF is
+  followed. (#3360)
+- All NFs: `NEXTGCORE_SBI_TOKEN_ISSUERS`, the NF instance IDs of the NRFs whose access tokens an NF
+  accepts (TS 33.501 §13.4.1.1.2). Not set, nothing changes. (#2913)
+- sbi: a listener uses a renewed certificate, key or client CA without a restart, and
+  `nextgcore_sbi_certificate_not_after_seconds` gives the end of validity (#2929)
+- sbi, seppd: certificates of TLS peers are checked against revocation lists,
+  `NEXTGCORE_SBI_TLS_CRL` for the SBI and `--n32-crl` for N32 (#2928)
+- sbi: `NEXTGCORE_SBI_SCP_DISCOVERY=scp` and what an NF needs to leave the discovery of its
+  producers to the SCP (TS 23.501 Annex E, model D). The setting is checked at the start (#2931)
+- sbi: `NEXTGCORE_SBI_SCP` sends the requests of an NF to other NFs through one or more SCPs, with
+  the NF's own discovery (#2931).
+- AMF: operator determined barring. A barred subscriber is not registered, and is deregistered when
+  the bar is set, but not while it uses emergency services (#2973).
+- amfd: the Allowed NSSAI has only S-NSSAIs with a common Network Slice Simultaneous Registration
+  Group, and the UE is given a new Configured NSSAI with the groups when what it requests has none
+  in common (TS 23.501 §5.15.12). Groups are to be written as decimal numbers from 0 to 255 in the
+  subscription (#3285)
+- amfd: the Broadcast Session Transport procedure of Release 18: a gNB's request goes to the MB-SMF
+  of the session, and its answer to the gNB (#3254)
+- amfd: `amf.plmn_support[].equivalent_plmns` names the equivalent PLMNs of a served PLMN; the UE
+  gets them in the Registration Accept and the gNB in the Mobility Restriction List (#3522).
+- amfd: `AMF_T3346_SPREAD_PERCENT` (default 25): UEs that are refused for congestion get different
+  back-off times around `AMF_T3346_SECS` (#2812).
+- amfd: an SMF can answer a create without N1 and N2 SM information and accept the PDU session
+  later, within 90 s (#2670, first part).
+- amfd: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the SMF of a new PDU session and the
+  PCF of a UE as well. `amf_sbi_producer_not_named` counts answers that do not name the NF that was
+  chosen (#2931)
+- amfd: a gNB or ng-eNB can end the NG interface with an NG REMOVAL REQUEST (TS 38.413 §8.7.9). Its
+  UEs become CM-IDLE, and it gets no page and no handover any more (#2691).
+- amfd: hand a UE over to a gNB of another AMF of the PLMN. The AMF is the one that the NRF names
+  for the target cell; it gets the keys directly, never through an SCP, and in the `production`
+  profile only when its certificate names that NF instance. The preparation timer of the gNB has to
+  be longer than 8 s (#2839).
+- amfd: the NF profile has the tracking areas of `tai` (`amfInfo.taiList`), so that another AMF
+  finds this one by a target cell. `tai` has to cover the gNBs of the AMF (#2839).
+- amfd: take a UE that another AMF of the PLMN hands over to a gNB of this one (CreateUEContext,
+  ReleaseUEContext, N2InfoNotify). The other AMF needs a client certificate with its NF instance ID,
+  a profile at the NRF and a direct connection; `amf.inter_amf_handover: false` turns it off (#2823,
+  #2839).
+- amfd: in a handover between AMFs the K_AMF can be a derived one (TS 33.501 §6.9.2.3.3). This AMF
+  takes it, and gives one with `amf.security.horizontal_derivation_at_handover: true` (#3578).
+- AMF: location services messages are carried between an LMF and the UE (payload container type 7,
+  N1 message class LCS) (#3328).
+- amfd: NGAP location reporting (TS 38.413 §8.12). The AMF asks the gNB for the cell changes and the
+  presence in areas that event subscriptions need, takes the reports, and asks for the current
+  location for Namf_Location ProvideLocationInfo with `reqCurrentLoc` (#2684).
+- AMF: DISTRIBUTION SETUP REQUEST and DISTRIBUTION RELEASE REQUEST of a gNB are relayed to the
+  MB-SMF of the multicast MBS session, and the answer goes to the gNB. An N2MessageTransfer without
+  a list of gNBs goes to those with shared delivery (#3412).
+- AMF: Namf_MBSBroadcast ContextUpdate changes a broadcast MBS session at the gNBs. A new gNB in the
+  area is set up, one that leaves it is released, and the others are modified (#3235).
+- **AMF: MICO mode (#3632).** A UE that asks for it in its Registration Request gets MICO mode (TS
+  24.501 §5.3.6), with the T3512 and the active time that it asks for, within `amf.mico.max_t3512`.
+  While it sleeps the AMF does not page it: N1N2MessageTransfer and EnableUEReachability get 504
+  `UE_NOT_REACHABLE`, with `maxWaitingTime` for a consumer that names `extBufSupport`.
+  `amf.mico.enabled: false` switches it off.
+- amfd: the forbidden areas, the service area restriction and the RAT restrictions of the
+  subscription are enforced: a registration there is rejected with 5GMM #15 or #27, services in a
+  non-allowed area are refused with #28, and the UE gets the Service area list; emergency services
+  are exempt (TS 23.501 §5.3.4.1.1) (#2805)
+- AMF: a warning at the start when N2 listens on an address other than loopback and nothing is known
+  to protect it (TS 33.501 §9.2). `amf.ngap.security.external_protection: true` states that IPsec or
+  a closed network does. The documentation says that N2 needs IPsec (#2688).
+- amfd: an orderly stop sends AMF STATUS INDICATION to the gNBs, then waits
+  `amf.ngap.removal_wait_ms` (default 1000 ms). `amf.ngap.backup_amf_name` names the AMF that takes
+  the GUAMIs over (#2685).
+- amfd: SON Configuration Transfers are passed on to the gNB that they name;
+  `amf_ngap_son_transfer_no_target` counts those without one (#2686).
+- amfd: `amf.nsac_service_area`: the UEs are counted at the NSACFs of this NSAC service area, chosen
+  for each S-NSSAI, with `nsacServiceArea`, and with `ueRegInd` for a UE that comes from another AMF
+  (#3008).
+- amfd: keeps the network slice instances (NSI IDs) that the NSSF names for the S-NSSAIs of a UE,
+  and prefers an SMF of the instance for a new PDU session. The NRF is asked with `nsi-list`. A
+  session is not refused for want of such an SMF. Most UEs need `amf.ask_nssf: always` for it
+  (#3619).
+- amfd: the AMF asks the NRF that the NSSF names for a network slice instance for the SMF of a new
+  PDU session, when that NRF is listed in `NEXTGCORE_NRF_OTHER_INSTANCES`, and checks the
+  certificate against the host of that NRF (#3619).
+- amfd: an NRF that had no SMF of a network slice instance, or failed, is not asked for it again for
+  30 s while another SMF serves the session (#3619).
+- amfd: AMF re-allocation at a registration (TS 23.502 §4.2.2.2.3 step 7 (A)). When a UE asks for a
+  subscribed slice that is not served here, and an AMF that the NSSF names serves all allowed
+  slices, the registration goes on there. That AMF gets the keys directly over mutual TLS, never
+  through an SCP. When it does not take the registration, the registration goes on here as before;
+  when it gives no answer, the UE has to register again, and that AMF gets no registration for 60 s.
+  `inter_amf_handover: false` turns it off (#3274).
+- amfd: the NF profile has the slices of `plmn_support` (`perPlmnSnssaiList`) and, in the
+  `production` profile, a default notification subscription for the registrations of other AMFs
+  (#3274).
+- amfd: `AMF_UNSAFE_ACCEPT_ANY_AMF`, for test networks only: take a registration with the keys of
+  the UE from anyone. The start fails with it in the `production` profile (#3274).
+- amfd: after a data loss at the UDR the AMF registers the affected UEs again at the UDM and renews
+  their SDM subscriptions (TS 23.527 §6.7.2). The rate is set with `amf.udm_restoration`; the gauge
+  `amf_udm_restoration_waiting_ues` shows the UEs that still wait. Update the UDM before the AMF.
+  (#3567)
+- amfd: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the AUSF, the UDM and the NSSF for the
+  AMF (TS 23.501 Annex E, model D). The AMF still names the NSACF, the LMF and the UCMF (#2931)
+- amfd: a UE that supports slice groups for cell reselection (NSAG) gets those of the NSSF in the
+  Registration Accept. `amf.ask_nssf: always` asks the NSSF for each UE, `amf.slice_group_priority`
+  sets the priorities (#3393).
+- amfd: the NSSF is asked (Nnssf_NSSelection) when a requested and subscribed slice is not served by
+  this AMF (#2815).
+- AMF and SMF: after a data loss at a UDR the AMF tells the SMFs of a UE when it registered the UE
+  at the UDM again, and the SMF restores the PDU sessions of this UE next (TS 23.527 §6.7.4, #3628).
+- amfd: the UE parameters update of the UDM goes to the UE after a registration, and steering of
+  roaming information and UE parameters updates of a change notification go to a registered UE,
+  which is paged once if it is idle. The acknowledgements go to the UDM (TS 33.501 §6.14.2.2,
+  §6.15.2.1) (#3494)
+- amfd: the steering of roaming information that the UDM gives with the subscription data of a
+  registration goes to the UE in the REGISTRATION ACCEPT, and the acknowledgement of the UE goes to
+  the UDM (TS 33.501 §6.14.2.1) (#3494)
+- amfd: the PCF gets the subscribed service area, RFSP index and UE-AMBR with the AM policy
+  association, and its decision is in use at the UE and the gNB, also after an UpdateNotify; the
+  location, presence reporting area and UE-AMBR changes it asks for are reported (TS 29.507
+  §4.2.2-§4.2.4) (#2832)
+- amfd: metric `amf_takeover_messages_not_held_total` (#3164).
+- amfd: DTLS over SCTP on N2 (RFC 6083, TS 33.501 §9.2) with the kernel SCTP backend.
+  `amf.ngap.security.mode` is `off` (default), `allowed` or `required`, with `certificate`,
+  `private_key` and `ca`; `gnbs` says which certificate may be which gNB (#2688).
+- amfd: subscribes at the NSSF to the slices of its tracking areas. When the NSSF changes the slice
+  groups (NSAG) of an area, the registered UEs there get the new ones without a new registration
+  (#3716).
+- amfd: the registration at the UDM names the PEI (#2790)
+- amfd: a UE is authenticated by EAP-AKA' when the AUSF chooses it (TS 33.501 §6.1.3.1, TS 24.501
+  §5.4.1.2). Before, such a UE could not register (#2816, #2800).
+- **ausfd, udmd, udrd:** authentication for non-seamless WLAN offload (TS 33.501 Annex S): an NSWOF
+  that authenticates with `nswoInd` and the name `5G:NSWO` gets the MSK. A subscriber needs
+  `nswoAllowed: true` in the authentication subscription (#2657).
+- ausfd, udmd: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the UDM for the AUSF and the UDR
+  for the UDM (TS 23.501 Annex E, model D). `UDM_SBI_ADDR` and `UDR_SBI_ADDR` are then not used
+  (#2931)
+- ausfd, udmd, udrd: `served_subscribers` says in the profile at the NRF which SUPI and GPSI ranges,
+  Routing Indicators and group the NF serves. A wrong value stops the start (#3511)
+- AUSF and NEF: after a data loss at a UDR they give the UDM the authentication results and the
+  event subscriptions of the affected UEs again (TS 23.527 §6.7.2). The UDM tells the NEF after the
+  AMF (#3628).
+- ausfd: the CAG, N5GC, NSWO, AUN3 and disaster roaming attributes of an authentication request
+  reach the UDM; disaster roaming needs `ausf.disaster_roaming: true` (#2651).
+- bsfd: StaleRegistration (TS 29.521 §4.2.8.2) for UE and MBS session bindings: their PCF is asked
+  at `cleanUpCallbackUri` whether they are still valid, as for PDU session bindings.
+  `bsf_pcf_bindings_unanswered` has the label `binding` (`pdu`, `ue`, `mbs`) (#3210).
+- dbi, udrd, webui: steering of roaming information and a UE parameters update for one subscriber,
+  `sor_info` and `upu_info` of the subscriber record (TS 29.503 `sorInfo`, `upuInfo`) (#2790)
+- dccfd: takes the data subscription of a consumer over from another DCCF, `POST /transfer-data-sub`
+  (TS 29.574 §4.2.2.6, feature SubscriptionTransfer). It belongs to the first NF that uses its new
+  URI. The log lines name a subscription by a hash and no longer by its ID. (#3321)
+- dccfd: `--state-file` keeps subscriptions, producer subscriptions and collection profiles over a
+  restart; without it a planned shutdown tells the consumers and deletes the subscriptions at the
+  producers (#2903)
+- dccfd: with `dccf.user_consent.required` data about a user is collected only with the consent of
+  the user, read from the UDM and followed (#2906)
+- Deployments: DTLS on N2 (TS 33.501 §9.2). `N2_DTLS=true` of `deploy/eks/deploy-eks.sh` for EKS,
+  kind and OpenShift, `amf.ngap.sctpBackend` and `amf.ngap.security` of the Helm chart, and
+  `docker/rust/docker-compose.n2-dtls.yml`. Off by default. The nodes need the `sctp` kernel module
+  (#2688).
+- `docker/rust/certs/generate-n2-certs.sh` and `k8s/n2-tls-secrets.sh`: development certificates for
+  N2 (#2688).
+- **E2E:** `verify-nrf` has the cases `access`, `cut` and `token`.
+- **E2E:** overlay `verify-sbi` with the case `heartbeat`.
+- **E2E:** case `binding` of the overlay `verify-scp`.
+- **E2E:** overlay `verify-scp` with the cases `query`, `address`, `share`, `location` and `token`.
+- **E2E:** `verify-n32` has the case `recovery` and a request with a SUPI in its path.
+- easdfd: the baseline DNS pattern API of TS 29.556 (`/base-dns-patterns/{smfId}/…`), and DNS rules
+  that refer to it. The resource `/baseline-dns-patterns` is deprecated and stays for one release
+  (#3331)
+- easdfd: the action BUFFER holds a DNS message until the SMF decides on it, with a one-time rule or
+  a change of the rules; new key `easdf.dns.buffer_wait_ms` (#3330)
+- easdfd: with the `dns-udp` feature, DNS over TCP on the address and port of the UDP listener
+  (#3055), with `easdf.dns.max_tcp_connections` and `max_tcp_connections_per_source`.
+- easdfd: `PUT /neasdf-baselinednspattern/v1/baseline-dns-patterns/{patternId}` replaces a pattern
+  in one step (#3057).
+- easdfd: DNS over TLS (RFC 7858, TS 33.501 §T.3) with `easdf.dns.tls` (`cert`, `key`, `port`,
+  `only`); the NRF profile says so (#3054)
+- easdfd: a configuration file that cannot be parsed now stops the start (#3054)
+- easdfd: the NRF profile lists the DNS listeners with their address, slice and DNN
+  (`easdfInfoList`, #3059)
+- easdfd: limits for DNS queries in progress (`easdf.dns.max_queries`, `max_queries_per_source`,
+  `max_forwards`) and `easdf.dns.allowed_sources` (#3047), and a metrics endpoint
+  (`EASDF_METRICS_PORT`).
+- easdfd: a DNS rule can give the EDNS Client Subnet of a forwarded query (`ecsOption`), and the one
+  of the UE no longer leaves the network (#3329)
+- eesd: `ees.eec_tokens` names the ECSs whose access tokens an EEC can bring (TS 33.558 §6.2). The
+  token names the EEC and its UE, so such an EEC needs no entry in `ees.eec_policy`. (#3186)
+- eesd: an EAS with a service area is not given to a UE that is known to be outside it, by a
+  discovery or as the T-EAS of an ACR. The location comes from the request or from the NEF of
+  `ees.ue_location` (#3044).
+- eesd: `ees.profile` (what the EES registers at its ECS), `ees.ecs` (data networks and limit of the
+  ECS role) and the metric `ees_ecs_registered`. (#3026, #3028, #3040)
+- eesd: an EAS can read and follow the location of a UE that it serves, over the monitoring events
+  of a NEF (`ees.ue_location`, #3044)
+- `generate-dev-certs.sh --cca <nf>` and `k8s/nf-tls-secrets.sh` issue a development certificate for
+  client credentials assertions (#2931)
+- helm: `mongodb.uriSecret` names a Secret with the MongoDB URI, for the UDR, the PCF, the AMF's UE
+  context store, the seed Job and the exporter; `amf.ueContextStore.uriSecret` names one for the AMF
+  alone (#3159).
+- lmfd, dccfd, nwdafd: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the NEF for the LMF, and
+  the UDM for the consent of a user (TS 23.501 Annex E, model D). The manual lists which producers
+  an NF still finds itself, and why (#2931)
+- lmfd: area and motion events (`ENTERING_INTO_AREA`, `LEAVING_FROM_AREA`, `BEING_INSIDE_AREA`,
+  `MOTION`). The UE is told what to watch for, the request succeeds when the UE accepts it, and each
+  report of the UE leads to an EventNotify. They were refused with 501 (#3098).
+- lmfd: the Cell ID method. When no measurement gives a position, the serving cell does, with its
+  coverage radius as uncertainty, if `lmf.positioning.cells[]` has `nrCgi` and `coverageRadius` for
+  it (#3085).
+- **mbsmfd:** the NRF profile has the `mbSmfInfo`: slices, DNNs, TMGI range and TAIs from the new
+  `mbsmf.served`, and the multicast sessions, updated at each create and release. TMGIs are
+  allocated from the configured range (#3116).
+- mmed: an attached UE can set up a further PDN connection, one for each APN of its subscription
+  (#3778).
+- mmed: a handover from 5GS is prepared at the Serving GW and the target eNB before the source AMF
+  gets its answer; a preparation that does not complete ends at both without a change at the PDN GW
+  (#3706).
+- mmed, sgwcd: the Dual Address Bearer Flag for PDN type IPv4v6 (#3542).
+- nefd: a notification that an AF does not take is sent again, in order, up to five times (#2638)
+- nefd: an AF can ask for QoS on the IP flows of a UE (AsSessionWithQoS, TS 29.122 §5.14). The NEF
+  finds the PCF at the BSF and passes its events on. New configuration `nef.af_qos`: without it
+  every such request is refused. New flag `--bsf-uri` in every build (#3025)
+- NEF: `Nnef_EventExposure` serves `UE_MOBILITY` at tracking area level, several events and UEs in
+  one subscription, `monDur`, `maxReportNbr`, and GET and PUT on a subscription. What it does not
+  serve is refused by name (#3019).
+- NEF: `nef.user_consent.required` (default off). A T8 `LOCATION_REPORTING` subscription then needs
+  the user's consent, and ends when the user takes it back; the AF is told at its
+  `revocationNotifUri` (#3600).
+- nefd: an AF can read its T8 monitoring subscriptions, one or all (GET). (#3022)
+- nefd: `nef.af_notify` sets the CAs and the client certificate for notifications to AFs. (#3024)
+- nextgcore-nas: PDU session reactivation result error cause and Service area list in the
+  REGISTRATION ACCEPT (TS 24.501 §8.2.7) (#2805)
+- nextgcore-radius: a library with a RADIUS client that carries EAP to an authentication server
+  (#2670, second part).
+- `nextgcore-sctp`, feature `dtls`: the protocol part of DTLS 1.2 over SCTP for N2 (RFC 6083, TS
+  33.501 section 9.2), with a patched copy of `rtc-dtls` 0.21.5. (#2688).
+- `nextgcore-sctp`, feature `kernel`: DTLS 1.2 over the kernel's SCTP for N2 (RFC 6083, TS 33.501
+  section 9.2) with SCTP-AUTH, for the server and for the gNB's side. Linux only (#2688).
+- nrfd: `access-type` in a discovery. Only SMFs that support the access type are found. Update the
+  NRF before the AMF (#2931)
+- **nrfd:** discovery of an MB-SMF by `mbs-session-id-list` and `area-session-id`, and of an MB-UPF
+  by `mbsmf-serving-area` (feature Query-MBS, TS 29.510) (#3629).
+- nrfd: a discovery with `nsac-sai` finds the NSACFs of this NSAC service area, and with
+  `ENTIRE_PLMN` the primary or central NSACF of the slice (#3008, TS 29.510 Table 6.2.3.2.3.1-1).
+  The answer names the feature Query-eNS-PH2.
+- nrfd: a discovery with `nsi-list` finds the NFs of these network slice instances (#3619).
+- **nrfd: the NF group of a subscriber (#3528).** For a discovery with a `supi` or `gpsi` the NRF
+  asks a UDR for the group and leaves out the NFs of another group that have no ranges.
+- nrfd: access tokens for producers in another PLMN. The NRF sends a request with such a
+  `targetPlmn` to the NRF of that PLMN (`nrf.sepp_uri`, `nrf.other_nrf`), and issues tokens to
+  consumers of other PLMNs whose requests come by its SEPP (#3431).
+- **nrfd: entity tags for NF profiles (#2706).** NFRegister, NFUpdate and the GET of a profile
+  answer with an `ETag`; an NFUpdate with an `If-Match` of another version gets 412.
+- **nrfd: `subscriptionContext` in status notifications (#2713).**
+- nsacfd: `access_types` and limits per access type in `nsacf.slice_quotas` (#3004).
+- nsacfd: a UE that had the slice in another NSAC service area (`ueRegInd`) gets an entry at the
+  primary NSACF when no share is left for its new area, and leaves it with its DECREASE (TS 23.502
+  §4.2.11.2a). New setting `nsacf.slice_quotas[].reserved_ues` (#3008).
+- nsacfd: several NSACFs share the limit of a slice (TS 23.502 §4.2.11.2a, §4.2.11.4a).
+  `nsacf.slice_quotas[].role` makes one the `primary` with the limit of the network, and the others
+  `distributed`, which get shares of it as they need them. New settings `grant_step`, `primary_uri`
+  and `nsacf.nsac_service_areas` (#3008).
+- nsacfd: `slice_quotas[].roaming_quotas`, a quota for each visited PLMN (#3002).
+- nsacfd: a primary NSACF that has nothing left takes back what other NSACFs do not use, with
+  `local-configs/update` (TS 23.502 §4.2.11.6) (#3008).
+- nssfd: `nssf.home_nssf` configures where the NSSFs of home PLMNs are (#2982).
+- NSSF: Network Slice Replacement. `nssf.snssai_replacement_file` names the S-NSSAIs that are
+  unavailable and their alternatives, and consumers of `SNSSAI_REPLACEMENT_REPORT` are told (TS
+  29.531 §5.3.2.5.1, #2994).
+- nwdafd: with `nwdaf.user_consent.required` the location of a UE is stored and given out only with
+  the consent of its user, read from the UDM and followed (#2893)
+- pcfd: reads the subscriber-store URI from `DB_URI` when neither `--db-uri` nor `db_uri` names one
+  (#3159).
+- **pcfd: Ethernet flows in PCC rules (#3545).** An AF can describe the flows of an Ethernet PDU
+  session (`ethfDescs`), and a PCC rule of the subscriber store can have them (`ethernet` in a flow,
+  instead of `description`). Wrong descriptions, and a mix of IP and Ethernet flows in one media
+  sub-component, are refused.
+- **pcfd: transfer policies of background data transfer (#2874).** The PCF reads the transfer policy
+  that an AF names (`bdtRefId`) from the UDR, charges the traffic of the AF session with its rating
+  group during its time window, and tells the AF when it is not known, expired or not yet valid
+  (`servAuthInfo`).
+- **pcfd:** `urspRules` and `PCF_URSP_RULES` can name all URSP components of TS 24.526, such as
+  connection capabilities, time window and location criteria, and ask a UE that supports it to
+  report the enforcement of a rule. A rule with a remote port and a port range is left out with a
+  warning (#3106).
+- pcfd: `pcf.policy.am_categories`, the RFSP index, service area and UE-AMBR of a subscriber
+  category (#2864).
+- pcfd: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the UDR and the NWDAF for the PCF (TS
+  23.501 Annex E, model D). The PCF still names the serving AMF and the BSF (#2931)
+- pcfd: `pcf.policy.home_plmns` lists the home PLMNs, for networks whose MNC length is not the usual
+  one of their MCC (#2855).
+- pcfd: the PCF ends a UE policy association when the AMF asks for it with `REQ_UE_POL_ASS_TERM`
+  (feature UEPolAssCh, #2859).
+- pcfd: usage monitoring control (feature UMC). The usage limits in the policy data give the SMF
+  thresholds, reported usage is taken off in the UDR, and the traffic stops when nothing is left. A
+  provisioned PCC rule can have a `monitoring_key`. (#2873, #3157).
+- pind: a PEMC or the owner of a PIN tells which services an element offers and which it takes back
+  (TS 23.542 §8.5.11). The element shows them. (#3731)
+- pind: a PEMC can tell that an element goes through another gateway, and application servers can
+  subscribe to it (TS 23.542 §8.9.2.1.4, §8.9.2.1.6). (#3137)
+- pind: application servers register their service, and the owner or a PEMC of a PIN finds them
+  (`--application-server`, #3373)
+- pind: the filter `capability` of the element discovery works on a running server (#3373)
+- pind: an element can update its address, port, capabilities and description without a new
+  registration (#3372)
+- pind: `PATCH /pinapp/v1/pins/{pinId}` changes a PIN, extends its expiration time and activates or
+  deactivates it. With `validityDuration` an expired PIN is set inactive instead of deleted, and its
+  PEMCs are told at `notificationUri` when the server deletes or deactivates a PIN (#3136).
+- pind: `--max-pins-per-owner` (16) and `--max-elements-per-pin` (256) (#3139, #3138).
+- pind: a PEMC or the owner can give the role of PEMC or PEGC to another element, which is asked
+  first (#3368)
+- pind: service switch: an application session moves to another element of the PIN, and subscribed
+  application servers are notified (#3586)
+- scpd: requests to an overloaded producer that the SCP selected are reduced (TS 29.500 §6.4). The
+  share that it asked for goes to the next producer, not one of the same NF set when the report is
+  about the set; without one the SCP answers 503. This is active for every request for which the SCP
+  selects the producer, whatever `NEXTGCORE_SBI_SCP_DISCOVERY` says (#2931)
+- seppd: with `--n32-crl-host` the SEPP fetches the revocation lists for N32 from the CRL
+  distribution points in the certificates of its peers, checks their signature, and renews them
+  before their `nextUpdate` (TS 33.310 §6.1a, §7.2). `--n32-crl` stays. (#3456)
+- **seppd:** `--peer-encryption`, `--peer-intermediary`, and the gauge `sepp_n32_peer_established`
+  on `SEPP_METRICS_PORT` (#3270).
+- seppd: rate limits for messages on N32, per peer SEPP and in total (`--n32c-rate-limit`,
+  `--n32f-rate-limit`, defaults 20:200 and 1000:5000 per second), with 429 and
+  `sepp_n32_rate_limited_total` (#2955).
+- seppd: `peerModifiable` in the file of `--peer-intermediary`, the agreed modification policy of
+  the peer; a difference from the policy in a parameter exchange is a warning (TS 33.501 §13.2.3.6).
+  (#2958)
+- seppd: requests without a target NF go to an SCP of the target PLMN: the one in
+  `3gpp-Sbi-Scp-apiRoot`, or an `--scp` (#2959).
+- seppd: telescopic FQDNs work as the target of a request, and `--telescopic-fqdn` writes them into
+  discovery answers and callback URIs (#2953).
+- seppd: topology hiding (TS 33.501 §5.9.3.2). With `--hide-domain`, `--hide-network` and
+  `--topology-hiding-key` peer SEPPs get other names for the NFs of this PLMN, which work as
+  callback and target URIs (#2954)
+- seppd: `--peer-security <fqdn>=tls|prins` fixes the security mechanism of a peer SEPP, with no
+  fallback in either role (TS 33.501 §13.5) (#2962).
+- sgwcd: a PDN connection can be prepared for a UE that comes with a handover; the PDN GW is told
+  with the MME's Modify Bearer Request, when the UE is there (#3706).
+- SMF: releases a PDU session when the AMF asks for it in an UpdateSMContext (#2973).
+- smfd: `smf.served_slices`, the slices and DNNs that the SMF registers in its `smfInfo` (#3507)
+- smfd: the log names each PCF and DNN once whose charged PCC rules go to no CHF, and
+  `smf_pcc_rules_not_charged_total` counts those rules (#2737).
+- SMF: offline charging of PDU sessions at a CHF (Nchf_ConvergedCharging, TS 32.255, TS 32.291). The
+  usage of each rating group is reported at a volume limit, a time limit, a change of the charging
+  conditions and at the end of the session. The CHF is named by the PCF, configured
+  (`smf.charging.chf`), or found through the NRF or the SCP; `smf.charging.enabled: false` turns
+  charging off. A CHF that is down delays no session, and its requests are sent again, also when the
+  NRF does not list it any more. New metrics `smf_charging_requests_failed_total` and
+  `smf_charging_sessions_lost_total` (#2737).
+- SMF: online charging. The traffic of PCC rules with `online: true` needs a quota of the CHF:
+  requested and granted units, thresholds, validity and holding time, final units, and triggers per
+  rating group (`smf.charging.without_quota`, `quota_holding_seconds`, counter
+  `smf_charging_groups_stopped_total`) (#2737).
+- SMF: charging usage that the CHF does not take is kept after the end of the PDU session and, with
+  a state file, over a restart (`smf.charging.keep_sessions`, `keep_hours`, gauge
+  `smf_charging_sessions_kept`). Another CHF goes on with a session if its CHF supports a failover,
+  and `smf.charging.failure_handling` says whether a PDU session goes on when no CHF answers
+  (#2737).
+- smfd: a DN-AAA server can end a PDU session that it has authenticated, with a RADIUS
+  Disconnect-Request (TS 29.561 §11.2.3, RFC 5176). `dynamic_authorization: true` in an entry of
+  `smf.secondary_authentication` turns it on; `smf.dynamic_authorization_listen` sets the address
+  (UDP port 3799). Each Access-Request has an Acct-Session-Id now. `smf_dn_aaa_requests_total`
+  counts the requests (#3682).
+- smfd: `smf.always_on` allows or requires always-on PDU sessions per DNN and S-NSSAI. A UE that
+  asks for one is told the decision in the establishment accept, and for a session from EPS in the
+  answer to its first modification request. Without the setting the answer is "not allowed" (#2664).
+- smfd: Ethernet PDU sessions, off by default. `ETHERNET` in `smf.pdu_session_types` allows them for
+  a DNN, `smf.ethernet` has the allowed VLAN tags and the time after which a MAC address counts as
+  unused. The UPF needs `--ethernet-tap` for the DNN. Release the Ethernet sessions before a
+  downgrade (#3509).
+- smfd, udrd: event subscriptions for a group of UEs (`groupId`); the groups are in the sm-data,
+  from `internal_group_ids` of the subscriber record (#3211)
+- smfd: after the last quota of a rating group the traffic is redirected to a page (`REDIRECT`) or
+  restricted to what the CHF names (`RESTRICT_ACCESS`), where the UPF announces QUASF, and for a
+  redirection QUOAC and TREU (#3626). New settings `smf.charging.filter_lists` and
+  `smf.charging.redirect_addresses`.
+- smfd, pcfd: framed routes (TS 23.501 §5.6.14). The SMF gives the networks behind a UE from its
+  subscription (`ipv4FrameRouteList`, `ipv6FrameRouteList`) to a UPF that announces `FRRT` and to
+  the PCF, which gives them to the BSF and binds an AF session to them. A session that cannot have a
+  route is set up without it, counted in the new metric `smf_framed_routes_not_applied_total`. A new
+  session of the subscriber takes the routes over from an older one, and a change of the
+  subscription releases the session so that the UE establishes it again (#3563).
+- smfd, mmed: a PDU session with IPv6 or IPv4v6 moves from 5GS to EPS and keeps its prefix. Upgrade
+  mmed before smfd (#3542).
+- smfd: dedicated EPS bearers carry IPv6 packets, in EPS and as QoS flows after a move to 5GS. A
+  connection with IPv6 gets the bearers of `smf.pcc_rules` whose filters it can match (#3542).
+- smfd, mmed: a PDN connection with IPv6 or IPv4v6 that began in EPS moves to 5GS over N26 and keeps
+  its addresses. Upgrade mmed before smfd (#3542).
+- smfd: a PDN connection that starts in EPS gets IPv6 or IPv4v6 when `smf.pdu_session_types` allows
+  it for the APN, with Router Advertisements as in 5GS (#3542).
+- smfd: IPv6 and IPv4v6 PDU sessions with a /64 of their own, for the DNNs that
+  `smf.pdu_session_types` allows them for. Off by default. The SMF advertises the prefix to the UE
+  through the UPF, so the UPFs need this release and UDP port 2152 open to and from the SMF (#2668).
+- smfd: the gauge `smf_upf_cp_tunnel_works` shows for each UPF whether IPv6 sessions can use it
+  (#2668).
+- smfd: `smf_session_ip_shortages_total` counts sessions that went without IPv4 or IPv6 for lack of
+  an address, a prefix or a UPF with the tunnel. The UE is not told that this lasts, and can ask
+  again (#2668).
+- smfd: the PCF gets the IPv6 prefix of a session, and the EASDF gets it with the DNS context; the
+  EASDF's IPv6 address is the UE's first IPv6 DNS server (#3052).
+- smfd: `smf.nsac_service_area`: the PDU sessions are counted at the NSACFs of this NSAC service
+  area, with `nsacServiceArea` (#3008).
+- smfd: `smf.nsi_list` names the network slice instances (NSI IDs) that the SMF serves. They are
+  sent as `nsiList` in its NF profile, so that an AMF can select the SMF of an instance (#3724).
+- smfd: `smf.policy.revalidation_lead_seconds` (default 10): how long before the PCF's revalidation
+  time smfd asks for the policy again (#2727).
+- smfd: a PCC rule whose 5QI, ARP or other binding parameters are not those of the default QoS flow
+  gets a QoS flow at the UPF, the NG-RAN and the UE (#2665). Before, it was reported as
+  `NO_QOS_FLOW_BOUND`.
+- smfd: when the NG-RAN cannot keep the QoS of a GBR flow, or can again, the PCF is told with
+  `qncReports` (#3156). `qnc` asks the NG-RAN for these notifications. New variable
+  `SMF_QOS_AFTER_HANDOVER_SECS`.
+- smfd: after a data loss at the UDR the SMF registers the affected PDU sessions again at the UDM
+  and renews their SDM subscriptions (TS 23.527 §6.7.2). The rate is set with `smf.udm_restoration`;
+  the gauge `smf_udm_restoration_waiting_sessions` shows the sessions that still wait. Update the
+  UDM before the SMF. Sessions established before the update are not restored. (#3567)
+- smfd: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the UDM for the SMF (TS 23.501 Annex E,
+  model D). The SMF still names the PCF, the NSACF and the EASDF (#2931)
+- smfd: `smf.secondary_authentication` names data networks whose DN-AAA server (RADIUS)
+  authenticates the UE before it gets a PDU session (#2670).
+- smfd: `smf.emergency_dnns` (default `[sos]`), the APNs by which a PDN connection in EPS is known
+  as an emergency one (#2670).
+- smfd: `smf.up_security`, the user plane security policy for a DNN and slice; the subscribed policy
+  comes first (#2666).
+- smfd: operator determined barring of packet services (`odbPacketServices`), at a create and when
+  it is set later (#2973).
+- smfd: metrics `smf_limit_refusals_total`, `smf_state_write_duration_seconds`,
+  `smf_state_write_failures_total`.
+- smfd, udrd: a session gets the static IP address or prefix of its subscription, and SSC mode 1
+  with it (#2732).
+- smfd: the events for the establishment and the release of a PDU session have the DNN, the type and
+  the addresses for a consumer with the feature PduSessionStatus (#2734).
+- smfd: the subscribed default QoS goes to the PCF (`subsDefQos`), with the create and when it
+  changes (`DEF_QOS_CH`), and pcfd authorises it again (#2723).
+- smfd: `smf.policy.no_pcf_listed` (`reject` or `local_policy`) for a session that the NRF lists no
+  PCF for (#2726).
+- smfd: a UE can ask for QoS rules and flows in a PDU SESSION MODIFICATION REQUEST. The request is
+  checked, goes to the PCF as `ueInitResReq`, and is rejected with a 5GSM cause when it is malformed
+  or not granted (#2740). Before, it was answered as if accepted.
+- smfd: usage monitoring control (feature UMC). The limits of the PCF, for a PDU session or for PCC
+  rules, become URRs at the UPF, and the usage is reported to the PCF at a threshold, when a limit
+  ends, on request and at the end of the session. A report without an answer is repeated with its
+  idempotency key, by which pcfd counts it once (#3157).
+- smfd: `smf.policy.gbr_default_flows`, a GBR default QoS flow for the sessions of a DNN without a
+  PCF (#2741).
+- **smfd, upfd:** extended buffering (TS 23.502 §4.2.3.3, TS 29.244 §5.2.4.2): with an Estimated
+  Maximum Wait time from the AMF the UPF buffers downlink data for that time, and the UE is paged
+  again after it. The time comes only from an AMF that sends it (#3241).
+- smfd: with `SMF_UDM=1` a new PDU session is checked against the subscription: DNN, session type
+  and SSC mode (TS 23.502 §4.3.2.2.1 step 4). A refusal has its own 5GSM cause (#2731).
+- smfd: `smf.policy.transport_marking` sets the DSCP of a flow by its 5QI and ARP, and upfd marks N3
+  and N9 with it. It came from the QFI before (#2761).
+- smfd: the metrics `smf_event_notifications_total` and `smf_n4_establishments_unanswered` (#2719,
+  #3169).
+- The overlay `verify-scp-chain`: an example of a whole core behind an SCP that finds the producers
+  (#2931)
+- ucmfd: the operator can switch UE types to manufacturer-assigned UE radio capability IDs
+  (`ucmf.manufacturer_assigned`) (#3132)
+- ucmfd: a failed write of the state file is repeated, and a full dictionary is reported to the
+  provisioning AF as `RESOURCE_LIMITATION` (#3131, #3133)
+- **udmd: UE context in SMF data (#2785).** `ue-context-in-smf-data` and the data set `UEC_SMF`
+  answer the PDU sessions, PGW information and emergency session of a UE from its SMF registrations.
+- udmd: after a data loss at the UDR an AMF, SMF or SMSF can register its UEs again with
+  `udrRestartInd` (TS 23.527 §6.7.2). With `lastSynchronizationTime` an NF whose registration is
+  older than that of another NF is refused with 403. The UDM stores `registrationTime` with each
+  registration. Update the UDM before the AMF and the SMF. (#3567)
+- udmd: a change of them reaches a registered UE at once: the AUSF protects it, and the AMF that is
+  registered for the UE is notified (TS 33.501 §6.14.2.2, §6.15.2.1) (#2790)
+- udmd: the UDM asks for that notification, checks its subscriptions at the UDR when it comes, and
+  forwards it to its consumers (#2979)
+- UDR: `ETag`, `If-Match` and `If-None-Match` on its resources. A write whose condition fails is
+  answered 412 and changes nothing (#2981).
+- udrd: the Closed Access Groups of a subscriber record (`cag_infos`) are the `cagData` of the
+  am-data (#3202).
+- UDR, UDM: the user consent of a subscriber (`user_consent` in the subscriber record) is served as
+  `uc-data`, by purpose, and its changes are notified. The DCCF may use `nudm-sdm` (#3355).
+- udrd: `udr.served_subscribers.any_ue: true` registers `anyUeInd` (TS 29.510 `UdrInfo`), so that
+  with several UDR groups the NEF finds the UDR of the UE ID mappings without `--udr-uri` (#3602).
+- udrd: after a start without its earlier data the UDR notifies the UDMs, PCFs and NEFs that ask for
+  it in their NRF profile (TS 29.504 `DataRestorationNotification`) (#2979)
+- udrd: changes of the UE policy set of a PLMN, of sponsor data and of background data transfer data
+  are told to policy data subscribers (#2966).
+- **upfd, smfd:** the UPF can answer ARP requests in an Ethernet network for the devices that it
+  knows, so that a request does not page every idle UE. `arp_proxy: true` in `smf.ethernet` turns it
+  on; it is off by default. Upgrade the UPFs first. New metrics `upf_ethernet_arp_addresses` and
+  `upf_ethernet_arp_answers_total` (#3554).
+- upfd: the user plane tunnel to the SMF (TS 29.244 §5.3.1), for the Router and Neighbor
+  Solicitations of a UE. A session sends the SMF 20 packets at once and then 10 a second; the others
+  are counted as `cp_limit` (#2668).
+- upfd: forwarding of Ethernet PDU sessions through a TAP device for each network instance, with
+  `--ethernet-tap` (`UPF_ETHERNET_TAP`). Off by default (#3509).
+- upfd: framed routes (TS 23.501 §5.6.14, TS 29.244 §5.16). A network behind a UE is reached through
+  its PDU session: the UPF takes Framed-Route and Framed-IPv6-Route in a PDR, checks them, routes
+  them to its TUN device and announces `FRRT`. New metrics `upf_framed_routes` and
+  `upf_framed_routes_not_installed_total` (#3563).
+- upfd: reports of the MAC addresses that the UE of an Ethernet PDU session uses, for a URR with the
+  reporting trigger MACAR, and of those not used for the Ethernet Inactivity Timer (TS 29.244
+  §5.13.5). (#3509).
+- **upfd:** `--ue-ipv6-subnets` (`UPF_UE_IPV6_SUBNETS`) routes the IPv6 subnets of the UEs to the
+  TUN device at the start, which an operator had to do by hand (#3539).
+- **upfd, smfd:** the UPF can answer IPv6 Neighbour Solicitations in an Ethernet network for the
+  devices that it knows. `nd_proxy: true` in `smf.ethernet` turns it on; it is off by default.
+  Upgrade the UPFs first. The solicitations are named by the application ID
+  `ipv6-neighbour-solicitation`. New metrics `upf_ethernet_nd_addresses` and
+  `upf_ethernet_nd_answers_total` (#3554).
+- upfd: applies the FAR ID and the Exempted SDF Filters for Quota Action of a URR, and announces
+  QUOAC and QUASF (#3626). Without a quota, exempted traffic goes on, and a FAR of the SMF's choice
+  drops, forwards or buffers the rest.
+- upfd: redirects the HTTP requests of a UE to a URL, for a FAR with Redirect Information (TS 29.244
+  §5.4.7), and announces TREU (#3626). The UPF answers TCP port 80 itself, for IPv4 and IPv6, with a
+  limit for each session; HTTPS and all other traffic of the FAR is dropped.
+- upfd: one PFCP association for each CP function, at most 64; two SMFs need different UE subnets
+  (#2760).
+- upfd: `--dl-buffer-max-bytes` (256 MiB) and `--dl-buffer-max-age-secs` (60) limit the downlink
+  buffer over all sessions (#2751).
+- upfd: `--workers` / `UPF_WORKERS`, the number of forwarding workers, default 1; kernel drops are
+  counted (#2766).
+
+### Changed
+- All NFs, webui: a client address whose TLS handshakes fail gets at most one WARN per minute, which
+  says how many were left out; the others are logged at debug (#3151).
+- **all NFs:** the start-up line says that no OpenTelemetry exporter is built in, with a warning
+  when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; before, it claimed traces, metrics and logs over OTLP
+  that were never sent (#2932).
+- All NFs: `3gpp-Sbi-Oci` has its timestamp as an HTTP-date in quotes and the metric with `%`, as TS
+  29.500 §5.2.3.2.9 has them. The older form is still read. (#2924)
+- SBI server: the service name of a received request, and with it the service scope that the access
+  token needs, is the first path segment.
+- sbi: a request URI in a log line shows neither the identity of a subscriber or device (SUPI, SUCI,
+  GPSI, PEI, 5G-GUTI) nor the address of a UE; the service and resource names stay (#3168)
+- **sbi:** a producer that answers 503 or 429 gets less traffic until it accepts requests again, and
+  its `Retry-After` is kept for up to 10 s, also when it sends no `3gpp-Sbi-Oci`.
+  `NEXTGCORE_SBI_OVERLOAD_SHED=never` switches this off (#2922).
+- **sbi:** heartbeats follow the `heartBeatTimer` the NRF returns instead of a fixed 5 s (#2917).
+- **A `start`/`end` range does not match a NAI or an External Identifier any more (#3540).** Only a
+  `pattern` does. The NRF and all NFs that select a producer by its ranges compare in this way.
+- A subscriber document that has an address in `ue` of a session has it applied now. Before, udrd
+  did not serve it.
+- amfd: a UE that was identified by its 5G-GUTI and fails authentication is asked for its SUCI
+  before it is rejected (#3218).
+- amfd: a handover from the EPS of a UE without an authenticated IMSI is refused: the AMF has no
+  record that it can go on with (#3746).
+- amfd: the first registration update of a UE that was in the EPS is a whole registration, with an
+  authentication and a new registration and subscription at the UDM (#3753).
+- amfd: the Allowed NSSAI is the requested slices that are subscribed, default or not, and in
+  `amf.plmn_support`, at most eight; without a permitted one it is the default subscribed slices
+  (#2794). A slice that is not subscribed or not served is in the Rejected NSSAI.
+  `amf.allow_all_subscribed_nssai: true` adds the other subscribed slices, as before.
+- amfd: an AM policy UpdateNotify that cannot be applied is answered 400 instead of 204, and an
+  emergency registration creates no AM or UE policy association and ends those the UE had (#2832)
+- amfd, smfd, udmd, mbsmfd, nwdafd: under the `production` SBI profile a subscription with an `http`
+  callback URI is refused with 400 `MANDATORY_IE_INCORRECT`, and nothing is sent to an `http`
+  callback URI. (#3265)
+- amfd: `amf.ngap.sctp.max_associations` (default 1024) also holds with the kernel SCTP backend,
+  which had no limit (#2674).
+- amfd: one NRF search for the NSSF asks for `nnssf-nsselection` and `nnssf-nssaiavailability`
+  together (#3716).
+- amfd: a registration goes on when the UDM does not accept the SDM subscription. The AMF logs it
+  and subscribes again in the background and with each later Registration Accept (#3398).
+- bsfd, dccfd, easdfd, lmfd, nsacfd, nssfd, pcfd, senfd, tsctsf, ucmfd, udrd: under the `production`
+  SBI profile a subscription with an `http` callback URI is refused with 400, and nothing is sent to
+  an `http` callback URI. (#3666)
+- dccfd: formatting and processing instructions, notification endpoints and ADRF storage are
+  answered 501 with the name of the attribute; they were accepted without effect (#2905).
+- dccfd: a data collection profile with an `nwdafId` or `adrfId` is accepted from that NF only (TS
+  23.288 6.2.6.3.6).
+- dccfd: `Ndccf_DataManagement` has the paths, attributes and notifications of TS 29.574:
+  `/analytics-subscriptions` and `/data-subscriptions` instead of `/subscriptions` (#3279).
+  **Behaviour change:** the old path is 404 and the old attribute names (`notificURI`,
+  `notifCorrId`) are 400; an individual subscription cannot be read with GET any more; `notifFlag`
+  other than `ACTIVATE` is 403; a request without a usable source has the cause
+  `SUBSCRIPTION_CANNOT_BE_SERVED`.
+- easdfd: with the `dns-udp` feature and the `production` profile only UEs with a DNS context and
+  the networks in `easdf.dns.allowed_sources` are served; others get REFUSED (#3047).
+- easdfd: a DNS context has the bodies of TS 29.556 (`dnsRules` with REPORT, FORWARD, RESPOND and
+  DISCARD, `DnsContextCreatedData`, `DnsContextNotification`, PATCH); the earlier body is accepted
+  for one more release (#3326)
+- easdfd: `easdf.dns.advertise_addresses` and `easdf.dns.tls.server_name` say what the SMF tells to
+  the UE (#3326)
+- easdfd: an unknown DNS context is answered with the cause `DNS_CONTEXT_NOT_FOUND`, before
+  `CONTEXT_NOT_FOUND` (#3326)
+- eesd: with `ees.ue_location`, a discovery subscription is not notified of an EAS whose service
+  area the UE is outside (TS 24.558 §5.3.2.4.2). `nef.af_policy` has to allow the location of the
+  UEs to the EES; without a location a new EAS with a `topServAr` is not notified. (#3709)
+- eesd: EEL-managed ACR (`eees-eel-acr` `request-eelacr`) is answered 501, and `EEL_MANAGED_ACR` is
+  no longer offered: the EES has no store for the application context and does not transfer it
+  (#3037).
+- eesd: with `ECS_ROLE=1`, service provisioning is `POST /eecs-serviceprovisioning/v1/request` and
+  target EES discovery is `GET /eecs-targeteesdiscovery/v1/ees-profiles`, with the types of the
+  specifications. The paths used before are gone. (#3026, #3027)
+- eesd: the `edgeUeId` of `eees-ueidentifier` is keyed with the secret in `ees.edge_ue_id_key_file`;
+  without it the API is refused with 501 under the `production` SBI profile (#3041)
+- eesd: access tokens are checked with the shared rules; a token for another audience gets 403
+  `ACCESS_TOKEN_CLAIM_MISMATCH`.
+- lmfd: `configure-up`, `up-subscriptions` and the subscriptions of `Nlmf_DataExposure` are answered
+  501, as the functions behind them do not exist; before, they were stored and nothing followed.
+  `nlmf-dataexposure` is no longer registered at the NRF (#3094, #3095).
+- mbsmfd: a create for an MBS session that exists is answered with 403 `MBS_SESSION_ALREADY_CREATED`
+  and one that finds the session table full with 500 `INSUFFICIENT_RESOURCES`; both were 400
+  `CREATION_FAILED`. `Location` and `mbsSessionSubscUri` are absolute URIs (#3120).
+- mbsmfd: `MB_UPF_ADDR` has no default. Unset, MBS sessions are signalling only; set, every create
+  needs the MB-UPF (#3107, #3108).
+- **mbsmfd:** a TMGI Allocate that asks for more TMGIs than are free is refused with `500
+  INSUFFICIENT_RESOURCES` and changes nothing. The answer had fewer TMGIs before (#3116).
+- mmed: a handover to 5GS is started only for a UE with an authenticated IMSI; before that, HANDOVER
+  REQUIRED is answered with the cause "interaction with other procedure" (#3746).
+- mmed, amfd: the idle move from 5GS to EPS follows TS 33.501 §8.5.2 and §8.6.1. Update both
+  together where N26 is on.
+- mmed: each attach has a UE context of its own. An older context of the UE stays until the UE is
+  authenticated, and is implicitly detached then (TS 24.301 §5.5.1.2.7).
+- mmed: a repeated ATTACH REQUEST with the same information elements is ignored, or gets the ATTACH
+  ACCEPT again; one with other information elements starts a new attach.
+- mmed: the S1 connection is released after an AUTHENTICATION REJECT.
+- NEF: `Nnef_EventExposure` uses the names of the OpenAPI file of TS 29.591 (`eventsSubs`, `event`,
+  `eventFilter.tgtUe.supis`). `nefEventSubs`, `eventId` and a UE beside the event (`supi`, `msisdn`,
+  `externalId`) are not read any more (#3019).
+- nefd: a monitoring type that the NEF does not serve is answered 500 `EVENT_UNSUPPORTED`, and one
+  whose feature is missing from `supportedFeatures` 400 `EVENT_FEATURE_MISMATCH` (#3021)
+- **nefd: without `--udm-uri` and `--udm-sdm-uri` the NEF asks a UDM that serves the subscriber
+  (#3548).** It takes it from the NRF, or leaves the choice to the SCP with
+  `NEXTGCORE_SBI_SCP_DISCOVERY=scp`. Before, it stored a monitoring subscription without a producer
+  and refused a GPSI. An address in an option is still used for every subscriber.
+- **nefd: without `--udr-uri` the NEF finds the UDR of the UE ID mappings at the NRF (#3548).** With
+  several UDR groups, of which not one alone has `anyUeInd`, the option is needed.
+- nrfd: a request with a `Via` header over the certificate of an SCP or a SEPP is one that it
+  relays, and is authorized by the consumer's access token or client credentials assertion. NFs
+  register, update and deregister at the NRF directly; under production a relayed subscription needs
+  an access token, or an SCP that is a trusted terminator.
+- **nrfd: the state file is written by a thread of its own (#2711).** Changes during a write share
+  the next one, a request is answered after its change is stored, and a heartbeat with only another
+  load is not written.
+- nrfd: the access token service is at the URIs of TS 29.510, `/oauth2/token` and
+  `/oauth2/retrieve-key`. The old URIs stay (#2703).
+- nrfd: an NF profile has at most 1 MiB and 64 levels, a JSON Patch of it at most 256 operations
+  (#2694).
+- nsacfd: a slice event subscription with `immediateFlag` gets the numbers in the answer instead of
+  a notification (#3000).
+- nsacfd: a PERIODIC subscription needs a `notificationPeriod`, of at least 5 seconds, and
+  `serviceAreaFilter` is refused (#2999, #3001).
+- nsacfd: a primary NSACF keeps a tenth of `max_ues` for itself unless `reserved_ues` says otherwise
+  (#3008).
+- nsacfd: `roaming-quotas/query` answers the quota of the visited PLMN by `quotaType`. A PLMN
+  without one gets 404, no longer the limit of the slice (#3002).
+- nsacfd: the state file is written in the background, at most once a second, and the time of an
+  admission no longer depends on the number of UEs in the slice (#3006).
+- nssfd: an availability document or subscription with a `taiList` or `taiRangeList` that cannot be
+  read is refused with 400 `OPTIONAL_IE_INCORRECT`. It was stored, without that part.
+- nssfd: `taiList` and `taiRangeList` are only sent to a consumer that has the ONSSAI feature
+  (#2991).
+- nssfd: a home-routed selection without an answer of the home NSSF is 504
+  `TARGET_NF_NOT_REACHABLE`. It was 500 `H_NSSF_UNAVAILABLE`.
+- nwdafd: an NF_LOAD subscription without the threshold or the period its method needs gets 400
+  `MANDATORY_IE_MISSING`; `extraReportReq.repPeriod`, which is not in TS 29.520, is no longer read.
+- pcfd: an `rfspIndex` or `serviceAreaRestriction` that is only in the subscription data of the UDR
+  no longer reaches the AM policy; the AMF has to send it (#2864).
+- pind: only the owner, a PEMC and the UEs in the new `allowedUeIds` of a PIN may add an element.
+  Outside the `dev` profile a caller without an identity is refused (#3138).
+- pind: the heartbeat timer applies to PEMCs only. One that misses it is not available and a
+  secondary one takes over; elements and gateways are no longer removed. A PEMC reports them at `PUT
+  .../elements/{id}/availability`, and `--element-removal-secs` sets a removal time (#3135).
+- **scpd:** a single named target that refuses the connection is answered with 504 instead of 502.
+- SCP: `--next-hop-scp` without an address is refused, and a `scp.yaml` that is malformed stops the
+  start.
+- scpd: a SEPP is a relay when the consumer of a request is established.
+- sctp: the userspace backend has the limits of the kernel backend for data that waits for a peer, 4
+  MiB and 30 s, and counts the associations it ends in `amf_sctp_associations_not_reading_total`.
+- senfd: under the production SBI profile `senf.sen2.sene_identities` is required. It maps each
+  `seneId` to the token subject or certificate identity of its gNB. (#3102)
+- seppd: every request into the PLMN has a `Via` header, also without `--sender`.
+- seppd: messages to a peer SEPP and to a target NF share kept connections; a changed TLS file
+  counts for the next message (#2960).
+- seppd: a 429 of the peer SEPP in PRINS mode reaches the consumer NF as 429 instead of 502.
+- seppd: with `--scp`, a request with discovery or routing binding headers goes to that SCP also
+  when it has a target NF.
+- seppd: the label of a telescopic FQDN has the name in it where it fits.
+- seppd: in PRINS mode credentials and the bodies of answers are always encrypted, whatever policy
+  the two SEPPs negotiated (TS 33.501 §5.9.3.3).
+- smfd: the DNS context at the EASDF and its reports have the bodies of TS 29.556. Update easdfd
+  first: an older one refuses the new body, and sessions then have no edge DNS (#3326).
+- smfd: the UE gets the address of the EASDF as its first DNS server when its session has a DNS
+  context, before `smf.dns` (#3059).
+- smfd: with several EASDFs, sessions are shared among them by the priority and capacity in the NRF
+  (#3050).
+- smfd: the log line with the subscription data has no static address any more (#3563).
+- smfd: a dedicated bearer whose filters are all for an IP version that the connection does not have
+  is refused, also on a connection with IPv4 (#3542).
+- smfd: a move from EPS to 5GS that the AMF neither completes nor cancels ends 120 s after its
+  preparation, for IPv4 sessions too. The session goes on in EPS (#3542).
+- smfd: a PCC rule with IPv4 addresses alone on a session with IPv6 alone is reported to the PCF as
+  `INACTIVE` with `INCOR_FLOW_INFO` (#3783).
+- smfd: a PDN connection for IPv4 or IPv6 alone that the APN does not allow, for Non-IP or for
+  Ethernet is refused with cause 83. Before, each of them got an IPv4 address (#3542).
+- smfd: with a state file, the PDN connections of before a restart are deleted at the UPF, and their
+  addresses, IPv4 too, are not given out before that (#3542).
+- smfd: IPv6 entries of `smf.dns` are told to UEs that have IPv6 (#2668).
+- smfd: the line "SMF allocated" no longer has the UE's address (#2668).
+- smfd: at info level and above the log has no SUPI, GPSI or PEI. A UE has a name such as
+  `ue-3f9a10c2`, the same in all lines of one run; a debug line at each session establishment has
+  the SUPI that belongs to it. Scripts that search the SMF log for `SUPI=` or an IMSI need a change
+  (#3323).
+- smfd: a session whose subscription has `secondaryAuth` true is refused when no server is set for
+  its DNN, in 5GS and in EPS. Before, it was let through (#2670).
+- smfd: `smf.session` and `global.max.ue` take effect. `smf.session` gives an address pool for a
+  DNN, a slice, both or all, and an entry that cannot be used stops the start; the UPF needs the
+  same subnets (#2669). `global.max.ue` (1024 when unset or 0) limits the UEs with a session
+  (#3258).
+- smfd: a session for which the NRF lists no PCF is refused by default; before, it got the local
+  policy (#2726).
+- smfd: the DNNs `xr`, `xr-cloud`, `xr-gaming`, `xr-split` and `xr-haptic` no longer give a session
+  a 5QI; the PCF or the subscription does (#2741).
+- smfd: a session is refused when the PCF gives a GBR default 5QI without a guaranteed bit rate
+  (#2741).
+- smfd: the UECM deregistration carries `smf-instance-id`, and is not repeated after a 403.
+- smfd: the UDM may discover the SMF (`allowedNfTypes` of `nsmf-event-exposure`) (#2775).
+- State file: an earlier smfd ignores IPv6 prefixes and drops them. Release the IPv6 sessions before
+  a downgrade (#2668).
+- tsctsf: `notificationTargetAddr` needs a scheme; `host:port` is refused. (#3666)
+- tsctsf: with actuation on, an update that the PCF does not take is answered with an error and the
+  old values stay (#3124).
+- tsctsf: notifications are sent after the answer, in parallel; a target that does not answer three
+  times is paused for 60 s (#3127).
+- ucmfd: a wrong `ucmfNotificationUri` is refused with the cause `MANDATORY_IE_INCORRECT`. (#3666)
+- udmd, udrd: the UDM stores a new SQN only while the UDR still has the one it read (#2782).
+- udmd: the default `allowed_nf_types` names the consumers of the Nudm services (TS 23.502 table
+  5.2.3.1-1), the SCP and the UDR; the PCF is not one of them. Each Nudm service has its own list. A
+  configured list is still used as it is (#2772).
+- udmd: `ue-context-in-amf-data` is a `UeContextInAmfData`, from the registrations of both accesses
+  (#2784). It was the stored registration.
+- udmd: a modification of an AMF registration and a deregistration of an SMF or SMSF are accepted
+  from the registered NF instance or one of its NF set (TS 29.503 Table 6.2.3.5.2.2-1).
+- udmd: a UECM registration is written by the NF it is about: AMF, SMF or SMSF, under its own NF
+  instance ID. The HSS deregisters an AMF and registers the IP-SM-GW. Other callers get 403 (#2775).
+- udmd: UE parameters that a UE acknowledged are not sent again with its next registrations, except
+  in another device (#2790)
+- udmd: the combined read of the subscription data sets has steering and UE parameters protected, as
+  the read of the am-data has (#2790)
+- udmd: a failure of the UDR is answered with 504 (not reached), 502 (the UDR answers 5xx or 429) or
+  500 (it refuses, or its answer cannot be read), and no longer with 503, the status for an overload
+  of the UDM (TS 29.500 §6.4.2). Monitoring that counts these 503 answers has to be adapted. (#3569)
+- udmd: a UE context without a registration ends after 10 minutes, and a full table makes room
+  instead of refusing. `implicitUnsubscribe` ends an SDM subscription with the registration of its
+  NF; other subscriptions get an expiry of at most a day (#2769, #2770).
+- udrd: a GET of an application data collection refuses an unknown or unreadable query parameter,
+  and needs one where TS 29.519 does. The parameter `application-ids` of the PFD collection, which
+  is not in the specification, is gone; use `appId` (#2970).
+- udrd in Kubernetes and Helm keeps its registrations, policy, application and exposure data and
+  change subscriptions over a restart, on a PersistentVolumeClaim (#2965). Where MongoDB has no
+  persistent volume it is an emptyDir, kept over a restart of the container only. An upgrade creates
+  the claim `udr-state` (`<release>-udr-state`) and replaces the udr pod.
+  `udr.durableState.enabled=false` turns it off in the chart.
+- udrd warns at start when it has no state file (#2965).
+- udrd, pcfd: a change of policy data is told with the array of `PolicyDataChangeNotification` of TS
+  29.519, with the document in the member of its type and the `notifId` of the subscription. Update
+  pcfd before udrd: an older pcfd refuses the array (#2966).
+- udrd: the state file is a log to which each change is appended, instead of a JSON document of the
+  whole store written at every change. The old file is converted at the first start; an earlier
+  release cannot read the new one (#2978).
+- upfd: a PDR or FAR for an interface that it does not have, or for the SMF without a tunnel, is
+  refused with Rule creation/modification failure (#2668).
+- upfd: a PDR, FAR or URR with an IE upfd does not apply is refused with cause 73 (#2756). The UPF
+  exits with a failure code when its data plane, PFCP server or a report task has ended; without a
+  TUN use `--no-dataplane` (#3142).
+- upfd: no Error Indication is sent in the first 60 s after a start
+  (`--error-indication-holdoff-secs`), so that the SMF can restore its sessions.
+- With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` an NF does not start without a key for client credentials
+  assertions, under the `dev` profile either. An NF without the setting starts as before (#2931)
 
 ### Fixed
 - **An SCTP association that never sets NG up no longer holds a place for ever** (#3141). amfd sends
@@ -737,6 +1594,1026 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **eesd's TARGET_INFORMATION names the selected T-EAS** (#2635). The profile was looked up by `easId`,
   which all instances of an application share, so the notification could name the S-EAS. `determine`
   also no longer selects the S-EAS itself when its endpoint is written with other address forms.
+- **all SBI NFs:** the requests that an NF sends while it serves another one carry the trace ID of
+  that one in `traceparent`; before, each request had a new one (#2932).
+- All NFs: a request body with a `Content-Encoding` other than `identity` is answered 415 with
+  `Accept-Encoding: identity`, not 400 (TS 29.500 §6.9.2.1). The SCP and the SEPP relay it. (#2927)
+- All NFs: an overload report with the same or an older timestamp no longer replaces the one that
+  applies (TS 29.500 §6.4.3.4.2). (#2924)
+- All NFs: the answer to a refused access token does not quote the token's claims. (#2629)
+- All NFs: the claims `producerSnssaiList`, `producerNsiList`, `producerNfSetId` and
+  `producerNfServiceSetId` of an access token are compared with the registered profile; a mismatch
+  is answered 403 `ACCESS_TOKEN_CLAIM_MISMATCH`. (#2913)
+- All NFs: `NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE` can be a PEM file (PKCS #8 or SEC 1) (#2931)
+- Every MongoDB call has a time limit (2 s, or `socketTimeoutMS` of the URI). A store that takes the
+  connection and does not answer no longer blocks udrd, bsfd, hssd, pcrfd, nssfd, pcfd, the web UI
+  and the AMF (#2930).
+- sbi, eesd: a `Retry-After` of the NRF or the ECS no longer holds back the deregistration of an NF
+  or EES that stops (#3415).
+- sbi: an NF with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` that registers at no NRF tells the SCP its NF
+  type (#2931)
+- sbi: a request that cannot be delivered is also sent to an instance that failed in the last 30 s,
+  when there is no other one (#3704).
+- sbi, every NF that sends notifications: a notification or callback has `3gpp-Sbi-Callback` with
+  the type of TS 29.500 Annex B, and the major API version from 2 on (TS 29.500 §6.10.7) (#3445)
+- sbi: a client follows a redirect to a producer that it knows from discovery, and asks for the
+  resource there from then on (#2925)
+- sbi: a client tests its idle connections with a PING, so a peer that vanished does not cost the
+  next request its time-out (#2926)
+- sbi: every client for a peer NF reads answers of at most 4 MiB (#2933)
+- sbi: requests to a peer that does not answer fail together within one connect time-out, and
+  `request_timeout` covers the wait for a connection (#2920)
+- sbi: the client caches keep at most 128 peers and drop the least recently used one; callback
+  addresses have their own cache (#2921)
+- **sbi:** overload control holds back the lowest message priorities first, a request passes its
+  priority on to the requests it causes, and no more traffic is held back than the producer asked
+  for (#2923).
+- **sbi:** a very large OCI or discovery validity no longer panics the caller or disables overload
+  control (#2916).
+- sbi: producers are taken by priority and capacity (#2919), and dialled by their FQDN over TLS
+  (#2918)
+- sbi: a `3gpp-Sbi-Binding` is sent back as a routing binding only with requests for the resource it
+  came with (#2931).
+- sbi, nssfd: the access token request for a producer of another PLMN names both PLMNs
+  (`requesterPlmn`, `targetPlmn`), and such a token is kept per PLMN. nssfd uses it for the query to
+  a home NSSF (#3317).
+- sbi, nrfd: an access token is taken only from the NF instance it was issued to; a mismatch with
+  the client certificate is 401 (#2912)
+- amfd: the NSSF is told the home PLMN of a roaming UE, the groups of the subscribed S-NSSAIs and
+  whether the UE supports them (TS 29.531 §6.1.3.2.3.1) (#3285)
+- amfd: the Configured NSSAI that the NSSF returns is sent to the UE in the Registration Accept
+  (#3274)
+- amfd: after a new authentication of a connected UE, the gNB gets a K_gNB of the new K_AMF in a UE
+  Context Modification Request. The NH chain of handovers changes when the gNB has confirmed it, not
+  before (#2810).
+- amfd: a RAN Configuration Update on an association without an NG Setup is answered with RAN
+  Configuration Update Failure, and nothing of it is kept. One association per gNB is supported
+  (#2689).
+- amfd: after every authentication, 5G-AKA and EAP-AKA', the SUPI from the AUSF is compared with the
+  subscriber of the UE record before the record changes. The confirmation goes to the AUSF that made
+  the challenge (#3219). An emergency registration without an AUSF result uses 5G-IA0 only on a
+  record without a SUPI; a registered UE whose request was verified goes on under its current
+  security context, and its non-emergency PDU sessions are released.
+- amfd: an emergency registration goes on when the authentication fails, where the policy allows
+  unauthenticated emergency registrations (#2804).
+- amfd: authentication failures are counted per authentication, so a USIM can be resynchronised more
+  than once, and an AUTHENTICATION FAILURE that answers no request is discarded (#2799).
+- amfd: the AMF asks the AUSF to remove the result of an authentication when the NAS security mode
+  control after it fails and when the UE is purged after its deregistration, for 5G AKA and EAP-AKA'
+  (TS 29.509 §5.2.2.2.5, §5.2.2.2.6) (#3162)
+- amfd: a UE that was paged for its deregistration and then has an emergency session is paged anew
+  after that session (#3524)
+- amfd: under NAS congestion, registrations with an emergency or high priority establishment cause,
+  of UEs with a priority subscription, and that answer a page are not refused any more (#2809).
+- amfd: the UE context information for terminating domain selection has `supportVoPS`, and
+  `lastActTime` for an idle UE too; an `info-class` other than `TADS` is refused (#2837).
+- amfd: the TAC of a 5GS tracking area always has six digits, also below 0x10000, where event
+  reports, locations and AM policy requests had four (#3498).
+- amfd: CreateUEContext (N2 handover from another AMF) is refused with 403 HANDOVER_FAILURE and
+  keeps no context, in place of a 201 with the container of the request (#2823).
+- amfd, upfd: log again that a Deregistration Accept went out, the TAC and cell of an Initial UE
+  Message, and that the NAT is configured.
+- amfd: a UE that was not deregistered because of its emergency session is deregistered when that
+  session has ended (#3524)
+- amfd: every deregistration, also after T3522 has run out, by the implicit deregistration timer or
+  by the loss of the connection, releases the PDU sessions and ends the SDM subscription, the AMF
+  registration at the UDM, the policy associations, the slice admission count and the authentication
+  result, and reports DEREGISTERED (TS 23.502 §4.5.3, §4.2.11.2) (#2807)
+- amfd: a UE in CM-IDLE is paged before a network-initiated deregistration and gets the
+  DEREGISTRATION REQUEST on its new connection; one that does not answer is deregistered locally (TS
+  23.502 §4.2.2.3.3) (#2806)
+- amfd: the REGISTRATION REQUEST in the SECURITY MODE COMPLETE replaces the values of the first one:
+  S1 mode, LPP and RACS support, UE radio capability ID, UE policy container, follow-on request and
+  the service-level-AA container (TS 24.501 §5.4.2.4) (#2795)
+- amfd: a phone without a USIM can register for emergency services with its IMEI or IMEISV when
+  `allow_unauthenticated` permits it, and is refused with 5GMM cause #5 when it does not (#2803)
+- amfd: the SMF can reach a UE that has no SUPI: the create of its emergency session carries a
+  status URI, and the status callback, N1N2MessageTransfer and assign-ebi find it by its PEI and PDU
+  session (#2730)
+- amfd: a UE in an E-UTRA cell of an ng-eNB is served. Its location goes to the other NFs as an
+  `EutraLocation`, and areas with an `ecgiList` are evaluated (#2690).
+- amfd: a notification of `Namf_EventExposure` is sent again after a failure, up to five times, and
+  those of one subscription arrive in their order; `amf_event_notifications_given_up_total` counts
+  what was not delivered (#2638).
+- amfd, nefd: what waits for an event subscription is not sent after its expiry, except after its
+  last report (#2638).
+- amfd: a handover to a forbidden tracking area, to a restricted RAT, or to EPS when the
+  subscription restricts the EPC or E-UTRA is refused with `ho-target-not-allowed`. The UE stays at
+  the source with its sessions. A UE with emergency services is handed over (#3521)
+- amfd: an NG RESET item or an ERROR INDICATION with the RAN UE NGAP ID alone no longer finds a UE
+  in CM-IDLE that had this ID before; the connection of the UE that has it now is released (#3492).
+- amfd: a UE whose NAS algorithms are not allowed here is taken over from another AMF with other
+  algorithms. A UE whose gNB has no key of the new K_AMF yet can be handed over in both directions
+  (#3578).
+- AMF: the UE policy container of a registration reaches the PCF: its type is 5, and in an initial
+  registration it is read from the SECURITY MODE COMPLETE (#2796).
+- AMF: UEs of a type that the UCMF switches to manufacturer-assigned radio capability IDs are
+  requested to delete the ID they have and are assigned no new one (#3344).
+- amfd: deferred location requests are accepted at once, wait for the UE, reach the LMF with all
+  event information, and are cancelled in the UE as well (#3386)
+- amfd: EnableUEReachability and ProvideLocationInfo with `reqCurrentLoc` page an idle UE (#2827,
+  #2828)
+- amfd: DetermineLocation names the serving AMF (#3104)
+- amfd: a HANDOVER PREPARATION FAILURE has the container that the target gNB gave with its refusal,
+  also when another AMF serves the target (#2692).
+- amfd: RelocateUEContext for a UE that the AMF has already is refused with HANDOVER_FAILURE, not
+  CONTEXT_NOT_FOUND (#2824).
+- AMF: a gNB that starts, or starts again, in the area of a broadcast MBS session gets the session.
+  Before, it stayed without it, and the loss of the last gNB ended the session (#3235).
+- AMF: BROADCAST SESSION RELEASE REQUIRED releases the session at the gNB that sent it, and the
+  MB-SMF is told. Before, it had no effect (#3253).
+- AMF: Namf_MBSCommunication N2MessageTransfer reaches the gNBs of its list as MULTICAST SESSION
+  ACTIVATION, DEACTIVATION or UPDATE REQUEST, and failures go to the MB-SMF (#2838).
+- amfd: all SBI requests of a priority UE's procedures carry its message priority, not only the
+  session create, and those of an emergency registration, call or session carry one of their own
+  (`AMF_EMERGENCY_MESSAGE_PRIORITY`, default 16) (#3281).
+- amfd: the AUTHENTICATION REQUEST, AUTHENTICATION RESULT and IDENTITY REQUEST are protected with
+  the current NAS security context on a connection with NAS security, also when sent again (TS
+  24.501 §4.4.4.2) (#3486)
+- amfd: the NG-RAN node of a UE is told its mobility restrictions with the Mobility Restriction
+  List: serving PLMN, restricted RATs, forbidden areas, service area, no EPC. It is in every
+  HANDOVER REQUEST, in an INITIAL CONTEXT SETUP REQUEST when a restriction applies, and in a
+  DOWNLINK NAS TRANSPORT after a change (#2683)
+- amfd: `secondaryRatRestrictions` of the subscription are read (#2683)
+- amfd: the end of a UE's record, by its timers, a new registration, an aborted procedure, a
+  subscription change or a release of the connection, does not release the PDU sessions that moved
+  to the EPS over N26; their PDN connections stay (#3746).
+- amfd: an SM context that is created at a handover from the EPS has the mandatory
+  `smContextStatusUri`, and the AMF frees the session when the SMF says that it was released
+  (#3747).
+- amfd: when two UEs are handed over to the same MME at once, the Forward Relocation Complete
+  Acknowledge goes to the TEID of the right one (#3746).
+- amfd: until the UE acknowledges or uses a new 5G-GUTI, it is found by the old and by the new one,
+  also in a Service Request, a deregistration and a UE context transfer (TS 24.501 §5.4.4.6,
+  §5.5.1.3.8) (#2801)
+- amfd: the REGISTRATION ACCEPT of an update from CM-IDLE is sent again until the UE answers it; the
+  INITIAL CONTEXT SETUP RESPONSE no longer stops T3550 (#2801)
+- amfd: a gNB that a UE moves to right after a new K_AMF was taken into use gets the key of it with
+  the New Security Context Indicator in the PATH SWITCH REQUEST ACKNOWLEDGE or the HANDOVER REQUEST
+  (#3469).
+- amfd: a SECURITY MODE REJECT under the keys of before ends the procedure at once, after an initial
+  registration too (#3504).
+- amfd: nothing but NG Setup, Error Indication and RAN Configuration Update is processed on an
+  association without a successful NG Setup, and a refused gNB is never a target (#2678).
+- amfd: Overload Start and Stop reach every gNB, also after a failed send and after an NG Setup
+  during the overload (#2680).
+- amfd: an ERROR INDICATION for a UE connection that the gNB does not have releases the connection;
+  the UE is paged next (#2679).
+- amfd: the SMF is told of each PDU session that could not be set up at an Xn handover (#2681).
+- amfd: the UE Radio Capability for Paging is kept and sent in PAGING and INITIAL CONTEXT SETUP
+  REQUEST (#2687).
+- amfd: a UE's request for a radio capability update deletes the stored radio capability (#3466).
+- amfd: a UE that comes back from the EPS to the same AMF has one record. The registration, the
+  policy associations and the event subscriptions of before go on in it, and a request of another NF
+  for the SUPI finds the UE where it is (#3753).
+- amfd: the deregistration notification of the UDM with a reason of 5GS to EPS mobility ends the
+  record locally, without a DEREGISTRATION REQUEST and without a release of the sessions that moved
+  (#3753).
+- amfd: the end of an SDM subscription at the UDM and the removal of an authentication result at the
+  AUSF are tried again after a failure (#3699).
+- amfd: a delete of an AM or UE policy association that fails is tried again at the same PCF, up to
+  five times in the background; an association the PCF does not have counts as deleted (#2835).
+- amfd: a REGISTRATION REJECT, AUTHENTICATION REJECT or SERVICE REJECT that ends a procedure is
+  integrity protected and ciphered once the NAS messages of the connection are secured. The UE
+  discarded the plain one and did not learn the cause (#3473).
+- amfd: the record of a UE is within its size limit again; the restriction list of its NG-RAN node
+  is held apart from it
+- amfd: the REGISTRATION REQUEST is read with the NID (0x32) and the UE determined PLMN with
+  disaster condition (0x16) of TS 24.501 §8.2.6, and the registration types for disaster roaming are
+  an initial registration and a mobility update. Such a UE is told in the REGISTRATION ACCEPT that
+  it is registered for normal service. An element that must be understood and is unknown refuses the
+  request with 5GMM cause #96 (#2936)
+- amfd: a RedCap UE is known by the RedCap Indication IE of the INITIAL UE MESSAGE (TS 23.501 §5.41)
+  (#2936)
+- amfd: the purge of a UE at the UDM is sent again after a failure, five times at most, and after
+  the `Retry-After` of the UDM (#3415).
+- amfd: a request of an SMF for a UE in a non-allowed area is refused with UE_IN_NON_ALLOWED_AREA,
+  except for emergency services, priority subscriptions and the release of a session. Subscribers of
+  the reachability are told REGULATORY_ONLY. (#3474)
+- amfd: a change of forbiddenAreas, serviceAreaRestriction, the RAT restrictions and
+  coreNetworkTypeRestrictions in the subscription is applied, and told to the UE, the gNB and the
+  PCF. A UE that may not be where it is any more is deregistered. (#3474)
+- amfd: the number of tracking areas of a limited allowed area (maxNumOfTAs,
+  maxNumOfTAsForNotAllowedAreas) is enforced. (#3474)
+- amfd: the log names no subscriber at info level and above. A UE is written as `ue-<8 hex digits>`;
+  one debug line for each authentication says which SUPI that is. Tools that look for a SUPI or SUCI
+  in the AMF log have to change (#2656).
+- amfd: the log of a failed NAS integrity check has the UE, the algorithm and the COUNT, and not the
+  MAC that would have been right (#2811).
+- amfd, nextgcore-nas: HXRES* and the NAS MAC are compared in constant time (#2654).
+- amfd: a UE that moves to another AMF with a mobility registration keeps its PDU sessions (#2821).
+  The new AMF tells each SMF that it serves the UE, names the sessions that cannot go on to the old
+  AMF, and sets up the user planes the UE asks for with the Registration Accept.
+- amfd: the UE context sent to another AMF has the attributes of TS 29.518: subscribed AMBR, GPSI,
+  policy associations, Allowed NSSAI, EPS bearer identities and the UE security capability IE
+  (#2819).
+- amfd: after a completed move the old AMF drops the UE, releases the PDU sessions that did not go
+  along and ends the policy associations that are not used any more. A status update without a
+  context transfer before it changes nothing (#2820).
+- amfd: a PDU session is on the slice the UE named, and a slice that is not in the Allowed NSSAI is
+  answered with 5GMM cause #90 (#2793).
+- amfd: a mobility registration update that asks for other slices gets them without a new
+  authentication; a PDU session on a slice the UE is no longer registered on is released (#2794).
+- amfd: a SECURITY MODE COMMAND is not sent while an INITIAL CONTEXT SETUP, a handover or a UE
+  CONTEXT MODIFICATION with a new K_gNB runs for the UE; it waits as long as T3560 runs for an
+  unanswered command, at most, then the connection is released (TS 33.501 §6.9.5.1) (#3458)
+- amfd: a pending 5G-GUTI that a UE named in a REGISTRATION REQUEST refused for congestion, or in a
+  network that is not served, is not given to it again (TS 33.501 §6.12.3) (#3458)
+- amfd: the SMF Selection Subscription data is read at registration, and its changes are subscribed
+  to. A PDU session without a DNN gets the default DNN of its slice, or the one of the new setting
+  `amf.default_dnn`; a DNN that is not subscribed for the slice, with no wildcard DNN, is refused
+  with 5GMM cause #91 before an SMF is selected (TS 23.501 §5.6.1, TS 24.501 §5.4.5.3.1) (#2814)
+- amfd: a new PDU session goes to an SMF that serves its S-NSSAI, DNN and TAI; the NRF is asked with
+  these three, and with no such SMF the UE gets 5GMM cause #91 with a back-off timer, or #90 (TS
+  23.501 §6.3.2, TS 24.501 §5.4.5.3.1) (#2813)
+- amfd: when an SMF refuses a PDU session, the UE gets the reject of the SMF with its cause, and no
+  longer #26 of the AMF (TS 29.502 §5.2.2.2.1) (#3518)
+- amfd, smfd, nwdafd, dccfd: the AUSF and the UDM of a UE are ones that serve it, by the Routing
+  Indicator, the SUPI or the GPSI. For the default Routing Indicator the AMF prefers an AUSF that
+  lists it (#3511)
+- AMF: an event subscription that the UDM makes again after a data loss is not made a second time
+  (#3628).
+- amfd: a UE context that another AMF of the AMF Set stored is claimed when the UE's message is
+  verified with it, and when the UE registers here.
+- amfd: when the registration of a UE at another AMF fails, the AMF that keeps the UE tells the SMFs
+  that it serves the UE, so that downlink data pages it again; the other AMF sends NOT_TRANSFERRED
+  after its own updates to the SMFs have ended (TS 23.502 §4.2.2.2.2 step 10, TS 29.502 §5.2.2.3.1)
+  (#3301)
+- amfd, udrd: an event subscription for a group (`groupId`) reports the UEs that are in the group.
+  The groups come from the new `internal_group_ids` array of the subscriber record. `ONE_TIME` and
+  `maxReports` count for each UE, and the subscription goes with a UE to a new AMF. A `groupId` that
+  is not one is answered 400. Update the AMF before the UDR (#2833).
+- amfd: the UE-AMBR goes to the NG-RAN node with the first PDU session of an NG connection, in the
+  INITIAL CONTEXT SETUP REQUEST or the PDU SESSION RESOURCE SETUP REQUEST, and no longer in a
+  context setup without a session (TS 38.413 §8.2.1.2, §9.2.2.1) (#3501)
+- amfd: a UE-AMBR past the range of the IE is sent as the highest value; before, the INITIAL CONTEXT
+  SETUP REQUEST could not be encoded (#3501)
+- amfd: an INITIAL CONTEXT SETUP REQUEST with a PDU session always has a UE-AMBR; a UE without one
+  gets the highest value there and in a HANDOVER REQUEST, not none or 1 bit/s (#2832)
+- amfd, smfd, udmd, mbsmfd, nwdafd: under the `dev` SBI profile an `https` callback URI is dialled
+  with TLS. (#3265)
+- amfd: start-up, AMF Set takeovers and deregistrations go on when the UE context store stops
+  answering. A write that is done late does not replace a newer one or bring a deleted UE back
+  (#3164).
+- amfd: for a move to EPS, the SMF that has the session is asked for its PDN connection, not a newly
+  selected one (#3405).
+- amfd: `ueEpsPdnConnection` has the header of the IE (#3508).
+- amfd: the eKSI in the MM Context is the ngKSI of the UE's security context, for an idle move and a
+  handover to EPS.
+- amfd: a UE of a PLMN with a two-digit MNC is found by its mapped GUTI, so its idle move to EPS
+  works.
+- amfd, lmfd, mbsmfd: a PLMN with a 3-digit MNC has the digit order of TS 38.413 §9.3.3.5 on NG and
+  in NRPPa (310/410 is `13 40 01`). Before, it had the order of NAS there, and a gNB of another
+  vendor could not connect (#3738). **Upgrade note:** a network with a 3-digit MNC updates the core
+  and the nextgsim base stations together. In `lmf.positioning.cells` an `id` that is an NR-CGI in
+  hexadecimal has to be changed from `130014-…` to `134001-…`. Nothing changes with a 2-digit MNC.
+- amfd: the tracking areas of a multicast group paging have the PLMN Identity of NGAP, and not the
+  octets of the TMGI (#3738).
+- amfd, smfd: while the data of the UEs is restored at the UDM, a UDM behind the SCP that does not
+  answer pauses only its own UEs, if the SCP names it (TS 29.500 §6.10.3.4). (#3647)
+- **amfd, smfd, mbsmfd, tsctsf:** a full retry queue gives up the entry that was parked first, also
+  when two have the same time, and the 24-hour limit of an entry does not follow the wall clock
+  (#3152, #3313).
+- amfd: a policy association is ended at the PCF that has it (#2919)
+- amfd: the SCP finds the NWDAF for the prediction where a UE is. The AMF always asks the same UCMF
+  (#2931)
+- amfd: with N26, a UE with S1 mode gets its EPS NAS algorithms in a SECURITY MODE COMMAND, and the
+  MME gets the same ones (TS 33.501 §6.7.2). At its first registration this is one more round trip
+  (#3717).
+- amfd, nrfd, scpd: an AMF that serves several PLMNs registers them and asks for the AUSF's access
+  token on behalf of the PLMN of the UE; the token names the PLMN or SNPN that the consumer asked
+  for (#3286).
+- amfd, smfd, ausfd, pcfd, nextgcore-sbi: a resource that another producer instance made, because
+  the selected one could not be reached, is used and deleted at that instance; smfd renews its
+  subscription at another UDM when that one cannot be reached (#3532).
+- amfd: a registration no longer stops the service for other UEs while the old AMF, the AUSF, the
+  UDM, the PCF or the NSACF does not answer. Its steps end within 12 s with 5GMM cause #90, and what
+  the peers did is undone (#2797).
+- amfd: the UE contexts are no longer copied to look for expired timers, and the UEs of an NG RESET
+  are counted once (#2808, #3172).
+- amfd: in the Namf services, the integrity of the Registration Request is checked before a UE
+  context is handed over, a release or cancel undoes only a context that its own operation prepared,
+  parallel EBI assignments get different EBIs, and a public warning goes only to the nodes and areas
+  that it names (#2818, #2825, #2826, #2829, #2830, #2831, #2834).
+- AUSF: SoR protection codes the access technologies of the steering list as in TS 31.102, with
+  satellite E-UTRAN, and the header of the "no change" indication with list type 1 (#2653, #3487).
+- AUSF: a result that the UDM may have stored, because its answer was lost, is now removed there
+  when the AMF deletes the authentication (#3293).
+- ausfd: the UDM gets the authentication result also with only `UDM_SBI_ADDR` set, again after a
+  passing failure, and in order. `ausf_udm_reports_given_up_total` counts the ones given up (#2649).
+- ausfd: a DELETE of an authentication also removes its result at the UDM (#2645).
+- ausfd: an authentication is refused with 403 `SERVING_NETWORK_NOT_AUTHORIZED` when the serving
+  network name is not the one of the `3gpp-Sbi-Originating-Network-Id` header or of a verified
+  token's `consumerPlmnId` / `consumerSnpnId`. New setting `ausf.serving_networks` for requests with
+  neither (#2650).
+- ausfd, udmd, pcfd: the UDM of an authentication and the UDR of a subscriber's data are ones that
+  serve the subscriber, by the SUPI, the GPSI or the Routing Indicator. A request that does not
+  reach its producer goes to no other kind (#3511)
+- ausfd: `routingIndicator` of an AuthenticationInfo is checked and used (#3511)
+- ausfd, udmd, dccfd, seppd: `--tls` under the `dev` SBI profile makes the listener serve TLS, or
+  the NF does not start. ausfd and udmd ignored the option, dccfd and seppd did so without
+  `--tls-cert` or `--tls-key` (#3689).
+- ausfd: the EAP-AKA' keys are derived from the IMSI digits, or from the NAI, and not from the SUPI
+  with its prefix. The refusals of the UDM reach the AMF with their cause (#2643, #2644, #2647).
+- **bsfd: a subscription is told only about the PDU sessions it asked for (#3012).** The BSF matches
+  `snssaiDnnPairs`, `addSnssaiDnnPairs` and the GPSI. A subscription to PDU session events without a
+  pair is refused with 400.
+- **bsfd: `SNSSAI_DNN_BINDING_REGISTRATION` and `_DEREGISTRATION` (#3014).** The first and the last
+  PDU session of a UE for an S-NSSAI and DNN are told, with `matchSnssaiDnns`. An event the BSF does
+  not know is left out of the answer. Notifications of one subscription are sent in order, and a
+  binding that expires or that its PCF calls invalid is told as a deregistration.
+- **bsfd: NWDAF, TSCTSF, MBSF and 5G DDNMF may use Nbsf_Management (#3017).**
+- bsfd: the answer to a subscription has the bindings that exist already (#3013).
+- bsfd: binding notifications have the end points and the set of the PCF and the addresses of the UE
+  (#3015).
+- bsfd: the SamePcf check compares the values in `paraCom`, and of two registrations at the same
+  time only one passes (#3016).
+- bsfd, dccfd, easdfd, lmfd, nsacfd, nssfd, pcfd, senfd, tsctsf, ucmfd, udrd: under the `dev` SBI
+  profile an `https` callback URI is dialled with TLS. (#3666)
+- dbi: log lines and errors about a MongoDB URI hold no part of its credentials or options, also
+  when the URI is malformed (#3159).
+- dccfd: coordination can be turned on (`--coordination`, `DCCF_COORDINATION`, `dccf.coordination`).
+  While it is off, the DCCF registers no service and answers new subscriptions with 501 (#2897).
+- dccfd: consumers share a producer subscription only when the whole data specification is equal, so
+  nobody gets the data of another UE (#2898).
+- dccfd: a subscription is answered 201 only once the source has accepted it; without `targetNfId`
+  the source is found at the NRF (#2899). AMF and SMF events are collected in the form of those
+  services (#2900). A relative `Location` of a source is followed (#2901). An update moves the
+  producer subscription (#2902) and never brings a deleted subscription back (#2908).
+- dccfd: `Ndccf_ContextManagement` has its standard name and resources, `/data-collection-profiles`
+  (#2904), with a limit in total and for each consumer (#2909). The former `/ndccf-contextdocument`
+  is gone.
+- dccfd: the services allow all consumers of TS 23.288 Table 8.1-1, and
+  `dccf.sbi.nrf_profile.allowed_nf_types` can restrict them (#2907).
+- dccfd: a request that ends by itself (a number of reports, one-time, expiry, duration) has a
+  producer subscription of its own, so a later equal request gets its reports (#3280).
+- dccfd: `timePeriod` is followed: data is sent inside the window only, and at its end the consumer
+  gets `terminationReq` and the producer subscription is released (#2905).
+- dccfd: the immediate reports in the answer of an NWDAF, AMF or SMF reach the consumer (#3320)
+- easdfd: an answer repeats the question as it was spelled (#3053). When several baseline DNS
+  patterns match, the most exact one answers, then the oldest (#3058). A forwarded answer with
+  another question is skipped also when its records cannot be decoded.
+- easdfd: the DNS plane. A query goes to the DNS server that the matched rule or baseline pattern
+  names; an unusable address is refused with 400 (#3046). Only the answer to the query that was sent
+  is relayed (#3056). The SMF gets the EAS addresses of a forwarded answer (#3045). A DNS answer
+  waits at most `easdf.dns.report_wait_ms` (300 ms) for the report to the SMF (#3048). DNS contexts
+  go when a newer one of the same SMF has the UE address, or when their SMF is unknown to the NRF
+  for `easdf.dns.smf_lost_grace_s` (#3049). Equal UE addresses of two data networks are told apart
+  with `easdf.dns.listeners` (#3051).
+- easdfd: queries from an IPv6 prefix find the DNS context of their session (#3052)
+- easdfd: a DNS listener without an address for UEs is in the NF profile with its slice and DNN
+  (#3060).
+- eesd: a discovery request with the `requestorId` object of TS 24.558 (`eesId`, `easId` or `eecId`)
+  is no longer refused with 400. (#3727)
+- eesd: an ACR Initiate with `eecCtxtReloc` pushes the EEC context to the T-EES or pulls it from the
+  S-EES. A relocation that fails is answered with an error, and the ACR is not initiated (#3036).
+  `EEC_EXECUTED_VIA_SOURCE_EES` is now among the supported scenarios.
+- eesd: an ACR Initiate now tells the S-EAS to start the context transfer, or to stop the one to the
+  previous T-EAS (#3035); the selected ACR scenarios are reported to the EASs (#3034). A
+  subscription to ACR management events that the EES cannot observe gets 501, or lists them in
+  `failEventReports`. `selACRScen` has its specified name.
+- eesd: the registration at an ECS has `eecRegConf`, and the ECS role requires it, keeps all members
+  of the profile and accepts PATCH. (#3028)
+- eesd: the ECS role removes an expired registration, has a limit for registrations and replaces the
+  old one of the same EES. (#3029)
+- eesd: the EES tries to register at its ECS until it succeeds, and deregisters at shutdown. (#3040)
+- eesd: every EEC registration gets an EEC context ID (`eecCntxId`) and a context that a target EES
+  can pull. The context follows the registration, and stays available after it ends while an ACR of
+  the UE is in progress (#3042).
+- **eesd**: one subscriber that answers slowly or with a long `Retry-After` no longer holds back the
+  notifications of all others; a `Retry-After` above 60 s is not waited for (#3033).
+- **eesd**: ACR records and EEC contexts have a lifetime and a limit, with a share per consumer
+  (`--max-acr-records`, `--max-eec-contexts`, `--relocation-lifetime-secs`). EEC contexts are no
+  longer capped by `--max-eas` (#3038).
+- **eesd**: expired AC information subscriptions are removed, and an `expTime` that is no date-time
+  gets 400 (#3039).
+- eesd: PATCH of an EEC registration matches its AC profiles with the registered EASs as PUT does,
+  and gives a registration without `expTime` the default lifetime (#3043)
+- eesd: a delivery that panics no longer stops the notifications for its callback
+- helm: with an existing MongoDB the UDR, PCF and BSF pods no longer wait for the MongoDB of the
+  chart (#3159).
+- hssd: `operator_determined_barring` is sent on S6a as the bit it names. "All packet oriented
+  services barred" was sent as 0, which bars nothing (#2973).
+- lmfd, nefd: the callback URIs given to other NFs have the scheme of the listener, `https` under
+  the production profile (#3097)
+- lmfd: a periodic location request that failed sends no reports. An error leaves an earlier request
+  with the same `ldrReference` as it was, and `PERIODIC` without `periodicEventInfo` or
+  `hgmlcCallBackURI` is refused with 400 (#3088).
+- lmfd: periodic reports keep the AMF, the QoS and the shapes of the request. An `amfId` names the
+  only AMF that is used (#3087).
+- lmfd: a location context transfer is continued or refused: `PERIODIC` with `periodicEventInfo`
+  goes on, other types get 403 `LOCATION_TRANSFER_NOT_SUPPORTED`, and a context without the needed
+  members 400 (#3086).
+- lmfd, amfd: a UE that does not support LPP gets no LPP message (#3089), and a UE that must not
+  notice is measured by its gNB only, or the request is refused with 403 `PAGING_NOT_ALLOWED`
+  (#3090). The AMF passes `ueLcsCap` and `ueUnawareInd` on.
+- lmfd: LPP messages have sequence numbers, an asked acknowledgement is sent and a repeated message
+  counts once (#3091). A request for assistance data is answered and does not end the positioning
+  (#3099).
+- lmfd: an MO-LR whose LPP message has no measurement is positioned like any other request (#3092).
+- lmfd: a requested vertical accuracy counts, and a known height is sent in a shape that has one
+  (#3093).
+- lmfd: the log has no position and no subscriber identity (#3096).
+- MB-SMF: the release of the last gNB of an AMF, with `leaveInd`, takes the gNB out (#3412).
+- MB-SMF: the TMGI in N2 containers has the MBS Service ID before the PLMN. Before, the container of
+  a gNB was refused (#3433).
+- mbsmfd: the answer to a create that allocates a TMGI has the TMGI and its `expirationTime`
+  (#3120).
+- MB-SMF: a UPF that takes a multicast MBS session by unicast over N19mb gets the data. Before, the
+  `dlTunnelInfo` of its SMF was ignored (#3406).
+- mbsmfd: an MBS session create sets up the N4mb session with the MBS IEs of TS 29.244 and returns
+  the ingress tunnel the MB-UPF assigned (#3107, #3108).
+- mbsmfd: the MB-SMF sends the MB-UPF heartbeats. After a restart or a failure of the MB-UPF it sets
+  up the PFCP association again and restores the MBS sessions with their addresses (#3113). A failed
+  Session Deletion is sent again (#3122), and a release goes on when its consumer goes away (#3114).
+- **mbsmfd:** a broadcast session goes to one AMF of each AMF set that serves its service area, also
+  after a change of the area. It went to one AMF only, wherever that was. An NG-RAN node keeps its
+  data until the last AMF through which it has the session drops it (#3117).
+- mbsmfd: the MB-UPF sends an MBS session to the tunnel of each NG-RAN node, and lost nodes are
+  taken out (#3118, #3119). A changed session (activity, QoS, service area, security context) is
+  changed at the MB-UPF and told to the SMFs and AMFs; a PATCH that the MB-UPF refuses is refused
+  (#3109).
+- mbsmfd: an MBS session has the QoS and the service area that the consumer asks for; it was always
+  5QI 9 (#3110).
+- mbsmfd: an event goes only to the subscribers of its own MBS session, and immediate reports,
+  one-time events and expiry times work (#3111, #3112).
+- mbsmfd: a broadcast session is started again at an NG-RAN node that the AMF reports as restarted
+  (#3119).
+- MILENAGE: MAC-S and MAC-A are compared in a time that does not depend on where they differ
+  (#2654).
+- mmed, sgwcd, smfd: a UE that moves from 5GS to EPS in idle mode has a user plane. Its PDN
+  connections go to the Serving GW, and the PGW-C sends the downlink there. Update sgwcd before mmed
+  (#3703).
+- mmed: the bearer rates on S11 are in kbit/s (TS 29.274 §8.15). They were bit/s, for every bearer
+  (#3703).
+- mmed: a synch failure of the UE asks the HSS for a new vector with the AUTS (TS 24.301 §5.4.2.7
+  e); the second one in a row ends the authentication.
+- mmed: an authentication vector is used for one challenge, and an answer of the HSS for the request
+  that it belongs to.
+- mmed: a UE context without an authentication and without a security context ends with its S1
+  connection.
+- mmed: a NAS COUNT is accepted once (TS 24.301 §4.4.3.2).
+- mmed: a UE context ends together with its context for the Serving GW, at every place that ends one
+  (#3706).
+- mmed: when a UE comes from 5GS again and a PDN connection has another EPS bearer identity now, the
+  older connection is deleted at the Serving GW only (#3706).
+- mmed: a right AUTHENTICATION RESPONSE ends the count of synch failures (#3706).
+- mmed: after an attach with two subscribed APNs, the UE gets its downlink data (#3778).
+- mmed: a handover moves only the bearers in use, not an APN that the UE does not use (#3778).
+- mmed: the ESM INFORMATION REQUEST has the PTI of the UE's request (#3778).
+- mmed: a UE that moves from 5GS gets its subscription from the HSS, so it can set up a further PDN
+  connection (#3786).
+- mmed: a subscribed APN that the UE does not use is not taken for a PDN connection in a TRACKING
+  AREA UPDATE, a detach or a downlink data notification (#3790).
+- mmed: a PLMN with a 3-digit MNC has the digit order of TS 36.413 §9.2.3.8 on S1 and SBc (310/410
+  is `13 40 01`). Before, it had the order of NAS there, and an eNB of another vendor could not
+  connect. In a handover to 5GS the PLMN of the target gNB is written in the order of GTP-C (#3738).
+  **Upgrade note:** a network with a 3-digit MNC updates the core and the nextgsim base stations
+  together, and a CBC on SBc has to use the order of S1AP too.
+- nas, pcfd: a UE STATE INDICATION with the E802CSTAG bit of TS 24.501 V20.0.0, or with a bit that
+  is still spare, is read, and the PCF keeps the UE's list of policy sections (#3105)
+- nas: a PDU session type of a URSP rule that TS 24.501 Table 9.11.4.11.1 calls unused is read as
+  IPv4v6 (#3105)
+- **nas:** all URSP component types of TS 24.526 Table 5.2.1 can be encoded and decoded; an unknown
+  component costs its rule or route selection descriptor only, not the whole list (#3106, first
+  part).
+- nefd, nwdafd: a UE in an E-UTRA cell of the 5GC has `UE_MOBILITY` events at the NEF, and its cells
+  are in the mobility analytics of the NWDAF, apart from NR cells of the same number (#3667).
+- **nefd:** after a data loss at the UDR the NEF stores the UE ID mappings of its AFs there again
+  (TS 29.504 §5.2.2.9, TS 23.527 §6.7.2). A mapping that took the place of a lost one is not
+  replaced. (#3675)
+- NEF: error answers to an AF no longer show addresses of network functions, their status or names
+  of options; the reason is in the log (#3606).
+- **nefd**: a T8 monitoring subscription ends at its `monitorExpireTime` and after
+  `maximumNumberOfReports` reports, here and at the AMF or UDM, also across a restart; after the
+  last report the AF gets `cancelInd` (#3018). **An AF that sends neither member now gets 400** (TS
+  29.122 Table 5.3.2.1.2-1 NOTE 2).
+- NEF: location and reachability of a UE are reported whichever AMF serves it, and after it changes
+  the AMF; they are subscribed at the UDM. `--amf-uri` is only for a network with one AMF (#3023).
+  Update the UDM before the NEF.
+- nefd: a T8 monitoring or device triggering answer names only the features this NEF has, and drops
+  members that need another one. (#3020)
+- nefd: the scheme of `notificationDestination` decides whether an AF is called over TLS, with trust
+  anchors apart from the SBI's. The `production` profile refuses an `http` destination; an AF whose
+  certificate is from the operator's own CA now needs `nef.af_notify.ca_cert`. (#3024)
+- nefd: where OAuth2 is required, an AF can use the AF-facing APIs with a token for the scope
+  `nnef-eventexposure`; the scope asked for before is one that no NF profile offers (#2640).
+- **nextgcore-gtp:** the Extension Header Type List IE has a Length of one octet (TS 29.281 §8.5)
+  (#3617).
+- `nextgcore-sbi`: the HTTP/3 server (feature `http3`, used by no NF) checks access tokens like the
+  HTTP/2 one. (#3500)
+- **nrfd:** `allowedPlmns`, `allowedSnpns`, `allowedNssais` and `allowedNfDomains` are applied in
+  discovery, status notifications and tokens; a token request beyond the registered profile is
+  refused (#2709).
+- **nrfd:** a cut discovery result has `numNfInstComplete` and `searchId`, and the stored searches
+  give the rest (#2701).
+- nrfd: a discovery with `tai` finds only the NFs that serve that tracking area, by `taiList` and
+  `taiRangeList` of their info. Slice, DNN and TAI must hold for the same `smfInfo` (#3514)
+- nrfd: a status subscription for an area reads the `pattern` of a TAC range and the `nid`, and
+  `UPF_COND` accepts `taiList` (#3514)
+- nrfd: a status subscription with a TAC `pattern` in its own `taiRangeList` is refused (#3514)
+- nrfd: `targetPlmn` and `targetSnpn` limit the producers of a token, and `producerPlmnId` and
+  `consumerPlmnId` are the PLMNs of the request (#3431).
+- **nrfd: a patch of an attribute that is not there gets 409 instead of 400 (#2715).**
+- **nrfd: `--nf-instance-id` also counts after a restart with restored NFs (#2702).**
+- nrfd: a change of an NF profile is one step, so that parallel updates do not overwrite each other
+  and none brings a deregistered NF back (#2696).
+- nrfd: a status subscription to an NF that does not allow the subscriber is refused with 403, and
+  `conditionEvent` tells when an NF starts or stops matching (#2697, #2712).
+- nrfd: a subscription ends at its renewed expiry, also over a restart (#2695, #2716).
+- nrfd: discovery follows the services, slices, DNNs and subscriber data of a profile, and leaves
+  out the services that the requester may not use (#2707, #2708, #2710, #2714, #2717).
+- nsacfd: a UE that moves to another AMF stays counted when the old AMF takes it out (#2995).
+- nsacfd: configured quotas keep the counts of the state file at a restart, and each restart no
+  longer adds a second quota (#2996).
+- nsacfd: a multi-access PDU session is counted until its last leg is released (#2997).
+- nsacfd: moving a UE or PDU session to an access type that is full is refused (#3003).
+- nsacfd: a new slice limit changes the EAC mode and the event reports at once (#3007).
+- nsacfd: a threshold is reported when it is reached and when the count falls below it again, and at
+  once at the subscription (#2998).
+- nsacfd: periodic slice reports are sent on time, and expired subscriptions are removed, without a
+  UE or session event (#2999).
+- nsacfd: slice reports follow `accessTypeFilter` and name the access type (#3001).
+- nsacfd: a UE that waits for a request to the primary NSACF that is lost asks for itself in the
+  time that it has left, instead of being refused with it (#3008).
+- nsacfd: an NSACF that is asked for a share and is not the primary of the slice answers
+  `SLICE_NOT_FOUND`, and a slice that is only in the state file has no role (#3008).
+- nsacfd: only an AMF itself can set or remove its EAC callback; callbacks have a limit and go when
+  they fail for a long time (#3005).
+- nsacfd: the DECREASE of an SMF that another one replaced no longer takes out the PDU session of
+  the new one (#3441).
+- nsacfd: a distributed NSACF has a new limit from its primary in the state file before it answers
+  (#3008).
+- nsacfd: `ueRegInd` and the roaming members are read and sent in the operation for the S-NSSAI (TS
+  29.536 Table 6.1.6.2.5-1), no longer beside the SUPI (#3008).
+- nssfd: a slice selection for a UE that supports slice groups returns `nsagInfos` for its area and
+  its Configured NSSAI (#2990).
+- nssfd: an AMF is not notified of its own availability update when its subscription has no `amfId`
+  (#2992).
+- nssfd: `taiRangeList` counts in the selection, the subscriptions and the notifications (#2988).
+- nssfd: subscribers are notified of an area that an AMF no longer serves, and not when nothing
+  changed (#2987).
+- nssfd: subscription answers and notifications have each area once, with the S-NSSAIs restricted
+  per home PLMN (#2991).
+- nssfd: `nssf.snssai_restrictions` applies to registrations and PDU sessions of UEs of that home
+  PLMN (#2993).
+- nssfd: the allowed S-NSSAIs share a slice group (NSSRG) when the subscription has groups, and the
+  Configured NSSAI follows them (#2989).
+- nssfd: a home-routed selection asks an NSSF of the UE's home PLMN (#2982), for the home S-NSSAI
+  (#2983), and passes its answer on also without `nsiId` (#2984).
+- nssfd: a local breakout session gets the NRF of the serving PLMN, also with a home S-NSSAI
+  (#2985).
+- nssfd: answers of home NSSFs are used for 5 minutes, and a full table refuses no session (#2986).
+- nwdafd: with `immRep` the answer to an events or model provision subscription has the reports that
+  are available (#2884).
+- nwdafd: NF instances that were registered before the NWDAF are read from the NRF after each
+  NFStatusSubscribe, so an NF with a constant load has NF_LOAD analytics (#2894).
+- nwdafd: `nfStatus` in the NF load analytics has the share of the period for each status,
+  `statusUndiscoverable` included (#2889)
+- nwdafd: the status subscription at the NRF is deleted at shutdown (#2895)
+- nwdafd: a query for a period in the future is answered with the output of the prediction model for
+  that period, or with 204 when the NWDAF has not seen the NF for as long as it is asked to look
+  ahead. `confidence` is present for predictions only (#2886).
+- nwdafd: the average NF load is weighted with the time for which each load held, and an NF with a
+  constant load has statistics too. Without a period the last five minutes count (#2887).
+- nwdafd: `nfCpuUsage` is not sent any more, as nothing measures it. A subscription with a threshold
+  on the CPU, memory or storage usage is reported in `failEventReports` (#2888).
+- nwdafd: query parameters are decoded once, so a time window with a `+` offset is accepted (#3374).
+- nwdafd: events subscriptions follow `evtReq.notifMethod` and `evtReq.repPeriod`, then
+  `notificationMethod` and `repetitionPeriod` of each event; the default method is THRESHOLD (#2881,
+  #2882). Without `monDur` there is no time limit (#2880).
+- nwdafd: thresholds are checked after each load sample, not once per period (#2896), and a crossing
+  whose notification failed is sent again (#2890).
+- nwdafd: a consumer that does not answer no longer delays the others; its subscription waits longer
+  after each failure and is removed after 24 hours (#2891).
+- nwdafd: threshold levels are removed with their NF instance, threshold and subscription (#2879).
+- nwdafd: `nfSetIds` and `snssais` limit NF_LOAD subscriptions and queries; a subscription for the
+  NFs of a UE is reported in `failEventReports` (#2892).
+- nwdafd: `startTs`, `endTs` and `offsetPeriod` of a subscription are checked and used (#2885).
+- nwdafd: the representation of an events subscription has its filters, target UE and period, and
+  writes `sd` as six hexadecimal digits (#2883).
+- **pcfd: the uplink IP flow of an AF is written to the SMF as for the downlink (#3614).** The SMF
+  refused the PCC rule before.
+- **pcfd: a GET of an SM policy answers the decision in force (#2849).** It has the rules of AFs and
+  UE, QoS monitoring, charging flags and negotiated features now, and the mandatory
+  `pduSessionType`. `smPolicyId`, which is no member of the decision, is gone.
+- **pcfd: no SUPI in the log at info level and above (#3549).** The lines have a short name of the
+  UE that is the same for one run of pcfd. The debug log says which SUPI it stands for.
+- **pcfd: a provisioned flow without a description no longer ends the SM policy request (#2851).**
+  The flow is left out with a warning, and so is its rule when it has no other flow.
+- **pcfd: an SM policy create with a PDU session ID or an S-NSSAI out of range is refused with 400
+  (#2853).** Before, the value was cut to 8 bits.
+- **pcfd: a session keeps its UE address when the session that had it before reports the release
+  late, or ends (#2852).** An AF request for this address found no session. A released IPv6 prefix
+  is recognised in any notation.
+- **pcfd: changes of the policy data are learned from every UDR group (#3529).** The PCF has one
+  policy data subscription in each UDR group that the NRF lists, or for each division by subscriber
+  ranges where the UDRs name no group. Before, it had one at a single UDR.
+- pcfd: the gate an AF sets (`fStatus`) reaches the SMF, also for a single media subcomponent, and
+  RTCP passes a closed gate (#2843).
+- pcfd: an AF subscribed to `QOS_NOTIF` is told when the guaranteed rate of its flows is not kept,
+  or is again (#2875).
+- pcfd: an AF subscribed to `ACCESS_TYPE_CHANGE` or `PLMN_CHG` gets the current value in the answer
+  and an event at each change (#2876).
+- pcfd: the AM policy is decided on the subscriber's AM policy data in the UDR
+  (`policy-data/ues/{ueId}/am-data`) and on the subscribed values the AMF sends. The PCF read the
+  UDM's subscription data instead. Presence reporting areas are asked for, and a change of the
+  document reaches the AMF (#2864).
+- pcfd: a PCF binding that could not be registered or updated at the BSF is tried again every 30 s
+  while the session lives (#2870).
+- pcfd: when the BSF has lost its bindings, for example after a restart, the PCF registers those of
+  its sessions again (#3158).
+- pcfd: an IPv6 session is registered at the BSF with its prefix, a dual-stack session with both
+  addresses, and an Ethernet session with its MAC address (#2869).
+- pcfd: a subscription to policy control events gets reports only for the slices and DNNs it asked
+  for; one for a UE group or a service, which pcfd cannot apply, is refused (#2865).
+- pcfd: `monDur`, `notifMethod`, `repPeriod`, `immRep` and `sampRatio` of such a subscription are
+  applied, and it ends with its last report. An option that is not supported is refused (#2866).
+- pcfd: an access type report to an event consumer has the slice in the format of TS 29.571, the
+  SUPI and the UE address (#2867).
+- pcfd: a consumer of policy control events that does not answer no longer delays the answer to the
+  SMF and AMF (#2868).
+- pcfd: `resUri` and `evSubsUri` in notifications to an AF are complete URIs (#2872).
+- pcfd: the manual and the configuration files say when `pcf.policy.udr_required` refuses a policy
+  and when not: with an NRF that answers and lists no UDR the local default policy applies with
+  either value. The PCF warns of it once until a UDR is found, no more for each session (#3607).
+- pcfd: a change of the policy data reaches the AMF also after the UE registered again (#2841).
+- pcfd: provisioned PCC rules keep their ARP, MBR and GBR (#2850).
+- pcfd: the TSCTSF and the PCF may use npcf-policyauthorization, so the NRF gives them a token
+  (#2871).
+- pcfd: with a state file, the UE policy associations survive a restart of the PCF, and a delivery
+  that was not over is started again (#2863).
+- pcfd: the UE policy sections a UE has confirmed are stored in the UDR, and `uePolicySections` that
+  an operator provisioned there are delivered (#2862).
+- pcfd: a UE that registers again gets URSP rules that changed meanwhile, and sections that the
+  policy no longer has are deleted (#2840).
+- pcfd: UE policy sections name the home PLMN, so that a roaming UE accepts them (#2855).
+- pcfd: a MANAGE UE POLICY COMMAND without an answer is retransmitted four times (#2856).
+- pcfd: an update of a UE policy association sends the rules to the UE only when it asks for them
+  (#2857).
+- pcfd: the triggers in AM and UE policy answers are those of the PCF, not those a consumer reported
+  (#2858).
+- pcfd: an AMF is not notified of its own update and delete of a UE policy association (#2859).
+- pcfd: a UE policy command that waits for the UE or the UDR is tried again and ends (#2860), also
+  after a failed page (#2861).
+- pcfd: the QoS a UE asks for is authorized and becomes a PCC rule with its packet filters, one for
+  each request, that the UE can change and delete (#2848). The operator lists the allowed 5QIs in
+  `pcf.policy.ue_requested_5qis`; the default is none, so such requests are refused until then.
+- pcfd starts with `pcf.policy.home_plmns` set; it was refused as an unknown key.
+- pcfd: a policy create is refused when UDRs exist and none serves the subscriber, instead of using
+  the local default (#3511)
+- **pcfd, udmd: a UDR that lists its data (`supportedDataSets`) is chosen only for these (#3599).**
+  The PCF needs `POLICY` or `P_UE`, the UDM `SUBSCRIPTION`. A UDR that lists none has everything, as
+  before. nrfd reads the discovery parameter `data-set`, and scpd compares the UDRs that an NRF
+  found with it.
+- pind: when a gateway goes, every PIN that has it as default takes another one or none, and the
+  elements follow (#3134).
+- pind: the owner index keeps no entry for an owner without PINs (#3139), and the log names no
+  subscriber (#3140).
+- scpd: an error for a request with `no-retries` names the selected producer in
+  `3gpp-Sbi-Producer-Id` also when the SCP sent nothing to it, because its circuit is open or it is
+  overloaded. (#3647)
+- scpd: the 504 and 502 for a request that a producer got and did not answer have no cause; they
+  said `TARGET_NF_NOT_REACHABLE` (#2931).
+- scpd, all NFs: a 503 whose cause is not congestion, without `Retry-After`, does not count as
+  overload. A UDM whose UDR failed was blocked for all subscribers (#2931)
+- **scpd:** a request with a routing binding is sent to the producers that the NRF knows for it, so
+  every SCP instance can serve it (#3063), and only to producers whose profile names the NF, NF set
+  or service set of the binding (#3064).
+- **scpd:** a target that cannot be reached is replaced by another producer of the binding or of the
+  discovery headers (#3062), and the consumer is told which producer served (#3065).
+- **scpd:** the binding of one consumer's resource is no longer sent with the request of another
+  (#3080).
+- scpd: with delegated discovery an empty result is 400 `NF_DISCOVERY_FAILURE` (was 404), a failing
+  NRF 502 `NF_DISCOVERY_ERROR`, and a refusal of the NRF reaches the consumer with its status and
+  cause (TS 29.500 §6.10.8.2) (#3067)
+- scpd: the client credentials assertion of a consumer goes on to the producer when its audience has
+  the NF type of the producer (#3073).
+- scpd: `3gpp-Sbi-Retry-Info: no-retries` is followed, and an error after several attempts says so
+  in `3gpp-Sbi-Response-Info` with the producers tried (#3078).
+- scpd: the NRF of `3gpp-Sbi-Nrf-Uri` is asked when it is one of `scp.sbi.client.nrf`; any other is
+  refused with 400 (#3079). The entries after the first had no effect before.
+- scpd: `3gpp-Sbi-Max-Forward-Hops` counts only when the next hop is an SCP (#3071).
+- SCP: a request for a target in another PLMN goes to the SEPP (`scp.sepp_uri`, `scp.plmn_ids`), and
+  is answered with 504 when none is set (#3068).
+- SCP: `--next-hop-scp` takes the address of the next SCP and connects to it. `scp.next_hop_scps`
+  gives further SCPs their targets, and can leave the discovery to one (#3069).
+- SCP: a notification to `/scp-default-sub-notify-uri` reaches the default subscription for its type
+  and class (#3070).
+- **scpd:** a cached discovery result serves only a request with the same discovery factors, the
+  requester included (#3061).
+- **scpd:** a request to a known producer or by a binding gets an access token as the first request
+  does (#3081), and a token of the consumer that serves is passed on (#3072).
+- **scpd:** a producer is reached at the address of its service (#3074), and producers of one
+  priority share the requests by capacity and load (#3075).
+- **scpd:** only failed connections, timeouts, 503, and 429 with `Retry-After` open the circuit of a
+  producer, and a half-open one sends one probe at a time (#3076).
+- **scpd:** the consumer gets an absolute `Location` and the address of the producer that the SCP
+  chose (#3066).
+- **scpd:** bodies are forwarded as the bytes received (#3077).
+- sctp, kernel backend: a gNB (or an eNB or CBC) that keeps its association up but does not read no
+  longer stops the service for all others. Its association is aborted when more than 4 MiB wait for
+  it or when it takes nothing for 30 s; new metric `amf_sctp_associations_not_reading_total`
+  (#2675).
+- sctp, kernel backend: a received message is handled at once, no longer after up to 100 ms (#2676).
+- senfd: a sensing area in a notch of a concave `allowed_areas` polygon is refused (#3103)
+- senfd: every Sensing Entity that covers a requested area stays active while an object is tracked,
+  so a second object in the area is found. (#3100)
+- senfd: `altitudeRange` is compared above sea level, with the new setting
+  `senf.tracking.origin.geoid_height`. Without it a request with `altitudeRange` is refused. (#3101)
+- senfd: a SEN2 session answers only the verified caller that set it up. (#3102)
+- seppd: the `production` SBI profile does not start N32 without the revocation lists of `--n32-crl`
+  (TS 33.310 §5.2.2.2) (#3340).
+- seppd: a header that a PRINS message has twice is one header with both values, as in TLS mode
+  (#3431).
+- **seppd:** the N32-c handshake is repeated until it succeeds and when the peer has lost the
+  context; configured peers are kept when the first handshake fails; crossing handshakes end in one
+  context; a PRINS context is replaced before its SEQ values are used up (#2942, #2943, #2944,
+  #2952).
+- **seppd:** in PRINS mode every value of a request and the UE identities in its path are encrypted,
+  and the exchange offers a protection policy (#3270).
+- **seppd:** the PRINS request line names the target NF, `modificationsBlock` is conditional, error
+  reports and parameter exchanges follow TS 29.573 (#2946, #2948, #2950, #2963).
+- **seppd:** keys of roaming intermediaries belong to one N32-f context, and their changes are
+  verified and applied, with `--peer-intermediary` (#2945, #2947).
+- seppd: a request whose JSON has a member `encBlockIndex` is refused with `400
+  OPTIONAL_IE_INCORRECT` and not sent to the peer SEPP (TS 33.501 §5.9.3.2, TS 29.500 §6.10.8.2).
+  (#2956)
+- seppd: the answer to `n32f-terminate` has the context ID of the peer that asked, and a seppd that
+  stops ends its PRINS contexts at the peers (TS 29.573 §5.2.4). (#2957)
+- seppd: the PRINS keys come from the TLS connection that carried the parameter exchange, so the
+  address of a peer can differ from its FQDN (#3192).
+- smfd: 5GSM cause #38 in an establishment reject has a back-off timer of 10 s, so that the UE asks
+  again after a fault that passes (TS 24.501 §6.2.12) (#3518)
+- smfd: a PDU session that came from EPS is announced with `PDU_SES_EST` when the handover is
+  complete; one whose handover did not complete gives no `PDU_SES_REL` (#3233).
+- SMF: callback URIs and the `Location` of an SM context have the scheme that the SMF serves,
+  `https` under the production SBI profile (#3097).
+- smfd: a change of the default QoS flow or its mapped EPS bearer context is in each PDU session
+  modification command until the UE has confirmed it. Before, a later change that replaced the
+  command before the UE answered did not have it (#3658).
+- smfd: the DNS context of a session is deleted at the EASDF that has it, and a delete that fails is
+  tried again (#3050).
+- smfd: a session gets an EASDF for its slice and DNN, and the next one is asked when one fails or
+  does not answer in 2 s (#3060).
+- smfd: a UE that supports it is told how to ask the EASDF over TLS (`dnsSecurityInfo`) (#3423).
+- smfd: a UE without an authenticated SUPI gets its emergency PDU session; it is identified by its
+  PEI (#2730, SMF half).
+- smfd, amfd: a session that moves to EPS over N26 is described to the MME by the PDN Connection IE
+  of TS 29.274, with the address of the PGW-C, the APN-AMBR and each EPS bearer (#2736). Update both
+  together, amfd first, as an older amfd misreads the new answer; `smf.gtpc.server` must be set for
+  such moves.
+- smfd: SM Context Retrieve follows `targetMmeCap` and `notToTransferEbiList`, and writes `sd` as
+  six hex digits (#2736).
+- smfd: every IE of a PDU session establishment or modification request is read by its own format,
+  so an always-on request, or a port management, MBS or service-level-AA container no longer changes
+  the PDU session type or the SSC mode (#2671).
+- smfd: the SSC modes 4 to 6 of a request are read as 1 to 3, and a reserved SSC mode or PDU session
+  type as none (#3519).
+- smfd: the PDU session resource setup request transfer named IPv4 as the type of IPv6 and IPv4v6
+  sessions (#3509).
+- smfd: a session that came from 5GS and ends in EPS releases its SM context, with the policy
+  association and the registration at the UDM, whatever its type, and is deleted at the UPF (#3700).
+- smfd: the downlink of a session that moves from 5GS to EPS goes to the SGW-U. It stayed at the gNB
+  (#3700).
+- smfd: a release that the network starts does not end a new session with the same PDU session ID at
+  the AMF (#3542).
+- smfd: what is left of a prepared move from EPS ends when the UE comes to 5GS in idle mode (#3542).
+- smfd: PCC rules with IPv6 addresses are applied to sessions with IPv6, at the UPF and at the UE,
+  and a UE can ask for such a flow (#3783).
+- smfd: each refusal of a Create Session Request has the sequence number of the request; some had 0
+  (#3542).
+- smfd: a UE that takes over a PDU session is told all its QoS rules and flows, not only the default
+  one (#3482).
+- smfd: the PDU session modification command has the mapped EPS bearer context when it changes, or
+  its deletion. The accept and the command name the EPS bearer of the default QoS flow, and the
+  accept has the mapped context in its place; before, a UE ignored or deleted it. A default QoS flow
+  whose 5QI has no QCI gets no mapped context instead of an empty one (#3483).
+- smfd: a set-up of the user plane ends a running modification for the NG-RAN; the UE is sent the
+  command again only if it does not answer the first one (#3245).
+- smfd: a PDU session that moved from EPS over N26 is registered at the UDM and subscribes to its
+  session management data, so that a change of the subscription reaches it (TS 23.502 §4.11.1.2.2.3
+  step 10, §4.3.2.2.1 step 4). (#3584)
+- smfd: a PDU session that moved from 5GS to EPS moves back to 5GS and keeps its address, its PDU
+  session ID and its bearers. It was refused with 404 (#3698).
+- smfd: such a session is released everywhere when its SGW-C restarts or a new PDN connection takes
+  its bearer identity (#3701).
+- smfd: a repeated or refused preparation of a move from EPS to 5GS leaves no second uplink tunnel
+  and no second SM context (#3698).
+- smfd: requests about an SM policy association go to the PCF that created it, at the URI it gave,
+  or to another PCF of its set; no longer to the first one the NRF lists (#2724).
+- smfd: connections to PCF, NSACF and NRF are kept across requests; each request opened its own
+  (#3266).
+- smfd: the SM policy create names the real serving network instead of 001/01 (#2721), and has the
+  access type, RAT type, location, GPSI, PEI and serving AMF that the AMF gave (#2722).
+- smfd: a change of the access type, RAT type, PLMN, serving AMF, tracking area or cell is reported
+  to a PCF that provisioned the trigger, and `RE_TIMEOUT` with a revalidation time makes smfd ask
+  for the policy before that time, also after a restart (#2727).
+- smfd: a UE in a non-allowed area (403 `UE_IN_NON_ALLOWED_AREA`) is not paged and gets no session
+  modification until the AMF reports it reachable, but for emergency sessions. Data that waited then
+  leads to a page (#3543).
+- smfd: the AMF gets no SmContextStatusNotification for a release that it asked for (#3552).
+- smfd: a session refused because the PCF is overloaded has a back-off timer from `Retry-After`, 10
+  s to 10 min with a random part, in place of 10 minutes (#3535).
+- smfd: a session that has moved to EPS and is released by the network (PCF, AMF, UDM, CHF, a lost
+  UPF, a failed path) ends at its SGW-C with a Delete Bearer Request. Before, the UE and the MME
+  kept the PDN connection. A release that comes during a move waits for its end, 10 s at most
+  (#3760).
+- smfd: a create with `hSmfUri` or `smfUri` is refused 403 `NOT_SUPPORTED_WITH_ISMF`, and no longer
+  set up as a local session (#2738, first part).
+- smfd: UE records are removed with the last session; before, no subscriber after the first 1024 got
+  a session until a restart (#3258).
+- smfd: the state file is written off the request path, with every changed downlink peer, and
+  restored sessions answer SM Context Retrieve and handovers (#3232, #3237, #3261).
+- smfd: T3591 guards UE-requested modifications, colliding 5GSM procedures follow TS 24.501, a
+  failed activation leaves the session pageable, and a modification the NG-RAN refuses is undone
+  (#2660, #2661, #2662, #2663).
+- smfd, pfcp: F-TEID requests carry the CH flag, and a short UP Function Features IE is accepted
+  (#3259, #3260).
+- smfd: a PCC rule with `routeToLocs` is reported to the PCF with `DNAI_STEERING_ERROR`. The rule
+  keeps its QoS and its gate, and its traffic stays on the path of the session, since the SMF does
+  not steer to a DNAI (#2739).
+- smfd: the subscription at the UDM is renewed before it expires, and made again when the UDM lost
+  it. Its document has an expiry where one is mandatory, and filters by slice and DNN instead of a
+  query in the URI (#2733).
+- smfd: the PCF is chosen by the slice, DNN and SUPI of the session and by the PCF of the AMF
+  (#2725).
+- smfd: a failing NRF no longer gives a session the local policy (#2726).
+- smfd: an overloaded or failing PCF is asked again, or another one is, and is not reported as a
+  refusal of the subscriber. Redirects are followed to PCFs that the NRF lists (#2728).
+- smfd: a changed subscribed ARP reaches the session (#2723).
+- smfd: PDU sessions of type Unstructured, and of type Ethernet where the DNN does not allow it, are
+  refused with 5GSM cause #28, unknown PDU session type, and no longer with #50 or #51. So is a
+  session whose DNN and subscription have neither IPv4 nor IPv6 in common. The unused session type
+  values 0 and 6 are read as IPv4v6 (#2672).
+- smfd: PCC rules on the default QoS flow are enforced in the uplink too (part of #2665), and a
+  closed uplink gate drops the packets (#2877).
+- smfd: Usage Reports of the UPF were looked for in the wrong information elements and never seen
+  (#3157).
+- smfd: the bit rates of a GBR default QoS flow go to the UPF, the NG-RAN and the UE (#2741).
+- smfd: event subscriptions follow their reporting options, and a consumer that does not answer
+  delays neither a session nor another consumer (#2719, #2720).
+- smfd: a PFCP Session Establishment without an answer is settled at the UPF and the I-UPF before
+  its address is given out again (#3169, #3229).
+- smfd: a PCC rule that closes the downlink gate closes it at the UPF (#3155).
+- tsctsf: a refused update no longer changes the resource, and numbers that do not fit are refused
+  (#3123).
+- tsctsf: an update of a QoS session or a time synchronisation configuration reaches the PCF
+  (#3124).
+- tsctsf: the PCF gets the flow descriptions and the application identifier of a QoS session
+  (#3125).
+- tsctsf: a session without a notification target no longer sends an empty `notifUri` (#3126).
+- tsctsf: one consumer cannot use up all subscriptions (#3127).
+- tsctsf: notification targets are logged without their path (#3128).
+- ucmfd: a provisioned capability is read as the container list of TS 38.331 or TS 36.331 and stored
+  in the form of the RAN, so a Resolve and an Assign use it. (#3129)
+- ucmfd: a PATCH or PUT of a provisioning changes only the RACS IDs with a new configuration. An ID
+  that fails keeps its entry, and the last ID can be removed. (#3130)
+- UDM: a UE that the AMF says is not reachable is not reported as reachable (#2791).
+- UDM, AMF: when the serving AMF changes, the old one is told whether the UE made an initial or a
+  mobility registration (`initialRegistrationInd`, `deregReason`) (#2771).
+- UDM: an AMF registration is changed or purged only with the GUAMI of the registered AMF, so a late
+  purge of an old AMF does not delete the new registration (#2774).
+- UDM: the log at info level and above has no SUPI, SUCI or GPSI any more. A UE has a name such as
+  `ue-3f9a10c2`; at debug level one line for each request says whose it is (#2656).
+- UDM: takes `LOCATION_REPORTING`, and subscribes it and the reachability for data at the serving
+  AMF (#3023).
+- udmd, nwdafd, ucmfd: the callback URIs, the model URL and the resource URIs they give out have the
+  scheme of their SBI listener. Under the `production` profile without `--tls` they said `http`
+  (#3685).
+- udmd: `singleNssai` and `dnn` of a subscription filter the changes of the session management data
+  that it is told of (#2733).
+- **udmd: the HSS ends an AMF registration as TS 29.503 has it (#2779).** The registration is kept
+  with its `purgeFlag`, and the AMF is told the reason of the HSS. The registration for non-3GPP
+  access has no such operation.
+- **udmd, udrd: SMF registrations (#2780).** `plmnId` is mandatory and `dnn` optional,
+  `pduSessionId` must be that of the path, and the answer has the whole registration.
+- **udmd, amfd, smfd: requests need less stack (#3451).** The futures of the handlers and of the SBI
+  client are boxed.
+- udmd: an authentication information request is checked for the CAG cell, Disaster Roaming
+  (`udm.disaster_roaming`, default false), NSWO, AUN3 and N5GC devices (#3202).
+- udmd: authentication requests for one subscriber at the same time never get the same SQN (#2782).
+- udmd: an NEF, SMSF, LMF and the other consumers of TS 23.502 can find the UDM and get a token for
+  the services they use (#2772).
+- udmd: a registration, update or deregistration no longer waits for the consumers that are notified
+  of it, and a consumer that does not answer delays no other. The notification to the old AMF is
+  retried for about two minutes (#2776).
+- udmd: an authentication event is of one UE and one serving network. DeleteAuth removes that one,
+  leaves the others and a later result, and works at a UDM that no longer holds the UE (#2787).
+- udmd: when the UDR does not answer, `ue-context-in-amf-data` and the combined SDM read are 503,
+  not 404 or a part of the data (#3163).
+- udmd: an EE subscription for an event the UDM does not report is answered 501, or names it in
+  `failedMonitoringConfigs` (#2792).
+- udmd: an EE subscription for a GPSI gets the reports of its UE; one for an unknown GPSI is 404,
+  one for a group 501 (#2789).
+- udmd: the number of EE subscriptions is limited, in all and per consumer (#2788).
+- udmd: a change of the steering or the UE parameters during a read of the am-data is not undone by
+  the answer of that read (#3573)
+- **udmd: a notification to a callback URI that cannot be used is given up at once (#3638).** It was
+  tried for two minutes.
+- udmd, smfd: when another SMF registers a PDU session, the UDM tells the SMF that had it, and that
+  SMF releases it (TS 29.503 §5.3.2.3.2) (#2777).
+- UDM/UDR: a change of the session management data (for example the session AMBR), of the slice
+  selection data and of the subscribed NSSAI in the subscriber database is now notified to the NFs
+  that subscribed to it, as it was for the access and mobility data. A subscription to one DNN and
+  slice is told of changes to that part only (#2783).
+- UDM: an SDM subscription is accepted for the resources whose changes are notified and answered
+  with these; 501 when there is none (#2783).
+- UDM: `single-nssai` and `dnn` are applied to the sm-data answer, 404 when the subscriber has no
+  such data (#2786).
+- udmd: an SDM subscription is answered 201 only when the UDM is subscribed at the UDR, so a change
+  right after the 201 is notified. When the UDR does not subscribe, the consumer gets 503 (#3398).
+- udmd: a SUCI that gives no SUPI is refused with its own cause, and an AMF registration is answered
+  503 when the UDR cannot say who served the UE (#3201, #3163).
+- UDR: a percent-encoded identifier in a path names the same resource as the plain one; an encoding
+  that is broken is answered 400 (#3287).
+- UDR: the removal of SMF registrations is notified (#2977). A subscriber without a UE policy set
+  gets an empty one, and an unknown one 404 (#2976).
+- udrd: `umData` in `sm-data` and the usage monitoring resources below it are the same data; a
+  UsageMonData without its `limitId` is refused (#2873).
+- udrd: `dataFilters` of an application data subscription are applied; a filter that cannot be
+  applied is refused (#2967).
+- udrd: an application data notification has the changed data in the member of its type; before,
+  every change was reported as PFD data (#2968).
+- udrd: `expiry` is checked and applied for policy, exposure, application and traffic influence
+  subscriptions too (#2969).
+- udrd: queries of application data apply all their filters (#2970).
+- udrd: a data change notification that fails is sent again, in order and with the latest state of
+  the document (#2975).
+- udrd: the operator determined barring of a subscriber is served as `odbPacketServices`, and "NR in
+  5GS not allowed" as `ratRestrictions` (#2973).
+- udrd: a PATCH reads, changes and writes a stored document as one step, so parallel PATCH requests
+  no longer undo each other and a deleted document is not brought back (#2971).
+- udrd: JSON Patch works on nested members with all operations, on every resource, and is applied
+  completely or not at all. An instruction that cannot be applied is answered with an error, or with
+  a `PatchResult` when `PatchReport` was negotiated. A `replace` of an absent member of an AMF
+  registration is refused; use `add` (#2972).
+- udrd: the framed routes of a session are served in the sm-data, and its local breakout permission
+  in the SMF selection data (TS 29.503 `ipv4FrameRouteList`, `ipv6FrameRouteList`,
+  `lboRoamingAllowed`) (#2974)
+- UPF: a packet that a quota stops is no longer counted by the other URRs of its PDR (#2737).
+- upfd: the allowed MAC addresses of an Ethernet session did not count during a handover with data
+  forwarding (#3509).
+- upfd: IPv6 packets of a UE without an IPv6 prefix are dropped as `spoofed`, and link-local ones no
+  longer go to the data network but are counted as `ul_link_local` (#2668).
+- **upfd:** Remove BAR (TS 29.244 Table 7.5.4.12-1) removes the BAR; it was accepted before and had
+  no effect (#3241).
+- **upfd:** messages with a fault are refused and their sender is told (TS 29.244 §7.6, TS 29.281
+  §5.2.1).
+  - A PFCP request in which the length of the message or of an IE does not fit is refused with
+    "Invalid length"; the part that could be read was applied (#2753).
+  - A PFCP message of another version gets a Version Not Supported Response, at a limited rate
+    (#2754).
+  - A Create PDR without Precedence, PDI or Source Interface, a Create FAR without Apply Action and
+    a BAR without BAR ID are refused with that IE named. A PDR without a PDI matched every uplink
+    packet (#2755).
+  - A GTP-U packet with an unknown extension header that must be understood is dropped as
+    `extension_header` and answered with a Supported Extension Headers Notification; one whose
+    Length or extension headers do not fit is dropped as `malformed_gtpu`. A PDCP PDU Number does
+    not stop a G-PDU that goes on in another tunnel (#2764).
+  - The UP F-SEID has the UPF's address when PFCP runs over IPv6 (#2765).
+- **upfd:** the N6 NAT is for the subnet that `--tun-ip` and `--tun-prefix` give, also for a prefix
+  longer than /16. It named another subnet, so UE packets left without NAT. A prefix above 32 is
+  refused (#2767).
+- **upfd:** an I-UPF and an indirect forwarding tunnel send on the GTP-U extension headers that are
+  for the end of the tunnel, such as the PDCP SN of a handover. They kept the PDU Session Container
+  alone (#3624).
+- upfd: a zero Time Quota stops the traffic, refused usage reports are not lost, sessions without a
+  UE address work, and uplink PDRs match by precedence also when added later (#2758, #2763, #2759,
+  #3267).
+- upfd: buffered downlink packets go by their own rules and are charged, each QoS flow of a FAR is
+  reported, and a lost report is raised again (#2748, #2750, #2749).
+- upfd: path failure, recovery and Error Indication reports outlast a full report queue (#3242).
+- upfd: an F-TEID has the address of the GTP-U socket, an update of a FAR or BAR changes only what
+  it carries, an Error Indication is matched by TEID and peer address, and an End Marker is sent on
+  (#2742, #2743, #2744, #2745, #2746, #2747, #2762).
+- upfd: the End Marker of a path switch goes to the tunnel that each FAR leaves (#2757).
+- webui: creating a subscriber that exists is answered 409, and an update that changes nothing is no
+  longer answered 404 (#2930).
+- webui: saving a subscriber or a profile keeps `ipv4_framed_routes` and `ipv6_framed_routes`
+  (#2974)
+- **webui:** one database client for the process instead of one for each request, and `503` instead
+  of `500` when the database cannot be reached or does not answer in time (#3165).
+
+### Security
+- amfd: a registration update and a Service Request that answers a page give the UE a new 5G-GUTI,
+  without `AMF_GUTI_REALLOCATION` (TS 33.501 §6.12.3). The switch is for a Service Request that
+  answers no page (#2801)
+- amfd: the serving SNPN is the NID that the gNB sends in the User Location Information, no longer
+  one that the UE sends. `AMF_SNPN_ALLOWED_NIDS` is checked for every registration except those for
+  emergency services: 5GMM cause #75 for a NID that is not in the list, #15 for a cell without a
+  NID. The serving network name has this NID and the PLMN of the TAI (TS 23.501 §5.30.2.4.2, TS
+  33.501 Annex I.3.2) (#2937)
+- mbsmfd: `GET /mbs-sessions` and `GET /mbs-sessions/{id}` show a consumer only the sessions it
+  created, without the TEID and the PFCP SEIDs (#3121).
+- scpd: the requester of every delegated discovery is the NF that the client certificate or the
+  verified client credentials assertion shows, with its NF type and a PLMN of the SCP (TS 33.501
+  §13.3.1.2, §13.3.1.3). For a consumer of another PLMN behind a SEPP the PLMN is the one in
+  `3gpp-Sbi-Originating-Network-Id` (§13.4.1.5.3.3) (#2931)
+
+### Removed
+- mbsmfd: the debug route `/activate`.
+- The PLMN coders and User Location Information types of the GTP library that nothing used (#3738).
 
 ### Demos (feature-gated, off by default)
 - **D446C, agents authorised by the core: the Kubernetes overlay** (NextgCoreLab/nextgsim#485).
