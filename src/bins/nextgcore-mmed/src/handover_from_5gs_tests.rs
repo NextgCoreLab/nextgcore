@@ -381,9 +381,12 @@ fn a_handover_from_5gs_is_prepared_before_the_ue_comes_3706() {
         };
         crate::nas_dispatch::nas_eps_handle_uplink(ctx, uplink);
     };
-    say(&tau);
-    let tapped = crate::s1ap_path::take_tapped_for_test(rig.enb_id);
-    assert!(tapped.is_empty(), "a wrong MAC has no answer");
+    // Only the one with the right MAC has an answer.
+    for pdu in [&tau[..], &tau[6..]] {
+        say(pdu);
+        let tapped = crate::s1ap_path::take_tapped_for_test(rig.enb_id);
+        assert!(tapped.is_empty());
+    }
     let knas_int = nextgcore_crypt::kdf::nextgcore_kdf_nas_eps(0x02, 2, &mm.kasme);
     let mac = crate::nas_security::nas_mac_calculate(2, &knas_int, 0x0107, 0, 0, &tau[5..]);
     tau[1..5].copy_from_slice(&mac);
