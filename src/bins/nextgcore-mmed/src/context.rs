@@ -1224,8 +1224,10 @@ pub struct MmeUe {
     pub knas_enc: [u8; NEXTGCORE_SHA256_DIGEST_SIZE / 2],
     /// Downlink NAS count
     pub dl_count: u32,
-    /// Uplink NAS count
+    /// The largest uplink NAS COUNT of a verified message (TS 24.301 §4.4.3.1), 0 before the first.
     pub ul_count: u32,
+    /// `ul_count` is the one of a message, with the security context in use.
+    pub ul_count_established: bool,
     /// KeNB
     pub kenb: [u8; NEXTGCORE_SHA256_DIGEST_SIZE],
     /// Hash MME
@@ -1423,6 +1425,7 @@ impl std::fmt::Debug for MmeUe {
         d.field("knas_enc", &"<redacted>");
         d.field("dl_count", &self.dl_count);
         d.field("ul_count", &self.ul_count);
+        d.field("ul_count_established", &self.ul_count_established);
         d.field("kenb", &"<redacted>");
         d.field("hash_mme", &self.hash_mme);
         d.field("nonceue", &self.nonceue);

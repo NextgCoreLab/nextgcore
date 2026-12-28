@@ -496,9 +496,7 @@ fn decode_protected(
     let mme_ue = pool.get_mut(&mme_ue_id)?;
 
     // TS 24.301 §4.4.4.2: a protected message can only be processed against an
-    // existing NAS security context. `nas_eps_security_decode` answers `Ok` for
-    // a context-less UE with the security header still attached, so without
-    // this guard the header bytes would be misread as the message body.
+    // existing NAS security context.
     if !mme_ue.security_context_available {
         // TS 24.301 §4.4.4.3: ATTACH REQUEST and the other listed messages are
         // processed even without a secure exchange, because a UE can send them
@@ -541,7 +539,6 @@ fn decode_protected(
         return None;
     }
 
-    let count_before = mme_ue.ul_count;
     let decoded = nas_security::nas_eps_security_decode(mme_ue, flags, &mut message);
 
     // TS 24.301 §4.4.4.3: a message that fails the integrity check is discarded.
@@ -574,7 +571,7 @@ fn decode_protected(
 
     // EIA0 "verifies" every message: it is no integrity protection.
     let verified = !mac_failed && mme_ue.selected_int_algorithm != 0;
-    if verified && mme_ue.ul_count > count_before {
+    if verified {
         ctx.enb_ue_is_authenticated(enb_ue_id);
     }
     Some((message, verified))
@@ -1472,7 +1469,6 @@ fn emm_service_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, pdu: &[
     // MME has no security context for cannot be admitted.
     let mut message = pdu.to_vec();
     let flags = SecurityHeaderTypeFlags::from_header_type(SERVICE_REQUEST_HEADER_TYPE);
-    let count_before = mme_ue.ul_count;
     if let Err(e) = nas_security::nas_eps_security_decode(mme_ue, flags, &mut message) {
         // TS 24.301 §5.6.1.5: with no context to verify against, the MME
         // rejects with EMM cause #9 so the UE re-attaches.
@@ -1500,9 +1496,7 @@ fn emm_service_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue_id: u64, pdu: &[
         return;
     }
 
-    if mme_ue.ul_count > count_before {
-        ctx.enb_ue_is_authenticated(enb_ue.id);
-    }
+    ctx.enb_ue_is_authenticated(enb_ue.id);
 
     if let Err(e) = emm_handler::handle_service_request(enb_ue, mme_ue, &message[1..]) {
         log::warn!("[{}] SERVICE REQUEST rejected: {e}", mme_ue.imsi_bcd);
@@ -3256,6 +3250,58 @@ mod tests {
         assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_none());
     }
 
+    /// TS 24.301 §4.4.3.2: a message that is not accepted does not prepare the way for the next one.
+    #[test]
+    fn a_refused_message_leaves_the_nas_count() {
+        const S_TMSI: (u8, u32) = (1, 0xc0ff_ee01);
+        let ctx = test_ctx();
+        let first = enb_with_connection(&ctx);
+        let mme_ue_id = ue_with_vector(&ctx, first);
+        nas_eps_handle_uplink(&ctx, uplink(first, &authentication_response()));
+        if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+            ue.security_context_available = true;
+            (ue.ul_count, ue.ul_count_established) = (5, true);
+            ue.current.m_tmsi = Some(S_TMSI.1);
+            ue.current.guti.mme_code = S_TMSI.0;
+        }
+        let ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+        let status = [
+            NAS_PROTOCOL_DISCRIMINATOR_EMM,
+            NasEpsMessageType::EmmStatus as u8,
+            0x6f,
+        ];
+        let sent = |header_type: u8, count: u8| {
+            let mut pdu = protect_uplink(&ue, count, &status);
+            pdu[0] = header_type << 4 | NAS_PROTOCOL_DISCRIMINATOR_EMM;
+            pdu
+        };
+        let mut wrong_mac = sent(3, 1);
+        wrong_mac[1] ^= 1;
+        for refused in [[wrong_mac, sent(1, 2)], [sent(3, 0), sent(1, 1)]] {
+            let enb_id = ctx.enb_ue_find_by_id(first).unwrap().enb_id;
+            let enb_ue_id = ctx.enb_ue_add(enb_id, 101);
+            let from_ue = |nas_pdu: &[u8]| {
+                let uplink = UplinkNas {
+                    enb_ue_id,
+                    nas_pdu,
+                    s_tmsi: Some(S_TMSI),
+                };
+                nas_eps_handle_uplink(&ctx, uplink);
+                let enb_ue = ctx.enb_ue_find_by_id(enb_ue_id).unwrap();
+                assert_eq!(enb_ue.mme_ue_id, mme_ue_id);
+                let ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+                (enb_ue.authentication_due, ue.ul_count)
+            };
+            for nas_pdu in &refused {
+                assert_eq!(from_ue(nas_pdu), (true, 5), "{nas_pdu:02x?}");
+            }
+            assert_eq!(from_ue(&sent(1, 6)), (false, 6));
+            if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+                ue.ul_count = 5;
+            }
+        }
+    }
+
     /// The radio network cause of the HANDOVER PREPARATION FAILURE that a handover to 5GS of the UE
     /// on `enb_ue_id` gets. It has no bearers here, which is found after the check of its IMSI.
     fn refused_handover_to_5gs(ctx: &MmeContext, enb_ue_id: u64) -> i64 {
@@ -3362,6 +3408,7 @@ mod tests {
             if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&stored) {
                 ue.security_context_available = true;
                 ue.ul_count = u32::from(LAST_COUNT);
+                ue.ul_count_established = true;
             }
             let enb_ue_id = enb_with_connection(&ctx);
             let s_tmsi = Some((current.guti.mme_code, m_tmsi));
@@ -3378,6 +3425,9 @@ mod tests {
         let verified = protect_uplink(&ue, LAST_COUNT + 1, &attach);
         let mut not_verified = verified.clone();
         not_verified[1] ^= 1;
+        let used = protect_uplink(&ue, LAST_COUNT, &attach);
+        let mut used_as_new = used.clone();
+        used_as_new[0] = 0x37;
         let service_request = |count: u8| {
             let mut pdu = vec![0xc7, count];
             let mac = nas_security::nas_mac_calculate(
@@ -3395,7 +3445,10 @@ mod tests {
             ("verified", verified, true),
             ("plain", attach.clone(), false),
             ("not verified", not_verified, false),
+            ("used NAS COUNT", used, false),
+            ("used NAS COUNT, new context", used_as_new, false),
             ("service request", service_request(LAST_COUNT + 1), true),
+            ("service request, used", service_request(LAST_COUNT), false),
         ] {
             let enb_ue_id = named(&nas_pdu);
             let handover = || refused_handover_to_5gs(&ctx, enb_ue_id);
