@@ -74,6 +74,7 @@ fn trust_caller_supi_header() -> bool {
 
 mod application_server;
 mod context;
+mod element_services;
 mod element_update;
 mod notify;
 mod role_change;
@@ -573,6 +574,20 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "PUT" => handle_element_availability(pin_id, element_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}/elements/{eid}/availability"),
         },
+        // #3731: the services of an element (§8.5.11).
+        ["pinapp", "v1", "pins", pin_id, "elements", element_id, "services"] => match method {
+            "POST" => element_services::register(pin_id, element_id, &request),
+            _ => send_method_not_allowed(method, "pins/{id}/elements/{eid}/services"),
+        },
+        ["pinapp", "v1", "pins", pin_id, "elements", element_id, "services", "deregistration"] => {
+            match method {
+                "POST" => element_services::deregister(pin_id, element_id, &request),
+                _ => send_method_not_allowed(
+                    method,
+                    "pins/{id}/elements/{eid}/services/deregistration",
+                ),
+            }
+        }
         // PIN Element Relay (PIN-7)
         ["pinapp", "v1", "elements", element_id, "relay"] => match method {
             "PUT" => handle_element_relay(element_id, &request).await,
@@ -691,6 +706,7 @@ fn element_json(e: &PinElement) -> serde_json::Value {
                     "role": format!("{:?}", e.role),
                     "pinId": e.pin_id,
                     "capabilities": e.capabilities,
+                    "services": element_services::services_json(e),
                     "status": format!("{:?}", e.status),
                     "available": e.is_available(),
                     "gatewayId": e.gateway_id,
@@ -1161,6 +1177,7 @@ async fn handle_element_discover(pin_id: &str, request: &SbiRequest) -> SbiRespo
                     "elementType": format!("{:?}", e.element_type),
                     "role": format!("{:?}", e.role),
                     "capabilities": e.capabilities,
+                    "services": element_services::services_json(e),
                     "status": format!("{:?}", e.status),
                     "available": e.is_available(),
                     "gatewayId": e.gateway_id,
@@ -1397,6 +1414,8 @@ mod tests {
 
     /// #3373
     mod application_server;
+    /// #3731
+    mod element_services;
     /// #3372
     mod element_update;
     /// #3368

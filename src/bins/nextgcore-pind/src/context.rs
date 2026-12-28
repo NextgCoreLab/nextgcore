@@ -10,6 +10,7 @@ use std::sync::{Arc, RwLock};
 pub mod continuity;
 pub mod handover;
 pub mod registration;
+pub mod services;
 
 /// PIN Element type (TS 23.542 5.2)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -142,6 +143,8 @@ pub struct PinElement {
     pub unavailable_since: Option<u64>,
     /// Where a PEMC takes notifications about its PIN (#3136).
     pub notification_uri: Option<String>,
+    /// The services that a PEMC told of (#3731).
+    pub services: Vec<services::ElementService>,
 }
 
 impl PinElement {
@@ -385,6 +388,8 @@ pub enum PinContextError {
     MaxPinsPerOwnerReached,
     /// The PIN has as many elements as a PIN may have (#3138).
     MaxElementsReached,
+    /// The element has as many services as one element may have (#3731).
+    MaxServicesReached,
     /// The caller may not add an element to this PIN (TS 23.542 §6.3.5).
     ElementNotAllowed,
     /// The PIN is deactivated: no element joins it, and its services are not
@@ -418,6 +423,7 @@ impl PinContextError {
             PinContextError::MaxPinsReached => "MAX_PINS_REACHED",
             PinContextError::MaxPinsPerOwnerReached => "MAX_PINS_PER_OWNER_REACHED",
             PinContextError::MaxElementsReached => "MAX_ELEMENTS_REACHED",
+            PinContextError::MaxServicesReached => "MAX_SERVICES_REACHED",
             PinContextError::ElementNotAllowed => "ELEMENT_NOT_ALLOWED",
             PinContextError::PinNotActive => "PIN_NOT_ACTIVE",
             PinContextError::NotInRole => "NOT_IN_ROLE",
@@ -450,6 +456,7 @@ impl PinContextError {
                 "The owner has the maximum number of PINs of one owner"
             }
             PinContextError::MaxElementsReached => "The PIN has the maximum number of elements",
+            PinContextError::MaxServicesReached => "The element has the maximum number of services",
             PinContextError::ElementNotAllowed => {
                 "Only the PIN owner, a PEMC of the PIN or a UE that the PIN profile \
                  allows may add an element"
@@ -1190,6 +1197,7 @@ impl PinContext {
             last_heartbeat: now,
             unavailable_since: None,
             notification_uri: reg.notification_uri,
+            services: Vec::new(),
         };
 
         pin.member_ids.push(element_id.clone());
