@@ -483,15 +483,6 @@ pub fn build_pdn_connectivity_reject_with_params(
     buf.into_vec()
 }
 
-/// Build PDN connectivity reject (simplified - for nas_path.rs)
-pub fn build_pdn_connectivity_reject(esm_cause: EsmCause) -> Vec<u8> {
-    build_pdn_connectivity_reject_with_params(
-        PTI_UNASSIGNED,
-        esm_cause,
-        CreateAction::InPdnConnectivityRequest,
-    )
-}
-
 /// Build ESM information request message
 pub fn build_esm_information_request(pti: u8) -> Vec<u8> {
     let mut buf = NasBuffer::new();
