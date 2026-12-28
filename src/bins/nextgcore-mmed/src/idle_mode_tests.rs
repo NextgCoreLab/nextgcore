@@ -1723,7 +1723,7 @@ fn an_unprotected_tau_does_not_answer_a_deactivation_paging() {
 }
 
 /// [`tau_request`] with `extra` optional IEs after the mandatory part.
-fn tau_request_with(sqn: u8, count: u32, extra: &[u8]) -> Vec<u8> {
+pub(crate) fn tau_request_with(sqn: u8, count: u32, extra: &[u8]) -> Vec<u8> {
     let mut plain = vec![
         0x07u8, 0x48, 0x00, 0x0b, 0xf6, 0x99, 0xf9, 0x07, 0x00, 0x02, 0x01, 0x00, 0x00, 0x09, 0x61,
     ];
@@ -1739,7 +1739,7 @@ fn tau_request_with(sqn: u8, count: u32, extra: &[u8]) -> Vec<u8> {
 
 /// The EPS bearer context status bitmap of a TAU ACCEPT in a DOWNLINK NAS
 /// TRANSPORT (EEA0, so readable), if it carries one.
-fn tau_accept_status(pdu: &g::S1AP_PDU) -> Option<Option<u16>> {
+pub(crate) fn tau_accept_status(pdu: &g::S1AP_PDU) -> Option<Option<u16>> {
     let g::S1AP_PDU::InitiatingMessage(g::InitiatingMessage {
         value: g::InitiatingMessageValue::Id_downlinkNASTransport(dl),
         ..

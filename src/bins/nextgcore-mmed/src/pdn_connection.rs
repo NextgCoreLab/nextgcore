@@ -185,6 +185,10 @@ fn start(
         REQUEST_TYPE_HANDOVER_OF_EMERGENCY => return Err(EsmCause::PdnConnectionDoesNotExist),
         _ => {}
     }
+    if mme_ue.session.is_empty() {
+        // The answer is for the next request of the UE.
+        crate::moved_subscription::ask(ctx, mme_ue.id, None);
+    }
     let subscribed = subscribed_apn(mme_ue, asked.apn.as_deref())?;
     let same_apn: Vec<MmeSess> = crate::s11_handler::sessions_of_ue(ctx, mme_ue.id)
         .into_iter()
@@ -229,7 +233,7 @@ fn start(
 fn subscribed_apn(mme_ue: &MmeUe, asked: Option<&str>) -> Result<SessionData, EsmCause> {
     let subscription = &mme_ue.session;
     if subscription.is_empty() {
-        // A UE that came without an attach: the HSS was not asked for its APNs.
+        // A UE from 5GS, and the HSS has not answered (#3786).
         log::warn!("UE {}: no subscribed APN is known here", mme_ue.id);
         return Err(EsmCause::ServiceOptionTemporarilyOutOfOrder);
     }

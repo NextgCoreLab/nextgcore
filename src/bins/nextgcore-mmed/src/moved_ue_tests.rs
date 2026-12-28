@@ -28,24 +28,24 @@ pub(crate) const SGW_TEID: u32 = 0x3703_0011;
 const PGW: [u8; 4] = [10, 37, 0, 3];
 const UE_IPV4: [u8; 4] = [10, 45, 37, 3];
 
-struct Moved {
-    mme_ue_id: u64,
-    enb_ue_id: u64,
-    enb_id: u64,
+pub(crate) struct Moved {
+    pub(crate) mme_ue_id: u64,
+    pub(crate) enb_ue_id: u64,
+    pub(crate) enb_id: u64,
     imsi: String,
 }
 
 impl Moved {
-    fn ue(&self) -> Option<crate::context::MmeUe> {
+    pub(crate) fn ue(&self) -> Option<crate::context::MmeUe> {
         mme_self().mme_ue_find_by_id(self.mme_ue_id)
     }
 
-    fn is_gone(&self) -> bool {
+    pub(crate) fn is_gone(&self) -> bool {
         mme_self().mme_ue_is_gone(self.mme_ue_id)
     }
 
     /// The default EBIs of the PDN connections the UE has.
-    fn connections(&self) -> Vec<u8> {
+    pub(crate) fn connections(&self) -> Vec<u8> {
         let ctx = mme_self();
         let sessions = self.ue().map(|ue| ue.sess_list).unwrap_or_default();
         sessions
@@ -55,7 +55,7 @@ impl Moved {
     }
 
     /// Every NAS message type the eNB got since the last call, for the UE.
-    fn nas(&self) -> Vec<Vec<u8>> {
+    pub(crate) fn nas(&self) -> Vec<Vec<u8>> {
         crate::s1ap_path::take_tapped_for_test(self.enb_id)
             .iter()
             .filter_map(|pdu| downlink_nas(&nextgcore_s1ap_gen::decode(pdu).ok()?))
@@ -105,7 +105,7 @@ pub(crate) fn sgw_u(ebi: u8) -> u32 {
 }
 
 /// The UE `n` came from 5GS with `connections`; its context is installed.
-fn installed(n: u32, connections: Vec<Gtp2PdnConnectionIe>) -> Moved {
+pub(crate) fn installed(n: u32, connections: Vec<Gtp2PdnConnectionIe>) -> Moved {
     let ctx = mme_self();
     let enb_id = ctx.enb_add(format!("127.0.0.1:{}", 37030 + n).parse().unwrap());
     let enb_ue_id = ctx.enb_ue_add(enb_id, 0x37_0300 + n);
@@ -148,7 +148,7 @@ fn installed(n: u32, connections: Vec<Gtp2PdnConnectionIe>) -> Moved {
     ue
 }
 
-fn start_now(ue: &Moved) -> MovedTau {
+pub(crate) fn start_now(ue: &Moved) -> MovedTau {
     let tau = MovedTau::for_test(ue.enb_ue_id);
     start(mme_self(), ue.mme_ue_id, tau);
     tau
@@ -266,7 +266,7 @@ fn accepted(nas: &[u8]) -> u16 {
     u16::from(status[2]) | u16::from(status[3]) << 8
 }
 
-fn wait_accept(ue: &Moved) -> u16 {
+pub(crate) fn wait_accept(ue: &Moved) -> u16 {
     accepted(&wait_pdu(ue.enb_id, downlink_nas))
 }
 

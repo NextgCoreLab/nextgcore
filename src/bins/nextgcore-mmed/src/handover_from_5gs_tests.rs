@@ -722,3 +722,88 @@ fn the_cache_answers_only_its_own_message_type_and_an_unknown_notification_is_re
     let cause = told.get_ie(Gtp2IeType::Cause as u8, 0).unwrap().value[0];
     assert_eq!(cause, n26_build::CAUSE_CONTEXT_NOT_FOUND);
 }
+
+/// The TAU REQUEST of a UE that the handover brought, with the uplink COUNT `count` (0x0107 is the
+/// first one).
+fn tau_after_handover(count: u32) -> Vec<u8> {
+    let mut tau = vec![0x17, 0, 0, 0, 0, count as u8, 0x07, 0x48, 0xB0];
+    tau.extend([
+        0x0b, 0xf6, 0x00, 0xf1, 0x10, 0x00, 0x02, 0x01, 0, 0, 0x37, 0x06, 0x6d, 0x01, 0x02,
+    ]);
+    let kasme = mm_context().kasme;
+    let knas_int = nextgcore_crypt::kdf::nextgcore_kdf_nas_eps(0x02, 2, &kasme);
+    let mac = crate::nas_security::nas_mac_calculate(2, &knas_int, count, 0, 0, &tau[5..]);
+    tau[1..5].copy_from_slice(&mac);
+    tau
+}
+
+/// #3786: after a handover the TAU that ends it brings the subscription. One that fails its check
+/// asks nothing, and a repeated one asks once.
+#[test]
+fn the_tau_after_a_handover_brings_the_subscription_3786() {
+    use crate::moved_subscription::tests::{accepts, asked, fails, hss};
+    use crate::moved_subscription::{expire, on_answer};
+    let _guard = lock_s11();
+    let ctx = mme_self();
+    for (n, answer_of_hss) in [
+        (1u32, Some(accepts(&["corp", "ims"]))),
+        (2, Some(fails(0, Some(5421)))),
+        (3, Some(fails(3004, None))),
+        (4, None),
+    ] {
+        let rig = Rig::new(0x3_7860 + n);
+        let imsi = format!("00101000378600{n}");
+        for request in rig.begin(0x3_7860 + n, &imsi, &[&[5], &[6]]) {
+            let ebi = lbi(&request.0);
+            answer(&rig.sgw, &request, ACCEPTED, &[ebi]);
+        }
+        let to_enb = rig.handover_request();
+        rig.acknowledge(to_enb.mme_ue_s1ap_id, &[5, 6]);
+        rig.notify(to_enb.mme_ue_s1ap_id);
+        recv(&rig.sgw, MODIFY);
+        let ue = context(&imsi);
+        hss().insert(ue.id, Vec::new());
+        let say = |pdu: &[u8]| {
+            let uplink = crate::nas_dispatch::UplinkNas {
+                enb_ue_id: ue.enb_ue_id,
+                nas_pdu: pdu,
+                s_tmsi: None,
+            };
+            crate::nas_dispatch::nas_eps_handle_uplink(ctx, uplink);
+        };
+        let mut wrong = tau_after_handover(0x0107);
+        wrong[1] ^= 1;
+        say(&wrong);
+        say(&wrong[6..]);
+        assert!(asked(ue.id).is_empty());
+
+        say(&tau_after_handover(0x0107));
+        let numbers = asked(ue.id);
+        assert_eq!(numbers.len(), 1);
+        say(&tau_after_handover(0x0108));
+        assert_eq!(asked(ue.id), numbers);
+        assert!(crate::s1ap_path::take_tapped_for_test(rig.enb_id).is_empty());
+
+        let refused = n == 2;
+        match answer_of_hss {
+            Some(ula) => on_answer(ctx, ue.id, numbers[0], Ok(ula)),
+            None => expire(ctx, Instant::now() + crate::moved_ue::LIMIT),
+        }
+        let nas = wait_pdu(rig.enb_id, moved::downlink_nas);
+        let now = ctx.mme_ue_find_by_id(ue.id).unwrap();
+        if refused {
+            assert_eq!(nas, [0x07, 0x4b, 15]);
+            let mut deleted = [recv(&rig.sgw, DELETE).0, recv(&rig.sgw, DELETE).0]
+                .map(|delete| (lbi(&delete), oi(&delete)));
+            deleted.sort_unstable();
+            assert_eq!(deleted, [(5, false), (6, false)]);
+            assert!(now.sess_list.is_empty());
+        } else {
+            assert_eq!(nas[7], 0x49, "a TAU ACCEPT: {nas:02x?}");
+            assert_eq!(now.session.len(), if n == 1 { 2 } else { 0 });
+            assert_eq!(now.sess_list, ue.sess_list);
+        }
+        assert!(!crate::moved_ue::waits(ue.id));
+        hss().remove(&ue.id);
+    }
+}

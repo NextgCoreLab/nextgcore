@@ -1129,6 +1129,13 @@ pub enum PendingS6aRequest {
         /// HSS uses to decide whether to cancel a previous MME's registration
         initial_attach: bool,
     },
+    /// The same for a UE that moved here from 5GS (#3786).
+    MovedUpdateLocation {
+        /// MME UE pool id the subscription is for
+        mme_ue_id: u64,
+        /// [`MmeUe::s6a_request`]
+        number: u64,
+    },
 }
 
 /// Process-global sender for the pending-request queue.
@@ -1198,6 +1205,17 @@ pub fn queue_update_location(mme_ue_id: u64, number: u64, initial_attach: bool) 
     }
 }
 
+/// [`queue_update_location`] for a UE that moved here from 5GS. The answer goes to
+/// [`crate::moved_subscription::on_answer`].
+pub fn queue_moved_update_location(mme_ue_id: u64, number: u64) -> bool {
+    let request = PendingS6aRequest::MovedUpdateLocation { mme_ue_id, number };
+    let queued = REQUEST_TX.get().is_some_and(|tx| tx.send(request).is_ok());
+    if !queued {
+        log::warn!("S6a request dropped: no queue (mme_ue_id={mme_ue_id})");
+    }
+    queued
+}
+
 /// Run every queued S6a request that is ready, without waiting for more.
 ///
 /// Called from the main loop beside the NAS timer sweep. Each request is a full
@@ -1220,6 +1238,17 @@ pub async fn poll_pending(
                 initial_attach,
             } => {
                 run_update_location(ctx, mme_ue_id, number, initial_attach).await;
+            }
+            PendingS6aRequest::MovedUpdateLocation { mme_ue_id, number } => {
+                // On its own: the UE is answered in time when the HSS is silent, and the other
+                // UEs do not wait.
+                tokio::spawn(async move {
+                    let answer = match ue_that_asked(ctx, mme_ue_id, number) {
+                        Some(mme_ue) => mme_s6a_send_ulr(&mme_ue, false).await,
+                        None => Err(DiameterError::BuildFailed),
+                    };
+                    crate::moved_subscription::on_answer(ctx, mme_ue_id, number, answer);
+                });
             }
         }
     }

@@ -177,6 +177,22 @@ fn record_pending_create(seq: u32, pending: PendingCreate) {
     }
 }
 
+/// Whether the Create Session Request of `sess_id` has no answer yet.
+fn create_in_flight(sess_id: u64) -> bool {
+    let map = pending_creates().lock();
+    map.is_ok_and(|map| map.values().any(|pending| pending.sess_id == sess_id))
+}
+
+/// Whether the attach made `sess` for a subscribed APN and the UE has not asked for it: neither
+/// the UE nor the Serving GW knows it (#3790).
+pub(crate) fn is_unused(ctx: &MmeContext, sess: &crate::context::MmeSess) -> bool {
+    let at_sgw = |id: &u64| {
+        ctx.bearer_find_by_id(*id)
+            .is_some_and(|b| b.sgw_s1u_teid != 0)
+    };
+    sess.session.is_some() && !sess.bearer_list.iter().any(at_sgw) && !create_in_flight(sess.id)
+}
+
 /// Take the record for the Create Session Request at `seq`, if this MME sent one.
 ///
 /// `None` means either that the response is for a request this MME did not send, or
@@ -1368,7 +1384,8 @@ fn delete_all_sessions(
     let mut xacts = Vec::new();
     let mut first_error = None;
     for sess_id in &mme_ue.sess_list {
-        if ctx.sess_find_by_id(*sess_id).is_some() {
+        let sess = ctx.sess_find_by_id(*sess_id);
+        if sess.is_some_and(|sess| !is_unused(ctx, &sess)) {
             match delete_session(ctx, enb_ue_id, sgw_ue_id, *sess_id, action, pending) {
                 Ok(xact) => xacts.push(xact),
                 Err(e) => {
