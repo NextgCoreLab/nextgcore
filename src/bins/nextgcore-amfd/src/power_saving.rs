@@ -13,6 +13,10 @@ use crate::context::AmfUe;
 
 /// `micoAllowed` of the subscription (TS 29.503 §6.1.6.2.4).
 pub const MEMBER: &str = "micoAllowed";
+/// The subscribed T3512 and active time in seconds. An AF sets them, by the longest time that
+/// it can wait for the UE (TS 23.502 §4.15.6.3a).
+pub const SUBSCRIBED_T3512: &str = "subsRegTimer";
+pub const SUBSCRIBED_ACTIVE_TIME: &str = "activeTime";
 
 /// `amf.mico`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -134,17 +138,27 @@ pub fn negotiate(
     if !asked.mico || !settings.enabled || uses_emergency || subscribed == Some(&false.into()) {
         return None;
     }
-    // Not more often than the other UEs register.
-    let wanted = asked.t3512.map_or(t3512, Timer::secs);
-    let t3512 = Timer::of(wanted.min(settings.max_t3512).max(t3512));
+    let secs = |member| ue.am_data.as_ref()?.get(member)?.as_u64();
+    let of_subscription = |member| secs(member).filter(|secs| *secs != 0);
+    let t3512 = of_subscription(SUBSCRIBED_T3512).unwrap_or_else(|| {
+        // Not more often than the other UEs register.
+        asked.t3512.map_or(t3512, Timer::secs).max(t3512)
+    });
+    let t3512 = Timer::of(t3512.min(settings.max_t3512));
     if t3512.secs() == 0 {
         // The UE would never have to come back.
         return None;
     }
+    let subscribed = of_subscription(SUBSCRIBED_ACTIVE_TIME);
+    if subscribed.is_some() && asked.active_time.is_none() {
+        // A UE that does not ask for an active time gets none, and somebody relies on it.
+        return None;
+    }
+    let active_time = asked
+        .active_time
+        .map(|timer| timer.secs().max(subscribed.unwrap_or(0)));
     Some(Mico {
-        active_time: asked
-            .active_time
-            .map(|timer| Timer::of(timer.secs().min(t3512.secs()))),
+        active_time: active_time.map(|secs| Timer::of(secs.min(t3512.secs()))),
         t3512,
         is_over: false,
     })
@@ -173,7 +187,7 @@ pub fn longest_wait(left: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn asking(active_time: Option<u64>, t3512: Option<u64>) -> AmfUe {
         let mut ue = AmfUe::new(1, 1);
@@ -246,6 +260,28 @@ mod tests {
             ..settings
         };
         assert_eq!(negotiate(&ue, false, &off, 540), None, "switched off");
+    }
+
+    /// What an AF needs comes before what the UE asks for.
+    #[test]
+    fn the_subscribed_timers_3632() {
+        let with = |mut ue: AmfUe, data| {
+            ue.am_data = Some(data);
+            get(&ue)
+        };
+        let day = asking(Some(10), Some(24 * 3600));
+        let t3512 = |secs: u64| json!({ "subsRegTimer": secs });
+        assert_eq!(with(day.clone(), t3512(3600)), Some((Some(10), 3600)));
+        assert_eq!(with(day.clone(), t3512(60)), Some((Some(10), 60)));
+        assert_eq!(with(day.clone(), t3512(200_000)), Some((Some(10), 86_400)));
+        for none in [json!(0), Value::Null] {
+            let data = json!({ "subsRegTimer": none, "activeTime": none });
+            assert_eq!(with(day.clone(), data), Some((Some(10), 86_400)));
+        }
+        let active = |secs: u64| json!({ "activeTime": secs });
+        assert_eq!(with(day.clone(), active(60)), Some((Some(60), 86_400)));
+        assert_eq!(with(day, active(4)), Some((Some(10), 86_400)));
+        assert_eq!(with(asking(None, None), active(60)), None);
     }
 
     #[test]

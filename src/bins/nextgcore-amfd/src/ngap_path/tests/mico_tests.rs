@@ -262,6 +262,9 @@ async fn a_sleeping_ue_is_not_paged_3632() {
     assert!((3500..=3600).contains(&wait), "{wait}");
     assert!(!is_paged(&x), "nobody pages it");
 
+    // The mobile reachable timer of the other UEs, 13 minutes, does not end this one early.
+    let of_others = rig.server.timer_configs.mobile_reachable.duration;
+    assert!(time_left(&rig, &x) > 4 * of_others);
     // Nor for the LMF.
     let transfer = super::positioning_reach_tests::positioning_transfer(X);
     assert_eq!(namf(transfer).await.status, 504);
@@ -403,6 +406,27 @@ async fn a_ue_that_does_not_register_is_lost_3632() {
         settle_offloaded_sbi(&mut rig.server).await;
     }
     assert!(!rig.server.ue_auth_state.contains(x.id), "deregistered");
+}
+
+/// The subscription withdraws a UE that sleeps: it is deregistered here at once, not paged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleeping_ue_is_deregistered_without_a_page_3632() {
+    let mut rig = Rig::new().await;
+    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
+    let _configured = Configured::set(Settings::default());
+    let ies = [&[MICO][..], &ACTIVE_10_S].concat();
+    for (n, sleeps) in [(363_246, false), (363_247, true)] {
+        let x = idle_with(&mut rig, n, &ies).await;
+        if sleeps {
+            expires(&mut rig, &x).await;
+        }
+        super::deregistration_tests::is_to_be_deregistered(&mut rig, x.id, false).await;
+        rig.server.process_held_deregistrations().await;
+        assert_eq!(is_paged(&x), !sleeps);
+        assert_eq!(rig.server.ue_auth_state.contains(x.id), !sleeps);
+        rig.server.held_deregistrations.clear();
+        rig.server.forget_ue(x.id);
+    }
 }
 
 /// Without the implicit deregistration timer a UE that is late is kept, and not paged.

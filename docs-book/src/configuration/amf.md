@@ -339,7 +339,13 @@ asked for one. After it the UE sleeps until it sends something or its T3512 ends
   `micoAllowed: false`, nor one that is registered for emergency services or has an emergency session.
   Such a session also ends MICO mode when it starts later, until the next registration.
 - **T3512:** the one that the UE asks for, but not shorter than `time.t3512.value` and not longer than
-  `mico.max_t3512`. If `time.t3512.value` is 0, no UE gets MICO mode.
+  `mico.max_t3512`. If `time.t3512.value` is 0, and the UE asks
+  for none, it gets no MICO mode.
+- **Subscribed times:** an AF can set how long it can wait for the UE, which the UDM gives as `subsRegTimer`
+  (T3512) and `activeTime`. `subsRegTimer` replaces what the UE asks for, also when it is shorter than
+  `time.t3512.value`. Of the two active times the longer one counts. A UE that has a subscribed active time
+  and does not ask for one gets no MICO mode, since it cannot be given one. A change of the subscription
+  counts from the next registration.
 - **While it sleeps** the UE is not paged. N1N2MessageTransfer and EnableUEReachability are answered with
   504 `UE_NOT_REACHABLE`. A request with `extBufSupport` also gets `maxWaitingTime`, the seconds until the
   UE has to register. Subscribers to `REACHABILITY_REPORT` hear `UNREACHABLE` when it falls asleep.
