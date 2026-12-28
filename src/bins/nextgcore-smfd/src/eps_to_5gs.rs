@@ -24,12 +24,11 @@
 //!   is left exactly as EPS was using it.
 
 mod back;
-mod ended_flows;
+pub(crate) mod ended_flows;
 pub(crate) mod limit;
 
 use crate::context::{self, smf_self, SmfSess};
 use crate::eps_iwk;
-pub(crate) use ended_flows::EndedFlows;
 use nextgcore_sbi::callback_auth::CallbackToken;
 use nextgcore_sbi::message::SbiResponse;
 

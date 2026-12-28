@@ -11,7 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::context::{smf_self, PduSessionType, PolicyBinding, SmfBearer, SmfSess, UpCnxState};
-use crate::eps_to_5gs::EndedFlows;
+use crate::eps_to_5gs::ended_flows;
 use crate::gtp_build::{FTeid, Gtp2Cause};
 use crate::gtp_handler::{CreateSessionRequest, ModifyBearerRequest};
 use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, up_security};
@@ -326,12 +326,9 @@ pub(crate) async fn switch(
         .unwrap_or(prepared.user);
 
     let was_active = crate::up_connection_active(reference);
-    let to = (user.0, user.1.octets());
-    // The other bearers had their identities from the AMF, which does not know them any more.
-    let mut others = Default::default();
-    let ended = EndedFlows::new(sess, |_| true, &mut others);
+    let (teid, address) = (user.0, user.1.octets());
     let seid = sess.smf_n4_seid;
-    let moved = crate::pfcp_session_modify_with(seid, upf_seid, to, was_active, None, others).await;
+    let moved = crate::pfcp_session_modify(seid, upf_seid, teid, address, was_active, None).await;
     if let Err(e) = moved {
         log::error!("ref={reference}: the UPF did not take the downlink to the SGW ({e})");
         modify(&mut |s| {
@@ -344,7 +341,6 @@ pub(crate) async fn switch(
             "the UPF did not take the downlink",
         ));
     }
-    ended.done();
 
     crate::context::interleave("eps_takeover");
     let mut in_eps = None;
@@ -377,6 +373,8 @@ pub(crate) async fn switch(
             "the UE is back in 5GS, or the session has ended",
         ));
     };
+    // The other bearers had their identities from the AMF, which does not know them any more.
+    ended_flows::end(&in_eps, |_| true);
     set_default_bearer(&in_eps, &binding, prepared.ebi, user);
 
     crate::session_modification::ended_by_takeover(reference);

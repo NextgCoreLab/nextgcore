@@ -1074,6 +1074,9 @@ pub struct SmfSess {
     /// UPF, as an EPS→5GS execution installed them. A split PDU session (#582) moves
     /// these PDRs with an Update PDR, which names a PDR the UPF must hold.
     pub dedicated_dl_ebis: Vec<u8>,
+    /// #3807: the EBIs of the flows that ended with a move to EPS, whose rules (`0x10 + EBI`, and
+    /// with `true` the PDR `0x30 + EBI`) the UPF has not removed yet.
+    pub rules_of_ended_flows: Vec<(u8, bool)>,
     /// SBI features
     pub smpolicycontrol_features: u64,
     /// SMF N4 TEID
@@ -1277,6 +1280,7 @@ impl SmfSess {
             takeover: Default::default(),
             dc_tunnel_fars: Vec::new(),
             dedicated_dl_ebis: Vec::new(),
+            rules_of_ended_flows: Vec::new(),
             smpolicycontrol_features: 0,
             smf_n4_teid: 0,
             sgw_s5c_teid: 0,

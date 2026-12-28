@@ -24,7 +24,7 @@
 
 use crate::address_pools::NoAddress;
 use crate::context::{SmfBearer, SmfSess, SmfUe};
-use crate::eps_to_5gs::EndedFlows;
+use crate::eps_to_5gs::ended_flows;
 use crate::gtp_build::{gtp2_rat_type, BearerQos, FTeid, Gtp2Cause, Paa};
 use crate::pdn_type::Asked;
 use crate::session_types::{self, Shortage};
@@ -2452,6 +2452,7 @@ async fn modify_bearer(
                     crate::gtp_build::build_modify_bearer_response(&sess, &bearers, None, true);
                 let response = with_sequence_number(response, sequence_number);
                 server.send_response_public(peer, &response).await;
+                remove_rules_of_ended_flows(&sess).await;
             }
             Err((cause, why)) => {
                 log::warn!("S5/S8 Modify Bearer Request from {peer} for a session of 5GS: {why}");
@@ -2597,16 +2598,12 @@ async fn modify_bearer(
             // default bearer, whatever the order of the request (#3703). FAR 2 is its FAR; the
             // dedicated bearers of a session from 5GS share it, but for those of its QoS flows.
             let changed = (bearers.iter()).filter(|b| bearers_to_modify.contains(&b.id));
-            let mut others = (of_flows.as_mut())
+            let others = (of_flows.as_mut())
                 .map(|f| f.change(changed, end_marker))
                 .unwrap_or_default();
             let default = (bearers.first()).filter(|b| bearers_to_modify.contains(&b.id));
             let tunnel = default.and_then(|b| Some((b.sgw_s5u_teid, b.sgw_s5u_ip.ipv4?)));
             let (seid, upf_seid) = (sess.smf_n4_seid, sess.upf_n4_seid);
-            // #3807: the session arrives in EPS.
-            let ended = tunnel
-                .is_some()
-                .then(|| EndedFlows::new(&sess, |b| b.is_ebi_revoked, &mut others));
             let changed = match tunnel {
                 Some((teid, addr)) => {
                     let to = (teid, addr.octets());
@@ -2636,11 +2633,9 @@ async fn modify_bearer(
                 .await;
                 return;
             }
-            if let Some(ended) = ended {
-                ended.done();
-            }
             if tunnel.is_some() {
                 is_served = true;
+                ended_flows::end(&sess, |b| b.is_ebi_revoked);
                 if let (Some(ends), Some(tunnel)) = (router_of(&sess), crate::cp_tunnel::global()) {
                     // #3542
                     tunnel.advertise(ends.smf_teid).await;
@@ -2687,6 +2682,17 @@ async fn modify_bearer(
         "S5/S8 Modify Bearer Response to {peer} for session {} (sgw_relocation={sgw_relocation})",
         sess.id
     );
+    remove_rules_of_ended_flows(&sess).await;
+}
+
+/// #3807: after the response, which does not depend on it.
+async fn remove_rules_of_ended_flows(sess: &SmfSess) {
+    let Some(reference) = &sess.sm_context_ref else {
+        return;
+    };
+    if let Err(e) = Box::pin(ended_flows::remove_rules(reference)).await {
+        log::warn!("ref={reference}: the UPF keeps the rules of ended QoS flows for now: {e}");
+    }
 }
 
 /// Terminate a Bearer Resource Command: the UE-requested bearer resource modification
