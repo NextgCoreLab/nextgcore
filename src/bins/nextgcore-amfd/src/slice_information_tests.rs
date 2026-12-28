@@ -3,6 +3,7 @@
 use super::*;
 use crate::configured_nssai::ConfiguredNssai;
 use crate::slice_selection::Subscription;
+use crate::smf_selection::SessionToServe;
 use serde_json::json;
 
 fn s(sst: u8) -> SNssai {
@@ -305,6 +306,15 @@ fn the_instances_are_found_by_their_slice() {
     ];
     ue.slice_information = Some(SliceInformation::as_held(&ue).with_instances(&list));
     assert_eq!(instance_ids(&ue, &s(1)), ["a", "c"]);
+    assert_eq!(instance_nrfs(&ue, &s(1)), ["http://192.0.2.1"]);
+    assert_eq!(instance_nrfs(&ue, &s(2)), [""; 0]);
+    // So the session asks there, but not an emergency session.
+    let session = |emergency| SessionToServe::of(&ue, &s(1), None, emergency);
+    let normal = session(false);
+    assert_eq!(normal.instances, instance_ids(&ue, &s(1)));
+    assert_eq!(normal.nrfs, ["http://192.0.2.1"]);
+    let emergency = session(true);
+    assert!(emergency.instances.is_empty() && emergency.nrfs.is_empty());
     // "ffffff" is no SD.
     let no_sd = SNssai {
         sst: 2,

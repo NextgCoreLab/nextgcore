@@ -11,7 +11,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
-use nextgcore_sbi::nrf_tls::{set_nrf_client_tls_override, NrfClientTls};
+use nextgcore_sbi::nrf_tls::{
+    nrf_client_tls, other_nrf_client_config, set_nrf_client_tls_override, NrfClientTls,
+};
 use nextgcore_sbi::oauth::{fetch_jwks, OAuth2Client};
 use nextgcore_sbi::other_nrfs::OTHER_NRFS_ENV;
 use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
@@ -130,6 +132,27 @@ async fn a_redirect_of_the_nrf_is_followed_to_a_listed_instance_only_3360() {
         server_name: None,
         error: None,
     }));
+    // #3619: a client for a listed one, and for no other. Its certificate is checked against its
+    // own host, and it gets an access token as the NRF of this NF does.
+    let tls = nrf_client_tls();
+    set_nrf_client_tls_override(Some(NrfClientTls {
+        server_name: Some("nrf.example".to_string()),
+        ..tls.clone()
+    }));
+    let api = |origin: String| format!("{origin}/nnrf-disc/v1");
+    let config = other_nrf_client_config(&api(other.origin())).expect("listed");
+    assert_eq!(
+        (config.host.as_str(), config.port),
+        ("127.0.0.1", other.port)
+    );
+    assert!(config.nrf_oauth2 && config.ca_cert.is_some());
+    assert_eq!(config.tls_server_name, None);
+    let in_clear = other.origin().replace("https", "http");
+    for uri in [api(unlisted.origin()), api(in_clear), "nrf".to_string()] {
+        assert!(other_nrf_client_config(&uri).is_none(), "{uri}");
+    }
+    set_nrf_client_tls_override(Some(tls));
+
     let own = format!("/nnrf-nfm/v1/nf-instances/{AMF_ID}");
     let search = "/nnrf-disc/v1/nf-instances?target-nf-type=SMF&requester-nf-type=AMF";
 

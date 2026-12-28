@@ -1,4 +1,5 @@
-//! The other NRF instances that the NRF of this NF may redirect to (#3360).
+//! The other NRF instances that the NRF of this NF may redirect to (#3360), or that another
+//! NF may name (#3619).
 //!
 //! An NRF may answer each of its operations with a redirect to another NRF service
 //! instance (TS 29.510 §5.2.2.2.2 and the like). Discovery does not find an NRF, so
