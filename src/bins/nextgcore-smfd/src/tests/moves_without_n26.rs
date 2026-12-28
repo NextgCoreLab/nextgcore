@@ -2,7 +2,7 @@
 
 use super::ipv6_pdn_connections::{cause, teid_of, Sgw};
 use super::ipv6_sessions::{create, in_use};
-use super::moves_back_to_5gs::{acknowledge, connection, ends, prepare};
+use super::moves_back_to_5gs::{acknowledge, connection, ends, ids, prepare, REMOVE_PDR};
 use super::moves_to_eps::{
     ends_settled, establish, goes_to, session_of, with_dedicated_bearer, Amf,
 };
@@ -689,6 +689,54 @@ async fn a_downlink_that_the_upf_has_confirmed_stays_3817() {
     let teid = teid_of(&answer);
     assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 16);
     assert!(session_of(&reference).in_eps() && !is_unknown());
+    ends_settled().await;
+    amf.server.stop().await.ok();
+}
+
+/// The UPF moves the downlink and does not answer. The session is in 5GS with the flows that it has
+/// from EPS, and the UPF still has their rules, which the next downlink of a session with two
+/// tunnels updates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_move_leaves_the_rules_of_flows_from_eps_3807() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let upf = stand_in::associated_upf_timed(Duration::from_millis(200), 1).await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    let sgw = Sgw::new().await;
+    sgw.handover.set((true, false));
+    let amf = Amf::new().await;
+    eps_iwk::set_for_test(true);
+    let (reference, _) = establish(&supi(0x10), IPV4, amf.port).await;
+    with_dedicated_bearer(&reference, 8);
+    change(&reference, |s| {
+        (s.dedicated_dl_ebis, s.dc_tunnel_fars) = (vec![8], vec![0x71]);
+    });
+    ends_settled().await;
+    let teid = teid_of(&sgw.create(0x10, IPV4, false, (0x600, HERE), &pco(5)).await);
+    upf.clear_seen();
+    upf.delay_modifications(1_000);
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 72);
+    upf.delay_modifications(0);
+    let resent = || upf.modification_bodies().len() == 2;
+    until("both are there", resent).await;
+    let bodies = upf.modification_bodies();
+    assert!(bodies.iter().all(|b| ids(b, REMOVE_PDR).is_empty()));
+    let sess = session_of(&reference);
+    let bearers = eps_to_5gs::session_bearers(&sess);
+    assert_eq!(bearers.last().unwrap().ebi, 8);
+    assert!(!sess.in_eps() && sess.rules_of_ended_flows.is_empty());
+    assert_eq!(sess.dedicated_dl_ebis, [8]);
+
+    upf.client.associate().await.unwrap();
+    let is_unknown = || lookup_policy_binding(&reference).unwrap().downlink_unknown;
+    until("the downlink is known", || !is_unknown()).await;
+    upf.clear_seen();
+    assert_eq!(gnb_answers(&reference, 0x501).await, 200);
+    let bodies = upf.modification_bodies();
+    assert_eq!(ids(&bodies[0], 9), [0x38], "Update PDR");
+    assert!(ids(&bodies[0], REMOVE_PDR).is_empty());
     ends_settled().await;
     amf.server.stop().await.ok();
 }
