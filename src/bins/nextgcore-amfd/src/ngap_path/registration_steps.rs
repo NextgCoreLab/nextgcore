@@ -1066,12 +1066,48 @@ async fn reselect_slices(
 
 /// What the NSSF said about the slices of a UE that is in a new tracking area.
 pub(super) struct InNewArea {
-    information: Box<crate::slice_information::SliceInformation>,
+    pub(super) information: Box<crate::slice_information::SliceInformation>,
     /// For a UE that has slice groups to delete.
-    configured: Option<Box<ConfiguredNssai>>,
+    pub(super) configured: Option<Box<ConfiguredNssai>>,
+}
+
+/// Ask the NSSF about the slices of `ue` where it is now.
+pub(super) async fn ask_in_area(
+    ue: &crate::context::AmfUe,
+    subscription: &crate::slice_selection::Subscription,
+) -> crate::sbi_path::SbiResult<Option<Box<InNewArea>>> {
+    let until = tokio::time::Instant::now() + NSSF_WAIT;
+    let answer = within(until, async {
+        let service = crate::sbi_path::SbiServiceType::NnssfNsselection;
+        let nssf = crate::sbi_path::producer(service).await?;
+        crate::slice_selection::ask_nssf(&nssf, &amf_instance_id(), ue, subscription).await
+    })
+    .await?;
+    Ok(answer.information(ue, subscription).map(|information| {
+        let configured = answer.without_groups(ue, subscription, Some(&information));
+        Box::new(InNewArea {
+            information,
+            configured,
+        })
+    }))
 }
 
 impl NgapServer {
+    /// The record of a UE, and its subscribed slices, to ask the NSSF about it. `None` for a UE
+    /// that is not asked about.
+    pub(super) fn slices_to_ask_about(
+        &self,
+        amf_ue_ngap_id: u64,
+    ) -> Option<(crate::context::AmfUe, crate::slice_selection::Subscription)> {
+        let ue = self.ue_auth_state.get(amf_ue_ngap_id)?.amf_ue;
+        let nssai = &ue.am_data.as_ref()?["nssai"];
+        let subscription = crate::slice_selection::Subscription::from_json(nssai);
+        let is_asked_about = ue.supi.is_some()
+            && !ue.unauthenticated_emergency
+            && self.emergency.emergency_context(amf_ue_ngap_id).is_none();
+        is_asked_about.then_some((ue, subscription))
+    }
+
     /// With `amf.ask_nssf: always`, ask the NSSF for a UE whose verified mobility registration
     /// update comes from another tracking area than the last question was for. The slices of the
     /// UE stay as they are: it asked for no other ones. False when there is nothing to ask.
@@ -1084,39 +1120,14 @@ impl NgapServer {
         if !always_ask {
             return false;
         }
-        let Some(ue) = self.ue_auth_state.get(amf_ue_ngap_id).map(|s| s.amf_ue) else {
-            return false;
-        };
-        let subscription = ue.am_data.as_ref();
-        let subscription = subscription
-            .map(|data| crate::slice_selection::Subscription::from_json(&data["nssai"]));
-        let Some(subscription) = subscription.filter(|_| {
-            ue.supi.is_some()
-                && !ue.unauthenticated_emergency
-                && self.emergency.emergency_context(amf_ue_ngap_id).is_none()
-                && crate::slice_information::is_in_a_new_area(&ue)
-        }) else {
+        let asked = self.slices_to_ask_about(amf_ue_ngap_id);
+        let is_new = |(ue, _): &(_, _)| crate::slice_information::is_in_a_new_area(ue);
+        let Some((ue, subscription)) = asked.filter(is_new) else {
             return false;
         };
         let kind = StepKind::SliceInformation;
         self.begin_step(amf_ue_ngap_id, kind, move |deadline| async move {
-            let until = tokio::time::Instant::from(deadline);
-            let until = until.min(tokio::time::Instant::now() + NSSF_WAIT);
-            let answer = within(until, async {
-                let service = crate::sbi_path::SbiServiceType::NnssfNsselection;
-                let nssf = crate::sbi_path::producer(service).await?;
-                let own = amf_instance_id();
-                crate::slice_selection::ask_nssf(&nssf, &own, &ue, &subscription).await
-            })
-            .await;
-            let done = answer.map(|answer| {
-                let information = answer.information(&ue, &subscription)?;
-                let configured = answer.without_groups(&ue, &subscription, Some(&information));
-                Some(Box::new(InNewArea {
-                    information,
-                    configured,
-                }))
-            });
+            let done = within(deadline.into(), ask_in_area(&ue, &subscription)).await;
             StepResult::SliceInformation(done.unwrap_or_else(|e| {
                 log::warn!(
                     "No answer from the NSSF for a UE in a new tracking area ({e}): it keeps the \

@@ -33,6 +33,7 @@ pub mod service_name {
     pub const NUDM_SDM: &str = "nudm-sdm";
     pub const NSMF_PDUSESSION: &str = "nsmf-pdusession";
     pub const NNSSF_NSSELECTION: &str = "nnssf-nsselection";
+    pub const NNSSF_NSSAIAVAILABILITY: &str = "nnssf-nssaiavailability";
     pub const NPCF_AM_POLICY_CONTROL: &str = "npcf-am-policy-control";
     pub const NNSACF_NSAC: &str = "nnsacf-nsac";
     pub const NNRF_NFM: &str = "nnrf-nfm";
@@ -243,6 +244,8 @@ pub enum SbiServiceType {
     NsmfPdusession,
     /// NNSSF NS selection
     NnssfNsselection,
+    /// NNSSF NSSAI availability
+    NnssfNssaiavailability,
     /// NPCF AM policy control
     NpcfAmPolicyControl,
     /// NNSACF network slice admission control
@@ -272,6 +275,7 @@ impl SbiServiceType {
             Self::NudmSdm => service_name::NUDM_SDM,
             Self::NsmfPdusession => service_name::NSMF_PDUSESSION,
             Self::NnssfNsselection => service_name::NNSSF_NSSELECTION,
+            Self::NnssfNssaiavailability => service_name::NNSSF_NSSAIAVAILABILITY,
             Self::NpcfAmPolicyControl => service_name::NPCF_AM_POLICY_CONTROL,
             Self::NnsacfNsac => service_name::NNSACF_NSAC,
             Self::NnrfNfm => service_name::NNRF_NFM,
@@ -2994,7 +2998,7 @@ fn answered_at(producer: &Producer, response: &SbiResponse) -> Option<(String, u
 /// Where the NF of type `nf` is that made the resource of `response`. When the SCP found it,
 /// the answer names it: by its address, or by its instance alone (TS 29.500 §6.10.3.4), which
 /// the NRF then knows.
-async fn made_at(
+pub(crate) async fn made_at(
     producer: &Producer,
     response: &SbiResponse,
     nf: nextgcore_sbi::types::NfType,
@@ -3903,6 +3907,12 @@ async fn resolve_nf_endpoint_of(
             "NSSF_SBI_PORT",
             7777,
         ),
+        SbiServiceType::NnssfNssaiavailability => (
+            nextgcore_sbi::types::SbiServiceType::NnssfNssaiavailability,
+            "NSSF_SBI_ADDR",
+            "NSSF_SBI_PORT",
+            7777,
+        ),
         SbiServiceType::NpcfAmPolicyControl => (
             nextgcore_sbi::types::SbiServiceType::NpcfAmPolicyControl,
             "PCF_SBI_ADDR",
@@ -3943,7 +3953,7 @@ async fn resolve_nf_endpoint_of(
         SbiServiceType::NausfAuth => "AUSF",
         SbiServiceType::NudmUecm | SbiServiceType::NudmSdm => "UDM",
         SbiServiceType::NsmfPdusession => "SMF",
-        SbiServiceType::NnssfNsselection => "NSSF",
+        SbiServiceType::NnssfNsselection | SbiServiceType::NnssfNssaiavailability => "NSSF",
         SbiServiceType::NpcfAmPolicyControl => "PCF",
         SbiServiceType::NnsacfNsac => "NSACF",
         _ => "",
@@ -3952,8 +3962,14 @@ async fn resolve_nf_endpoint_of(
     let known = || sbi_ctx.find_nf_instances_by_service_among(nextgcore_service_type, among);
     let usable =
         |nf: &NfInstance| any.is_served_at(nf) && nf.endpoint_for(nextgcore_service_type).is_some();
+    // The NRF leaves out of a profile the services that were not asked for, and its answer
+    // replaces the known profiles: a search for one service of the NSSF would lose the other.
+    let services = match target_nf_type {
+        "NSSF" => "nnssf-nsselection,nnssf-nssaiavailability",
+        _ => service_type.service_name(),
+    };
     let search = || async {
-        if let Err(e) = amf_nrf_discover(target_nf_type, service_type.service_name()).await {
+        if let Err(e) = amf_nrf_discover(target_nf_type, services).await {
             log::debug!("{target_nf_type} discovery failed: {e}");
         }
     };
@@ -3991,6 +4007,7 @@ fn found_by_the_scp_for(service: SbiServiceType, subscriber: Subscriber<'_>) -> 
         SbiServiceType::NudmUecm => (NfType::Udm, Service::NudmUecm),
         SbiServiceType::NudmSdm => (NfType::Udm, Service::NudmSdm),
         SbiServiceType::NnssfNsselection => (NfType::Nssf, Service::NnssfNsselection),
+        SbiServiceType::NnssfNssaiavailability => (NfType::Nssf, Service::NnssfNssaiavailability),
         SbiServiceType::NpcfAmPolicyControl => (NfType::Pcf, Service::NpcfAmPolicyControl),
         _ => return None,
     };
