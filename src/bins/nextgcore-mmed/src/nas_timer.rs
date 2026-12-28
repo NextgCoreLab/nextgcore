@@ -228,6 +228,10 @@ fn handle_expiry(ctx: &MmeContext, mme_ue_id: u64, timer: NasTimer) {
 
         if state.retry_count >= MAX_RETRANSMISSIONS {
             state.stop();
+            if timer == NasTimer::T3460 {
+                // An AUTHENTICATION RESPONSE that comes now is too late.
+                mme_ue.take_challenge();
+            }
             true
         } else {
             let pkbuf = state.pkbuf.clone();
