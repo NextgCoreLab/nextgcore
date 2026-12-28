@@ -51,7 +51,7 @@ use crate::s11_build::{f_teid_interface as iface, GtpCause};
 /// T3485 (TS 24.301 Table 10.3.2): 8 s.
 pub const T3485_DURATION: Duration = Duration::from_secs(8);
 /// Retransmissions before the fifth expiry aborts the procedure (§6.4.2.6).
-const T3485_RETRANSMISSIONS: u32 = 4;
+pub(crate) const T3485_RETRANSMISSIONS: u32 = 4;
 
 /// How long the MME may take to answer a Create Bearer Request (#1216 review M5,
 /// #1228).
@@ -73,7 +73,7 @@ pub fn answer_budget() -> Duration {
 /// Whether `ue` is in an Attach that has not completed (Annex F NOTE 2). A UE
 /// that registered by TAU, or arrived by an N26 handover, never had an Attach
 /// in this MME and is not waited on.
-fn attach_in_progress(ue: &crate::context::MmeUe) -> bool {
+pub(crate) fn attach_in_progress(ue: &crate::context::MmeUe) -> bool {
     !ue.attach_completed && ue.nas_eps.type_ == crate::context::MmeEpsType::AttachRequest
 }
 
@@ -144,7 +144,8 @@ enum Parked {
     No,
     /// The ECM-IDLE UE is being paged (step 3).
     Paging,
-    /// The Attach has not completed (Annex F NOTE 2).
+    /// The Attach, or the activation of the PDN connection (#3778), has not completed
+    /// (Annex F NOTE 2).
     Attach,
     /// A handover is running (TS 23.401 §5.5.1.1.2, §5.5.1.2.2): the E-RAB SETUP
     /// is paused, or the eNB refused it as "handover triggered" (TS 36.413
@@ -302,7 +303,7 @@ fn ip_of(f: &Gtp2FTeidIe) -> IpAddr {
 }
 
 /// The lowest EPS bearer identity in 5..=15 that `mme_ue_id` does not use.
-fn free_ebi(ctx: &MmeContext, mme_ue_id: u64, taken: &[u8]) -> Option<u8> {
+pub(crate) fn free_ebi(ctx: &MmeContext, mme_ue_id: u64, taken: &[u8]) -> Option<u8> {
     (crate::context::MIN_EPS_BEARER_ID..=crate::context::MAX_EPS_BEARER_ID).find(|e| {
         !taken.contains(e)
                 && ctx.bearer_find_by_ebi(mme_ue_id, *e).is_none()
@@ -562,11 +563,11 @@ fn park_or_signal(
         pending().push(p);
         return;
     }
-    if attach_in_progress(ue) {
+    if attach_in_progress(ue) || crate::pdn_connection::in_progress(ue.id, p.linked_ebi) {
         // Annex F NOTE 2: no separate Bearer Setup before the Attach completes.
         log::info!(
-            "[{}] {what} for EBIs {:?} during the Attach: held until ATTACH COMPLETE (TS \
-             23.401 Annex F)",
+            "[{}] {what} for EBIs {:?} before its PDN connection is active: held (TS 23.401 \
+             Annex F)",
             ue.imsi_bcd,
             ebis_of(&p)
         );
@@ -1020,7 +1021,7 @@ fn answer_modify(ctx: &MmeContext, p: &PendingActivation) {
 
 /// Whether `ue`'s S1 connection is the source of an S1 handover in preparation
 /// or execution (a target context is allocated, TS 36.413 §8.4.1-§8.4.3).
-fn s1_handover_in_progress(ctx: &MmeContext, ue: &crate::context::MmeUe) -> bool {
+pub(crate) fn s1_handover_in_progress(ctx: &MmeContext, ue: &crate::context::MmeUe) -> bool {
     ctx.enb_ue_find_by_id(ue.enb_ue_id)
         .filter(|e| e.mme_ue_id == ue.id)
         .is_some_and(|e| {
@@ -1287,6 +1288,23 @@ pub fn on_attach_complete(ctx: &MmeContext, mme_ue_id: u64) {
     }
 }
 
+/// The PDN connection of `mme_ue_id` with the default bearer `linked_ebi` is active: what was
+/// held for it is signalled (#3778).
+pub fn on_pdn_active(ctx: &MmeContext, mme_ue_id: u64, linked_ebi: u8) {
+    let held: Vec<PendingActivation> = {
+        let mut list = pending();
+        let (held, kept): (Vec<_>, Vec<_>) = list.drain(..).partition(|p| {
+            p.mme_ue_id == mme_ue_id && p.linked_ebi == linked_ebi && p.parked == Parked::Attach
+        });
+        *list = kept;
+        held
+    };
+    for mut p in held {
+        signal(ctx, &mut p);
+        finish_or_keep(ctx, p);
+    }
+}
+
 /// The paging of `mme_ue_id` failed: its parked activations are refused "Unable to
 /// page UE" (TS 29.274 §7.2.4).
 pub fn on_paging_failed(ctx: &MmeContext, mme_ue_id: u64) {
@@ -1323,7 +1341,7 @@ fn remove_bearer(ctx: &MmeContext, bearer_id: u64) {
 
 /// Release at the eNB the E-RABs of failed bearers it did set up (no NAS message: the
 /// UE either refused the bearer or never answered).
-fn release_erabs(ctx: &MmeContext, mme_ue_id: u64, erabs: &[u8]) {
+pub(crate) fn release_erabs(ctx: &MmeContext, mme_ue_id: u64, erabs: &[u8]) {
     if erabs.is_empty() {
         return;
     }
@@ -1507,7 +1525,10 @@ pub fn sweep(ctx: &MmeContext, now: Instant) {
                 to_signal.push(list.remove(i));
                 continue;
             }
-            if p.parked == Parked::Attach && ue.as_ref().is_some_and(|u| !attach_in_progress(u)) {
+            if p.parked == Parked::Attach
+                && ue.as_ref().is_some_and(|u| !attach_in_progress(u))
+                && !crate::pdn_connection::in_progress(p.mme_ue_id, p.linked_ebi)
+            {
                 // The Attach is over (completed without the hook, or replaced):
                 // signal now; `signal` refuses it if the UE has no S1 connection.
                 to_signal.push(list.remove(i));
@@ -1640,7 +1661,7 @@ fn refused_held(mme_ue_id: u64, ebi: u8) -> bool {
         })
 }
 
-fn remember_refused(mme_ue_id: u64, ebi: u8) {
+pub(crate) fn remember_refused(mme_ue_id: u64, ebi: u8) {
     let now = Instant::now();
     let mut list = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     list.retain(|(_, _, at)| now.saturating_duration_since(*at) < REFUSED_HOLD);
@@ -1648,7 +1669,7 @@ fn remember_refused(mme_ue_id: u64, ebi: u8) {
     list.push((mme_ue_id, ebi, now));
 }
 
-/// An ACTIVATE DEDICATED EPS BEARER CONTEXT ACCEPT for `ebi`, which no bearer of
+/// An ACTIVATE DEDICATED (or DEFAULT) EPS BEARER CONTEXT ACCEPT for `ebi`, which no bearer of
 /// `mme_ue_id` has.
 ///
 /// TS 24.301 §7.3.2 g): an ESM message naming no existing EPS bearer context is
@@ -1676,7 +1697,7 @@ pub fn on_unknown_accept(ctx: &MmeContext, mme_ue_id: u64, ebi: u8) -> bool {
     };
     if !known {
         log::warn!(
-            "UE {mme_ue_id}: ACTIVATE DEDICATED EPS BEARER CONTEXT ACCEPT for EBI {ebi}, which \
+            "UE {mme_ue_id}: ACTIVATE EPS BEARER CONTEXT ACCEPT for EBI {ebi}, which \
              has no bearer; ignored (TS 24.301 §7.3.2 g)"
         );
         return false;
@@ -1702,7 +1723,7 @@ pub fn on_unknown_accept(ctx: &MmeContext, mme_ue_id: u64, ebi: u8) -> bool {
     match sent {
         Ok(_) => {
             log::warn!(
-                "[{}] late ACTIVATE DEDICATED EPS BEARER CONTEXT ACCEPT for EBI {ebi}, whose \
+                "[{}] late ACTIVATE EPS BEARER CONTEXT ACCEPT for EBI {ebi}, whose \
                  activation was already refused: DEACTIVATE EPS BEARER CONTEXT REQUEST sent",
                 mme_ue.imsi_bcd
             );

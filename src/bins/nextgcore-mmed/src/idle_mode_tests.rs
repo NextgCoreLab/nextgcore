@@ -1871,9 +1871,14 @@ pub(crate) const DEDICATED_SGW_S1U: u32 = 0x0956_5106;
 /// Bearer Context with EBI 0, a TFT, the S1-U SGW F-TEID (instance 0), the PGW's
 /// S5/S8-U F-TEID (instance 1) and a Bearer QoS of QCI 1, MBR 128 / GBR 64 kbit/s.
 fn cbr(teid: u32, seq: u32) -> Vec<u8> {
+    cbr_for(teid, seq, 5)
+}
+
+/// [`cbr`] for the PDN connection with the default bearer `lbi`.
+pub(crate) fn cbr_for(teid: u32, seq: u32, lbi: u8) -> Vec<u8> {
     use nextgcore_gtp::v2::{Gtp2BearerQosIe, Gtp2EbiIe, Gtp2FTeidIe, Gtp2Ie};
     let mut m = Gtp2Message::new(nextgcore_gtp::v2::Gtp2Header::new(95, teid, seq));
-    m.add_ie(Gtp2EbiIe::new(5).to_ie(0));
+    m.add_ie(Gtp2EbiIe::new(lbi).to_ie(0));
     let mut bc = Gtp2BearerContextIe::new();
     bc.set_ebi(0);
     bc.add_ie(Gtp2Ie::from_slice(

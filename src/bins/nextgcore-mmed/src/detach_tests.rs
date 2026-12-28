@@ -370,6 +370,12 @@ fn replaced_then_requested(sgw: &UdpSocket, tacs: (u16, u16)) -> (Ue, Ue, Gtp2Me
             .unwrap()
             .imsi_bcd = imsi.clone();
     }
+    if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&fresh.mme_ue_id) {
+        ue.session = vec![crate::context::SessionData {
+            name: "internet".to_string(),
+            ..Default::default()
+        }];
+    }
     let sent = crate::gtp_path::send_delete_all_sessions_for_replaced(ctx, stale.mme_ue_id, &imsi)
         .expect("sent");
     assert_eq!(sent.len(), 1);

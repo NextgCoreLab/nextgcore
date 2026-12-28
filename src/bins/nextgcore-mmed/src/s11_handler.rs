@@ -522,6 +522,11 @@ fn apply_create_session_response(
         crate::moved_ue::answered(ctx, pending.sess_id, Some(data));
         return;
     }
+    // #3778: a further PDN connection of an attached UE; the same holds.
+    if let Some(pending) = crate::gtp_path::take_pending_further(sequence_number) {
+        crate::pdn_connection::answered(ctx, local_teid, pending.sess_id, Some(data));
+        return;
+    }
 
     if data.cause != gtp2_cause::REQUEST_ACCEPTED {
         // TS 29.274 §8.4: 16 is "Request accepted". Anything else means no bearer
@@ -569,8 +574,7 @@ fn apply_create_session_response(
             continue_attach(ctx, mme_ue_id, &pending);
         }
         other => {
-            // A standalone PDN connectivity request and a path switch each have
-            // their own continuation, and none of them is an Attach Accept. Naming the
+            // A path switch has its own continuation, which is no Attach Accept. Naming the
             // action rather than staying silent, because "session created and nothing
             // happened" is otherwise indistinguishable from a missing call site — which
             // is exactly the defect #329 fixed.
@@ -827,7 +831,6 @@ fn reject_create_session(
     sequence_number: u32,
     gtp_cause: u8,
 ) {
-    use crate::nas_path::GtpCreateAction as NasCreateAction;
     use crate::s11_build::GtpCreateAction;
 
     let Some(pending) = crate::gtp_path::take_pending_create(sequence_number) else {
@@ -841,9 +844,8 @@ fn reject_create_session(
         log::warn!("rejected Create Session Response for local TEID {local_teid:#x} matches no UE");
         return;
     };
-    let nas_action = match pending.create_action {
-        GtpCreateAction::AttachRequest => NasCreateAction::InAttachRequest,
-        GtpCreateAction::UplinkNasTransport => NasCreateAction::InPdnConnectivity,
+    match pending.create_action {
+        GtpCreateAction::AttachRequest => {}
         other => {
             // A path switch owns its own failure handling; it is not answered
             // with an ESM reject.
@@ -853,7 +855,7 @@ fn reject_create_session(
             );
             return;
         }
-    };
+    }
     let (Some(enb_ue), Some(sess)) = (
         ctx.enb_ue_find_by_id(pending.enb_ue_id),
         ctx.sess_find_by_id(pending.sess_id),
@@ -864,36 +866,30 @@ fn reject_create_session(
         );
         return;
     };
-    let esm_cause = esm_cause_enum(esm_cause_from_gtp(gtp_cause));
+    let esm_cause = esm_cause_for_gtp(gtp_cause);
 
-    {
-        // A snapshot, not a pool guard: a standalone PDN CONNECTIVITY REJECT is
-        // protected under the live context, which takes the pool's write lock (#497).
-        let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
-            return;
-        };
-        log::warn!(
-            "[{}] answering the refused PDN connection with ESM cause {esm_cause:?} ({:?})",
-            mme_ue.imsi_bcd,
-            nas_action
-        );
-        if let Err(e) = crate::nas_path::nas_eps_send_pdn_connectivity_reject(
-            ctx, &sess, &mme_ue, &enb_ue, esm_cause, nas_action,
-        ) {
-            log::error!("PDN Connectivity / Attach Reject send failed: {e}");
-        }
+    let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
+        return;
+    };
+    log::warn!(
+        "[{}] answering the refused PDN connection with ESM cause {esm_cause:?}",
+        mme_ue.imsi_bcd
+    );
+    if let Err(e) = crate::nas_path::nas_eps_send_pdn_connectivity_reject(
+        ctx,
+        &sess,
+        &mme_ue,
+        &enb_ue,
+        esm_cause,
+        crate::nas_path::GtpCreateAction::InAttachRequest,
+    ) {
+        log::error!("Attach Reject send failed: {e}");
     }
+}
 
-    if nas_action == NasCreateAction::InPdnConnectivity {
-        // The refused standalone PDN connection must not linger as a session.
-        for bearer_id in &sess.bearer_list {
-            ctx.bearer_remove(*bearer_id);
-        }
-        ctx.sess_remove(sess.id);
-        if let Some(mme_ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
-            mme_ue.sess_list.retain(|id| *id != sess.id);
-        }
-    }
+/// The ESM cause for the UE when the Serving GW or the PDN GW refused with `gtp_cause`.
+pub(crate) fn esm_cause_for_gtp(gtp_cause: u8) -> crate::esm_build::EsmCause {
+    esm_cause_enum(esm_cause_from_gtp(gtp_cause))
 }
 
 /// The ESM cause value from `esm_cause_from_gtp` as the NAS builder's enum.
@@ -922,7 +918,11 @@ fn esm_cause_enum(value: u8) -> crate::esm_build::EsmCause {
 /// TS 29.274 §8.14 lets the network grant a narrower type than was asked for (an
 /// IPv4v6 request answered with IPv4 only), and honouring the request instead would
 /// have the MME tell the UE it has an address family the PGW did not allocate.
-fn store_paa(ctx: &crate::context::MmeContext, sess_id: u64, data: &CreateSessionResponseData) {
+pub(crate) fn store_paa(
+    ctx: &crate::context::MmeContext,
+    sess_id: u64,
+    data: &CreateSessionResponseData,
+) {
     use crate::esm_build::PdnType;
 
     // GTPv2 code points (TS 29.274 §8.14 / §8.34): Non-IP is 4 and Ethernet 5 —
@@ -1393,6 +1393,7 @@ fn handle_delete_bearer_request(raw: &[u8], sequence_number: u32, peer: SocketAd
                 // #641 follow-up, TS 24.301 §6.4.2.6 b): the PDN GW deletes the whole
                 // PDN connection; a dedicated bearer activation on it ends locally.
                 if let crate::bearer_deactivation::DeleteBearerAnswer::Lbi(lbi) = &answer {
+                    crate::pdn_connection::stop(mme_ue_id, *lbi);
                     crate::bearer_activation::settle_for_pdn(
                         ctx,
                         mme_ue_id,
@@ -3356,6 +3357,7 @@ mod tests {
                 sess_id,
             },
         );
+        crate::pdn_connection::asked_for_test(mme_ue_id, 1, sess_id, 6);
 
         let rejected = CreateSessionResponseData {
             cause: 78, // Missing or unknown APN
@@ -3391,7 +3393,7 @@ mod tests {
         crate::gtp_path::record_pending_create_for_test(
             4252,
             crate::gtp_path::PendingCreate {
-                create_action: GtpCreateAction::UplinkNasTransport,
+                create_action: GtpCreateAction::AttachRequest,
                 enb_ue_id,
                 sess_id,
             },
@@ -3604,11 +3606,10 @@ mod tests {
 
     /// A NON-attach create action must NOT produce an Attach Accept.
     ///
-    /// A standalone PDN connectivity request and a path switch each own their
-    /// continuation; emitting an Attach Accept for any of them would answer a procedure
+    /// A path switch owns its continuation; an Attach Accept for it would answer a procedure
     /// the UE did not start. This is the gate the revert table exercises.
     #[test]
-    fn a_pdn_connectivity_create_action_does_not_drive_the_attach_accept() {
+    fn a_path_switch_create_action_does_not_drive_the_attach_accept() {
         let _guard = crate::gtp_path::lock_s11();
         crate::gtp_path::clear_pending_creates_for_test();
 
@@ -3616,7 +3617,7 @@ mod tests {
         crate::gtp_path::record_pending_create_for_test(
             4245,
             crate::gtp_path::PendingCreate {
-                create_action: GtpCreateAction::UplinkNasTransport,
+                create_action: GtpCreateAction::PathSwitchRequest,
                 enb_ue_id,
                 sess_id,
             },
@@ -3635,7 +3636,7 @@ mod tests {
                 .t3450
                 .pkbuf
                 .is_none(),
-            "a session creation for a PDN connectivity request must NOT emit an Attach Accept"
+            "a session creation for a path switch must NOT emit an Attach Accept"
         );
         // The bookkeeping still happened: the TEIDs and the PAA are the response's
         // content regardless of which procedure asked for them.

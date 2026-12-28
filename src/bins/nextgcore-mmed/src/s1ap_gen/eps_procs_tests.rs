@@ -1332,6 +1332,7 @@ fn an_eps_to_5gs_handover_runs_against_the_amfs_own_n26_codec() {
         sequence: 0x735,
         amf_peer: amf_sock.local_addr().unwrap(),
         amf_teid: Some(0xA735),
+        given_ebis: 1 << 5,
     });
     let notification = amf::build_forward_relocation_complete_notification(0x0735, teid);
     let mut acks = Vec::new();

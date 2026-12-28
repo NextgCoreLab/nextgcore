@@ -371,6 +371,8 @@ pub struct EpsTo5gsRelocation {
     pub amf_peer: SocketAddr,
     /// The target AMF's N26 TEID, known once its response accepted.
     pub amf_teid: Option<u32>,
+    /// The default EBIs of the PDN connections that the AMF was given (bit n for EBI n).
+    pub given_ebis: u16,
 }
 
 /// Keyed by this MME's N26 TEID for the relocation, which is the header TEID
@@ -468,8 +470,8 @@ pub fn clear_eps_to_5gs_relocations_for_test() {
 /// leaving it waiting out TS1RELOCprep.
 pub fn send_eps_to_5gs_relocation<F>(
     ctx: &MmeContext,
-    mme_ue_id: u64,
-    source_enb_ue_id: u64,
+    (mme_ue_id, source_enb_ue_id): (u64, u64),
+    given_ebis: u16,
     build: F,
 ) -> Result<u32, String>
 where
@@ -508,6 +510,7 @@ where
                 sequence: seq,
                 amf_peer: peer,
                 amf_teid: None,
+                given_ebis,
             },
         );
     }
@@ -1880,6 +1883,7 @@ mod tests {
             sequence: seq,
             amf_peer: amf_addr,
             amf_teid: None,
+            given_ebis: 1 << 5,
         });
         let rsp = nextgcore_amfd::n26_eps_to_5gs::build_forward_relocation_response_refusal(
             seq,
