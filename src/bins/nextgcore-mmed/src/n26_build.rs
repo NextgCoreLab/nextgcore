@@ -1185,6 +1185,8 @@ pub fn apply_mm_context(mme_ue: &mut MmeUe, ctx: &Gtp2MmContextIe) {
     // context respectively."* -- i.e. carried across, not reset to zero.
     mme_ue.dl_count = ctx.nas_downlink_count;
     mme_ue.ul_count = ctx.nas_uplink_count;
+    // The AMF's is the one of the last message that it verified (TS 24.501 §4.4.3.1).
+    mme_ue.ul_count_established = true;
     // §8.6.1: *"The selected EPS NAS algorithms shall be set to the EPS algorithms
     // signalled to the UE by the AMF"*, which is what the MM Context's Used NAS
     // Cipher / Used NAS integrity protection algorithm carry.
@@ -1861,6 +1863,10 @@ mod tests {
             "the 5G downlink NAS COUNT is CARRIED ACROSS, not reset (TS 33.501 §8.6.1)"
         );
         assert_eq!(ue.ul_count, 0x0004_0506 & 0x00FF_FFFF);
+        assert!(
+            ue.ul_count_established,
+            "the AMF accepted a message with it"
+        );
         assert_eq!(ue.selected_enc_algorithm, 2);
         assert_eq!(ue.selected_int_algorithm, 1);
         // TS 33.401 Annex A.7: algorithm type 1 is NAS ciphering, 2 is NAS integrity.

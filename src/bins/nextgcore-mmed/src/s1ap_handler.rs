@@ -2525,15 +2525,32 @@ fn release_s1_connection(ctx: &MmeContext, enb_ue_id: u64) {
                 .mme_ue_find_by_id(enb_ue.mme_ue_id)
                 .is_some_and(|mme_ue| mme_ue.enb_ue_id == enb_ue_id);
             if still_attached {
-                ctx.enb_ue_deassociate_mme_ue(enb_ue_id, enb_ue.mme_ue_id);
                 idle_ue = Some(enb_ue.mme_ue_id);
             }
         }
     }
+    if let Some(mme_ue_id) = idle_ue {
+        leave_s1_connection(ctx, enb_ue_id, mme_ue_id);
+    }
     ctx.enb_ue_remove(enb_ue_id);
-    let Some(mme_ue_id) = idle_ue else {
+}
+
+/// The UE has no connection any more. An attach that the UE is not authenticated for ends with it
+/// (TS 24.301 §5.5.1.2.7 a), whatever else the UE sent since, and so does a context that another
+/// first message made and that has no security context. Any other UE is ECM-IDLE.
+pub(crate) fn leave_s1_connection(ctx: &MmeContext, enb_ue_id: u64, mme_ue_id: u64) {
+    ctx.enb_ue_deassociate_mme_ue(enb_ue_id, mme_ue_id);
+    let ends = ctx.mme_ue_find_by_id(mme_ue_id).filter(|ue| {
+        (ue.attach_request.is_some() || !ue.security_context_available) && !ue.imsi_authenticated
+    });
+    if let Some(ue) = ends {
+        log::info!(
+            "UE {mme_ue_id}: the connection is gone before the authentication; context removed"
+        );
+        ctx.mme_ue_remove(mme_ue_id);
+        ctx.sgw_ue_remove(ue.sgw_ue_id);
         return;
-    };
+    }
     // #891, TS 23.401 §5.3.5 step 2: the UE is ECM-IDLE, so the Serving GW must
     // stop forwarding downlink to the released eNB endpoints and buffer it (and
     // notify, so the UE is paged). A release that went through the S1 release
@@ -6144,6 +6161,9 @@ mod tests {
         let enb_ue_id = ctx.enb_ue_add(enb_id, 100);
         let mme_ue_id = ctx.mme_ue_add(enb_ue_id);
         ctx.enb_ue_associate_mme_ue(enb_ue_id, mme_ue_id);
+        if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+            ue.security_context_available = true;
+        }
         let mme_ue_s1ap_id = ctx.enb_ue_find_by_id(enb_ue_id).unwrap().mme_ue_s1ap_id;
         {
             let mut pool = ctx.mme_ue_pool.write().unwrap();
@@ -7100,6 +7120,12 @@ mod tests {
         ]
     }
 
+    fn ue_with_the_test_imsi(ctx: &MmeContext) -> Option<MmeUe> {
+        let pool = ctx.mme_ue_pool.read().unwrap();
+        let ue = pool.values().find(|ue| ue.imsi_bcd == "001010123456789");
+        ue.cloned()
+    }
+
     #[test]
     fn test_initial_ue_message_dispatches_attach_request_into_emm() {
         let ctx = ctx_with_gummei();
@@ -7128,12 +7154,10 @@ mod tests {
         assert!(out.is_empty(), "no S1AP-level response is due");
 
         // The EMM attach handler ran: the NAS PDU was decoded, the subscriber
-        // identity parsed onto a UE context, and that context indexed by IMSI.
+        // identity parsed onto a UE context.
         // Before issue #43 the PDU was logged and dropped here.
-        let mme_ue_id = ctx
-            .mme_ue_find_by_imsi("001010123456789")
-            .expect("the Attach Request must reach emm_handler");
-        let mme_ue = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+        let mme_ue =
+            ue_with_the_test_imsi(&ctx).expect("the Attach Request must reach emm_handler");
         assert_eq!(mme_ue.nas_eps.attach_type, 1);
         assert_eq!(mme_ue.tai.tac, 1);
         assert_eq!(mme_ue.e_cgi.cell_id, 0x100);
@@ -7213,7 +7237,7 @@ mod tests {
         );
         assert!(out.is_empty());
         assert!(
-            ctx.mme_ue_find_by_imsi("001010123456789").is_some(),
+            ue_with_the_test_imsi(&ctx).is_some(),
             "a known S1 connection must have its NAS PDU dispatched"
         );
     }
@@ -7747,12 +7771,10 @@ mod tests {
             let enb_ue_id = ctx.enb_ue_add(enb_id, s1ap_id);
             let mme_ue_id = mme_ue_id.unwrap_or_else(|| ctx.mme_ue_add(enb_ue_id));
             ctx.enb_ue_associate_mme_ue(enb_ue_id, mme_ue_id);
-            ctx.mme_ue_pool
-                .write()
-                .unwrap()
-                .get_mut(&mme_ue_id)
-                .unwrap()
-                .ics_pending_on = enb_ue_id;
+            if let Some(ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
+                ue.security_context_available = true;
+                ue.ics_pending_on = enb_ue_id;
+            }
             let mme_ue_s1ap_id = ctx.enb_ue_find_by_id(enb_ue_id).unwrap().mme_ue_s1ap_id;
             (enb_ue_id, mme_ue_id, mme_ue_s1ap_id)
         };

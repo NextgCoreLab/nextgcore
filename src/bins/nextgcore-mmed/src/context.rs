@@ -1135,6 +1135,10 @@ pub struct MmeUe {
     pub imsi_bcd: String,
     /// The UE authenticated as `imsi_bcd`, here or at the AMF it came from.
     pub imsi_authenticated: bool,
+    /// The IEs of the ATTACH REQUEST that this context is for. Another attach has its own context.
+    pub attach_request: Option<Vec<u8>>,
+    /// The number of the last S6a request. The answer to an older one is not used.
+    pub s6a_request: u64,
     /// IMEISV
     pub imeisv: [u8; NEXTGCORE_MAX_IMEISV_LEN],
     /// IMEISV length
@@ -1197,6 +1201,8 @@ pub struct MmeUe {
     /// Re-synchronization-Info in the next Authentication-Information-Request,
     /// which `fd_path::mme_s6a_send_air` already accepts.
     pub resync_auts: Option<[u8; NEXTGCORE_AUTS_LEN]>,
+    /// The last answer of the UE to a challenge was a synch failure.
+    pub synch_failure: bool,
     /// Can restore context flag
     pub can_restore_context: bool,
     /// Memento for context backup
@@ -1224,8 +1230,10 @@ pub struct MmeUe {
     pub knas_enc: [u8; NEXTGCORE_SHA256_DIGEST_SIZE / 2],
     /// Downlink NAS count
     pub dl_count: u32,
-    /// Uplink NAS count
+    /// The largest uplink NAS COUNT of a verified message (TS 24.301 §4.4.3.1), 0 before the first.
     pub ul_count: u32,
+    /// `ul_count` is the one of a message, with the security context in use.
+    pub ul_count_established: bool,
     /// KeNB
     pub kenb: [u8; NEXTGCORE_SHA256_DIGEST_SIZE],
     /// Hash MME
@@ -1378,6 +1386,11 @@ impl std::fmt::Debug for MmeUe {
         d.field("imsi", &self.imsi);
         d.field("imsi_len", &self.imsi_len);
         d.field("imsi_bcd", &self.imsi_bcd);
+        d.field(
+            "attach_request",
+            &self.attach_request.as_ref().map(Vec::len),
+        );
+        d.field("s6a_request", &self.s6a_request);
         d.field("imeisv", &self.imeisv);
         d.field("imeisv_len", &self.imeisv_len);
         d.field("masked_imeisv", &self.masked_imeisv);
@@ -1406,6 +1419,7 @@ impl std::fmt::Debug for MmeUe {
         );
         d.field("mac_failed", &self.mac_failed);
         d.field("resync_auts", &"<redacted>");
+        d.field("synch_failure", &self.synch_failure);
         d.field("can_restore_context", &self.can_restore_context);
         d.field("memento", &self.memento);
         d.field("ue_network_capability", &self.ue_network_capability);
@@ -1423,6 +1437,7 @@ impl std::fmt::Debug for MmeUe {
         d.field("knas_enc", &"<redacted>");
         d.field("dl_count", &self.dl_count);
         d.field("ul_count", &self.ul_count);
+        d.field("ul_count_established", &self.ul_count_established);
         d.field("kenb", &"<redacted>");
         d.field("hash_mme", &self.hash_mme);
         d.field("nonceue", &self.nonceue);
@@ -1475,6 +1490,13 @@ impl std::fmt::Debug for MmeUe {
 }
 
 impl MmeUe {
+    /// The UE answered the challenge, or it is given up: whether there was one. A vector is for one
+    /// challenge.
+    pub fn take_challenge(&mut self) -> bool {
+        self.xres = [0; NEXTGCORE_MAX_RES_LEN];
+        std::mem::take(&mut self.xres_len) != 0
+    }
+
     /// Record the IMSI in both forms the context carries: `imsi_bcd` (digits, for
     /// logs and indexing) and `imsi`/`imsi_len` (TBCD octets, TS 29.274 §8.3 /
     /// TS 29.002, which is what goes on the wire in S11 and S6a). `imsi_len` is
@@ -1483,7 +1505,11 @@ impl MmeUe {
     /// fifteen zero octets as the IMSI.
     pub fn set_imsi(&mut self, imsi_bcd: &str) {
         if self.imsi_bcd != imsi_bcd {
+            // A vector and the subscription data are for the IMSI that they were asked for.
             self.imsi_authenticated = false;
+            self.take_challenge();
+            self.resync_auts = None;
+            self.s6a_request += 1;
         }
         self.imsi_bcd = imsi_bcd.to_string();
         let tbcd = crate::n26_build::string_to_bcd(imsi_bcd);
@@ -2395,9 +2421,11 @@ impl MmeContext {
                 crate::gtp_path::forget_ue(id);
             }
             // Remove from hash tables
-            if !ue.imsi_bcd.is_empty() {
-                self.imsi_ue_hash.write().unwrap().remove(&ue.imsi_bcd);
+            let mut by_imsi = self.imsi_ue_hash.write().unwrap();
+            if by_imsi.get(&ue.imsi_bcd) == Some(&id) {
+                by_imsi.remove(&ue.imsi_bcd);
             }
+            drop(by_imsi);
             // #329: keyed by the REMOVED context's TEID, not by anything re-derived —
             // the same discipline the IMSI line above follows, and for the same reason
             // a previous defect here taught (re-deriving the key dropped the surviving
@@ -2452,7 +2480,7 @@ impl MmeContext {
         self.mme_s11_teid_hash.read().unwrap().get(&teid).copied()
     }
 
-    /// Set IMSI for MME UE
+    /// Set the IMSI of a UE and find the UE by it from now on.
     pub fn mme_ue_set_imsi(&self, id: u64, imsi_bcd: &str) -> bool {
         if let Some(ue) = self.mme_ue_pool.write().unwrap().get_mut(&id) {
             ue.set_imsi(imsi_bcd);
