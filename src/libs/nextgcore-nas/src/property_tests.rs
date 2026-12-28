@@ -385,10 +385,10 @@ mod tests {
                 let plmn_id = PlmnId::new(mcc, mnc, mnc_len);
 
                 let mut buf = BytesMut::new();
-                plmn_id.encode(&mut buf);
+                plmn_id.put_nas_octets(&mut buf);
 
                 let mut bytes = buf.freeze();
-                let decoded = PlmnId::decode(&mut bytes).unwrap();
+                let decoded = PlmnId::read_nas_octets(&mut bytes).unwrap();
 
                 prop_assert_eq!(decoded.mcc, plmn_id.mcc);
                 // MNC comparison depends on mnc_len

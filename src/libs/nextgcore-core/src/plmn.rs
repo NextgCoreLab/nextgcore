@@ -104,9 +104,157 @@ pub fn config_digits(
     }
 }
 
+/// The digit of a 2-digit MNC that is not there.
+const FILLER: u8 = 0xF;
+
+/// The digits of a PLMN ID, for the 3 octets that carry it (#3738).
+///
+/// There are two orders, and with an MNC of 3 digits they differ. 310/410 is
+///
+/// - `13 40 01` in the PLMN Identity of the RAN protocols: NGAP (TS 38.413 §9.3.3.5), S1AP
+///   (TS 36.413 §9.2.3.8), NRPPa (TS 38.455). The digits follow each other.
+/// - `13 00 14` in NAS (TS 24.501 §9.11.3.4), GTP-C (TS 29.274), Diameter (TS 29.272) and the
+///   TMGI (TS 24.008 §10.5.6.13), also in the TMGI that NGAP carries. MNC digit 3 is in the
+///   second octet.
+///
+/// Octets that go from one kind of interface to the other go through the digits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlmnDigits {
+    /// The 3 digits of the MCC.
+    pub mcc: [u8; 3],
+    /// The digits of the MNC. The third is `0xF` when it has 2.
+    pub mnc: [u8; 3],
+}
+
+impl PlmnDigits {
+    /// What octets with no PLMN in them are read as.
+    const NONE: Self = Self {
+        mcc: [FILLER; 3],
+        mnc: [FILLER; 3],
+    };
+
+    /// Of the two strings of a TS 29.571 `PlmnId`. `None` when they are not 3, and 2 or 3,
+    /// digits.
+    pub fn new(mcc: &str, mnc: &str) -> Option<Self> {
+        if !PlmnPart::Mcc.accepts(mcc) || !PlmnPart::Mnc.accepts(mnc) {
+            return None;
+        }
+        let digit = |s: &str, i: usize| s.as_bytes().get(i).map_or(FILLER, |b| b - b'0');
+        Some(Self {
+            mcc: [0, 1, 2].map(|i| digit(mcc, i)),
+            mnc: [0, 1, 2].map(|i| digit(mnc, i)),
+        })
+    }
+
+    /// Whether every digit is one.
+    pub fn is_valid(&self) -> bool {
+        let [first, second, third] = self.mnc;
+        self.mcc.iter().chain([&first, &second]).all(|d| *d <= 9) && (third <= 9 || third == FILLER)
+    }
+
+    /// The PLMN Identity of NGAP, S1AP and NRPPa.
+    pub fn to_ran_octets(self) -> [u8; 3] {
+        let [first, second, third] = self.mnc;
+        if third == FILLER {
+            return self.to_nas_octets();
+        }
+        [
+            self.mcc[1] << 4 | self.mcc[0],
+            first << 4 | self.mcc[2],
+            third << 4 | second,
+        ]
+    }
+
+    /// The digits of a PLMN Identity of NGAP, S1AP or NRPPa. Octets with no PLMN in them give
+    /// digits that [`Self::is_valid`] refuses.
+    pub fn from_ran_octets(octets: [u8; 3]) -> Self {
+        let [_, b, c] = octets;
+        if b >> 4 == FILLER {
+            return Self::from_nas_octets(octets);
+        }
+        if c >> 4 == FILLER {
+            // A third digit that is the filler would make another, valid PLMN of it.
+            return Self::NONE;
+        }
+        Self {
+            mnc: [b >> 4, c & 0x0F, c >> 4],
+            ..Self::from_nas_octets(octets)
+        }
+    }
+
+    /// The PLMN of NAS, GTP-C, Diameter and a TMGI.
+    pub fn to_nas_octets(self) -> [u8; 3] {
+        [
+            self.mcc[1] << 4 | self.mcc[0],
+            self.mnc[2] << 4 | self.mcc[2],
+            self.mnc[1] << 4 | self.mnc[0],
+        ]
+    }
+
+    /// The digits of a PLMN of NAS, GTP-C, Diameter or a TMGI. Octets with no PLMN in them give
+    /// digits that [`Self::is_valid`] refuses.
+    pub fn from_nas_octets([a, b, c]: [u8; 3]) -> Self {
+        Self {
+            mcc: [a & 0x0F, a >> 4, b & 0x0F],
+            mnc: [c & 0x0F, c >> 4, b >> 4],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The octets are of the figures: TS 38.413 §9.3.3.5 and TS 24.008 §10.5.6.13.
+    #[test]
+    fn the_two_orders_of_a_3_digit_mnc_3738() {
+        for (mcc, mnc, ran, nas) in [
+            ("310", "410", [0x13, 0x40, 0x01], [0x13, 0x00, 0x14]),
+            ("310", "260", [0x13, 0x20, 0x06], [0x13, 0x00, 0x62]),
+            ("123", "456", [0x21, 0x43, 0x65], [0x21, 0x63, 0x54]),
+        ] {
+            let plmn = PlmnDigits::new(mcc, mnc).expect("digits");
+            assert_eq!(plmn.to_ran_octets(), ran, "{mcc}/{mnc}");
+            assert_eq!(plmn.to_nas_octets(), nas, "{mcc}/{mnc}");
+            assert_eq!(PlmnDigits::from_ran_octets(ran), plmn);
+            assert_eq!(PlmnDigits::from_nas_octets(nas), plmn);
+        }
+    }
+
+    #[test]
+    fn a_2_digit_mnc_has_the_same_octets_in_both_orders_3738() {
+        for (mcc, mnc, octets) in [
+            ("001", "01", [0x00, 0xF1, 0x10]),
+            ("999", "70", [0x99, 0xF9, 0x07]),
+            ("208", "93", [0x02, 0xF8, 0x39]),
+        ] {
+            let plmn = PlmnDigits::new(mcc, mnc).expect("digits");
+            assert_eq!(plmn.to_ran_octets(), octets);
+            assert_eq!(plmn.to_nas_octets(), octets);
+            assert_eq!(PlmnDigits::from_ran_octets(octets), plmn);
+            assert_eq!(PlmnDigits::from_nas_octets(octets), plmn);
+        }
+    }
+
+    #[test]
+    fn octets_and_strings_with_no_plmn_give_none_3738() {
+        for octets in [[0xFF; 3], [0x1A, 0x40, 0x01], [0x13, 0x4A, 0x01]] {
+            assert!(!PlmnDigits::from_ran_octets(octets).is_valid());
+            assert!(!PlmnDigits::from_nas_octets(octets).is_valid());
+        }
+        // The filler in the place of MNC digit 3 is not 310/41.
+        assert!(!PlmnDigits::from_ran_octets([0x13, 0x40, 0xF1]).is_valid());
+        assert!(!PlmnDigits::from_nas_octets([0x13, 0xA0, 0x14]).is_valid());
+        for (mcc, mnc) in [
+            ("31", "410"),
+            ("3100", "41"),
+            ("310", "4"),
+            ("310", "4100"),
+            ("31x", "41"),
+        ] {
+            assert_eq!(PlmnDigits::new(mcc, mnc), None, "{mcc}/{mnc}");
+        }
+    }
 
     fn yaml(s: &str) -> serde_yaml::Value {
         serde_yaml::from_str(s).expect("yaml scalar")

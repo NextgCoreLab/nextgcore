@@ -12,6 +12,7 @@
 //! All error outcomes carry ProblemDetails bodies per TS 29.500 §5.2.7.
 //! Malformed input returns 400 — handlers never panic on bad bodies.
 
+use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::log_redact::log_ue;
@@ -9765,7 +9766,7 @@ fn parse_mbs_session_id(value: &Value) -> Result<Tmgi, Box<SbiResponse>> {
     let Some(plmn) = tmgi.get("plmnId") else {
         return Err(Box::new(mandatory_ie_missing("mbsSessionId.tmgi.plmnId")));
     };
-    let Some(plmn_bytes) = plmn_id_to_bcd(plmn) else {
+    let Some(plmn_bytes) = tmgi_plmn(plmn) else {
         return Err(Box::new(mandatory_ie_incorrect(
             "mbsSessionId.tmgi.plmnId",
             "mcc must be 3 digits and mnc 2 or 3 digits",
@@ -9775,25 +9776,10 @@ fn parse_mbs_session_id(value: &Value) -> Result<Tmgi, Box<SbiResponse>> {
     Ok(Tmgi::new(service, plmn_bytes))
 }
 
-/// Encode a `PlmnId { mcc, mnc }` as the 3 BCD octets NGAP carries
-/// (TS 24.008 §10.5.1.13: MCC digits then MNC, with a 2-digit MNC padded `0xF`).
-fn plmn_id_to_bcd(plmn: &Value) -> Option<[u8; 3]> {
-    let mcc = plmn.get("mcc").and_then(Value::as_str)?;
-    let mnc = plmn.get("mnc").and_then(Value::as_str)?;
-    if mcc.len() != 3 || !(2..=3).contains(&mnc.len()) {
-        return None;
-    }
-    let d: Vec<u8> = mcc
-        .chars()
-        .chain(mnc.chars())
-        .map(|c| c.to_digit(10).map(|v| v as u8))
-        .collect::<Option<_>>()?;
-    let (mnc1, mnc2, mnc3) = if mnc.len() == 2 {
-        (0x0F, d[3], d[4])
-    } else {
-        (d[5], d[3], d[4])
-    };
-    Some([d[0] | (d[1] << 4), d[2] | (mnc1 << 4), mnc2 | (mnc3 << 4)])
+/// The octets of a TS 29.571 `PlmnId` in a TMGI (TS 24.008 §10.5.6.13, #3738).
+fn tmgi_plmn(plmn: &Value) -> Option<[u8; 3]> {
+    let (mcc, mnc) = (plmn["mcc"].as_str()?, plmn["mnc"].as_str()?);
+    PlmnDigits::new(mcc, mnc).map(PlmnDigits::to_nas_octets)
 }
 
 /// The binary part that the `ngapData` of an `n2MbsSmInfo` names.
@@ -10750,8 +10736,10 @@ fn ng_ran_node_from_json(node: &Value) -> Option<crate::ngap_types::GlobalRanNod
             .flatten()
             .filter(|id| bits >= 32 || id >> bits == 0)
     };
-    let plmn_identity =
-        crate::n26_build::encode_plmn_bcd(&node.get("plmnId").and_then(plmn_id_from_json)?);
+    let plmn_identity = node
+        .get("plmnId")
+        .and_then(plmn_id_from_json)?
+        .to_ran_octets();
     match (node.get("gNbId"), node.get("ngeNbId")) {
         (Some(gnb), None) => {
             let bits = gnb.get("bitLength").and_then(Value::as_u64)?;
@@ -16826,15 +16814,47 @@ mod tests {
         }
     }
 
+    /// #3738: from the JSON of an SMF to the TMGI in NGAP and back. The octets are of TS 24.008
+    /// §10.5.6.13: the MBS Service ID, and MNC digit 3 in the second octet of the PLMN.
+    #[test]
+    fn a_tmgi_of_a_3_digit_mnc_goes_to_ngap_and_back_3738() {
+        for (mnc, plmn) in [("410", [0x13, 0x00, 0x14]), ("41", [0x13, 0xF0, 0x14])] {
+            let session = json!({ "tmgi": {
+                "mbsServiceId": "0A0B0C",
+                "plmnId": { "mcc": "310", "mnc": mnc },
+            } });
+            let tmgi = parse_mbs_session_id(&session).expect("a TMGI");
+            let ngap = crate::ngap_mcast::generated_mbs_session_id(&tmgi);
+            assert_eq!(ngap.tmgi.0, [&[0x0A, 0x0B, 0x0C], &plmn[..]].concat());
+            let read = crate::ngap_mcast::tmgi_from_generated(&ngap).expect("a TMGI");
+            assert_eq!(crate::mbs_distribution::session_json(&read), session);
+        }
+    }
+
+    /// #3738: the gNB of a `GlobalRanNodeId` is one of NGAP.
+    #[test]
+    fn a_ran_node_of_a_3_digit_mnc_has_the_order_of_ngap_3738() {
+        let node = json!({
+            "plmnId": { "mcc": "310", "mnc": "410" },
+            "gNbId": { "bitLength": 24, "gNBValue": "000001" },
+        });
+        let Some(crate::ngap_types::GlobalRanNodeId::GlobalGnbId { plmn_identity, .. }) =
+            ng_ran_node_from_json(&node)
+        else {
+            panic!("a gNB");
+        };
+        assert_eq!(plmn_identity, [0x13, 0x40, 0x01]);
+    }
+
     /// A 3-digit MNC packs differently from a 2-digit one (TS 24.008
     /// §10.5.1.13): mcc=310 mnc=260 -> 13 00 62, where the 2-digit form leaves
     /// the high nibble of octet 2 as the 0xF filler.
     #[test]
     fn a_three_digit_mnc_is_bcd_packed_without_the_filler_nibble() {
-        let two = plmn_id_to_bcd(&json!({ "mcc": "001", "mnc": "01" })).expect("2-digit mnc");
+        let two = tmgi_plmn(&json!({ "mcc": "001", "mnc": "01" })).expect("2-digit mnc");
         assert_eq!(two, [0x00, 0xF1, 0x10]);
 
-        let three = plmn_id_to_bcd(&json!({ "mcc": "310", "mnc": "260" })).expect("3-digit mnc");
+        let three = tmgi_plmn(&json!({ "mcc": "310", "mnc": "260" })).expect("3-digit mnc");
         assert_eq!(three, [0x13, 0x00, 0x62]);
         assert_ne!(
             three[1] & 0xF0,
@@ -16842,8 +16862,8 @@ mod tests {
             "a 3-digit MNC must not carry the 0xF filler nibble"
         );
 
-        assert!(plmn_id_to_bcd(&json!({ "mcc": "01", "mnc": "01" })).is_none());
-        assert!(plmn_id_to_bcd(&json!({ "mcc": "001", "mnc": "0" })).is_none());
+        assert!(tmgi_plmn(&json!({ "mcc": "01", "mnc": "01" })).is_none());
+        assert!(tmgi_plmn(&json!({ "mcc": "001", "mnc": "0" })).is_none());
     }
 
     // ==================================================================
@@ -20238,9 +20258,7 @@ mod tests {
         assert_eq!(
             pending[0].target_ran_nodes,
             Some(vec![crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
-                plmn_identity: crate::n26_build::encode_plmn_bcd(&crate::context::PlmnId::new(
-                    "001", "01"
-                )),
+                plmn_identity: crate::context::PlmnId::new("001", "01").to_ran_octets(),
                 gnb_id: 0xABCD,
                 gnb_id_len: 32,
             }]),

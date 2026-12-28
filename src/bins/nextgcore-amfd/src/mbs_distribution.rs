@@ -401,16 +401,8 @@ fn update_body(key: &Key, job: &Job, leave: bool) -> Value {
 }
 
 /// `MbsSessionId` (TS 29.571).
-fn session_json(tmgi: &Tmgi) -> Value {
-    let [a, b, c] = tmgi.plmn_id;
-    let plmn = PlmnId {
-        mcc1: a & 0x0F,
-        mcc2: a >> 4,
-        mcc3: b & 0x0F,
-        mnc1: c & 0x0F,
-        mnc2: c >> 4,
-        mnc3: b >> 4,
-    };
+pub(crate) fn session_json(tmgi: &Tmgi) -> Value {
+    let plmn = PlmnId::from_nas_octets(tmgi.plmn_id);
     json!({ "tmgi": {
         "mbsServiceId": format!("{:06X}", tmgi.service_id_u32()),
         "plmnId": { "mcc": plmn.mcc(), "mnc": plmn.mnc() },

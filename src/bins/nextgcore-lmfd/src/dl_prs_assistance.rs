@@ -60,6 +60,7 @@
 //!   is 246.
 
 use crate::positioning::{geodetic_to_enu, TrpCoord, SPEED_OF_LIGHT_M_S};
+use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_lpp_gen::generated as lpp;
 use nextgcore_nrppa_gen::generated as nrppa;
 
@@ -90,20 +91,15 @@ pub struct Ncgi {
 }
 
 impl Ncgi {
-    /// From an NRPPa `CGI-NR`: a TS 38.413 PLMN Identity (BCD, filler `F` for a
-    /// two-digit MNC) and a 36-bit NR cell identity. `None` for a malformed PLMN.
+    /// From an NRPPa `CGI-NR`: a PLMN Identity as that of TS 38.413 §9.3.3.5, and a 36-bit NR cell identity. `None` for a malformed PLMN.
     pub fn from_nrppa(c: &nrppa::CGI_NR) -> Option<Self> {
-        let p = &c.plmn_identity.0;
-        if p.len() != 3 {
+        let octets = <[u8; 3]>::try_from(c.plmn_identity.0.as_slice()).ok()?;
+        let plmn = PlmnDigits::from_ran_octets(octets);
+        if !plmn.is_valid() {
             return None;
         }
-        let digit = |d: u8| (d <= 9).then_some(d);
-        let mcc = [digit(p[0] & 0x0f)?, digit(p[0] >> 4)?, digit(p[1] & 0x0f)?];
-        let mut mnc = vec![digit(p[2] & 0x0f)?, digit(p[2] >> 4)?];
-        match p[1] >> 4 {
-            0x0f => {}
-            d => mnc.push(digit(d)?),
-        }
+        let mcc = plmn.mcc;
+        let mnc = plmn.mnc.into_iter().filter(|d| *d <= 9).collect();
         let bits = &c.n_rcell_identifier.0;
         if bits.len() != 36 {
             return None;

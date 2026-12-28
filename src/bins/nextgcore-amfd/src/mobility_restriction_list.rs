@@ -5,7 +5,7 @@ use nextgcore_ngap_gen::generated as ngap_gen;
 
 use crate::context::{AmfUe, PlmnId};
 use crate::mobility_restrictions::{Restrictions, ServiceArea};
-use crate::ngap_asn1::{encode_plmn_id, low_bits};
+use crate::ngap_asn1::{low_bits, plmn_identity};
 
 /// `maxnoofForbTACs` (TS 38.413 §9.3.1.85).
 const MAX_FORBIDDEN: usize = 4096;
@@ -128,9 +128,8 @@ impl MobilityRestrictionList {
     /// The IE's value.
     pub(crate) fn to_ngap(&self) -> ngap_gen::MobilityRestrictionList {
         use ngap_gen::MobilityRestrictionListIE_Extensions_EntryExtensionValue as Extension;
-        let identity = |plmn: &PlmnId| ngap_gen::PLMNIdentity(encode_plmn_id(plmn).to_vec());
-        let plmn = || identity(&self.serving_plmn);
-        let equivalent = || self.equivalent_plmns.iter().map(identity);
+        let plmn = || plmn_identity(&self.serving_plmn);
+        let equivalent = || self.equivalent_plmns.iter().map(plmn_identity);
         let tacs = |tacs: &[u32]| -> Vec<ngap_gen::TAC> {
             let octets = tacs.iter().map(|tac| tac.to_be_bytes()[1..].to_vec());
             octets.map(ngap_gen::TAC).collect()

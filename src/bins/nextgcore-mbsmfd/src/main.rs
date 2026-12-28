@@ -9,6 +9,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_sbi::constants::content_type::APPLICATION_NGAP;
 use nextgcore_sbi::context::global_context;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
@@ -2558,28 +2559,13 @@ async fn start_upf_tunnel(
 /// responses (`ContextUpdateRspData.n2MbsSmInfo.ngapData.contentId`).
 const N2_RSP_CONTENT_ID: &str = "n2MbsSmInfo";
 
-/// BCD-encode an MCC/MNC digit-string pair into the 3-octet PLMN identity of
-/// TS 24.008 §10.5.1.3 (as carried in the NGAP TMGI, TS 38.413 §9.3.1.206):
-/// octet1 = MCC2|MCC1, octet2 = MNC3|MCC3 (MNC3=0xF for 2-digit MNC),
-/// octet3 = MNC2|MNC1. Non-digit / missing positions encode as 0xF.
-fn plmn_bcd(mcc: &str, mnc: &str) -> [u8; 3] {
-    fn digit(s: &str, i: usize) -> u8 {
-        s.as_bytes()
-            .get(i)
-            .map(|b| b.wrapping_sub(b'0'))
-            .filter(|d| *d <= 9)
-            .unwrap_or(0xF)
-    }
-    let (m1, m2, m3) = (digit(mcc, 0), digit(mcc, 1), digit(mcc, 2));
-    let (n1, n2) = (digit(mnc, 0), digit(mnc, 1));
-    let n3 = if mnc.len() >= 3 { digit(mnc, 2) } else { 0xF };
-    [(m2 << 4) | m1, (n3 << 4) | m3, (n2 << 4) | n1]
-}
-
-/// The NGAP-side TMGI (PLMN identity BCD, MBS Service ID) for an internal [`Tmgi`].
+/// The NGAP-side TMGI (PLMN, MBS Service ID) for an internal [`Tmgi`]. Its PLMN has the digit
+/// order of TS 24.008 §10.5.6.13, and not the one of an NGAP PLMN Identity (#3738). `FF FF FF`
+/// for a `plmnId` that is none: no container has it.
 fn ngap_session_id_from(tmgi: &Tmgi) -> n2_mbs_transfer::NgapTmgi {
     (
-        plmn_bcd(&tmgi.plmn_id.mcc, &tmgi.plmn_id.mnc),
+        PlmnDigits::new(&tmgi.plmn_id.mcc, &tmgi.plmn_id.mnc)
+            .map_or([0xFF; 3], PlmnDigits::to_nas_octets),
         tmgi.mbs_service_id,
     )
 }
@@ -5274,12 +5260,42 @@ mod tests {
         assert_eq!(part.content_type.as_deref(), Some(APPLICATION_NGAP));
     }
 
-    // G1-2: PLMN BCD encoding per TS 24.008 §10.5.1.3 (2- and 3-digit MNC).
+    /// #3738: the PLMN of a TMGI has the digit order of TS 24.008 §10.5.6.13, the one of the
+    /// service area in the same message that of TS 38.413 §9.3.3.5.
     #[test]
-    fn test_plmn_bcd_encoding() {
-        assert_eq!(plmn_bcd("208", "93"), [0x02, 0xF8, 0x39]);
-        assert_eq!(plmn_bcd("001", "01"), [0x00, 0xF1, 0x10]);
-        assert_eq!(plmn_bcd("310", "410"), [0x13, 0x00, 0x14]);
+    fn the_tmgi_and_the_service_area_have_their_own_digit_order_3738() {
+        let tmgi = |mcc: &str, mnc: &str| Tmgi {
+            mbs_service_id: [0, 0, 1],
+            plmn_id: context::PlmnId {
+                mcc: mcc.to_string(),
+                mnc: mnc.to_string(),
+            },
+        };
+        for (mcc, mnc, octets) in [
+            ("208", "93", [0x02, 0xF8, 0x39]),
+            ("310", "410", [0x13, 0x00, 0x14]),
+            ("310", "4x0", [0xFF; 3]),
+        ] {
+            assert_eq!(ngap_session_id_from(&tmgi(mcc, mnc)).0, octets);
+        }
+        let plmn = serde_json::json!({ "mcc": "310", "mnc": "410" });
+        let area = serde_json::json!({
+            "taiList": [{ "plmnId": plmn, "tac": "000001" }],
+            "ncgiList": [{
+                "tai": { "plmnId": plmn, "tac": "000001" },
+                "cellList": [{ "plmnId": plmn, "nrCellId": "000000010" }],
+            }],
+        });
+        use nextgcore_ngap_gen::generated as g;
+        let g::MBS_ServiceArea::Locationindependent(area) =
+            n2_mbs_transfer::service_area("test", &area).expect("an area")
+        else {
+            panic!("no areas of a session");
+        };
+        let tai = &area.mbs_service_area_tai_list.expect("tracking areas").0[0];
+        assert_eq!(tai.plmn_identity.0, [0x13, 0x40, 0x01]);
+        let cell = &area.mbs_service_area_cell_list.expect("cells").0[0];
+        assert_eq!(cell.plmn_identity.0, [0x13, 0x40, 0x01]);
     }
 
     // mbsmfd-04: TMGI Allocate → 200 + TmgiAllocated; Deallocate → 204.

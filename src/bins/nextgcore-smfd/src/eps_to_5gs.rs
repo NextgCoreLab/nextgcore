@@ -2421,9 +2421,7 @@ mod tests {
             0,
             &[3, 0x40, 0x41, 0x42],
         ));
-        let plmn = nextgcore_amfd::n26_build::encode_plmn_bcd(
-            &nextgcore_amfd::context::PlmnId::new("999", "70"),
-        );
+        let plmn = nextgcore_amfd::context::PlmnId::new("999", "70").to_nas_octets();
         let mut target = vec![5, plmn[0], plmn[1], plmn[2], 22];
         target.extend_from_slice(&GNB_ID.to_be_bytes());
         target.extend_from_slice(&[0x00, 0x00, 0x01]);
@@ -3033,9 +3031,7 @@ mod tests {
         upf.clear_seen();
 
         // Execution.
-        let plmn = nextgcore_amfd::n26_build::encode_plmn_bcd(
-            &nextgcore_amfd::context::PlmnId::new("999", "70"),
-        );
+        let plmn = nextgcore_amfd::context::PlmnId::new("999", "70").to_ran_octets();
         let notify = gnb_handover_notify(amf_ue_ngap_id, 77, plmn, 0x1A2001, [0, 0, 1]);
         ngap.harness_handover_notify(TARGET_ASSOC, &notify)
             .await

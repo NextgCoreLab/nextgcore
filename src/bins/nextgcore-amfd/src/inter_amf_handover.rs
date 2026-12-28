@@ -387,7 +387,7 @@ fn target_id(node: GlobalRanNodeId, plmn: &PlmnId, tac: u32) -> TargetId {
     TargetId::TargetRanNodeId {
         global_ran_node_id: node,
         selected_tai: TaiListItem {
-            tai_plmn: crate::n26_build::encode_plmn_bcd(plmn),
+            tai_plmn: plmn.to_ran_octets(),
             tai_tac: [a, b, c],
         },
     }

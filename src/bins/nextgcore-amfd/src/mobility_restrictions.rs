@@ -108,15 +108,6 @@ fn strings(list: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
-fn plmn_octets(tai: &Tai5gs) -> [u8; 3] {
-    let p = &tai.plmn_id;
-    [
-        (p.mcc2 << 4) | p.mcc1,
-        (p.mnc3 << 4) | p.mcc3,
-        (p.mnc2 << 4) | p.mnc1,
-    ]
-}
-
 /// Whether `list` is absent, or an array of `values` only.
 fn all_are(list: &Value, values: &[&str]) -> bool {
     let is_one = |v: &Value| v.as_str().is_some_and(|v| values.contains(&v));
@@ -315,7 +306,7 @@ impl Restrictions {
     pub fn service_area_list(&self, tai: &Tai5gs) -> Option<Vec<u8>> {
         let ServiceArea { allowed, tacs } = self.listed_service_area(tai)?;
         let mut value = vec![(u8::from(!allowed) << 7) | (tacs.len() as u8 - 1)];
-        value.extend(plmn_octets(tai));
+        value.extend(tai.plmn_id.to_nas_octets());
         for tac in tacs {
             value.extend_from_slice(&tac.to_be_bytes()[1..]);
         }
@@ -374,7 +365,7 @@ pub fn service_area_list(ue: &AmfUe) -> Option<Vec<u8>> {
 /// the PLMNs in the registration area are in the allowed area" (TS 24.501 §9.11.3.49).
 pub fn all_areas_allowed(ue: &AmfUe) -> Vec<u8> {
     let mut value = vec![0x60];
-    value.extend(plmn_octets(&ue.nr_tai));
+    value.extend(ue.nr_tai.plmn_id.to_nas_octets());
     value
 }
 

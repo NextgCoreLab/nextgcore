@@ -236,7 +236,7 @@ impl AttachAccept {
             buf.put_u8(0x4A); // IEI (TLV, 3 octets per PLMN)
             buf.put_u8((plmns.len() * 3) as u8);
             for plmn in plmns {
-                plmn.encode(buf);
+                plmn.put_nas_octets(buf);
             }
         }
     }
@@ -311,7 +311,7 @@ impl AttachAccept {
                             let mut ie = b.read_lv(IeLen::AtLeast(3))?;
                             let mut plmns = Vec::with_capacity(ie.len() / 3);
                             for _ in 0..(ie.len() / 3) {
-                                plmns.push(PlmnId::decode(&mut ie)?);
+                                plmns.push(PlmnId::read_nas_octets(&mut ie)?);
                             }
                             Ok(plmns)
                         })?,

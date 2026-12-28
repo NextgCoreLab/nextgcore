@@ -170,7 +170,7 @@ fn target_of(required: &HandoverRequired) -> Option<(serde_json::Value, Tai5gs)>
     };
     let [a, b, c] = selected_tai.tai_tac;
     let tai = Tai5gs {
-        plmn_id: crate::ngap_asn1::decode_plmn_id(&selected_tai.tai_plmn),
+        plmn_id: PlmnId::from_ran_octets(selected_tai.tai_plmn),
         tac: u32::from_be_bytes([0, a, b, c]),
     };
     Some((handover_target_id_json(&required.target_id)?, tai))

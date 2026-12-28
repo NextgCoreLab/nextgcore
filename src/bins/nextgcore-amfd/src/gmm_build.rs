@@ -693,9 +693,7 @@ pub fn encode_tai_list(tai: &crate::context::Tai5gs) -> Vec<u8> {
     // Type of list = 00, number of elements = 1 (encoded as 0)
     data.push(0x00);
     // PLMN
-    data.push((tai.plmn_id.mcc2 << 4) | tai.plmn_id.mcc1);
-    data.push((tai.plmn_id.mnc3 << 4) | tai.plmn_id.mcc3);
-    data.push((tai.plmn_id.mnc2 << 4) | tai.plmn_id.mnc1);
+    data.extend(tai.plmn_id.to_nas_octets());
     // TAC (24 bits)
     data.push((tai.tac >> 16) as u8);
     data.push((tai.tac >> 8) as u8);
@@ -1337,9 +1335,7 @@ fn encode_guti(guti: &Guti5gs) -> Vec<u8> {
     data.push(0xf0 | mobile_identity_type::GUTI);
 
     // MCC/MNC (3 bytes)
-    data.push((guti.plmn_id.mcc2 << 4) | guti.plmn_id.mcc1);
-    data.push((guti.plmn_id.mnc3 << 4) | guti.plmn_id.mcc3);
-    data.push((guti.plmn_id.mnc2 << 4) | guti.plmn_id.mnc1);
+    data.extend(guti.plmn_id.to_nas_octets());
 
     // AMF Region ID (1 byte)
     data.push(guti.amf_region_id);

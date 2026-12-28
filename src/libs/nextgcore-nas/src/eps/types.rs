@@ -360,7 +360,7 @@ impl EpsGuti {
     pub fn encode(&self, buf: &mut BytesMut) {
         buf.put_u8(11); // Length
         buf.put_u8(0xF6); // Type = GUTI
-        self.plmn_id.encode(buf);
+        self.plmn_id.put_nas_octets(buf);
         buf.put_u16(self.mme_gid);
         buf.put_u8(self.mme_code);
         buf.put_u32(self.m_tmsi);
@@ -373,7 +373,7 @@ impl EpsGuti {
         IeLen::Exact(11).check(length)?;
 
         let _type_byte = buf.read_u8()?;
-        let plmn_id = PlmnId::decode(buf)?;
+        let plmn_id = PlmnId::read_nas_octets(buf)?;
         let mme_gid = buf.read_u16()?;
         let mme_code = buf.read_u8()?;
         let m_tmsi = buf.read_u32()?;
@@ -568,13 +568,13 @@ pub struct EpsTai {
 impl EpsTai {
     /// Encode to bytes
     pub fn encode(&self, buf: &mut BytesMut) {
-        self.plmn_id.encode(buf);
+        self.plmn_id.put_nas_octets(buf);
         buf.put_u16(self.tac);
     }
 
     /// Decode from bytes
     pub fn decode(buf: &mut Bytes) -> NasResult<Self> {
-        let plmn_id = PlmnId::decode(buf)?;
+        let plmn_id = PlmnId::read_nas_octets(buf)?;
         if buf.remaining() < 2 {
             return Err(NasError::BufferTooShort {
                 expected: 2,

@@ -56,7 +56,7 @@ pub mod mbs_procedure_code {
 pub struct Tmgi {
     /// MBS Service ID (3 bytes)
     pub mbs_service_id: [u8; 3],
-    /// PLMN ID (MCC + MNC encoded as 3 bytes)
+    /// The PLMN ID, in the digit order of TS 24.008 §10.5.6.13, not of an NGAP PLMN Identity
     pub plmn_id: [u8; 3],
 }
 
@@ -663,11 +663,12 @@ fn build_mcast_group_paging(tmgi: &Tmgi, area_tacs: &[u32]) -> Option<Vec<u8>> {
             area_tacs.len()
         );
     }
+    let plmn = crate::context::PlmnId::from_nas_octets(tmgi.plmn_id);
     let area_tai_list = area_tacs
         .iter()
         .take(MAX_TAI_FOR_PAGING)
         .map(|&tac| ngap_gen::TAI {
-            plmn_identity: ngap_gen::PLMNIdentity(tmgi.plmn_id.to_vec()),
+            plmn_identity: crate::ngap_asn1::plmn_identity(&plmn),
             tac: ngap_gen::TAC(vec![(tac >> 16) as u8, (tac >> 8) as u8, tac as u8]),
             ie_extensions: None,
         })
@@ -995,6 +996,17 @@ pub(crate) mod tests {
         // rather than merely the session id.
         assert!(ies.contains(&299), "id-MBS-SessionID");
         assert!(ies.contains(&307), "id-MulticastGroupPagingAreaList");
+    }
+
+    /// #3738: 310/410 is `13 00 14` in the TMGI (TS 24.008 §10.5.6.13) and `13 40 01` in the
+    /// TAI (TS 38.413 §9.3.3.5) of one message.
+    #[test]
+    fn a_group_paging_has_both_digit_orders_3738() {
+        let tmgi = Tmgi::new(0x0A_0B0C, [0x13, 0x00, 0x14]);
+        let pdu = build_mcast_group_paging(&tmgi, &[0x01_0203]).expect("built");
+        let has = |octets: [u8; 6]| pdu.windows(6).any(|w| w == octets);
+        assert!(has([0x0A, 0x0B, 0x0C, 0x13, 0x00, 0x14]), "{pdu:02x?}");
+        assert!(has([0x13, 0x40, 0x01, 0x01, 0x02, 0x03]), "{pdu:02x?}");
     }
 
     /// A session with no service-area TAC yields NO paging PDU, while an

@@ -511,8 +511,9 @@ fn an_nrppa_cgi_becomes_an_ncgi() {
     assert_eq!(n.cell, 0x1_2345_6789);
     assert!(n.matches("001", "01", "123456789"));
     assert!(!n.matches("001", "001", "123456789"));
-    let three = Ncgi::from_nrppa(&cgi([0x13, 0x00, 0x62], 5)).unwrap();
+    let three = Ncgi::from_nrppa(&cgi([0x13, 0x20, 0x06], 5)).unwrap();
     assert_eq!((three.mcc, three.mnc.clone()), ([3, 1, 0], vec![2, 6, 0]));
+    assert!(Ncgi::from_nrppa(&cgi([0x13, 0x20, 0xA6], 5)).is_none());
     let lpp = three.to_lpp();
     assert_eq!(lpp.nr_cellidentity_r15.0.len(), 36);
 }

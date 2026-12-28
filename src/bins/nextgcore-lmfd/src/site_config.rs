@@ -60,7 +60,8 @@ use crate::positioning::TrpCoord;
 pub struct SiteCoord {
     /// The key measurement reports use for this point — an NR-CGI, a `pci-<n>`, or
     /// a TRP id. Not interpreted: whatever a report says is what the registry is
-    /// looked up by, so the operator's spelling has to match the RAN's.
+    /// looked up by, so the operator's spelling has to match the RAN's. The PLMN of an NR-CGI is
+    /// the hex of its 3 octets as the gNB sends them: `134001-…` for 310/410 (#3738).
     pub id: String,
     /// The coordinate.
     pub coord: TrpCoord,

@@ -370,7 +370,7 @@ impl RegistrationAccept {
             buf.put_u8(0x4A); // IEI
             buf.put_u8((eplmns.len() * PlmnId::encoded_len()) as u8);
             for plmn in eplmns {
-                plmn.encode(buf);
+                plmn.put_nas_octets(buf);
             }
         }
         if let Some(ref tai_list) = self.tai_list {
@@ -462,7 +462,7 @@ impl RegistrationAccept {
                             let count = ie.len() / PlmnId::encoded_len();
                             let mut plmns = Vec::with_capacity(count);
                             for _ in 0..count {
-                                plmns.push(PlmnId::decode(&mut ie)?);
+                                plmns.push(PlmnId::read_nas_octets(&mut ie)?);
                             }
                             Ok(plmns)
                         })?,

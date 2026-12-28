@@ -269,11 +269,7 @@ fn push_u16_len(out: &mut Vec<u8>, n: usize, what: &str) -> NasResult<()> {
 // PLMN BCD coding (Figure D.6.2.3 octets d+2..d+4 + Table D.6.2.1 NOTE 1)
 // =========================================================================
 
-/// Encodes MCC/MNC per figure D.6.2.3: octet d+2 = MCC digit 2 << 4 | MCC
-/// digit 1; octet d+3 = MNC digit 3 << 4 | MCC digit 3 (2-digit MNC => MNC
-/// digit 3 = 0b1111, Table D.6.2.1, specs/24501-j62.txt:96628); octet d+4 =
-/// MNC digit 2 << 4 | MNC digit 1. Same coding is used by D.6.3.3 and D.6.4.2.
-fn encode_plmn_bcd(plmn: &PlmnId) -> NasResult<[u8; 3]> {
+fn check_plmn(plmn: &PlmnId) -> NasResult<()> {
     if plmn.mnc_len != 2 && plmn.mnc_len != 3 {
         return Err(NasError::EncodingError(format!(
             "PLMN MNC length must be 2 or 3 digits, got {}",
@@ -289,18 +285,19 @@ fn encode_plmn_bcd(plmn: &PlmnId) -> NasResult<[u8; 3]> {
             "PLMN MCC/MNC digits must be BCD (0..=9)".into(),
         ));
     }
-    let mnc3 = if plmn.mnc_len == 2 { 0x0F } else { plmn.mnc[2] };
-    Ok([
-        (plmn.mcc[1] << 4) | plmn.mcc[0],
-        (mnc3 << 4) | plmn.mcc[2],
-        (plmn.mnc[1] << 4) | plmn.mnc[0],
-    ])
+    Ok(())
+}
+
+/// The octets of figure D.6.2.3, also of D.6.3.3 and D.6.4.2.
+fn plmn_nas_octets(plmn: &PlmnId) -> NasResult<[u8; 3]> {
+    check_plmn(plmn)?;
+    Ok(plmn.to_nas_octets())
 }
 
 /// A UPSI on its own (§D.1.1): the PLMN of Figure D.6.2.3 and the UPSC of Figure
 /// D.6.2.5. TS 29.519 names the sections in the UDR by it.
 pub fn encode_upsi(plmn: &PlmnId, upsc: u16) -> NasResult<[u8; 5]> {
-    let [a, b, c] = encode_plmn_bcd(plmn)?;
+    let [a, b, c] = plmn_nas_octets(plmn)?;
     let [d, e] = upsc.to_be_bytes();
     Ok([a, b, c, d, e])
 }
@@ -308,33 +305,24 @@ pub fn encode_upsi(plmn: &PlmnId, upsc: u16) -> NasResult<[u8; 5]> {
 /// The inverse of [`encode_upsi`].
 pub fn decode_upsi(upsi: &[u8]) -> NasResult<(PlmnId, u16)> {
     let mut r = Reader::new(upsi);
-    let plmn = decode_plmn_bcd(r.take(3)?)?;
+    let plmn = plmn_of_nas_octets(r.take(3)?)?;
     let upsc = r.u16()?;
     r.finish("UPSI")?;
     Ok((plmn, upsc))
 }
 
-/// Strict inverse of [`encode_plmn_bcd`]: non-BCD digits are rejected.
-fn decode_plmn_bcd(b: &[u8]) -> NasResult<PlmnId> {
-    debug_assert_eq!(b.len(), 3);
-    let mcc = [b[0] & 0x0F, (b[0] >> 4) & 0x0F, b[1] & 0x0F];
-    let mnc3 = (b[1] >> 4) & 0x0F;
-    let mnc12 = [b[2] & 0x0F, (b[2] >> 4) & 0x0F];
-    if mcc.iter().any(|d| *d > 9) || mnc12.iter().any(|d| *d > 9) {
-        return Err(NasError::DecodingError(
-            "PLMN MCC/MNC contains a non-BCD digit".into(),
-        ));
-    }
-    let (mnc, mnc_len) = if mnc3 == 0x0F {
-        ([mnc12[0], mnc12[1], 0], 2)
-    } else if mnc3 <= 9 {
-        ([mnc12[0], mnc12[1], mnc3], 3)
-    } else {
-        return Err(NasError::DecodingError(
-            "PLMN MNC digit 3 is neither BCD nor 0b1111".into(),
-        ));
-    };
-    Ok(PlmnId::new(mcc, mnc, mnc_len))
+/// The inverse of [`plmn_nas_octets`]: digits that are none are refused.
+fn plmn_of_nas_octets(b: &[u8]) -> NasResult<PlmnId> {
+    let octets = <[u8; 3]>::try_from(b)
+        .map_err(|_| NasError::DecodingError("a PLMN has 3 octets".into()))?;
+    let plmn = PlmnId::from_nas_octets(octets);
+    check_decoded(plmn)
+}
+
+fn check_decoded(plmn: PlmnId) -> NasResult<PlmnId> {
+    check_plmn(&plmn)
+        .map_err(|_| NasError::DecodingError("PLMN MCC/MNC contains a non-BCD digit".into()))?;
+    Ok(plmn)
 }
 
 // =========================================================================
@@ -1635,7 +1623,7 @@ impl PlmnSublist {
                     .into(),
             ));
         }
-        let plmn = encode_plmn_bcd(&self.plmn_id)?;
+        let plmn = plmn_nas_octets(&self.plmn_id)?;
         let mut instructions = Vec::new();
         for i in &self.instructions {
             i.encode_into(&mut instructions)?;
@@ -1653,7 +1641,7 @@ impl PlmnSublist {
     fn decode_one(r: &mut Reader) -> NasResult<Self> {
         let sublist_len = usize::from(r.u16()?);
         let mut sublist = Reader::new(r.take(sublist_len)?);
-        let plmn_id = decode_plmn_bcd(sublist.take(3)?)?;
+        let plmn_id = plmn_of_nas_octets(sublist.take(3)?)?;
         let mut instructions = Vec::new();
         while sublist.remaining() > 0 {
             instructions.push(Instruction::decode_one(&mut sublist)?);
@@ -1811,7 +1799,7 @@ impl UePolicySectionManagementResult {
                 )
             })?;
             out.push(count);
-            out.extend_from_slice(&encode_plmn_bcd(&s.plmn_id)?);
+            out.extend_from_slice(&plmn_nas_octets(&s.plmn_id)?);
             for res in &s.results {
                 out.extend_from_slice(&res.upsc.to_be_bytes());
                 out.extend_from_slice(&res.failed_instruction_order.to_be_bytes());
@@ -1839,7 +1827,7 @@ impl UePolicySectionManagementResult {
                     "subresult result count must be at least 1 (Table D.6.3.1)".into(),
                 ));
             }
-            let plmn_id = decode_plmn_bcd(r.take(3)?)?;
+            let plmn_id = plmn_of_nas_octets(r.take(3)?)?;
             let mut results = Vec::with_capacity(count);
             for _ in 0..count {
                 results.push(UePolicyResult {
@@ -1895,7 +1883,7 @@ impl UpsiList {
                 ));
             }
             push_u16_len(&mut out, 3 + 2 * s.upscs.len(), "UPSI sublist")?;
-            out.extend_from_slice(&encode_plmn_bcd(&s.plmn_id)?);
+            out.extend_from_slice(&plmn_nas_octets(&s.plmn_id)?);
             for upsc in &s.upscs {
                 out.extend_from_slice(&upsc.to_be_bytes());
             }
@@ -1923,7 +1911,7 @@ impl UpsiList {
                 )));
             }
             let mut sub = Reader::new(r.take(len)?);
-            let plmn_id = decode_plmn_bcd(sub.take(3)?)?;
+            let plmn_id = plmn_of_nas_octets(sub.take(3)?)?;
             let mut upscs = Vec::new();
             while sub.remaining() > 0 {
                 upscs.push(sub.u16()?);
@@ -2564,17 +2552,17 @@ mod tests {
     #[test]
     fn plmn_bcd_validation() {
         // Non-BCD MCC digit.
-        assert!(encode_plmn_bcd(&PlmnId::new([0, 0, 0x0A], [0, 1, 0], 2)).is_err());
+        assert!(plmn_nas_octets(&PlmnId::new([0, 0, 0x0A], [0, 1, 0], 2)).is_err());
         // Bad MNC length.
-        assert!(encode_plmn_bcd(&PlmnId::new([0, 0, 1], [0, 1, 0], 1)).is_err());
+        assert!(plmn_nas_octets(&PlmnId::new([0, 0, 1], [0, 1, 0], 1)).is_err());
         // Non-BCD digit on decode (MCC digit 2 = 0xA).
-        assert!(decode_plmn_bcd(&[0xA0, 0xF1, 0x10]).is_err());
+        assert!(plmn_of_nas_octets(&[0xA0, 0xF1, 0x10]).is_err());
         // MNC digit 3 neither BCD nor 0b1111.
-        assert!(decode_plmn_bcd(&[0x00, 0xA1, 0x10]).is_err());
+        assert!(plmn_of_nas_octets(&[0x00, 0xA1, 0x10]).is_err());
         // 3-digit MNC round-trip.
         let plmn = PlmnId::new([3, 1, 0], [1, 4, 6], 3);
-        let bytes = encode_plmn_bcd(&plmn).unwrap();
-        assert_eq!(decode_plmn_bcd(&bytes).unwrap(), plmn);
+        let bytes = plmn_nas_octets(&plmn).unwrap();
+        assert_eq!(plmn_of_nas_octets(&bytes).unwrap(), plmn);
     }
 
     // --- local round-trips beyond the golden vectors ---------------------

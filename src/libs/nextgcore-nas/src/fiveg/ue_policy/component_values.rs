@@ -1,7 +1,7 @@
 //! Values of the URSP components that have a structure of their own
 //! (TS 24.526 V18.5.0 Table 5.2.1, Table 5.2.2 and Figures 5.2.5 to 5.2.9).
 
-use super::{encode_plmn_bcd, push_len_u8, Reader};
+use super::{check_decoded, check_plmn, push_len_u8, Reader};
 use crate::common::types::PlmnId;
 use crate::error::{NasError, NasResult};
 use crate::fiveg::types::{TaiList, TaiListElement};
@@ -294,34 +294,14 @@ const AREA_TAIS: u8 = 4;
 /// The list of TS 24.501 §9.11.3.9 has at most 16 tracking areas.
 const MAX_TAIS: usize = 16;
 
-/// PLMN Identity of TS 38.413 §9.3.3.5. With an MNC of 3 digits its order
-/// differs from the one of TS 24.501: the digits follow each other.
-fn encode_ngap_plmn(plmn: &PlmnId) -> NasResult<[u8; 3]> {
-    let nas = encode_plmn_bcd(plmn)?; // checks the digits
-    if plmn.mnc_len == 2 {
-        return Ok(nas);
-    }
-    Ok([
-        nas[0],
-        (plmn.mnc[0] << 4) | plmn.mcc[2],
-        (plmn.mnc[2] << 4) | plmn.mnc[1],
-    ])
+/// PLMN Identity of TS 38.413 §9.3.3.5.
+fn plmn_ran_octets(plmn: &PlmnId) -> NasResult<[u8; 3]> {
+    check_plmn(plmn)?;
+    Ok(plmn.to_ran_octets())
 }
 
-fn decode_ngap_plmn(r: &mut Reader) -> NasResult<PlmnId> {
-    let octets: [u8; 3] = r.array()?;
-    let [_, second, third] = octets;
-    let nas_order = if second >> 4 == 0x0F {
-        octets
-    } else {
-        // MNC digit 1 is in octet 2, digits 2 and 3 are in octet 3.
-        [
-            octets[0],
-            (third & 0xF0) | (second & 0x0F),
-            (third << 4) | (second >> 4),
-        ]
-    };
-    super::decode_plmn_bcd(&nas_order)
+fn plmn_of_ran_octets(r: &mut Reader) -> NasResult<PlmnId> {
+    check_decoded(PlmnId::from_ran_octets(r.array()?))
 }
 
 fn encode_list<T>(
@@ -358,7 +338,7 @@ impl LocationArea {
                 if c.cell >> 28 != 0 {
                     return Err(refused("an E-UTRA cell identity has 28 bits"));
                 }
-                out.extend_from_slice(&encode_ngap_plmn(&c.plmn_id)?);
+                out.extend_from_slice(&plmn_ran_octets(&c.plmn_id)?);
                 // A bit string starts at bit 8 of its first octet; the last
                 // four bits are spare.
                 out.extend_from_slice(&(c.cell << 4).to_be_bytes());
@@ -368,13 +348,13 @@ impl LocationArea {
                 if c.cell >> 36 != 0 {
                     return Err(refused("an NR cell identity has 36 bits"));
                 }
-                out.extend_from_slice(&encode_ngap_plmn(&c.plmn_id)?);
+                out.extend_from_slice(&plmn_ran_octets(&c.plmn_id)?);
                 out.extend_from_slice(&(c.cell << 4).to_be_bytes()[3..]);
                 Ok(())
             }),
             Self::GlobalRanNodes(nodes) => {
                 encode_list(out, AREA_GLOBAL_RAN_NODES, nodes, |n, out| {
-                    out.extend_from_slice(&encode_ngap_plmn(&n.plmn_id)?);
+                    out.extend_from_slice(&plmn_ran_octets(&n.plmn_id)?);
                     out.extend_from_slice(&n.gnb_id.to_be_bytes());
                     Ok(())
                 })
@@ -397,7 +377,7 @@ impl LocationArea {
                         return Err(refused("a partial tracking area list has an entry"));
                     }
                     for plmn in plmns {
-                        encode_plmn_bcd(plmn)?;
+                        check_plmn(plmn)?;
                     }
                     total += count;
                 }
@@ -424,12 +404,12 @@ impl LocationArea {
         Ok(Some(match r.u8()? {
             AREA_EUTRA_CELLS => Self::EutraCells(decode_list(r, |r| {
                 Ok(EutraCellId {
-                    plmn_id: decode_ngap_plmn(r)?,
+                    plmn_id: plmn_of_ran_octets(r)?,
                     cell: u32::from_be_bytes(r.array()?) >> 4,
                 })
             })?),
             AREA_NR_CELLS => Self::NrCells(decode_list(r, |r| {
-                let plmn_id = decode_ngap_plmn(r)?;
+                let plmn_id = plmn_of_ran_octets(r)?;
                 let mut cell = [0; 8];
                 cell[3..].copy_from_slice(r.take(5)?);
                 Ok(NrCellId {
@@ -439,7 +419,7 @@ impl LocationArea {
             })?),
             AREA_GLOBAL_RAN_NODES => Self::GlobalRanNodes(decode_list(r, |r| {
                 Ok(GlobalGnbId {
-                    plmn_id: decode_ngap_plmn(r)?,
+                    plmn_id: plmn_of_ran_octets(r)?,
                     gnb_id: u32::from_be_bytes(r.array()?),
                 })
             })?),

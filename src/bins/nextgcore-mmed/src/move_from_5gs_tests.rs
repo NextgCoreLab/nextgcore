@@ -101,7 +101,7 @@ fn tau_request(guti: &Guti5gs, count: u32) -> Vec<u8> {
         },
     );
     let mut plmn = bytes::BytesMut::new();
-    mapped.plmn_id.encode(&mut plmn);
+    mapped.plmn_id.put_nas_octets(&mut plmn);
     pdu.extend(&plmn);
     pdu.extend(mapped.mme_gid.to_be_bytes());
     pdu.push(mapped.mme_code);

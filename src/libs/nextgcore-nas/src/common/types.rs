@@ -5,6 +5,7 @@
 use crate::buf::{IeLen, NasBuf};
 use crate::error::{NasError, NasResult};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use nextgcore_core::plmn::PlmnDigits;
 use std::fmt;
 
 /// Protocol discriminator values
@@ -84,40 +85,61 @@ impl PlmnId {
         Self { mcc, mnc, mnc_len }
     }
 
-    /// Encode PLMN ID to bytes (3 bytes)
-    pub fn encode(&self, buf: &mut BytesMut) {
-        // Byte 0: MCC digit 2 | MCC digit 1
-        buf.put_u8((self.mcc[1] << 4) | self.mcc[0]);
-        // Byte 1: MNC digit 3 | MCC digit 3 (MNC digit 3 = 0xF if 2-digit MNC)
-        let mnc3 = if self.mnc_len == 2 { 0x0F } else { self.mnc[2] };
-        buf.put_u8((mnc3 << 4) | self.mcc[2]);
-        // Byte 2: MNC digit 2 | MNC digit 1
-        buf.put_u8((self.mnc[1] << 4) | self.mnc[0]);
+    fn digits(&self) -> PlmnDigits {
+        let [first, second, third] = self.mnc;
+        PlmnDigits {
+            mcc: self.mcc,
+            mnc: [first, second, if self.mnc_len == 2 { 0x0F } else { third }],
+        }
     }
 
-    /// Decode PLMN ID from bytes
-    pub fn decode(buf: &mut Bytes) -> NasResult<Self> {
+    fn of(PlmnDigits { mcc, mnc }: PlmnDigits) -> Self {
+        let [first, second, third] = mnc;
+        if third == 0x0F {
+            Self::new(mcc, [first, second, 0], 2)
+        } else {
+            Self::new(mcc, mnc, 3)
+        }
+    }
+
+    /// The octets of NAS, GTP-C and a TMGI. See [`PlmnDigits`] for the two orders.
+    pub fn to_nas_octets(&self) -> [u8; 3] {
+        self.digits().to_nas_octets()
+    }
+
+    /// The PLMN of octets of NAS, GTP-C or a TMGI. The digits are not checked.
+    pub fn from_nas_octets(octets: [u8; 3]) -> Self {
+        Self::of(PlmnDigits::from_nas_octets(octets))
+    }
+
+    /// The PLMN Identity of NGAP, S1AP and NRPPa.
+    pub fn to_ran_octets(&self) -> [u8; 3] {
+        self.digits().to_ran_octets()
+    }
+
+    /// The PLMN of a PLMN Identity of NGAP, S1AP or NRPPa. The digits are not checked.
+    pub fn from_ran_octets(octets: [u8; 3]) -> Self {
+        Self::of(PlmnDigits::from_ran_octets(octets))
+    }
+
+    /// Write [`Self::to_nas_octets`].
+    pub fn put_nas_octets(&self, buf: &mut BytesMut) {
+        buf.put_slice(&self.to_nas_octets());
+    }
+
+    /// Read what [`Self::from_nas_octets`] takes.
+    pub fn read_nas_octets(buf: &mut Bytes) -> NasResult<Self> {
         if buf.remaining() < 3 {
             return Err(NasError::BufferTooShort {
                 expected: 3,
                 actual: buf.remaining(),
             });
         }
-
-        let b0 = buf.read_u8()?;
-        let b1 = buf.read_u8()?;
-        let b2 = buf.read_u8()?;
-
-        let mcc = [b0 & 0x0F, (b0 >> 4) & 0x0F, b1 & 0x0F];
-        let mnc3 = (b1 >> 4) & 0x0F;
-        let mnc_len = if mnc3 == 0x0F { 2 } else { 3 };
-        let mnc = [
-            b2 & 0x0F,
-            (b2 >> 4) & 0x0F,
-            if mnc_len == 3 { mnc3 } else { 0 },
-        ];
-
-        Ok(Self { mcc, mnc, mnc_len })
+        Ok(Self::from_nas_octets([
+            buf.read_u8()?,
+            buf.read_u8()?,
+            buf.read_u8()?,
+        ]))
     }
 
     /// Get encoded length
@@ -146,13 +168,13 @@ impl Tai {
 
     /// Encode TAI to bytes
     pub fn encode(&self, buf: &mut BytesMut) {
-        self.plmn_id.encode(buf);
+        self.plmn_id.put_nas_octets(buf);
         buf.put_slice(&self.tac);
     }
 
     /// Decode TAI from bytes
     pub fn decode(buf: &mut Bytes) -> NasResult<Self> {
-        let plmn_id = PlmnId::decode(buf)?;
+        let plmn_id = PlmnId::read_nas_octets(buf)?;
         if buf.remaining() < 3 {
             return Err(NasError::BufferTooShort {
                 expected: 3,

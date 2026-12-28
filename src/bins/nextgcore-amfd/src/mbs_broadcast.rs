@@ -47,6 +47,7 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use crate::context::PlmnId;
+use crate::ngap_asn1::plmn_identity;
 use crate::ngap_mcast::{NgapMcastContext, Tmgi};
 
 /// The most broadcast MBS session contexts the AMF holds (#1856). A ContextCreate
@@ -1788,10 +1789,6 @@ fn join(ctx: &mut Ctx, idx: usize) -> CreateStart {
 
 fn bits(value: u64, n: usize) -> bitvec::vec::BitVec<u8, bitvec::order::Msb0> {
     (0..n).rev().map(|i| (value >> i) & 1 == 1).collect()
-}
-
-fn plmn_identity(plmn: &PlmnId) -> ngap_gen::PLMNIdentity {
-    ngap_gen::PLMNIdentity(crate::n26_build::encode_plmn_bcd(plmn).to_vec())
 }
 
 fn tai(plmn: &PlmnId, tac: u32) -> ngap_gen::TAI {
