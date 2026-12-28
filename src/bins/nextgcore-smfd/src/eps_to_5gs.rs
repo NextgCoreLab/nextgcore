@@ -1470,6 +1470,8 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         pcc_sdf_flow: None,
                         pcc_sdf_unconfirmed: Default::default(),
                         usage: Default::default(),
+                        // It began in EPS, which has no such authentication.
+                        dn_aaa: None,
                         sm_context_status_uri: sess.sm_context_status_uri.clone(),
                         serving_amf: None,
                         serving_amf_writer: 0,

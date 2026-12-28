@@ -46,6 +46,7 @@ mod default_flow; // #2741: a GBR QoS flow as the default one
 mod demo_d443a; // nextgsim#471: N6 delays on QOS_MON (demo d443a-edge-budget)
 #[cfg(feature = "demo-d443f-compute-upf")]
 mod demo_d443f; // nextgsim#476: UPF load and selection lines (demo d443f-compute-upf)
+mod dn_aaa;
 mod dns_security;
 mod easdf; // #114: EASDF selection + DNS-context lifecycle (TS 23.501 §5.6.7)
 mod emergency_dnns; // #2670: the DNNs of emergency services, for EPS
@@ -207,6 +208,7 @@ fn render_metrics() -> String {
     charging_session::render(&mut out);
     udm_restoration::render(&mut out);
     secondary_auth::render(&mut out);
+    dn_aaa::render(&mut out);
     framed_routes::render(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
@@ -932,6 +934,8 @@ struct SmfSection {
     emergency_dnns: Option<Vec<String>>,
     /// #2670: the data networks whose PDU sessions a DN-AAA server authenticates.
     secondary_authentication: Option<Vec<secondary_auth::SecondaryAuthYaml>>,
+    /// #3682: where the requests of the DN-AAA servers come in.
+    dynamic_authorization_listen: Option<SocketAddr>,
     /// #2813: the slices and DNNs that the NRF is told.
     served_slices: Option<Vec<served_slices::ServedSliceYaml>>,
     /// #3724: the network slice instances that the NRF is told.
@@ -1039,6 +1043,8 @@ struct SmfConfig {
     emergency_dnns: Vec<String>,
     /// `smf.secondary_authentication`.
     secondary_auth: Vec<secondary_auth::Entry>,
+    /// `smf.dynamic_authorization_listen`, when a server may use it.
+    dn_aaa_listen: Option<SocketAddr>,
     /// `smf.served_slices`.
     served_slices: Vec<served_slices::ServedSlice>,
     /// `smf.nsi_list`.
@@ -1093,6 +1099,7 @@ impl Default for SmfConfig {
             always_on: Vec::new(),
             emergency_dnns: emergency_dnns::default(),
             secondary_auth: Vec::new(),
+            dn_aaa_listen: None,
             served_slices: Vec::new(),
             nsi_list: Vec::new(),
             nsac_service_area: None,
@@ -1215,6 +1222,18 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
         config.secondary_auth = secondary_auth::parse(entries).map_err(|e| {
             anyhow::anyhow!("SMF config '{path}': smf.secondary_authentication {e}")
         })?;
+        let listen = smf.dynamic_authorization_listen;
+        config.dn_aaa_listen = match secondary_auth::has_revocation(&config.secondary_auth) {
+            true => {
+                let any = (std::net::Ipv4Addr::UNSPECIFIED, dn_aaa::PORT);
+                Some(listen.unwrap_or(any.into()))
+            }
+            false if listen.is_some() => anyhow::bail!(
+                "SMF config '{path}': smf.dynamic_authorization_listen: no entry of \
+                 smf.secondary_authentication has dynamic_authorization"
+            ),
+            false => None,
+        };
         config.served_slices = served_slices::parse(smf.served_slices.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.served_slices {e}"))?;
         config.nsi_list = served_slices::parse_nsi_list(smf.nsi_list.unwrap_or_default())
@@ -1873,6 +1892,7 @@ async fn main() -> Result<()> {
         )
         .map_err(|e| anyhow::anyhow!("Invalid SMF N4 identity: {e}"))?
     };
+    dn_aaa::set_own_address(n4_identity.f_seid_ipv4.into());
     log::info!(
         "SMF N4 identity: Node ID {}, CP F-SEID address {}",
         n4_identity::display_node_id(&n4_identity.node_id),
@@ -1961,6 +1981,14 @@ async fn main() -> Result<()> {
     usage_mon::restored();
     charging_session::restored();
     ethernet::restored();
+    // #3682: after the restored sessions are there, and their Charging IDs known.
+    if let Some(address) = config.dn_aaa_listen {
+        let socket = dn_aaa::bind(address)
+            .await
+            .with_context(|| format!("Failed to bind {address} for the DN-AAA servers"))?;
+        log::info!("Requests of the DN-AAA servers are taken on {address}");
+        drop(tokio::spawn(dn_aaa::serve(socket)));
+    }
 
     // PFCP receive/dispatch loop: responses complete pending transactions;
     // node-level requests (heartbeat, association release) are answered by
@@ -7913,6 +7941,7 @@ async fn establish_sm_context(
                     pcc_sdf_flow: Some(session_qos.sdf_flow()),
                     pcc_sdf_unconfirmed: Default::default(),
                     usage: Default::default(),
+                    dn_aaa: later.authenticated(),
                     sm_context_status_uri: sm_context_status_uri.clone(),
                     serving_amf: None,
                     serving_amf_writer: 0,
@@ -17105,6 +17134,7 @@ mod tests {
     mod always_on;
     mod callback_uri;
     mod charged_sessions;
+    pub(crate) mod dn_aaa;
     mod easdf_context;
     mod easdf_selection;
     mod emergency_without_supi;
@@ -22849,6 +22879,7 @@ mod tests {
                         usage: Default::default(),
                         // No AMF callback URI: nothing to notify, and no
                         // N1N2MessageTransfer is attempted.
+                        dn_aaa: None,
                         sm_context_status_uri: None,
                         serving_amf: None,
                         serving_amf_writer: 0,

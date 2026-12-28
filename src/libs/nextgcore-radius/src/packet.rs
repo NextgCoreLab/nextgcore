@@ -17,12 +17,13 @@ const SESSION_TIMEOUT: u8 = 27;
 pub const CALLED_STATION_ID: u8 = 30;
 pub const CALLING_STATION_ID: u8 = 31;
 pub const NAS_IDENTIFIER: u8 = 32;
+pub const ACCT_SESSION_ID: u8 = 44;
 const EAP_MESSAGE: u8 = 79;
-const MESSAGE_AUTHENTICATOR: u8 = 80;
+pub(crate) const MESSAGE_AUTHENTICATOR: u8 = 80;
 
-const HEADER: usize = 20;
+pub(crate) const HEADER: usize = 20;
 /// RFC 2865 §3: the longest packet.
-pub(crate) const MAX_PACKET: usize = 4096;
+pub const MAX_PACKET: usize = 4096;
 /// The longest value of an attribute.
 pub(crate) const MAX_VALUE: usize = 253;
 
@@ -88,7 +89,7 @@ impl AccessRequest<'_> {
     }
 }
 
-fn push(packet: &mut Vec<u8>, kind: u8, value: &[u8]) -> Option<()> {
+pub(crate) fn push(packet: &mut Vec<u8>, kind: u8, value: &[u8]) -> Option<()> {
     if value.is_empty() || value.len() > MAX_VALUE {
         return None;
     }
@@ -97,8 +98,33 @@ fn push(packet: &mut Vec<u8>, kind: u8, value: &[u8]) -> Option<()> {
     Some(())
 }
 
+/// The packet at the start of `datagram`. What is after its length is padding. `None`: it is
+/// shorter than its length says, or the length cannot be one.
+pub(crate) fn whole(datagram: &[u8]) -> Option<&[u8]> {
+    let &[high, low] = datagram.get(2..4)? else {
+        return None;
+    };
+    let length = usize::from(u16::from_be_bytes([high, low]));
+    let possible = (HEADER..=MAX_PACKET).contains(&length);
+    datagram.get(..length).filter(|_| possible)
+}
+
+/// The attributes of `packet`: where the value begins, the type, and the value. `None` when one
+/// does not end within the packet.
+pub(crate) fn split(packet: &[u8]) -> Option<Vec<(usize, u8, &[u8])>> {
+    let mut attributes = Vec::new();
+    let mut at = HEADER;
+    while at < packet.len() {
+        let size = usize::from(*packet.get(at + 1)?);
+        // A size below 2 gives no range, and so no value.
+        attributes.push((at + 2, packet[at], packet.get(at + 2..at + size)?));
+        at += size;
+    }
+    Some(attributes)
+}
+
 /// RFC 3579 §3.2, over a packet whose Message-Authenticator is all zero.
-fn message_authenticator(packet: &[u8], secret: &Secret) -> Hmac<Md5> {
+pub(crate) fn message_authenticator(packet: &[u8], secret: &Secret) -> Hmac<Md5> {
     let mut mac =
         <Hmac<Md5> as Mac>::new_from_slice(secret.octets()).expect("HMAC takes any key length");
     mac.update(packet);
@@ -106,7 +132,11 @@ fn message_authenticator(packet: &[u8], secret: &Secret) -> Hmac<Md5> {
 }
 
 /// RFC 2865 §3: of an answer, with the authenticator of its request.
-fn response_authenticator(packet: &[u8], request: &[u8; 16], secret: &Secret) -> Output<Md5> {
+pub(crate) fn response_authenticator(
+    packet: &[u8],
+    request: &[u8; 16],
+    secret: &Secret,
+) -> Output<Md5> {
     let mut md5 = Md5::new();
     md5.update(&packet[..4]);
     md5.update(request);
@@ -143,19 +173,16 @@ impl Response {
         request_authenticator: &[u8; 16],
         secret: &Secret,
     ) -> Option<Self> {
-        let header = datagram.get(..HEADER)?;
-        let code = match header[0] {
+        let packet = whole(datagram)?;
+        let code = match packet[0] {
             ACCESS_ACCEPT => Code::Accept,
             ACCESS_REJECT => Code::Reject,
             ACCESS_CHALLENGE => Code::Challenge,
             _ => return None,
         };
-        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
-        if header[1] != identifier || !(HEADER..=MAX_PACKET).contains(&length) {
+        if packet[1] != identifier {
             return None;
         }
-        // What is after the length is padding.
-        let packet = datagram.get(..length)?;
 
         let mut response = Self {
             code,
@@ -165,15 +192,11 @@ impl Response {
             attributes: Vec::new(),
         };
         let mut received_mac = None;
-        let mut at = HEADER;
-        while at < length {
-            let size = usize::from(*packet.get(at + 1)?);
-            // A size below 2 gives no range, and so no value.
-            let (kind, value) = (packet[at], packet.get(at + 2..at + size)?);
+        for (at, kind, value) in split(packet)? {
             match kind {
                 MESSAGE_AUTHENTICATOR if received_mac.is_some() => return None,
                 MESSAGE_AUTHENTICATOR => {
-                    received_mac = Some((at + 2, <[u8; 16]>::try_from(value).ok()?))
+                    received_mac = Some((at, <[u8; 16]>::try_from(value).ok()?))
                 }
                 EAP_MESSAGE => response.eap.extend_from_slice(value),
                 _ => {
@@ -191,7 +214,6 @@ impl Response {
                     });
                 }
             }
-            at += size;
         }
 
         let (mac_at, received_mac) = received_mac?;

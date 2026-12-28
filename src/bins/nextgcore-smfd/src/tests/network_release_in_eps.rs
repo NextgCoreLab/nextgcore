@@ -187,6 +187,7 @@ async fn the_network_ends_a_moved_session_at_its_sgw_3760() {
         ("the UDM, another SMF", None),
         ("a P-CSCF failure", REACTIVATION),
         ("a path failure", REACTIVATION),
+        ("the DN-AAA server", None),
         ("newer framed routes", None),
     ];
     // The first request of a release is the one to the SGW-C.
@@ -198,7 +199,7 @@ async fn the_network_ends_a_moved_session_at_its_sgw_3760() {
         count.fetch_add(is_late.into(), Ordering::SeqCst);
     });
     for (n, (who, cause)) in (1..).zip(whoever) {
-        let supi = format!("imsi-00101000037600{n}");
+        let supi = format!("imsi-0010100003760{n:02}");
         let (reference, teid) = net.session(&supi).await;
         net.moves_to_eps(&reference, teid).await;
         let binding = contexts_of(&supi).remove(0).1;
@@ -215,6 +216,7 @@ async fn the_network_ends_a_moved_session_at_its_sgw_3760() {
                 net.pcf_ends(&reference, "UE_SUBSCRIPTION");
             }
             "the PCF, reactivation" => net.pcf_ends(&reference, "REACTIVATION_REQUESTED"),
+            "the DN-AAA server" => crate::dn_aaa::end(&reference, &binding),
             "the AMF" => assert_eq!(release_for_amf(&reference, None).status, 204),
             "the AMF, without a command" => {
                 let resp = handle_sm_context_release(&reference, None).await;
