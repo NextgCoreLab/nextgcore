@@ -297,6 +297,66 @@ async fn without_an_interval_the_files_are_read_once() {
     server.stop().await.unwrap();
 }
 
+/// #3876: TLS files that cannot be used are found before the port is opened. The
+/// port is taken here, so a server that opens it first fails for the port.
+#[tokio::test(flavor = "multi_thread")]
+async fn unusable_files_are_found_before_the_port_is_opened_3876() {
+    let files = Files::new();
+    let ca = Ca::new("ca");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap();
+    let error = |verify_client: bool| {
+        let mut config = files.server_config();
+        config.addr = addr;
+        config.verify_client = verify_client;
+        config.verify_client_cacert = verify_client.then(|| files.path("client-ca.crt"));
+        async move {
+            let server = SbiServer::new(config);
+            let started = server.start(|_: SbiRequest| async { SbiResponse::with_status(204) });
+            let error = started.await.expect_err("it cannot start").to_string();
+            assert!(!server.is_running().await);
+            error
+        }
+    };
+
+    let missing = error(false).await;
+    assert!(missing.contains("server.crt"), "{missing}");
+    files.write_pair("server", &ca.issue(2040));
+    files.write("server.key", "no key");
+    let no_key = error(false).await;
+    assert!(no_key.contains("server.key"), "{no_key}");
+    files.write_pair("server", &ca.issue(2040));
+    let no_client_ca = error(true).await;
+    assert!(no_client_ca.contains("client-ca.crt"), "{no_client_ca}");
+
+    // With usable files it is the port. A server that never had it reports no
+    // certificate there.
+    let port_taken = error(false).await;
+    assert!(port_taken.contains("Failed to bind"), "{port_taken}");
+    assert_eq!(end_of_validity(addr.port()), None);
+}
+
+/// #3876: a start that fails for the TLS files leaves the listener of the caller
+/// with the server, for the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_start_keeps_the_listener_of_the_caller_3876() {
+    let files = Files::new();
+    let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+    let server = SbiServer::on_listener(files.server_config(), listener);
+    let start = || server.start(|_: SbiRequest| async { SbiResponse::with_status(204) });
+
+    let error = start().await.expect_err("no certificate").to_string();
+    assert!(error.contains("server.crt"), "{error}");
+    let other = std::net::TcpListener::bind(addr).map_err(|e| e.kind());
+    assert_eq!(other.err(), Some(std::io::ErrorKind::AddrInUse));
+
+    let pair = Ca::new("ca").issue(2040);
+    files.write_pair("server", &pair);
+    start().await.unwrap();
+    assert_eq!(shown(addr.port()).await, Some(der(&pair.0)));
+    server.stop().await.unwrap();
+}
+
 /// One CA for the server and its clients `good` and `revoked`.
 struct Revoking {
     files: Files,

@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 pub use crate::callback_auth::OAuth2CallbackExemption;
-use crate::cert_reload::ServedTls;
+use crate::cert_reload::LoadedTls;
 use crate::conn_limits::{Activity, Admitted, ConnectionLimits, ConnectionTable};
 use crate::error::{SbiError, SbiResult};
 use crate::failed_accepts::FailedAccepts;
@@ -1925,6 +1925,12 @@ impl SbiServer {
             return Err(SbiError::ServerError("Server already running".to_string()));
         }
 
+        // #3876: before the port is open. A client could connect to a server that
+        // then stops for its certificate.
+        let loaded_tls = (self.config.scheme == UriScheme::Https)
+            .then(|| LoadedTls::read(&self.config))
+            .transpose()?;
+
         // #313: serve a caller-supplied listener when one was reserved, so the
         // chosen port is never unbound between selection and use. Taken (not
         // cloned) so a later restart falls back to the ordinary bind.
@@ -1955,12 +1961,7 @@ impl SbiServer {
         // send GOAWAY and drain; `drain_tx` is cloned into each connection task
         // purely so that `stop()` can await the last clone being dropped.
         let (graceful_tx, graceful_rx) = watch::channel(false);
-        let served_tls = if self.config.scheme == UriScheme::Https {
-            let stopped = graceful_rx.clone();
-            Some(ServedTls::start(&self.config, &local_addr, stopped)?)
-        } else {
-            None
-        };
+        let served_tls = loaded_tls.map(|tls| tls.serve(&local_addr, graceful_rx.clone()));
         let (drain_tx, drain_rx) = mpsc::channel::<()>(1);
         *state = ServerState::Running(RunningState {
             accept_shutdown: shutdown_tx,
