@@ -84,8 +84,6 @@ x-common: &common
     RUST_BACKTRACE: 1
     # The local development profile, as in docker-compose.yml: cleartext h2c SBI.
     NEXTGCORE_SBI_PROFILE: "dev"
-    TLS_ENABLED: "false"
-    SBI_SCHEME: "http"
     # NF -> NRF over TLS (#1617): the trust anchor every NRF client verifies the
     # NRF against. Each mounts its own certificate volume tls-<name> at
     # /etc/nextgcore/certs (the sbi-tls service fills it).
@@ -511,8 +509,7 @@ services:
       - >-
         iptables -t nat -A POSTROUTING -s ${DEMO_D443F_DN_A_NET:-10.61.0}.0/24 -d ${DEMO_D443F_NET:-172.23.0}.0/24 -j MASQUERADE &&
         sh /etc/d443f/dn-isolate.sh upf-a ${DEMO_D443F_DN_A_NET:-10.61.0}.1 &&
-        sh /etc/d443f/d443f-mode.sh /etc/nextgcore/upf.yaml.in >/tmp/upf.yaml.mode &&
-        sed "s/@ADDR@/${DEMO_D443F_NET:-172.23.0}.7/" /tmp/upf.yaml.mode >/tmp/upf.yaml &&
+        sh /etc/d443f/d443f-mode.sh /etc/nextgcore/upf.yaml.in >/tmp/upf.yaml &&
         exec nf-binary -c /tmp/upf.yaml --pfcp-addr ${DEMO_D443F_NET:-172.23.0}.7 --gtpu-addr ${DEMO_D443F_NET:-172.23.0}.7
         --tun-ip 10.45.0.1 --tun-prefix 16 --pfcp-allowed-peers ${DEMO_D443F_NET:-172.23.0}.4 --max-sessions 10
     volumes:
@@ -563,8 +560,7 @@ services:
       - >-
         iptables -t nat -A POSTROUTING -s ${DEMO_D443F_DN_B_NET:-10.62.0}.0/24 -d ${DEMO_D443F_NET:-172.23.0}.0/24 -j MASQUERADE &&
         sh /etc/d443f/dn-isolate.sh upf-b ${DEMO_D443F_DN_B_NET:-10.62.0}.1 &&
-        sh /etc/d443f/d443f-mode.sh /etc/nextgcore/upf.yaml.in >/tmp/upf.yaml.mode &&
-        sed "s/@ADDR@/${DEMO_D443F_NET:-172.23.0}.8/" /tmp/upf.yaml.mode >/tmp/upf.yaml &&
+        sh /etc/d443f/d443f-mode.sh /etc/nextgcore/upf.yaml.in >/tmp/upf.yaml &&
         exec nf-binary -c /tmp/upf.yaml --pfcp-addr ${DEMO_D443F_NET:-172.23.0}.8 --gtpu-addr ${DEMO_D443F_NET:-172.23.0}.8
         --tun-ip 10.45.0.1 --tun-prefix 16 --pfcp-allowed-peers ${DEMO_D443F_NET:-172.23.0}.4 --max-sessions 10
     volumes:

@@ -28,7 +28,7 @@ use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::revocation::Revocation;
 use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
-use nextgcore_sbi::test_support::{free_port, sbi_server_on_free_port_with};
+use nextgcore_sbi::test_support::{free_port, refused_port, sbi_server_on_free_port_with};
 use serde_json::{json, Value};
 
 use nextgcore_seppd::context::{sepp_self, PlmnId, SecurityCapability, SeppNode};
@@ -2631,7 +2631,7 @@ async fn a_prins_answer_that_is_not_protected_is_refused() {
     sepp_self().read().unwrap().node_update(&peer);
 
     // Nothing listens there, so the request was not sent.
-    set_api_root(format!("https://localhost:{}", free_port()));
+    set_api_root(format!("https://localhost:{}", refused_port()));
     let (status, body) = send().await;
     assert_eq!(status, 502, "{body}");
     assert_eq!(body["cause"], "TARGET_NF_NOT_REACHABLE");
@@ -2683,7 +2683,7 @@ async fn a_request_that_was_not_sent_is_told_from_one_without_an_answer() {
     let (_sbi, nf) = consumer().await;
 
     for (what, port, sent) in [
-        ("connection refused", free_port(), false),
+        ("connection refused", refused_port(), false),
         ("certificate of another SEPP", b_addr.port(), false),
         ("no answer", a_addr.port(), true),
     ] {

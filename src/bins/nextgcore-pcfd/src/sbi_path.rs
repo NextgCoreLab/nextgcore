@@ -4982,10 +4982,7 @@ mod tests_api_root {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::bsf_reconcile::clear_for_test();
-        let closed = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let closed = nextgcore_sbi::test_support::refused_port();
         BSF_PORT_1877.store(closed, Ordering::SeqCst);
         let (srv, port, _seen) = nrf_and_bsf_1877(
             std::time::Duration::ZERO,

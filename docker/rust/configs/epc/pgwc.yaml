@@ -14,14 +14,11 @@
 # different daemon.
 
 logger:
-  file:
-    path: /var/log/nextgcore/pgwc.log
   level: info
 
 global:
   max:
     ue: 1024
-    peer: 64
 
 smf:
   # SBI is bound because `smfd` always starts its N11 listener, and the EPC has
@@ -51,30 +48,16 @@ smf:
       - address: 172.24.0.4
         port: 2123
 
-  # N4/Sxb towards the PGW-U. Declared for documentation symmetry with the 5GC
-  # `smf.yaml`; the binary reads the PFCP peer from SMF_PFCP_ADDR/UPF_PFCP_ADDR
-  # in the environment (set in docker-compose-epc.yml), so these two must agree
-  # with those. They are both stated because an operator reads this file first.
-  pfcp:
-    server:
-      - address: 172.24.0.4
-        port: 8805
-    client:
-      upf:
-        - address: 172.24.0.7
-
   # S5-U/GTP-U. The PGW-C does not carry user plane itself — the PGW-U does —
   # but `smfd` reports a GTP-U endpoint in the F-TEIDs it builds.
   gtpu:
     server:
       - address: 172.24.0.4
 
-
   # The PDN Address pool this PGW-C allocates from (TS 23.401 §5.3.2.1 makes
   # address allocation a PGW function). It must match the PGW-U's `--tun-ip` /
-  # `--tun-prefix` and its `session.subnet`, or the PGW-C hands the UE an address
-  # the PGW-U will not route — which fails silently, because GTP-U is
-  # unacknowledged.
+  # `--tun-prefix`, or the PGW-C hands the UE an address the PGW-U will not route —
+  # which fails silently, because GTP-U is unacknowledged.
   session:
     - subnet: 10.45.0.0/16
       gateway: 10.45.0.1
@@ -106,10 +89,3 @@ smf:
           description: permit out 17 from any 5004 to assigned
         - direction: uplink
           description: permit out 17 from any to assigned 5004
-
-  # No TLS: this deployment has no certificates mounted and
-  # NEXTGCORE_SBI_PROFILE=dev in the compose file opts the SBI listener out of
-  # the production profile. S5/S8 is unaffected either way — TS 29.274 defines no
-  # transport security for GTPv2-C.
-  tls:
-    enabled: false

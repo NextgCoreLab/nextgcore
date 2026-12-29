@@ -76,7 +76,6 @@ global:
   logLevel: info
   max:
     ue: 1024
-    peer: 64
   # Shared by amf/nrf guami, tai and plmn_support, and by the subscribers the
   # mongodb-init Job seeds. Changing the PLMN here must match the simulator's.
   # #2069: both are STRINGS, quoted ("001", "070"), and on the command line
@@ -516,12 +515,3 @@ bsf:
   metrics:
     enabled: true
     port: 9090
-
-# Not shipped by this chart. Left here so an operator overriding them sees
-# they are inert rather than silently ineffective. Use k8s/monitoring/.
-prometheus:
-  enabled: false
-grafana:
-  enabled: false
-jaeger:
-  enabled: false

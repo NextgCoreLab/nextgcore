@@ -11687,9 +11687,8 @@ mod tests {
         );
         server.stop().await.ok();
 
-        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
-        drop(listener);
-        let read = sbi_path::pcf_udr_get_am_policy_data_from(&ep(addr.port()), supi).await;
+        let down = nextgcore_sbi::test_support::refused_port();
+        let read = sbi_path::pcf_udr_get_am_policy_data_from(&ep(down), supi).await;
         let Err(sbi_path::UdrError::NoAnswer(why)) = read else {
             panic!("{read:?}");
         };

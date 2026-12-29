@@ -8,21 +8,11 @@ Configuration is split between a YAML file (default path `/etc/nextgcore/bsf.yam
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/bsf.yaml`:
+From `nextgcore/docker/rust/configs/5gc/bsf.yaml`, without its comments:
 
 ```yaml
-# BSF (Binding Support Function) Configuration
-# Docker container configuration for 5G Core deployment
-
 logger:
-  file:
-    path: /var/log/nextgcore/bsf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 bsf:
   sbi:
@@ -32,14 +22,6 @@ bsf:
     client:
       nrf:
         - uri: https://172.23.0.10:7777
-    # TLS configuration (G36: SBI TLS)
-    # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-    tls:
-      enabled: false
-      cert: /etc/nextgcore/certs/bsf.crt
-      key: /etc/nextgcore/certs/bsf.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"
 ```
 
 An OAuth2-enforcing variant (`bsf-oauth2.yaml`, used via `docker-compose.oauth2.yml`) is identical except it adds:
@@ -60,20 +42,20 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `bsf.sbi.server[0].address` | string | absent → `127.0.0.1` (#1308) | SBI bind address, after `--sbi-addr` (#1312). |
 | `bsf.sbi.server[0].advertise` | string | absent → the bind address, unless it is a wildcard | The host registered in the NRF NFProfile and put in callback URIs (#1312). After `--sbi-advertise` and `NEXTGCORE_SBI_ADVERTISE`. A wildcard is never advertised: with a wildcard bind and nothing set here, the NF does not register with the NRF and logs why. |
 | `bsf.sbi.server[0].port` | u16 | absent → `7777` | Bind and advertised SBI port, after `--sbi-port` (#1312). |
-| `bsf.sbi.client.nrf[0].uri` | string | absent → CLI `--nrf-uri` (unset → no NRF registration) | NRF base URI, seeded into the global SBI context for NF registration, heartbeat, and (when OAuth2 is on) token issuance/JWKS. `uri` is a **required** field of the list entry — if an `nrf` entry omits it, deserialization of the whole file fails and is silently ignored (the parse is wrapped in `if let Ok(...)`), leaving the BSF unregistered. |
+| `bsf.sbi.client.nrf[0].uri` | string | absent → CLI `--nrf-uri` (unset → no NRF registration) | NRF base URI, seeded into the global SBI context for NF registration, heartbeat, and (when OAuth2 is on) token issuance/JWKS. `uri` is a **required** field of the list entry: without it the file does not parse, which stops the start. |
 | `bsf.limits.pdu_session_bindings` | usize | `100000` | The most PDU-session bindings held, after `--max-sess` (#3011). See [Limits](#limits). |
 | `bsf.limits.ue_bindings` | usize | `100000` | The most UE bindings held (#3011). |
 | `bsf.limits.mbs_bindings` | usize | `100000` | The most MBS-session bindings held (#3011). |
 | `bsf.stale_registration.check_interval` | u32 (seconds) | `3600` | How long a binding goes before its PCF is asked whether it is still valid (#3009, #3210; see [Lifetime of a binding](#lifetime-of-a-binding)). `0` turns the questions off; 1 to 59 fails startup. |
 | `bsf.sbi.oauth2.require` | bool | `false` | SBI OAuth2 bearer-token enforcement. When `true`, incoming requests must carry an NRF-issued token whose audience includes `BSF`, verified against the NRF JWKS (TS 33.501 §13.4.1 per code comment); with no NRF URI configured the server fails closed with 503 (per code comment). Also installs a process-wide OAuth2 client so outbound SBI calls attach tokens. Unlike NSACF, there is **no** CLI override flag for this knob. The outbound token client is also installed, with the knob off, under the `production` SBI profile (#1665; see [Configuration Overview](./overview.md)). |
 
-### Parsed-but-inert / decorative YAML fields
+### Other settings
 
-The daemon deserializes only the fields above; unknown YAML keys are silently ignored by serde. In particular, in the shipped example files:
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **Limits.** They are `bsf.limits` and `--max-sess`.
+- **TLS.** The listener follows the SBI security profile and, under `dev`, `--tls`/`--tls-cert`/`--tls-key` (#1795).
 
-- **`logger.level` is read; `logger.file.path` is inert.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr; no file sink is wired (see `--log-file` below).
-- **`global.max.ue` / `global.max.peer` are inert.** No `global` section exists in the deserialize structs; the limits are `bsf.limits` and the CLI flag `--max-sess`.
-- **`bsf.sbi.tls.*` (`enabled`/`cert`/`key`/`ca`/`min_version`) is inert.** No `tls` field exists in `SbiYaml`. TLS on the listener comes from the SBI profile, or under `dev` from the CLI flags `--tls`/`--tls-cert`/`--tls-key` (#1795). The `TLS_ENABLED`/`SBI_SCHEME` variables mentioned in the YAML comment, and the `TLS_CERT`/`TLS_KEY` environment variables set by `docker-compose.yml`, are not read by this binary.
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 
@@ -81,7 +63,7 @@ Runtime knobs with real defaults from the clap `Args` struct in `src/bins/nextgc
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `-c, --config` | path | `/etc/nextgcore/bsf.yaml` | Configuration file path. A missing file is tolerated (logged at debug); a malformed file is silently ignored. |
+| `-c, --config` | path | `/etc/nextgcore/bsf.yaml` | Configuration file path. Without the file the BSF starts with the defaults. A file that does not parse stops the start. |
 | `-l, --log-file` | path | unset | Parsed but **never used** — `init_logging` wires no file sink; logging goes to stderr. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
 | `-m, --no-color` | flag | off | Disable color output. |

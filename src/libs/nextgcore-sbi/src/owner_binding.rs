@@ -950,9 +950,7 @@ mod tests {
         assert_eq!(at(SMF).await, Ok(false), "an SMF is not an AMF");
         assert_eq!(at("dddddddd-2099-4000-8000-0000000000d1").await, Ok(false));
         assert!(at(ERR).await.is_err(), "an NRF error is a failed lookup");
-        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead_port = dead.local_addr().unwrap().port();
-        drop(dead);
+        let dead_port = crate::test_support::refused_port();
         assert!(
             nrf_lists_nf_type_at(
                 &format!("http://127.0.0.1:{dead_port}"),

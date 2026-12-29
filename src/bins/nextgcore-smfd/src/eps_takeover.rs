@@ -7,8 +7,9 @@
 //! has the indication too, once the UE has its bearer. Only then does 5GS lose the session (step
 //! 14). A UE that does not get that far still has its session there.
 //!
-//! An IPv6 or IPv4v6 session cannot go (#3818). Its UE is told that there is none, so that it asks
-//! for a new connection, and the session in 5GS ends when it has that one ([`end_replaced`]).
+//! Some sessions cannot go (#3818, [`may_leave`]). Their UE is told that there is none, so that it
+//! asks for a new connection, and the session in 5GS ends when it has that one ([`end_replaced`]).
+//! Where a new connection would be refused too, the UE is told to stop asking.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -99,9 +100,10 @@ impl Takeover {
     }
 }
 
-/// Why a session is not given to the SGW. With [`Gtp2Cause::ContextNotFound`] the UE gets the ESM
-/// cause #54 and asks for a new connection (TS 24.301 §6.5.1.4.3); with another one it may ask for
-/// the handover again.
+/// Why a session is not given to the SGW. What the UE does with it (TS 29.274 Table C.1, TS 24.301
+/// §6.5.1.4.3): with [`Gtp2Cause::ContextNotFound`] it gets the ESM cause #54 and asks for a new
+/// connection; with [`Gtp2Cause::ServiceNotSupported`] it gets #32 and does not ask for the APN for
+/// some time; with another one it may ask for the handover again.
 pub(crate) type Refusal = (Gtp2Cause, &'static str);
 
 const NOT_FOUND: Refusal = (
@@ -119,7 +121,7 @@ pub(crate) struct Offer {
 }
 
 /// The PDU session that `req` of the SGW at `sgw` asks for. Changes nothing, but for the note that
-/// a session cannot go because of its type.
+/// a session cannot go and is to be replaced.
 pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result<Offer, Refusal> {
     // Without it, the IMSI is only what the UE has said.
     if req.unauthenticated {
@@ -133,15 +135,13 @@ pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result
         .and_then(|psi| find(&format!("imsi-{imsi}"), psi))
         .filter(|(_, b, _)| crate::event_exposure::same_dnn(&b.dnn, apn))
         .ok_or(NOT_FOUND)?;
-    if sess.session_type != PduSessionType::Ipv4 || sess.ipv4_addr.is_none() {
-        let ctx = smf_self();
-        if let Ok(ctx) = ctx.read() {
-            ctx.sess_modify(sess.id, |s| s.takeover = Takeover::Refused);
+    let qci = may_leave(&sess, &binding).inspect_err(|(cause, _)| {
+        if *cause == Gtp2Cause::ContextNotFound {
+            if let Ok(ctx) = smf_self().read() {
+                ctx.sess_modify(sess.id, |s| s.takeover = Takeover::Refused);
+            }
         }
-        let why = "it is not an IPv4 one, and the UE is to ask for a new connection";
-        return Err((Gtp2Cause::ContextNotFound, why));
-    }
-    let qci = may_leave(&binding)?;
+    })?;
     let cause = match req.pdn_type {
         PDN_TYPE_IPV4 => Gtp2Cause::RequestAccepted,
         PDN_TYPE_IPV4V6 => Gtp2Cause::NewPdnTypeDueToNetworkPreference,
@@ -234,19 +234,25 @@ fn find(supi: &str, psi: u8) -> Option<(SmfSess, PolicyBinding, (u32, [u8; 4]))>
         .then_some((sess, binding, uplink))
 }
 
-/// The QCI of the default bearer, if the session can be a PDN connection (TS 23.501 §5.17.2).
-fn may_leave(binding: &PolicyBinding) -> Result<u8, Refusal> {
-    let denied = |why| Err((Gtp2Cause::ServiceDenied, why));
+/// The QCI of the default bearer, if the session can be a PDN connection (TS 23.501 §5.17.2). With
+/// "Context Not Found" the UE can have a new one instead.
+fn may_leave(sess: &SmfSess, binding: &PolicyBinding) -> Result<u8, Refusal> {
+    // First: a new connection would be without the protection as well (TS 23.501 §5.10.3).
+    if up_security::integrity_required(binding.up_security) {
+        let why = "its user plane needs integrity protection";
+        return Err((Gtp2Cause::ServiceNotSupported, why));
+    }
+    let replace = |why| Err((Gtp2Cause::ContextNotFound, why));
+    if sess.session_type != PduSessionType::Ipv4 || sess.ipv4_addr.is_none() {
+        return replace("it is not an IPv4 one");
+    }
     // TS 23.502 §4.11.2.1: the address is kept with SSC mode 1.
     if binding.ssc_mode != 1 {
-        return denied("the PDU session has not SSC mode 1");
-    }
-    if up_security::integrity_required(binding.up_security) {
-        return denied("its user plane needs integrity protection");
+        return replace("it has not SSC mode 1");
     }
     (binding.unless_gbr_default_flow(Some(5)))
         .and_then(|_| gsm_build::qci_for_5qi(binding.five_qi))
-        .map_or_else(|| denied("its default QoS flow has no EPS bearer"), Ok)
+        .map_or_else(|| replace("its default QoS flow has no EPS bearer"), Ok)
 }
 
 impl Offer {

@@ -8,23 +8,13 @@ Configuration is split between a YAML file (default path `/etc/nextgcore/pcf.yam
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/pcf.yaml`:
+From `nextgcore/docker/rust/configs/5gc/pcf.yaml`, without its comments:
 
 ```yaml
-# PCF (Policy Control Function) Configuration
-# Docker container configuration for 5G Core deployment
-
 db_uri: mongodb://172.23.0.2/nextgcore
 
 logger:
-  file:
-    path: /var/log/nextgcore/pcf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 pcf:
   sbi:
@@ -34,18 +24,16 @@ pcf:
     client:
       nrf:
         - uri: https://172.23.0.10:7777
-  metrics:
-    server:
-      - address: 172.23.0.13
-        port: 9090
-  # TLS configuration (G36: SBI TLS)
-  # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-  tls:
+  policy:
+    udr_required: false
+  intent:
     enabled: false
-    cert: /etc/nextgcore/certs/pcf.crt
-    key: /etc/nextgcore/certs/pcf.key
-    ca: /etc/nextgcore/certs/ca.crt
-    min_version: "1.2"
+    sst: 1
+    sd: "000001"
+    max_latency_ms: 20.0
+    poll_interval_secs: 30
+    aggressiveness: 0.5
+    nf_load_latency_ms_per_pct: 0.5
 ```
 
 ## YAML parameters
@@ -104,15 +92,16 @@ pcfd reads the shared `demo:` block at the root of its config file (nextgsim#458
 - **An AF that dies** leaves its app session, and so the cap, until the PDU session is released.
 - It cannot run together with `d441a-congestion-loop`: both lower the Session-AMBR of live sessions, so pcfd refuses to start.
 
-## Parsed-but-inert / decorative YAML fields
-
-The daemon deserializes only the fields above; unknown YAML keys are silently ignored by serde. In the shipped example file:
+## Other settings
 
 - **`db_uri` opens the subscriber store (#1457).** The top-level `db_uri` (or `--db-uri`, which wins) names the MongoDB that SM policy creates and re-evaluations read each subscriber's 5QI, ARP, Session-AMBR and PCC rules from, and that AM policy reads `ueAmbr` from when the UDR supplies none. It is opened at startup, before the boot restoration and before the SBI server; an unreachable server is retried 5 times, 2 s apart, and then **fails startup** (about 13 s), as does a malformed URI. A SIGTERM during that wait exits cleanly. When the URI sets no `serverSelectionTimeoutMS` / `connectTimeoutMS`, pcfd sets each to 1000 ms (the driver default is 30 s), so a startup attempt and a runtime read against a store that has gone away both fail within about 1 s; the read then takes the fallback below, inside the SMF's 3 s Npcf budget. A value the URI sets is kept. A PCC rule goes to the SMF with its own ARP, MBR and, for a GBR 5QI, GBR (#2850): without an ARP it has that of the session, and a GBR rule without an MBR has the guaranteed rate as its maximum. A flow of a PCC rule in the store has either a `description` (an IPFilterRule) or, for an Ethernet PDU session, `ethernet`, an `EthFlowDescription` of TS 29.514 (#3545): `"flow": [{ "ethernet": { "ethType": "8892", "fDir": "UPLINK" } }]`. A `direction` of 1 (downlink) or 2 (uplink) beside it wins over `fDir`. A flow with both `description` and `ethernet` is not used. Store reads run with `block_in_place`, so a slow read does not hold a runtime worker away from other requests, the NRF heartbeat or `/metrics`. Before #1457 the key was never read, so every session got the built-in default. With no `db_uri` configured the PCF still starts, logs a warning, and authorises the built-in defaults (see Behavior notes).
-- **`logger.level` is read; `logger.file.path` is inert.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). No file output is wired (the `-l/--log-file` flag is accepted but unused).
-- **`global.max.ue` / `global.max.peer` are inert.** Context capacities come from the CLI flags `--max-ue` (1024) and `--max-sess` (4096).
-- **No `pcf.metrics.server[]`** (removed from the shipped config, #1312): the daemon starts no metrics HTTP server.
-- **`pcf.tls.*` is inert.** No code reads this section. The CLI `--tls`/`--tls-cert`/`--tls-key` flags serve the live listener over TLS under the `dev` SBI profile (#1795). Under `production` (the default) it serves mutually-authenticated TLS and requires an access token whatever they say, and the advertised scheme says `https` either way.
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **Limits.** They are `--max-ue` (1024) and `--max-sess` (4096), not keys of the file.
+- **TLS.** `--tls`/`--tls-cert`/`--tls-key` serve the listener over TLS under the `dev` SBI profile (#1795). Under `production` (the default) it serves mutually-authenticated TLS and requires an access token whatever they say.
+- **`pcf.intent`** is read only by a build with the cargo feature `intent-loop`, a research prototype that adapts the policy to a wanted latency: `enabled` (`false`), `sst` (`1`), `sd`, `max_latency_ms` (`20`), `poll_interval_secs` (`30`), `aggressiveness` (0 to 1, `0.5`) and `nf_load_latency_ms_per_pct` (`0.5`). See `docs/intent-driven-policy-loop.md`.
+- **`pcf.congestion_loop`** belongs to the demo D441A (cargo feature `demo-d441a-congestion-loop`). Its keys are in `deploy/eks/overlays/demo-d441a-congestion-loop/core-configs.yaml`.
+
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 
@@ -128,9 +117,9 @@ Runtime knobs with real defaults from the clap `Args` struct in `src/bins/nextgc
 | `--sbi-addr` | string | `pcf.sbi.server[0].address`, else `127.0.0.1` (#1308) | SBI bind address; beats the YAML (#1312). |
 | `--sbi-advertise` | string | unset | The SBI host advertised to the NRF and in callback URIs (#1312); then `NEXTGCORE_SBI_ADVERTISE`, then `pcf.sbi.server[0].advertise`, then the bind address when it is not a wildcard. |
 | `--sbi-port` | u16 | `pcf.sbi.server[0].port`, else `7777` | SBI port; beats the YAML (#1312). |
-| `--tls` | flag | off | Sets the advertised scheme to `https` in the legacy NF-instance builder only; does **not** enable TLS on the live listener. |
-| `--tls-cert` | path | unset | TLS certificate path (stored in the legacy config; not wired to the listener). |
-| `--tls-key` | path | unset | TLS key path (same caveat). |
+| `--tls` | flag | off | The SBI listener serves TLS under the `dev` profile (#1795). Under `production` it always does, with the certificate of the profile. |
+| `--tls-cert` | path | `/etc/nextgcore/tls/server.crt` | The certificate for `--tls`. |
+| `--tls-key` | path | `/etc/nextgcore/tls/server.key` | The private key for `--tls`. |
 | `--nrf-uri` | string | unset | NRF URI. When set, the legacy SBI-open path stores it *after* the YAML seed, so it wins over `pcf.sbi.client.nrf[0].uri`; it also triggers an additional legacy NFProfile registration with its own instance ID. |
 | `--max-ue` | usize | `1024` | Maximum UEs (sizes the context pool and the load-gauge denominator). |
 | `--max-sess` | usize | `4096` | Maximum sessions. |

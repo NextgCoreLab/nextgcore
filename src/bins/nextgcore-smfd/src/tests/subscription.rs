@@ -88,12 +88,6 @@ pub(super) fn outcome(resp: &SbiResponse) -> (u16, String, Option<u8>) {
     (resp.status, cause.to_string(), gsm)
 }
 
-/// A port nothing listens on.
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_create_follows_the_subscription_2731() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
@@ -133,7 +127,11 @@ async fn a_create_follows_the_subscription_2731() {
         (up, text(500, "{}"), failure),
         (up, text(200, "no JSON"), failure),
         (up, text(200, "{}"), failure),
-        (Some(closed_port()), text(200, "[]"), failure),
+        (
+            Some(nextgcore_sbi::test_support::refused_port()),
+            text(200, "[]"),
+            failure,
+        ),
         (None, text(200, "[]"), failure),
         // Barred by the operator (#2973).
         (
@@ -275,7 +273,7 @@ async fn a_session_outlives_a_failed_read_of_its_subscription_2731() {
         (up, 200, "no JSON"),
         (up, 200, "{}"),
         (up, 200, "[]"),
-        (Some(closed_port()), 200, "[]"),
+        (Some(nextgcore_sbi::test_support::refused_port()), 200, "[]"),
         (None, 200, "[]"),
     ] {
         *answer.lock().unwrap() = (status, body.to_string());

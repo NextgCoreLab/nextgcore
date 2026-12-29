@@ -1646,14 +1646,21 @@ async fn create_session(
     let context = crate::context::smf_self();
 
     // #2666, TS 23.501 §5.10.3: no PDN connection in EPS when integrity protection is
-    // required, as this PGW-C does not know whether the UE, eNB and MME support it.
+    // required, as this PGW-C does not know whether the UE, eNB and MME support it. #3818: the
+    // UE gets the ESM cause #32 for "Service not supported", and does not ask again at once.
     let policy = crate::up_security::configured(&apn, None);
     if policy.is_some_and(|p| p.up_integr == crate::up_security::Protection::Required) {
         log::warn!(
             "S5/S8 Create Session Request from {peer}, APN '{apn}' refused: its user plane \
              integrity protection is required"
         );
-        refuse(server, sequence_number, peer, Gtp2Cause::ServiceDenied).await;
+        refuse(
+            server,
+            sequence_number,
+            peer,
+            Gtp2Cause::ServiceNotSupported,
+        )
+        .await;
         return;
     }
 
@@ -3434,7 +3441,7 @@ mod tests {
             .await
             .expect("bind");
         let sgw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        for (seq, dnn, cause) in [(0x78, "internet", 89), (0x79, "ims", 16)] {
+        for (seq, dnn, cause) in [(0x78, "internet", 68), (0x79, "ims", 16)] {
             let _configured = crate::tests::up_security::Configured::new(&format!(
                 "[{{dnn: {dnn}, integrity: required, confidentiality: required}}]"
             ));

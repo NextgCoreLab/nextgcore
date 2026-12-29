@@ -10,14 +10,7 @@
 # the dev/E2E data-plane path keeps working.
 
 logger:
-  file:
-    path: /var/log/nextgcore/bsf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 bsf:
   sbi:
@@ -29,9 +22,3 @@ bsf:
     client:
       nrf:
         - uri: https://172.23.0.10:7777
-    tls:
-      enabled: false
-      cert: /etc/nextgcore/certs/bsf.crt
-      key: /etc/nextgcore/certs/bsf.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"

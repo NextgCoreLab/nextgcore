@@ -2,20 +2,19 @@
 
 The SMF (Session Management Function, `nextgcore-smfd`) handles PDU session management over N4 (PFCP to UPF), N7 (PCF), N10 (UDM), N11 (AMF), and S5/S8 GTP-C in EPC mode.
 
-The config file path is resolved in this order: the `-c`/`--config` CLI argument, then the `SMF_CONFIG` environment variable, then `/etc/nextgcore/smf.yaml`. If the file is missing or fails to parse, the SMF logs a warning and starts with built-in defaults rather than exiting.
+The config file path is resolved in this order: the `-c`/`--config` CLI argument, then the `SMF_CONFIG` environment variable, then `/etc/nextgcore/smf.yaml`. Without the file the SMF starts with the defaults. A file that does not parse stops the start.
 
 ## Example (`docker/rust/configs/5gc/smf.yaml`)
 
+The shipped file without its comments:
+
 ```yaml
 logger:
-  file:
-    path: /var/log/nextgcore/smf.log
   level: info
 
 global:
   max:
     ue: 1024
-    peer: 64
 
 smf:
   sbi:
@@ -25,23 +24,12 @@ smf:
     client:
       nrf:
         - uri: https://172.23.0.10:7777
-  pfcp:
-    server:
-      - address: 172.23.0.4
-        port: 8805
-    client:
-      upf:
-        - address: 172.23.0.7
   gtpc:
     server:
       - address: 172.23.0.4
   gtpu:
     server:
       - address: 172.23.0.4
-  metrics:
-    server:
-      - address: 172.23.0.4
-        port: 9090
   session:
     - subnet: 10.45.0.0/16
       gateway: 10.45.0.1
@@ -53,12 +41,6 @@ smf:
     - 2001:4860:4860::8888
     - 2001:4860:4860::8844
   mtu: 1400
-  tls:
-    enabled: false
-    cert: /etc/nextgcore/certs/smf.crt
-    key: /etc/nextgcore/certs/smf.key
-    ca: /etc/nextgcore/certs/ca.crt
-    min_version: "1.2"
 ```
 
 ## Parsed parameters
@@ -67,7 +49,7 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `smf.sbi.server[0].address` | string | `0.0.0.0` | Bind address for the SBI HTTP/2 server. |
+| `smf.sbi.server[0].address` | string | `127.0.0.1` | Bind address for the SBI HTTP/2 server. |
 | `smf.sbi.server[0].port` | u16 | `7777` | SBI server port. The callback base URI and the NRF NFProfile use the advertised host: `NEXTGCORE_SBI_ADVERTISE`, else `smf.sbi.server[0].advertise`, else the address when it is not a wildcard (#1322). With a wildcard and nothing to advertise (and no `SMF_SBI_ADVERTISE_URI`), smfd refuses to start; it used to swap in `127.0.0.1`, and passed `::` through. |
 | `smf.sbi.client.nrf[0].uri` | string | none | NRF base URI; seeded into the SBI context for NF registration. Without it the SMF operates NRF-less. |
 | `smf.gtpc.server[0].address` / `.port` | string / u16 | unset / `2123` | S5/S8 GTPv2-C bind address for the PGW-C role (#52). Unset leaves the PGW-C role unbound; a second entry is named in a warning and ignored. The EPC compose runs a dedicated smfd as PGW-C with `docker/rust/configs/epc/pgwc.yaml`. |
@@ -84,19 +66,26 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 | `smf.sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (TS 33.501 §13.4.1, TS 29.510 §5.4.2, per code comments). Read by a separate generic YAML scan: true if *any* top-level section sets it, or if `NEXTGCORE_SBI_OAUTH2_REQUIRE=1/true/yes`. With no NRF URI configured the producer side fails closed (503). |
 | `smf.udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm-smfudm_restoration) | How fast the PDU sessions are registered again at the UDM after a data loss (#3567). An unknown key, or a value that cannot work, stops the start. |
 
-### Internal defaults not settable via YAML
+### Sections without a chapter of their own
 
-`SmfConfig` also carries context-sizing limits, but the parsed struct has no YAML fields for them — they are always the hard-coded defaults:
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `max_ue` | usize | `1024` | UE context pool size (also used as capacity basis for the NRF load gauge, TS 29.510 §5.2.2.3.2 per code comment). |
-| `max_sess` | usize | `4096` | PDU session context pool size. |
-| `max_bearer` | usize | `8192` | Bearer/QoS-flow context pool size. |
+- **`global.max.ue`**: the number of UEs with a session, default `1024`, see [Limits](#limits-3258).
+- **`logger.level`**: the log level, else `info`; `RUST_LOG`, when set, overrides it (#691).
+- **`smf.intermediate_upf`**: a UPF on N9 between the NG-RAN and the anchor UPF (TS 23.502 §4.3.5.4, #2208). `pfcp` is its PFCP endpoint, `address`, `address:port` or a host name. `dnns` are the DNNs whose sessions go through it; without it all do. One such UPF serves all these sessions; it is not chosen by location and not changed during a session.
+- **`smf.pcc_rules[]`**: PCC rules of the PGW-C itself, each for a dedicated EPS bearer that is set up with the PDN connection (#619). An example is in `docker/rust/configs/epc/pgwc.yaml`.
+  - `name`; `apn`, without it for every APN; `qci`.
+  - `arp`: `priority_level`, `pre_emption_capability` (`false`) and `pre_emption_vulnerability` (`true`). Without `arp` the priority level is 8.
+  - `mbr` and `gbr`, each with `uplink` and `downlink` in bit/s. They are for a GBR QCI. With a standardized non-GBR QCI they are ignored, with a warning.
+  - `flows[]`: `direction` (`downlink`, `uplink` or `bidirectional`) and `description`, a flow description of TS 29.212 as seen in the downlink, such as `permit out 17 from any 5004 to assigned`.
+- **`smf.n6_delay_measurement`**: the delay measurement on N6 that the SMF asks the UPFs for (TS 29.244 §5.33.8.2, #1502). The UPF has to run with `--n6-delay-measurement`. An unknown key, or values that do not fit, stop the start.
+  - `endpoints[]`: `address` (IPv4 or IPv6) and `port`; without a port the UPF uses 862. At least one.
+  - `reporting`: a list of `immediate`, `periodic` and `event`. The last two exclude each other.
+  - `period`: seconds between two reports, needed for `periodic` and only allowed there.
+  - `thresholds` (`average`, `minimum`, `maximum`, one-way delay in ms) and `minimum_wait_time` (seconds between two reports), only for `event`.
+  - `network_instance`: the one through which the UPF reaches the endpoints. `protocol`: only `stamp`, which is also the default.
 
 ## Environment variables
 
-The N4/PFCP endpoints are configured by environment variables, **not** by the `smf.pfcp` YAML section:
+The N4/PFCP endpoints are configured by environment variables; there is no `smf.pfcp` section:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -109,6 +98,32 @@ The N4/PFCP endpoints are configured by environment variables, **not** by the `s
 | `SMF_SHUTDOWN_BUDGET_SECS` | `43` | The one deadline a graceful shutdown runs against, from the signal: NFDeregister, the releases, the S5/S8 drain and the SBI server stop all fit inside it. Clamped to 30-3600 s with a warning. Keep it 2 s under the termination grace period; the shipped manifests do, and the Helm chart derives it from `smf.terminationGracePeriodSeconds` and refuses a grace period under 32 s. See "Termination grace period" below. |
 | `SMF_UP_PATH_FAILURE_HOLD_SECS` | `120` | How long sessions toward a GTP-U peer that a UPF reported failed are kept (deactivated, downlink buffered) before they are released: the operator maximum path failure duration of TS 23.007 §20.3.1. `0` releases them at once; at most 3600. See [User plane path failure](#user-plane-path-failure-994). |
 | `SMF_N4_DELETION_ADDRESS_HOLD_SECS` | unset (no limit) | After how many seconds without an association with the UPF the UE address of a released session is given out again although the UPF has not confirmed the PFCP Session Deletion. `0` is no limit too. See [Unconfirmed session deletions](#unconfirmed-session-deletions-2658). |
+| `SMF_SBI_ADVERTISE_URI` | `{scheme of the listener}://{advertised host}:{port}` | Externally reachable base URI of every callback URI and of the `Location` of an SM context, taken as it is. The scheme is `https` under the `production` SBI profile. One naming no host or a wildcard host refuses startup (#1322). |
+| `SMF_NETWORK_PAGING_GUARD_SECS` | `60` | How long the SMF waits on a network-triggered paging (TS 23.502 §4.2.3.3, #1631) that the AMF never reports on before it takes the paging as unanswered: the session goes back to DEACTIVATED and the next Downlink Data Report pages again. While a paging is in progress, a report pages again only for a higher ARP priority. Set it above the AMF's whole paging window, T3513 × (retransmissions + 1): amfd's defaults (`AMF_T3513_SECS` 5, four retransmissions) give 25 s. A shorter guard lets the SMF page again while the AMF is still paging. |
+| `SMF_PAGING_TEMP_REJECT_GUARD_SECS` | `20` | How long the SMF waits for a message from an AMF after the AMF has refused a paging for the moment, because the UE is being registered or handed over (TS 23.502 §4.2.3.3 step 3b, #1706). |
+| `SMF_QOS_AFTER_HANDOVER_SECS` | `5` | How long the target of a handover has to say that it cannot keep the QoS of a GBR flow either. Without that the PCF is told that the flow is guaranteed again (TS 23.501 §5.7.2.4.1a, #3156). |
+| `SMF_UE_UNREACHABLE_UPF_POLICY` | `refrain` | TS 23.502 §4.2.3.3 step 3c policy toward the UPF once the AMF reports the UE unreachable (504 `UE_NOT_REACHABLE`, or `UE_NOT_REACHABLE_FOR_SESSION` for one non-3GPP session), #1707. While the UE is recorded unreachable, a Downlink Data Report pages nothing (step 3a), and the SMF subscribes at the AMF to `REACHABILITY_REPORT` ("UE Reachable for DL Traffic"). The values are:<br>- `refrain`: no N4 change.<br>- `stop-notifications`: the downlink FAR buffers without NOCP.<br>- `discard` or `stop-notifications-and-discard`: the FAR drops. Both are one Apply Action, because NOCP needs BUFF (TS 29.244 §8.2.26).<br><br>A REACHABLE report, the UE's user-plane activation, or the hold below ends the record. Ending it re-arms the FAR to BUFF\|NOCP and deletes the subscription. Any other value is read as `refrain`.<br><br>The FAR policy applies only to the session whose paging the AMF refused. A 504 records the whole UE, so its other sessions page nothing either (step 3a), but their FARs stay BUFF\|NOCP: under `discard`, their buffered data is not discarded.<br><br>A `UE_NOT_REACHABLE_FOR_SESSION` record ends at once against an AMF that sends the immediate REACHABLE report (TS 29.518 §5.3.1). REACHABILITY_REPORT is not per access, so a UE reachable over 3GPP is reported REACHABLE, and the next Downlink Data Report repeats the cycle. amfd never sends that cause.<br><br>**A non-allowed area (#3543).** A transfer refused with 403 `UE_IN_NON_ALLOWED_AREA` makes a record too. It holds the paging of the UE's sessions but for an emergency one, and session modifications wait as well. The subscription is for "UE Reachability Status Change".<br><br>After a REACHABLE report the SMF pages the UE for each session with downlink data at the UPF, not before 5 s after the refusal.<br><br>**Extended buffering (TS 23.502 §4.2.3.3, #3241).** When the UPF supports it (feature DBDM) and the policy is not `discard`, the SMF tells the AMF so in the transfer (`extBufSupport`). An AMF that answers with an Estimated Maximum Wait time (`maxWaitingTime`), at once or after a paging that failed, has the UPF of that session buffer for this time and 10 seconds more, in the place of the policy above. When the time is over or the UE is reachable the SMF stops it, the UPF reports what it holds, and the UE is paged. The time comes only from an AMF that sends it: the AMF of this project does not yet (#3632), and then nothing changes. |
+| `SMF_UE_UNREACHABLE_HOLD_SECS` | `3600` | How long an unreachable record holds with no reachability report (#1707). This bounds the record when an AMF loses the subscription; the subscription's `expiry` is the same. With an Estimated Maximum Wait time from the AMF the record ends after that time, if it is shorter (#3241). |
+| `UDM_SBI_ADDR` / `UDM_SBI_PORT` | unset / `7777` | UDM address for `Nudm_SDM_Get(smf-select-data)`, used only to resolve the **subscribed default DNN** (#204). Tried **after** NRF discovery, so it is the fallback for a deployment with no NRF. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds the UDM ([Discovery by the SCP](overview.md#discovery-by-the-scp)). With neither available, a `SmContextCreateData` carrying no `dnn` is refused with `500 SYSTEM_FAILURE` (`504 PEER_NOT_RESPONDING` when the UDM does not answer). |
+| `NRF_URI` | unset | NRF URI, used when the YAML names none. |
+| `PCF_URI` / `NSACF_URI` | unset | PCF / NSACF endpoint, tried before NRF discovery. With no NSACF configured or discoverable, slice admission control is skipped. See [NSAC service area](#nsac-service-area-3008) for a network with several NSACFs for one slice. |
+| `SMF_METRICS_PORT` | `9090` | Prometheus endpoint port: the shared families, the PDU session establishment counters (#1368) and the SMF gauges; see the Observability chapter. |
+| `NEXTGCORE_METRICS_BIND` | `127.0.0.1` | Host the unauthenticated `/metrics` listener binds to (#837). The compose files and manifests set `0.0.0.0` inside the private container/pod network. |
+| `SMF_UDM` | off | `1`/`true` turns on the UDM interaction of TS 23.502 §4.3.2.2.1 step 4 (UECM registration, SM-data subscription, #79). Off by default because the E2E harness has no conformant UDM. With it on, the `sm-data` entry used is the one for the session's own S-NSSAI, its SD compared in either case (TS 29.571 §5.4.4.2; FFFFFF is no SD). When the UDM answers only with entries for other slices, the create is refused 403 `SNSSAI_DENIED` with 5GSM cause #70 (#1878). Before #1878 it took the first entry, so the session got another slice's AMBR and 5QI. Since #2731 a session needs a subscription: without one for the DNN or `*` the create is refused 403 `DNN_DENIED` (#27), for a subscriber the UDM does not know `SUBSCRIPTION_DENIED` (#33), without an IPv4 session type `PDUTYPE_DENIED` (#28 or #51), without the SSC mode `SSC_DENIED` (#68), and with a UDM that cannot be reached or read 500 `SYSTEM_FAILURE` (#38). A subscriber the operator bars (`odbPacketServices`, #2973) is refused 403 `SUBSCRIPTION_DENIED` with #8, and a bar set later releases the sessions with #8; `ROAMER_ACCESS_VPLMN_AP` does so only in a network that is not the subscriber's own, and `ROAMER_ACCESS_HPLMN_AP` has no effect, as this SMF has no home-routed sessions. Emergency sessions are not checked. A session that moves from EPS over N26 is registered, and subscribes to its data, when the move is complete; the move does not wait for the UDM (#3584). |
+| `SMF_EPS_INTERWORKING` | off | `1`/`true` makes an establishing PDU session request an EPS Bearer Identity from the AMF and send Mapped EPS bearer contexts to the UE, so the session can later move to the EPC (#117). For the move, the AMF passes the PDN Connection IE of TS 29.274 from this SMF to the MME (#2736). It names the address of `smf.gtpc.server` as that of the PGW-C, so that must be set, to an address that the SGW reaches; without it the session is refused 403 `TARGET_MME_CAPABILITY` and stays in 5GS. When the network releases a session that is in EPS (the PCF, the AMF, the UDM, the end of a quota, a lost UPF), the SGW-C gets a Delete Bearer Request, with the cause "Reactivation requested" where a UE in 5GS would get #39 (#3760). A release that comes during a move waits for its end, for 10 s at most. When the Session-AMBR or the default QoS of a session in EPS changes, the SGW-C gets an Update Bearer Request for the default bearer, for the MME (#3799). An MME that refuses it, or does not answer, does not end the session: the UPF has the new values, and the log says that the MME keeps the old ones. After a temporary refusal (causes 110 and 123) the SMF asks again every 5 s, five times in all, and then with the next Modify Bearer Request. When the PCC rules of a session in EPS change, the dedicated bearers of its QoS flows follow (#3805): the SGW-C gets a Create, an Update or a Delete Bearer Request for each bearer that differs, one after the other, and of many changes in a short time only the last state. A new bearer or a change that is refused for good is asked for again only when the rules want something else, or when another SGW takes the session: until then the packets of a flow without a bearer go over the default bearer, and the UPF enforces the new rules. A bearer whose last rule has gone ends also when the MME refuses that. A change during a move is told after it, in the system where the session is then; back in 5GS, the UE and the NG-RAN get what has changed in the meantime. After a restart the SMF does not know which sessions are in EPS; the SGW-C learns of the restart by the Recovery IE. |
+| `SMF_IWK_SNSSAI` | SST `1` | S-NSSAI (`sst` or `sst:sd`, SD six hex digits) the PGW-C+SMF assigns to a PDN connection that can move to 5GS (#475). |
+| `SMF_PGW_FQDN` | unset | PGW-C+SMF FQDN registered with the UDM; blank is treated as unset. |
+| `SMF_INDIRECT_FORWARDING_TIMER_MS` | `3000` | How long the UPF keeps EPS→5GS indirect data-forwarding tunnels after the handover executes. |
+| `SMF_N2_INDIRECT_FORWARDING` | on | `off`, `0`, `false` or `no`: the UPF does not forward data between two gNBs at an N2 handover without a direct path between them. The SMF then says that data forwarding is not possible (TS 23.502 §4.9.1.3.2 step 7, #982). |
+| `SMF_URR_VOLUME_THRESHOLD` / `SMF_URR_TIME_THRESHOLD` / `SMF_URR_MEASUREMENT_PERIOD` | `1073741824` bytes / `3600` s / `3600` s | After which volume, which time and at which interval the UPF reports the usage of a session. They do not limit it. |
+| `SMF_URR_VOLUME_QUOTA` / `SMF_URR_TIME_QUOTA` | unset | Volume in bytes and time in seconds after which the UPF stops the traffic of a session. Unset: no limit. `0` or a value that is not a number is ignored with a warning. |
+| `SMF_GN_ADDR` | `127.0.0.1` | GGSN address this SMF puts in Gn Create/Update PDP Context Responses (GTPv1 interworking). |
+| `SMF_EASDF` / `SMF_EASDF_EDGE_FQDN` | off / unset | `1`/`true` enables the EASDF DNS-context leg (TS 23.501 §5.6.7, #114); `SMF_EASDF_EDGE_FQDN` lists the FQDN patterns (e.g. `*.edge.example.com`) to steer. Enabled with no pattern logs a warning and steers nothing. `*.example.com` takes the names below `example.com`; any other pattern takes only itself. With several EASDFs the SMF takes one that serves the slice and DNN of the session, by the priority and capacity in the NRF; after a failure, or 2 s without an answer, it asks the next one, three at most (#3060); the session keeps it, also in the state file, and its DNS context is deleted there (#3050). The DNS context and the reports have the bodies of TS 29.556 (#3326): an easdfd from before #3356 refuses it, so update the EASDF first. The address in the EASDF's answer (`easdfIpv4Addr`) is the UE's first DNS server, before `smf.dns` (#3059); if the EASDF gives none, there is a warning and the UE gets `smf.dns` alone. Under the `production` SBI profile the SMF dials the EASDF (and the NRF for its discovery) over https with its client certificate (#1648), which easdfd serves under the same profile (#1677). With OAuth2 enforcement on, the DNS-context requests carry the NRF-issued token. Each DNS context is given its own report URI, `{apiRoot}/nsmf-callback/v1/{smContextRef}/easdf-dns-report/{token}` (#1518). An OAuth2-required listener admits the EASDF's token-less report on that token, and the report is applied only to that session's own DNS context. The old `nsmf-pdusession/v1/easdf-dns-reports` route is served only for DNS contexts created before #1518. |
+| `REDCAP_SESS_AMBR_DL_BPS` / `_UL_BPS` | `150000000` / `50000000` | Session-AMBR caps for RedCap UEs. |
+| `NEXTGCORE_SBI_OAUTH2_REQUIRE` | unset | `1`/`true`/`yes` forces OAuth2 enforcement, taking precedence over the YAML knob. |
+| `NEXTGCORE_SMF_INSTANCE_ID` | generated at each start | The SMF's nfInstanceId (`NEXTGCORE_NF_INSTANCE_ID` takes precedence; smfd has no flag or YAML key for it). A pinned value must be a UUID version 4 (TS 29.571 §5.3.2): smfd refuses to start on one that is not, and names the variable (#2331). Pin it, unique in the network and the same across restarts: an AMF releases a session its SMF lost only on a 404 whose `3gpp-Sbi-Producer-Id` names the session's SMF instance (#2312). |
+| `NEXTGCORE_SMF_STATE_FILE` | unset | JSON snapshot file for PFCP sessions, policy bindings and IPv4-pool allocations (#191). Read only when `--state-file` is absent — the flag wins; an empty value is treated as unset. With neither set the SMF is memory-only, which is the shipped default. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | none | No effect: no exporter is built in (#2932). |
 
 **Who may talk to the SMF on N4 (#971).** A datagram is handled as a UPF's only when it comes from a configured or associated UPF: from its exact endpoint, or, for a request, from any port of its address or any of its other addresses (TS 29.244 §4.2.2, §5.8.1; the Node ID's address, or what its FQDN or configured hostname resolves to, learnt at each Association Setup). A response is accepted only from the exact endpoint its request went to (§4.2.3). From any other host:
 - a Heartbeat Request is answered with the SMF's own Recovery Time Stamp, and nothing is taken from it (TS 23.007 §19A);
@@ -125,28 +140,6 @@ Every refused datagram increments `smf_pfcp_unauthorized_messages_total`. This i
 **Termination grace period.** A graceful shutdown runs against ONE deadline, taken when the signal arrives: 43 s by default. `SMF_SHUTDOWN_BUDGET_SECS` overrides it, clamped to 30-3600 s with a warning; the shipped manifests set it to the grace period less 2 s, and the Helm chart derives it from `smf.terminationGracePeriodSeconds`. NFDeregister gets at most 3 s. Every SGW is told first (Delete Bearer, which does not wait for an answer). Then each UPF association is released: the #39 releases to the UEs get whatever is left after reserving 12 s for the Association Release (T1 x (N1+1)) and 12 s for the S5/S8 retransmissions. The UEs not reached by then are counted in the log, and the UPF deletes their sessions on the release. On the durable path (association kept), the EPC PFCP deletions are bounded by the same deadline. The shipped SMF and PGW-C manifests set `terminationGracePeriodSeconds: 45`, and docker compose sets `stop_grace_period: 45s`.
 
 **Durable state is a one-way upgrade.** The snapshot format is versioned. This release writes version 2 (5G CP SEIDs `1<<48 | ref`; a version-1 session keeps its legacy `ref | 0x1000` SEID). An older binary refuses a newer snapshot rather than misread it, so rolling smfd back across this change with a state file fails to start. Remove the file (the sessions are then released) or roll forward.
-| `SMF_SBI_ADVERTISE_URI` | `{scheme of the listener}://{advertised host}:{port}` | Externally reachable base URI of every callback URI and of the `Location` of an SM context, taken as it is. The scheme is `https` under the `production` SBI profile. One naming no host or a wildcard host refuses startup (#1322). |
-| `SMF_NETWORK_PAGING_GUARD_SECS` | `60` | How long the SMF waits on a network-triggered paging (TS 23.502 §4.2.3.3, #1631) that the AMF never reports on before it takes the paging as unanswered: the session goes back to DEACTIVATED and the next Downlink Data Report pages again. While a paging is in progress, a report pages again only for a higher ARP priority. Set it above the AMF's whole paging window, T3513 × (retransmissions + 1): amfd's defaults (`AMF_T3513_SECS` 5, four retransmissions) give 25 s. A shorter guard lets the SMF page again while the AMF is still paging. |
-| `SMF_QOS_AFTER_HANDOVER_SECS` | `5` | How long the target of a handover has to say that it cannot keep the QoS of a GBR flow either. Without that the PCF is told that the flow is guaranteed again (TS 23.501 §5.7.2.4.1a, #3156). |
-| `SMF_UE_UNREACHABLE_UPF_POLICY` | `refrain` | TS 23.502 §4.2.3.3 step 3c policy toward the UPF once the AMF reports the UE unreachable (504 `UE_NOT_REACHABLE`, or `UE_NOT_REACHABLE_FOR_SESSION` for one non-3GPP session), #1707. While the UE is recorded unreachable, a Downlink Data Report pages nothing (step 3a), and the SMF subscribes at the AMF to `REACHABILITY_REPORT` ("UE Reachable for DL Traffic"). The values are:<br>- `refrain`: no N4 change.<br>- `stop-notifications`: the downlink FAR buffers without NOCP.<br>- `discard` or `stop-notifications-and-discard`: the FAR drops. Both are one Apply Action, because NOCP needs BUFF (TS 29.244 §8.2.26).<br><br>A REACHABLE report, the UE's user-plane activation, or the hold below ends the record. Ending it re-arms the FAR to BUFF\|NOCP and deletes the subscription. Any other value is read as `refrain`.<br><br>The FAR policy applies only to the session whose paging the AMF refused. A 504 records the whole UE, so its other sessions page nothing either (step 3a), but their FARs stay BUFF\|NOCP: under `discard`, their buffered data is not discarded.<br><br>A `UE_NOT_REACHABLE_FOR_SESSION` record ends at once against an AMF that sends the immediate REACHABLE report (TS 29.518 §5.3.1). REACHABILITY_REPORT is not per access, so a UE reachable over 3GPP is reported REACHABLE, and the next Downlink Data Report repeats the cycle. amfd never sends that cause.<br><br>**A non-allowed area (#3543).** A transfer refused with 403 `UE_IN_NON_ALLOWED_AREA` makes a record too. It holds the paging of the UE's sessions but for an emergency one, and session modifications wait as well. The subscription is for "UE Reachability Status Change".<br><br>After a REACHABLE report the SMF pages the UE for each session with downlink data at the UPF, not before 5 s after the refusal.<br><br>**Extended buffering (TS 23.502 §4.2.3.3, #3241).** When the UPF supports it (feature DBDM) and the policy is not `discard`, the SMF tells the AMF so in the transfer (`extBufSupport`). An AMF that answers with an Estimated Maximum Wait time (`maxWaitingTime`), at once or after a paging that failed, has the UPF of that session buffer for this time and 10 seconds more, in the place of the policy above. When the time is over or the UE is reachable the SMF stops it, the UPF reports what it holds, and the UE is paged. The time comes only from an AMF that sends it: the AMF of this project does not yet (#3632), and then nothing changes. |
-| `SMF_UE_UNREACHABLE_HOLD_SECS` | `3600` | How long an unreachable record holds with no reachability report (#1707). This bounds the record when an AMF loses the subscription; the subscription's `expiry` is the same. With an Estimated Maximum Wait time from the AMF the record ends after that time, if it is shorter (#3241). |
-| `UDM_SBI_ADDR` / `UDM_SBI_PORT` | unset / `7777` | UDM address for `Nudm_SDM_Get(smf-select-data)`, used only to resolve the **subscribed default DNN** (#204). Tried **after** NRF discovery, so it is the fallback for a deployment with no NRF. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds the UDM ([Discovery by the SCP](overview.md#discovery-by-the-scp)). With neither available, a `SmContextCreateData` carrying no `dnn` is refused with `500 SYSTEM_FAILURE` (`504 PEER_NOT_RESPONDING` when the UDM does not answer). |
-| `NRF_URI` | unset | NRF URI, used when the YAML names none. |
-| `PCF_URI` / `NSACF_URI` | unset | PCF / NSACF endpoint, tried before NRF discovery. With no NSACF configured or discoverable, slice admission control is skipped. See [NSAC service area](#nsac-service-area-3008) for a network with several NSACFs for one slice. |
-| `SMF_METRICS_PORT` | `9090` | Prometheus endpoint port: the shared families, the PDU session establishment counters (#1368) and the SMF gauges; see the Observability chapter. |
-| `NEXTGCORE_METRICS_BIND` | `127.0.0.1` | Host the unauthenticated `/metrics` listener binds to (#837). The compose files and manifests set `0.0.0.0` inside the private container/pod network. |
-| `SMF_UDM` | off | `1`/`true` turns on the UDM interaction of TS 23.502 §4.3.2.2.1 step 4 (UECM registration, SM-data subscription, #79). Off by default because the E2E harness has no conformant UDM. With it on, the `sm-data` entry used is the one for the session's own S-NSSAI, its SD compared in either case (TS 29.571 §5.4.4.2; FFFFFF is no SD). When the UDM answers only with entries for other slices, the create is refused 403 `SNSSAI_DENIED` with 5GSM cause #70 (#1878). Before #1878 it took the first entry, so the session got another slice's AMBR and 5QI. Since #2731 a session needs a subscription: without one for the DNN or `*` the create is refused 403 `DNN_DENIED` (#27), for a subscriber the UDM does not know `SUBSCRIPTION_DENIED` (#33), without an IPv4 session type `PDUTYPE_DENIED` (#28 or #51), without the SSC mode `SSC_DENIED` (#68), and with a UDM that cannot be reached or read 500 `SYSTEM_FAILURE` (#38). A subscriber the operator bars (`odbPacketServices`, #2973) is refused 403 `SUBSCRIPTION_DENIED` with #8, and a bar set later releases the sessions with #8; `ROAMER_ACCESS_VPLMN_AP` does so only in a network that is not the subscriber's own, and `ROAMER_ACCESS_HPLMN_AP` has no effect, as this SMF has no home-routed sessions. Emergency sessions are not checked. A session that moves from EPS over N26 is registered, and subscribes to its data, when the move is complete; the move does not wait for the UDM (#3584). |
-| `SMF_EPS_INTERWORKING` | off | `1`/`true` makes an establishing PDU session request an EPS Bearer Identity from the AMF and send Mapped EPS bearer contexts to the UE, so the session can later move to the EPC (#117). For the move, the AMF passes the PDN Connection IE of TS 29.274 from this SMF to the MME (#2736). It names the address of `smf.gtpc.server` as that of the PGW-C, so that must be set, to an address that the SGW reaches; without it the session is refused 403 `TARGET_MME_CAPABILITY` and stays in 5GS. When the network releases a session that is in EPS (the PCF, the AMF, the UDM, the end of a quota, a lost UPF), the SGW-C gets a Delete Bearer Request, with the cause "Reactivation requested" where a UE in 5GS would get #39 (#3760). A release that comes during a move waits for its end, for 10 s at most. When the Session-AMBR or the default QoS of a session in EPS changes, the SGW-C gets an Update Bearer Request for the default bearer, for the MME (#3799). An MME that refuses it, or does not answer, does not end the session: the UPF has the new values, and the log says that the MME keeps the old ones. After a temporary refusal (causes 110 and 123) the SMF asks again every 5 s, five times in all, and then with the next Modify Bearer Request. When the PCC rules of a session in EPS change, the dedicated bearers of its QoS flows follow (#3805): the SGW-C gets a Create, an Update or a Delete Bearer Request for each bearer that differs, one after the other, and of many changes in a short time only the last state. A new bearer or a change that is refused for good is asked for again only when the rules want something else, or when another SGW takes the session: until then the packets of a flow without a bearer go over the default bearer, and the UPF enforces the new rules. A bearer whose last rule has gone ends also when the MME refuses that. A change during a move is told after it, in the system where the session is then; back in 5GS, the UE and the NG-RAN get what has changed in the meantime. After a restart the SMF does not know which sessions are in EPS; the SGW-C learns of the restart by the Recovery IE. |
-| `SMF_IWK_SNSSAI` | SST `1` | S-NSSAI (`sst` or `sst:sd`, SD six hex digits) the PGW-C+SMF assigns to a PDN connection that can move to 5GS (#475). |
-| `SMF_PGW_FQDN` | unset | PGW-C+SMF FQDN registered with the UDM; blank is treated as unset. |
-| `SMF_INDIRECT_FORWARDING_TIMER_MS` | `3000` | How long the UPF keeps EPS→5GS indirect data-forwarding tunnels after the handover executes. |
-| `SMF_GN_ADDR` | `127.0.0.1` | GGSN address this SMF puts in Gn Create/Update PDP Context Responses (GTPv1 interworking). |
-| `SMF_EASDF` / `SMF_EASDF_EDGE_FQDN` | off / unset | `1`/`true` enables the EASDF DNS-context leg (TS 23.501 §5.6.7, #114); `SMF_EASDF_EDGE_FQDN` lists the FQDN patterns (e.g. `*.edge.example.com`) to steer. Enabled with no pattern logs a warning and steers nothing. `*.example.com` takes the names below `example.com`; any other pattern takes only itself. With several EASDFs the SMF takes one that serves the slice and DNN of the session, by the priority and capacity in the NRF; after a failure, or 2 s without an answer, it asks the next one, three at most (#3060); the session keeps it, also in the state file, and its DNS context is deleted there (#3050). The DNS context and the reports have the bodies of TS 29.556 (#3326): an easdfd from before #3356 refuses it, so update the EASDF first. The address in the EASDF's answer (`easdfIpv4Addr`) is the UE's first DNS server, before `smf.dns` (#3059); if the EASDF gives none, there is a warning and the UE gets `smf.dns` alone. Under the `production` SBI profile the SMF dials the EASDF (and the NRF for its discovery) over https with its client certificate (#1648), which easdfd serves under the same profile (#1677). With OAuth2 enforcement on, the DNS-context requests carry the NRF-issued token. Each DNS context is given its own report URI, `{apiRoot}/nsmf-callback/v1/{smContextRef}/easdf-dns-report/{token}` (#1518). An OAuth2-required listener admits the EASDF's token-less report on that token, and the report is applied only to that session's own DNS context. The old `nsmf-pdusession/v1/easdf-dns-reports` route is served only for DNS contexts created before #1518. |
-| `REDCAP_SESS_AMBR_DL_BPS` / `_UL_BPS` | `150000000` / `50000000` | Session-AMBR caps for RedCap UEs. |
-| `NEXTGCORE_SBI_OAUTH2_REQUIRE` | unset | `1`/`true`/`yes` forces OAuth2 enforcement, taking precedence over the YAML knob. |
-| `NEXTGCORE_SMF_INSTANCE_ID` | generated at each start | The SMF's nfInstanceId (`NEXTGCORE_NF_INSTANCE_ID` takes precedence; smfd has no flag or YAML key for it). A pinned value must be a UUID version 4 (TS 29.571 §5.3.2): smfd refuses to start on one that is not, and names the variable (#2331). Pin it, unique in the network and the same across restarts: an AMF releases a session its SMF lost only on a 404 whose `3gpp-Sbi-Producer-Id` names the session's SMF instance (#2312). |
-| `NEXTGCORE_SMF_STATE_FILE` | unset | JSON snapshot file for PFCP sessions, policy bindings and IPv4-pool allocations (#191). Read only when `--state-file` is absent — the flag wins; an empty value is treated as unset. With neither set the SMF is memory-only, which is the shipped default. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | none | No effect: no exporter is built in (#2932). |
 
 > **Clock:** this NF refuses to start when the local clock reads before 2020-01-01, because its PFCP Recovery Time Stamp would be wrong. See [A set clock is required](overview.md#a-set-clock-is-required-pfcp-nfs) for the remedy on RTC-less hosts.
 
@@ -914,17 +907,13 @@ smf:
 - **After a restart** of an SMF with a state file, the server can end the restored sessions as before. The state file has the identity of the UE and what the server has authorized for that. Sessions of an earlier release cannot be ended in this way. If the SMF stops between the Access-Accept and the accept for the UE, a release that the server has asked for in that moment is lost, although it got the ACK.
 - Open the port to the DN-AAA servers only, for example with a NetworkPolicy. The shipped manifests do not publish it.
 
-## Parsed-but-inert YAML sections
+## Logging and other settings
 
-The example file follows an Open5GS-style layout, but the typed deserializer reads only some of it (unknown keys are silently dropped). The following sections in the shipped example currently have **no effect** on `nextgcore-smfd`:
-
-- `logger` — logging is controlled by `env_logger` (`RUST_LOG`, default `info`), not this section.
 - **Subscribers in the log (#3323).** At info level and above the log has no SUPI, GPSI or PEI. A UE has a name such as `ue-3f9a10c2`, the same in all lines of one run of the SMF and another one after a restart. To find the lines of a subscriber, run the SMF with `RUST_LOG=nextgcore_smfd=debug`: at each session establishment one line has the name and the SUPI. A callback URI of a consumer is logged without its last segment and without a SUPI.
-- `global.max.peer` — not read.
-- `smf.pfcp` — PFCP addressing comes from the `SMF_PFCP_*` / `UPF_PFCP_*` environment variables.
-- `smf.gtpu` — read only when `smf.pdu_session_types` allows IPv6.
-- `smf.metrics` — not deserialized (the metrics port is `SMF_METRICS_PORT`).
-- `smf.tls` — not read. The file comment says `TLS_ENABLED`/`SBI_SCHEME` enable TLS, but no code reads those variables; the SMF's SBI security follows `NEXTGCORE_SBI_PROFILE` (see [Configuration Overview](./overview.md)).
+- **PFCP addresses** are the `SMF_PFCP_*` and `UPF_PFCP_*` environment variables, the metrics port is `SMF_METRICS_PORT`.
+- **TLS** follows `NEXTGCORE_SBI_PROFILE` (see [Configuration Overview](./overview.md)).
+
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Limits (#3258)
 

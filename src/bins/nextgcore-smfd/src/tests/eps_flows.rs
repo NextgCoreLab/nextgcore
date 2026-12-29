@@ -41,6 +41,8 @@ pub(super) struct Amf {
     takes: Arc<AtomicU64>,
     /// The N1 and the N2 part of each N1N2MessageTransfer.
     transfers: Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>>,
+    /// How long it takes to answer one, in ms.
+    pub(super) transfer_takes: Arc<AtomicU64>,
 }
 
 fn assign(held: &mut BTreeMap<u8, u64>, has: usize, body: &Value) -> SbiResponse {
@@ -83,9 +85,12 @@ impl Amf {
         let transfers: Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>> = Default::default();
         let shared = (posts.clone(), held.clone(), has.clone(), takes.clone());
         let sink = transfers.clone();
+        let transfer_takes = Arc::new(AtomicU64::new(0));
+        let shared_time = transfer_takes.clone();
         let answer = move |req: SbiRequest| {
             let (posts, held, has, takes) = shared.clone();
             let sink = sink.clone();
+            let transfer_takes = shared_time.clone();
             async move {
                 let part = |kind: &str| {
                     let mut parts = req.http.parts.iter();
@@ -99,6 +104,8 @@ impl Amf {
                 posts.lock().unwrap().push((uri.clone(), body.clone()));
                 if uri.ends_with("/n1-n2-messages") {
                     sink.lock().unwrap().push((part("5gnas"), part("ngap")));
+                    let slow = Duration::from_millis(transfer_takes.load(Ordering::SeqCst));
+                    tokio::time::sleep(slow).await;
                     return SbiResponse::with_status(200)
                         .with_json_body(&json!({ "cause": "N1_N2_TRANSFER_INITIATED" }))
                         .unwrap();
@@ -120,6 +127,7 @@ impl Amf {
             has,
             takes,
             transfers,
+            transfer_takes,
         }
     }
 
