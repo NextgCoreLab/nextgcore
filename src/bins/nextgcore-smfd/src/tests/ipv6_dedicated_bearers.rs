@@ -317,3 +317,6 @@ async fn ipv6_packets_use_their_bearer_through_a_real_upf_3542() {
     drop(sgw);
     real.stop().await;
 }
+
+#[path = "options_in_bearer_responses.rs"]
+mod options_in_bearer_responses;

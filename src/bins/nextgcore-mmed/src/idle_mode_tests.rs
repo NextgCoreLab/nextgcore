@@ -21,6 +21,9 @@ use nextgcore_s1ap_gen::generated as g;
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
+#[path = "answer_options_tests.rs"]
+mod answer_options_tests;
+
 pub(crate) const SGW_S11_TEID: u32 = 0x0956_0001;
 const SGW_S1U_TEID: u32 = 0x0956_5500;
 pub(crate) const KNAS_INT: [u8; 16] = [0x56; 16];
@@ -1518,7 +1521,12 @@ fn a_reactivation_deactivation_for_an_idle_ue_pages_then_signals() {
     );
     wait_pdu(ue.enb_id, is_erab_release_command);
     let _ = recv(&sgw, 34);
-    assert!(crate::bearer_deactivation::on_accept(ctx, ue.mme_ue_id, 6));
+    assert!(crate::bearer_deactivation::on_accept(
+        ctx,
+        ue.mme_ue_id,
+        6,
+        None
+    ));
     assert_eq!(delete_bearer_response(&sgw), (16, 0x862));
     assert!(ctx.bearer_find_by_ebi(ue.mme_ue_id, 6).is_none());
     assert!(ctx.bearer_find_by_ebi(ue.mme_ue_id, 5).is_some());
@@ -1584,7 +1592,12 @@ fn a_tau_answering_a_deactivation_paging_runs_the_deactivation() {
         },
     );
     wait_pdu(ue.enb_id, is_erab_release_command);
-    assert!(crate::bearer_deactivation::on_accept(ctx, ue.mme_ue_id, 6));
+    assert!(crate::bearer_deactivation::on_accept(
+        ctx,
+        ue.mme_ue_id,
+        6,
+        None
+    ));
     assert_eq!(delete_bearer_response(&sgw), (16, 0x984));
     ctx.enb_ue_remove(new_enb_ue);
     release(&ue);
@@ -2552,7 +2565,12 @@ fn an_answer_that_comes_at_once_finds_its_request_3809() {
     sgw.send_to(&dbr_reactivation(ue.local_teid, 7, 0x3804), mme)
         .unwrap();
     wait_pdu(ue.enb_id, is_erab_release_command);
-    assert!(crate::bearer_deactivation::on_accept(ctx, ue.mme_ue_id, 7));
+    assert!(crate::bearer_deactivation::on_accept(
+        ctx,
+        ue.mme_ue_id,
+        7,
+        None
+    ));
     assert_eq!(delete_bearer_response(&sgw), (16, 0x3804));
 
     // The PAGING of an idle UE, for both kinds.
@@ -2641,7 +2659,8 @@ fn is_ended(ue: &Ue, sgw: &UdpSocket, ebi: u8, seq: u32) {
     assert!(crate::bearer_deactivation::on_accept(
         ctx,
         ue.mme_ue_id,
-        ebi
+        ebi,
+        None
     ));
     assert_eq!(delete_bearer_response(sgw), (16, seq));
     assert_eq!(crate::bearer_deactivation::pending_count(), 0);
