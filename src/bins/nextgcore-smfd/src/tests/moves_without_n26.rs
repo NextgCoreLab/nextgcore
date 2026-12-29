@@ -268,10 +268,13 @@ async fn a_session_that_cannot_go_stays_as_it_is_3707() {
         ("another session", 0x10, IPV4, pco(6).to_vec(), NOT_FOUND),
         ("no session ID", 0x10, IPV4, vec![0x80], NOT_FOUND),
         ("no options", 0x10, IPV4, vec![], NOT_FOUND),
-        ("another type", 0x10, IPV6, own(), NOT_FOUND),
         ("no IP type", 0x10, 5, own(), 83),
+        ("another type", 0x10, IPV6, own(), NOT_FOUND),
     ] {
         assert_eq!(create(ue, pdn_type, options).await, want, "{what}");
+        // Only then the UE asks for a new connection instead.
+        let is_refused = matches!(session_of(&reference).takeover, Takeover::Refused);
+        assert_eq!(is_refused, what == "another type", "{what}");
         is_unchanged(what, &before);
     }
     sgw.handover.set((true, true));
@@ -941,6 +944,7 @@ async fn a_session_with_a_prefix_goes_to_eps_3818() {
         (0x10, IPV4V6, BOTH, IPV4V6, 16),
         (0x20, IPV6, BOTH, IPV6, 16),
         (0x30, IPV6, "[{allowed: [IPV6]}]", IPV4V6, 18),
+        (0x40, IPV6, EITHER, IPV4V6, 19),
     ] {
         super::ipv6_sessions::types(types);
         let supi = supi(ue);

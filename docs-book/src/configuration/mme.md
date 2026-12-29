@@ -175,9 +175,9 @@ With N26 on, `mmed` takes a handover from 5GS (TS 23.502 §4.11.1.2.1, #3706).
 
 ### Without N26
 
-A UE takes an IPv4 PDU session to EPS by itself: it attaches, or asks for a further PDN connection, with the request type "handover" and the PDU session ID in its protocol configuration options (TS 23.502 §4.11.2.2, #3707). There is nothing to configure for it.
+A UE takes an IPv4, IPv6 or IPv4v6 PDU session to EPS by itself: it attaches, or asks for a further PDN connection, with the request type "handover" and the PDU session ID in its protocol configuration options (TS 23.502 §4.11.2.2, #3707). There is nothing to configure for it.
 
-- `mmed` sets the Handover Indication in the Create Session Request, and again in the Modify Bearer Request once the UE has its bearer. `sgwcd` gives both to the PDN GW, `smfd`. The IP address stays, and the downlink moves with the second one.
+- `mmed` sets the Handover Indication in the Create Session Request, and again in the Modify Bearer Request once the UE has its bearer. `sgwcd` gives both to the PDN GW, `smfd`. The IP address and the prefix stay, and the downlink moves with the second one.
 - When `smfd` has no such session, the UE gets the ESM cause #54 "PDN connection does not exist". In an attach that is an ATTACH REJECT with the EMM cause #19 "ESM failure". It gets no new connection instead.
 - When the downlink does not move, the PDN connection ends: a further one is deactivated, and a UE that has no other is detached with "re-attach required". The session is still in 5GS.
 - Update `smfd` first, then `sgwcd`, then `mmed`. As long as one of them is older, the UE gets a new PDN connection with another address.
