@@ -67,8 +67,11 @@ async fn gets_bearer_6(sgw: &Sgw, answer: &Gtp2Message, sgw_u: (u32, Ipv4Addr)) 
     let asked = sgw.is_asked().await;
     assert_eq!(asked.header.message_type, kind::CREATE_BEARER_REQUEST);
     sgw.accepts(&asked, teid_of(answer), 6, sgw_u).await;
-    until("bearer 6 is active", || flow_of_6(answer) == Some(6)).await;
+    until("bearer 6 is active", || flow_of_6(answer) == Some(QFI_OF_6)).await;
 }
+
+/// The highest QFI: the UE has it before the bearer has an identity.
+const QFI_OF_6: u8 = 63;
 
 fn flow_of_6(answer: &Gtp2Message) -> Option<u8> {
     let ctx = smf_self();
@@ -184,7 +187,7 @@ async fn a_dedicated_bearer_has_every_address_of_the_ue_3542() {
         let resp = prepare(&supi, &octets, json!({})).await;
         assert_eq!(resp.status, 201);
         let reference = body_of(&resp)["smContextRef"].as_str().unwrap().to_string();
-        let taken = [(5, false), (6, false)];
+        let taken = [(5, false), (QFI_OF_6, false)];
         assert_eq!(acknowledge(&reference, GNB, &taken).await, [5, 6]);
         stand_in.clear_seen();
         assert_eq!(ends(&reference, "COMPLETED").await, 200);
@@ -205,7 +208,7 @@ async fn a_dedicated_bearer_has_every_address_of_the_ue_3542() {
         assert_eq!(params.replace_pdrs.len(), 1);
         assert_eq!(params.replace_pdrs[0].ue_ip_address, address.pdi(false));
         stand_in.clear_seen();
-        let one = n2_transfer::golden::modify_indication_octets(GNB, &[5, 6], &[]);
+        let one = n2_transfer::golden::modify_indication_octets(GNB, &[5, QFI_OF_6], &[]);
         let resp = an_initiated_modification(&reference, &one).await;
         assert_eq!(resp.status, 200);
         let updated = stand_in.modification_bodies();
@@ -304,10 +307,10 @@ async fn ipv6_packets_use_their_bearer_through_a_real_upf_3542() {
         let reference = body_of(&resp)["smContextRef"].as_str().unwrap().to_string();
         let (socket, ip) = bind_2152(42).await;
         let gnb = Gnb(socket, ip, 0x800 + u32::from(ue));
-        let taken = [(5, false), (6, false)];
+        let taken = [(5, false), (QFI_OF_6, false)];
         acknowledge(&reference, (gnb.2, gnb.1.octets()), &taken).await;
         assert_eq!(ends(&reference, "COMPLETED").await, 200);
-        for (packet, qfi) in [(&media, 6), (&other, 5)] {
+        for (packet, qfi) in [(&media, QFI_OF_6), (&other, 5)] {
             sends(packet);
             assert_eq!(gnb.gets_on_flow(packet).await, qfi);
         }

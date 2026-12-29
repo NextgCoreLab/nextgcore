@@ -390,6 +390,21 @@ fn free_rule_index(ctx: &context::SmfContext, sess: &SmfSess) -> Option<u8> {
     (1..=15u8).find(|k| !used.contains(k))
 }
 
+/// The QFI of a new dedicated bearer, which the UE learns before the MME has given the bearer an
+/// identity (#3811): the highest free one, as the QoS flows of PCC rules get the lowest. `binding`
+/// is that of a session that was in 5GS.
+fn free_qfi(
+    ctx: &context::SmfContext,
+    sess: &SmfSess,
+    binding: Option<&context::PolicyBinding>,
+) -> Option<u8> {
+    let bearers = (sess.bearer_ids.iter()).filter_map(|&id| ctx.bearer_find_by_id(id));
+    let mut used: Vec<u8> = bearers.map(|b| b.qfi).collect();
+    used.extend(binding.iter().flat_map(|b| &b.qos_flows).map(|f| f.qfi));
+    used.extend(binding.map(|b| b.qfi));
+    (1..=63u8).rev().find(|qfi| !used.contains(qfi))
+}
+
 /// The downlink SDF filters of a set of packet filters.
 fn downlink_descriptions(filters: &[PacketFilter]) -> Vec<String> {
     filters
@@ -742,6 +757,7 @@ pub async fn activate(
         ));
     }
 
+    let binding = (sess.sm_context_ref.as_deref()).and_then(crate::lookup_policy_binding);
     // Step 1: the bearer and its packet filters, stored with EBI 0. Its rule index is
     // chosen and claimed in one critical section (#1182 review): two activations on
     // one session (a local rule and a Bearer Resource Command) run on different tasks,
@@ -790,12 +806,20 @@ pub async fn activate(
         bearer.qos = req.qos.clone();
         bearer.pcc_rule_name = req.pcc_rule_name.clone();
         bearer.eps_rule_index = rule_index;
+        bearer.qfi = free_qfi(&ctx, &fresh, binding.as_ref()).ok_or_else(|| {
+            ctx.bearer_remove(bearer.id);
+            NotSent(
+                Gtp2Cause::NoResourcesAvailable,
+                "the session has no free QFI".into(),
+            )
+        })?;
         // #2291: in place, the fields set here.
         ctx.bearer_modify(bearer.id, |b| {
             b.ebi = bearer.ebi;
             b.qos = bearer.qos.clone();
             b.pcc_rule_name = bearer.pcc_rule_name.clone();
             b.eps_rule_index = bearer.eps_rule_index;
+            b.qfi = bearer.qfi;
         });
         for f in &req.filters {
             if let Some(mut pf) = ctx.pf_add(bearer.id) {
@@ -925,8 +949,6 @@ pub async fn activate(
         }
     }
 
-    // The EPS bearer maps onto the QoS flow with QFI = EBI (#583, TS 23.502 §4.11.1.1).
-    bearer.qfi = assigned;
     // #2291: in place, what the Create Bearer Response and the mapping set, across the
     // S5/S8 and PFCP round trips above.
     crate::context::interleave("eps_bearer_active");
@@ -935,7 +957,6 @@ pub async fn activate(
             b.ebi = bearer.ebi;
             b.sgw_s5u_teid = bearer.sgw_s5u_teid;
             b.sgw_s5u_ip = bearer.sgw_s5u_ip.clone();
-            b.qfi = bearer.qfi;
         });
     }
     log::info!(
