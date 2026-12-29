@@ -4,8 +4,8 @@
 #   location  #3498  An AF subscribes to the location of the UE (T8 LOCATION_REPORTING). The report
 #                    has the tracking area with a TAC of six digits, and no cell.
 #   events    #3019  An AF subscribes to UE_MOBILITY of two UEs (Nnef_EventExposure). A list with an
-#                    event that is not known is refused, and the answer names the entry. Another AF
-#                    does not see the subscription. One UE moves to tracking area 2: the AF gets its
+#                    event that the NEF does not serve is refused, and the answer names the entry.
+#                    Another AF cannot read, change or delete the subscription. One UE moves to tracking area 2: the AF gets its
 #                    SUPI and that area. A PUT to UE_REACHABILITY of one UE leaves one subscription
 #                    at the UDM, a DELETE none.
 #   consent   #3600  A location needs the consent of the user. It is refused for an AF that cannot
@@ -60,11 +60,14 @@ case_events() {
   local both="\"imsi-${UE}\",\"imsi-${FIRST_UE}\""
   nef_is nef && fresh || return 1
   token sbi-rt-af "${OTHER_AF}" || { seen="the other AF has no token"; return 1; }
-  seen="unknown: $(ask unknown probe-af POST "${path}" "$(events UE_MOBILITY "${both}" ',{"event":"NO_SUCH_EVENT"}')")"
-  seen+=" $(get unknown 'd["invalidParams"][0]["param"]')"
+  mark
+  seen="not served: $(ask unknown probe-af POST "${path}" "$(events UE_MOBILITY "${both}" ',{"event":"UE_COMM"}')")"
+  seen+=" $(get unknown 'd["invalidParams"][0]["param"]') made=$(times udm 'EE Subscribe: ')"
   seen+="; made: $(ask events probe-af POST "${path}" "$(events UE_MOBILITY "${both}")")"
   id="$(id_of events)"
   seen+=" own=$(ask own probe-af GET "${path}/${id:-none}") other=$(ask other sbi-rt-af GET "${path}/${id:-none}")"
+  seen+="/$(ask other-put sbi-rt-af PUT "${path}/${id:-none}" "$(events UE_REACHABILITY "${one}")")"
+  seen+="/$(ask other-delete sbi-rt-af DELETE "${path}/${id:-none}")"
 
   release || { seen+="; ue-exposure is not idle"; return 1; }
   mark
@@ -90,7 +93,7 @@ case_events() {
   wait_for 30 at_least 3 udm 'EE Unsubscribe: '
   seen+=" ended=$(times udm 'EE Unsubscribe: ')"
   scale gnb-2 0
-  [[ "${seen}" == "unknown: 400 /eventsSubs/1/event; made: 201 own=200 other=404; moved: [('imsi-${UE}', '000002', '000000000', True)]; PUT: 200 made=1 ended=2; DELETE: 204 ended=3" ]]
+  [[ "${seen}" == "not served: 400 /eventsSubs/1/event made=0; made: 201 own=200 other=404/404/404; moved: [('imsi-${UE}', '000002', '000000000', True)]; PUT: 200 made=1 ended=2; DELETE: 204 ended=3" ]]
 }
 
 case_consent() {

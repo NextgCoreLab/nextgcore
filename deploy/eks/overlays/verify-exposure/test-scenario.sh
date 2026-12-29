@@ -177,17 +177,21 @@ ask() { # ROW METHOD PATH [BODY]
     "DELETE /3gpp-monitoring-event/"*/3) if fault own-ended; then reply 404; else reply 204; fi ;;
     "DELETE /3gpp-monitoring-event/"*/7) clear_ loss; reply 204 ;;
     "POST /nnef-eventexposure/v1/subscriptions")
-      if [[ "$4" == *NO_SUCH_EVENT* ]]; then
+      if [[ "$4" == *UE_COMM* ]]; then
+        if fault half-made; then subscribed; fi
         if fault any-event; then reply 201 /x/9 '{}'
         else reply 400 '' "{\"status\":400,\"invalidParams\":[{\"param\":\"$(fault other-entry && echo eventsSubs || echo /eventsSubs/1/event)\"}]}"; fi
       else subscribed; subscribed; reply 201 /nnef-eventexposure/v1/subscriptions/5 "$4"; fi ;;
     "GET /nnef-eventexposure/v1/subscriptions/5")
       if [[ "$1" == probe-af ]] || fault for-anyone; then reply 200 '' '{}'; else reply 404 '' '{}'; fi ;;
     "PUT /nnef-eventexposure/v1/subscriptions/5")
+      if [[ "$1" != probe-af ]] && ! fault put-by-other; then reply 404; return; fi
       [[ "$4" == *'"event":"UE_REACHABILITY"'*'["imsi-999700000000111"]'* ]] || exit 1
       if fault put-refused; then reply 400; return; fi
       subscribed; fault one-kept || unsubscribed 1; unsubscribed 2; reply 200 '' '{}' ;;
-    "DELETE /nnef-eventexposure/v1/subscriptions/5") fault last-kept || unsubscribed 4; reply 204 ;;
+    "DELETE /nnef-eventexposure/v1/subscriptions/5")
+      if [[ "$1" != probe-af ]] && ! fault deleted-by-other; then reply 404; return; fi
+      fault last-kept || unsubscribed 4; reply 204 ;;
     "POST /3gpp-ueid/"*/pp) provision "$4" ;;
     "GET /3gpp-ueid/"*/pp/m-821000000113) if fault not-read; then reply 503; else reply 200 '' '{}'; fi ;;
     "DELETE /3gpp-ueid/"*/pp/m-821000000113) reply 204 ;;
@@ -304,9 +308,12 @@ cat >"${T}/faults" <<'FAULTS'
 no-report|location|201 area=none
 short-tac|location|area=999700001 cell=False
 with-cell|location|cell=True
-any-event|events|unknown: 201 none
-other-entry|events|unknown: 400 eventsSubs;
-for-anyone|events|own=200 other=200
+any-event|events|not served: 201 none
+half-made|events|not served: 400 /eventsSubs/1/event made=1
+other-entry|events|not served: 400 eventsSubs made=0
+for-anyone|events|own=200 other=200/404/404
+put-by-other|events|own=200 other=404/200/404
+deleted-by-other|events|own=200 other=404/404/204
 stays-connected|events|ue-exposure is not idle
 not-muted|events|ue-exposure cannot move
 not-moved|events|moved: [];
