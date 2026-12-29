@@ -519,6 +519,11 @@ async fn the_ue_follows_a_changed_tft_3805() {
             all_of(&[precedence("voice", 30), precedence("video", 40)]),
             &[(7, 4), (6, 4)],
         ),
+        (
+            "the place of another one, the other way round",
+            all_of(&[precedence("voice", 50), precedence("video", 30)]),
+            &[(6, 4), (7, 4)],
+        ),
     ];
     for (what, change, expected) in steps {
         eps.notify(change.clone()).await;
@@ -534,12 +539,21 @@ async fn the_ue_follows_a_changed_tft_3805() {
     assert_eq!(of_voice(), 0, "it has kept its identifier");
 
     // Two that swap: there is no free place, so the UE deletes one, and gets it again.
-    let swap = all_of(&[precedence("voice", 40), precedence("video", 30)]);
-    eps.notify(swap).await;
+    let swap = |voice, video| all_of(&[precedence("voice", voice), precedence("video", video)]);
+    eps.notify(swap(30, 50)).await;
     eps.gives(UPDATE, 7).await;
     eps.gives(UPDATE, 6).await;
     eps.is_quiet().await;
     assert_eq!(eps.ue.borrow().deleted, 1);
+    // Also when they swap back before that.
+    eps.notify(swap(50, 30)).await;
+    let asked = eps.asked(UPDATE, 7).await;
+    eps.notify(swap(30, 50)).await;
+    eps.takes(&asked, 7).await;
+    eps.gives(UPDATE, 7).await;
+    eps.gives(UPDATE, 6).await;
+    eps.is_quiet().await;
+    assert_eq!(eps.ue.borrow().deleted, 2);
     eps.end().await;
 }
 
@@ -1129,6 +1143,21 @@ async fn the_ue_gets_its_rules_for_5gs_3805() {
     let asked = eps.gives(UPDATE, 6).await;
     assert_eq!(for_ue(&asked), (vec![(voice, 1)], vec![(of_voice, 1)]));
     eps.is_quiet().await;
+
+    // It has refused those of a new bearer.
+    eps.net.sgw.ue_refuses.set(Some((true, 83)));
+    eps.notify(rule("third", 70, 5050, (6, 9), json!({}))).await;
+    eps.gives(CREATE, 8).await;
+    eps.is_quiet().await;
+    eps.net.sgw.ue_refuses.set(None);
+    eps.notify(ports("third", &[(5051, BOTH)])).await;
+    let asked = eps.gives(UPDATE, 8).await;
+    let (third, of_third) = of("third");
+    assert_eq!(for_ue(&asked), (vec![(third, 1)], vec![(of_third, 1)]));
+    eps.is_quiet().await;
+    // A UE has 16 packet filters.
+    eps.notify(gone("third")).await;
+    eps.gives(DELETE, 8).await;
 
     // Rules that a PCO has no room for: the UE at least loses the old one.
     let long = |first: u16, count| {
