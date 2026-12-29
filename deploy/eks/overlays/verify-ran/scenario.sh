@@ -4,8 +4,8 @@
 # what each must show, cases.sh has the steps.
 #
 # Each case starts gnb-ran and ue-ran with the settings that it needs, so their logs are those of
-# the case alone. It may change the configuration of the AMF or the SMF, which is taken back after
-# it. The first UE of the base is off during the run, so that the AMF has the UEs of the case only.
+# the case alone. A case with a handover starts gnb2-ran as well. A case may change the
+# configuration of the AMF or the SMF, which is taken back after it. The first UE of the base is off during the run, so that the AMF has the UEs of the case only.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no NF may have restarted by itself.
@@ -23,6 +23,7 @@ source "${here}/../../lib/verify.sh"
 # {...}, in order; without one, anything may be there.
 re() {
   local who="${1/second/ue}" name="$2" text out="" value; shift 2
+  who="${who/gnb2/gnb}"
   text="$(awk -v w="${who}" -v n="${name}" '$1 == w && $2 == n {sub(/^[^ ]+ +[^ ]+ +/, ""); print; exit}' "${here}/lines.txt")"
   [[ -n "${text}" ]] || die "no line ${who} ${name} in lines.txt"
   literal() { sed 's/[][\.*^$()+?{}|]/\\&/g' <<<"$1"; }
@@ -37,7 +38,7 @@ re() {
 # log_of WHO: its log, with the time of each line. That of an NF begins with the case.
 log_of() {
   case "$1" in
-    ue | gnb) "${K[@]}" logs --timestamps "deployment/$1-ran" -c "$1" 2>/dev/null ;;
+    ue | gnb | gnb2) "${K[@]}" logs --timestamps "deployment/$1-ran" -c "$1" 2>/dev/null ;;
     second) cat "${S}/second-ue.log" 2>/dev/null ;;
     *) "${K[@]}" logs --timestamps "deployment/$1" -c "$1" 2>/dev/null >"${S}/$1.log"
       local from
@@ -63,6 +64,15 @@ await() { wait_for "$1" seen_times 1 "${@:2}"; } # SECS WHO NAME [VALUE...]
 await_n() { wait_for "$1" seen_times "$2" "${@:3}"; } # SECS N WHO NAME [VALUE...]
 clock() { sed -nE 's/^[^T]*T([0-9]+):([0-9]+):([0-9]+).*/\1 \2 \3/p' | awk '{print $1 * 3600 + $2 * 60 + $3}'; }
 when() { lines "$@" | tail -1 | clock; } # WHO NAME [VALUE...]: the time of the last one, in seconds
+in_order() { # WHO NAME...: whether the first of each of these lines came after the first of the one before
+  local who="$1" at=0 next name; shift
+  log_of "${who}" >"${S}/in-order.log"
+  for name; do
+    next="$(grep -anE -m 1 -- "$(re "${who}" "${name}")" "${S}/in-order.log" | cut -d: -f1)"
+    ((${next:-0} > at)) || return 1
+    at="${next}"
+  done
+}
 since() { # FROM TO: the seconds between them, `never` without one
   [[ -n "$1" && -n "$2" ]] || { echo never; return; }
   echo "$((($2 - $1 + 86400) % 86400))"
@@ -115,7 +125,28 @@ with() { # FILE LINE...: FILE, with each top-level `key: value` LINE in the plac
 # --- the gNB and the UEs ---------------------------------------------------------------------
 put_gnb() { with "${S}/gnb.yaml" 'nci: 0x000000020' "$@" >"${S}/gnb-ran.yaml" && patch_file verify-ran gnb.yaml "${S}/gnb-ran.yaml"; }
 start_gnb() { # [LINE...]: gnb-ran with these settings, until NG is up
-  stop ue-ran && stop gnb-ran && put_gnb "$@" && scale gnb-ran 1 && await 90 gnb ng-setup || { seen="gnb-ran did not start"; return 1; }
+  stop ue-ran && stop gnb2-ran && stop gnb-ran && put_gnb "$@" && scale gnb-ran 1 && await 90 gnb ng-setup || { seen="gnb-ran did not start"; return 1; }
+}
+start_gnb2() { # LINE...: gnb2-ran, with these settings
+  with "${S}/gnb.yaml" "$@" >"${S}/gnb2-ran.yaml" && patch_file verify-ran gnb2.yaml "${S}/gnb2-ran.yaml" \
+    && scale gnb2-ran 1 && await 90 gnb2 ng-setup || { seen="gnb2-ran did not start"; return 1; }
+}
+# Two gNBs, 120 m from each other, that hand UEs over to each other: gnb-ran at x 0 with PCI 32,
+# gnb2-ran at x 120 with PCI 48. A UE at x 62 or more is better served by gnb2-ran, one at x 58 or
+# less by gnb-ran.
+start_gnbs() { # TAC-OF-GNB2 [LINE...]: the LINEs are for gnb-ran
+  local tac="$1"; shift
+  start_gnb "handover_neighbours: [{nci: 0x000000030, tac: ${tac}}]" "$@" \
+    && start_gnb2 'nci: 0x000000030' "tac: ${tac}" 'sim_position: {x: 120, y: 0, z: 0}' 'handover_neighbours: [{nci: 0x000000020, tac: 1}]'
+}
+# The UE's settings for them. It is at x 35 for AFTER seconds, counted from its start, and then goes
+# to each X in turn.
+walk() { # AFTER M/S X...: sets `walk`
+  local x to="" host
+  host="$(sed -nE 's/.*"gnb\.([^"]+)".*/\1/p' "${S}/ue.yaml" | head -1)"
+  for x in "${@:3}"; do to+="${to:+, }{x: ${x}, y: 0, z: 0}"; done
+  walk=("gnb_search_list: [\"gnb.${host}\", \"gnb2-ran.${host}\"]" 'sim_position: {x: 35, y: 0, z: 0}'
+    "sim_route: {speed_mps: $2, start_after_secs: $1, waypoints: [${to}]}")
 }
 ue_config() { # SUBSCRIBER [LINE...]
   local id="$1"; shift
@@ -172,7 +203,7 @@ suspend_ue() { # [T380]
 }
 
 # --- the core --------------------------------------------------------------------------------
-changed_files="" changed_env=""
+changed_files="" changed_env=() # NF, and `NF NAME`
 nf_with() { # NF SED-EXPRESSION: its configuration, changed
   sed -E "$2" "${S}/$1.yaml" >"${S}/$1-case.yaml"
   if cmp -s "${S}/$1.yaml" "${S}/$1-case.yaml"; then seen="$1.yaml has not what the case changes"; return 1; fi
@@ -180,19 +211,20 @@ nf_with() { # NF SED-EXPRESSION: its configuration, changed
   patch_file nextgcore-configs "$1.yaml" "${S}/$1-case.yaml" && roll "$1" || { seen="the $1 did not start"; return 1; }
   new_log "$1"
 }
-amf_env() { # NAME=VALUE...
-  local v
-  for v; do changed_env+=" ${v%%=*}-"; done
-  "${K[@]}" set env deployment/amf "$@" >/dev/null && rolled amf || { seen="the AMF did not start"; return 1; }
-  new_log amf
+nf_env() { # NF NAME=VALUE...
+  local nf="$1" v; shift
+  for v; do changed_env+=("${nf} ${v%%=*}"); done
+  "${K[@]}" set env "deployment/${nf}" "$@" >/dev/null && rolled "${nf}" || { seen="the ${nf} did not start"; return 1; }
+  new_log "${nf}"
 }
 nfs_back() {
-  local nf
+  local nf one
   for nf in ${changed_files}; do patch_file nextgcore-configs "${nf}.yaml" "${S}/${nf}.yaml" && roll "${nf}" || return 1; done
   changed_files=""
-  # shellcheck disable=SC2086  # one word for each name
-  [[ -z "${changed_env}" ]] || { "${K[@]}" set env deployment/amf ${changed_env} >/dev/null && rolled amf; } || return 1
-  changed_env=""
+  for one in ${changed_env[@]+"${changed_env[@]}"}; do
+    "${K[@]}" set env "deployment/${one% *}" "${one#* }-" >/dev/null && rolled "${one% *}" || return 1
+  done
+  changed_env=()
 }
 registered_ues() { # as the AMF counts them
   on amf curl -sf --max-time 5 http://127.0.0.1:9090/metrics 2>/dev/null \
@@ -213,6 +245,16 @@ deregister() { # SUBSCRIBER REASON: by the network, as the UDM asks for it; the 
   local uri
   uri="$(dereg_uri "$1" amf-3gpp-access)"
   post udm "${uri:-http://127.0.0.1:1/}" "{\"deregReason\": \"$2\", \"accessType\": \"3GPP_ACCESS\"}"
+}
+# As the UDM tells the AMF of changed Access and Mobility Subscription data. The UDR has no forbidden
+# areas and no service area restriction to change.
+notify_am_data() { # SUBSCRIBER CHANGE...: the status of the AMF
+  local supi="imsi-99970000000$1" uri changes; shift
+  uri="$(sbi 20 udr "nudr-dr/v2/subscription-data/${supi}/context-data/sdm-subscriptions" \
+    | from_json '[s["callbackReference"] for s in d if "sdmsubscription-notify" in s["callbackReference"]][-1]')"
+  changes="$(printf ', %s' "$@")"
+  post udm "${uri:-http://127.0.0.1:1/}" \
+    "{\"notifyItems\": [{\"resourceId\": \"/nudm-sdm/v2/${supi}/am-data\", \"changes\": [${changes#, }]}]}"
 }
 mongo() { # JAVASCRIPT: its last line
   "${K[@]}" exec "${MONGO_POD}" -- mongosh --quiet nextgcore --eval "$1" 2>&1 | tail -1
@@ -256,7 +298,7 @@ stop ue || die "the UE of the base does not stop"
 source "${here}/cases.sh"
 
 finish() {
-  stop ue-ran; stop gnb-ran
+  stop ue-ran; stop gnb-ran; stop gnb2-ran
   scale upf 1; scale ausf 1; scale ue 1
   signal amf nf-binary CONT
   nfs_back
@@ -267,13 +309,13 @@ for c in ${CASES}; do
   [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
   printf '%s\n' "${c}" >"${S}/case" # where a run is, or was stopped
   seen="" node="" wired=""
-  mark amf udm
+  mark amf udm smf
   "case_${c//-/_}"
   must="$(sed -nE "s/^${c} [^ ]+ //p" "${here}/cases.txt")"
   if [[ "${seen}" =~ ${must} ]]; then v=PASS; else v=FAIL failed+=" ${c}"; fi
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
   mkdir -p "${S}/${c}"
-  for who in ue gnb amf; do log_of "${who}" >"${S}/${c}/${who}.log"; done
+  for who in ue gnb gnb2 amf smf; do log_of "${who}" >"${S}/${c}/${who}.log"; done
   nfs_back || die "after ${c}: an NF has not its configuration back"
 done
 r="$(restarts amf smf udm pcf)"

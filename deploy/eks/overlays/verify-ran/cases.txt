@@ -96,3 +96,40 @@ gnb-bind-failure #946 ^exit=1 named=yes registered=yes$
 # config-checks: a UE whose IMSI is not of its home PLMN ends and sends nothing. A misspelt key gets
 # one warning with its path, in the gNB and in the UE.
 config-checks #910,#911,#912,#913 ^refused=yes sent=0 registered=yes ue-warnings=1 gnb-warnings=1$
+#
+# From here on with gnb2-ran, 120 m from gnb-ran. The UE walks from one to the other.
+#
+# n2-handover: registration, session, idle and back, handover, deregistration: no ERROR INDICATION
+# on N2. The target verifies the UE with the new key. Without a restriction the first INITIAL CONTEXT
+# SETUP REQUEST has no Mobility Restriction List, and the HANDOVER REQUEST has one.
+n2-handover #878,#879,#880,#881,#882,#883,#884,#887,#923,#852,#922,#934,nextgcore#2683 ^ping=3 ping=3 notified=1 verified=1 ping=3 failures=0 in-setup=no in-request=yes errors=0$
+# cancel-for-release: the network releases a session while a target that does not answer is asked:
+# HANDOVER CANCEL, its acknowledge, then the release. The other session goes on.
+cancel-for-release #881,#882,#883 ^status=204 interrupted=[1-9] order=yes released=[1-9] ping=3$
+# qos-flows: a GBR flow of an application gets a DRB of its own, and other uplink packets keep the
+# QFI of the default flow. After a path switch the downlink has both flows.
+qos-flows #869,#870,#952,#953 ^created=201 new-drb=1 uplink=default switched=1 downlink=new\+default ping=3$
+# location: a consumer gets the location and the presence in the area of one cell, IN there and OUT
+# after the handover; the target is asked as well, and nobody after the end of the subscription.
+location nextgcore#2684,#899 ^asked=1\+1 presence=IN_AREA current=true asked=1\+1 presence=OUT_OF_AREA cell=000000030 ended=yes$
+# srb2: SRB2 comes with the first DRB, and NAS goes on after a re-establishment and a handover. A UE
+# without a session does not re-establish: it goes to idle and registers again.
+srb2 #937 ^srb2=[1-9] re-established=yes session=yes notified=1 session=yes re-establishing=0 registered=2$
+# forbidden-area: the UE may not go to tracking area 2: the gNB is told so in a DOWNLINK NAS TRANSPORT
+# and in the next setup, and asks for no handover. It is told of a change, and once the area is
+# allowed the handover completes.
+forbidden-area #1022,nextgcore#2683 ^status=204 told=yes in-setup=yes status=204 told=yes forbidden=[1-9][0-9]* required=0 status=204 notified=1 ping=3$
+# forbidden-area-amf: the same with a gNB that takes the flow for one of an emergency call and so
+# asks: the AMF refuses, the SMF and the target hear nothing.
+forbidden-area-amf nextgcore#3521 ^status=204 refused=[1-9][0-9]* cause=HoTargetNotAllowed prepared=0 requests=0 ping=3 status=204 notified=1 ping=3$
+# forwarding: 1000 numbered packets a second to the UE over a handover there and back: all of them
+# arrive, in their order.
+forwarding #901 ^handovers=2 lost=0 reordered=0 forwarded=2 no-end-marker=0$
+# no-forwarding: the same with an SMF that offers none: less than half a second is lost.
+no-forwarding #901 ^handovers=2 lost=([0-9]|[1-9][0-9]|[1-4][0-9][0-9]) reordered=0 forwarded=0 no-end-marker=0$
+# ng-removal: gnb-ran removes its NG interface: its UE is idle, and downlink data has it paged at
+# gnb2-ran only.
+ng-removal nextgcore#2691 ^agreed=1 removed=1 idle=yes paged=[1-9][0-9]* at-the-first=0$
+# non-allowed-area: downlink data three times for an idle UE in a non-allowed area: one transfer is
+# refused, and nobody pages. In another tracking area the UE gets the data that waits.
+non-allowed-area nextgcore#3543 ^status=204 refused=1 unreachable=1 pages=0 before=0 again=1 arrived=[1-9][0-9]*$

@@ -20,14 +20,18 @@ T, here = sys.argv[1:]
 docs = [d for d in yaml.safe_load_all(open(T + '/render.yaml')) if d]
 get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
 pod = lambda name: get('Deployment', name)['spec']['template']['spec']
-for name in ('gnb', 'ue'):
+for name in ('gnb', 'gnb2', 'ue'):
     d, p = get('Deployment', name + '-ran'), pod(name + '-ran')
-    (c,), (base,) = p['containers'], pod(name)['containers']
+    (c,), (base,) = p['containers'], pod(name.rstrip('2'))['containers']
     assert d['metadata']['namespace'] == 'nextg-demo' and d['spec']['replicas'] == 0
     assert p['shareProcessNamespace'] and not p.get('hostNetwork') and c['image'] == base['image'] and c['name'] == name
 assert pod('amf')['shareProcessNamespace']
-assert get('Service', 'gnb-ran')['spec']['clusterIP'] == 'None'
-assert get('ConfigMap', 'verify-ran')['data'] == {'gnb.yaml': '', 'ue.yaml': '', 'ues': '1'}
+for name in ('gnb-ran', 'gnb2-ran'):
+    s = get('Service', name)['spec']
+    assert s['clusterIP'] == 'None' and s['selector'] == get('Deployment', name)['spec']['selector']['matchLabels']
+assert get('ConfigMap', 'verify-ran')['data'] == {'gnb.yaml': '', 'gnb2.yaml': '', 'ue.yaml': '', 'ues': '1'}
+# The two gNBs differ in their names only.
+assert yaml.dump(get('Deployment', 'gnb2-ran')).replace('gnb2', 'gnb') == yaml.dump(get('Deployment', 'gnb-ran'))
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 # cluster.py gives scenario.sh what the cluster has.
 for file, cm in ('amf.yaml', 'nextgcore-configs'), ('smf.yaml', 'nextgcore-configs'), ('gnb.yaml', 'nextgsim-configs'), ('ue.yaml', 'nextgsim-configs'):
@@ -190,6 +194,54 @@ sent-anyway config-checks sent=1
 -ue.unknown-key config-checks ue-warnings=0
 -gnb.unknown-key config-checks gnb-warnings=0
 restart config-checks containers restarted
+no-handover n2-handover notified=0
+-gnb2.ho-arrival n2-handover verified=0
+ho-discards n2-handover failures=1
+list-in-setup n2-handover in-setup=yes
+no-list n2-handover in-request=no
+n2-error n2-handover errors=1
+-gnb.ho-required cancel-for-release no handover was asked for
+-gnb.ho-interrupted cancel-for-release interrupted=0
+-gnb.ho-cancelled cancel-for-release order=no
+released-first cancel-for-release order=no
+both-released cancel-for-release ping=0
+no-new-drb qos-flows new-drb=0
+ping-on-new qos-flows uplink=2
+-gnb.path-switched qos-flows switched=0
+switch-loses-flow qos-flows downlink=default+default
+no-consumer location no consumer
+last-known location current=false
+target-half-asked location asked=1+0
+still-in location presence=IN_AREA cell=000000030
+old-cell location cell= ended
+amf.location-control=2=other location asked=0+0
+-ue.re-established srb2 re-established=no
+-gnb.srb2 srb2 srb2=0
+no-handover srb2 notified=0
+tries-without-session srb2 re-establishing=1
+not-taken forbidden-area status=400
+gnb-not-told forbidden-area told=no
+setup-without forbidden-area in-setup=no
+change-not-told forbidden-area status=204 told=no
+asks-anyway forbidden-area required=3
+stays-forbidden forbidden-area notified=0
+goes-anyway forbidden-area-amf refused=0
+smf-asked forbidden-area-amf prepared=3
+target-asked forbidden-area-amf requests=3
+gnb.ho-failure=3=Unspecified forbidden-area-amf cause= prepared
+gap forwarding lost=3
+out-of-order forwarding reordered=7
+-gnb2.forwarded forwarding forwarded=1
+no-end-marker forwarding no-end-marker=2
+long-gap no-forwarding lost=900
+forwards-anyway no-forwarding forwarded=2
+paged-at-both ng-removal at-the-first=1
+-gnb.ng-removed ng-removal removed=0
+-amf.ng-removed ng-removal agreed=0
+asks-each-time non-allowed-area refused=3
+paged-there non-allowed-area pages=3
+-smf.paging-again non-allowed-area again=0
+data-lost non-allowed-area arrived=0
 not-seeded config-checks the subscribers: seeded 12
 FAULTS
 fault_runs() { # each in a directory of its own, a few at a time

@@ -126,5 +126,6 @@ metadata:
   name: verify-ran
 data:
   gnb.yaml: ""
+  gnb2.yaml: ""
   ue.yaml: ""
   ues: "1"

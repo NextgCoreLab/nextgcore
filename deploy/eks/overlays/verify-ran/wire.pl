@@ -4,9 +4,15 @@
 #
 #   tap SECS PORT...                      each IPv4 UDP packet from or to a PORT that the pod's
 #                                         interfaces see, one line each. Needs NET_RAW.
-#   send SECS MBITS FROM TO PORT...       UDP packets of 1200 octets, to the PORTs in turn
+#   send SECS MBITS FROM TO PORT...       numbered UDP packets of 1200 octets, to the PORTs in turn.
+#                                         FROM is an address, or ADDRESS:PORT
 #   sink SECS PORT                        counts what arrives: `mbits=N`, over the SECS that
 #                                         begin one second after the first packet
+#   numbers SECS PORT                     what `send` sent to this one PORT, until SECS without a
+#                                         packet: `received=N lost=N reordered=N`, where lost are
+#                                         the numbers missing between the first and the last
+#   notified SECS PORT                    an HTTP/2 server that takes every request with 204, and
+#                                         prints the body of each on a line
 #   gtp HOST TEID FROM UE                 three G-PDUs for the tunnel TEID, each with a UDP packet
 #                                         to the UE: port 4001 behind an extension header of the
 #                                         unknown type 0x04, which may be skipped; port 4002
@@ -14,7 +20,8 @@
 #                                         the S flag, no E flag and 0x85 in the last octet
 #
 # A line of tap: `in|out FROM:PORT TO:PORT dscp=N` and `hex=` with the octets, or for GTP-U
-# `type=N qfi=N to=PORT`, the port of the packet in the G-PDU.
+# `type=N qfi=N to=PORT`, the port of the packet in the G-PDU. SCTP in UDP (N2) has one line for
+# each NGAP message, `ngap=initiating|successful|unsuccessful/PROCEDURE-CODE hex=...`.
 use strict;
 use warnings;
 use POSIX ();
@@ -22,7 +29,7 @@ use Socket;
 
 $| = 1;
 my ($mode, @args) = @ARGV;
-die "usage: tap|send|sink|gtp ...\n" unless defined $mode;
+die "usage: tap|send|sink|numbers|notified|gtp ...\n" unless defined $mode;
 
 sub now { return (POSIX::times())[0] / POSIX::sysconf(POSIX::_SC_CLK_TCK()) } # seconds, by 1/100
 sub nap { return select undef, undef, undef, $_[0] }
@@ -51,6 +58,33 @@ sub gtp {
     return "type=$type qfi=$qfi to=$to";
 }
 
+# The NGAP messages that a packet of SCTP in UDP completes. A message can be in parts, and a part
+# can come again.
+my (%seen, %part);
+sub ngap {
+    my ($m, $from) = @_;
+    my ($at, @messages) = (12);
+    while ($at + 4 <= length $m) {
+        my ($type, $flags, $n) = unpack 'CCn', substr $m, $at, 4;
+        last if $n < 4;
+        if ($type == 0 && $n > 16 && $at + $n <= length $m) {
+            my ($tsn, $stream, undef, $ppid) = unpack 'NnnN', substr $m, $at + 4, 12;
+            my $key = "$from/$stream";
+            if ($ppid == 60 && !$seen{"$from/$tsn"}++) {
+                $part{$key} = '' if $flags & 2;
+                $part{$key} .= substr $m, $at + 16, $n - 16;
+                push @messages, delete $part{$key} if $flags & 1;
+            }
+        }
+        $at += ($n + 3) & ~3;
+    }
+    my %kind = (0 => 'initiating', 0x20 => 'successful', 0x40 => 'unsuccessful');
+    return map {
+        my ($kind, $code) = unpack 'CC', $_;
+        sprintf 'ngap=%s/%d hex=%s', $kind{$kind} // $kind, $code, unpack 'H*', $_;
+    } @messages;
+}
+
 sub tap {
     my ($secs, @ports) = @_;
     my %port = map { $_ => 1 } @ports;
@@ -71,8 +105,10 @@ sub tap {
         my $m = substr $p, $ihl + 8, $len - $ihl - 8;
         my $way = unpack('x10C', $from) == 4 ? 'out' : 'in';
         my $gtp = ($sport == 2152 || $dport == 2152) && length $m >= 8;
-        printf "%s %s:%d %s:%d dscp=%d %s\n", $way, inet_ntoa($src), $sport, inet_ntoa($dst),
-            $dport, $tos >> 2, $gtp ? gtp($m) : 'hex=' . unpack 'H*', $m;
+        my $n2 = $sport == 38412 || $dport == 38412;
+        my $sender = inet_ntoa($src) . ":$sport";
+        printf "%s %s %s:%d dscp=%d %s\n", $way, $sender, inet_ntoa($dst), $dport, $tos >> 2, $_
+            for $n2 ? ngap($m, $sender) : $gtp ? gtp($m) : 'hex=' . unpack 'H*', $m;
     }
 }
 
@@ -86,12 +122,13 @@ sub udp {
 
 sub send_udp {
     my ($secs, $mbits, $from, $to, @ports) = @_;
-    my $s = udp($from, 0);
+    my ($address, $port) = split /:/, $from;
+    my $s = udp($address, $port // 0);
     my @to = map { pack_sockaddr_in $_, inet_aton $to } @ports;
     my ($start, $n, $rate) = (now(), 0, $mbits * 1e6 / 8 / 1228);
     while ((my $now = now() - $start) < $secs) {
         while ($n < $now * $rate) {
-            send $s, 'v' x 1200, 0, $to[$n % @to];
+            send $s, pack('N', $n) . 'v' x 1196, 0, $to[$n % @to];
             $n++;
         }
         nap(0.002);
@@ -114,6 +151,78 @@ sub sink {
         $octets += 28 + length $p if $now >= $first + 1 && $now < $first + 1 + $secs;
     }
     printf "mbits=%.1f\n", $octets * 8 / $secs / 1e6;
+}
+
+sub numbers {
+    my ($secs, $port) = @_;
+    my $s = udp('0.0.0.0', $port);
+    print "listening\n";
+    my (%got, $first, $last, $reordered);
+    my $wait = $secs + 30;
+    while (1) {
+        vec(my $r = '', fileno $s, 1) = 1;
+        last unless select $r, undef, undef, $wait;
+        recv $s, my $p, 65535, 0;
+        my $n = unpack 'N', $p;
+        next if $got{$n}++;
+        $first = $n if !defined $first || $n < $first;
+        if (defined $last && $n < $last) { $reordered++ } else { $last = $n }
+        $wait = $secs;
+    }
+    my $n = keys %got;
+    printf "received=%d lost=%d reordered=%d\n", $n, $n ? $last - $first + 1 - $n : 0, $reordered // 0;
+}
+
+# Just enough of HTTP/2 for a client with prior knowledge: no header is read, and one connection
+# has 64 KiB of bodies.
+sub notified {
+    my ($secs, $port) = @_;
+    socket(my $l, PF_INET, SOCK_STREAM, 6) or die "no socket: $!\n";
+    setsockopt $l, SOL_SOCKET, SO_REUSEADDR, 1;
+    bind($l, pack_sockaddr_in($port, INADDR_ANY)) && listen($l, 16) or die "cannot listen on $port: $!\n";
+    print "listening\n";
+    my $frame = sub { my ($type, $flags, $stream, $data) = @_;
+        return substr(pack('N', length $data), 1) . pack('CCN', $type, $flags, $stream) . $data };
+    my (%buffer, %body, %socket);
+    my $end = now() + $secs;
+    while ((my $left = $end - now()) > 0) {
+        my $r = '';
+        vec($r, fileno $_, 1) = 1 for $l, values %socket;
+        next unless select $r, undef, undef, $left;
+        if (vec $r, fileno $l, 1) {
+            accept(my $c, $l) or next;
+            my $id = fileno $c;
+            ($socket{$id}, $buffer{$id}) = ($c, '');
+            syswrite $c, $frame->(4, 0, 0, '');
+        }
+        for my $id (grep { vec $r, $_, 1 } keys %socket) {
+            my $c = $socket{$id};
+            if (!sysread $c, $buffer{$id}, 65536, length $buffer{$id}) {
+                delete $socket{$id};
+                next;
+            }
+            my $preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            next if index($preface, $buffer{$id}) == 0;
+            $buffer{$id} =~ s/^\Q$preface\E//;
+            while (length $buffer{$id} >= 9) {
+                my ($high, $low, $type, $flags, $stream) = unpack 'CnCCN', $buffer{$id};
+                my $n = ($high << 16) + $low;
+                last if length $buffer{$id} < 9 + $n;
+                my $data = substr substr($buffer{$id}, 0, 9 + $n, ''), 9;
+                syswrite $c, $frame->(4, 1, 0, '') if $type == 4 && !($flags & 1);
+                syswrite $c, $frame->(6, 1, 0, $data) if $type == 6 && !($flags & 1);
+                if ($type == 0) {
+                    $data = substr $data, 1, $n - 1 - unpack 'C', $data if $flags & 8;
+                    $body{"$id/$stream"} .= $data;
+                }
+                if ($type < 2 && $flags & 1) {
+                    my $body = delete $body{"$id/$stream"} // '';
+                    print $body =~ tr/\r\n/  /r, "\n";
+                    syswrite $c, $frame->(1, 5, $stream, "\x89");    # :status 204
+                }
+            }
+        }
+    }
 }
 
 sub inner {
@@ -143,5 +252,6 @@ sub send_gtp {
     print "sent=3\n";
 }
 
-my %modes = (tap => \&tap, send => \&send_udp, sink => \&sink, gtp => \&send_gtp);
+my %modes = (tap => \&tap, send => \&send_udp, sink => \&sink, numbers => \&numbers, notified => \&notified,
+    gtp => \&send_gtp);
 ($modes{$mode} or die "no mode $mode\n")->(@args);
