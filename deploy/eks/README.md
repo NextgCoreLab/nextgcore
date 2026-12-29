@@ -325,11 +325,10 @@ The other way round for the EPC to the 5GS. A deploy sets the replicas back. Thi
 is a UE that attaches afresh. The simulators have no UE that moves between the
 systems with its context, so the moves over N26 need another UE.
 
-**When a pod is replaced.** The EPC's pods and, with N26, `amf` look their peers up
-at the start of the container and restart when a peer has another address (see
-PROFILE=epc). **So when the MME pod gets a new address, `amf` restarts and all UEs
-in the 5GS register again** (#3837). With `N26=false` the AMF does not depend on the
-MME.
+**When a pod is replaced.** The EPC's pods restart when a peer in the EPC has another
+address (see PROFILE=epc). `amf` and `mme` have each other's Service name for N26 and
+look it up while they run, so neither restarts for the other one, and the UEs stay
+registered.
 
 **Privileges.** As in PROFILE=epc and in PROFILE=5g with the data plane: `sgwu` and
 `upf` are privileged, `ue` and `lte-ue` have what they have there.

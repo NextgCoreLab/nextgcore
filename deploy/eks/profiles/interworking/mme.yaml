@@ -1,6 +1,6 @@
 # The MME of PROFILE=interworking: docker/rust/configs/epc/mme.yaml plus N26. The addresses are
-# those of the EPC compose file; epc-run.sh puts the pods' in (172.24.0.4: the SMF as PGW-C,
-# 172.24.0.10: the AMF). N26=false takes `n26` out.
+# those of the EPC compose file; epc-run.sh puts the pods' in (172.24.0.4: the SMF as PGW-C).
+# The AMF has its name, which mmed looks up while it runs. N26=false takes `n26` out.
 logger:
   level: info
 
@@ -24,7 +24,7 @@ mme:
         port: 2124
     client:
       amf:
-        - address: 172.24.0.10
+        - address: amf.nextg-system.svc.cluster.local
           port: 2123
   gummei:
     - plmn_id:

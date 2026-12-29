@@ -38837,9 +38837,13 @@ mod tests {
             }
             ue
         };
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26");
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26");
         let (psis, pdns) = n26.retrieve_pdn_connections(&ue).await;
         assert_eq!(pdns.len(), 2, "the two usable containers");
         assert_eq!(psis.len(), 2);
@@ -55753,9 +55757,13 @@ mod eps_to_5gs_tests {
         sessions: Vec<crate::n26_path::EpsHoSession>,
         mme: &tokio::net::UdpSocket,
     ) -> crate::ngap_types::HandoverRequestAcknowledge {
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26 socket");
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26 socket");
         {
             let ctx = crate::context::amf_self();
             let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -56235,9 +56243,13 @@ mod eps_to_5gs_tests {
     async fn the_forward_relocation_complete_notification_does_not_wait_for_the_smfs() {
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (_smf, smf_port, mut smf_rx) = start_slow_smf(Duration::from_secs(2)).await;
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26 socket");
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26 socket");
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut ngap = NgapServer::new(
             "127.0.0.1:0".parse().unwrap(),
@@ -56321,9 +56333,13 @@ mod eps_to_5gs_tests {
             "http://127.0.0.1:{nrf_port}"
         )));
 
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26 socket");
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26 socket");
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         mme.send_to(
             &forward_relocation_request([127, 0, 0, 1]),
@@ -56928,9 +56944,13 @@ mod eps_to_5gs_tests {
         crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
             "http://127.0.0.1:{nrf_port}"
         )));
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26 socket");
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26 socket");
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         mme.send_to(
             &forward_relocation_request([127, 0, 0, 1]),
@@ -57075,9 +57095,13 @@ mod eps_to_5gs_tests {
         crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
             "http://127.0.0.1:{nrf_port}"
         )));
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .unwrap();
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         mme.send_to(
             &forward_relocation_request([127, 0, 0, 1]),
@@ -57129,9 +57153,13 @@ mod eps_to_5gs_tests {
             crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
                 "http://127.0.0.1:{nrf_port}"
             )));
-            let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-                .await
-                .expect("N26 socket");
+            let n26 = crate::n26_path::N26Server::open(
+                "127.0.0.1:0".parse().unwrap(),
+                1,
+                "127.0.0.1".parse().unwrap(),
+            )
+            .await
+            .expect("N26 socket");
             let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             mme.send_to(
                 &forward_relocation_request([127, 0, 0, 1]),
@@ -57227,9 +57255,13 @@ mod eps_to_5gs_tests {
         crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
             "http://127.0.0.1:{nrf_port}"
         )));
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .unwrap();
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         mme.send_to(
             &forward_relocation_request([127, 0, 0, 1]),
@@ -57332,9 +57364,13 @@ mod eps_to_5gs_tests {
         crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
             "http://127.0.0.1:{nrf_port}"
         )));
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .unwrap();
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         mme.send_to(
             &forward_relocation_request([127, 0, 0, 1]),
@@ -57554,9 +57590,13 @@ mod eps_to_5gs_tests {
         crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
             "http://127.0.0.1:{nrf_port}"
         )));
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26 socket");
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26 socket");
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let frr = forward_relocation_request([127, 0, 0, 1]);
 
@@ -57633,9 +57673,13 @@ mod eps_to_5gs_tests {
         crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
             "http://127.0.0.1:{nrf_port}"
         )));
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26 socket");
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26 socket");
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         // The Indication as TS 29.274 Figure 8.12-1 has it: UIMSI is bit 7 of octet 6.
         const NO_FLAG: [u8; 2] = [0x00, 0x00];
@@ -57697,9 +57741,13 @@ mod eps_to_5gs_tests {
         crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
             "http://127.0.0.1:{nrf_port}"
         )));
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26 socket");
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26 socket");
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let frr = forward_relocation_request([127, 0, 0, 1]);
         let second = {
@@ -57778,9 +57826,13 @@ mod eps_to_5gs_tests {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         crate::test_support::init_context();
         let _ = crate::n26_path::drain_eps_to_5gs_cancels();
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .unwrap();
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         mme.send_to(
             &relocation_cancel_request(0x5922, 0, "001019999999999"),
@@ -57860,9 +57912,13 @@ mod eps_to_5gs_tests {
         crate::sbi_path::set_pgw_discovery_nrf_for_test(Some(format!(
             "http://127.0.0.1:{nrf_port}"
         )));
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .unwrap();
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         mme.send_to(
             &forward_relocation_request([127, 0, 0, 1]),
@@ -58102,18 +58158,22 @@ mod fivegs_to_eps_tests {
     async fn answer_for(f_container: Option<&[u8]>, cause: u8, seq: u32) -> (u64, Vec<u8>) {
         crate::n26_path::clear_forward_relocation_state_for_test();
         let _ = crate::n26_path::drain_fivegs_to_eps_answers();
+        let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         crate::n26_path::record_pending_forward_relocation_for_test(
             seq,
             crate::n26_path::PendingForwardRelocation {
                 amf_ue_ngap_id: UE,
                 dl_count_used: 0x1234_56AB,
-                peer: "127.0.0.1:2123".parse().unwrap(),
+                peer: mme.local_addr().unwrap(),
             },
         );
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26");
-        let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26");
         mme.send_to(&response(seq, cause, f_container), n26.local_addr())
             .await
             .unwrap();
@@ -58226,9 +58286,13 @@ mod fivegs_to_eps_tests {
     async fn a_handover_cancel_ends_the_5gs_to_eps_preparation() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         crate::test_support::init_context();
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26");
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26");
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mme_addr = mme.local_addr().unwrap();
 
@@ -58323,9 +58387,13 @@ mod fivegs_to_eps_tests {
     /// sequence number alone lets the stranger's response stop it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_relocation_cancel_request_is_retransmitted_until_answered() {
-        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26");
+        let n26 = crate::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26");
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let cancel = crate::n26_path::FivegsToEpsCancel {
             peer: mme.local_addr().unwrap(),

@@ -1,6 +1,4 @@
-# N26 at the AMF. amfd takes IP addresses only and reads them once (#3837), so its pod does as
-# the EPC's: epc-run.sh looks the MME up at every container start, and the liveness probe
-# restarts the container when the MME's pod has another address.
+# N26 at the AMF. amfd looks the MME's name up again while it runs (#3837).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,43 +9,14 @@ spec:
     spec:
       containers:
         - name: amf
-          command: ["sh", "/epc/scripts/epc-run.sh", "amf", "nf-binary"]
           env:
-            - name: POD_IP
+            - name: AMF_N26_INTERWORKING
+              value: "1"
+            - name: AMF_N26_ADDR
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: AMF_N26_INTERWORKING
-              value: "1"
             - name: AMF_N26_PORT
               value: "2123"
-            - name: EPC_EXPORT
-              value: AMF_N26_ADDR=self AMF_N26_MME_ADDR=mme:2124
-          volumeMounts:
-            - name: epc-scripts
-              mountPath: /epc/scripts
-              readOnly: true
-            - name: epc-run
-              mountPath: /run/epc
-          livenessProbe:
-            $patch: replace
-            exec:
-              # 1E61 is port 7777, 0A is LISTEN: what the tcpSocket probe of the 5G profile sees.
-              command:
-                - sh
-                - -c
-                - sh /epc/scripts/epc-peers-check.sh && cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -q ':1E61 [0-9A-F]*:0000 0A '
-            initialDelaySeconds: 30
-            periodSeconds: 10
-            failureThreshold: 3
-      volumes:
-        - name: epc-scripts
-          configMap:
-            name: epc-scripts
-            defaultMode: 493
-        - name: epc-run
-          emptyDir: {}
+            - name: AMF_N26_MME_ADDR
+              value: mme.nextg-epc.svc.cluster.local:2124

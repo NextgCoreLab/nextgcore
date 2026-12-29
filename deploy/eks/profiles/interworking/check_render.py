@@ -150,7 +150,7 @@ def start(name):
 
 started = {n: start(n) for n, d in deployments.items()
            if "/epc/scripts/epc-run.sh" in (pod_spec(d)["containers"][0].get("command") or [])}
-assert set(started) == {"hss", "mme", "sgwc", "sgwu", "enb", "lte-ue", "amf"}, sorted(started)
+assert set(started) == {"hss", "mme", "sgwc", "sgwu", "enb", "lte-ue"}, sorted(started)
 
 variables, cfg, peers = started["mme"]
 with open(f"{cfg}/mme.yaml") as f:
@@ -158,13 +158,19 @@ with open(f"{cfg}/mme.yaml") as f:
 assert mme["gtpc"]["client"] == {"sgwc": [{"address": address["sgwc"]}], "smf": [{"address": address["smf"]}]}
 if n26:
     assert mme["n26"] == {"server": [{"address": address["mme"], "port": 2124}],
-                          "client": {"amf": [{"address": address["amf"], "port": 2123}]}}, mme["n26"]
-    variables, _, amf_peers = started["amf"]
-    assert variables["AMF_N26_ADDR"] == address["amf"] and variables["AMF_N26_PORT"] == "2123"
-    assert variables["AMF_N26_MME_ADDR"] == f"{address['mme']}:2124", variables["AMF_N26_MME_ADDR"]
-    assert amf_peers == {"mme": address["mme"]}, amf_peers
+                          "client": {"amf": [{"address": f"amf.{namespace}.svc.cluster.local", "port": 2123}]}}, mme["n26"]
+    amf = {e["name"]: e for e in pod_spec(deployments["amf"])["containers"][0]["env"]}
+    assert amf["AMF_N26_ADDR"]["valueFrom"]["fieldRef"]["fieldPath"] == "status.podIP"
+    assert amf["AMF_N26_PORT"]["value"] == "2123"
+    host, port = amf["AMF_N26_MME_ADDR"]["value"].split(":")
+    assert (resolves[host], port) == (address["mme"], "2124"), (host, port)
+    # The names give the pods' own addresses, which N26 messages come from.
+    for service in ("amf", "mme"):
+        assert services[service]["spec"]["clusterIP"] == "None", service
 else:
-    assert "n26" not in mme and "amf" not in peers, (mme, peers)
-    # Then no pod of the 5GS is restarted for one of the EPC.
-    assert started["amf"][2] == {}, started["amf"][2]
+    assert "n26" not in mme, mme
+# No pod of one system restarts for a new address of the other's.
+assert "amf" not in peers, peers
+probe = pod_spec(deployments["amf"])["containers"][0]["livenessProbe"]
+assert "epc-peers-check" not in str(probe), probe
 assert started["sgwc"][0]["SGWC_PGW_S5C"] == address["smf"]

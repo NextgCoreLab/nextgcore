@@ -7,6 +7,7 @@ pub mod header;
 pub mod ie;
 pub mod message;
 pub mod options;
+pub mod peers;
 pub mod recovery;
 pub mod teid_pool;
 pub mod types;
