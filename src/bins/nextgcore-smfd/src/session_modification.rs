@@ -34,6 +34,16 @@ impl DefaultQos {
         }
     }
 
+    /// The Session-AMBR, uplink and downlink.
+    pub(crate) fn ambr_ul_dl(&self) -> (u64, u64) {
+        (self.ambr_ul_bps, self.ambr_dl_bps)
+    }
+
+    /// The 5QI and the ARP priority level of the default flow.
+    pub(crate) fn five_qi_and_arp(&self) -> (u8, u8) {
+        (self.five_qi, self.arp_priority_level)
+    }
+
     /// Whether PCC rule `id` and its QoS decisions were as they are in `now`.
     fn had_rule_as(&self, now: &policy::PccDecisions, id: &str) -> bool {
         let of = |d: &policy::PccDecisions| Some((d.pcc_rules.get(id)?.clone(), qos_of(d, id)));

@@ -1490,7 +1490,12 @@ async fn first_fails(psi: u8, settings: charging::Settings, says: Value) -> (Chf
     second._known.lists(at_the_nrf(&[&first, &second]));
     first.got().answers = vec![(0, says)];
     let net = Net::new(psi, all_traffic()).await;
-    first.until("the Initial", |g| g.taken().count() == 1).await;
+    let has_begun = |chf: &Chf| chf.got().taken().count() > 0;
+    until("the Initial", || has_begun(&first) || has_begun(&second)).await;
+    let of = |chf: &Chf| format!("{:?}", chf.got().operations());
+    let got = (of(&first), of(&second));
+    let want = format!("{:?}", [("create", 201)]);
+    assert_eq!(got, (want, "[]".into()), "the first one opens it, once");
     first.got().answers = failing(503);
     (first, second, net)
 }
