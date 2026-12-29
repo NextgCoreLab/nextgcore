@@ -556,7 +556,7 @@ case_config_checks() {
 
 # --- handovers -------------------------------------------------------------------------------
 ngap() { grep -hE -- "^$1 .* ngap=$2 " "${@:3}"; } # WAY MESSAGE FILE...
-RESTRICTIONS='006e40[0-9a-f]{4}99f907'             # the Mobility Restriction List for 999-70, up to its PLMN
+RESTRICTIONS='002440[0-9a-f]{4}99f907' # the Mobility Restriction List (IE 36) of 999-70, up to its PLMN
 has() { grep -qE -- "$1" && echo yes || echo no; }  # REGEX
 tap_n2() { # SECS: at both gNBs, into tap.txt and tap2.txt
   wire_bg tap.txt gnb-ran tap "$1" 38412 && taps="${wired}" && wire_bg tap2.txt gnb2-ran tap "$1" 38412 \
@@ -715,19 +715,21 @@ case_forbidden_area() {
   local taps
   walk 90 2 85 35 85
   two_areas && start_gnbs 2 && tap_n2 300 && start_ue 1001 "${walk[@]}" || return
-  told() { # MESSAGE TAC: the last list in it
-    ngap in "$1" "${S}/tap.txt" | grep -E "${RESTRICTIONS}" | tail -1 | has "${RESTRICTIONS}[0-9a-f]{0,60}$2"
+  # Area 2 is forbidden, and what is allowed: 1, or 1 and 3. A list of n areas starts with n - 1.
+  local first=0099f90700000000020499f90700000001 second=0099f90700000000020499f90710000001000003
+  told() { # MESSAGE AREAS: the last list in it
+    ngap in "$1" "${S}/tap.txt" | grep -E "${RESTRICTIONS}" | tail -1 | has "${RESTRICTIONS}$2"
   }
   is_told() { [[ "$(told "$@")" == yes ]]; }
   seen="status=$(notify_am_data 1001 "${FORBIDDEN}" "$(service_area ALLOWED_AREAS 000001)")"
-  wait_for 20 is_told initiating/4 000002
-  seen+=" told=$(told initiating/4 000002)"
+  wait_for 20 is_told initiating/4 "${first}"
+  seen+=" told=$(told initiating/4 "${first}")"
   release_ue || { seen+=" and the UE is not idle"; return; }
   ping_dn >"${S}/ping.txt"
-  seen+=" in-setup=$(told initiating/14 000002)"
+  seen+=" in-setup=$(told initiating/14 "${first}")"
   seen+=" status=$(notify_am_data 1001 "$(service_area ALLOWED_AREAS 000001 000003)")"
-  wait_for 20 is_told initiating/4 000003
-  seen+=" told=$(told initiating/4 000003)"
+  wait_for 20 is_told initiating/4 "${second}"
+  seen+=" told=$(told initiating/4 "${second}")"
   await 120 gnb ho-forbidden '[0-9]+' 48
   sleep 5
   seen+=" forbidden=$(count gnb ho-forbidden '[0-9]+' 48) required=$(count gnb ho-required)"

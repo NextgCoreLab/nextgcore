@@ -145,9 +145,14 @@ class Cluster(dict):
         self.packet(f'{way} 10.0.0.1:38412 10.0.0.2:38412 dscp=0 ngap={message} hex=00{octets}', file)
 
     def restrictions(self):
-        """The octets of the Mobility Restriction List, with its tracking areas."""
-        areas = ''.join(f'0000{t}' for t in self.get('forbidden', []) + self.get('service-area', []))
-        return f'006e400e4099f907{areas}'
+        """The octets of the Mobility Restriction List, as the codec writes them."""
+        forbidden, area = self.get('forbidden', []), self.get('service-area', [])
+        octets = '99f907'
+        if forbidden:
+            octets += '0099f9070000' + '0000' + '0000'.join(t[-2:] for t in forbidden)
+        if area:
+            octets += f'0499f907{len(area) - 1}0' + '0000' + '0000'.join(t[-2:] for t in area)
+        return f'002440{len(octets) // 2 + 1:02x}{bool(forbidden) * 16 + bool(area) * 8:02x}{octets}'
 
     def crosses(self, there):
         ue = self['ue']
