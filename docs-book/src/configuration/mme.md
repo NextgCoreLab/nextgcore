@@ -78,8 +78,8 @@ From the clap `Args` struct in `src/bins/nextgcore-mmed/src/main.rs`:
 |---|---|---|---|
 | `-c, --config` | path | `/etc/nextgcore/mme.yaml` | Configuration file path. |
 | `-l, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
-| `--no-color` | flag | off | Accepted, without effect. `RUST_LOG_STYLE=never` turns the colours off. |
-| `-d, --daemon` | flag | off | Accepted, without effect: the daemon stays in the foreground. |
+| `--no-color` | flag | off | Disable color output, also when `RUST_LOG_STYLE` asks for it. |
+| `-d, --daemon` | flag | off | Deprecated, no effect: the process stays in the foreground. A warning at the start says so. |
 
 ## Cargo feature: `kernel-sctp`
 

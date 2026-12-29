@@ -63,9 +63,9 @@ From the clap `Args` struct in `src/bins/nextgcore-eesd/src/main.rs`:
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `-c, --config` | path | `/etc/nextgcore/ees.yaml` | Configuration file path. **Accepted but never read** by the daemon. |
-| `-l, --log-file` | path | unset | Log file path. **Parsed but never consumed** — logging goes through `env_logger` regardless. |
+| `-l, --log-file` | path | unset | Deprecated, no effect: the log goes to stderr. A warning at the start says so. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
-| `-m, --no-color` | flag | off | Disable color output. **Parsed but never consumed.** |
+| `-m, --no-color` | flag | off | Disable color output, also when `RUST_LOG_STYLE` asks for it. |
 | `--sbi-addr` | string | `ees.sbi.server[0].address`, else `127.0.0.1` (#1308) | SBI server bind address; beats the YAML (#1312). |
 | `--sbi-advertise` | string | unset | The advertised SBI host (#1312); then `NEXTGCORE_SBI_ADVERTISE`, then `ees.sbi.server[0].advertise`, then the bind address when it is not a wildcard. |
 | `--sbi-port` | u16 | `7814` | SBI server port (docker deployments pass `7777`). |

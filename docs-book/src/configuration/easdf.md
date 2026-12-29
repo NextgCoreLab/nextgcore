@@ -125,7 +125,7 @@ pattern the create or update is answered `400 OPTIONAL_IE_INCORRECT`.
 
 ## Command-line flags
 
-`-c/--config` (default `/etc/nextgcore/easdf.yaml`), `-e/--log-level`, `-l/--log-file`,
+`-c/--config` (default `/etc/nextgcore/easdf.yaml`), `-e/--log-level`, `-l/--log-file` (deprecated, no effect),
 `-m/--no-color`, `--sbi-addr`, `--sbi-port`, `--tls`/`--tls-cert`/`--tls-key`, `--nrf-uri`,
 `--nf-instance-id`, `--enabled`, `--max-dns-contexts` (default 4096, and also the ceiling on stored
 baseline patterns), and — with `dns-udp` — `--dns-udp-addr` and `--dns-udp-port`.

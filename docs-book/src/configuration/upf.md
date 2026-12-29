@@ -26,7 +26,7 @@ Defaults below are the real clap `default_value`s from the source.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `-c, --config` | string | `/etc/nextgcore/upf.yaml` | Configuration file path. For what is read from it, see the note above. |
-| `-l, --log-file` | string | *(none)* | Accepted, without effect: logs go to stderr. |
+| `-l, --log-file` | string | *(none)* | Deprecated, no effect: the log goes to stderr. A warning at the start says so. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
 | `-m, --no-color` | bool | `false` | Disable colored log output. |
 | `-k, --kill` | bool | `false` | Not supported: logs an error and exits non-zero without signalling anything; stop the NF through its supervisor. |

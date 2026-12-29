@@ -41,9 +41,9 @@ From the clap `Args` struct in `src/bins/nextgcore-pind/src/main.rs`:
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `-c, --config` | path | `/etc/nextgcore/pin.yaml` | Configuration file path. |
-| `-l, --log-file` | path | unset | Declared but not applied — the field is never read after parsing; logging goes to env_logger's default output. |
+| `-l, --log-file` | path | unset | Deprecated, no effect: the log goes to stderr. A warning at the start says so. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
-| `-m, --no-color` | flag | off | Declared but not applied — the field is never read after parsing. |
+| `-m, --no-color` | flag | off | Disable color output, also when `RUST_LOG_STYLE` asks for it. |
 | `--sbi-addr` | string | `pin.sbi.server[0].address`, else `127.0.0.1` (loopback, #1308) | Server bind address (docker passes `172.23.0.35`). |
 | `--sbi-port` | u16 | `pin.sbi.server[0].port`, else `7815` | Server port. The docker deployment also uses `7815` (not `7777` like most NFs). |
 | `--tls` | flag | off | Enable TLS on the server. |

@@ -40,7 +40,7 @@ logger:
   level: info
 ```
 
-Every NF picks its level the same way (#691): `RUST_LOG`, when set and not blank, is the filter; otherwise `--log-level` when given, else the config file's `logger.level`, else `info` (`nextgcore_core::log::nf_log_level`). An unknown value means `info`; the C configs' `fatal` and `none` mean `error` and `off`. The log goes to stderr; there is no log file, also not with `--log-file`, which most NFs accept.
+Every NF picks its level the same way (#691): `RUST_LOG`, when set and not blank, is the filter; otherwise `--log-level` when given, else the config file's `logger.level`, else `info` (`nextgcore_core::log::nf_log_level`). An unknown value means `info`; the C configs' `fatal` and `none` mean `error` and `off`. The log goes to stderr; there is no log file. `--log-file`, which most NFs accept, and `--daemon` of amfd, mmed and sgwcd are deprecated: they have no effect, and a warning at the start says so. `--no-color` turns the colours off in every NF that has the flag, also when `RUST_LOG_STYLE` asks for them.
 
 ### `global`
 

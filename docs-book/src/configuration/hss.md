@@ -28,7 +28,7 @@ hss:
 | `hss.diameter.identity` | string | `hss.epc.mnc001.mcc001.3gppnetwork.org` | Origin-Host. |
 | `hss.diameter.realm` | string | `epc.mnc001.mcc001.3gppnetwork.org` | Origin-Realm (TS 23.003 §19.2 format). |
 | `hss.diameter.addr` / `.port` | string / u16 | `127.0.0.1` (loopback, #1308) / `3868` | S6a listen address and port. |
-| `hss.diameter.port_tls`, `.no_fwd` | u16, bool | none | Accepted, without effect. |
+| `hss.diameter.port_tls`, `.no_fwd` | u16, bool | none | Deprecated, no effect: there is no TLS listener, and the HSS never forwards a request. A warning at the start says so, for `SecPort` of the freeDiameter file too. |
 | `hss.diameter.timer_tc` | i32 (s) | `1` (applied as `.max(1)`) | Tc timer (RFC 6733 §12). |
 | `hss.diameter.connections[]` | list | empty | Peers: `identity`, `addr`, `port`, `timer_tc`. Accepted, without effect, as a `ConnectPeer` of the freeDiameter file: the HSS waits for the MMEs and opens no connection of its own. |
 | `hss.sbi.client.nrf[0].uri` | URI | none | The NRF of a 5GC with the same subscribers, `http://` or `https://`. Without it the HSS uses no SBI. `HSS_NRF_URI` overrides it. A URI that cannot be read stops startup. |
@@ -41,7 +41,7 @@ The `--diameter-id`/`--diameter-realm`/`--diameter-addr`/`--diameter-port` flags
 
 - **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
 - **Limits.** The number of identities is `--max-ue` (default `1024`), not a key of the file.
-- **`--diameter-config`.** Never read. The freeDiameter file is the one that `hss.freeDiameter` names.
+- **`--diameter-config`.** No effect. The freeDiameter file is the one that `hss.freeDiameter` names.
 - **Metrics.** The HSS has no metrics listener.
 
 A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
@@ -53,18 +53,18 @@ From the clap `Args` struct in `src/bins/nextgcore-hssd/src/main.rs`:
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `-c, --config` | string | `/etc/nextgcore/hss.yaml` | Configuration file path. Unreadable or invalid YAML stops startup. |
-| `-l, --log-file` | string | unset | **Accepted but unused** — `init_logging()` never opens it; logging always goes to stderr. |
+| `-l, --log-file` | string | unset | Deprecated, no effect: the log goes to stderr. A warning at the start says so. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
 | `-m, --no-color` | flag | off | Disable color output. |
 | `-k, --kill` | flag | off | Not supported: logs an error and exits non-zero without signalling anything; stop the NF through its supervisor. |
-| `--diameter-config` | string | `/etc/nextgcore/freeDiameter/hss.conf` | Accepted but **never read**. The freeDiameter file that is read is the one that `hss.freeDiameter` names. |
+| `--diameter-config` | string | unset | Deprecated, no effect: name the file with `hss.freeDiameter`. A warning at the start says so. |
 | `--diameter-id` | string | YAML, then the freeDiameter file, then `hss.epc.mnc001.mcc001.3gppnetwork.org` | Origin-Host override. |
 | `--diameter-realm` | string | YAML, then the freeDiameter file, then `epc.mnc001.mcc001.3gppnetwork.org` | Origin-Realm override. |
 | `--diameter-addr` | string | YAML, then the freeDiameter file, then `127.0.0.1` (loopback, #1308) | S6a listen address override. A value that is not an IP address fails startup. |
 | `--diameter-port` | u16 | YAML, then the freeDiameter file, then `3868` | S6a listen port override. |
 | `--max-ue` | usize | `1024` | The only fully wired tuning flag: sizes the identity pools as `max_impi = max_ue`, `max_impu = max_ue * 4` (ratio hard-coded in `main.rs`). |
 | `--db-uri` | string | unset | Subscriber-store MongoDB URI; wins over the YAML `db_uri`. One of the two is required. |
-| `--db-name` | string | `nextgcore` | Parsed but not passed anywhere; the database comes from the URI. |
+| `--db-name` | string | unset | Deprecated, no effect: the database is the one that the URI names. A warning at the start says so. |
 
 ## The UDM of a 5GC
 
