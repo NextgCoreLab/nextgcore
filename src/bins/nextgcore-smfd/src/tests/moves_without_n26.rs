@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const NOT_FOUND: u8 = 64;
+const NOT_SUPPORTED: u8 = 68;
 
 /// The SUPI of the UE `ue` of [`Sgw::create`], whose two digits are swapped in the IMSI IE.
 pub(super) fn supi(ue: u8) -> String {
@@ -232,8 +233,8 @@ async fn a_session_goes_to_eps_with_its_address_3707() {
 }
 
 /// A session that is not the UE's, or cannot be a PDN connection: refused before anything happens
-/// to it. The cause is "Context Not Found" when there is none, and for the types that cannot go: the
-/// UE is to ask for a new connection.
+/// to it. The cause is "Context Not Found" when there is none, and when the UE is to ask for a new
+/// connection instead; it is "Service not supported" when it would not get that one either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_cannot_go_stays_as_it_is_3707() {
     rig!(upf, sgw, amf);
@@ -305,15 +306,32 @@ async fn a_session_that_cannot_go_stays_as_it_is_3707() {
             Box::new(|_, b| b.release_command = Some(vec![1])),
         ),
         ("in EPS", NOT_FOUND, Box::new(|s, _| s.moved_to_eps = true)),
-        ("SSC mode 2", 89, Box::new(|_, b| b.ssc_mode = 2)),
-        ("SSC mode 3", 89, Box::new(|_, b| b.ssc_mode = 3)),
+        ("SSC mode 2", NOT_FOUND, Box::new(|_, b| b.ssc_mode = 2)),
+        ("SSC mode 3", NOT_FOUND, Box::new(|_, b| b.ssc_mode = 3)),
         (
             "integrity",
-            89,
+            NOT_SUPPORTED,
             Box::new(move |_, b| b.up_security = Enforcement::new(integrity, None).ok()),
         ),
-        ("a GBR default flow", 89, Box::new(|_, b| b.five_qi = 1)),
-        ("a 5QI without a QCI", 89, Box::new(|_, b| b.five_qi = 200)),
+        (
+            "integrity, and no other reason counts",
+            NOT_SUPPORTED,
+            Box::new(move |s, b| {
+                s.session_type = context::PduSessionType::Ipv6;
+                b.ssc_mode = 2;
+                b.up_security = Enforcement::new(integrity, None).ok();
+            }),
+        ),
+        (
+            "a GBR default flow",
+            NOT_FOUND,
+            Box::new(|_, b| b.five_qi = 1),
+        ),
+        (
+            "a 5QI without a QCI",
+            NOT_FOUND,
+            Box::new(|_, b| b.five_qi = 200),
+        ),
         (
             "IPv6",
             NOT_FOUND,
@@ -791,6 +809,71 @@ async fn a_session_that_the_ue_replaces_in_eps_ends_3818() {
     amf.stop().await.ok();
     peers.stop().await.ok();
     chf.stop().await;
+}
+
+/// The same for an IPv4 session whose address does not go with it, or whose default QoS flow cannot
+/// be an EPS bearer. One that needs integrity protection is not replaced: the UE is told to stop
+/// asking, and a connection that it has all the same does not end the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ipv4_session_that_cannot_go_is_replaced_as_well_3818() {
+    rig!(upf, sgw, unused);
+    unused.server.stop().await.ok();
+    eps_iwk::set_for_test(false);
+    let (amf, port, posts) = amf_that_answers((200, "N1_MSG_NOT_TRANSFERRED")).await;
+    let integrity = UpSecurity {
+        up_integr: Protection::Required,
+        up_confid: Protection::Preferred,
+    };
+    type Change = Box<dyn Fn(&mut context::PolicyBinding)>;
+    let cases: Vec<(&str, u8, Change)> = vec![
+        ("SSC mode 2", NOT_FOUND, Box::new(|b| b.ssc_mode = 2)),
+        ("SSC mode 3", NOT_FOUND, Box::new(|b| b.ssc_mode = 3)),
+        ("a GBR 5QI", NOT_FOUND, Box::new(|b| b.five_qi = 1)),
+        ("no QCI", NOT_FOUND, Box::new(|b| b.five_qi = 200)),
+        (
+            "integrity",
+            NOT_SUPPORTED,
+            Box::new(move |b| b.up_security = Enforcement::new(integrity, None).ok()),
+        ),
+    ];
+    for (ue, (what, want, alter)) in [0x10, 0x20, 0x30, 0x40, 0x50].into_iter().zip(cases) {
+        let supi = supi(ue);
+        let (reference, _) = establish(&supi, IPV4, port).await;
+        update_binding(&reference, |b| alter(b));
+        let before = state(&reference);
+        posts.lock().unwrap().clear();
+        let user = (0x600, HERE);
+
+        sgw.handover.set((true, false));
+        let answer = sgw.create(ue, IPV4, false, user, &pco(5)).await;
+        assert_eq!(cause(&answer), want, "{what}");
+        ends_settled().await;
+        assert_eq!(state(&reference), before, "{what}");
+
+        sgw.handover.set((false, false));
+        let answer = sgw.create(ue, IPV4, false, user, &pco(5)).await;
+        assert_eq!(cause(&answer), 16, "{what}");
+        if want == NOT_FOUND {
+            until(what, || contexts_of(&supi).is_empty()).await;
+            ends_settled().await;
+            let told = sent(&posts, "/status");
+            assert_eq!(told.len(), 1, "{what}");
+            assert_eq!(told[0]["statusInfo"]["resourceStatus"], "RELEASED");
+        } else {
+            ends_settled().await;
+            assert_eq!(state(&reference), before, "{what}");
+            assert!(posts.lock().unwrap().is_empty(), "{what}");
+        }
+        // The new connection is one of its own.
+        let teid = teid_of(&answer);
+        assert_eq!(sgw.asked_to_modify(teid, (0x601, HERE)).await, 16);
+        let last = upf.modification_bodies().pop().unwrap();
+        assert!(goes_to(&last, 0x601, HERE), "{what}");
+        assert_eq!(sgw.asked_to_delete(teid).await, 16, "{what}");
+        ends_settled().await;
+    }
+    assert_eq!(in_use().0, 1, "only the session that was not replaced");
+    amf.stop().await.ok();
 }
 
 /// A session goes on in 5GS beside a new connection to the same DNN when the UE has not asked to

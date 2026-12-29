@@ -7,9 +7,10 @@
 //! has the indication too, once the UE has its bearer. Only then does 5GS lose the session (step
 //! 14). A UE that does not get that far still has its session there.
 //!
-//! A session goes with all its addresses (#3818). When the connection cannot have them, the UE is told
-//! that there is no such session, so that it asks for a new connection, and the session in 5GS ends
-//! when it has that one ([`end_replaced`]).
+//! A session goes with all its addresses, and some cannot go (#3818, [`may_leave`],
+//! [`pdn_type::of_session`]). Their UE is told that there is none, so that it asks for a new
+//! connection, and the session in 5GS ends when it has that one ([`end_replaced`]). Where a new
+//! connection would be refused too, the UE is told to stop asking.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -96,9 +97,10 @@ impl Takeover {
     }
 }
 
-/// Why a session is not given to the SGW. With [`Gtp2Cause::ContextNotFound`] the UE gets the ESM
-/// cause #54 and asks for a new connection (TS 24.301 §6.5.1.4.3); with another one it may ask for
-/// the handover again.
+/// Why a session is not given to the SGW. What the UE does with it (TS 29.274 Table C.1, TS 24.301
+/// §6.5.1.4.3): with [`Gtp2Cause::ContextNotFound`] it gets the ESM cause #54 and asks for a new
+/// connection; with [`Gtp2Cause::ServiceNotSupported`] it gets #32 and does not ask for the APN for
+/// some time; with another one it may ask for the handover again.
 pub(crate) type Refusal = (Gtp2Cause, &'static str);
 
 const NOT_FOUND: Refusal = (
@@ -116,7 +118,7 @@ pub(crate) struct Offer {
 }
 
 /// The PDU session that `req` of the SGW at `sgw` asks for. Changes nothing, but for the note that
-/// a session cannot go because of its addresses.
+/// a session cannot go and is to be replaced.
 pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result<Offer, Refusal> {
     // Without it, the IMSI is only what the UE has said.
     if req.unauthenticated {
@@ -130,19 +132,18 @@ pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result
         .and_then(|psi| find(&format!("imsi-{imsi}"), psi))
         .filter(|(_, b, _)| crate::event_exposure::same_dnn(&b.dnn, apn))
         .ok_or(NOT_FOUND)?;
-    let cause = match pdn_type::of_session(&sess, req, binding.either_ip_allowed) {
-        Ok(cause) => cause,
-        Err(cause) => {
-            if cause == Gtp2Cause::ContextNotFound {
-                let ctx = smf_self();
-                if let Ok(ctx) = ctx.read() {
-                    ctx.sess_modify(sess.id, |s| s.takeover = Takeover::Refused);
-                };
+    let may_go = may_leave(&binding).and_then(|qci| {
+        let cause = pdn_type::of_session(&sess, req, binding.either_ip_allowed)
+            .map_err(|cause| (cause, "the connection cannot have the session's addresses"))?;
+        Ok((qci, cause))
+    });
+    let (qci, cause) = may_go.inspect_err(|(cause, _)| {
+        if *cause == Gtp2Cause::ContextNotFound {
+            if let Ok(ctx) = smf_self().read() {
+                ctx.sess_modify(sess.id, |s| s.takeover = Takeover::Refused);
             }
-            return Err((cause, "the connection cannot have the session's addresses"));
         }
-    };
-    let qci = may_leave(&binding)?;
+    })?;
     if crate::secondary_auth::refuses_pdn_connection(&imsi, apn).await {
         let why = "the APN needs a secondary authentication, which EPS does not have";
         return Err((Gtp2Cause::UserAuthenticationFailed, why));
@@ -227,19 +228,22 @@ fn find(supi: &str, psi: u8) -> Option<(SmfSess, PolicyBinding, (u32, [u8; 4]))>
         .then_some((sess, binding, uplink))
 }
 
-/// The QCI of the default bearer, if the session can be a PDN connection (TS 23.501 §5.17.2).
+/// The QCI of the default bearer, if the session can be a PDN connection (TS 23.501 §5.17.2). With
+/// "Context Not Found" the UE can have a new one instead.
 fn may_leave(binding: &PolicyBinding) -> Result<u8, Refusal> {
-    let denied = |why| Err((Gtp2Cause::ServiceDenied, why));
+    // First: a new connection would be without the protection as well (TS 23.501 §5.10.3).
+    if up_security::integrity_required(binding.up_security) {
+        let why = "its user plane needs integrity protection";
+        return Err((Gtp2Cause::ServiceNotSupported, why));
+    }
+    let replace = |why| Err((Gtp2Cause::ContextNotFound, why));
     // TS 23.502 §4.11.2.1: the address is kept with SSC mode 1.
     if binding.ssc_mode != 1 {
-        return denied("the PDU session has not SSC mode 1");
-    }
-    if up_security::integrity_required(binding.up_security) {
-        return denied("its user plane needs integrity protection");
+        return replace("it has not SSC mode 1");
     }
     (binding.unless_gbr_default_flow(Some(5)))
         .and_then(|_| gsm_build::qci_for_5qi(binding.five_qi))
-        .map_or_else(|| denied("its default QoS flow has no EPS bearer"), Ok)
+        .map_or_else(|| replace("its default QoS flow has no EPS bearer"), Ok)
 }
 
 impl Offer {
@@ -374,9 +378,11 @@ pub(crate) async fn switch(
     let was_active = crate::up_connection_active(reference);
     let (teid, address) = (user.0, user.1.octets());
     let seid = sess.smf_n4_seid;
+    let before = unknown_downlink::begin(reference);
     let moved = crate::pfcp_session_modify(seid, upf_seid, teid, address, was_active, None).await;
     if let Err(e) = moved {
         log::error!("ref={reference}: the UPF did not take the downlink to the SGW ({e})");
+        unknown_downlink::failed(reference, &e, before);
         modify(&mut |s| {
             if matches!(s.takeover, Takeover::Switching) {
                 s.takeover = Takeover::Prepared(prepared.clone());
