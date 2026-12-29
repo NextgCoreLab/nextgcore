@@ -33,57 +33,30 @@
 # Everything goes through kubectl inside the namespace: no port-forward, nothing published.
 # Captures under $OUT/scenario/.
 set -uo pipefail
-: "${NAMESPACE:?}" "${OUT:?}"
-CASE="${VERIFY_CASE:-all}"
 CASES="allowed nssf session refused reach transfer moved emergency"
-K=(kubectl -n "${NAMESPACE}")
-S="${OUT}/scenario"
-POLL="${VERIFY_POLL:-3}"
-say() { printf '[scenario] %s\n' "$*"; }
-die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
-[[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
-mkdir -p "${S}" || die "cannot write ${S}"
+# shellcheck source=../../lib/verify.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../lib/verify.sh"
 
-wait_for() { # SECS CMD...: until CMD succeeds
-  local end=$(($(date +%s) + $1)); shift
-  until "$@"; do
-    (($(date +%s) < end)) || return 1
-    sleep "${POLL}"
-  done
-}
-amf_log() { "${K[@]}" logs deploy/amf -c amf 2>/dev/null; }
-logged() { amf_log | grep -qE -- "$1"; }
+amf_log() { log_of amf; }
+logged() { in_log amf "$1"; }
 selections() { # the slice selections the NSSF answered with 200, or `none`
   "${K[@]}" exec deploy/amf -c amf -- curl -sf --max-time 5 http://nssf:9090/metrics 2>/dev/null \
     | awk '$1 == "nssf_selections_total{result=\"success\"}" {v = $2} END {print (v == "" ? "none" : v)}'
 }
 as_other_amf() { # OPERATION BODY: the answer to another AMF that asks for the first UE
-  "${K[@]}" exec deploy/amf -c amf -- curl -s --http2-prior-knowledge --max-time 10 \
-    -H 'Content-Type: application/json' --data "$2" \
-    "http://127.0.0.1:7777/namf-comm/v1/ue-contexts/imsi-999700000000001/$1" 2>/dev/null
+  sbi 10 amf "namf-comm/v1/ue-contexts/imsi-${FIRST_UE}/$1" --data "$2"
 }
 transfer() { as_other_amf transfer '{"reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS"}'; }
-patch_file() { # CONFIGMAP KEY FILE
-  "${K[@]}" patch configmap "$1" --type merge \
-    -p "$(python3 -c 'import json, sys; print(json.dumps({"data": {sys.argv[1]: open(sys.argv[2]).read()}}))' "$2" "$3")" >/dev/null
-}
-roll_amf() {
-  "${K[@]}" rollout restart deployment/amf >/dev/null && "${K[@]}" rollout status deployment/amf --timeout=300s >/dev/null
-}
 
 # --- set-up ----------------------------------------------------------------------------------
-"${K[@]}" get configmap nextgcore-configs -o jsonpath='{.data.amf\.yaml}' >"${S}/amf.yaml" \
+config nextgcore-configs amf.yaml >"${S}/amf.yaml" \
   && [[ "$(grep -cE '^ *- sst: 1$' "${S}/amf.yaml")" == 1 ]] || die "amf.yaml has not the one slice SST 1"
-restore() { patch_file nextgcore-configs amf.yaml "${S}/amf.yaml" && roll_amf; }
+restore() { patch_file nextgcore-configs amf.yaml "${S}/amf.yaml" && roll amf; }
 awk '{print} /^ *- sst: 1$/ {i = $0; sub(/-.*/, "", i); print i "- sst: 2"; print i "  sd: 10"}' \
   "${S}/amf.yaml" >"${S}/amf-two-slices.yaml"
 
 # The first UE's configuration, with its own SUPI, slices and sessions.
-"${K[@]}" get configmap nextgsim-configs -o jsonpath='{.data.ue\.yaml}' >"${S}/ue.yaml" || die "no ue.yaml"
-{
-  awk '/^[^ #]/ {drop = ($0 ~ /^(sessions|configured_nssai):/)} !drop' "${S}/ue.yaml" \
-    | sed 's/999700000000001/999700000000003/'
-  cat <<'YAML'
+ue_file 999700000000003 >"${S}/ue-slice.yaml" <<'YAML' || die "the configuration of ue-slice"
 sessions:
   - {type: Ipv4, s_nssai: {sst: 2, sd: [0, 0, 10]}, apn: "internet", is_emergency: false}
   - {type: Ipv4, s_nssai: {sst: 3, sd: null}, apn: "internet", is_emergency: false}
@@ -93,33 +66,22 @@ configured_nssai:
     - {sst: 3, sd: null}
     - {sst: 9, sd: null}
 YAML
-} >"${S}/ue-slice.yaml"
-grep -q 999700000000003 "${S}/ue-slice.yaml" || die "ue.yaml has not the SUPI 999700000000001"
 
-MONGO_POD="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
-# shellcheck disable=SC2016  # `$set` is mongosh's operator, not a shell expansion
-"${K[@]}" exec "${MONGO_POD:-none}" -- mongosh --quiet nextgcore --eval '
-  const s = db.subscribers.findOne({imsi: "999700000000001"}, {_id: 0});
+subscriber 999700000000003 821000000003 '
   const one = s.slice[0];
-  s.imsi = "999700000000003"; s.msisdn = ["821000000003"];
   s.slice = [
     {...one, sst: 1, default_indicator: true},
     {...one, sst: 2, sd: "00000A", default_indicator: false},
     {...one, sst: 3, default_indicator: false},
-  ];
-  db.subscribers.updateOne({imsi: s.imsi}, {$set: s}, {upsert: true});
-  print("seeded " + s.slice.length + " slices");' >"${S}/seed.txt" 2>&1
-grep -q '^seeded 3 slices' "${S}/seed.txt" || die "the subscriber of ue-slice: $(tail -1 "${S}/seed.txt")"
+  ];' || die "the subscriber of ue-slice"
 
 trap 'restore || say "the AMF has not its configuration back"' EXIT
-patch_file nextgcore-configs amf.yaml "${S}/amf-two-slices.yaml" && roll_amf || die "the AMF did not start with two slices"
+patch_file nextgcore-configs amf.yaml "${S}/amf-two-slices.yaml" && roll amf || die "the AMF did not start with two slices"
 # The restart ended the first UE's registration; it registers again on its own or is started again.
-"${K[@]}" rollout restart deployment/ue >/dev/null && "${K[@]}" rollout status deployment/ue --timeout=300s >/dev/null \
-  || die "the first UE did not start"
+roll ue || die "the first UE did not start"
 wait_for 180 logged 'Allowed NSSAI \[1\]' || say "the first UE has not registered on SST 1"
 before="$(selections)"
-patch_file verify-amf-ue ue.yaml "${S}/ue-slice.yaml" && "${K[@]}" scale deployment/ue-slice --replicas=1 >/dev/null \
-  && "${K[@]}" rollout status deployment/ue-slice --timeout=300s >/dev/null || die "ue-slice did not start"
+patch_file verify-amf-ue ue.yaml "${S}/ue-slice.yaml" && scale ue-slice 1 || die "ue-slice did not start"
 wait_for 180 logged 'its S-NSSAI is not in the Allowed NSSAI'
 wait_for 60 logged 'CreateSMContext for .* on S-NSSAI 2/00000a'
 amf_log >"${S}/amf.log"
@@ -146,10 +108,10 @@ case_nssf() {
 sessions() { # the slices the AMF asked an SMF for, for ue-slice
   sed -nE "s/.*UE ${ue}: CreateSMContext for .* on S-NSSAI ([^,]*), off .*/\1/p" "${S}/amf.log" | sort -u | xargs
 }
-has_address() { address="$("${K[@]}" exec deploy/ue-slice -c ue -- ip -4 -o addr show uesimtun0 2>/dev/null | awk '{print $4}')"; [[ -n "${address}" ]]; }
 case_session() {
   local address
-  wait_for 120 has_address
+  wait_for 120 has_address ue-slice
+  address="$(address ue-slice)"
   seen="slices=$(sessions) address=${address:-none}"
   [[ "${seen}" == "slices=2/00000a address="[0-9]* ]]
 }
@@ -160,29 +122,20 @@ case_refused() {
   ((back >= 1)) && [[ " $(sessions) " != *" 3 "* ]]
 }
 
-about_first_ue() { # PATH BODY: the answer of the AMF; an idle UE is paged for it
-  "${K[@]}" exec deploy/amf -c amf -- curl -s --http2-prior-knowledge --max-time 40 \
-    -H 'Content-Type: application/json' --data "$2" "http://127.0.0.1:7777/$1" 2>/dev/null
-}
-location() { about_first_ue namf-loc/v1/imsi-999700000000001/provide-loc-info "$1" | tee "${S}/location.json"; }
+about_first_ue() { sbi 40 amf "$1" --data "$2"; } # PATH BODY: the answer of the AMF; an idle UE is paged for it
+location() { about_first_ue "namf-loc/v1/imsi-${FIRST_UE}/provide-loc-info" "$1" | tee "${S}/location.json"; }
 is_idle() { local last; last="$(location '{}')"; [[ "${last}" == *currentLoc* && "${last}" != *ratType* ]]; }
 release_first_ue() { # at the gNB: its context is the one that is not ue-slice's
   local id
-  gnb_cli() { "${K[@]}" exec deploy/gnb -c gnb -- /tmp/nr-cli "$@" 2>&1; }
-  # shellcheck disable=SC2016  # expanded in the pod
-  "${K[@]}" exec deploy/ue -c ue -- sh -c 'cat "$(command -v nr-cli)"' 2>/dev/null \
-    | "${K[@]}" exec -i deploy/gnb -c gnb -- sh -c 'cat >/tmp/nr-cli && chmod +x /tmp/nr-cli' || return 1
-  node="$(gnb_cli --dump | head -1 | tr -d '\r')"
-  gnb_cli "${node:-none}" --exec ue-list >"${S}/ue-list.txt"
-  id="$(awk -v other="${ue}" '$1 == "-" {sub(/^ *- */, "")} $1 == "ue_id:" {id = $2} $1 == "amf_ngap_id:" && $2 != other {print id}' "${S}/ue-list.txt")"
+  id="$(gnb_ues gnb | awk -v other="${ue}" '$2 != other {print $1}')"
   [[ "${id}" =~ ^[0-9]+$ ]] || return 1
-  gnb_cli "${node}" --exec "ue-release ${id}" >"${S}/ue-release.txt"
+  gnb_cli gnb "ue-release ${id}" >"${S}/ue-release.txt"
   wait_for 30 is_idle
 }
 case_reach() {
-  local node answer
+  local answer
   release_first_ue || { seen="the first UE is not idle"; return 1; }
-  answer="$(about_first_ue namf-mt/v1/ue-contexts/imsi-999700000000001/ue-reachind '{"reachability": "REACHABLE"}' | tee "${S}/reachind.json")"
+  answer="$(about_first_ue "namf-mt/v1/ue-contexts/imsi-${FIRST_UE}/ue-reachind" '{"reachability": "REACHABLE"}' | tee "${S}/reachind.json")"
   seen="reachability=$(sed -nE 's/.*"(reachability|cause)": *"([A-Z_]+)".*/\2/p' <<<"${answer}")"
   release_first_ue || { seen+=", and then the first UE is not idle"; return 1; }
   answer="$(location '{"reqCurrentLoc": true}')"
@@ -218,41 +171,30 @@ case_moved() {
   [[ -n "${psi}" && "${early}" == False && "${late}" == True && "${released}" == yes ]] && [[ "$(transfer)" == *CONTEXT_NOT_FOUND* ]]
 }
 case_emergency() {
-  local address="" node id="" line='EMERGENCY registration from UE ([0-9]+) continuing UNAUTHENTICATED'
+  local address id="" line='EMERGENCY registration from UE ([0-9]+) continuing UNAUTHENTICATED'
   # Its one session is an emergency session, which names no slice and no DNN.
   awk '/^[^ #]/ {drop = /^sessions:/} !drop; END {print "sessions:\n  - {type: Ipv4, s_nssai: null, apn: null, is_emergency: true}"}' \
     "${S}/ue-slice.yaml" >"${S}/ue-emergency.yaml"
-  patch_file verify-amf-ue ue.yaml "${S}/ue-emergency.yaml" && "${K[@]}" rollout restart deployment/ue-slice >/dev/null \
-    && "${K[@]}" rollout status deployment/ue-slice --timeout=300s >/dev/null || { seen="ue-slice did not start again"; return 1; }
-  wait_for 120 has_address
-  node="$("${K[@]}" exec deploy/ue-slice -c ue -- nr-cli --dump 2>/dev/null | head -1 | tr -d '\r')"
-  ue_cli() { "${K[@]}" exec deploy/ue-slice -c ue -- nr-cli "${node:-none}" --exec "$1" 2>&1; }
-  no_address() { ! has_address; }
-  ue_cli 'deregister remove-sim' >"${S}/remove-sim.txt"
-  wait_for 60 no_address || { seen="the session outlived the USIM: ${address}"; return 1; }
-  called() { ue_cli emergency-register | tee "${S}/emergency-register.txt" | grep -q 'Initiating emergency registration'; }
+  patch_file verify-amf-ue ue.yaml "${S}/ue-emergency.yaml" && roll ue-slice \
+    || { seen="ue-slice did not start again"; return 1; }
+  wait_for 120 has_address ue-slice
+  ue_cli ue-slice 'deregister remove-sim' >"${S}/remove-sim.txt"
+  wait_for 60 no_address ue-slice || { seen="the session outlived the USIM: $(address ue-slice)"; return 1; }
+  called() { ue_cli ue-slice emergency-register | tee "${S}/emergency-register.txt" | grep -q 'Initiating emergency registration'; }
   wait_for 60 called
   unauthenticated() { [[ "$(amf_log | grep -E "${line}" | tail -1)" =~ ${line} ]] && id="${BASH_REMATCH[1]}"; }
   wait_for 60 unauthenticated
   created() { logged "UE ${id:-none}: CreateSMContext for PDU session establishment"; }
-  wait_for 60 created && wait_for 60 has_address
+  wait_for 60 created && wait_for 60 has_address ue-slice
+  address="$(address ue-slice)"
   seen="registered by PEI: ${id:+yes} session at the SMF: $(created && echo yes || echo no) address=${address:-none}"
   [[ "${seen}" == "registered by PEI: yes session at the SMF: yes address="[0-9]* ]]
 }
 
-: >"${S}/results.txt"
-failed=""
-for c in ${CASES}; do
-  [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
-  seen=""
-  if "case_${c}"; then v=PASS; else v=FAIL failed+=" ${c}"; fi
-  printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
-done
-"${K[@]}" get pods -l 'app.kubernetes.io/name in (amf,nssf,ue-slice)' \
-  -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' >"${S}/restarts.txt"
-restarts="$(tr ' ' '\n' <"${S}/restarts.txt" | sort -u | xargs)"
-[[ "${restarts}" == "amf=0 nssf=0 ue=0" ]] || die "containers restarted, or are not there: ${restarts}"
-[[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
+run_cases
+[[ "$(restarts amf nssf ue-slice | tee "${S}/restarts.txt")" == "amf=0 nssf=0 ue=0" ]] \
+  || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
+[[ -z "${failed}" ]] || verdict
 trap - EXIT
 restore || die "the AMF has not its configuration back"
-say "PASS: $(grep -c . "${S}/results.txt") case(s)"
+verdict

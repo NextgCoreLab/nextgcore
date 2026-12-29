@@ -1,0 +1,311 @@
+openapi: 3.0.3
+info:
+  title: 'PIN server: pinapp'
+  version: 1.0.0
+  description: 'The paths and methods that nextgcore-pind serves (TS 23.542; the API is specific to NextGCore). The data types are not described here.'
+
+servers:
+  - url: '{apiRoot}/pinapp/v1'
+    variables:
+      apiRoot:
+        default: http://localhost:7777
+
+paths:
+  /pins:
+    post:
+      summary: 'Create a PIN'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'List or find PINs'
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pins/{pinId}:
+    get:
+      summary: 'Read a PIN'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify a PIN'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a PIN'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pins/{pinId}/configuration:
+    post:
+      summary: 'Change the roles in a PIN'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pins/{pinId}/service-switch:
+    post:
+      summary: 'Switch a service to another element'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pins/{pinId}/service-continuity:
+    post:
+      summary: 'Keep a service when an element leaves'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pins/{pinId}/elements:
+    post:
+      summary: 'Create an element of a PIN'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'List or find elements of a PIN'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pins/{pinId}/elements/{elementId}:
+    get:
+      summary: 'Read an element of a PIN'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+        - {name: elementId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify an element of a PIN'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+        - {name: elementId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete an element of a PIN'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+        - {name: elementId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pins/{pinId}/elements/{elementId}/heartbeat:
+    put:
+      summary: 'Say that an element is still there'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+        - {name: elementId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pins/{pinId}/elements/{elementId}/availability:
+    put:
+      summary: 'Set the availability of an element'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+        - {name: elementId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pins/{pinId}/elements/{elementId}/services:
+    post:
+      summary: 'Register services of an element'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+        - {name: elementId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pins/{pinId}/elements/{elementId}/services/deregistration:
+    post:
+      summary: 'Deregister services of an element'
+      parameters:
+        - {name: pinId, in: path, required: true, schema: {type: string}}
+        - {name: elementId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /elements/{elementId}/relay:
+    put:
+      summary: 'Set the relay of an element'
+      parameters:
+        - {name: elementId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /service-switch-subscriptions:
+    post:
+      summary: 'Create a subscription'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /service-switch-subscriptions/{subscriptionId}:
+    patch:
+      summary: 'Modify a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /service-continuity-subscriptions:
+    post:
+      summary: 'Create a subscription'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /service-continuity-subscriptions/{subscriptionId}:
+    patch:
+      summary: 'Modify a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /application-servers:
+    post:
+      summary: 'Create an application server'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'List or find application servers'
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /application-servers/{serverId}:
+    get:
+      summary: 'Read an application server'
+      parameters:
+        - {name: serverId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify an application server'
+      parameters:
+        - {name: serverId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete an application server'
+      parameters:
+        - {name: serverId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}

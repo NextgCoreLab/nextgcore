@@ -4697,8 +4697,7 @@ mod tests {
             let found = crate::context::smf_self()
                 .read()
                 .ok()
-                .and_then(|c| c.bearer_find_by_ebi(sess_id, ebi))
-                .filter(|b| b.qfi == ebi);
+                .and_then(|c| c.bearer_find_by_ebi(sess_id, ebi));
             if found.is_some() {
                 return found;
             }

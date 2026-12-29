@@ -3075,20 +3075,23 @@ mod tests {
     /// #2920: a peer that is back is used by the next request.
     #[tokio::test]
     async fn a_peer_that_is_back_is_used_at_once_2920() {
-        let port = crate::test_support::free_port();
-        let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", port).with_pool_size(1));
+        let down = crate::test_support::down_port();
+        let addr = down.addr();
+        let config = SbiClientConfig::new("127.0.0.1", addr.port()).with_pool_size(1);
+        let client = SbiClient::new(config);
         let answer = client.get("/nx-test/v1/x").await;
         assert!(
             matches!(answer, Err(SbiError::ConnectionError(_))),
             "{answer:?}"
         );
-        let server = crate::server::SbiServer::new(crate::server::SbiServerConfig::new(
-            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        ));
+        let server = crate::server::SbiServer::on_listener(
+            crate::server::SbiServerConfig::new(addr),
+            down.listen(),
+        );
         server
             .start(|_req: SbiRequest| async { SbiResponse::with_status(204) })
             .await
-            .expect("the port is free");
+            .expect("the port was held");
         assert_eq!(client.get("/nx-test/v1/x").await.expect("back").status, 204);
         server.stop().await.expect("stop");
     }

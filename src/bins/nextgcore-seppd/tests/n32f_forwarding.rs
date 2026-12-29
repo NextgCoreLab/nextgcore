@@ -10,7 +10,7 @@ use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
 use nextgcore_sbi::server::{send_error, SbiServer, SbiServerConfig};
-use nextgcore_sbi::test_support::{free_port, sbi_server_on_free_port_with};
+use nextgcore_sbi::test_support::{free_port, refused_port, sbi_server_on_free_port_with};
 
 use nextgcore_seppd::context::{sepp_self, N32fSecurityInfo, PlmnId, SecurityCapability};
 use nextgcore_seppd::handshake_sm::HandshakeState;
@@ -219,7 +219,7 @@ async fn an_error_of_the_peer_hop_does_not_name_the_request() {
             node.id
         };
         // Nothing listens there.
-        let node_id = peer_at(&format!("http://127.0.0.1:{}", free_port()));
+        let node_id = peer_at(&format!("http://127.0.0.1:{}", refused_port()));
         let quiet = |text: &str| {
             for part in ["imsi", "00101", "dereg-notify", "t0ken", "supi"] {
                 assert!(!text.contains(part), "{part} in {text}");

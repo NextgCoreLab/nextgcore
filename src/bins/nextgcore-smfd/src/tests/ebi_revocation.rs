@@ -389,26 +389,26 @@ async fn a_bearer_from_eps_loses_its_identity_3807() {
     assert_eq!(resp.status, 201);
     let n2 = test_view::setup_request(&resp.http.parts[0].data);
     let e_rabs: Vec<_> = n2.flows.iter().map(|f| (f.0, f.2)).collect();
-    assert_eq!(e_rabs, [(qfi, Some(5)), (10, Some(10)), (8, Some(8))]);
+    assert_eq!(e_rabs, [(qfi, Some(5)), (10, Some(10)), (63, Some(8))]);
     let allocated = body_of(&resp)["allocatedEbiList"].clone();
     let allocated = allocated.as_array().unwrap().iter();
     let allocated: Vec<_> = allocated.map(|e| e["epsBearerId"].as_u64()).collect();
     assert_eq!(allocated, [Some(5), Some(10), Some(8)]);
-    let taken = [(qfi, false), (10, false), (8, false)];
+    let taken = [(qfi, false), (10, false), (63, false)];
     assert_eq!(acknowledge(&reference, GNB, &taken).await, [5, 10, 8]);
     assert_eq!(ends(&reference, "COMPLETED").await, 200);
     let bodies = net.upf.modification_bodies();
     let all = |ie| -> Vec<u16> { bodies.iter().flat_map(|b| ids(b, ie)).collect() };
     assert_eq!(all(CREATE_PDR), [0x18, 0x38]);
     assert_eq!(all(REMOVE_PDR), [0x61, 0x81], "those of the bearer in EPS");
-    assert_eq!(flows(), [(qfi, Some(5)), (10, Some(10)), (8, Some(8))]);
+    assert_eq!(flows(), [(qfi, Some(5)), (10, Some(10)), (63, Some(8))]);
     assert_eq!(session_of(&reference).dedicated_dl_ebis, [10, 8]);
     ends_settled().await;
     net.amf.asked();
 
     // That of the default flow, and the AMF gets the other one back.
     assert_eq!(revoke(&reference, json!([5])).await.0, 204);
-    assert_eq!(flows(), [(qfi, None), (10, None), (8, None)]);
+    assert_eq!(flows(), [(qfi, None), (10, None), (63, None)]);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(net.amf.asked()[0]["releasedEbiList"], json!([8, 10]));
     release(&reference).await;

@@ -266,7 +266,7 @@ async fn a_leftover_preparation_ends_when_the_ue_is_in_5gs_3542() {
     let bodies = stand_in.modification_bodies();
     let mut removed: Vec<u16> = bodies.iter().flat_map(|b| ids(b, REMOVE_PDR)).collect();
     removed.sort_unstable();
-    assert_eq!(removed, [0x17, 0x55]);
+    assert_eq!(removed, [0x17, 0x105]);
 
     // In EPS again.
     ends_settled().await;

@@ -822,6 +822,10 @@ pub struct SmfBearer {
     /// #3807: the AMF took `ebi` back. The UPF's rules of the QoS flow keep the IDs that they
     /// have by it.
     pub is_ebi_revoked: bool,
+    /// #3811: the QoS rule that the UE has for the bearer, for its time in 5GS.
+    pub rule_of_ue: Option<crate::eps_rules::RuleOfUe>,
+    /// The one it has after the Update Bearer Request that is on its way.
+    pub next_rule_of_ue: Option<crate::eps_rules::RuleOfUe>,
 }
 
 impl SmfBearer {
@@ -856,6 +860,8 @@ impl SmfBearer {
             eps_rule_index: 0,
             is_of_qos_flow: false,
             is_ebi_revoked: false,
+            rule_of_ue: None,
+            next_rule_of_ue: None,
         }
     }
 

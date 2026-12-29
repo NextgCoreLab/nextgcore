@@ -36,6 +36,9 @@ pub(super) struct Sgw {
     /// Its Handover Indication, and in a Create Session Request its Unauthenticated IMSI flag
     /// (#3707).
     pub(super) handover: std::cell::Cell<(bool, bool)>,
+    /// The UE has a 5GSM cause for the PGW-C in the answers to its requests, in the Bearer Context
+    /// or in the message (#3827).
+    pub(super) ue_refuses: std::cell::Cell<Option<(bool, u8)>>,
 }
 
 /// An accepted Create Session Response.
@@ -57,6 +60,7 @@ impl Sgw {
             takes_over: None.into(),
             extended: (false, false).into(),
             handover: (false, false).into(),
+            ue_refuses: None.into(),
         }
     }
 
@@ -140,6 +144,13 @@ impl Sgw {
         bearer.set_cause(&Gtp2CauseIe::new(of_bearer));
         if asked.header.message_type == kind::CREATE_BEARER_REQUEST {
             bearer.set_fteid(2, &Gtp2FTeidIe::new_ipv4(4, sgw_u.0, sgw_u.1.octets()));
+        }
+        if let Some((in_bearer, cause)) = self.ue_refuses.get() {
+            let options = ProtocolOptions::new(false, &[0x80, 0, 0x22, 1, cause]).unwrap();
+            match in_bearer {
+                true => bearer.add_ie(options.to_ie()),
+                false => msg.add_ie(options.to_ie()),
+            }
         }
         msg.add_bearer_context(0, &bearer);
         let to = self.pgw.local_addr();

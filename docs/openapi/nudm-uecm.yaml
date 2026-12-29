@@ -39,6 +39,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Amf3GppAccessRegistration'
+
     get:
       summary: Get AMF 3GPP access registration
       operationId: Get3GppRegistration
@@ -55,6 +56,17 @@ paths:
                 $ref: '#/components/schemas/Amf3GppAccessRegistration'
         '404':
           $ref: '#/components/responses/404'
+
+    patch:
+      summary: 'Modify the registration of the AMF'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
   /{ueId}/registrations/smf-registrations/{pduSessionId}:
     put:
@@ -83,6 +95,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SmfRegistration'
+
     delete:
       summary: Deregister SMF for PDU session
       operationId: DeregistrationSmfRegistrations
@@ -105,27 +118,159 @@ paths:
         '404':
           $ref: '#/components/responses/404'
 
-  /{ueId}/registrations:
     get:
-      summary: Get all registrations for a UE
-      operationId: GetRegistrations
-      tags: [AMF Registration]
+      summary: 'Read the registration of an SMF'
       parameters:
-        - $ref: '#/components/parameters/ueId'
-        - name: reg-type
-          in: query
-          schema:
-            type: string
-            enum: [AMF_3GPP, AMF_NON_3GPP, SMF, SMSF]
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+        - {name: pduSessionId, in: path, required: true, schema: {type: string}}
       responses:
-        '200':
-          description: Registrations
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RegistrationDataSets'
-        '404':
-          $ref: '#/components/responses/404'
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{ueId}/registrations/amf-3gpp-access/dereg-amf:
+    post:
+      summary: 'Deregister the AMF'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{ueId}/registrations/amf-non-3gpp-access:
+    put:
+      summary: 'Register the AMF for non-3GPP access'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'Read the registration'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify the registration'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{ueId}/registrations/smf-registrations:
+    get:
+      summary: 'Read the registrations of the SMFs'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{ueId}/registrations/smsf-3gpp-access:
+    put:
+      summary: 'Register'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'Read the registration'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Deregister'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{ueId}/registrations/smsf-non-3gpp-access:
+    put:
+      summary: 'Register'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'Read the registration'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Deregister'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{ueId}/registrations/ip-sm-gw:
+    put:
+      summary: 'Register'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'Read the registration'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Deregister'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{ueId}/registrations/location:
+    get:
+      summary: 'Read which AMFs serve the UE'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
   parameters:
@@ -261,16 +406,6 @@ components:
           type: string
           pattern: '^[A-Fa-f0-9]{6}$'
 
-    RegistrationDataSets:
-      type: object
-      properties:
-        amf3GppAccess:
-          $ref: '#/components/schemas/Amf3GppAccessRegistration'
-        smfRegistrationList:
-          type: array
-          items:
-            $ref: '#/components/schemas/SmfRegistration'
-
     ProblemDetails:
       type: object
       properties:
@@ -286,12 +421,6 @@ components:
   responses:
     '404':
       description: Not Found
-      content:
-        application/problem+json:
-          schema:
-            $ref: '#/components/schemas/ProblemDetails'
-    '500':
-      description: Internal Server Error
       content:
         application/problem+json:
           schema:

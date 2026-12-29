@@ -39,6 +39,8 @@ paths:
 
   /sm-policies/{smPolicyId}:
     delete:
+      deprecated: true
+      description: From before the custom operation "delete". TS 29.512 does not have it.
       summary: Delete SM policy association
       operationId: SmPoliciesSmPolicyIdDeletePost
       parameters:
@@ -52,6 +54,14 @@ paths:
       responses:
         "204":
           description: SM policy deleted
+
+    get:
+      summary: 'Read an SM policy association'
+      parameters:
+        - {name: smPolicyId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
   /sm-policies/{smPolicyId}/update:
     post:
@@ -72,6 +82,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SmPolicyDecision"
+
+  /sm-policies/{smPolicyId}/delete:
+    post:
+      summary: 'Delete an SM policy association'
+      parameters:
+        - {name: smPolicyId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
   parameters:

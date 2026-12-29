@@ -390,9 +390,7 @@ async fn without_an_answer_of_the_nrf_there_is_no_local_policy_2726() {
     assert_eq!(outcome(&failed), refused, "an error is not an empty answer");
 
     // An NRF that cannot be reached, then none at all.
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = gone.local_addr().unwrap().port();
-    drop(gone);
+    let port = nextgcore_sbi::test_support::refused_port();
     global_context()
         .set_nrf_uri(format!("http://127.0.0.1:{port}"))
         .await;

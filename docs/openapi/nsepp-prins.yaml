@@ -7,13 +7,13 @@ info:
     Implements inter-PLMN SBI message forwarding with JWE/JWS protection.
 
 servers:
-  - url: '{n32fRoot}/n32f/v1'
+  - url: '{n32Root}'
     variables:
-      n32fRoot:
+      n32Root:
         default: https://sepp.5gc.mnc001.mcc001.3gppnetwork.org
 
 paths:
-  /exchange-capability:
+  /n32c-handshake/v1/exchange-capability:
     post:
       summary: N32-f context setup — capability exchange
       operationId: PostExchangeCapability
@@ -36,7 +36,7 @@ paths:
         '403':
           $ref: '#/components/responses/403'
 
-  /exchange-params:
+  /n32c-handshake/v1/exchange-params:
     post:
       summary: N32-f context setup — parameter exchange
       operationId: PostExchangeParams
@@ -59,7 +59,7 @@ paths:
         '403':
           $ref: '#/components/responses/403'
 
-  /n32f-process:
+  /n32f-forward/v1/n32f-process:
     post:
       summary: Forward N32-f message (PRINS protected)
       operationId: PostN32fProcess
@@ -84,7 +84,7 @@ paths:
         '503':
           $ref: '#/components/responses/503'
 
-  /n32f-terminate:
+  /n32c-handshake/v1/n32f-terminate:
     post:
       summary: Terminate N32-f context
       operationId: PostN32fTerminate
@@ -105,7 +105,7 @@ paths:
         '404':
           $ref: '#/components/responses/404'
 
-  /n32f-error:
+  /n32c-handshake/v1/n32f-error:
     post:
       summary: Send N32-f error notification
       operationId: PostN32fError
