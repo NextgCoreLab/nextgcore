@@ -15,6 +15,9 @@ use std::sync::{Arc, RwLock};
 // Constants
 // ============================================================================
 
+/// The Relative AMF Capacity without a setting: the most there is (TS 38.413 §9.3.1.32).
+pub const DEFAULT_RELATIVE_CAPACITY: u8 = 255;
+
 /// Maximum number of served GUAMI
 pub const NEXTGCORE_MAX_NUM_OF_SERVED_GUAMI: usize = 8;
 /// Maximum number of supported TA
@@ -629,7 +632,7 @@ pub struct AmfContext {
     pub amf_name: Option<String>,
 
     // NGSetupResponse
-    /// Relative capacity
+    /// `amf.relative_capacity`
     pub relative_capacity: u8,
 
     // Generator for unique identification
@@ -1831,7 +1834,7 @@ impl AmfContext {
             short_name: NetworkName::default(),
             full_name: NetworkName::default(),
             amf_name: None,
-            relative_capacity: 255,
+            relative_capacity: DEFAULT_RELATIVE_CAPACITY,
             amf_ue_ngap_id_generator: AtomicU64::new(FIRST_AMF_UE_NGAP_ID),
             gnb_list: RwLock::new(HashMap::new()),
             amf_ue_list: RwLock::new(HashMap::new()),

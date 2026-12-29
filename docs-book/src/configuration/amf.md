@@ -58,6 +58,7 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `amf_name` | string | none | Human-readable AMF name, stored in the AMF context and logged at startup. |
+| `relative_capacity` | 0 to 255 | `255` | How many of the new UEs a gNB gives this AMF, relative to the other AMFs of its AMF Set (TS 23.501 §5.19.3): with 200 and 100 the first one gets two of three. With 0 it gets no new UE while another AMF has more. Registered UEs stay with their AMF. The gNBs learn it at their NG Setup. |
 | `network_name.full` | string | empty (`NetworkName::default()`) | Full network name presented to UEs. |
 | `network_name.short` | string | empty | Short network name presented to UEs. |
 | `guami` | list | empty list | Served GUAMI list. An entry with no `plmn_id`, or one leaving its `mcc` or `mnc` out, is skipped; a malformed `mcc` or `mnc` fails the load (#2115). |
