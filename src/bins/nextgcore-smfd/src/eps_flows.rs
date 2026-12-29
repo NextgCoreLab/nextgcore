@@ -692,7 +692,8 @@ async fn activate_one(
             let mut stored = store(&ctx, sess.id, b, 0)?;
             stored.pgw_s5u_teid = uplink.0;
             stored.pgw_s5u_addr = Some(uplink.1.into());
-            let request = build_create_bearer_request(&sess, &stored, linked_ebi, &b.tft()?, None);
+            let request =
+                build_create_bearer_request(&sess, &stored, linked_ebi, &b.tft()?, None, None);
             Some((stored, linked_ebi, request))
         })
     };

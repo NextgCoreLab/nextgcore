@@ -42,6 +42,7 @@
 
 use crate::context::{self, FlowDirection, SmfBearer, SmfSess};
 use crate::eps_flows;
+use crate::eps_rules;
 use crate::eps_tft::{self, PacketFilter};
 use crate::gtp_build::{gtp2_message_type, Gtp2Cause};
 use crate::gtp_handler::{
@@ -689,6 +690,9 @@ pub(crate) async fn create_there(
         let why = "the SGW's S5/S8-U F-TEID carries no address";
         return Err(not_kept(why, why.into()));
     }
+    if eps_rules::refused_by_ue(&raw, sess.id, assigned) {
+        bearer.rule_of_ue = None;
+    }
     Ok(())
 }
 
@@ -763,7 +767,7 @@ pub async fn activate(
     // one session (a local rule and a Bearer Resource Command) run on different tasks,
     // and must not both take k, or their PGW-U rules would collide. Its filter
     // precedences are chosen in the same one (#1293), for the same reason.
-    let (mut bearer, rule_index, tft) = {
+    let (mut bearer, rule_index, tft, options) = {
         let ctx = handle
             .read()
             .map_err(|_| NotSent(Gtp2Cause::SystemFailure, "context poisoned".into()))?;
@@ -830,11 +834,16 @@ pub async fn activate(
                 ctx.pf_update(&pf);
             }
         }
+        // #3811: in this section too, so that no two rules have the same precedence.
+        let filters = Some(&req.filters[..]);
+        let for_ue = eps_rules::of(&ctx, &fresh, binding.as_ref(), &bearer, filters);
+        ctx.bearer_modify(bearer.id, |b| b.rule_of_ue = for_ue.rule);
         // `pf_add` linked the filters into the stored bearer; take that copy.
         (
             ctx.bearer_find_by_id(bearer.id).unwrap_or(bearer),
             rule_index,
             tft,
+            for_ue.options,
         )
     };
 
@@ -888,8 +897,14 @@ pub async fn activate(
     }
 
     // Step 3: the Create Bearer Request.
-    let encoded =
-        crate::gtp_build::build_create_bearer_request(&sess, &bearer, linked_ebi, &tft, req.pti);
+    let encoded = crate::gtp_build::build_create_bearer_request(
+        &sess,
+        &bearer,
+        linked_ebi,
+        &tft,
+        req.pti,
+        options.as_ref(),
+    );
     log::info!(
         "S5/S8 Create Bearer Request to {peer}: LBI {linked_ebi}, QCI {}, GBR UL/DL {}/{} bps, \
          {} packet filter(s), PGW S5/S8-U TEID {pgw_teid:#x}{}",
@@ -957,6 +972,7 @@ pub async fn activate(
             b.ebi = bearer.ebi;
             b.sgw_s5u_teid = bearer.sgw_s5u_teid;
             b.sgw_s5u_ip = bearer.sgw_s5u_ip.clone();
+            b.rule_of_ue = bearer.rule_of_ue;
         });
     }
     log::info!(
@@ -1971,13 +1987,22 @@ pub async fn modify_on_command(
     if let Some(q) = &new_qos {
         proposed.qos = q.clone();
     }
+    let binding = (sess.sm_context_ref.as_deref()).and_then(crate::lookup_policy_binding);
+    let for_ue = {
+        let ctx = handle
+            .read()
+            .map_err(|_| Refused(Gtp2Cause::SystemFailure, "context poisoned".into()))?;
+        let fresh = ctx.sess_find_by_id(sess.id).unwrap_or_else(|| sess.clone());
+        let new = tft.is_some().then_some(&filters[..]);
+        eps_rules::of(&ctx, &fresh, binding.as_ref(), &proposed, new)
+    };
     let ubr = crate::gtp_build::build_update_bearer_request(
         &sess,
         &proposed,
         Some(cmd.pti),
         tft.as_deref(),
         qos_changed,
-        None,
+        for_ue.options.as_ref(),
     );
     log::info!(
         "S5/S8 Update Bearer Request to {peer}: EBI {ebi}, PTI {}, TFT {}, QoS {}",
@@ -2014,6 +2039,11 @@ pub async fn modify_on_command(
         )));
     }
 
+    let rule_of_ue = match eps_rules::refused_by_ue(&raw, sess_id, ebi) {
+        true => bearer.rule_of_ue,
+        false => for_ue.rule,
+    };
+
     // #619 follow-up 3: a Delete Bearer Command's request went out while this one was
     // outstanding; the bearer is being deleted, so nothing is stored or sent for it.
     if being_deleted(sess_id, ebi) {
@@ -2047,6 +2077,7 @@ pub async fn modify_on_command(
         // #2291: in place; the stored bearer (with the filters linked above) is the answer.
         ctx.bearer_modify(fresh.id, |b| {
             b.qos = proposed.qos.clone();
+            b.rule_of_ue = rule_of_ue;
             b.clone()
         })
         .ok_or_else(|| Failed(format!("bearer EBI {ebi} went away meanwhile")))?

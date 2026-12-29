@@ -55,6 +55,7 @@ mod emergency_dnns; // #2670: the DNNs of emergency services, for EPS
 mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23.401 §5.4.1)
 mod eps_flows; // #3801: the EPS bearers of a session's QoS flows
 mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communication
+mod eps_rules; // #3811: the QoS rule of a dedicated EPS bearer, for the UE
 mod eps_takeover; // #3707: a session that its UE takes to EPS without N26
 mod eps_tft; // #619: the EPS TFT / TAD coding (TS 24.008 §10.5.6.12)
 mod eps_to_5gs; // #475: EPS→5GS handover over N26, the PGW-C+SMF side (TS 23.502 §4.11.1.2.2)
@@ -17341,6 +17342,7 @@ mod tests {
     mod ebi_revocation;
     mod emergency_without_supi;
     mod eps_flows;
+    mod eps_rules;
     pub(crate) mod eps_transfer;
     mod establishment_outcome;
     mod ethernet_sessions;

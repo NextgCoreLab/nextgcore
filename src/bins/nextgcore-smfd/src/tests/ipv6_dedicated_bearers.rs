@@ -21,7 +21,7 @@ use serde_json::json;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 const UPDATE_PDR: u16 = 9;
-const SGW_U_OF_6: (u32, Ipv4Addr) = (0x3546, Ipv4Addr::LOCALHOST);
+pub(super) const SGW_U_OF_6: (u32, Ipv4Addr) = (0x3546, Ipv4Addr::LOCALHOST);
 const FROM_V6: &str = "permit out 17 from 2001:db8:99::1 5004 to assigned";
 const FROM_V4: &str = "permit out 17 from 198.51.100.7 5004 to assigned";
 pub(super) const FROM_ANY: &str = "permit out 17 from any 5004 to assigned";
@@ -71,7 +71,7 @@ async fn gets_bearer_6(sgw: &Sgw, answer: &Gtp2Message, sgw_u: (u32, Ipv4Addr)) 
 }
 
 /// The highest QFI: the UE has it before the bearer has an identity.
-const QFI_OF_6: u8 = 63;
+pub(super) const QFI_OF_6: u8 = 63;
 
 fn flow_of_6(answer: &Gtp2Message) -> Option<u8> {
     let ctx = smf_self();
@@ -121,7 +121,7 @@ fn as_destination(address: session_address::SessionAddress) -> Vec<u8> {
     value
 }
 
-fn command(msg: &mut Gtp2Message, ebi: Option<u8>, operation: u8, flow: &str) {
+pub(super) fn command(msg: &mut Gtp2Message, ebi: Option<u8>, operation: u8, flow: &str) {
     let filter = PacketFilter {
         direction: FlowDirection::Bidirectional,
         identifier: 0,

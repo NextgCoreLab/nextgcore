@@ -442,8 +442,14 @@ impl QosFlow {
 /// The QoS rule of `rule` for the UE, if it gets one.
 fn ue_rule(rule: &SdfRule) -> Option<QosRule> {
     let (ue, flow) = (rule.ue.as_ref()?, rule.flow?);
+    let precedence = u8::try_from(rule.precedence).ok()?;
+    qos_rule(ue.qri, flow.qfi, precedence, &ue.filters)
+}
+
+/// A new QoS rule `qri` on the flow `qfi`. `None` when a filter is no packet filter of a rule.
+pub(crate) fn qos_rule(qri: u8, qfi: u8, precedence: u8, filters: &[UeFilter]) -> Option<QosRule> {
     let packet_filters = (1u8..)
-        .zip(&ue.filters)
+        .zip(filters)
         .map(|(identifier, f)| {
             Some(QosRulePacketFilter {
                 direction: match (f.uplink, f.downlink) {
@@ -457,13 +463,13 @@ fn ue_rule(rule: &SdfRule) -> Option<QosRule> {
         })
         .collect::<Option<Vec<_>>>()?;
     Some(QosRule {
-        identifier: ue.qri,
+        identifier: qri,
         code: qos_rule_code::CREATE_NEW_QOS_RULE,
         dqr_bit: false,
         packet_filters,
-        precedence: u8::try_from(rule.precedence).ok()?,
+        precedence,
         segregation: false,
-        qfi: flow.qfi,
+        qfi,
     })
 }
 
