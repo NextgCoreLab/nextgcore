@@ -19,13 +19,13 @@ use std::net::Ipv4Addr;
 
 const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// The SUPI of the UE 0x50 of `Sgw::create`.
-const SUPI: &str = "imsi-9019700000453205";
+pub(super) const SUPI: &str = "imsi-9019700000453205";
 const CREATE_BEARER: u8 = 95;
 const DELETE_BEARER: u8 = 99;
 
 /// A session with the PCF's `rules` that its UE has just taken to EPS: its reference and the
 /// PGW-C's control TEID.
-async fn in_eps(net: &Net, supi: &str) -> (String, u32) {
+pub(super) async fn in_eps(net: &Net, supi: &str) -> (String, u32) {
     net.sgw.handover.set((true, false));
     set_sgw_port_for_test(Some(net.sgw.port()));
     *S5S8_SERVER_FOR_TEST.lock().unwrap() = Some(net.sgw.pgw.clone());

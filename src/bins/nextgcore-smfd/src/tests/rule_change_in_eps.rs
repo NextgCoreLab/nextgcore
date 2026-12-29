@@ -1,5 +1,6 @@
 //! The PCF changes the PCC rules of a session that is in EPS, or on its way (#3805).
 
+use super::bearers_without_n26::{in_eps, SUPI};
 use super::eps_flows::{
     binding, established, far_of, fars, moved, release, rule, video, voice, with, without_bearer,
     Net,
@@ -295,9 +296,20 @@ fn ports(id: &str, ports: &[(u16, &str)]) -> Value {
 
 const BOTH: &str = "BIDIRECTIONAL";
 
-fn all_of(rules: &[Value]) -> Value {
+/// One change of all of them. Unlike [`policy::merge_patch`] it keeps what a rule's `null` says.
+fn all_of(changes: &[Value]) -> Value {
+    fn add(to: &mut Value, more: &Value) {
+        match (to.as_object_mut(), more.as_object()) {
+            (Some(to), Some(more)) => {
+                for (key, value) in more {
+                    add(to.entry(key).or_insert(json!({})), value);
+                }
+            }
+            _ => *to = more.clone(),
+        }
+    }
     let mut all = json!({});
-    rules.iter().for_each(|r| policy::merge_patch(&mut all, r));
+    changes.iter().for_each(|change| add(&mut all, change));
     all
 }
 
@@ -528,6 +540,93 @@ async fn the_ue_follows_a_changed_tft_3805() {
     eps.gives(UPDATE, 6).await;
     eps.is_quiet().await;
     assert_eq!(eps.ue.borrow().deleted, 1);
+    eps.end().await;
+}
+
+/// The bearer of the default flow is told first (TS 24.301 §6.4.3), then those of the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_bearer_is_told_first_3805() {
+    alone!(_state);
+    let eps = Eps::new("imsi-001010000380515", &[voice(20)]).await;
+    let default = json!({ "sessRules": { "s": { "sessRuleId": "s", "authDefQos": { "5qi": 8,
+        "arp": { "priorityLevel": 7, "preemptCap": "NOT_PREEMPT",
+            "preemptVuln": "PREEMPTABLE" } } } } });
+    eps.notify(all_of(&[default, gone("voice"), video(30)]))
+        .await;
+    let asked = eps.asked(UPDATE, 5).await;
+    let qos_now = qos_of(&asked).unwrap();
+    assert_eq!((qos_now.qci, qos_now.pl, tft_of(&asked)), (8, 7, None));
+    assert!(eps.net.sgw.has_no_request().await, "one at a time");
+    eps.takes(&asked, 5).await;
+    eps.gives(DELETE, 6).await;
+    let asked = eps.gives(CREATE, 6).await;
+    assert_eq!(qos_of(&asked).unwrap().qci, 7);
+    // A rule with the QoS that the default flow had has a flow of its own now.
+    let asked = eps.gives(CREATE, 7).await;
+    assert_eq!(qos_of(&asked).unwrap().qci, 9);
+    eps.is_quiet().await;
+    eps.end().await;
+}
+
+/// A session that has come without N26: a rule changes, and another one goes, while the MME is
+/// asked for the first of its bearers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_changes_while_the_first_bearers_are_made_3805() {
+    alone!(_state);
+    let net = Net::new(with(&[voice(20), video(30)])).await;
+    let (reference, teid) = in_eps(&net, SUPI).await;
+    let eps = Eps {
+        net,
+        reference,
+        teid,
+        ue: Default::default(),
+    };
+    let asked = eps.net.sgw.is_asked().await;
+    assert_eq!(
+        (asked.header.message_type, rates_of(&asked)[1]),
+        (CREATE, 2_000)
+    );
+    let change = [qos("voice", json!({ "gbrDl": "4 Mbps" })), gone("video")];
+    eps.notify(all_of(&change)).await;
+    eps.takes(&asked, 6).await;
+    let asked = eps.net.sgw.is_asked().await;
+    assert_eq!(
+        (asked.header.message_type, named(&asked)),
+        (UPDATE, vec![6])
+    );
+    assert_eq!(rates_of(&asked)[1], 4_000);
+    eps.takes(&asked, 6).await;
+    eps.is_quiet().await;
+    eps.end().await;
+}
+
+/// The SMF ends while the MME is asked. The SGW-C deletes the connection of before by the restart
+/// counter (TS 23.007 §16.1A.2), so nothing is asked again; the session has the last rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_smf_that_restarts_while_a_bearer_changes_3805() {
+    alone!(_state);
+    let eps = Eps::new("imsi-001010000380517", &[voice(20), video(30)]).await;
+    eps.notify(all_of(&[
+        gone("video"),
+        qos("voice", json!({ "gbrDl": "4 Mbps" })),
+    ]))
+    .await;
+    let asked = eps.asked(DELETE, 7).await;
+    let flows = binding(&eps.reference).qos_flows;
+    let ctx = smf_self();
+    let state = ctx.read().unwrap().state_for_test();
+    let id = session_of(&eps.reference).id;
+    ctx.read().unwrap().sess_remove(id).unwrap();
+    ctx.read().unwrap().restore_for_test(&state);
+    eps.answers(&asked, 7, 16).await;
+    assert!(eps.net.sgw.has_no_request().await);
+    let restored = session_of(&eps.reference);
+    assert!(restored.id != id && !restored.in_eps());
+    assert_eq!(binding(&eps.reference).qos_flows, flows);
+    eps.notify(qos("voice", json!({ "gbrDl": "5 Mbps" }))).await;
+    assert!(eps.net.sgw.has_no_request().await);
+    let given = moved(&eps.reference, &Asked::default());
+    assert_eq!(given.keys().copied().collect::<Vec<_>>(), [5, 6]);
     eps.end().await;
 }
 
