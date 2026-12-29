@@ -1,13 +1,14 @@
 //! PDU sessions that their UE takes to EPS without N26 (#3707), over the S5/S8 socket.
 
+use super::charged_sessions::{limits, Chf};
 use super::ipv6_pdn_connections::{cause, teid_of, Sgw};
-use super::ipv6_sessions::{create, in_use};
+use super::ipv6_sessions::{create, in_use, tunnel_to, Configured, BOTH, EITHER, POOLS};
 use super::moves_back_to_5gs::{acknowledge, connection, ends, prepare};
 use super::moves_to_eps::{
     ends_settled, establish, goes_to, session_of, with_dedicated_bearer, Amf,
 };
 use super::secondary_auth::Set;
-use super::session_release::{contexts_of, sent};
+use super::session_release::{amf as amf_that_answers, contexts_of, sent, until};
 use super::*;
 use crate::eps_takeover::{withdraw, Takeover};
 use crate::pfcp_path::stand_in;
@@ -18,19 +19,19 @@ use nextgcore_gtp::v2::{
 };
 use policy::pdu_session_type::{IPV4, IPV4V6, IPV6};
 use serde_json::json;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const NOT_FOUND: u8 = 64;
 
 /// The SUPI of the UE `ue` of [`Sgw::create`], whose two digits are swapped in the IMSI IE.
-fn supi(ue: u8) -> String {
+pub(super) fn supi(ue: u8) -> String {
     format!("imsi-90197000004532{}{}", ue & 15, ue >> 4)
 }
 
 /// The PCO of a UE that has given the session the ID `psi`.
-fn pco(psi: u8) -> [u8; 5] {
+pub(super) fn pco(psi: u8) -> [u8; 5] {
     [0x80, 0x00, 0x1A, 1, psi]
 }
 
@@ -221,7 +222,8 @@ async fn a_session_goes_to_eps_with_its_address_3707() {
 }
 
 /// A session that is not the UE's, or cannot be a PDN connection: refused before anything happens
-/// to it. Only when there is none is the cause "Context Not Found".
+/// to it. The cause is "Context Not Found" when there is none, and for the types that cannot go: the
+/// UE is to ask for a new connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_cannot_go_stays_as_it_is_3707() {
     rig!(upf, sgw, amf);
@@ -300,12 +302,12 @@ async fn a_session_that_cannot_go_stays_as_it_is_3707() {
         ("a 5QI without a QCI", 89, Box::new(|_, b| b.five_qi = 200)),
         (
             "IPv6",
-            83,
+            NOT_FOUND,
             Box::new(|s, _| s.session_type = context::PduSessionType::Ipv6),
         ),
         (
             "IPv4v6",
-            83,
+            NOT_FOUND,
             Box::new(|s, _| s.session_type = context::PduSessionType::Ipv4v6),
         ),
     ];
@@ -683,5 +685,136 @@ async fn a_downlink_that_the_upf_has_confirmed_stays_3817() {
     assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 16);
     assert!(session_of(&reference).in_eps() && !is_unknown());
     ends_settled().await;
+    amf.server.stop().await.ok();
+}
+
+/// An IPv6 or IPv4v6 session cannot go, and its UE asks for a new connection instead. With that one
+/// the session ends in 5GS, everywhere, and the new connection does not notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_the_ue_replaces_in_eps_ends_3818() {
+    rig!(upf, sgw, unused);
+    unused.server.stop().await.ok();
+    eps_iwk::set_for_test(false);
+    let chf = Chf::start(charging::Settings {
+        default_rating_group: Some(99),
+        ..limits(0)
+    })
+    .await;
+    let (peers, seen) = create_peers_1874(CreateStage1874::Pfcp).await;
+    // The UE is idle in 5GS, as far as the AMF knows.
+    let (amf, port, posts) = amf_that_answers((200, "N1_MSG_NOT_TRANSFERRED")).await;
+    let _config = Configured::new(POOLS, BOTH);
+    let _tunnel = tunnel_to(&upf.client, true).await;
+    for (ue, pdn_type, psi) in [(0x10, IPV4V6, 5), (0x20, IPV6, 6)] {
+        super::ipv6_sessions::types(if pdn_type == IPV6 { EITHER } else { BOTH });
+        let supi = supi(ue);
+        let (reference, _) = establish(&supi, pdn_type, port).await;
+        let is_charged = || state(&reference).1.contains("/chargingdata/");
+        until("the CHF's answer is stored", is_charged).await;
+        let (before, held) = (state(&reference), in_use());
+        assert_eq!(held.1.len(), 1);
+        let deletions = || {
+            let deletion = pfcp_path::pfcp_message_type::SESSION_DELETION_REQUEST;
+            upf.seen().iter().filter(|t| **t == deletion).count()
+        };
+        let deleted = deletions();
+        posts.lock().unwrap().clear();
+
+        sgw.handover.set((true, false));
+        let user = (0x600, HERE);
+        let answer = sgw.create(ue, pdn_type, true, user, &pco(5)).await;
+        assert_eq!(cause(&answer), NOT_FOUND);
+        sgw.handover.set((false, false));
+        // Neither another UE, nor a request that is refused.
+        let other = sgw.create(0x30, pdn_type, true, user, &pco(5)).await;
+        assert!(cause(&other) < 64);
+        assert_eq!(sgw.asked_to_delete(teid_of(&other)).await, 16);
+        let refused = sgw.create(ue, 5, false, user, &pco(5)).await;
+        assert_eq!(cause(&refused), 83);
+        ends_settled().await;
+        assert_eq!((state(&reference), in_use()), (before, held));
+        assert_eq!(deletions(), deleted + 1);
+        assert!(posts.lock().unwrap().is_empty());
+
+        // The UE may give the new connection the ID of the session, or another one.
+        let answer = sgw.create(ue, pdn_type, true, user, &pco(psi)).await;
+        assert_eq!(cause(&answer), 16);
+        until("the session has ended", || contexts_of(&supi).is_empty()).await;
+        ends_settled().await;
+        chf.until("the Termination", |g| g.done()).await;
+        assert_eq!(chf.all().requests.len(), 2);
+        assert_eq!(deletions(), deleted + 2);
+        let told = sent(&posts, "/status");
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0]["statusInfo"]["resourceStatus"], "RELEASED");
+        let left = Leftovers1874::read(&seen, &upf, &supi);
+        assert_eq!((left.uecm, left.sm_policy.0), ((1, 1), left.sm_policy.1));
+        assert_eq!((left.sdm.0, left.nsac.0), (left.sdm.1, left.nsac.1));
+
+        // The new connection has its own address, and goes on.
+        let paa = answer.get_ie(Gtp2IeType::Paa as u8, 0).unwrap();
+        let paa = Gtp2PaaIe::decode(&paa.value).unwrap();
+        let prefix = paa.ipv6_addr.map(|a| Ipv6Addr::from(a).segments());
+        let (v4, v6) = in_use();
+        assert_eq!(v4, u32::from(pdn_type == IPV4V6));
+        assert_eq!(v6.len(), 1);
+        assert_eq!(v6[0].segments()[..4], prefix.unwrap()[..4]);
+        let teid = teid_of(&answer);
+        assert_eq!(sgw.asked_to_modify(teid, (0x601, HERE)).await, 16);
+        assert!(goes_to(
+            upf.modification_bodies().last().unwrap(),
+            0x601,
+            HERE
+        ));
+        assert_eq!(sgw.asked_to_delete(teid).await, 16);
+        ends_settled().await;
+        assert_eq!(in_use(), (0, vec![]));
+        assert!(Leftovers1874::read(&seen, &upf, &supi).balanced());
+    }
+    amf.stop().await.ok();
+    peers.stop().await.ok();
+    chf.stop().await;
+}
+
+/// A session goes on in 5GS beside a new connection to the same DNN when the UE has not asked to
+/// take it to EPS, uses it in 5GS again, or when the request is not from the UE for certain; and
+/// beside one to another DNN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_the_ue_still_has_in_5gs_stays_3818() {
+    rig!(upf, sgw, amf);
+    eps_iwk::set_for_test(false);
+    let _config = Configured::new(POOLS, BOTH);
+    let _tunnel = tunnel_to(&upf.client, true).await;
+    for (ue, what) in [
+        (0x10, "not asked"),
+        (0x20, "used again"),
+        (0x30, "not authenticated"),
+        (0x40, "another DNN"),
+    ] {
+        let (reference, _) = establish(&supi(ue), IPV4V6, amf.port).await;
+        let user = (0x600, HERE);
+        if what != "not asked" {
+            sgw.handover.set((true, false));
+            let answer = sgw.create(ue, IPV4V6, true, user, &pco(5)).await;
+            assert_eq!(cause(&answer), NOT_FOUND, "{what}");
+        }
+        match what {
+            "used again" => {
+                let active = json!({ "upCnxState": "ACTIVATING" });
+                assert_eq!(updated(&reference, active, None).await, 200);
+            }
+            "another DNN" => drop(update_binding(&reference, |b| b.dnn = "ims".into())),
+            _ => {}
+        }
+        let before = state(&reference);
+        amf.posts.lock().unwrap().clear();
+        sgw.handover.set((false, what == "not authenticated"));
+        let answer = sgw.create(ue, IPV4V6, true, user, &pco(5)).await;
+        assert_eq!(cause(&answer), 16, "{what}");
+        ends_settled().await;
+        assert_eq!(state(&reference), before, "{what}");
+        assert!(amf.posts.lock().unwrap().is_empty(), "{what}");
+        assert_eq!(sgw.asked_to_delete(teid_of(&answer)).await, 16);
+    }
     amf.server.stop().await.ok();
 }

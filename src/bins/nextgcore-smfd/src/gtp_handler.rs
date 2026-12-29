@@ -2063,6 +2063,7 @@ async fn create_session(
         n4.upf_teid,
         bearer.ebi
     );
+    crate::eps_takeover::end_replaced(&req);
 
     if let (Some(ends), Some(tunnel)) = (sess.router, crate::cp_tunnel::global()) {
         let gap = crate::cp_tunnel::advertisement_gap;
@@ -2451,6 +2452,8 @@ async fn modify_bearer(
                     crate::gtp_build::build_modify_bearer_response(&sess, &bearers, None, true);
                 let response = with_sequence_number(response, sequence_number);
                 server.send_response_public(peer, &response).await;
+                // #3799: what has changed since the Create Session Response.
+                crate::qos_in_eps::tell(sess.id);
             }
             Err((cause, why)) => {
                 log::warn!("S5/S8 Modify Bearer Request from {peer} for a session of 5GS: {why}");
@@ -2678,6 +2681,8 @@ async fn modify_bearer(
         "S5/S8 Modify Bearer Response to {peer} for session {} (sgw_relocation={sgw_relocation})",
         sess.id
     );
+    // #3799: it may have moved to EPS, with a QoS that has changed on the way.
+    crate::qos_in_eps::tell(sess.id);
 }
 
 /// Terminate a Bearer Resource Command: the UE-requested bearer resource modification

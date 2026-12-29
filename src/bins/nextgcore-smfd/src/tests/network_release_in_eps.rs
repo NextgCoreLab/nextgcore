@@ -17,25 +17,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The TEID of the SGW-C for the connection.
-const SGW_C: u32 = 0x3760;
-const TARGET: (u32, [u8; 4]) = (0x3761, [127, 0, 0, 8]);
+pub(super) const SGW_C: u32 = 0x3760;
+pub(super) const TARGET: (u32, [u8; 4]) = (0x3761, [127, 0, 0, 8]);
 /// The cause "Reactivation requested" (TS 29.274 Table 8.4-1).
 const REACTIVATION: Option<u8> = Some(8);
 
 /// An SMF with an AMF, a PCF, a UDM, a UPF and an SGW-C. No request of the SMF to the SGW-C has an
 /// answer, unless a test gives one.
-struct Net {
-    sgw: Sgw,
-    amf: Amf,
+pub(super) struct Net {
+    pub(super) sgw: Sgw,
+    pub(super) amf: Amf,
     peers: nextgcore_sbi::server::SbiServer,
     seen: Seen1874,
-    upf: stand_in::StandInUpf,
+    pub(super) upf: stand_in::StandInUpf,
     tunnel: Arc<cp_tunnel::CpTunnel>,
     _config: Configured,
 }
 
 impl Net {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let upf = stand_in::associated_upf().await;
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         smf_context_init(64, 256, 512);
@@ -61,21 +61,21 @@ impl Net {
     }
 
     /// A session in 5GS, and the PGW-C's TEID for it.
-    async fn session(&self, supi: &str) -> (String, u32) {
+    pub(super) async fn session(&self, supi: &str) -> (String, u32) {
         let (reference, _) = establish(supi, IPV4V6, self.amf.port).await;
         self.forget();
         let teid = session_of(&reference).smf_n4_teid;
         (reference, teid)
     }
 
-    async fn moves_to_eps(&self, reference: &str, teid: u32) {
+    pub(super) async fn moves_to_eps(&self, reference: &str, teid: u32) {
         assert!(!connection(reference).0.is_empty());
         self.sgw.modify(teid, SGW_U).await;
         assert!(session_of(reference).in_eps());
     }
 
     /// A PDN connection that began in EPS: its UE, and what the MME has of it.
-    async fn begun_in_eps(&self, ue: u8) -> (String, Vec<u8>, u32) {
+    pub(super) async fn begun_in_eps(&self, ue: u8) -> (String, Vec<u8>, u32) {
         let pco = [0x80, 0x00, 0x1a, 0x01, 0x05];
         let answer = self.sgw.create(ue, IPV4, false, SGW_U, &pco).await;
         assert_eq!(cause(&answer), 16);
@@ -94,7 +94,7 @@ impl Net {
         (format!("imsi-{imsi}"), octets.to_vec(), teid)
     }
 
-    fn forget(&self) {
+    pub(super) fn forget(&self) {
         self.upf.clear_seen();
         self.seen.lock().unwrap().clear();
         self.amf.posts.lock().unwrap().clear();
@@ -108,7 +108,7 @@ impl Net {
     }
 
     /// The commands to the UE.
-    fn commands(&self) -> usize {
+    pub(super) fn commands(&self) -> usize {
         sent(&self.amf.posts, "/n1-n2-messages").len()
     }
 
@@ -149,7 +149,7 @@ impl Net {
         assert_eq!(self.tunnel.open_for_test().1, 0, "{what}");
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.peers.stop().await.ok();
         self.amf.server.stop().await.ok();
     }
@@ -160,6 +160,7 @@ impl Drop for Net {
         set_sgw_port_for_test(None);
         *S5S8_SERVER_FOR_TEST.lock().unwrap() = None;
         *MOVE_LIMIT_FOR_TEST.lock().unwrap() = None;
+        *crate::qos_in_eps::GUARD_FOR_TEST.lock().unwrap() = None;
     }
 }
 
@@ -171,6 +172,7 @@ macro_rules! alone {
         let _seeded = crate::context::SeededState::track();
     };
 }
+pub(super) use alone;
 
 /// Whoever of the network ends a session that has moved to EPS: the SGW-C gets the Delete Bearer
 /// Request, also when it does not answer, and the UE no command in 5GS.
@@ -269,7 +271,7 @@ async fn the_network_ends_a_moved_session_at_its_sgw_3760() {
 }
 
 /// The DN-AAA server changes the Session-AMBR of a session that has moved to EPS (#3682): the
-/// UPF has it, and the UE gets no command in 5GS, as one that is there does.
+/// UPF and the MME have it, and the UE gets no command in 5GS, as one that is there does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moved_session_gets_no_modification_command_3682() {
     use super::dn_authorization::{ambr, asked, enforced};
@@ -300,8 +302,10 @@ async fn a_moved_session_gets_no_modification_command_3682() {
         let runs = gsm_timer_armed(&reference, timer::SmfTimerId::T3591);
         assert_eq!(runs, !moves, "moved to EPS: {moves}");
         if moves {
+            assert_eq!(net.sgw.is_asked().await.header.message_type, 97);
             side_effects_settled().await;
             assert_eq!(net.commands(), 0);
+            net.sgw.pgw.abandon_outstanding_for_test().await;
         } else {
             until("the command", || net.commands() == 1).await;
         }

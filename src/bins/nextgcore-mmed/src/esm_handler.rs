@@ -4,6 +4,7 @@
 
 use crate::context::{EnbUe, MmeBearer, MmeSess, MmeUe};
 use crate::esm_build::{CreateAction, EsmCause, PdnType};
+use nextgcore_gtp::v2::ProtocolOptions;
 
 // ============================================================================
 // ESM Error Types
@@ -532,6 +533,24 @@ pub fn handle_activate_default_bearer_context_reject(
     }
 
     Ok(esm_cause_from_u8(data[0]))
+}
+
+/// The protocol configuration options in the answer of the UE to an EPS bearer context request
+/// (TS 24.301 §8.3.2, §8.3.11, §8.3.16, §8.3.17 and the ACTIVATE DEDICATED ACCEPT, §8.3.1).
+/// `body` begins after the message type. The answer counts without them when they cannot be read
+/// (§7.7.1).
+pub fn answer_options(body: &[u8], reject: bool) -> Option<ProtocolOptions> {
+    // A reject begins with its ESM cause.
+    let optional = body.get(usize::from(reject)..)?;
+    let ies = match optional_ies(optional, &[]) {
+        Ok(ies) => ies,
+        Err(e) => {
+            log::warn!("The optional part of the answer of a UE is ignored: {e}");
+            return None;
+        }
+    };
+    let first = |iei| ies.iter().find(|(i, _)| *i == iei).map(|(_, value)| *value);
+    crate::nas_dispatch::ue_options(first(0x27), first(0x7b))
 }
 
 /// Handle activate dedicated EPS bearer context accept

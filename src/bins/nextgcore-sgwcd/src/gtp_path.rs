@@ -10678,6 +10678,94 @@ mod tests {
         server.close();
     }
 
+    /// #3827, TS 29.274 Tables 7.2.4-1, 7.2.10.2-1 and 7.2.16-1: "If the SGW receives PCO from
+    /// MME/SGSN, SGW shall forward it to the PGW", in each bearer response, also in a refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_options_of_the_ue_go_on_to_the_pgw_3827() {
+        use Gtp2MessageType as T;
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let accepted = crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED;
+        let _sgwu = stand_in_sgwu(&ambient, accepted, Duration::ZERO).await;
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 2000, 1);
+        set_s11_server(server.clone());
+        let mme = client();
+        let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x38, 0xf7];
+        let sgw_s11_teid = created_session(&server, &mme, &imsi, 0x3827).await;
+        let ctx = sgwc_self();
+        let ue = ctx.ue_find_by_imsi(&imsi).unwrap();
+        let sess = ctx.sess_list_for_ue(ue.id).remove(0);
+
+        let (pco, epco) = (Gtp2IeType::Pco as u8, Gtp2IeType::Epco as u8);
+        let contents = [0x80, 0, 0x22, 1, 83];
+        let (ok, refused) = (gtp_cause::REQUEST_ACCEPTED, gtp_cause::UE_REFUSES);
+        let cases = [
+            (T::CreateBearerRequest, 6, ok, Some(epco)),
+            (T::CreateBearerRequest, 0, refused, Some(pco)),
+            (T::CreateBearerRequest, 7, ok, None),
+            (T::UpdateBearerRequest, 6, refused, Some(pco)),
+            (T::UpdateBearerRequest, 6, ok, Some(epco)),
+            (T::DeleteBearerRequest, 6, ok, Some(pco)),
+        ];
+        let mut answers = std::collections::HashMap::new();
+        for (n, (request, ebi, cause, options)) in cases.into_iter().enumerate() {
+            let seq = 0x3_8270 + n as u32;
+            let mut bc = Gtp2BearerContextIe::new();
+            bc.set_ebi(ebi);
+            let (msg, response) = match request {
+                T::CreateBearerRequest => {
+                    let cbr = dedicated_cbr(sess.sgw_s5c_teid, seq, 0x0BEE_3820 + n as u32);
+                    (cbr, T::CreateBearerResponse)
+                }
+                T::UpdateBearerRequest => {
+                    let mut ubr = pgw_request(request, sess.sgw_s5c_teid, seq, &[]);
+                    ubr.add_bearer_context(0, &bc);
+                    (ubr, T::UpdateBearerResponse)
+                }
+                _ => {
+                    let ies: &[(u8, u8, &[u8])] = &[(Gtp2IeType::Ebi as u8, 1, &[ebi])];
+                    let dbr = pgw_request(request, sess.sgw_s5c_teid, seq, ies);
+                    (dbr, T::DeleteBearerResponse)
+                }
+            };
+            let to = server.local_addr();
+            pgw.sock.send_to(&msg.encode(), to).await.unwrap();
+            let at_mme = recv_s11(&mme).await.expect("relayed to the MME");
+
+            let mut rsp = Gtp2Message::new(nextgcore_gtp::v2::header::Gtp2Header::new(
+                response as u8,
+                sgw_s11_teid,
+                at_mme.header.sequence_number,
+            ));
+            rsp.add_ie(Gtp2CauseIe::new(cause).to_ie(0));
+            if let Some(kind) = options {
+                rsp.add_ie(Gtp2Ie::from_slice(kind, 0, &contents));
+            }
+            bc.set_cause(&Gtp2CauseIe::new(cause));
+            if request as u8 == T::CreateBearerRequest as u8 && cause == ok {
+                let s1u = at_mme.bearer_context(0).unwrap().unwrap().fteid(0);
+                bc = mme_bc(ebi, cause, 0x0E0B_3820, &s1u.unwrap().unwrap());
+            }
+            rsp.add_bearer_context(0, &bc);
+            mme.send_to(&rsp.encode(), server.local_addr()).unwrap();
+
+            let nth = answers.entry(response as u8).or_insert(0);
+            *nth += 1;
+            let answered = pgw_wait(&pgw, response, *nth).await;
+            let answer = answered.last().unwrap();
+            assert_eq!(answer.header.sequence_number, seq);
+            assert_eq!(cause_of(answer), cause, "case {n}");
+            for kind in [pco, epco] {
+                let got = answer.get_ie(kind, 0).map(|ie| ie.value.to_vec());
+                let sent = options.filter(|k| *k == kind).map(|_| contents.to_vec());
+                assert_eq!(got, sent, "case {n}, IE {kind}");
+            }
+        }
+        ctx.ue_remove(ue.id);
+        sgwc_self().set_pgw_s5c_peer(None);
+        server.close();
+    }
+
     /// #1025, TS 29.274 Table 7.2.9.1-1: a Delete Session Request for a Serving GW
     /// relocation (SI set, OI clear) deletes the local resources only: the PGW keeps
     /// the session the new SGW now serves.
