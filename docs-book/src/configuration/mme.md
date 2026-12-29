@@ -163,6 +163,8 @@ With N26 on, an idle UE that comes from 5GS keeps its PDU sessions as PDN connec
 - A PDN connection that the SGW-C refuses, does not answer in time, or that has no F-TEID of its PDN GW is given up. An answer that comes later is deleted at the gateways. The UE sets the connection up again.
 - Update `sgwcd` before `mmed`: an older `sgwcd` takes the request for a new PDN connection.
 
+`deploy/eks/profiles/interworking` is an example with both cores. Its `mme.yaml` has N26 on port 2124, because S11 has 2123 on the same address, and the AMF has `AMF_N26_MME_ADDR` with that port.
+
 ### Without N26
 
 A UE takes an IPv4 PDU session to EPS by itself: it attaches, or asks for a further PDN connection, with the request type "handover" and the PDU session ID in its protocol configuration options (TS 23.502 §4.11.2.2, #3707). There is nothing to configure for it.

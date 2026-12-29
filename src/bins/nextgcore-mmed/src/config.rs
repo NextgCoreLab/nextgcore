@@ -1194,6 +1194,26 @@ mod tests {
         );
     }
 
+    /// The MME of `deploy/eks/profiles/interworking` is that of the EPC with N26, on a port
+    /// that S11 leaves free.
+    #[test]
+    fn the_interworking_profile_is_the_shipped_config_with_n26_3835() {
+        const INTERWORKING: &str = "../../../deploy/eks/profiles/interworking/mme.yaml";
+        let mut ctx = MmeContext::new();
+        assert!(load_config(&mut ctx, INTERWORKING));
+        let addr = |last: u8, port: u16| std::net::SocketAddr::from(([172, 24, 0, last], port));
+        assert_eq!(ctx.n26_list, [addr(5, 2124)]);
+        assert_eq!(ctx.amf_n26_list, [addr(10, 2123)]);
+        assert!(!ctx.gtpc_list.contains(&ctx.n26_list[0]));
+
+        let read = |path| -> serde_yaml::Value {
+            serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let mut with_n26 = read(INTERWORKING);
+        with_n26["mme"].as_mapping_mut().unwrap().remove("n26");
+        assert_eq!(with_n26, read(SHIPPED_CONFIG), "the two files differ in more than N26");
+    }
+
     #[test]
     fn test_algorithm_name_parsing() {
         assert_eq!(parse_eia("EIA2"), 2);

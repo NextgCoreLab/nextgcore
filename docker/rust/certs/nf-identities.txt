@@ -74,6 +74,8 @@
 #   probe-eec         its `callers` arm (callers.yaml), an EAS provider and an EEC
 #   hss               deploy/eks/profiles/epc: its Secret hss-sbi-tls, made by hand
 #                     (docs-book/src/configuration/hss.md)
+#                     and deploy/eks/profiles/interworking, whose Secret is issued as
+#                     the other NFs' are
 # Outside this repo (docker-compose.sbi-roundtrip.yml fills their volumes):
 #   sbi-rt-af,        nextgsim's interop-e2e nightly: its sbi-roundtrip client
 #   sbi-rt-nef,       registers at the default stack's NRF as an AF, a NEF and

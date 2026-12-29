@@ -2,8 +2,8 @@
 
 An EKS-targeted deployment for the nextgcore 5G control/user plane plus the
 nextgsim gNB/UE (PROFILE=5g), the nextgcore EPC plus the nextgsim LTE eNB/UE
-(PROFILE=epc), or the 5G stack built with the 6G / research features
-(PROFILE=6g). This is a **lab / non-production** deployment. Read
+(PROFILE=epc), both as one core with N26 between them (PROFILE=interworking), or
+the 5G stack built with the 6G / research features (PROFILE=6g). This is a **lab / non-production** deployment. Read
 "Known limitations" before pointing it at anything shared.
 
 The existing `nextgcore/k8s/` manifests target **Kind** (`deploy.sh` calls
@@ -27,6 +27,12 @@ deploy/eks/
 │   │   ├── namespace.yaml      nextg-epc, pod-security privileged
 │   │   ├── profile.env         namespace, images, features, rollout hooks
 │   │   └── scripts/            epc-run.sh (entrypoint), epc-peers-check.sh (liveness)
+│   ├── interworking/         PROFILE=interworking (nextg-interworking): 5g + epc as one core
+│   │   ├── kustomization.yaml  ../5g + epc/ and the patches of both
+│   │   ├── epc/                ../epc without its store, PCRF, PGW-C and PGW-U
+│   │   ├── mme.yaml            the compose mme.yaml plus N26
+│   │   ├── profile.env         sources ../5g/profile.env; the N26 switch
+│   │   └── test-render.sh      self-test, no cluster
 │   └── 6g/                   PROFILE=6g (nextg-6g): the 5g overlay, feature build
 │       ├── kustomization.yaml  ../5g in namespace nextg-6g
 │       ├── namespace.yaml      nextg-6g, pod-security privileged
@@ -42,7 +48,7 @@ deploy/eks/
 ├── lib/image-tag.sh          git-SHA image tag, shared by both scripts
 ├── lib/profile.sh            PROFILE loader, shared by both scripts
 ├── lib/platform.sh           PLATFORM loader and hook contract (deploy-eks.sh)
-├── build-and-push.sh         build the profile's images (12 for 5g and 6g, 9 for epc), push to ECR or REGISTRY
+├── build-and-push.sh         build the profile's images (12 for 5g and 6g, 9 for epc, 18 for interworking), push to ECR or REGISTRY
 ├── deploy-eks.sh             apply the overlay in dependency order
 └── README.md
 ```
@@ -156,7 +162,8 @@ stage, in namespace `nextg-epc`:
 Every EPC Deployment (not mongodb or its init Job) has `nodeSelector: nextg.io/dataplane=true`, so
 at least one node must carry that label (CloudFormation
 `EnableDataPlanePrivileges=true` sets it on the node group; on an existing
-cluster, `kubectl label node <n> nextg.io/dataplane=true`).
+cluster, `kubectl label node <n> nextg.io/dataplane=true`). On OpenShift the
+selector is dropped, unless `OPENSHIFT_DATAPLANE_NODE_LABELLED=true`.
 
 **Configs.** The compose configs are mounted unmodified, from their real
 paths (hence `--load-restrictor LoadRestrictionsNone`).
@@ -270,6 +277,60 @@ with `/dev/net/tun`. lte-ue gets NET_ADMIN and `/dev/net/tun`. The sysctls
 (`ip_forward`, loose `rp_filter`) are not on the kubelet's safe list, so a
 privileged busybox init container writes them into the pod's network
 namespace. No `hostNetwork`, NodePort or LoadBalancer is used.
+
+## PROFILE=interworking
+
+The 5GS and the EPC as one core, in namespace `nextg-interworking`, for the
+interworking of TS 23.501 §5.17.2.
+
+**Not run yet.** The profile was only rendered and checked without a cluster
+(`profiles/interworking/test-render.sh`). No UE has used it so far.
+
+- The NFs, the gNB and the UE of PROFILE=5g. `smf` is also the PGW-C, `upf` also
+  the PGW-U. The Services `pgwc` and `pgwu` have their pods.
+- `hss`, `mme`, `sgwc`, `sgwu`, `enb` and `lte-ue` of PROFILE=epc. The default
+  bearer goes over sgwc and sgwu. There is one MongoDB, and no pcrf: the PCF has
+  the policy.
+- The HSS registers at the NRF and tells the UDM when a UE registers in EPS. Its
+  certificate is issued with those of the other NFs.
+
+| Setting | Meaning |
+|---|---|
+| `N26=true` (default) | N26 between `amf` (port 2123) and `mme` (port 2124), and EPS bearers for the PDU sessions |
+| `N26=false` | interworking without N26: `AMF_N26_*`, `MME_N26_INTERWORKING`, `SMF_EPS_INTERWORKING` and `mme.n26` are all left out |
+| `S1AP_PROTOCOL` | as in PROFILE=epc |
+
+```bash
+PROFILE=interworking ./build-and-push.sh    # names the build commands for what is missing
+ENABLE_DATAPLANE=true PROFILE=interworking N26=true ./deploy-eks.sh
+```
+
+The nodes need what PROFILE=epc needs: the label `nextg.io/dataplane=true` and
+the `sctp` kernel module, because S1-MME is kernel SCTP. On OpenShift use
+`OPENSHIFT_PHASE=p2`. In `p1` and `p1b` there is no `sgwu`, and `sgwc` waits for it.
+
+**Two UEs, one subscriber.** `ue` and `lte-ue` have the same IMSI. `lte-ue` has 0
+replicas at first. Both at the same time are a wrong test: the
+core sees one subscriber that registers in two places. To go from the 5GS to the EPC:
+
+```bash
+kubectl scale -n nextg-interworking deploy/ue --replicas=0
+kubectl rollout status -n nextg-interworking deploy/ue
+kubectl scale -n nextg-interworking deploy/lte-ue --replicas=1
+```
+
+The other way round for the EPC to the 5GS. A deploy sets the replicas back. This
+is a UE that attaches afresh. The simulators have no UE that moves between the
+systems with its context, so the moves over N26 need another UE.
+
+**When a pod is replaced.** The EPC's pods and, with N26, `amf` look their peers up
+at the start of the container and restart when a peer has another address (see
+PROFILE=epc). **So when the MME pod gets a new address, `amf` restarts and all UEs
+in the 5GS register again** (#3837). With `N26=false` the AMF does not depend on the
+MME.
+
+**Privileges.** As in PROFILE=epc and in PROFILE=5g with the data plane: `sgwu` and
+`upf` are privileged, `ue` and `lte-ue` have what they have there.
 
 ## PROFILE=6g
 

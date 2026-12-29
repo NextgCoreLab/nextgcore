@@ -9,7 +9,7 @@ whether the render fits what the project's ResourceQuotas have left.
 container has limits). <resourcequotas.json> is `kubectl get resourcequota -o
 json` of the project; <our-pods.json> is `kubectl get pods -o json` of the pods
 an earlier deploy of ours runs (label app.kubernetes.io/part-of in nextg,
-nextgcore, nextgsim), which this deploy replaces.
+nextgcore, nextgsim, nextg-epc), which this deploy replaces.
 
 For each ResourceQuota and each of limits.cpu and limits.memory it sets a
 hard value for: used - ours + render <= hard. "ours" counts our pods that are

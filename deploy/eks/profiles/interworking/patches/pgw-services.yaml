@@ -1,0 +1,18 @@
+# The EPC's names of the PGW-C and the PGW-U, for the pods of the SMF and the UPF.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgwc
+  namespace: nextg-epc
+spec:
+  selector:
+    app.kubernetes.io/name: smf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgwu
+  namespace: nextg-epc
+spec:
+  selector:
+    app.kubernetes.io/name: upf
