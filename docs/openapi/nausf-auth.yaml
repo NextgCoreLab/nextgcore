@@ -66,6 +66,14 @@ paths:
         '404':
           $ref: '#/components/responses/404'
 
+    delete:
+      summary: 'Delete the result of a 5G-AKA authentication'
+      parameters:
+        - {name: authCtxId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
   /ue-authentications/{authCtxId}/eap-session:
     post:
       summary: EAP session message (EAP-AKA')
@@ -90,6 +98,24 @@ paths:
           $ref: '#/components/responses/400'
         '404':
           $ref: '#/components/responses/404'
+
+    delete:
+      summary: 'Delete the result of an EAP authentication'
+      parameters:
+        - {name: authCtxId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /ue-authentications/deregister:
+    post:
+      summary: 'Clear the security context of a UE'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
   parameters:

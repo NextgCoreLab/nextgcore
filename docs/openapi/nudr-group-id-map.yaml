@@ -1,0 +1,60 @@
+openapi: 3.0.3
+info:
+  title: 'UDR: Nudr_GroupIDmap'
+  version: 1.0.0
+  description: 'The paths and methods that nextgcore-udrd serves (TS 29.504). The data types are not described here.'
+
+servers:
+  - url: '{apiRoot}/nudr-group-id-map/v1'
+    variables:
+      apiRoot:
+        default: http://localhost:7777
+
+paths:
+  /nf-group-ids:
+    get:
+      summary: 'Find the NF groups of a subscriber'
+      parameters:
+        - {name: subscriberId, in: query, required: true, schema: {type: string}}
+        - {name: nf-type, in: query, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /nf-group-ids/subscriptions:
+    post:
+      summary: 'Create a subscription'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /nf-group-ids/subscriptions/{subscriptionId}:
+    get:
+      summary: 'Read a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    put:
+      summary: 'Replace a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}

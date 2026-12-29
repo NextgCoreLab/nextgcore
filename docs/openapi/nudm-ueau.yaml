@@ -73,6 +73,19 @@ paths:
         '400':
           $ref: '#/components/responses/400'
 
+  /{supi}/auth-events/{authEventId}:
+    put:
+      summary: 'Delete the result of an authentication'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+        - {name: authEventId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
 components:
   schemas:
     AuthenticationInfoRequest:

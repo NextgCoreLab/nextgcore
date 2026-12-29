@@ -1,0 +1,187 @@
+openapi: 3.0.3
+info:
+  title: 'EES: Eees_EASRegistration, Eees_EASDiscovery, Eees_EECRegistration'
+  version: 1.0.0
+  description: 'The paths and methods that nextgcore-eesd serves (TS 29.558, TS 24.558). The data types are not described here.'
+
+servers:
+  - url: '{apiRoot}'
+    variables:
+      apiRoot:
+        default: http://localhost:7777
+
+paths:
+  /eees-easregistration/v1/registrations:
+    post:
+      summary: 'Create an EAS registration'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'List or find EAS registrations'
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /eees-easregistration/v1/registrations/{registrationId}:
+    get:
+      summary: 'Read an EAS registration'
+      parameters:
+        - {name: registrationId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    put:
+      summary: 'Replace an EAS registration'
+      parameters:
+        - {name: registrationId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify an EAS registration'
+      parameters:
+        - {name: registrationId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete an EAS registration'
+      parameters:
+        - {name: registrationId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /eees-easdiscovery/v1/eas-profiles/request-discovery:
+    post:
+      summary: 'Find EASs'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /eees-easdiscovery/v1/subscriptions:
+    post:
+      summary: 'Create a subscription'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'List the subscriptions'
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /eees-easdiscovery/v1/subscriptions/{subscriptionId}:
+    get:
+      summary: 'Read a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    put:
+      summary: 'Replace a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /eees-eecregistration/v1/registrations:
+    post:
+      summary: 'Create an EEC registration'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'List or find EEC registrations'
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /eees-eecregistration/v1/registrations/{registrationId}:
+    get:
+      summary: 'Read an EEC registration'
+      parameters:
+        - {name: registrationId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    put:
+      summary: 'Replace an EEC registration'
+      parameters:
+        - {name: registrationId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify an EEC registration'
+      parameters:
+        - {name: registrationId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete an EEC registration'
+      parameters:
+        - {name: registrationId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}

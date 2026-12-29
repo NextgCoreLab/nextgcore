@@ -149,6 +149,17 @@ paths:
         "204":
           description: Subscription removed
 
+    patch:
+      summary: 'Extend a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
 components:
   parameters:
     NfInstanceId:
