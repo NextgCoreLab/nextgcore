@@ -12,21 +12,11 @@ To send the requests of the NFs through this SCP, set `NEXTGCORE_SBI_SCP` on the
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/scp.yaml`:
+From `nextgcore/docker/rust/configs/scp.yaml`, without its comments:
 
 ```yaml
-# NextGCore SCP (Service Communication Proxy) Configuration
-# For Docker deployment with Rust implementation
-
 logger:
-  file:
-    path: /var/log/nextgcore/scp.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 scp:
   sbi:
@@ -36,13 +26,11 @@ scp:
     client:
       nrf:
         - uri: https://172.22.0.10:7777
-    # TLS configuration (G36: SBI TLS)
     tls:
       enabled: false
       cert: /etc/nextgcore/certs/scp.crt
       key: /etc/nextgcore/certs/scp.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"
+
   plmn_ids:
     - { mcc: "999", mnc: "70" }
 ```
@@ -55,9 +43,9 @@ Note that the shipped `docker-compose.yml` service (`scp:`) does not mount this 
 
 `nextgcore-scpd` deserializes its `scp` section in `src/bins/nextgcore-scpd/src/config.rs` (serde `Deserialize` structs) and `main.rs` resolves each value as CLI flag > env var > file > built-in default via `config::resolve`. The resolved values are plumbed into `ScpProxyConfig` (`proxy.rs`) and `SbiServerConfig` (`sbi_path.rs`).
 
-### Which YAML fields are live, and which are inert
+### The keys of the file
 
-**Live** — read by `config.rs` / `main.rs`, and used when no CLI flag or environment variable supplies the value:
+They are used when no command line flag and no environment variable gives the value:
 
 | key | effect |
 |---|---|
@@ -79,11 +67,9 @@ A file that cannot be read or parsed stops the start.
 
 `scp.plmn_ids` is shipped as 999-70: set it to your PLMNs. All other `scp`-level keys are shipped **commented out**, so the built-in defaults apply unless an operator uncomments them.
 
-**Inert** — present in the shipped file and not read anywhere:
+There is no key for a CA bundle or a minimum TLS version. A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
-- **`logger.level` is read; `logger.file.path` is not.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). There is no working log-file output (`-l/--log-file` is accepted but unused).
-- **`global.max.ue` / `global.max.peer`.** Not read; `scp_context_init()` takes no size.
-- **`scp.sbi.tls.ca` and `scp.sbi.tls.min_version`.** There is no CA-bundle or minimum-version knob in the code; the rest of the `tls` block *is* read.
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
 
 ## Command-line flags
 

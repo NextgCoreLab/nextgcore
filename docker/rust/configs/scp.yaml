@@ -2,14 +2,7 @@
 # For Docker deployment with Rust implementation
 
 logger:
-  file:
-    path: /var/log/nextgcore/scp.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 scp:
   sbi:
@@ -26,8 +19,6 @@ scp:
       enabled: false
       cert: /etc/nextgcore/certs/scp.crt
       key: /etc/nextgcore/certs/scp.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"
     # CAs (PEM file) that issue the NFs' certificates for signing Client
     # Credentials Assertions (TS 33.501 §13.3.8). With it the SCP verifies a
     # consumer's assertion itself; use the file of nrf.sbi.oauth2.cca_trust_anchors.

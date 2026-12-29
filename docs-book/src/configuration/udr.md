@@ -12,23 +12,13 @@ Configuration is split between a YAML file (default path `/etc/nextgcore/udr.yam
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/udr.yaml`:
+From `nextgcore/docker/rust/configs/5gc/udr.yaml`, without its comments:
 
 ```yaml
-# UDR (Unified Data Repository) Configuration
-# Docker container configuration for 5G Core deployment
-
 db_uri: mongodb://172.23.0.2/nextgcore
 
 logger:
-  file:
-    path: /var/log/nextgcore/udr.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 udr:
   sbi:
@@ -38,14 +28,12 @@ udr:
     client:
       nrf:
         - uri: https://172.23.0.10:7777
-    # TLS configuration (G36: SBI TLS)
-    # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-    tls:
-      enabled: false
-      cert: /etc/nextgcore/certs/udr.crt
-      key: /etc/nextgcore/certs/udr.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"
+  group_id_map:
+    - supi_prefix: "imsi-00101"
+      nf_group_ids:
+        UDM: udm-group-1
+        AUSF: ausf-group-1
+        UDR: udr-group-1
 ```
 
 An OAuth2-enforcing variant (`udr-oauth2.yaml`, used via `docker-compose.oauth2.yml`) is identical except it adds, under `udr.sbi`:
@@ -76,13 +64,12 @@ These are the fields actually read by the daemon. The serde structs are `UdrYaml
 | `udr.group_id_map[]` | `supi_prefix`, `nf_group_ids` | absent → no groups | The NF groups of the subscribers whose identity begins with `supi_prefix`, for example `imsi-00101` or `msisdn-49`: `nf_group_ids` has the group by NF type (`UDM: udm-group-1`). The longest prefix counts, an empty one is for everybody. The NRF asks for them ([The group of a subscriber](nrf.md#the-group-of-a-subscriber)). |
 | `udr.served_subscribers` | object | absent → everybody | Which subscribers the profile at the NRF says this UDR serves (`udrInfo`): `supi_ranges`, `gpsi_ranges`, `group_id`, and `any_ue` for requests that name no subscriber (#3602). See [Served subscribers](overview.md#served-subscribers). A wrong value stops the start. |
 
-## Parsed-but-inert / decorative YAML fields
+## Other settings
 
-The daemon deserializes only the fields above; unknown YAML keys are silently ignored by serde. In the shipped example files:
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **TLS.** The listener follows the SBI security profile and, under `dev`, `--tls`/`--tls-cert`/`--tls-key`.
 
-- **`logger.level` is read; `logger.file.path` is inert.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs always go to stderr; see the `--log-file` caveat below.
-- **`global.max.ue` / `global.max.peer` are inert.** No struct deserializes the `global` section.
-- **`udr.sbi.tls.*` (enabled/cert/key/ca/min_version) is inert.** `SbiYaml` has only `server`, `client`, and `oauth2` members; TLS is controlled exclusively by the CLI flags `--tls`/`--tls-cert`/`--tls-key`.
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 

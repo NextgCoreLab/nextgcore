@@ -8,10 +8,9 @@ Configuration is almost entirely CLI flags and environment variables. A YAML fil
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/mbsmf.yaml`:
+From `nextgcore/docker/rust/configs/5gc/mbsmf.yaml`, without its comments:
 
 ```yaml
-# MB-SMF (Multicast/Broadcast Session Management Function) Configuration
 logger:
   level: info
 
@@ -21,8 +20,6 @@ mbsmf:
       - address: 0.0.0.0
         advertise: 172.23.0.33
         port: 7777
-  nrf:
-    uri: https://172.23.0.10:7777
 ```
 
 Note that in the docker deployment the values that actually matter are passed as CLI flags: the compose service runs `--sbi-addr 172.23.0.33 --sbi-port 7777 --nrf-uri https://172.23.0.10:7777` (see `docker/rust/docker-compose.yml`).
@@ -62,13 +59,14 @@ mbsmf:
 - When no TMGI of the range is free, an Allocate and a create without a TMGI are `500` with cause `INSUFFICIENT_RESOURCES`.
 - A multicast session is in the `mbsSessionList` of the profile from its create to its release: each is one NFUpdate, repeated every 5 s while the NRF fails. A session whose TMGI is in the `tmgi` range is not listed, unless it has an SSM too.
 
-### Parsed-but-inert / decorative YAML fields
+### Other settings
 
-Of the rest of the shipped example file:
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **`mbsmf.sbi.server[0]`** (#1312). The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the NRF registration. A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why.
+- **The NRF** is a flag, `--nrf-uri`.
 
-- **`logger.level` is read.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691).
-- **`mbsmf.sbi.server[0]` is read (#1312).** The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the NRF registration. A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why. A config that does not parse fails startup (#1313).
-- **`mbsmf.nrf.uri` is inert.** Unlike some other NFs (e.g. NSACF, which falls back YAML→CLI), the MB-SMF takes its NRF URI only from the `--nrf-uri` flag; the docker deployment passes it on the command line and the YAML entry merely mirrors it.
+Without the file the NF starts with the defaults. A file that does not parse stops the start (#1313).
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 > **Clock:** this NF refuses to start when the local clock reads before 2020-01-01, because its PFCP Recovery Time Stamp would be wrong. See [A set clock is required](overview.md#a-set-clock-is-required-pfcp-nfs) for the remedy on RTC-less hosts.
 

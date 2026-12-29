@@ -4,41 +4,20 @@ The PCRF (Policy and Charging Rules Function, `nextgcore-pcrfd`) is the 4G/EPC p
 
 Configuration comes from a YAML file (default `/etc/nextgcore/pcrf.yaml`, `-c/--config`) and from the clap flags of the `Args` struct in `src/bins/nextgcore-pcrfd/src/main.rs`. The file's `pcrf:` section is parsed by `pcrf_context_parse_config` in `src/bins/nextgcore-pcrfd/src/context.rs`. It supplies the Diameter identity, realm and listen address, directly (`pcrf.diameter`) or through the freeDiameter file named by `pcrf.freeDiameter`. A flag passed on the command line beats both (see "Diameter identity precedence" below). The top-level `db_uri` and `logger.level` are read too. The session limit and the state file are flags only.
 
-> **Honesty note:** PCRF behavior is validated by this project's own unit tests and matched-simulator Docker E2E deployments, not by third-party conformance certification. Three things an operator should know up front: (1) **part of the YAML config file is inert** (`logger.file.path`, `global.max.*`; see below), and unknown keys anywhere in it are ignored without a warning, so a misspelt `pcrf.diameter` key silently keeps the lower-precedence value; (2) the freeDiameter file is read **only** through the YAML's `pcrf.freeDiameter` key, and only for its Identity, Realm, first ListenOn and Port. The `--diameter-config` flag is accepted but never read; (3) the subscriber store named by the top-level `db_uri` (or `--db-uri`) is opened at startup (#1459) and each Gx session's QCI, ARP and APN-AMBR come from the subscriber's provisioned session for the APN; a configured store that cannot be reached **fails startup**.
+> **Honesty note:** PCRF behavior is validated by this project's own unit tests and matched-simulator Docker E2E deployments, not by third-party conformance certification. Three things an operator should know up front: (1) unknown keys anywhere in the YAML file are ignored without a warning, so a misspelt `pcrf.diameter` key silently keeps the lower-precedence value; (2) the freeDiameter file is read **only** through the YAML's `pcrf.freeDiameter` key, and only for its Identity, Realm, first ListenOn and Port. The `--diameter-config` flag is accepted but never read; (3) the subscriber store named by the top-level `db_uri` (or `--db-uri`) is opened at startup (#1459) and each Gx session's QCI, ARP and APN-AMBR come from the subscriber's provisioned session for the APN; a configured store that cannot be reached **fails startup**.
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/epc/pcrf.yaml`. `docker-compose-epc.yml` mounts it read-only at `/etc/nextgcore/pcrf.yaml`, mounts `configs/epc/freeDiameter/` at `/etc/freeDiameter`, and starts the daemon with `-c /etc/nextgcore/pcrf.yaml --diameter-addr 0.0.0.0:3868`:
+From `nextgcore/docker/rust/configs/epc/pcrf.yaml`, without its comments. `docker-compose-epc.yml` mounts it read-only at `/etc/nextgcore/pcrf.yaml`, mounts `configs/epc/freeDiameter/` at `/etc/freeDiameter`, and starts the daemon with `-c /etc/nextgcore/pcrf.yaml --diameter-addr 0.0.0.0:3868`:
 
 ```yaml
-# NextGCore PCRF Configuration for Docker EPC Deployment
-# Rust implementation
-
 db_uri: mongodb://mongodb:27017/nextgcore
 
 logger:
-  file:
-    path: /var/log/nextgcore/pcrf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 pcrf:
   freeDiameter: /etc/freeDiameter/pcrf.conf
-  # Diameter identity for this node. Commented out so this file keeps the
-  # built-in defaults; uncomment and set your PLMN to advertise a real
-  # Origin-Host/Origin-Realm. RFC 6733 6.1 routes and authorizes on
-  # Destination-Realm, so a wrong realm breaks interop with real peers.
-  # TS 23.003 19.2 formats the EPC realm as epc.mncNNN.mccMMM.3gppnetwork.org.
-  # An explicit --diameter-id/--diameter-realm flag overrides these.
-  # diameter:
-  #   identity: pcrf.epc.mnc001.mcc001.3gppnetwork.org
-  #   realm: epc.mnc001.mcc001.3gppnetwork.org
-  #   addr: 172.24.0.9
-  #   port: 3868
 ```
 
 ## YAML parameters
@@ -77,9 +56,9 @@ In the shipped Docker EPC deployment this file is `docker/rust/configs/epc/freeD
 ### Other keys
 
 - **`db_uri` opens the subscriber store (#1459).** The top-level `db_uri` (or `--db-uri`, which wins) names the MongoDB that each CCR's policy is read from. It is opened before the Diameter listener; an unreachable server is retried 5 times, 2 s apart, and then **fails startup**, as does a malformed URI. A SIGTERM during that wait exits cleanly. Each attempt waits one server selection, which nextgcore-dbi bounds unless the URI sets `serverSelectionTimeoutMS` itself. Store reads run with `block_in_place`, so a slow read does not hold a Diameter runtime worker. With no `db_uri` configured the PCRF still starts, logs a warning, and answers the built-in default (see Behavior notes). Before #1459 the key was never read.
-- **`logger.level` is read; `logger.file.path` is inert.** Logging goes to stderr via `env_logger`. The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). The `-l/--log-file` flag is also accepted but never used.
-- **`global.max.ue` / `global.max.peer` are inert.** The only session limit is the `--max-sess` flag (and even that is stored, not enforced — see Behavior notes).
-- **No `pcrf.metrics.server[]`** (removed from the shipped config, #1312): no Prometheus/metrics HTTP server is started by this binary.
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **Limits.** The only one is `--max-sess`, and it is stored, not enforced (see Behavior notes).
+- **Metrics.** The PCRF has no metrics listener.
 
 ## Command-line flags
 

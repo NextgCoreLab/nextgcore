@@ -2,14 +2,7 @@
 # Docker container configuration for 5G Core deployment
 
 logger:
-  file:
-    path: /var/log/nextgcore/nssf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 nssf:
   sbi:
@@ -31,11 +24,3 @@ nssf:
     # nssf-oauth2.yaml variant (or set require: true) for a real posture.
     oauth2:
       require: false
-    # TLS configuration (G36: SBI TLS)
-    # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-    tls:
-      enabled: false
-      cert: /etc/nextgcore/certs/nssf.crt
-      key: /etc/nextgcore/certs/nssf.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"

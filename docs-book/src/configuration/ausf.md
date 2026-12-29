@@ -2,27 +2,17 @@
 
 The AUSF (Authentication Server Function, `nextgcore-ausfd`) runs primary UE authentication — both 5G-AKA and EAP-AKA' (RFC 5448/9048) — deriving KAUSF/KSEAF and confirming results to the UDM, per TS 33.501 and TS 29.509 (as cited in the daemon's source comments). Its SBI router (`ausf_sbi_request_handler` in `src/bins/nextgcore-ausfd/src/app.rs`) serves the `Nausf_UEAuthentication` API (`POST /nausf-auth/v1/ue-authentications`, `PUT .../{authCtxId}/5g-aka-confirmation`, `POST .../{authCtxId}/eap-session`, `DELETE .../{authCtxId}`) plus the Wave-6 F-03 producer services `Nausf_SoRProtection` (`POST /nausf-sorprotection/v1/{supi}/ue-sor`) and `Nausf_UPUProtection` (`POST /nausf-upuprotection/v1/{supi}/ue-upu`), both TS 29.509 per code comments (the vendored `specs/TS29509_Nausf_SoRProtection.yaml` / `TS29509_Nausf_UPUProtection.yaml` are referenced from `sor_protection.rs` / `upu_protection.rs`).
 
-Configuration is split between a YAML file (default path `/etc/nextgcore/ausf.yaml`, overridable with `-c/--config`) and command-line flags, with this precedence: the CLI `--sbi-addr`/`--sbi-port` beat the YAML `ausf.sbi.server[0]` address/port, which beat `127.0.0.1`/`7777` (#1312; the YAML used to override the flags). What is registered with the NRF is set apart from the bind: `--sbi-advertise`, `NEXTGCORE_SBI_ADVERTISE`, the YAML `advertise`, then the bind address, never a wildcard. The YAML carries only the SBI endpoint, the NRF URI, and the OAuth2 knob; everything else (log level, UE capacity, TLS flags) is CLI-only. A few environment variables are also read — see the behavior notes. Since the Wave-6 H1 lib split, `main.rs` is a thin wrapper around `nextgcore_ausfd::run()`; all logic including the clap `Args` struct lives in `src/bins/nextgcore-ausfd/src/app.rs`.
+Configuration is split between a YAML file (default path `/etc/nextgcore/ausf.yaml`, overridable with `-c/--config`) and command-line flags, with this precedence: the CLI `--sbi-addr`/`--sbi-port` beat the YAML `ausf.sbi.server[0]` address/port, which beat `127.0.0.1`/`7777` (#1312; the YAML used to override the flags). What is registered with the NRF is set apart from the bind: `--sbi-advertise`, `NEXTGCORE_SBI_ADVERTISE`, the YAML `advertise`, then the bind address, never a wildcard. The YAML has the keys of the table below; the UE capacity and the TLS are set with flags. A few environment variables are also read — see the behavior notes. Since the Wave-6 H1 lib split, `main.rs` is a thin wrapper around `nextgcore_ausfd::run()`; all logic including the clap `Args` struct lives in `src/bins/nextgcore-ausfd/src/app.rs`.
 
-> **Honesty note:** AUSF behavior is validated by this project's own unit tests, in-crate strict-peer integration tests (the lib-target exists precisely so peer NF crates can drive the real `ausf_sbi_request_handler` in-process), and the matched-simulator docker E2E suite — not by third-party conformance certification. Known bespoke/non-normative points, all documented in code comments: the YAML `tls:` block is not wired to the live HTTP/2 server (see below); without `--tls` the listener's TLS comes from `NEXTGCORE_SBI_PROFILE` (mutual TLS under the default `production`, plaintext under the `dev` opt-out every shipped deployment sets); and the registered NFProfile is a simplified subset of TS 29.510.
+> **Honesty note:** AUSF behavior is validated by this project's own unit tests, in-crate strict-peer integration tests (the lib-target exists precisely so peer NF crates can drive the real `ausf_sbi_request_handler` in-process), and the matched-simulator docker E2E suite — not by third-party conformance certification. Known bespoke/non-normative points, all documented in code comments: without `--tls` the listener's TLS comes from `NEXTGCORE_SBI_PROFILE` (mutual TLS under the default `production`, plaintext under the `dev` opt-out every shipped deployment sets); and the registered NFProfile is a simplified subset of TS 29.510.
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/ausf.yaml`:
+From `nextgcore/docker/rust/configs/5gc/ausf.yaml`, without its comments:
 
 ```yaml
-# AUSF (Authentication Server Function) Configuration
-# Docker container configuration for 5G Core deployment
-
 logger:
-  file:
-    path: /var/log/nextgcore/ausf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 ausf:
   sbi:
@@ -32,25 +22,13 @@ ausf:
     client:
       nrf:
         - uri: https://172.23.0.10:7777
-    # TLS configuration (G36: SBI TLS)
-    # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-    tls:
-      enabled: false
-      cert: /etc/nextgcore/certs/ausf.crt
-      key: /etc/nextgcore/certs/ausf.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"
-  security:
-    pqc:
-      enabled: false
-      prefer_pqc: false
 ```
 
 There is no `ausf-oauth2.yaml` variant (despite a code comment mentioning one): the OAuth2 compose overlay (`docker-compose.oauth2.yml`) enables enforcement for the AUSF via the `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` environment variable instead.
 
 ## YAML parameters
 
-These are the fields actually deserialized by the daemon (`#[derive(Deserialize)]` structs `AusfYaml`/`AusfSection`/`SbiYaml`/`SbiServerYaml`/`SbiClientYaml`/`NrfClientYaml` in `src/bins/nextgcore-ausfd/src/app.rs`), plus one knob read via a raw `serde_yaml::Value` scan. If the file is missing, or fails to parse as `AusfYaml`, the daemon silently proceeds on CLI defaults (`if let Ok(...)` — a malformed file is not an error).
+These are the fields actually deserialized by the daemon (`#[derive(Deserialize)]` structs `AusfYaml`/`AusfSection`/`SbiYaml`/`SbiServerYaml`/`SbiClientYaml`/`NrfClientYaml` in `src/bins/nextgcore-ausfd/src/app.rs`), plus one knob read via a raw `serde_yaml::Value` scan. Without the file the AUSF starts with the defaults. A file that does not parse stops the start.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -64,14 +42,13 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `ausf.udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm) | How fast the authentication results are given to the UDM again after a data loss (#3628). An unknown key, or a value that cannot work, stops the start. |
 | `ausf.served_subscribers` | object | absent → everybody | Which subscribers the profile at the NRF says this AUSF serves (`ausfInfo`): `supi_ranges`, `routing_indicators`, `group_id`. See [Served subscribers](overview.md#served-subscribers). A wrong value stops the start. |
 
-### Parsed-but-inert / decorative YAML fields
+### Other settings
 
-Unknown YAML keys are silently ignored by serde. In the shipped `ausf.yaml`, the following blocks are decorative:
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **UE capacity.** The number of authentications held at once is `--max-ue` (default `4096`), not a key of the file.
+- **TLS.** The listener follows the SBI security profile (`NEXTGCORE_SBI_PROFILE`, see [Configuration Overview](./overview.md)) and, under `dev`, `--tls`.
 
-- **`logger.level` is read; `logger.file.path` is inert.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). Nothing writes to the YAML's log-file path.
-- **`global.max.ue` / `global.max.peer` are inert.** The number of authentications held at once comes from the CLI flag `--max-ue` (default `4096`). `max.peer` is read by nothing in this binary.
-- **`ausf.sbi.tls.*` (enabled/cert/key/ca/min_version) is inert.** The TLS of the listener comes from the SBI security profile (`NEXTGCORE_SBI_PROFILE`, see [Configuration Overview](./overview.md)) and, under `dev`, from `--tls`.
-- **`ausf.security.pqc.*` is inert.** No PQC code path exists in this binary.
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 

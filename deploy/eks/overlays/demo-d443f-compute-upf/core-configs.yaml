@@ -21,13 +21,7 @@ metadata:
 data:
   nrf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/nrf.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
     nrf:
       serving:
         - plmn_id:
@@ -76,29 +70,8 @@ data:
             - "6b1d7e3c-0000-4000-8000-000000000af0"
   upf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/upf.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
     upf:
-      pfcp:
-        server:
-          - address: 0.0.0.0
-            port: 8805
-      gtpu:
-        server:
-          - address: 0.0.0.0
-            port: 2152
-      session:
-        - subnet: 10.45.0.0/16
-          gateway: 10.45.0.1
-          dev: ogstun
-        - subnet: 2001:db8:cafe::/48
-          gateway: 2001:db8:cafe::1
-          dev: ogstun
       # nextgsim#476: the co-located EAS's load file (patches/upf-eas.yaml), on an
       # emptyDir this container mounts read-only. Used only with the demo on.
       d443f:

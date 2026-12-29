@@ -4,11 +4,6 @@
 logger:
   level: info
 
-global:
-  max:
-    ue: 1024
-    peer: 64
-
 nrf:
   serving:
     - plmn_id:

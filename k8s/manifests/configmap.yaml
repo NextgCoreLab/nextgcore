@@ -8,13 +8,7 @@ metadata:
 data:
   nrf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/nrf.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
     nrf:
       serving:
         - plmn_id:
@@ -61,13 +55,7 @@ data:
 
   ausf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/ausf.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
     ausf:
       sbi:
         server:
@@ -79,13 +67,10 @@ data:
 
   udm.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/udm.log
       level: info
     global:
       max:
         ue: 1024
-        peer: 64
     udm:
       hnet:
         - id: 1
@@ -105,13 +90,7 @@ data:
   udr.yaml: |
     db_uri: mongodb://mongodb.nextg-system.svc.cluster.local:27017/nextgcore
     logger:
-      file:
-        path: /var/log/nextgcore/udr.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
     udr:
       sbi:
         server:
@@ -124,13 +103,7 @@ data:
   pcf.yaml: |
     db_uri: mongodb://mongodb.nextg-system.svc.cluster.local:27017/nextgcore
     logger:
-      file:
-        path: /var/log/nextgcore/pcf.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
     pcf:
       sbi:
         server:
@@ -157,13 +130,7 @@ data:
 
   nssf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/nssf.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
     nssf:
       sbi:
         server:
@@ -185,13 +152,7 @@ data:
 
   bsf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/bsf.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
     bsf:
       # Full tables of this size need about 60 MB, half of the pod's memory limit
       # (bsf.yaml). Raise both together (#3011).
@@ -209,13 +170,7 @@ data:
 
   amf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/amf.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
     amf:
       sbi:
         server:
@@ -259,13 +214,10 @@ data:
 
   smf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/smf.log
       level: info
     global:
       max:
         ue: 1024
-        peer: 64
     smf:
       sbi:
         server:
@@ -274,13 +226,6 @@ data:
         client:
           nrf:
             - uri: https://nrf.nextg-system.svc.cluster.local:7777
-      pfcp:
-        server:
-          - address: 0.0.0.0
-            port: 8805
-        client:
-          upf:
-            - address: upf.nextg-system.svc.cluster.local
       gtpc:
         server:
           - address: 0.0.0.0
@@ -301,26 +246,4 @@ data:
 
   upf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/upf.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
-    upf:
-      pfcp:
-        server:
-          - address: 0.0.0.0
-            port: 8805
-      gtpu:
-        server:
-          - address: 0.0.0.0
-            port: 2152
-      session:
-        - subnet: 10.45.0.0/16
-          gateway: 10.45.0.1
-          dev: ogstun
-        - subnet: 2001:db8:cafe::/48
-          gateway: 2001:db8:cafe::1
-          dev: ogstun

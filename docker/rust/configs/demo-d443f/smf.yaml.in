@@ -1,19 +1,15 @@
 # SMF of the D443F compose stack (nextgsim#476): configs/5gc/smf.yaml plus the
 # demo: block (@MODE@ is set by the entrypoint from D443F_MODE). The UPF pool is
-# UPF_PFCP_ADDR (the compose file: upf-b,upf-a, #476 G3); the client.upf entry
-# below is the single-UPF default it replaces. No N6 delay measurement: eesd runs
-# D443A's `static` ranking here, with no smf_uri.
+# UPF_PFCP_ADDR (the compose file: upf-b,upf-a, #476 G3). No N6 delay
+# measurement: eesd runs D443A's `static` ranking here, with no smf_uri.
 # Built with --features demo-d443f-compute-upf (compute-aware-upf).
 
 logger:
-  file:
-    path: /var/log/nextgcore/smf.log
   level: info
 
 global:
   max:
     ue: 1024
-    peer: 64
 
 smf:
   sbi:
@@ -23,13 +19,6 @@ smf:
     client:
       nrf:
         - uri: https://172.23.0.10:7777
-  pfcp:
-    server:
-      - address: 172.23.0.4
-        port: 8805
-    client:
-      upf:
-        - address: 172.23.0.7
   gtpc:
     server:
       - address: 172.23.0.4
