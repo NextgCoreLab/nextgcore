@@ -3,6 +3,7 @@
 //! Port of src/hss/hss-context.c - HSS context with IMSI/IMPI/IMPU hash tables,
 //! DB operations, and CX identity management
 
+use nextgcore_core::no_effect::NoEffect;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -634,8 +635,9 @@ pub struct DiameterYaml {
 #[derive(Debug, Default, Deserialize)]
 pub struct HssSectionYaml {
     pub diameter: Option<DiameterYaml>,
-    /// Path to a freeDiameter-style config. Recorded in `diam_conf_path` so a
-    /// deployment can be diagnosed; this daemon does not parse that format.
+    /// Path to a freeDiameter-style config. [`hss_context_parse_config`] loads it
+    /// as the lower-precedence source of what `hss.diameter` does not state
+    /// ([`apply_fd_conf`]).
     #[serde(rename = "freeDiameter")]
     pub free_diameter: Option<String>,
     pub sbi: Option<SbiYaml>,
@@ -683,6 +685,19 @@ impl SbiYaml {
 pub struct HssYaml {
     pub hss: Option<HssSectionYaml>,
 }
+
+const PORT_TLS: NoEffect = NoEffect::new(
+    "hss.diameter.port_tls",
+    "there is no TLS listener; hss.diameter.port is the port of S6a",
+);
+const SEC_PORT: NoEffect = NoEffect::new(
+    "SecPort of the freeDiameter file",
+    "there is no TLS listener; Port is the port of S6a",
+);
+const NO_FWD: NoEffect = NoEffect::new(
+    "hss.diameter.no_fwd",
+    "the HSS never forwards a request; remove the key",
+);
 
 /// Parse HSS configuration from YAML and apply it to the global context.
 ///
@@ -752,6 +767,7 @@ pub fn hss_context_parse_config(config_path: &str) -> Result<(), String> {
                             .join(", ")
                     );
                 }
+                SEC_PORT.warn_if(conf.sec_port.is_some());
                 apply_fd_conf(&mut ctx.diam_config, &conf);
             }
             Err(e) => log::warn!("Could not read freeDiameter config '{path}': {e}"),
@@ -764,6 +780,8 @@ pub fn hss_context_parse_config(config_path: &str) -> Result<(), String> {
     }
 
     if let Some(diam) = section.diameter {
+        PORT_TLS.warn_if(diam.port_tls.is_some());
+        NO_FWD.warn_if(diam.no_fwd.is_some());
         apply_diameter_yaml(&mut ctx.diam_config, diam);
     } else {
         log::debug!("{config_path}: no 'hss.diameter' block");
@@ -1041,6 +1059,46 @@ hss:
         let result = hss_context_parse_config(path.to_str().unwrap());
         std::fs::remove_file(&path).ok();
         assert!(result.is_err(), "a malformed config must not be accepted");
+    }
+
+    /// #3849: a key that is stored and not used gives one warning; the keys that
+    /// are used give none.
+    #[test]
+    fn a_diameter_key_without_effect_gives_one_warning_3849() {
+        nextgcore_core::test_log::init();
+        let dir = std::env::temp_dir().join(format!("nextgcore-hss-3849-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("hss.conf");
+        let yaml = dir.join("hss.yaml");
+        let warnings = |fd: &str, keys: &str| {
+            std::fs::write(&conf, format!("Identity = \"hss.localdomain\";\n{fd}")).unwrap();
+            let text = format!(
+                "hss:\n  freeDiameter: {}\n  diameter:\n    port: 3868\n{keys}",
+                conf.display()
+            );
+            std::fs::write(&yaml, text).unwrap();
+            let watch = nextgcore_core::test_log::watch("has no effect");
+            hss_context_parse_config(yaml.to_str().unwrap()).unwrap();
+            watch.records()
+        };
+        assert_eq!(
+            warnings("Port = 3868;\nNoRelay;\n", ""),
+            Vec::<String>::new()
+        );
+        let all = warnings(
+            "SecPort = 5868;\n",
+            "    port_tls: 5868\n    no_fwd: true\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        for setting in [
+            "SecPort of the freeDiameter file",
+            "hss.diameter.port_tls",
+            "hss.diameter.no_fwd",
+        ] {
+            let of = all.iter().filter(|r| r.contains(setting)).count();
+            assert_eq!(of, 1, "{setting}: {all:?}");
+        }
+        assert_eq!(all.len(), 3, "{all:?}");
     }
 
     /// #1536 review: a freeDiameter directive whose value does not parse is

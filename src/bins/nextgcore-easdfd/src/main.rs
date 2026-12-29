@@ -82,12 +82,14 @@ struct Args {
     #[arg(short = 'c', long, default_value = "/etc/nextgcore/easdf.yaml")]
     config: String,
 
+    /// Deprecated, no effect: the log goes to stderr
     #[arg(short = 'l', long)]
     log_file: Option<String>,
 
     #[arg(short = 'e', long)]
     log_level: Option<String>,
 
+    /// Disable color output
     #[arg(short = 'm', long)]
     no_color: bool,
 
@@ -489,8 +491,13 @@ fn resolve_enabled(cli_enabled: bool, yaml_enabled: Option<bool>) -> bool {
     cli_enabled || yaml_enabled.unwrap_or(false)
 }
 
-fn init_logging(level: &str) {
-    nextgcore_core::log::nf_log_builder(level).init();
+fn init_logging(args: &Args) {
+    // RUST_LOG if set, else --log-level: the same for every NF (#691).
+    nextgcore_core::log::nf_log_init(
+        &nextgcore_core::log::nf_log_level(args.log_level.as_deref(), Some(&args.config)),
+        args.no_color,
+    );
+    nextgcore_core::no_effect::LOG_FILE.warn_if(args.log_file.is_some());
 }
 
 fn setup_signal_handlers(shutdown: Arc<AtomicBool>) {
@@ -504,10 +511,7 @@ fn setup_signal_handlers(shutdown: Arc<AtomicBool>) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    init_logging(&nextgcore_core::log::nf_log_level(
-        args.log_level.as_deref(),
-        Some(&args.config),
-    ));
+    init_logging(&args);
     nextgcore_metrics::otel::log_otel_state();
 
     let config = load_config(&args.config)?;
