@@ -67,7 +67,7 @@ pub(super) async fn prepare(
             );
         }
         let from_eps = |b: &SmfBearer| {
-            let same = |f: &QosFlowSetup| f.e_rab_id == Some(b.ebi) && f.qfi == b.ebi;
+            let same = |f: &QosFlowSetup| f.e_rab_id == Some(b.ebi) && f.qfi == b.qfi;
             b.eps_rule_index != 0 && flows.iter().any(same)
         };
         let mut bearers = session_bearers(&sess);

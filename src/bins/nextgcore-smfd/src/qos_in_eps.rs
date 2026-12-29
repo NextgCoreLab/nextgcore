@@ -1,10 +1,11 @@
 //! A changed Session-AMBR or default QoS of a session that is in EPS, or on its way (#3799).
 //!
 //! In EPS the MME has them, for itself, the eNB and the UE, and gets a change in an Update Bearer
-//! Request for the default bearer (TS 23.401 §5.4.2.1, §5.4.3, TS 29.274 §7.2.15), with the mapped 5GS
-//! parameters that it changes for the UE (#3811). A UE in EPS gets no PDU SESSION MODIFICATION COMMAND. While the session moves, a change waits for the end of the
-//! move, and is told where the session is then. Back in 5GS, the UE and the NG-RAN are told what
-//! changed since they last had the session.
+//! Request for the default bearer (TS 23.401 §5.4.2.1, §5.4.3, TS 29.274 §7.2.15), with the mapped
+//! 5GS parameters that it changes for the UE (#3811). A UE in EPS gets no PDU SESSION MODIFICATION
+//! COMMAND. While the session moves, a change waits for the end of the move, and is told where the
+//! session is then. Back in 5GS, the UE and the NG-RAN are told what changed since they last had
+//! the session.
 //!
 //! The UPF has the change already, and keeps it whatever the answer is: a session does not end
 //! because an MME refuses the change, and the log says that the MME has the values of before.
@@ -332,7 +333,10 @@ impl Update {
             // The MME that has the request does not have the session any more.
             () = leaves(id) => return Outcome::Unknown,
         };
-        let answer = answer.and_then(|raw| crate::eps_bearer::parse_update_bearer_response(&raw));
+        let answer = answer.and_then(|raw| {
+            crate::eps_rules::refused_by_ue(&raw, id, ebi);
+            crate::eps_bearer::parse_update_bearer_response(&raw)
+        });
         let answer = match answer {
             Ok(answer) => answer,
             Err(e) => {

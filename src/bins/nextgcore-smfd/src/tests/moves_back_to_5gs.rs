@@ -342,7 +342,7 @@ async fn a_flow_without_an_eps_bearer_does_not_come_back_3698() {
     assert_eq!(acknowledge(&reference, GNB, &[(qfi, true)]).await, [5]);
     // The forwarded packets of bearer 5 are marked with the QFI (TS 29.244 §8.2.89).
     let bodies = stand_in.modification_bodies();
-    assert_eq!(ids(&bodies[0], CREATE_PDR), [0x55]);
+    assert_eq!(ids(&bodies[0], CREATE_PDR), [0x105]);
     assert_ne!(qfi, 5);
     assert!(bodies[0].windows(5).any(|w| w == [0, 124, 0, 1, qfi]));
     assert_eq!(flows(), 1, "the move can still be cancelled");
@@ -417,7 +417,7 @@ async fn a_pdn_connection_goes_to_5gs_more_than_once_3698() {
     let qfi = contexts_of(&supi)[0].1.qfi;
     assert_eq!(acknowledge(&reference, GNB, &[(qfi, true)]).await, [5]);
     let bodies = stand_in.modification_bodies();
-    assert_eq!(ids(&bodies[0], CREATE_PDR), [0x55]);
+    assert_eq!(ids(&bodies[0], CREATE_PDR), [0x105]);
     assert_eq!(ends(&reference, "COMPLETED").await, 200);
     let (now, _) = sess();
     assert_eq!((now.id, now.ipv4_addr), (first.id, first.ipv4_addr));

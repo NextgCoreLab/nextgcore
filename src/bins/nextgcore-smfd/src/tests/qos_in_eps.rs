@@ -221,6 +221,48 @@ async fn the_ue_is_told_its_changed_5gs_parameters_3811() {
     net.stop().await;
 }
 
+/// The UE's 5GSM cause in the answer is in the log, once, and the MME has the change all the same
+/// (#3827).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_refusal_of_the_ue_is_in_the_log_3827() {
+    alone!(_state);
+    assert!(nextgcore_core::test_log::init());
+    let net = Net::new().await;
+    let supi = "imsi-001010000382701";
+    let (reference, teid) = net.session(supi).await;
+    decides(&reference, flow(9, 8)).await;
+    side_effects_settled().await;
+    cancel_gsm_timer_for_test(&reference);
+    net.moves_to_eps(&reference, teid).await;
+    is_quiet(&reference).await;
+    let id = session_of(&reference).id;
+    let watch = nextgcore_core::test_log::watch(format!("session {id}: "));
+    for (rate, refuses) in [(30, Some((false, 83))), (31, Some((true, 44))), (32, None)] {
+        net.sgw.ue_refuses.set(refuses);
+        decides(&reference, rates(rate, 60)).await;
+        net.mme_gets(teid, ((rate, 60), None), "the Session-AMBR")
+            .await;
+        is_quiet(&reference).await;
+    }
+    let records = watch.records();
+    let mut refusals = records.iter().filter(|r| r.contains("5GSM cause"));
+    for cause in [83, 44] {
+        let refusal = refusals.next().expect("a refusal");
+        assert!(refusal.starts_with("WARN "), "{refusal}");
+        assert!(
+            refusal.ends_with(&format!("the bearer with EBI 5: 5GSM cause {cause}")),
+            "{refusal}"
+        );
+    }
+    assert_eq!(refusals.next(), None);
+    let taken = records
+        .iter()
+        .filter(|r| r.contains("the MME has the changed QoS"));
+    assert_eq!(taken.count(), 3);
+    net.end(&reference, supi).await;
+    net.stop().await;
+}
+
 /// A change of the subscription, which there is no PCF for, goes to the MME too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_mme_is_told_a_changed_subscription_3799() {

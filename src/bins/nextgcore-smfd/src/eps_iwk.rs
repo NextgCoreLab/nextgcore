@@ -507,6 +507,8 @@ impl HoPreparation {
 pub mod pco_container {
     /// MS to network: *"PDU session ID"* — the PSI the UE allocated for this PDN connection.
     pub const MS_PDU_SESSION_ID: u16 = 0x001A;
+    /// MS to network: it refuses the mapped 5GS parameters.
+    pub const MS_5GSM_CAUSE: u16 = 0x0022;
     /// Network to MS: S-NSSAI, followed by the PLMN ID it relates to.
     pub const NW_S_NSSAI: u16 = 0x001B;
     /// Network to MS: the QoS rules for the QoS flow corresponding to the EPS bearer.
