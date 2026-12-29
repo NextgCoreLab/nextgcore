@@ -22,7 +22,7 @@ Since 0.1.0 (2026-07-02); see [CHANGELOG.md](CHANGELOG.md) for the full list.
 - **Paging and Service Request.** CM-IDLE UEs are paged on downlink data, and a Service Request from CM-IDLE or CM-CONNECTED re-activates the user plane.
 - **EPS-5GS interworking over N26.** Idle-mode moves and connected-mode handover in both directions (Forward Relocation, Relocation Cancel; data-forwarding tunnels from EPS to 5GS only). Off by default: set `AMF_N26_INTERWORKING` / `MME_N26_INTERWORKING`. The nightly E2E does not run a handover yet.
 - **RACS.** A new NF, `nextgcore-ucmfd` (UCMF, TS 29.673/29.675), transcodes UE radio capabilities between TS 38.331 and TS 36.331; the AMF uses it over Nucmf.
-- **Deployment.** `deploy/eks` selects what to deploy with `PROFILE=<name>` (`profiles/5g` ships; `epc` and `6g` profiles are being added), checks UE-to-internet traffic with `e2e-internet.sh`, and recovers from a pod restart without manual restarts of its peers.
+- **Deployment.** `deploy/eks` selects what to deploy with `PROFILE=<name>` (`5g`, `epc`, `6g` or `demo`) and where with `PLATFORM=<name>` (`eks`, `kind` or `openshift`), checks UE-to-internet traffic with `e2e-internet.sh`, and recovers from a pod restart without manual restarts of its peers.
 - **CI.** A nightly cross-repo E2E gates the UE flows (paging, idle uplink, de-registration, UDM-triggered re-registration) and LTE attach, records the validated (nextgcore, nextgsim) commit pair, and `release.yml` releases only such a pair. Fuzz targets for NGAP, S1AP, NRPPa, LPP, NAS, GTP, PFCP and Diameter build on every PR (`src/fuzz`).
 
 ## Quickstart
@@ -181,7 +181,7 @@ Per-NF environment variables are documented in the
 nextgcore/
 ├── src/                # Cargo workspace root
 │   ├── bins/           # 28 NF daemons (nextgcore-<nf>d) + nextgcore-webui
-│   ├── libs/           # 23 shared library crates, 6 of them generated ASN.1 codecs (*-gen)
+│   ├── libs/           # 25 shared library crates, 8 of them generated ASN.1 codecs (*-gen)
 │   ├── tests/          # Mock-based flow tests (nextgcore-integration-tests)
 │   ├── fuzz/           # cargo-fuzz targets (own workspace)
 │   └── vendor/         # patched sctp-proto

@@ -278,20 +278,32 @@ async fn killed_3232() {
     }
 }
 
-/// The histogram is cumulative, and a failed write counts in both families.
+/// The histogram is cumulative, and a failed write counts in both families. The counts are
+/// of the process, and other tests write meanwhile: each check is on one exposition, and on
+/// this write at least.
 #[test]
 fn a_write_is_measured_3232() {
-    let sample = |series: &str| {
+    let scrape = || {
         let mut out = String::new();
         render(&mut out);
-        nextgcore_metrics::nf::sample_value(&out, series).expect(series)
+        move |series: &str| nextgcore_metrics::nf::sample_value(&out, series).expect(series)
     };
     let name = "smf_state_write_duration_seconds";
-    let slow = || sample(&format!("{name}_count")) - sample(&format!("{name}_bucket{{le=\"5\"}}"));
-    let failed = || sample("smf_state_write_failures_total");
-    let before = (slow(), failed());
+    let [count, le5, inf, sum] = [
+        "_count",
+        "_bucket{le=\"5\"}",
+        "_bucket{le=\"+Inf\"}",
+        "_sum",
+    ]
+    .map(|s| format!("{name}{s}"));
+    let failures = "smf_state_write_failures_total";
+    let before = scrape();
     observe(Duration::from_secs(6), true);
-    assert_eq!((slow(), failed()), (before.0 + 1.0, before.1 + 1.0));
-    assert!(sample(&format!("{name}_bucket{{le=\"+Inf\"}}")) >= 1.0);
-    assert!(sample(&format!("{name}_sum")) >= 6.0);
+    let after = scrape();
+    assert_eq!(after(&inf), after(&count));
+    let slow = |sample: &dyn Fn(&str) -> f64| sample(&count) - sample(&le5);
+    assert!(slow(&after) >= slow(&before) + 1.0, "above 5 s");
+    assert!(after(failures) >= before(failures) + 1.0);
+    // 6 s, but for the rounding of the sums.
+    assert!(after(&sum) - before(&sum) > 5.9);
 }

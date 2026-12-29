@@ -636,8 +636,17 @@ mod tests {
     /// A port that another stand-in has left held down is not handed out.
     #[test]
     fn a_port_that_is_held_down_is_not_issued() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
+        // The kernel can offer a port that another test of this process had: `issue` refuses it.
+        let mut offered = Vec::new();
+        let port = loop {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            offered.push(listener);
+            let is_issued = issued_ports().lock().expect("issued lock").contains(&port);
+            if !is_issued && !taken_on_ipv6(port) {
+                break port;
+            }
+        };
         let context = crate::context::global_context();
         context.note_endpoint_failure("127.0.0.1", port, true);
         assert!(!issue(port));

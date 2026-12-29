@@ -110,6 +110,10 @@
 #                             One that another UE has is left out. A new session of the UE ends the
 #                             older one that has them, a change of them too, and a UPF that refuses
 #                             them gets the session without.
+#   tsc                #2507  A rule for a TSC flow and the containers for the ports and the bridge
+#                             come in one decision: both reach a UPF with the TSCU feature. One
+#                             without it gets the rule alone, and the log says so. The rule goes,
+#                             the session stays.
 #
 # These cases check the messages of the SMF. They carry no user traffic but Router Solicitations. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
@@ -129,6 +133,7 @@ CASES+=" charging"
 CASES+=" charging-kept"
 CASES+=" charging-online"
 CASES+=" framed-routes"
+CASES+=" tsc"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

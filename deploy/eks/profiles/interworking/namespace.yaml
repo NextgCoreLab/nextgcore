@@ -1,0 +1,9 @@
+# Privileged: the SGW-U, the UPF with ENABLE_DATAPLANE=true and the UEs create TUN
+# devices, as in nextg-epc. deploy-eks.sh also (re)applies the label.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nextg-interworking
+  labels:
+    app.kubernetes.io/part-of: nextg
+    pod-security.kubernetes.io/enforce: privileged

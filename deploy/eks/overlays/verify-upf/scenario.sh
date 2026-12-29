@@ -37,6 +37,9 @@
 #   framed-routes     #3563  A host in a network behind the UE talks to a server in the UPF's pod,
 #                            one outside of it is dropped. A second session with the same route
 #                            is refused by that IE. At the end the kernel has no route left.
+#   tsc               #2507  The containers for a port and for the bridge come beside the rule of a
+#                            TSC flow: they are echoed and the rule stays. One for a port without
+#                            its number is refused, and so is the rule that came with it.
 #   report-refused    #2763  A usage report refused with cause 64: the next one carries its usage
 #                            too. Refused with cause 65: the session is deleted.
 #   dl-buffer         #2748  Two QoS flows of an idle UE: one report each, their packets arrive
@@ -81,6 +84,7 @@ CASE="${VERIFY_CASE:-all}"
 CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
 CASES+=" smf-tunnel"
 CASES+=" framed-routes"
+CASES+=" tsc"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 NAMED="throughput" # not in `all`
 K=(kubectl -n "${NAMESPACE}")
@@ -202,6 +206,9 @@ case_framed-routes() {
   # 0099: the Offending IE is the Framed-Route.
   [[ "${left}" == 0 && "${told}" == "behind=yes other=no spoofed=1 second=73:000002:0099 routes=1 missing=0 after=0" ]]
 }
+
+# 67: Conditional IE missing, and 197 is the NW-TT Port Number.
+case_tsc() { as_told tsc "ping=yes flows=9,5 containers=1 echoed=00ca0003f1f2f300c5000400000007,010a0002e1e2 without_port=67:197 after=9,5"; }
 
 case_report-refused() {
   local first second

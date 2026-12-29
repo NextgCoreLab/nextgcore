@@ -4607,6 +4607,7 @@ async fn pfcp_session_modify_with(
         .ok()
         .and_then(|ctx| ctx.sess_find_by_seid(smf_n4_seid));
     let reference = sess.as_ref().and_then(|s| s.sm_context_ref.clone());
+    let is_in_5gs = sess.as_ref().is_some_and(|s| !s.in_eps());
     let split = sess.filter(|s| !s.dc_tunnel_fars.is_empty());
     if let Some(sess) = split.as_ref() {
         split_collapse(sess, &mut params);
@@ -4619,15 +4620,22 @@ async fn pfcp_session_modify_with(
     let params = framed_routes::completed(smf_n4_seid, &params);
     let payload = build_session_modification_request(&params);
 
-    let (resp_type, resp_body) = client
+    // #3817: without a reference it goes to an SGW, and a session of 5GS moves with it.
+    let leaves_5gs = (reference.as_deref()).filter(|_| sm_context_ref.is_none() && is_in_5gs);
+    let begun = leaves_5gs.map(|r| (r, unknown_downlink::begin(r)));
+    let answer = client
         .session_request(
             pfcp_path::pfcp_message_type::SESSION_MODIFICATION_REQUEST,
             smf_n4_seid,
             Some(upf_seid),
             &payload,
         )
-        .await
-        .map_err(|e| pfcp_request_error("Session Modification", e))?;
+        .await;
+    if let (Some((reference, before)), Err(e)) = (begun, &answer) {
+        unknown_downlink::failed(reference, e, before);
+    }
+    let (resp_type, resp_body) =
+        answer.map_err(|e| pfcp_request_error("Session Modification", e))?;
 
     if resp_type != pfcp_path::pfcp_message_type::SESSION_MODIFICATION_RESPONSE {
         anyhow::bail!("unexpected PFCP response type {resp_type} to Session Modification");
@@ -4639,7 +4647,7 @@ async fn pfcp_session_modify_with(
                 back.done();
             }
             if let Some(reference) = &reference {
-                unknown_downlink::confirmed(reference, sm_context_ref.is_some());
+                unknown_downlink::confirmed(reference);
             }
             if let Some(sess) = split {
                 if let Ok(ctx) = smf_self().read() {
@@ -4658,10 +4666,11 @@ async fn pfcp_session_modify_with(
             if restoration::cause_means_session_gone(cause) {
                 restoration::reconcile_session_not_found(upf_seid).await;
             }
-            Err(pfcp_request_error(
-                "Session Modification",
-                pfcp_path::rejection(cause, &resp_body),
-            ))
+            let refused = pfcp_path::rejection(cause, &resp_body);
+            if let Some((reference, before)) = begun {
+                unknown_downlink::failed(reference, &refused, before);
+            }
+            Err(pfcp_request_error("Session Modification", refused))
         }
         None => anyhow::bail!("PFCP Session Modification Response missing mandatory Cause IE"),
     }
@@ -44152,10 +44161,18 @@ mod tests {
             .iter()
             .find_map(|b| srr_ops_1390(b).0.first().map(|c| c.0))
             .expect("the GTPUPM SRR");
-        await_n1n2_1385(&posts, 2).await;
+        // The policy change's alone: with this method the NG-RAN measures nothing.
+        assert_eq!(await_n1n2_1385(&posts, 1).await.len(), 1);
 
         // The PCF disables the rule's QoS monitoring; its Remove SRR is held on
         // its way to the PSA while the leg is synced.
+        assert_eq!(
+            upf.modification_bodies()
+                .iter()
+                .position(|b| tdr_updates_2208(b).iter().any(|(_, t)| t.is_none())),
+            None,
+            "IE 271 deactivated before the PCF asked for it"
+        );
         upf.clear_seen();
         cancel_gsm_timer(&reference, timer::SmfTimerId::T3591);
         let deactivated = |bodies: &[Vec<u8>]| {
@@ -44188,8 +44205,9 @@ mod tests {
             .iter()
             .position(|b| srr_ops_1390(b).1 == vec![srr_id])
             .expect("a Remove SRR");
+        let deactivated_at = deactivated(&bodies).expect("IE 271 deactivated");
         assert!(
-            removed_at < deactivated(&bodies).unwrap(),
+            removed_at < deactivated_at,
             "the Remove SRR before IE 271 is deactivated"
         );
         assert!(!qos_mon::active_on(&reference));
@@ -47047,7 +47065,10 @@ mod shipped_config_tests {
         let text = cm["data"]["smf.yaml"]
             .as_str()
             .expect("the ConfigMap's smf.yaml");
-        serde_yaml::from_str::<super::SmfYaml>(text).expect("k8s smf.yaml");
+        let smf = serde_yaml::from_str::<super::SmfYaml>(text).expect("k8s smf.yaml");
+        // #3835: the profile `interworking` has this SMF as its PGW-C, so S5-C needs an address.
+        let gtpc = smf.smf.and_then(|s| s.gtpc).and_then(|g| g.server);
+        assert!(gtpc.is_some_and(|s| !s.is_empty()), "k8s smf.gtpc.server");
         // #1312 (#1317 review): and as the Helm chart renders it (CI installs helm
         // and sets NEXTGCORE_HELM_REQUIRED, so this is never skipped there).
         if let Some(text) = nextgcore_core::helm_render::helm_rendered_config(&root, "smf.yaml") {
