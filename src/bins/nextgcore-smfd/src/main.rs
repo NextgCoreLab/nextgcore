@@ -15754,9 +15754,7 @@ fn signal_modification(
     before: &session_modification::DefaultQos,
     always: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let Some(after) = lookup_policy_binding(sm_context_ref) else {
-        return None;
-    };
+    let after = lookup_policy_binding(sm_context_ref)?;
     let (ambr_ul_before, ambr_dl_before) = before.ambr_ul_dl();
     let (five_qi_before, arp_before) = before.five_qi_and_arp();
     let ambr_changed =
