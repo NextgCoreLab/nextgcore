@@ -41,7 +41,9 @@ use std::sync::Mutex;
 
 use bytes::Bytes;
 use nextgcore_gtp::v2::header::Gtp2MessageType;
-use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2IeType, Gtp2Message};
+use nextgcore_gtp::v2::{
+    Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2IeType, Gtp2Message, ProtocolOptions,
+};
 
 use crate::context::{sgwc_self, IpAddr as TunnelIp, SgwcSess};
 use crate::gtp_path::GtpcServer;
@@ -70,6 +72,8 @@ struct PendingCreateBearer {
     s11: Option<(SocketAddr, u32)>,
     /// The MME's answer: its message cause, and the outcome of each bearer.
     answer: Option<(u8, Vec<(u64, u8, u8)>)>,
+    /// The protocol configuration options of the UE in that answer, for the PGW (Table 7.2.4-1).
+    options: Option<ProtocolOptions>,
 }
 
 /// What `PENDING` guards: the requests being served, by join id, and the keys of
@@ -563,6 +567,7 @@ fn refuse_held(gone: Vec<Held>, cause: u8, why: &str) {
                     h.pgw_teid,
                     cause,
                     &[(None, 0, cause)],
+                    None,
                 );
                 fail_command(server, h.command, &h.msg, cause);
             }
@@ -638,7 +643,7 @@ fn requested_bearers(msg: &Gtp2Message) -> Result<Vec<RequestedBearer>, u8> {
 
 /// A Create Bearer Response to the PGW (TS 29.274 §7.2.4, Table 7.2.4-2): `cause`, and
 /// one Bearer Context per `(bearer, ebi, cause)`. An accepted bearer carries the S5/S8-U
-/// SGW F-TEID (instance 2) and the PGW's (instance 3).
+/// SGW F-TEID (instance 2) and the PGW's (instance 3). `options` are the UE's.
 fn answer_pgw(
     server: &GtpcServer,
     pgw_peer: SocketAddr,
@@ -646,6 +651,7 @@ fn answer_pgw(
     pgw_teid: u32,
     cause: u8,
     bearers: &[(Option<u64>, u8, u8)],
+    options: Option<&ProtocolOptions>,
 ) {
     let ctx = sgwc_self();
     let mut msg = Gtp2Message::new(nextgcore_gtp::v2::Gtp2Header::new(
@@ -684,6 +690,9 @@ fn answer_pgw(
         }
         msg.add_bearer_context(0, &bc);
     }
+    if let Some(options) = options {
+        msg.add_ie(options.to_ie());
+    }
     log::info!(
         "Create Bearer Response to PGW {pgw_peer} (seq {pgw_seq}, S5-C TEID {pgw_teid:#x}): \
          cause {cause}, bearers {:?}",
@@ -704,7 +713,9 @@ fn refuse(server: &GtpcServer, p: &PendingCreateBearer, cause: u8) {
         .iter()
         .map(|&id| (Some(id), 0, cause))
         .collect();
-    answer_pgw(server, p.pgw_peer, p.pgw_seq, p.pgw_teid, cause, &bearers);
+    answer_pgw(
+        server, p.pgw_peer, p.pgw_seq, p.pgw_teid, cause, &bearers, None,
+    );
     if p.s11.is_none() {
         fail_command(server, p.command, &p.request, cause);
     }
@@ -790,6 +801,7 @@ pub(crate) fn on_pgw_request(
             pgw_teid,
             cause,
             &[(None, 0, cause)],
+            None,
         );
         fail_command(server, command, msg, cause);
     };
@@ -982,6 +994,7 @@ pub(crate) fn on_pgw_request(
         command,
         s11: None,
         answer: None,
+        options: None,
     };
     with_pending(|p| p.insert(join, pending.clone()));
     log::info!(
@@ -1115,6 +1128,7 @@ pub(crate) fn on_mme_answer(server: &GtpcServer, msg: &Gtp2Message, mme_peer: So
     }) else {
         return;
     };
+    p.options = ProtocolOptions::of(msg);
     let ctx = sgwc_self();
     let cause = msg
         .get_ie(Gtp2IeType::Cause as u8, 0)
@@ -1210,7 +1224,13 @@ pub(crate) fn on_mme_answer(server: &GtpcServer, msg: &Gtp2Message, mme_peer: So
             .map(|&(id, e, c)| (Some(id), e, c))
             .collect();
         answer_pgw(
-            server, p.pgw_peer, p.pgw_seq, p.pgw_teid, pgw_cause, &bearers,
+            server,
+            p.pgw_peer,
+            p.pgw_seq,
+            p.pgw_teid,
+            pgw_cause,
+            &bearers,
+            p.options.as_ref(),
         );
         return;
     }
@@ -1269,7 +1289,10 @@ pub(crate) fn answered_by_sgwu(join: u64, refused: Option<u8>) {
         .iter()
         .map(|&(id, e, c)| (Some(id), e, c))
         .collect();
-    answer_pgw(&server, p.pgw_peer, p.pgw_seq, p.pgw_teid, cause, &bearers);
+    let options = p.options.as_ref();
+    answer_pgw(
+        &server, p.pgw_peer, p.pgw_seq, p.pgw_teid, cause, &bearers, options,
+    );
 }
 
 /// The MME never answered the relayed request (S11 N3 ran out): undo it, and tell the
