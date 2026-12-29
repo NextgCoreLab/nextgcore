@@ -17338,6 +17338,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 #[cfg(test)]
 mod tests {
     mod always_on;
+    mod bearers_without_n26;
     mod callback_uri;
     mod charged_sessions;
     pub(crate) mod dn_aaa;

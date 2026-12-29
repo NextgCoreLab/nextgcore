@@ -2464,6 +2464,9 @@ async fn modify_bearer(
                 // #3799: what has changed since the Create Session Response.
                 crate::qos_in_eps::tell(sess.id);
                 remove_rules_of_ended_flows(&sess).await;
+                if let Some(reference) = &sess.sm_context_ref {
+                    Box::pin(crate::eps_flows::activate(server, reference)).await;
+                }
             }
             Err((cause, why)) => {
                 log::warn!("S5/S8 Modify Bearer Request from {peer} for a session of 5GS: {why}");
