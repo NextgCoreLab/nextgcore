@@ -2458,6 +2458,7 @@ impl MmeContext {
         let removed = self.mme_ue_pool.write().unwrap().remove(&id);
         if let Some(ue) = removed {
             self.sgw_ue_remove(ue.sgw_ue_id);
+            crate::esm_information::stop(self, id);
             // #1103 review: nothing is left waiting on behalf of a context that
             // is gone (a detach to complete, a held Create Session Request). The records are the
             // process context's, so only its removals touch them (a test context's ids overlap).
