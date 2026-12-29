@@ -4266,7 +4266,9 @@ mod pgw_initiated_delete_bearer_tests {
         dispatch_initial(&dbr, dbr_type, 0x734, peer);
         assert!(erab_release_commands(enb_id).is_empty());
 
-        assert!(crate::bearer_deactivation::on_accept(ctx, mme_ue_id, 6));
+        assert!(crate::bearer_deactivation::on_accept(
+            ctx, mme_ue_id, 6, None
+        ));
         assert_eq!(delete_bearer_responses(&sgw), vec![(0x734, 16, Some(6))]);
         assert_eq!(ctx.mme_ue_find_by_id(mme_ue_id).unwrap().sess_list.len(), 1);
         assert!(ctx.bearer_find_by_ebi(mme_ue_id, 6).is_none());
@@ -4323,7 +4325,9 @@ mod pgw_initiated_delete_bearer_tests {
         );
         assert_eq!(cmds[0].1, Some((0xcd, 7, 36)), "regular deactivation");
 
-        assert!(crate::bearer_deactivation::on_accept(ctx, mme_ue_id, 7));
+        assert!(crate::bearer_deactivation::on_accept(
+            ctx, mme_ue_id, 7, None
+        ));
         assert!(
             delete_bearer_responses(&sgw).is_empty(),
             "EBI 8 still waits"
