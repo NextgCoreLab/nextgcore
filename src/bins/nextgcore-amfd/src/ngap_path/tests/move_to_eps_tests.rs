@@ -40,7 +40,12 @@ async fn the_smf_of_the_session_is_asked_3405() {
             },
         });
     }
-    let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1).await;
+    let n26 = crate::n26_path::N26Server::open(
+        "127.0.0.1:0".parse().unwrap(),
+        1,
+        "127.0.0.1".parse().unwrap(),
+    )
+    .await;
     let (psis, given) = n26.expect("N26").retrieve_pdn_connections(&ue).await;
     assert_eq!((psis, given.len()), (vec![1], 1));
     let asked = asked.lock().unwrap();
@@ -134,9 +139,13 @@ async fn the_context_goes_to_the_mme_for_the_ues_own_request() {
     guti_ie.extend_from_slice(&[guti.mme_code]);
     guti_ie.extend_from_slice(&guti.m_tmsi.to_be_bytes());
 
-    let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-        .await
-        .expect("N26");
+    let n26 = crate::n26_path::N26Server::open(
+        "127.0.0.1:0".parse().unwrap(),
+        1,
+        "127.0.0.1".parse().unwrap(),
+    )
+    .await
+    .expect("N26");
     let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let ask = |seq: u32, request: Option<&[u8]>| {
         let header = gtp::Gtp2Header::new(gtp::Gtp2MessageType::ContextRequest as u8, 0, seq);
@@ -201,7 +210,8 @@ async fn the_context_goes_to_the_mme_for_the_ues_own_request() {
     assert_eq!((is_now(1), is_now(2)), (EpsMove::Offered, EpsMove::No));
     let fteid = answer.get_ie(gtp::Gtp2IeType::FTeid as u8, 0).unwrap();
     let teid = gtp::Gtp2FTeidIe::decode(&fteid.value).unwrap().teid;
-    let acknowledge = |teid: u32, cause: u8| {
+    let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let acknowledge_from = |mme: &tokio::net::UdpSocket, teid: u32, cause: u8| {
         let kind = gtp::Gtp2MessageType::ContextAcknowledge as u8;
         let mut msg = gtp::Gtp2Message::new(gtp::Gtp2Header::new(kind, teid, 10));
         msg.add_ie(gtp::Gtp2Ie::from_slice(
@@ -209,13 +219,16 @@ async fn the_context_goes_to_the_mme_for_the_ues_own_request() {
             0,
             &[cause, 0],
         ));
-        let (mme, n26) = (&mme, &n26);
-        async move { mme.send_to(&msg.encode(), n26.local_addr()).await.unwrap() }
+        mme.try_send_to(&msg.encode(), n26.local_addr()).unwrap();
     };
+    let acknowledge = |teid: u32, cause: u8| acknowledge_from(&mme, teid, cause);
     const DATA_FORWARDING_NOT_SUPPORTED: u8 = 78;
-    acknowledge(teid, DATA_FORWARDING_NOT_SUPPORTED).await;
-    acknowledge(teid + 1, 16).await;
-    // Both are handled when the next request is answered.
+    acknowledge(teid, DATA_FORWARDING_NOT_SUPPORTED);
+    acknowledge(teid + 1, 16);
+    // Not the answer of the one that was given the context (#3837).
+    stranger.writable().await.unwrap();
+    acknowledge_from(&stranger, teid, 16);
+    // All are handled when the next request is answered.
     let echo = gtp::Gtp2Header::new(gtp::Gtp2MessageType::EchoRequest as u8, 0, 12);
     let echo = gtp::Gtp2Message::new(echo).encode();
     let handled = || async {
@@ -226,7 +239,7 @@ async fn the_context_goes_to_the_mme_for_the_ues_own_request() {
     };
     handled().await;
     assert_eq!(is_now(1), EpsMove::Offered);
-    acknowledge(teid, 16).await;
+    acknowledge(teid, 16);
     for _ in 0..200 {
         if is_now(1) == EpsMove::Moved {
             break;

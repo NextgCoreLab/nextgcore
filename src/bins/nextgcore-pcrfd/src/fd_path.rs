@@ -38,6 +38,8 @@ pub struct PcrfDiamStatsGx {
     pub rx_ccr: AtomicU64,
     /// CCR error count
     pub rx_ccr_error: AtomicU64,
+    /// CCRs refused because `--max-sess` sessions are there
+    pub rx_ccr_over_limit: AtomicU64,
     /// CCA transmitted count
     pub tx_cca: AtomicU64,
     /// RAR transmitted count
@@ -60,6 +62,7 @@ impl PcrfDiamStatsGx {
     pub fn reset(&self) {
         self.rx_ccr.store(0, Ordering::SeqCst);
         self.rx_ccr_error.store(0, Ordering::SeqCst);
+        self.rx_ccr_over_limit.store(0, Ordering::SeqCst);
         self.tx_cca.store(0, Ordering::SeqCst);
         self.tx_rar.store(0, Ordering::SeqCst);
         self.tx_rar_error.store(0, Ordering::SeqCst);
@@ -75,6 +78,11 @@ impl PcrfDiamStatsGx {
     /// Increment CCR error
     pub fn inc_rx_ccr_error(&self) {
         self.rx_ccr_error.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Count a CCR refused for `--max-sess`; how many there are now
+    pub fn inc_rx_ccr_over_limit(&self) -> u64 {
+        self.rx_ccr_over_limit.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Increment CCA transmitted
@@ -215,9 +223,10 @@ impl PcrfDiamStats {
     /// Get summary string
     pub fn summary(&self) -> String {
         format!(
-            "Gx: CCR={}/{} CCA={} RAR={}/{} RAA={} | Rx: AAR={}/{} AAA={} STR={}/{} STA={} ASR={} ASA={}",
+            "Gx: CCR={}/{} OVER_LIMIT={} CCA={} RAR={}/{} RAA={} | Rx: AAR={}/{} AAA={} STR={}/{} STA={} ASR={} ASA={}",
             self.gx.rx_ccr.load(Ordering::SeqCst),
             self.gx.rx_ccr_error.load(Ordering::SeqCst),
+            self.gx.rx_ccr_over_limit.load(Ordering::SeqCst),
             self.gx.tx_cca.load(Ordering::SeqCst),
             self.gx.tx_rar.load(Ordering::SeqCst),
             self.gx.tx_rar_error.load(Ordering::SeqCst),

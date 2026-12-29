@@ -71,7 +71,7 @@ The gap to a 6G-ready core network is therefore two-layered:
 | **nextgcore-ipfw** | IP firewall/NAT | **Working** | Used by UPF for NAT |
 | **nextgcore-ffi** | C FFI bindings | Scaffolding | FreeDiameter/ASN.1 C library bridges |
 | **nextgcore-asn1c** | ASN.1 compiler | Scaffolding | NGAP/S1AP ASN.1 types |
-| **nextgcore-app** | Application framework | Scaffolding | Common app initialization |
+| **nextgcore-app** | Network-state snapshot | Prototype | Offline, feature `6g-extensions` |
 | **nextgcore-proto** | Protocol definitions | Scaffolding | Shared protocol types |
 
 ---

@@ -3,6 +3,7 @@
 //! Port of src/pcrf/pcrf-context.c - PCRF context with IP hash tables for
 //! Gx session lookup, DB operations, and session management
 
+use nextgcore_core::no_effect::NoEffect;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -232,7 +233,7 @@ pub struct PcrfContext {
 
     /// Context initialized flag
     initialized: AtomicBool,
-    /// Maximum sessions
+    /// The most Gx sessions at a time; 0 for no limit
     max_sess: AtomicUsize,
 
     /// Durable snapshot of the Gx/Rx session tables and the IP maps (#57).
@@ -283,7 +284,7 @@ impl PcrfContext {
             rx_sessions: RwLock::new(Vec::new()),
             rx_sid_hash: RwLock::new(HashMap::new()),
             initialized: AtomicBool::new(false),
-            max_sess: AtomicUsize::new(1024),
+            max_sess: AtomicUsize::new(0),
             state: nextgcore_core::state_store::StateStore::disabled(),
         }
     }
@@ -549,7 +550,9 @@ impl PcrfContext {
 
     // ========== Gx Session Management ==========
 
-    /// Add a new Gx session
+    /// The Gx session of `sid`, a new one if there is none. `None` when `max_sess`
+    /// sessions are there already. Sessions restored from the state file above the
+    /// limit stay.
     pub fn gx_session_add(&self, sid: &str) -> Option<usize> {
         // #57: scoped so both guards drop before `persist` re-reads them.
         let (idx, added) = {
@@ -558,6 +561,8 @@ impl PcrfContext {
 
             if let Some(&existing) = hash.get(sid) {
                 (existing, false)
+            } else if (1..=hash.len()).contains(&self.max_sess.load(Ordering::SeqCst)) {
+                return None;
             } else {
                 let session = PcrfGxSession::new(sid);
                 let idx = sessions.len();
@@ -708,6 +713,11 @@ impl PcrfContext {
             ipv4.clear();
             ipv6.clear();
         }
+    }
+
+    /// The most Gx sessions at a time; 0 for no limit
+    pub fn max_sess(&self) -> usize {
+        self.max_sess.load(Ordering::SeqCst)
     }
 
     /// Get Gx session count
@@ -987,6 +997,15 @@ pub struct PcrfYaml {
     pub pcrf: Option<PcrfSectionYaml>,
 }
 
+const PORT_TLS: NoEffect = NoEffect::new(
+    "pcrf.diameter.port_tls",
+    "there is no TLS listener; pcrf.diameter.port is the port of Gx and Rx",
+);
+const SEC_PORT: NoEffect = NoEffect::new(
+    "SecPort of the freeDiameter file",
+    "there is no TLS listener; Port is the port of Gx and Rx",
+);
+
 /// Parse PCRF configuration from YAML and apply it to the global context.
 ///
 /// # Why this exists
@@ -1053,6 +1072,7 @@ pub fn pcrf_context_parse_config(config_path: &str) -> Result<(), String> {
                             .join(", ")
                     );
                 }
+                SEC_PORT.warn_if(conf.sec_port.is_some());
                 apply_fd_conf(&mut ctx.diam_config, &conf);
             }
             Err(e) => log::warn!("Could not read freeDiameter config '{path}': {e}"),
@@ -1061,6 +1081,7 @@ pub fn pcrf_context_parse_config(config_path: &str) -> Result<(), String> {
     }
 
     if let Some(diam) = section.diameter {
+        PORT_TLS.warn_if(diam.port_tls.is_some());
         apply_diameter_yaml(&mut ctx.diam_config, diam);
     } else {
         log::debug!("{config_path}: no 'pcrf.diameter' block");

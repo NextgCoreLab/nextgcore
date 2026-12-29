@@ -54,8 +54,8 @@ From the clap `Args` struct in `src/bins/nextgcore-sgwcd/src/main.rs`:
 |---|---|---|---|
 | `-c, --config` | string | `/etc/nextgcore/sgwc.yaml` | Configuration file path. |
 | `-l, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
-| `--no-color` | flag | off | Parsed but never read — currently has no effect. |
-| `-d, --daemon` | flag | off | Parsed but never read — currently has no effect. |
+| `--no-color` | flag | off | Disable color output, also when `RUST_LOG_STYLE` asks for it. |
+| `-d, --daemon` | flag | off | Deprecated, no effect: the process stays in the foreground. A warning at the start says so. |
 
 ## A UE from 5GS
 

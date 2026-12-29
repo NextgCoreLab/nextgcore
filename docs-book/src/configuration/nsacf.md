@@ -148,8 +148,8 @@ Runtime knobs with real defaults from the clap `Args` struct in `main.rs`:
 |---|---|---|---|
 | `-c, --config` | path | `/etc/nextgcore/nsacf.yaml` | Configuration file path. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
-| `-l, --log-file` | path | unset | Accepted, without effect: logs go to stderr. |
-| `-m, --no-color` | flag | off | Accepted, without effect. `RUST_LOG_STYLE=never` turns the colours off. |
+| `-l, --log-file` | path | unset | Deprecated, no effect: the log goes to stderr. A warning at the start says so. |
+| `-m, --no-color` | flag | off | Disable color output, also when `RUST_LOG_STYLE` asks for it. |
 | `--sbi-addr` | string | `nsacf.sbi.server[0].address`, else `127.0.0.1` (#1308) | SBI server bind address; beats the YAML (#1312). |
 | `--sbi-advertise` | string | unset | The advertised SBI host (#1312); then `NEXTGCORE_SBI_ADVERTISE`, then `nsacf.sbi.server[0].advertise`, then the bind address when it is not a wildcard. |
 | `--sbi-port` | u16 | `7813` | SBI server port (docker deployments pass `7777`). |

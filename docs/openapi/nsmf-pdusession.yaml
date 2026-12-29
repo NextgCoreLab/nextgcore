@@ -75,23 +75,17 @@ paths:
         "204":
           description: SM context released
 
-  /pdu-sessions:
+  /sm-contexts/{smContextRef}/retrieve:
     post:
-      summary: Create PDU session (N16)
-      operationId: PostPduSessions
+      summary: 'Read an SM context'
+      parameters:
+        - {name: smContextRef, in: path, required: true, schema: {type: string}}
       requestBody:
-        required: true
         content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/PduSessionCreateData"
+          '*/*': {}
       responses:
-        "201":
-          description: PDU session created
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/PduSessionCreatedData"
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
   parameters:
@@ -212,31 +206,6 @@ components:
             value:
               type: integer
 
-    PduSessionCreateData:
-      type: object
-      required: [pduSessionId, dnn, sNssai]
-      properties:
-        pduSessionId:
-          type: integer
-        dnn:
-          type: string
-        sNssai:
-          $ref: "#/components/schemas/Snssai"
-        pduSessionType:
-          type: string
-          enum: [IPV4, IPV6, IPV4V6, UNSTRUCTURED, ETHERNET]
-
-    PduSessionCreatedData:
-      type: object
-      properties:
-        pduSessionType:
-          type: string
-        sscMode:
-          type: string
-          enum: ["1", "2", "3"]
-        sessionAmbr:
-          $ref: "#/components/schemas/Ambr"
-
     Snssai:
       type: object
       required: [sst]
@@ -248,14 +217,6 @@ components:
         sd:
           type: string
           pattern: "^[0-9a-fA-F]{6}$"
-
-    Ambr:
-      type: object
-      properties:
-        uplink:
-          type: string
-        downlink:
-          type: string
 
     ProblemDetails:
       type: object

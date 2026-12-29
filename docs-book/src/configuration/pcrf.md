@@ -4,7 +4,7 @@ The PCRF (Policy and Charging Rules Function, `nextgcore-pcrfd`) is the 4G/EPC p
 
 Configuration comes from a YAML file (default `/etc/nextgcore/pcrf.yaml`, `-c/--config`) and from the clap flags of the `Args` struct in `src/bins/nextgcore-pcrfd/src/main.rs`. The file's `pcrf:` section is parsed by `pcrf_context_parse_config` in `src/bins/nextgcore-pcrfd/src/context.rs`. It supplies the Diameter identity, realm and listen address, directly (`pcrf.diameter`) or through the freeDiameter file named by `pcrf.freeDiameter`. A flag passed on the command line beats both (see "Diameter identity precedence" below). The top-level `db_uri` and `logger.level` are read too. The session limit and the state file are flags only.
 
-> **Honesty note:** PCRF behavior is validated by this project's own unit tests and matched-simulator Docker E2E deployments, not by third-party conformance certification. Three things an operator should know up front: (1) unknown keys anywhere in the YAML file are ignored without a warning, so a misspelt `pcrf.diameter` key silently keeps the lower-precedence value; (2) the freeDiameter file is read **only** through the YAML's `pcrf.freeDiameter` key, and only for its Identity, Realm, first ListenOn and Port. The `--diameter-config` flag is accepted but never read; (3) the subscriber store named by the top-level `db_uri` (or `--db-uri`) is opened at startup (#1459) and each Gx session's QCI, ARP and APN-AMBR come from the subscriber's provisioned session for the APN; a configured store that cannot be reached **fails startup**.
+> **Honesty note:** PCRF behavior is validated by this project's own unit tests and matched-simulator Docker E2E deployments, not by third-party conformance certification. Three things an operator should know up front: (1) unknown keys anywhere in the YAML file are ignored without a warning, so a misspelt `pcrf.diameter` key silently keeps the lower-precedence value; (2) the freeDiameter file is read **only** through the YAML's `pcrf.freeDiameter` key, and only for its Identity, Realm, first ListenOn and Port. The `--diameter-config` flag has no effect; (3) the subscriber store named by the top-level `db_uri` (or `--db-uri`) is opened at startup (#1459) and each Gx session's QCI, ARP and APN-AMBR come from the subscriber's provisioned session for the APN; a configured store that cannot be reached **fails startup**.
 
 ## Example configuration
 
@@ -32,20 +32,20 @@ pcrf:
 | `realm` | Origin-Realm (RFC 6733 §6.4) | Beaten by `--diameter-realm`. |
 | `addr` | Host of the shared Gx + Rx listener | Beaten by `--diameter-addr`. Without it the host is `127.0.0.1` (#1308). |
 | `port` | Port of that listener | Beaten by `--diameter-addr`. Without it the port is `3868`. |
-| `port_tls` | Stored | **Inert**: pcrfd opens no TLS listener. |
+| `port_tls` | None | Deprecated, no effect: pcrfd opens no TLS listener. A warning at the start says so. |
 
 Each key is optional, and an absent key leaves the lower-precedence value in place. `addr` and `port` fall back independently, so setting only one of them keeps the default for the other. Any other key under `pcrf.diameter` is ignored.
 
 ### `pcrf.freeDiameter`
 
 A path to a freeDiameter-style `.conf`. It is loaded with `nextgcore_diameter::fd_conf::FreeDiameterConf::load` **before** `pcrf.diameter` is applied, so it is the lower-precedence source:
-- `Identity`, `Realm`, the **first** `ListenOn` and `Port` set the identity, realm, listen host and listen port. `SecPort` is stored like `port_tls` and is just as inert.
+- `Identity`, `Realm`, the **first** `ListenOn` and `Port` set the identity, realm, listen host and listen port. `SecPort` has no effect, as `port_tls`, and gives the same warning.
 - `ConnectPeer` is parsed and dropped, because the PCRF never dials out: it only accepts inbound connections. The flags (`No_IPv6`, `No_TCP`, `NoRelay`, ...) are also parsed and not applied.
 - Any other directive is logged at info as "directives not interpreted".
 - A directive from the list above whose value does not parse (`Port = "abc"`, `Port = 70000`, `Port = 0`, `ListenOn = ""`, or a ConnectPeer whose identity or `ConnectTo` is empty) sets nothing. Each one is logged at WARN as `'<Directive> = <value>' does not parse`, and the next source applies: the YAML, a flag, or the default. An earlier valid occurrence of the same directive stands.
 - A file that cannot be read is a **warning**, not a startup failure, and the daemon continues without it.
 
-The path is recorded in the context for diagnosis. The `--diameter-config` flag does not feed this loader and is never read.
+The path is recorded in the context for diagnosis. The `--diameter-config` flag does not feed this loader; it has no effect.
 
 In the shipped Docker EPC deployment this file is `docker/rust/configs/epc/freeDiameter/pcrf.conf`, which sets Identity `pcrf.localdomain`, Realm `localdomain` and `ListenOn 172.24.0.9`. Identity and realm match the built-in defaults. Its listen host is overridden by the compose file's `--diameter-addr 0.0.0.0:3868`.
 
@@ -57,7 +57,7 @@ In the shipped Docker EPC deployment this file is `docker/rust/configs/epc/freeD
 
 - **`db_uri` opens the subscriber store (#1459).** The top-level `db_uri` (or `--db-uri`, which wins) names the MongoDB that each CCR's policy is read from. It is opened before the Diameter listener; an unreachable server is retried 5 times, 2 s apart, and then **fails startup**, as does a malformed URI. A SIGTERM during that wait exits cleanly. Each attempt waits one server selection, which nextgcore-dbi bounds unless the URI sets `serverSelectionTimeoutMS` itself. Store reads run with `block_in_place`, so a slow read does not hold a Diameter runtime worker. With no `db_uri` configured the PCRF still starts, logs a warning, and answers the built-in default (see Behavior notes). Before #1459 the key was never read.
 - **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
-- **Limits.** The only one is `--max-sess`, and it is stored, not enforced (see Behavior notes).
+- **Limits.** The only one is `--max-sess`.
 - **Metrics.** The PCRF has no metrics listener.
 
 ## Command-line flags
@@ -67,17 +67,17 @@ From the clap `Args` struct in `src/bins/nextgcore-pcrfd/src/main.rs`:
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `-c, --config` | path | `/etc/nextgcore/pcrf.yaml` | Configuration file path. A missing file is skipped; a present one that cannot be read or parsed fails startup (see YAML parameters). |
-| `-l, --log-file` | path | unset | Accepted but **never used** — logs always go to stderr. |
+| `-l, --log-file` | path | unset | Deprecated, no effect: the log goes to stderr. A warning at the start says so. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
 | `-m, --no-color` | flag | off | Disable color output. |
 | `-k, --kill` | flag | off | Not supported: logs an error and exits non-zero without signalling anything; stop the NF through its supervisor. |
-| `--diameter-config` | path | `/etc/nextgcore/freeDiameter/pcrf.conf` | Accepted but **never read**. The freeDiameter file that is read is the one the YAML's `pcrf.freeDiameter` names. |
+| `--diameter-config` | path | unset | Deprecated, no effect: name the file with `pcrf.freeDiameter`. A warning at the start says so. |
 | `--diameter-id` | string | `pcrf.diameter.identity`, else the freeDiameter Identity, else `pcrf.localdomain` | Diameter Origin-Host identity of this PCRF. Beats the config file. |
 | `--diameter-realm` | string | `pcrf.diameter.realm`, else the freeDiameter Realm, else `localdomain` | Diameter Origin-Realm. Beats the config file. |
 | `--diameter-addr` | socket addr | from `pcrf.diameter.addr`/`port`, else the freeDiameter ListenOn/Port, else `127.0.0.1:3868` (loopback, #1308) | Diameter listen address; Gx and Rx share this one listener. Beats the config file. The resolved address must parse as `host:port`, or startup fails with "Invalid Diameter listen address". |
-| `--max-sess` | usize | `1024` | Maximum number of sessions. Stored in the context and logged at startup, but **no code path enforces it** — `gx_session_add` never checks it. |
+| `--max-sess` | usize | `0` | The most Gx sessions at a time, `0` for no limit (#3849). The CCR-I of a further session is refused: with `DIAMETER_TOO_BUSY` (3004) if it names this PCRF in its Destination-Host, so that the PGW tries another PCRF, else with `DIAMETER_UNABLE_TO_COMPLY` (5012) (RFC 6733 §7.1). Each refusal gives a warning and counts in `OVER_LIMIT=` of the statistics line. Sessions of the state file above the limit stay. |
 | `--db-uri` | string | the YAML `db_uri`, else unset | Subscriber store (MongoDB) URI; beats the YAML (#1459). A configured store that cannot be reached fails startup. |
-| `--db-name` | string | `nextgcore` | Database name — parsed but never used. |
+| `--db-name` | string | unset | Deprecated, no effect: the database is the one that the URI names. A warning at the start says so. |
 | `--state-file` | path | unset | JSON snapshot file for the Gx/Rx session tables (#57). Falls back to `NEXTGCORE_PCRF_STATE_FILE`; an empty value is treated as unset. With neither set the PCRF is memory-only. |
 
 ## Behavior notes

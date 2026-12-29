@@ -108,6 +108,106 @@ paths:
               schema:
                 $ref: "#/components/schemas/SdmSubscription"
 
+  /{supi}/am-data/sor-ack:
+    put:
+      summary: 'Confirm the steering of roaming'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{supi}/am-data/upu-ack:
+    put:
+      summary: 'Confirm a UE parameters update'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{supi}/sdm-subscriptions/{subscriptionId}:
+    patch:
+      summary: 'Modify a subscription'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a subscription'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{supi}/smf-select-data:
+    get:
+      summary: 'Read the smf-select-data'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{supi}/ue-context-in-amf-data:
+    get:
+      summary: 'Read the ue-context-in-amf-data'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{supi}/ue-context-in-smf-data:
+    get:
+      summary: 'Read the ue-context-in-smf-data'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{supi}/id-translation-result:
+    get:
+      summary: 'Read the id-translation-result'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{supi}/lcs-privacy-data:
+    get:
+      summary: 'Read the lcs-privacy-data'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /{supi}/uc-data:
+    get:
+      summary: 'Read the uc-data'
+      parameters:
+        - {name: supi, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
 components:
   parameters:
     Supi:

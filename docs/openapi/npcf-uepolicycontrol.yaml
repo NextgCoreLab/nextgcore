@@ -64,23 +64,17 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
-  /notify/{polAssoId}/n1-message-notify:
+  /policies/{polAssoId}/update:
     post:
-      summary: N1 message notification (UPDP MANAGE UE POLICY COMPLETE/COMMAND REJECT from the UE via AMF)
-      operationId: N1MessageNotify
+      summary: 'Report an event of a UE policy association'
       parameters:
-        - $ref: "#/components/parameters/PolAssoId"
+        - {name: polAssoId, in: path, required: true, schema: {type: string}}
       requestBody:
-        required: true
         content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/N1MessageNotification"
+          '*/*': {}
       responses:
-        "204":
-          description: Notification accepted; URSP delivery state updated
-        "404":
-          $ref: "#/components/responses/NotFound"
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
   parameters:
@@ -130,13 +124,6 @@ components:
             - PENDING
             - DELIVERED
             - FAILED
-
-    N1MessageNotification:
-      type: object
-      properties:
-        n1MessageContainer:
-          type: object
-          description: UPDP payload (MANAGE UE POLICY COMPLETE or COMMAND REJECT)
 
     ProblemDetails:
       type: object

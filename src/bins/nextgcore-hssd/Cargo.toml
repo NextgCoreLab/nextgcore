@@ -15,7 +15,6 @@ nextgcore-core = { workspace = true }
 nextgcore-crypt = { workspace = true }
 nextgcore-diameter = { workspace = true }
 nextgcore-dbi = { workspace = true }
-nextgcore-app = { workspace = true }
 nextgcore-metrics = { workspace = true }
 nextgcore-sbi = { workspace = true }
 bytes.workspace = true

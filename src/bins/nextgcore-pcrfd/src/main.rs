@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_core::no_effect::NoEffect;
 use nextgcore_pcrfd::{
     pcrf_context_final, pcrf_context_init, pcrf_context_parse_config, pcrf_fd_final, pcrf_fd_init,
     pcrf_fd_listen, pcrf_gx_final, pcrf_gx_init, pcrf_rx_final, pcrf_rx_init, pcrf_self,
@@ -26,7 +27,7 @@ struct Args {
     #[arg(short = 'c', long, default_value = "/etc/nextgcore/pcrf.yaml")]
     config: String,
 
-    /// Log file path
+    /// Deprecated, no effect: the log goes to stderr
     #[arg(short = 'l', long)]
     log_file: Option<String>,
 
@@ -44,9 +45,9 @@ struct Args {
     #[arg(short = 'k', long)]
     kill: bool,
 
-    /// FreeDiameter configuration file
-    #[arg(long, default_value = "/etc/nextgcore/freeDiameter/pcrf.conf")]
-    diameter_config: String,
+    /// Deprecated, no effect: use `pcrf.freeDiameter` of the configuration file
+    #[arg(long)]
+    diameter_config: Option<String>,
 
     // These three are Option rather than carrying a clap default_value so that
     // "not passed" is distinguishable from "passed the default". The precedence
@@ -67,8 +68,8 @@ struct Args {
     #[arg(long)]
     diameter_addr: Option<String>,
 
-    /// Maximum number of sessions
-    #[arg(long, default_value = "1024")]
+    /// The most Gx sessions at a time; the CCR of a further one is refused. 0: no limit
+    #[arg(long, default_value_t = 0)]
     max_sess: usize,
 
     /// JSON snapshot file for the Gx/Rx session tables (#57).
@@ -86,9 +87,9 @@ struct Args {
     #[arg(long)]
     db_uri: Option<String>,
 
-    /// Database name
-    #[arg(long, default_value = "nextgcore")]
-    db_name: String,
+    /// Deprecated, no effect: the database is the one that `--db-uri` names
+    #[arg(long)]
+    db_name: Option<String>,
 }
 
 /// Global shutdown flag
@@ -390,19 +391,22 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+const DIAMETER_CONFIG: NoEffect = NoEffect::new(
+    "--diameter-config",
+    "name the file with pcrf.freeDiameter in the configuration file",
+);
+const DB_NAME: NoEffect = NoEffect::new("--db-name", "the database is the one that --db-uri names");
+
 /// Initialize logging based on command line arguments
 fn init_logging(args: &Args) -> Result<()> {
     // RUST_LOG if set, else --log-level: the same for every NF (#691).
-    let mut builder = nextgcore_core::log::nf_log_builder(&nextgcore_core::log::nf_log_level(
-        args.log_level.as_deref(),
-        Some(&args.config),
-    ));
-
-    if args.no_color {
-        builder.write_style(env_logger::WriteStyle::Never);
-    }
-
-    builder.init();
+    nextgcore_core::log::nf_log_init(
+        &nextgcore_core::log::nf_log_level(args.log_level.as_deref(), Some(&args.config)),
+        args.no_color,
+    );
+    nextgcore_core::no_effect::LOG_FILE.warn_if(args.log_file.is_some());
+    DIAMETER_CONFIG.warn_if(args.diameter_config.is_some());
+    DB_NAME.warn_if(args.db_name.is_some());
 
     Ok(())
 }
@@ -643,12 +647,9 @@ mod tests {
         let args = Args::parse_from(["nextgcore-pcrfd"]);
         assert_eq!(args.config, "/etc/nextgcore/pcrf.yaml");
         assert_eq!(args.log_level, None);
-        assert_eq!(
-            args.diameter_config,
-            "/etc/nextgcore/freeDiameter/pcrf.conf"
-        );
-        assert_eq!(args.max_sess, 1024);
-        assert_eq!(args.db_name, "nextgcore");
+        assert_eq!(args.diameter_config, None);
+        assert_eq!(args.max_sess, 0, "no limit");
+        assert_eq!(args.db_name, None);
         assert!(!args.kill);
     }
 
@@ -671,10 +672,10 @@ mod tests {
         ]);
         assert_eq!(args.config, "/custom/pcrf.yaml");
         assert_eq!(args.log_level.as_deref(), Some("debug"));
-        assert_eq!(args.diameter_config, "/custom/pcrf.conf");
+        assert_eq!(args.diameter_config.as_deref(), Some("/custom/pcrf.conf"));
         assert_eq!(args.max_sess, 2048);
         assert_eq!(args.db_uri, Some("mongodb://localhost:27017".to_string()));
-        assert_eq!(args.db_name, "custom_db");
+        assert_eq!(args.db_name.as_deref(), Some("custom_db"));
     }
 
     #[test]
@@ -846,6 +847,39 @@ pcrf:
         let result = pcrf_context_parse_config(path.to_str().unwrap());
         std::fs::remove_file(&path).ok();
         assert!(result.is_err());
+    }
+
+    /// #3849: a key that is stored and not used gives one warning; the keys that
+    /// are used give none.
+    #[test]
+    fn a_diameter_key_without_effect_gives_one_warning_3849() {
+        nextgcore_core::test_log::init();
+        let dir = std::env::temp_dir().join(format!("nextgcore-pcrf-3849-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("pcrf.conf");
+        let yaml = dir.join("pcrf.yaml");
+        let warnings = |fd: &str, keys: &str| {
+            std::fs::write(&conf, format!("Identity = \"pcrf.localdomain\";\n{fd}")).unwrap();
+            let text = format!(
+                "pcrf:\n  freeDiameter: {}\n  diameter:\n    port: 3868\n{keys}",
+                conf.display()
+            );
+            std::fs::write(&yaml, text).unwrap();
+            let watch = nextgcore_core::test_log::watch("has no effect");
+            pcrf_context_parse_config(yaml.to_str().unwrap()).unwrap();
+            watch.records()
+        };
+        assert_eq!(
+            warnings("Port = 3868;\nNoRelay;\n", ""),
+            Vec::<String>::new()
+        );
+        let all = warnings("SecPort = 5868;\n", "    port_tls: 5868\n");
+        std::fs::remove_dir_all(&dir).ok();
+        for setting in ["SecPort of the freeDiameter file", "pcrf.diameter.port_tls"] {
+            let of = all.iter().filter(|r| r.contains(setting)).count();
+            assert_eq!(of, 1, "{setting}: {all:?}");
+        }
+        assert_eq!(all.len(), 2, "{all:?}");
     }
 
     /// #1536 review: a freeDiameter directive pcrfd reads whose value does not

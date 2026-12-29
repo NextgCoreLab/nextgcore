@@ -64,6 +64,7 @@ paths:
                 $ref: '#/components/schemas/NnwdafEventsSubscription'
         '404':
           $ref: '#/components/responses/404'
+
     delete:
       summary: Delete analytics subscription
       operationId: DeleteNWDAFEventsSubscription
@@ -75,6 +76,14 @@ paths:
           description: No Content
         '404':
           $ref: '#/components/responses/404'
+
+    get:
+      summary: 'Read a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
   parameters:

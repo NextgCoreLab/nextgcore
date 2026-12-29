@@ -413,28 +413,6 @@ mod tests {
         assert_eq!(snap, back);
     }
 
-    /// Issue #25 acceptance: NfStateSnapshot (nf_hooks) round-trips through
-    /// serde now that the derives exist.
-    #[test]
-    fn nf_state_snapshot_serde_round_trip() {
-        let snap = crate::nf_hooks::NfStateSnapshot {
-            nf_instance_id: "amf-1".to_string(),
-            nf_type: "AMF".to_string(),
-            timestamp_ms: 1_700_000_000_000,
-            status: crate::nf_hooks::NfStatus::Registered,
-            load: 0.6,
-            active_sessions: 100,
-            cpu_utilization: 0.4,
-            memory_utilization: 0.5,
-            kpis: std::collections::HashMap::from([("ue_count".to_string(), 42.0)]),
-        };
-        let text = serde_json::to_string(&snap).expect("serialize");
-        let back: crate::nf_hooks::NfStateSnapshot = serde_json::from_str(&text).expect("parse");
-        assert_eq!(back.nf_instance_id, snap.nf_instance_id);
-        assert_eq!(back.status, snap.status);
-        assert_eq!(back.kpis["ue_count"], 42.0);
-    }
-
     #[test]
     fn missing_or_empty_sections_yield_empty_snapshot() {
         let snap = NetworkStateSnapshot::from_docs(&json!({}), &json!({}));

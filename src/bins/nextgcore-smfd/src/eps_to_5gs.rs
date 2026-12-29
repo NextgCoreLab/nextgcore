@@ -2957,9 +2957,13 @@ mod tests {
             "http://127.0.0.1:{nrf_port}"
         )));
 
-        let n26 = nextgcore_amfd::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26");
+        let n26 = nextgcore_amfd::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26");
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         mme.send_to(&forward_relocation_request(pgw_c), n26.local_addr())
             .await

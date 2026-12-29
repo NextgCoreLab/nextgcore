@@ -37,7 +37,7 @@ struct Args {
     #[arg(short = 'c', long, default_value = "/etc/nextgcore/udm.yaml")]
     config: String,
 
-    /// Log file path
+    /// Deprecated, no effect: the log goes to stderr
     #[arg(short = 'l', long)]
     log_file: Option<String>,
 
@@ -5323,16 +5323,11 @@ pub async fn handle_delete_auth(
 /// Initialize logging based on command line arguments
 fn init_logging(args: &Args) -> Result<()> {
     // RUST_LOG if set, else --log-level: the same for every NF (#691).
-    let mut builder = nextgcore_core::log::nf_log_builder(&nextgcore_core::log::nf_log_level(
-        args.log_level.as_deref(),
-        Some(&args.config),
-    ));
-
-    if args.no_color {
-        builder.write_style(env_logger::WriteStyle::Never);
-    }
-
-    builder.init();
+    nextgcore_core::log::nf_log_init(
+        &nextgcore_core::log::nf_log_level(args.log_level.as_deref(), Some(&args.config)),
+        args.no_color,
+    );
+    nextgcore_core::no_effect::LOG_FILE.warn_if(args.log_file.is_some());
 
     Ok(())
 }

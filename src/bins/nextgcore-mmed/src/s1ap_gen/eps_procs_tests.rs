@@ -1086,7 +1086,7 @@ fn an_eps_to_5gs_handover_runs_against_the_amfs_own_n26_codec() {
     crate::n26_path::set_for_test(true);
 
     let (mut ctx, enb_id) = setup();
-    ctx.amf_n26_list = vec![amf_sock.local_addr().unwrap()];
+    ctx.amf_n26 = amf_sock.local_addr().unwrap().to_string().parse().unwrap();
     let (enb_ue_id, mme_ue_id, mme, enb, _) = ue_with_bearers(&ctx, enb_id);
 
     // A Handover Type that is not eps-to-5gs is refused before N26.
@@ -1210,8 +1210,13 @@ fn an_eps_to_5gs_handover_runs_against_the_amfs_own_n26_codec() {
     // --- Execution steps 5-6, 13: Complete Notification -> Ack + release ------
     let notification =
         amf::build_forward_relocation_complete_notification(77, parsed.mme_fteid.teid);
-    let (ack, release) = crate::n26_path::complete_eps_to_5gs_relocation(&ctx, &notification)
-        .expect("the notification completes the relocation");
+    // Not of another host (#3837); of the AMF from any port.
+    let other = "192.0.2.1:2123".parse().unwrap();
+    let amf_at = std::net::SocketAddr::new(amf_sock.local_addr().unwrap().ip(), 9);
+    assert!(crate::n26_path::complete_eps_to_5gs_relocation(&ctx, &notification, other).is_none());
+    let (ack, release) =
+        crate::n26_path::complete_eps_to_5gs_relocation(&ctx, &notification, amf_at)
+            .expect("the notification completes the relocation");
     assert_eq!(ack.header.message_type, 136);
     assert_eq!(ack.header.teid, Some(0xA3F0), "addressed to the AMF's TEID");
     assert_eq!(ack.header.sequence_number, 77);
@@ -1230,7 +1235,7 @@ fn an_eps_to_5gs_handover_runs_against_the_amfs_own_n26_codec() {
         panic!("expected UE CONTEXT RELEASE COMMAND");
     };
     assert!(ctx.mme_ue_is_gone(mme_ue_id), "the AMF serves the UE now");
-    assert!(crate::n26_path::complete_eps_to_5gs_relocation(&ctx, &notification).is_none());
+    assert!(crate::n26_path::complete_eps_to_5gs_relocation(&ctx, &notification, amf_at).is_none());
 
     // --- A refusing AMF: HANDOVER PREPARATION FAILURE --------------------------
     let (_, mme_ue_id, mme, enb, _) = ue_with_bearers(&ctx, enb_id);

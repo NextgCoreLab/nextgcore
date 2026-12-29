@@ -40,7 +40,7 @@ struct Args {
     #[arg(long)]
     no_color: bool,
 
-    /// Run in daemon mode
+    /// Deprecated, no effect: the process stays in the foreground
     #[arg(short, long)]
     daemon: bool,
 }
@@ -293,11 +293,11 @@ async fn main() -> Result<()> {
 
     // Initialize logging
     // RUST_LOG if set, else --log-level: the same for every NF (#691).
-    nextgcore_core::log::nf_log_builder(&nextgcore_core::log::nf_log_level(
-        args.log_level.as_deref(),
-        Some(&args.config),
-    ))
-    .init();
+    nextgcore_core::log::nf_log_init(
+        &nextgcore_core::log::nf_log_level(args.log_level.as_deref(), Some(&args.config)),
+        args.no_color,
+    );
+    nextgcore_core::no_effect::DAEMON.warn_if(args.daemon);
     // #1004 review: an unset clock makes a wrong PFCP Recovery Time Stamp.
     nextgcore_pfcp::recovery_time::check_local_clock().map_err(|e| anyhow::anyhow!(e))?;
     nextgcore_metrics::otel::log_otel_state();

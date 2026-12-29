@@ -48,10 +48,6 @@ export drops the key; deserialization accepts either form). Malformed
 source entries are skipped with a `log::warn!`, and a skipped quota row's
 UE/PDU counts are consequently absent from the `session_summary` totals.
 
-The `nf_hooks` digital-twin types (`NfStateSnapshot`, `NfStatus`,
-`NfStateDelta`, `SnapshotHistoryEntry`) now derive serde
-Serialize/Deserialize, so per-NF twin snapshots can travel as JSON too.
-
 ## Invocation
 
 No NF binary changes. A cargo example (skipped entirely by default builds

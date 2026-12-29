@@ -59,7 +59,7 @@ All keys live under `mme:`. Every field is optional.
 | `gtpc.server[].address` / `.port` | string / u16 | none / `2123` | S11 GTP-C bind address. Only the first is bound. |
 | `gtpc.client.sgwc[].address` / `.port` | string / u16 | none / `2123` | SGW-C S11 peer. The first is used for every session (TS 23.401 SGW selection by DNS is not implemented; a second entry is named in a warning). `gtpc.client.smf` is accepted and unused (the PGW-C is the SGW-C's peer, not the MME's). |
 | `n26.server[].address` / `.port` | string / u16 | none / `2123` | N26 GTP-C bind address toward an AMF (#347). Read always, bound only when `MME_N26_INTERWORKING` is on. |
-| `n26.client.amf[].address` / `.port` | string / u16 | none / `2123` | AMF N26 peer for Context Request / Forward Relocation. |
+| `n26.client.amf[].address` / `.port` | string / u16 | none / `2123` | The AMFs of N26, by address or host name. Requests go to the first one that has an address. N26 messages are taken from the configured peers; without one, none is taken, with a warning. Names and addresses work as for the AMF: see [N26 peers](amf.md#n26-peers). |
 | `gummei[]` | list | empty | Served GUMMEIs: `plmn_id.{mcc,mnc}` (quoted digit strings: an MCC is 3 digits, an MNC 2 or 3, TS 23.003 §2.2; a YAML number or a malformed string drops the entry with an error, #2115; if that leaves no GUMMEI, start-up fails), `mme_gid` (u16), `mme_code` (u8). With none configured every S1 Setup is answered with S1 Setup Failure (TS 36.413 §8.7.3.4). |
 | `tai[]` | list | empty | Served TAIs: `plmn_id`, `tac` (u16). |
 | `security.integrity_order` / `.ciphering_order` | list of strings | built-in order | `EIA0`–`EIA3` / `EEA0`–`EEA3`. A configured list replaces the built-in one. |
@@ -78,8 +78,8 @@ From the clap `Args` struct in `src/bins/nextgcore-mmed/src/main.rs`:
 |---|---|---|---|
 | `-c, --config` | path | `/etc/nextgcore/mme.yaml` | Configuration file path. |
 | `-l, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
-| `--no-color` | flag | off | Accepted, without effect. `RUST_LOG_STYLE=never` turns the colours off. |
-| `-d, --daemon` | flag | off | Accepted, without effect: the daemon stays in the foreground. |
+| `--no-color` | flag | off | Disable color output, also when `RUST_LOG_STYLE` asks for it. |
+| `-d, --daemon` | flag | off | Deprecated, no effect: the process stays in the foreground. A warning at the start says so. |
 
 ## Cargo feature: `kernel-sctp`
 
@@ -179,9 +179,9 @@ With N26 on, `mmed` takes a handover from 5GS (TS 23.502 §4.11.1.2.1, #3706).
 
 ### Without N26
 
-A UE takes an IPv4 PDU session to EPS by itself: it attaches, or asks for a further PDN connection, with the request type "handover" and the PDU session ID in its protocol configuration options (TS 23.502 §4.11.2.2, #3707). There is nothing to configure for it.
+A UE takes an IPv4, IPv6 or IPv4v6 PDU session to EPS by itself: it attaches, or asks for a further PDN connection, with the request type "handover" and the PDU session ID in its protocol configuration options (TS 23.502 §4.11.2.2, #3707). There is nothing to configure for it.
 
-- `mmed` sets the Handover Indication in the Create Session Request, and again in the Modify Bearer Request once the UE has its bearer. `sgwcd` gives both to the PDN GW, `smfd`. The IP address stays, and the downlink moves with the second one.
+- `mmed` sets the Handover Indication in the Create Session Request, and again in the Modify Bearer Request once the UE has its bearer. `sgwcd` gives both to the PDN GW, `smfd`. The IP address and the prefix stay, and the downlink moves with the second one.
 - When `smfd` has no such session, the UE gets the ESM cause #54 "PDN connection does not exist". In an attach that is an ATTACH REJECT with the EMM cause #19 "ESM failure". It gets no new connection instead.
 - When the downlink does not move, the PDN connection ends: a further one is deactivated, and a UE that has no other is detached with "re-attach required". The session is still in 5GS.
 - Update `smfd` first, then `sgwcd`, then `mmed`. As long as one of them is older, the UE gets a new PDN connection with another address.

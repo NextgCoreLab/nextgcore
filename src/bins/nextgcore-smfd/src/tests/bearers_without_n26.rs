@@ -5,15 +5,16 @@ use super::eps_flows::{
     Net,
 };
 use super::ipv6_pdn_connections::teid_of;
+use super::ipv6_sessions::{tunnel_to, Configured, BOTH, POOLS};
 use super::moves_back_to_5gs::{acknowledge, connection, ends, prepare, GNB};
-use super::moves_to_eps::{ends_settled, goes_to, session_of};
+use super::moves_to_eps::{ends_settled, establish, goes_to, session_of};
 use super::session_release::until;
 use super::*;
 use crate::gtp_path::set_sgw_port_for_test;
 use crate::n2_transfer::test_view;
 use n4_build::pfcp_ie as ie;
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2Header, Gtp2IeType, Gtp2Message};
-use policy::pdu_session_type::IPV4;
+use policy::pdu_session_type::{IPV4, IPV4V6};
 use serde_json::{json, Value};
 use std::net::Ipv4Addr;
 
@@ -328,6 +329,44 @@ async fn an_identity_that_is_in_use_3801() {
     until("both are counted", || without_bearer("mme") == refused + 2).await;
     assert_eq!(listed(&reference), [5, 7]);
     release_context(&reference, Release::ByAmf).await;
+    ends_settled().await;
+    end(net).await;
+}
+
+/// A flow with IPv6 filters gets its bearer from the MME too (#3818).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flow_with_ipv6_filters_gets_its_bearer_3818() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let mut flow = voice(20);
+    let server: std::net::Ipv6Addr = "2001:db8:99::1".parse().unwrap();
+    let description = format!("permit out 17 from {server} 5000 to assigned");
+    flow["pccRules"]["voice"]["flowInfos"][0]["flowDescription"] = description.into();
+    let net = Net::new(with(&[flow])).await;
+    let _config = Configured::new(POOLS, BOTH);
+    let _tunnel = tunnel_to(&net.upf.client, true).await;
+    net.sgw.handover.set((true, false));
+    set_sgw_port_for_test(Some(net.sgw.port()));
+    let (reference, _) = establish(SUPI, IPV4V6, net.amf.port).await;
+    let pco = [0x80, 0x00, 0x1A, 1, 5];
+    let to = (0x3805, HERE);
+    let teid = teid_of(&net.sgw.create(0x50, IPV4V6, true, to, &pco).await);
+    net.sgw.modify(teid, to).await;
+
+    let asked = net.sgw.is_asked().await;
+    assert_eq!(asked.header.message_type, CREATE_BEARER);
+    let bearer = context(&asked);
+    let tft = bearer.get_ie(Gtp2IeType::BearerTft as u8, 0).unwrap();
+    // IPv6 remote address/prefix length (TS 24.008 Table 10.5.162).
+    let remote = [&[0x21][..], &server.octets(), &[128]].concat();
+    assert!(tft.value.windows(remote.len()).any(|w| w == remote));
+    net.upf.clear_seen();
+    net.sgw.accepts(&asked, teid, 7, (0x3807, HERE)).await;
+    until("its downlink", || !net.upf.modification_bodies().is_empty()).await;
+    assert!(goes_to(&net.upf.modification_bodies()[0], 0x3807, HERE));
+    until("the bearer", || listed(&reference) == [5, 7]).await;
+    net.sgw.delete(teid).await;
     ends_settled().await;
     end(net).await;
 }

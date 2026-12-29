@@ -88,7 +88,7 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `extended_drx.enabled` | bool | `true` | Give extended DRX to the UEs that ask for it. See [Extended DRX](#extended-drx-3632). |
 | `extended_drx.max_cycle_ms` | u64 (milliseconds) | `10240` | The longest cycle that a UE gets: 2560, or that doubled up to twelve times (10485760). One above 10240 needs gNBs whose Hyper-SFN follows the GPS time. Another value, or an unknown key under `extended_drx`, stops the start. |
 | `extended_drx.paging_time_window_ms` | u64 (milliseconds) | `20480` | The Paging Time Window for a cycle above 10240, but not more than half of the cycle: a multiple of 1280 up to 40960. Another value stops the start. |
-| `time.t3502.value` | u64 (seconds) | none | Parsed and stored, but not yet signalled to the UE. |
+| `time.t3502.value` | u64 (seconds) | none | T3502 in the Registration Accept (GPRS Timer 2): how long a UE waits after five failed registrations before it tries again. Without the key the UE uses its default, 12 minutes; with `0` it does not wait. The timer can have up to 31 times 2 s, 1 min or 6 min: another value gives a warning and is not sent. |
 | `emergency.allow_unauthenticated` | bool | **`true`** | Whether an EMERGENCY registration the network could not authenticate (e.g. the AUSF is unreachable) proceeds as an unauthenticated, emergency-only registration, or is refused. **This is a regulatory setting** — see [Unauthenticated emergency service](#unauthenticated-emergency-service) below. `AMF_EMERGENCY_ALLOW_UNAUTHENTICATED` overrides it. |
 | `inter_amf_handover` | bool | `true` | Hand UEs over to the gNBs of other AMFs of the PLMN, and take UEs from them. The same for registrations that go on at another AMF. See [Handover between AMFs](#handover-between-amfs-2823) and [Registration with AMF re-allocation](#registration-with-amf-re-allocation-3274). |
 | `ask_nssf` | `when-needed` or `always` | `when-needed` | When the AMF asks the NSSF about the slices of a UE. Another value stops the start. See [What the NSSF says about the slices](#what-the-nssf-says-about-the-slices-3393). |
@@ -109,8 +109,8 @@ The binary also takes flags that are not part of the YAML file:
 | `-l, --log-level` | `info` | `trace`, `debug`, `info`, `warn`, `error`. |
 | `--ngap-addr` | `127.0.0.1:38412` | NGAP (N2) bind address. Loopback by default (#1308): a gNB on another host needs it or `amf.ngap.server` set (#1311); the flag wins. |
 | `--sctp-backend` | `userspace` | `userspace` (sctp-proto over UDP, matched nextgsim gNB) or `kernel` (Linux kernel SCTP for an external RAN; requires the `kernel-sctp` build feature and libsctp). |
-| `--no-color` | off | Accepted, without effect. `RUST_LOG_STYLE=never` turns the colours off. |
-| `-d, --daemon` | off | Accepted, without effect: the daemon stays in the foreground. |
+| `--no-color` | off | Disable color output, also when `RUST_LOG_STYLE` asks for it. |
+| `-d, --daemon` | off | Deprecated, no effect: the process stays in the foreground. A warning at the start says so. |
 
 Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker builder compiles amfd with it) and `ntn` (non-normative NTN timer extension, see `AMF_NTN_TIMING_ADVANCE_US`).
 
@@ -129,7 +129,7 @@ At `info` and above the log names no subscriber (#2656): a UE is written as `ue-
 | `NEXTGCORE_SBI_ADVERTISE` | The host in the NRF NFProfile and every callback URI (#1322). Else `amf.sbi.server[0].advertise`, else the bind when it is not a wildcard. Before, the callbacks used `AMF_SBI_ADDR` or `127.0.0.1` even when the YAML set the bind. A wildcard is never advertised: with a wildcard bind and nothing to advertise, amfd refuses to start. |
 | `NRF_URI` | NRF URI; when set it is written into the SBI context when the SBI opens, overriding `sbi.client.nrf`. |
 | `AMF_N26_ADDR` / `AMF_N26_PORT` | Opens the N26 GTPv2-C endpoint for EPS↔5GS interworking (idle-mode context transfer, connected-mode handover). Unset = no N26. Port default `2124`. A bind failure is logged and N26 stays off; the AMF still serves 5GC. |
-| `AMF_N26_MME_ADDR` | Comma-separated target MME N26 endpoints for 5GS→EPS Forward Relocation; a bare address gets port `2123`. Malformed entries are skipped with a log. |
+| `AMF_N26_MME_ADDR` | The MMEs of N26, comma-separated: an address or a host name, with an optional port (`2123`). Requests go to the first one that has an address. N26 messages are taken from the configured peers. Unset, no N26 message is taken and N26 stays off, with a warning. An entry that is neither is skipped with a log. See [N26 peers](#n26-peers). |
 | `AMF_EBI_REVOCATION` | On by default: when a UE has no free EPS bearer identity, amfd takes that of a less important QoS flow for a flow that may pre-empt (TS 23.502 §4.11.1.4.1, #3807), see [below](#revocation-of-eps-bearer-identities). `0`/`false` turns it off. |
 | `AMF_RESTART_COUNTER` | TS 23.007 restart counter sent on N26 (u8, default `0` = not available). |
 | `AMF_UE_CONTEXT_DB_URI` | The MongoDB in which the AMF keeps the contexts of its registered UEs, so that they stay registered when it restarts (TS 23.501 §5.21.2.3, #686), for example `mongodb://mongo/nextgcore`. Changes are written about once a second. A store that does not answer does not stop the start: the AMF then has no contexts to restore. Unset: nothing is stored. |
@@ -467,6 +467,16 @@ An SMF that refuses, or does not answer, keeps its identity. So does an `smfd` f
 amfd sees that in its answer, and it does no harm. An SMF of another vendor that says yes to a `revokeEbiList` that it ignores would
 leave two sessions with the same identity. With such an SMF set `AMF_EBI_REVOCATION=0`: then a flow that finds no free identity gets
 none.
+
+## N26 peers
+
+amfd (`AMF_N26_MME_ADDR`) and mmed (`mme.n26.client.amf`) take N26 messages from the configured peers (#3837). So each side names all the nodes that it works with.
+
+- A name must give the addresses that the peer sends from. In Kubernetes that is a headless Service. A Service with a cluster IP does not work.
+- Names are looked up at the start, every 10 s, and sooner after a request without an answer or a message of an unknown sender. A name that does not resolve yet does not stop the start, and one that does not resolve any more keeps its last addresses.
+- An address that a name no longer has still counts for 60 s.
+- Only the IP address counts, not the source port.
+- `amf_n26_unknown_peer_total` and `mme_n26_unknown_peer_total` count the messages of other senders.
 
 ## Idle move to EPS
 

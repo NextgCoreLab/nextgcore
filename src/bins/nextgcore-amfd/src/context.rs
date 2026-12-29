@@ -672,11 +672,9 @@ pub struct AmfContext {
     pub ngap_port: u16,
 
     // Timers
-    /// T3502 timer value, in **seconds**.
-    ///
-    /// Not currently emitted: `build_registration_accept` sends
-    /// `t3502_value: None`, so this is carried for future use.
-    pub t3502_value: u64,
+    /// The T3502 value of every Registration Accept (IEI 0x16), from `amf.time.t3502`. `None`:
+    /// the IE is not sent, and the UE uses its default of 12 minutes (TS 24.501 §5.3.8).
+    pub t3502_value: Option<nextgcore_nas::common::types::GprsTimer2>,
     /// T3512 periodic registration update timer, in **seconds**.
     ///
     /// Encoded into every Registration Accept as GPRS Timer 3 (IEI 0x5E) by
@@ -1847,7 +1845,7 @@ impl AmfContext {
             gnb_id_hash: RwLock::new(HashMap::new()),
             suci_hash: RwLock::new(HashMap::new()),
             ngap_port: 38412,
-            t3502_value: 720,
+            t3502_value: None,
             // 540 s = 9 minutes, matching both the wire value the AMF has
             // always emitted and `time.t3512.value: 540` in
             // docker/rust/configs/5gc/amf.yaml.

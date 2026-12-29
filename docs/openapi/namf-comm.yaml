@@ -15,20 +15,16 @@ servers:
 
 paths:
   /ue-contexts/{ueContextId}:
-    get:
-      summary: Get UE context
-      operationId: GetUeContext
+    put:
+      summary: 'Create a UE context (handover between AMFs)'
       parameters:
-        - $ref: "#/components/parameters/UeContextId"
+        - {name: ueContextId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
       responses:
-        "200":
-          description: UE context retrieved
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/UeContext"
-        "404":
-          $ref: "#/components/responses/NotFound"
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
   /ue-contexts/{ueContextId}/assign-ebi:
     post:
@@ -105,6 +101,135 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SubscriptionData"
+
+  /ue-contexts/{ueContextId}/transfer-update:
+    post:
+      summary: 'Report the result of a registration after a transfer'
+      parameters:
+        - {name: ueContextId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /ue-contexts/{ueContextId}/release:
+    post:
+      summary: 'Release a UE context'
+      parameters:
+        - {name: ueContextId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /ue-contexts/{ueContextId}/relocate:
+    post:
+      summary: 'Relocate a UE context'
+      parameters:
+        - {name: ueContextId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /ue-contexts/{ueContextId}/cancel-relocate:
+    post:
+      summary: 'Cancel a relocation'
+      parameters:
+        - {name: ueContextId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /ue-contexts/{ueContextId}/n1-n2-messages:
+    post:
+      summary: 'Transfer an N1 or N2 message to a UE or its gNB'
+      parameters:
+        - {name: ueContextId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /ue-contexts/{ueContextId}/n1-n2-messages/subscriptions:
+    post:
+      summary: 'Subscribe to N1 or N2 messages of a UE'
+      parameters:
+        - {name: ueContextId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /ue-contexts/{ueContextId}/n1-n2-messages/subscriptions/{subscriptionId}:
+    delete:
+      summary: 'Delete a subscription'
+      parameters:
+        - {name: ueContextId, in: path, required: true, schema: {type: string}}
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /non-ue-n2-messages/subscriptions:
+    post:
+      summary: 'Subscribe to N2 messages that belong to no UE'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /non-ue-n2-messages/subscriptions/{subscriptionId}:
+    delete:
+      summary: 'Delete a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /subscriptions/{subscriptionId}:
+    get:
+      summary: 'Read a subscription to the AMF status'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    put:
+      summary: 'Replace a subscription to the AMF status'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a subscription to the AMF status'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
   parameters:
@@ -223,22 +348,4 @@ components:
           items:
             $ref: "#/components/schemas/Guami"
 
-    ProblemDetails:
-      type: object
-      properties:
-        type:
-          type: string
-        title:
-          type: string
-        status:
-          type: integer
-        detail:
-          type: string
-
   responses:
-    NotFound:
-      description: Resource not found
-      content:
-        application/problem+json:
-          schema:
-            $ref: "#/components/schemas/ProblemDetails"

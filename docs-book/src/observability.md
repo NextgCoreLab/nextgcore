@@ -288,11 +288,11 @@ All NFs log to **stdout/stderr** via `env_logger`. Every NF binary uses millisec
 
 `nextgcore-smfd` and `nextgcore-sgwud` have no clap parser. smfd scans `std::env::args()` for `-c/--config`, `-e/--log-level` (and `--state-file`); sgwud scans for `-c` and `-l/--log-level`.
 
-**The level is chosen the same way in every NF.** Every NF builds its logger with `nextgcore_core::log::nf_log_builder` (#691): `RUST_LOG`, when set, is the filter; otherwise the level is `--log-level` when given, else the config file's `logger.level`, else `info` (`nextgcore_core::log::nf_log_level`; an unknown value means `info`). `RUST_LOG_STYLE` sets the colour style; `--no-color` overrides it.
+**The level is chosen the same way in every NF.** Every NF builds its logger with `nextgcore_core::log::nf_log_builder`, or with `nf_log_init` when it has `--no-color` (#691): `RUST_LOG`, when set, is the filter; otherwise the level is `--log-level` when given, else the config file's `logger.level`, else `info` (`nextgcore_core::log::nf_log_level`; an unknown value means `info`). `RUST_LOG_STYLE` sets the colour style; `--no-color` overrides it.
 
 Precedence, in full: a set, non-blank `RUST_LOG` **replaces** the resolved level (`--log-level` / `logger.level` / `info`); they are not merged. So `RUST_LOG=nextgcore_amfd=debug` alone logs only amfd's own targets (at debug) and silences every other target. Include a default level, as the compose files do (`info,nextgcore_amfd=debug`), to keep the rest at `info`. A blank `RUST_LOG=` counts as unset. `src/libs/nextgcore-core/tests/nf_logging_init.rs` fails if a daemon builds its own logger, skips `nf_log_level`, or gives its `log_level` flag a clap default (which would hide `logger.level`).
 
-**`--log-file` is accepted but not wired.** 22 binary crates (ausfd, bsfd, dccfd, easdfd, eesd, hssd, lmfd, mbsmfd, nefd, nrfd, nsacfd, nssfd, nwdafd, pcfd, pcrfd, pind, scpd, seppd, tsctsf, udmd, udrd, upfd — `grep -rl log_file src/bins/*/src/*.rs`) declare a `log_file` CLI arg, but in none of them is the parsed value ever consumed by the logging setup — e.g. nrfd's `init_logging()` never references `args.log_file`. Logs always go to stdout/stderr; rely on `docker logs` or shell redirection.
+**`--log-file` has no effect.** 22 NFs accept the flag and log a warning at the start that says so (#3849). `--daemon` of amfd, mmed and sgwcd is the same. The log goes to stderr; let the container runtime or the service manager write it to a file.
 
 ## Troubleshooting
 

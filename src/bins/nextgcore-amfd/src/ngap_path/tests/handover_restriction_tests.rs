@@ -368,9 +368,11 @@ async fn a_handover_to_the_eps_is_refused_where_it_is_restricted_3521() {
     let _context = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_smf, smf_port) = retrieving_smf().await;
     let _env = SmfEnvGuard::acquire(smf_port).await;
-    let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1).await;
     let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    crate::n26_path::install_for_test(n26.expect("N26"), mme.local_addr().unwrap());
+    let peers = mme.local_addr().unwrap().to_string().parse().unwrap();
+    let any = "127.0.0.1:0".parse().unwrap();
+    let n26 = crate::n26_path::N26Server::open(any, 1, peers).await;
+    crate::n26_path::install_for_test(n26.expect("N26"));
     crate::n26_path::set_for_test(true);
     let _on = N26On;
     let mut server = source_and_targets().await;
