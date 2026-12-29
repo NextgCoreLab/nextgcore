@@ -12,6 +12,7 @@ pub mod emm_build;
 pub mod emm_handler;
 pub mod esm_build;
 pub mod esm_handler;
+pub mod esm_information;
 pub mod fd_path;
 pub mod gtp_path;
 pub mod handover_from_5gs;

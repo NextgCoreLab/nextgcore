@@ -2593,6 +2593,7 @@ pub(crate) fn leave_s1_connection(ctx: &MmeContext, enb_ue_id: u64, mme_ue_id: u
         crate::gtp_path::clear_enb_endpoints(ctx, mme_ue_id);
     }
     crate::pdn_connection::on_idle(ctx, mme_ue_id);
+    crate::esm_information::stop(ctx, mme_ue_id);
     // #961 review: the UE is ECM-IDLE now. An Initial Context Setup of a
     // SERVICE REQUEST that was still outstanding is void, and a Downlink Data
     // Notification that arrived during the release pages the UE now.
