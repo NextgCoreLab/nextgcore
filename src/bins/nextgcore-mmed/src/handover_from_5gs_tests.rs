@@ -57,7 +57,13 @@ impl Rig {
         let any = "127.0.0.1:0".parse().unwrap();
         Self {
             amf,
-            server: N26Server::open(any, Gtp2XactConfig::default(), 3).unwrap(),
+            server: N26Server::open(
+                any,
+                Gtp2XactConfig::default(),
+                3,
+                "127.0.0.1".parse().unwrap(),
+            )
+            .unwrap(),
             sgw,
             _route,
             enb_id,

@@ -23,7 +23,6 @@ dns-udp = ["dep:tokio-rustls", "dep:base64"]
 nextgcore-core = { workspace = true }
 nextgcore-sbi = { workspace = true }
 nextgcore-metrics = { workspace = true }
-nextgcore-app = { workspace = true }
 log.workspace = true
 env_logger.workspace = true
 tokio.workspace = true

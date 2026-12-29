@@ -135,12 +135,14 @@ struct Args {
     #[arg(long)]
     state_file: Option<String>,
 
+    /// Deprecated, no effect: the log goes to stderr
     #[arg(short = 'l', long)]
     log_file: Option<String>,
 
     #[arg(short = 'e', long)]
     log_level: Option<String>,
 
+    /// Disable color output
     #[arg(short = 'm', long)]
     no_color: bool,
 
@@ -494,8 +496,13 @@ fn apply_oauth2_enforcement(mut cfg: SbiServerConfig, nrf_uri: &str) -> SbiServe
     cfg
 }
 
-fn init_logging(level: &str) {
-    nextgcore_core::log::nf_log_builder(level).init();
+fn init_logging(args: &Args) {
+    // RUST_LOG if set, else --log-level: the same for every NF (#691).
+    nextgcore_core::log::nf_log_init(
+        &nextgcore_core::log::nf_log_level(args.log_level.as_deref(), Some(&args.config)),
+        args.no_color,
+    );
+    nextgcore_core::no_effect::LOG_FILE.warn_if(args.log_file.is_some());
 }
 
 fn setup_signal_handlers(shutdown: Arc<AtomicBool>) {
@@ -534,10 +541,7 @@ fn sbi_listener_config(
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    init_logging(&nextgcore_core::log::nf_log_level(
-        args.log_level.as_deref(),
-        Some(&args.config),
-    ));
+    init_logging(&args);
     nextgcore_metrics::otel::log_otel_state();
 
     log::info!("NextGCore NEF v{}", env!("CARGO_PKG_VERSION"));

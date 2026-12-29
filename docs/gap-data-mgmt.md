@@ -21,7 +21,7 @@ This report covers four nextgcore network functions responsible for subscriber d
 
 ### 1.1 Dependencies
 
-`nextgcore-core`, `nextgcore-crypt`, `nextgcore-sbi`, `nextgcore-dbi`, `nextgcore-app`, `tokio`, `clap`, `serde`, `serde_json`, `env_logger`, `log`, `ctrlc`, `anyhow`, `uuid`
+`nextgcore-core`, `nextgcore-crypt`, `nextgcore-sbi`, `nextgcore-dbi`, `tokio`, `clap`, `serde`, `serde_json`, `env_logger`, `log`, `ctrlc`, `anyhow`, `uuid`
 
 ### 1.2 FSM States & Transitions
 

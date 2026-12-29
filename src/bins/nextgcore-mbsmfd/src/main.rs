@@ -76,7 +76,7 @@ struct Args {
     #[arg(short = 'c', long, default_value = "/etc/nextgcore/mbsmf.yaml")]
     config: String,
 
-    /// Log file path
+    /// Deprecated, no effect: the log goes to stderr
     #[arg(short = 'l', long)]
     log_file: Option<String>,
 
@@ -144,8 +144,13 @@ struct Args {
     nrf_uri: String,
 }
 
-fn init_logging(level: &str) {
-    nextgcore_core::log::nf_log_builder(level).init();
+fn init_logging(args: &Args) {
+    // RUST_LOG if set, else --log-level: the same for every NF (#691).
+    nextgcore_core::log::nf_log_init(
+        &nextgcore_core::log::nf_log_level(args.log_level.as_deref(), Some(&args.config)),
+        args.no_color,
+    );
+    nextgcore_core::no_effect::LOG_FILE.warn_if(args.log_file.is_some());
 }
 
 fn setup_signal_handlers(shutdown: Arc<AtomicBool>) {
@@ -332,10 +337,7 @@ async fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("SBI listen address: {e}"))?;
     let (sbi_addr, sbi_port) = (sbi.host.clone(), sbi.port);
 
-    init_logging(&nextgcore_core::log::nf_log_level(
-        args.log_level.as_deref(),
-        Some(&args.config),
-    ));
+    init_logging(&args);
     // #1004 review: an unset clock makes a wrong PFCP Recovery Time Stamp.
     nextgcore_pfcp::recovery_time::check_local_clock().map_err(|e| anyhow::anyhow!(e))?;
     // #2115: the TMGI PLMN, refused at start-up rather than allocated from.

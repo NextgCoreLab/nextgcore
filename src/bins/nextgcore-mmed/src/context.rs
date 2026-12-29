@@ -1802,7 +1802,7 @@ pub struct MmeContext {
     /// implement — so a single configured peer is the honest model, and a second entry is
     /// warned about rather than silently ignored, the same posture [`Self::sgwc_list`]
     /// takes.
-    pub amf_n26_list: Vec<std::net::SocketAddr>,
+    pub amf_n26: nextgcore_gtp::v2::peers::PeerSet,
 
     /// SGW list
     pub sgw_list: Vec<u64>,

@@ -486,10 +486,7 @@ struct TimerValueYaml {
 /// `build_registration_accept` still sends as `None`, so it is parsed and
 /// stored but not yet signalled — see the timer task in TASKS.md.
 ///
-/// Note this is NOT read by `nextgcore_app`'s `parse_time`: that path hangs off
-/// `NextgcoreLocalConf::parse`, which only `ConfigReloadManager` reaches, and
-/// that type is never constructed nor exported. The AMF's own serde path (here)
-/// is the one that actually runs at startup.
+/// Read from the AMF's own file at the start; no shared library reads it.
 #[derive(Debug, Default, Deserialize)]
 struct TimeYaml {
     t3502: Option<TimerValueYaml>,
@@ -748,7 +745,7 @@ struct Args {
     #[arg(long)]
     no_color: bool,
 
-    /// Run in daemon mode
+    /// Deprecated, no effect: the process stays in the foreground
     #[arg(short, long)]
     daemon: bool,
 
@@ -2003,11 +2000,11 @@ pub async fn run() -> Result<()> {
 
     // Initialize logging
     // RUST_LOG if set, else --log-level: the same for every NF (#691).
-    nextgcore_core::log::nf_log_builder(&nextgcore_core::log::nf_log_level(
-        args.log_level.as_deref(),
-        Some(&args.config),
-    ))
-    .init();
+    nextgcore_core::log::nf_log_init(
+        &nextgcore_core::log::nf_log_level(args.log_level.as_deref(), Some(&args.config)),
+        args.no_color,
+    );
+    nextgcore_core::no_effect::DAEMON.warn_if(args.daemon);
 
     log::info!("NextGCore AMF v{}", env!("CARGO_PKG_VERSION"));
     log::info!("Configuration: {}", args.config);
@@ -2089,27 +2086,6 @@ pub async fn run() -> Result<()> {
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(0);
-        // #408: the target MME peer list. Read BEFORE `n26_open` so
-        // `forward_relocation_drivable()` -- which `ngap_path::handle_handover_required`
-        // consults to decide whether to route a `fivegs-to-eps` preparation or refuse it -- can
-        // never observe a bound socket with an unread peer list. Ordering it after would leave
-        // a window in which the AMF refused a handover it was configured to serve.
-        let mme_peers = n26_path::init_mme_peers_from_env();
-        if mme_peers == 0 {
-            log::info!(
-                "No target MME N26 peer configured ({}): 5GS-to-EPS connected-mode handover \
-                 stays REFUSED with ho-target-not-allowed, because a Forward Relocation Request \
-                 has nowhere to go. Idle-mode context transfer (#347) is unaffected -- it is \
-                 reactive and answers at the address the MME's Context Request came from.",
-                n26_path::N26_MME_ENV_VAR
-            );
-        } else {
-            log::info!(
-                "{mme_peers} target MME N26 peer(s) configured: 5GS-to-EPS connected-mode \
-                 handover will drive a GTPv2-C Forward Relocation Request (TS 23.502 \
-                 §4.11.1.2.1 step 3) once the N26 socket is bound"
-            );
-        }
         if let Err(e) = n26_path::n26_open(n26_bind, restart_counter).await {
             log::error!(
                 "Failed to open the N26 path: {e}. The AMF continues WITHOUT N26: every UE is \

@@ -56,6 +56,7 @@ paths:
                 $ref: '#/components/schemas/AppSessionContext'
         '404':
           $ref: '#/components/responses/404'
+
     patch:
       summary: Modify Individual Application Session Context
       operationId: ModAppSession
@@ -130,6 +131,7 @@ paths:
                 $ref: '#/components/schemas/EventsSubscReqData'
         '404':
           $ref: '#/components/responses/404'
+
     delete:
       summary: Delete Events Subscription
       operationId: DeleteEventsSubsc
@@ -141,6 +143,16 @@ paths:
           description: No Content
         '404':
           $ref: '#/components/responses/404'
+
+  /app-sessions/pcscf-restoration:
+    post:
+      summary: 'Tell the PCF that the P-CSCF is to be restored'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
   parameters:

@@ -1,60 +1,60 @@
 #!/bin/bash
 # update-api-docs.sh — Generates api-index.json from OpenAPI specs in docs/openapi/
 # Usage: cd nextgcore && bash docs/scripts/update-api-docs.sh
+#
+# Each entry has the title of the file's `info` and the first sentence of its
+# description. A file without one of them ends the script with an error. Only the
+# standard library of Python: pages.yml installs nothing for it.
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DOCS_DIR="$(dirname "$SCRIPT_DIR")"
-OPENAPI_DIR="$DOCS_DIR/openapi"
-OUTPUT="$DOCS_DIR/api-index.json"
+DOCS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-if [ ! -d "$OPENAPI_DIR" ]; then
-  echo "Error: $OPENAPI_DIR not found"
-  exit 1
-fi
+python3 -I - "$DOCS_DIR" <<'PY'
+import json
+import pathlib
+import re
+import sys
 
-echo "Scanning $OPENAPI_DIR for OpenAPI specs..."
+docs = pathlib.Path(sys.argv[1])
 
-# Build JSON array
-echo "[" > "$OUTPUT"
 
-first=true
-for spec in "$OPENAPI_DIR"/*.yaml "$OPENAPI_DIR"/*.json; do
-  [ -f "$spec" ] || continue
+def info(path):
+    """The one-level `info` mapping: plain, quoted and block scalars."""
+    text = path.read_text(encoding="utf-8")
+    block = re.search(r"^info:\n((?:[ ]+.*\n|\n)+)", text, re.M)
+    if not block:
+        sys.exit(f"{path.name}: no info")
+    out = {}
+    for key, first, more in re.findall(
+        r"^  (\w+):[ ]*(.*)\n((?:[ ]{3,}.*\n|\n)*)", block.group(1), re.M
+    ):
+        if re.fullmatch(r"[|>][+-]?", first):
+            first = ""
+        value = " ".join(f"{first}\n{more}".split())
+        if value[:1] == "'" == value[-1:]:
+            value = value[1:-1].replace("''", "'")
+        elif value[:1] == '"' == value[-1:]:
+            value = json.loads(value)
+        out[key] = value
+    return out
 
-  filename=$(basename "$spec")
-  relpath="openapi/$filename"
 
-  # Extract title from info.title field
-  title=$(grep -m1 '^\s*title:' "$spec" 2>/dev/null | sed 's/^[[:space:]]*title:[[:space:]]*//' | sed 's/^["'\'']//' | sed 's/["'\'']*$//' | sed 's/^[[:space:]]*//' | sed 's/[[:space:]]*$//')
+entries = []
+for spec in sorted((docs / "openapi").glob("*.yaml")):
+    fields = info(spec)
+    for key in ("title", "description"):
+        if not fields.get(key):
+            sys.exit(f"{spec.name}: info has no {key}")
+    sentence = re.split(r"(?<=\.)\s", fields["description"])[0].rstrip(".") + "."
+    entries.append(
+        {"name": fields["title"], "file": f"openapi/{spec.name}", "description": sentence}
+    )
+if not entries:
+    sys.exit(f"no specs in {docs / 'openapi'}")
 
-  # Fallback: derive name from filename
-  if [ -z "$title" ]; then
-    title=$(echo "$filename" | sed 's/\.yaml$//' | sed 's/\.json$//' | sed 's/_/ /g' | sed 's/-/ /g')
-  fi
-
-  # Extract description
-  desc=$(grep -m1 '^\s*description:' "$spec" 2>/dev/null | sed 's/^[[:space:]]*description:[[:space:]]*//' | sed 's/^["'\'']//' | sed 's/["'\'']*$//' | sed 's/^[[:space:]]*//' | sed 's/[[:space:]]*$//' | head -c 120)
-
-  if [ "$first" = true ]; then
-    first=false
-  else
-    echo "," >> "$OUTPUT"
-  fi
-
-  # Escape any quotes in title/desc for valid JSON
-  title=$(echo "$title" | sed 's/"/\\"/g')
-  desc=$(echo "$desc" | sed 's/"/\\"/g')
-
-  printf '  {"name": "%s", "file": "%s", "description": "%s"}' "$title" "$relpath" "$desc" >> "$OUTPUT"
-
-  echo "  Found: $title ($relpath)"
-done
-
-echo "" >> "$OUTPUT"
-echo "]" >> "$OUTPUT"
-
-count=$(grep -c '"file"' "$OUTPUT")
-echo ""
-echo "Generated $OUTPUT with $count specs."
+lines = ",\n".join("  " + json.dumps(e, ensure_ascii=False) for e in entries)
+out = docs / "api-index.json"
+out.write_text(f"[\n{lines}\n]\n", encoding="utf-8")
+print(f"Generated {out} with {len(entries)} specs.")
+PY

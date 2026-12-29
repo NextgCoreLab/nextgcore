@@ -43,21 +43,6 @@ paths:
           $ref: '#/components/responses/500'
 
   /subscriptions/{subscriptionId}:
-    get:
-      summary: Get AMF event subscription
-      operationId: GetSubscription
-      tags: [Subscriptions]
-      parameters:
-        - $ref: '#/components/parameters/subscriptionId'
-      responses:
-        '200':
-          description: Subscription
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AmfCreatedEventSubscription'
-        '404':
-          $ref: '#/components/responses/404'
     patch:
       summary: Update AMF event subscription
       operationId: ModifySubscription
@@ -79,6 +64,7 @@ paths:
                 $ref: '#/components/schemas/AmfCreatedEventSubscription'
         '404':
           $ref: '#/components/responses/404'
+
     delete:
       summary: Delete AMF event subscription
       operationId: DeleteSubscription

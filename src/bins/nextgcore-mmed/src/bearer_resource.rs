@@ -95,7 +95,7 @@ pub fn outstanding_count() -> usize {
 
 /// The ESM cause for the UE when the Serving GW or the PDN GW refused with `gtp_cause`: TS 29.274
 /// Annex C Table C.1 (normative). Where that lists several, any of them will do (NOTE 3). For a
-/// refused PDN connection ask [`crate::without_n26::esm_cause`], which knows its request.
+/// refused PDN connection ask `without_n26::esm_cause`, which knows its request.
 pub fn esm_cause_for(gtp_cause: u8) -> EsmCause {
     match gtp_cause {
         // #64 "Context not found" (other than a non-3GPP handover).

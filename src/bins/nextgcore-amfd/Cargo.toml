@@ -72,7 +72,6 @@ nextgcore-ngap-gen = { workspace = true }
 bitvec = { workspace = true }
 nextgcore-sbi = { workspace = true }
 nextgcore-sctp = { workspace = true }
-nextgcore-app = { workspace = true }
 nextgcore-metrics = { workspace = true }
 log.workspace = true
 env_logger.workspace = true

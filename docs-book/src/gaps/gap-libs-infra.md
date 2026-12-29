@@ -11,7 +11,7 @@
 | Library | Purpose | Modules | Completeness | 6G Readiness |
 |---------|---------|---------|-------------|--------------|
 | nextgcore-core | Core runtime (data structures, networking, timers) | 31 | **85%** | Medium |
-| nextgcore-app | Application framework (config, init) | 4 | **80%** | Low |
+| nextgcore-app | Offline network-state snapshot (feature `6g-extensions`) | 1 | N/A | Prototype |
 | nextgcore-crypt | 3GPP cryptographic algorithms | 10 | **80%** | Low |
 | nextgcore-dbi | MongoDB database interface | 5 | **70%** | Low |
 | nextgcore-ffi | FFI bindings for C comparison testing (not in this repository) | — | — | N/A |
@@ -50,26 +50,9 @@
 
 ---
 
-## 2. nextgcore-app -- Application Framework
+## 2. nextgcore-app -- Network-State Snapshot
 
-### Modules (4)
-
-| Module | Key Types | Status |
-|--------|----------|--------|
-| `yaml.rs` | `NextgcoreYamlDocument`, `NextgcoreYamlIter` | Complete |
-| `config.rs` | `NextgcoreGlobalConf`, `NextgcoreLocalConf`, `NextgcorePlmnId`, `MaxConf`, `TimeConf` | Complete |
-| `context.rs` | `NextgcoreApp`, `NextgcoreAppContext`, `LoggerConf`, `PoolConf`, `MetricsConf` | Complete |
-| `init.rs` | `NextgcoreAppInitializer`, command line options, initialize/terminate | Complete |
-
-### 6G Gaps
-
-| Gap | Details |
-|-----|---------|
-| No dynamic reconfiguration | Config is read once at startup; 6G needs runtime reconfiguration |
-| No intent-based config | Imperative YAML only; no declarative intent translation |
-| No config versioning | No support for config rollback or A/B deployment |
-
-### Completeness: **80%**
+One module, `state_export.rs`: it merges the state files of the NRF and the NSACF into one JSON document (feature `6g-extensions`, issue #25). The configuration, start-up and intent modules that were here had no user and are removed. Each NF reads its own file, and starts its log with `nextgcore-core`.
 
 ---
 
@@ -233,6 +216,6 @@ Not present in this repository (`src/libs/` has no such crate). The original sna
 1. **Add post-quantum crypto** to nextgcore-crypt (ML-KEM, ML-DSA)
 2. **Add OpenTelemetry** alongside Prometheus in nextgcore-metrics
 3. **Migrate to full async I/O** in nextgcore-core networking modules
-4. **Add dynamic config reload** to nextgcore-app
+4. **Add dynamic config reload**: each NF reads its own file at the start
 5. **Add 6G types** to nextgcore-proto (ISAC, NTN, AI/ML, semantic comm)
 6. **Add ZUC-256** to nextgcore-crypt for 256-bit security

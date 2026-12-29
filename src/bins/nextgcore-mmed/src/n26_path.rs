@@ -37,6 +37,7 @@ use crate::context::{mme_self, EpsGuti, MmeContext};
 use crate::moved_ue::MovedTau;
 use crate::n26_build::{self, ContextResponseData};
 use bytes::Bytes;
+use nextgcore_gtp::v2::peers::PeerSet;
 use nextgcore_gtp::v2::xact::{Gtp2XactConfig, Gtp2XactMgr};
 use nextgcore_gtp::v2::{Gtp2FTeidIe, Gtp2Ie, Gtp2Message, Gtp2MessageType, Gtp2RecoveryIe};
 use std::collections::HashMap;
@@ -101,11 +102,21 @@ pub fn set_for_test(on: bool) {
 pub(crate) fn serve_for_test() {
     if server().is_none() {
         let any = "127.0.0.1:0".parse().unwrap();
-        install_server(N26Server::open(any, Gtp2XactConfig::default(), 3).unwrap());
+        install_server(
+            N26Server::open(
+                any,
+                Gtp2XactConfig::default(),
+                3,
+                "127.0.0.1".parse().unwrap(),
+            )
+            .unwrap(),
+        );
     }
 }
 
 struct N26Inner {
+    /// The AMFs (`mme.n26.client.amf`).
+    peers: PeerSet,
     socket: UdpSocket,
     local_addr: SocketAddr,
     restart_counter: u8,
@@ -486,10 +497,13 @@ where
     let server = server().ok_or_else(|| {
         "no N26 socket bound: mme.n26.server is unset or the bind failed".to_string()
     })?;
-    let peer = *ctx
-        .amf_n26_list
-        .first()
-        .ok_or_else(|| "no AMF N26 peer configured (mme.n26.client.amf)".to_string())?;
+    let peer = ctx
+        .amf_n26
+        .target(server.local_addr().ip())
+        .ok_or_else(|| {
+            "no AMF has an address: mme.n26.client.amf is empty, or its names do not resolve"
+                .to_string()
+        })?;
     let std::net::IpAddr::V4(v4) = server.local_addr().ip() else {
         return Err(
             "the N26 socket is bound to an IPv6 address; this MME builds an IPv4 F-TEID only"
@@ -596,9 +610,18 @@ pub fn handle_eps_to_5gs_relocation_response(
 pub fn complete_eps_to_5gs_relocation(
     ctx: &MmeContext,
     msg: &Gtp2Message,
+    from: SocketAddr,
 ) -> Option<(Gtp2Message, Vec<crate::s1ap_handler::S1apSend>)> {
     let teid = msg.header.teid.unwrap_or(0);
-    let record = eps_to_5gs_relocations().lock().ok()?.remove(&teid)?;
+    let record = {
+        let mut relocations = eps_to_5gs_relocations().lock().ok()?;
+        // Of the AMF that was asked: the notification is its request, from any port.
+        let asked = relocations.get(&teid)?.amf_peer.ip();
+        if !ctx.amf_n26.same_peer(asked, from.ip()) {
+            return None;
+        }
+        relocations.remove(&teid)?
+    };
     let ack = n26_build::build_forward_relocation_complete_acknowledge(
         msg.header.sequence_number,
         record.amf_teid.unwrap_or(0),
@@ -627,11 +650,13 @@ fn abandon_eps_to_5gs_relocation_by_seq(seq: u32) {
 }
 
 impl N26Server {
-    /// Bind the N26 socket and start the receive and retransmission loops.
+    /// Bind the N26 socket and start the receive and retransmission loops. `peers` are the AMFs
+    /// that the MME works with; a message of another sender is not taken.
     pub fn open(
         bind: SocketAddr,
         config: Gtp2XactConfig,
         restart_counter: u8,
+        peers: PeerSet,
     ) -> Result<Self, String> {
         let socket = UdpSocket::bind(bind).map_err(|e| format!("bind {bind}: {e}"))?;
         // A read timeout rather than a non-blocking socket, so the receive thread can
@@ -641,7 +666,9 @@ impl N26Server {
             .map_err(|e| e.to_string())?;
         let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
 
+        peers.start_lookups("N26").map_err(|e| e.to_string())?;
         let inner = Arc::new(N26Inner {
+            peers,
             socket,
             local_addr,
             restart_counter,
@@ -688,6 +715,10 @@ impl N26Server {
                             };
                             xact.poll(std::time::Instant::now())
                         };
+                        // An AMF that does not answer can have another address by now.
+                        if !(poll.retransmits.is_empty() && poll.exhausted.is_empty()) {
+                            inner.peers.look_again();
+                        }
                         for (peer, encoded) in poll.retransmits {
                             log::warn!("N26 T3 expiry: retransmitting to {peer}");
                             if let Err(e) = inner.socket.send_to(&encoded, peer) {
@@ -790,6 +821,16 @@ impl N26Server {
 /// one this MME did not ask for, and letting it reach the procedure would allow a stray
 /// datagram to install a UE's security context.
 fn handle_datagram(inner: &Arc<N26Inner>, data: &[u8], peer: SocketAddr) {
+    // #3837: N26 messages are taken from the configured peers.
+    if !inner.peers.has(peer.ip()) {
+        if let Some(before) = inner.peers.refuse() {
+            log::warn!(
+                "[DROP] N26 message from {peer}, which is no address of mme.n26.client.amf \
+                 ({before} more since the last line)"
+            );
+        }
+        return;
+    }
     let mut bytes = Bytes::copy_from_slice(data);
     let msg = match Gtp2Message::decode(&mut bytes) {
         Ok(m) => m,
@@ -896,7 +937,7 @@ fn handle_datagram(inner: &Arc<N26Inner>, data: &[u8], peer: SocketAddr) {
 
     // #584: the target AMF reports the UE arrived in NG-RAN (an initial message).
     if msg_type == Gtp2MessageType::ForwardRelocationCompleteNotification as u8 {
-        match complete_eps_to_5gs_relocation(mme_self(), &msg) {
+        match complete_eps_to_5gs_relocation(mme_self(), &msg, peer) {
             Some((ack, release)) => {
                 send_response_from(inner, peer, &ack);
                 for send in release {
@@ -1184,8 +1225,13 @@ pub fn render_metrics() -> String {
          admitted onto an eNB that did not announce the selected EPS TAC in its S1 Setup \
          (a misconfigured neighbour table, or a stale S1 Setup)\n\
          # TYPE mme_n26_forward_relocation_tac_not_announced_total counter\n\
-         mme_n26_forward_relocation_tac_not_announced_total {}\n",
-        FORWARD_RELOCATION_TAC_NOT_ANNOUNCED.load(std::sync::atomic::Ordering::Relaxed)
+         mme_n26_forward_relocation_tac_not_announced_total {}\n\
+         # HELP mme_n26_unknown_peer_total N26 messages of a sender that is not in \
+         mme.n26.client.amf, not taken\n\
+         # TYPE mme_n26_unknown_peer_total counter\n\
+         mme_n26_unknown_peer_total {}\n",
+        FORWARD_RELOCATION_TAC_NOT_ANNOUNCED.load(std::sync::atomic::Ordering::Relaxed),
+        server().map_or(0, |server| server.inner.peers.refused())
     )
 }
 
@@ -1290,10 +1336,13 @@ pub fn send_context_request(
     let server = server().ok_or_else(|| {
         "no N26 socket bound: mme.n26.server is unset or the bind failed".to_string()
     })?;
-    let peer = *ctx
-        .amf_n26_list
-        .first()
-        .ok_or_else(|| "no AMF N26 peer configured (mme.n26.client.amf)".to_string())?;
+    let peer = ctx
+        .amf_n26
+        .target(server.local_addr().ip())
+        .ok_or_else(|| {
+            "no AMF has an address: mme.n26.client.amf is empty, or its names do not resolve"
+                .to_string()
+        })?;
 
     let seq = server.alloc_sequence();
     // The MME's own F-TEID: the address the socket is actually bound to, so the AMF
@@ -1731,10 +1780,11 @@ pub fn n26_open() -> Result<(), String> {
         );
         return Ok(());
     };
-    if ctx.amf_n26_list.is_empty() {
+    if ctx.amf_n26.peers().is_empty() {
         log::warn!(
-            "{N26_ENV_VAR} is set and mme.n26.server is bound, but no mme.n26.client.amf \
-             peer is configured: a Context Request has nowhere to go"
+            "{N26_ENV_VAR} is set, but mme.n26.client.amf names no AMF: no N26 message is \
+             taken, a Context Request has nowhere to go, and no UE moves between the systems \
+             with N26"
         );
     }
     // The restart counter S11 already advertises, READ from the installed server rather
@@ -1753,7 +1803,7 @@ pub fn n26_open() -> Result<(), String> {
         std::env::var(N26_PEER_T3_ENV).ok().as_deref(),
         std::env::var(N26_PEER_N3_ENV).ok().as_deref(),
     );
-    let server = N26Server::open(bind, config, restart_counter)?;
+    let server = N26Server::open(bind, config, restart_counter, ctx.amf_n26.clone())?;
     if !install_server(server) {
         log::warn!("an N26 server is already installed; this one is dropped");
     }
@@ -1764,6 +1814,46 @@ pub fn n26_open() -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::gtp_path::lock_s11;
+
+    /// Only the AMFs of the configuration are answered; without one, nobody is.
+    #[test]
+    fn n26_messages_are_taken_from_the_configured_peers_3837() {
+        let amf = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let types = [
+            Gtp2MessageType::EchoRequest,
+            Gtp2MessageType::ForwardRelocationRequest,
+            Gtp2MessageType::ForwardRelocationCompleteNotification,
+            Gtp2MessageType::RelocationCancelRequest,
+        ];
+        // Another port of the peer is no other sender.
+        for (list, taken) in [
+            ("", false),
+            ("192.0.2.1", false),
+            ("192.0.2.1,127.0.0.1:9", true),
+        ] {
+            let any = "127.0.0.1:0".parse().unwrap();
+            let peers = list.parse().unwrap();
+            let server = N26Server::open(any, Gtp2XactConfig::default(), 3, peers).unwrap();
+            let wait = Duration::from_millis(if taken { 20_000 } else { 100 });
+            amf.set_read_timeout(Some(wait)).unwrap();
+            for (seq, kind) in (1..).zip(types) {
+                let header = nextgcore_gtp::v2::Gtp2Header::new(kind as u8, 0, seq);
+                let msg = Gtp2Message::new(header).encode();
+                amf.send_to(&msg, server.local_addr()).unwrap();
+                // A message that is not taken is counted; no answer comes after that.
+                let end = std::time::Instant::now() + Duration::from_secs(20);
+                while !taken && server.inner.peers.refused() < u64::from(seq) {
+                    assert!(std::time::Instant::now() < end, "{list:?}: not counted");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let answer = amf.recv(&mut [0u8; 256]);
+                assert_eq!(answer.is_ok(), taken, "{list:?}, type {}", kind as u8);
+            }
+            let refused = if taken { 0 } else { types.len() as u64 };
+            assert_eq!(server.inner.peers.refused(), refused, "{list:?}");
+            server.close();
+        }
+    }
 
     /// #858 review, MINOR A: the not-announced-TAC count is on the MME's `/metrics`.
     #[test]
@@ -1805,6 +1895,7 @@ mod tests {
                 response_hold: std::time::Duration::from_secs(1),
             },
             3,
+            "127.0.0.1".parse().unwrap(),
         )
         .unwrap();
         let wait_idle = |server: &N26Server| {
@@ -2381,8 +2472,13 @@ mod tests {
         let amf = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         amf.set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();
-        let server =
-            N26Server::open("127.0.0.1:0".parse().unwrap(), Gtp2XactConfig::default(), 3).unwrap();
+        let server = N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            Gtp2XactConfig::default(),
+            3,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .unwrap();
         let mme_addr = server.local_addr();
         let mm = nextgcore_gtp::v2::Gtp2MmContextIe {
             kasme: [0x41; 32],
@@ -2518,12 +2614,21 @@ mod tests {
             enb.enb_id_bits = 20;
             enb.state.s1_setup_success = true;
         }
-        let server =
-            N26Server::open("127.0.0.1:0".parse().unwrap(), Gtp2XactConfig::default(), 3).unwrap();
+        let server = N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            Gtp2XactConfig::default(),
+            3,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .unwrap();
         let mme_addr = server.local_addr();
-        let amf = nextgcore_amfd::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("amfd N26");
+        let amf = nextgcore_amfd::n26_path::N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("amfd N26");
         // It never answers, so the preparation goes on.
         let (_sgw, _route) = crate::idle_mode_tests::sgw(Gtp2XactConfig::default());
 
