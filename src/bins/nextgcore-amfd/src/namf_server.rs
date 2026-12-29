@@ -31,6 +31,7 @@ use crate::context::{
     UeContextTransferState, UeN1N2InfoSubscription, UnsupportedAreaKind, EBI_ASSIGNABLE,
     NEXTGCORE_INVALID_POOL_ID,
 };
+use crate::ebi_revocation;
 use crate::event_targets::{registered_targets, EventUe};
 use crate::mobility_restrictions;
 use crate::namf_handler::{
@@ -421,7 +422,9 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
                     handle_n1n2_subscription_delete(ue_context_id, parts[6], &request)
                 }
                 // EBIAssignment (TS 29.518 §6.1.6.2.5), #117
-                ("POST", "assign-ebi", 5) => handle_assign_ebi(ue_context_id, &request),
+                ("POST", "assign-ebi", 5) => {
+                    handle_assign_ebi_with_revocation(ue_context_id, &request).await
+                }
                 ("POST", "transfer", 5) => handle_ue_context_transfer(ue_context_id, &request),
                 ("POST", "transfer-update", 5) => {
                     handle_registration_status_update(ue_context_id, &request)
@@ -7819,53 +7822,95 @@ pub(crate) fn release_all_ebis_on_deregistration(supi: &str) -> usize {
 /// out. Doing it the other way round would fail an assignment that the release in
 /// the same request had just made possible.
 fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(ue) = find_ue_of_session_request(ue_context_id, request) else {
-        return context_not_found(ue_context_id);
+    match read_ebi_request(ue_context_id, request) {
+        Ok((ue_id, asked)) => assign_ebis(ue_context_id, ue_id, &asked),
+        Err(response) => *response,
+    }
+}
+
+/// [`handle_assign_ebi`], after EBIs of less important QoS flows were revoked for it where that
+/// is configured and needed (TS 23.502 §4.11.1.4.1 steps 3 to 6, #3807).
+async fn handle_assign_ebi_with_revocation(
+    ue_context_id: &str,
+    request: &SbiRequest,
+) -> SbiResponse {
+    if !ebi_revocation::enabled() {
+        return handle_assign_ebi(ue_context_id, request);
+    }
+    let (ue_id, mut asked) = match read_ebi_request(ue_context_id, request) {
+        Ok(read) => read,
+        Err(response) => return *response,
     };
-    let shown_ue = log_ue(ue_context_id);
+    Box::pin(ebi_revocation::make_room(ue_id, &mut asked)).await;
+    // The UE may be on its way to another AMF by now.
+    match read_ebi_request(ue_context_id, request) {
+        Ok(_) => assign_ebis(ue_context_id, ue_id, &asked),
+        Err(response) => *response,
+    }
+}
+
+/// What an `AssignEbiData` asks for.
+#[derive(Debug, Default)]
+pub(crate) struct EbiRequest {
+    pub(crate) pdu_session_id: u8,
+    pub(crate) released: Vec<u8>,
+    pub(crate) to_modify: Vec<(u8, EbiArp)>,
+    /// The ARP of each QoS flow that an EBI is wanted for.
+    pub(crate) wanted: Vec<EbiArp>,
+}
+
+/// The whole request, and the UE it is for. Nothing of the UE is changed.
+fn read_ebi_request(
+    ue_context_id: &str,
+    request: &SbiRequest,
+) -> Result<(u64, EbiRequest), Box<SbiResponse>> {
+    let Some(ue) = find_ue_of_session_request(ue_context_id, request) else {
+        return Err(Box::new(context_not_found(ue_context_id)));
+    };
     let Some(body) = parse_json_body(request) else {
-        return malformed_body();
+        return Err(Box::new(malformed_body()));
     };
 
     // `pduSessionId` is the ONLY required member of AssignEbiData.
     let pdu_session_id = match body.get("pduSessionId").and_then(Value::as_u64) {
         Some(id) if id <= 255 => id as u8,
         Some(id) => {
-            return mandatory_ie_incorrect(
+            return Err(Box::new(mandatory_ie_incorrect(
                 "pduSessionId",
                 &format!("{id} is outside the PduSessionId range 0..=255"),
-            )
+            )))
         }
-        None => return mandatory_ie_missing("pduSessionId"),
+        None => return Err(Box::new(mandatory_ie_missing("pduSessionId"))),
     };
     if handover_to_amf::is_leaving(&ue) {
-        return assign_ebi_error(
+        return Err(Box::new(assign_ebi_error(
             409,
             "Conflict",
             "The UE is being handed over to another AMF",
             handover_to_amf::HANDOVER_ONGOING,
             pdu_session_id,
             &[],
-        );
+        )));
     }
 
-    // The whole request is read before the UE's EBIs are touched.
-    let mut released: Vec<u8> = Vec::new();
+    let mut asked = EbiRequest {
+        pdu_session_id,
+        ..Default::default()
+    };
     if let Some(list) = body.get("releasedEbiList").and_then(Value::as_array) {
         for entry in list {
             let Some(ebi) = entry.as_u64().filter(|e| *e <= 15).map(|e| e as u8) else {
-                return mandatory_ie_incorrect(
+                return Err(Box::new(mandatory_ie_incorrect(
                     "releasedEbiList",
                     "entries must be an EpsBearerId in 0..=15",
-                );
+                )));
             };
-            if !released.contains(&ebi) {
-                released.push(ebi);
+            if !asked.released.contains(&ebi) {
+                asked.released.push(ebi);
             }
         }
     }
 
-    let mut to_modify: Vec<(u8, EbiArp)> = Vec::new();
     if let Some(list) = body.get("modifiedEbiList").and_then(Value::as_array) {
         for entry in list {
             let Some(ebi) = entry
@@ -7874,28 +7919,31 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
                 .filter(|e| *e <= 15)
                 .map(|e| e as u8)
             else {
-                return mandatory_ie_missing("modifiedEbiList.epsBearerId");
+                return Err(Box::new(mandatory_ie_missing(
+                    "modifiedEbiList.epsBearerId",
+                )));
             };
             let arp = match entry.get("arp") {
-                Some(v) => match parse_arp(v, "modifiedEbiList.arp") {
-                    Ok(arp) => arp,
-                    Err(response) => return *response,
-                },
-                None => return mandatory_ie_missing("modifiedEbiList.arp"),
+                Some(v) => parse_arp(v, "modifiedEbiList.arp")?,
+                None => return Err(Box::new(mandatory_ie_missing("modifiedEbiList.arp"))),
             };
-            to_modify.push((ebi, arp));
+            asked.to_modify.push((ebi, arp));
         }
     }
 
-    let mut wanted: Vec<EbiArp> = Vec::new();
     if let Some(list) = body.get("arpList").and_then(Value::as_array) {
         for entry in list {
-            match parse_arp(entry, "arpList") {
-                Ok(arp) => wanted.push(arp),
-                Err(response) => return *response,
-            }
+            asked.wanted.push(parse_arp(entry, "arpList")?);
         }
     }
+    Ok((ue.id, asked))
+}
+
+/// Do what `asked` says for UE `ue_id`, and the answer to it.
+fn assign_ebis(ue_context_id: &str, ue_id: u64, asked: &EbiRequest) -> SbiResponse {
+    let shown_ue = log_ue(ue_context_id);
+    let pdu_session_id = asked.pdu_session_id;
+    let released = &asked.released;
 
     // Free, change and allocate in one step on the live record: two requests for the UE
     // must not both find the same EBI free, and nothing else in the record is written.
@@ -7905,13 +7953,13 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
         let Ok(guard) = ctx.read() else {
             return send_error(500, "Internal Server Error", "context lock poisoned", None);
         };
-        guard.amf_ue_with_mut(ue.id, |ue| {
+        guard.amf_ue_with_mut(ue_id, |ue| {
             let outcome = allocate_ebis(
                 &ue.assigned_ebis,
                 pdu_session_id,
-                &released,
-                &to_modify,
-                &wanted,
+                released,
+                &asked.to_modify,
+                &asked.wanted,
             );
             if let Ok(done) = &outcome {
                 if done.failed.is_empty() || !done.assigned_now.is_empty() {
@@ -7936,7 +7984,10 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
             return assign_ebi_error(
                 409,
                 "Conflict",
-                &format!("EBI {ebi} is not assigned to UE '{ue_context_id}'"),
+                &format!(
+                    "EBI {ebi} is not assigned to PDU session {pdu_session_id} of UE \
+                     '{ue_context_id}'"
+                ),
                 "EBI_NOT_ASSIGNED",
                 pdu_session_id,
                 &[],
@@ -8011,7 +8062,10 @@ struct EbiAllocation {
 }
 
 /// Release, then modify, then assign, on a copy of the EBIs `current` that a UE holds.
-/// `Err` names an EBI to modify that the UE does not hold.
+/// `Err` names an EBI to modify that the PDU session does not have.
+///
+/// Only the EBIs of the PDU session itself are released and modified: one that was revoked may be
+/// another session's by the time its former SMF names it (#3807).
 fn allocate_ebis(
     current: &[AssignedEbi],
     pdu_session_id: u8,
@@ -8024,14 +8078,15 @@ fn allocate_ebis(
     // 4xx would strand the SMF's retry.
     let mut held: Vec<AssignedEbi> = current
         .iter()
-        .filter(|a| !released.contains(&a.ebi))
+        .filter(|a| a.pdu_session_id != pdu_session_id || !released.contains(&a.ebi))
         .cloned()
         .collect();
     let mut modified = Vec::new();
     for (ebi, arp) in to_modify {
-        let existing = held.iter_mut().find(|a| a.ebi == *ebi).ok_or(*ebi)?;
+        let existing = (held.iter_mut())
+            .find(|a| a.ebi == *ebi && a.pdu_session_id == pdu_session_id)
+            .ok_or(*ebi)?;
         existing.arp = arp.clone();
-        existing.pdu_session_id = pdu_session_id;
         if !modified.contains(ebi) {
             modified.push(*ebi);
         }

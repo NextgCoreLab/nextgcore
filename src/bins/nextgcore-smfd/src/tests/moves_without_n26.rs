@@ -2,7 +2,7 @@
 
 use super::ipv6_pdn_connections::{cause, teid_of, Sgw};
 use super::ipv6_sessions::{create, in_use};
-use super::moves_back_to_5gs::{acknowledge, connection, ends, prepare};
+use super::moves_back_to_5gs::{acknowledge, connection, ends, ids, prepare, REMOVE_PDR};
 use super::moves_to_eps::{
     ends_settled, establish, goes_to, session_of, with_dedicated_bearer, Amf,
 };
@@ -26,12 +26,12 @@ const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const NOT_FOUND: u8 = 64;
 
 /// The SUPI of the UE `ue` of [`Sgw::create`], whose two digits are swapped in the IMSI IE.
-fn supi(ue: u8) -> String {
+pub(super) fn supi(ue: u8) -> String {
     format!("imsi-90197000004532{}{}", ue & 15, ue >> 4)
 }
 
 /// The PCO of a UE that has given the session the ID `psi`.
-fn pco(psi: u8) -> [u8; 5] {
+pub(super) fn pco(psi: u8) -> [u8; 5] {
     [0x80, 0x00, 0x1A, 1, psi]
 }
 
@@ -134,6 +134,10 @@ async fn a_session_goes_to_eps_with_its_address_3707() {
         upf.clear_seen();
         amf.posts.lock().unwrap().clear();
         let (before, held) = (state(&reference), in_use());
+        // #3819: the record names the N4 session, and so its UPF and the lock of its downlink.
+        let seid = session_of(&reference).smf_n4_seid;
+        assert_eq!(seid, smf_n4_seid_for(&reference));
+        assert!(pfcp_path::recorded_client_for_session(seid).is_some());
         let (_, binding) = contexts_of(&supi).remove(0);
 
         let user = (0x600 + u32::from(ue), HERE);
@@ -306,6 +310,11 @@ async fn a_session_that_cannot_go_stays_as_it_is_3707() {
             83,
             Box::new(|s, _| s.session_type = context::PduSessionType::Ipv6),
         ),
+        (
+            "IPv4v6",
+            83,
+            Box::new(|s, _| s.session_type = context::PduSessionType::Ipv4v6),
+        ),
     ];
     for (what, want, alter) in cases {
         let (mut sess, mut altered) = (untouched.clone(), binding.clone());
@@ -464,6 +473,12 @@ async fn a_late_answer_of_the_gnb_does_not_take_the_downlink_back_3707() {
         0x505,
         HERE
     ));
+    // The old SGW ends its connection only now.
+    upf.clear_seen();
+    let before = state(&reference);
+    assert_eq!(sgw.asked_to_delete(teid).await, NOT_FOUND);
+    assert_eq!(state(&reference), before);
+    assert!(upf.seen().is_empty());
     ends_settled().await;
     amf.server.stop().await.ok();
 }
@@ -529,6 +544,230 @@ async fn a_release_waits_for_the_takeover_3707() {
     let (id, (cause, _)) = tokio::join!(after_move(), sgw.asked_to_modify_bearers(teid, &[]));
     assert_eq!((id, cause), (Some(session_of(&reference).id), 16));
     assert!(!upf.modification_bodies().is_empty());
+    ends_settled().await;
+    amf.server.stop().await.ok();
+}
+
+/// The UPF does not answer the request for the downlink to the SGW, and may have taken it (#3817).
+/// The session is in 5GS, and once the UPF answers again it buffers the downlink. The gNB releases
+/// its resources, if it has any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downlink_that_may_be_at_the_sgw_comes_back_3817() {
+    use crate::n4_build::apply_action::{BUFF, DROP, NOCP};
+    use context::UpCnxState::{Activated, Activating, Deactivated};
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let upf = stand_in::associated_upf_timed(Duration::from_millis(200), 1).await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    let sgw = Sgw::new().await;
+    sgw.handover.set((true, false));
+    let amf = Amf::new().await;
+    eps_iwk::set_for_test(false);
+    let is_unknown = |r: &str| lookup_policy_binding(r).unwrap().downlink_unknown;
+    let up = |r: &str| session_of(r).up_cnx_state;
+    for (ue, state, is_reachable, action) in [
+        (0x10, Activated, true, BUFF | NOCP),
+        (0x20, Deactivated, true, BUFF | NOCP),
+        (0x30, Deactivated, false, DROP),
+        (0x40, Activating, true, BUFF | NOCP),
+    ] {
+        let (reference, _) = establish(&supi(ue), IPV4, amf.port).await;
+        assert_eq!(gnb_answers(&reference, 0x501).await, 200);
+        change(&reference, |s| s.up_cnx_state = state);
+        if !is_reachable {
+            update_binding(&reference, |b| b.ue_unreachable = Some(unreachable()));
+        }
+        ends_settled().await;
+        amf.posts.lock().unwrap().clear();
+        let user = (0x600, HERE);
+        let teid = teid_of(&sgw.create(ue, IPV4, false, user, &pco(5)).await);
+
+        // A refusal changes nothing.
+        upf.reject_modification(1);
+        assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 72);
+        assert!(!is_unknown(&reference));
+
+        upf.clear_seen();
+        upf.delay_modifications(1_000);
+        assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 72);
+        assert!(goes_to(&upf.modification_bodies()[0], 0x600, HERE));
+        assert!(is_unknown(&reference));
+        upf.delay_modifications(0);
+        // Not sent, as the association is down: it is still not known.
+        assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 72);
+        assert!(is_unknown(&reference) && up(&reference) == state);
+        // And one that was known stays so.
+        update_binding(&reference, |b| b.downlink_unknown = false);
+        assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 72);
+        assert!(!is_unknown(&reference));
+        update_binding(&reference, |b| b.downlink_unknown = true);
+        assert_eq!(sgw.asked_to_delete(teid).await, 16);
+
+        // The first request, sent a second time, has reached the UPF by then too.
+        let resent = || upf.modification_bodies().len() == 2;
+        super::session_release::until("both are there", resent).await;
+        upf.clear_seen();
+        upf.client.associate().await.unwrap();
+        super::session_release::until("it is known", || !is_unknown(&reference)).await;
+        let bodies = upf.modification_bodies();
+        assert_eq!(bodies.len(), 1);
+        let far = pfcp_path::find_ie(&bodies[0], 10).unwrap();
+        let sent = pfcp_path::find_ie(far, 44).map(n4_build::decode_apply_action);
+        assert_eq!(sent, Some(action));
+        assert!(!goes_to(&bodies[0], 0x600, HERE));
+
+        let releases = || sent_n2(&amf);
+        if state == Activated {
+            super::session_release::until("the gNB releases it", || releases() == 1).await;
+        }
+        let want = if state == Activating {
+            state
+        } else {
+            Deactivated
+        };
+        super::session_release::until("its state", || up(&reference) == want).await;
+        assert!(!session_of(&reference).in_eps());
+
+        // The UE sets it up again, and nothing is sent once more.
+        upf.clear_seen();
+        assert_eq!(gnb_answers(&reference, 0x507).await, 200);
+        unknown_downlink::spawn_retry(&upf.client);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(upf.modification_bodies().len(), 1);
+        assert_eq!(releases(), usize::from(state == Activated));
+        assert_eq!(up(&reference), Activated);
+        assert_eq!(
+            handle_sm_context_release(&reference, None).await.status,
+            204
+        );
+        ends_settled().await;
+    }
+    amf.server.stop().await.ok();
+}
+
+fn sent_n2(amf: &Amf) -> usize {
+    sent(&amf.posts, "/n1-n2-messages").len()
+}
+
+/// The UE sets its user plane up, or goes to EPS, before the SMF has asked: the UPF has confirmed
+/// that downlink, and it stays. The record is in the state file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downlink_that_the_upf_has_confirmed_stays_3817() {
+    rig!(upf, sgw, amf);
+    eps_iwk::set_for_test(false);
+    let (reference, _) = establish(&supi(0x10), IPV4, amf.port).await;
+    ends_settled().await;
+    let is_unknown = || lookup_policy_binding(&reference).unwrap().downlink_unknown;
+    assert!(!unknown_downlink::begin(&reference) && is_unknown());
+    let stored = serde_json::to_value(lookup_policy_binding(&reference).unwrap()).unwrap();
+    let restored: context::PolicyBinding = serde_json::from_value(stored).unwrap();
+    assert!(restored.downlink_unknown);
+    // #3819: one that was split over two tunnels is no longer.
+    change(&reference, |s| s.dc_tunnel_fars = vec![0x71]);
+    upf.clear_seen();
+    assert_eq!(gnb_answers(&reference, 0x501).await, 200);
+    let removed = pfcp_path::find_ie(&upf.modification_bodies()[0], 16).map(<[u8]>::to_vec);
+    assert_eq!(removed, Some(vec![0, 108, 0, 4, 0, 0, 0, 0x71]));
+    assert!(session_of(&reference).dc_tunnel_fars.is_empty());
+    assert!(!is_unknown());
+
+    // One that is known does not hide what begins while it is confirmed.
+    unknown_downlink::begin(&reference);
+    change(&reference, |s| s.takeover = Takeover::Switching);
+    unknown_downlink::confirmed(&reference, true);
+    assert!(is_unknown());
+    // Nor does the SMF touch a downlink that is on its way to the SGW.
+    upf.clear_seen();
+    unknown_downlink::spawn_retry(&upf.client);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(upf.seen().is_empty() && is_unknown());
+    change(&reference, |s| s.takeover = Takeover::No);
+
+    let answer = sgw.create(0x10, IPV4, false, (0x600, HERE), &pco(5)).await;
+    let teid = teid_of(&answer);
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 16);
+    assert!(session_of(&reference).in_eps() && !is_unknown());
+    ends_settled().await;
+    amf.server.stop().await.ok();
+}
+
+/// The UPF moves the downlink and does not answer. The session is in 5GS with the flows that it has
+/// from EPS, and the UPF still has their rules, which the next downlink of a session with two
+/// tunnels updates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_move_leaves_the_rules_of_flows_from_eps_3807() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let upf = stand_in::associated_upf_timed(Duration::from_millis(200), 1).await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    let sgw = Sgw::new().await;
+    sgw.handover.set((true, false));
+    let amf = Amf::new().await;
+    eps_iwk::set_for_test(true);
+    let (reference, _) = establish(&supi(0x10), IPV4, amf.port).await;
+    with_dedicated_bearer(&reference, 8);
+    change(&reference, |s| {
+        (s.dedicated_dl_ebis, s.dc_tunnel_fars) = (vec![8], vec![0x71]);
+    });
+    ends_settled().await;
+    let teid = teid_of(&sgw.create(0x10, IPV4, false, (0x600, HERE), &pco(5)).await);
+    upf.clear_seen();
+    upf.delay_modifications(1_000);
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 72);
+    upf.delay_modifications(0);
+    let resent = || upf.modification_bodies().len() == 2;
+    until("both are there", resent).await;
+    let bodies = upf.modification_bodies();
+    assert!(bodies.iter().all(|b| ids(b, REMOVE_PDR).is_empty()));
+    let sess = session_of(&reference);
+    let bearers = eps_to_5gs::session_bearers(&sess);
+    assert_eq!(bearers.last().unwrap().ebi, 8);
+    assert!(!sess.in_eps() && sess.rules_of_ended_flows.is_empty());
+    assert_eq!(sess.dedicated_dl_ebis, [8]);
+
+    upf.client.associate().await.unwrap();
+    let is_unknown = || lookup_policy_binding(&reference).unwrap().downlink_unknown;
+    until("the downlink is known", || !is_unknown()).await;
+    upf.clear_seen();
+    assert_eq!(gnb_answers(&reference, 0x501).await, 200);
+    let bodies = upf.modification_bodies();
+    assert_eq!(ids(&bodies[0], 9), [0x38], "Update PDR");
+    assert!(ids(&bodies[0], REMOVE_PDR).is_empty());
+
+    // In EPS the rules go. When the UPF does not answer that, the way back waits for it, since
+    // new flows can get the IDs.
+    let left = || session_of(&reference).rules_of_ended_flows;
+    let teid = teid_of(&sgw.create(0x10, IPV4, false, (0x601, HERE), &pco(5)).await);
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 16);
+    let has_removed = || {
+        upf.modification_bodies()
+            .iter()
+            .any(|b| ids(b, REMOVE_PDR) == [0x18, 0x38])
+    };
+    until("the removal", || has_removed() && left().is_empty()).await;
+    ends_settled().await;
+    let (octets, _) = connection(&reference);
+    let rules = vec![(8, true)];
+    change(&reference, |s| s.rules_of_ended_flows = rules.clone());
+    upf.clear_seen();
+    upf.delay_modifications(1_000);
+    let status = || async { prepare(&supi(0x10), &octets, json!({})).await.status };
+    assert_eq!(status().await, 504);
+    assert!(has_removed());
+    upf.delay_modifications(0);
+    assert_eq!(status().await, 504, "no association");
+    let sess = session_of(&reference);
+    assert_eq!(sess.rules_of_ended_flows, rules);
+    assert!(sess.in_eps() && !sess.handover.eps_to_5gs);
+    until("both are there", resent).await;
+    upf.client.associate().await.unwrap();
+    upf.clear_seen();
+    assert_eq!(status().await, 201);
+    assert!(has_removed() && left().is_empty());
     ends_settled().await;
     amf.server.stop().await.ok();
 }

@@ -2452,6 +2452,8 @@ async fn modify_bearer(
                     crate::gtp_build::build_modify_bearer_response(&sess, &bearers, None, true);
                 let response = with_sequence_number(response, sequence_number);
                 server.send_response_public(peer, &response).await;
+                // #3799: what has changed since the Create Session Response.
+                crate::qos_in_eps::tell(sess.id);
                 remove_rules_of_ended_flows(&sess).await;
                 if let Some(reference) = &sess.sm_context_ref {
                     Box::pin(crate::eps_flows::activate(server, reference)).await;
@@ -2685,6 +2687,8 @@ async fn modify_bearer(
         "S5/S8 Modify Bearer Response to {peer} for session {} (sgw_relocation={sgw_relocation})",
         sess.id
     );
+    // #3799: it may have moved to EPS, with a QoS that has changed on the way.
+    crate::qos_in_eps::tell(sess.id);
     remove_rules_of_ended_flows(&sess).await;
 }
 

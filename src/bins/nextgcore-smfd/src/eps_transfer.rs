@@ -125,11 +125,9 @@ pub(crate) fn pdn_connection(
             "the session requires integrity protection of the user plane",
         ));
     }
-    let qci = (binding.unless_gbr_default_flow(Some(default_ebi)))
-        .and_then(|_| gsm_build::qci_for_5qi(binding.five_qi))
-        .ok_or(Refused::Mme(
-            "the default QoS flow has no equivalent EPS bearer",
-        ))?;
+    let default_qos = default_bearer_qos(binding.five_qi, binding.arp_priority_level).ok_or(
+        Refused::Mme("the default QoS flow has no equivalent EPS bearer"),
+    )?;
     let pdn_type = asked.pdn_type(sess.session_type)?;
     let Some(pgw_c) = pgw_c else {
         log::warn!("A session cannot move to EPS: smf.gtpc.server has no address for an MME");
@@ -159,18 +157,6 @@ pub(crate) fn pdn_connection(
     // The TEID by which the SGW's Modify Bearer Request finds the session.
     pdn.add_ie(f_teid(S5_S8_PGW_GTP_C, sess.smf_n4_teid, pgw_c).to_ie(0));
 
-    let arp = n2_transfer::Arp::default_flow(binding.arp_priority_level);
-    let default_qos = Gtp2BearerQosIe {
-        // They are disable flags (TS 29.274 §8.15).
-        pci: !arp.may_trigger_pre_emption,
-        pl: arp.priority_level,
-        pvi: !arp.pre_emptable,
-        qci,
-        mbr_ul: 0,
-        mbr_dl: 0,
-        gbr_ul: 0,
-        gbr_dl: 0,
-    };
     let uplink = (uplink.0, Ipv4Addr::from(uplink.1));
     pdn.add_ie(bearer(default_ebi, uplink, &default_qos, None).to_ie(0));
     // #3801: the QoS flows that the AMF gave an EPS bearer.
@@ -207,6 +193,24 @@ pub(crate) fn pdn_connection(
         pdn.add_ie(ie);
     }
     Ok(Some(pdn.to_ie(0)))
+}
+
+/// The QoS of the EPS bearer that the default QoS flow is. `None` for a flow that cannot be one.
+pub(crate) fn default_bearer_qos(five_qi: u8, arp_priority_level: u8) -> Option<Gtp2BearerQosIe> {
+    let qci = gsm_build::qci_for_5qi(five_qi)
+        .filter(|_| crate::qos_flow::is_gbr(five_qi) != Some(true))?;
+    let arp = n2_transfer::Arp::default_flow(arp_priority_level);
+    Some(Gtp2BearerQosIe {
+        // They are disable flags (TS 29.274 §8.15).
+        pci: !arp.may_trigger_pre_emption,
+        pl: arp.priority_level,
+        pvi: !arp.pre_emptable,
+        qci,
+        mbr_ul: 0,
+        mbr_dl: 0,
+        gbr_ul: 0,
+        gbr_dl: 0,
+    })
 }
 
 /// The Bearer Context of Table 7.3.6-3.

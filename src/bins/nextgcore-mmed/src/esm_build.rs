@@ -271,12 +271,12 @@ pub enum CreateAction {
 /// Bearer QoS is parsed into bit/s). The IE codes kbit/s (TS 24.008 Table 10.5.156), so
 /// they are converted here; before #641 the bit/s values were coded as if they were
 /// kbit/s, so a 64 kbit/s GBR went out as the 8640 kbit/s ceiling. The rate octets are
-/// present for a GBR QCI only (TS 23.203 Table 6.1.7), with the extended octets when a
+/// present for a GBR QCI only (TS 23.203 Tables 6.1.7-A and 6.1.7-B), with the extended octets when a
 /// rate exceeds 8640 kbit/s.
 pub fn eps_qos_build(qci: u8, mbr_dl: u64, mbr_ul: u64, gbr_dl: u64, gbr_ul: u64) -> Vec<u8> {
     let mut buf = NasBuffer::new();
     buf.write_u8(qci);
-    let is_gbr = matches!(qci, 1..=4 | 65..=67 | 71..=76);
+    let is_gbr = matches!(qci, 1..=4 | 65..=67 | 71..=76 | 82..=85);
     if is_gbr {
         let kbps = |bps: u64| bps.div_ceil(1000);
         let rates = [kbps(mbr_ul), kbps(mbr_dl), kbps(gbr_ul), kbps(gbr_dl)];
@@ -481,15 +481,6 @@ pub fn build_pdn_connectivity_reject_with_params(
     buf.write_u8(esm_cause as u8);
 
     buf.into_vec()
-}
-
-/// Build PDN connectivity reject (simplified - for nas_path.rs)
-pub fn build_pdn_connectivity_reject(esm_cause: EsmCause) -> Vec<u8> {
-    build_pdn_connectivity_reject_with_params(
-        PTI_UNASSIGNED,
-        esm_cause,
-        CreateAction::InPdnConnectivityRequest,
-    )
 }
 
 /// Build ESM information request message
@@ -1108,6 +1099,22 @@ mod tests {
         // GBR bearer (QCI 1), rates in bit/s: 64 kbit/s MBR, 32 kbit/s GBR.
         let qos = eps_qos_build(1, 64_000, 64_000, 32_000, 32_000);
         assert_eq!(qos, vec![1, 0x40, 0x40, 0x20, 0x20]);
+    }
+
+    /// #3806: the bit rates are there for each GBR QCI of TS 23.203 Tables 6.1.7-A and 6.1.7-B.
+    #[test]
+    fn eps_qos_has_the_bit_rates_of_every_gbr_qci_3806() {
+        let gbr = [
+            1, 2, 3, 4, 65, 66, 67, 71, 72, 73, 74, 75, 76, 82, 83, 84, 85,
+        ];
+        for qci in 0..=u8::MAX {
+            let qos = eps_qos_build(qci, 64_000, 64_000, 32_000, 32_000);
+            let mut expected = vec![qci];
+            if gbr.contains(&qci) {
+                expected.extend([0x40, 0x40, 0x20, 0x20]);
+            }
+            assert_eq!(qos, expected, "QCI {qci}");
+        }
     }
 
     /// #641: the TS 24.008 Table 10.5.156 boundaries, rounded up, and the 569-575 kbit/s

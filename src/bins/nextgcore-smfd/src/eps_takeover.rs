@@ -14,7 +14,9 @@ use crate::context::{smf_self, PduSessionType, PolicyBinding, SmfBearer, SmfSess
 use crate::eps_to_5gs::ended_flows;
 use crate::gtp_build::{FTeid, Gtp2Cause};
 use crate::gtp_handler::{CreateSessionRequest, ModifyBearerRequest};
-use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, up_security};
+use crate::qos_in_eps::AtMme;
+use crate::session_modification::DefaultQos;
+use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, unknown_downlink, up_security};
 
 /// How long the UE has between the two requests. No specification gives a value; it is longer than
 /// the MME repeats the ATTACH ACCEPT (T3450, 5 times 6 s, TS 24.301 Table 10.2.2).
@@ -49,6 +51,8 @@ pub struct Prepared {
     ebi: u8,
     /// The session as the SGW knows it.
     view: SmfSess,
+    /// #3799: the QoS that the MME gets with it.
+    qos: AtMme,
 }
 
 impl Prepared {
@@ -181,6 +185,7 @@ pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result
         user,
         ebi: asked.ebi,
         view: view.clone(),
+        qos: AtMme::of(&DefaultQos::of(&binding)),
     };
     Ok(Offer {
         view,
@@ -328,9 +333,11 @@ pub(crate) async fn switch(
     let was_active = crate::up_connection_active(reference);
     let (teid, address) = (user.0, user.1.octets());
     let seid = sess.smf_n4_seid;
+    let before = unknown_downlink::begin(reference);
     let moved = crate::pfcp_session_modify(seid, upf_seid, teid, address, was_active, None).await;
     if let Err(e) = moved {
         log::error!("ref={reference}: the UPF did not take the downlink to the SGW ({e})");
+        unknown_downlink::failed(reference, &e, before);
         modify(&mut |s| {
             if matches!(s.takeover, Takeover::Switching) {
                 s.takeover = Takeover::Prepared(prepared.clone());
@@ -365,6 +372,7 @@ pub(crate) async fn switch(
         s.sgw_s5c_ip = view.sgw_s5c_ip.clone();
         s.sgw_restart_counter = view.sgw_restart_counter;
         s.sgw_attached_at = view.sgw_attached_at;
+        s.qos_changes.at_mme = Some(prepared.qos.clone());
         in_eps = Some(s.clone());
     });
     let Some(in_eps) = in_eps else {

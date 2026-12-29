@@ -212,8 +212,8 @@ fn build_handover_setup_request_transfer(
             qos_monitoring: None,
             optional: Default::default(),
             qfi: b.ebi,
-            // TS 23.501 §5.7.4: the standardized QCIs 1..9 and their 5QIs share values,
-            // which is what lets a PGW-C+SMF map one onto the other.
+            // TS 23.502 Annex C: a standardized QCI and its 5QI have the same value, see
+            // `gsm_build::qci_for_5qi`.
             five_qi: u16::from(b.qos.index),
             arp: Arp {
                 priority_level: b.qos.arp_priority_level.clamp(1, 15),
@@ -1514,6 +1514,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         emergency: false,
                         ue_unreachable: None,
                         dl_data_pending: false,
+                        downlink_unknown: false,
                         // No DNS context is created for a move.
                         easdf_report_token: None,
                         // An EPS move creates no SM policy association (#475): no PCF to record.

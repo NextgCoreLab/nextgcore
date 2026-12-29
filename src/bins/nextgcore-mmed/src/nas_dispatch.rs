@@ -2169,6 +2169,12 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
     // anything else refers to what that request left behind.
     let (sess_id, bearer_id, created) = match message_type {
         esm_type::PDN_CONNECTIVITY_REQUEST => session_for_pti(ctx, mme_ue.id, pti),
+        esm_type::ESM_INFORMATION_RESPONSE => {
+            match crate::esm_information::answered(ctx, mme_ue.id, pti) {
+                Some((sess_id, bearer_id)) => (sess_id, bearer_id, false),
+                None => return,
+            }
+        }
         _ => match locate_session(ctx, mme_ue.id, pti, ebi) {
             Some((sess_id, bearer_id)) => (sess_id, bearer_id, false),
             None => {
@@ -2219,7 +2225,10 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                     if parsed.esm_info_transfer_flag && parsed.apn.is_none() {
                         // TS 24.301 §6.5.1.2: the UE asked to send protocol
                         // configuration options / APN separately.
-                        send_esm_information_request(ctx, enb_ue, mme_ue, bearer_id);
+                        // Not once more for a session that is asked for at the Serving GW.
+                        if sess.session.is_none() {
+                            crate::esm_information::request(ctx, enb_ue, mme_ue, bearer_id, pti);
+                        }
                         return;
                     }
 
@@ -2276,9 +2285,6 @@ pub fn handle_esm_message(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, esm:
                         if options.is_some() {
                             sess.ue_options = options;
                         }
-                    }
-                    if let Some(bearer) = ctx.bearer_pool.write().unwrap().get_mut(&bearer_id) {
-                        bearer.t3489.pkbuf = None;
                     }
                     // The UE withheld its APN and sent it here (TS 24.301 §6.5.1.2). The
                     // flag for this is in the attach alone (§8.3.20.2).
@@ -2531,7 +2537,7 @@ fn session_for_pti(ctx: &MmeContext, mme_ue_id: u64, pti: u8) -> (u64, u64, bool
 
 /// Release a session and bearer allocated for a request that was rejected,
 /// including the parent links [`session_for_pti`] added.
-fn discard_session(ctx: &MmeContext, mme_ue_id: u64, sess_id: u64, bearer_id: u64) {
+pub(crate) fn discard_session(ctx: &MmeContext, mme_ue_id: u64, sess_id: u64, bearer_id: u64) {
     ctx.bearer_remove(bearer_id);
     ctx.sess_remove(sess_id);
     if let Some(mme_ue) = ctx.mme_ue_pool.write().unwrap().get_mut(&mme_ue_id) {
@@ -2629,7 +2635,7 @@ pub(crate) fn activate_attach_pdn(ctx: &MmeContext, mme_ue_id: u64) {
     };
     let requested_bearer = requested.bearer_list.first().copied();
     if let Some(bearer) = requested_bearer.and_then(|id| ctx.bearer_find_by_id(id)) {
-        if bearer.t3489.pkbuf.is_some() {
+        if bearer.t3489.is_running() {
             return; // still waiting for the ESM INFORMATION RESPONSE (APN/PCO)
         }
     }
@@ -2678,7 +2684,7 @@ pub(crate) fn activate_attach_pdn(ctx: &MmeContext, mme_ue_id: u64) {
                     &enb_ue,
                     mme_ue,
                     EmmCause::EsmFailure,
-                    Some(esm_cause),
+                    Some((requested.pti, esm_cause)),
                 ) {
                     log::error!("Attach Reject send failed: {e}");
                 }
@@ -2735,20 +2741,6 @@ pub(crate) fn send_s11_create_session(
         ),
     }
     sent.is_ok()
-}
-
-/// Send ESM INFORMATION REQUEST, arming T3489's retransmission buffer.
-fn send_esm_information_request(ctx: &MmeContext, enb_ue: &EnbUe, mme_ue: &MmeUe, bearer_id: u64) {
-    log::info!(
-        "[{}] Requesting ESM information (APN/PCO) from the UE",
-        mme_ue.imsi_bcd
-    );
-    if let Err(e) = nas_path::nas_eps_send_esm_information_request(ctx, bearer_id, mme_ue, enb_ue) {
-        log::error!(
-            "[{}] ESM Information Request send failed: {e}",
-            mme_ue.imsi_bcd
-        );
-    }
 }
 
 // ============================================================================

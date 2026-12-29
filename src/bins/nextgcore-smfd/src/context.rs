@@ -1067,6 +1067,8 @@ pub struct SmfSess {
     pub asked_for_eps_at: Option<std::time::Instant>,
     /// #3707: its move to EPS without N26.
     pub takeover: crate::eps_takeover::Takeover,
+    /// #3799: the changes of its QoS that an MME, or the UE in 5GS, has yet to get.
+    pub qos_changes: crate::qos_in_eps::Changes,
     /// #582: the FARs this SMF created for the additional NG-U tunnels of a split PDU
     /// session (dual connectivity, TS 38.413 §8.2.5), replaced on the next indication.
     pub dc_tunnel_fars: Vec<u32>,
@@ -1095,7 +1097,7 @@ pub struct SmfSess {
     /// current SGW-C. With no counter, it is the old incarnation's only if this is no
     /// later than that incarnation's last proof of life.
     pub sgw_attached_at: Option<std::time::Instant>,
-    /// SMF N4 SEID
+    /// SMF N4 SEID, that of its N4 session: [`derive_cp_n4_seid`] for a session from 5GS (#3819)
     pub smf_n4_seid: u64,
     /// UPF N4 SEID
     pub upf_n4_seid: u64,
@@ -1278,6 +1280,7 @@ impl SmfSess {
             moved_to_eps: false,
             asked_for_eps_at: None,
             takeover: Default::default(),
+            qos_changes: Default::default(),
             dc_tunnel_fars: Vec::new(),
             dedicated_dl_ebis: Vec::new(),
             rules_of_ended_flows: Vec::new(),
@@ -1949,6 +1952,8 @@ pub struct PolicyBinding {
     /// activated since (#3543).
     #[serde(skip)]
     pub dl_data_pending: bool,
+    /// The UPF has not confirmed where the downlink goes; it may be at an SGW (#3817).
+    pub downlink_unknown: bool,
 }
 
 /// The AMF's indication that a UE is unreachable (#1707, TS 23.502 §4.2.3.3 step 3c),
@@ -2227,6 +2232,7 @@ impl PolicyBinding {
             told_pcf: None,
             ue_unreachable: None,
             dl_data_pending: false,
+            downlink_unknown: false,
             access: Default::default(),
             revalidation_timer: 0,
         }
@@ -3262,7 +3268,7 @@ impl SmfContext {
         let far_peers: Option<HashMap<String, std::collections::BTreeMap<u32, FarPeer>>> = doc
             .get("farPeers")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
-        self.restore_sessions(&policy_bindings, far_peers.as_ref());
+        self.restore_sessions(&policy_bindings, &cp_n4_seids, far_peers.as_ref());
         let far_peers = far_peers.unwrap_or_default();
         let far_peers: Vec<(u64, std::collections::BTreeMap<u32, FarPeer>)> = far_peers
             .into_iter()
@@ -3997,7 +4003,9 @@ impl SmfContext {
         let ue_id = self.supi_ue_id(&mut smf_ue_list, &mut supi_hash, supi);
         let mut sess = self.new_session(&s5c_teid_hash, ue_id);
         sess.psi = psi;
-        sess.sm_context_ref = Some(mint_sm_context_ref(sess.index));
+        let reference = mint_sm_context_ref(sess.index);
+        sess.smf_n4_seid = derive_cp_n4_seid(&reference);
+        sess.sm_context_ref = Some(reference);
 
         smf_n4_seid_hash.insert(sess.smf_n4_seid, sess.id);
         s5c_teid_hash.insert(sess.smf_n4_teid, sess.id);
@@ -4068,6 +4076,7 @@ impl SmfContext {
     fn restore_sessions(
         &self,
         bindings: &HashMap<String, PolicyBinding>,
+        cp_n4_seids: &HashMap<String, u64>,
         far_peers: Option<&HashMap<String, std::collections::BTreeMap<u32, FarPeer>>>,
     ) {
         let (
@@ -4098,6 +4107,8 @@ impl SmfContext {
             let mut sess = self.session_with_index(&s5c_teid_hash, ue_id, index);
             sess.psi = b.psi;
             sess.sm_context_ref = Some(reference.clone());
+            let seid = cp_n4_seids.get(reference).copied();
+            sess.smf_n4_seid = seid.unwrap_or_else(|| derive_cp_n4_seid(reference));
             sess.describe(b);
             sess.establishment_accept_sent = true;
             let forwards = far_peers.is_none_or(|m| {
@@ -6212,6 +6223,7 @@ mod tests {
             },
             "ipv4Allocations": ["10.45.0.7", "10.45.0.8", "10.45.0.9"],
             "farPeers": { "7-aa": peer(true), "8-bb": peer(false) },
+            "cpN4Seids": { "8-bb": 0x88u64 },
         });
         let restore = |doc: &serde_json::Value| {
             std::fs::write(&path, serde_json::to_string(doc).unwrap()).unwrap();
@@ -6225,6 +6237,11 @@ mod tests {
         let states = ["7-aa", "8-bb", "9-cc"].map(|r| sess(r).up_cnx_state);
         let (up, down) = (UpCnxState::Activated, UpCnxState::Deactivated);
         assert_eq!(states, [up, down, down]);
+        // #3819: each has the SEID of its N4 session, the one from EPS as well.
+        let seids = ["7-aa", "8-bb"].map(|r| sess(r).smf_n4_seid);
+        assert_eq!(seids, [derive_cp_n4_seid("7-aa"), 0x88]);
+        let found = ctx.sess_find_by_seid(0x88).map(|s| s.id);
+        assert_eq!(found, Some(sess("8-bb").id));
 
         let s = sess("8-bb");
         assert_eq!(s.session_name.as_deref(), Some("internet"));

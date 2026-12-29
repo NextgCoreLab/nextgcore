@@ -589,11 +589,13 @@ pub struct Ambr {
 }
 
 impl Ambr {
-    /// Create new AMBR from bps values (converts to kbps)
+    /// Create new AMBR from bps values (converts to kbps), rounded up as in the PDN Connection
+    /// IE of a session that moves
     pub fn from_bps(uplink_bps: u64, downlink_bps: u64) -> Self {
+        let kbps = |bps: u64| u32::try_from(bps.div_ceil(1000)).unwrap_or(u32::MAX);
         Self {
-            uplink: (uplink_bps / 1000) as u32,
-            downlink: (downlink_bps / 1000) as u32,
+            uplink: kbps(uplink_bps),
+            downlink: kbps(downlink_bps),
         }
     }
 
@@ -1441,6 +1443,8 @@ mod tests {
 
     #[test]
     fn test_ambr() {
+        let rounded = Ambr::from_bps(1, u64::MAX);
+        assert_eq!((rounded.uplink, rounded.downlink), (1, u32::MAX));
         let ambr = Ambr::from_bps(100_000_000, 50_000_000);
         assert_eq!(ambr.uplink, 100_000);
         assert_eq!(ambr.downlink, 50_000);

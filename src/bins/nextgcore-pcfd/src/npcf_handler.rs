@@ -242,7 +242,7 @@ impl MediaType {
 /// Whether a standardised 5QI denotes a GBR / delay-critical-GBR resource type
 /// (TS 23.501 Table 5.7.4-1). GBR rules carry a `gbr{Ul,Dl}` alongside `maxbr`.
 pub fn is_gbr_5qi(qi: u8) -> bool {
-    matches!(qi, 1..=4 | 65..=67 | 71..=76 | 82..=85)
+    matches!(qi, 1..=4 | 65..=67 | 71..=76 | 82..=90)
 }
 
 /// Flow Status
@@ -1153,6 +1153,41 @@ mod tests {
         assert!(rule.qos_data.gbr_dl.is_none()); // 5QI 6 is non-GBR
         assert_eq!(rule.qos_data.maxbr_dl.as_deref(), Some("10 Mbps"));
         assert_eq!(rule.flow_status, FlowStatus::EnabledDownlink);
+    }
+
+    /// #3806: a rule with any GBR 5QI of TS 23.501 Table 5.7.4-1 has its guaranteed bit rates.
+    #[test]
+    fn a_rule_with_a_gbr_5qi_has_guaranteed_bit_rates_3806() {
+        let sess = PcfSess::new(1, 1, 7);
+        let guaranteed = |five_qi: u8| {
+            let req = AscReqData {
+                med_components: vec![MediaComponent {
+                    med_comp_n: 1,
+                    med_type: MediaType::Video,
+                    mar_bw_dl: Some("10 Mbps".to_string()),
+                    mar_bw_ul: Some("5 Mbps".to_string()),
+                    qos_ref: Some(five_qi.to_string()),
+                    med_sub_comps: vec![MediaSubComponent {
+                        f_num: 1,
+                        f_descs: vec!["permit out ip from any to assigned".to_string()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let qos = media_components_to_pcc(&req, &sess, 7).remove(0).qos_data;
+            assert_eq!(qos.five_qi, five_qi);
+            qos.gbr_dl.is_some() && qos.gbr_ul.is_some()
+        };
+        for q in [
+            1, 2, 3, 4, 65, 66, 67, 71, 72, 73, 74, 75, 76, 82, 83, 84, 85, 86, 87, 88, 89, 90,
+        ] {
+            assert!(guaranteed(q), "5QI {q}");
+        }
+        for q in [5, 6, 7, 8, 9, 10, 69, 70, 79, 80, 128] {
+            assert!(!guaranteed(q), "5QI {q}");
+        }
     }
 
     /// pcfd-02: the outbound SM policy update notify body carries the AF PCC

@@ -99,6 +99,7 @@ mod policy;
 #[cfg(test)]
 mod property_tests;
 mod qos_flow; // #2665: the QoS flows of a session besides the default one
+mod qos_in_eps; // #3799: a changed QoS of a session that is in EPS
 mod qos_mon; // #1390: QOS_MON through per QoS flow QoS monitoring (N4 SRR, N2 id 181)
 mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can again
 mod quota; // #2737: the quota of a rating group
@@ -129,6 +130,7 @@ mod udm_restoration; // #3567: the sessions are registered again after a data lo
 mod ue_access; // #2722, #2727: the access of a session, for the PCF
 mod ue_reachability; // #1707: UE unreachable after paging (TS 23.502 §4.2.3.3 steps 3a, 3c)
 mod ue_request; // #2740: the QoS a UE asks for
+mod unknown_downlink; // #3817: a downlink that the UPF has not confirmed
 mod up_path; // #994: PFCP Node Report, user plane path failure and recovery
 mod up_security; // #2666: the User Plane Security Enforcement information
 mod usage_mon; // #3157: usage monitoring control
@@ -4566,10 +4568,13 @@ async fn pfcp_session_modify_with(
     if sm_context_ref.is_some_and(eps_takeover::has_left_5gs) {
         anyhow::bail!("the UE has taken the session to EPS");
     }
+    let not_associated = || anyhow::Error::new(pfcp_path::PfcpRequestError::NotAssociated);
     let client = pfcp_path::client_for_session(smf_n4_seid)
-        .ok_or_else(|| anyhow::anyhow!("PFCP client not initialised"))?;
+        .ok_or_else(|| not_associated().context("PFCP client not initialised"))?;
     if !client.is_associated().await {
-        anyhow::bail!("no established PFCP association with {}", client.peer());
+        let peer = client.peer();
+        let why = format!("no established PFCP association with {peer}");
+        return Err(not_associated().context(why));
     }
 
     log::info!(
@@ -4595,11 +4600,12 @@ async fn pfcp_session_modify_with(
     let dscp = sm_context_ref.and_then(transport_marking::of_session);
     (params.far_dscp).extend(dscp.map(|dscp| (DL_FAR_ID, Some(dscp))));
     // #619 review: a split session's additional tunnels collapse onto FAR 2.
-    let split = smf_self()
+    let sess = smf_self()
         .read()
         .ok()
-        .and_then(|ctx| ctx.sess_find_by_seid(smf_n4_seid))
-        .filter(|s| !s.dc_tunnel_fars.is_empty());
+        .and_then(|ctx| ctx.sess_find_by_seid(smf_n4_seid));
+    let reference = sess.as_ref().and_then(|s| s.sm_context_ref.clone());
+    let split = sess.filter(|s| !s.dc_tunnel_fars.is_empty());
     if let Some(sess) = split.as_ref() {
         split_collapse(sess, &mut params);
         log::info!(
@@ -4619,7 +4625,7 @@ async fn pfcp_session_modify_with(
             &payload,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("PFCP Session Modification failed: {e}"))?;
+        .map_err(|e| pfcp_request_error("Session Modification", e))?;
 
     if resp_type != pfcp_path::pfcp_message_type::SESSION_MODIFICATION_RESPONSE {
         anyhow::bail!("unexpected PFCP response type {resp_type} to Session Modification");
@@ -4629,6 +4635,9 @@ async fn pfcp_session_modify_with(
             log::info!("PFCP Session Modification successful");
             if let Some(back) = back {
                 back.done();
+            }
+            if let Some(reference) = &reference {
+                unknown_downlink::confirmed(reference, sm_context_ref.is_some());
             }
             if let Some(sess) = split {
                 if let Ok(ctx) = smf_self().read() {
@@ -4647,10 +4656,10 @@ async fn pfcp_session_modify_with(
             if restoration::cause_means_session_gone(cause) {
                 restoration::reconcile_session_not_found(upf_seid).await;
             }
-            anyhow::bail!(
-                "PFCP Session Modification rejected: cause {cause} ({})",
-                pfcp_path::cause_name(cause)
-            )
+            Err(pfcp_request_error(
+                "Session Modification",
+                pfcp_path::rejection(cause, &resp_body),
+            ))
         }
         None => anyhow::bail!("PFCP Session Modification Response missing mandatory Cause IE"),
     }
@@ -8027,6 +8036,7 @@ async fn establish_sm_context(
                     emergency: is_emergency_request(&req_body),
                     ue_unreachable: None,
                     dl_data_pending: false,
+                    downlink_unknown: false,
                     // #1713 review: held only when a DNS context was created with it.
                     easdf_report_token: easdf_dns_context_id
                         .is_some()
@@ -8276,6 +8286,9 @@ fn mark_up_cnx_state(sm_context_ref: &str, state: context::UpCnxState) {
     }
     if outdated && state == context::UpCnxState::Activated {
         udm_restoration::is_active(sm_context_ref);
+    }
+    if state == context::UpCnxState::Activated {
+        qos_in_eps::may_have_moved(sm_context_ref);
     }
     // #1707: a UE whose user plane is being activated is reachable.
     if matches!(
@@ -10869,9 +10882,8 @@ enum GsmTimerExpiry {
     Exhausted,
 }
 
-/// The sessions whose T3591 is due at `now` and whose UE is in a non-allowed area (#3543): the
-/// modification waits, without an attempt, until the AMF takes a transfer for the session.
-fn modifications_that_wait(now: std::time::Instant) -> Vec<String> {
+/// The sessions whose T3591 is due at `now`.
+fn modifications_due(now: std::time::Instant) -> Vec<String> {
     let mut due: Vec<String> = Vec::new();
     if let Ok(timers) = gsm_procedure_timers().lock() {
         let of_t3591 = timers
@@ -10879,8 +10891,13 @@ fn modifications_that_wait(now: std::time::Instant) -> Vec<String> {
             .filter(|(_, t)| t.timer_id == timer::SmfTimerId::T3591 && t.deadline <= now);
         due.extend(of_t3591.map(|(reference, _)| reference.clone()));
     }
-    due.retain(|reference| ue_reachability::is_restricted(reference));
     due
+}
+
+/// Whether the modification waits, without an attempt: until the AMF takes a transfer for the
+/// session, whose UE is in a non-allowed area (#3543), or until the session has moved (#3799).
+fn modification_waits(sm_context_ref: &str) -> bool {
+    ue_reachability::is_restricted(sm_context_ref) || qos_in_eps::is_on_its_way(sm_context_ref)
 }
 
 /// Collect the timers due at `now`, advancing or dropping each.
@@ -10888,7 +10905,22 @@ fn modifications_that_wait(now: std::time::Instant) -> Vec<String> {
 /// Pure over the timer map so the retransmission decision is testable without
 /// waiting 16 seconds or driving the main loop: the caller does the sending.
 fn expire_gsm_timers(now: std::time::Instant) -> Vec<(String, GsmProcedureTimer, GsmTimerExpiry)> {
-    let waiting = modifications_that_wait(now);
+    let (waiting, others): (Vec<_>, Vec<_>) =
+        (modifications_due(now).into_iter()).partition(|reference| modification_waits(reference));
+    // #3799: the UE of a session in EPS gets no command.
+    for reference in others.iter().filter(|r| qos_in_eps::is_away(r)) {
+        let ended = (gsm_procedure_timers().lock().ok()).and_then(|mut timers| {
+            let due = |t: &GsmProcedureTimer| t.timer_id == timer::SmfTimerId::T3591;
+            timers
+                .get(reference)
+                .is_some_and(due)
+                .then(|| timers.remove(reference))?
+        });
+        if let Some(entry) = ended {
+            let before = entry.n2.and_then(|n2| n2.before.into_iter().next());
+            qos_in_eps::unanswered(reference, before);
+        }
+    }
     let Ok(mut timers) = gsm_procedure_timers().lock() else {
         return Vec::new();
     };
@@ -12740,33 +12772,7 @@ async fn trigger_network_initiated_service_request(seid: u64, qfi: Option<u8>) {
     let Some((sm_context_ref, supi, psi, amf_uri, up_deactivated)) = ({
         let handle = smf_self();
         handle.read().ok().and_then(|ctx| {
-            // #540: the SEID the UPF echoes is the F-SEID the PFCP session was
-            // established with, `smf_n4_seid_for(ref)` -- not the session's own
-            // `smf_n4_seid`, which is all `sess_find_by_seid` indexes. Without this
-            // fallback every Downlink Data Report "matched no SM context" and an
-            // idle UE was never paged for buffered downlink data.
-            // The derivation of `smf_n4_seid_for`, against the guard already held
-            // (calling it would re-take `smf_self()` under this read guard).
-            let inherited = ctx
-                .cp_n4_seids
-                .read()
-                .ok()
-                .map(|m| m.clone())
-                .unwrap_or_default();
-            let pfcp_seid = |r: &str| {
-                inherited
-                    .get(r)
-                    .copied()
-                    .unwrap_or_else(|| context::derive_cp_n4_seid(r))
-            };
-            let sess = ctx.sess_find_by_seid(seid).or_else(|| {
-                ctx.sess_find_by(|s| {
-                    s.sm_context_ref
-                        .as_deref()
-                        .is_some_and(|r| pfcp_seid(r) == seid)
-                })
-            });
-            let Some(sess) = sess else {
+            let Some(sess) = ctx.sess_find_by_seid(seid) else {
                 // #1230: an SM context restored from the snapshot has its PFCP session,
                 // policy binding and uplink endpoint, and no in-memory session. Its
                 // binding names the UE, the PDU session and the AMF. Its user plane is
@@ -12778,7 +12784,7 @@ async fn trigger_network_initiated_service_request(seid: u64, qfi: Option<u8>) {
                     .read()
                     .ok()?
                     .keys()
-                    .find(|r| pfcp_seid(r) == seid)
+                    .find(|r| smf_n4_seid_in(&ctx, r) == seid)
                     .cloned()?;
                 let binding = ctx
                     .policy_bindings
@@ -15075,7 +15081,10 @@ fn retrieve_sm_context(
     };
     // #3760: one that is being released does not move.
     let moves = |b: &context::PolicyBinding| !asked.other_type && b.release_command.is_none();
-    let connection = match binding.filter(moves) {
+    let binding = binding.filter(moves);
+    let has = binding.as_ref().map(session_modification::DefaultQos::of);
+    let given = has.as_ref().map(qos_in_eps::AtMme::of);
+    let connection = match binding {
         Some(b) => eps_transfer::pdn_connection(&sess, &b, uplink, pgw_c, asked),
         None => Ok(None),
     };
@@ -15090,6 +15099,7 @@ fn retrieve_sm_context(
                     s.asked_for_eps_at = Some(now);
                     // It goes over N26 then.
                     eps_takeover::is_in_5gs(s);
+                    s.qos_changes.at_mme = given;
                 });
             }
             base64::engine::general_purpose::STANDARD.encode(&bytes)
@@ -15429,6 +15439,14 @@ pub(crate) async fn signal_qos_monitoring(
         .ok()
         .and_then(|t| t.get(sm_context_ref).map(|e| e.timer_id))
         .filter(|id| *id != timer::SmfTimerId::T3591);
+    if qos_in_eps::is_away(sm_context_ref) {
+        log::info!(
+            "ref={sm_context_ref}: QoS Monitoring Request {request:?} held back: the session is \
+             in EPS, or moves"
+        );
+        qos_in_eps::may_have_moved(sm_context_ref);
+        return QosMonitoringSignal::Deferred;
+    }
     if let Some(id) = other_procedure {
         log::warn!(
             "ref={sm_context_ref}: QoS Monitoring Request {request:?} held back while {} \
@@ -15520,7 +15538,7 @@ pub(crate) async fn signal_qos_monitoring(
 
 /// Whether a QoS Monitoring Request for the session would be held back now
 /// ([`QosMonitoringSignal::Deferred`]): another 5GSM procedure than T3591 runs,
-/// or the session is in Exception.
+/// or the session is in Exception, or not in 5GS (#3799).
 pub(crate) fn qos_monitoring_held_back(sm_context_ref: &str) -> bool {
     let other_procedure = gsm_procedure_timers()
         .lock()
@@ -15528,6 +15546,7 @@ pub(crate) fn qos_monitoring_held_back(sm_context_ref: &str) -> bool {
         .and_then(|t| t.get(sm_context_ref).map(|e| e.timer_id))
         .is_some_and(|id| id != timer::SmfTimerId::T3591);
     other_procedure
+        || qos_in_eps::is_away(sm_context_ref)
         || lookup_policy_binding(sm_context_ref)
             .is_some_and(|b| b.fsm.state == gsm_sm::GsmState::Exception)
 }
@@ -15578,7 +15597,8 @@ pub(crate) enum QosMonitoringSignal {
     /// Sent (an SMF-requested modification under T3591), the transfer answered.
     Sent,
     /// Held back: another 5GSM procedure owns the session, or it is in
-    /// Exception. `qos_mon` sends it when the procedure ends (review m5).
+    /// Exception. `qos_mon` sends it when the procedure ends (review m5), or when the session
+    /// is in 5GS again (#3799).
     Deferred,
     /// Not sendable (no session, no AMF callback, a flow it cannot describe).
     NotSent,
@@ -15719,18 +15739,33 @@ fn default_flow_modification_legs(
 /// §6.1.6.2.18), and a 409 HIGHER_PRIORITY_REQUEST_ONGOING is retried after its
 /// `retryAfter`. It is sent on its own task so the PCF's (or UDM's) notification is
 /// answered without waiting on the AMF.
+///
+/// #3799: for a session in EPS the MME is told instead ([`qos_in_eps`]), and one that moves is
+/// told of where it is after that.
 fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
+    let before = session_modification::DefaultQos::of(before);
+    signal_modification(sm_context_ref, &before, false);
+}
+
+/// [`signal_policy_change`]. `always`: also when nothing has changed.
+fn signal_modification(
+    sm_context_ref: &str,
+    before: &session_modification::DefaultQos,
+    always: bool,
+) {
     let Some(after) = lookup_policy_binding(sm_context_ref) else {
         return;
     };
+    let (ambr_ul_before, ambr_dl_before) = before.ambr_ul_dl();
+    let (five_qi_before, arp_before) = before.five_qi_and_arp();
     let ambr_changed =
-        (after.ambr_ul_bps, after.ambr_dl_bps) != (before.ambr_ul_bps, before.ambr_dl_bps);
+        always || (after.ambr_ul_bps, after.ambr_dl_bps) != (ambr_ul_before, ambr_dl_before);
     // #1409: the ARP is not UE-facing (TS 24.501 §9.11.4.12 has no ARP parameter), but
     // the NG-RAN holds it in the flow's QoS profile (TS 38.413 §9.3.1.12), so an
     // ARP-only change is signalled too. Step 3b carries an N1 SM container in every
     // SMF-requested modification, so the command goes with it (its Session-AMBR
     // restated, no QoS flow description).
-    let arp_changed = after.arp_priority_level != before.arp_priority_level;
+    let arp_changed = after.arp_priority_level != arp_before;
     if !ambr_changed && !arp_changed && after.qos_unsynced.is_empty() {
         log::debug!(
             "ref={sm_context_ref}: the policy change leaves the Session-AMBR, the default \
@@ -15738,13 +15773,8 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         );
         return;
     }
-    let ctx = smf_self();
-    let session = ctx
-        .read()
-        .ok()
-        .and_then(|ctx| ctx.sess_find_by_sm_context_ref(sm_context_ref));
-    if session.is_some_and(|s| s.in_eps()) {
-        log::info!("ref={sm_context_ref}: in EPS; no PDU Session Modification toward the UE");
+    if qos_in_eps::takes(sm_context_ref, before) {
+        log::info!("ref={sm_context_ref}: in EPS, or moves; no PDU Session Modification now");
         return;
     }
     // #1385 review M2: not while another 5GSM procedure owns the session. During a
@@ -15804,13 +15834,13 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
     log::info!(
         "ref={sm_context_ref}: network-requested PDU Session Modification (AMBR UL/DL \
          {}/{} -> {}/{} bps, 5QI {} -> {}, ARP PL {} -> {}, QFIs besides the default {:?})",
-        before.ambr_ul_bps,
-        before.ambr_dl_bps,
+        ambr_ul_before,
+        ambr_dl_before,
         after.ambr_ul_bps,
         after.ambr_dl_bps,
-        before.five_qi,
+        five_qi_before,
         after.five_qi,
-        before.arp_priority_level,
+        arp_before,
         after.arp_priority_level,
         after.qos_flows.iter().map(|f| f.qfi).collect::<Vec<_>>()
     );
@@ -15826,7 +15856,7 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
             kind: GsmN2Kind::ModifyRequest,
             paged,
             qos_monitoring: false,
-            before: vec![session_modification::DefaultQos::of(before)],
+            before: vec![before.clone()],
         }),
     );
     let sm_context_ref = sm_context_ref.to_string();
@@ -17347,6 +17377,7 @@ mod tests {
     mod pcf_selection_tests;
     mod policy_triggers;
     mod qos_flows;
+    mod qos_in_eps;
     mod qos_notification;
     mod remote_anchor;
     mod restored;
@@ -23105,6 +23136,7 @@ mod tests {
                         emergency: false,
                         ue_unreachable: None,
                         dl_data_pending: false,
+                        downlink_unknown: false,
                         easdf_report_token: Some(test_callback_token(&format!(
                             "eas-{sm_context_ref}"
                         ))),

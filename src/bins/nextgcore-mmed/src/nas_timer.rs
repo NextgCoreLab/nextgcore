@@ -116,6 +116,8 @@ const ALL_TIMERS: [NasTimer; 5] = [
 pub fn expire_nas_timers(ctx: &MmeContext, now: Instant) {
     // #734: T3495 of the PDN GW initiated bearer deactivations.
     crate::bearer_deactivation::sweep(ctx, now);
+    // #3826: T3489 of the ESM information requests.
+    crate::esm_information::sweep(ctx, now);
     // #641: T3485 of the network-initiated dedicated bearer activations.
     crate::bearer_activation::sweep(ctx, now);
     // #3778: T3485 of the further PDN connections.

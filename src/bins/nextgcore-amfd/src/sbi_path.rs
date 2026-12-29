@@ -2501,6 +2501,26 @@ pub async fn call_smf_release_by_subscription(
     Ok(())
 }
 
+/// Have the SMF take the EPS bearer identities `ebis` off the QoS flows of a PDU session
+/// (`revokeEbiList`, TS 29.502 §5.2.2.3.1, TS 23.502 §4.11.1.4.1 step 3).
+pub(crate) async fn call_smf_revoke_ebis(
+    smf: &DialledSmf,
+    sm_context_ref: &str,
+    ebis: &[u8],
+) -> SbiResult<()> {
+    let body = serde_json::json!({ "revokeEbiList": ebis });
+    let path = smf.path(sm_context_ref, "modify");
+    let request =
+        SbiRequest::post(&path).with_body(body.to_string(), content_type::APPLICATION_JSON);
+    let response = send_sm_context_request(smf, request)
+        .await
+        .map_err(|e| SbiError::RequestFailed(format!("SMF EBI revocation failed: {e}")))?;
+    if !response.is_success() {
+        return Err(sm_context_update_failure("SMF EBI revocation", &response));
+    }
+    Ok(())
+}
+
 /// #2309: the error for an SMF's non-success `response` to the SM context update
 /// `what`: [`sm_context_lost`]'s, else [`status_failure`].
 fn sm_context_update_failure(what: &str, response: &SbiResponse) -> SbiError {

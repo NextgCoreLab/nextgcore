@@ -107,12 +107,37 @@ impl Sgw {
         ebi: u8,
         sgw_u: (u32, Ipv4Addr),
     ) {
+        self.answers(asked, teid, ebi, sgw_u, 16).await;
+    }
+
+    /// The same with the cause `cause`.
+    pub(super) async fn answers(
+        &self,
+        asked: &Gtp2Message,
+        teid: u32,
+        ebi: u8,
+        sgw_u: (u32, Ipv4Addr),
+        cause: u8,
+    ) {
+        self.answers_both(asked, teid, ebi, sgw_u, (cause, cause))
+            .await;
+    }
+
+    /// The same with a cause for the message and one for the bearer.
+    pub(super) async fn answers_both(
+        &self,
+        asked: &Gtp2Message,
+        teid: u32,
+        ebi: u8,
+        sgw_u: (u32, Ipv4Addr),
+        (cause, of_bearer): (u8, u8),
+    ) {
         let answer = asked.header.message_type + 1;
         let mut msg = Gtp2Message::new(Gtp2Header::new(answer, teid, asked.header.sequence_number));
-        msg.add_ie(Gtp2CauseIe::new(16).to_ie(0));
+        msg.add_ie(Gtp2CauseIe::new(cause).to_ie(0));
         let mut bearer = Gtp2BearerContextIe::new();
         bearer.set_ebi(ebi);
-        bearer.set_cause(&Gtp2CauseIe::new(16));
+        bearer.set_cause(&Gtp2CauseIe::new(of_bearer));
         if asked.header.message_type == kind::CREATE_BEARER_REQUEST {
             bearer.set_fteid(2, &Gtp2FTeidIe::new_ipv4(4, sgw_u.0, sgw_u.1.octets()));
         }

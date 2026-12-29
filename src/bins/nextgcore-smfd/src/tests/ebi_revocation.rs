@@ -438,7 +438,7 @@ async fn flows_from_eps_end_with_a_move_without_n26_3807() {
     assert_eq!(listed(), [5, 8, 10]);
     assert_eq!(session_of(&reference).dedicated_dl_ebis, [10]);
 
-    // The UPF moves the downlink, and does not remove the rules.
+    // The UPF moves the downlink, and refuses to remove the rules.
     net.upf.clear_seen();
     net.upf.reject_modification(2);
     net.sgw.modify(teid, to).await;
@@ -452,19 +452,14 @@ async fn flows_from_eps_end_with_a_move_without_n26_3807() {
     assert!(session_of(&reference).dedicated_dl_ebis.is_empty());
     ends_settled().await;
 
-    // The way back waits for it: new flows can get the IDs.
+    // It is not asked again, and does not keep the session in EPS.
     let left = || session_of(&reference).rules_of_ended_flows;
-    let supi = "imsi-9019700000453205";
+    until("the refusal", || left().is_empty()).await;
     let (octets, _) = connection(&reference);
     net.upf.clear_seen();
-    net.upf.reject_modification(1);
-    assert_eq!(prepare(supi, &octets, json!({})).await.status, 504);
-    assert_eq!(left(), [(8, false), (10, true)]);
-    assert!(!session_of(&reference).handover.eps_to_5gs);
+    let supi = "imsi-9019700000453205";
     assert_eq!(prepare(supi, &octets, json!({})).await.status, 201);
-    assert!(left().is_empty());
-    let bodies = net.upf.modification_bodies();
-    assert_eq!((bodies.len(), removed(&bodies[1])), (2, all));
+    assert!(net.upf.modification_bodies().is_empty());
     release(&reference).await;
     net.end().await;
 }

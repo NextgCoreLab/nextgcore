@@ -144,7 +144,7 @@ pub struct LocalFlow {
 /// ```
 ///
 /// `mbr` and `gbr` apply to a GBR QCI only (TS 23.401 §4.7.3). For a standardized
-/// non-GBR QCI (5-9, 69, 70, 79, 80) they are ignored, with a WARN at startup (#1538,
+/// non-GBR QCI (5-10, 69, 70, 79, 80) they are ignored, with a WARN at startup (#1538,
 /// [`checked_pcc_rules`]). Every other QCI keeps them: an operator-specific QCI
 /// (128-254) has the resource type the operator pre-configures (TS 23.203 §6.1.7.1).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -1381,18 +1381,24 @@ fn free_filter_identifier(filters: &[PacketFilter]) -> Option<u8> {
         .find(|i| !filters.iter().any(|f| f.identifier == *i))
 }
 
-/// Whether a QCI is of resource type GBR (TS 23.203 Table 6.1.7-A).
+/// Whether a QCI is of resource type GBR (TS 23.203 Tables 6.1.7-A and 6.1.7-B).
 fn is_gbr_qci(qci: u8) -> bool {
     matches!(qci, 1..=4 | 65..=67 | 71..=76 | 82..=85)
 }
 
 /// Whether a QCI is a STANDARDIZED non-GBR one (TS 23.203 Table 6.1.7-A; the EPS
-/// QCIs share TS 23.501 Table 5.7.4-1's values): 5-9, 69, 70, 79, 80. Not the
+/// QCIs share TS 23.501 Table 5.7.4-1's values): 5-10, 69, 70, 79, 80. Not the
 /// complement of [`is_gbr_qci`]: an operator-specific QCI (128-254, TS 23.203
 /// §6.1.7.1) or an unassigned one is neither, its resource type unknown here, so
 /// nothing is taken from it (#1567 review).
 fn is_non_gbr_qci(qci: u8) -> bool {
-    matches!(qci, 5..=9 | 69 | 70 | 79 | 80)
+    matches!(qci, 5..=10 | 69 | 70 | 79 | 80)
+}
+
+/// Whether a standardized QCI is a GBR one; `None` for another.
+#[cfg(test)]
+pub(crate) fn qci_resource_type(qci: u8) -> Option<bool> {
+    (is_gbr_qci(qci).then_some(true)).or_else(|| is_non_gbr_qci(qci).then_some(false))
 }
 
 /// #1538: a non-GBR EPS bearer carries no MBR and no GBR. TS 23.401 §4.7.3: only
@@ -2151,7 +2157,7 @@ mod tests {
     /// operator-specific and unassigned QCIs are not.
     #[test]
     fn only_standardized_non_gbr_qcis_lose_their_rates() {
-        for qci in [5u8, 6, 7, 8, 9, 69, 70, 79, 80] {
+        for qci in [5u8, 6, 7, 8, 9, 10, 69, 70, 79, 80] {
             assert!(is_non_gbr_qci(qci), "{qci}");
         }
         for qci in [1u8, 4, 65, 67, 71, 76, 82, 85, 128, 130, 254, 0, 100] {
