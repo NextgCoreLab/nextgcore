@@ -2,7 +2,7 @@
 
 The HSS (Home Subscriber Server, `nextgcore-hssd`) is the central subscriber database of the 4G/EPS side of the dual 5G+4G core. Its one real wire interface is **S6a**: a Diameter server (application ID 16777251) that accepts MME connections and answers AIR (Authentication-Information), ULR (Update-Location) and PUR (Purge-UE) requests, and carries HSS-initiated CLR (Cancel-Location) and IDR (Insert-Subscriber-Data) on the same connections — per TS 29.272 and RFC 6733 as cited throughout `src/bins/nextgcore-hssd/src/s6a_path.rs`. Authentication vectors are generated with Milenage, including real AUTS re-synchronisation (TS 33.102 §6.3.5 per code comments) and per-vector random RAND (TS 33.401 per code comment). **Cx** (IMS, application ID 16777216) and **SWx** (non-3GPP AAA, TS 29.273 per the `swx_path.rs` header) exist as handler libraries (`handle_uar`/`handle_mar`/`handle_sar`/`handle_lir` in `cx_path.rs`, `handle_mar`/`handle_sar` in `swx_path.rs`), and both applications are advertised in the S6a server's capabilities exchange, but no request dispatch reaches those handlers: only S6a requests are answered. With an NRF configured the HSS is also an SBI **consumer**: it tells the UDM when a UE registers in EPS (see [The UDM of a 5GC](#the-udm-of-a-5gc)). It has no SBI server, and speaks no S1AP or GTP.
 
-Configuration comes from a YAML file (default `/etc/nextgcore/hss.yaml`, `-c/--config`), CLI flags and a few environment variables. Unlike the 5GC NFs, an **unreadable or invalid YAML file stops startup** (`hss_context_parse_config` in `context.rs`): a silently ignored file would revert the node's Diameter identity to a different PLMN. A file with no `hss.diameter` block (the shipped one) is fine and keeps the defaults. The subscriber store (MongoDB, via `nextgcore-dbi`) is opened at startup and is mandatory (#478): with no `--db-uri` and no `db_uri` in the file the daemon exits.
+Configuration comes from a YAML file (default `/etc/nextgcore/hss.yaml`, `-c/--config`), CLI flags and a few environment variables. Unlike the 5GC NFs, an **unreadable or invalid YAML file stops startup** (`hss_context_parse_config` in `context.rs`): a silently ignored file would revert the node's Diameter identity to a different PLMN. A file with no `hss.diameter` block (the shipped one) is fine: the identity then comes from the file that `hss.freeDiameter` names, or from the defaults. The subscriber store (MongoDB, via `nextgcore-dbi`) is opened at startup and is mandatory (#478): with no `--db-uri` and no `db_uri` in the file the daemon exits.
 
 > **Honesty note:** HSS behavior is validated by this project's own unit tests (including TS 33.102 §6.3.5 AUTS resync cases per code comments) and by the nightly `Docker E2E (EPC)` job, where a real LTE attach through nextgsim's eNB is authenticated from this HSS (AIR answered from the subscriber store, #484) — not by third-party conformance certification. The daemon does not link or embed freeDiameter; the Diameter stack is the project's own `nextgcore-diameter` library.
 
@@ -30,18 +30,18 @@ hss:
 | `hss.diameter.addr` / `.port` | string / u16 | `127.0.0.1` (loopback, #1308) / `3868` | S6a listen address and port. |
 | `hss.diameter.port_tls`, `.no_fwd` | u16, bool | none | Accepted, without effect. |
 | `hss.diameter.timer_tc` | i32 (s) | `1` (applied as `.max(1)`) | Tc timer (RFC 6733 §12). |
-| `hss.diameter.connections[]` | list | empty | Peers: `identity`, `addr`, `port`, `timer_tc`. |
+| `hss.diameter.connections[]` | list | empty | Peers: `identity`, `addr`, `port`, `timer_tc`. Accepted, without effect, as a `ConnectPeer` of the freeDiameter file: the HSS waits for the MMEs and opens no connection of its own. |
 | `hss.sbi.client.nrf[0].uri` | URI | none | The NRF of a 5GC with the same subscribers, `http://` or `https://`. Without it the HSS uses no SBI. `HSS_NRF_URI` overrides it. A URI that cannot be read stops startup. |
 | `hss.sbi.oauth2.require` | bool | `false` | Present access tokens under the `dev` SBI profile too; the `production` profile always does. `NEXTGCORE_SBI_OAUTH2_REQUIRE` overrides it. |
-| `hss.freeDiameter` | path | none | Recorded for diagnosis only; this daemon does not parse freeDiameter `.conf` files. |
+| `hss.freeDiameter` | path | none | A freeDiameter `.conf`. Its `Identity`, `Realm`, first `ListenOn` and `Port` apply where `hss.diameter` does not set them. A file that cannot be read, or a value that does not parse, is logged at WARN and startup goes on without it. |
 
-The `--diameter-id`/`--diameter-realm`/`--diameter-addr`/`--diameter-port` flags override the YAML values.
+The `--diameter-id`/`--diameter-realm`/`--diameter-addr`/`--diameter-port` flags override the values of both files.
 
 ### Other settings
 
 - **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
 - **Limits.** The number of identities is `--max-ue` (default `1024`), not a key of the file.
-- **`hss.freeDiameter`, `--diameter-config`.** The daemon does not read the file that they name.
+- **`--diameter-config`.** Never read. The freeDiameter file is the one that `hss.freeDiameter` names.
 - **Metrics.** The HSS has no metrics listener.
 
 A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
@@ -57,11 +57,11 @@ From the clap `Args` struct in `src/bins/nextgcore-hssd/src/main.rs`:
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
 | `-m, --no-color` | flag | off | Disable color output. |
 | `-k, --kill` | flag | off | Not supported: logs an error and exits non-zero without signalling anything; stop the NF through its supervisor. |
-| `--diameter-config` | string | `/etc/nextgcore/freeDiameter/hss.conf` | **Accepted but unused** — no code reads freeDiameter config files. |
-| `--diameter-id` | string | YAML, then `hss.epc.mnc001.mcc001.3gppnetwork.org` | Origin-Host override. |
-| `--diameter-realm` | string | YAML, then `epc.mnc001.mcc001.3gppnetwork.org` | Origin-Realm override. |
-| `--diameter-addr` | string | YAML, then `127.0.0.1` (loopback, #1308) | S6a listen address override. A value that is not an IP address fails startup. |
-| `--diameter-port` | u16 | YAML, then `3868` | S6a listen port override. |
+| `--diameter-config` | string | `/etc/nextgcore/freeDiameter/hss.conf` | Accepted but **never read**. The freeDiameter file that is read is the one that `hss.freeDiameter` names. |
+| `--diameter-id` | string | YAML, then the freeDiameter file, then `hss.epc.mnc001.mcc001.3gppnetwork.org` | Origin-Host override. |
+| `--diameter-realm` | string | YAML, then the freeDiameter file, then `epc.mnc001.mcc001.3gppnetwork.org` | Origin-Realm override. |
+| `--diameter-addr` | string | YAML, then the freeDiameter file, then `127.0.0.1` (loopback, #1308) | S6a listen address override. A value that is not an IP address fails startup. |
+| `--diameter-port` | u16 | YAML, then the freeDiameter file, then `3868` | S6a listen port override. |
 | `--max-ue` | usize | `1024` | The only fully wired tuning flag: sizes the identity pools as `max_impi = max_ue`, `max_impu = max_ue * 4` (ratio hard-coded in `main.rs`). |
 | `--db-uri` | string | unset | Subscriber-store MongoDB URI; wins over the YAML `db_uri`. One of the two is required. |
 | `--db-name` | string | `nextgcore` | Parsed but not passed anywhere; the database comes from the URI. |
