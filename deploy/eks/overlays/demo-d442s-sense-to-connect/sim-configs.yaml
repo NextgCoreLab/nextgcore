@@ -211,9 +211,6 @@ data:
     - 131
     - 77
     op_type: Opc
-    amf:
-    - 128
-    - 0
     imei: '356938035643803'
     imei_sv: null
     supported_algs:
@@ -320,9 +317,6 @@ data:
     - 131
     - 77
     op_type: Opc
-    amf:
-    - 128
-    - 0
     imei: '356938035643803'
     imei_sv: null
     supported_algs:
