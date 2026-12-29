@@ -47,12 +47,14 @@ pub(crate) fn indicated_at_create(sess: &MmeSess, action: GtpCreateAction) -> bo
 }
 
 /// The ESM cause for the UE when the Serving GW or the PDN GW refused `sess` with `gtp_cause`.
-/// "Context not found" says that there is no session to hand over (TS 24.301 §6.5.1.6 b, #54).
+/// "Context not found" says that there is no session to hand over (TS 24.301 §6.5.1.6 b, #54). A
+/// new connection has no bearer yet that could be wrong, so #30 then (TS 29.274 Table C.1).
 pub(crate) fn esm_cause(sess: &MmeSess, gtp_cause: u8) -> EsmCause {
-    if is_handover(sess) && gtp_cause == GtpCause::ContextNotFound as u8 {
-        return EsmCause::PdnConnectionDoesNotExist;
+    match gtp_cause == GtpCause::ContextNotFound as u8 {
+        true if is_handover(sess) => EsmCause::PdnConnectionDoesNotExist,
+        true => EsmCause::RequestRejectedByGw,
+        false => crate::bearer_resource::esm_cause_for(gtp_cause),
     }
-    crate::s11_handler::esm_cause_for_gtp(gtp_cause)
 }
 
 /// Add the Handover Indication to the first Modify Bearer Request `msg` of a PDN connection that

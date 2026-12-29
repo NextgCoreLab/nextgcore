@@ -3,7 +3,7 @@
 //! The LMF is a 5G core NF responsible for (TS 23.273):
 //! - UE positioning via NLs interface (AMF <-> LMF)
 //! - NRPPa protocol for positioning information exchange (gNB <-> LMF)
-//! - Positioning methods: ECID, OTDOA, NR-based (DL-TDOA, UL-TDOA, Multi-RTT), GNSS
+//! - Positioning methods: E-CID, Multi-RTT, DL-TDOA and angle of arrival
 //! - Measurement request/report procedures
 
 use anyhow::{Context, Result};
@@ -49,8 +49,7 @@ mod nrppa_downlink; // #103: LMF-initiated NRPPa toward NG-RAN
 mod nrppa_positioning; // #807: NRPPa answers of the Multi-RTT procedures
 mod nrppa_uplink; // #515: E-CID Measurement Report on the generated codec, TS 38.455 §10
                   // lmfd-08: real multilateration solvers (ECID / Multi-RTT / TDOA / AoA).
-                  // Wired into `context::compute_location`; solve_tdoa remains available for
-                  // lmfd-05/06 (NRPPa TDOA) but is not yet called (dead_code = "allow").
+                  // Called by `context::try_real_solve` for each measurement report.
 mod positioning;
 mod site_config;
 mod slpp; // #557: SLPP sidelink positioning (TS 38.355, TS 38.305 §8.15.2) // #103: cell/TRP coordinates from configuration

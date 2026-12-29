@@ -129,6 +129,25 @@ class Namespace(unittest.TestCase):
         # control: a name that only starts like one (the toggles ConfigMap)
         run(base() + [configmap("nextg-demo-toggles", {"a": "b"})])
 
+    def test_a_service_name_of_nextg_epc_is_refused_its_label_is_not_3836(self):
+        d = deployment("sgwu")
+        d["metadata"]["labels"] = {"app.kubernetes.io/part-of": "nextg-epc"}
+        run([copy.deepcopy(d)], "p2")
+        d["spec"]["template"]["spec"]["containers"][0]["env"] = [
+            {"name": "SGWU_PFCP_ALLOWED_PEERS", "value": "sgwc.nextg-epc.svc.cluster.local"}]
+        with self.assertRaisesRegex(Refused, "sgwc.nextg-epc.svc"):
+            run([d], "p2")
+
+    def test_the_node_pin_goes_only_when_no_node_is_labelled_3836(self):
+        pin = {"nextg.io/dataplane": "true"}
+        docs = [deployment("mme", spec_extra={"nodeSelector": dict(pin)}),
+                deployment("hss", spec_extra={"nodeSelector": {**pin, "disk": "ssd"}})]
+        kept = by_name(run(docs)[0])
+        self.assertEqual(pod_of(kept["mme"])["nodeSelector"], pin)
+        out = by_name(run(docs, dataplane_node=False)[0])
+        self.assertNotIn("nodeSelector", pod_of(out["mme"]))
+        self.assertEqual(pod_of(out["hss"])["nodeSelector"], {"disk": "ssd"})
+
     def test_cluster_scoped_kind_refused(self):
         docs = base() + [{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
                           "metadata": {"name": "x"}}]

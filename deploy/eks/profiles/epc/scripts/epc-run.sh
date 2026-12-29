@@ -1,7 +1,8 @@
 #!/bin/sh
 # epc-run.sh <self> <command...>
 #
-# Container entrypoint for every PROFILE=epc pod. It renders the compose
+# Container entrypoint for every PROFILE=epc pod, and for the EPC pods and the AMF of
+# PROFILE=interworking. It renders the compose
 # configs (docker/rust/configs/epc, nextgsim/config) for this pod, then execs
 # <command>.
 #
@@ -23,8 +24,8 @@
 #
 # Env:
 #   POD_IP, POD_NAMESPACE   downward API (required)
-#   EPC_EXPORT              "VAR=<node> ..." exported before exec; <node> is a
-#                           name in MAP below, "self", or "dns:<node>" for the
+#   EPC_EXPORT              "VAR=<node>[:<port>] ..." exported before exec; <node>
+#                           is a name in MAP below, "self", or "dns:<node>" for the
 #                           node's Service FQDN (for an NF that re-resolves a
 #                           hostname itself, e.g. smfd's UPF_PFCP_ADDR since
 #                           #658), which is not tracked
@@ -37,8 +38,9 @@ SRC=/epc/templates
 OUT=/run/epc/cfg
 STATE=/run/epc/peers
 
-# docker-compose-epc.yml addressing: last octet -> Service name.
-MAP="2:mongodb 3:sgwc 4:pgwc 5:mme 6:sgwu 7:pgwu 8:hss 9:pcrf 50:enb 60:lte-ue"
+# docker-compose-epc.yml addressing: last octet -> Service name. 10, the AMF, is
+# PROFILE=interworking's only.
+MAP="2:mongodb 3:sgwc 4:pgwc 5:mme 6:sgwu 7:pgwu 8:hss 9:pcrf 10:amf 50:enb 60:lte-ue"
 
 log() { echo "[epc-run] $*" >&2; }
 
@@ -80,9 +82,15 @@ addr_of() { # <name> -> IP (self or resolved), recording peers
 rm -rf "$OUT"
 mkdir -p "$OUT"
 : > "$STATE"
-cp "$SRC"/* "$OUT"/
-# The configs name their freeDiameter files under /etc/freeDiameter.
-sed -i "s|/etc/freeDiameter/|$OUT/|g" "$OUT"/*
+# A pod without templates (the AMF, whose config the 5G profile renders) only gets
+# its EPC_EXPORT.
+if [ -d "$SRC" ]; then
+  cp "$SRC"/* "$OUT"/
+  # The configs name their freeDiameter files under /etc/freeDiameter.
+  sed -i "s|/etc/freeDiameter/|$OUT/|g" "$OUT"/*
+else
+  MAP=""
+fi
 
 for pair in $MAP; do
   n=${pair%%:*}
@@ -104,13 +112,17 @@ for kv in ${EPC_EXPORT:-}; do
   var=${kv%%=*}
   case "${kv#*=}" in
     dns:*) ip="${kv#*=dns:}.${POD_NAMESPACE}.svc.cluster.local" ;;
-    *) ip=$(addr_of "${kv#*=}") ;;
+    *)
+      node=${kv#*=}
+      ip=$(addr_of "${node%%:*}")
+      case "$node" in *:*) ip="$ip:${node#*:}" ;; esac
+      ;;
   esac
   export "$var=$ip"
   log "$var=$ip"
 done
 
-if grep -nE '172\.24\.0\.[0-9]' "$OUT"/*; then
+if [ -d "$SRC" ] && grep -nE '172\.24\.0\.[0-9]' "$OUT"/*; then
   log "FATAL: compose addresses survived the rewrite (above)"
   exit 1
 fi

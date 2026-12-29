@@ -1,0 +1,41 @@
+# The HSS as an NF of the 5GC: it tells the UDM of a registration in EPS (TS 23.502 §4.11.1.3.2
+# step 15). Its certificate is the row `hss` of nf-identities.txt, which k8s/nf-tls-secrets.sh
+# issues with those of the other NFs.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hss
+  namespace: nextg-epc
+spec:
+  template:
+    spec:
+      containers:
+        - name: hss
+          envFrom: null
+          env:
+            - name: HSS_NRF_URI
+              value: https://nrf.nextg-system.svc.cluster.local:7777
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/hss.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/hss.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            - name: NEXTGCORE_HSS_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-000000000550"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+          volumeMounts:
+            - $patch: delete
+              mountPath: /etc/nextgcore/tls
+            - name: sbi-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+      volumes:
+        - name: sbi-tls
+          secret:
+            secretName: nf-tls-hss
+            optional: false
+            defaultMode: 0440
