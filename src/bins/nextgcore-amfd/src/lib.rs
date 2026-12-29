@@ -22,6 +22,7 @@ mod eps_request; // the request with which an idle UE moves to EPS (TS 33.501 §
 pub mod event;
 mod event_delivery; // the notifications of an event subscription (TS 29.518 §5.3.2.4)
 pub mod event_targets; // which UEs an event subscription is about (TS 29.518 §6.2.6.2.2)
+pub mod extended_drx; // extended DRX in CM-IDLE (TS 23.501 §5.31.7.2)
 pub mod gmm_build;
 pub mod gmm_handler;
 pub mod gmm_sm;
@@ -539,6 +540,8 @@ struct AmfSection {
     paging: Option<PagingYaml>,
     /// MICO mode for the UEs that ask for it (#3632).
     mico: Option<power_saving::Settings>,
+    /// Extended DRX for the UEs that ask for it (#3632).
+    extended_drx: Option<extended_drx::Settings>,
     /// How fast the UEs are restored at the UDM after a data loss (#3567).
     udm_restoration: Option<nextgcore_sbi::restoration_run::Pace>,
 }
@@ -1253,6 +1256,13 @@ impl AmfApp {
         ctx.mico = amf_section.mico.clone().unwrap_or_default();
         if let Err(why) = ctx.mico.check() {
             anyhow::bail!("amf.mico: {why}");
+        }
+        ctx.extended_drx = amf_section.extended_drx.clone().unwrap_or_default();
+        if let Err(why) = ctx.extended_drx.check() {
+            anyhow::bail!("amf.extended_drx: {why}");
+        }
+        if let Some(warning) = ctx.extended_drx.warning() {
+            log::warn!("{warning}");
         }
         let priorities = amf_section.slice_group_priority.as_deref();
         ctx.slice_group_priority = slice_group_priorities(priorities.unwrap_or_default())?;
@@ -2975,6 +2985,7 @@ mod tests {
              report_slices: true\n  \
              nsac_service_area: ' north '\n  \
              mico: { enabled: false, max_t3512: 7200 }\n  \
+             extended_drx: { max_cycle_ms: 20480, paging_time_window_ms: 5120 }\n  \
              slice_group_priority:\n    - { nsag_id: 7, priority: 0 }\n    \
              - { nsag_id: 0, priority: 255 }\n",
         );
@@ -3035,18 +3046,25 @@ mod tests {
         let mico = || {
             let ctx = context::amf_self();
             let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-            ctx.mico.clone()
+            (ctx.mico.clone(), ctx.extended_drx.clone())
         };
         let set = power_saving::Settings {
             enabled: false,
             max_t3512: 7200,
         };
-        assert_eq!(mico(), set);
+        let set_drx = extended_drx::Settings {
+            enabled: true,
+            max_cycle_ms: 20_480,
+            paging_time_window_ms: 5_120,
+        };
+        assert_eq!(mico(), (set, set_drx));
         for (setting, wrong) in [
             ("nsac_service_area", "nsac_service_area: ' '"),
             ("nsac_service_area", "nsac_service_area: ENTIRE_PLMN"),
             ("mico", "mico: { max_t3512: 3601 }"),
             ("mico", "mico: { max_t3512: 0 }"),
+            ("extended_drx", "extended_drx: { max_cycle_ms: 10000 }"),
+            ("extended_drx", "extended_drx: { paging_time_window_ms: 0 }"),
             ("ask_nssf", "ask_nssf: sometimes"),
             ("ask_nssf", "ask_nssf: ''"),
             (

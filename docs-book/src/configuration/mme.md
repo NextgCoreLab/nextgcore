@@ -163,6 +163,14 @@ With N26 on, an idle UE that comes from 5GS keeps its PDU sessions as PDN connec
 - A PDN connection that the SGW-C refuses, does not answer in time, or that has no F-TEID of its PDN GW is given up. An answer that comes later is deleted at the gateways. The UE sets the connection up again.
 - Update `sgwcd` before `mmed`: an older `sgwcd` takes the request for a new PDN connection.
 
+### A handover
+
+With N26 on, `mmed` takes a handover from 5GS (TS 23.502 §4.11.1.2.1, #3706).
+
+- `mmed` prepares each PDN connection at the SGW-C and then the target eNB, and answers the AMF after that. The answer names the bearers that both have. It takes 10 s at most.
+- When the eNB refuses, no PDN connection is left, or an answer does not come in time, the handover is refused, and the UE stays in 5GS. A prepared UE that does not come within 60 s is given up.
+- Update `mmed` and `sgwcd` together: an older `sgwcd` takes the request of the preparation for a new connection.
+
 ### Without N26
 
 A UE takes an IPv4 PDU session to EPS by itself: it attaches, or asks for a further PDN connection, with the request type "handover" and the PDU session ID in its protocol configuration options (TS 23.502 §4.11.2.2, #3707). There is nothing to configure for it.
@@ -173,7 +181,5 @@ A UE takes an IPv4 PDU session to EPS by itself: it attaches, or asks for a furt
 - Update `smfd` first, then `sgwcd`, then `mmed`. As long as one of them is older, the UE gets a new PDN connection with another address.
 
 ## Not supported
-
-- **A handover from 5GS (#3706).** The Forward Relocation Request of an AMF is answered "Relocation failure", and the UE stays in 5GS. An idle UE moves, and so does a UE that goes from EPS to 5GS by a handover.
 
 - **SBc-AP: the Warning Indications (#1071).** Write-Replace Warning Indication and Stop Warning Indication (TS 29.168 §4.3.3C / §4.3.3D, "if supported by the MME") are not sent; the CBC's "send indication" flags are accepted and not acted on. The Extended Repetition Period is clamped to the S1AP Repetition Period range (4095 s).

@@ -4670,6 +4670,29 @@ pub fn with_paging_capability(pdu: Vec<u8>, capability: &[u8]) -> Vec<u8> {
     })
 }
 
+/// `pdu`, a PAGING, with NR Paging eDRX Information (TS 38.413 §9.3.1.227, #3632). It is
+/// behind all the IEs that this AMF sends.
+pub fn with_extended_drx(pdu: Vec<u8>, drx: crate::extended_drx::ExtendedDrx) -> Vec<u8> {
+    let (cycle, window) = drx.for_ngap();
+    let information = ngap_gen::NR_PagingeDRXInformation {
+        nr_paging_e_drx_cycle: ngap_gen::NR_Paging_eDRX_Cycle(cycle),
+        nr_paging_time_window: window.map(ngap_gen::NR_Paging_Time_Window),
+        ie_extensions: None,
+    };
+    let with = nextgcore_ngap_gen::encode_contained(&information)
+        .ok()
+        .and_then(|value| {
+            let id = ngap_gen::ID_NR_PAGINGE_DRX_INFORMATION;
+            insert_ie(&pdu, (id, &value), |ies| Some(ies.len()))
+        });
+    with.unwrap_or_else(|| {
+        log::warn!("NR Paging eDRX Information not added to a PAGING");
+        pdu
+    })
+}
+
+type RawIe<'a> = (u16, u8, &'a [u8]);
+
 fn insert_paging_capability(pdu: &[u8], capability: &[u8]) -> Option<Vec<u8>> {
     // The IEs that the AMF can send before it: TS 38.413 §9.4.4, InitialContextSetupRequestIEs
     // and PagingIEs. The first of each is mandatory.
@@ -4683,16 +4706,20 @@ fn insert_paging_capability(pdu: &[u8], capability: &[u8]) -> Option<Vec<u8>> {
         ngap_gen::ID_TAI_LIST_FOR_PAGING,
         ngap_gen::ID_PAGING_PRIORITY,
     ];
+    let id = ngap_gen::ID_UE_RADIO_CAPABILITY_FOR_PAGING;
+    insert_ie(pdu, (id, capability), |ies| {
+        Some(ies.iter().rposition(|(id, ..)| BEFORE.contains(id))? + 1)
+    })
+}
+
+/// `pdu` with the IE `id`, of criticality ignore, at the position that `at` gives.
+fn insert_ie(
+    pdu: &[u8],
+    (id, value): (u16, &[u8]),
+    at: impl Fn(&[RawIe]) -> Option<usize>,
+) -> Option<Vec<u8>> {
     let mut ies = protocol_ies(pdu)?;
-    let at = ies.iter().rposition(|(id, ..)| BEFORE.contains(id))? + 1;
-    ies.insert(
-        at,
-        (
-            ngap_gen::ID_UE_RADIO_CAPABILITY_FOR_PAGING,
-            ngap_gen::Criticality::IGNORE,
-            capability,
-        ),
-    );
+    ies.insert(at(&ies)?, (id, ngap_gen::Criticality::IGNORE, value));
     let mut message = vec![0x00];
     message.extend_from_slice(&u16::try_from(ies.len()).ok()?.to_be_bytes());
     for (id, criticality, value) in ies {
