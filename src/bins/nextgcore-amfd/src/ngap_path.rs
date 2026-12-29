@@ -2153,9 +2153,8 @@ impl UeNasContext {
 /// the live store. A UE restored from the context store after a restart has no NG
 /// association, so it is never CM-CONNECTED until it comes back.
 pub(crate) fn ue_census(store: &crate::ue_store::UeStore<UeNasContext>) -> (usize, usize) {
-    let registered = store.count_matching(|s| s.registered && !s.is_provisional());
     let connected = store.count_matching(|s| !s.cm_idle && !s.restored);
-    (registered, connected)
+    (store.registered_len(), connected)
 }
 
 /// #2370 review R2 B1 (coordinator round 3): the commit of a provisional copy onto the
@@ -19306,19 +19305,16 @@ impl NgapServer {
 
     /// The T3346 back-off to impose, or `None` when the AMF is not congested.
     ///
-    /// Reads the registered-UE count from the global context rather than from
-    /// `ue_auth_state`: the context is the authoritative registry, and a UE mid-
-    /// registration is not yet load the way a registered one is.
+    /// A UE in the middle of its registration does not count as a registered one.
     fn nas_congestion_backoff(&self) -> Option<u64> {
-        let registered = crate::context::amf_self()
-            .read()
-            .map(|ctx| ctx.amf_ue_count())
-            .unwrap_or(0);
-        if crate::congestion::is_active(registered) {
-            Some(crate::congestion::backoff_secs())
-        } else {
-            None
-        }
+        self.is_nas_congested()
+            .then(crate::congestion::backoff_secs)
+    }
+
+    /// Whether NAS congestion is declared, or the registered UEs are as many as it takes
+    /// (#3864: those of the live store, which has the UEs that register over NGAP).
+    fn is_nas_congested(&self) -> bool {
+        crate::congestion::is_active(|| self.ue_auth_state.registered_len())
     }
 
     /// Why congestion control does not refuse the registration `req` of UE `amf_ue_ngap_id`,
@@ -51900,10 +51896,10 @@ mod tests {
         // step on its own.
         //
         // Driven at the identification step rather than through
-        // `handle_registration_request_nas` because that handler consults
-        // PROCESS-GLOBAL congestion state: `nas_congestion_backoff` reads
-        // `amf_ue_count()` off the shared context, which grows as sibling tests add
-        // UEs, and once it crosses `AMF_CONGESTION_*` the registration is refused
+        // `handle_registration_request_nas` because that handler consulted
+        // PROCESS-GLOBAL congestion state: `nas_congestion_backoff` read
+        // `amf_ue_count()` off the shared context, which grew as sibling tests added
+        // UEs, and once it crossed `AMF_CONGESTION_*` the registration was refused
         // with 5GMM #22 before the GUTI arm is ever reached. Measured at ~3 failures
         // in 10 whole-crate runs while this went through the full handler, always
         // with a DEFAULT `AmfUe` on the record -- i.e. the congestion reject, not the

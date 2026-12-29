@@ -98,6 +98,29 @@ async fn the_establishment_cause_exempts_a_registration_2809() {
     }
 }
 
+/// #3864: as many registered UEs as the threshold are congestion, and one less is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_registered_ues_reach_the_threshold_3864() {
+    let _posture = crate::congestion::congestion_test_guard().await;
+    std::env::set_var("AMF_NAS_CONGESTION_THRESHOLD", "1");
+    let mut rig = rig().await;
+    // One that is registering does not count.
+    let answer = answered(&mut rig, 38_640, Cause::MoSignalling, as_suci(Y, INITIAL)).await;
+    assert_eq!(answer, (vec![message_type::AUTHENTICATION_REQUEST], None));
+    let answer = answered(&mut rig, 38_641, Cause::MoSignalling, as_suci(Y, INITIAL)).await;
+    assert_eq!(answer, (vec![message_type::AUTHENTICATION_REQUEST], None));
+    assert!(!rig.server.is_nas_congested());
+
+    let x = registered(&mut rig, 3864, At::Idle, &[], 1);
+    assert!(rig.server.is_nas_congested());
+    let answer = answered(&mut rig, 38_642, Cause::MoSignalling, as_suci(Y, INITIAL)).await;
+    assert!(is_congestion(&answer), "{answer:02x?}");
+
+    rig.server.forget_ue(x.id);
+    let answer = answered(&mut rig, 38_643, Cause::MoSignalling, as_suci(Y, INITIAL)).await;
+    assert_eq!(answer, (vec![message_type::AUTHENTICATION_REQUEST], None));
+}
+
 /// An update of a registered UE under congestion. It goes on when the UE has a priority
 /// subscription and the request is verified, or when the UE is paged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

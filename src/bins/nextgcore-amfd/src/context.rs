@@ -2636,7 +2636,9 @@ impl AmfContext {
             .unwrap_or_default()
     }
 
-    pub fn amf_ue_count(&self) -> usize {
+    /// The length of the list, which has not the UEs that registered over NGAP.
+    #[cfg(test)]
+    fn amf_ue_count(&self) -> usize {
         self.amf_ue_list.read().map(|l| l.len()).unwrap_or(0)
     }
 
