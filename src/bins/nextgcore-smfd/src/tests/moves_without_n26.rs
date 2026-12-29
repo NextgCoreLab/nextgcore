@@ -737,6 +737,37 @@ async fn an_unanswered_move_leaves_the_rules_of_flows_from_eps_3807() {
     let bodies = upf.modification_bodies();
     assert_eq!(ids(&bodies[0], 9), [0x38], "Update PDR");
     assert!(ids(&bodies[0], REMOVE_PDR).is_empty());
+
+    // In EPS the rules go. When the UPF does not answer that, the way back waits for it, since
+    // new flows can get the IDs.
+    let left = || session_of(&reference).rules_of_ended_flows;
+    let teid = teid_of(&sgw.create(0x10, IPV4, false, (0x601, HERE), &pco(5)).await);
+    assert_eq!(sgw.asked_to_modify_bearers(teid, &[]).await.0, 16);
+    let has_removed = || {
+        upf.modification_bodies()
+            .iter()
+            .any(|b| ids(b, REMOVE_PDR) == [0x18, 0x38])
+    };
+    until("the removal", || has_removed() && left().is_empty()).await;
+    ends_settled().await;
+    let (octets, _) = connection(&reference);
+    let rules = vec![(8, true)];
+    change(&reference, |s| s.rules_of_ended_flows = rules.clone());
+    upf.clear_seen();
+    upf.delay_modifications(1_000);
+    let status = || async { prepare(&supi(0x10), &octets, json!({})).await.status };
+    assert_eq!(status().await, 504);
+    assert!(has_removed());
+    upf.delay_modifications(0);
+    assert_eq!(status().await, 504, "no association");
+    let sess = session_of(&reference);
+    assert_eq!(sess.rules_of_ended_flows, rules);
+    assert!(sess.in_eps() && !sess.handover.eps_to_5gs);
+    until("both are there", resent).await;
+    upf.client.associate().await.unwrap();
+    upf.clear_seen();
+    assert_eq!(status().await, 201);
+    assert!(has_removed() && left().is_empty());
     ends_settled().await;
     amf.server.stop().await.ok();
 }
