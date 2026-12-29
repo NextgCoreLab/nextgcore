@@ -16,6 +16,7 @@
 //! - Policy data (AM policy, SM policy)
 
 use crate::event::UdrEvent;
+use nextgcore_sbi::log_redact::log_ue;
 
 /// Send an error response to the client
 fn send_error_response(stream_id: u64, status: u16, title: &str, detail: &str) {
@@ -82,7 +83,7 @@ pub fn handle_subscription_authentication(event: &UdrEvent, stream_id: u64) {
     // Validate SUPI type
     // In C: if (strncmp(supi, NEXTGCORE_ID_SUPI_TYPE_IMSI, strlen(NEXTGCORE_ID_SUPI_TYPE_IMSI)) != 0)
     if !supi.starts_with("imsi-") {
-        log::error!("[{supi}] Unknown SUPI Type");
+        log::error!("[{ue}] Unknown SUPI Type", ue = log_ue(supi));
         send_error_response(stream_id, 403, "Forbidden", "Unknown SUPI type");
         return;
     }
@@ -98,7 +99,7 @@ pub fn handle_subscription_authentication(event: &UdrEvent, stream_id: u64) {
     let auth_info = match nextgcore_dbi::subscription::nextgcore_dbi_auth_info(supi) {
         Ok(info) => info,
         Err(e) => {
-            log::error!("[{supi}] DB auth_info query failed: {e:?}");
+            log::error!("[{ue}] DB auth_info query failed: {e:?}", ue = log_ue(supi));
             send_error_response(stream_id, 404, "Not Found", "Subscriber not found");
             return;
         }
@@ -154,8 +155,7 @@ pub fn handle_subscription_authentication(event: &UdrEvent, stream_id: u64) {
                                                         )
                                                     {
                                                         log::error!(
-                                                            "[{supi}] DB update_sqn failed: {e:?}"
-                                                        );
+                                                            "[{ue}] DB update_sqn failed: {e:?}", ue = log_ue(supi));
                                                     }
                                                 }
                                             }
@@ -238,7 +238,7 @@ pub fn handle_subscription_context(event: &UdrEvent, stream_id: u64) {
 
     // Validate SUPI type
     if !supi.starts_with("imsi-") {
-        log::error!("[{supi}] Unknown SUPI Type");
+        log::error!("[{ue}] Unknown SUPI Type", ue = log_ue(supi));
         send_error_response(stream_id, 403, "Forbidden", "Unknown SUPI type");
         return;
     }
@@ -269,7 +269,10 @@ pub fn handle_subscription_context(event: &UdrEvent, stream_id: u64) {
                                                 supi, imeisv,
                                             )
                                         {
-                                            log::error!("[{supi}] DB update_imeisv failed: {e:?}");
+                                            log::error!(
+                                                "[{ue}] DB update_imeisv failed: {e:?}",
+                                                ue = log_ue(supi)
+                                            );
                                         }
                                     }
                                 }
@@ -379,7 +382,7 @@ pub fn handle_subscription_provisioned(event: &UdrEvent, stream_id: u64) {
 
     // Validate SUPI type
     if !supi.starts_with("imsi-") {
-        log::error!("[{supi}] Unknown SUPI Type");
+        log::error!("[{ue}] Unknown SUPI Type", ue = log_ue(supi));
         send_error_response(stream_id, 403, "Forbidden", "Unknown SUPI type");
         return;
     }
@@ -389,7 +392,10 @@ pub fn handle_subscription_provisioned(event: &UdrEvent, stream_id: u64) {
     {
         Ok(data) => data,
         Err(e) => {
-            log::error!("[{supi}] DB subscription_data query failed: {e:?}");
+            log::error!(
+                "[{ue}] DB subscription_data query failed: {e:?}",
+                ue = log_ue(supi)
+            );
             send_error_response(stream_id, 404, "Not Found", "Subscriber not found");
             return;
         }
@@ -397,7 +403,7 @@ pub fn handle_subscription_provisioned(event: &UdrEvent, stream_id: u64) {
 
     // Check for UE-AMBR
     if subscription_data.ambr.uplink == 0 && subscription_data.ambr.downlink == 0 {
-        log::error!("[{supi}] No UE-AMBR");
+        log::error!("[{ue}] No UE-AMBR", ue = log_ue(supi));
         send_error_response(stream_id, 404, "Not Found", "No UE-AMBR");
         return;
     }
@@ -716,7 +722,7 @@ pub fn handle_policy_data(event: &UdrEvent, stream_id: u64) {
 
             // Validate SUPI type
             if !supi.starts_with("imsi-") {
-                log::error!("[{supi}] Unknown SUPI Type");
+                log::error!("[{ue}] Unknown SUPI Type", ue = log_ue(supi));
                 send_error_response(stream_id, 403, "Forbidden", "Unknown SUPI type");
                 return;
             }
@@ -728,7 +734,10 @@ pub fn handle_policy_data(event: &UdrEvent, stream_id: u64) {
                         match nextgcore_dbi::subscription::nextgcore_dbi_subscription_data(supi) {
                             Ok(data) => data,
                             Err(e) => {
-                                log::error!("[{supi}] DB subscription_data query failed: {e:?}");
+                                log::error!(
+                                    "[{ue}] DB subscription_data query failed: {e:?}",
+                                    ue = log_ue(supi)
+                                );
                                 send_error_response(
                                     stream_id,
                                     404,
