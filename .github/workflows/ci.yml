@@ -1,8 +1,10 @@
 name: CI
 
 on:
-  push:
-    branches: [initial_commit, main]
+  # LIGHT-CI: no run after a merge. The pull request ran the same jobs, and the runs of the
+  # schedule below have all of main eight times a day (and save the caches).
+  # push:
+  #   branches: [initial_commit, main]
   pull_request:
     branches: [initial_commit, main]
   # Heavy Docker image/E2E jobs recompile both workspaces in a container and
@@ -128,7 +130,13 @@ jobs:
   # The tests are three jobs that run at the same time, and the job Test below
   # that needs all three. Together they run what one job of 46 minutes ran.
   test-workspace:
-    name: Test (workspace)
+    # LIGHT-CI, was: name: Test (workspace)
+    name: Test (workspace, part ${{ matrix.part }})
+    # LIGHT-CI: two machines, each builds everything and runs its part of the test binaries.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     runs-on: ubuntu-latest
     needs: check
     # Memory headroom for the generated codecs (NextgCoreLab/nextgsim#278 is the
@@ -156,6 +164,7 @@ jobs:
       # throwaway mongo:6.0 container. Locally it skips without docker; here a
       # missing docker fails it instead.
       NEXTGCORE_DOCKER_REQUIRED: "1"
+      TEST_PART: ${{ matrix.part }} # LIGHT-CI
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -240,6 +249,12 @@ jobs:
           case "${1##*/}" in
             nextgcore_smfd-*) echo "$1: runs in the job Test (smfd)"; exit 0 ;;
           esac
+          # LIGHT-CI: these five take half of the time. Part 2 runs every other binary.
+          case "${1##*/}" in
+            nextgcore_amfd-*|nextgcore_senfd-*|nextgcore_pcfd-*|nextgcore_mmed-*|nextgcore_udrd-*) part=1 ;;
+            *) part=2 ;;
+          esac
+          if [ "$part" != "$TEST_PART" ]; then echo "$1: runs in part $part"; exit 0; fi
           exec "$@"
           EOF
           chmod +x "$RUNNER_TEMP/not-smfd.sh"
@@ -323,6 +338,7 @@ jobs:
           --bin nextgcore-smfd
 
       - name: cargo test smfd, one test thread (test-isolation guards)
+        if: github.event_name != 'pull_request' # LIGHT-CI
         # #723, #979: smfd's `require_test_lock` guards (teardown_association, the
         # 5GSM timer map) check that the CALLER's test holds PROCESS_STATE_TEST_LOCK
         # / N4_TEST_LOCK, by the holder's thread. On a runtime worker thread (a
@@ -339,6 +355,7 @@ jobs:
     name: Test (feature builds)
     runs-on: ubuntu-latest
     needs: check
+    if: github.event_name != 'pull_request' # LIGHT-CI
     # Memory headroom for the generated codecs (NextgCoreLab/nextgsim#278 is the
     # same failure, measured). `cargo test` compiles each nextgcore-*-gen crate
     # twice, once as the lib and once as its unit-test binary, and runs the two
@@ -467,8 +484,13 @@ jobs:
           SMFD_CHANGED: ${{ needs.changes.outputs.smfd }}
         run: |
           echo "workspace, smfd, feature builds: $RESULTS"
-          # LIGHT-CI: a pull request that does not touch smfd skips its tests.
-          if [ "$SMFD_CHANGED" = false ] && [ "$RESULTS" = "success skipped success" ]; then exit 0; fi
+          # LIGHT-CI: a pull request skips the feature builds, and the tests of smfd when it
+          # does not touch smfd.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            if [ "$SMFD_CHANGED" = false ] && [ "$RESULTS" = "success skipped skipped" ]; then exit 0; fi
+            [ "$RESULTS" = "success success skipped" ]
+            exit
+          fi
           [ "$RESULTS" = "success success success" ]
 
   smfd-parallel-loop:
