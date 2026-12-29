@@ -40,65 +40,6 @@ impl std::error::Error for S11Error {}
 pub type S11Result<T> = Result<T, S11Error>;
 
 // ============================================================================
-// ESM Cause Mapping
-// ============================================================================
-
-/// ESM cause codes (3GPP TS 24.301)
-pub mod esm_cause {
-    pub const OPERATOR_DETERMINED_BARRING: u8 = 8;
-    pub const INSUFFICIENT_RESOURCES: u8 = 26;
-    pub const MISSING_OR_UNKNOWN_APN: u8 = 27;
-    pub const USER_AUTHENTICATION_FAILED: u8 = 29;
-    pub const REQUEST_REJECTED_BY_SERVING_GW_OR_PDN_GW: u8 = 30;
-    pub const SERVICE_OPTION_NOT_SUPPORTED: u8 = 32;
-    pub const REGULAR_DEACTIVATION: u8 = 36;
-    pub const NETWORK_FAILURE: u8 = 38;
-    pub const SEMANTIC_ERROR_IN_THE_TFT_OPERATION: u8 = 41;
-    pub const SYNTACTICAL_ERROR_IN_THE_TFT_OPERATION: u8 = 42;
-    pub const INVALID_EPS_BEARER_IDENTITY: u8 = 43;
-    pub const SEMANTIC_ERRORS_IN_PACKET_FILTERS: u8 = 44;
-    pub const SYNTACTICAL_ERROR_IN_PACKET_FILTERS: u8 = 45;
-}
-
-/// Convert a GTP-C cause (TS 29.274 §8.4) to the ESM cause the UE is owed
-/// (TS 24.301 §9.9.4.4).
-///
-/// #51: 78 was absent, so an SGW rejecting a session for "Missing or unknown APN"
-/// reached the UE as `NETWORK_FAILURE` (38) — which tells the subscriber's handset
-/// to retry a request that can never succeed, and tells the operator nothing about
-/// the APN that is actually misconfigured. Every mapping below is a cause where the
-/// UE can do something different for knowing it.
-pub fn esm_cause_from_gtp(gtp_cause: u8) -> u8 {
-    match gtp_cause {
-        gtp2_cause::CONTEXT_NOT_FOUND => esm_cause::INVALID_EPS_BEARER_IDENTITY,
-        gtp2_cause::SERVICE_NOT_SUPPORTED => esm_cause::SERVICE_OPTION_NOT_SUPPORTED,
-        // TS 29.274 §8.4 cause 73 "No resources available" is a capacity refusal, and
-        // §9.9.4.4 cause 26 says exactly that to the UE.
-        gtp2_cause::NO_RESOURCES_AVAILABLE => esm_cause::INSUFFICIENT_RESOURCES,
-        gtp2_cause::SEMANTIC_ERROR_IN_THE_TFT_OPERATION => {
-            esm_cause::SEMANTIC_ERROR_IN_THE_TFT_OPERATION
-        }
-        gtp2_cause::SYNTACTIC_ERROR_IN_THE_TFT_OPERATION => {
-            esm_cause::SYNTACTICAL_ERROR_IN_THE_TFT_OPERATION
-        }
-        gtp2_cause::SEMANTIC_ERRORS_IN_PACKET_FILTER => {
-            esm_cause::SEMANTIC_ERRORS_IN_PACKET_FILTERS
-        }
-        gtp2_cause::SYNTACTIC_ERRORS_IN_PACKET_FILTER => {
-            esm_cause::SYNTACTICAL_ERROR_IN_PACKET_FILTERS
-        }
-        // The one the issue names.
-        gtp2_cause::MISSING_OR_UNKNOWN_APN => esm_cause::MISSING_OR_UNKNOWN_APN,
-        // A refusal by the SGW/PGW that names no more specific reason. Distinct from
-        // NETWORK_FAILURE, which claims the network broke rather than declined.
-        gtp2_cause::REQUEST_REJECTED_REASON_NOT_SPECIFIED => {
-            esm_cause::REQUEST_REJECTED_BY_SERVING_GW_OR_PDN_GW
-        }
-        _ => esm_cause::NETWORK_FAILURE,
-    }
-}
-
-// ============================================================================
 // Parsed Message Structures
 // ============================================================================
 
@@ -535,10 +476,8 @@ fn apply_create_session_response(
         // TS 29.274 §8.4: 16 is "Request accepted". Anything else means no bearer
         // was created, and the UE is owed the mapped ESM cause rather than a wait.
         log::warn!(
-            "S11 Create Session Response from {peer} (seq={sequence_number}) rejected: GTP cause \
-             {} -> ESM cause {}",
-            data.cause,
-            esm_cause_from_gtp(data.cause)
+            "S11 Create Session Response from {peer} (seq={sequence_number}) rejected: GTP cause {}",
+            data.cause
         );
         reject_create_session(ctx, local_teid, sequence_number, data.cause);
         return;
@@ -888,31 +827,6 @@ fn reject_create_session(
         crate::nas_path::GtpCreateAction::InAttachRequest,
     ) {
         log::error!("Attach Reject send failed: {e}");
-    }
-}
-
-/// The ESM cause for the UE when the Serving GW or the PDN GW refused with `gtp_cause`.
-pub(crate) fn esm_cause_for_gtp(gtp_cause: u8) -> crate::esm_build::EsmCause {
-    esm_cause_enum(esm_cause_from_gtp(gtp_cause))
-}
-
-/// The ESM cause value from `esm_cause_from_gtp` as the NAS builder's enum.
-fn esm_cause_enum(value: u8) -> crate::esm_build::EsmCause {
-    use crate::esm_build::EsmCause as C;
-    match value {
-        esm_cause::OPERATOR_DETERMINED_BARRING => C::OperatorDeterminedBarring,
-        esm_cause::INSUFFICIENT_RESOURCES => C::InsufficientResources,
-        esm_cause::MISSING_OR_UNKNOWN_APN => C::MissingOrUnknownApn,
-        esm_cause::USER_AUTHENTICATION_FAILED => C::UserAuthenticationFailed,
-        esm_cause::REQUEST_REJECTED_BY_SERVING_GW_OR_PDN_GW => C::RequestRejectedByGw,
-        esm_cause::SERVICE_OPTION_NOT_SUPPORTED => C::ServiceOptionNotSupported,
-        esm_cause::REGULAR_DEACTIVATION => C::RegularDeactivation,
-        esm_cause::SEMANTIC_ERROR_IN_THE_TFT_OPERATION => C::SemanticErrorInTftOperation,
-        esm_cause::SYNTACTICAL_ERROR_IN_THE_TFT_OPERATION => C::SyntacticalErrorInTftOperation,
-        esm_cause::INVALID_EPS_BEARER_IDENTITY => C::InvalidEpsBearerIdentity,
-        esm_cause::SEMANTIC_ERRORS_IN_PACKET_FILTERS => C::SemanticErrorsInPacketFilters,
-        esm_cause::SYNTACTICAL_ERROR_IN_PACKET_FILTERS => C::SyntacticalErrorsInPacketFilters,
-        _ => C::NetworkFailure,
     }
 }
 
@@ -2700,19 +2614,6 @@ mod tests {
     use crate::s11_build::*;
 
     #[test]
-    fn test_esm_cause_from_gtp() {
-        assert_eq!(
-            esm_cause_from_gtp(64),
-            esm_cause::INVALID_EPS_BEARER_IDENTITY
-        );
-        assert_eq!(
-            esm_cause_from_gtp(68),
-            esm_cause::SERVICE_OPTION_NOT_SUPPORTED
-        );
-        assert_eq!(esm_cause_from_gtp(0), esm_cause::NETWORK_FAILURE);
-    }
-
-    #[test]
     fn test_handle_echo_request() {
         let result = handle_echo_request(5);
         assert!(result.is_ok());
@@ -2740,47 +2641,6 @@ mod tests {
         assert_eq!(msg_type, message_type::ECHO_REQUEST);
         assert_eq!(teid, 0);
         assert_eq!(seq_num, 123);
-    }
-
-    /// #51 criterion 6: GTP cause 78 must reach the UE as ESM cause 27, not as
-    /// `NETWORK_FAILURE`.
-    ///
-    /// The difference is what the subscriber's handset does next. `NETWORK_FAILURE`
-    /// invites a retry of a request that can never succeed; `MISSING_OR_UNKNOWN_APN`
-    /// names the misconfiguration, which is the only thing an operator can act on.
-    #[test]
-    fn gtp_cause_78_maps_to_missing_or_unknown_apn() {
-        assert_eq!(
-            esm_cause_from_gtp(78),
-            esm_cause::MISSING_OR_UNKNOWN_APN,
-            "GTP 78 must not degrade to NETWORK_FAILURE"
-        );
-        assert_ne!(esm_cause_from_gtp(78), esm_cause::NETWORK_FAILURE);
-    }
-
-    /// Every GTP cause with a distinct ESM meaning keeps it, so adding a mapping
-    /// cannot silently collapse a neighbouring one.
-    #[test]
-    fn distinct_gtp_causes_keep_distinct_esm_causes() {
-        for (gtp, esm) in [
-            (64u8, esm_cause::INVALID_EPS_BEARER_IDENTITY),
-            (68, esm_cause::SERVICE_OPTION_NOT_SUPPORTED),
-            (73, esm_cause::INSUFFICIENT_RESOURCES),
-            (74, esm_cause::SEMANTIC_ERROR_IN_THE_TFT_OPERATION),
-            (75, esm_cause::SYNTACTICAL_ERROR_IN_THE_TFT_OPERATION),
-            (76, esm_cause::SEMANTIC_ERRORS_IN_PACKET_FILTERS),
-            (77, esm_cause::SYNTACTICAL_ERROR_IN_PACKET_FILTERS),
-            (78, esm_cause::MISSING_OR_UNKNOWN_APN),
-            (94, esm_cause::REQUEST_REJECTED_BY_SERVING_GW_OR_PDN_GW),
-        ] {
-            assert_eq!(
-                esm_cause_from_gtp(gtp),
-                esm,
-                "GTP cause {gtp} lost its distinct ESM mapping"
-            );
-        }
-        // A cause TS 29.274 does not define really is a network failure.
-        assert_eq!(esm_cause_from_gtp(200), esm_cause::NETWORK_FAILURE);
     }
 
     #[test]
@@ -3358,10 +3218,6 @@ mod tests {
         assert!(
             crate::gtp_path::take_pending_create(4250).is_none(),
             "the pending record is consumed, so a duplicate cannot answer twice"
-        );
-        assert_eq!(
-            esm_cause_enum(esm_cause_from_gtp(109)),
-            crate::esm_build::EsmCause::NetworkFailure
         );
 
         release_global_ue(mme_ue_id, sess_id, bearer_id);

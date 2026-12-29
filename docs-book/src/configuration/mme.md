@@ -154,6 +154,24 @@ mme:
 
 A UE can leave its APN and its protocol configuration options out of the attach request and set the ESM information transfer flag instead (TS 24.301 §6.6.1.2). mmed asks for them with an ESM INFORMATION REQUEST after the security mode control. It repeats the request after 4 s and after 8 s. After 12 s without an answer it rejects the attach with the EMM cause #19 and the ESM cause #53 "ESM information not received". The times are fixed (T3489), also for a UE in CE mode. Without an APN in the answer the UE gets its first subscribed one.
 
+## A PDN connection that the gateways refuse
+
+The UE gets the ESM cause that TS 29.274 Table C.1 gives for the GTPv2-C cause of the SGW or PGW, in the PDN CONNECTIVITY REJECT, or in an attach with the ATTACH REJECT and the EMM cause #19 "ESM failure" (#3841). The more frequent ones:
+
+| GTPv2-C cause | ESM cause |
+|---|---|
+| 64 Context not found | #30, or #54 for a session to be handed over from 5GS |
+| 68 Service not supported, 83 Preferred PDN type not supported | #32 |
+| 72 System failure, 91 No memory available | #34 |
+| 73 No resources available, 84 All dynamic addresses are occupied, 113 APN congestion, 120 GTP-C entity congestion | #26 |
+| 78 Missing or unknown APN | #27 |
+| 92 User authentication failed | #29 |
+| 93 APN access denied - no subscription | #33 |
+| 116 Multiple PDN connections for a given APN not allowed | #55 |
+| 89 Service denied, 94 Request rejected, and those that the table does not have | #30 |
+
+When the SGW does not answer the request for a further PDN connection, the UE gets #38 "network failure".
+
 ## A UE from 5GS
 
 `deploy/eks/profiles/interworking` is an example with both cores. Its `mme.yaml` has N26 on port 2124, because S11 has 2123 on the same address, and the AMF has `AMF_N26_MME_ADDR` with that port.

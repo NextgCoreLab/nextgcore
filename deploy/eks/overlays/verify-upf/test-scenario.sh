@@ -240,6 +240,7 @@ case "$*" in
   *"peer.pl framed-routes verify-upf echo=10.45.0.1")
     tell framed-routes "behind=yes other=no spoofed=1 second=73:000002:0099 routes=1 missing=0 after=0" ;;
   "exec deploy/verify-upf -c upf -- sh -c ip -4 route show exact 203.0.113.0/24 | wc -l") tell framed-left 0 ;;
+  *"peer.pl tsc verify-upf") tell tsc "ping=yes flows=9,5 containers=1 echoed=00ca0003f1f2f300c5000400000007,010a0002e1e2 without_port=67:197 after=9,5" ;;
   *"peer.pl report-refused verify-upf") tell report-refused "first=332 second=664 deleted=65 refused=2 unknown=1" ;;
   *"peer.pl dl-buffer verify-upf")
     tell dl-buffer "ping=yes+yes reports=5,9 idle=0 flushed=5:2,9:2 bytes=136 counted=136"
@@ -293,6 +294,7 @@ run() { # NAME CASE [FAULT]
 CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
 CASES+=" smf-tunnel"
 CASES+=" framed-routes"
+CASES+=" tsc"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 all="$(wc -w <<<"${CASES}" | xargs)"
 f=0
@@ -377,6 +379,11 @@ framed-routes framed-routes|second=73:000002:0099|second=73:000002:none
 framed-routes framed-routes|routes=1 missing=0|routes=1 missing=1
 framed-routes framed-routes|after=0|after=1
 framed-routes framed-left|0|1
+tsc tsc|flows=9,5|flows=9,9
+tsc tsc|containers=1|containers=69
+tsc tsc|,010a0002e1e2|
+tsc tsc|without_port=67:197|without_port=1:none
+tsc tsc|after=9,5|after=6,5
 report-refused report-refused|second=664|second=332
 report-refused report-refused|second=664|second=none
 report-refused report-refused|deleted=65|deleted=1

@@ -93,14 +93,15 @@ pub fn outstanding_count() -> usize {
     pending().iter().filter(|p| !p.answered).count()
 }
 
-/// The ESM cause for a Bearer Resource Failure Indication's GTP cause: TS 29.274
-/// Annex C Table C.1 (normative), the first NAS cause listed where it lists
-/// several (NOTE 3 leaves the choice to the implementation).
+/// The ESM cause for the UE when the Serving GW or the PDN GW refused with `gtp_cause`: TS 29.274
+/// Annex C Table C.1 (normative). Where that lists several, any of them will do (NOTE 3). For a
+/// refused PDN connection ask [`crate::without_n26::esm_cause`], which knows its request.
 pub fn esm_cause_for(gtp_cause: u8) -> EsmCause {
     match gtp_cause {
         // #64 "Context not found" (other than a non-3GPP handover).
         64 => EsmCause::InvalidEpsBearerIdentity,
-        // #68 "Service not supported", #83 "Preferred PDN type not supported".
+        // #68 "Service not supported", #83 "Preferred PDN type not supported": the PDN GW does not
+        // say which type it has, so not #50 or #51.
         68 | 83 => EsmCause::ServiceOptionNotSupported,
         // #72 "System failure", #91 "No memory available", #100 "Remote peer not
         // responding".
@@ -118,8 +119,10 @@ pub fn esm_cause_for(gtp_cause: u8) -> EsmCause {
         92 => EsmCause::UserAuthenticationFailed,
         93 => EsmCause::RequestedServiceOptionNotSubscribed,
         101 => EsmCause::CollisionWithNetworkInitiatedRequest,
+        104 => EsmCause::ApnRestrictionValueIncompatible,
         114 => EsmCause::BearerHandlingNotSupported,
         116 => EsmCause::MultiplePdnConnectionsNotAllowed,
+        126 => EsmCause::MultipleAccessesToPdnConnectionNotAllowed,
         // #85 "UE context without TFT already activated" has no ESM cause ("NA").
         85 => EsmCause::RequestRejectedUnspecified,
         // #65, #66, #67, #69, #70, #80, #86, #89, #94, #103, #107, #112, and any
@@ -505,23 +508,52 @@ mod tests {
     /// TS 29.274 Annex C Table C.1, as literals from the spec.
     #[test]
     fn failure_causes_map_as_annex_c_table_c1_says() {
-        for (gtp, esm) in [
-            (64, 43),
-            (65, 30),
-            (68, 32),
-            (72, 34),
-            (73, 26),
-            (76, 44),
-            (77, 45),
-            (89, 30),
-            (94, 30),
-            (97, 41),
-            (98, 42),
-            (100, 34),
-            (101, 56),
-            (114, 60),
-        ] {
-            assert_eq!(esm_cause_for(gtp) as u8, esm, "GTP cause #{gtp}");
+        // Each cause of the table, with the ESM causes that it allows. #74 and #75 are those of
+        // the TFT operation, #109 and #200 are not in it.
+        let table: [(u8, &[u8]); 38] = [
+            (64, &[43]),
+            (65, &[30, 38]),
+            (66, &[30, 38]),
+            (67, &[30, 38]),
+            (68, &[32]),
+            (69, &[30, 38]),
+            (70, &[30, 38]),
+            (72, &[34, 38, 30]),
+            (73, &[34, 26, 69]),
+            (74, &[41]),
+            (75, &[42]),
+            (76, &[44]),
+            (77, &[45]),
+            (78, &[27]),
+            (80, &[30, 38]),
+            (83, &[32]),
+            (84, &[26]),
+            (85, &[31]),
+            (86, &[30, 38]),
+            (89, &[30, 31, 38]),
+            (91, &[34, 26]),
+            (92, &[29]),
+            (93, &[33, 27]),
+            (94, &[30, 38]),
+            (97, &[41]),
+            (98, &[42]),
+            (100, &[34, 38]),
+            (101, &[56]),
+            (103, &[30, 38]),
+            (104, &[112]),
+            (107, &[30, 31]),
+            (109, &[30]),
+            (112, &[30, 38]),
+            (113, &[26]),
+            (114, &[60]),
+            (116, &[55]),
+            (120, &[26]),
+            (126, &[113]),
+        ];
+        for (gtp, allowed) in table {
+            let esm = esm_cause_for(gtp) as u8;
+            assert!(allowed.contains(&esm), "GTP cause #{gtp}: #{esm}");
         }
+        assert_eq!(esm_cause_for(200), EsmCause::RequestRejectedByGw);
     }
 }

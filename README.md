@@ -181,7 +181,7 @@ Per-NF environment variables are documented in the
 nextgcore/
 ├── src/                # Cargo workspace root
 │   ├── bins/           # 28 NF daemons (nextgcore-<nf>d) + nextgcore-webui
-│   ├── libs/           # 23 shared library crates, 6 of them generated ASN.1 codecs (*-gen)
+│   ├── libs/           # 25 shared library crates, 8 of them generated ASN.1 codecs (*-gen)
 │   ├── tests/          # Mock-based flow tests (nextgcore-integration-tests)
 │   ├── fuzz/           # cargo-fuzz targets (own workspace)
 │   └── vendor/         # patched sctp-proto

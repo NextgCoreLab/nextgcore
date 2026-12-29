@@ -374,11 +374,9 @@ pub(crate) async fn switch(
     let was_active = crate::up_connection_active(reference);
     let (teid, address) = (user.0, user.1.octets());
     let seid = sess.smf_n4_seid;
-    let before = unknown_downlink::begin(reference);
     let moved = crate::pfcp_session_modify(seid, upf_seid, teid, address, was_active, None).await;
     if let Err(e) = moved {
         log::error!("ref={reference}: the UPF did not take the downlink to the SGW ({e})");
-        unknown_downlink::failed(reference, &e, before);
         modify(&mut |s| {
             if matches!(s.takeover, Takeover::Switching) {
                 s.takeover = Takeover::Prepared(prepared.clone());
