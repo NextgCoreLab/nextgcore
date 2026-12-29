@@ -1089,8 +1089,10 @@ pub(crate) fn with_usage_if(smf_seid: u64, f: impl FnOnce(&mut UsageMonitoring) 
         let Ok(mut bindings) = ctx.policy_bindings.write() else {
             return;
         };
-        let holds = |b: &&mut PolicyBinding| b.usage.smf_seid == smf_seid && !b.usage.ended;
-        match bindings.values_mut().find(holds) {
+        let holds = |b: &PolicyBinding| b.usage.smf_seid == smf_seid && !b.usage.ended;
+        let holder = bindings.iter().find(|(_, b)| holds(b));
+        let holder = holder.map(|(r, _)| r.clone());
+        match holder.and_then(|r| bindings.get_mut(&r)) {
             Some(b) => f(&mut b.usage),
             None => with_ended(smf_seid, |e| f(&mut e.usage) && e.usage.charging.is_some())
                 .unwrap_or(false),

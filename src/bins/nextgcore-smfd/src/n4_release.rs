@@ -39,6 +39,7 @@
 //!
 //! [`Ipv4Pool::hold`]: crate::session_extensions::Ipv4Pool::hold
 
+use crate::context::state_records;
 use crate::pfcp_path::{self, pfcp_cause, pfcp_message_type, PfcpAnswer, PfcpClient};
 use crate::pfcp_path::{find_ie, PfcpRequestError};
 use crate::session_address::SessionAddress;
@@ -199,6 +200,8 @@ impl Entry {
 /// Change the record of `smf_seid`, if there is one. It ends, and frees its address, once
 /// the UPF has no session of it.
 fn update(smf_seid: u64, change: impl FnOnce(&mut Entry)) {
+    // Its record and its address.
+    let _change = state_records::change();
     let ended = {
         let mut set = lock();
         let Some(entry) = set.get_mut(&smf_seid) else {
@@ -330,6 +333,7 @@ impl Establishment {
 
     /// The session is stored: it is the SM context's now. Persists both.
     pub fn established(self) {
+        let _change = state_records::change();
         let entry = lock().remove(&self.smf_seid);
         end_hold(entry.map(|e| e.pending.held()).unwrap_or_default());
         persist();
@@ -585,6 +589,7 @@ fn is_lost(e: &Entry, upf: &str) -> bool {
 /// deletion. A prefix stays held until [`associated_anew`].
 pub fn sessions_lost(client: &PfcpClient, why: &str) {
     let key = client.recovery_time_stamp_key();
+    let _change = state_records::change();
     let with_prefix: Vec<Pending> = lock()
         .values_mut()
         .filter(|e| is_lost(e, &key) && e.pending.prefix.is_some() && !e.pending.away)
@@ -668,6 +673,7 @@ pub fn associated_anew(client: &PfcpClient, retained: bool) {
 
 /// End every record `which` names, those being sent included. Returns how many.
 fn end_all(which: impl Fn(&Entry) -> bool) -> usize {
+    let _change = state_records::change();
     let ended: Vec<Pending> = {
         let mut set = lock();
         let seids: Vec<u64> = set
@@ -902,6 +908,7 @@ fn free_overdue(limit: Duration) {
         .map(|c| c.recovery_time_stamp_key())
         .collect();
     let mut overdue: Vec<(String, SessionAddress)> = Vec::new();
+    let _change = state_records::change();
     for e in lock().values_mut() {
         if associated.contains(&e.pending.upf) {
             e.unreachable_since = Instant::now();

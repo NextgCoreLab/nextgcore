@@ -577,6 +577,7 @@ pub fn begin_unrestorable_at_boot() -> tokio::task::JoinHandle<(usize, usize)> {
     if let Ok(ctx) = global.read() {
         for entry in &pending {
             let r = &entry.sm_context_ref;
+            let _change = ctx.change();
             let removed = match ctx.pfcp_sessions.write() {
                 Ok(mut sessions) => sessions.remove(r).is_some(),
                 Err(_) => false,
@@ -1469,7 +1470,11 @@ mod tests {
             let global = crate::context::smf_self();
             let ctx = global.read().expect("ctx");
             let mut sessions = ctx.pfcp_sessions.write().expect("sessions");
-            let drained: Vec<(String, u64)> = sessions.drain().collect();
+            let drained: Vec<(String, u64)> = sessions
+                .iter()
+                .map(|(r, seid)| (r.clone(), *seid))
+                .collect();
+            sessions.clear();
             drained
         };
 

@@ -3243,6 +3243,7 @@ pub fn clear_pfcp_sessions_in(scope: &crate::restoration::SessionScope) -> usize
     // the process-wide map too, so a test reaching it holds both locks.
     #[cfg(test)]
     assert_teardown_is_serialised();
+    let _change = crate::context::state_records::change();
     let n = match smf_self().read() {
         Ok(ctx) => {
             let n = match ctx.pfcp_sessions.write() {

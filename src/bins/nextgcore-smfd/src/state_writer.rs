@@ -21,6 +21,9 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use crate::context::state_records::RETRY;
+use crate::context::{compact_global_state, write_global_state};
+
 /// The changes are numbered; a write covers all up to the number at its start.
 #[derive(Debug, Default)]
 struct Progress {
@@ -48,7 +51,7 @@ static WRITER: LazyLock<Writer> = LazyLock::new(|| Writer {
 static RUNNING: LazyLock<bool> = LazyLock::new(|| {
     std::thread::Builder::new()
         .name("smf-state".to_string())
-        .spawn(|| WRITER.run(crate::context::write_global_state))
+        .spawn(|| WRITER.run(write_global_state, compact_global_state))
         .inspect_err(|e| log::error!("SMF state: no thread to write it on: {e}"))
         .is_ok()
 });
@@ -120,28 +123,34 @@ impl Writer {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Call `write` for the changes requested, for ever.
-    fn run(&self, write: impl Fn() -> Result<(), String>) {
+    /// Call `write` for the changes requested, for ever, and `compact` when it says so. After
+    /// a write that failed it is called without a new change too, every [`RETRY`].
+    fn run(&self, write: impl Fn() -> Result<bool, String>, compact: impl Fn()) {
         let mut done = 0;
+        let mut failed = false;
         loop {
             let covers = {
                 let requested = self
                     .requested
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                *self
+                let wait = if failed { RETRY } else { Duration::MAX };
+                let (requested, _) = self
                     .wake
-                    .wait_while(requested, |n| *n == done)
-                    .unwrap_or_else(PoisonError::into_inner)
+                    .wait_timeout_while(requested, wait, |n| *n == done)
+                    .unwrap_or_else(PoisonError::into_inner);
+                *requested
             };
             // A panic fails this write, not every later one.
             let result = std::panic::catch_unwind(AssertUnwindSafe(&write))
                 .unwrap_or_else(|_| Err("the write panicked".to_string()));
             done = covers;
+            failed = result.is_err();
+            let is_due = result == Ok(true);
             self.progress.send_modify(|p| {
                 p.done = covers;
                 match result {
-                    Ok(()) => p.on_disk = covers,
+                    Ok(_) => p.on_disk = covers,
                     Err(e) => {
                         // The sessions are in memory only: a restart loses the change,
                         // unless a later write succeeds.
@@ -150,6 +159,10 @@ impl Writer {
                     }
                 }
             });
+            // The callers have their answer before that.
+            if is_due && std::panic::catch_unwind(AssertUnwindSafe(&compact)).is_err() {
+                log::error!("SMF state: the compaction of the log panicked");
+            }
         }
     }
 

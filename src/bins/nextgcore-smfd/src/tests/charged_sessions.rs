@@ -1915,8 +1915,7 @@ async fn the_state_file_has_those_that_wait_2737() {
     let ctx = smf_self();
     ctx.write().unwrap().set_state_file(path.clone()).unwrap();
     let kept = || {
-        let file = std::fs::read_to_string(&path).unwrap_or_default();
-        let state: Value = serde_json::from_str(&file).unwrap_or_default();
+        let state = crate::context::state_records::file_for_test(&path).unwrap_or_default();
         let kept = state["keptCharging"]
             .as_array()
             .cloned()

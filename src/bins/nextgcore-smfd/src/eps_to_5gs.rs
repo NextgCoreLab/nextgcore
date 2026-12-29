@@ -1433,6 +1433,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                 s.full_dnn = sess.full_dnn.clone();
                 s.handover = sess.handover.clone();
             });
+            let _change = ctx.change();
             if let Ok(mut m) = ctx.pfcp_sessions.write() {
                 m.insert(sm_context_ref.clone(), upf_seid);
             }
@@ -2297,6 +2298,7 @@ async fn end_preparation(sm_context_ref: &str) {
             // session, so the SM context the preparation created goes away.
             let mut counted = None;
             if let Ok(ctx) = smf_self().read() {
+                let _change = ctx.change();
                 for map in [&ctx.pfcp_sessions, &ctx.cp_n4_seids] {
                     if let Ok(mut m) = map.write() {
                         m.remove(sm_context_ref);

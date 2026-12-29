@@ -621,11 +621,12 @@ async fn nsac_count_out_unreleased(budget: std::time::Duration) -> usize {
             .policy_bindings
             .write()
             .map(|mut m| {
-                m.values_mut()
-                    .filter(|b| b.nsac_admitted)
-                    .map(|b| {
+                let mut taken = Vec::new();
+                m.change_each(
+                    |_, b| b.nsac_admitted,
+                    |_, b| {
                         b.nsac_admitted = false;
-                        (
+                        taken.push((
                             b.supi.clone(),
                             b.psi,
                             b.sst,
@@ -633,9 +634,10 @@ async fn nsac_count_out_unreleased(budget: std::time::Duration) -> usize {
                             b.nsac_nf_id.clone(),
                             b.nsac_nsacf.clone(),
                             b.nsac_plmn.clone(),
-                        )
-                    })
-                    .collect()
+                        ));
+                    },
+                );
+                taken
             })
             .unwrap_or_default();
         if !taken.is_empty() {
@@ -7703,6 +7705,7 @@ async fn establish_sm_context(
                     result.upf_seid
                 );
             }
+            let change = context::state_records::change();
             // Store UPF SEID for later PFCP modifications (in SmfContext, not a global)
             if let Ok(ctx) = smf_self().read() {
                 if let Ok(mut sessions) = ctx.pfcp_sessions.write() {
@@ -7721,6 +7724,7 @@ async fn establish_sm_context(
             }
             // Persists the session (#191), and that it needs no deletion (#3169).
             result.record.established();
+            drop(change);
             // FSM: WaitPfcpEstablishment → Operational
             fsm.dispatch(&event::SmfEvent::n4_message(0, 0, Vec::new()));
             (result.upf_teid, result.upf_addr)
@@ -11351,6 +11355,7 @@ fn rollback_sm_context_create(
 ) {
     let handle = smf_self();
     let Ok(ctx) = handle.read() else { return };
+    let _change = ctx.change();
     let binding = ctx.policy_bindings.write().ok();
     let router = binding.and_then(|mut b| b.remove(sm_context_ref)?.router);
     close_router(router);
@@ -11404,6 +11409,7 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
     let _take = SM_CONTEXT_TAKE.lock().unwrap_or_else(|e| e.into_inner());
     let handle = smf_self();
     let ctx = handle.read().ok()?;
+    let _change = ctx.change();
     let binding = ctx.policy_bindings.write().ok().and_then(|mut b| {
         let mut binding = b.remove(sm_context_ref)?;
         usage_mon::session_ends(sm_context_ref, &mut binding);
@@ -14496,27 +14502,27 @@ async fn handle_easdf_dns_report(session: Option<&str>, request: &SbiRequest) ->
     let mut matched = false;
     if let Ok(ctx) = smf_self().read() {
         if let Ok(mut bindings) = ctx.policy_bindings.write() {
-            for (reference, binding) in bindings.iter_mut() {
+            let owns = |reference: &str, binding: &context::PolicyBinding| {
                 let held = binding.easdf_dns_context_id.as_deref();
                 let named = context_id.is_some() && context_id.as_deref() == held;
-                let owns = match session {
+                match session {
                     Some(r) => {
-                        r == reference.as_str()
-                            && (named || (context_id.is_none() && held.is_some()))
+                        r == reference && (named || (context_id.is_none() && held.is_some()))
                     }
                     None => named && binding.easdf_report_token.is_none(),
-                };
-                if owns {
-                    matched = true;
-                    log::info!(
-                        "[{}] EASDF reported {names:?} -> {addresses:?} (context {})",
-                        crate::context::log_ue(&binding.supi),
-                        held.unwrap_or_default()
-                    );
-                    if !addresses.is_empty() {
-                        binding.easdf_reported_eas = addresses.clone();
-                    }
-                    break;
+                }
+            };
+            let owner = bindings.iter().find(|(r, b)| owns(r, b));
+            let owner = owner.map(|(r, _)| r.clone());
+            if let Some(binding) = owner.and_then(|r| bindings.get_mut(&r)) {
+                matched = true;
+                log::info!(
+                    "[{}] EASDF reported {names:?} -> {addresses:?} (context {})",
+                    crate::context::log_ue(&binding.supi),
+                    binding.easdf_dns_context_id.as_deref().unwrap_or_default()
+                );
+                if !addresses.is_empty() {
+                    binding.easdf_reported_eas = addresses.clone();
                 }
             }
         }
@@ -28738,12 +28744,14 @@ mod tests {
             udm: None,
         });
         assert_eq!(state_writer::written().await, Ok(()));
-        let written = std::fs::read_to_string(&path).unwrap_or_default();
+        let written = context::state_records::file_for_test(&path).unwrap();
         reconcile::clear_for_test();
         drop(armed);
 
         assert!(
-            written.contains("sub-park-1900"),
+            written["pendingCleanups"]
+                .to_string()
+                .contains("sub-park-1900"),
             "the parked cleanup is in the state file: {written}"
         );
     }

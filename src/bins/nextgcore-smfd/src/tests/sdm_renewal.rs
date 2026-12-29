@@ -317,8 +317,10 @@ async fn an_answer_that_is_too_late_changes_nothing_2733() {
         if what == post(1) {
             all.retain(|_, b| b.supi != supi(1));
         } else if what == patch(2) {
-            let mut of_2 = all.values_mut().filter(|b| b.supi == supi(2));
-            of_2.next().unwrap().sdm_subscription_id = Some("other".to_string());
+            all.change_each(
+                |_, b| b.supi == supi(2),
+                |_, b| b.sdm_subscription_id = Some("other".to_string()),
+            );
         }
         None
     };
@@ -356,9 +358,8 @@ async fn another_udm_renews_when_the_first_is_not_reachable_3532() {
         let smf = smf_self();
         let smf = smf.read().unwrap();
         let mut all = smf.policy_bindings.write().unwrap();
-        for b in all.values_mut() {
-            b.sdm_subscription_udm = Some(("127.0.0.1".to_string(), at.port()));
-        }
+        let udm = Some(("127.0.0.1".to_string(), at.port()));
+        all.change_each(|_, _| true, |_, b| b.sdm_subscription_udm = udm.clone());
     }
     assert_eq!(renew_due(now()).await, 2);
     let mut sent = lines(&rig.sent());

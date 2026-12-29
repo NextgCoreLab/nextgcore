@@ -600,12 +600,18 @@ fn take_for_ue(
     let Some(supi) = bindings.get(sm_context_ref).map(|b| b.supi.clone()) else {
         return Vec::new();
     };
-    bindings
-        .iter_mut()
-        .filter(|(_, b)| b.supi == supi)
-        .filter_map(|(r, b)| Some((r.clone(), b.ue_unreachable.take_if(|u| ends(u))?)))
-        .inspect(|(_, u)| u.ended.notify_one())
-        .collect()
+    let mut taken = Vec::new();
+    bindings.change_each(
+        |_, b| b.supi == supi && b.ue_unreachable.as_ref().is_some_and(&ends),
+        |r, b| {
+            let record = b.ue_unreachable.take();
+            taken.extend(record.map(|u| (r.clone(), u)));
+        },
+    );
+    for (_, u) in &taken {
+        u.ended.notify_one();
+    }
+    taken
 }
 
 /// The UE of `sm_context_ref` is reachable for that session: its records end, each undone off

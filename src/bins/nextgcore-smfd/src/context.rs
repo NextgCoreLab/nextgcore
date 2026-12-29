@@ -137,6 +137,9 @@ impl<T: ?Sized> HealingRwLock<T> {
     }
 }
 
+pub(crate) mod state_records;
+use state_records::Noted;
+
 use crate::address_pools::Ipv4Pools;
 use crate::ipv6_pools::Ipv6Pools;
 use crate::session_address::SessionAddress;
@@ -2248,41 +2251,6 @@ impl PolicyBinding {
     }
 }
 
-/// The durable state, as written to the state file ([`SmfContext::set_state_file`]).
-///
-/// `BTreeMap`, not `HashMap`: a `HashMap` iterates in a different order on every process,
-/// so the file would change wholesale on each write and a diff would never show which
-/// record changed.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Snapshot {
-    version: u64,
-    pfcp_sessions: BTreeMap<String, u64>,
-    policy_bindings: BTreeMap<String, PolicyBinding>,
-    ipv4_allocations: Vec<Ipv4Addr>,
-    /// #2668: the released prefixes that rest, and since when (Unix time). The others are with
-    /// the binding of their session, or with its N4 deletion.
-    ipv6_resting: Vec<(Ipv6Addr, u64)>,
-    #[serde(rename = "cpN4Seids")]
-    cp_n4_seids: BTreeMap<String, u64>,
-    far_peers: BTreeMap<String, BTreeMap<u32, FarPeer>>,
-    session_upfs: BTreeMap<String, String>,
-    iupf_legs: BTreeMap<String, crate::iupf::IupfLeg>,
-    upf_ul_endpoints: BTreeMap<String, UplinkEndpoint>,
-    failed_up_paths: BTreeMap<String, u64>,
-    boot_epoch: u64,
-    /// #1875: the release-side cleanups still owed a peer, so a restart does not forget
-    /// them.
-    pending_cleanups: Vec<crate::reconcile::Cleanup>,
-    /// #2658: the N4 sessions a UPF may still have, and the addresses held for them. The
-    /// process's records, so the global context's.
-    #[serde(rename = "pendingN4Deletions")]
-    pending_n4_deletions: Vec<crate::n4_release::Pending>,
-    /// #2737: the ended sessions whose last usage no CHF has taken. The process's, too.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    kept_charging: Vec<crate::usage_mon::Kept>,
-}
-
 /// A UPF's N3 uplink F-TEID.
 #[derive(serde::Serialize)]
 struct UplinkEndpoint {
@@ -2290,40 +2258,26 @@ struct UplinkEndpoint {
     addr: Ipv4Addr,
 }
 
-/// A snapshot and where it goes, so that it is written without the context.
-struct StateToWrite {
-    started: std::time::Instant,
-    number: u64,
-    doc: Snapshot,
-    store: Arc<nextgcore_core::state_store::StateStore>,
-    /// The number of the last one written.
-    last_written: Arc<std::sync::Mutex<u64>>,
+/// Write what changed in the global context: taken under its read lock, written without.
+/// Whether the log is due for a compaction then ([`compact_global_state`]).
+pub(crate) fn write_global_state() -> Result<bool, String> {
+    write_global(false)
 }
 
-impl StateToWrite {
-    /// Write it, unless a newer one has been (#1150 review m2).
-    fn write(self) -> Result<(), nextgcore_core::state_store::StateStoreError> {
-        let mut last = self.last_written.lock().unwrap_or_else(|e| e.into_inner());
-        if *last > self.number {
-            return Ok(());
-        }
-        let result = self.store.persist_compact(&self.doc);
-        if result.is_ok() {
-            *last = self.number;
-        }
-        crate::state_writer::observe(self.started.elapsed(), result.is_err());
-        result
+/// Write the whole state of the global context, so that the log is no longer than that.
+pub(crate) fn compact_global_state() {
+    if let Err(e) = write_global(true) {
+        log::error!("SMF state was NOT persisted: {e}");
     }
 }
 
-/// Write the global context's state: the snapshot under its read lock, the write without.
-pub(crate) fn write_global_state() -> Result<(), String> {
+fn write_global(whole: bool) -> Result<bool, String> {
     let handle = smf_self();
-    let state = handle
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .state_to_write();
-    state.map_or(Ok(()), |s| s.write().map_err(|e| e.to_string()))
+    let ctx = handle.read().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = ctx.state.clone() else {
+        return Ok(false);
+    };
+    state_records::write(&state, ctx, whole)
 }
 
 /// How long a [`SmfContext::persist_soon`] waits, gathering changes, before it writes.
@@ -2521,7 +2475,7 @@ pub struct SmfContext {
     /// Previously a standalone global (`PFCP_SESSIONS`). Moved here so that
     /// test code can construct isolated `SmfContext` instances and avoid
     /// cross-test contamination from a process-wide singleton.
-    pub pfcp_sessions: RwLock<HashMap<String, u64>>,
+    pub pfcp_sessions: RwLock<Noted<String, u64>>,
 
     /// The UPF's N3 uplink endpoint per SM context: `sm_context_ref -> (TEID, IPv4)`
     /// (#70).
@@ -2537,7 +2491,7 @@ pub struct SmfContext {
     /// Separate from `pfcp_sessions` rather than widened into it: that map is keyed and
     /// consumed as "which N4 session serves this context", and every one of its readers
     /// wants exactly the SEID.
-    pub upf_ul_endpoints: RwLock<HashMap<String, (u32, [u8; 4])>>,
+    pub upf_ul_endpoints: RwLock<Noted<String, (u32, [u8; 4])>>,
 
     /// The SMF-side N4 SEID per SM context, for contexts whose N4 session existed BEFORE
     /// the SM context did (#475).
@@ -2549,20 +2503,20 @@ pub struct SmfContext {
     /// and the UPF addresses its reports to that F-SEID. Re-deriving it from the new
     /// reference would point every later modification and release at a session the UPF
     /// does not have. Persisted with the session map for the same reason that map is.
-    pub cp_n4_seids: RwLock<HashMap<String, u64>>,
+    pub cp_n4_seids: RwLock<Noted<String, u64>>,
 
     /// The GTP-U peer of each FAR of each PFCP session, by SMF-side N4 SEID, then FAR
     /// ID (#994). Learnt from every accepted Session Establishment and Modification
     /// Request. A UPF's Node Report names the remote GTP-U peer of a failed or recovered
     /// path (TS 29.244 §5.10A); this map says which sessions use it. Persisted per SM
     /// context with the session map, so a restored session is still found.
-    pub far_peers: RwLock<HashMap<u64, std::collections::BTreeMap<u32, FarPeer>>>,
+    pub far_peers: RwLock<Noted<u64, std::collections::BTreeMap<u32, FarPeer>>>,
 
     /// The GTP-U paths a UPF reported failed and not recovered, as "UPF key|peer IP"
     /// → when, in Unix seconds (#1028 review m2). A UP function reports a transition
     /// once, so without this a path still down across a restart was never held or
     /// released. Persisted; the boot re-arms each hold for what is left of it.
-    pub failed_up_paths: RwLock<HashMap<String, u64>>,
+    pub failed_up_paths: RwLock<Noted<String, u64>>,
 
     /// The UPF each PFCP session was established on, by SMF-side N4 SEID: the pool
     /// member's `recovery_time_stamp_key` (#1031). The in-memory endpoint binding
@@ -2570,25 +2524,20 @@ pub struct SmfContext {
     /// restored session routed to the default UPF, so in a pool the UPF actually
     /// holding it got its modifications nowhere and its Session Reports refused.
     /// Persisted per SM context with the session map.
-    pub session_upfs: RwLock<HashMap<u64, String>>,
+    pub session_upfs: RwLock<Noted<u64, String>>,
     /// #2208: the I-UPF leg of each session that has one, by the PSA session's
     /// SMF-side SEID (`crate::iupf`). Persisted per SM context as `iupfLegs`.
-    pub iupf_legs: RwLock<HashMap<u64, crate::iupf::IupfLeg>>,
+    pub iupf_legs: RwLock<Noted<u64, crate::iupf::IupfLeg>>,
     /// A [`SmfContext::persist_soon`] write is scheduled (#1075).
     pub persist_pending: std::sync::atomic::AtomicBool,
     /// Snapshot writes this context made: the coalescing's observable (#1075).
     pub persist_writes: std::sync::atomic::AtomicU64,
-    /// The number of the last snapshot written, locked during a write, so an older one is
-    /// not written over a newer one (#1150 review m2).
-    last_written: Arc<std::sync::Mutex<u64>>,
-    /// The number of the last snapshot taken.
-    snapshots: std::sync::atomic::AtomicU64,
     /// Whether this is the process-global context, the one a scheduled write flushes.
     /// A context of its own (a test's) persists at once instead.
     is_global: bool,
 
     /// SM policy bindings: sm_context_ref -> PCF policy association + GSM FSM
-    pub policy_bindings: RwLock<HashMap<String, PolicyBinding>>,
+    pub policy_bindings: RwLock<Noted<String, PolicyBinding>>,
 
     /// Sessions a restore could not fully reinstate, with whatever consumer
     /// callback could be salvaged (issue #193).
@@ -2602,14 +2551,9 @@ pub struct SmfContext {
     /// the snapshot kept no uplink endpoint for. Not persisted, like the list above.
     pub reactivate_at_boot: RwLock<Vec<String>>,
 
-    /// Durable snapshot of the PFCP session map, the policy bindings and the
-    /// IPv4 pool's allocations (issue #191). Disabled unless a state file is
-    /// configured, in which case behaviour is byte-identical to before.
-    ///
-    /// `StateStore` rather than the `read_snapshot`/`write_snapshot` free
-    /// functions: it enforces "never overwrite a snapshot you could not read"
-    /// internally, and a new adopter has no reason to take that on manually.
-    state: Arc<nextgcore_core::state_store::StateStore>,
+    /// The state file (issue #191), and what it has. `None` unless one is configured, or
+    /// when it could not be read: nothing is written over it then.
+    state: state_records::StateFile,
 }
 
 /// A session the SMF restored but cannot actually serve, because the record that
@@ -2646,9 +2590,9 @@ pub struct UnrestorableSession {
 /// Why smfd durable state could not be loaded (issue #191).
 #[derive(Debug, thiserror::Error)]
 pub enum SmfStateError {
-    /// The snapshot file itself could not be read or parsed.
-    #[error(transparent)]
-    Store(#[from] nextgcore_core::state_store::StateStoreError),
+    /// The file itself could not be read or parsed.
+    #[error("{0}")]
+    File(String),
     /// The snapshot was written by a newer build. Refused rather than partially
     /// restored: restoring only what this build recognises and then persisting
     /// would rewrite a newer-format file in the older format, discarding the rest.
@@ -2717,22 +2661,20 @@ impl SmfContext {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(std::net::Ipv4Addr::new(127, 0, 0, 1)),
             initialized: AtomicBool::new(false),
-            pfcp_sessions: RwLock::new(HashMap::new()),
-            upf_ul_endpoints: RwLock::new(HashMap::new()),
-            cp_n4_seids: RwLock::new(HashMap::new()),
-            far_peers: RwLock::new(HashMap::new()),
-            failed_up_paths: RwLock::new(HashMap::new()),
-            session_upfs: RwLock::new(HashMap::new()),
-            iupf_legs: RwLock::new(HashMap::new()),
+            pfcp_sessions: RwLock::new(Noted::default()),
+            upf_ul_endpoints: RwLock::new(Noted::default()),
+            cp_n4_seids: RwLock::new(Noted::default()),
+            far_peers: RwLock::new(Noted::default()),
+            failed_up_paths: RwLock::new(Noted::default()),
+            session_upfs: RwLock::new(Noted::default()),
+            iupf_legs: RwLock::new(Noted::default()),
             persist_pending: std::sync::atomic::AtomicBool::new(false),
             persist_writes: std::sync::atomic::AtomicU64::new(0),
-            last_written: Arc::default(),
-            snapshots: std::sync::atomic::AtomicU64::new(0),
             is_global: false,
             unrestorable_sessions: RwLock::new(Vec::new()),
             reactivate_at_boot: RwLock::new(Vec::new()),
-            policy_bindings: RwLock::new(HashMap::new()),
-            state: Arc::default(),
+            policy_bindings: RwLock::new(Noted::default()),
+            state: None,
         }
     }
 
@@ -2771,7 +2713,7 @@ impl SmfContext {
         // #3232: what the writer thread was asked for and has not taken yet is written
         // here, for the last time.
         self.persist_now();
-        self.state = Arc::default();
+        self.set_state(None);
         self.ue_remove_all();
         self.initialized.store(false, Ordering::SeqCst);
         log::info!("SMF context finalized");
@@ -2809,37 +2751,25 @@ impl SmfContext {
     /// Disarm the state file again (a test that armed one on the global context).
     #[cfg(test)]
     pub(crate) fn clear_state_file_for_test(&mut self) {
-        self.state = Arc::default();
+        self.set_state(None);
     }
 
     pub fn set_state_file(&mut self, path: std::path::PathBuf) -> Result<usize, SmfStateError> {
-        use nextgcore_core::state_store::{Loaded, StateStore};
-        let mut store = StateStore::new(Some(path.clone()));
-        let loaded = store.load();
-        self.state = Arc::new(store);
-        let restored = match loaded? {
-            Loaded::Snapshot(doc) => {
-                let restored = self.restore_from(&doc, &path);
-                if restored.is_err() {
-                    // The store is not poisoned (the load itself succeeded), so a
-                    // caller that logged and carried on could otherwise overwrite a
-                    // snapshot this build cannot fully read. Disable instead.
-                    self.state = Arc::default();
-                    return restored;
-                }
-                let previous = doc.get("bootEpoch").and_then(|v| v.as_u64()).unwrap_or(0);
-                self.begin_boot_epoch(previous);
-                restored
-            }
-            Loaded::Absent => {
-                self.begin_boot_epoch(0);
-                Ok(0)
-            }
-        };
+        // Without one until it is read: nothing is written over a file that is not.
+        self.set_state(None);
+        let (records, doc) = state_records::Records::open(&path).map_err(SmfStateError::File)?;
+        let mut restored = 0;
+        let mut previous = 0;
+        if let Some(doc) = doc {
+            restored = self.restore_from(&doc, &path)?;
+            previous = doc.get("bootEpoch").and_then(|v| v.as_u64()).unwrap_or(0);
+        }
+        self.begin_boot_epoch(previous);
+        self.set_state(Some(Arc::new(std::sync::Mutex::new(records))));
         // Written now, not at the first mutation: a crash before any would
         // otherwise let the next incarnation reuse this one's epoch.
         self.persist_now();
-        restored
+        Ok(restored)
     }
 
     /// A context of a test's own that saves and restores the process's N4 records.
@@ -2855,7 +2785,7 @@ impl SmfContext {
     /// The state as it is written, and read again.
     #[cfg(test)]
     pub(crate) fn state_for_test(&self) -> serde_json::Value {
-        serde_json::to_value(self.snapshot()).expect("JSON")
+        state_records::document_for_test(self)
     }
 
     #[cfg(test)]
@@ -2879,184 +2809,32 @@ impl SmfContext {
 
     /// Whether durable state is armed. `false` is the shipped default.
     pub fn state_is_enabled(&self) -> bool {
-        self.state.is_enabled()
-    }
-
-    /// Serialize the three durable concerns to one snapshot document.
-    ///
-    /// **Takes one lock at a time, holding at most one at any instant.** This
-    /// file carries several documented lock-ordering rules (see `sess_remove`,
-    /// `sess_modify`, `sess_find_by_ipv4`); a function holding three guards at
-    /// once would be a new inversion waiting to happen. Cloning each map out and
-    /// dropping its guard before taking the next means this function cannot
-    /// participate in any cycle, whatever order the mutators use.
-    ///
-    /// The cost is that the document is not one atomic instant across all three.
-    /// That is acceptable: every mutation persists immediately after its guards
-    /// drop, so the next write reconciles any skew -- and the alternative risks
-    /// wedging the NF, which no amount of snapshot precision is worth.
-    fn snapshot(&self) -> Snapshot {
-        // Each of these acquires and releases before the next begins.
-        // #1178: a poisoned map is read through the poison. Its contents are what the
-        // panicking writer left, which is the state the SMF runs on; the empty default
-        // written instead replaced the last good snapshot with nothing, and the next
-        // restart restored no session.
-        let pfcp_sessions: std::collections::BTreeMap<String, u64> =
-            read_through(&self.pfcp_sessions, "pfcp_sessions")
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect();
-        let policy_bindings: std::collections::BTreeMap<String, PolicyBinding> =
-            read_through(&self.policy_bindings, "policy_bindings")
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-        let cp_n4_seids: std::collections::BTreeMap<String, u64> =
-            read_through(&self.cp_n4_seids, "cp_n4_seids")
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect();
-        // #994: per SM context, keyed by the reference like `cpN4Seids`. EPC sessions
-        // are not durable, so theirs are not written.
-        let far_peers: std::collections::BTreeMap<
-            String,
-            std::collections::BTreeMap<u32, FarPeer>,
-        > = {
-            let seids: Vec<(String, u64)> = pfcp_sessions
-                .keys()
-                .map(|r| {
-                    (
-                        r.clone(),
-                        cp_n4_seids
-                            .get(r)
-                            .copied()
-                            .unwrap_or_else(|| derive_cp_n4_seid(r)),
-                    )
-                })
-                .collect();
-            let m = read_through(&self.far_peers, "far_peers");
-            seids
-                .into_iter()
-                .filter_map(|(r, seid)| m.get(&seid).map(|f| (r, f.clone())))
-                .collect()
-        };
-        // #1031: per SM context, keyed by the reference like `cpN4Seids`.
-        let session_upfs: std::collections::BTreeMap<String, String> = {
-            let seids: Vec<(String, u64)> = pfcp_sessions
-                .keys()
-                .map(|r| {
-                    (
-                        r.clone(),
-                        cp_n4_seids
-                            .get(r)
-                            .copied()
-                            .unwrap_or_else(|| derive_cp_n4_seid(r)),
-                    )
-                })
-                .collect();
-            let m = read_through(&self.session_upfs, "session_upfs");
-            seids
-                .into_iter()
-                .filter_map(|(r, seid)| m.get(&seid).map(|k| (r, k.clone())))
-                .collect()
-        };
-        // #1230: per SM context, keyed by the reference like `cpN4Seids`: the UPF's N3
-        // uplink F-TEID, which the UP activation, the network-triggered Service
-        // Request, a handover and a path switch all have to name, and which the UPF
-        // gave only at establishment.
-        // #2208: per SM context, like `sessionUpfs`.
-        let iupf_legs: std::collections::BTreeMap<String, crate::iupf::IupfLeg> = {
-            let m = read_through(&self.iupf_legs, "iupf_legs");
-            pfcp_sessions
-                .keys()
-                .filter_map(|r| {
-                    let seid = cp_n4_seids
-                        .get(r)
-                        .copied()
-                        .unwrap_or_else(|| derive_cp_n4_seid(r));
-                    m.get(&seid).map(|l| (r.clone(), *l))
-                })
-                .collect()
-        };
-        let upf_ul_endpoints: std::collections::BTreeMap<String, UplinkEndpoint> =
-            read_through(&self.upf_ul_endpoints, "upf_ul_endpoints")
-                .iter()
-                .filter(|(r, _)| pfcp_sessions.contains_key(*r))
-                .map(|(r, (teid, addr))| {
-                    (
-                        r.clone(),
-                        UplinkEndpoint {
-                            teid: *teid,
-                            addr: Ipv4Addr::from(*addr),
-                        },
-                    )
-                })
-                .collect();
-        // Ascending already (see `Ipv4Pools::allocated_addrs`), and as strings so
-        // the file is readable by an operator diagnosing a double assignment.
-        let ipv4_allocations = self.ipv4_pool.allocated_addrs();
-        let mut pending_n4_deletions = match self.is_global {
-            true => crate::n4_release::snapshot(),
-            false => Vec::new(),
-        };
-        let recorded: Vec<u64> = pending_n4_deletions.iter().map(|p| p.smf_seid).collect();
-        // One that moves to 5GS has an SM context already, which ends it.
-        let kept: std::collections::HashSet<u64> = pfcp_sessions
-            .keys()
-            .map(|r| {
-                let inherited = cp_n4_seids.get(r).copied();
-                inherited.unwrap_or_else(|| derive_cp_n4_seid(r))
-            })
-            .collect();
-        let in_eps = self.eps_sessions_to_delete().into_iter();
-        pending_n4_deletions.extend(
-            in_eps.filter(|p| !recorded.contains(&p.smf_seid) && !kept.contains(&p.smf_seid)),
-        );
-
-        Snapshot {
-            version: Self::SNAPSHOT_VERSION,
-            pfcp_sessions,
-            policy_bindings,
-            ipv4_allocations,
-            ipv6_resting: self.ipv6_pool.resting(),
-            cp_n4_seids,
-            far_peers,
-            session_upfs,
-            iupf_legs,
-            upf_ul_endpoints,
-            failed_up_paths: read_through(&self.failed_up_paths, "failed_up_paths")
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect(),
-            boot_epoch: self.boot_epoch.load(Ordering::SeqCst),
-            pending_cleanups: crate::reconcile::snapshot(),
-            pending_n4_deletions,
-            // After the bindings: one that ends meanwhile is then in both, not in none.
-            kept_charging: if self.is_global {
-                crate::usage_mon::kept()
-            } else {
-                Vec::new()
-            },
-        }
+        self.state.is_some()
     }
 
     /// #3542: the N4 sessions of the PDN connections in EPS, which end with this process. The
     /// next one deletes them at their UPF, and gives no address of theirs out before that.
     fn eps_sessions_to_delete(&self) -> Vec<crate::n4_release::Pending> {
-        let sessions = self.sess_find_all_by(|s| s.epc && s.upf_n4_seid != 0);
+        // Not a copy of each session: this is looked at for each write.
+        let sessions: Vec<(u64, u64, SessionAddress)> = read_through(&self.sess_list, "sess_list")
+            .values()
+            .filter(|s| s.epc && s.upf_n4_seid != 0)
+            .map(|s| (s.smf_n4_seid, s.upf_n4_seid, s.address()))
+            .collect();
         let upfs = read_through(&self.session_upfs, "session_upfs");
-        let pending = sessions.into_iter().filter_map(|s| {
-            let address = s.address();
-            Some(crate::n4_release::Pending {
-                smf_seid: s.smf_n4_seid,
-                upf_seids: vec![s.upf_n4_seid],
-                establishment: None,
-                upf: upfs.get(&s.smf_n4_seid)?.clone(),
-                address: address.v4,
-                prefix: address.v6,
-                away: false,
-            })
-        });
+        let pending = sessions
+            .into_iter()
+            .filter_map(|(seid, upf_seid, address)| {
+                Some(crate::n4_release::Pending {
+                    smf_seid: seid,
+                    upf_seids: vec![upf_seid],
+                    establishment: None,
+                    upf: upfs.get(&seid)?.clone(),
+                    address: address.v4,
+                    prefix: address.v6,
+                    away: false,
+                })
+            });
         pending.collect()
     }
 
@@ -3541,25 +3319,29 @@ impl SmfContext {
             let Ok(mut map) = self.far_peers.write() else {
                 return false;
             };
-            let before = map.get(&smf_seid).cloned();
-            match (msg_type, cause) {
+            let before = map.get(&smf_seid).cloned().unwrap_or_default();
+            let after = match (msg_type, cause) {
                 (mt::SESSION_ESTABLISHMENT_REQUEST | mt::SESSION_MODIFICATION_REQUEST, Some(1)) => {
-                    let fars = map.entry(smf_seid).or_default();
-                    if msg_type == mt::SESSION_ESTABLISHMENT_REQUEST {
-                        fars.clear();
-                    }
-                    crate::up_path::apply_far_edits(fars, request);
-                    if fars.is_empty() {
-                        map.remove(&smf_seid);
-                    }
+                    let mut fars = match msg_type {
+                        mt::SESSION_ESTABLISHMENT_REQUEST => Default::default(),
+                        _ => before.clone(),
+                    };
+                    crate::up_path::apply_far_edits(&mut fars, request);
+                    fars
                 }
                 (mt::SESSION_DELETION_REQUEST, Some(1))
                 | (mt::SESSION_MODIFICATION_REQUEST | mt::SESSION_DELETION_REQUEST, Some(65)) => {
-                    map.remove(&smf_seid);
+                    Default::default()
                 }
-                _ => {}
+                _ => return false,
+            };
+            let changed = after != before;
+            if after.is_empty() {
+                map.remove(&smf_seid);
+            } else if changed {
+                map.insert(smf_seid, after);
             }
-            map.get(&smf_seid) != before.as_ref()
+            changed
         };
         if changed && self.is_durable_session_seid(smf_seid) {
             self.persist_soon();
@@ -3596,7 +3378,7 @@ impl SmfContext {
     /// came meanwhile. Outside a runtime it persists at once. A graceful shutdown
     /// flushes what is pending ([`Self::flush_pending_persist`]).
     pub fn persist_soon(&self) {
-        if !self.state.is_enabled() {
+        if self.state.is_none() {
             return;
         }
         let runtime = match tokio::runtime::Handle::try_current() {
@@ -3649,7 +3431,8 @@ impl SmfContext {
         // #1178 follow-up: whatever the durable state setting (off by default), so a
         // map a panic poisoned does not stay frozen for every writer that skips on `Err`.
         self.heal_poisoned_maps();
-        if !self.state.is_enabled() {
+        // Asked for at the end of the change that runs.
+        if self.state.is_none() || self.asked_in_change() {
             return;
         }
         // #3232: the global context's is written by a thread of its own, and an async
@@ -3663,32 +3446,13 @@ impl SmfContext {
         }
     }
 
-    /// Write the snapshot before returning, on the calling thread: the boot, the shutdown
+    /// Write what changed before returning, on the calling thread: the boot, the shutdown
     /// and a context of a test's own.
     pub(crate) fn persist_now(&self) {
-        if let Err(e) = self.state_to_write().map_or(Ok(()), StateToWrite::write) {
+        let Some(state) = &self.state else { return };
+        if let Err(e) = state_records::write(state, self, false) {
             log::error!("SMF state was NOT persisted: {e}");
         }
-    }
-
-    /// The snapshot, to be written once the caller has released this context. `None`
-    /// without a state file.
-    fn state_to_write(&self) -> Option<StateToWrite> {
-        if !self.state.is_enabled() {
-            return None;
-        }
-        let started = std::time::Instant::now();
-        // Numbered before it is taken, so it has every change that asked for a write
-        // before a snapshot of a lower number was taken.
-        let number = self.snapshots.fetch_add(1, Ordering::SeqCst) + 1;
-        self.persist_writes.fetch_add(1, Ordering::Relaxed);
-        Some(StateToWrite {
-            started,
-            number,
-            doc: self.snapshot(),
-            store: self.state.clone(),
-            last_written: self.last_written.clone(),
-        })
     }
 
     /// Clear the poison of every context map a panic left poisoned (#1178 follow-up),
@@ -4171,6 +3935,8 @@ impl SmfContext {
     pub fn sess_remove(&self, id: u64) -> Option<SmfSess> {
         // First, remove all bearers for this session (must be done before acquiring session locks)
         self.bearer_remove_all_for_sess(id);
+        // The N4 session of a PDN connection and its addresses.
+        let _change = self.change();
 
         // Issue #191: scoped so every guard is dropped before `persist` runs --
         // `persist` re-reads the IPv4 pool bitmap and neither `RwLock` nor `Mutex`
@@ -5309,7 +5075,7 @@ impl Census {
 /// The keys of a keyed map, for [`SeededState`]; empty when poisoned.
 #[cfg(test)]
 fn keys_of<K: Clone + Eq + std::hash::Hash, V>(
-    map: &RwLock<HashMap<K, V>>,
+    map: &RwLock<Noted<K, V>>,
 ) -> std::collections::HashSet<K> {
     map.read()
         .map(|m| m.keys().cloned().collect())
@@ -5318,8 +5084,8 @@ fn keys_of<K: Clone + Eq + std::hash::Hash, V>(
 
 /// Removes from a keyed map every key not in `kept`, for [`SeededState`].
 #[cfg(test)]
-fn retain_keys<K: Eq + std::hash::Hash, V>(
-    map: &RwLock<HashMap<K, V>>,
+fn retain_keys<K: Clone + Eq + std::hash::Hash, V: Clone + Sync>(
+    map: &RwLock<Noted<K, V>>,
     kept: &std::collections::HashSet<K>,
 ) {
     if let Ok(mut m) = map.write() {
@@ -5364,9 +5130,13 @@ impl SeededState {
     pub(crate) fn track() -> Self {
         let ctx = smf_self();
         let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        let ues = ctx.smf_ue_list.read().map(|m| m.keys().copied().collect());
+        let ues = ues.unwrap_or_default();
+        let sessions = ctx.sess_list.read().map(|m| m.keys().copied().collect());
+        let sessions = sessions.unwrap_or_default();
         Self {
-            ues: keys_of(&ctx.smf_ue_list),
-            sessions: keys_of(&ctx.sess_list),
+            ues,
+            sessions,
             bindings: keys_of(&ctx.policy_bindings),
             pfcp_sessions: keys_of(&ctx.pfcp_sessions),
             upf_ul_endpoints: keys_of(&ctx.upf_ul_endpoints),
@@ -6073,7 +5843,7 @@ mod tests {
             crate::reconcile::restore(vec![owed.clone()]);
             ctx.persist();
         }
-        let written = std::fs::read_to_string(&path).unwrap_or_default();
+        let written = state_records::file_for_test(&path).unwrap();
         crate::reconcile::clear_for_test();
 
         let _restarted = ctx_with_state(&path);
@@ -6081,7 +5851,8 @@ mod tests {
         crate::reconcile::clear_for_test();
         let _ = std::fs::remove_file(&path);
 
-        assert!(written.contains("pendingCleanups"), "{written}");
+        let cleanups = written["pendingCleanups"].as_array().unwrap();
+        assert_eq!(cleanups.len(), 1, "{written}");
         assert_eq!(restored, vec![owed], "restored at boot");
     }
 
@@ -6338,8 +6109,7 @@ mod tests {
             "the sessions still restore"
         );
         ctx.persist();
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written: serde_json::Value = state_records::file_for_test(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(written.get("pfcpSessions").is_some(), "{written}");
         assert!(
@@ -6364,8 +6134,7 @@ mod tests {
                 m.insert("gone".into(), (0x0BAD, [10, 0, 0, 1]));
             }
             ctx.persist();
-            let written: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let written: serde_json::Value = state_records::file_for_test(&path).unwrap();
             assert_eq!(
                 written["version"], 2,
                 "no new version: 0.1.x can read it back"
@@ -6523,8 +6292,7 @@ mod tests {
             ctx.persist();
         }
         // Corrupt the binding the way a schema move would: one field of a wrong type.
-        let mut doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut doc: serde_json::Value = state_records::file_for_test(&path).unwrap();
         doc["policyBindings"]["9130"]["psi"] = serde_json::json!("not-a-number");
         std::fs::write(&path, doc.to_string()).unwrap();
 
@@ -6878,8 +6646,7 @@ mod tests {
         assert!(ctx.pfcp_sessions.is_poisoned() && ctx.policy_bindings.is_poisoned());
         ctx.persist();
 
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written: serde_json::Value = state_records::file_for_test(&path).unwrap();
         let restored = ctx_with_state(&path);
         let restored_session = restored.pfcp_sessions.read().unwrap().get("11780").copied();
         let restored_binding = restored
@@ -6922,8 +6689,7 @@ mod tests {
             m.insert("11782".to_string(), 0x1182);
         }
         ctx.persist();
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written: serde_json::Value = state_records::file_for_test(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(!ctx.pfcp_sessions.is_poisoned(), "the poison is cleared");
         assert_eq!(written["pfcpSessions"]["11782"], serde_json::json!(0x1182));
@@ -6940,7 +6706,7 @@ mod tests {
     #[test]
     fn a_poisoned_map_resumes_with_the_durable_state_off() {
         let ctx = SmfContext::new();
-        assert!(!ctx.state.is_enabled(), "no state file");
+        assert!(ctx.state.is_none(), "no state file");
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = ctx.sess_list.write().unwrap();
             panic!("poison sess_list");
@@ -7096,9 +6862,7 @@ mod tests {
             assert!(ctx.ipv6_pool.release(prefixes[2]));
             ctx.persist();
         }
-        let read = || -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
-        };
+        let read = || -> serde_json::Value { state_records::file_for_test(&path).unwrap() };
         let mut doc = read();
         doc["policyBindings"]["ref-2"]["psi"] = "x".into();
         std::fs::write(&path, doc.to_string()).unwrap();
@@ -7297,8 +7061,7 @@ mod tests {
             // A rewrite, as any later change to the session makes.
             ctx.persist();
         }
-        let raw: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let raw: serde_json::Value = state_records::file_for_test(&path).unwrap();
         assert_eq!(raw["policyBindings"]["3"]["callback_tokens"], false);
         assert_eq!(raw["policyBindings"]["4"]["callback_tokens"], true);
         check(&ctx_with_state(&path));
@@ -7537,38 +7300,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
-    }
-
-    /// #3232: two writers can overlap, the thread and the shutdown. Of two changes of a
-    /// session the file keeps the later one, whichever is written last; a write that is
-    /// not needed any more is no error, and the next one is written again.
-    #[test]
-    fn an_older_state_does_not_replace_a_newer_one_3232() {
-        let path = temp_state_path("order-3232");
-        let _ = std::fs::remove_file(&path);
-        let mut ctx = SmfContext::new();
-        ctx.init(100, 200, 400);
-        ctx.set_state_file(path.clone()).expect("armed");
-        let change = |to: u64| {
-            let mut sessions = ctx.pfcp_sessions.write().unwrap();
-            sessions.insert("3232".to_string(), to);
-            drop(sessions);
-            ctx.state_to_write().expect("a state file")
-        };
-        let on_file = || {
-            let doc: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).expect("a file")).expect("JSON");
-            doc["pfcpSessions"]["3232"].as_u64()
-        };
-        let (older, newer) = (change(1), change(2));
-        newer.write().expect("written");
-        let first = on_file();
-        older.write().expect("nothing to do");
-        let second = on_file();
-        change(3).write().expect("written");
-        let third = on_file();
-        let _ = std::fs::remove_file(&path);
-        assert_eq!((first, second, third), (Some(2), Some(2), Some(3)));
     }
 
     /// The smfd sources, as (file, text).
