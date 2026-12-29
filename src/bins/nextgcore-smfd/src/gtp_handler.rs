@@ -24,6 +24,7 @@
 
 use crate::address_pools::NoAddress;
 use crate::context::{SmfBearer, SmfSess, SmfUe};
+use crate::eps_to_5gs::ended_flows;
 use crate::gtp_build::{gtp2_rat_type, BearerQos, FTeid, Gtp2Cause, Paa};
 use crate::pdn_type::Asked;
 use crate::session_types::{self, Shortage};
@@ -2462,6 +2463,7 @@ async fn modify_bearer(
                 server.send_response_public(peer, &response).await;
                 // #3799: what has changed since the Create Session Response.
                 crate::qos_in_eps::tell(sess.id);
+                remove_rules_of_ended_flows(&sess).await;
             }
             Err((cause, why)) => {
                 log::warn!("S5/S8 Modify Bearer Request from {peer} for a session of 5GS: {why}");
@@ -2503,6 +2505,7 @@ async fn modify_bearer(
             .bearer_ids
             .iter()
             .filter_map(|&id| ctx.bearer_find_by_id(id))
+            .filter(|b| !b.is_ebi_revoked)
             .collect(),
         Err(_) => Vec::new(),
     };
@@ -2643,6 +2646,7 @@ async fn modify_bearer(
             }
             if tunnel.is_some() {
                 is_served = true;
+                ended_flows::end(&sess, |b| b.is_ebi_revoked);
                 if let (Some(ends), Some(tunnel)) = (router_of(&sess), crate::cp_tunnel::global()) {
                     // #3542
                     tunnel.advertise(ends.smf_teid).await;
@@ -2691,6 +2695,17 @@ async fn modify_bearer(
     );
     // #3799: it may have moved to EPS, with a QoS that has changed on the way.
     crate::qos_in_eps::tell(sess.id);
+    remove_rules_of_ended_flows(&sess).await;
+}
+
+/// #3807: after the response, which does not depend on it.
+async fn remove_rules_of_ended_flows(sess: &SmfSess) {
+    let Some(reference) = &sess.sm_context_ref else {
+        return;
+    };
+    if let Err(e) = Box::pin(ended_flows::remove_rules(reference)).await {
+        log::warn!("ref={reference}: the UPF keeps the rules of ended QoS flows for now: {e}");
+    }
 }
 
 /// Terminate a Bearer Resource Command: the UE-requested bearer resource modification

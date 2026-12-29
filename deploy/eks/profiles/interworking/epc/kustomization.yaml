@@ -1,0 +1,42 @@
+# The part of PROFILE=epc that PROFILE=interworking runs: hss, mme, sgwc, sgwu, enb and
+# lte-ue. The 5G side has the MongoDB, the PGW-C (smf), the PGW-U (upf) and the policy
+# function (pcf). The Services pgwc and pgwu stay, for the peers that look them up.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: nextg-epc
+
+resources:
+  - ../../epc
+
+configMapGenerator:
+  - name: epc-configs
+    behavior: merge
+    files:
+      - mme.yaml=../mme.yaml
+
+patches:
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: nextg-epc
+  - target:
+      name: mongodb|mongodb-init|mongodb-init-scripts|pcrf
+      kind: ConfigMap|Service|StatefulSet|Job|Deployment
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: any
+      metadata:
+        name: any
+  - target:
+      name: pgwc|pgwu
+      kind: Deployment
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: any

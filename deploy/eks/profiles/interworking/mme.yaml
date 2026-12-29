@@ -1,0 +1,53 @@
+# The MME of PROFILE=interworking: docker/rust/configs/epc/mme.yaml plus N26. The addresses are
+# those of the EPC compose file; epc-run.sh puts the pods' in (172.24.0.4: the SMF as PGW-C).
+# The AMF has its name, which mmed looks up while it runs. N26=false takes `n26` out.
+logger:
+  file:
+    path: /var/log/nextgcore/mme.log
+  level: info
+
+global:
+  max:
+    ue: 1024
+    peer: 64
+
+mme:
+  freeDiameter: /etc/freeDiameter/mme.conf
+  s1ap:
+    server:
+      - address: 172.24.0.5
+  gtpc:
+    server:
+      - address: 172.24.0.5
+    client:
+      sgwc:
+        - address: 172.24.0.3
+      smf:
+        - address: 172.24.0.4
+  # Port 2124 here: S11 has 2123 on the same address. The AMF is asked at 2123.
+  n26:
+    server:
+      - address: 172.24.0.5
+        port: 2124
+    client:
+      amf:
+        - address: amf.nextg-system.svc.cluster.local
+          port: 2123
+  gummei:
+    - plmn_id:
+        mcc: "999"
+        mnc: "70"
+      mme_gid: 2
+      mme_code: 1
+  tai:
+    - plmn_id:
+        mcc: "999"
+        mnc: "70"
+      tac: 1
+  security:
+    integrity_order: [EIA2, EIA1, EIA0]
+    ciphering_order: [EEA0, EEA1, EEA2]
+  network_name:
+    full: NextGCore
+    short: Next
+  mme_name: nextgcore-mme0

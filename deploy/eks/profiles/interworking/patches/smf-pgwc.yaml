@@ -1,0 +1,23 @@
+# The SMF as SMF+PGW-C. S5-C is bound by smf.gtpc.server of the base smf.yaml, on the pod's
+# address. The UDM gets its FQDN for the APN; an UE without N26 takes its session along by it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smf
+  namespace: nextg-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: smf
+          env:
+            - name: SMF_UDM
+              value: "1"
+            - name: SMF_PGW_FQDN
+              value: smf.epc.mnc070.mcc999.3gppnetwork.org
+            - name: SMF_EPS_INTERWORKING
+              value: "1"
+          ports:
+            - containerPort: 2123
+              name: gtpc
+              protocol: UDP

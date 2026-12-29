@@ -819,6 +819,9 @@ pub struct SmfBearer {
     pub eps_rule_index: u8,
     /// It is the bearer of a QoS flow of a session from 5GS ([`crate::eps_flows`]).
     pub is_of_qos_flow: bool,
+    /// #3807: the AMF took `ebi` back. The UPF's rules of the QoS flow keep the IDs that they
+    /// have by it.
+    pub is_ebi_revoked: bool,
 }
 
 impl SmfBearer {
@@ -831,7 +834,7 @@ impl SmfBearer {
     /// EPS bearer contexts IE with EBI 0 would tell the UE to build a bearer on
     /// the reserved identity.
     pub fn assigned_ebi(&self) -> Option<u8> {
-        (self.ebi >= 5 && self.ebi <= 15).then_some(self.ebi)
+        ((5..=15).contains(&self.ebi) && !self.is_ebi_revoked).then_some(self.ebi)
     }
 
     pub fn new(id: u64, sess_id: u64) -> Self {
@@ -852,6 +855,7 @@ impl SmfBearer {
             sess_id,
             eps_rule_index: 0,
             is_of_qos_flow: false,
+            is_ebi_revoked: false,
         }
     }
 
@@ -1072,6 +1076,9 @@ pub struct SmfSess {
     /// UPF, as an EPS→5GS execution installed them. A split PDU session (#582) moves
     /// these PDRs with an Update PDR, which names a PDR the UPF must hold.
     pub dedicated_dl_ebis: Vec<u8>,
+    /// #3807: the EBIs of the flows that ended with a move to EPS, whose rules (`0x10 + EBI`, and
+    /// with `true` the PDR `0x30 + EBI`) the UPF has not removed yet.
+    pub rules_of_ended_flows: Vec<(u8, bool)>,
     /// SBI features
     pub smpolicycontrol_features: u64,
     /// SMF N4 TEID
@@ -1278,6 +1285,7 @@ impl SmfSess {
             qos_changes: Default::default(),
             dc_tunnel_fars: Vec::new(),
             dedicated_dl_ebis: Vec::new(),
+            rules_of_ended_flows: Vec::new(),
             smpolicycontrol_features: 0,
             smf_n4_teid: 0,
             sgw_s5c_teid: 0,
@@ -4585,7 +4593,7 @@ impl SmfContext {
         let bearer_list = self.bearer_list.read().ok()?;
         bearer_list
             .values()
-            .find(|b| b.sess_id == sess_id && b.ebi == ebi)
+            .find(|b| b.sess_id == sess_id && b.ebi == ebi && !b.is_ebi_revoked)
             .cloned()
     }
 

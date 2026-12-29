@@ -2439,9 +2439,21 @@ impl UeNasContext {
         }
     }
 
-    /// How long the UE sleeps at most, in seconds: it is idle in MICO mode, and cannot be
-    /// paged. `None` for any other UE.
+    /// How long it takes at most until the idle UE can be paged, in seconds: it sleeps in MICO
+    /// mode or between two Paging Time Windows. `None` for any other UE.
     pub(crate) fn sleeps_for(&self) -> Option<u64> {
+        let left = self.mico_sleep().or_else(|| self.window_wait())?;
+        Some(crate::power_saving::longest_wait(left))
+    }
+
+    /// How long until the next Paging Time Window of the idle UE, if it is not in one.
+    pub(crate) fn window_wait(&self) -> Option<Duration> {
+        let drx = crate::extended_drx::in_use(&self.amf_ue).filter(|_| self.cm_idle)?;
+        drx.wait(self.amf_ue.paging_guti().tmsi)
+    }
+
+    /// How long the idle UE sleeps at most in MICO mode. No page is kept for it.
+    pub(crate) fn mico_sleep(&self) -> Option<Duration> {
         if !self.cm_idle || !self.mobile_reachable_expired {
             return None;
         }
@@ -2450,11 +2462,10 @@ impl UeNasContext {
         // and for the usual four minutes at most.
         const LATE: Duration = Duration::from_secs(4 * 60);
         let left = |r: Reachability| r.deadline.saturating_duration_since(Instant::now());
-        let left = match self.reachability {
+        Some(match self.reachability {
             Some(r) if r.phase == ReachabilityPhase::Asleep => left(r),
             late => late.map_or(LATE, left).min(LATE),
-        };
-        Some(crate::power_saving::longest_wait(left))
+        })
     }
 
     /// Whether the UE is registered: the record a CM-IDLE UE is paged by (#1087).
@@ -10338,7 +10349,7 @@ impl NgapServer {
             let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
             crate::slice_information::accept_ie(&state.amf_ue, &ctx.slice_group_priority)
         };
-        self.negotiate_mico(&mut state, amf_ue_ngap_id);
+        self.negotiate_power_saving(&mut state, amf_ue_ngap_id);
         let Some(mut plain) = registration_accept_once(
             &mut state.amf_ue,
             reconciled.as_ref().and_then(|r| r.pdu_session_status),
@@ -10359,6 +10370,8 @@ impl NgapServer {
             emergency,
         ));
         let active_time = crate::power_saving::active_time_ie(&state.amf_ue);
+        let extended_drx = state.amf_ue.extended_drx.map(|drx| drx.ie());
+        plain.extend(extended_drx.into_iter().flatten());
         plain.extend(active_time.into_iter().flatten());
         // #570: the UE radio capability ID, or its deletion indication, for a UE that
         // set the RACS bit (TS 24.501 §5.5.1.2.4). T3550 is armed below in every case.
@@ -16416,7 +16429,7 @@ impl NgapServer {
     ) {
         use crate::context::ConnectedN2;
         use crate::namf_handler::PagedN2;
-        let pageable = |s: &mut UeNasContext| s.has_paging_identity() && s.sleeps_for().is_none();
+        let pageable = |s: &mut UeNasContext| s.has_paging_identity() && s.mico_sleep().is_none();
         if self.ue_auth_state.with_mut(amf_ue.id, pageable) == Some(false) {
             log::info!(
                 "UE {}: went CM-IDLE in MICO mode or without a 5G-GUTI of this AMF: its N1N2 \
@@ -19781,6 +19794,7 @@ impl NgapServer {
     /// release. Before #1701 the report fired only once the timer was armed, so with
     /// the timer off a subscriber never heard IDLE.
     async fn start_reachability_supervision(&mut self, amf_ue_ngap_id: u64) {
+        self.pause_extended_drx(amf_ue_ngap_id);
         self.end_mico_with_emergency(amf_ue_ngap_id);
         if self.supervise_mico(amf_ue_ngap_id) {
             return;
@@ -26899,6 +26913,10 @@ impl NgapServer {
             return Err(anyhow::anyhow!("Failed to build Paging message"));
         };
         let paging_bytes = self.with_paging_capability_of(paging.amf_ue_ngap_id, paging_bytes);
+        let paging_bytes = match paging.extended_drx {
+            Some(drx) => crate::ngap_asn1::with_extended_drx(paging_bytes, drx),
+            None => paging_bytes,
+        };
         let mut sent = 0usize;
         for assoc_id in &targets {
             match self.send_to_association(*assoc_id, &paging_bytes).await {
@@ -29996,6 +30014,8 @@ mod tests {
     mod eutra_location_tests;
     /// #2833: event subscriptions for a group of UEs.
     mod event_group_tests;
+    /// #3632: a UE that uses extended DRX.
+    mod extended_drx_tests;
     /// What follows when the authentication of a UE fails.
     mod failed_authentication_tests;
     mod handler_tests;

@@ -1,7 +1,8 @@
 #!/bin/sh
 # epc-run.sh <self> <command...>
 #
-# Container entrypoint for every PROFILE=epc pod. It renders the compose
+# Container entrypoint for every PROFILE=epc pod, and
+# for the EPC pods of PROFILE=interworking. It renders the compose
 # configs (docker/rust/configs/epc, nextgsim/config) for this pod, then execs
 # <command>.
 #

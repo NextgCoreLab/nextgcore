@@ -37,10 +37,10 @@ It is one PR, since a MICO mode that is accepted without the paging decision wou
 - **Negotiation:** cycle and Paging Time Window for NR, from the request, the subscription
   (`edrxParametersList`, `ptwParametersList`) and the configuration. Not used while there is an emergency
   PDU session.
-- **NGAP:** NR Paging eDRX Information in PAGING and in the Core Network Assistance Information.
+- **NGAP:** NR Paging eDRX Information in PAGING.
 - **Paging Time Window:** for a cycle above 10.24 s the hyperframe is computed as in TS 38.304 §7. Outside
-  the window the answer is 504 with `maxWaitingTime` until the next one, and the AMF pages by itself at
-  its start. A failed page gives `maxWaitingTime` in the failure notification.
+  the window the answer is 504 with `maxWaitingTime` until the next one. What the AMF itself has for the
+  UE is paged for at its start.
 
 ### 3. The UE simulator (nextgsim)
 
@@ -73,7 +73,34 @@ and 2 do not need it: they use the octets of the messages.
   (deregisters the UE here at once) and the information of the UDM for the UE (waits). A configuration
   update never pages. SMS over NAS is not in the AMF.
 
+## Decisions of part 2 (`extended_drx.rs`)
+
+- It is on by default, with 10.24 s as the longest cycle. A longer one works only when the gNBs and the AMF
+  agree about the Hyper-SFN, which the AMF cannot see. Without that every page would be lost, so the operator
+  has to ask for it (`amf.extended_drx.max_cycle_ms`).
+- A UE never gets a longer cycle than it asks for.
+- H-SFN is the GPS time in units of 10.24 s, modulo the cycle. The GPS time is 18 s ahead of UTC since its
+  start in 1980. The AMF counts a window as open 2 s before it begins, since the H-SFNs agree within 1 to 2 s.
+- The hashed ID is tested against the example of TS 38.304 Annex A.
+- 504 at once for the SM transfer and EnableUEReachability: TS 23.502 §4.2.3.3 step 3b. LPP, NRPPa, UE policy and
+  the current location are refused in the same way. A deferred location, a network-initiated deregistration,
+  a transfer that finds the UE just gone and information of the UDM start a page, and the pump holds it until the window.
+- A retransmission outside the window is not sent, but counts: the page ends in time.
+- With a cycle up to 10.24 s the attempts of a page last for two cycles at least, so that the UE has listened
+  before the page is given up. The default T3513 of 5 s is long enough for that.
+  Those who wait for the page wait longer than one cycle: EnableUEReachability and the current location 30 s
+  (`PAGE_WAIT`), the SMF 60 s, a location request at the LMF 20 s, unless it asks for a faster answer.
+- "UE Reachability Status Change" stays REACHABLE between two windows (TS 29.518 §5.3.1 NOTE 4). "UE Reachable for
+  DL Traffic" is reported when the window begins, if somebody has asked for the UE before.
+- A page with the old 5G-GUTI, while the UE has not confirmed the new one, is without extended DRX
+  (TS 24.501 §5.3.16).
+- The RAT comes from the association: while the ACCEPT is made, the UE is not in the store.
+- A UE context that goes to another AMF does not have it (TS 23.501 §5.31.7.2.1). A stored UE context has it.
+
 ## Stays out
+
+- Core Network Assistance Information for RRC_INACTIVE, which the AMF does not send at all, and
+  `maxWaitingTime` in the notification of a failed transfer.
 
 - The "all PLMN" registration area and the strictly periodic timer: both are optional for the AMF, and
   the answer says that they are not used.

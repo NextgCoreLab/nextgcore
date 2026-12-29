@@ -110,6 +110,8 @@ kubectl -n nextg-epc create secret generic hss-sbi-tls \
 
 `dev` is for a 5GC whose UDM has no TLS, as in the shipped manifests. The certificate has to be of the same CA as the NRF's. The shipped manifests have no NetworkPolicy; where there is one, it has to allow the HSS to reach the NRF and the UDM (TCP 7777). With `docker-compose-epc.yml` set `HSS_NRF_URI`, mount the certificate at `/etc/nextgcore/tls`, and connect the container to the 5GC's network. The Helm chart and `k8s/` have no HSS.
 
+The profile `deploy/eks/profiles/interworking` has both cores in one namespace and all of this set, with a certificate of its own.
+
 **Upgrade:** first the MMEs, then this setting. An MME of an older release never sends the Dual-Registration-5G-Indicator, so the HSS would end the 5GS registration of a UE that uses both systems.
 
 ## Behavior notes

@@ -1,0 +1,22 @@
+# N26 at the AMF. amfd looks the MME's name up again while it runs (#3837).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: amf
+  namespace: nextg-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: amf
+          env:
+            - name: AMF_N26_INTERWORKING
+              value: "1"
+            - name: AMF_N26_ADDR
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: AMF_N26_PORT
+              value: "2123"
+            - name: AMF_N26_MME_ADDR
+              value: mme.nextg-epc.svc.cluster.local:2124

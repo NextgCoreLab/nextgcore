@@ -591,6 +591,8 @@ pub struct AmfContext {
     pub nsac_service_area: Option<String>,
     /// `amf.mico`.
     pub mico: crate::power_saving::Settings,
+    /// `amf.extended_drx`.
+    pub extended_drx: crate::extended_drx::Settings,
     /// `amf.slice_group_priority`.
     pub slice_group_priority: crate::slice_information::Priorities,
     /// #2033: the S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501
@@ -1818,6 +1820,7 @@ impl AmfContext {
             report_slices: false,
             nsac_service_area: None,
             mico: Default::default(),
+            extended_drx: Default::default(),
             slice_group_priority: Default::default(),
             emergency_s_nssai: None,
             default_reject_cause: 0,
@@ -2328,6 +2331,11 @@ impl AmfContext {
         else {
             return RatType::default();
         };
+        self.rat_of_association(association_id)
+    }
+
+    /// The RAT of the node with this association (NR when it is unknown).
+    pub fn rat_of_association(&self, association_id: u64) -> RatType {
         self.association_rat
             .read()
             .ok()
@@ -3446,11 +3454,18 @@ impl AmfContext {
             // #1102: an answered page keeps T3513's schedule, so one its registration
             // never takes is abandoned on time, but it is not sent again.
             let send = ctx.answered_by.is_none();
+            // Outside its Paging Time Window the UE hears no page (#3632).
+            let is_deaf = ctx.extended_drx.is_some_and(|d| d.wait(ctx.tmsi).is_some());
+            let attempts = u32::from(ctx.max_retransmit) + 1;
+            let least = ctx.extended_drx.map(|d| d.least_t3513(attempts));
+            let t3513 = t3513.max(least.unwrap_or_default());
             match ctx.last_sent {
                 // nextgsim#464: the first PAGING waits for the NWDAF's answer, at most
                 // until the deadline. Only this context is held; every other one in
                 // this pass is decided as usual, and nothing here awaits.
                 None if ctx.nwdaf_wait_until.is_some_and(|t| now < t) => {}
+                // #3632: the UE does not listen now. The page goes out when it does.
+                None if send && is_deaf => {}
                 None => {
                     if ctx.nwdaf_wait_until.take().is_some() {
                         log::info!(
@@ -3467,7 +3482,7 @@ impl AmfContext {
                     if ctx.retransmit_count < ctx.max_retransmit {
                         ctx.retransmit_count += 1;
                         ctx.last_sent = Some(now);
-                        if send {
+                        if send && !is_deaf {
                             due.send.push(ctx.clone());
                         }
                     } else {
@@ -5618,6 +5633,8 @@ pub struct AmfUe {
     pub power_saving_asked: crate::power_saving::Asked,
     /// MICO mode, as the last Registration Accept gave it.
     pub mico: Option<crate::power_saving::Mico>,
+    /// Extended DRX, as the last Registration Accept gave it.
+    pub extended_drx: Option<crate::extended_drx::ExtendedDrx>,
     /// What the NSSF said last about the UE's slices.
     pub slice_information: Option<Box<crate::slice_information::SliceInformation>>,
     /// Policy association
@@ -5901,6 +5918,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("configured_nssai", &self.configured_nssai);
         d.field("power_saving_asked", &self.power_saving_asked);
         d.field("mico", &self.mico);
+        d.field("extended_drx", &self.extended_drx);
         d.field("slice_information", &self.slice_information);
         d.field("policy_association", &self.policy_association);
         d.field("ue_policy_association", &self.ue_policy_association);
@@ -6457,6 +6475,7 @@ impl AmfUe {
             configured_nssai: None,
             power_saving_asked: Default::default(),
             mico: None,
+            extended_drx: None,
             slice_information: None,
             policy_association: PolicyAssociation::default(),
             ue_policy_association: PolicyAssociation::default(),
@@ -7102,6 +7121,8 @@ pub struct PagingContext {
     /// a page triggered by a request of the same or a higher priority, and a
     /// positioning transfer brings no QoS flow priority), which takes it over.
     pub positioning_only: bool,
+    /// Extended DRX of the UE (#3632): it hears a page only in its Paging Time Windows.
+    pub extended_drx: Option<crate::extended_drx::ExtendedDrx>,
     /// The requests that wait for the page to end (#2827, #2828), if there are any.
     pub ended: Option<(
         tokio::sync::watch::Sender<PageEnd>,
@@ -7188,6 +7209,7 @@ impl Default for PagingContext {
             location_only: false,
             joined_transfers: Vec::new(),
             positioning_only: false,
+            extended_drx: None,
             ended: None,
         }
     }
