@@ -6,7 +6,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use nextgcore_sbi::test_support::NfSpawn;
+use nextgcore_sbi::test_support::{claim_port, NfSpawn};
 
 struct Killed(Child);
 impl Drop for Killed {
@@ -75,8 +75,10 @@ fn amfd_binds_its_yaml_ngap_and_sbi_addresses_unless_overridden() {
     let ngap = std::cell::Cell::new(0);
     let yaml_amfd = NfSpawn::new(env!("CARGO_BIN_EXE_nextgcore-amfd"), "amfd-1311-yaml")
         .ready_when_accepting("127.0.0.2".parse().unwrap())
+        // It binds NGAP before that.
+        .ready_when_logged("Namf SBI HTTP/2 server listening on")
         .spawn(|cmd, sbi, _| {
-            ngap.set(free_udp("127.0.0.2"));
+            ngap.set(claim_port(free_udp("127.0.0.2")));
             std::fs::write(
                 &config,
                 format!(

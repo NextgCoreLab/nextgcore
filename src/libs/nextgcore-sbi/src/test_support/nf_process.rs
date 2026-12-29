@@ -24,6 +24,11 @@
 //!   review);
 //! - on any other exit it fails at once and prints the child's stderr.
 //!
+//! The probe itself can outlive its drop: a process that another thread forks in
+//! that moment has a copy of the socket until its `exec`, and the port still
+//! accepts. The NF would count as ready before it runs, so a port is handed to
+//! `configure` only once it refuses connections.
+//!
 //! A port "this spawn chose" is the one handed to `configure`, plus any
 //! `configure` draws with [`spawn_port`]. An in-use line that names no port
 //! (pcfd's SBI bind error carries none) is taken as the spawn's own.
@@ -104,6 +109,30 @@ pub fn free_port_on(ip: IpAddr) -> u16 {
         }
     }
     panic!("could not obtain an unused port on {ip} in 256 attempts");
+}
+
+/// Whether `addr` refuses connections, now or at some time `within`.
+fn closes(addr: SocketAddr, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// The first port that `draw` gives on which nothing accepts any more. See the
+/// module docs.
+fn closed_port(ip: IpAddr, within: Duration, mut draw: impl FnMut() -> u16) -> u16 {
+    for _ in 0..16 {
+        let port = draw();
+        if closes(SocketAddr::new(ip, port), within) {
+            return port;
+        }
+    }
+    panic!("16 ports drawn on {ip} still accept connections");
 }
 
 thread_local! {
@@ -450,7 +479,10 @@ impl<F: FnMut(&mut Command, u16, &Path)> Run<F> {
         self.attempt += 1;
         let port = match (self.attempt, self.spec.first_port) {
             (1, Some(p)) => p,
-            _ => free_port_on(self.spec.port_ip),
+            _ => {
+                let ip = self.spec.port_ip;
+                closed_port(ip, Duration::from_secs(1), || free_port_on(ip))
+            }
         };
         let dir = PathBuf::from(format!("{}-{}", self.base.display(), self.attempt));
         std::fs::create_dir_all(&dir).expect("scratch dir");
@@ -576,6 +608,35 @@ mod tests {
     }
 
     use super::*;
+
+    /// A forked child holds a copy of a probe's socket until its `exec`; the clone here
+    /// stands in for it.
+    #[test]
+    fn a_port_is_handed_out_once_it_refuses() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (addr, copy) = (probe.local_addr().unwrap(), probe.try_clone().unwrap());
+        drop(probe);
+        assert!(TcpStream::connect(addr).is_ok(), "the copy accepts");
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(copy);
+        });
+        let port = closed_port(addr.ip(), Duration::from_secs(20), || addr.port());
+        assert_eq!(port, addr.port());
+        assert!(child.is_finished() || TcpStream::connect(addr).is_err());
+        child.join().unwrap();
+    }
+
+    #[test]
+    fn a_port_that_goes_on_accepting_is_passed_over() {
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let held = other.local_addr().unwrap().port();
+        // Nothing listens on port 1.
+        let mut ports = [held, 1].into_iter();
+        let port = closed_port(ip, Duration::from_millis(50), || ports.next().unwrap());
+        assert_eq!(port, 1);
+    }
 
     #[test]
     fn the_ports_an_in_use_line_names() {

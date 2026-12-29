@@ -156,6 +156,8 @@ A UE can leave its APN and its protocol configuration options out of the attach 
 
 ## A UE from 5GS
 
+`deploy/eks/profiles/interworking` is an example with both cores. Its `mme.yaml` has N26 on port 2124, because S11 has 2123 on the same address, and the AMF has `AMF_N26_MME_ADDR` with that port.
+
 With N26 on, an idle UE that comes from 5GS keeps its PDU sessions as PDN connections (TS 23.502 §4.11.1.3.2, #3703).
 
 - `mmed` creates each PDN connection at the SGW-C, with all its bearers and the F-TEIDs of the PDN GW that the AMF gave.
