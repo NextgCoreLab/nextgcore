@@ -992,6 +992,38 @@ sub case_uplink_rule {
     show(removed => $r->{status}, uplink => join ',', grep { $_ >= 1024 } sort { $a <=> $b } keys %{ $n4->{pdr} });
 }
 
+# A decision with a rule for a TSC flow and the containers for the ports and the bridge, to a UPF with
+# the TSCU feature and to one without. Then the rule goes, and the PCF says nothing of the containers.
+sub case_tsc {
+    my $log = "$arg{dir}/smf.log";
+    for my $tscu (1, 0) {
+        my $from = -s $log // 0;
+        $upf{psa}{features} = $tscu ? "\x10\0\0\x40\0\0\0" : "\x10\0\0\0\0\0\0";
+        start();
+        my ($s, $since) = (session(1, 5), now);
+        my $n4 = $s->{n4};
+        my $at = sub { my ($p) = @_; return !$n4->{pdr}{$p} ? 'none' : join '-', map { "$_:$n4->{qer}{$_}{mbr}" } @{ $n4->{pdr}{$p} } };
+        my $tsc = sub { join(',', map { unpack 'H*', $_ } map { @{ $_->{ie}{199} || [] } } got('psa', 52, $since)) || 'none' };
+        my $r = pcf_decides($s, { pccRules => { p1 => { pccRuleId => 'p1', precedence => 20, refQosData => ['q1'],
+                    tscaiInputDl => { periodicity => 1000, burstArrivalTime => '2026-01-01T00:00:00Z' },
+                    flowInfos => [{ flowDescription => 'permit out ip from 192.0.2.1 to assigned', flowDirection => 'BIDIRECTIONAL' }] } },
+            qosDecs => { q1 => { qosId => 'q1', '5qi' => 82, gbrUl => '1 Mbps', gbrDl => '2 Mbps', maxbrUl => '3 Mbps', maxbrDl => '4 Mbps',
+                    arp => { priorityLevel => 3, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } },
+            tsnBridgeManCont => { bridgeManCont => '4eI=' }, tsnPortManContDstt => { portManCont => '0Q==', portNum => 1 },
+            tsnPortManContNwtts => [{ portManCont => '8fLz', portNum => 7 }] });
+        run(1);
+        open my $f, '<', $log or stop("no log: $!");
+        seek $f, $from, 0;
+        show(tscu => $tscu, notify => $r->{status}, downlink => $at->(512), uplink => $at->(1024), containers => $tsc->(),
+            told => scalar(grep { /did not advertise TSCU/ } <$f>));
+        $since = now;
+        $r = pcf_decides($s, { pccRules => { p1 => undef } });
+        run(1);
+        show(removed => $r->{status}, downlink => $at->(512), uplink => $at->(1024), containers => $tsc->(), session => there($s));
+        kill_smf();
+    }
+}
+
 # The UE asks for a QoS rule with a guaranteed bit rate, and deletes it. The PCF refuses another
 # one, and is not asked for one with an unknown packet filter component.
 sub case_ue_qos {
