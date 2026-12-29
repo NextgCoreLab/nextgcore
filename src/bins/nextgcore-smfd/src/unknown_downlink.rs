@@ -1,19 +1,25 @@
 //! A session in 5GS whose downlink may be at an SGW (#3817). The UPF did not answer the request
-//! that moves it there ([`crate::eps_takeover::switch`]), and may have taken it all the same.
+//! that moves it there, with N26 or without, and may have taken it all the same.
 //!
 //! It is recorded with the policy binding before the request is sent, and until the UPF has
-//! confirmed where the downlink goes. After such a silence the PFCP association counts as down.
-//! Once it is up again with its sessions, the user plane connection is deactivated (TS 23.502
-//! §4.3.7): the UPF buffers and reports the downlink data, and the NG-RAN releases its resources.
-//! The next data of either side then sets it up anew.
+//! confirmed where the downlink goes. Each of these requests, and each change of the record, is made
+//! with the `dl_far_locks` entry of the session held.
+//!
+//! After such a silence the PFCP association counts as down. Once it is up again with its sessions,
+//! the user plane connection is deactivated (TS 23.502 §4.3.7): the UPF buffers and reports the
+//! downlink data of all QoS flows, and the NG-RAN releases its resources. The next data of either
+//! side then sets it up anew.
 
 use std::sync::Arc;
 
 use crate::context::{smf_self, UpCnxState};
-use crate::n4_build::apply_action::{BUFF, NOCP};
+use crate::n4_build::{
+    apply_action::{BUFF, NOCP},
+    SessionModificationParams,
+};
 use crate::pfcp_path::{self, PfcpClient, PfcpRequestError};
 use crate::session_modification::update_binding;
-use crate::{eps_takeover, lookup_policy_binding};
+use crate::{eps_flows, eps_takeover, lookup_policy_binding};
 
 /// The UPF is asked to send the downlink of `sm_context_ref` to an SGW. Whether it was not known
 /// before that either.
@@ -26,11 +32,11 @@ pub(crate) fn begin(sm_context_ref: &str) -> bool {
 }
 
 /// `error` is the outcome of that request, and `before` what [`begin`] said.
-pub(crate) fn failed(sm_context_ref: &str, error: &anyhow::Error, before: bool) {
+pub(crate) fn failed(sm_context_ref: &str, error: &PfcpRequestError, before: bool) {
     // Refused or not sent.
     let has_changed_nothing = matches!(
-        error.downcast_ref::<PfcpRequestError>(),
-        Some(PfcpRequestError::Rejected { .. } | PfcpRequestError::NotAssociated)
+        error,
+        PfcpRequestError::Rejected { .. } | PfcpRequestError::NotAssociated
     );
     if has_changed_nothing {
         update_binding(sm_context_ref, |b| b.downlink_unknown = before);
@@ -42,21 +48,11 @@ pub(crate) fn failed(sm_context_ref: &str, error: &anyhow::Error, before: bool) 
     }
 }
 
-/// The UPF has confirmed the downlink of `sm_context_ref`, `in_5gs` or not. The caller holds its
-/// `dl_far_locks` entry.
-pub(crate) fn confirmed(sm_context_ref: &str, in_5gs: bool) {
-    if !is_unknown(sm_context_ref) {
-        return;
+/// The UPF has confirmed the downlink of `sm_context_ref`.
+pub(crate) fn confirmed(sm_context_ref: &str) {
+    if lookup_policy_binding(sm_context_ref).is_some_and(|b| b.downlink_unknown) {
+        update_binding(sm_context_ref, |b| b.downlink_unknown = false);
     }
-    update_binding(sm_context_ref, |b| b.downlink_unknown = false);
-    // A move to EPS that has begun meanwhile sends its request after this one.
-    if in_5gs && eps_takeover::has_left_5gs(sm_context_ref) {
-        update_binding(sm_context_ref, |b| b.downlink_unknown = true);
-    }
-}
-
-fn is_unknown(sm_context_ref: &str) -> bool {
-    lookup_policy_binding(sm_context_ref).is_some_and(|b| b.downlink_unknown)
 }
 
 /// Settle the sessions at the UPF of `client`, if it is associated.
@@ -90,6 +86,8 @@ pub(crate) fn spawn_retry(client: &PfcpClient) {
 
 async fn settle(sm_context_ref: &str, smf_seid: u64) {
     let was_active = {
+        let mut params = SessionModificationParams::default();
+        let back = eps_flows::back(sm_context_ref, &mut params).await;
         let _far =
             crate::SmContextLock::acquire(crate::dl_far_locks(), &smf_seid.to_string()).await;
         // Confirmed, moved or released meanwhile.
@@ -105,11 +103,15 @@ async fn settle(sm_context_ref: &str, smf_seid: u64) {
         // That of a UE that cannot be reached is put back.
         let of_unreachable = binding.ue_unreachable.and_then(|u| u.upf_action);
         let action = of_unreachable.unwrap_or(BUFF | NOCP);
-        if let Err(e) = crate::pfcp_set_dl_far_action(smf_seid, upf_seid, action).await {
+        params.update_fars_apply_action = vec![(crate::DL_FAR_ID, action)];
+        if let Err(e) = crate::pfcp_modify_with(smf_seid, upf_seid, &params).await {
             log::warn!("ref={sm_context_ref}: the downlink is still not known ({e})");
             return;
         }
-        confirmed(sm_context_ref, true);
+        confirmed(sm_context_ref);
+        if let Some(back) = back {
+            back.done();
+        }
         let ctx = smf_self();
         let Ok(ctx) = ctx.read() else { return };
         let deactivated = ctx.sess_modify_by_sm_context_ref(sm_context_ref, |s| {

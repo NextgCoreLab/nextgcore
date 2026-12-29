@@ -2,14 +2,11 @@
 # Docker container configuration for 5G Core deployment
 
 logger:
-  file:
-    path: /var/log/nextgcore/smf.log
   level: info
 
 global:
   max:
     ue: 1024
-    peer: 64
 
 smf:
   sbi:
@@ -19,13 +16,6 @@ smf:
     client:
       nrf:
         - uri: https://172.23.0.10:7777
-  pfcp:
-    server:
-      - address: 172.23.0.4
-        port: 8805
-    client:
-      upf:
-        - address: 172.23.0.7
   gtpc:
     server:
       - address: 172.23.0.4
@@ -43,11 +33,3 @@ smf:
     - 2001:4860:4860::8888
     - 2001:4860:4860::8844
   mtu: 1400
-  # TLS configuration (G36: SBI TLS)
-  # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-  tls:
-    enabled: false
-    cert: /etc/nextgcore/certs/smf.crt
-    key: /etc/nextgcore/certs/smf.key
-    ca: /etc/nextgcore/certs/ca.crt
-    min_version: "1.2"

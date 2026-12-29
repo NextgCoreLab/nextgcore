@@ -8,26 +8,21 @@ Configuration is split three ways: a YAML file (default `/etc/nextgcore/sgwc.yam
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/epc/sgwc.yaml` (mounted read-only to `/etc/nextgcore/sgwc.yaml` by `docker-compose-epc.yml`):
+From `nextgcore/docker/rust/configs/epc/sgwc.yaml`, without its comments (mounted read-only to `/etc/nextgcore/sgwc.yaml` by `docker-compose-epc.yml`):
 
 ```yaml
-# NextGCore SGW-C Configuration for Docker EPC Deployment
-# Rust implementation
-
 logger:
-  file:
-    path: /var/log/nextgcore/sgwc.log
   level: info
 
 global:
   max:
     ue: 1024
-    peer: 64
 
 sgwc:
   gtpc:
     server:
       - address: 172.24.0.3
+
   pfcp:
     server:
       - address: 172.24.0.3
@@ -47,7 +42,7 @@ Parsed by `src/bins/nextgcore-sgwcd/src/config.rs`. Every field is optional; a m
 | `global.max.ue` | integer | `1024` | UE limit of the SGW-C's context (#2376); the PDN connection (session), bearer and tunnel limits are 4, 16 and 32 times it (4096, 16384, 32768 by default). Read even without an `sgwc:` section; `0` keeps the default, with a warning. |
 | `sgwc.gtpc.server[0].address` | string | none | Advertised S11/S5-C control-plane address when the S11 socket is bound to a wildcard (the default) and `SGWC_S11_ADVERTISE` is unset (#482). It is **not** used as the GTP-U address; set `SGWC_GTPU_ADVERTISE` to the SGW-U's address. |
 
-Not read: `logger.*` (use `-l/--log-level`) and `global.max.*` other than `global.max.ue`.
+`logger.level` is read too, see the flags below. A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 > **Clock:** this NF refuses to start when the local clock reads before 2020-01-01, because its PFCP Recovery Time Stamp would be wrong. See [A set clock is required](overview.md#a-set-clock-is-required-pfcp-nfs) for the remedy on RTC-less hosts.
 

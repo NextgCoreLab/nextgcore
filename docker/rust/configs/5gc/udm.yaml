@@ -2,14 +2,11 @@
 # Docker container configuration for 5G Core deployment
 
 logger:
-  file:
-    path: /var/log/nextgcore/udm.log
   level: info
 
 global:
   max:
     ue: 1024
-    peer: 64
 
 udm:
   hnet:
@@ -39,11 +36,3 @@ udm:
       # 5.2.3.1-1), SCP and UDR. Each service has its own list, which this one can only
       # make shorter. A service whose consumers are all left out is not registered.
       allowed_nf_types: [AMF, SMF, SMSF, NEF, 5G_DDNMF, TSCTSF, NWDAF, DCCF, LMF, GMLC, EIF, SMS_GMSC, HSS, AUSF, SCP, UDR]
-    # TLS configuration (G36: SBI TLS)
-    # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-    tls:
-      enabled: false
-      cert: /etc/nextgcore/certs/udm.crt
-      key: /etc/nextgcore/certs/udm.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"

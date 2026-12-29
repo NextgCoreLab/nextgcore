@@ -14,14 +14,7 @@
 # off so the dev/E2E data-plane path keeps working.
 
 logger:
-  file:
-    path: /var/log/nextgcore/nrf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 nrf:
   serving:

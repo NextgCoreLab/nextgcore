@@ -472,12 +472,15 @@ fn downlink_pdrs(binding: &PolicyBinding, qfi: u8) -> impl Iterator<Item = u16> 
     rules.flat_map(|r| r.dl_pdr_ids.iter().copied())
 }
 
-/// The packets of `flow` go through the FAR of the session again.
+/// The packets of `flow` go through the FAR of the session again. After a move that the UPF did not
+/// answer they may go through one of their own, which the UPF has or not: so it is not removed, and
+/// the next move sets it.
 fn to_session_far(binding: &PolicyBinding, flow: &QosFlow, params: &mut SessionModificationParams) {
-    if let Some(far) = own_far(flow) {
+    let far = own_far(flow);
+    if far.is_some() || binding.downlink_unknown {
         let pdrs = downlink_pdrs(binding, flow.qfi).map(|pdr| (pdr, DL_FAR_ID));
         params.update_pdr_fars.extend(pdrs);
-        params.remove_far_ids.push(far);
+        params.remove_far_ids.extend(far);
     }
 }
 
@@ -752,8 +755,8 @@ async fn activate_one(
     Ok(Some(bearer.ebi))
 }
 
-/// The downlink of a session goes to the NG-RAN with a PFCP message. Until it is [`done`], the
-/// session has the bearers of its flows.
+/// The downlink of a session goes to the NG-RAN, or into the buffer, with a PFCP message. Until it
+/// is [`done`], the session has the bearers of its flows.
 ///
 /// [`done`]: Self::done
 pub(crate) struct Back {
@@ -761,13 +764,16 @@ pub(crate) struct Back {
     _applying: SmContextLock,
 }
 
-/// Add to `params`, which send the downlink of the session to the NG-RAN, that all its flows
-/// go there. `None` when they do already.
+/// Add to `params`, which set the downlink of the session in 5GS, that all its flows go the same
+/// way. `None` when they do already.
 pub(crate) async fn back(
     sm_context_ref: &str,
     params: &mut SessionModificationParams,
 ) -> Option<Back> {
-    let in_eps = |b: &PolicyBinding| b.qos_flows.iter().any(|f| f.has_own_far);
+    let in_eps = |b: &PolicyBinding| {
+        let mut flows = b.qos_flows.iter();
+        flows.any(|f| f.has_own_far || b.downlink_unknown)
+    };
     crate::lookup_policy_binding(sm_context_ref).filter(in_eps)?;
     let _applying = applying(sm_context_ref).await;
     let binding = crate::lookup_policy_binding(sm_context_ref)?;

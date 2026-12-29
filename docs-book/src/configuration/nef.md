@@ -35,8 +35,8 @@ Everything else is configured by flags.
 |---|---|---|---|
 | `-c, --config` | path | `/etc/nextgcore/nef.yaml` | Configuration file path. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
-| `-l, --log-file` | path | unset | Log file path. |
-| `-m, --no-color` | flag | off | Disable colored output. |
+| `-l, --log-file` | path | unset | Accepted, without effect: logs go to stderr. |
+| `-m, --no-color` | flag | off | Accepted, without effect. `RUST_LOG_STYLE=never` turns the colours off. |
 | `--sbi-addr` / `--sbi-port` | string / u16 | `127.0.0.1` (loopback, #1308) / `7817` | SBI bind address and port. |
 | `--sbi-advertise` | string | unset | The host in the NRF NFProfile and the default `--notify-base` (#1322). Then `NEXTGCORE_SBI_ADVERTISE`, then `--sbi-addr` when it is not a wildcard. A wildcard is never advertised. |
 | `--tls`, `--tls-cert`, `--tls-key` | flag, path, path | off | TLS on the SBI listener. |
@@ -59,6 +59,7 @@ Everything else is configured by flags.
 | Variable | Default | Description |
 |---|---|---|
 | `NEXTGCORE_NEF_STATE_FILE` | unset | Snapshot file when `--state-file` is absent. |
+| `NEF_METRICS_PORT` | `9090` | Port of `/metrics`, at the host in `NEXTGCORE_METRICS_BIND`. Only with the demo D445A (cargo feature `demo-d445a-fl-t8`) on. |
 | `NEXTGCORE_SBI_OAUTH2_REQUIRE` | unset | Overrides the YAML OAuth2 knob. |
 | `NEF_RECONCILE_INTERVAL_SECS` | `30` | How often deferred southbound legs are retried. |
 | `NEF_PENDING_LEG_DEADLINE_SECS` | `300` | How long a deferred southbound leg is retried before it expires and is removed (#111). |

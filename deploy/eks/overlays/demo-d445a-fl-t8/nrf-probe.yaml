@@ -22,9 +22,6 @@ spec:
           env:
             - name: NEXTGCORE_NRF_TLS_SERVER_NAME
               value: nrf
-            # The instance IDs its certificates name (scenario.sh AF2, NW2).
-            - name: D445A_PROBE_IDS
-              value: "6b1d7e3c-0000-4000-8000-0000000480af 6b1d7e3c-0000-4000-8000-0000000480bb"
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
