@@ -247,7 +247,7 @@ impl std::fmt::Display for ActivationError {
 
 /// The EBI of the session's default bearer: the first bearer stored for it, which is the
 /// one Create Session established.
-fn default_ebi(ctx: &context::SmfContext, sess: &SmfSess) -> Option<u8> {
+pub(crate) fn default_ebi(ctx: &context::SmfContext, sess: &SmfSess) -> Option<u8> {
     sess.bearer_ids
         .iter()
         .filter_map(|&id| ctx.bearer_find_by_id(id))
@@ -564,6 +564,126 @@ pub(crate) fn parse_create_bearer_response(raw: &[u8]) -> Result<CreateBearerRes
     })
 }
 
+/// Why a bearer that the SGW-C was asked to create does not exist here.
+pub(crate) struct NotCreated {
+    why: String,
+    /// The identity under which the SGW-C has it nevertheless, and why it is not kept.
+    there: Option<(u8, &'static str)>,
+}
+
+impl NotCreated {
+    /// The bearer is gone here: the SGW-C deletes it too, if it has it. The reason.
+    pub(crate) async fn end(
+        self,
+        server: &S5S8Server,
+        sess: &SmfSess,
+        linked_ebi: u8,
+        peer: std::net::SocketAddr,
+    ) -> String {
+        if let Some((ebi, why)) = self.there {
+            delete_there(server, sess, ebi, linked_ebi, peer, why).await;
+        }
+        self.why
+    }
+}
+
+/// The SGW-C has accepted the bearer `ebi`, and this PGW-C does not keep it.
+pub(crate) async fn delete_there(
+    server: &S5S8Server,
+    sess: &SmfSess,
+    ebi: u8,
+    linked_ebi: u8,
+    peer: std::net::SocketAddr,
+    why: &str,
+) {
+    let del = crate::gtp_build::build_delete_bearer_request(
+        sess,
+        ebi,
+        linked_ebi,
+        None,
+        Some(Gtp2Cause::NoResourcesAvailable),
+    );
+    log::warn!(
+        "dedicated bearer EBI {ebi}: accepted by the SGW-C but not kept here ({why}); Delete \
+         Bearer Request sent"
+    );
+    server
+        .send_request(peer, del, gtp2_message_type::DELETE_BEARER_REQUEST)
+        .await;
+}
+
+/// Send the encoded Create Bearer Request for `bearer`, under the sequence number of a Bearer
+/// Resource Command if there is one. `bearer` gets the identity that the MME assigned and the
+/// SGW's S5/S8-U endpoint; the caller stores them.
+pub(crate) async fn create_there(
+    server: &S5S8Server,
+    sess: &SmfSess,
+    bearer: &mut SmfBearer,
+    linked_ebi: u8,
+    (peer, request, command): (std::net::SocketAddr, Vec<u8>, Option<u32>),
+) -> Result<(), NotCreated> {
+    let failed = |why| NotCreated { why, there: None };
+    let kind = gtp2_message_type::CREATE_BEARER_REQUEST;
+    let raw = (server.request(peer, request, kind, command).await).map_err(failed)?;
+
+    // Step 4: the answer.
+    let rsp = parse_create_bearer_response(&raw)
+        .map_err(|e| failed(format!("Create Bearer Response {e}")))?;
+    let assigned = rsp.bearer_context.as_ref().map(|bc| bc.ebi).unwrap_or(0);
+    // #1182 review: once the SGW-C (and the MME behind it) has ACCEPTED the bearer under
+    // a valid EBI, every exit that does not keep it here must delete it there too (TS
+    // 23.401 §5.4.4.1), or they hold an active bearer this PGW has removed. Not for the
+    // LBI: a Delete Bearer Request naming it releases the whole PDN connection.
+    let accepted_there = matches!(
+        rsp.cause,
+        Gtp2Cause::RequestAccepted | Gtp2Cause::RequestAcceptedPartially
+    ) && rsp
+        .bearer_context
+        .as_ref()
+        .is_some_and(|bc| bc.cause == Gtp2Cause::RequestAccepted)
+        && (5..=15).contains(&assigned)
+        && assigned != linked_ebi;
+    let not_kept = |not_kept: &'static str, why| NotCreated {
+        why,
+        there: accepted_there.then_some((assigned, not_kept)),
+    };
+    let ebi_taken = context::smf_self()
+        .read()
+        .ok()
+        .and_then(|ctx| ctx.bearer_find_by_ebi(sess.id, assigned))
+        .is_some_and(|b| b.id != bearer.id);
+    if !(5..=15).contains(&assigned) || ebi_taken {
+        let why = format!(
+            "the Create Bearer Response assigned EBI {assigned}, which is not a free EPS \
+             bearer identity of this PDN connection"
+        );
+        return Err(not_kept("its EBI is taken here", why));
+    }
+    if let CreateBearerResponseResult::Rejected { .. } =
+        handle_create_bearer_response(sess, bearer, &rsp)
+    {
+        let why = format!(
+            "the Create Bearer Response refused the bearer (cause {:?}, bearer cause {:?})",
+            rsp.cause,
+            rsp.bearer_context.as_ref().map(|bc| bc.cause)
+        );
+        // Accepted, but without the SGW's S5/S8-U F-TEID.
+        return Err(not_kept("no S5/S8-U SGW F-TEID", why));
+    }
+    if sgw_outer_header(bearer).is_none() {
+        let why = "the SGW's S5/S8-U F-TEID carries no address";
+        return Err(not_kept(why, why.into()));
+    }
+    Ok(())
+}
+
+/// The SGW-C that has `sess`, on S5/S8-C.
+pub(crate) fn sgw_of(sess: &SmfSess) -> Option<std::net::SocketAddr> {
+    let v4 = sess.sgw_s5c_ip.ipv4.map(std::net::IpAddr::V4);
+    let ip = v4.or(sess.sgw_s5c_ip.ipv6.map(std::net::IpAddr::V6))?;
+    Some(std::net::SocketAddr::new(ip, crate::gtp_path::sgw_port()))
+}
+
 /// Activate a dedicated EPS bearer on session `sess_id` (TS 23.401 §5.4.1).
 ///
 /// Returns the stored bearer, with the EBI the MME assigned.
@@ -589,14 +709,9 @@ pub async fn activate(
             .ok_or_else(|| NotSent(Gtp2Cause::ContextNotFound, format!("no session {sess_id}")))?;
         // The SGW's current S5/S8-C F-TEID: an SGW relocation's Modify Bearer Request
         // replaces it, so a later bearer goes to the new SGW.
-        let sgw_ip = sess
-            .sgw_s5c_ip
-            .ipv4
-            .map(std::net::IpAddr::V4)
-            .or(sess.sgw_s5c_ip.ipv6.map(std::net::IpAddr::V6));
-        let peer = match (req.command, sgw_ip) {
+        let peer = match (req.command, sgw_of(&sess)) {
             (Some((from, _)), _) => from,
-            (None, Some(ip)) => std::net::SocketAddr::new(ip, crate::gtp_path::sgw_port()),
+            (None, Some(sgw)) => sgw,
             (None, None) => {
                 return Err(NotSent(
                     Gtp2Cause::ContextNotFound,
@@ -762,98 +877,19 @@ pub async fn activate(
             .map(|p| format!(", PTI {p} (UE-requested)"))
             .unwrap_or_default()
     );
-    let answer = server
-        .request(
-            peer,
-            encoded,
-            gtp2_message_type::CREATE_BEARER_REQUEST,
-            req.command.map(|(_, seq)| seq),
-        )
-        .await;
-    let raw = match answer {
-        Ok(raw) => raw,
-        Err(e) => {
-            roll_back(&sess, &bearer, false).await;
-            return Err(Failed(e));
-        }
-    };
-
-    // Step 4: the answer.
-    let rsp = match parse_create_bearer_response(&raw) {
-        Ok(rsp) => rsp,
-        Err(e) => {
-            roll_back(&sess, &bearer, false).await;
-            return Err(Failed(format!("Create Bearer Response {e}")));
-        }
-    };
-    let assigned = rsp.bearer_context.as_ref().map(|bc| bc.ebi).unwrap_or(0);
-    // #1182 review: once the SGW-C (and the MME behind it) has ACCEPTED the bearer under
-    // a valid EBI, every exit that does not keep it here must delete it there too (TS
-    // 23.401 §5.4.4.1), or they hold an active bearer this PGW has removed. Not for the
-    // LBI: a Delete Bearer Request naming it releases the whole PDN connection.
-    let accepted_there = matches!(
-        rsp.cause,
-        Gtp2Cause::RequestAccepted | Gtp2Cause::RequestAcceptedPartially
-    ) && rsp
-        .bearer_context
-        .as_ref()
-        .is_some_and(|bc| bc.cause == Gtp2Cause::RequestAccepted)
-        && (5..=15).contains(&assigned)
-        && assigned != linked_ebi;
-    let delete_there = |why: &'static str| {
-        let del = crate::gtp_build::build_delete_bearer_request(
-            &sess,
-            assigned,
-            linked_ebi,
-            None,
-            Some(Gtp2Cause::NoResourcesAvailable),
-        );
-        async move {
-            log::warn!(
-                "dedicated bearer EBI {assigned}: accepted by the SGW-C but not kept here \
-                 ({why}); Delete Bearer Request sent"
-            );
-            server
-                .send_request(peer, del, gtp2_message_type::DELETE_BEARER_REQUEST)
-                .await;
-        }
-    };
-    let ebi_taken = handle
-        .read()
-        .ok()
-        .and_then(|ctx| ctx.bearer_find_by_ebi(sess.id, assigned))
-        .is_some_and(|b| b.id != bearer.id);
-    if !(5..=15).contains(&assigned) || ebi_taken {
+    let command = req.command.map(|(_, seq)| seq);
+    let created = create_there(
+        server,
+        &sess,
+        &mut bearer,
+        linked_ebi,
+        (peer, encoded, command),
+    );
+    if let Err(refused) = created.await {
         roll_back(&sess, &bearer, false).await;
-        if accepted_there {
-            delete_there("its EBI is taken here").await;
-        }
-        return Err(Failed(format!(
-            "the Create Bearer Response assigned EBI {assigned}, which is not a free EPS \
-             bearer identity of this PDN connection"
-        )));
+        return Err(Failed(refused.end(server, &sess, linked_ebi, peer).await));
     }
-    if let CreateBearerResponseResult::Rejected { .. } =
-        handle_create_bearer_response(&sess, &mut bearer, &rsp)
-    {
-        roll_back(&sess, &bearer, false).await;
-        if accepted_there {
-            // Accepted, but without the SGW's S5/S8-U F-TEID.
-            delete_there("no S5/S8-U SGW F-TEID").await;
-        }
-        return Err(Failed(format!(
-            "the Create Bearer Response refused the bearer (cause {:?}, bearer cause {:?})",
-            rsp.cause,
-            rsp.bearer_context.as_ref().map(|bc| bc.cause)
-        )));
-    }
-    if sgw_outer_header(&bearer).is_none() {
-        roll_back(&sess, &bearer, false).await;
-        if accepted_there {
-            delete_there("the S5/S8-U SGW F-TEID carries no address").await;
-        }
-        return Err(Failed("the SGW's S5/S8-U F-TEID carries no address".into()));
-    }
+    let assigned = bearer.ebi;
     let sgw_addr = bearer
         .sgw_s5u_ip
         .ipv4
@@ -881,7 +917,8 @@ pub async fn activate(
             roll_back(&sess, &bearer, true).await;
             // The SGW-C and the MME hold the bearer now; TS 23.401 §5.4.4.1 has the PGW
             // delete it rather than leave them a bearer it cannot carry.
-            delete_there("the PGW-U did not install its downlink").await;
+            let why = "the PGW-U did not install its downlink";
+            delete_there(server, &sess, assigned, linked_ebi, peer, why).await;
             return Err(Failed(format!(
                 "the PGW-U did not install the downlink ({e}); Delete Bearer Request sent"
             )));

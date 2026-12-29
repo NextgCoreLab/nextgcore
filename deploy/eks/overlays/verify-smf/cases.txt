@@ -200,3 +200,9 @@ framed-routes second=1 answer=201/EST-ACCEPT uplink=203\.0\.113\.0/24 downlink=2
 framed-routes older=1 n1=REL-COMMAND-36 cause=36 upf=no
 framed-routes changed=204 n1=REL-COMMAND-39 cause=39 upf=no
 framed-routes refused=1 answer=201/EST-ACCEPT uplink=none downlink=none pcf=198\.51\.100\.0/24 left=1
+# tsc (#2507): the rule for the TSC flow is QFI 1 at the UPF with and without its TSCU feature. The containers (IE 199)
+# are one for port 7 (202 and 197) and one for the bridge (266). They are not sent again when the rule goes.
+tsc tscu=1 notify=204 downlink=512:3/4-769:3/4 uplink=512:3/4-769:3/4 containers=00ca0003f1f2f300c5000400000007,010a0002e1e2 told=0
+tsc removed=204 downlink=none uplink=none containers=none session=200
+tsc tscu=0 notify=204 downlink=512:3/4-769:3/4 uplink=512:3/4-769:3/4 containers=none told=1
+tsc removed=204 downlink=none uplink=none containers=none session=200

@@ -252,13 +252,10 @@ set is in memory and does not survive a restart.
 
 **Limits worth knowing:**
 
-- **The UPF's `tsn_bridge` is still `None`.** Driving it needs the N4 leg — a PFCP
-  TSC container codec, an `smfd` path that carries it, and a `upfd` consumer.
-  `nextgcore-pfcp` has the IE type constants (`CreateBridgeInfoForTsc` 194,
-  `TscManagementInformationSmr` 199 …) with **zero users** and no container codec,
-  and the `tscu` UP-function-feature bit is encoded and decoded but never acted on.
-  Tracked separately; #284's own suggested approach makes this piece meaningful
-  only once that codec exists.
+- **The containers do not reach the UPF of this project.** `smfd` sends them on N4 (IE 199)
+  only to a UPF that announces the `TSCU` feature. `upfd` can take and store them, but does not
+  announce it, since it has no NW-TT that would act on them. `smfd` then logs that the port and
+  bridge configuration is not enforced. The PCC rule for the TSC flow is enforced either way.
 - **The PMIC/UMIC octet strings are this build's own TLV encoding** of the managed
   objects a configuration determines, not the IEEE 802.1Q clause 12 encoding —
   there is no 802.1Q managed-object codec in this tree. The derivation (which

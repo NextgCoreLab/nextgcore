@@ -374,7 +374,7 @@ pub(super) fn moved(reference: &str, asked: &Asked) -> BTreeMap<u8, (Vec<u8>, Op
 }
 
 /// The FAR that a request gives each PDR of the kind `ie` (Create or Update PDR).
-fn far_of(body: &[u8], pdr: u16) -> BTreeMap<u16, u32> {
+pub(super) fn far_of(body: &[u8], pdr: u16) -> BTreeMap<u16, u32> {
     let pdrs = flat_ies(body).into_iter().filter(|(kind, _)| *kind == pdr);
     pdrs.filter_map(|(_, pdr)| {
         let ies: BTreeMap<u16, Vec<u8>> = flat_ies(&pdr).into_iter().collect();
@@ -386,7 +386,7 @@ fn far_of(body: &[u8], pdr: u16) -> BTreeMap<u16, u32> {
 }
 
 /// The FARs in the IEs `kind` (Create, Update or Remove FAR) of a request.
-fn fars(body: &[u8], kind: u16) -> Vec<u32> {
+pub(super) fn fars(body: &[u8], kind: u16) -> Vec<u32> {
     let all = flat_ies(body).into_iter().filter(|(k, _)| *k == kind);
     let id = |far: Vec<u8>| {
         let ies = flat_ies(&far);
@@ -1251,10 +1251,10 @@ async fn a_session_of_an_older_version_moves_with_one_bearer_3801() {
     net.end().await;
 }
 
-/// A UE that takes its session to EPS without N26 (#3707) gets the default bearer only. The MME
-/// gives the identities there, so those of the AMF do not count any more.
+/// A UE takes its session to EPS without N26 (#3707). The MME gives the identities there, so those
+/// of the AMF do not count any more. Its SGW-C does not hear the requests for more bearers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_taken_over_without_n26_has_one_bearer_3801() {
+async fn a_session_taken_over_without_n26_forgets_the_identities_3801() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _seeded = crate::context::SeededState::track();

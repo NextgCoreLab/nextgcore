@@ -13,16 +13,14 @@
 //! lmfd-LIB-01/02) and is **wired into
 //! [`crate::context::LmfContext::measurement_report`]** (via the runtime
 //! `try_real_solve` helper) as of lmfd-08. The solver selection order is:
-//! Multi-RTT (≥3 cells with `rtt_ns`) → AoA (≥2 cells with `aoa`) → ECID
-//! (serving cell with `timing_advance`). A7 (lmfd-11): when the cell coordinate
-//! registry is empty or no matching cells are found the runtime path returns
-//! `None` (no fabricated fix) — the heuristic placeholder is now test-only.
+//! Multi-RTT (≥3 cells with a two-sided RTT) → DL-TDOA (≥3 cells with
+//! `rstd_ns`) → AoA (≥2 cells with `aoa`) → ECID (serving cell with a timing
+//! term). A7 (lmfd-11): when the cell coordinate registry is empty or no
+//! matching cells are found the runtime path returns `None` (no fabricated fix)
+//! — the heuristic placeholder is now test-only.
 //!
-//! `solve_tdoa` and `TdoaObservation` remain available for lmfd-05/06 (NRPPa
-//! TDOA measurements) but are not yet called on the runtime path; the
-//! workspace `dead_code = "allow"` suppresses the lint. The solver math is
-//! exercised against closed-form synthetic geometries (known TRP coordinates +
-//! a known UE position) below.
+//! The solver math is exercised against closed-form synthetic geometries (known
+//! TRP coordinates + a known UE position) below.
 //!
 //! ## Coordinate model — local ENU tangent plane
 //!

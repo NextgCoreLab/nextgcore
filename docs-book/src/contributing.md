@@ -113,7 +113,7 @@ nextgcore/
 │   │   ├── nextgcore-smfd/  # SMF (also the EPC PGW-C)
 │   │   ├── nextgcore-upfd/  # UPF (also the EPC PGW-U)
 │   │   └── ...
-│   ├── libs/                # 23 shared libraries
+│   ├── libs/                # 25 shared libraries
 │   │   ├── nextgcore-core/        # Core types, state store
 │   │   ├── nextgcore-sbi/         # HTTP/2 SBI client + server, OAuth2, TLS
 │   │   ├── nextgcore-crypt/       # 5G cryptography (SUCI, AKA, PQC)

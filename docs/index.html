@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>NextGCore — Agentic 6G Core Network</title>
-  <meta name="description" content="5G Core Network in Rust. 28 Network Functions with AI-native analytics, intent-based automation, zero-trust security, and a 4G/EPC network-function set (MME, HSS, SGW, PCRF, PGW). 5GS&#8596;EPS interworking over N26 in both directions (off by default). Rel-15 baseline with selected Rel-16/17/18 features; 6G/Rel-20 capabilities are non-normative research prototypes (no frozen Rel-20 specs exist).">
+  <meta name="description" content="5G Core Network in Rust. 28 Network Functions with NF load analytics, TLS and OAuth2 on the SBI, and a 4G/EPC network-function set (MME, HSS, SGW, PCRF, PGW). 5GS&#8596;EPS interworking over N26 in both directions (off by default). Rel-15 baseline with selected Rel-16/17/18 features; 6G/Rel-20 capabilities are non-normative research prototypes (no frozen Rel-20 specs exist).">
   <link rel="stylesheet" href="css/style.css">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔷</text></svg>">
 </head>
@@ -15,7 +15,7 @@
   <a href="#" class="nav-logo">Next<span>GCore</span></a>
   <ul class="nav-links">
     <li><a href="#features">Features</a></li>
-    <li><a href="#ai-native">AI-Native</a></li>
+    <li><a href="#ai-native">Analytics &amp; Edge</a></li>
     <li><a href="#architecture">Architecture</a></li>
     <li><a href="#workflows">Workflows</a></li>
     <li><a href="#components">Components</a></li>
@@ -36,16 +36,16 @@
         <span>v0.2.0</span> &middot; 3GPP Rel-15 / Rel-16/17/18 features &middot; 6G prototypes (non-normative, no frozen Rel-20 specs)
       </div>
       <h1>Agentic <span class="accent">6G Core</span> Network</h1>
-      <p>The first AI-native 5G/6G Core Network — 28 Network Functions with ML-driven analytics, intent-based autonomous operations, zero-trust security, and edge intelligence — plus a 4G/EPC network-function set (MME, HSS, SGW, PCRF, and the SMF/UPF as PGW). Built in Rust, validated every night against the companion nextgsim gNB/UE and LTE eNB/UE simulators. 5GS&#8596;EPS interworking runs over <strong>N26</strong> in both directions behind off-by-default runtime switches (<code>AMF_N26_INTERWORKING</code>, <code>MME_N26_INTERWORKING</code>): idle-mode context transfer (TS 23.502 &#167;4.11.1.3) and connected-mode handover with GTPv2-C Forward Relocation (&#167;4.11.1.2), with the AMF and the MME each as source and target, Relocation Cancel, and data-forwarding tunnels for EPS&#8594;5GS. A 5GS&#8594;EPS handover still establishes no data forwarding, and the N26 handover is not yet exercised by the nightly end-to-end run. See the <a href="features.html">feature matrix</a>.</p>
+      <p>A 5G core network with 28 Network Functions: the 5G SA core, load analytics, positioning, slice admission and edge application support, with mutual TLS and OAuth2 on the service-based interfaces, and a 4G/EPC network-function set (MME, HSS, SGW, PCRF, and the SMF/UPF as PGW). Built in Rust, validated every night against the companion nextgsim gNB/UE and LTE eNB/UE simulators. 5GS&#8596;EPS interworking runs over <strong>N26</strong> in both directions behind off-by-default runtime switches (<code>AMF_N26_INTERWORKING</code>, <code>MME_N26_INTERWORKING</code>): idle-mode context transfer (TS 23.502 &#167;4.11.1.3) and connected-mode handover with GTPv2-C Forward Relocation (&#167;4.11.1.2), with the AMF and the MME each as source and target, Relocation Cancel, and data-forwarding tunnels for EPS&#8594;5GS. A 5GS&#8594;EPS handover still establishes no data forwarding, and the N26 handover is not yet exercised by the nightly end-to-end run. See the <a href="features.html">feature matrix</a>.</p>
       <div class="hero-buttons">
         <a href="#quickstart" class="btn btn-primary">Get Started</a>
-        <a href="#ai-native" class="btn btn-secondary">Explore AI Features</a>
+        <a href="#ai-native" class="btn btn-secondary">Analytics &amp; Edge</a>
         <a href="api.html" class="btn btn-secondary">31 OpenAPI Specs</a>
       </div>
       <div class="stats-row">
         <div class="stat"><div class="stat-value">28</div><div class="stat-label">Network Functions</div></div>
-        <div class="stat"><div class="stat-value">23</div><div class="stat-label">Libraries</div></div>
-        <div class="stat"><div class="stat-value">6</div><div class="stat-label">Generated ASN.1 codecs</div></div>
+        <div class="stat"><div class="stat-value">25</div><div class="stat-label">Libraries</div></div>
+        <div class="stat"><div class="stat-value">8</div><div class="stat-label">Generated ASN.1 codecs</div></div>
         <div class="stat"><div class="stat-value">~620k</div><div class="stat-label">Lines of Rust</div></div>
       </div>
     </div>
@@ -74,22 +74,22 @@
 <section id="features">
   <div class="container">
     <h2 class="section-title">Why NextGCore?</h2>
-    <p class="section-subtitle">An agentic core network that thinks, adapts, and secures itself.</p>
+    <p class="section-subtitle">What the code has today. The limits of each function are in the <a href="features.html">feature matrix</a>.</p>
     <div class="features-grid">
       <div class="feature-card">
         <div class="feature-icon">&#129302;</div>
-        <h3>AI-Native Intelligence</h3>
-        <p>NWDAF with 4-layer analytics engine (real-time anomaly detection, predictive load forecasting, prescriptive handover optimization, autonomous actions). ML model lifecycle management with ONNX inference.</p>
+        <h3>Load Analytics</h3>
+        <p>The NWDAF collects the load of the NFs from the NRF, and gives statistics and a linear-regression prediction (NF_LOAD) on request or by subscription. A consumer can get the active model as an ONNX file. UE mobility, congestion analytics and federated learning are demos behind cargo features, off by default.</p>
       </div>
       <div class="feature-card">
         <div class="feature-icon">&#127919;</div>
-        <h3>Intent-Based Automation</h3>
-        <p>Declarative intent system — express network goals ("optimize slice latency below 10ms") and let the agentic core figure out the actions. Conflict detection, priority resolution, and RL-based learning from outcomes.</p>
+        <h3>Policy and Charging</h3>
+        <p>The PCF gives the SMF its PCC rules, QoS and usage limits, and takes the sessions of AFs. The SMF charges at a CHF, offline and online, and redirects or restricts a subscriber whose last quota is used up. A closed loop from an intent (the latency of a slice) to the policy is a prototype behind the <code>intent-loop</code> cargo feature.</p>
       </div>
       <div class="feature-card">
         <div class="feature-icon">&#128737;</div>
-        <h3>Zero-Trust Security</h3>
-        <p>SEPP with PRINS encryption, per-PLMN trust scoring, anomaly-based blocking, and rate limiting. OAuth2 JWT with cryptographic signing. TLS on all SBI interfaces.</p>
+        <h3>Secured Interfaces</h3>
+        <p>The default SBI profile, <code>production</code>, has mutual TLS, OAuth2 access tokens signed by the NRF, and no fallback to clear text; <a href="book/configuration/overview.html">the overview</a> has the exceptions, such as the servers for UEs and applications. The compose, Kind and Helm files of this repository select the <code>dev</code> profile, which has neither. Between networks the SEPP protects the messages with TLS or PRINS, checks the PLMN of the sender and limits the rate.</p>
       </div>
       <div class="feature-card">
         <div class="feature-icon">&#9729;</div>
@@ -98,69 +98,58 @@
       </div>
       <div class="feature-card">
         <div class="feature-icon">&#128640;</div>
-        <h3>Edge Intelligence</h3>
-        <p>EES manages edge application servers with proximity-based discovery, capability matching, and UE context transfer for seamless edge relocation. 3-tier compute: edge → regional → cloud.</p>
+        <h3>Edge Applications</h3>
+        <p>The EES registers edge application servers and finds those that fit the wishes of a client and the location of the UE, and supports the relocation of the application context (TS 23.558). The EASDF answers DNS queries for edge servers.</p>
       </div>
       <div class="feature-card">
         <div class="feature-icon">&#9878;</div>
         <h3>3GPP Rel-15, Rel-16/17/18 features</h3>
-        <p>5G SA and selected Rel-16/17/18 features: RACS (UCMF), MBS multicast, PIN IoT networks, NSACF slice admission, LMF positioning with 10+ methods, RedCap admission with AMBR capping, XR QoS (5QI 87&ndash;90, PDU Set GTP-U container), SNPN (44-bit NID, allowed-NID gating, onboarding), MINT disaster roaming, and UAV Service-level-AA (TS 23.256, IEI 0x72). 6G/Rel-20 items (ISAC, FL, PQC, semantic comms) are research prototypes informed by TR 22.870 use cases only — no frozen Rel-20 3GPP stage-3 specs exist.</p>
+        <p>5G SA and selected Rel-16/17/18 features: RACS (UCMF), MBS session management (no user data yet, #3252), PIN IoT networks, NSACF slice admission, LMF positioning (cell ID with timing advance, Multi-RTT, DL-TDOA, angle of arrival), RedCap admission with AMBR capping, XR QoS (5QI 87&ndash;90), SNPN (44-bit NID, served NIDs), and the reading of the MINT disaster-roaming indication and of the UAV Service-level-AA container (TS 23.256) at registration. 6G/Rel-20 items (ISAC, FL, PQC, semantic comms) are research prototypes informed by TR 22.870 use cases only — no frozen Rel-20 3GPP stage-3 specs exist.</p>
       </div>
     </div>
   </div>
 </section>
 
-<!-- AI-Native 6G Features -->
+<!-- Analytics, edge, positioning, slicing -->
 <section id="ai-native">
   <div class="container">
-    <h2 class="section-title">AI-Native Network Functions</h2>
-    <p class="section-subtitle">Specialized NFs that bring analytics, edge, positioning and slice control to the core network.</p>
+    <h2 class="section-title">Analytics, Edge and More</h2>
+    <p class="section-subtitle">Specialized NFs for analytics, edge applications, positioning and slice control.</p>
 
     <!-- NWDAF Deep Dive -->
     <div class="ai-feature-block">
-      <h3 class="group-heading">NWDAF — 4-Layer Analytics Engine (TS 23.288)</h3>
+      <h3 class="group-heading">NWDAF — NF Load Analytics (TS 23.288)</h3>
       <div class="arch-diagram">
         <div class="arch-layer">
-          <div class="arch-label">Layer 4</div>
           <div class="arch-nodes">
-            <div class="arch-node ai-node">Autonomous Actions</div>
+            <div class="arch-node ">Consumer NF</div>
           </div>
         </div>
-        <div class="arch-connector">Adjust handover params &middot; Cell power control &middot; Load balancing triggers</div>
+        <div class="arch-connector">&#8597; Nnwdaf_AnalyticsInfo &middot; Nnwdaf_EventsSubscription &#8597;</div>
         <div class="arch-layer">
-          <div class="arch-label">Layer 3</div>
           <div class="arch-nodes">
-            <div class="arch-node ai-node">Prescriptive Analytics</div>
+            <div class="arch-node ai-node">NWDAF: statistics and prediction</div>
           </div>
         </div>
-        <div class="arch-connector">UE mobility &middot; NF load &middot; Abnormal behavior &middot; QoS sustainability &middot; Service experience</div>
+        <div class="arch-connector">&#8593; Load of each NF (Nnrf_NFManagement notifications)</div>
         <div class="arch-layer">
-          <div class="arch-label">Layer 2</div>
           <div class="arch-nodes">
-            <div class="arch-node ai-node">Predictive ML Models</div>
+            <div class="arch-node">NRF</div>
           </div>
         </div>
-        <div class="arch-connector">ONNX trajectory prediction &middot; Load forecasting &middot; Time-to-overload estimation</div>
-        <div class="arch-layer">
-          <div class="arch-label">Layer 1</div>
-          <div class="arch-nodes">
-            <div class="arch-node ai-node">Real-Time Detection</div>
-          </div>
-        </div>
-        <div class="arch-connector">Z-score anomaly detection &middot; RSRP/SINR monitoring &middot; Cell load sampling</div>
       </div>
       <div class="features-grid" style="margin-top:1.5rem;">
         <div class="feature-card">
-          <h3>ML Model Lifecycle</h3>
-          <p>Full model registry — Training → Validation → Deployed → Deprecated. Accuracy/latency metrics, version control, and inference tracking per model.</p>
+          <h3>Statistics and Prediction</h3>
+          <p>For a time in the past: the average load, weighted with the time, and the peak. For a time in the future: a linear regression over the last values, with R&sup2; as the confidence.</p>
         </div>
         <div class="feature-card">
-          <h3>Federated Analytics</h3>
-          <p>Inter-NWDAF data sharing and model transfer. Cross-domain analytics with privacy-preserving computation.</p>
+          <h3>Model Provisioning</h3>
+          <p>Nnwdaf_MLModelProvision for NF_LOAD: a consumer is notified of the address of the active model, an ONNX file with one linear regressor.</p>
         </div>
         <div class="feature-card">
           <h3>Event Subscriptions</h3>
-          <p>Consumer NFs subscribe to analytics events (NF load, UE mobility, QoS) with real-time push notifications.</p>
+          <p>Periodic notifications, or when a threshold is crossed. An event without a data source is reported as failed at the subscription.</p>
         </div>
       </div>
     </div>
@@ -171,39 +160,37 @@
       <div class="arch-diagram">
         <div class="arch-layer">
           <div class="arch-nodes">
-            <div class="arch-node">EAS: AR App</div>
-            <div class="arch-node">EAS: VR Game</div>
-            <div class="arch-node">EAS: Video</div>
+            <div class="arch-node">Edge Application Servers (EAS)</div>
           </div>
         </div>
-        <div class="arch-connector">&#8597; EAS Registration + Discovery &#8597;</div>
+        <div class="arch-connector">&#8597; Registration, relocation status, UE location (EDGE-3) &#8597;</div>
         <div class="arch-layer">
           <div class="arch-nodes">
             <div class="arch-node ai-node">Edge Enabler Server</div>
           </div>
         </div>
-        <div class="arch-connector">&#8597; UE Context Transfer &#8597;</div>
+        <div class="arch-connector">&#8597; Registration, discovery, relocation (EDGE-1) &#8597;</div>
         <div class="arch-layer">
           <div class="arch-nodes">
-            <div class="arch-node data-plane">UE moves to new edge</div>
+            <div class="arch-node data-plane">Edge Enabler Client (EEC) in the UE</div>
           </div>
         </div>
       </div>
       <div class="features-grid" style="margin-top:1.5rem;">
         <div class="feature-card">
-          <h3>Proximity Discovery</h3>
-          <p>TAC-based EAS discovery with distance scoring and capability matching (compute %, storage, type: AR/VR/Game/Video).</p>
+          <h3>Discovery</h3>
+          <p>Finds the registered servers that fit the characteristics in the request. One that does not serve the location of the UE is left out; the location comes with the request or from the NEF.</p>
         </div>
         <div class="feature-card">
-          <h3>Context Transfer</h3>
-          <p>Application state preservation during edge relocation — store, fetch, and transfer UE contexts seamlessly across edge nodes.</p>
+          <h3>Application Context Relocation</h3>
+          <p>Determine, initiate and declare a relocation, tell the servers and clients that subscribed to its events, and hand the context of an EEC to another EES. The application data itself goes from server to server.</p>
         </div>
       </div>
     </div>
 
-    <!-- SEPP Zero Trust -->
+    <!-- SEPP -->
     <div class="ai-feature-block">
-      <h3 class="group-heading">SEPP — Zero-Trust Inter-PLMN Security (TS 33.501)</h3>
+      <h3 class="group-heading">SEPP — Security between Networks (TS 33.501, TS 29.573)</h3>
       <div class="arch-diagram">
         <div class="arch-layer">
           <div class="arch-label">PLMN A</div>
@@ -212,19 +199,19 @@
             <div class="arch-node">SMF</div>
           </div>
         </div>
-        <div class="arch-connector">&#8594; PRINS: Selective IE Protection &#8594;</div>
+        <div class="arch-connector">&#8597; SBI &#8597;</div>
         <div class="arch-layer">
           <div class="arch-nodes">
-            <div class="arch-node ai-node">SEPP (Trust: 85/100)</div>
+            <div class="arch-node ai-node">SEPP of PLMN A</div>
           </div>
         </div>
-        <div class="arch-connector">&#8594; N32c Handshake + N32f Forward &#8594;</div>
+        <div class="arch-connector">&#8597; N32-c handshake &middot; N32-f forwarding (TLS or PRINS) &#8597;</div>
         <div class="arch-layer">
           <div class="arch-nodes">
-            <div class="arch-node ai-node">SEPP (Remote PLMN)</div>
+            <div class="arch-node ai-node">SEPP of PLMN B</div>
           </div>
         </div>
-        <div class="arch-connector">&#8594;</div>
+        <div class="arch-connector">&#8597; SBI &#8597;</div>
         <div class="arch-layer">
           <div class="arch-label">PLMN B</div>
           <div class="arch-nodes">
@@ -235,39 +222,39 @@
       </div>
       <div class="features-grid" style="margin-top:1.5rem;">
         <div class="feature-card">
-          <h3>Trust Scoring</h3>
-          <p>Dynamic trust levels (Unknown → Initial → Established → High) per remote PLMN. Anomaly scoring 0-100 with threshold blocking.</p>
+          <h3>Who May Send</h3>
+          <p>A SEPP is known by its certificate. The PLMN IDs that it may speak for are configured, and a message with another one is refused.</p>
         </div>
         <div class="feature-card">
-          <h3>PRINS Encryption</h3>
-          <p>JSON patch-based selective IE protection — encrypt SUPI, PEI, GPSI while leaving routing headers readable. Data-type profiles per IE.</p>
+          <h3>PRINS</h3>
+          <p>All values of the bodies and queries, the UE identities in the path and the headers with credentials are encrypted, with AES-256-GCM or AES-128-GCM. The names of resources and attributes stay readable for an intermediary, whose changes are signed and checked.</p>
         </div>
         <div class="feature-card">
-          <h3>Rate Limiting</h3>
-          <p>Per-PLMN RPS limits, integrity/confidentiality requirements, strict vs. permissive policies. Real-time policy evaluation on every request.</p>
+          <h3>Rate Limits</h3>
+          <p>Messages per second for each peer SEPP and for all together, for N32-c and N32-f apart. One above the limit is answered 429 and not looked at.</p>
         </div>
       </div>
     </div>
 
-    <!-- Other AI NFs -->
+    <!-- Other NFs -->
     <div class="ai-feature-block">
-      <h3 class="group-heading">More AI-Native Functions</h3>
+      <h3 class="group-heading">More Functions</h3>
       <div class="components-grid">
         <div class="component-card">
           <div class="component-header"><span class="component-name">LMF</span><span class="component-badge badge-6g">Location</span></div>
-          <div class="component-desc">10+ positioning methods: ECID, OTDOA, DL-TDOA, UL-TDOA, DL-AoD, UL-AoA, Multi-RTT, GNSS, WLAN, Bluetooth. NRPPa measurement collection. QoS-based positioning (low-latency, high-accuracy, emergency).</div>
+          <div class="component-desc">Computes a position from the serving cell and the timing advance (ECID), from Multi-RTT ranges, from DL time differences (DL-TDOA), or from angles of arrival. LPP with the UE, NRPPa with the gNB. Periodic and event-based deferred location.</div>
         </div>
         <div class="component-card">
           <div class="component-header"><span class="component-name">MBSMF</span><span class="component-badge badge-6g">Multicast</span></div>
-          <div class="component-desc">TMGI-based group sessions. Multicast and broadcast modes. N4mb PFCP protocol with UPF for DL forwarding. Group membership tracking with dynamic join/leave. Session states: Created → Active → Suspended. TS 29.532 ContextUpdate with multipart/related N2 (NGAP) containers.</div>
+          <div class="component-desc">TMGI allocation, multicast and broadcast sessions, status notifications, and PFCP toward an MB-UPF. The UPF of this project is no MB-UPF yet (#3252), so no user data is forwarded with it. TS 29.532 ContextUpdate with multipart/related N2 (NGAP) containers.</div>
         </div>
         <div class="component-card">
           <div class="component-header"><span class="component-name">NSACF</span><span class="component-badge badge-6g">Slicing</span></div>
-          <div class="component-desc">S-NSSAI quota enforcement with max UEs and max PDU sessions per slice. Admission/rejection decisions with cause codes. Real-time utilization reporting with atomic counters.</div>
+          <div class="component-desc">S-NSSAI quota enforcement with max UEs and max PDU sessions per slice. Limits per access type, early admission control, several NSACFs for one slice, and notifications of the slice status.</div>
         </div>
         <div class="component-card">
           <div class="component-header"><span class="component-name">PIN</span><span class="component-badge badge-6g">IoT</span></div>
-          <div class="component-desc">Personal IoT Network management per TS 23.542. PIN Element registration (sensors, gateways, actuators). Capability-based discovery. Relay path management for constrained devices.</div>
+          <div class="component-desc">Personal IoT Network management per TS 23.542. PIN element registration, discovery by capability, heartbeat, and relay through a gateway (PEGC). A prototype: 3GPP defines no such SBI service, so the API is our own.</div>
         </div>
       </div>
     </div>
@@ -278,10 +265,10 @@
 <section id="architecture">
   <div class="container">
     <h2 class="section-title">Architecture</h2>
-    <p class="section-subtitle">Service-Based Architecture (SBA) with AI/analytics overlay. NGAP and S1AP are encoded and decoded by codecs generated from the 3GPP ASN.1 (nextgcore-ngap-gen, nextgcore-s1ap-gen). NRF issues real ES256/RS256 JWS access tokens. SEPP enforces AES-128-GCM PRINS. The NWDAF, LMF, MB-SMF, NSACF, DCCF, NEF, EASDF, TSCTSF and UCMF register with the NRF; the EES registers with an ECS over EDGE-6 and the PIN server is application-layer only. nextgcore-dbi and nextgcore-sbi carry cfg(feature = "6g-extensions") gates.</p>
+    <p class="section-subtitle">Service-Based Architecture (SBA). NGAP and S1AP are encoded and decoded by codecs generated from the 3GPP ASN.1 (nextgcore-ngap-gen, nextgcore-s1ap-gen). NRF issues real ES256/RS256 JWS access tokens. The SEPP protects N32 with TLS or PRINS. The NWDAF, LMF, MB-SMF, NSACF, DCCF, NEF, EASDF, TSCTSF and UCMF register with the NRF; the EES registers with an ECS over EDGE-6 and the PIN server is application-layer only. nextgcore-app and nextgcore-sbi carry cfg(feature = "6g-extensions") gates.</p>
     <div class="arch-diagram">
       <div class="arch-layer">
-        <div class="arch-label">AI &amp; Analytics</div>
+        <div class="arch-label">Analytics &amp; More</div>
         <div class="arch-nodes">
           <div class="arch-node ai-node">NWDAF</div>
           <div class="arch-node ai-node">DCCF</div>
@@ -292,7 +279,7 @@
           <div class="arch-node ai-node">PIN</div>
         </div>
       </div>
-      <div class="arch-connector">&#8597; Analytics + Intents + Events &#8597;</div>
+      <div class="arch-connector">&#8597; Analytics + Location + Slice Admission + Events &#8597;</div>
       <div class="arch-layer">
         <div class="arch-label">Control Plane</div>
         <div class="arch-nodes">
@@ -347,7 +334,7 @@
 <section id="workflows">
   <div class="container">
     <h2 class="section-title">Key Workflows</h2>
-    <p class="section-subtitle">End-to-end procedures from registration to AI-driven optimization.</p>
+    <p class="section-subtitle">Procedures from registration to roaming, positioning and policy delivery.</p>
 
     <!-- Registration Flow -->
     <h3 class="group-heading">1. UE Registration &amp; Authentication (TS 23.502 §4.2.2)</h3>
@@ -400,18 +387,16 @@
       <div class="workflow-step"><span class="wf-actor">AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">NGAP: PathSwitchRequest Acknowledge — handover complete, data flows via new path</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Target gNB</span></div>
     </div>
 
-    <!-- AI Analytics Flow -->
-    <h3 class="group-heading">4. NWDAF AI-Driven Optimization (TS 23.288)</h3>
-    <p class="wf-desc">4-layer analytics pipeline: real-time anomaly detection → ONNX prediction → prescriptive recommendation → autonomous action.</p>
+    <!-- Analytics Flow -->
+    <h3 class="group-heading">4. NF Load Analytics (TS 23.288)</h3>
+    <p class="wf-desc">The NWDAF gets the load from the NRF. What a consumer does with the analytics is its own decision: the NWDAF changes nothing in the network.</p>
     <div class="workflow-diagram">
-      <div class="workflow-step"><span class="wf-actor">AMF/SMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Nnwdaf_EventsSubscription (analytics_id: NF_LOAD, target_period: 5min, consumer: PCF)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NWDAF</span></div>
-      <div class="workflow-step"><span class="wf-actor">gNBs</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Data collection: UE measurements (RSRP, RSRQ, SINR), cell load (PRB usage, UE count, throughput)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NWDAF</span></div>
-      <div class="workflow-step"><span class="wf-actor">NWDAF L1</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Real-time: Z-score anomaly detection on RSRP/SINR → anomaly score 78/100 detected on cell 0x10</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Alert</span></div>
-      <div class="workflow-step"><span class="wf-actor">NWDAF L2</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Predictive: ONNX trajectory model → UE moving NE at 30km/h, will leave cell in ~45s, time-to-overload: 2min</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Forecast</span></div>
-      <div class="workflow-step"><span class="wf-actor">NWDAF L3</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Prescriptive: Analytics payload (UE_MOBILITY, NF_LOAD, ABNORMAL_BEHAVIOR) → handover recommendation type: LOAD_BALANCING</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Decision</span></div>
-      <div class="workflow-step"><span class="wf-actor">NWDAF L4</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Autonomous action: AdjustHandoverParams (cell 0x10 → lower HO threshold by 3dB) + TriggerLoadBalancing</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">AMF</span></div>
-      <div class="workflow-step"><span class="wf-actor">NWDAF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Nnwdaf_AnalyticsInfo notification → push analytics to all subscribed consumers (PCF, AMF)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Consumers</span></div>
-      <div class="workflow-step"><span class="wf-actor">NWDAF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">ML model update: record outcome (handover success/fail) → retrain trajectory model → v3.1 deployed</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Model Registry</span></div>
+      <div class="workflow-step"><span class="wf-actor">NWDAF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Nnrf_NFManagement_NFStatusSubscribe for all NFs</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NRF</span></div>
+      <div class="workflow-step"><span class="wf-actor">NF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Heartbeat with its load (0 to 100)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NRF</span></div>
+      <div class="workflow-step"><span class="wf-actor">NRF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">NFStatusNotify: the changed load, or a new, changed or removed NF</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NWDAF</span></div>
+      <div class="workflow-step"><span class="wf-actor">Consumer</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Nnwdaf_EventsSubscription (NF_LOAD, periodic or with a threshold), or one Nnwdaf_AnalyticsInfo request</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NWDAF</span></div>
+      <div class="workflow-step"><span class="wf-actor">NWDAF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Average and peak for a time in the past; a linear regression for a time in the future</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Result</span></div>
+      <div class="workflow-step"><span class="wf-actor">NWDAF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Notification: load level, peak, status and, for a prediction, the confidence for each NF instance</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Consumer</span></div>
     </div>
 
     <!-- Slice Admission Flow -->
@@ -422,43 +407,44 @@
       <div class="workflow-step"><span class="wf-actor">AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Nnssf_NSSelection (Requested NSSAI, TAI, PLMN) → Allowed NSSAI, AMF set for each slice</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NSSF</span></div>
       <div class="workflow-step"><span class="wf-actor">AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Nnsacf_NSAC_NumOfUEsUpdate (SUPI, S-NSSAI=SST:1) → check per-slice quota</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NSACF</span></div>
       <div class="workflow-step"><span class="wf-actor">NSACF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Quota check: SST=1 → 150 UEs / 200 max, 89 PDU sessions / 500 max → ADMITTED, counters incremented</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">AMF</span></div>
-      <div class="workflow-step"><span class="wf-actor">AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Nnsacf_NSAC_NumOfUEsUpdate (SUPI, S-NSSAI=SST:2) → SST=2: 200 UEs / 200 max → REJECTED (QUOTA_EXCEEDED)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NSACF</span></div>
-      <div class="workflow-step"><span class="wf-actor">AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Registration Accept: Allowed NSSAI = [SST=1/SD=0x010203], Rejected NSSAI = [SST=2, cause: QUOTA]</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">UE</span></div>
+      <div class="workflow-step"><span class="wf-actor">AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Nnsacf_NSAC_NumOfUEsUpdate (SUPI, S-NSSAI=SST:2) → SST=2: 200 UEs / 200 max → rejected: maximum number of UEs reached</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NSACF</span></div>
+      <div class="workflow-step"><span class="wf-actor">AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Registration Accept: Allowed NSSAI = [SST=1/SD=0x010203], Rejected NSSAI = [SST=2, cause: maximum number of UEs reached]</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">UE</span></div>
       <div class="workflow-step"><span class="wf-actor">AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">On UE deregistration: Nnsacf_NSAC_NumOfUEsUpdate (decrease) → counters decremented, slot freed for next UE</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NSACF</span></div>
     </div>
 
     <!-- Edge Relocation Flow -->
     <h3 class="group-heading">6. Edge Application Relocation (TS 23.558)</h3>
-    <p class="wf-desc">Edge relocation with EAS discovery and Application Context Relocation (ACR) over the <code>eees-*</code> APIs (TS 29.558 / TS 24.558). ACR notification delivery to EAS/EEC peers is a logged stub in this stack.</p>
+    <p class="wf-desc">EAS discovery and Application Context Relocation (ACR) over the <code>eees-*</code> APIs (TS 29.558 / TS 24.558). The SMF does not steer traffic to an edge site (TS 23.501 &#167;5.6.7).</p>
     <div class="workflow-diagram">
-      <div class="workflow-step"><span class="wf-actor">UE</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Mobility event: TAC changes from 0x01 to 0x02 (detected by AMF via Tracking Area Update)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">AMF</span></div>
-      <div class="workflow-step"><span class="wf-actor">AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Location change notification → EES evaluates if current EAS is still optimal</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">EES</span></div>
-      <div class="workflow-step"><span class="wf-actor">EES</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">POST /eees-easdiscovery/v1/eas-profiles/request-discovery (EasDiscoveryReq: acId="ar-nav", service area TAC=0x02) → matching EAS profiles</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Discovery</span></div>
-      <div class="workflow-step"><span class="wf-actor">EES</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Best match: EAS "edge-east-2" (type: AR, compute: 80%, distance_score: 0.92, TAC: 0x02)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Selected</span></div>
-      <div class="workflow-step"><span class="wf-actor">EES</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">eees-appctxtreloc: Determine / Initiate ACR for (EEC, source EAS) → target EAS selected</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Old EAS</span></div>
-      <div class="workflow-step"><span class="wf-actor">EES</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">eees-acrstatus-update / eees-acrevents: relocation progress reported to subscribers</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">New EAS</span></div>
-      <div class="workflow-step"><span class="wf-actor">New EAS</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Context restored, app resumes — UE sees no interruption. SMF updates UL CL / ULCL rules</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">UE</span></div>
+      <div class="workflow-step"><span class="wf-actor">EAS</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">eees-easregistration: profile, service area, characteristics</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">EES</span></div>
+      <div class="workflow-step"><span class="wf-actor">EEC</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">eees-easdiscovery request-discovery (wished characteristics, location of the UE)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">EES</span></div>
+      <div class="workflow-step"><span class="wf-actor">EES</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">The profiles of the servers that fit and serve the location of the UE</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">EEC</span></div>
+      <div class="workflow-step"><span class="wf-actor">EEC</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">eees-appctxtreloc: determine, then initiate the relocation from the source to the target EAS</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">EES</span></div>
+      <div class="workflow-step"><span class="wf-actor">EES</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">eees-acrmgntevent notification ACT_START_STOP: start the context transfer</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Source EAS</span></div>
+      <div class="workflow-step"><span class="wf-actor">Source EAS</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">The application context, by the means of the application</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Target EAS</span></div>
+      <div class="workflow-step"><span class="wf-actor">EAS</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">eees-acrstatus-update: the result</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">EES</span></div>
+      <div class="workflow-step"><span class="wf-actor">EES</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">eees-acrevents notification to the clients that subscribed</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">EEC</span></div>
     </div>
 
     <!-- Inter-PLMN Security Flow -->
     <h3 class="group-heading">7. Inter-PLMN Roaming Security (TS 33.501 / TS 29.573)</h3>
-    <p class="wf-desc">N32 security with handshake, PRINS selective encryption, zero-trust policy evaluation, and anomaly detection.</p>
+    <p class="wf-desc">The N32-c handshake, then N32-f messages with PRINS. With TLS as the negotiated security the messages are forwarded over TLS instead.</p>
     <div class="workflow-diagram">
-      <div class="workflow-step"><span class="wf-actor">Home SEPP</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">N32c: SecurityCapabilityExchange (supported ciphers, data-type profiles, PRINS version)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Visited SEPP</span></div>
-      <div class="workflow-step"><span class="wf-actor">Visited SEPP</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">N32c: SecurityCapabilityResponse → mutual cipher selection, shared secret derivation</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Home SEPP</span></div>
-      <div class="workflow-step"><span class="wf-actor">Home NF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">SBI: Nudm_SDM request for roaming subscriber (contains SUPI, PEI, GPSI in JSON body)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Home SEPP</span></div>
-      <div class="workflow-step"><span class="wf-actor">SEPP</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Zero-trust policy: trust_level=Established (85/100), anomaly_score=12, RPS=45/100 → PASS</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Policy Engine</span></div>
-      <div class="workflow-step"><span class="wf-actor">SEPP</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">PRINS: Apply data-type profile → encrypt SUPI, PEI, GPSI IEs (JSON patch), integrity-protect message</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Protected</span></div>
-      <div class="workflow-step"><span class="wf-actor">Home SEPP</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">N32f: Forward protected message (routing headers readable, subscriber IEs encrypted)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Visited SEPP</span></div>
-      <div class="workflow-step"><span class="wf-actor">Visited SEPP</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Verify integrity → Decrypt PRINS IEs → Zero-trust check on incoming → Route to destination NF</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Visited NF</span></div>
-      <div class="workflow-step"><span class="wf-actor">SEPP</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Audit log: timestamp, source_plmn, dest_plmn, trust_score, anomaly_score, action=FORWARD</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Audit Trail</span></div>
+      <div class="workflow-step"><span class="wf-actor">SEPP A</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">N32-c exchange-capability over mutual TLS: TLS or PRINS</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">SEPP B</span></div>
+      <div class="workflow-step"><span class="wf-actor">SEPP A</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">N32-c exchange-params: cipher suites and the protection policy; the keys come from the TLS connection</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">SEPP B</span></div>
+      <div class="workflow-step"><span class="wf-actor">NF in A</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">SBI request for the other network, for example Nudm_SDM</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">SEPP A</span></div>
+      <div class="workflow-step"><span class="wf-actor">SEPP A</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">PRINS: encrypt the values of body and query, the UE identities in the path and the credentials; protect the integrity of the rest</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Message</span></div>
+      <div class="workflow-step"><span class="wf-actor">SEPP A</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">N32-f: the protected message, through intermediaries if there are any</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">SEPP B</span></div>
+      <div class="workflow-step"><span class="wf-actor">SEPP B</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Check the rate limit, the integrity, a replay and the PLMN ID of the sender; decrypt</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Request</span></div>
+      <div class="workflow-step"><span class="wf-actor">SEPP B</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">The request, with the access token that the producer checks</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">NF in B</span></div>
+      <div class="workflow-step"><span class="wf-actor">SEPP B</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">An N32-f message that cannot be read: N32-c n32f-error</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">SEPP A</span></div>
     </div>
 
     <!-- Location Service Flow -->
     <h3 class="group-heading">8. UE Positioning via LMF (TS 23.273)</h3>
-    <p class="wf-desc">Multi-method positioning: LMF drives LPP (UE) and NRPPa (gNB) sessions through the AMF over N1N2 (TS 29.518), then computes the position from returned measurements with QoS-based accuracy.</p>
+    <p class="wf-desc">Multi-method positioning: LMF drives LPP (UE) and NRPPa (gNB) sessions through the AMF over N1N2 (TS 29.518), then computes the position from the returned measurements.</p>
     <div class="workflow-diagram">
-      <div class="workflow-step"><span class="wf-actor">App / AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">POST /nlmf-loc/v1/determine-location (SUPI, QoS=HIGH_ACCURACY, methods=[DL-TDOA, Multi-RTT])</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">LMF</span></div>
+      <div class="workflow-step"><span class="wf-actor">App / AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">POST /nlmf-loc/v1/determine-location (SUPI, locationQoS: hAccuracy=10)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">LMF</span></div>
       <div class="workflow-step"><span class="wf-actor">LMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Namf_Communication_N1N2MessageTransfer (LPP RequestLocationInformation in n1MessageContainer, NRPPa MeasurementRequest in n2InfoContainer)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">AMF</span></div>
       <div class="workflow-step"><span class="wf-actor">AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">NGAP: DownlinkUEAssociatedNRPPaTransport to gNB + DL NAS Transport (LPP) to UE</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">gNB / UE</span></div>
       <div class="workflow-step"><span class="wf-actor">gNB / UE</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Uplink NRPPa MeasurementResponse + LPP ProvideLocationInformation (RSRP, timing advance, AoA, RTT) returned via AMF</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">LMF</span></div>
@@ -468,13 +454,12 @@
 
     <!-- MBS Flow -->
     <h3 class="group-heading">9. Multicast/Broadcast Session (TS 23.247)</h3>
-    <p class="wf-desc">TMGI-based group session creation, UE join/leave, N4mb PFCP setup with the MB-UPF for multicast delivery.</p>
+    <p class="wf-desc">Creation of a session with a TMGI, N4mb PFCP setup with the MB-UPF for multicast delivery.</p>
     <div class="workflow-diagram">
       <div class="workflow-step"><span class="wf-actor">AF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">POST /nmbsmf-mbssession/v1/mbs-sessions (type: MULTICAST, tmgi, service_area, qos: QCI=7)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">MBSMF</span></div>
       <div class="workflow-step"><span class="wf-actor">MBSMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">N4mb: PFCP Session Establishment (a PDR, FAR and QER for each QoS flow); the MB-UPF allocates the ingress tunnel and the low layer SSM</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">MB-UPF</span></div>
       <div class="workflow-step"><span class="wf-actor">MBSMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Session created: id=mbs-001, TMGI=09f107fffe, state=CREATED</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Ready</span></div>
-      <div class="workflow-step"><span class="wf-actor">UE-1</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">POST /mbs-sessions/mbs-001/members (supi=imsi-999700000000001) → JOINED (member_count: 1)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">MBSMF</span></div>
-      <div class="workflow-step"><span class="wf-actor">UE-2</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">POST /mbs-sessions/mbs-001/members (supi=imsi-999700000000002) → JOINED (member_count: 2)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">MBSMF</span></div>
+      <div class="workflow-step"><span class="wf-actor">AMF / SMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">ContextUpdate (POST /mbs-sessions/contexts/update): start or end the reception of the data for a gNB or UPF</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">MBSMF</span></div>
       <div class="workflow-step"><span class="wf-actor">MB-UPF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">DL data → low layer SSM → gNBs (needs an MB-UPF; the NextGCore UPF is none yet)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">gNBs → UEs</span></div>
     </div>
 
@@ -508,7 +493,7 @@
 <section id="components">
   <div class="container">
     <h2 class="section-title">Components</h2>
-    <p class="section-subtitle">28 Network Functions (23 5GC/Rel-16+, 5 EPC), a WebUI, and 21 shared libraries.</p>
+    <p class="section-subtitle">28 Network Functions (23 5GC/Rel-16+, 5 EPC), a WebUI, and 25 shared libraries. A sensing function (<code>nextgcore-senfd</code>) is a demo beside them.</p>
 
     <h3 class="group-heading">Core 5G Network Functions</h3>
     <div class="components-grid">
@@ -554,7 +539,7 @@
       </div>
       <div class="component-card">
         <div class="component-header"><span class="component-name">NEF</span><span class="component-badge badge-core">Core</span></div>
-        <div class="component-desc">Network Exposure (TS 23.501 §6.2.5) — exposes 5GC event services to external AFs over the TS 29.122 APIs. Never sends a SUPI to an AF; OAuth2/mTLS caller authentication is opt-in.</div>
+        <div class="component-desc">Network Exposure (TS 23.501 §6.2.5) — exposes 5GC event services to external AFs over the TS 29.122 APIs. Never sends a SUPI to an AF. The callers are authenticated with OAuth2 and mTLS under the <code>production</code> SBI profile, and by setting under <code>dev</code>.</div>
       </div>
       <div class="component-card">
         <div class="component-header"><span class="component-name">EASDF</span><span class="component-badge badge-core">Edge</span></div>
@@ -570,23 +555,23 @@
       </div>
     </div>
 
-    <h3 class="group-heading">AI, Analytics &amp; Advanced (Rel-17/18; 6G items are non-normative prototypes)</h3>
+    <h3 class="group-heading">Analytics, Edge &amp; Advanced (Rel-17/18; 6G items are non-normative prototypes)</h3>
     <div class="components-grid">
       <div class="component-card">
-        <div class="component-header"><span class="component-name">NWDAF</span><span class="component-badge badge-6g">AI</span></div>
-        <div class="component-desc">4-layer analytics engine: real-time anomaly detection, ONNX prediction, prescriptive optimization, autonomous actions. ML model lifecycle management.</div>
+        <div class="component-header"><span class="component-name">NWDAF</span><span class="component-badge badge-6g">Analytics</span></div>
+        <div class="component-desc">NF load statistics and linear-regression prediction (NF_LOAD), on request or by subscription; provisioning of the active model as an ONNX file. Other analytics need a cargo feature.</div>
       </div>
       <div class="component-card">
         <div class="component-header"><span class="component-name">EES</span><span class="component-badge badge-6g">Edge</span></div>
-        <div class="component-desc">Edge application management: EAS registration/discovery, proximity scoring, UE context transfer for seamless relocation.</div>
+        <div class="component-desc">Edge application management: EAS and EEC registration, discovery by characteristics and location, application context relocation.</div>
       </div>
       <div class="component-card">
         <div class="component-header"><span class="component-name">LMF</span><span class="component-badge badge-6g">Location</span></div>
-        <div class="component-desc">10+ positioning methods (ECID, TDOA, AoA, RTT, GNSS). NRPPa measurements. QoS modes: low-latency, high-accuracy, emergency.</div>
+        <div class="component-desc">Positioning with ECID and timing advance, Multi-RTT, DL-TDOA and angle of arrival, over LPP and NRPPa.</div>
       </div>
       <div class="component-card">
         <div class="component-header"><span class="component-name">MBSMF</span><span class="component-badge badge-6g">Multicast</span></div>
-        <div class="component-desc">TMGI group sessions, multicast/broadcast modes, N4mb PFCP with UPF, dynamic member join/leave. TS 29.532 ContextUpdate with multipart/related N2 (NGAP) containers.</div>
+        <div class="component-desc">TMGI allocation, multicast and broadcast sessions, N4mb PFCP toward an MB-UPF (the UPF here is none yet, #3252). TS 29.532 ContextUpdate with multipart/related N2 (NGAP) containers.</div>
       </div>
       <div class="component-card">
         <div class="component-header"><span class="component-name">NSACF</span><span class="component-badge badge-6g">Slicing</span></div>
@@ -598,7 +583,7 @@
       </div>
       <div class="component-card">
         <div class="component-header"><span class="component-name">DCCF</span><span class="component-badge badge-6g">Analytics</span></div>
-        <div class="component-desc">Data Collection Coordination Function (TS 23.288) — coordinates data collection across multiple analytics consumers, manages data exposure subscriptions, and brokers NWDAF analytics requests at scale.</div>
+        <div class="component-desc">Data Collection Coordination Function (TS 23.288) — subscribes once at a data source for all consumers that want the same data or analytics, and notifies each of them. Off by default (<code>--coordination</code>).</div>
       </div>
     </div>
 
@@ -610,7 +595,7 @@
       </div>
       <div class="component-card">
         <div class="component-header"><span class="component-name">SEPP</span><span class="component-badge badge-support">Security</span></div>
-        <div class="component-desc">Zero-trust inter-PLMN: PRINS with AES-128-GCM encryption, trust scoring, anomaly blocking, N32c/N32f, rate limiting.</div>
+        <div class="component-desc">N32-c and N32-f toward other networks with TLS or PRINS, a check of the PLMN IDs that a peer may use, topology hiding and rate limits.</div>
       </div>
       <div class="component-card">
         <div class="component-header"><span class="component-name">WebUI</span><span class="component-badge badge-support">Ops</span></div>
@@ -646,7 +631,7 @@
       </div>
     </div>
 
-    <h3 class="group-heading">Shared Libraries (23)</h3>
+    <h3 class="group-heading">Shared Libraries (25)</h3>
     <div class="components-grid">
       <div class="component-card">
         <div class="component-header"><span class="component-name">nextgcore-sbi</span><span class="component-badge badge-lib">Lib</span></div>
@@ -709,6 +694,14 @@
         <div class="component-desc">TUN/TAP device management (Linux, macOS utun) for the UPF/SGW-U user plane.</div>
       </div>
       <div class="component-card">
+        <div class="component-header"><span class="component-name">nextgcore-radius</span><span class="component-badge badge-lib">Lib</span></div>
+        <div class="component-desc">RADIUS client for the secondary authentication at a DN-AAA server (RFC 2865, RFC 3579).</div>
+      </div>
+      <div class="component-card">
+        <div class="component-header"><span class="component-name">nextgcore-demo</span><span class="component-badge badge-lib">Lib</span></div>
+        <div class="component-desc">The <code>demo:</code> configuration block that turns the demos on.</div>
+      </div>
+      <div class="component-card">
         <div class="component-header"><span class="component-name">nextgcore-ngap-gen</span><span class="component-badge badge-lib">Generated</span></div>
         <div class="component-desc">NGAP APER codec generated from the TS 38.413 V17.9.0 ASN.1.</div>
       </div>
@@ -732,6 +725,14 @@
         <div class="component-header"><span class="component-name">nextgcore-lte-rrc-gen</span><span class="component-badge badge-lib">Generated</span></div>
         <div class="component-desc">E-UTRA RRC UPER codec generated from the TS 36.331 V19.4.0 ASN.1 (UCMF capability transcoding).</div>
       </div>
+      <div class="component-card">
+        <div class="component-header"><span class="component-name">nextgcore-sbcap-gen</span><span class="component-badge badge-lib">Generated</span></div>
+        <div class="component-desc">SBc-AP APER codec generated from the TS 29.168 ASN.1 (warning messages toward the MME).</div>
+      </div>
+      <div class="component-card">
+        <div class="component-header"><span class="component-name">nextgcore-slpp-gen</span><span class="component-badge badge-lib">Generated</span></div>
+        <div class="component-desc">SLPP UPER codec generated from the TS 38.355 ASN.1 (sidelink positioning, LMF).</div>
+      </div>
     </div>
     <p class="section-subtitle" style="margin-top:1rem;">The generated crates are compiled by <a href="https://github.com/NextgCoreLab/asn1-codegen">NextgCoreLab/asn1-codegen</a>, pinned by rev in <code>src/Cargo.toml</code>; each crate's <code>asn/PROVENANCE.md</code> records its schema source.</p>
   </div>
@@ -741,7 +742,7 @@
 <section id="quickstart">
   <div class="container">
     <h2 class="section-title">Quick Start</h2>
-    <p class="section-subtitle">Get the full agentic 6G core running in minutes.</p>
+    <p class="section-subtitle">Build the core, or start it with Docker Compose or Kubernetes.</p>
 
     <h3 class="group-heading">Build from Source</h3>
     <div class="code-block">
