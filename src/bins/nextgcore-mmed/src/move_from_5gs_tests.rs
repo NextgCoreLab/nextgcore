@@ -75,6 +75,7 @@ fn registered_in_5gs(smf: SocketAddr) -> Guti5gs {
             preempt_cap: "NOT_PREEMPT".into(),
             preempt_vuln: "PREEMPTABLE".into(),
         },
+        revocation: None,
     });
     let ctx = amf_self();
     let guard = ctx.read().unwrap();

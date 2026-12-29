@@ -128,7 +128,7 @@ At `info` and above the log names no subscriber (#2656): a UE is written as `ue-
 | `NRF_URI` | NRF URI; when set it is written into the SBI context when the SBI opens, overriding `sbi.client.nrf`. |
 | `AMF_N26_ADDR` / `AMF_N26_PORT` | Opens the N26 GTPv2-C endpoint for EPS↔5GS interworking (idle-mode context transfer, connected-mode handover). Unset = no N26. Port default `2124`. A bind failure is logged and N26 stays off; the AMF still serves 5GC. |
 | `AMF_N26_MME_ADDR` | The MMEs of N26, comma-separated: an address or a host name, with an optional port (`2123`). Requests go to the first one that has an address. N26 messages are taken from the configured peers. Unset, no N26 message is taken and N26 stays off, with a warning. An entry that is neither is skipped with a log. See [N26 peers](#n26-peers). |
-| `AMF_EBI_REVOCATION` | `1`/`true`: when a UE has no free EPS bearer identity, amfd takes that of a less important QoS flow for a flow that may pre-empt (TS 23.502 §4.11.1.4.1, #3807), see [below](#revocation-of-eps-bearer-identities). Default off. Turn it on only when every SMF handles `revokeEbiList`. |
+| `AMF_EBI_REVOCATION` | On by default: when a UE has no free EPS bearer identity, amfd takes that of a less important QoS flow for a flow that may pre-empt (TS 23.502 §4.11.1.4.1, #3807), see [below](#revocation-of-eps-bearer-identities). `0`/`false` turns it off. |
 | `AMF_RESTART_COUNTER` | TS 23.007 restart counter sent on N26 (u8, default `0` = not available). |
 | `AUSF_SBI_ADDR` / `AUSF_SBI_PORT`, `UDM_SBI_ADDR` / `UDM_SBI_PORT`, `NSSF_SBI_ADDR` / `NSSF_SBI_PORT` | Fallback AUSF, UDM and NSSF when none is discoverable via the NRF. Port default `7777`. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds them ([Discovery by the SCP](overview.md#discovery-by-the-scp)). The same for `PCF_SBI_ADDR` / `PCF_SBI_PORT` and `SMF_SBI_ADDR` / `SMF_SBI_PORT` when a UE registers or asks for a PDU session. |
 | `AMF_PEER_SBI_ADDR` / `AMF_PEER_SBI_PORT` | Fallback peer AMF (UE context transfer by 5G-GUTI) when the NRF cannot discover one. Port default `7777`. |
@@ -447,16 +447,21 @@ When a gNB asks for a handover to a gNB that is not connected to this AMF, the A
 
 ## Revocation of EPS bearer identities
 
-A UE has eleven EPS bearer identities. When none is free, a QoS flow that needs one gets none, and its session or flow does not
-move to EPS. With `AMF_EBI_REVOCATION=1` amfd takes one from a less important flow (TS 23.502 §4.11.1.4.1 steps 3 to 6, #3807):
+A UE has eleven EPS bearer identities. When none is free, amfd takes one from a less important flow for a QoS flow that needs one
+(TS 23.502 §4.11.1.4.1 steps 3 to 6, #3807). A flow that gets none has no bearer of its own in EPS, and without one for its default
+flow a session does not move there.
 
 - The ARP of the asking flow has to say `MAY_PREEMPT`, and that of the other flow `PREEMPTABLE` and a lower priority. The lowest priority goes
   first. The session that asks loses none.
 - The SMF of the other session is asked first (`revokeEbiList`). The identity is assigned again only when it has agreed, or does not have the
   session any more. After 2 s without an answer the request gets no identity; a late answer still frees it.
 - Not taken from: a session for emergency services, and one that moves to EPS.
+- An identity that is being taken is not asked for a second time: another request at that moment takes the next one, or gets none.
 
-It is off by default, because it needs SMFs that handle `revokeEbiList`: one that ignores it would leave two sessions with the same identity.
+An SMF that refuses, or does not answer, keeps its identity. So does an `smfd` from before 0.2.0, which does not know the request:
+amfd sees that in its answer, and it does no harm. An SMF of another vendor that says yes to a `revokeEbiList` that it ignores would
+leave two sessions with the same identity. With such an SMF set `AMF_EBI_REVOCATION=0`: then a flow that finds no free identity gets
+none.
 
 ## N26 peers
 

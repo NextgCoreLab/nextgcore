@@ -30,6 +30,7 @@ async fn the_smf_of_the_session_is_asked_3405() {
         let sm_ref = format!("ref-3405-{psi}");
         record_session(&mut server, UE, psi, &sm_ref, smf_port);
         ue.assigned_ebis.push(crate::context::AssignedEbi {
+            revocation: None,
             ebi: 5 + psi,
             pdu_session_id: psi,
             arp: crate::context::EbiArp {
@@ -108,6 +109,7 @@ async fn the_context_goes_to_the_mme_for_the_ues_own_request() {
     ue.ul_count = 0x0105;
     ue.ul_count_established = true;
     ue.assigned_ebis.push(crate::context::AssignedEbi {
+        revocation: None,
         ebi: 6,
         pdu_session_id: 1,
         arp: crate::context::EbiArp {
