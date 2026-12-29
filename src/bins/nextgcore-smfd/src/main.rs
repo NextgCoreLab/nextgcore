@@ -15080,7 +15080,7 @@ fn retrieve_sm_context(
     let binding = binding.filter(moves);
     let has = binding.as_ref().map(session_modification::DefaultQos::of);
     let given = has.as_ref().map(qos_in_eps::AtMme::of);
-    let flows = (binding.as_ref()).map(|b| eps_transfer::given_flows(b, asked));
+    let flows = (binding.as_ref()).map(|b| eps_flow_changes::wanted_bearers(b, &[]));
     let connection = match binding {
         Some(b) => eps_transfer::pdn_connection(&sess, &b, uplink, pgw_c, asked),
         None => Ok(None),

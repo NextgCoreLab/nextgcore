@@ -1150,7 +1150,7 @@ async fn the_ue_gets_its_rules_for_5gs_3805() {
     eps.gives(CREATE, 8).await;
     eps.is_quiet().await;
     eps.net.sgw.ue_refuses.set(None);
-    eps.notify(ports("third", &[(5051, BOTH)])).await;
+    eps.notify(qos("third", json!({ "5qi": 8 }))).await;
     let asked = eps.gives(UPDATE, 8).await;
     let (third, of_third) = of("third");
     assert_eq!(for_ue(&asked), (vec![(third, 1)], vec![(of_third, 1)]));
