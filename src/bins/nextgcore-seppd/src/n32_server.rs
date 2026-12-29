@@ -4235,7 +4235,7 @@ mod tests {
             let find = || sepp_self().read().unwrap().node_find(node_id).unwrap();
             let mut node = find();
             node.negotiated_security_scheme = SecurityCapability::Prins;
-            let at = nextgcore_sbi::test_support::free_port();
+            let at = nextgcore_sbi::test_support::refused_port();
             node.peer_api_root = Some(format!("https://localhost:{at}"));
             let seq = std::sync::Arc::new(prins::SeqState::starting_at(used));
             node.n32f_security.as_mut().unwrap().seq = seq;
@@ -4879,7 +4879,7 @@ mod tests {
         assert!(!format!("{headers:?}").contains("SCP-"));
 
         // An NF that is not there: the text of the error does not name it.
-        let gone = nextgcore_sbi::test_support::free_port();
+        let gone = nextgcore_sbi::test_support::refused_port();
         let target = hiding.hide_uri(&format!("http://127.0.0.1:{gone}"));
         let rec = reconstructed(&target, &[]);
         let (status, _, body) = forward_hidden(1, &rec, &dev, Some(&hiding)).await;

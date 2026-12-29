@@ -7831,9 +7831,7 @@ mod tests {
     /// closed: every request gets there.
     #[tokio::test]
     async fn a_udm_without_its_udr_is_not_blocked_2931() {
-        let gone = reserve_port();
-        let gone_port = gone.port();
-        drop(gone);
+        let gone_port = nextgcore_sbi::test_support::refused_port();
         let hits = Arc::new(AtomicU64::new(0));
         let sink = hits.clone();
         let (udm, addr) =
@@ -7872,9 +7870,7 @@ mod tests {
     /// #3076: failed connections open the circuit: the SCP no longer dials.
     #[tokio::test]
     async fn failed_connections_open_the_circuit_3076() {
-        let listener = reserve_port();
-        let port = listener.port();
-        drop(listener);
+        let port = nextgcore_sbi::test_support::refused_port();
         let proxy = ScpProxy::new(dev_config());
         for attempt in 1..=6 {
             let request = SbiRequest::get("/nudm-sdm/v2/x").with_header(

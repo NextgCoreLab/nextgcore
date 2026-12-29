@@ -582,9 +582,8 @@ mod tests {
     /// Nobody listens at the port, or there is no server at all.
     #[tokio::test]
     async fn no_server_is_no_answer() {
-        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let address = closed.local_addr().unwrap();
-        drop(closed);
+        // No `bind(:0)` of another test is ever given port 1.
+        let address = ([127, 0, 0, 1], 1).into();
         let secret = Secret::of(SECRET);
         let started = Instant::now();
         for servers in [vec![Server { address, secret }], vec![]] {
