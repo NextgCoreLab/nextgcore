@@ -55,6 +55,13 @@
 <tr><td>RACS (Nucmf client)</td><td>UE Radio Capability ID mapping/resolution with the UCMF, NGAP UE Radio Capability ID (IE 264) and info indication, UE Radio Capability for Paging in Paging and Initial Context Setup, update on request of the UE</td><td>TS 23.501 §5.4.4.1a / TS 29.673</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>UAV tracking (Rel-18)</td><td>UAV tracking report handling</td><td>TS 23.256</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>SBI consumer side</td><td>NRF register/discover, AUSF auth, UDM UECM/SDM, SMF PDU session, PCF AM/UE policy, NSACF admission</td><td>TS 29.510/29.509/29.503/29.502/29.507/29.525/29.536</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>Emergency registration</td><td>Emergency registration and emergency sessions, also for a UE without authentication (operator setting)</td><td>TS 24.501 §5.5.1.2 / TS 33.501 §10.2.2</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>Handover and re-allocation between AMFs</td><td>N2 handover to and from another AMF, with a new or derived K_AMF; registration passed on to an AMF that serves the slices. Direct connections and mutual TLS only. The rerouting through the gNB is not supported</td><td>TS 23.502 §4.9.1.3, §4.2.2.2.3</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Mobility restrictions and AM policy</td><td>Forbidden areas, RAT and core network restrictions, service areas, operator determined barring; service area, RFSP index and UE-AMBR of the PCF. An <code>areaCode</code> cannot be matched</td><td>TS 23.501 §5.3.4 / TS 29.507</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Power saving</td><td>MICO mode with active time, and extended DRX with paging time windows; not the "all PLMN" registration area and the strictly periodic timer</td><td>TS 23.501 §5.4.1.3, §5.31.7</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Slice information for the UE</td><td>Slice groups for registration (NSSRG) and for cell reselection (NSAG), network slice instances for the selection of the SMF, changes told to registered UEs</td><td>TS 23.501 §5.15</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>Restoration</td><td>UE contexts kept over a restart in a UE context store, take-over by another AMF of the set, and re-registration at a UDM that lost data</td><td>TS 23.501 §5.21.2.3 / TS 23.527</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>SNPN</td><td>Registration in a stand-alone non-public network: served NIDs and the serving network name of the SNPN. No onboarding</td><td>TS 23.501 §5.30</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 </table></div>
 <p class="fm-notes">SCTP transports: userspace sctp-proto over UDP (default) or native kernel SCTP (<code>--features kernel-sctp</code>, <code>--sctp-backend kernel</code>), port 38412. NGAP runs on the generated codec alone; the hand-written nextgcore-ngap and nextgcore-asn1c crates are deleted (#417).</p>
 <h3 class="group-heading">SMF</h3>
@@ -74,6 +81,18 @@
 <tr><td>N26 interworking &#8212; connected-mode EPS&#8594;5GS handover</td><td>The AMF as target and the MME as source: Forward Relocation, the SMF (PGW-C+SMF) side with every EPS bearer mapped to a QoS flow, indirect data-forwarding tunnels from the SMF/UPF, Relocation Cancel</td><td>TS 23.502 s4.11.1.2.2, TS 29.274</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>MBS session management</td><td>Multicast session context, UE join/leave; MBSF/MBSTF/N4mb interface stubs</td><td>TS 23.247 (Rel-17)</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 <tr><td>Rel-17/18 QoS features</td><td>RedCap AMBR reduction, a GBR default QoS flow as the PCF gives it or as configured for a DNN (5QI 87-90 for XR)</td><td>TS 23.501 s5.7</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>IPv4, IPv6 and IPv4v6 sessions</td><td>Address pools by DNN and slice, static addresses of the subscription, a /64 for each session with router advertisements by the SMF. IPv6 is off until a DNN allows it. No DHCPv6; Unstructured sessions are refused (#3544)</td><td>TS 23.501 §5.8.2</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Ethernet sessions</td><td>Frames between the UE and a TAP device of the UPF, with allowed MAC addresses and VLAN tags, Ethernet flow descriptions in PCC rules and MAC address reports to the PCF. Off until a DNN allows it. No QoS rules of the UE, no I-UPF, no move to EPS</td><td>TS 23.501 §5.6.10.2</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Framed routes</td><td>Networks behind the UE, from the subscription or the DN-AAA server, for IPv4 and IPv6. Not for a connection that starts in EPS</td><td>TS 23.501 §5.6.14</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Charging</td><td>Offline and online charging at a CHF, chosen by configuration, PCF, NRF or SCP: quotas, validity times, another CHF at a failure, and termination, redirection or restricted access after the last quota. Not for roaming, QoS flow based charging or sessions moved from EPS</td><td>TS 32.255 / TS 32.291</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Usage monitoring</td><td>Volume and time limits of the PCF for a session or for PCC rules. No monitoring time; not for sessions that came from EPS</td><td>TS 29.512 §4.2.6.5.3</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Secondary authentication</td><td>EAP between the UE and a DN-AAA server over RADIUS; the server can give the address, framed routes and the Session-AMBR, and can change the AMBR or end the session later. Off until a DNN is configured</td><td>TS 23.502 §4.3.2.3 / TS 29.561</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>User plane security</td><td>Integrity and confidentiality of the user plane, required, preferred or not needed, from the subscription or the configuration</td><td>TS 23.501 §5.10.3</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>Always-on sessions</td><td>By DNN and slice, as the UE asks or for every UE</td><td>TS 23.501 §5.6.13</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>Intermediate UPF (N9)</td><td>One configured I-UPF between the gNB and the anchor, for IP sessions. No uplink classifier, and no steering to the edge site of an AF (#2739)</td><td>TS 23.502 §4.3.5.4</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>QoS monitoring</td><td>Packet delay of a QoS flow, for the PCF or for a subscriber of the event; off by default</td><td>TS 23.501 §5.33.3</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>Interworking with EPS without N26</td><td>A UE takes an IPv4 session to EPS with an attach or a PDN connection request of the type "handover"; the address stays</td><td>TS 23.502 §4.11.2.2</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Restoration</td><td>Sessions kept over a restart with a state file, reaction to a UPF restart and to a failed user plane path, and re-registration at a UDM that lost data</td><td>TS 23.527 / TS 23.007 §20.3</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 </table></div>
 <p class="fm-notes">GTPv1 (Gn/Gp) handlers exist but no GTPv1-C listener is wired. GTPv2-C listeners ARE bound: the SMF&#39;s S5/S8 PGW-C socket, and &#8212; when the runtime switch is set &#8212; the AMF&#39;s N26 socket toward an MME. The N26 handovers are unit/integration tested; the nightly E2E does not drive a handover.</p>
 <h3 class="group-heading">UPF</h3>
@@ -89,6 +108,9 @@
 <tr><td>TSN bridge (Rel-17/18)</td><td>QFI-&gt;PCP mapping, bridge port mgmt; CNC/PSFP are stubs</td><td>TS 23.501 5.28</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 <tr><td>MBS multicast forwarding (N4mb)</td><td>No MB-UPF function yet: upfd carries no user data of MBS sessions, and an MB-SMF whose MB_UPF_ADDR names it cannot create them (#3252). The 1-to-many forwarding module is not wired into the data path</td><td>TS 23.247</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 <tr><td>Programmable plane / energy-aware 6G</td><td>P4/eBPF-style match-action tables, energy-aware forwarding, ISAC mirror; unwired</td><td>non-normative (item #193)</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
+<tr><td>Ethernet user plane</td><td>Frames of Ethernet sessions to a TAP device for each DNN, learning and reporting of MAC addresses, VLAN filters</td><td>TS 29.244 §5.13</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>IPv6 user plane and framed routes</td><td>IPv6 prefixes and router messages between UE and SMF, and routes for networks behind a UE (FRRT)</td><td>TS 29.244 / TS 23.501 §5.6.14</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>Quotas and redirection</td><td>Traffic stops at a used-up quota; HTTP requests are redirected to the page that the CHF names</td><td>TS 29.244 §5.2.2</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 </table></div>
 <p class="fm-notes">UPF serves no SBI server; only surfaces are PFCP (N4), GTP-U (N3/N9), and an opt-in NRF client. All files under nextgcore/src/bins/nextgcore-upfd/src.</p>
 <h3 class="group-heading">NRF</h3>
@@ -113,7 +135,7 @@
 <tr><td>Nausf_SoRProtection</td><td>POST /nausf-sorprotection/v1/{supi}/ue-sor: SoR-MAC-I_AUSF, counterSoR, KAUSF anchor checks</td><td>TS 29.509 / TS 33.501 §6.14.1</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>Nausf_UPUProtection</td><td>POST /nausf-upuprotection/v1/{supi}/ue-upu: UPU-MAC-I_AUSF (Annex A.19), UPU data-set encoding, counter wrap error</td><td>TS 29.509 / TS 33.501 §14.1.4 / TS 24.501 §9.11.3.53A</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>Nudm_UEAuthentication client (consumer)</td><td>nudm-ueau GET auth data, result-confirmation-inform, auth-removal-ind</td><td>TS 29.503 (nudm-ueau)</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
-<tr><td>NRF registration + OAuth2</td><td>NF register with NRF; optional Bearer token attach/require (default off)</td><td>TS 29.510 §5.4.2 / TS 33.501 §13.4.1</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>NRF registration + OAuth2</td><td>NF register with NRF; Bearer tokens required and presented in the <code>production</code> SBI profile, optional in <code>dev</code></td><td>TS 29.510 §5.4.2 / TS 33.501 §13.4.1</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 </table></div>
 <p class="fm-notes">Route dispatch in app.rs match(service,resource,method); ausfd serves only SBI (no NGAP/PFCP/GTP/Diameter servers).</p>
 <h3 class="group-heading">UDM</h3>
@@ -155,6 +177,9 @@
 <tr><td>Namf_Communication (client)</td><td>N1N2MessageTransfer + N1N2MessageSubscribe for UE policy delivery</td><td>TS 29.518</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>UAV flight-policy gating</td><td>aerial-DNN SM-policy authorization gate (Rel-18)</td><td>TS 23.256</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>Intent-based policy translation</td><td>high-level intent to QoS/energy policy; a closed loop on NWDAF analytics for one outcome (slice latency), only in a build with the intent-loop feature (off by default)</td><td>none cited</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
+<tr><td>Usage monitoring control</td><td>Limits and what is left of them in the UDR, thresholds to the SMF, the traffic stops while nothing is left</td><td>TS 29.512 §4.2.6.5.3 / TS 29.519</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>Background data transfer policy</td><td>The transfer policy that an AF names, from the UDR: its charging key counts in its time window</td><td>TS 29.514 §4.2.2.4</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>P-CSCF restoration</td><td>Asked by an AF or the SMF; the session is released for reactivation</td><td>TS 29.514 §4.2.2.27</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 </table></div>
 <h3 class="group-heading">NSSF</h3>
 <div class="fm-wrap"><table class="fm-table">
@@ -205,7 +230,7 @@
 <tr><td>EventsSubscription Notify dispatcher</td><td>Periodic/threshold POST NnwdafEventsSubscriptionNotification to notificationURI with periodicity guard</td><td>TS 29.520 (TS29520_Nnwdaf_EventsSubscription.yaml)</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>Nnwdaf_MLModelProvision</td><td>Subscribe/Update/Delete + NwdafMLModelProvNotif callbacks; mLFileAddr names an ONNX file of the active model that this NWDAF serves. NF_LOAD only; not offered while the active model has no exportable form</td><td>TS 29.520 / TS 23.288 §6.12</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>NRF NFStatusNotify callback + data collection</td><td>POST /nnwdaf-nfstatus-notify/v1/notify; NF discovery/subscription-count load sampling via NRF</td><td>TS 29.510 §5.2.2</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
-<tr><td>NRF registration with NwdafInfo</td><td>NFProfile registration advertising 3 Nnwdaf services + nwdafInfo.eventIds; OAuth2 optional</td><td>TS 29.510 / TS 33.501 §13.4.1</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>NRF registration with NwdafInfo</td><td>NFProfile registration advertising 3 Nnwdaf services + nwdafInfo.eventIds</td><td>TS 29.510 / TS 33.501 §13.4.1</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>Analytics engine (internal)</td><td>NF_LOAD is the one event served by default (time-weighted statistics, linear-regression prediction). UE_MOBILITY and USER_DATA_CONGESTION need a cargo feature; other events have no collector</td><td>TS 23.288 §6</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>Federation / DCCF-MFAF integration</td><td>Cross-PLMN federated analytics and DCCF/MFAF stubs, not wired into route dispatch. Horizontal federated learning among NWDAFs only in a build with the hfl feature, for a demo</td><td>TS 23.288 §6.1A (Rel-17)</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 </table></div>
@@ -216,7 +241,7 @@
 <tr><td>Ndccf_DataManagement</td><td>analytics and data subscriptions create/update/delete, one producer subscription shared by all consumers of the same data, notifications to each of them, transfer from another DCCF</td><td>TS 29.574 §5.1</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>Ndccf_ContextManagement</td><td>data collection profiles: register, update, deregister; used to choose the NWDAF that has the analytics</td><td>TS 29.574 / TS 23.288 §8.3</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>NRF registration (client)</td><td>NFRegister PUT nf-instances, load reporting via subscription count</td><td>TS 29.510 §5.2</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
-<tr><td>SBI OAuth2 producer auth</td><td>opt-in Bearer token verification (401 reject), env/yaml gated, default off</td><td>TS 33.501 §13.4.1 / TS 29.510 §5.4.2</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>SBI OAuth2 producer auth</td><td>Bearer token verification (401 reject): always in the <code>production</code> SBI profile, a setting in <code>dev</code></td><td>TS 33.501 §13.4.1 / TS 29.510 §5.4.2</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>Health check</td><td>GET /healthz liveness</td><td>n/a (non-3GPP)</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 </table></div>
 <p class="fm-notes">DCCF is an optional Rel-17 NF. Coordination is off by default (--coordination), and until it is on both services are answered 501. Formatting and processing instructions, storage in an ADRF and additional notification endpoints are not supported, hence partial.</p>
@@ -250,10 +275,10 @@
 <tr><td>Namf N1/N2 notify callbacks</td><td>POST notify/n1 (LPP) and notify/n2 (NRPPa) uplink report correlation</td><td>TS 29.518 §5.2.2.4/§5.2.2.3.3</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>Namf client (outbound)</td><td>NRF discovery, N1N2MessageSubscribe, multipart N1N2MessageTransfer</td><td>TS 29.518, 29.510, 29.500</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>Deferred periodic LDR (5GC-MT-LR)</td><td>Periodic positioning ticks, EventNotifyDataExt POST to H-GMLC, auto-cancel on failure</td><td>TS 29.572, TS 23.273 §6.11.2</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
-<tr><td>Positioning solvers</td><td>ECID/TA, Multi-RTT, AoA, TDOA (TDOA not on runtime path); GAD encoding</td><td>TS 23.032, 38.213, 37.355</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Positioning solvers</td><td>ECID/TA, Multi-RTT, DL-TDOA, AoA; GAD encoding</td><td>TS 23.032, 38.213, 37.355</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>Capabilities query</td><td>GET capabilities; lists supported positioning methods (non-spec resource); gated off by default (--debug-endpoints)</td><td>TS 29.572 (bespoke resource)</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 <tr><td>Debug ingest routes</td><td>measurements, nrppa-/lpp-binary-reports, ue-locations; gated off by default (--debug-endpoints)</td><td>bespoke, non-spec</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
-<tr><td>OAuth2 SBI protection</td><td>Token verification on inbound SBI (opt-in yaml knob)</td><td>TS 33.501 §13.4.1, 29.510 §5.4.2</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>OAuth2 SBI protection</td><td>Token verification on inbound SBI: always in the <code>production</code> profile, a setting in <code>dev</code></td><td>TS 33.501 §13.4.1, 29.510 §5.4.2</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 </table></div>
 <p class="fm-notes">Routes in main.rs: nlmf-loc, and nlmf-broadcast for the ciphering keys; nlmf-dataexposure is answered 501. No NGAP/PFCP/GTP/Diameter servers in lmfd.</p>
 <h3 class="group-heading">MBSMF</h3>
@@ -265,7 +290,7 @@
 <tr><td>MBSSession ContextStatusSubscribe</td><td>Context status Subscribe/Unsubscribe + ContextStatusNotify (SMF-facing)</td><td>TS 29.532 §5.3.2.9-11</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>Nmbsmf_TMGI</td><td>TMGI Allocate (POST) and Deallocate (DELETE)</td><td>TS 29.532 §5.2.2.2-3</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>N4mb PFCP toward MB-UPF</td><td>PFCP association, session establishment/release, T1/N1 retransmission</td><td>TS 29.244, TS 23.247 §7.3</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
-<tr><td>NRF registration</td><td>NF register with load metric (active MBS sessions); optional OAuth2 token verify</td><td>TS 29.510, TS 33.501 §13.4.1</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
+<tr><td>NRF registration</td><td>NF register with load metric (active MBS sessions)</td><td>TS 29.510, TS 33.501 §13.4.1</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>Debug routes (non-spec)</td><td>Group members add/remove; gated on MBSMF_DEBUG_ROUTES env</td><td>TS 23.247 7.3 (off-spec alias)</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 </table></div>
 <h3 class="group-heading">NSACF</h3>
@@ -295,7 +320,7 @@
 <div class="fm-wrap"><table class="fm-table">
 <tr><th>Service / Area</th><th>Key Procedures</th><th>Spec</th><th>Status</th></tr>
 <tr><td>Northbound T8 exposure</td><td>Monitoring-event subscriptions, AF sessions with QoS (via BSF and PCF) and device triggering toward AFs. A trigger is stored and never delivered: there is no SMS leg. A monitoring target must resolve to exactly one UE (GPSI via UDM id-translation); the SUPI is never sent to an AF</td><td>TS 29.122 / TS 33.501 §5.9.2.3</td><td><span class="fm-status fm-partial">partial</span></td></tr>
-<tr><td>Caller authentication</td><td>OAuth2 (audience NEF) and/or mTLS client certificate, opt-in; ownership keyed to the authenticated identity</td><td>TS 33.501 §12.1</td><td><span class="fm-status fm-partial">partial</span></td></tr>
+<tr><td>Caller authentication</td><td>OAuth2 (audience NEF) and mTLS client certificate: always in the <code>production</code> SBI profile, each a setting in <code>dev</code>; ownership keyed to the authenticated identity</td><td>TS 33.501 §12.1</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 </table></div>
 <h3 class="group-heading">EASDF</h3>
 <div class="fm-wrap"><table class="fm-table">
