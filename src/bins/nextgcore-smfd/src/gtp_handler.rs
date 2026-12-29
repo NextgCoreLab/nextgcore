@@ -2461,6 +2461,10 @@ async fn modify_bearer(
                     crate::gtp_build::build_modify_bearer_response(&sess, &bearers, None, true);
                 let response = with_sequence_number(response, sequence_number);
                 server.send_response_public(peer, &response).await;
+                // #3818: the UE is told its prefix there.
+                if let Some(reference) = &sess.sm_context_ref {
+                    crate::advertise_prefix(reference).await;
+                }
                 // #3799: what has changed since the Create Session Response.
                 crate::qos_in_eps::tell(sess.id);
                 remove_rules_of_ended_flows(&sess).await;

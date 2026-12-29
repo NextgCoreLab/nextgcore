@@ -7,27 +7,24 @@
 //! has the indication too, once the UE has its bearer. Only then does 5GS lose the session (step
 //! 14). A UE that does not get that far still has its session there.
 //!
-//! An IPv6 or IPv4v6 session cannot go (#3818). Its UE is told that there is none, so that it asks
-//! for a new connection, and the session in 5GS ends when it has that one ([`end_replaced`]).
+//! A session goes with all its addresses (#3818). When the connection cannot have them, the UE is told
+//! that there is no such session, so that it asks for a new connection, and the session in 5GS ends
+//! when it has that one ([`end_replaced`]).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use crate::context::{smf_self, PduSessionType, PolicyBinding, SmfBearer, SmfSess, UpCnxState};
+use crate::context::{smf_self, PolicyBinding, SmfBearer, SmfSess, UpCnxState};
 use crate::eps_to_5gs::ended_flows;
 use crate::gtp_build::{FTeid, Gtp2Cause};
 use crate::gtp_handler::{CreateSessionRequest, ModifyBearerRequest};
 use crate::qos_in_eps::AtMme;
 use crate::session_modification::DefaultQos;
-use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, unknown_downlink, up_security};
+use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, pdn_type, unknown_downlink, up_security};
 
 /// How long the UE has between the two requests. No specification gives a value; it is longer than
 /// the MME repeats the ATTACH ACCEPT (T3450, 5 times 6 s, TS 24.301 Table 10.2.2).
 const LIMIT: Duration = Duration::from_secs(60);
-
-/// PDN types of TS 29.274 Table 8.34-1.
-const PDN_TYPE_IPV4: u8 = 1;
-const PDN_TYPE_IPV4V6: u8 = 3;
 
 /// Where the takeover of a session is. Not in the state file: after a restart it counts as never
 /// asked for, and the SGW gets "Context Not Found".
@@ -119,7 +116,7 @@ pub(crate) struct Offer {
 }
 
 /// The PDU session that `req` of the SGW at `sgw` asks for. Changes nothing, but for the note that
-/// a session cannot go because of its type.
+/// a session cannot go because of its addresses.
 pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result<Offer, Refusal> {
     // Without it, the IMSI is only what the UE has said.
     if req.unauthenticated {
@@ -133,23 +130,19 @@ pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result
         .and_then(|psi| find(&format!("imsi-{imsi}"), psi))
         .filter(|(_, b, _)| crate::event_exposure::same_dnn(&b.dnn, apn))
         .ok_or(NOT_FOUND)?;
-    if sess.session_type != PduSessionType::Ipv4 || sess.ipv4_addr.is_none() {
-        let ctx = smf_self();
-        if let Ok(ctx) = ctx.read() {
-            ctx.sess_modify(sess.id, |s| s.takeover = Takeover::Refused);
-        }
-        let why = "it is not an IPv4 one, and the UE is to ask for a new connection";
-        return Err((Gtp2Cause::ContextNotFound, why));
-    }
-    let qci = may_leave(&binding)?;
-    let cause = match req.pdn_type {
-        PDN_TYPE_IPV4 => Gtp2Cause::RequestAccepted,
-        PDN_TYPE_IPV4V6 => Gtp2Cause::NewPdnTypeDueToNetworkPreference,
-        _ => {
-            let why = "the UE asks for another PDN type";
-            return Err((Gtp2Cause::PreferredPdnTypeNotSupported, why));
+    let cause = match pdn_type::of_session(&sess, req, binding.either_ip_allowed) {
+        Ok(cause) => cause,
+        Err(cause) => {
+            if cause == Gtp2Cause::ContextNotFound {
+                let ctx = smf_self();
+                if let Ok(ctx) = ctx.read() {
+                    ctx.sess_modify(sess.id, |s| s.takeover = Takeover::Refused);
+                };
+            }
+            return Err((cause, "the connection cannot have the session's addresses"));
         }
     };
+    let qci = may_leave(&binding)?;
     if crate::secondary_auth::refuses_pdn_connection(&imsi, apn).await {
         let why = "the APN needs a secondary authentication, which EPS does not have";
         return Err((Gtp2Cause::UserAuthenticationFailed, why));
