@@ -186,6 +186,8 @@ A UE takes an IPv4, IPv6 or IPv4v6 PDU session to EPS by itself: it attaches, or
 - When the downlink does not move, the PDN connection ends: a further one is deactivated, and a UE that has no other is detached with "re-attach required". The session is still in 5GS.
 - Update `smfd` first, then `sgwcd`, then `mmed`. As long as one of them is older, the UE gets a new PDN connection with another address.
 
+A UE takes such a session back to 5GS by asking for it with the request type "existing PDU session" (TS 23.502 §4.11.2.3, #3777). Once the gNB has set it up, `smfd` moves the downlink and sends a Delete Bearer Request with the cause "EPS to 5GS Mobility". `mmed` then ends the PDN connection without paging or a message to the UE. With the last one the UE context goes, and the S1 connection if there is one. If the gNB refuses the session, it goes on in EPS.
+
 ## Not supported
 
 - **SBc-AP: the Warning Indications (#1071).** Write-Replace Warning Indication and Stop Warning Indication (TS 29.168 §4.3.3C / §4.3.3D, "if supported by the MME") are not sent; the CBC's "send indication" flags are accepted and not acted on. The Extended Repetition Period is clamped to the S1AP Repetition Period range (4095 s).
