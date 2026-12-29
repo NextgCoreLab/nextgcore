@@ -1,17 +1,21 @@
-//! MICO mode at the NGAP task (#3632): what a UE gets with its Registration Accept, and the timers
-//! that run while it is idle.
+//! MICO mode and extended DRX at the NGAP task (#3632): what a UE gets with its Registration
+//! Accept, and the timers that run while it is idle.
 
 use super::*;
 use crate::power_saving::{self, Mico};
 
 impl NgapServer {
     /// Set what the UE of `state` gets with the Registration Accept that is about to be sent.
-    pub(super) fn negotiate_mico(&self, state: &mut UeNasContext, amf_ue_ngap_id: u64) {
-        let uses_emergency = state.is_emergency() || self.has_emergency_session(amf_ue_ngap_id);
-        let (settings, t3512) = {
+    pub(super) fn negotiate_power_saving(&self, state: &mut UeNasContext, amf_ue_ngap_id: u64) {
+        let is_emergency = state.is_emergency();
+        let uses_emergency = is_emergency || self.has_emergency_session(amf_ue_ngap_id);
+        let (settings, drx_settings, t3512, rat) = {
             let ctx = crate::context::amf_self();
             let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-            (ctx.mico.clone(), ctx.t3512_value)
+            // The store does not have the UE in the meantime.
+            let rat = ctx.rat_of_association(state.association_id());
+            let drx = ctx.extended_drx.clone();
+            (ctx.mico.clone(), drx, ctx.t3512_value, rat)
         };
         let ue = &mut state.amf_ue;
         ue.mico = power_saving::negotiate(ue, uses_emergency, &settings, t3512);
@@ -25,6 +29,30 @@ impl NgapServer {
                 t3512.secs()
             );
         }
+        // The coded values are those of NR. An emergency session does not hinder it (TS 24.501
+        // §5.3.16), an emergency registration does.
+        ue.extended_drx = None;
+        if rat == crate::context::RatType::Nr && !is_emergency {
+            ue.extended_drx = crate::extended_drx::negotiate(ue, &drx_settings);
+        }
+        if let Some(drx) = ue.extended_drx {
+            log::info!(
+                "UE {amf_ue_ngap_id}: extended DRX, cycle {:?}, Paging Time Window {:?}",
+                drx.cycle(),
+                drx.window()
+            );
+        }
+    }
+
+    /// The registered UE becomes idle. With an emergency session "the UE and AMF follow regular
+    /// discontinuous reception" (TS 23.501 §5.31.7.2.1), until it has been connected without one.
+    pub(super) fn pause_extended_drx(&self, amf_ue_ngap_id: u64) {
+        let is_paused = self.has_emergency_session(amf_ue_ngap_id);
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            if let Some(drx) = &mut s.amf_ue.extended_drx {
+                drx.is_paused = is_paused;
+            }
+        });
     }
 
     fn has_emergency_session(&self, amf_ue_ngap_id: u64) -> bool {

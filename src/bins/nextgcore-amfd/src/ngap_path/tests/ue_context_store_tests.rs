@@ -1880,6 +1880,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         am_data: None,
         smf_select_data: None,
         mico: None,
+        extended_drx: None,
         slice_information: None,
         policy_association: Default::default(),
         ue_policy_association: Default::default(),

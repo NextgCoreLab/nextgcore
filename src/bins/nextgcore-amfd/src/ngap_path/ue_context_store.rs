@@ -272,6 +272,9 @@ pub struct StoredUeContext {
     /// `AmfUe::mico`. Absent when it has none, and in a record written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mico: Option<crate::power_saving::Mico>,
+    /// `AmfUe::extended_drx`. As [`Self::mico`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_drx: Option<crate::extended_drx::ExtendedDrx>,
     /// `AmfUe::slice_information`. Absent in a record written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_information: Option<Box<crate::slice_information::SliceInformation>>,
@@ -1017,6 +1020,7 @@ impl NgapServer {
             am_data: ue.am_data.clone(),
             smf_select_data: ue.smf_select_data.clone(),
             mico: ue.mico,
+            extended_drx: ue.extended_drx,
             slice_information: ue.slice_information.clone(),
             am_policy: ue.am_policy.clone(),
             assigned_tacs: ue.assigned_tacs.clone(),
@@ -1424,6 +1428,7 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.ue_ambr = rec.ue_ambr.clone();
     ue.gmm_capability = rec.gmm_capability.clone();
     ue.mico = rec.mico;
+    ue.extended_drx = rec.extended_drx;
     ue.ue_security_capability = rec.ue_security_capability.clone();
     ue.ue_network_capability = rec.ue_network_capability.clone();
     ue.redcap_indication = rec.redcap_indication;

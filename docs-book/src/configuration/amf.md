@@ -83,6 +83,9 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `time.t3512.value` | u64 (seconds) | `540` | Periodic registration update timer sent to the UE in the Registration Accept (GPRS Timer 3). The mobile-reachable timer is derived from it (T3512 + 240 s) unless `AMF_MOBILE_REACHABLE_SECS` overrides it. |
 | `mico.enabled` | bool | `true` | Give MICO mode to the UEs that ask for it. See [MICO mode](#mico-mode-3632). |
 | `mico.max_t3512` | u64 (seconds) | `86400` | The longest T3512 that a UE in MICO mode gets. A value that GPRS timer 3 (TS 24.008 §10.5.7.4a) cannot have, or an unknown key under `mico`, stops the start. |
+| `extended_drx.enabled` | bool | `true` | Give extended DRX to the UEs that ask for it. See [Extended DRX](#extended-drx-3632). |
+| `extended_drx.max_cycle_ms` | u64 (milliseconds) | `10240` | The longest cycle that a UE gets: 2560, or that doubled up to twelve times (10485760). One above 10240 needs gNBs whose Hyper-SFN follows the GPS time. Another value, or an unknown key under `extended_drx`, stops the start. |
+| `extended_drx.paging_time_window_ms` | u64 (milliseconds) | `20480` | The Paging Time Window for a cycle above 10240, but not more than half of the cycle: a multiple of 1280 up to 40960. Another value stops the start. |
 | `time.t3502.value` | u64 (seconds) | none | Parsed and stored, but not yet signalled to the UE. |
 | `emergency.allow_unauthenticated` | bool | **`true`** | Whether an EMERGENCY registration the network could not authenticate (e.g. the AUSF is unreachable) proceeds as an unauthenticated, emergency-only registration, or is refused. **This is a regulatory setting** — see [Unauthenticated emergency service](#unauthenticated-emergency-service) below. `AMF_EMERGENCY_ALLOW_UNAUTHENTICATED` overrides it. |
 | `inter_amf_handover` | bool | `true` | Hand UEs over to the gNBs of other AMFs of the PLMN, and take UEs from them. The same for registrations that go on at another AMF. See [Handover between AMFs](#handover-between-amfs-2823) and [Registration with AMF re-allocation](#registration-with-amf-re-allocation-3274). |
@@ -375,6 +378,28 @@ asked for one. After it the UE sleeps until it sends something or its T3512 ends
 
 The "all PLMN" registration area and the strictly periodic registration timer are not used, and the answer
 to the UE says so.
+
+## Extended DRX (#3632)
+
+A UE on NR can also ask for extended DRX (TS 24.501 §5.3.16): while it is idle it listens for a page only once
+in each cycle. It gets the shortest of the cycle that it asks for, the subscribed one (`edrxParametersList`)
+and `extended_drx.max_cycle_ms`.
+
+- **Who gets it:** a UE that asks, in each registration again. Not one that is registered for emergency
+  services, nor one on an ng-eNB. With MICO mode there have to be two cycles in the active time. With an
+  emergency session the idle UE does not use it.
+- **A cycle up to 10.24 s** needs nothing else. PAGING names the cycle (NR Paging eDRX Information), and
+  the UE can be paged at any time. It can take one cycle until the UE hears the page, so a T3513
+  (`AMF_T3513_SECS`) with which all attempts together last less than two cycles is raised for this UE.
+- **A longer cycle** has a Paging Time Window, and between two windows the UE cannot be paged. The AMF and the
+  gNBs find the windows from the 5G-TMSI and the Hyper-SFN (TS 38.304 §7.4), which the AMF takes from its
+  clock as GPS time. So raise `max_cycle_ms` only if the clock of the AMF is right and the Hyper-SFN of all its
+  gNBs follows the GPS time to within 2 seconds (TS 23.501 §5.31.7.2.2.2). Otherwise pages are lost. The AMF warns of that at its start. The window
+  is the subscribed one (`extendedPtwValue` in `ptwParametersList`), or else `extended_drx.paging_time_window_ms`.
+- **Between two windows** N1N2MessageTransfer and EnableUEReachability are answered with 504
+  `UE_NOT_REACHABLE`. A request with `extBufSupport` also gets `maxWaitingTime`, the seconds until the next
+  window. Subscribers to `REACHABILITY_REPORT` for DL traffic hear `REACHABLE` when it begins. What the AMF
+  itself has for the UE waits for it.
 
 ## Handover between AMFs (#2823)
 
