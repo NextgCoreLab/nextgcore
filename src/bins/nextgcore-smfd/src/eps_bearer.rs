@@ -394,7 +394,7 @@ fn free_rule_index(ctx: &context::SmfContext, sess: &SmfSess) -> Option<u8> {
 /// The QFI of a new dedicated bearer, which the UE learns before the MME has given the bearer an
 /// identity (#3811): the highest free one, as the QoS flows of PCC rules get the lowest. `binding`
 /// is that of a session that was in 5GS.
-fn free_qfi(
+pub(crate) fn free_qfi(
     ctx: &context::SmfContext,
     sess: &SmfSess,
     binding: Option<&context::PolicyBinding>,
@@ -1988,13 +1988,17 @@ pub async fn modify_on_command(
         proposed.qos = q.clone();
     }
     let binding = (sess.sm_context_ref.as_deref()).and_then(crate::lookup_policy_binding);
-    let for_ue = {
+    let (for_ue, _reserved) = {
         let ctx = handle
             .read()
             .map_err(|_| Refused(Gtp2Cause::SystemFailure, "context poisoned".into()))?;
+        // The rules of two bearers are not chosen at the same time (#3811).
+        let _claim = claim_rule_index(&ctx);
         let fresh = ctx.sess_find_by_id(sess.id).unwrap_or_else(|| sess.clone());
         let new = tft.is_some().then_some(&filters[..]);
-        eps_rules::of(&ctx, &fresh, binding.as_ref(), &proposed, new)
+        let for_ue = eps_rules::of(&ctx, &fresh, binding.as_ref(), &proposed, new);
+        let reserved = eps_rules::Reserved::new(&ctx, bearer.id, for_ue.rule);
+        (for_ue, reserved)
     };
     let ubr = crate::gtp_build::build_update_bearer_request(
         &sess,

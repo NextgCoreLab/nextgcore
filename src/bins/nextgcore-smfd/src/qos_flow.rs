@@ -113,6 +113,9 @@ pub struct UeRule {
     /// The QoS rule identifier. The default QoS rule's is its QFI.
     pub qri: u8,
     pub filters: Vec<UeFilter>,
+    /// Its precedence, when a dedicated EPS bearer's rule has that of the PCC rule (#3811).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precedence: Option<u8>,
 }
 
 impl From<FlowRates> for n2_transfer::Gbr {
@@ -442,8 +445,7 @@ impl QosFlow {
 /// The QoS rule of `rule` for the UE, if it gets one.
 fn ue_rule(rule: &SdfRule) -> Option<QosRule> {
     let (ue, flow) = (rule.ue.as_ref()?, rule.flow?);
-    let precedence = u8::try_from(rule.precedence).ok()?;
-    qos_rule(ue.qri, flow.qfi, precedence, &ue.filters)
+    qos_rule(ue.qri, flow.qfi, rule.precedence_at_ue()?, &ue.filters)
 }
 
 /// A new QoS rule `qri` on the flow `qfi`. `None` when a filter is no packet filter of a rule.
@@ -471,6 +473,33 @@ pub(crate) fn qos_rule(qri: u8, qfi: u8, precedence: u8, filters: &[UeFilter]) -
         segregation: false,
         qfi,
     })
+}
+
+/// No QoS rule of a session has the precedence of another one (TS 24.501 §9.11.4.13), and those of
+/// its dedicated EPS bearers have `taken`: the rules that would be there come later, in the order of
+/// their PCC rules (#3811). One past the last precedence is not for the UE.
+pub(crate) fn make_way(rules: &mut [SdfRule], taken: &[u8]) {
+    let mut of_ue: Vec<&mut SdfRule> = rules.iter_mut().filter(|r| r.ue.is_some()).collect();
+    of_ue.sort_by_key(|r| r.precedence);
+    let mut first = 0;
+    for rule in of_ue {
+        let mut free = (rule.precedence.max(first)..DEFAULT_RULE_PRECEDENCE)
+            .filter(|p| *p != RESERVED_PRECEDENCE)
+            .filter_map(|p| u8::try_from(p).ok())
+            .filter(|p| !taken.contains(p));
+        let Some(at_ue) = free.next() else {
+            log::warn!(
+                "PCC rule {}: no QoS rule for the UE, no precedence is left for it",
+                rule.rule_id
+            );
+            rule.ue = None;
+            continue;
+        };
+        first = u32::from(at_ue) + 1;
+        if let Some(ue) = rule.ue.as_mut() {
+            ue.precedence = (u32::from(at_ue) != rule.precedence).then_some(at_ue);
+        }
+    }
 }
 
 /// Give each of `flows`, whose QFIs only tie them to `rules`, the QFI it has at the UE and
@@ -604,11 +633,11 @@ impl Unsynced {
         before: (&[SdfRule], &[QosFlow]),
         after: (&[SdfRule], &[QosFlow]),
     ) {
-        fn rules(all: &[SdfRule]) -> BTreeMap<u8, (&[UeFilter], u32, u8)> {
+        fn rules(all: &[SdfRule]) -> BTreeMap<u8, (&[UeFilter], Option<u8>, u8)> {
             all.iter()
                 .filter_map(|r| {
                     let (ue, flow) = (r.ue.as_ref()?, r.flow?);
-                    Some((ue.qri, (&ue.filters[..], r.precedence, flow.qfi)))
+                    Some((ue.qri, (&ue.filters[..], r.precedence_at_ue(), flow.qfi)))
                 })
                 .collect()
         }
@@ -809,6 +838,7 @@ mod tests {
     fn bound(id: &str, rule: Value, qos: Value) -> Result<Option<Binding>, &'static str> {
         let arp_ = arp(8);
         let default = DefaultFlow {
+            of_bearers: &[],
             address: Default::default(),
             ethernet: None,
             qfi: 1,
@@ -964,6 +994,7 @@ mod tests {
         SdfRule {
             flow: Some(on.refs()),
             ue: Some(UeRule {
+                precedence: None,
                 qri,
                 filters: vec![UeFilter {
                     flow: AF.into(),
@@ -973,6 +1004,34 @@ mod tests {
             }),
             ..serde_json::from_value(rule).expect("a rule")
         }
+    }
+
+    /// The rules of the UE keep the order of their PCC rules, and none has a precedence of `taken`,
+    /// 80 or 255.
+    #[test]
+    fn the_rules_make_way_for_those_of_the_bearers_3811() {
+        let on = flow(2, 1, None);
+        let placed = |precedences: &[u32], taken: &[u8]| -> Vec<Option<u8>> {
+            let of = |p: &u32| SdfRule {
+                precedence: *p,
+                ..rule("r", &on, 1)
+            };
+            let mut rules: Vec<SdfRule> = precedences.iter().map(of).collect();
+            make_way(&mut rules, taken);
+            rules.iter().map(SdfRule::precedence_at_ue).collect()
+        };
+        assert_eq!(placed(&[12, 10, 11], &[]), [12, 10, 11].map(Some));
+        assert_eq!(placed(&[12, 10, 14], &[10]), [12, 11, 14].map(Some));
+        assert_eq!(placed(&[11, 10, 20], &[10, 13]), [12, 11, 20].map(Some));
+        assert_eq!(placed(&[11, 10], &[10, 11]), [13, 12].map(Some));
+        assert_eq!(placed(&[79], &[79]), [Some(81)]);
+        assert_eq!(placed(&[254, 253], &[253]), [None, Some(254)]);
+        // The PCC rule has its own at the UPF, and a rule without one at the UE stays so.
+        let mut rules = [rule("r", &on, 1), rule("s", &on, 2)];
+        rules[1].ue = None;
+        make_way(&mut rules, &[10]);
+        assert_eq!(rules.each_ref().map(|r| r.precedence), [10, 10]);
+        assert_eq!(rules.map(|r| r.precedence_at_ue()), [Some(11), None]);
     }
 
     /// A flow keeps its QFI while its parameters are the same, and when they change for all its
@@ -1058,6 +1117,20 @@ mod tests {
         let (set_up, released) = changes_for_ran(&unsynced, &after.1);
         assert_eq!(set_up.iter().map(|f| f.qfi).collect::<Vec<_>>(), [4]);
         assert_eq!(released, [2]);
+
+        // Another precedence at the UE, for the same PCC rule (#3811).
+        let mut moved = after.0.clone();
+        make_way(&mut moved[..1], &[10]);
+        let mut only_moved = Unsynced::default();
+        only_moved.note((&after.0, &after.1), (&moved, &after.1));
+        assert_eq!(only_moved.ue_rules, BTreeSet::from([3]));
+        let own = changes_for_ue(&only_moved, &moved, &after.1);
+        let rules: Vec<_> = own
+            .rules
+            .iter()
+            .map(|r| (r.identifier, r.precedence))
+            .collect();
+        assert_eq!(rules, [(3, 11)]);
 
         // Back again before anyone confirmed: all of it is told, as it is now.
         unsynced.note((&after.0, &after.1), (&before.0, &before.1));

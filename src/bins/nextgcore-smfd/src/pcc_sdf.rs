@@ -90,6 +90,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Map, Value};
 
 use crate::charging;
+use crate::eps_rules::RuleOfUe;
 use crate::ethernet;
 use crate::n4_build::{PdrParams, QerParams, SessionModificationParams};
 use crate::policy::{parse_bitrate, Arp, PccDecisions};
@@ -220,6 +221,8 @@ pub(crate) struct DefaultFlow<'a> {
     pub address: SessionAddress,
     /// #3509: of an Ethernet session, whose flow descriptions are those of frames.
     pub ethernet: Option<&'a ethernet::Session>,
+    /// #3811: the QoS rules that the UE has for the dedicated EPS bearers of the session.
+    pub of_bearers: &'a [RuleOfUe],
 }
 
 /// The F-TEID of the session's uplink PDRs at its PSA (TS 29.244 §5.5.3: PDRs of one
@@ -280,6 +283,12 @@ impl SdfRule {
     /// The QER and QFI of its flow, on a session with the default flow `default`.
     fn on(&self, default: FlowRefs) -> FlowRefs {
         self.flow.unwrap_or(default)
+    }
+
+    /// The precedence of its QoS rule, if the UE has one.
+    pub(crate) fn precedence_at_ue(&self) -> Option<u8> {
+        let ue = self.ue.as_ref()?;
+        ue.precedence.or_else(|| u8::try_from(self.precedence).ok())
     }
 }
 
@@ -480,7 +489,8 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
             };
             on = Some(flows[i].refs());
             let held = |r: &SdfRule| r.ue.as_ref().map_or(0, |u| u.filters.len());
-            let in_use: usize = out.iter().map(held).sum();
+            let of_bearers = flow.of_bearers.iter().map(|r| r.filters);
+            let in_use: usize = out.iter().map(held).chain(of_bearers).sum();
             ue = ue_filters
                 .and_then(|filters| {
                     if in_use + filters.len() > qos_flow::MAX_UE_FILTERS {
@@ -491,7 +501,11 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
                         .find(|r| r.ue.is_some() && r.precedence == precedence)
                     {
                         Some(o) => Err(format!("it has the precedence of {}", o.rule_id)),
-                        None => Ok(UeRule { qri: 0, filters }),
+                        None => Ok(UeRule {
+                            qri: 0,
+                            filters,
+                            precedence: None,
+                        }),
                     }
                 })
                 .map_err(|why| {
@@ -526,6 +540,8 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
         });
         (next_dl, next_ul) = (dl_end, ul_end);
     }
+    let of_bearers: Vec<u8> = flow.of_bearers.iter().map(|r| r.precedence).collect();
+    qos_flow::make_way(&mut out, &of_bearers);
     let none = Unconfirmed::default();
     qos_flow::assign(&mut out, &mut flows, &[], &[], &none, flow.qfi);
     Plan {
@@ -1508,6 +1524,7 @@ mod tests {
     fn with_flow<T>(f: impl FnOnce(&DefaultFlow) -> T) -> T {
         let arp = arp();
         f(&DefaultFlow {
+            of_bearers: &[],
             address: [10, 45, 0, 2].into(),
             ethernet: None,
             qfi: 5,
@@ -1624,6 +1641,7 @@ mod tests {
     fn without_the_default_arp_only_the_indication_binds_2315() {
         let mut d = decisions(&[("A", 101, &[(AF, "DOWNLINK")], json!({}))]);
         let flow = DefaultFlow {
+            of_bearers: &[],
             address: [10, 45, 0, 2].into(),
             ethernet: None,
             qfi: 5,
@@ -1809,6 +1827,7 @@ mod tests {
             }));
             with_flow(|f| {
                 let f = DefaultFlow {
+                    of_bearers: &[],
                     address: [10, 45, 0, 2].into(),
                     ethernet: None,
                     qfi: 5,

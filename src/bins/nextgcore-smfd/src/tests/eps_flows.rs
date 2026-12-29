@@ -1146,6 +1146,7 @@ fn planned(rules: &[Value]) -> (Vec<pcc_sdf::SdfRule>, Vec<QosFlow>) {
     rules.iter().for_each(|r| decisions.apply(r));
     let arp = serde_json::from_value(eps_iwk::default_flow_arp(8)).unwrap();
     let default = pcc_sdf::DefaultFlow {
+        of_bearers: &[],
         address: [10, 45, 0, 2].into(),
         ethernet: None,
         qfi: 1,

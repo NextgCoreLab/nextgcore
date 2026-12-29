@@ -486,7 +486,9 @@ fn operation(rule: Option<&Rule>, flow: Option<&Flow>, b: &PolicyBinding) -> Res
         request["pccRuleId"] = json!(t.rule_id);
     }
     if let Some(precedence) = rule.and_then(|r| r.precedence) {
-        request["precedence"] = json!(precedence);
+        // The UE does not know that its rule has another precedence than the PCC rule (#3811).
+        let same = target.filter(|t| t.precedence_at_ue() == Some(precedence));
+        request["precedence"] = json!(same.map_or(u32::from(precedence), |t| t.precedence));
     }
     if op != rule_op::DELETE_EXISTING_QOS_RULE {
         // A new rule on the default flow, or on one that is there, asks for that one's QoS.
@@ -787,6 +789,28 @@ mod tests {
         for (four, six) in [(0x10, 0x23), (0x11, 0x21)] {
             let mixed = [v4(four), address(six, 64)].concat();
             assert_eq!(flow(&mixed), Err(45), "{four:#x} {six:#x}");
+        }
+    }
+
+    /// The PCF gets the precedence of its PCC rule back, unless the UE asks for another one.
+    #[test]
+    fn the_pcf_knows_only_the_precedence_of_its_rule_3811() {
+        let mut b = PolicyBinding::snapshot_default();
+        b.ue_created_rules = ["r".to_string()].into_iter().collect();
+        b.pcc_sdf = vec![serde_json::from_value(json!({
+            "ruleId": "r", "precedence": 10, "dlPdrIds": [], "dlFlows": [], "qerId": 1,
+            "mbrUlBps": 0, "mbrDlBps": 0, "flow": { "qerId": 0x302, "qfi": 2 },
+            "ue": { "qri": 1, "filters": [], "precedence": 11 },
+        }))
+        .unwrap()];
+        for (asked, expected) in [(11, 10), (12, 12), (10, 10)] {
+            let rule = [&[0x61, 0x11, 9][..], &REMOTE, &[asked, 2]].concat();
+            let head = [0x2E, 5, 1, 0xC9, 0x7A, 0, 3 + rule.len() as u8, 1, 0];
+            let n1 = [&head[..], &[rule.len() as u8], &rule].concat();
+            match read(&n1, &b) {
+                Ok(Asked::Pcf { request, .. }) => assert_eq!(request["precedence"], expected),
+                other => panic!("{:?}", other.err()),
+            }
         }
     }
 

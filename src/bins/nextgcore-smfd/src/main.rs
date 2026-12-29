@@ -7558,6 +7558,7 @@ async fn establish_sm_context(
             let plan = pcc_sdf::plan(
                 &decision.pcc_decisions,
                 &pcc_sdf::DefaultFlow {
+                    of_bearers: &[],
                     qfi: session_qos.sdf_flow().qfi,
                     five_qi: decision.def_five_qi,
                     arp: decision.def_arp.as_ref(),
@@ -16486,7 +16487,9 @@ async fn pcc_sdf_at_upf(
         return PccSdfOutcome::default();
     }
     let uplink = psa_uplink(sm_context_ref);
+    let of_bearers = eps_rules::of_session(sm_context_ref);
     let default_flow = pcc_sdf::DefaultFlow {
+        of_bearers: &of_bearers,
         qfi: binding.pcc_sdf_flow.map_or(binding.qfi, |f| f.qfi),
         five_qi: dec.def_five_qi,
         arp: dec.def_arp.as_ref(),

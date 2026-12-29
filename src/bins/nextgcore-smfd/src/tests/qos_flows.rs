@@ -228,6 +228,53 @@ fn ies(rules: &[u8], descriptions: &[u8]) -> Vec<u8> {
     [ie(0x7A, rules), ie(0x79, descriptions)].concat()
 }
 
+/// No two QoS rules of the UE have the same precedence, also when one is that of a dedicated EPS
+/// bearer that the session has had. The filters of the two count together.
+#[tokio::test]
+async fn a_rule_makes_way_for_that_of_an_eps_bearer_3811() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let s = Session::new(50).await;
+    let has = |filters: usize| {
+        let ctx = smf_self();
+        let ctx = ctx.read().unwrap();
+        let sess = ctx.sess_find_by_sm_context_ref(&s.rig.reference).unwrap();
+        let id = match sess.bearer_ids.last() {
+            Some(id) => *id,
+            None => ctx.bearer_add(sess.id).unwrap().id,
+        };
+        let precedence = 101;
+        let rule = crate::eps_rules::RuleOfUe {
+            precedence,
+            filters,
+        };
+        ctx.bearer_modify(id, |b| b.rule_of_ue = Some(rule))
+            .unwrap();
+    };
+    has(14);
+    let voice = json!({ "gbrUl": "1 Mbps", "gbrDl": "2 Mbps" });
+    let rule = own("A", 101, "BIDIRECTIONAL", 1, voice.clone());
+    let (reports, n4, n1, _) = s.notify(rule).await;
+    assert!(reports.is_null(), "{reports}");
+    let held = &s.rig.binding().pcc_sdf[0];
+    assert_eq!((held.precedence, held.precedence_at_ue()), (101, Some(102)));
+    assert!(created_pdr(&n4, 0x200).is_some());
+    let mut expected = video_rule(held.ue.as_ref().unwrap().qri, s.qfis()[0]);
+    let at = expected.len() - 2;
+    expected[at] = 102;
+    assert!(
+        n1.windows(expected.len()).any(|w| w == expected),
+        "{n1:02x?}"
+    );
+    s.confirmed().await;
+
+    has(15);
+    s.notify(own("A", 102, "BIDIRECTIONAL", 1, voice)).await;
+    assert!(s.rig.binding().pcc_sdf[0].ue.is_none(), "no filter is left");
+    s.end().await;
+}
+
 /// A rule with a GBR 5QI gets a QoS flow: a QER with the flow's rates and PDRs through it at
 /// the UPF, a profile at the NG-RAN, a QoS rule and a flow description at the UE. A change of
 /// the rates modifies it, and it goes with its last rule.

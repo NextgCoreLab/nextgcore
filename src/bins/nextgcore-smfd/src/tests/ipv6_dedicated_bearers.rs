@@ -122,10 +122,20 @@ fn as_destination(address: session_address::SessionAddress) -> Vec<u8> {
 }
 
 pub(super) fn command(msg: &mut Gtp2Message, ebi: Option<u8>, operation: u8, flow: &str) {
+    command_at(msg, ebi, operation, flow, 7);
+}
+
+pub(super) fn command_at(
+    msg: &mut Gtp2Message,
+    ebi: Option<u8>,
+    operation: u8,
+    flow: &str,
+    precedence: u8,
+) {
     let filter = PacketFilter {
         direction: FlowDirection::Bidirectional,
         identifier: 0,
-        precedence: 7,
+        precedence,
         flow_description: flow.into(),
     };
     let tad = eps_tft::encode(operation, &[filter]).unwrap();

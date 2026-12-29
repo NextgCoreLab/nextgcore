@@ -25,8 +25,57 @@ const REFLECTIVE: std::ops::RangeInclusive<u8> = 70..=99;
 /// The QoS rule that the UE has for a dedicated bearer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuleOfUe {
-    precedence: u8,
-    filters: usize,
+    pub precedence: u8,
+    pub filters: usize,
+}
+
+/// The rules of the dedicated bearers of `sess` but `except`, with those that are on their way to
+/// the UE.
+pub(crate) fn of_bearers(ctx: &SmfContext, sess: &SmfSess, except: Option<u64>) -> Vec<RuleOfUe> {
+    let others = sess.bearer_ids.iter().filter(|id| Some(**id) != except);
+    others
+        .filter_map(|id| ctx.bearer_find_by_id(*id))
+        .flat_map(|b| {
+            // The UE has one of the two.
+            let filters = |r: Option<RuleOfUe>| r.map_or(0, |r| r.filters);
+            let (now, next) = (b.rule_of_ue, b.next_rule_of_ue);
+            let of_next = filters(next).saturating_sub(filters(now));
+            let next = next.map(|r| RuleOfUe {
+                filters: of_next,
+                ..r
+            });
+            now.into_iter().chain(next)
+        })
+        .collect()
+}
+
+/// [`of_bearers`] of the session `reference` in 5GS.
+pub(crate) fn of_session(reference: &str) -> Vec<RuleOfUe> {
+    let handle = crate::context::smf_self();
+    let Ok(ctx) = handle.read() else {
+        return Vec::new();
+    };
+    let sess = ctx.sess_find_by_sm_context_ref(reference);
+    sess.map_or_else(Vec::new, |sess| of_bearers(&ctx, &sess, None))
+}
+
+/// Holds the `next_rule_of_ue` of a bearer until its procedure has ended.
+pub(crate) struct Reserved(u64);
+
+impl Reserved {
+    /// With the lock in which the precedence is chosen.
+    pub(crate) fn new(ctx: &SmfContext, bearer_id: u64, rule: Option<RuleOfUe>) -> Self {
+        ctx.bearer_modify(bearer_id, |b| b.next_rule_of_ue = rule);
+        Self(bearer_id)
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Ok(ctx) = crate::context::smf_self().read() {
+            ctx.bearer_modify(self.0, |b| b.next_rule_of_ue = None);
+        }
+    }
 }
 
 /// What a request for a bearer has for the UE, and the rule that the UE has after it.
@@ -70,8 +119,12 @@ pub(crate) fn of(
         eps_iwk::pco_container(&contents, container::NW_QOS_RULES)?;
         ProtocolOptions::new(extended, &contents)
     };
-    let alone =
-        || ProtocolOptions::new(extended, &build_options(&[description.clone()], extended)?);
+    let alone = || {
+        ProtocolOptions::new(
+            extended,
+            &build_options(std::slice::from_ref(&description), extended)?,
+        )
+    };
     let Some(filters) = filters else {
         return ForUe {
             options: alone(),
@@ -110,17 +163,15 @@ fn new_rule(
     bearer: &SmfBearer,
     filters: &[PacketFilter],
 ) -> Option<(QosRule, RuleOfUe)> {
-    let others = (sess.bearer_ids.iter().filter(|id| **id != bearer.id))
-        .filter_map(|id| ctx.bearer_find_by_id(*id)?.rule_of_ue);
     let mut taken = vec![DEFAULT_RULE];
     let mut count = filters.len();
-    for other in others {
+    for other in of_bearers(ctx, sess, Some(bearer.id)) {
         taken.push(other.precedence);
         count += other.filters;
     }
     for rule in binding.iter().flat_map(|b| &b.pcc_sdf) {
         if let Some(ue) = &rule.ue {
-            taken.extend(u8::try_from(rule.precedence));
+            taken.extend(rule.precedence_at_ue());
             count += ue.filters.len();
         }
     }
