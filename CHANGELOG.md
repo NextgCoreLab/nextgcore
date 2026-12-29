@@ -3005,44 +3005,26 @@ entry below. The models the demos load are in the models table of nextgcore's AI
 
 ### Known limitations / deferred to next release
 These issues are open in this release:
-- #2348 `k8s/demo-check.sh`: `verdict.txt` can say `VERDICT: PASS` and then
-  `VERDICT: FAIL (teardown ...)`.
-- #2347 `k8s/demo-check.sh`: 256-bit (64-hex) keys are neither scrubbed nor caught by the leak
-  check.
-- #2343 `deploy/eks/deploy-eks.sh`: requires the aws CLI and AWS credentials even when it deploys to
-  local kind.
-- #2340 amfd: with no NAS security context, a protected uplink's message type is read from a MAC
-  byte.
-- #2337 `docker/rust/docker-compose.demo-n2ho.yml`: its fixed project name, subnet and `:latest`
-  tags stop two demo stacks sharing a Docker host.
-- #2336 `k8s/demo-check.sh`: a run is not marked VOID (environment) when the host slept during it.
-- #2332 nwdafd: a repeated location report counts as a self-transition, so `predict_mobility` can
-  predict "stays in the current cell". Since #2328, that self-transition wins every tie when the
-  last two reports are the same cell.
-- #2331 amfd/smfd: a matching producer ID on an unverified-fallback 404 releases a session, so SMF
-  instance IDs must be unique per network.
-- #2330 amfd: the SM context at Create still takes its SMF instance from the NRF cache, not from the
-  201's producer.
-- #2324 eesd: an EAS discovery with no match answers 200 with an empty `discoveredEas` instead of
-  204 (TS 24.558 §5.3.2.2.2).
-- #2323 nefd: LOCATION_REPORTING never asks the AMF for cell-level reports, so an AF never learns of
-  an intra-TA handover.
-- #2322 upfd: reads its `--config` file and discards it, so a `demo:` block is silently ignored.
-- #2321 nextgcore-sbi: an `SbiRequest` carries no peer address, so a handler cannot see which client
-  connected.
-- #2320 nextgcore-sbi: SBI auth refusals (401/403) are neither logged nor counted at the producer.
-- #2319 eesd: an ACR status update never completes the UE's INITIATED ACR, and ACTResultInfo's
-  required fields are not checked.
-- #2318 eesd: ACCharacteristics is modelled flat instead of `{acProf}`, so a conformant AC filter is
-  silently ignored.
-- #2317 eesd: EAS discovery notifications ignore `easEventType`, and fire only on a new
-  registration.
-- #2316 nwdafd: the legacy sensing feature is still in place (to be retired once senfd lands).
-- #2315 smfd: PCF PCC rules are never enforced, neither from the initial SmPolicyDecision nor from
-  Update Notify (no SDF PDR/QER).
-- #2314 smfd: session match-all PDRs at precedence 100 outrank PCC-rule SDF PDRs.
-- #2313 smfd: the SM policy `pccRules` delta merge skips null (removal) entries and duplicates
-  same-id rules (TS 29.512).
+- #2738 smfd: home-routed roaming and I-SMF sessions are not supported. `/pdu-sessions` answers 501.
+- #2739 smfd: traffic is not steered to the DNAIs of an AF's traffic influence. The PCF gets a rule
+  error (`DNAI_STEERING_ERROR`).
+- #3544 smfd, upfd: PDU sessions of type Unstructured are refused.
+- #3252 upfd: there is no MB-UPF function, so MBS sessions carry no user data.
+- #3630 smfd: a UE cannot join a multicast MBS session.
+- #3256 upfd: when buffering ends, a new downlink packet can overtake the buffered ones.
+- #3257 upfd: the final usage report of a removed URR misses the packets forwarded before the rule is
+  gone.
+- #3692 amfd: the Network Slice Replacement of the NSSF is not used.
+- #3705 nsacfd, amfd, smfd: slice admission of roaming UEs has VPLMN admission only, without the HPLMN.
+- #3739 pcfd: URSP rules come from the configuration only, not from the guidance of an AF.
+- #3247 nrfd: an SCP cannot ask for the complete NF profile with its authorization attributes.
+- #3688 mmed: the requested PDN type is not compared with the subscribed one.
+- #3687 sgwcd, mmed: the UE is not told that only single address bearers are allowed (cause 19).
+- #3316 lmfd: the LCS user plane connection and the data exposure for AI/ML positioning are answered 501.
+- #3756 dccfd: the data subscriptions of a UE that leaves the service area are not transferred.
+- #3715 eesd: in the ECS role it issues no access tokens of the EECs for the EESs.
+- #3732 pind: there is no PIN authorization procedure (TS 23.542 §8.10).
+- #2932 metrics: no OpenTelemetry exporter is built in, so no traces are sent.
 
 <details><summary>All 1276 changes by area (click to expand)</summary>
 
