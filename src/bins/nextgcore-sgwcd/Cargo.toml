@@ -20,7 +20,6 @@ path = "src/lib.rs"
 nextgcore-core = { workspace = true }
 nextgcore-gtp = { workspace = true }
 nextgcore-pfcp = { workspace = true }
-nextgcore-app = { workspace = true }
 nextgcore-metrics = { workspace = true }
 bytes.workspace = true
 log.workspace = true

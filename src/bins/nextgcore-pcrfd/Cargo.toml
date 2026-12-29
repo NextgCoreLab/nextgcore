@@ -35,7 +35,6 @@ nextgcore-core = { path = "../../libs/nextgcore-core" }
 nextgcore-metrics = { workspace = true }
 nextgcore-diameter = { path = "../../libs/nextgcore-diameter" }
 nextgcore-dbi = { path = "../../libs/nextgcore-dbi" }
-nextgcore-app = { path = "../../libs/nextgcore-app" }
 
 [dev-dependencies]
 # #1536 review: the capturing logger, for the freeDiameter warning test.

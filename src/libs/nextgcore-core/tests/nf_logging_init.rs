@@ -1,6 +1,5 @@
-//! Every NF daemon builds its logger with `nextgcore_core::log::nf_log_builder`
-//! (or `nextgcore_app::init::nf_common_init`, which uses it), so `RUST_LOG`
-//! works the same everywhere (#691).
+//! Every NF daemon builds its logger with `nextgcore_core::log::nf_log_builder`,
+//! so `RUST_LOG` works the same everywhere (#691).
 //!
 //! Before #691, 15 NFs used `env_logger::Builder::new().filter_level(..)`,
 //! which never reads `RUST_LOG`, so the per-NF debug filters in
@@ -171,8 +170,7 @@ fn every_nf_builds_its_logger_with_the_shared_builder() {
         }
         if !uses_shared && !NOT_AN_NF.contains(&name.as_str()) {
             problems.push(format!(
-                "{name}: never calls nextgcore_core::log::nf_log_builder (or \
-                 nextgcore_app::init::nf_common_init)"
+                "{name}: never calls nextgcore_core::log::nf_log_builder"
             ));
         }
     }

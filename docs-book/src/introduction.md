@@ -25,7 +25,7 @@ NextGCore follows the 3GPP Service-Based Architecture (SBA), organized in layers
 - **EPC (4G) layer** — MME, SGW-C, SGW-U, HSS, PCRF, and `smfd`/`upfd` as PGW-C/PGW-U. A real LTE UE attaches through nextgsim's eNB in the nightly CI. EPS-5GS interworking over N26 covers idle-mode moves and connected-mode handover in both directions. The dual 5G/LTE core is a deliberate, permanent design decision.
 - **Analytics, edge and more** — NWDAF (NF load statistics and prediction, TS 23.288; see [The AI & Analytics Stack](concepts/ai-stack.md)), DCCF data-collection coordination, EES edge enabler (TS 23.558), LMF positioning (TS 23.273), MBSMF multicast/broadcast (TS 23.247), NSACF slice admission, and PIN personal-IoT management (TS 23.542). The Rel-16+ NFs also include NEF, EASDF, TSCTSF and UCMF (RACS, TS 29.673/29.675).
 
-Shared infrastructure includes `nextgcore-app` (`nf_common_init()` for common NF bootstrap) and `nextgcore-sbi`; both gate experimental 6G behavior behind a `6g-extensions` Cargo feature.
+The NFs share `nextgcore-core` (logging, state files) and `nextgcore-sbi` (the service-based interface). `nextgcore-sbi` has experimental 6G parts behind the Cargo feature `6g-extensions`.
 
 ## Key Capabilities
 

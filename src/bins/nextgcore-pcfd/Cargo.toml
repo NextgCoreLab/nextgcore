@@ -47,7 +47,6 @@ nextgcore-ipfw = { workspace = true }
 nextgcore-sbi = { workspace = true }
 nextgcore-metrics = { workspace = true }
 nextgcore-dbi = { workspace = true }
-nextgcore-app = { workspace = true }
 # The demo: config block (nextgsim#458). Read by every build, so a demo block
 # naming a demo this build was not compiled with fails start-up.
 nextgcore-demo = { workspace = true }
