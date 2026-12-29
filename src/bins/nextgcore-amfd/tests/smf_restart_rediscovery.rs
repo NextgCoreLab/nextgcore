@@ -39,6 +39,7 @@ fn test_identity() -> SmContextIdentity {
                 "tai": { "plmnId": { "mcc": "262", "mnc": "01" }, "tac": "000001" }
             }
         })),
+        rat_type: Some("NR"),
         gpsi: Some("msisdn-491234567890".to_string()),
         origination_timestamp: None,
         request_type: None,

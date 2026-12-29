@@ -1967,15 +1967,6 @@ impl NgranCgi {
             json!({ "plmnId": plmn, "nrCellId": cell })
         }
     }
-
-    /// The `RatType` (TS 29.571 §5.4.3.2) of a UE in the cell.
-    fn rat_type(&self) -> &'static str {
-        if self.eutra {
-            "EUTRA"
-        } else {
-            "NR"
-        }
-    }
 }
 
 /// The `Tac` (TS 29.571 §5.4.2) of a tracking area of the 5GS: always 6 digits, as its TAC has 3
@@ -9585,7 +9576,7 @@ fn handle_mt_ue_context_info(ue_context_id: &str, request: &SbiRequest) -> SbiRe
     let mut response_body = json!({
         "supportVoPS": crate::gmm_build::IMS_VOPS_3GPP,
         "accessType": "3GPP_ACCESS",
-        "ratType": ue.nr_cgi.rat_type(),
+        "ratType": ue.rat_type(),
     });
     // "the last radio contact with the UE": the gNB sends the location with each message of the
     // UE and at the end of the connection.
@@ -9792,7 +9783,7 @@ async fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest)
     // `ratType` only when the UE is genuinely attached. `reqRatType` is a
     // request for it, not a licence to assert one for a UE with no live connection.
     if current || ue_ng_connected(&ue) {
-        response_body["ratType"] = json!(ue.nr_cgi.rat_type());
+        response_body["ratType"] = json!(ue.rat_type());
     }
     // `timezone` is deliberately OMITTED. The AMF never learns a UE time zone —
     // `gmm_build.rs` sends `local_time_zone: None` /

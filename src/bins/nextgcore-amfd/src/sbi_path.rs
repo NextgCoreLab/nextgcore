@@ -2002,6 +2002,8 @@ pub struct SmContextIdentity {
     pub serving_nf_id: Option<String>,
     /// `ueLocation` — TS 29.571 `UserLocation`, built from the serving TAI.
     pub ue_location: Option<serde_json::Value>,
+    /// `ratType` ([`AmfUe::rat_type`]).
+    pub rat_type: Option<&'static str>,
     /// `gpsi` — the UE's external identity, from the `gpsis` array of the
     /// `am-data` the AMF already retrieves (TS 29.503 §5.2.2.2.1). `None` when
     /// the subscription carries none, in which case the member is omitted
@@ -2149,6 +2151,7 @@ fn build_create_sm_context_request(
 ) -> SbiRequest {
     let mut body = serde_json::json!({
         "pduSessionId": pdu_session_id,
+        "anType": "3GPP_ACCESS",
         "sNssai": {
             "sst": sst,
             "sd": sd.map(|v| format!("{v:06x}"))
@@ -2220,6 +2223,9 @@ fn build_create_sm_context_request(
     }
     if let Some(loc) = &identity.ue_location {
         obj.insert("ueLocation".to_string(), loc.clone());
+    }
+    if let Some(rat_type) = identity.rat_type {
+        obj.insert("ratType".to_string(), serde_json::json!(rat_type));
     }
     // `gpsi` — the UE's EXTERNAL identity, so that the SMF (and through it the
     // CHF and any AF-facing exposure) has something to correlate on other than
@@ -2851,6 +2857,29 @@ pub async fn call_smf_amf_resynched(smf: &DialledSmf, sm_context_ref: &str) -> S
     match response.is_success() {
         true => Ok(()),
         false => Err(peer_status("SMF AMF-resynchronized update", &response)),
+    }
+}
+
+/// Tell the SMF that the UE is on another RAT type now, and where (TS 29.502 Table
+/// 6.1.6.2.3-1 `ratType`).
+pub(crate) async fn call_smf_rat_change(
+    smf: &DialledSmf,
+    sm_context_ref: &str,
+    rat_type: &str,
+    ue_location: Option<serde_json::Value>,
+) -> SbiResult<()> {
+    let mut body = serde_json::json!({ "ratType": rat_type });
+    if let Some(location) = ue_location {
+        body["ueLocation"] = location;
+    }
+    let request = SbiRequest::post(smf.path(sm_context_ref, "modify"))
+        .with_body(body.to_string(), content_type::APPLICATION_JSON);
+    let response = send_sm_context_request(smf, request)
+        .await
+        .map_err(|e| SbiError::RequestFailed(format!("RAT type update failed: {e}")))?;
+    match response.is_success() {
+        true => Ok(()),
+        false => Err(peer_status("SMF RAT type update", &response)),
     }
 }
 
@@ -5864,7 +5893,7 @@ pub fn ue_policy_notification_uri(supi: &str, token: Option<&str>) -> String {
 /// initial one too (TS 24.501 §5.5.1.2.2).
 ///
 /// `pei`: the device, when it is known. UE parameters that the UE acknowledged are sent again
-/// to another one (#2790).
+/// to another one (#2790). `rat_type`: [`AmfUe::rat_type`].
 pub async fn call_udm_uecm_registration(
     udm: &Producer,
     supi: &str,
@@ -5875,6 +5904,7 @@ pub async fn call_udm_uecm_registration(
     amf_id_hex: &str,
     registration_type: Option<u8>,
     pei: Option<&str>,
+    rat_type: &str,
 ) -> SbiResult<()> {
     use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
     let guami = crate::context::UecmGuami {
@@ -5882,7 +5912,8 @@ pub async fn call_udm_uecm_registration(
         mnc: guami_plmn_mnc.to_string(),
         amf_id: amf_id_hex.to_string(),
     };
-    let mut body = uecm_registration_body(supi, amf_instance_id, dereg_token, &guami, pei);
+    let mut body =
+        uecm_registration_body(supi, amf_instance_id, dereg_token, &guami, pei, rat_type);
     if matches!(registration_type, Some(INITIAL | EMERGENCY)) {
         body["initialRegistrationInd"] = true.into();
     }
@@ -5905,9 +5936,10 @@ pub(crate) async fn restore_udm_uecm_registration(
     dereg_token: &str,
     guami: &crate::context::UecmGuami,
     pei: Option<&str>,
+    rat_type: &str,
     since: Option<i64>,
 ) -> SbiResult<()> {
-    let mut body = uecm_registration_body(supi, amf_instance_id, dereg_token, guami, pei);
+    let mut body = uecm_registration_body(supi, amf_instance_id, dereg_token, guami, pei, rat_type);
     nextgcore_sbi::data_loss::mark_as_restoration(&mut body, since);
     put_uecm_registration(udm, supi, &body).await
 }
@@ -5918,6 +5950,7 @@ fn uecm_registration_body(
     dereg_token: &str,
     guami: &crate::context::UecmGuami,
     pei: Option<&str>,
+    rat_type: &str,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
         "amfInstanceId": amf_instance_id,
@@ -5928,7 +5961,7 @@ fn uecm_registration_body(
             "plmnId": { "mcc": guami.mcc, "mnc": guami.mnc },
             "amfId": guami.amf_id,
         },
-        "ratType": "NR"
+        "ratType": rat_type,
     });
     if let Some(pei) = pei {
         body["pei"] = pei.into();
@@ -7245,6 +7278,7 @@ pub struct EpsHandoverCreate {
 ///   except during an EPS to 5GS Idle mode mobility or handover using the N26 interface"* —
 ///   the AMF does not know them; the SMF finds the PDU session *"based on EPS Bearer
 ///   Context(s)"* (step 4).
+/// - **`ratType`** is NR: the target of the MME's request is a gNB (`TargetGnb`).
 /// - **`smContextStatusUri`**: `status_uri`, mandatory in every create (#3747).
 /// - **No `n1SmMsg`**: there is no UE-originated PDU Session Establishment Request in a
 ///   handover.
@@ -8301,6 +8335,7 @@ mod tests {
             "020040",
             None,
             Some("imeisv-1234567890123456"),
+            "EUTRA",
         )
         .await
         .expect("registered");
@@ -8314,6 +8349,7 @@ mod tests {
             "the pinnable nfInstanceId, the one the NRF knows"
         );
         assert_eq!(seen[0].1["pei"], "imeisv-1234567890123456");
+        assert_eq!(seen[0].1["ratType"], "EUTRA");
         let cb = seen[0].1["deregCallbackUri"]
             .as_str()
             .expect("deregCallbackUri");
@@ -8909,6 +8945,7 @@ mod tests {
                     "tai": { "plmnId": { "mcc": "262", "mnc": "01" }, "tac": "000001" }
                 }
             })),
+            rat_type: Some("NR"),
             gpsi: Some("msisdn-491234567890".to_string()),
             origination_timestamp: Some("Fri, 23 Oct 2026 10:00:00.980 GMT".to_string()),
             request_type: None,
@@ -9172,6 +9209,7 @@ mod tests {
             "servingNfId",
             "ueLocation",
             "servingNetwork",
+            "ratType",
             "gpsi",
         ] {
             assert!(
@@ -9181,6 +9219,7 @@ mod tests {
         }
         // The unconditional members are still there.
         assert_eq!(body["pduSessionId"].as_u64(), Some(5));
+        assert_eq!(body["anType"], "3GPP_ACCESS");
         assert_eq!(body["dnn"].as_str(), Some("internet"));
     }
 
@@ -10508,6 +10547,7 @@ mod body_cap_tests {
                 "020040",
                 None,
                 None,
+                "NR",
             )
             .await)
         })

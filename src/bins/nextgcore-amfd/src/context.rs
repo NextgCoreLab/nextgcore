@@ -6041,6 +6041,16 @@ impl AmfUe {
         1u16.checked_shl(psi.into()).unwrap_or(0)
     }
 
+    /// The `RatType` (TS 29.571 §5.4.3.2) that the UE uses, by its cell: E-UTRA at an
+    /// ng-eNB, else NR, which is NR RedCap for a UE that said so (TS 23.501 §5.41).
+    pub fn rat_type(&self) -> &'static str {
+        match (self.nr_cgi.eutra, self.redcap_indication) {
+            (true, _) => "EUTRA",
+            (false, true) => "NR_REDCAP",
+            (false, false) => "NR",
+        }
+    }
+
     /// Record that the UE's location (`nr_tai`/`nr_cgi`) was acquired now.
     ///
     /// Called wherever the AMF stores a User Location Information the RAN just

@@ -3532,6 +3532,7 @@ async fn restore_udm_registration(
     supi: &str,
     guami: &crate::context::UecmGuami,
     token: &str,
+    rat_type: &str,
 ) -> crate::sbi_path::SbiResult<()> {
     crate::sbi_path::call_udm_uecm_registration(
         udm,
@@ -3543,6 +3544,7 @@ async fn restore_udm_registration(
         &guami.amf_id,
         None,
         None,
+        rat_type,
     )
     .await
 }
@@ -17575,7 +17577,16 @@ impl NgapServer {
     /// counts as changed: the AMF has just become aware of the UE's location.
     fn report_location_change(&mut self, amf_ue_ngap_id: u64) {
         let mut evaluated = None;
+        let mut rat_change = None;
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
+            let was_eutra = state
+                .location_evaluated
+                .as_ref()
+                .map(|(_, cell, _)| cell.eutra);
+            if was_eutra.is_some_and(|was| was != state.amf_ue.nr_cgi.eutra) {
+                let now = build_sm_context_identity(Some(state), None);
+                rat_change = now.rat_type.zip(Some(now.ue_location));
+            }
             let now = (
                 state.amf_ue.nr_tai.clone(),
                 state.amf_ue.nr_cgi.clone(),
@@ -17594,12 +17605,41 @@ impl NgapServer {
             let report = crate::am_policy::observe(&mut state.amf_ue);
             evaluated = Some((state.amf_ue.clone(), change, now, report));
         });
+        if let Some((rat_type, location)) = rat_change {
+            self.tell_the_smfs_of_the_rat(amf_ue_ngap_id, rat_type, &location);
+        }
         if let Some((amf_ue, change, now, report)) = evaluated {
             if let Some(report) = report {
                 crate::am_policy::spawn_report(&amf_ue, report);
             }
             crate::namf_server::fire_location_change_report(&amf_ue, change, &now);
             crate::namf_server::fire_area_reachability(&amf_ue);
+        }
+    }
+
+    /// Tell the SMF of each PDU session that the UE is on another RAT type (TS 29.502 Table
+    /// 6.1.6.2.3-1), for the policy and the charging of the session.
+    fn tell_the_smfs_of_the_rat(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        rat_type: &'static str,
+        location: &Option<serde_json::Value>,
+    ) {
+        for psi in 1..=15 {
+            let key = (amf_ue_ngap_id, psi);
+            let Some(sm_ref) = self.sm_context_refs.get(&key).cloned() else {
+                continue;
+            };
+            let smf = self.smf_target_for(amf_ue_ngap_id, psi);
+            let location = location.clone();
+            self.sbi_offload.spawn_keyed(key, move || async move {
+                let at = smf.dial().await;
+                let told = crate::sbi_path::call_smf_rat_change(&at, &sm_ref, rat_type, location);
+                if let Err(e) = told.await {
+                    log::warn!("SM context {sm_ref}: its SMF does not have {rat_type}: {e}");
+                }
+                None
+            });
         }
     }
 
@@ -20757,17 +20797,23 @@ impl NgapServer {
     /// Make the registration of `supi` at the UDM again, with the callback `token` it had.
     /// It is tried again after a failure ([`crate::sbi_path::peer_update_retry_wait`]), until
     /// a new registration or a purge waits for it: that one replaces it.
-    fn spawn_udm_restore(&mut self, supi: String, guami: crate::context::UecmGuami, token: String) {
-        self.spawn_udm_update(supi, guami, Some(token), None);
+    fn spawn_udm_restore(
+        &mut self,
+        supi: String,
+        guami: crate::context::UecmGuami,
+        token: String,
+        rat_type: &'static str,
+    ) {
+        self.spawn_udm_update(supi, guami, Some((token, rat_type)), None);
     }
 
-    /// A purge, or a restore when there is a `token`. Those of one subscriber follow each
-    /// other.
+    /// A purge, or a restore when there is a token, with the RAT type of the UE. Those of
+    /// one subscriber follow each other.
     fn spawn_udm_update(
         &mut self,
         supi: String,
         guami: crate::context::UecmGuami,
-        token: Option<String>,
+        token: Option<(String, &'static str)>,
         priority: Option<u8>,
     ) {
         let (running, done) = tokio::sync::watch::channel(());
@@ -20816,7 +20862,9 @@ impl NgapServer {
                     let service = crate::sbi_path::SbiServiceType::NudmUecm;
                     let udm = udm_or_selected(udm.clone(), service, &supi).await;
                     match &token {
-                        Some(token) => restore_udm_registration(&udm, &supi, &guami, token).await,
+                        Some((token, rat_type)) => {
+                            restore_udm_registration(&udm, &supi, &guami, token, rat_type).await
+                        }
                         None => {
                             crate::sbi_path::call_udm_uecm_deregistration(&udm, &supi, &guami).await
                         }
@@ -27531,6 +27579,7 @@ async fn register_with_udm_uecm(
         amf_id_hex,
         Some(amf_ue.registration_type),
         amf_ue.pei.as_deref(),
+        amf_ue.rat_type(),
     )
     .await?;
     amf_ue.uecm_dereg_token = Some(dereg_token);
@@ -27893,6 +27942,7 @@ fn build_sm_context_identity(
                 .to_string(),
         ),
         ue_location,
+        rat_type: state.map(|s| s.amf_ue.rat_type()),
         // Issue #205: the UE's EXTERNAL identity, stored on the UE context from
         // the `gpsis` array of the `am-data` the AMF retrieves at registration.
         gpsi: state.and_then(|s| s.amf_ue.gpsi.clone()),
@@ -36558,6 +36608,7 @@ mod tests {
         let mut ue = UeNasContext::new(id, 53, 1, false);
         ue.registered = true;
         ue.amf_ue.supi = Some(supi.to_string());
+        ue.amf_ue.nr_cgi.eutra = true;
         register_with_udm_uecm(
             &mut ue.amf_ue,
             &crate::test_support::loopback(addr.port()),
@@ -36568,6 +36619,7 @@ mod tests {
         )
         .await
         .expect("registered");
+        assert_eq!(puts.lock().expect("puts")[0]["ratType"], "EUTRA");
         let uri = puts.lock().expect("puts")[0]["deregCallbackUri"]
             .as_str()
             .expect("deregCallbackUri")
