@@ -15747,14 +15747,15 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
     signal_modification(sm_context_ref, &before, false);
 }
 
-/// [`signal_policy_change`]. `always`: also when nothing has changed.
+/// [`signal_policy_change`]. `always`: also when nothing has changed. The task ends when the AMF
+/// has the messages, or has not taken them; `None` when there is nothing to send now.
 fn signal_modification(
     sm_context_ref: &str,
     before: &session_modification::DefaultQos,
     always: bool,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     let Some(after) = lookup_policy_binding(sm_context_ref) else {
-        return;
+        return None;
     };
     let (ambr_ul_before, ambr_dl_before) = before.ambr_ul_dl();
     let (five_qi_before, arp_before) = before.five_qi_and_arp();
@@ -15771,11 +15772,11 @@ fn signal_modification(
             "ref={sm_context_ref}: the policy change leaves the Session-AMBR, the default \
              5QI and its ARP as they were; no PDU Session Modification toward the UE"
         );
-        return;
+        return None;
     }
     if qos_in_eps::takes(sm_context_ref, before) {
         log::info!("ref={sm_context_ref}: in EPS, or moves; no PDU Session Modification now");
-        return;
+        return None;
     }
     // #1385 review M2: not while another 5GSM procedure owns the session. During a
     // release (T3592 armed until RELEASE COMPLETE) a MODIFICATION COMMAND would be
@@ -15796,25 +15797,25 @@ fn signal_modification(
              no PDU Session Modification is sent during that procedure",
             id.name()
         );
-        return;
+        return None;
     }
     // #2661: a release whose command is not sent yet has no timer.
     if session_modification::release_running(sm_context_ref).is_some() {
         log::info!("ref={sm_context_ref}: being released; no PDU Session Modification");
-        return;
+        return None;
     }
     if after.fsm.state == gsm_sm::GsmState::Exception {
         log::warn!(
             "ref={sm_context_ref}: the session is in Exception; no PDU Session Modification"
         );
-        return;
+        return None;
     }
     let Some(amf_uri) = after.sm_context_status_uri.clone() else {
         log::warn!(
             "ref={sm_context_ref}: the Session-AMBR or 5QI changed but the AMF gave no \
              callback URI, so the UE and the NG-RAN cannot be told"
         );
-        return;
+        return None;
     };
     let legs = match default_flow_modification_legs(sm_context_ref, &after, 0, None) {
         Ok(legs) => legs,
@@ -15823,12 +15824,12 @@ fn signal_modification(
                 "ref={sm_context_ref}: PDUSessionResourceModifyRequestTransfer did not \
                  encode ({e:?}); the UE and the NG-RAN are not told of the policy change"
             );
-            return;
+            return None;
         }
     };
     // Without the flow there is no 5QI or ARP to carry either.
     if legs.flow_left_out && !ambr_changed && !after.qos_unsynced.has_own_flows() {
-        return;
+        return None;
     }
     let DefaultFlowLegs { n1, n2, paged, .. } = legs;
     log::info!(
@@ -15860,7 +15861,7 @@ fn signal_modification(
         }),
     );
     let sm_context_ref = sm_context_ref.to_string();
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         send_n1_n2_modify_transfer(
             &amf_uri,
             &after.supi,
@@ -15872,7 +15873,7 @@ fn signal_modification(
             PagingRetries::Spawned,
         )
         .await;
-    });
+    }))
 }
 
 /// The GBR QoS Flow Information of the session's default flow, when its 5QI is a GBR one

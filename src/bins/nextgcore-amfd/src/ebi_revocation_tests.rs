@@ -47,7 +47,7 @@ fn wants(psi: u8, wanted: Vec<EbiArp>) -> EbiRequest {
 }
 
 fn revoked(current: &[AssignedEbi], asked: &EbiRequest) -> Vec<(u8, Vec<u8>)> {
-    let plan = plan(current, asked, |psi| psi != 4);
+    let plan = plan(current, asked, |e| e.pdu_session_id != 4);
     plan.map_or_else(Vec::new, |p| p.revoked.into_iter().collect())
 }
 
@@ -191,15 +191,13 @@ fn owner(ue_id: u64, ebi: u8) -> Option<u8> {
 
 /// Session 6 asks for the EBI of an important flow that may pre-empt.
 async fn session_6_asks() -> (u16, Value) {
-    let body = json!({
-        "pduSessionId": 6,
-        "arpList": [{
-            "priorityLevel": 2,
-            "preemptCap": "MAY_PREEMPT",
-            "preemptVuln": "NOT_PREEMPTABLE",
-        }],
-    });
-    assign_ebi(body).await
+    asks(6, 1).await
+}
+
+/// Session `psi` asks for the EBIs of `flows` such flows.
+async fn asks(psi: u8, flows: usize) -> (u16, Value) {
+    let arps = vec![arp_json(&arp(2, true, false)); flows];
+    assign_ebi(json!({ "pduSessionId": psi, "arpList": arps })).await
 }
 
 async fn assign_ebi(body: Value) -> (u16, Value) {
@@ -221,7 +219,6 @@ fn forget(ue_id: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revoked_ebi_goes_to_the_session_that_asks_3807() {
     let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _on = OnForTest::new();
     let (_smf, port, asked) = smf(SbiResponse::no_content, Duration::ZERO).await;
     let ue = ue_without_a_free_ebi(port);
 
@@ -252,10 +249,22 @@ fn arp_json(arp: &EbiArp) -> Value {
     })
 }
 
+/// On, unless it is turned off.
+#[test]
+fn the_setting_3807() {
+    for on in [None, Some(""), Some("1"), Some("true"), Some("yes")] {
+        assert!(is_on(on), "{on:?}");
+    }
+    for off in ["0", "false", "FALSE", "no", " off "] {
+        assert!(!is_on(Some(off)), "{off}");
+    }
+}
+
 /// Off, nothing is asked and nothing is taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nothing_is_revoked_by_default_3807() {
+async fn nothing_is_revoked_when_off_3807() {
     let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _off = OffForTest::new();
     let (_smf, port, asked) = smf(SbiResponse::no_content, Duration::ZERO).await;
     let ue = ue_without_a_free_ebi(port);
     assert_eq!(session_6_asks().await.0, 403);
@@ -276,9 +285,14 @@ fn context_not_found() -> SbiResponse {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_answer_of_the_smf_decides_3807() {
     let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _on = OnForTest::new();
-    let refuses: fn() -> SbiResponse = || SbiResponse::with_status(403);
-    let cases = [(refuses, 403, Some(2)), (context_not_found, 200, Some(6))];
+    let cases: [(fn() -> SbiResponse, _, _); 5] = [
+        (|| SbiResponse::with_status(403), 403, Some(2)),
+        (|| SbiResponse::with_status(500), 403, Some(2)),
+        // An smfd that does not know the list.
+        (|| ok(json!({ "upCnxState": "ACTIVATED" })), 403, Some(2)),
+        (|| ok(json!({})), 200, Some(6)),
+        (context_not_found, 200, Some(6)),
+    ];
     for (answer, status, has_it) in cases {
         let (_smf, port, asked) = smf(answer, Duration::ZERO).await;
         let ue = ue_without_a_free_ebi(port);
@@ -289,11 +303,146 @@ async fn the_answer_of_the_smf_decides_3807() {
     }
 }
 
+fn ok(body: Value) -> SbiResponse {
+    SbiResponse::ok().with_json_body(&body).expect("a body")
+}
+
+/// Session `psi`, and not another one, has the EBIs `ebis` for flows that can lose them.
+fn can_lose(ue_id: u64, psi: u8, ebis: &[u8]) {
+    let ctx = amf_self();
+    let ctx = ctx.read().unwrap();
+    let change = |ue: &mut crate::context::AmfUe| {
+        let mut held = ue.assigned_ebis.iter_mut();
+        for e in held.by_ref().filter(|e| ebis.contains(&e.ebi)) {
+            (e.pdu_session_id, e.arp) = (psi, arp(12, false, true));
+        }
+    };
+    ctx.amf_ue_with_mut(ue_id, change).expect("UE");
+}
+
+fn revoked_of(asked: &Asked) -> Vec<Value> {
+    let asked = asked.lock().unwrap();
+    asked
+        .iter()
+        .map(|(_, b)| b["revokeEbiList"].clone())
+        .collect()
+}
+
+/// Two sessions ask while the SMF has not answered yet. No EBI is asked for twice: the second
+/// request takes another one, or gets none. After the answer it can be asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_requests_do_not_take_the_same_ebi_3807() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let slow = Duration::from_millis(300);
+    let (_smf, port, asked) = smf(SbiResponse::no_content, slow).await;
+    let ue = ue_without_a_free_ebi(port);
+    can_lose(ue, 2, &[7, 8]);
+    let (sixth, seventh) = tokio::join!(asks(6, 1), asks(7, 1));
+    assert_eq!((sixth.0, seventh.0), (200, 200));
+    let mut lists = revoked_of(&asked);
+    lists.sort_by_key(|l| l[0].as_u64());
+    assert_eq!(lists, [json!([7]), json!([8])]);
+    let mut owners = [owner(ue, 7), owner(ue, 8)];
+    owners.sort();
+    assert_eq!(owners, [Some(6), Some(7)]);
+    forget(ue);
+
+    let (_smf, port, asked) = smf(|| SbiResponse::with_status(503), slow).await;
+    let ue = ue_without_a_free_ebi(port);
+    let (sixth, seventh) = tokio::join!(asks(6, 1), asks(7, 1));
+    assert_eq!((sixth.0, seventh.0), (403, 403));
+    assert_eq!(revoked_of(&asked), [json!([8])]);
+    assert_eq!(asks(7, 1).await.0, 403);
+    assert_eq!(revoked_of(&asked), [json!([8]), json!([8])]);
+    forget(ue);
+}
+
+/// The UE has sessions at two SMFs. Each is asked for its own, and what one refuses does not hold
+/// up the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_at_two_smfs_3807() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_a, a_port, a) = smf(|| SbiResponse::with_status(403), Duration::ZERO).await;
+    let (_b, b_port, b) = smf(SbiResponse::no_content, Duration::ZERO).await;
+    let ue = ue_without_a_free_ebi(a_port);
+    can_lose(ue, 3, &[10]);
+    {
+        let ctx = amf_self();
+        let ctx = ctx.read().unwrap();
+        let mut sess = ctx.sess_add(ue, 3).expect("session");
+        sess.sm_context_ref = Some("ref-b".into());
+        sess.sm_context_resource_uri = Some(format!(
+            "http://127.0.0.1:{b_port}/nsmf-pdusession/v1/sm-contexts/ref-b"
+        ));
+        sess.smf_instance_id = Some("38073807-0000-4000-8000-00000000380b".into());
+        ctx.sess_update(&sess);
+    }
+    let (status, answer) = asks(6, 2).await;
+    assert_eq!(status, 200, "{answer}");
+    let assigned = answer["assignedEbiList"].as_array().unwrap();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0]["epsBearerId"], 10);
+    assert_eq!(answer["failedArpList"].as_array().unwrap().len(), 1);
+    assert_eq!(revoked_of(&a), [json!([8])]);
+    assert_eq!(revoked_of(&b), [json!([10])]);
+    assert_eq!((owner(ue, 8), owner(ue, 10)), (Some(2), Some(6)));
+    forget(ue);
+}
+
+/// An answer with the command for the UE and the transfer for the NG-RAN.
+fn with_messages() -> SbiResponse {
+    let body = json!({
+        "n1SmMsg": { "contentId": "a" },
+        "n2SmInfo": { "contentId": "b" },
+        "n2SmInfoType": "PDU_RES_MOD_REQ",
+    });
+    ok(body)
+        .with_part(SbiPart::with_content(
+            "a",
+            content_type::APPLICATION_5GNAS,
+            Bytes::from_static(&[0x2e, 2, 0, 0xcb]),
+        ))
+        .with_part(SbiPart::with_content(
+            "b",
+            content_type::APPLICATION_NGAP,
+            Bytes::from_static(&[0x38, 0x07]),
+        ))
+}
+
+/// An SMF may put the messages for the UE and the NG-RAN into its answer. They are on their way
+/// when the other session gets the EBI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_in_the_answer_go_to_the_ue_3807() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _queue = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
+    let queued = || {
+        let ctx = amf_self();
+        let ctx = ctx.read().unwrap();
+        ctx.connected_downlink_drain()
+    };
+    queued();
+    for answer in [with_messages, SbiResponse::no_content] {
+        let (_smf, port, _) = smf(answer, Duration::ZERO).await;
+        let ue = ue_without_a_free_ebi(port);
+        assert_eq!(session_6_asks().await.0, 200);
+        let sent = queued();
+        if answer().status == 204 {
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(sent.len(), 1);
+            assert_eq!((sent[0].amf_ue_ngap_id, sent[0].pdu_session_id), (ue, 2));
+            assert_eq!(sent[0].n1.as_deref(), Some(&[0x2e, 2, 0, 0xcb][..]));
+            let n2 = crate::context::ConnectedN2::Modify(vec![0x38, 0x07]);
+            assert_eq!(sent[0].n2, n2);
+        }
+        forget(ue);
+    }
+}
+
 /// The request does not wait longer than [`WAIT`]. The answer that comes then frees the EBI.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_answer_still_frees_the_ebi_3807() {
     let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _on = OnForTest::new();
     let (_smf, port, _) = smf(SbiResponse::no_content, WAIT + Duration::from_millis(500)).await;
     let ue = ue_without_a_free_ebi(port);
     assert_eq!(session_6_asks().await.0, 403);
@@ -314,7 +463,6 @@ async fn a_late_answer_still_frees_the_ebi_3807() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn some_sessions_are_not_asked_3807() {
     let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _on = OnForTest::new();
     let (_smf, port, asked) = smf(SbiResponse::no_content, Duration::ZERO).await;
     let changes: [fn(&mut AmfSess); 4] = [
         |s| s.dnn = Some(EMERGENCY_DNN.into()),
