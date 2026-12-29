@@ -1045,8 +1045,6 @@ mod tests {
         }
     }
 
-    /// #1314 review: S11, N26 and SBc-AP bind the first IPv4 address of their list,
-    /// else the first IPv6 one, as S1-MME does; a bracketed IPv6 address is kept.
     #[test]
     fn an_amf_of_n26_is_an_address_or_a_name_3837() {
         let path = write_temp(
@@ -1061,6 +1059,8 @@ mod tests {
         assert_eq!(peers, ["amf.core:2124", "10.0.0.5:2125", "[fd00::5]:2123"]);
     }
 
+    /// #1314 review: S11, N26 and SBc-AP bind the first IPv4 address of their list,
+    /// else the first IPv6 one, as S1-MME does; a bracketed IPv6 address is kept.
     #[test]
     fn s11_n26_and_sbcap_bind_ipv4_first_else_ipv6() {
         assert_eq!(preferred_listen(&[]), None);

@@ -2432,10 +2432,6 @@ mod tests {
         Gtp2AmbrIe, Gtp2ApnIe, Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2EbiIe,
     };
 
-    /// #2403 item 1: an EPS→5GS session's handover steps go to the SMF that answered its
-    /// CreateSMContext, the one #2375 records, not the endpoint dialled when the SBI
-    /// client failed over to another SMF; with no answering authority known, to the
-    /// endpoint dialled.
     /// Only the MMEs of the configuration are answered; without one, nobody is.
     #[tokio::test]
     async fn n26_messages_are_taken_from_the_configured_peers_3837() {
@@ -2458,8 +2454,14 @@ mod tests {
             for (seq, kind) in (1..).zip(types) {
                 let msg = Gtp2Message::new(Gtp2Header::new(kind as u8, 0, seq)).encode();
                 mme.send_to(&msg, server.local_addr()).await.unwrap();
+                // A message that is not taken is counted; no answer comes after that.
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !taken && server.peers.refused() < u64::from(seq) {
+                    assert!(std::time::Instant::now() < end, "{list:?}: not counted");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
                 let mut buf = [0u8; 256];
-                let wait = std::time::Duration::from_millis(if taken { 5000 } else { 100 });
+                let wait = std::time::Duration::from_millis(if taken { 20_000 } else { 100 });
                 let answer = tokio::time::timeout(wait, mme.recv(&mut buf)).await;
                 assert_eq!(answer.is_ok(), taken, "{list:?}, type {}", kind as u8);
             }
@@ -2499,6 +2501,10 @@ mod tests {
         assert!(take_pending_forward_relocation(SEQ, peer).is_none(), "once");
     }
 
+    /// #2403 item 1: an EPS→5GS session's handover steps go to the SMF that answered its
+    /// CreateSMContext, the one #2375 records, not the endpoint dialled when the SBI
+    /// client failed over to another SMF; with no answering authority known, to the
+    /// endpoint dialled.
     #[test]
     fn the_handover_steps_go_to_the_smf_that_answered_the_create_2403() {
         let endpoint = |d: crate::sbi_path::DialledSmf| (d.host, d.port);

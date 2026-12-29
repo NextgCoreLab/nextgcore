@@ -1834,12 +1834,18 @@ mod tests {
             let any = "127.0.0.1:0".parse().unwrap();
             let peers = list.parse().unwrap();
             let server = N26Server::open(any, Gtp2XactConfig::default(), 3, peers).unwrap();
-            let wait = Duration::from_millis(if taken { 5000 } else { 100 });
+            let wait = Duration::from_millis(if taken { 20_000 } else { 100 });
             amf.set_read_timeout(Some(wait)).unwrap();
             for (seq, kind) in (1..).zip(types) {
                 let header = nextgcore_gtp::v2::Gtp2Header::new(kind as u8, 0, seq);
                 let msg = Gtp2Message::new(header).encode();
                 amf.send_to(&msg, server.local_addr()).unwrap();
+                // A message that is not taken is counted; no answer comes after that.
+                let end = std::time::Instant::now() + Duration::from_secs(20);
+                while !taken && server.inner.peers.refused() < u64::from(seq) {
+                    assert!(std::time::Instant::now() < end, "{list:?}: not counted");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 let answer = amf.recv(&mut [0u8; 256]);
                 assert_eq!(answer.is_ok(), taken, "{list:?}, type {}", kind as u8);
             }

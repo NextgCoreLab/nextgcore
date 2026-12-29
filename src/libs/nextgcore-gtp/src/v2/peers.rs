@@ -103,6 +103,8 @@ struct Addresses {
     now: Vec<IpAddr>,
     /// The ones that the last lookups no longer gave, and until when they still count.
     before: Vec<(IpAddr, Instant)>,
+    /// Whether the last lookup gave none.
+    unresolved: bool,
 }
 
 impl Addresses {
@@ -162,7 +164,7 @@ impl PeerSet {
                 Host::Address(ip) => vec![*ip],
                 Host::Name(_) => Vec::new(),
             },
-            before: Vec::new(),
+            ..Default::default()
         });
         let addresses = RwLock::new(addresses.collect());
         let inner = Arc::new(Inner {
@@ -281,18 +283,40 @@ impl PeerSet {
                     Vec::new()
                 }
             };
-            if answer.is_empty() {
-                let known = self.read()[place].now.len();
-                log::warn!("{interface} peer {peer} does not resolve; {known} address(es) kept");
-                continue;
-            }
-            let mut addresses = self.inner.addresses.write();
-            let addresses = addresses.as_mut().unwrap_or_else(|e| e.get_mut());
-            if addresses[place].take(&answer, at) {
-                let count = answer.len();
-                log::info!("{interface} peer {peer} has {count} address(es), not the ones before");
+            if let Some((level, what)) = self.take_answer(place, &answer, at) {
+                log::log!(level, "{interface} peer {peer} {what}");
             }
         }
+    }
+
+    /// Take the answer of a lookup of the peer at `place`, and give the log line on it. A name
+    /// that goes on not to resolve is no news: only the first such lookup is a warning.
+    fn take_answer(
+        &self,
+        place: usize,
+        answer: &[IpAddr],
+        at: Instant,
+    ) -> Option<(log::Level, String)> {
+        let mut addresses = self.inner.addresses.write();
+        let addresses = addresses.as_mut().unwrap_or_else(|e| e.get_mut());
+        let peer = &mut addresses[place];
+        let before = std::mem::replace(&mut peer.unresolved, answer.is_empty());
+        if answer.is_empty() {
+            let level = if before {
+                log::Level::Debug
+            } else {
+                log::Level::Warn
+            };
+            let known = peer.now.len();
+            return Some((level, format!("does not resolve; {known} address(es) kept")));
+        }
+        let count = answer.len();
+        let what = match (before, peer.take(answer, at)) {
+            (true, _) => format!("resolves now, to {count} address(es)"),
+            (false, true) => format!("has {count} address(es), not the ones before"),
+            (false, false) => return None,
+        };
+        Some((log::Level::Info, what))
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<Addresses>> {
@@ -442,6 +466,30 @@ mod tests {
         // Further lookups do not make the time longer.
         set.look_up("N26", answers("10.0.0.7"), last);
         assert!(!set.has_at(ip("10.0.0.9"), start + OLD_ADDRESS_HOLD));
+    }
+
+    #[test]
+    fn a_name_that_does_not_resolve_is_one_warning_3837() {
+        use log::Level::{Debug, Info, Warn};
+        let set: PeerSet = "10.0.0.1,mme".parse().unwrap();
+        let (a, b) = ([ip("10.0.0.9")], [ip("10.0.0.8")]);
+        let steps: [(&[IpAddr], _); 11] = [
+            (&[], Some(Warn)), // the first lookup of all
+            (&[], Some(Debug)),
+            (&[], Some(Debug)),
+            (&a, Some(Info)),
+            (&a, None),
+            (&[], Some(Warn)), // it no longer resolves
+            (&[], Some(Debug)),
+            (&a, Some(Info)), // again, with the same address
+            (&b, Some(Info)), // another address
+            (&b, None),
+            (&[], Some(Warn)),
+        ];
+        for (step, (answer, level)) in steps.into_iter().enumerate() {
+            let line = set.take_answer(1, answer, Instant::now());
+            assert_eq!(line.map(|(level, _)| level), level, "step {step}");
+        }
     }
 
     #[test]
