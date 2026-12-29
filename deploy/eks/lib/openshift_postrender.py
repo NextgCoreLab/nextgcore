@@ -4,7 +4,7 @@ OpenShift project under the restricted-v2 SCC (specs/openshift-profile.md).
 
     openshift_postrender.py <render> --namespace NS --phase p1|p1b|p2
         [--observability] [--images REGISTRY/PREFIX [--mirror] [--image-tag NAME=TAG ...]]
-        [--quota-cpu CORES] [--quota-memory QUANTITY]
+        [--quota-cpu CORES] [--quota-memory QUANTITY] [--no-dataplane-node]
 
 The result goes to stdout, a summary to stderr. deploy-eks.sh calls it through
 platforms/openshift's platform_postrender, after its own rewrites (advertise
@@ -16,7 +16,8 @@ every container the apply will create. It is fail-closed: a render it cannot mak
    subjects too); Namespace objects are dropped (a project is requested, not
    created). A cluster-scoped kind (ClusterRole, StorageClass, ...) is refused,
    and so is any namespace name of the EKS profiles (nextg-system, nextg-demo,
-   nextg-6g) left in the output, in a field or inside a config.
+   nextg-6g, nextg-interworking, and Service names of nextg-epc) left in the
+   output, in a field or inside a config.
 2. The phase. p1: the control plane only (gnb, gnb-east, ue, the UPFs and the
    AF Job dropped, with their Services); p1b: p1 plus gnb, gnb-east and the
    UPFs; p2: everything. In p1 and p1b a workload left with privilege
@@ -52,6 +53,8 @@ every container the apply will create. It is fail-closed: a render it cannot mak
    it: one set of tags serves every phase). --mirror reads busybox and mongo, the
    third-party images the core needs, from ImageStreams of the same names in
    the project, and then refuses any image outside REGISTRY/PREFIX.
+7. Nodes, under --no-dataplane-node: no pod is bound to a node labelled
+   nextg.io/dataplane, which a tenant cannot set.
 """
 
 import argparse
@@ -73,7 +76,10 @@ CLUSTER_SCOPED = {"Namespace", "ClusterRole", "ClusterRoleBinding", "StorageClas
                   "PersistentVolume", "CustomResourceDefinition", "PriorityClass",
                   "IngressClass", "MutatingWebhookConfiguration",
                   "ValidatingWebhookConfiguration", "SecurityContextConstraints"}
-EKS_NAMESPACES = re.compile(r"(?<![\w-])nextg-(?:system|demo|6g)(?![\w/-])")
+# nextg-epc is also a label value of its workloads (part-of), so only its Service
+# names count.
+EKS_NAMESPACES = re.compile(r"(?<![\w-])nextg-(?:system|demo|6g|interworking|epc(?=\.))(?![\w/-])")
+DATAPLANE_NODE = "nextg.io/dataplane"
 FIXED_IDS = ("runAsUser", "runAsGroup", "fsGroup", "supplementalGroups")
 DEFAULT_REQUESTS = {"cpu": "10m", "memory": "32Mi"}
 DEFAULT_LIMITS = {"busybox": {"cpu": "100m", "memory": "64Mi"},
@@ -248,7 +254,7 @@ def set_images(spec, images, mirror, tags, where):
 
 
 def finalize(docs, namespace, phase, observability=False, images=None, mirror=False,
-             tags=None, quota_cpu="14", quota_memory="56Gi"):
+             tags=None, quota_cpu="14", quota_memory="56Gi", dataplane_node=True):
     if phase not in PHASES:
         raise Refused(f"phase {phase!r}: one of {', '.join(PHASES)}")
     tags = dict(tags or {})
@@ -311,6 +317,10 @@ def finalize(docs, namespace, phase, observability=False, images=None, mirror=Fa
             if images:
                 set_images(spec, images, mirror, tags, f"{kind}/{name}")
             fill_resources(spec)
+            if not dataplane_node and DATAPLANE_NODE in (spec.get("nodeSelector") or {}):
+                del spec["nodeSelector"][DATAPLANE_NODE]
+                if not spec["nodeSelector"]:
+                    del spec["nodeSelector"]
         out.append(d)
     if set(tags) - used:
         raise Refused(f"--image-tag for {sorted(set(tags) - used)}: no container of the render "
@@ -348,6 +358,7 @@ def main(argv=None):
     ap.add_argument("--image-tag", action="append", default=[])
     ap.add_argument("--quota-cpu", default="14")
     ap.add_argument("--quota-memory", default="56Gi")
+    ap.add_argument("--no-dataplane-node", action="store_true")
     a = ap.parse_args(argv)
     # An EKS profile's namespace is refused by finalize's leftover check.
     if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", a.namespace):
@@ -363,7 +374,8 @@ def main(argv=None):
     try:
         docs = list(yaml.safe_load_all(open(a.render)))
         _, text, rep = finalize(docs, a.namespace, a.phase, a.observability, a.images or None,
-                                a.mirror, tags, a.quota_cpu, a.quota_memory)
+                                a.mirror, tags, a.quota_cpu, a.quota_memory,
+                                not a.no_dataplane_node)
     except (Refused, KeyError, ValueError) as e:
         print(f"openshift: refused: {e}", file=sys.stderr)
         return 1

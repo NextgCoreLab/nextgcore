@@ -61,7 +61,7 @@ kubectl delete secret -n "${NS}" --ignore-not-found "${SECRETS[@]}"
 left="$(kubectl get -n "${NS}" --ignore-not-found -o name "${OBJS[@]}" "${SECRETS[@]/#/secret/}")"
 left+="$(kubectl get secret -n "${NS}" -l nextg.io/nf-tls-ca -o name)"
 left+="$(kubectl get secret -n "${NS}" -l nextg.io/n2-tls-ca -o name)"
-left+="$(kubectl get pods -n "${NS}" -l 'app.kubernetes.io/part-of in (nextg,nextgcore,nextgsim)' -o name)"
+left+="$(kubectl get pods -n "${NS}" -l 'app.kubernetes.io/part-of in (nextg,nextgcore,nextgsim,nextg-epc)' -o name)"
 if [[ -n "${left}" ]]; then
   printf 'teardown: still present in %s:\n%s\n' "${NS}" "${left}" >&2
   exit 1
