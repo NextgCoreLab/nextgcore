@@ -2153,9 +2153,8 @@ impl UeNasContext {
 /// the live store. A UE restored from the context store after a restart has no NG
 /// association, so it is never CM-CONNECTED until it comes back.
 pub(crate) fn ue_census(store: &crate::ue_store::UeStore<UeNasContext>) -> (usize, usize) {
-    let registered = store.count_matching(|s| s.registered && !s.is_provisional());
     let connected = store.count_matching(|s| !s.cm_idle && !s.restored);
-    (registered, connected)
+    (store.registered_len(), connected)
 }
 
 /// #2370 review R2 B1 (coordinator round 3): the commit of a provisional copy onto the
@@ -19275,8 +19274,7 @@ impl NgapServer {
     /// Whether NAS congestion is declared, or the registered UEs are as many as it takes
     /// (#3864: those of the live store, which has the UEs that register over NGAP).
     fn is_nas_congested(&self) -> bool {
-        let registered = self.ue_auth_state.count_matching(|ue| ue.is_registered());
-        crate::congestion::is_active(registered)
+        crate::congestion::is_active(|| self.ue_auth_state.registered_len())
     }
 
     /// Why congestion control does not refuse the registration `req` of UE `amf_ue_ngap_id`,
