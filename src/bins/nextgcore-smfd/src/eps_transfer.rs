@@ -13,6 +13,7 @@ use nextgcore_gtp::v2::{
 use serde_json::Value;
 
 use crate::context::{PduSessionType, PolicyBinding, Qos, SmfBearer, SmfSess};
+use crate::eps_flow_changes::{self, Wanted};
 use crate::gtp_build::gtp2_f_teid_interface::{S5_S8_PGW_GTP_C, S5_S8_PGW_GTP_U};
 use crate::gtp_build::with_ue_interface_id;
 use crate::{eps_bearer, eps_flows, eps_tft, eps_to_5gs, gsm_build, n2_transfer, up_security};
@@ -193,6 +194,15 @@ pub(crate) fn pdn_connection(
         pdn.add_ie(ie);
     }
     Ok(Some(pdn.to_ie(0)))
+}
+
+/// The QoS flows as the MME gets them with [`pdn_connection`].
+pub(crate) fn given_flows(binding: &PolicyBinding, asked: &Asked) -> Vec<Wanted> {
+    let mut flows = eps_flow_changes::wanted(binding, &[]);
+    for flow in &mut flows {
+        flow.ebi.take_if(|ebi| asked.keeps_back(*ebi));
+    }
+    flows
 }
 
 /// The QoS of the EPS bearer that the default QoS flow is. `None` for a flow that cannot be one.

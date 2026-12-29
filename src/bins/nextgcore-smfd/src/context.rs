@@ -826,6 +826,8 @@ pub struct SmfBearer {
     pub rule_of_ue: Option<crate::eps_rules::RuleOfUe>,
     /// The one it has after the Update Bearer Request that is on its way.
     pub next_rule_of_ue: Option<crate::eps_rules::RuleOfUe>,
+    /// What the UE has of the QoS flow for 5GS, if it is the bearer of one (#3805).
+    pub at_ue: crate::eps_flow_changes::AtUe,
 }
 
 impl SmfBearer {
@@ -862,6 +864,7 @@ impl SmfBearer {
             is_ebi_revoked: false,
             rule_of_ue: None,
             next_rule_of_ue: None,
+            at_ue: Default::default(),
         }
     }
 
@@ -1275,6 +1278,7 @@ impl SmfSess {
     pub fn is_in_5gs(&mut self) {
         (self.epc, self.moved_to_eps) = (false, false);
         crate::eps_takeover::is_in_5gs(self);
+        self.qos_changes.is_back();
         self.sgw_s5c_ip = IpAddr::default();
         (self.sgw_restart_counter, self.sgw_attached_at) = (None, None);
     }

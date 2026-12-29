@@ -421,7 +421,7 @@ pub(crate) async fn switch(
         s.sgw_s5c_ip = view.sgw_s5c_ip.clone();
         s.sgw_restart_counter = view.sgw_restart_counter;
         s.sgw_attached_at = view.sgw_attached_at;
-        s.qos_changes.at_mme = Some(prepared.qos.clone());
+        s.qos_changes.is_given(Some(prepared.qos.clone()), None);
         in_eps = Some(s.clone());
     });
     let Some(in_eps) = in_eps else {

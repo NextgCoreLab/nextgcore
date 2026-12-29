@@ -9,7 +9,7 @@ use super::moves_back_to_5gs::{acknowledge, connection, ends, prepare, GNB};
 use super::moves_to_eps::{ends_settled, goes_to, session_of};
 use super::session_release::until;
 use super::*;
-use crate::gtp_path::set_sgw_port_for_test;
+use crate::gtp_path::{set_sgw_port_for_test, S5S8_SERVER_FOR_TEST};
 use crate::n2_transfer::test_view;
 use n4_build::pfcp_ie as ie;
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2Header, Gtp2IeType, Gtp2Message};
@@ -28,6 +28,7 @@ const DELETE_BEARER: u8 = 99;
 async fn in_eps(net: &Net, supi: &str) -> (String, u32) {
     net.sgw.handover.set((true, false));
     set_sgw_port_for_test(Some(net.sgw.port()));
+    *S5S8_SERVER_FOR_TEST.lock().unwrap() = Some(net.sgw.pgw.clone());
     let (reference, ..) = established(supi, &net.amf).await;
     net.amf.asked();
     let pco = [0x80, 0x00, 0x1A, 1, 5];
@@ -39,6 +40,7 @@ async fn in_eps(net: &Net, supi: &str) -> (String, u32) {
 
 async fn end(net: Net) {
     set_sgw_port_for_test(None);
+    *S5S8_SERVER_FOR_TEST.lock().unwrap() = None;
     net.end().await;
 }
 

@@ -12,10 +12,12 @@ use crate::context::{FlowDirection, PolicyBinding, SmfBearer, SmfContext, SmfSes
 use crate::eps_iwk::{self, build_options, pco_container as container};
 use crate::eps_tft::PacketFilter;
 use crate::gsm_build::{
-    encode_qos_flow_descriptions, encode_qos_rules, qos_flow_description_code, qos_rule_code,
-    QosFlowDescription, QosRule,
+    encode_qos_flow_descriptions, encode_qos_rules, qos_flow_description_code, QosFlowDescription,
+    QosRule,
 };
-use crate::qos_flow::{description_params, ebi_param, qos_rule, UeFilter, MAX_UE_FILTERS};
+use crate::qos_flow::{
+    deleted_rule, description_params, ebi_param, qos_rule, UeFilter, MAX_UE_FILTERS,
+};
 
 /// The precedence of the default QoS rule. Those from 70 to 99 are for reflective QoS (TS 24.501
 /// §6.2.5.1.1.3).
@@ -84,6 +86,25 @@ pub(crate) struct ForUe {
     pub rule: Option<RuleOfUe>,
 }
 
+/// The encoded `description`s of QoS flows and QoS `rules` for the UE of `sess`. `None` when the
+/// rules have no room, or there is nothing.
+pub(crate) fn options(
+    sess: &SmfSess,
+    description: Option<Vec<u8>>,
+    rules: Option<Vec<u8>>,
+) -> Option<ProtocolOptions> {
+    let has_rules = rules.is_some();
+    let description = description.map(|d| (container::NW_QOS_FLOW_DESCRIPTIONS, d));
+    let rules = rules.map(|r| (container::NW_QOS_RULES, r));
+    let all: Vec<_> = description.into_iter().chain(rules).collect();
+    let extended = sess.extended_options;
+    let contents = build_options(&all, extended)?;
+    if has_rules {
+        eps_iwk::pco_container(&contents, container::NW_QOS_RULES)?;
+    }
+    ProtocolOptions::new(extended, &contents)
+}
+
 /// For `bearer` as it is to be. `filters` are those of its TFT, if the UE gets a new one. `binding`
 /// is that of a session that was in 5GS.
 pub(crate) fn of(
@@ -109,22 +130,11 @@ pub(crate) fn of(
         e_bit: true,
         params,
     }]);
-    let description = (container::NW_QOS_FLOW_DESCRIPTIONS, description);
-    let extended = sess.extended_options;
-    // `None` when `rule` has no room.
     let with = |rule: &QosRule| {
         let rule = encode_qos_rules(std::slice::from_ref(rule));
-        let all = [description.clone(), (container::NW_QOS_RULES, rule)];
-        let contents = build_options(&all, extended)?;
-        eps_iwk::pco_container(&contents, container::NW_QOS_RULES)?;
-        ProtocolOptions::new(extended, &contents)
+        options(sess, Some(description.clone()), Some(rule))
     };
-    let alone = || {
-        ProtocolOptions::new(
-            extended,
-            &build_options(std::slice::from_ref(&description), extended)?,
-        )
-    };
+    let alone = || options(sess, Some(description.clone()), None);
     let Some(filters) = filters else {
         return ForUe {
             options: alone(),
@@ -144,11 +154,7 @@ pub(crate) fn of(
         bearer.qfi
     );
     // The old one does not match the TFT any more.
-    let delete = had.map(|_| QosRule {
-        identifier: bearer.qfi,
-        code: qos_rule_code::DELETE_EXISTING_QOS_RULE,
-        ..Default::default()
-    });
+    let delete = had.map(|_| deleted_rule(bearer.qfi));
     ForUe {
         options: delete.and_then(|rule| with(&rule)).or_else(alone),
         rule: None,

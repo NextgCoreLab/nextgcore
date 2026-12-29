@@ -85,6 +85,7 @@ mod n4_release; // #2658: N4 session deletions until the UPF confirms them
 mod n6_delay; // #1502: N6 delay measurement, provisioned over N4 association (TS 29.244 §5.33.8)
 mod ndp; // #2668: the SMF as the router of an IPv6 session
 use nextgcore_sbi::owner_binding; // #1860, on the shared #1865 helper
+mod eps_flow_changes; // #3805: changed PCC rules of a session that is in EPS
 mod ipv6_pools; // #2668: a /64 for each IPv6 session
 mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
 mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
@@ -15079,6 +15080,7 @@ fn retrieve_sm_context(
     let binding = binding.filter(moves);
     let has = binding.as_ref().map(session_modification::DefaultQos::of);
     let given = has.as_ref().map(qos_in_eps::AtMme::of);
+    let flows = (binding.as_ref()).map(|b| eps_transfer::given_flows(b, asked));
     let connection = match binding {
         Some(b) => eps_transfer::pdn_connection(&sess, &b, uplink, pgw_c, asked),
         None => Ok(None),
@@ -15094,7 +15096,7 @@ fn retrieve_sm_context(
                     s.asked_for_eps_at = Some(now);
                     // It goes over N26 then.
                     eps_takeover::is_in_5gs(s);
-                    s.qos_changes.at_mme = given;
+                    s.qos_changes.is_given(given, flows);
                 });
             }
             base64::engine::general_purpose::STANDARD.encode(&bytes)
