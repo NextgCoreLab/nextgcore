@@ -748,7 +748,7 @@ struct Args {
     #[arg(long)]
     no_color: bool,
 
-    /// Run in daemon mode
+    /// Deprecated, no effect: the process stays in the foreground
     #[arg(short, long)]
     daemon: bool,
 
@@ -2003,11 +2003,11 @@ pub async fn run() -> Result<()> {
 
     // Initialize logging
     // RUST_LOG if set, else --log-level: the same for every NF (#691).
-    nextgcore_core::log::nf_log_builder(&nextgcore_core::log::nf_log_level(
-        args.log_level.as_deref(),
-        Some(&args.config),
-    ))
-    .init();
+    nextgcore_core::log::nf_log_init(
+        &nextgcore_core::log::nf_log_level(args.log_level.as_deref(), Some(&args.config)),
+        args.no_color,
+    );
+    nextgcore_core::no_effect::DAEMON.warn_if(args.daemon);
 
     log::info!("NextGCore AMF v{}", env!("CARGO_PKG_VERSION"));
     log::info!("Configuration: {}", args.config);

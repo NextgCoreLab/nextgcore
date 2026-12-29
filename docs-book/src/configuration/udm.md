@@ -78,7 +78,7 @@ From the clap `Args` struct in `src/bins/nextgcore-udmd/src/app.rs` (the binary'
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `-c, --config` | path | `/etc/nextgcore/udm.yaml` | Configuration file path. |
-| `-l, --log-file` | path | unset | **Parsed but unused** — `init_logging()` never references it; logging goes to stderr via `env_logger`. |
+| `-l, --log-file` | path | unset | Deprecated, no effect: the log goes to stderr. A warning at the start says so. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
 | `-m, --no-color` | flag | off | Disable color output. |
 | `-k, --kill` | flag | off | Not supported: logs an error and exits non-zero without signalling anything; stop the NF through its supervisor. |

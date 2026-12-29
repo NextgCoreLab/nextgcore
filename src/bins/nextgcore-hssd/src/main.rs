@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_core::no_effect::NoEffect;
 use nextgcore_hssd::{
     hss_context_final, hss_context_init, hss_context_parse_config, hss_cx_final, hss_cx_init,
     hss_fd_final, hss_fd_init, hss_s6a_final, hss_s6a_init, hss_swx_final, hss_swx_init,
@@ -27,7 +28,7 @@ struct Args {
     #[arg(short = 'c', long, default_value = "/etc/nextgcore/hss.yaml")]
     config: String,
 
-    /// Log file path
+    /// Deprecated, no effect: the log goes to stderr
     #[arg(short = 'l', long)]
     log_file: Option<String>,
 
@@ -45,9 +46,9 @@ struct Args {
     #[arg(short = 'k', long)]
     kill: bool,
 
-    /// FreeDiameter configuration file
-    #[arg(long, default_value = "/etc/nextgcore/freeDiameter/hss.conf")]
-    diameter_config: String,
+    /// Deprecated, no effect: use `hss.freeDiameter` of the configuration file
+    #[arg(long)]
+    diameter_config: Option<String>,
 
     // Parity with pcrfd, which has had these three since it was written. hssd
     // had NEITHER a config path nor a CLI flag for its Diameter identity, so it
@@ -83,9 +84,9 @@ struct Args {
     #[arg(long)]
     db_uri: Option<String>,
 
-    /// Database name
-    #[arg(long, default_value = "nextgcore")]
-    db_name: String,
+    /// Deprecated, no effect: the database is the one that `--db-uri` names
+    #[arg(long)]
+    db_name: Option<String>,
 }
 
 /// Global shutdown flag
@@ -455,19 +456,22 @@ fn open_subscriber_store(db_uri: &str, attempts: u32, backoff: std::time::Durati
     }
 }
 
+const DIAMETER_CONFIG: NoEffect = NoEffect::new(
+    "--diameter-config",
+    "name the file with hss.freeDiameter in the configuration file",
+);
+const DB_NAME: NoEffect = NoEffect::new("--db-name", "the database is the one that --db-uri names");
+
 /// Initialize logging based on command line arguments
 fn init_logging(args: &Args) -> Result<()> {
     // RUST_LOG if set, else --log-level: the same for every NF (#691).
-    let mut builder = nextgcore_core::log::nf_log_builder(&nextgcore_core::log::nf_log_level(
-        args.log_level.as_deref(),
-        Some(&args.config),
-    ));
-
-    if args.no_color {
-        builder.write_style(env_logger::WriteStyle::Never);
-    }
-
-    builder.init();
+    nextgcore_core::log::nf_log_init(
+        &nextgcore_core::log::nf_log_level(args.log_level.as_deref(), Some(&args.config)),
+        args.no_color,
+    );
+    nextgcore_core::no_effect::LOG_FILE.warn_if(args.log_file.is_some());
+    DIAMETER_CONFIG.warn_if(args.diameter_config.is_some());
+    DB_NAME.warn_if(args.db_name.is_some());
 
     Ok(())
 }
@@ -698,9 +702,9 @@ mod tests {
         let args = Args::parse_from(["nextgcore-hssd"]);
         assert_eq!(args.config, "/etc/nextgcore/hss.yaml");
         assert_eq!(args.log_level, None);
-        assert_eq!(args.diameter_config, "/etc/nextgcore/freeDiameter/hss.conf");
+        assert_eq!(args.diameter_config, None);
         assert_eq!(args.max_ue, 1024);
-        assert_eq!(args.db_name, "nextgcore");
+        assert_eq!(args.db_name, None);
         assert!(!args.kill);
         // Unset by default so the YAML config can win; a clap default_value
         // would make the flag always look explicit and outrank the file.
@@ -757,10 +761,10 @@ mod tests {
         ]);
         assert_eq!(args.config, "/custom/hss.yaml");
         assert_eq!(args.log_level.as_deref(), Some("debug"));
-        assert_eq!(args.diameter_config, "/custom/hss.conf");
+        assert_eq!(args.diameter_config.as_deref(), Some("/custom/hss.conf"));
         assert_eq!(args.max_ue, 2048);
         assert_eq!(args.db_uri, Some("mongodb://localhost:27017".to_string()));
-        assert_eq!(args.db_name, "custom_db");
+        assert_eq!(args.db_name.as_deref(), Some("custom_db"));
     }
 
     #[test]

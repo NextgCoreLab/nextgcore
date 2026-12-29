@@ -109,8 +109,8 @@ The binary also takes flags that are not part of the YAML file:
 | `-l, --log-level` | `info` | `trace`, `debug`, `info`, `warn`, `error`. |
 | `--ngap-addr` | `127.0.0.1:38412` | NGAP (N2) bind address. Loopback by default (#1308): a gNB on another host needs it or `amf.ngap.server` set (#1311); the flag wins. |
 | `--sctp-backend` | `userspace` | `userspace` (sctp-proto over UDP, matched nextgsim gNB) or `kernel` (Linux kernel SCTP for an external RAN; requires the `kernel-sctp` build feature and libsctp). |
-| `--no-color` | off | Accepted, without effect. `RUST_LOG_STYLE=never` turns the colours off. |
-| `-d, --daemon` | off | Accepted, without effect: the daemon stays in the foreground. |
+| `--no-color` | off | Disable color output, also when `RUST_LOG_STYLE` asks for it. |
+| `-d, --daemon` | off | Deprecated, no effect: the process stays in the foreground. A warning at the start says so. |
 
 Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker builder compiles amfd with it) and `ntn` (non-normative NTN timer extension, see `AMF_NTN_TIMING_ADVANCE_US`).
 

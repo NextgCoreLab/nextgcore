@@ -3,6 +3,7 @@
 //! Port of src/pcrf/pcrf-context.c - PCRF context with IP hash tables for
 //! Gx session lookup, DB operations, and session management
 
+use nextgcore_core::no_effect::NoEffect;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -987,6 +988,15 @@ pub struct PcrfYaml {
     pub pcrf: Option<PcrfSectionYaml>,
 }
 
+const PORT_TLS: NoEffect = NoEffect::new(
+    "pcrf.diameter.port_tls",
+    "there is no TLS listener; pcrf.diameter.port is the port of Gx and Rx",
+);
+const SEC_PORT: NoEffect = NoEffect::new(
+    "SecPort of the freeDiameter file",
+    "there is no TLS listener; Port is the port of Gx and Rx",
+);
+
 /// Parse PCRF configuration from YAML and apply it to the global context.
 ///
 /// # Why this exists
@@ -1053,6 +1063,7 @@ pub fn pcrf_context_parse_config(config_path: &str) -> Result<(), String> {
                             .join(", ")
                     );
                 }
+                SEC_PORT.warn_if(conf.sec_port.is_some());
                 apply_fd_conf(&mut ctx.diam_config, &conf);
             }
             Err(e) => log::warn!("Could not read freeDiameter config '{path}': {e}"),
@@ -1061,6 +1072,7 @@ pub fn pcrf_context_parse_config(config_path: &str) -> Result<(), String> {
     }
 
     if let Some(diam) = section.diameter {
+        PORT_TLS.warn_if(diam.port_tls.is_some());
         apply_diameter_yaml(&mut ctx.diam_config, diam);
     } else {
         log::debug!("{config_path}: no 'pcrf.diameter' block");

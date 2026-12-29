@@ -82,14 +82,34 @@ pub fn yaml_logger_level(config_path: &str) -> Option<String> {
 ///   targets;
 /// - `RUST_LOG_STYLE` sets the colour style; timestamps are in milliseconds.
 ///
-/// The caller may adjust the builder (e.g. `write_style` for `--no-color`)
-/// and then calls `.init()`.
+/// An NF with a `--no-color` flag starts its logger with [`nf_log_init`].
 pub fn nf_log_builder(log_level: &str) -> env_logger::Builder {
     nf_log_builder_from(
         log_level,
         std::env::var("RUST_LOG").ok().as_deref(),
         std::env::var("RUST_LOG_STYLE").ok().as_deref(),
     )
+}
+
+/// Start the logger of an NF that has a `--no-color` flag: [`nf_log_builder`],
+/// and with `no_color` no colours, whatever `RUST_LOG_STYLE` says (#3849).
+pub fn nf_log_init(log_level: &str, no_color: bool) {
+    let rust_log_style = std::env::var("RUST_LOG_STYLE").ok();
+    nf_log_builder_from(
+        log_level,
+        std::env::var("RUST_LOG").ok().as_deref(),
+        nf_log_style(no_color, rust_log_style.as_deref()),
+    )
+    .init();
+}
+
+/// The colour style: `--no-color` wins over `RUST_LOG_STYLE`.
+fn nf_log_style(no_color: bool, rust_log_style: Option<&str>) -> Option<&str> {
+    if no_color {
+        Some("never")
+    } else {
+        rust_log_style
+    }
 }
 
 /// [`nf_log_builder`] with the environment passed in, so the precedence is
@@ -552,6 +572,16 @@ mod nf_log_builder_tests {
                 !enabled(&logger, "nextgcore_amfd", Level::Trace),
                 "{rust_log:?}"
             );
+        }
+    }
+
+    /// #3849: `--no-color` wins over `RUST_LOG_STYLE`, and without it the
+    /// variable decides.
+    #[test]
+    fn no_color_wins_over_rust_log_style_3849() {
+        for style in [None, Some("auto"), Some("always"), Some("never")] {
+            assert_eq!(nf_log_style(true, style), Some("never"));
+            assert_eq!(nf_log_style(false, style), style);
         }
     }
 

@@ -21,7 +21,7 @@ const FORBIDDEN: &[&str] = &[
 ];
 
 /// Calls that build the shared logger.
-const SHARED: &[&str] = &["nf_log_builder(", "nf_common_init("];
+const SHARED: &[&str] = &["nf_log_builder(", "nf_log_init(", "nf_common_init("];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
@@ -206,7 +206,7 @@ fn every_nf_resolves_its_level_flag_then_file_then_info() {
         let (mut builds, mut resolves) = (false, false);
         for file in &files {
             let code = code(file);
-            builds |= code.contains("nf_log_builder(");
+            builds |= code.contains("nf_log_builder(") || code.contains("nf_log_init(");
             resolves |= code.contains("nf_log_level(");
             problems.extend(defaulted_level_flags(&code).into_iter().map(|at| {
                 format!(
@@ -225,6 +225,48 @@ fn every_nf_resolves_its_level_flag_then_file_then_info() {
         resolving += usize::from(resolves);
     }
     assert!(resolving >= 28, "only {resolving} NFs resolve their level");
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+/// #3849: a flag of the log and the process that an NF accepts either works or
+/// says that it does nothing. `--no-color` reaches the logger; `--log-file` and
+/// `--daemon` give the shared warning, and `--help` calls them deprecated.
+#[test]
+fn every_nf_flag_works_or_says_that_it_does_nothing_3849() {
+    // The field, how often it must be there, and what the code does with it.
+    const FLAGS: &[(&str, usize, &str)] = &[
+        ("no_color: bool,", 25, "args.no_color,"),
+        (
+            "log_file: Option<String>,",
+            22,
+            "LOG_FILE.warn_if(args.log_file.is_some())",
+        ),
+        ("daemon: bool,", 3, "DAEMON.warn_if(args.daemon)"),
+    ];
+    let bins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bins");
+    let mut files = Vec::new();
+    rust_files(&bins, &mut files);
+    let mut problems = Vec::new();
+    for (field, nfs, needed) in FLAGS {
+        let mut found = 0;
+        for file in &files {
+            let code = code(file);
+            let Some(at) = code.lines().position(|l| l.trim() == *field) else {
+                continue;
+            };
+            found += 1;
+            let name = file.strip_prefix(&bins).unwrap_or(file).display();
+            if !code.contains(needed) {
+                problems.push(format!("{name}: `{field}` without `{needed}`"));
+            }
+            let text = fs::read_to_string(file).expect("source");
+            let help = text.lines().nth(at - 2).unwrap_or_default();
+            if needed.contains("warn_if") && !help.contains("Deprecated, no effect") {
+                problems.push(format!("{name}: the help of `{field}` is `{help}`"));
+            }
+        }
+        assert_eq!(found, *nfs, "NFs with `{field}`");
+    }
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
 
