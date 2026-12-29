@@ -50,6 +50,7 @@ mod dn_aaa;
 mod dn_authorization;
 mod dns_security;
 mod easdf; // #114: EASDF selection + DNS-context lifecycle (TS 23.501 §5.6.7)
+mod ebi_revocation; // #3807: the AMF takes EPS bearer identities back
 mod emergency_dnns; // #2670: the DNNs of emergency services, for EPS
 mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23.401 §5.4.1)
 mod eps_flows; // #3801: the EPS bearers of a session's QoS flows
@@ -4929,7 +4930,7 @@ fn session_setup_flows(
         e_rab_id: binding.unless_gbr_default_flow(
             binding
                 .mapped_eps_bearer_id
-                .or(default_bearer.map(|b| b.ebi).filter(|&e| e != 0)),
+                .or(default_bearer.and_then(|b| b.assigned_ebi())),
         ),
     }];
     // #1390: a monitored default flow keeps its QoS Monitoring Request in every
@@ -4952,7 +4953,7 @@ fn session_setup_flows(
             five_qi: u16::from(bearer.qos.index),
             arp: bearer_arp(bearer),
             gbr: bearer_gbr(bearer),
-            e_rab_id: (bearer.ebi != 0).then_some(bearer.ebi),
+            e_rab_id: bearer.assigned_ebi(),
         });
     }
     flows
@@ -9989,6 +9990,12 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
         return answer;
     }
 
+    // #3807
+    let Some(revoked) = ebi_revocation::asked(&req_body) else {
+        let detail = "revokeEbiList is not a list of EPS bearer identities";
+        return eps_to_5gs::sm_context_error(400, "OPTIONAL_IE_INCORRECT", detail);
+    };
+
     let n2_sm_info_type = req_body["n2SmInfoType"].as_str().unwrap_or("");
     let has_resynched = udm_restoration::amf_resynched(sm_context_ref, &req_body);
 
@@ -10043,7 +10050,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
         req_body["smContextStatusUri"].as_str(),
     ) {
         record_serving_amf(sm_context_ref, serving, status_uri);
-        if nothing_else {
+        if nothing_else && revoked.is_empty() {
             let Some(features) = udm_restoration::common_features(&req_body) else {
                 return SbiResponse::with_status(204);
             };
@@ -10051,11 +10058,19 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
             return SbiResponse::with_status(200).with_body(body.to_string(), "application/json");
         }
     }
-    if has_resynched && nothing_else {
+    if has_resynched && nothing_else && revoked.is_empty() {
         return SbiResponse::with_status(204);
     }
     if req_body["release"].as_bool() == Some(true) {
         return release_for_amf(sm_context_ref, req_body["cause"].as_str());
+    }
+    if !revoked.is_empty() {
+        let answer = Box::pin(ebi_revocation::revoke(sm_context_ref, &revoked)).await;
+        match answer {
+            Err(answer) => return answer,
+            Ok(()) if nothing_else => return SbiResponse::with_status(204),
+            Ok(()) => {}
+        }
     }
     // #78 / TS 29.502 §5.2.2.3.4: `hoState` drives the N2 handover state machine
     // and was never read (grep found no occurrence in this file before #78).
@@ -15659,9 +15674,12 @@ fn default_flow_modification_legs(
     pti: u8,
     always_on: Option<always_on::Indication>,
 ) -> Result<DefaultFlowLegs, n2_transfer::TransferError> {
+    let is_from_eps =
+        |f: &n2_transfer::QosFlowSetup| !after.qos_flows.iter().any(|own| own.qfi == f.qfi);
     let mut flows: Vec<_> = session_setup_flows(sm_context_ref, after)
         .into_iter()
-        .filter(|f| f.qfi == after.qfi)
+        // #3807: with those from EPS that have no EPS bearer identity any more.
+        .filter(|f| f.qfi == after.qfi || is_from_eps(f) && f.e_rab_id.is_none())
         .collect();
     // #1385 review B1: a GBR default 5QI needs its four bit rates, on N1 (TS 24.501
     // §6.3.2.4 a) case 8: a GBR description lacking one is rejected) and on N2 (TS
@@ -17326,6 +17344,7 @@ mod tests {
     mod dn_authorization;
     mod easdf_context;
     mod easdf_selection;
+    mod ebi_revocation;
     mod emergency_without_supi;
     mod eps_flows;
     pub(crate) mod eps_transfer;

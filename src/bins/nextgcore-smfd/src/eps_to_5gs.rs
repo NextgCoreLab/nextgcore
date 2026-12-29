@@ -24,6 +24,7 @@
 //!   is left exactly as EPS was using it.
 
 mod back;
+pub(crate) mod ended_flows;
 pub(crate) mod limit;
 
 use crate::context::{self, smf_self, SmfSess};

@@ -32,7 +32,8 @@ const FAR_BASE: u32 = 0xA0;
 
 /// `smf_eps_flows_without_bearer_total{reason}`: `no_equivalent` for a flow that EPS cannot
 /// have, `limit` for one over the limit of the session, `amf` for one that the AMF gave no
-/// identity, `mme` for one whose bearer the MME did not take.
+/// identity, `mme` for one whose bearer the MME did not take, `revoked` for one whose identity the
+/// AMF took back.
 static WITHOUT_BEARER: nextgcore_metrics::nf::CounterFamily =
     nextgcore_metrics::nf::CounterFamily::new(
         "smf_eps_flows_without_bearer_total",
@@ -392,9 +393,24 @@ fn note_left_out(
     }
 }
 
+/// The AMF has revoked the identity of QoS flow `qfi`.
+pub(crate) fn revoked(supi: &str, psi: u8, qfi: u8) {
+    left_out(supi, psi, qfi, "revoked", "the AMF revoked its identity");
+}
+
+/// Give the identities `ebis` of the session with `binding` back to the AMF.
+pub(crate) fn give_back(binding: &PolicyBinding, ebis: Vec<u8>) {
+    let of = Asking {
+        amf_uri: binding.sm_context_status_uri.clone(),
+        supi: binding.supi.clone(),
+        psi: binding.psi,
+    };
+    drop(Assigned { of, ebis });
+}
+
 fn left_out(supi: &str, psi: u8, qfi: u8, reason: &'static str, why: &str) {
     log::warn!(
-        "[{}] PSI {psi}: QoS flow {qfi} gets no EPS bearer ({why}); in EPS its packets go over \
+        "[{}] PSI {psi}: QoS flow {qfi} has no EPS bearer ({why}); in EPS its packets go over \
          the default bearer",
         context::log_ue(supi)
     );

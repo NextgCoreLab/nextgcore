@@ -29,7 +29,7 @@ use std::time::Duration;
 const MAPPED: u8 = gsm_build::IEI_MAPPED_EPS_BEARER_CONTEXTS;
 
 /// An AMF with the EPS bearer identities 5 to 15 of one UE, which assigns the lowest free one.
-struct Amf {
+pub(super) struct Amf {
     server: nextgcore_sbi::server::SbiServer,
     port: u16,
     posts: Posts,
@@ -124,13 +124,13 @@ impl Amf {
     }
 
     /// The identities in use, with the priority levels.
-    fn held(&self) -> Vec<(u8, u64)> {
+    pub(super) fn held(&self) -> Vec<(u8, u64)> {
         let held = self.held.lock().unwrap();
         held.iter().map(|(ebi, level)| (*ebi, *level)).collect()
     }
 
     /// The assignment requests since the last call.
-    fn asked(&self) -> Vec<Value> {
+    pub(super) fn asked(&self) -> Vec<Value> {
         let mut asked = sent(&self.posts, "/assign-ebi");
         for released in asked
             .iter_mut()
@@ -143,25 +143,29 @@ impl Amf {
         asked
     }
 
+    pub(super) fn no_transfer(&self) -> bool {
+        self.transfers.lock().unwrap().is_empty()
+    }
+
     /// The next N1 and N2 for the UE and the NG-RAN.
-    async fn transfer(&self) -> (Vec<u8>, Vec<u8>) {
+    pub(super) async fn transfer(&self) -> (Vec<u8>, Vec<u8>) {
         until("a transfer", || !self.transfers.lock().unwrap().is_empty()).await;
         self.transfers.lock().unwrap().remove(0)
     }
 }
 
 /// The SMF with its peers. The test holds `PROCESS_STATE_TEST_LOCK`.
-struct Net {
-    upf: StandInUpf,
-    sgw: Sgw,
-    amf: Amf,
+pub(super) struct Net {
+    pub(super) upf: StandInUpf,
+    pub(super) sgw: Sgw,
+    pub(super) amf: Amf,
     pcf: nextgcore_sbi::server::SbiServer,
     _rules: pcc_sdf::EnforcementForTest,
 }
 
 impl Net {
     /// The PCF has `decision` for each new session.
-    async fn new(decision: Value) -> Self {
+    pub(super) async fn new(decision: Value) -> Self {
         let upf = stand_in::associated_upf().await;
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         smf_context_init(64, 256, 512);
@@ -175,14 +179,14 @@ impl Net {
         }
     }
 
-    async fn end(self) {
+    pub(super) async fn end(self) {
         std::env::remove_var("PCF_URI");
         self.pcf.stop().await.ok();
         self.amf.server.stop().await.ok();
     }
 
     /// A PCF notification with `decision`, and what the UPF is asked for its rules.
-    async fn notify(&self, reference: &str, decision: Value) -> Vec<Vec<u8>> {
+    pub(super) async fn notify(&self, reference: &str, decision: Value) -> Vec<Vec<u8>> {
         let token = format!("smp-{reference}");
         crate::session_modification::update_binding(reference, |b| {
             b.sm_policy_notify_token = Some(test_callback_token(&token));
@@ -195,7 +199,7 @@ impl Net {
     }
 }
 
-async fn release(reference: &str) {
+pub(super) async fn release(reference: &str) {
     cancel_gsm_timer_for_test(reference);
     let released = handle_sm_context_release(reference, None).await;
     assert_eq!(released.status, 204);
@@ -213,7 +217,7 @@ async fn created(supi: &str, psi: u8, requested: u8, amf: u16) -> SbiResponse {
 }
 
 /// The same, with its SM context reference and its N1 and N2.
-async fn established(supi: &str, amf: &Amf) -> (String, Vec<u8>, Vec<u8>) {
+pub(super) async fn established(supi: &str, amf: &Amf) -> (String, Vec<u8>, Vec<u8>) {
     let resp = created(supi, 5, IPV4, amf.port).await;
     assert_eq!(resp.status, 201);
     ends_settled().await;
@@ -223,12 +227,12 @@ async fn established(supi: &str, amf: &Amf) -> (String, Vec<u8>, Vec<u8>) {
     (reference, n1, part(&resp, "n2SmInfo").unwrap().to_vec())
 }
 
-fn binding(reference: &str) -> context::PolicyBinding {
+pub(super) fn binding(reference: &str) -> context::PolicyBinding {
     lookup_policy_binding(reference).unwrap()
 }
 
 /// The EPS bearer identity of each flow, in the order of the QFIs.
-fn ebis(reference: &str) -> Vec<Option<u8>> {
+pub(super) fn ebis(reference: &str) -> Vec<Option<u8>> {
     let mut flows = binding(reference).qos_flows;
     flows.sort_by_key(|f| f.qfi);
     flows.iter().map(|f| f.ebi).collect()
@@ -236,7 +240,13 @@ fn ebis(reference: &str) -> Vec<Option<u8>> {
 
 /// PCC rule `id` for the packets from UDP port `port` of a server, on a QoS flow with this 5QI
 /// and ARP priority level.
-fn rule(id: &str, precedence: u32, port: u16, (five_qi, level): (u8, u8), rates: Value) -> Value {
+pub(super) fn rule(
+    id: &str,
+    precedence: u32,
+    port: u16,
+    (five_qi, level): (u8, u8),
+    rates: Value,
+) -> Value {
     let flow = format!("permit out 17 from 192.0.2.1 {port} to assigned");
     let mut qos = json!({
         "qosId": format!("q-{id}"), "5qi": five_qi,
@@ -254,14 +264,14 @@ fn rule(id: &str, precedence: u32, port: u16, (five_qi, level): (u8, u8), rates:
     })
 }
 
-fn voice(precedence: u32) -> Value {
+pub(super) fn voice(precedence: u32) -> Value {
     let rates = json!({
         "gbrUl": "64 Kbps", "gbrDl": "2 Mbps", "maxbrUl": "128 Kbps", "maxbrDl": "300 Mbps",
     });
     rule("voice", precedence, 5000, (1, 2), rates)
 }
 
-fn video(precedence: u32) -> Value {
+pub(super) fn video(precedence: u32) -> Value {
     rule("video", precedence, 5002, (7, 5), json!({}))
 }
 
@@ -275,14 +285,14 @@ fn and_port(mut rule: Value, id: &str, port: u16) -> Value {
 }
 
 /// The PCF's answer with these rules, for a session with 5QI 9 and ARP priority level 8.
-fn with(rules: &[Value]) -> Value {
+pub(super) fn with(rules: &[Value]) -> Value {
     let (mut all, _) = pcfd_session_2315(5);
     rules.iter().for_each(|r| policy::merge_patch(&mut all, r));
     all
 }
 
 /// The mapped contexts in a 5GSM message: operation and EPS parameters by identity.
-fn mapped(message: &[u8]) -> BTreeMap<u8, (u8, Vec<(u8, Vec<u8>)>)> {
+pub(super) fn mapped(message: &[u8]) -> BTreeMap<u8, (u8, Vec<(u8, Vec<u8>)>)> {
     let mut out = BTreeMap::new();
     let mut rest = value(message, MAPPED).unwrap_or_default();
     while !rest.is_empty() {
@@ -328,7 +338,7 @@ fn value(message: &[u8], iei: u8) -> Option<Vec<u8>> {
 }
 
 /// The EPS bearer identity in each QoS flow description of a message, by QFI.
-fn described(message: &[u8]) -> BTreeMap<u8, Option<u8>> {
+pub(super) fn described(message: &[u8]) -> BTreeMap<u8, Option<u8>> {
     let (mut out, all) = (BTreeMap::new(), value(message, 0x79).unwrap_or_default());
     let mut at = 0;
     while at < all.len() {
@@ -347,7 +357,7 @@ fn described(message: &[u8]) -> BTreeMap<u8, Option<u8>> {
 }
 
 /// The PDN connection that the MME gets, and with it the TFT of each bearer.
-fn moved(reference: &str, asked: &Asked) -> BTreeMap<u8, (Vec<u8>, Option<Vec<u8>>)> {
+pub(super) fn moved(reference: &str, asked: &Asked) -> BTreeMap<u8, (Vec<u8>, Option<Vec<u8>>)> {
     let octets = container(&retrieve_sm_context(reference, asked, PGW_C));
     let ie = Gtp2PdnConnectionIe::from_container(&octets).unwrap();
     let pdn = Gtp2PdnConnectionIe::decode(&ie.value).unwrap();
@@ -394,7 +404,7 @@ fn downlink(reference: &str, id: &str) -> u16 {
     rules.iter().find(|r| r.rule_id == id).unwrap().dl_pdr_ids[0]
 }
 
-fn without_bearer(reason: &'static str) -> u64 {
+pub(super) fn without_bearer(reason: &'static str) -> u64 {
     let mut out = String::new();
     crate::eps_flows::render_metrics(&mut out);
     let series = format!("smf_eps_flows_without_bearer_total{{reason=\"{reason}\"}} ");
@@ -984,7 +994,7 @@ async fn the_bearer_follows_the_rules_in_5gs_3801() {
 }
 
 /// The E-RAB ID of each flow in a Modify Request Transfer.
-fn e_rabs(n2: &[u8]) -> BTreeMap<u8, Option<u8>> {
+pub(super) fn e_rabs(n2: &[u8]) -> BTreeMap<u8, Option<u8>> {
     use g::PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as Ie;
     let t = nextgcore_ngap_gen::decode_contained::<g::PDUSessionResourceModifyRequestTransfer>(n2);
     let mut out = BTreeMap::new();

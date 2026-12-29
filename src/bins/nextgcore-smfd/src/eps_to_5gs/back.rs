@@ -9,8 +9,8 @@
 //! offered to the target, and ends at the execution.
 
 use super::{
-    pfcp_create_dedicated_uplinks, pfcp_undo_preparation, preparing, remove_dedicated_uplinks,
-    session_bearers, sm_context_error, supersede_forwarding,
+    ended_flows, pfcp_create_dedicated_uplinks, pfcp_undo_preparation, preparing,
+    remove_dedicated_uplinks, session_bearers, sm_context_error, supersede_forwarding,
 };
 use crate::context::{self, smf_self, AmfBefore, HandoverInfo, Qos, SmfBearer, SmfSess};
 use crate::eps_iwk;
@@ -57,6 +57,15 @@ pub(super) async fn prepare(
     let is_new = !sess.handover.eps_to_5gs;
     let mut dedicated_ebis = Vec::new();
     if is_new {
+        // New flows can get the IDs.
+        if let Err(e) = ended_flows::remove_rules(&reference).await {
+            log::error!("ref={reference}: the UPF has the rules of ended QoS flows: {e}");
+            return sm_context_error(
+                504,
+                "UPF_NOT_RESPONDING",
+                "the UPF did not remove the rules of ended QoS flows",
+            );
+        }
         let from_eps = |b: &SmfBearer| {
             let same = |f: &QosFlowSetup| f.e_rab_id == Some(b.ebi) && f.qfi == b.ebi;
             b.eps_rule_index != 0 && flows.iter().any(same)

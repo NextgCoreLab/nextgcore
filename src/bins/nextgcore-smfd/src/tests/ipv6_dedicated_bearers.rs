@@ -24,9 +24,9 @@ const UPDATE_PDR: u16 = 9;
 const SGW_U_OF_6: (u32, Ipv4Addr) = (0x3546, Ipv4Addr::LOCALHOST);
 const FROM_V6: &str = "permit out 17 from 2001:db8:99::1 5004 to assigned";
 const FROM_V4: &str = "permit out 17 from 198.51.100.7 5004 to assigned";
-const FROM_ANY: &str = "permit out 17 from any 5004 to assigned";
+pub(super) const FROM_ANY: &str = "permit out 17 from any 5004 to assigned";
 
-fn rule(flows: &[&str]) -> LocalPccRule {
+pub(super) fn rule(flows: &[&str]) -> LocalPccRule {
     let rates = BitRates {
         uplink: 128_000,
         downlink: 128_000,
@@ -47,10 +47,10 @@ fn rule(flows: &[&str]) -> LocalPccRule {
 }
 
 /// The PGW-C sends its own requests to the SGW-C of a test, until this is dropped.
-struct SgwPort;
+pub(super) struct SgwPort;
 
 impl SgwPort {
-    fn of(sgw: &Sgw) -> Self {
+    pub(super) fn of(sgw: &Sgw) -> Self {
         gtp_path::set_sgw_port_for_test(Some(sgw.port()));
         Self
     }
