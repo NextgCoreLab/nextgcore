@@ -174,7 +174,10 @@ pub(super) struct Net {
 impl Net {
     /// The PCF has `decision` for each new session.
     pub(super) async fn new(decision: Value) -> Self {
-        let upf = stand_in::associated_upf().await;
+        Self::with_upf(decision, stand_in::associated_upf().await).await
+    }
+
+    async fn with_upf(decision: Value, upf: StandInUpf) -> Self {
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         smf_context_init(64, 256, 512);
         eps_iwk::set_for_test(true);
@@ -652,6 +655,107 @@ async fn a_change_of_the_default_flow_leaves_the_other_bearers_3799() {
     }
     assert_eq!(net.sgw.asked_to_delete(teid).await, 16);
     ends_settled().await;
+    net.end().await;
+}
+
+/// The UPF does not answer the move to EPS over N26, and may have made it (#3817). The session is in
+/// 5GS: once the UPF answers again it buffers the packets of all flows, wherever they went. If
+/// the NG-RAN gets them before that, it gets all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_that_the_upf_does_not_answer_is_undone_3817() {
+    use context::UpCnxState::{Activated, Deactivated};
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let upf = stand_in::associated_upf_timed(Duration::from_millis(200), 1).await;
+    let net = Net::with_upf(with(&[voice(20), video(30)]), upf).await;
+    let all = [(5, 0x3805, HERE), (6, 0x3806, HERE), (7, 0x3807, HERE)];
+    let session = |n: u8| {
+        let supi = format!("imsi-00101000003817{n}");
+        let amf = &net.amf;
+        async move { established(&supi, amf).await.0 }
+    };
+    let pdrs_of = |reference: &str, voice_far: u32, video_far: u32| {
+        BTreeMap::from([
+            (downlink(reference, "voice"), voice_far),
+            (downlink(reference, "video"), video_far),
+        ])
+    };
+    let is_unknown = |reference: &str| binding(reference).downlink_unknown;
+    for (n, state) in [(1, Activated), (2, Deactivated)] {
+        let reference = session(n).await;
+        mark_up_cnx_state(&reference, state);
+        let (_, teid) = connection(&reference);
+        net.amf.transfers.lock().unwrap().clear();
+        net.upf.reject_modification(1);
+        let (cause, _) = net.sgw.asked_to_modify_bearers(teid, &all).await;
+        assert_eq!((cause, is_unknown(&reference)), (72, false));
+
+        net.upf.clear_seen();
+        net.upf.delay_modifications(1_000);
+        let (cause, _) = net.sgw.asked_to_modify_bearers(teid, &all).await;
+        assert_eq!((cause, is_unknown(&reference)), (72, true));
+        assert!(!session_of(&reference).in_eps());
+        net.upf.delay_modifications(0);
+        let resent = || net.upf.modification_bodies().len() == 2;
+        until("both are there", resent).await;
+        net.upf.clear_seen();
+
+        net.upf.client.associate().await.unwrap();
+        until("it is known", || !is_unknown(&reference)).await;
+        ends_settled().await;
+        let bodies = net.upf.modification_bodies();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(fars(&bodies[0], ie::UPDATE_FAR), [2]);
+        assert_eq!(
+            far_of(&bodies[0], ie::UPDATE_PDR),
+            pdrs_of(&reference, 2, 2)
+        );
+        assert!(fars(&bodies[0], ie::REMOVE_FAR).is_empty());
+        for teid in [0x3805, 0x3806, 0x3807] {
+            assert!(!goes_to(&bodies[0], teid, HERE));
+        }
+        // The NG-RAN releases what it has.
+        let is_told = || net.amf.no_transfer() == (state == Deactivated);
+        until("the NG-RAN is told", is_told).await;
+        assert_eq!(session_of(&reference).up_cnx_state, Deactivated);
+        assert!(ebis(&reference).iter().all(Option::is_some));
+        release(&reference).await;
+    }
+
+    // The NG-RAN gets the downlink first.
+    let reference = session(3).await;
+    unknown_downlink::begin(&reference);
+    net.upf.clear_seen();
+    let (own, seid) = (
+        smf_n4_seid_for(&reference),
+        lookup_upf_seid(&reference).unwrap(),
+    );
+    let sent = pfcp_session_modify(own, seid, GNB.0, GNB.1, false, Some(&reference)).await;
+    assert!(sent.is_ok() && !is_unknown(&reference));
+    let body = net.upf.modification_bodies().remove(0);
+    assert!(goes_to(&body, GNB.0, GNB.1.into()));
+    assert_eq!(far_of(&body, ie::UPDATE_PDR), pdrs_of(&reference, 2, 2));
+
+    // The SGW-C asks again.
+    unknown_downlink::begin(&reference);
+    let (_, teid) = connection(&reference);
+    let (cause, _) = net.sgw.asked_to_modify_bearers(teid, &all).await;
+    assert_eq!((cause, is_unknown(&reference)), (16, false));
+    assert!(session_of(&reference).in_eps());
+    let body = net.upf.modification_bodies().pop().unwrap();
+    let own = pdrs_of(&reference, 0xA6, 0xA7);
+    assert_eq!(far_of(&body, ie::UPDATE_PDR), own);
+    // In EPS it is for the SGW-C to ask again, not for the SMF.
+    net.upf.delay_modifications(1_000);
+    let (cause, _) = net
+        .sgw
+        .asked_to_modify_bearers(teid, &[(5, 0x3815, HERE)])
+        .await;
+    assert_eq!((cause, is_unknown(&reference)), (72, false));
+    net.upf.delay_modifications(0);
+    net.upf.client.associate().await.unwrap();
+    release(&reference).await;
     net.end().await;
 }
 

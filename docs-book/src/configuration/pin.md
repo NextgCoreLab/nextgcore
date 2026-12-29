@@ -2,16 +2,15 @@
 
 The PIN server (Personal IoT Network, `nextgcore-pind`) manages Personal IoT Networks: PIN creation and lifecycle, PIN Element (PINE) registration/discovery, PEGC gateway relay paths, and the liveness of its PEMCs, per TS 23.542 (as cited in the daemon's source comments, which model the PIN-6 §6.4.7, PIN-7 §6.4.8, and PIN-8 §6.4.9 reference points). Per those same code comments, the PIN server is an *application-enablement-layer* entity, **not** a 5GC SBI Network Function — there is no `PIN` NfType in TS 29.510 and no `Npin_PINManagement` service in 3GPP — so the daemon deliberately does **not** register with the NRF. It serves a NextGCore-internal REST binding under the `/pinapp/v1` prefix: `POST/GET /pinapp/v1/pins`, `GET/PATCH/DELETE /pinapp/v1/pins/{pinId}`, `POST/GET /pinapp/v1/pins/{pinId}/elements` (register/discover), `GET/DELETE /pinapp/v1/pins/{pinId}/elements/{elementId}`, `PUT .../elements/{elementId}/heartbeat`, `PUT .../elements/{elementId}/availability`, `POST /pinapp/v1/pins/{pinId}/configuration`, and `PUT /pinapp/v1/elements/{elementId}/relay`.
 
-Configuration is CLI-flags-only. The clap `Args` struct accepts `-c/--config` with default path `/etc/nextgcore/pin.yaml`, but the daemon **never opens or parses that file** — there are no `#[derive(Deserialize)]` config structs anywhere in the crate, and `args.config` is referenced only by a unit test asserting its default value. Every runtime knob (bind address/port, TLS, pool sizes, lifecycle defaults, trust policy) is a CLI flag; two environment variables (`RUST_LOG`, `OTEL_EXPORTER_OTLP_ENDPOINT`) are also read (see Behavior notes).
+Almost everything is a command-line flag (TLS, pool sizes, lifecycle defaults, trust policy). Of the YAML file (`-c/--config`, default `/etc/nextgcore/pin.yaml`) the PIN server reads the log level and the bind address and port. Two environment variables (`RUST_LOG`, `OTEL_EXPORTER_OTLP_ENDPOINT`) are also read (see Behavior notes).
 
 > **Honesty note:** PIN behavior is validated by this project's own unit tests and matched-simulator docker E2E only, not by third-party conformance certification. The `/pinapp/v1` REST binding is a bespoke NextGCore-internal API modelling TS 23.542 procedures — 3GPP defines no Stage-3 wire protocol for a PIN SBI service, so nothing here is normative on the wire. The `x-caller-supi` header is a bespoke, unverified NextGCore extension (per the PIND-10 code comments), trusted only when explicitly enabled.
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/pin.yaml`:
+From `nextgcore/docker/rust/configs/5gc/pin.yaml`, without its comments:
 
 ```yaml
-# PIN (Personal IoT Network) Manager Configuration
 logger:
   level: info
 
@@ -19,25 +18,21 @@ pin:
   sbi:
     server:
       - address: 0.0.0.0
-        advertise: 172.23.0.35
         port: 7777
-  nrf:
-    uri: https://172.23.0.10:7777
 ```
 
-The docker deployment mounts this file at `/etc/nextgcore/pin.yaml` (read-only) but configures the daemon entirely via its `command:` line: `--sbi-addr 172.23.0.35 --sbi-port 7815 --nrf-uri https://172.23.0.10:7777` (`docker/rust/docker-compose.yml`).
+The docker deployment mounts this file at `/etc/nextgcore/pin.yaml` (read-only) and sets the address, the port and the NRF in the `command:` line, which wins over the file: `--sbi-addr 172.23.0.35 --sbi-port 7815 --nrf-uri https://172.23.0.10:7777` (`docker/rust/docker-compose.yml`).
 
 ## YAML parameters
 
-**None.** Unlike the other NF daemons, `nextgcore-pind` deserializes no YAML at all: there is no config-file `#[derive(Deserialize)]` struct in `src/bins/nextgcore-pind/src/main.rs` or `context.rs` (`serde_json` is used only for HTTP request/response bodies), and the `--config` path is parsed by clap but never read from disk. All configuration comes from the command-line flags below.
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `pin.sbi.server[0].address` | string | `127.0.0.1` | Bind address, after `--sbi-addr`. |
+| `pin.sbi.server[0].port` | u16 | `7815` | Port, after `--sbi-port`. |
+| `logger.level` | string | `info` | Log level, after `--log-level`; `RUST_LOG` overrides both (#691). |
 
-### Parsed-but-inert / decorative YAML fields
-
-Because the daemon never reads the file, **every field in the shipped example YAML is decorative**:
-
-- **`logger.level` is read.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691).
-- **`pin.sbi.server[]` (address/advertise/port) is inert.** The SBI bind address and port come from `--sbi-addr`/`--sbi-port`. Note the example file says port `7777` while the docker deployment actually launches the daemon with `--sbi-port 7815` — the YAML value is not consulted.
-- **`pin.nrf.uri` is inert.** The NRF location comes from `--nrf-uri`, and is used only to locate the NRF JWKS endpoint when OAuth2 enforcement is on (the daemon does not register with the NRF at all).
+There is no `advertise` here, because the PIN server does not register with the NRF. Without the file it starts with the defaults. A file that does not parse stops the start.
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 
@@ -45,12 +40,12 @@ From the clap `Args` struct in `src/bins/nextgcore-pind/src/main.rs`:
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `-c, --config` | path | `/etc/nextgcore/pin.yaml` | Configuration file path. **Accepted but never read** — the daemon performs no YAML parsing. |
+| `-c, --config` | path | `/etc/nextgcore/pin.yaml` | Configuration file path. |
 | `-l, --log-file` | path | unset | Declared but not applied — the field is never read after parsing; logging goes to env_logger's default output. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
 | `-m, --no-color` | flag | off | Declared but not applied — the field is never read after parsing. |
-| `--sbi-addr` | string | `127.0.0.1` (loopback, #1308) | Server bind address (docker passes `172.23.0.35`). |
-| `--sbi-port` | u16 | `7815` | Server port. The docker deployment also uses `7815` (not `7777` like most NFs). |
+| `--sbi-addr` | string | `pin.sbi.server[0].address`, else `127.0.0.1` (loopback, #1308) | Server bind address (docker passes `172.23.0.35`). |
+| `--sbi-port` | u16 | `pin.sbi.server[0].port`, else `7815` | Server port. The docker deployment also uses `7815` (not `7777` like most NFs). |
 | `--tls` | flag | off | Enable TLS on the server. |
 | `--tls-cert` | path | `/etc/nextgcore/tls/server.crt` (when `--tls`) | TLS certificate file. |
 | `--tls-key` | path | `/etc/nextgcore/tls/server.key` (when `--tls`) | TLS private key file. |

@@ -2,14 +2,7 @@
 # Docker container configuration for 5G Core deployment
 
 logger:
-  file:
-    path: /var/log/nextgcore/amf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 amf:
   sbi:
@@ -44,9 +37,6 @@ amf:
   security:
     integrity_order: [NIA2, NIA1, NIA0]
     ciphering_order: [NEA0, NEA1, NEA2]
-    pqc:
-      enabled: false
-      prefer_pqc: false
   network_name:
     full: NextGCore
     short: Next
@@ -78,11 +68,3 @@ amf:
   # Override without editing this file: AMF_EMERGENCY_ALLOW_UNAUTHENTICATED=0
   emergency:
     allow_unauthenticated: true
-  # TLS configuration (G36: SBI TLS)
-  # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-  tls:
-    enabled: false
-    cert: /etc/nextgcore/certs/amf.crt
-    key: /etc/nextgcore/certs/amf.key
-    ca: /etc/nextgcore/certs/ca.crt
-    min_version: "1.2"

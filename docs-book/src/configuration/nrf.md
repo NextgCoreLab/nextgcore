@@ -2,20 +2,15 @@
 
 The NRF (Network Repository Function, `nextgcore-nrfd`) handles NF registration, discovery, status notifications, and acts as the OAuth2 Authorization Server for the SBI (per code comments citing 3GPP TS 29.510 and TS 33.501). It reads a YAML file whose path defaults to `/etc/nextgcore/nrf.yaml` (override with `-c/--config`).
 
-**Important:** the NRF's typed config (`NrfYaml` in `src/bins/nextgcore-nrfd/src/main.rs`) only parses the `nrf:` section. The `logger:` and `global:` blocks in the shipped example are accepted but **not consumed by nrfd**. Of `nrf.sbi.server[0]`, nrfd reads `address`, `port` and `advertise` (#1311) and the `tls` block (#1617, below); the CLI flags (`--sbi-addr`, `--sbi-port`, `--tls`, `--tls-cert`, `--tls-key`, `--mtls`, `--tls-ca-cert`) win over them. An absent file means the built-in defaults; a file that cannot be read or parsed fails startup.
+**Important:** the NRF's typed config (`NrfYaml` in `src/bins/nextgcore-nrfd/src/main.rs`) only parses the `nrf:` section. Of the other sections only `logger.level` is read. Of `nrf.sbi.server[0]`, nrfd reads `address`, `port` and `advertise` (#1311) and the `tls` block (#1617, below); the CLI flags (`--sbi-addr`, `--sbi-port`, `--tls`, `--tls-cert`, `--tls-key`, `--mtls`, `--tls-ca-cert`) win over them. An absent file means the built-in defaults; a file that cannot be read or parsed fails startup.
 
 ## Example (`docker/rust/configs/5gc/nrf.yaml`)
 
+The shipped file without its comments:
+
 ```yaml
 logger:
-  file:
-    path: /var/log/nextgcore/nrf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 nrf:
   serving:
@@ -28,11 +23,11 @@ nrf:
         advertise: 172.23.0.10
         port: 7777
         tls:
-          enabled: false
+          enabled: true
           cert: /etc/nextgcore/certs/nrf.crt
           key: /etc/nextgcore/certs/nrf.key
           ca: /etc/nextgcore/certs/ca.crt
-          # Minimum TLS version per 3GPP TS 33.501 §13.2
+          client_auth: optional
           min_version: "1.2"
 ```
 
@@ -157,9 +152,9 @@ copies, and the queues. `nrf_status_notifications_dropped_total` counts what a s
 - The answers to NFRegister, NFUpdate and the GET of a profile have an `ETag` (TS 29.510 §6.1.2.2.4). An NFUpdate with that tag in `If-Match` is refused with 412 when the profile is another one by now; without the header it is applied to whatever is stored. The answer to a heartbeat has no tag, also when its load made the profile another one, so a 412 can follow; read the profile again then.
 - An operation on an attribute the profile does not have is answered 409, a malformed patch 400 `INVALID_MSG_FORMAT`.
 
-## Parsed-but-inert / non-YAML settings
+## Settings outside the file
 
-- `logger` and `global.max.{ue,peer}` are present in the example YAML but ignored by nrfd's config structs. Equivalent runtime behavior comes from CLI flags: `--max-ue` (default `1024`), `--log-level` (default `info`) and `--log-file`. The listen address (`--sbi-addr`, else `nrf.sbi.server[0].address`, else `127.0.0.1`, loopback since #1308), port (`--sbi-port`, else the YAML, else `7777`) and TLS (above) are read.
+- The log level is `--log-level`, else `logger.level` of the file, else `info`; `RUST_LOG`, when set, overrides all three (#691). `--log-file` is accepted and has no effect. `--max-ue` (default `1024`) is a flag only. The listen address (`--sbi-addr`, else `nrf.sbi.server[0].address`, else `127.0.0.1`, loopback since #1308), port (`--sbi-port`, else the YAML, else `7777`) and TLS (above) are read.
 - The token endpoint compares NF Instance IDs as the registry keys them (#1633): a UUID case-insensitively (TS 29.510 §5.2.2.2.2), any other ID exactly. This covers the CCA `sub`/`iss`, the `x5c` certificate binding, the mTLS certificate binding and the `cca_trusted_keys`/`cca_trusted_keys_dir` lookup; the token `sub` is the lower-case UUID, with or without a proven identity. Two trust-store entries (inline, or files in `cca_trusted_keys_dir`) that spell one UUID in different case and hold different keys mean that NF has no trusted key at all: neither entry, nor a key for it from the other source, nor one in a file published later (for the NRF's life), so its CCA is refused until the stale entry is removed and the NRF restarted. The conflict is logged once as an ERROR and counted by `nrf_cca_trusted_key_conflicts_total`. A key published after start is looked up across every file whose name is that NF's ID in any case, and two different keys among them are refused the same way. The same key twice is kept.
 - `--signing-key-file <path>` holds the ES256 access-token signing key: generated on first start if absent, then reused. Mount the same file into every NRF replica, or restarts and scale-out invalidate outstanding tokens (#64). `--token-expires-in` sets the access-token lifetime in seconds (default `3600`).
 - `-k/--kill` is not supported and exits with an error; stop the NRF through its supervisor. `-m/--no-color` disables colored logs.

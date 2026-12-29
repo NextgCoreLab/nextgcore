@@ -2,84 +2,40 @@
 
 The SEPP (Security Edge Protection Proxy, `nextgcore-seppd`) secures inter-PLMN (roaming) signaling per TS 29.573 and TS 33.501 (as cited in the daemon's source comments). It runs two HTTP servers: a consumer-facing SBI server where home-PLMN NFs send outbound roaming requests (forwarded to the peer SEPP over N32-f), and an N32 listener serving the TS 29.573 endpoints `POST /n32c-handshake/v1/exchange-capability` (§6.1.5.2 per code comment), `POST /n32c-handshake/v1/exchange-params` (§6.1.5.3), `POST /n32c-handshake/v1/n32f-error` (§6.1.5.4), and `POST /n32f-forward/v1/n32f-process` (§6.2, PRINS mode). In TLS mode it takes the SBI requests of a peer SEPP on every other path (§5.3.3.1). The consumer-facing SBI server also serves `GET /nsepp-telescopic/v1/mapping` (`Nsepp_Telescopic_FQDN_Mapping`, TS 29.573 §5.4/§6.3) to NFs in its own PLMN. Both TLS and PRINS N32-f security schemes are implemented; PRINS applies JWE/JWS protection per TS 29.573 §6.3 with the key hierarchy derived from the N32-c TLS RFC 5705 exporter per TS 33.501 §13.2.4.4.1 (all citations from the daemon source, `n32_server.rs`/`n32c_handler.rs`/`sbi_path.rs`).
 
-Configuration is unusual for this project: the daemon accepts a YAML file path (default `/etc/nextgcore/sepp.yaml`, overridable with `-c/--config`), but **it never deserializes the file** — `main.rs` only checks the path exists, reads it, and logs its size in bytes. Every functional setting (bind addresses, ports, TLS, peers, PLMNs, security schemes) comes from command-line flags. Two environment variables are read: `OTEL_EXPORTER_OTLP_ENDPOINT` and `RUST_LOG` (which overrides `--log-level`).
+Configuration is unusual for this project: the daemon accepts a YAML file path (default `/etc/nextgcore/sepp.yaml`, overridable with `-c/--config`), but it reads only `logger.level` from it. Every other setting (bind addresses, ports, TLS, peers, PLMNs, security schemes) comes from command-line flags. Two environment variables are read: `OTEL_EXPORTER_OTLP_ENDPOINT` and `RUST_LOG` (which overrides `--log-level`).
 
-> **Honesty note:** SEPP behavior is validated by this project's own unit tests and matched-simulator Docker E2E only, not by third-party conformance certification or interop against another vendor's SEPP. The N32-c/N32-f handshake and PRINS JWE/JWS protection are exercised SEPP-to-SEPP within this codebase. Bespoke/non-normative aspects: the shipped YAML config files are entirely decorative (see below), the `-k/--kill` flag is refused with an error (not supported), `--log-file` is parsed but never used, the daemon performs **no NRF registration** (its state machine contains `nnrf-nfm` handlers but nothing initiates a registration and there is no NRF URI flag). Two modules that presented as SEPP security — `zero_trust.rs` (a policy engine citing TS 33.501 §13) and `pqc_security.rs` (a hand-rolled post-quantum layer), 1098 lines between them — were **deleted** in #100: neither was invoked from any runtime path, TS 33.501 §13.2 mandates neither, and post-quantum protection is provided at the TLS layer (hybrid X25519MLKEM768) rather than in the application.
+> **Honesty note:** SEPP behavior is validated by this project's own unit tests and matched-simulator Docker E2E only, not by third-party conformance certification or interop against another vendor's SEPP. The N32-c/N32-f handshake and PRINS JWE/JWS protection are exercised SEPP-to-SEPP within this codebase. Bespoke/non-normative aspects: the `-k/--kill` flag is refused with an error (not supported), `--log-file` is parsed but never used, the daemon performs **no NRF registration** (its state machine contains `nnrf-nfm` handlers but nothing initiates a registration and there is no NRF URI flag). Two modules that presented as SEPP security — `zero_trust.rs` (a policy engine citing TS 33.501 §13) and `pqc_security.rs` (a hand-rolled post-quantum layer), 1098 lines between them — were **deleted** in #100: neither was invoked from any runtime path, TS 33.501 §13.2 mandates neither, and post-quantum protection is provided at the TLS layer (hybrid X25519MLKEM768) rather than in the application.
 
 ## Example configuration
 
 From `nextgcore/docker/rust/configs/sepp1.yaml` (the home-PLMN SEPP):
 
 ```yaml
-# NextGCore SEPP1 (Security Edge Protection Proxy) Configuration
-# Home PLMN SEPP for Docker deployment with Rust implementation
-
 logger:
-  file:
-    path: /var/log/nextgcore/sepp1.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
-
-sepp:
-  default:
-    tls:
-      server:
-        private_key: /etc/nextgcore/tls/sepp1.key
-        cert: /etc/nextgcore/tls/sepp1.crt
-      client:
-        cacert: /etc/nextgcore/tls/ca.crt
-  sbi:
-    server:
-      - address: 172.22.0.51
-        port: 7777
-    client:
-      scp:
-        - uri: http://172.22.0.50:7777
-      nrf:
-        - uri: https://172.22.0.10:7777
-  n32:
-    server:
-      - sender: sepp1.localdomain
-        scheme: https
-        address: 172.22.0.51
-        port: 7778
-        n32f:
-          scheme: https
-          address: 172.22.0.51
-          port: 7779
-    client:
-      sepp:
-        - receiver: sepp2.localdomain
-          uri: https://sepp2.localdomain:7778
-          resolve: 172.22.0.52
-          n32f:
-            uri: https://sepp2.localdomain:7779
-            resolve: 172.22.0.52
 ```
 
-The variant `sepp2.yaml` (visited-PLMN SEPP) is the mirror image: log path `sepp2.log`, TLS key/cert `sepp2.key`/`sepp2.crt`, SBI/N32 address `172.22.0.52`, sender `sepp2.localdomain`, and the peer entry pointing back at `sepp1.localdomain` (`172.22.0.51`).
+`sepp2.yaml`, for the SEPP of the visited PLMN, is the same.
 
-Neither file is mounted by any compose file. The shipped `docker-compose.yml` runs the single `sepp` service with `command: ["--sbi-addr", "172.23.0.38", "--sbi-port", "7777"]` and no config volume — note the YAML files even reference a different subnet (`172.22.0.x`) than the live deployment (`172.23.0.x`).
+No compose file mounts them. The shipped `docker-compose.yml` runs the single `sepp` service with `command: ["--sbi-addr", "172.23.0.38", "--sbi-port", "7777"]` and no config volume.
 
 ## YAML parameters
 
-**None.** This binary defines no `#[derive(Deserialize)]` configuration structs. In `src/bins/nextgcore-seppd/src/main.rs`, if the `--config` path exists the file is read with `std::fs::read_to_string` and the daemon logs `Configuration file loaded (N bytes)` — the content is never parsed. (The `serde::Deserialize` derives elsewhere in the crate — `n32c_build.rs`, `n32c_handler.rs`, `prins.rs`, `jose.rs`, `n32_server.rs` — are N32-c/N32-f wire-message types, not configuration.) All configuration is via CLI flags below.
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `logger.level` | string | `info` | Log level, after `-e/--log-level`; `RUST_LOG` overrides both (#691). |
 
-### Parsed-but-inert / decorative YAML fields
+All other settings are the flags below. For those who come from Open5GS:
 
-Everything in the shipped example YAML is inert. The functional equivalents, where they exist, are CLI flags:
-
-- **`logger.level` is read; `logger.file.path` is inert.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). There is no working log-file output (`--log-file` is declared in the `Args` struct but never referenced again).
-- **`sepp.sbi.server[]` (address/port)** — inert. The consumer SBI bind comes from `--sbi-addr`/`--sbi-port`.
-- **`sepp.n32.server[]` (sender/scheme/address/port/n32f)** — inert. Use `--n32-addr`/`--n32-port` (single listener; the separate n32f port in the YAML has no equivalent — N32-c and N32-f share one listener) and `--sender` for the FQDN.
-- **`sepp.n32.client.sepp[]` (receiver/uri/resolve)** — inert. Peers come from repeatable `--peer-sepp fqdn=apiroot` flags; there is no `resolve` (DNS-override) equivalent.
-- **`sepp.default.tls.*`** — inert. Use `--tls`, `--tls-cert`, `--tls-key`, `--n32-mtls-cacert`, `--n32-client-cert`, `--n32-client-key`, `--n32-ca-cert`.
-- **`sepp.sbi.client.nrf[].uri` / `sepp.sbi.client.scp[].uri`** — inert with **no CLI equivalent at all**: the daemon never contacts an NRF or SCP.
-- **`global.max.ue` / `global.max.peer`** — inert. The real pool limits are `--max-node` and `--max-assoc`.
+| There | Here |
+|---|---|
+| `sepp.sbi.server[]` | `--sbi-addr`, `--sbi-port` |
+| `sepp.n32.server[]` | `--n32-addr`, `--n32-port`: one listener for N32-c and N32-f. `--sender` is the FQDN |
+| `sepp.n32.client.sepp[]` | `--peer-sepp fqdn=apiroot`, one for each peer |
+| `sepp.default.tls` | `--tls`, `--tls-cert`, `--tls-key`, `--n32-mtls-cacert`, `--n32-client-cert`, `--n32-client-key`, `--n32-ca-cert` |
+| `sepp.sbi.client.scp[]` | `--scp` |
+| `sepp.sbi.client.nrf[]` | none: the SEPP does not register with an NRF |
+| `global.max` | `--max-node`, `--max-assoc` |
 
 ## Command-line flags
 
@@ -121,6 +77,7 @@ From the clap `Args` struct in `src/bins/nextgcore-seppd/src/main.rs`:
 | `--n32-allow-insecure-no-mtls` | flag | off | LAB USE ONLY: disable mandatory mTLS on the N32-c listener. Per the code comment, N32-c is mutually-authenticated TLS per TS 33.501, so mTLS is on by default whenever `--tls` is set and a client CA is available. Refused at startup under the `production` SBI profile (#1848). |
 | `--allow-insecure-no-tls` | flag | off | LAB/TEST ONLY: permit deriving the N32-f key hierarchy from a deterministic no-TLS fallback when the RFC 5705 exporter secret is unavailable. Strict by default: without it, `exchange-params` fails when no TLS exporter exists (TS 33.501 §13.2.4.4.1 per code comment). Refused at startup under the `production` SBI profile (#1848). |
 | `--n32f-target-allow` | string, repeatable | empty | A target NF inside this PLMN that a reconstructed N32-f request may be forwarded to under the production profile, besides hosts under the `--serving-plmn` home domains (`5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org`): `host`, `host:port`, `[v6]:port`, or `.domain` for every host under it (#1870). |
+| `--n32f-target-port` | u16, repeatable | `443` | The SBI ports on which a host of a home domain, a `--n32f-target-allow` host without a port and a `.domain` entry may be reached (#1870). A `host:port` entry names its own. |
 | `--scp` | string, repeatable | empty | The apiRoot of an SCP of this PLMN, the preferred one first, for requests of a peer SEPP that name no target NF, or that have `3gpp-Sbi-Discovery-*` or `3gpp-Sbi-Routing-Binding` headers (see below). It counts as a `--n32f-target-allow`. Startup fails on one that is no apiRoot, and under `production` on one that is not `https`. |
 | `--telescopic-fqdn` | flag | off | Write telescopic FQDNs for the names of other PLMNs into messages (see below). Needs `--sender`. |
 | `--hide-domain` | string, repeatable | empty | Topology hiding (TS 33.501 §5.9.3.2, see below): peer SEPPs get another name for each host under this domain. Needs `--topology-hiding-key` and `--serving-plmn`. |

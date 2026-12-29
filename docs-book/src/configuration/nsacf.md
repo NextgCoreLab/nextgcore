@@ -8,10 +8,9 @@ Configuration is split between a YAML file (default path `/etc/nextgcore/nsacf.y
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/nsacf.yaml`:
+From `nextgcore/docker/rust/configs/5gc/nsacf.yaml`, without its comments:
 
 ```yaml
-# NSACF (Network Slice Admission Control Function) Configuration
 logger:
   level: info
 
@@ -32,6 +31,14 @@ nsacf:
     - sst: 3
       max_ues: 2000
       max_pdu_sessions: 4000
+  sla:
+    enabled: false
+    poll_interval_secs: 30
+    metrics_port: 0
+    slices:
+      - sst: 1
+        max_ue_utilization_pct: 80.0
+        max_pdu_utilization_pct: 80.0
 ```
 
 An OAuth2-enforcing variant (`nsacf-oauth2.yaml`, used via `docker-compose.oauth2.yml`) is identical except it adds:
@@ -124,12 +131,14 @@ To take a share back, the primary subscribes at `/nnsacf-slice-ee/v1/subscriptio
 
 Our AMF sends `ueRegInd` when it has an area. Not there yet: the primary reports only its own counts to the consumers of `Nnsacf_SliceEventExposure`. The admission modes for roaming are not supported.
 
-### Parsed-but-inert / decorative YAML fields
+### Other settings
 
-The daemon deserializes only the fields above; unknown YAML keys are silently ignored by serde. In particular, in the shipped example files:
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **`nsacf.sbi.server[0]`** (#1312). The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the NRF registration. A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why.
+- **`nsacf.sla`** is read only by a build with the cargo feature `sla-observe`, a research prototype that compares the use of a slice with limits and tells of a breach: `enabled` (`false`), `poll_interval_secs` (`30`), `metrics_port` (absent or `0`: no listener) and `slices[]` with `sst`, `sd`, `max_ue_utilization_pct` and `max_pdu_utilization_pct`. A block that cannot be read turns it off with a warning. See `docs/slice-sla-observe.md`.
 
-- **`logger.level` is read.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691).
-- **`nsacf.sbi.server[0]` is read (#1312).** The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the NRF registration. A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why. A config that does not parse fails startup (#1313).
+Without the file the NF starts with the defaults. A file that does not parse stops the start (#1313).
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 
@@ -139,8 +148,8 @@ Runtime knobs with real defaults from the clap `Args` struct in `main.rs`:
 |---|---|---|---|
 | `-c, --config` | path | `/etc/nextgcore/nsacf.yaml` | Configuration file path. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
-| `-l, --log-file` | path | unset | Log file path. |
-| `-m, --no-color` | flag | off | Disable color output. |
+| `-l, --log-file` | path | unset | Accepted, without effect: logs go to stderr. |
+| `-m, --no-color` | flag | off | Accepted, without effect. `RUST_LOG_STYLE=never` turns the colours off. |
 | `--sbi-addr` | string | `nsacf.sbi.server[0].address`, else `127.0.0.1` (#1308) | SBI server bind address; beats the YAML (#1312). |
 | `--sbi-advertise` | string | unset | The advertised SBI host (#1312); then `NEXTGCORE_SBI_ADVERTISE`, then `nsacf.sbi.server[0].advertise`, then the bind address when it is not a wildcard. |
 | `--sbi-port` | u16 | `7813` | SBI server port (docker deployments pass `7777`). |

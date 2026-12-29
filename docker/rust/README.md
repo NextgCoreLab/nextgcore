@@ -204,8 +204,7 @@ Common ones:
 | `NEXTGCORE_SBI_PROFILE` | SBI security profile for amf/smf/ausf/udm; the compose files set `dev` (h2c, no mTLS) | `production` when unset |
 | `NEXTGCORE_SBI_OAUTH2_REQUIRE` | Force OAuth2 enforcement on an NF's SBI server (the `oauth2` overlay sets it) | unset |
 
-`TLS_ENABLED` and `SBI_SCHEME`, set in the compose file's common block, are not
-read by any NF. SBI TLS comes from an NF's `--tls --tls-cert --tls-key` flags or
+SBI TLS comes from an NF's `--tls --tls-cert --tls-key` flags or
 from the `production` SBI profile; see the
 [configuration overview](../../docs-book/src/configuration/overview.md).
 
