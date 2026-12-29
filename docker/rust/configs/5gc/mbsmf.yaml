@@ -8,5 +8,3 @@ mbsmf:
       - address: 0.0.0.0
         advertise: 172.23.0.33
         port: 7777
-  nrf:
-    uri: https://172.23.0.10:7777

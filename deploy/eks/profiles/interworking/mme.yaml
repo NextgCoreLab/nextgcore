@@ -2,14 +2,7 @@
 # those of the EPC compose file; epc-run.sh puts the pods' in (172.24.0.4: the SMF as PGW-C,
 # 172.24.0.10: the AMF). N26=false takes `n26` out.
 logger:
-  file:
-    path: /var/log/nextgcore/mme.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 mme:
   freeDiameter: /etc/freeDiameter/mme.conf

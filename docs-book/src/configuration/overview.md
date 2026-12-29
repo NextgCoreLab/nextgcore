@@ -1,6 +1,6 @@
 # Configuration Overview
 
-NextGCore network functions (NFs) are configured with per-NF YAML files, modelled on the Open5GS configuration layout. This page describes where the config files live, how they are loaded, and the parameters shared across NFs.
+NextGCore network functions (NFs) are configured with a YAML file for each NF, command-line flags and environment variables. The layout of the files is modelled on that of Open5GS, but not every key of Open5GS exists here, see [Keys that no NF reads](#keys-that-no-nf-reads). This page describes where the config files live, how they are loaded, and the parameters shared across NFs.
 
 > **Honesty note.** Everything below is grounded in the current source tree. Configuration behaviour is exercised by unit tests and the project's own matched-simulator Docker E2E runs; it is **not** third-party certified. Any 6G/Rel-20 knobs are non-normative research prototypes.
 
@@ -13,22 +13,23 @@ NextGCore network functions (NFs) are configured with per-NF YAML files, modelle
 | `docker/rust/configs/` | `scp.yaml`, `sepp1.yaml`, `sepp2.yaml`; `epc/` holds the 4G/EPS set (`mme.yaml`, `hss.yaml`, `sgwc.yaml`, `sgwu.yaml`, `pcrf.yaml`, and `pgwc.yaml`/`pgwu.yaml` for `smfd`/`upfd` in their PGW roles) |
 | `k8s/manifests/`, `deploy/helm/`, `deploy/eks/` | Kubernetes, Helm and EKS packaging of the same configs |
 
-Each file has the same shape: optional `logger:` and `global:` sections, plus one NF-specific root section named after the NF (`amf:`, `smf:`, `upf:`, ...).
+Each file has an optional `logger:` section and a section with the name of the NF (`amf:`, `smf:`, `nrf:`, ...). The SMF, UDM and SGW-C have a `global:` section too, and the HSS, PCF, PCRF and UDR a top-level `db_uri`.
 
 ## How an NF loads its YAML
 
-There are two cooperating layers.
-
-**1. Per-NF binary (clap).** Each NF binary (e.g. `nextgcore-amfd`) parses CLI args and loads its YAML with `serde_yaml`. From `src/bins/nextgcore-amfd/src/lib.rs`:
+Each NF reads its own command line and its YAML file. For example `nextgcore-amfd` (`src/bins/nextgcore-amfd/src/lib.rs`):
 
 - `-c / --config <path>` — config file, default `/etc/nextgcore/amf.yaml`
 - `--log-level <level>` — `trace|debug|info|warn|error`. Without it, the config file's `logger.level`, else `info`. The short form is `-l` in amfd, mmed, sgwcd and sgwud; most other NFs, smfd included, follow Open5GS and use `-e` for the level and `-l` for `--log-file`. Run `<binary> --help` for the rest of an NF's flags
 - `--ngap-addr` (AMF only) — NGAP bind address, default `127.0.0.1:38412` (loopback, #1308)
 - `--sctp-backend` (AMF only) — `userspace` (default, sctp-proto over UDP) or `kernel` (Linux kernel SCTP, needs the `kernel-sctp` build feature)
 
-Loading is lenient: if the file is missing or fails to parse, the NF logs a warning and **continues with built-in defaults** rather than aborting.
+Without the file an NF starts with its defaults. A file that does not parse stops the start (#1313), also when only one value has a wrong type. The exceptions:
 
-**2. Shared app library (`src/libs/nextgcore-app/src/init.rs`, `config.rs`).** `nextgcore_app_initialize()` mirrors Open5GS's `ogs_app_initialize()`: it parses `-c` (config file), `-l` (log file), `-e` (log level), `-m` (domain mask), `-k` (config section id), then reads the YAML and parses the `db_uri`, `logger`, and `global` root sections. It also provides hot-reload plumbing (`ConfigWatcher` polls the file mtime every second and re-parses on change) and a snapshot/rollback `ConfigHistoryManager`.
+- The MME, SGW-C and SGW-U log a warning and use the defaults.
+- The SEPP reads only `logger.level` from its file, and the UPF little more. All their other settings are flags, and a file that does not parse is ignored.
+
+An NF reads its file only at the start. After a change, restart it. Only the files that the configuration names, such as TLS certificates, can be read again while it runs, see [Renewed certificates](#renewed-certificates).
 
 ## Common configuration blocks
 
@@ -36,23 +37,20 @@ Loading is lenient: if the file is missing or fails to parse, the NF logs a warn
 
 ```yaml
 logger:
-  file:
-    path: /var/log/nextgcore/amf.log
   level: info
 ```
 
-Every NF picks its level the same way (#691): `RUST_LOG`, when set and not blank, is the filter; otherwise `--log-level` when given, else the config file's `logger.level`, else `info` (`nextgcore_core::log::nf_log_level`). An unknown value means `info`; the C configs' `fatal` and `none` mean `error` and `off`. The logger is built with `nextgcore_core::log::nf_log_builder`.
+Every NF picks its level the same way (#691): `RUST_LOG`, when set and not blank, is the filter; otherwise `--log-level` when given, else the config file's `logger.level`, else `info` (`nextgcore_core::log::nf_log_level`). An unknown value means `info`; the C configs' `fatal` and `none` mean `error` and `off`. The log goes to stderr; there is no log file, also not with `--log-file`, which most NFs accept.
 
 ### `global`
 
 ```yaml
 global:
   max:
-    ue: 1024      # code default: 1024 (MAX_NUM_OF_UE)
-    peer: 64      # code default: 64 (MAX_NUM_OF_PEER)
+    ue: 1024      # default: 1024
 ```
 
-Also accepted under `global`: `parameter` (NF-disable and network flags such as `no_ipv4`, `no_ipv6`, `prefer_ipv4`; setting both `no_ipv4` and `no_ipv6` fails validation), `sockopt` (`no_delay`, `linger`), and `pool` (packet-buffer pool sizes, e.g. `128: 65536` ... `big: 8`).
+The number of UEs, read by the [SMF](smf.md#limits-3258), the [UDM](udm.md#limits-2769) and the [SGW-C](sgwc.md). The other NFs have a flag for their limit, such as `--max-ue`, or none.
 
 ### NF section (`amf:`, `smf:`, `upf:`, ...)
 
@@ -60,11 +58,26 @@ Common sub-blocks seen in the Docker configs:
 
 - `sbi.server` — list of `{address, port}` (port 7777 everywhere)
 - `sbi.client.nrf` — list of `{uri}` pointing at the NRF
-- No `metrics.server`: no daemon reads one, so the shipped configs carry none (#1312). A metrics listener, where a daemon has one, is set by its environment (`MME_METRICS_ADDR`, `NEXTGCORE_METRICS_BIND`, `SMF_METRICS_PORT`, `UPF_METRICS_PORT`, `SGWC_METRICS_PORT`, `SGWU_METRICS_PORT`, `UCMF_METRICS_ADDR`) and binds loopback by default (#1308)
-- `tls` — `enabled` (false by default), `cert`/`key`/`ca` paths, `min_version: "1.2"`. The config comments say `TLS_ENABLED=true SBI_SCHEME=https` turns it on, but no Rust code reads those variables. An NF's SBI listener uses TLS when started with `--tls --tls-cert <pem> --tls-key <pem>` (the SBI NFs other than amfd/smfd) or under the `production` SBI profile (amf/smf/ausf/udm, below)
-- Protocol servers per NF: AMF `ngap` (38412), SMF/UPF `pfcp` (8805), UPF `gtpu` (2152), SMF `gtpc`/`gtpu`
-- SMF/UPF `session` subnets (`10.45.0.0/16` gw `10.45.0.1`, `2001:db8:cafe::/48`), SMF `dns` and `mtu: 1400`
+- No `metrics.server`: no daemon reads one, so the shipped configs carry none (#1312). A metrics listener, where a daemon has one, is set by its environment (`<NF>_METRICS_PORT` and `NEXTGCORE_METRICS_BIND`; the MME and the UCMF have `MME_METRICS_ADDR` and `UCMF_METRICS_ADDR`) and binds loopback by default (#1308)
+- TLS is no key of these sections, but for the [NRF](nrf.md) and the [SCP](scp.md). It comes from the [SBI profile](#sbi-security-profile-issue-63) or, under `dev`, from `--tls --tls-cert <pem> --tls-key <pem>` (the SBI NFs other than the AMF and the SMF)
+- Protocol servers: AMF `ngap` (38412), SMF `gtpc`/`gtpu`, and in the EPC MME `s1ap`/`gtpc`, SGW-C `gtpc`/`pfcp` and SGW-U `pfcp`/`gtpu`. The UPF takes its addresses from flags, the SMF its PFCP address from the environment
+- SMF `session` subnets (`10.45.0.0/16` gw `10.45.0.1`, `2001:db8:cafe::/48`), SMF `dns` and `mtu: 1400`
 - AMF-specific: `guami`, `tai`, `plmn_support` (PLMN 999/70 in samples), `security.integrity_order`/`ciphering_order` (NIA/NEA lists), `network_name`, `time.t3512` (540 s in the Docker config), and `nas.use_nextgcore_security` (default `false` — canary for the strict TS 24.501 §4.4 NAS-security path)
+
+### Keys that no NF reads
+
+A key that an NF does not know is ignored **without a message**, so check the spelling when a setting seems to have no effect. Only some sections refuse an unknown key; their description says so. These keys of an Open5GS configuration have no effect:
+
+| Key | What to use |
+|---|---|
+| `logger.file` | stderr, which the container runtime or systemd collects |
+| `global.max.peer`, `global.parameter`, `global.sockopt`, `global.pool` | nothing |
+| `<nf>.metrics` | the environment, see above |
+| `<nf>.tls`, `<nf>.sbi.tls` (but `scp.sbi.tls` and `nrf.sbi.server[0].tls` are read), `default.tls` | the [SBI profile](#sbi-security-profile-issue-63) or `--tls` |
+| `smf.pfcp` | `SMF_PFCP_*` and `UPF_PFCP_*`, see [SMF](smf.md#environment-variables) |
+| `upf.pfcp`, `upf.gtpu`, `upf.session` | flags, see [UPF](upf.md) |
+| `sepp` | flags, see [SEPP](sepp.md) |
+| `dccf.nrf`, `ees.nrf`, `lmf.nrf`, `mbsmf.nrf`, `nwdaf.nrf`, `pin.nrf` | `--nrf-uri` |
 
 ## Environment overrides
 
@@ -86,7 +99,6 @@ Common sub-blocks seen in the Docker configs:
 | `NEXTGCORE_NRF_TLS_SERVER_NAME` | Name the NRF's certificate is verified against when the NRF URI's host is not in it, e.g. `nrf` for `https://127.0.0.1:7777` (the dev PKI names no loopback address) | `nextgcore-sbi` `nrf_tls.rs` |
 | `NEXTGCORE_NRF_OTHER_INSTANCES` | The other NRF instances that the NRF may redirect to (TS 29.510 §5.2.2.2.2, #3360), and that the AMF may ask when the NSSF names them for a network slice instance (#3619): `https` URIs with a comma between them. A redirect of a registration, heartbeat, subscription, discovery, access-token or JWKS request to one of them is followed with the NRF client TLS above, and later requests about the same registration or subscription go there. The certificate has to name the host of the URI. A redirect to any other address is not followed; with no list, none to another address is. A value that is not a list of `https` URIs stops the start of the NF | `nextgcore-sbi` `other_nrfs.rs` |
 | `NEXTGCORE_NRF_SERVER_TLS`, `_CERT`, `_KEY`, `_CA`, `_CLIENT_AUTH` | **nrfd only**: TLS on the NRF's one SBI listener (#1617), between its flags and `nrf.sbi.server[0].tls`. The listener requests a client certificate (`optional`, default) or requires one (`required`); a presented certificate must chain to `_CA`. See [NRF](nrf.md) | `nextgcore-nrfd` `main.rs` |
-| `TLS_ENABLED`, `SBI_SCHEME` | Set in `docker-compose.yml`, but **not read** by any NF; use `--tls`/`--tls-cert`/`--tls-key` or the SBI profile | compose file |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | None: no exporter is built in; an NF with the variable set warns at start-up (#2932) | `nextgcore-metrics/src/otel.rs` |
 
 Precedence, where both exist: **environment variable > YAML > compiled-in default.**
@@ -501,21 +513,14 @@ The options `--udm-uri`, `--udm-sdm-uri` and `--udr-uri` of the NEF name one UDM
 
 ## Common parameters and code defaults
 
-| Parameter | Default (from code) | Where defined |
-|---|---|---|
-| Config file path | `/etc/nextgcore/<nf>.yaml` | clap `Args` in each NF |
-| Log level | `info` | clap `Args` / `nf_common_init` |
-| SBI bind | `127.0.0.1:7777` | env fallback in NF `run()` |
-| `global.max.ue` | `1024` | `config.rs` `MAX_NUM_OF_UE` |
-| `global.max.peer` | `64` | `config.rs` `MAX_NUM_OF_PEER` |
-| Metrics port | `9090` (all shipped configs) | Docker YAMLs |
-| NF-instance validity | `30` s (must be non-zero) | `NextgcoreLocalConf::prepare()` |
-| Subscription validity | `86400` s | `NextgcoreLocalConf::prepare()` |
-| Message wait duration | `10` s (derives SBI/PFCP/GTP retry timers) | `NextgcoreLocalConf::prepare()` |
-| Handover wait | `300` ms | `NextgcoreLocalConf::prepare()` |
-| `tls.enabled` | `false` | Docker YAMLs |
-| `nas.use_nextgcore_security` (AMF) | `false` | amf.yaml / amfd |
-| Max PLMNs / slices / sessions / bearers | 6 / 8 / 4 / 4 | `config.rs` constants |
+| Parameter | Default |
+|---|---|
+| Config file path | `/etc/nextgcore/<nf>.yaml` |
+| Log level | `info` |
+| SBI bind | `127.0.0.1:7777`; some NFs have another port, see their page |
+| `global.max.ue` (SMF, UDM, SGW-C) | `1024` |
+| Metrics port, where an NF has one | `9090`, on `127.0.0.1` |
+| `amf.nas.use_nextgcore_security` | `false` |
 
 ## A set clock is required (PFCP NFs)
 
@@ -528,7 +533,3 @@ On a host or node that may boot without a set clock (an RTC-less board, a VM res
 - **systemd:** order the unit `After=time-sync.target` and `Wants=time-sync.target`, and enable a time-sync waiter such as `systemd-time-wait-sync.service` (or chrony's `chronyd-wait`).
 - **Kubernetes:** add an init container that waits for NTP sync, for example `chronyc waitsync` or polling `timedatectl show -p NTPSynchronized`. Alternatively, rely on the pod's restart policy: the NF exits, and the kubelet restarts it with back-off until the node clock is set.
 - **Docker / Compose:** `restart: unless-stopped` (or `on-failure`) retries the same way. The containers use the host clock, so synchronise the host.
-
-## Dynamic reconfiguration
-
-`nextgcore-app` includes a `ConfigReloadManager` that watches the config file and re-parses the `global` and NF-local sections on change, plus a versioned snapshot store with rollback and JSON export/import. These are library facilities (unit-tested); how much each NF wires them in varies — check the individual NF pages before relying on hot reload in a deployment.

@@ -21,13 +21,7 @@ metadata:
 data:
   nrf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/nrf.log
       level: {{ .Values.global.logLevel }}
-    global:
-      max:
-        ue: {{ .Values.global.max.ue }}
-        peer: {{ .Values.global.max.peer }}
     nrf:
       serving:
         - plmn_id:
@@ -62,13 +56,7 @@ data:
 
   amf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/amf.log
       level: {{ .Values.global.logLevel }}
-    global:
-      max:
-        ue: {{ .Values.global.max.ue }}
-        peer: {{ .Values.global.max.peer }}
     amf:
       sbi:
         server:
@@ -121,13 +109,10 @@ data:
 
   smf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/smf.log
       level: {{ .Values.global.logLevel }}
     global:
       max:
         ue: {{ .Values.global.max.ue }}
-        peer: {{ .Values.global.max.peer }}
     smf:
       sbi:
         server:
@@ -136,13 +121,6 @@ data:
         client:
           nrf:
             - uri: {{ include "nextgcore.nrfUri" . }}
-      pfcp:
-        server:
-          - address: 0.0.0.0
-            port: {{ .Values.smf.service.pfcpPort }}
-        client:
-          upf:
-            - address: {{ .Release.Name }}-upf
       gtpc:
         server:
           - address: 0.0.0.0
@@ -157,38 +135,11 @@ data:
 
   upf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/upf.log
       level: {{ .Values.global.logLevel }}
-    global:
-      max:
-        ue: {{ .Values.global.max.ue }}
-        peer: {{ .Values.global.max.peer }}
-    upf:
-      pfcp:
-        server:
-          - address: 0.0.0.0
-            port: {{ .Values.upf.service.pfcpPort }}
-      gtpu:
-        server:
-          - address: 0.0.0.0
-            port: {{ .Values.upf.service.gtpuPort }}
-      session:
-        {{- range .Values.global.session }}
-        - subnet: {{ .subnet }}
-          gateway: {{ .gateway }}
-          dev: {{ $.Values.upf.config.tunDevice }}
-        {{- end }}
 
   ausf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/ausf.log
       level: {{ .Values.global.logLevel }}
-    global:
-      max:
-        ue: {{ .Values.global.max.ue }}
-        peer: {{ .Values.global.max.peer }}
     ausf:
       sbi:
         server:
@@ -200,13 +151,10 @@ data:
 
   udm.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/udm.log
       level: {{ .Values.global.logLevel }}
     global:
       max:
         ue: {{ .Values.global.max.ue }}
-        peer: {{ .Values.global.max.peer }}
     udm:
       hnet:
         - id: 1
@@ -230,13 +178,7 @@ data:
     # The URI of the database is in the environment (DB_URI), from mongodb.uriSecret.
     {{- end }}
     logger:
-      file:
-        path: /var/log/nextgcore/udr.log
       level: {{ .Values.global.logLevel }}
-    global:
-      max:
-        ue: {{ .Values.global.max.ue }}
-        peer: {{ .Values.global.max.peer }}
     udr:
       sbi:
         server:
@@ -253,13 +195,7 @@ data:
     # The URI of the database is in the environment (DB_URI), from mongodb.uriSecret.
     {{- end }}
     logger:
-      file:
-        path: /var/log/nextgcore/pcf.log
       level: {{ .Values.global.logLevel }}
-    global:
-      max:
-        ue: {{ .Values.global.max.ue }}
-        peer: {{ .Values.global.max.peer }}
     pcf:
       sbi:
         server:
@@ -287,13 +223,7 @@ data:
 
   nssf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/nssf.log
       level: {{ .Values.global.logLevel }}
-    global:
-      max:
-        ue: {{ .Values.global.max.ue }}
-        peer: {{ .Values.global.max.peer }}
     nssf:
       sbi:
         server:
@@ -317,13 +247,7 @@ data:
 
   bsf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/bsf.log
       level: {{ .Values.global.logLevel }}
-    global:
-      max:
-        ue: {{ .Values.global.max.ue }}
-        peer: {{ .Values.global.max.peer }}
     bsf:
       sbi:
         server:

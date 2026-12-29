@@ -2,16 +2,15 @@
 
 The NWDAF (Network Data Analytics Function, `nextgcore-nwdafd`) collects network data from other NFs and serves analytics to consumers (AMF, SMF, PCF, etc.), per TS 23.288 as cited in the daemon's module docs. Its SBI router serves three producer services: `Nnwdaf_AnalyticsInfo` (`GET /nnwdaf-analyticsinfo/v1/analytics` — HTTP GET with an `event-id` query parameter, TS 29.520 §4.3.2.2.2 per code comment), `Nnwdaf_EventsSubscription` (`POST /nnwdaf-eventssubscription/v1/subscriptions` plus `GET`/`PUT`/`DELETE` on `/subscriptions/{id}`), and `Nnwdaf_MLModelProvision` (`POST /nnwdaf-mlmodelprovision/v1/subscriptions` plus `PUT`/`DELETE` on `/subscriptions/{id}` — a Subscribe/Notify resource; the daemon deliberately serves no `/models` registry. Its one exported model is the NF_LOAD forecaster, so only `mLEvent: NF_LOAD` is provisioned: any other event comes back in `failEventReports` with `UNAVAILABLE_ML_MODEL`, and a request that names no NF_LOAD is answered `500 UNAVAILABLE_ML_MODEL_FOR_ALLEVENTS`, TS 29.520 §4.5.2.2.2). It also exposes one consumer callback, `POST /nnwdaf-nfstatus-notify/v1/notify`, where the NRF delivers `Nnrf_NFManagement` NFStatusNotify bodies (TS 29.510 §5.2.2.6 per code comment) that feed the NF_LOAD analytics. Under the `production` SBI profile a notification is accepted only on a callback token this NWDAF holds (one per subscription), from the NRF (a certificate naming NRF and no other type) or an SCP relaying it (a relay-only certificate naming SCP). This is the rule every NFStatusNotify receiver shares, `nextgcore_sbi::nf_status_notify` (#2093, #2172).
 
-Configuration is split between a YAML file (default path `/etc/nextgcore/nwdaf.yaml`, overridable with `-c/--config`) and command-line flags — with the balance tipped much further toward flags than in most NextGCore NFs. The YAML file carries exactly **one** knob the daemon reads (OAuth2 enforcement); bind address/port, TLS, the NRF URI, subscription limits, and the NF instance ID are all CLI flags. A handful of environment variables (listed under Behavior notes) override or supplement both.
+Configuration is split between a YAML file (default path `/etc/nextgcore/nwdaf.yaml`, overridable with `-c/--config`) and command-line flags. The TLS, the NRF URI, the subscription limits and the NF instance ID are flags; the other settings are in the file. A handful of environment variables (listed under Behavior notes) override or supplement both.
 
 > **Honesty note:** NWDAF behavior is validated by this project's own unit tests (including strict-peer tests that run the real `nextgcore-nrfd` notify pipeline against the real NWDAF router in-process) and the matched-simulator Docker E2E — not by third-party conformance certification. Only **one** analytics event has a live data collector: `NF_LOAD`, fed by NRF NFStatusNotify (`SUPPORTED_EVENTS` in `context.rs`). Other TS 29.520 event tokens (e.g. `UE_MOBILITY`, `SLICE_LOAD_LEVEL`) are recognized but deliberately answer `204 No Content` rather than fabricating numbers, and the registered NF profile advertises only `nwdafInfo.eventIds: ["NF_LOAD"]`. The `/nnwdaf-nfstatus-notify/v1/notify` callback path is a NextGCore-chosen URI (callback URIs are consumer-chosen), not a TS 29.520 resource.
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/nwdaf.yaml`:
+From `nextgcore/docker/rust/configs/5gc/nwdaf.yaml`, without its comments:
 
 ```yaml
-# NWDAF (Network Data Analytics Function) Configuration
 logger:
   level: info
 
@@ -21,32 +20,29 @@ nwdaf:
       - address: 0.0.0.0
         advertise: 172.23.0.30
         port: 7777
-  nrf:
-    uri: https://172.23.0.10:7777
-  analytics:
-    ml_model_dir: /var/lib/nextgcore/models
 ```
 
 In the OAuth2 overlay (`docker-compose.oauth2.yml`) the NWDAF is switched to enforcing mode via the environment variable `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` rather than a YAML change.
 
 ## YAML parameters
 
-Unlike most NextGCore NFs, `nextgcore-nwdafd` defines **no** `#[derive(Deserialize)]` config structs. The only YAML access is the `oauth2_required()` function in `src/bins/nextgcore-nwdafd/src/main.rs`, which parses the whole file as an untyped `serde_yaml::Value` and extracts a single boolean. Everything else in the file is ignored (see the next section).
+The keys are read one by one, without a typed structure. Those with a longer description are in the next section.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `nwdaf.sbi.oauth2.require` | bool | `false` | SBI OAuth2 bearer-token enforcement (Wave-6 H8; TS 33.501 §13.4.1, TS 29.510 §5.4.2 per code comments). The lookup is root-key agnostic: it is `true` iff *any* top-level YAML section sets `sbi.oauth2.require: true`. When enabled, incoming requests must carry an NRF-issued token whose audience includes `NWDAF` (verified against the NRF JWKS; unconfigured/empty NRF URI fails closed per the code comment), and an outbound OAuth2 client is installed for SBI calls. A missing, unreadable, or unparsable config file yields `false`. The environment variable `NEXTGCORE_SBI_OAUTH2_REQUIRE`, if set at all, wins outright: `1`/`true`/`TRUE`/`yes` (trimmed) enable enforcement, any other value disables it, and the YAML is never consulted. The outbound token client is also installed, with the knob off, under the `production` SBI profile (#1665; see [Configuration Overview](./overview.md)). |
+| `nwdaf.sbi.oauth2.require` | bool | `false` | SBI OAuth2 bearer-token enforcement (Wave-6 H8; TS 33.501 §13.4.1, TS 29.510 §5.4.2 per code comments). The lookup is root-key agnostic: it is `true` iff *any* top-level YAML section sets `sbi.oauth2.require: true`. When enabled, incoming requests must carry an NRF-issued token whose audience includes `NWDAF` (verified against the NRF JWKS; unconfigured/empty NRF URI fails closed per the code comment), and an outbound OAuth2 client is installed for SBI calls. The environment variable `NEXTGCORE_SBI_OAUTH2_REQUIRE`, if set at all, wins outright: `1`/`true`/`TRUE`/`yes` (trimmed) enable enforcement, any other value disables it, and the YAML is never consulted. The outbound token client is also installed, with the knob off, under the `production` SBI profile (#1665; see [Configuration Overview](./overview.md)). |
 
-### Parsed-but-inert / decorative YAML fields
+### Other settings
 
-Everything in the shipped example except an (absent) `sbi.oauth2.require` key is decorative — the daemon never looks at it:
-
-- **`logger.level` is read.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691).
-- **`nwdaf.sbi.server[0]` is read (#1312).** The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the NRF registration, the NFStatusNotify callback URI and the ML model URL; the callback and model URL fall back to `127.0.0.1` only when the bind is a wildcard and nothing is set to advertise. A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why. A config that does not parse fails startup (#1313).
-- **`nwdaf.nrf.uri` is inert.** The NRF URI comes exclusively from the CLI flag `--nrf-uri`; docker passes `--nrf-uri https://172.23.0.10:7777` explicitly. The YAML value exists only for visual consistency with other NF configs.
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **`nwdaf.sbi.server[0]`** (#1312). The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the NRF registration, the NFStatusNotify callback URI and the ML model URL; the callback and model URL fall back to `127.0.0.1` only when the bind is a wildcard and nothing is set to advertise. A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why.
 - **`nwdaf.amf_mobility` (feature `amf-mobility`, nextgsim#466).** `enabled: true` subscribes to the AMF's `anyUE` LOCATION_REPORT and serves UE_MOBILITY. The history has NR cells and E-UTRA cells of the 5GC, and an E-UTRA cell is never taken for the NR cell of the same number (#3667). `max_ues` (default `10000`, a positive integer, or startup fails) bounds how many SUPIs' cell histories are held, each capped at 100 samples. A report for a new SUPI past the bound evicts the SUPI reported least recently, with its history. Recency follows the order reports arrive, not their timestamps. A cell's reported `UserLocation` is dropped with the last sample that names it. `/metrics` exposes `nwdaf_ue_mobility_tracked_ues`, `nwdaf_ue_mobility_max_tracked_ues`, `nwdaf_ue_mobility_tracked_cells` and `nwdaf_ue_mobility_evicted_ues_total` (#1428).
 - **`nwdaf.user_consent.required` (feature `amf-mobility`, #2893).** Default `false`: the NWDAF collects UE locations without asking for the consent of the users, which is for networks where local policy does not require it. With `true` (TS 23.288 §6.2.2.2) it reads the consent for the purpose `ANALYTICS` with `Nudm_SDM_Get` from a UDM that the NRF knows and subscribes to changes. Only the locations of users who agreed are stored. A question about another UE is answered 403 `USER_CONSENT_NOT_GRANTED`, and in a list of SUPIs that UE is left out. When a consent is taken back, the history is deleted. Without an answer of the UDM nothing is granted. The consent is `user_consent` in the subscriber's record at the UDR. Another value than a boolean fails startup.
-- **`nwdaf.analytics.ml_model_dir` is inert.** No code in the binary reads a model directory (or any file other than the config itself); the ML model provision service is metadata/subscription-based, not filesystem-backed.
+- **The NRF** is a flag, `--nrf-uri`.
+- **`NWDAF_METRICS_PORT`** (default `9090`): the port of `/metrics`, at the host in `NEXTGCORE_METRICS_BIND`. Only a build with the cargo feature `amf-mobility`, `hfl`, `demo-d441e-model-retrain` or `demo-d446c-agent-oauth` serves it.
+
+Without the file the NF starts with the defaults. A file that does not parse stops the start (#1313).
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 

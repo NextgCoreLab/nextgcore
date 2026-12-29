@@ -84,8 +84,6 @@ x-common: &common
     RUST_BACKTRACE: 1
     # The local development profile, as in docker-compose.yml: cleartext h2c SBI.
     NEXTGCORE_SBI_PROFILE: "dev"
-    TLS_ENABLED: "false"
-    SBI_SCHEME: "http"
     # NF -> NRF over TLS (#1617): the trust anchor every NRF client verifies the
     # NRF against. Each mounts its own certificate volume tls-<name> at
     # /etc/nextgcore/certs (the sbi-tls service fills it).

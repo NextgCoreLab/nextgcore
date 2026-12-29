@@ -8,26 +8,18 @@ Configuration is a small YAML file (`-c/--config`, read by `src/bins/nextgcore-s
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/epc/sgwu.yaml` (mounted read-only into the container by `docker-compose-epc.yml`):
+From `nextgcore/docker/rust/configs/epc/sgwu.yaml`, without its comments (mounted read-only into the container by `docker-compose-epc.yml`):
 
 ```yaml
-# NextGCore SGW-U Configuration for Docker EPC Deployment
-# Rust implementation
-
 logger:
-  file:
-    path: /var/log/nextgcore/sgwu.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 sgwu:
   pfcp:
     server:
       - address: 172.24.0.6
+    allowed_peers:
+      - 172.24.0.3
   gtpu:
     server:
       - address: 172.24.0.6
@@ -45,7 +37,7 @@ A missing or malformed file logs a warning and leaves the defaults.
 | `sgwu.gtpu.server[0].address` | IPv4 | none | GTP-U address advertised in UP-allocated F-TEIDs when the socket is bound to a wildcard and `SGWU_GTPU_ADVERTISE` is unset. |
 | `logger.level` | string | `info` | Log level when `-l/--log-level` is not given; `RUST_LOG` overrides both (#500). |
 
-A non-IPv4 address is logged and ignored. Not read: `logger.file`, `global.max.*`.
+A non-IPv4 address is logged and ignored. A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 > **Clock:** this NF refuses to start when the local clock reads before 2020-01-01, because its PFCP Recovery Time Stamp would be wrong. See [A set clock is required](overview.md#a-set-clock-is-required-pfcp-nfs) for the remedy on RTC-less hosts.
 

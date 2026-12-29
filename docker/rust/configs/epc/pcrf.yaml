@@ -4,14 +4,7 @@
 db_uri: mongodb://mongodb:27017/nextgcore
 
 logger:
-  file:
-    path: /var/log/nextgcore/pcrf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 pcrf:
   freeDiameter: /etc/freeDiameter/pcrf.conf

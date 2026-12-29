@@ -4,25 +4,19 @@ The UDM (Unified Data Management, `nextgcore-udmd`) is the subscriber-data front
 
 Configuration is split between a YAML file (default path `/etc/nextgcore/udm.yaml`, overridable with `-c/--config`) and command-line flags, with a small set of environment variables on top. For the SBI, the CLI `--sbi-addr`/`--sbi-port` beat the YAML `udm.sbi.server[0]` address/port, which beat `127.0.0.1`/`7777` (#1312; the YAML used to override the flags). What is registered with the NRF is set apart from the bind: `--sbi-advertise`, `NEXTGCORE_SBI_ADVERTISE`, the YAML `advertise`, then the bind address, never a wildcard. If the config file is missing the daemon logs at debug level and runs on pure CLI defaults; a YAML file that fails to deserialize fails startup (#1313).
 
-> **Honesty note:** UDM behavior is validated by this project's own unit tests and matched-simulator docker E2E runs , not by third-party conformance certification. Routes that answer **501 NOT_IMPLEMENTED**: `sdm-subscriptions` PATCH; UECM sub-resources other than `dereg-amf` (`pei-update`, `roaming-info-update`, ...); `Nudm_PP` 5G VN group and MBS group management; `Nudm_MT` `provide-loc-info`; QueryUeInfo fields outside the supported set; and the whole of `nudm-niddau`/`nudm-rsds`/`nudm-ssau`/`nudm-ueid` (Deconceal stays 501 so the UDM is not an unauthenticated SUPI oracle). The `--tls*` flags are placeholders (see below); TLS on the listener comes from the SBI security profile.
+> **Honesty note:** UDM behavior is validated by this project's own unit tests and matched-simulator docker E2E runs , not by third-party conformance certification. Routes that answer **501 NOT_IMPLEMENTED**: `sdm-subscriptions` PATCH; UECM sub-resources other than `dereg-amf` (`pei-update`, `roaming-info-update`, ...); `Nudm_PP` 5G VN group and MBS group management; `Nudm_MT` `provide-loc-info`; QueryUeInfo fields outside the supported set; and the whole of `nudm-niddau`/`nudm-rsds`/`nudm-ssau`/`nudm-ueid` (Deconceal stays 501 so the UDM is not an unauthenticated SUPI oracle). TLS on the listener comes from the SBI security profile and, under `dev`, from `--tls`.
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/udm.yaml`:
+From `nextgcore/docker/rust/configs/5gc/udm.yaml`, without its comments:
 
 ```yaml
-# UDM (Unified Data Management) Configuration
-# Docker container configuration for 5G Core deployment
-
 logger:
-  file:
-    path: /var/log/nextgcore/udm.log
   level: info
 
 global:
   max:
     ue: 1024
-    peer: 64
 
 udm:
   hnet:
@@ -39,14 +33,9 @@ udm:
     client:
       nrf:
         - uri: https://172.23.0.10:7777
-    # TLS configuration (G36: SBI TLS)
-    # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-    tls:
-      enabled: false
-      cert: /etc/nextgcore/certs/udm.crt
-      key: /etc/nextgcore/certs/udm.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"
+    nrf_profile:
+      heartbeat_timer: 10
+      allowed_nf_types: [AMF, SMF, SMSF, NEF, 5G_DDNMF, TSCTSF, NWDAF, DCCF, LMF, GMLC, EIF, SMS_GMSC, HSS, AUSF, SCP, UDR]
 ```
 
 ## YAML parameters
@@ -61,6 +50,8 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `udm.sbi.client.nrf[].uri` | string | absent → **no NRF registration** | First entry only; seeds the NRF URI in the shared SBI context. If absent, NRF registration is skipped entirely (debug log) and the UDM operates without NRF. |
 | `udm.served_subscribers` | object | absent → everybody | Which subscribers the profile at the NRF says this UDM serves (`udmInfo`): `supi_ranges`, `gpsi_ranges`, `routing_indicators`, `group_id`. See [Served subscribers](overview.md#served-subscribers). A wrong value stops the start. |
 | `udm.sbi.oauth2.require` | bool | `false` | SBI OAuth2 enforcement (Wave-6 H8; TS 33.501 §13.4.1, TS 29.510 §5.4.2 per code comments). Read via a raw YAML scan that is root-key agnostic (true iff *any* top-level section sets `sbi.oauth2.require: true`). The env var `NEXTGCORE_SBI_OAUTH2_REQUIRE` takes precedence over the YAML. When on, incoming requests must carry an NRF-issued Bearer token with audience `UDM` (verified against the NRF JWKS; fails closed with 503 when no NRF URI is configured, per code comment) and outbound SBI calls attach tokens. |
+| `udm.sbi.nrf_profile.heartbeat_timer` | u32 (seconds) | `10` | `heartBeatTimer` that the UDM proposes to the NRF (#85). |
+| `udm.sbi.nrf_profile.allowed_nf_types` | list | the consumers of all Nudm services (TS 23.502 Table 5.2.3.1-1), `SCP` and `UDR` | Which NF types may discover the UDM. Each service has its own list, which this one can only make shorter. A service whose consumers are all left out is not registered. |
 | `global.max.ue` | usize | absent or `0` → `1024` | UE contexts held at once, unless `--max-ue` is given (#2769). See [Limits](#limits-2769). |
 | `udm.hnet[].id` | u8 | **required** per entry | Home-network key identifier for SUCI deconcealment (TS 33.501 §6.12 per code comment); matched against the SUCI's key id. |
 | `udm.hnet[].scheme` | u8 | **required** per entry | Protection scheme: `1` = Profile A (ECIES X25519), `2` = Profile B (ECIES P-256), per the `deconceal_suci` doc comment in `context.rs`. A key whose scheme mismatches the SUCI's scheme is rejected. |
@@ -71,16 +62,14 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `udm.sor.ack_ind` | bool | `true` (`unwrap_or(true)`) | Request UE acknowledgement (`SorInfo.ackInd`). |
 | `udm.upu.data` | array of JSON objects | absent/empty → **no UPU injection**, am-data passthrough is byte-identical | Wave-6 F-05: TS 29.509 `UpuData[]` entries (`{routingId}`, `{defaultConfNssai: [..]}`, `{secPacket}`, …, per the struct doc comment). The AUSF performs the TS 24.501 §9.11.3.53A wire encoding and MAC per code comment. The AMF sends it to the UE after the next registration (#3494). `upu_info` of a subscriber record replaces it (#2790). |
 | `udm.upu.ack_ind` | bool | `true` (`unwrap_or(true)`) | Request UE acknowledgement (`UpuInfo.upuAckInd`). |
+| `udm.nes` | object | absent → off | Energy saving: an idle UDM tells the NRF that it is suspended, or deregisters. Read only by a build with the cargo feature `nes`, a research prototype. `enabled` (`false`), `idle_threshold_secs` (`300`), `drain_timeout_secs` (`10`), `poll_interval_secs` (`5`), `action` (`suspend` or `deregister`), `metrics_port` (`9090`), and for the energy estimate `capacity_rps` (`100`), `idle_power_w` (`5`) and `max_power_w` (`25`). |
 
-### Parsed-but-inert / decorative YAML fields
+### Other settings
 
-Unknown YAML keys are silently ignored by serde. In the shipped `udm.yaml`:
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **TLS.** The listener follows the SBI security profile and, under `dev`, `--tls`.
 
-- **`logger.level` is read; `logger.file.path` is inert.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). No log file is ever opened (see the CLI table: even `-l/--log-file` is inert).
-- **`global.max.peer` is inert.** `global.max.ue` is read (#2769), see [Limits](#limits-2769).
-- **`udm.sbi.tls.*` (`enabled`/`cert`/`key`/`ca`/`min_version`) is entirely inert.** `SbiYaml` has no `tls` field; use `--tls`.
-
-Everything else in the shipped example (`udm.hnet[]`, `udm.sbi.server[]`, `udm.sbi.client.nrf[]`) is genuinely read.
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 
@@ -134,6 +123,9 @@ From the clap `Args` struct in `src/bins/nextgcore-udmd/src/app.rs` (the binary'
 - **Events that the AMF reports (#1440, #3023, TS 23.502 §4.15.3.2.3).** The location, the loss of connectivity and the reachability for data are subscribed at the AMF that serves the UE, with the callback of the consumer, and at the next AMF when the UE changes to it. If the AMF does not take the subscription, it is asked again after 10 s, then after longer waits of up to 5 minutes. Meanwhile the UDM reports the loss of connectivity and the reachability itself, from the registrations; the location it does not know. Reachability with `reportCfg: INDIRECT_REPORT` is always reported by the UDM.
 - **EE subscriptions expire (#2125).** A Nudm_EE subscription's `reportingOptions.expiry` (TS 29.503) is granted at most `NEXTGCORE_UDM_EE_MAX_LIFETIME_SECS` ahead (default 86400, minimum 60), and the granted value is echoed in the CreatedEeSubscription. An expiry that has already passed is refused with 400 `MANDATORY_IE_INCORRECT`. A PATCH, which is how a consumer refreshes, moves the expiry with the same cap. It is answered 204, or, when the cap shortened what the patch asked for, 200 with a TS 29.571 `PatchResult` whose report item names `/reportingOptions/expiry` with `reason` `granted <DateTime>` (#2149). Once a subscription lapses, nothing is reported to it, and a refresh or a DELETE is answered 404 (the DELETE also removes it and releases its AMF subscription at once, #2149). A 30 s sweep removes the rest and deletes the AMF subscriptions the UDM held for them: per AMF, up to 8 AMFs at once, and an AMF that fails one delete has its others parked for the unsubscribe reconciler that sweep (#2149). The UDM's own Namf_EventExposure subscription at the AMF carries the same `options.expiry` (TS 29.518 AmfEventMode), and a refresh moves it by Namf modify, so it lapses at the AMF with the Nudm_EE subscription even if the UDM restarts (#2149). The UDM records the expiry the AMF answers, which TS 29.518 lets it shorten, and renews the leg by Namf modify within 120 s of that expiry, on a task of its own every 10 s (#2182): per AMF, up to 8 AMFs at once, and an AMF that does not answer is not tried again that pass, so a dead AMF does not hold up other AMFs' renewals. A grant under 20 s is renewed at half its remaining time on its own timer. A leg the AMF refuses (404) is dropped and subscribed afresh. A Nudm_EE subscription that asked for no expiry gets an AMF leg of 3600 s, renewed the same way, so a restart orphans it at the AMF for at most an hour (#2156). **The 200 PatchResult convention (#2156):** TS 29.503's UpdateEeSubscription 200 body is a TS 29.571 `PatchResult`, which has no member for a granted value, so nextgcore carries it as the ReportItem for `/reportingOptions/expiry` with `reason` exactly `granted <DateTime>`. This is a nextgcore convention, not a 3GPP field; nefd reads only that exact form, and both sides pin it in tests. A subscription that asks for no expiry lasts until it is deleted.
 - **Environment variables** read by this binary: `NEXTGCORE_SBI_OAUTH2_REQUIRE` (`1`/`true`/`TRUE`/`yes` = on; checked *before* and overriding the YAML `sbi.oauth2.require`), `OTEL_EXPORTER_OTLP_ENDPOINT` (no effect: no exporter is built in), `NEXTGCORE_SBI_PROFILE` (see [Configuration Overview](./overview.md)), and the peer fallbacks `UDR_SBI_ADDR`/`UDR_SBI_PORT`, `AUSF_SBI_ADDR`/`AUSF_SBI_PORT` and `AMF_SBI_ADDR`/`AMF_SBI_PORT` (the AMF that receives UECM deregistration notifications and Namf calls when none is cached), and `NEXTGCORE_UDM_EE_MAX_LIFETIME_SECS` (the longest EE subscription lifetime granted, #2125) used only when NRF discovery yields no instance.
+  - `UDM_NOTIFY_DISABLE`: `1` or `true` stops the notifications to the subscribers of Nudm_SDM and Nudm_EE. By default they are sent.
+  - `UDM_TUAK_ALGORITHM_IDS`: the values of `algorithmId` (TS 29.505) that mean TUAK at this operator, with commas between them, in upper or lower case. Without it only the names of TUAK are taken for it, and any other value for MILENAGE.
+  - `UDM_UDR_LEG_REFRESH_S`: how often the UDM renews its subscriptions at the UDR, in seconds, default `300`.
 
 ## Limits (#2769)
 

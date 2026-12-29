@@ -8,30 +8,16 @@ Configuration comes from a YAML file (default `/etc/nextgcore/hss.yaml`, `-c/--c
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/epc/hss.yaml` (mounted by `docker-compose-epc.yml`, which starts the container with `-c /etc/nextgcore/hss.yaml`):
+From `nextgcore/docker/rust/configs/epc/hss.yaml`, without its comments (mounted by `docker-compose-epc.yml`, which starts the container with `-c /etc/nextgcore/hss.yaml`):
 
 ```yaml
-# NextGCore HSS Configuration for Docker EPC Deployment
-# Rust implementation
-
 db_uri: mongodb://mongodb:27017/nextgcore
 
 logger:
-  file:
-    path: /var/log/nextgcore/hss.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 hss:
   freeDiameter: /etc/freeDiameter/hss.conf
-  metrics:
-    server:
-      - address: 172.24.0.8
-        port: 9090
 ```
 
 ## YAML parameters
@@ -41,8 +27,8 @@ hss:
 | `db_uri` (top level) | string | none | MongoDB URI of the subscriber store, used when `--db-uri` is not given. Connection is retried 5 times, 2 s apart, then startup fails (about 13 s). When the URI sets no `serverSelectionTimeoutMS` / `connectTimeoutMS`, nextgcore-dbi sets each to 1000 ms instead of the driver's 30 s (#1462), so each attempt, and each runtime read against a store that has gone away, fails within about 1 s; a value the URI sets is kept. |
 | `hss.diameter.identity` | string | `hss.epc.mnc001.mcc001.3gppnetwork.org` | Origin-Host. |
 | `hss.diameter.realm` | string | `epc.mnc001.mcc001.3gppnetwork.org` | Origin-Realm (TS 23.003 §19.2 format). |
-| `hss.diameter.addr` / `.port` | string / u16 | `0.0.0.0` / `3868` | S6a listen address and port. |
-| `hss.diameter.port_tls`, `.no_fwd` | u16, bool | none | Parsed into the Diameter config. |
+| `hss.diameter.addr` / `.port` | string / u16 | `127.0.0.1` (loopback, #1308) / `3868` | S6a listen address and port. |
+| `hss.diameter.port_tls`, `.no_fwd` | u16, bool | none | Accepted, without effect. |
 | `hss.diameter.timer_tc` | i32 (s) | `1` (applied as `.max(1)`) | Tc timer (RFC 6733 §12). |
 | `hss.diameter.connections[]` | list | empty | Peers: `identity`, `addr`, `port`, `timer_tc`. |
 | `hss.sbi.client.nrf[0].uri` | URI | none | The NRF of a 5GC with the same subscribers, `http://` or `https://`. Without it the HSS uses no SBI. `HSS_NRF_URI` overrides it. A URI that cannot be read stops startup. |
@@ -51,12 +37,14 @@ hss:
 
 The `--diameter-id`/`--diameter-realm`/`--diameter-addr`/`--diameter-port` flags override the YAML values.
 
-### Parsed-but-inert / decorative YAML fields
+### Other settings
 
-- **`logger.level` is read; `logger.file.path` is inert.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). `-l/--log-file` is accepted by clap but never used, so logs always go to stderr.
-- **`global.max.ue` and `global.max.peer` are inert.** The identity-pool size comes from the CLI flag `--max-ue` (default `1024`); there is no peer cap in the code.
-- **`hss.freeDiameter` and the `--diameter-config` flag** point at `docker/rust/configs/epc/freeDiameter/hss.conf`, which no code reads.
-- **No `hss.metrics.server`** (removed from the shipped config, #1312): the daemon starts no metrics HTTP server.
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **Limits.** The number of identities is `--max-ue` (default `1024`), not a key of the file.
+- **`hss.freeDiameter`, `--diameter-config`.** The daemon does not read the file that they name.
+- **Metrics.** The HSS has no metrics listener.
+
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 
