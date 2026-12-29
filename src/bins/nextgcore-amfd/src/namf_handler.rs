@@ -1052,6 +1052,7 @@ pub(crate) fn idle_ue_paging_context(
         location_only: false,
         joined_transfers: Vec::new(),
         positioning_only: false,
+        extended_drx: crate::extended_drx::in_use(amf_ue),
         ended: None,
     };
     let mut paging_ctx = paging_ctx;

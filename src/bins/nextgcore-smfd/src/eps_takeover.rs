@@ -157,6 +157,7 @@ pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result
 
     let mut view = sess;
     view.gtp_rat_type = req.rat_type;
+    view.extended_options = crate::gtp_handler::answers_extended(req);
     // Its record of the UE stays as it is.
     let mut ue = user_of(&view).ok_or(NOT_FOUND)?;
     use crate::gtp_handler::{handle_create_session_request, CreateSessionResult};
@@ -414,6 +415,7 @@ pub(crate) async fn switch(
         s.upf_n4_seid = upf_seid;
         s.sm_context_status_uri = None;
         s.gtp_rat_type = view.gtp_rat_type;
+        s.extended_options = view.extended_options;
         s.sgw_s5c_teid = view.sgw_s5c_teid;
         s.sgw_s5c_interface_type = view.sgw_s5c_interface_type;
         s.sgw_s5c_ip = view.sgw_s5c_ip.clone();

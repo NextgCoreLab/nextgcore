@@ -4,6 +4,7 @@
 
 use crate::context::{MmeBearer, MmeSess, Paa};
 use crate::emm_build::NasBuffer;
+use nextgcore_gtp::v2::ProtocolOptions;
 
 // ============================================================================
 // ESM Protocol Discriminator
@@ -552,8 +553,15 @@ pub fn build_activate_default_bearer_context_request_with_params(
         buf.write_lv(&apn_ambr);
     }
 
-    // Optional: Protocol configuration options, or the extended ones (#3775)
-    match &sess.pgw_options {
+    write_options(&mut buf, sess.pgw_options.as_ref());
+
+    buf.into_vec()
+}
+
+/// The optional Protocol configuration options, or the extended ones, of the PDN GW (#3775). The
+/// three messages that have them use the same IEIs.
+fn write_options(buf: &mut NasBuffer, options: Option<&ProtocolOptions>) {
+    match options {
         Some(options) if options.extended() => {
             buf.write_u8(0x7b);
             buf.write_u16(options.contents().len() as u16);
@@ -566,8 +574,6 @@ pub fn build_activate_default_bearer_context_request_with_params(
         Some(options) => log::warn!("The {options:?} of the PDN GW do not fit in the PCO IE"),
         None => {}
     }
-
-    buf.into_vec()
 }
 
 /// Build activate default bearer context request (simplified - for nas_path.rs)
@@ -639,6 +645,7 @@ pub fn build_activate_dedicated_bearer_context_request_with_params(
     bearer: &MmeBearer,
     linked_ebi: u8,
     pti: u8,
+    options: Option<&ProtocolOptions>,
 ) -> Vec<u8> {
     let mut buf = NasBuffer::new();
 
@@ -667,13 +674,15 @@ pub fn build_activate_dedicated_bearer_context_request_with_params(
         buf.write_u8(0); // Empty TFT
     }
 
+    write_options(&mut buf, options);
+
     buf.into_vec()
 }
 
 /// Build activate dedicated bearer context request (simplified - for nas_path.rs)
 pub fn build_activate_dedicated_bearer_context_request(bearer: &MmeBearer) -> Vec<u8> {
     // Use default linked EBI (5 for default bearer)
-    build_activate_dedicated_bearer_context_request_with_params(bearer, 5, PTI_UNASSIGNED)
+    build_activate_dedicated_bearer_context_request_with_params(bearer, 5, PTI_UNASSIGNED, None)
 }
 
 /// Build modify EPS bearer context request message (with full parameters)
@@ -715,22 +724,25 @@ pub fn build_modify_bearer_context_request_with_params(
 /// MODIFY EPS BEARER CONTEXT REQUEST (TS 24.301 §8.3.18) with the New EPS QoS
 /// (`qos_presence`), the TFT (`tft_presence`) and, when the PDN connection's
 /// APN-AMBR changed, the APN-AMBR (`apn_ambr`, bit/s (dl, ul); IEI 0x5E, after
-/// the TFT in the message's IE order) (#641 Update half).
+/// the TFT in the message's IE order) (#641 Update half), and then the `options`
+/// of the PDN GW (#3811).
 pub fn build_modify_bearer_context_request_with_ambr(
     bearer: &MmeBearer,
     pti: u8,
     qos_presence: bool,
     tft_presence: bool,
     apn_ambr: Option<(u64, u64)>,
+    options: Option<&ProtocolOptions>,
 ) -> Vec<u8> {
     let mut msg =
         build_modify_bearer_context_request_with_params(bearer, pti, qos_presence, tft_presence);
+    let mut buf = NasBuffer::new();
     if let Some((dl, ul)) = apn_ambr {
-        let mut buf = NasBuffer::new();
         buf.write_u8(0x5e); // APN-AMBR IEI
         buf.write_lv(&apn_ambr_build(dl, ul));
-        msg.extend_from_slice(&buf.into_vec());
     }
+    write_options(&mut buf, options);
+    msg.extend_from_slice(&buf.into_vec());
     msg
 }
 

@@ -627,6 +627,27 @@ pub fn mapped_5gs_containers(
     ]
 }
 
+/// What a change of the Session-AMBR (`ambr`, downlink and uplink in bit/s) and of the 5QI of the
+/// default flow (`flow`, on its EPS bearer) is for the UE (#3811, TS 23.502 §4.11.1.5.4.3). The new
+/// description takes the place of the one that the UE has (TS 24.501 §6.1.4.1 case 10).
+pub(crate) fn changed_5gs_containers(
+    ambr: Option<(u64, u64)>,
+    flow: Option<&crate::context::SmfBearer>,
+) -> Vec<Container> {
+    use crate::gsm_build as gsm;
+    // Without the length octet, as above.
+    let ambr = ambr.map(|(dl, ul)| gsm::encode_session_ambr(dl, ul).split_off(1));
+    let description = flow.map(|flow| {
+        let mut description = gsm::encode_default_qos_flow_description(flow);
+        let ebi = flow.assigned_ebi().map(crate::qos_flow::ebi_param);
+        description.params.extend(ebi);
+        gsm::encode_qos_flow_descriptions(&[description])
+    });
+    let ambr = ambr.map(|ambr| (pco_container::NW_SESSION_AMBR, ambr));
+    let description = description.map(|d| (pco_container::NW_QOS_FLOW_DESCRIPTIONS, d));
+    ambr.into_iter().chain(description).collect()
+}
+
 /// What the UE asked for in `options` and this PGW has (#3775, TS 24.008 Table 10.5.154): the
 /// addresses of DNS servers and the link MTU. The rest is ignored, as the PGW does with what it
 /// does not support; an empty container is the request.

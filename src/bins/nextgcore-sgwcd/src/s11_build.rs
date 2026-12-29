@@ -732,12 +732,14 @@ pub fn build_s5c_modify_bearer_request(
         .to_ie(0),
     );
 
-    // #3707, TS 23.401 §5.3.2.1 step 23a: the PGW sends the downlink here from now on.
-    if sess.hands_over {
-        let indication = Gtp2IndicationIe {
-            hi: true,
-            ..Default::default()
-        };
+    // #3707, TS 23.401 §5.3.2.1 step 23a: the PGW sends the downlink here from now on. #3811: and
+    // it may have had no Create Session Request that says whether the extended PCO is supported.
+    let indication = Gtp2IndicationIe {
+        hi: sess.hands_over,
+        epcosi: sess.extended_options,
+        ..Default::default()
+    };
+    if indication != Gtp2IndicationIe::default() {
         msg.add_ie(indication.to_ie(0));
     }
 

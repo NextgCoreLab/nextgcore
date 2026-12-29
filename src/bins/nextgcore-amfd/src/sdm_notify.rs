@@ -698,6 +698,27 @@ mod tests {
         );
     }
 
+    /// #3632: a change of the subscribed extended DRX counts from the next registration.
+    #[test]
+    fn a_change_of_the_extended_drx_is_applied_3632() {
+        let current = held(json!({"gpsis": ["msisdn-111111"]}));
+        for (member, list) in [
+            (
+                "edrxParametersList",
+                json!([{ "ratType": "NR", "edrxValue": "0010" }]),
+            ),
+            (
+                "ptwParametersList",
+                json!([{ "operationMode": "NR_N1", "ptwValue": "0000" }]),
+            ),
+        ] {
+            let path = format!("/{member}");
+            let change = json!([{ "op": "ADD", "path": path, "newValue": list }]);
+            let after = applied_am_data(SUPI, &current, None, &notification(change));
+            assert_eq!(after.expect("applied")[member], list);
+        }
+    }
+
     /// #1748: a context restored without its am-data does not know the members this
     /// AMF does not act on, so any change naming one is refused; a whole-resource
     /// replacement with only the acted-on members is applied.

@@ -39358,7 +39358,7 @@ mod tests {
             .sess_find_by_sm_context_ref(sm_context_ref)
             .expect("session");
         let bearer = context::SmfBearer::new(1, sess.id);
-        let msg = gtp_build::build_update_bearer_request(&sess, &bearer, None, None, false);
+        let msg = gtp_build::build_update_bearer_request(&sess, &bearer, None, None, false, None);
         let mut bytes = bytes::Bytes::from(msg);
         let m = nextgcore_gtp::v2::Gtp2Message::decode(&mut bytes).expect("decode");
         let ambr = m

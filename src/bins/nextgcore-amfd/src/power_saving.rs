@@ -108,6 +108,8 @@ pub struct Asked {
     /// T3324.
     pub active_time: Option<Timer>,
     pub t3512: Option<Timer>,
+    /// The coded cycle of extended DRX.
+    pub extended_drx: Option<u8>,
 }
 
 impl Asked {
@@ -116,6 +118,7 @@ impl Asked {
         match iei {
             0x6A => self.active_time = Timer::read(value),
             0x3B => self.t3512 = Timer::read(value).filter(|timer| timer.secs() != 0),
+            crate::extended_drx::IEI => self.extended_drx = crate::extended_drx::read(value),
             _ => {}
         }
     }
@@ -202,6 +205,7 @@ mod tests {
             mico: true,
             active_time: active_time.map(Timer::of),
             t3512: t3512.map(Timer::of),
+            extended_drx: None,
         };
         ue
     }
@@ -322,8 +326,9 @@ mod tests {
 
     /// Every UE has them (see `the_default_limit_is_worth_the_memory_it_says`).
     #[test]
-    fn it_takes_six_octets_of_a_ue_3632() {
-        let of_ue = (size_of::<Asked>(), size_of::<Option<Mico>>());
-        assert_eq!(of_ue, (3, 3));
+    fn it_takes_eleven_octets_of_a_ue_3632() {
+        let drx = size_of::<Option<crate::extended_drx::ExtendedDrx>>();
+        let of_ue = (size_of::<Asked>(), size_of::<Option<Mico>>(), drx);
+        assert_eq!(of_ue, (5, 3, 3));
     }
 }
