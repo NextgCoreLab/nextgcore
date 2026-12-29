@@ -18,13 +18,7 @@ data:
   pcf.yaml: |
     db_uri: mongodb://mongodb.nextg-system.svc.cluster.local:27017/nextgcore
     logger:
-      file:
-        path: /var/log/nextgcore/pcf.log
       level: info
-    global:
-      max:
-        ue: 1024
-        peer: 64
     pcf:
       sbi:
         server:

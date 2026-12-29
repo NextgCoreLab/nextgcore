@@ -19,13 +19,10 @@ metadata:
 data:
   smf.yaml: |
     logger:
-      file:
-        path: /var/log/nextgcore/smf.log
       level: info
     global:
       max:
         ue: 1024
-        peer: 64
     smf:
       sbi:
         server:
@@ -34,13 +31,6 @@ data:
         client:
           nrf:
             - uri: https://nrf.nextg-system.svc.cluster.local:7777
-      pfcp:
-        server:
-          - address: 0.0.0.0
-            port: 8805
-        client:
-          upf:
-            - address: upf.nextg-system.svc.cluster.local
       gtpc:
         server:
           - address: 0.0.0.0

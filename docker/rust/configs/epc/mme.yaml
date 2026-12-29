@@ -2,14 +2,7 @@
 # Rust implementation
 
 logger:
-  file:
-    path: /var/log/nextgcore/mme.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 mme:
   freeDiameter: /etc/freeDiameter/mme.conf

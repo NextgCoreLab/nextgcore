@@ -8,10 +8,9 @@ Configuration comes from a YAML file (default path `/etc/nextgcore/dccf.yaml`, o
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/dccf.yaml`:
+From `nextgcore/docker/rust/configs/5gc/dccf.yaml`, without its comments:
 
 ```yaml
-# DCCF (Data Collection Co-ordination Function) Configuration
 logger:
   level: info
 
@@ -21,11 +20,7 @@ dccf:
       - address: 0.0.0.0
         advertise: 172.23.0.36
         port: 7777
-  nrf:
-    uri: https://172.23.0.10:7777
-  # Subscribe at the data sources and share what they send (TS 23.288 5A.2).
   coordination: true
-  max_subscriptions: 4096
 ```
 
 There is no OAuth2 YAML variant for DCCF; the OAuth2 overlay (`docker-compose.oauth2.yml`) enables enforcement via the environment variable `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` instead.
@@ -40,14 +35,14 @@ The file is optional. One that does not parse fails startup.
 | `dccf.coordination` | bool | `false` | Collect data for the consumers (#2897). `--coordination` and `DCCF_COORDINATION` (`1`/`true`/`yes` or `0`/`false`/`no`) come first. On, the DCCF needs the NRF and an advertised address that data sources can reach, else startup fails. |
 | `dccf.sbi.nrf_profile.allowed_nf_types` | list | all | Which consumers of TS 23.288 Table 8.1-1 may find and use the DCCF (#2907). Data management: NWDAF, PCF, NSSF, AMF, SMF, NEF, AF, ADRF, LMF, UDM, NRF, SCP; context management: NWDAF, ADRF, SCP. The list restricts both; a service with no consumer left is not registered. An empty list or another type fails startup. |
 
-### Parsed-but-inert / decorative YAML fields
+### Other settings
 
-The other fields of the shipped example file:
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **`dccf.sbi.server[0]`** (#1312). The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the NRF registration (`ipv4Addresses`, service `ipEndPoints`). A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why.
+- **The NRF and the limit** are flags: `--nrf-uri` (default `http://127.0.0.1:7777`) and `--max-subscriptions` (`4096`).
 
-- **`logger.level` is read.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691).
-- **`dccf.sbi.server[0]` is read (#1312).** The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the NRF registration (`ipv4Addresses`, service `ipEndPoints`). A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why. A config that does not parse fails startup (#1313).
-- **`dccf.nrf.uri` is inert.** The NRF URI comes exclusively from `--nrf-uri` (default `http://127.0.0.1:7777`); the docker deployment passes `--nrf-uri https://172.23.0.10:7777` explicitly.
-- **`dccf.max_subscriptions` is inert.** The subscription cap comes from `--max-subscriptions`; the YAML value `4096` merely mirrors the CLI default.
+Without the file the NF starts with the defaults. A file that does not parse stops the start (#1313).
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 

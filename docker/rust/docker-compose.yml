@@ -19,10 +19,6 @@ x-common: &common
     # bind all container interfaces so Prometheus can scrape them; no service
     # publishes its metrics port on the host.
     NEXTGCORE_METRICS_BIND: "0.0.0.0"
-    # TLS Configuration (G36: SBI TLS by default)
-    # Set TLS_ENABLED=true to enable HTTPS for SBI
-    TLS_ENABLED: "${TLS_ENABLED:-false}"
-    SBI_SCHEME: "${SBI_SCHEME:-http}"
     # ------------------------------------------------------------------------
     # SBI security profile (issue #63). Every SBI NF's listener (since #1795,
     # not only amfd/smfd/ausfd/udmd) defaults to the PRODUCTION profile:

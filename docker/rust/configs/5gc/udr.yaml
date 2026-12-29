@@ -4,14 +4,7 @@
 db_uri: mongodb://172.23.0.2/nextgcore
 
 logger:
-  file:
-    path: /var/log/nextgcore/udr.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 udr:
   sbi:
@@ -21,14 +14,6 @@ udr:
     client:
       nrf:
         - uri: https://172.23.0.10:7777
-    # TLS configuration (G36: SBI TLS)
-    # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-    tls:
-      enabled: false
-      cert: /etc/nextgcore/certs/udr.crt
-      key: /etc/nextgcore/certs/udr.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"
   # Nudr_GroupIDmap assignments (TS 29.504 6.2, nextgcore #87).
   # NF-group assignment is an operator decision made by SUPI range; there is no
   # Nudr verb that provisions it, and deriving a group id from the SUPI would

@@ -2,7 +2,7 @@
 
 The UPF (User Plane Function, `nextgcore-upfd`) terminates the N4/PFCP interface toward the SMF and the N3/GTP-U interface toward the gNB, and forwards user traffic through a TUN device.
 
-> **Important — how the UPF is actually configured:** unlike most other NextGCore NFs, `nextgcore-upfd` currently takes its runtime settings from **command-line flags**, not from the YAML file. The `-c/--config` flag points at a YAML file; the daemon reads only two things from it: the logger level (`logger.level`, when `--log-level` and `RUST_LOG` are unset) and the shared `demo:` block (#2322, below). There is no `#[derive(Deserialize)]` config struct in the UPF binary, and every other key is inert; the file is shipped for deployment-layout consistency with the other NFs (Docker/k8s/Helm mount it), and CLI flags are the source of truth.
+> **How the UPF is configured:** with **command-line flags**, not with the YAML file, unlike most other NFs. Of the file (`-c/--config`) it reads the log level (`logger.level`, when `--log-level` and `RUST_LOG` are not given), the shared `demo:` block (#2322, below) and, in a build with the cargo feature `demo-d443f-compute-upf`, `upf.d443f`. Every other key is ignored without a message.
 
 ## The `demo:` block
 
@@ -10,53 +10,14 @@ upfd reads the shared `demo:` block at the root of its config file (nextgsim#458
 
 ## Example YAML (`docker/rust/configs/5gc/upf.yaml`)
 
-This is the file mounted in the Docker E2E deployment. Every key below is currently ignored by the daemon (see note above); it has no `demo:` block:
+This is the file mounted in the Docker E2E deployment:
 
 ```yaml
-# UPF (User Plane Function) Configuration
-# Docker container configuration for 5G Core deployment
-
 logger:
-  file:
-    path: /var/log/nextgcore/upf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
-
-upf:
-  pfcp:
-    server:
-      - address: 172.23.0.7
-        port: 8805
-  gtpu:
-    server:
-      - address: 172.23.0.7
-        port: 2152
-  session:
-    - subnet: 10.45.0.0/16
-      gateway: 10.45.0.1
-      dev: ogstun
-    - subnet: 2001:db8:cafe::/48
-      gateway: 2001:db8:cafe::1
-      dev: ogstun
-  metrics:
-    server:
-      - address: 172.23.0.7
-        port: 9090
-  # TLS configuration (G36: SBI TLS)
-  # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-  tls:
-    enabled: false
-    cert: /etc/nextgcore/certs/upf.crt
-    key: /etc/nextgcore/certs/upf.key
-    ca: /etc/nextgcore/certs/ca.crt
-    min_version: "1.2"
 ```
 
-In Docker deployments the container is instead launched with matching CLI flags; the YAML values above mirror those flags but do not drive them.
+The addresses and the subnets are flags in the `command:` line of the container.
 
 ## Effective parameters (CLI flags, `Args` struct in `bins/nextgcore-upfd/src/main.rs`)
 
@@ -64,8 +25,8 @@ Defaults below are the real clap `default_value`s from the source.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `-c, --config` | string | `/etc/nextgcore/upf.yaml` | Configuration file path. Read if present for `logger.level` and the `demo:` block only (see note above). |
-| `-l, --log-file` | string | *(none)* | Log file path. |
+| `-c, --config` | string | `/etc/nextgcore/upf.yaml` | Configuration file path. For what is read from it, see the note above. |
+| `-l, --log-file` | string | *(none)* | Accepted, without effect: logs go to stderr. |
 | `-e, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
 | `-m, --no-color` | bool | `false` | Disable colored log output. |
 | `-k, --kill` | bool | `false` | Not supported: logs an error and exits non-zero without signalling anything; stop the NF through its supervisor. |
@@ -84,6 +45,13 @@ Defaults below are the real clap `default_value`s from the source.
 | `--tun-ip` | IPv4 | `10.45.0.1` | TUN interface IP address (UE subnet gateway). |
 | `--tun-prefix` | u8 | `16` | TUN interface prefix length, 0 to 32. The N6 NAT is for the subnet that it gives with `--tun-ip`, such as 10.45.3.0/24 for 10.45.3.1 and 24 (#2767). |
 | `--ue-ipv6-subnets` | list | empty | IPv6 subnets of the UEs, comma-separated, such as `2001:db8:45::/48`: those that the SMF has in `smf.session`. The UPF routes them to its TUN device at its start; if that fails, for example in a kernel without IPv6, it logs a warning and goes on (#3539). `UPF_UE_IPV6_SUBNETS` when the flag is not given. |
+| `--gtpu-path-qos-monitoring` | bool | `false` | QoS monitoring of a GTP-U path (GPQM, TS 29.244 §5.24.5, #1389). With it the UPF offers the feature, measures the delay of the N3 paths that the SMF asks for with Echo Requests, and reports it. |
+| `--gtpu-path-qos-probe-interval-ms` | u64 | `1000` | How often such a path is probed, in ms; less than 100 is taken as 100. |
+| `--n6-delay-measurement` | bool | `false` | N6 delay measurement (UN6DM, TS 29.244 §5.33.8, #1389). With it the UPF offers the feature, probes the endpoints that the SMF names (`smf.n6_delay_measurement`) as a STAMP sender (RFC 8762) without authentication, and reports the one-way delay. |
+| `--n6-delay-probe-interval-ms` | u64 | `1000` | How often such an endpoint is probed, in ms; less than 100 is taken as 100. |
+| `--qos-flow-monitoring` | bool | `false` | QoS monitoring for each QoS flow (QFQM, TS 29.244 §5.24.4, #1389). With it the UPF offers the feature, marks downlink packets of the flows that the SMF asks for, and reports the packet delay from the answers of the NG-RAN. |
+| `--qos-flow-monitoring-probe-interval-ms` | u64 | `1000` | How often a packet of such a flow is marked, in ms; less than 100 is taken as 100. |
+| `--qos-flow-monitoring-clock-synced` | bool | `false` | Set it only when the clocks of the NG-RAN and the UPF agree: the delays of both directions are then measured apart. Without it they are taken as equal (TS 23.501 §5.33.3.2). |
 | `--max-sessions` | usize | `1024` | Maximum number of PFCP sessions: the reported load (LCI, NRF `load`) is the session count as a percentage of it, and `0` means no ceiling (the load is then the raw session count). `UPF_MAX_SESSIONS` when the flag is not given (nextgsim#476: a wrapper that execs a fixed command line, like the kind data-plane one, can still set it); a value that is not a non-negative integer refuses startup. |
 | `--workers` | 1 to 64 | `1` | How many tasks forward packets (#2766). Not given: `UPF_WORKERS`, else 1. The uplink packets of one tunnel, and the downlink packets of one session, are always forwarded by the same one, in order, so one UE does not get faster with more. More than the CPUs the process may use does not help. Up to 2 MiB of packets wait for each worker and direction, 256 bytes counted for each packet beside its length, so `N` workers take at most `N` x 4 MiB: 4 MiB with the default. Beyond it a packet is dropped, as `queue_full` in `upf_dataplane_dropped_packets_by_reason_total`; packets for the other workers and GTP-U Echo and Error Indication messages do not wait behind it. |
 | `--no-dataplane` | bool | `false` | Disable the TUN data plane; control-plane-only mode (no user traffic forwarding). |
@@ -108,6 +76,7 @@ Defaults below are the real clap `default_value`s from the source.
 | `UPF_SESSION_METRICS` | `off` | `--session-metrics` when the flag is not given. |
 | `UPF_WORKERS` | unset | `--workers` when the flag is not given. |
 | `UPF_MAX_SESSIONS` | `1024` | `--max-sessions` when the flag is not given. |
+| `UPF_GTPU_PATH_QOS_MONITORING`, `UPF_N6_DELAY_MEASUREMENT`, `UPF_QOS_FLOW_MONITORING`, `UPF_QOS_FLOW_MONITORING_CLOCK_SYNCED` | off | `true` or `1` does the same as the flag of that name. |
 | `UPF_ETHERNET_TAP`, `UPF_ETHERNET_UE_TO_UE`, `UPF_ETHERNET_PIN_ADDRESSES`, `UPF_ETHERNET_MAX_ADDRESSES`, `UPF_ETHERNET_MAX_MOVES`, `UPF_ETHERNET_MAX_FLOODS`, `UPF_ETHERNET_AGEING_SECS` | unset | The `--ethernet-...` flag of the same name when it is not given. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none | No effect: no exporter is built in (#2932). |
 
@@ -330,14 +299,14 @@ Ethernet Packet Filters: `ipv6-neighbour-solicitation`, for the frames with Ethe
 Next Header 58 and ICMPv6 type 135. An SMF of another vendor can use it with a FAR that has the INS
 flag of the Proxying IE. Any other Application ID is refused with cause 73.
 
-## Parsed-but-inert summary
+## Coming from Open5GS
 
-| YAML section | Status |
-|--------------|--------|
-| `logger.*` | Ignored — use `-l` / `-e` flags. |
-| `global.max.*` | Ignored — use `--max-sessions`. |
-| `upf.pfcp.server` | Ignored — use `--pfcp-addr` / `--pfcp-port`. |
-| `upf.gtpu.server` | Ignored — use `--gtpu-addr` / `--gtpu-port`. |
-| `upf.session` | Ignored — use `--tun-ifname` / `--tun-ip` / `--tun-prefix` (a single IPv4 subnet) and `--ue-ipv6-subnets`. |
-| `upf.metrics.server` | Not read, and removed from the shipped config (#1312): use `UPF_METRICS_PORT`. |
-| `upf.tls.*` | Ignored. The file's comment names `TLS_ENABLED` / `SBI_SCHEME`, but no code reads them; the UPF serves no SBI listener (it is only an NRF client when `--nrf-uri` is set). |
+These keys of an Open5GS `upf.yaml` have no effect here. Use the flags:
+
+| There | Here |
+|---|---|
+| `upf.pfcp.server` | `--pfcp-addr`, `--pfcp-port` |
+| `upf.gtpu.server` | `--gtpu-addr`, `--gtpu-port` |
+| `upf.session` | `--tun-ifname`, `--tun-ip`, `--tun-prefix` (one IPv4 subnet) and `--ue-ipv6-subnets` |
+| `upf.metrics.server` | `UPF_METRICS_PORT` |
+| `global.max` | `--max-sessions` |

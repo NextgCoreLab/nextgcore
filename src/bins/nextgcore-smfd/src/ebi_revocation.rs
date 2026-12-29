@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::context::{smf_self, PolicyBinding, SmfBearer, SmfSess};
 use crate::eps_to_5gs::{session_bearers, sm_context_error};
-use crate::session_modification::update_binding;
+use crate::session_modification::{update_binding, DefaultQos};
 use crate::{eps_flows, lookup_policy_binding, policy_apply_locks, release_in_eps, SmContextLock};
 
 /// How long a change of the session's policy can hold the revocation. Such a change can wait for
@@ -35,7 +35,7 @@ pub(crate) fn asked(body: &Value) -> Option<Vec<u8>> {
 /// keeps all that it has.
 pub(crate) async fn revoke(sm_context_ref: &str, asked: &[u8]) -> Result<(), SbiResponse> {
     let lock = SmContextLock::acquire(policy_apply_locks(), sm_context_ref);
-    let Ok(_applying) = tokio::time::timeout(LOCK_LIMIT, lock).await else {
+    let Ok(applying) = tokio::time::timeout(LOCK_LIMIT, lock).await else {
         log::warn!("ref={sm_context_ref}: the AMF revokes EPS bearer identities during a change");
         let detail = "the policy of the session is being changed";
         return Err(sm_context_error(503, "NF_CONGESTION", detail));
@@ -86,7 +86,14 @@ pub(crate) async fn revoke(sm_context_ref: &str, asked: &[u8]) -> Result<(), Sbi
     } else {
         note(&before, &listed, gone);
     }
-    crate::signal_policy_change(sm_context_ref, &before);
+    let before = DefaultQos::of(&before);
+    let told = crate::signal_modification(sm_context_ref, &before, false);
+    drop(applying);
+    // The AMF gives the identities to another session after the answer. A UE that hears of that
+    // first refuses them there (TS 24.501 §6.3.2.3, 5GSM cause #85).
+    if let Some(told) = told {
+        let _ = told.await;
+    }
     Ok(())
 }
 

@@ -4,14 +4,7 @@
 db_uri: mongodb://172.23.0.2/nextgcore
 
 logger:
-  file:
-    path: /var/log/nextgcore/pcf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 pcf:
   sbi:
@@ -36,14 +29,6 @@ pcf:
   # policy then applies with either value, and the PCF warns once (#3607).
   policy:
     udr_required: false
-  # TLS configuration (G36: SBI TLS)
-  # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-  tls:
-    enabled: false
-    cert: /etc/nextgcore/certs/pcf.crt
-    key: /etc/nextgcore/certs/pcf.key
-    ca: /etc/nextgcore/certs/ca.crt
-    min_version: "1.2"
   # Issue #24: intent-driven closed-loop policy spike (non-normative 6G
   # research). Declares ONE outcome — keep slice (sst/sd) latency below
   # max_latency_ms — for the PCF→NWDAF monitor→decide→act controller.

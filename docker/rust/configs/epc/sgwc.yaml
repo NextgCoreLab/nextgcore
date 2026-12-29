@@ -2,14 +2,11 @@
 # Rust implementation
 
 logger:
-  file:
-    path: /var/log/nextgcore/sgwc.log
   level: info
 
 global:
   max:
     ue: 1024
-    peer: 64
 
 sgwc:
   # S11/S5-C GTP-C (#482). Read by `config.rs` as the advertised S11/S5-C address

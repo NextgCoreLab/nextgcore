@@ -8,10 +8,9 @@ Configuration is unusual for this project: the binary accepts a `-c/--config` fl
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/ees.yaml` (mounted read-only to `/etc/nextgcore/ees.yaml` by `docker-compose.yml`):
+From `nextgcore/docker/rust/configs/5gc/ees.yaml`, without its comments (mounted read-only to `/etc/nextgcore/ees.yaml` by `docker-compose.yml`):
 
 ```yaml
-# EES (Edge Enabler Server) Configuration
 logger:
   level: info
 
@@ -21,8 +20,6 @@ ees:
       - address: 0.0.0.0
         advertise: 172.23.0.31
         port: 7777
-  nrf:
-    uri: https://172.23.0.10:7777
 ```
 
 The docker deployment does its real configuration on the command line: `command: ["--sbi-addr", "172.23.0.31", "--sbi-port", "7777"]`. It passes no `--nrf-uri`, so that EES has no NRF and sends no access token to 5GC NFs (see `--nrf-uri` below, #1529).
@@ -49,15 +46,15 @@ The file is read for `logger.level`, `ees.sbi.server[0]`, `ees.peer_ees`, `ees.e
 
 An unknown key in `ees.profile` or `ees.ecs` fails start-up.
 
-### Parsed-but-inert / decorative YAML fields
+### Other settings
 
-Of the fields in the shipped example:
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **`ees.sbi.server[0]`** (#1312). The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the `EESRegistration` endpoint sent to the ECS (the EES has no NRF registration); with a wildcard bind and nothing to advertise, the ECS registration is skipped and the reason logged. A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why.
+- **The NRF and the ECS** are flags: `--nrf-uri` (#1529) and `--ecs-uri`.
+- **`ees.edge_budget`, `ees.edn_policy` and `ees.eas_instantiation`** belong to the edge demos D443A, D443F and D443B and are read only by a build with their cargo features. Their keys are in `deploy/eks/overlays/demo-d443*`.
 
-- **`logger.level` is read.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691).
-- **`ees.sbi.server[0]` is read (#1312).** The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the `EESRegistration` endpoint sent to the ECS (the EES has no NRF registration); with a wildcard bind and nothing to advertise, the ECS registration is skipped and the reason logged. A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why. A config that does not parse fails startup (#1313).
-- **`ees.nrf.uri` is inert.** The NRF is `--nrf-uri`, a CLI flag only (#1529); the ECS apiRoot is `--ecs-uri`, likewise.
-
-The file exists for visual consistency with the other NF configs and to satisfy the compose volume mount.
+Without the file the NF starts with the defaults. A file that does not parse stops the start (#1313).
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Command-line flags
 

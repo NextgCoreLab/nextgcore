@@ -318,6 +318,27 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - #3786 (mmed): mmed asks the HSS for each UE that moves from 5GS to EPS. A UE that the HSS does not
   know, or does not allow in EPS, is refused with a TAU REJECT. Check that such UEs have an EPS
   subscription in the HSS too.
+- #3787 (hssd, mmed): nothing changes without an NRF in the configuration of hssd. Update the MMEs
+  before you set it: an MME that does not send the Dual-Registration-5G-Indicator would, without
+  N26, end the 5GS registration of a UE that uses both systems.
+- #3791 (mmed): a subscriber that the HSS does not know now gets EMM cause #8 and not #2. The UE
+  does not try again until it is switched off and on or T3245 expires. That also holds for a
+  subscriber that is missing by mistake: add it before its first attach, or restart the UE
+  afterwards.
+- #3707 (smfd, sgwcd, mmed): for the move of a PDU session to EPS without N26 update smfd first,
+  then sgwcd, then mmed.
+- #3682 (smfd): the Session-AMBR, the address, the framed routes and the policy reference in the
+  Access-Accept of a DN-AAA server had no effect before. Check what the server sends.
+- #3799 (smfd): an MME or SGW of another vendor gets Update Bearer Requests that did not come
+  before.
+- #3811 (mmed, sgwcd): with an SGW-C of another vendor that does not pass on EPCOSI in the Modify
+  Bearer Request, the UE gets a PCO and not an extended PCO.
+- #3836 (deploy): with `PROFILE=epc` on OpenShift the EPC pods are no longer bound to nodes with the
+  label `nextg.io/dataplane=true`. Set `OPENSHIFT_DATAPLANE_NODE_LABELLED=true` to keep them there.
+- #3807 (amfd): amfd asks SMFs to give EPS bearer identities back (`revokeEbiList`). Set
+  `AMF_EBI_REVOCATION=0` with an SMF of another vendor that ignores the list but answers with
+  success: two sessions would have the same identity. An older smfd needs no setting: amfd sees in
+  its answer that it does not know the request, and the session keeps its identity.
 
 ### Added
 - **nrfd logs each refused access token request** (#2620). One WARN line names the RFC 6749 error,
@@ -1071,6 +1092,48 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   buffer over all sessions (#2751).
 - upfd: `--workers` / `UPF_WORKERS`, the number of forwarding workers, default 1; kernel drops are
   counted (#2766).
+- amfd: an idle UE on NR that asks for it gets extended DRX (TS 24.501 §5.3.16): the shortest of the
+  cycle that it asks for, the subscribed one and `amf.extended_drx.max_cycle_ms`, which is 10.24 s
+  by default. PAGING names the cycle. With a longer cycle the AMF pages the UE only in its Paging
+  Time Window (TS 38.304 §7.4), which needs gNBs whose Hyper-SFN follows the GPS time. Between two
+  windows N1N2MessageTransfer and EnableUEReachability get 504 `UE_NOT_REACHABLE`, with
+  `maxWaitingTime` for a consumer that names `extBufSupport`. `amf.extended_drx.enabled: false`
+  switches it off (#3632).
+- amfd: in MICO mode the subscribed `subsRegTimer` and `activeTime` come before the T3512 and the
+  active time that the UE asks for (#3632).
+- amfd: `amf.report_slices` reports the slices and the slice groups (NSAG) of the tracking areas to
+  the NSSF. Off by default. Turn it on at all AMFs of the network together: once one AMF reports,
+  the NSSF refuses the UEs in the areas of an AMF that does not (#3716).
+- amfd: a QoS flow that may pre-empt gets the EPS bearer identity of a less important one when the UE
+  has none free. The UE hears of the end of the old use first. On by default;
+  `AMF_EBI_REVOCATION=0` turns it off (#3807).
+- smfd: `revokeEbiList` in Nsmf_PDUSession_UpdateSMContext takes the EPS bearer identities from the
+  QoS flows, and the UE and the NG-RAN are told. With the one of the default flow the others go back
+  to the AMF too (TS 23.502 §4.11.1.4.1). The flows stay, and go over the default bearer in EPS.
+  Counter: `smf_eps_flows_without_bearer_total{reason="revoked"}` (#3807).
+- smfd: with N26 each QoS flow of a session gets an EPS bearer identity, and is a dedicated bearer
+  after the move to EPS, with its bit rates and packet filters (TS 23.502 §4.11.1.4.1). Before, all
+  packets went over the default bearer. `smf.policy.eps_bearers_per_session` (default 4) limits the
+  bearers of a session: GBR flows come first, then the ARP priority level decides. Counter:
+  `smf_eps_flows_without_bearer_total` (#3801).
+- smfd: when a UE takes its PDU session to EPS without N26, the SMF asks the MME for a dedicated
+  bearer for each QoS flow in the same way (TS 23.401 §5.4.1). `smf.policy.eps_bearers_per_session`
+  limits them too (#3801).
+- smfd, sgwcd, mmed: a UE that moves from 5GS to EPS without N26 keeps its IPv4 PDU session and
+  address (TS 23.502 §4.11.2.2). The MME and the SGW-C set the Handover Indication for it (#3707).
+- smfd: a DN-AAA server can authorize the Session-AMBR, the address, the framed routes and the
+  policy reference of a session in its Access-Accept. They go before the subscribed values (TS
+  23.501 §5.6.6). With `dynamic_authorization: true` it can also change the Session-AMBR of a
+  session that is up, with a CoA-Request (TS 29.561 §11.2.4) (#3682).
+- mmed, sgwcd: the protocol configuration options of a UE (PCO or extended PCO) reach the PGW-C+SMF
+  when it attaches, and its answer reaches the UE. The MME tells a UE that supports the extended PCO
+  that the network does too (#3775).
+- hssd: with an NRF configured (`hss.sbi.client.nrf` or `HSS_NRF_URI`) the HSS registers there and
+  has the UDM end the AMF registration of a UE that moved to EPS. Off by default (#3787).
+- mmed: the Update Location Request says whether the UE stays registered in 5GS
+  (Dual-Registration-5G-Indicator, #3787).
+- deploy: `PROFILE=interworking` runs the 5GS and the EPC as one core, with N26 (`N26=true`) or
+  without (`N26=false`). It was only rendered so far, not run (#3835).
 
 ### Changed
 - All NFs, webui: a client address whose TLS handshakes fail gets at most one WARN per minute, which
@@ -1324,6 +1387,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`--error-indication-holdoff-secs`), so that the SMF can restore its sessions.
 - With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` an NF does not start without a key for client credentials
   assertions, under the `dev` profile either. An NF without the setting starts as before (#2931)
+- smfd: when the Session-AMBR or the default QoS of a session in EPS changes, the MME gets an Update
+  Bearer Request for the default bearer (TS 23.401 §5.4.2.1, §5.4.3). Before, only the UPF had the
+  change. A change during a move is told after it. An MME that refuses does not end the session
+  (#3799).
+- smfd, mmed, sgwcd: that Update Bearer Request has the new Session-AMBR or the new description of
+  the default QoS flow in the PCO or extended PCO, and the MME passes it to the UE (TS 23.502
+  §4.11.1.5.4.3). The MME and the SGW-C say in the Modify Bearer Request that the extended PCO is
+  supported (#3811, first part).
+- mmed: the EMM cause of an ATTACH REJECT follows TS 29.272 Table A.1 when the HSS refuses the
+  subscriber (#3791).
 
 ### Fixed
 - **An SCTP association that never sets NG up no longer holds a place for ever** (#3141). amfd sends
@@ -2600,6 +2673,40 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (#2974)
 - **webui:** one database client for the process instead of one for each request, and `503` instead
   of `500` when the database cannot be reached or does not answer in time (#3165).
+- amfd: an EBI assignment request changes and releases the EPS bearer identities of its own PDU
+  session only (#3807).
+- mmed: a request to the HSS no longer holds the main loop, so other UEs are served while the HSS
+  does not answer (#3792).
+- mmed: a Create, Update or Delete Bearer Request is recorded before its message goes to the eNB, so
+  a fast answer of the eNB or the UE is not lost. The same holds for the answer to a PAGING (#3809).
+- mmed: elements of an ATTACH REQUEST after one of format TV are no longer missed (#3787).
+- mmed: a UE that asks for a handover of a session that does not exist gets the ESM cause #54
+  instead of a new PDN connection (#3707).
+- mmed: the ESM INFORMATION REQUEST is repeated after 4 s and 8 s; a UE that never answers gets an
+  ATTACH REJECT with the ESM cause #53 after 12 s. An ESM INFORMATION RESPONSE counts only with the
+  PTI of the request, and only once. The PDN CONNECTIVITY REJECT in an ATTACH REJECT has the PTI of
+  the UE's request, so the UE can take its ESM cause (#3826).
+- mmed: a UE whose PDN connection the SGW or PGW refuses gets the ESM cause of TS 29.274 Table C.1,
+  for example #33 for an APN that is not subscribed and #26 when no address is free, instead of #38
+  "network failure" (#3841).
+- mmed, sgwcd: the protocol configuration options that a UE puts in its answer to a dedicated bearer
+  activation, a modification or a deactivation go on to the PGW, in the Create, Update and Delete
+  Bearer Response (#3827).
+- smfd, mmed, pcfd: QoS flows with a standardized 5QI above 9 that has a QCI (10, 65 to 67, 69 to
+  76, 79, 80, 82 to 85) get an EPS bearer in a move to EPS. The UE is told the bit rates of a bearer
+  with QCI 82 to 85, and PCC rules with 5QI 86 to 90 carry their guaranteed bit rates (#3806).
+- smfd: a PDN connection gets the DNS servers and the link MTU that the UE asked for in its PCO;
+  before, the UE got its own request back. The containers of an extended PCO have the coding of TS
+  24.008 §10.5.6.3A (#3775).
+- smfd: a Delete Session Request on S5/S8 no longer releases a session that is in 5GS (#3707).
+- smfd: when the UPF does not answer the move of a session to EPS without N26, its downlink is set
+  again once the UPF answers. Before, it could stay at the SGW while the session was in 5GS (#3817).
+- smfd: a session from 5GS that is in EPS reaches its own UPF when there are several, and the
+  additional tunnels of a split session are taken back (#3819).
+- smfd: a UE that wants to take an IPv6 or IPv4v6 session to EPS without N26 is told to ask for a
+  new connection (ESM cause #54), and the session ends in 5GS when it has that one (#3818).
+- deploy: `PROFILE=epc` on OpenShift lets the SGW-U and the PGW-U take their control plane in a
+  project of any name, and does not need labelled nodes (#3836).
 
 ### Security
 - amfd: a registration update and a Service Request that answers a page give the UE a new 5G-GUTI,

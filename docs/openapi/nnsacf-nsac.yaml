@@ -1,0 +1,93 @@
+openapi: 3.0.3
+info:
+  title: 'NSACF: Nnsacf_NSAC, Nnsacf_SliceEventExposure'
+  version: 1.0.0
+  description: 'The paths and methods that nextgcore-nsacfd serves (TS 29.536). The data types are not described here.'
+
+servers:
+  - url: '{apiRoot}'
+    variables:
+      apiRoot:
+        default: http://localhost:7777
+
+paths:
+  /nnsacf-nsac/v1/slices/ues:
+    post:
+      summary: 'Count UEs of a slice in or out'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /nnsacf-nsac/v1/slices/pdus:
+    post:
+      summary: 'Count PDU sessions of a slice in or out'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /nnsacf-nsac/v1/slices/local-configs/update:
+    post:
+      summary: 'Update the local limits (from another NSACF)'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /nnsacf-nsac/v1/slices/roaming-quotas/query:
+    post:
+      summary: 'Ask for the quota of a roaming partner'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /nnsacf-slice-ee/v1/subscriptions:
+    post:
+      summary: 'Create a subscription'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /nnsacf-slice-ee/v1/subscriptions/{subscriptionId}:
+    put:
+      summary: 'Replace a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a subscription'
+      parameters:
+        - {name: subscriptionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}

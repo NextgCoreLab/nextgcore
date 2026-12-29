@@ -8,21 +8,11 @@ Configuration comes from a YAML file (default `/etc/nextgcore/mme.yaml`, `-c/--c
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/epc/mme.yaml` (mounted by `docker-compose-epc.yml`, which runs the daemon as `-c /etc/nextgcore/mme.yaml` at `172.24.0.5` and publishes `36412/sctp` on `127.0.0.1`, or on `NEXTGCORE_RAN_PUBLISH_ADDR` for an external eNB; abridged, the shipped file also carries a commented-out `overload:` block):
+From `nextgcore/docker/rust/configs/epc/mme.yaml` (mounted by `docker-compose-epc.yml`, which runs the daemon as `-c /etc/nextgcore/mme.yaml` at `172.24.0.5` and publishes `36412/sctp` on `127.0.0.1`, or on `NEXTGCORE_RAN_PUBLISH_ADDR` for an external eNB), without its comments:
 
 ```yaml
-# NextGCore MME Configuration for Docker EPC Deployment
-# Rust implementation
-
 logger:
-  file:
-    path: /var/log/nextgcore/mme.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 mme:
   freeDiameter: /etc/freeDiameter/mme.conf
@@ -37,10 +27,6 @@ mme:
         - address: 172.24.0.3
       smf:
         - address: 172.24.0.4
-  metrics:
-    server:
-      - address: 172.24.0.5
-        port: 9090
   gummei:
     - plmn_id:
         mcc: "999"
@@ -82,7 +68,7 @@ All keys live under `mme:`. Every field is optional.
 | `time.t3402.value` / `t3412.value` / `t3423.value` | u64 (s) | built-in | EMM timers signalled to the UE. |
 | `overload.max_ue` | usize | `0` (off) | Above this many attached UEs the MME sends S1AP OVERLOAD START to every eNB, and OVERLOAD STOP when the count falls to 90% of it (TS 36.413 §8.7.6). |
 
-Not read: `logger.*`, `global.max.*`. There is no `mme.metrics.server` (removed from the shipped config, #1312): the metrics endpoint is `MME_METRICS_ADDR` / `NEXTGCORE_METRICS_BIND`.
+`logger.level` is read too, see the flags below. A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads). The metrics endpoint is `MME_METRICS_ADDR` / `NEXTGCORE_METRICS_BIND`.
 
 ## Command-line flags
 
@@ -92,8 +78,8 @@ From the clap `Args` struct in `src/bins/nextgcore-mmed/src/main.rs`:
 |---|---|---|---|
 | `-c, --config` | path | `/etc/nextgcore/mme.yaml` | Configuration file path. |
 | `-l, --log-level` | string | `logger.level`, else `info` | Log level (`trace`/`debug`/`info`/`warn`/`error`; anything else is `info`). Without the flag, the config's `logger.level`, else `info`; `RUST_LOG` overrides both (#691). |
-| `--no-color` | flag | off | Disable colored output. |
-| `-d, --daemon` | flag | off | Daemon mode. |
+| `--no-color` | flag | off | Accepted, without effect. `RUST_LOG_STYLE=never` turns the colours off. |
+| `-d, --daemon` | flag | off | Accepted, without effect: the daemon stays in the foreground. |
 
 ## Cargo feature: `kernel-sctp`
 

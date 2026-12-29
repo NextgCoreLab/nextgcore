@@ -163,6 +163,15 @@ paths:
         '404':
           $ref: '#/components/responses/404'
 
+  /searches/{searchId}/complete:
+    get:
+      summary: 'Read the complete result of a stored search'
+      parameters:
+        - {name: searchId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
 components:
   schemas:
     NfType:

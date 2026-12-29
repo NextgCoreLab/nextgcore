@@ -1872,14 +1872,9 @@ mod request_timeout_tests {
             .await
             .unwrap();
         let primary_addr = primary_listener.local_addr().unwrap();
-        // Bind then drop, so the port is (almost certainly) closed: an alternate that
-        // cannot be dialled at all.
-        let dead_addr = {
-            let l = DiameterListener::bind(([127, 0, 0, 1], 0).into())
-                .await
-                .unwrap();
-            l.local_addr().unwrap()
-        };
+        // An alternate that cannot be dialled at all. No `bind(:0)` of another test is ever
+        // given port 1; one that was bound and dropped can be.
+        let dead_addr = ([127, 0, 0, 1], 1).into();
 
         let primary = spawn_silent_peer(primary_listener);
         let mut client =

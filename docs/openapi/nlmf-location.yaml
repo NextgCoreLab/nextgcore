@@ -41,47 +41,37 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
-  /provide-location-info:
+  /cancel-location:
     post:
-      summary: Provide location information
-      operationId: ProvideLocationInfo
+      summary: 'Cancel a periodic or triggered location'
       requestBody:
-        required: true
         content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/ProvideLocationRequest"
+          '*/*': {}
       responses:
-        "200":
-          description: Location info provided
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/LocationInfo"
-        "400":
-          $ref: "#/components/responses/BadRequest"
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
-  /location-updates/{transactionId}:
-    delete:
-      summary: Cancel location update
-      operationId: CancelLocation
-      parameters:
-        - $ref: "#/components/parameters/TransactionId"
+  /location-context-transfer:
+    post:
+      summary: 'Take over the location context of another LMF'
+      requestBody:
+        content:
+          '*/*': {}
       responses:
-        "204":
-          description: Location update cancelled
-        "404":
-          $ref: "#/components/responses/NotFound"
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /measure-location:
+    post:
+      summary: 'Measure the location of a UE'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
-  parameters:
-    TransactionId:
-      name: transactionId
-      in: path
-      required: true
-      schema:
-        type: string
-
   schemas:
     LocationRequest:
       type: object
@@ -106,21 +96,6 @@ components:
           type: array
           items:
             type: string
-
-    ProvideLocationRequest:
-      type: object
-      required:
-        - supi
-      properties:
-        supi:
-          type: string
-        locationEstimate:
-          $ref: "#/components/schemas/GeographicArea"
-        accuracyFulfilmentIndicator:
-          type: string
-          enum:
-            - REQUESTED_ACCURACY_FULFILLED
-            - REQUESTED_ACCURACY_NOT_FULFILLED
 
     LocationInfo:
       type: object

@@ -4,25 +4,15 @@ The NSSF (Network Slice Selection Function, `nextgcore-nssfd`) selects the netwo
 
 Configuration is split between a YAML file (default path `/etc/nextgcore/nssf.yaml`, overridable with `-c/--config`) and command-line flags, plus two environment variables (`NEXTGCORE_NSSF_STATE_FILE`, `OTEL_EXPORTER_OTLP_ENDPOINT`). For the SBI, the CLI `--sbi-addr`/`--sbi-port` beat the YAML `nssf.sbi.server[0]` address/port, which beat `127.0.0.1`/`7777` (#1312; the YAML used to override the flags). What is registered with the NRF is set apart from the bind: `--sbi-advertise`, `NEXTGCORE_SBI_ADVERTISE`, the YAML `advertise`, then the bind address, never a wildcard.
 
-> **Honesty note:** NSSF behavior is validated by this project's own unit tests and matched-simulator docker E2E only, not by third-party conformance certification. Two stances are explicitly non-strict by design (documented in code comments as matched-sim back-compat): availability updates are **default-allow** — any non-empty NF Id is treated as authorized without an NRF lookup, and with no `supported_snssai_list` configured every reported S-NSSAI is accepted. The NSSF advertises `supportedFeatures: "1"` and does not advertise the REROUTE capability (TS 29.531 §6.1.6.3 per code comment). The `-k/--kill` flag is refused with an error (not supported), and the TLS flags are not wired into the actual HTTP/2 listener (see below).
+> **Honesty note:** NSSF behavior is validated by this project's own unit tests and matched-simulator docker E2E only, not by third-party conformance certification. Two stances are explicitly non-strict by design (documented in code comments as matched-sim back-compat): availability updates are **default-allow** — any non-empty NF Id is treated as authorized without an NRF lookup, and with no `supported_snssai_list` configured every reported S-NSSAI is accepted. The NSSF advertises `supportedFeatures: "1"` and does not advertise the REROUTE capability (TS 29.531 §6.1.6.3 per code comment). The `-k/--kill` flag is refused with an error (not supported).
 
 ## Example configuration
 
-From `nextgcore/docker/rust/configs/5gc/nssf.yaml`:
+From `nextgcore/docker/rust/configs/5gc/nssf.yaml`, without its comments:
 
 ```yaml
-# NSSF (Network Slice Selection Function) Configuration
-# Docker container configuration for 5G Core deployment
-
 logger:
-  file:
-    path: /var/log/nextgcore/nssf.log
   level: info
-
-global:
-  max:
-    ue: 1024
-    peer: 64
 
 nssf:
   sbi:
@@ -36,17 +26,11 @@ nssf:
         - uri: https://172.23.0.10:7777
           s_nssai:
             sst: 1
-    # TLS configuration (G36: SBI TLS)
-    # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
-    tls:
-      enabled: false
-      cert: /etc/nextgcore/certs/nssf.crt
-      key: /etc/nextgcore/certs/nssf.key
-      ca: /etc/nextgcore/certs/ca.crt
-      min_version: "1.2"
+    oauth2:
+      require: false
 ```
 
-An OAuth2-enforcing variant (`nssf-oauth2.yaml`, used via `docker-compose.oauth2.yml`) is identical except it adds:
+An OAuth2-enforcing variant (`nssf-oauth2.yaml`, used via `docker-compose.oauth2.yml`) is identical except for:
 
 ```yaml
 nssf:
@@ -75,16 +59,14 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `nssf.supported_snssai_list[].sst` | u8 | **required** | Slice/Service Type of the S-NSSAI. |
 | `nssf.supported_snssai_list[].sd` | string | absent (no SD) | Slice Differentiator as a hex string. The reserved value `FFFFFF` (and any non-hex string) is treated as "no SD". |
 
-### Parsed-but-inert / decorative YAML fields
+### Other settings
 
-Unknown YAML keys are silently ignored by serde. In the shipped example file:
-
-- **`logger.level` is read; `logger.file.path` is inert.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691). No file logging is wired (see `--log-file` below).
-- **`global.max.ue` / `global.max.peer` are inert** — no `global` section exists in the deserialize structs; the only pool cap is CLI `--max-nf`.
+- **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
+- **NF limit.** It is `--max-nf`, not a key of the file.
 - **`nssf.sbi.client.nsi[]` (uri, s_nssai, optional nsi_id) is LOADED** (#93). Each entry installs one Network Slice Instance into the context, which is what `slice-info-request-for-pdu-session` and `slice-info-request-for-other-purpose` resolve against. Until #93 `SbiClientYaml` declared only `nrf`, so this block — present in every shipped config — deserialised into nothing, `nsi_add` had no production caller, and **every** PDU-session selection was answered `403`. An entry with no `s_nssai` is skipped with a warning rather than installed under a guessed SST. With no entries at all the daemon logs an ERROR at startup naming the consequence (it still serves the registration and NSSAI-availability scenarios, which do not consult the NSI table, so it does not refuse to boot).
-- **`nssf.sbi.tls.*` (enabled/cert/key/ca/min_version) is inert.** TLS is CLI-flag-only, and even those flags only populate a legacy config (next section).
+- **TLS.** The listener follows the SBI security profile and, under `dev`, `--tls`/`--tls-cert`/`--tls-key` (#1795).
 
-Note this differs from some sibling NFs: `nssf.sbi.server[]` **is** read here (and wins over the CLI flags), and there is no `--nrf-uri` CLI fallback.
+A key that this page does not name is ignored without a message, see [Keys that no NF reads](overview.md#keys-that-no-nf-reads).
 
 ## Network Slice Replacement (`nssf.snssai_replacement_file`)
 
@@ -156,7 +138,7 @@ From the clap `Args` struct in `src/bins/nextgcore-nssfd/src/main.rs`:
 - **Availability-update admission is default-allow.** 403 `NOT_AUTHORIZED` is returned only for a missing/empty NF Id (deliberately no NRF authorization lookup, per code comment); 403 `SNSSAI_NOT_SUPPORTED` only when `supported_snssai_list` is configured *and* a reported S-NSSAI falls outside it. Success returns 200 with `authorizedNssaiAvailabilityData` — or **204 No Content when no supported S-NSSAIs remain** after the update (TS 29.531 §6.2.3.2.3.1 per code comment). Availability PATCH requires `Content-Type: application/json-patch+json` (else 415, RFC 6902 / TS 29.531 §6.2 per code comment) and is applied to a clone, committed only if the patched document re-validates.
 - **Notifications are fire-and-forget.** Availability changes spawn one Tokio task per matching subscription, POSTing `NssfEventNotification` with bounded timeouts (2 s connect, 3 s request); delivery failures are logged, never retried, and the AMF whose own update caused the change is excluded (it gets the data in its direct response).
 - **State persistence is per-mutation, not shutdown-only.** With a state file configured, subscriptions and availability documents are atomically rewritten on every add/update/delete and reloaded at startup; a corrupt or missing file is logged and skipped, starting empty.
-- **Config parse errors are silent.** The YAML is parsed with `if let Ok(...)`: a type mismatch anywhere (e.g. a non-numeric `sst`) silently discards the *entire* `nssf` section and the daemon proceeds on CLI defaults — check the startup log for the expected "NRF URI configured" / "Target AMF Set configured" lines.
+- **A configuration that does not parse stops the start** (#1313), for example a non-numeric `sst`. Without a file the NSSF starts with the defaults.
 - **Environment variables:** `NEXTGCORE_NSSF_STATE_FILE` (state-file path; lower precedence than `--state-file`) and `OTEL_EXPORTER_OTLP_ENDPOINT` (no effect: no exporter is built in). `RUST_LOG` is **not** honored by this binary.
 
 ## Metrics endpoint (#1334)
