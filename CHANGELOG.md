@@ -335,6 +335,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Bearer Request, the UE gets a PCO and not an extended PCO.
 - #3836 (deploy): with `PROFILE=epc` on OpenShift the EPC pods are no longer bound to nodes with the
   label `nextg.io/dataplane=true`. Set `OPENSHIFT_DATAPLANE_NODE_LABELLED=true` to keep them there.
+- #3807 (amfd): amfd asks SMFs to give EPS bearer identities back (`revokeEbiList`). Set
+  `AMF_EBI_REVOCATION=0` with an SMF of another vendor that ignores the list but answers with
+  success: two sessions would have the same identity. An older smfd needs no setting: amfd sees in
+  its answer that it does not know the request, and the session keeps its identity.
 
 ### Added
 - **nrfd logs each refused access token request** (#2620). One WARN line names the RFC 6749 error,
@@ -1100,9 +1104,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - amfd: `amf.report_slices` reports the slices and the slice groups (NSAG) of the tracking areas to
   the NSSF. Off by default. Turn it on at all AMFs of the network together: once one AMF reports,
   the NSSF refuses the UEs in the areas of an AMF that does not (#3716).
-- amfd: with `AMF_EBI_REVOCATION=1` a QoS flow that may pre-empt gets the EPS bearer identity of a
-  less important one when the UE has none free (#3807). Off by default; it needs SMFs that handle
-  `revokeEbiList`.
+- amfd: a QoS flow that may pre-empt gets the EPS bearer identity of a less important one when the UE
+  has none free. The UE hears of the end of the old use first. On by default;
+  `AMF_EBI_REVOCATION=0` turns it off (#3807).
 - smfd: `revokeEbiList` in Nsmf_PDUSession_UpdateSMContext takes the EPS bearer identities from the
   QoS flows, and the UE and the NG-RAN are told. With the one of the default flow the others go back
   to the AMF too (TS 23.502 §4.11.1.4.1). The flows stay, and go over the default bearer in EPS.
