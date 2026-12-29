@@ -62,6 +62,8 @@ assert env("smf")["SMF_UDM"] == "1" and env("smf")["SMF_PGW_FQDN"]
 assert env("hss")["HSS_NRF_URI"] == f"https://nrf.{namespace}.svc.cluster.local:7777"
 tls = [v["secret"] for v in pod_spec(deployments["hss"])["volumes"] if v["name"] == "sbi-tls"]
 assert tls[0]["secretName"] == "nf-tls-hss" and not tls[0].get("optional"), tls
+mounts = [m["mountPath"] for m in pod_spec(deployments["hss"])["containers"][0]["volumeMounts"] if m["name"] == "sbi-tls"]
+assert mounts == [os.path.dirname(env("hss")["NEXTGCORE_NRF_TLS_CLIENT_CERT"])], mounts
 assert "envFrom" not in pod_spec(deployments["hss"])["containers"][0]
 
 # Both UEs are the same subscriber, so one of them runs.

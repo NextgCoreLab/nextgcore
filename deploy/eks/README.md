@@ -305,8 +305,10 @@ PROFILE=interworking ./build-and-push.sh    # names the build commands for what 
 ENABLE_DATAPLANE=true PROFILE=interworking N26=true ./deploy-eks.sh
 ```
 
-The nodes need what PROFILE=epc needs: the label `nextg.io/dataplane=true` and
-the `sctp` kernel module, because S1-MME is kernel SCTP. On OpenShift use
+**The EPC needs the `sctp` kernel module on the node**: S1-MME is kernel SCTP and has
+no other transport. How to look for it and load it: [Node prerequisite: the `sctp`
+module](#profileepc). The nodes also need the label `nextg.io/dataplane=true`, as for
+PROFILE=epc. On OpenShift use
 `OPENSHIFT_PHASE=p2`. In `p1` and `p1b` there is no `sgwu`, and `sgwc` waits for it.
 
 **Two UEs, one subscriber.** `ue` and `lte-ue` have the same IMSI. `lte-ue` has 0
@@ -315,7 +317,7 @@ core sees one subscriber that registers in two places. To go from the 5GS to the
 
 ```bash
 kubectl scale -n nextg-interworking deploy/ue --replicas=0
-kubectl rollout status -n nextg-interworking deploy/ue
+kubectl wait -n nextg-interworking --for=delete pod -l app.kubernetes.io/name=ue
 kubectl scale -n nextg-interworking deploy/lte-ue --replicas=1
 ```
 
