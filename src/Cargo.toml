@@ -222,7 +222,6 @@ nextgcore-s1ap = { path = "libs/nextgcore-s1ap" }
 nextgcore-s1ap-gen = { path = "libs/nextgcore-s1ap-gen" }
 nextgcore-sbcap-gen = { path = "libs/nextgcore-sbcap-gen" }
 nextgcore-dbi = { path = "libs/nextgcore-dbi" }
-nextgcore-app = { path = "libs/nextgcore-app" }
 nextgcore-metrics = { path = "libs/nextgcore-metrics" }
 nextgcore-demo = { path = "libs/nextgcore-demo" }
 nextgcore-proto = { path = "libs/nextgcore-proto" }

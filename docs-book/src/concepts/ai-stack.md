@@ -162,7 +162,7 @@ State lives in a process-wide `DccfContext` (`context.rs`): the subscription map
 The "6G" surface beyond NWDAF/DCCF is deliberately non-normative — there is no frozen Rel-20 Stage-3 wire spec to conform to, and the landing page carries that disclaimer inline. In code it amounts to:
 
 - **Intent-based policy** — `nextgcore-pcfd/src/intent_policy.rs` (`IntentPolicyTranslator::translate`) maps a `PolicyIntent` (MaxThroughput, MinLatency, MinEnergy, …) to a `GeneratedPolicy` via a static match table. Its only consumer is `intent_loop.rs`, the closed-loop controller compiled only with `--features intent-loop` and activated by a `pcf.intent` YAML block (#24; see `docs/intent-driven-policy-loop.md`). There is no RL. See the PCF page: [PCF](../configuration/pcf.md).
-- **`6g-extensions` cfg gates** — a compile-time feature of `nextgcore-sbi` and `nextgcore-app` (`Cargo.toml`, `src/lib.rs`) for optional Rel-18+ extensions, not a running subsystem.
+- **`6g-extensions` cfg gates** — a compile-time feature of `nextgcore-sbi` for optional Rel-18+ extensions, and of `nextgcore-app`, which is only the offline network-state snapshot; not a running subsystem.
 
 For ISAC, PQC, semantic communications, and the other TR 22.870-inspired items, the concrete assessment lives in [Gap Analysis: 6G](../gaps/6g-gap-analysis.md) — refer there rather than treating any of them as an implemented core-network capability.
 

@@ -486,10 +486,7 @@ struct TimerValueYaml {
 /// `build_registration_accept` still sends as `None`, so it is parsed and
 /// stored but not yet signalled — see the timer task in TASKS.md.
 ///
-/// Note this is NOT read by `nextgcore_app`'s `parse_time`: that path hangs off
-/// `NextgcoreLocalConf::parse`, which only `ConfigReloadManager` reaches, and
-/// that type is never constructed nor exported. The AMF's own serde path (here)
-/// is the one that actually runs at startup.
+/// Read from the AMF's own file at the start; no shared library reads it.
 #[derive(Debug, Default, Deserialize)]
 struct TimeYaml {
     t3502: Option<TimerValueYaml>,

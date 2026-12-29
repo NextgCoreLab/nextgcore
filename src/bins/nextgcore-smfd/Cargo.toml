@@ -49,7 +49,6 @@ nextgcore-metrics = { workspace = true }
 # #2670: the RADIUS client for the DN-AAA servers.
 nextgcore-radius = { workspace = true }
 nextgcore-diameter = { workspace = true }
-nextgcore-app = { workspace = true }
 # The demo: config block (nextgsim#458). Read by every build, so a demo block
 # naming a demo this build was not compiled with fails start-up.
 nextgcore-demo = { workspace = true }
