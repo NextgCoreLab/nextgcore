@@ -36,6 +36,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PcfBinding"
+
     get:
       summary: Discover PCF binding
       operationId: GetPCFBindings
@@ -90,6 +91,119 @@ paths:
           description: PCF binding deleted
         "404":
           $ref: "#/components/responses/NotFound"
+
+    patch:
+      summary: 'Modify a PCF binding of a PDU session'
+      parameters:
+        - {name: bindingId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pcf-ue-bindings:
+    post:
+      summary: 'Create a PCF binding of a UE'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'List or find PCF bindings of UEs'
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pcf-ue-bindings/{bindingId}:
+    patch:
+      summary: 'Modify a PCF binding of a UE'
+      parameters:
+        - {name: bindingId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a PCF binding of a UE'
+      parameters:
+        - {name: bindingId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pcf-mbs-bindings:
+    post:
+      summary: 'Create a PCF binding of an MBS session'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    get:
+      summary: 'List or find PCF bindings of MBS sessions'
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /pcf-mbs-bindings/{bindingId}:
+    patch:
+      summary: 'Modify a PCF binding of an MBS session'
+      parameters:
+        - {name: bindingId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a PCF binding of an MBS session'
+      parameters:
+        - {name: bindingId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /subscriptions:
+    post:
+      summary: 'Create a subscription'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /subscriptions/{subId}:
+    put:
+      summary: 'Replace a subscription'
+      parameters:
+        - {name: subId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a subscription'
+      parameters:
+        - {name: subId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
   schemas:

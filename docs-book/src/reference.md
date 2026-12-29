@@ -15,7 +15,7 @@ The matrix is extracted from the live router/handler code, not from claims.
 
 ## OpenAPI Specifications
 
-The [API index](../api.html) serves 31 OpenAPI specs from `docs/openapi/*.yaml`, covering the
+The [API index](../api.html) serves 28 OpenAPI specs from `docs/openapi/*.yaml`, covering the
 SBI service surfaces (Namf, Nsmf, Nudm, Npcf incl. UE Policy, Nausf incl. SoR/UPU protection,
 Nnrf incl. the `/oauth2/token` endpoint, and more). Regenerate the index with:
 

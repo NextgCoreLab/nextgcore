@@ -30,6 +30,7 @@ paths:
                 $ref: '#/components/schemas/AuthenticationSubscription'
         '404':
           $ref: '#/components/responses/404'
+
     put:
       summary: Create or update authentication subscription data
       operationId: ModifyAuthenticationSubscription
@@ -45,6 +46,17 @@ paths:
       responses:
         '204':
           description: No Content
+
+    patch:
+      summary: 'Update the sequence number'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
   /subscription-data/{ueId}/authentication-data/authentication-status:
     put:
@@ -62,6 +74,22 @@ paths:
       responses:
         '204':
           description: No Content
+
+    get:
+      summary: 'Read the authentication status'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete the authentication status'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
   /subscription-data/{ueId}/{servingPlmnId}/provisioned-data/am-data:
     get:
@@ -149,6 +177,28 @@ paths:
         '404':
           $ref: '#/components/responses/404'
 
+    put:
+      summary: 'Store the AM policy data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify the AM policy data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
   /policy-data/ues/{ueId}/sm-data:
     get:
       summary: Get SM policy data for UE
@@ -175,6 +225,177 @@ paths:
                 $ref: '#/components/schemas/SmPolicyData'
         '404':
           $ref: '#/components/responses/404'
+
+    put:
+      summary: 'Store the SM policy data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify the SM policy data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /subscription-data/{ueId}/lcs-privacy-data:
+    get:
+      summary: 'Read the LCS privacy data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /subscription-data/{ueId}/uc-data:
+    get:
+      summary: 'Read the user consent'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /policy-data/ues/{ueId}/ue-policy-set:
+    get:
+      summary: 'Read the UE policy set'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    put:
+      summary: 'Store the UE policy set'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify the UE policy set'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /exposure-data/{ueId}/access-and-mobility-data:
+    get:
+      summary: 'Read the access and mobility data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    put:
+      summary: 'Store the access and mobility data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    patch:
+      summary: 'Modify the access and mobility data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete the access and mobility data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /exposure-data/{ueId}/session-management-data/{pduSessionId}:
+    get:
+      summary: 'Read the session management data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+        - {name: pduSessionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    put:
+      summary: 'Store the session management data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+        - {name: pduSessionId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete the session management data'
+      parameters:
+        - {name: ueId, in: path, required: true, schema: {type: string}}
+        - {name: pduSessionId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /exposure-data/subs-to-notify:
+    post:
+      summary: 'Create a subscription'
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+  /exposure-data/subs-to-notify/{subId}:
+    put:
+      summary: 'Replace a subscription'
+      parameters:
+        - {name: subId, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          '*/*': {}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
+
+    delete:
+      summary: 'Delete a subscription'
+      parameters:
+        - {name: subId, in: path, required: true, schema: {type: string}}
+      responses:
+        '2XX': {description: 'Success'}
+        default: {description: 'ProblemDetails'}
 
 components:
   parameters:
@@ -487,12 +708,6 @@ components:
   responses:
     '404':
       description: Not Found
-      content:
-        application/problem+json:
-          schema:
-            $ref: '#/components/schemas/ProblemDetails'
-    '500':
-      description: Internal Server Error
       content:
         application/problem+json:
           schema:
