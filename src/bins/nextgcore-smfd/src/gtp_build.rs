@@ -1235,6 +1235,7 @@ pub fn build_create_bearer_request(
     linked_ebi: u8,
     tft: &[u8],
     pti: Option<u8>,
+    options: Option<&ProtocolOptions>,
 ) -> Vec<u8> {
     let mut builder =
         Gtp2MessageBuilder::new(gtp2_message_type::CREATE_BEARER_REQUEST).teid(sess.sgw_s5c_teid);
@@ -1282,6 +1283,10 @@ pub fn build_create_bearer_request(
     bc_builder = bc_builder
         .add_bearer_qos(&bearer_qos)
         .add_charging_id(sess.charging.id);
+    // The mapped 5GS parameters (#3811), for this bearer.
+    if let Some(options) = options {
+        bc_builder = bc_builder.add_options(options);
+    }
 
     builder = bc_builder.end();
     builder.build()
@@ -1682,7 +1687,7 @@ mod tests {
         // Create new TFT, one bidirectional filter (id 1, precedence 16): UDP
         // (TS 24.008 §10.5.6.12).
         let tft = [0x21, 0x31, 0x10, 0x02, 0x30, 0x11];
-        let msg = build_create_bearer_request(&sess, &bearer, 5, &tft, None);
+        let msg = build_create_bearer_request(&sess, &bearer, 5, &tft, None, None);
         #[rustfmt::skip]
         let expected: &[u8] = &[
             // Header: type 95; length 79; SGW S5-C TEID 3.
@@ -1813,7 +1818,9 @@ mod tests {
         );
         let tft = [0x21, 0x31, 0x10, 0x02, 0x30, 0x11];
         assert_eq!(
-            sent(build_create_bearer_request(&sess, &bearer, 5, &tft, None)),
+            sent(build_create_bearer_request(
+                &sess, &bearer, 5, &tft, None, None
+            )),
             expected,
             "Create Bearer Request"
         );

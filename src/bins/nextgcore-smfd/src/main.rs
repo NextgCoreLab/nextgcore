@@ -55,6 +55,7 @@ mod emergency_dnns; // #2670: the DNNs of emergency services, for EPS
 mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23.401 §5.4.1)
 mod eps_flows; // #3801: the EPS bearers of a session's QoS flows
 mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communication
+mod eps_rules; // #3811: the QoS rule of a dedicated EPS bearer, for the UE
 mod eps_takeover; // #3707: a session that its UE takes to EPS without N26
 mod eps_tft; // #619: the EPS TFT / TAD coding (TS 24.008 §10.5.6.12)
 mod eps_to_5gs; // #475: EPS→5GS handover over N26, the PGW-C+SMF side (TS 23.502 §4.11.1.2.2)
@@ -4911,8 +4912,7 @@ fn session_setup_flows(
         .as_ref()
         .map(eps_to_5gs::session_bearers)
         .unwrap_or_default();
-    // An EPS→5GS flow's QFI is its EBI (`eps_to_5gs`); a 5G flow has its own.
-    let qfi_of = |b: &context::SmfBearer| if b.qfi != 0 { b.qfi } else { b.ebi };
+    let qfi_of = eps_to_5gs::qfi_in_5gs;
     // The default flow, as the binding authorised it. When the session holds its
     // bearer (an EPS→5GS one), that bearer's ARP pre-emption flags and EBI go with
     // it (#1147 review m1, M1).
@@ -5190,17 +5190,13 @@ async fn an_initiated_modification(sm_context_ref: &str, n2_bytes: &[u8]) -> Sbi
 /// FAR id of the `n`-th (1-based) additional NG-U tunnel of a split PDU session (#582).
 const DC_TUNNEL_FAR_BASE: u32 = 0x70;
 
-/// The session's dedicated flows with a downlink PDR of their own (`0x30 + EBI`, #583):
-/// `(QFI, downlink filters)`. #2395: those the EPS→5GS execution installed
+/// The session's dedicated flows with a downlink PDR of their own (`0x30 + EBI`, #583). #2395: those the EPS→5GS execution installed
 /// (`dedicated_dl_ebis`), which are the PDRs the UPF holds; the default flow is not one.
-fn dedicated_dl_flows(sess: &context::SmfSess) -> Vec<(u8, Vec<String>)> {
+fn dedicated_dl_flows(sess: &context::SmfSess) -> Vec<eps_to_5gs::DedicatedDownlink> {
     eps_to_5gs::session_bearers(sess)
         .iter()
         .filter(|b| sess.dedicated_dl_ebis.contains(&b.ebi))
-        .filter_map(|b| {
-            let f = eps_to_5gs::downlink_filters(b);
-            (!f.is_empty()).then_some((b.ebi, f))
-        })
+        .filter_map(eps_to_5gs::DedicatedDownlink::of)
         .collect()
 }
 
@@ -5223,14 +5219,10 @@ fn split_collapse(sess: &context::SmfSess, params: &mut n4_build::SessionModific
     params
         .remove_far_ids
         .extend(sess.dc_tunnel_fars.iter().copied());
-    for (ebi, filters) in dedicated_dl_flows(sess) {
-        params.replace_pdrs.push(eps_to_5gs::dedicated_dl_pdr(
-            ebi,
-            &filters,
-            sess.address(),
-            2,
-        ));
-    }
+    let flows = dedicated_dl_flows(sess);
+    params
+        .replace_pdrs
+        .extend(flows.iter().map(|flow| flow.pdr(sess.address(), 2)));
 }
 
 /// #582, TS 38.413 §8.2.5.2 / TS 23.502 §4.3.3.2: a Modify Indication for a split PDU
@@ -5287,15 +5279,17 @@ async fn split_pdu_session_modification(
     // The session's flows at the UPF: the default one (PDR 2 / FAR 2) and each dedicated
     // flow with a downlink PDR of its own.
     let default_qfi = lookup_policy_binding(sm_context_ref).map(|b| b.qfi);
-    let dedicated: Vec<(u8, Vec<String>)> =
-        sess.as_ref().map(dedicated_dl_flows).unwrap_or_default();
+    let dedicated = sess.as_ref().map(dedicated_dl_flows).unwrap_or_default();
 
     let dedicated_qos: Vec<(u8, (u8, u8))> = sess
         .as_ref()
         .map(eps_to_5gs::session_bearers)
         .unwrap_or_default()
         .iter()
-        .map(|b| (b.ebi, (b.qos.index, b.qos.arp_priority_level)))
+        .map(|b| {
+            let qos = (b.qos.index, b.qos.arp_priority_level);
+            (eps_to_5gs::qfi_in_5gs(b), qos)
+        })
         .collect();
     let smf_n4_seid = smf_n4_seid_for(sm_context_ref);
 
@@ -5311,7 +5305,7 @@ async fn split_pdu_session_modification(
             if Some(q) == default_qfi {
                 default_tunnel = Some(i);
                 confirmed.push(q);
-            } else if dedicated.iter().any(|(e, _)| *e == q) {
+            } else if dedicated.iter().any(|flow| flow.qfi == q) {
                 placed.push((q, i));
                 confirmed.push(q);
             } else {
@@ -5360,7 +5354,7 @@ async fn split_pdu_session_modification(
             .iter()
             .filter(|&&(_, i)| far_of(i) == far)
             .map(|(q, _)| {
-                let qos = dedicated_qos.iter().find(|(ebi, _)| ebi == q)?.1;
+                let qos = dedicated_qos.iter().find(|(qfi, _)| qfi == q)?.1;
                 transport_marking::dscp(qos.0, qos.1)
             });
         let first = dscps.next().flatten();
@@ -5397,12 +5391,12 @@ async fn split_pdu_session_modification(
             .collect(),
         replace_pdrs: dedicated
             .iter()
-            .map(|(e, filters)| {
+            .map(|flow| {
                 let far = placed
                     .iter()
-                    .find(|(q, _)| q == e)
+                    .find(|(q, _)| *q == flow.qfi)
                     .map_or(2, |&(_, i)| far_of(i));
-                eps_to_5gs::dedicated_dl_pdr(*e, filters, address, far)
+                flow.pdr(address, far)
             })
             .collect(),
         ..Default::default()
@@ -7573,6 +7567,7 @@ async fn establish_sm_context(
             let plan = pcc_sdf::plan(
                 &decision.pcc_decisions,
                 &pcc_sdf::DefaultFlow {
+                    of_bearers: &[],
                     qfi: session_qos.sdf_flow().qfi,
                     five_qi: decision.def_five_qi,
                     arp: decision.def_arp.as_ref(),
@@ -15906,7 +15901,7 @@ fn default_flow_bit_rates(sm_context_ref: &str, qfi: u8) -> Option<n2_transfer::
         .and_then(|ctx| ctx.sess_find_by_sm_context_ref(sm_context_ref))?;
     eps_to_5gs::session_bearers(&sess)
         .into_iter()
-        .find(|b| (if b.qfi != 0 { b.qfi } else { b.ebi }) == qfi)
+        .find(|b| eps_to_5gs::qfi_in_5gs(b) == qfi)
         .map(|b| n2_transfer::Gbr {
             mfbr_dl: b.qos.mbr_downlink,
             mfbr_ul: b.qos.mbr_uplink,
@@ -16500,7 +16495,9 @@ async fn pcc_sdf_at_upf(
         return PccSdfOutcome::default();
     }
     let uplink = psa_uplink(sm_context_ref);
+    let of_bearers = eps_rules::of_session(sm_context_ref);
     let default_flow = pcc_sdf::DefaultFlow {
+        of_bearers: &of_bearers,
         qfi: binding.pcc_sdf_flow.map_or(binding.qfi, |f| f.qfi),
         five_qi: dec.def_five_qi,
         arp: dec.def_arp.as_ref(),
@@ -17356,6 +17353,7 @@ mod tests {
     mod ebi_revocation;
     mod emergency_without_supi;
     mod eps_flows;
+    mod eps_rules;
     pub(crate) mod eps_transfer;
     mod establishment_outcome;
     mod ethernet_sessions;
@@ -35582,12 +35580,12 @@ mod tests {
     }
 
     /// The Session Modification that releases the forwarding tunnel of QFI 1: Remove PDR
-    /// 0x51, Remove FAR 0x50, Remove QER 0x51.
+    /// 0x101, Remove FAR 0x50, Remove QER 0x101.
     fn forwarding_release_body() -> Vec<u8> {
         n4_build::build_session_modification_request(&n4_build::SessionModificationParams {
-            remove_pdr_ids: vec![0x51],
+            remove_pdr_ids: vec![0x101],
             remove_far_ids: vec![0x50],
-            remove_qer_ids: vec![0x51],
+            remove_qer_ids: vec![0x101],
             ..Default::default()
         })
     }
@@ -35835,9 +35833,9 @@ mod tests {
         assert_eq!(
             mods[1],
             n4_build::build_session_modification_request(&n4_build::SessionModificationParams {
-                remove_pdr_ids: vec![0x51, 0x52],
+                remove_pdr_ids: vec![0x101, 0x102],
                 remove_far_ids: vec![0x50],
-                remove_qer_ids: vec![0x51, 0x52],
+                remove_qer_ids: vec![0x101, 0x102],
                 ..Default::default()
             }),
             "the rules installed for QFIs 1 and 2 are removed"
@@ -44159,10 +44157,18 @@ mod tests {
             .iter()
             .find_map(|b| srr_ops_1390(b).0.first().map(|c| c.0))
             .expect("the GTPUPM SRR");
-        await_n1n2_1385(&posts, 2).await;
+        // The policy change's alone: with this method the NG-RAN measures nothing.
+        assert_eq!(await_n1n2_1385(&posts, 1).await.len(), 1);
 
         // The PCF disables the rule's QoS monitoring; its Remove SRR is held on
         // its way to the PSA while the leg is synced.
+        assert_eq!(
+            upf.modification_bodies()
+                .iter()
+                .position(|b| tdr_updates_2208(b).iter().any(|(_, t)| t.is_none())),
+            None,
+            "IE 271 deactivated before the PCF asked for it"
+        );
         upf.clear_seen();
         cancel_gsm_timer(&reference, timer::SmfTimerId::T3591);
         let deactivated = |bodies: &[Vec<u8>]| {
@@ -44195,8 +44201,9 @@ mod tests {
             .iter()
             .position(|b| srr_ops_1390(b).1 == vec![srr_id])
             .expect("a Remove SRR");
+        let deactivated_at = deactivated(&bodies).expect("IE 271 deactivated");
         assert!(
-            removed_at < deactivated(&bodies).unwrap(),
+            removed_at < deactivated_at,
             "the Remove SRR before IE 271 is deactivated"
         );
         assert!(!qos_mon::active_on(&reference));

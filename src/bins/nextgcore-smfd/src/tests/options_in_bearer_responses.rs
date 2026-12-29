@@ -1,5 +1,5 @@
 //! #3827: the SGW-C passes on the protocol configuration options that a UE puts in its answer to
-//! an EPS bearer context request. The answer means the same with them.
+//! an EPS bearer context request. The bearer is the same with them.
 
 use super::*;
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2Header};
@@ -74,7 +74,10 @@ async fn options_change_nothing_in_a_bearer_response_3827() {
         let teid = teid_of(&answer);
         let asked = sgw.is_asked().await;
         answers(&sgw, &asked, teid, 16, options).await;
-        until("bearer 6 is active", || flow_of_6(&answer) == Some(6)).await;
+        until("bearer 6 is active", || {
+            flow_of_6(&answer) == Some(QFI_OF_6)
+        })
+        .await;
         assert_eq!(filters(&answer), 1);
 
         // Update Bearer Response.
@@ -97,7 +100,7 @@ async fn options_change_nothing_in_a_bearer_response_3827() {
         };
         let asked = sgw.ask(kind::DELETE_BEARER_COMMAND, teid, fill).await;
         assert_eq!(asked.header.message_type, kind::DELETE_BEARER_REQUEST);
-        assert_eq!(flow_of_6(&answer), Some(6));
+        assert_eq!(flow_of_6(&answer), Some(QFI_OF_6));
         answers(&sgw, &asked, teid, 16, options).await;
         until("bearer 6 is gone", || flow_of_6(&answer).is_none()).await;
         assert_eq!(at(&answer).bearer_ids.len(), 1);

@@ -359,6 +359,7 @@ fn the_filters_of_a_session_have_a_limit_3509() {
     held.apply(&json!({ "pccRules": rules, "qosDecs": { "q": qos } }));
     let plan = |ethernet| {
         let flow = crate::pcc_sdf::DefaultFlow {
+            of_bearers: &[],
             address: Default::default(),
             qfi: 9,
             five_qi: 9,

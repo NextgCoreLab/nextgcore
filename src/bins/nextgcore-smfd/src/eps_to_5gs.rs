@@ -50,17 +50,23 @@ const UL_FAR_ID: u32 = 1;
 /// #583: per-bearer N4 rule ids, offset by the EBI (5..=15), so every bearer's rules are
 /// distinct, stable across the procedure, and removable without having been recorded.
 ///
-/// - `0x10 + EBI`: a dedicated bearer's N3 uplink PDR (QFI = EBI) and its QER (MBR, GBR).
+/// - `0x10 + EBI`: a dedicated bearer's N3 uplink PDR and its QER (MBR, GBR).
 /// - `0x30 + EBI`: a dedicated bearer's downlink PDR (its TFT's downlink filters), installed
 ///   at execution through FAR 2 and the bearer's QER, so its packets leave on N3 marked with
 ///   its QFI.
-/// - `0x50 + EBI`: a bearer's indirect-forwarding PDR and QER (TS 23.502 §4.11.1.2.2.2 step
+/// - `0x100 + EBI`, or a QFI: an indirect-forwarding PDR and QER (TS 23.502 §4.11.1.2.2.2 step
 ///   12); `FORWARDING_FAR_ID` is the one FAR they share, toward the target NG-RAN's DL
 ///   forwarding tunnel.
 const DEDICATED_RULE_BASE: u8 = 0x10;
 const DEDICATED_DL_PDR_BASE: u16 = 0x30;
-const FORWARDING_RULE_BASE: u8 = 0x50;
+const FORWARDING_RULE_BASE: u16 = 0x100;
 const FORWARDING_FAR_ID: u32 = 0x50;
+
+/// The PDR, and the QER, that forwards for the EBI or QFI `id`.
+fn forwarding_id(id: u8) -> u16 {
+    FORWARDING_RULE_BASE + u16::from(id)
+}
+
 /// Precedence of a dedicated bearer's DL PDR: ahead of the default bearer's catch-all PDR 2
 /// ([`crate::n4_build::MATCH_ALL_PDR_PRECEDENCE`]; lower wins, TS 29.244 §8.2.11), as a
 /// TFT's filters are ahead of the match-all default.
@@ -169,12 +175,11 @@ fn session_now(id: u64) -> Option<SmfSess> {
     smf_self().read().ok()?.sess_find_by_id(id)
 }
 
-/// The QFI in 5GS of a session's EPS bearer: its EBI for a PDN connection that moves for the first
-/// time, and the QFI that the UE and the UPF know for one that was in 5GS before (#3698).
-fn qfi_in_5gs(sess: &SmfSess, bearer: &context::SmfBearer) -> u8 {
+/// The QFI in 5GS of an EPS bearer: the EBI for the default one of a PDN connection that began in
+/// EPS, and for the others the one that the UE has (#3698, #3811).
+pub(crate) fn qfi_in_5gs(bearer: &context::SmfBearer) -> u8 {
     match bearer.qfi {
         0 => bearer.ebi,
-        _ if sess.handover.creates_sm_context() => bearer.ebi,
         qfi => qfi,
     }
 }
@@ -194,8 +199,8 @@ pub(crate) fn session_bearers(sess: &SmfSess) -> Vec<context::SmfBearer> {
 /// Build step 7's N2 SM information: a `PDUSessionResourceSetupRequestTransfer` (TS 38.413
 /// §9.3.4.1) for the target NG-RAN.
 ///
-/// One QoS flow per EPS bearer, with QFI = EBI — the QFI the EPS establishment already
-/// installed on this session's N4 PDRs — and the E-RAB ID carrying the EBI↔QFI mapping step
+/// One QoS flow per EPS bearer, with the QFI that it has in the mapped 5GS parameters of the UE
+/// ([`qfi_in_5gs`]), and the E-RAB ID carrying the EBI↔QFI mapping step
 /// 7 requires. *"Data forwarding not possible"* and *"Direct Forwarding Path Availability"*
 /// follow the AMF's indications exactly as step 7 and TS 29.502 §5.2.2.2.3 step 2a say.
 fn build_handover_setup_request_transfer(
@@ -211,7 +216,7 @@ fn build_handover_setup_request_transfer(
         .map(|b| QosFlowSetup {
             qos_monitoring: None,
             optional: Default::default(),
-            qfi: b.ebi,
+            qfi: qfi_in_5gs(b),
             // TS 23.502 Annex C: a standardized QCI and its 5QI have the same value, see
             // `gsm_build::qci_for_5qi`.
             five_qi: u16::from(b.qos.index),
@@ -290,7 +295,7 @@ async fn pfcp_create_n3_uplink(
 ///
 /// #583: the same modification installs each dedicated bearer's downlink as a QoS flow --
 /// a PDR on its TFT's downlink filters, through FAR 2 (now the target's N3 tunnel) and the
-/// bearer's QER, so its packets leave marked with its QFI. `dedicated_dl` is `(EBI, filters)`.
+/// bearer's QER, so its packets leave marked with its QFI.
 ///
 /// #619: it also removes the S5/S8-U rules of the dedicated bearers the PGW-C created
 /// (`eps_rules`, their rule indexes): their uplink tunnel is gone with the S5/S8-U, and
@@ -305,7 +310,7 @@ async fn pfcp_switch_to_ngran(
     gnb_teid: u32,
     gnb_addr: [u8; 4],
     address: crate::session_address::SessionAddress,
-    dedicated_dl: &[(u8, Vec<String>)],
+    dedicated_dl: &[DedicatedDownlink],
     eps_rules: &[(u8, bool)],
     old_uplink: &[u16],
 ) -> anyhow::Result<()> {
@@ -324,7 +329,7 @@ async fn pfcp_switch_to_ngran(
         remove_pdr_ids: old_uplink.to_vec(),
         create_pdrs: dedicated_dl
             .iter()
-            .map(|(ebi, filters)| dedicated_dl_pdr(*ebi, filters, address, DL_FAR_ID))
+            .map(|flow| flow.pdr(address, DL_FAR_ID))
             .collect(),
         ..Default::default()
     };
@@ -345,26 +350,44 @@ async fn pfcp_switch_to_ngran(
     Ok(())
 }
 
-/// A dedicated bearer's downlink PDR (`0x30 + EBI`): its TFT's downlink filters, its QER
-/// (QFI = EBI), forwarding through `far_id` -- FAR 2 at execution, or (#582) the FAR of the
-/// additional NG-U tunnel a split PDU session carries it on.
-pub(crate) fn dedicated_dl_pdr(
-    ebi: u8,
-    filters: &[String],
-    address: crate::session_address::SessionAddress,
-    far_id: u32,
-) -> crate::n4_build::PdrParams {
-    crate::n4_build::PdrParams {
-        pdr_id: dedicated_dl_pdr_id(ebi),
-        precedence: DEDICATED_DL_PRECEDENCE,
-        source_interface: 1, // Core
-        ue_ip_address: address.pdi(false),
-        sdf_filters: filters.to_vec(),
-        far_id: Some(far_id),
-        qer_id: Some(u32::from(DEDICATED_RULE_BASE + ebi)),
-        qfi: Some(ebi),
-        urr_ids: vec![crate::SESSION_URR_ID],
-        ..Default::default()
+/// The downlink of the QoS flow of a dedicated bearer.
+pub(crate) struct DedicatedDownlink {
+    pub ebi: u8,
+    pub qfi: u8,
+    filters: Vec<String>,
+}
+
+impl DedicatedDownlink {
+    /// `None` for a bearer without a downlink packet filter.
+    pub(crate) fn of(bearer: &context::SmfBearer) -> Option<Self> {
+        let filters = downlink_filters(bearer);
+        (!filters.is_empty()).then(|| Self {
+            ebi: bearer.ebi,
+            qfi: qfi_in_5gs(bearer),
+            filters,
+        })
+    }
+
+    /// Its PDR (`0x30 + EBI`): the TFT's downlink filters and the bearer's QER, forwarding
+    /// through `far_id` -- FAR 2 at execution, or (#582) the FAR of the additional NG-U tunnel
+    /// a split PDU session carries it on.
+    pub(crate) fn pdr(
+        &self,
+        address: crate::session_address::SessionAddress,
+        far_id: u32,
+    ) -> crate::n4_build::PdrParams {
+        crate::n4_build::PdrParams {
+            pdr_id: dedicated_dl_pdr_id(self.ebi),
+            precedence: DEDICATED_DL_PRECEDENCE,
+            source_interface: 1, // Core
+            ue_ip_address: address.pdi(false),
+            sdf_filters: self.filters.clone(),
+            far_id: Some(far_id),
+            qer_id: Some(u32::from(DEDICATED_RULE_BASE + self.ebi)),
+            qfi: Some(self.qfi),
+            urr_ids: vec![crate::SESSION_URR_ID],
+            ..Default::default()
+        }
     }
 }
 
@@ -510,7 +533,7 @@ fn created_pdr_fteids(body: &[u8]) -> Vec<(u16, u32, [u8; 4])> {
     out
 }
 
-/// A dedicated bearer's QER: its MBR and, for a GBR bearer, its GBR, with QFI = EBI so the
+/// A dedicated bearer's QER: its MBR and, for a GBR bearer, its GBR, with its QFI so the
 /// UPF marks its N3 packets (TS 29.244 §5.4.1; TS 23.501 §5.7.1).
 fn dedicated_qer(bearer: &context::SmfBearer) -> crate::n4_build::QerParams {
     let q = &bearer.qos;
@@ -519,7 +542,7 @@ fn dedicated_qer(bearer: &context::SmfBearer) -> crate::n4_build::QerParams {
         gate_status: (0, 0),
         mbr: (q.mbr_uplink > 0 || q.mbr_downlink > 0).then_some((q.mbr_uplink, q.mbr_downlink)),
         gbr: (q.gbr_uplink > 0 || q.gbr_downlink > 0).then_some((q.gbr_uplink, q.gbr_downlink)),
-        qfi: Some(bearer.ebi),
+        qfi: Some(qfi_in_5gs(bearer)),
     }
 }
 
@@ -564,7 +587,7 @@ async fn pfcp_create_dedicated_uplinks(
                 outer_header_removal: Some(0),
                 far_id: Some(UL_FAR_ID),
                 qer_id: Some(u32::from(DEDICATED_RULE_BASE + b.ebi)),
-                qfi: Some(b.ebi),
+                qfi: Some(qfi_in_5gs(b)),
                 urr_ids: vec![crate::SESSION_URR_ID],
                 ..Default::default()
             })
@@ -603,7 +626,7 @@ async fn pfcp_create_indirect_forwarding(
         create_qers: flows
             .iter()
             .map(|&(ebi, qfi)| QerParams {
-                qer_id: u32::from(FORWARDING_RULE_BASE + ebi),
+                qer_id: forwarding_id(ebi).into(),
                 gate_status: (0, 0),
                 mbr: None,
                 gbr: None,
@@ -613,13 +636,13 @@ async fn pfcp_create_indirect_forwarding(
         create_pdrs: flows
             .iter()
             .map(|&(ebi, _)| PdrParams {
-                pdr_id: u16::from(FORWARDING_RULE_BASE + ebi),
+                pdr_id: forwarding_id(ebi),
                 precedence: FORWARDING_PRECEDENCE,
                 source_interface: 0, // Access: from the source SGW
                 f_teid: Some(crate::n4_build::CHOOSE_F_TEID),
                 outer_header_removal: Some(0),
                 far_id: Some(FORWARDING_FAR_ID),
-                qer_id: Some(u32::from(FORWARDING_RULE_BASE + ebi)),
+                qer_id: Some(forwarding_id(ebi).into()),
                 ..Default::default()
             })
             .collect(),
@@ -634,7 +657,7 @@ async fn pfcp_create_indirect_forwarding(
         .map(|&(ebi, _)| {
             created
                 .iter()
-                .find(|(id, ..)| *id == u16::from(FORWARDING_RULE_BASE + ebi))
+                .find(|(id, ..)| *id == forwarding_id(ebi))
                 .map(|&(_, teid, addr)| (ebi, (teid, addr)))
                 .ok_or(ForwardingError::Incomplete(ebi))
         })
@@ -671,7 +694,7 @@ async fn pfcp_create_n3_indirect_forwarding(
         create_qers: qfis
             .iter()
             .map(|&qfi| QerParams {
-                qer_id: u32::from(FORWARDING_RULE_BASE + qfi),
+                qer_id: forwarding_id(qfi).into(),
                 gate_status: (0, 0),
                 mbr: None,
                 gbr: None,
@@ -681,14 +704,14 @@ async fn pfcp_create_n3_indirect_forwarding(
         create_pdrs: qfis
             .iter()
             .map(|&qfi| PdrParams {
-                pdr_id: u16::from(FORWARDING_RULE_BASE + qfi),
+                pdr_id: forwarding_id(qfi),
                 precedence: FORWARDING_PRECEDENCE,
                 source_interface: 0, // Access: from the source NG-RAN
                 f_teid_choose: Some(N2_FORWARDING_CHOOSE_ID),
                 qfi: Some(qfi),
                 outer_header_removal: Some(0),
                 far_id: Some(FORWARDING_FAR_ID),
-                qer_id: Some(u32::from(FORWARDING_RULE_BASE + qfi)),
+                qer_id: Some(forwarding_id(qfi).into()),
                 ..Default::default()
             })
             .collect(),
@@ -700,9 +723,7 @@ async fn pfcp_create_n3_indirect_forwarding(
     let created = created_pdr_fteids(&body);
     let mut tunnel = None;
     for &qfi in qfis {
-        let Some(&(_, teid, addr)) = created
-            .iter()
-            .find(|(id, ..)| *id == u16::from(FORWARDING_RULE_BASE + qfi))
+        let Some(&(_, teid, addr)) = created.iter().find(|(id, ..)| *id == forwarding_id(qfi))
         else {
             return Err(ForwardingError::Incomplete(qfi));
         };
@@ -745,11 +766,11 @@ fn remove_forwarding(params: &mut crate::n4_build::SessionModificationParams, eb
     }
     params
         .remove_pdr_ids
-        .extend(ebis.iter().map(|&e| u16::from(FORWARDING_RULE_BASE + e)));
+        .extend(ebis.iter().map(|&e| forwarding_id(e)));
     params.remove_far_ids.push(FORWARDING_FAR_ID);
     params
         .remove_qer_ids
-        .extend(ebis.iter().map(|&e| u32::from(FORWARDING_RULE_BASE + e)));
+        .extend(ebis.iter().map(|&e| u32::from(forwarding_id(e))));
 }
 
 /// Release the indirect forwarding tunnels keyed by `ids` (EBIs or QFIs): on expiry of the
@@ -1650,7 +1671,7 @@ async fn handle_prepared_inner(sm_context_ref: &str, transfer: &[u8]) -> SbiResp
         // Identifiers successfully handover to 5GC, which is generated based on the list of
         // accepted QFI(s)"*.
         let flows: Vec<(u8, u8)> = (session_bearers(&sess).iter())
-            .filter_map(|b| Some((b.assigned_ebi()?, qfi_in_5gs(&sess, b))))
+            .filter_map(|b| Some((b.assigned_ebi()?, qfi_in_5gs(b))))
             .filter(|(_, qfi)| accepted.contains(qfi))
             .collect();
         let set_up: Vec<u8> = flows.iter().map(|&(ebi, _)| ebi).collect();
@@ -2052,18 +2073,16 @@ async fn handle_completed_inner(
                     ok
                 })
                 .filter_map(|b| {
-                    let filters = downlink_filters(b);
-                    if filters.is_empty() {
+                    let downlink = DedicatedDownlink::of(b);
+                    if downlink.is_none() {
                         // A match-all PDR here would take the default flow's traffic.
                         log::warn!(
                             "COMPLETED for ref={sm_context_ref}: dedicated EBI {} has no \
                              downlink packet filter, so its downlink stays on the default flow",
                             b.ebi
                         );
-                        None
-                    } else {
-                        Some((b.ebi, filters))
                     }
+                    downlink
                 })
                 .collect();
             (s.address(), dedicated)
@@ -2073,7 +2092,7 @@ async fn handle_completed_inner(
             true => &[S5U_UL_PDR_ID, crate::TO_ROUTER_PDR_ID],
             false => &[S5U_UL_PDR_ID],
         };
-        dedicated_dl_ebis = dedicated_dl.iter().map(|(ebi, _)| *ebi).collect();
+        dedicated_dl_ebis = dedicated_dl.iter().map(|flow| flow.ebi).collect();
         pfcp_switch_to_ngran(
             sm_context_ref,
             upf_seid,
@@ -3181,10 +3200,10 @@ mod tests {
             n4_has(&mods[0], 3, &fwd_ohc),
             "Create FAR to the forwarding tunnel"
         );
-        for pdr in [0x55u8, 0x56] {
+        for pdr in [5u8, 6] {
             assert!(
-                n4_has(&mods[0], 1, &[0x00, 0x38, 0x00, 0x02, 0x00, pdr]),
-                "Create PDR 0x{pdr:x}"
+                n4_has(&mods[0], 1, &[0x00, 0x38, 0x00, 0x02, 0x01, pdr]),
+                "Create PDR 0x10{pdr}"
             );
         }
         assert!(
@@ -3249,7 +3268,7 @@ mod tests {
             "Create PDR 0x36 on the dedicated bearer's downlink filter"
         );
         assert!(
-            !n4_has(&mods[0], 15, &[0x00, 0x38, 0x00, 0x02, 0x00, 0x55]),
+            !n4_has(&mods[0], 15, &[0x00, 0x38, 0x00, 0x02, 0x01, 0x05]),
             "the forwarding tunnels outlive execution"
         );
         // Step 14: the forwarding timer expires and the tunnels go. Found by content,
@@ -3260,10 +3279,10 @@ mod tests {
             .into_iter()
             .find(|b| n4_has(b, 16, far_0x50))
             .expect("the indirect forwarding resources are released on the timer");
-        for pdr in [0x55u8, 0x56] {
+        for pdr in [5u8, 6] {
             assert!(
-                n4_has(&released, 15, &[0x00, 0x38, 0x00, 0x02, 0x00, pdr]),
-                "Remove PDR 0x{pdr:x}"
+                n4_has(&released, 15, &[0x00, 0x38, 0x00, 0x02, 0x01, pdr]),
+                "Remove PDR 0x10{pdr}"
             );
         }
         assert!(
@@ -5158,8 +5177,8 @@ mod tests {
         for (ie, needle) in [
             (15u16, &[0x00, 0x38, 0x00, 0x02, 0x00, 0x16][..]), // the dedicated UL PDR
             (18, &[0x00, 0x6D, 0x00, 0x04, 0, 0, 0, 0x16][..]), // its QER
-            (15, &[0x00, 0x38, 0x00, 0x02, 0x00, 0x55][..]),    // the forwarding PDRs
-            (15, &[0x00, 0x38, 0x00, 0x02, 0x00, 0x56][..]),
+            (15, &[0x00, 0x38, 0x00, 0x02, 0x01, 0x05][..]),    // the forwarding PDRs
+            (15, &[0x00, 0x38, 0x00, 0x02, 0x01, 0x06][..]),
             (16, &[0x00, 0x6C, 0x00, 0x04, 0, 0, 0, 0x50][..]), // the forwarding FAR
         ] {
             assert!(n4_has(&mods[0], ie, needle), "IE {ie} {needle:02x?}");
