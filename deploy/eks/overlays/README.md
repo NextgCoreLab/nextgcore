@@ -209,3 +209,7 @@ It then drops the toggles ConfigMap. So one overlay serves every mode.
   repository.
 - The run makes the demo-off assertions, and its artefacts go to
   `/tmp/eks-val/demos/verify-<component>/<case>/<UTC>/`.
+
+What the scripts share is in `deploy/eks/lib/verify.sh` (for `scenario.sh`) and
+`deploy/eks/lib/verify-test.sh` (for `test-scenario.sh`); `verify-amf` uses both. A new overlay
+should use them, and an older one can be moved onto them when it is changed anyway.
