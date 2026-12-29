@@ -8,9 +8,8 @@
 //! On by default ([`ENV_VAR`]). An SMF that knows no `revokeEbiList` must not pass for one that
 //! has agreed, see [`crate::sbi_path::call_smf_revoke_ebis`].
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -34,25 +33,8 @@ const WAIT: Duration = Duration::from_secs(2);
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// The EBIs that an SMF is being asked for, each with its UE. No second request asks for them: its
-/// answer could come when the session has got the same EBI anew.
-static ASKED_FOR: Mutex<BTreeSet<(u64, u8)>> = Mutex::new(BTreeSet::new());
-
-fn asked_for() -> MutexGuard<'static, BTreeSet<(u64, u8)>> {
-    ASKED_FOR.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// EBIs of a UE that are in [`ASKED_FOR`] until it is dropped.
-struct AskedFor(u64, Vec<u8>);
-
-impl Drop for AskedFor {
-    fn drop(&mut self) {
-        let mut asked_for = asked_for();
-        for ebi in &self.1 {
-            asked_for.remove(&(self.0, *ebi));
-        }
-    }
-}
+/// The last [`AssignedEbi::revocation`].
+static LAST: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn init_from_env() {
     let on = is_on(std::env::var(ENV_VAR).ok().as_deref());
@@ -171,25 +153,36 @@ pub(crate) async fn make_room(ue_id: u64, asked: &mut EbiRequest) {
         let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
         let mut sessions = ctx.sess_list_for_ue(ue_id);
         sessions.retain(may_lose_ebis);
-        let mut asked_for = asked_for();
+        // Not one that an SMF is being asked for already.
         let may_lose = |e: &AssignedEbi| {
-            !asked_for.contains(&(ue_id, e.ebi))
-                && sessions.iter().any(|s| s.psi == e.pdu_session_id)
+            e.revocation.is_none() && sessions.iter().any(|s| s.psi == e.pdu_session_id)
         };
-        let plan = ctx.amf_ue_with_mut(ue_id, |ue| plan(&ue.assigned_ebis, asked, may_lose));
+        let plan = ctx.amf_ue_with_mut(ue_id, |ue| {
+            let plan = plan(&ue.assigned_ebis, asked, may_lose)?;
+            let mut revoked = Vec::new();
+            for (psi, ebis) in &plan.revoked {
+                let id = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+                for e in &mut ue.assigned_ebis {
+                    if e.pdu_session_id == *psi && ebis.contains(&e.ebi) {
+                        e.revocation = Some(id);
+                    }
+                }
+                revoked.push((*psi, id, ebis.clone()));
+            }
+            Some((plan.order, revoked))
+        });
         let Some(plan) = plan.flatten() else {
             return;
         };
-        asked_for.extend(plan.revoked.values().flatten().map(|ebi| (ue_id, *ebi)));
         (plan, sessions)
     };
-    asked.wanted = plan.order;
+    let (order, revoked) = plan;
+    asked.wanted = order;
     let mut asking = Vec::new();
-    for (psi, ebis) in plan.revoked {
-        let ebis = AskedFor(ue_id, ebis);
+    for (psi, id, ebis) in revoked {
         if let Some(sess) = sessions.iter().find(|s| s.psi == psi) {
             // On its own, so that a late answer counts too.
-            asking.push(tokio::spawn(revoke(ue_id, sess.clone(), ebis)));
+            asking.push(tokio::spawn(revoke(ue_id, sess.clone(), id, ebis)));
         }
     }
     let answers = async {
@@ -202,11 +195,30 @@ pub(crate) async fn make_room(ue_id: u64, asked: &mut EbiRequest) {
     }
 }
 
-/// Have the SMF of `sess` take `asked_for` off its QoS flows, and free them then.
-async fn revoke(ue_id: u64, sess: AmfSess, asked_for: AskedFor) {
-    let ebis = &asked_for.1;
-    let (Some(smf), Some(sm_context_ref)) = (named_smf(&sess), &sess.sm_context_ref) else {
-        return;
+/// Have the SMF of `sess` take `ebis` off its QoS flows, and free them then: those that are still
+/// of the same assignment, which the revocation `id` marks.
+async fn revoke(ue_id: u64, sess: AmfSess, id: u64, ebis: Vec<u8>) {
+    let psi = sess.psi;
+    let agreed = agrees(ue_id, &sess, &ebis).await;
+    let ctx = amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    ctx.amf_ue_with_mut(ue_id, |ue| {
+        if agreed {
+            ue.assigned_ebis.retain(|e| e.revocation != Some(id));
+        }
+        for e in &mut ue.assigned_ebis {
+            e.revocation.take_if(|of| *of == id);
+        }
+    });
+    if agreed {
+        log::info!("UE {ue_id}: the EPS bearer identities {ebis:?} of PSI={psi} are revoked");
+    }
+}
+
+/// Whether the SMF of `sess` does not use `ebis` any more. The UE is told by then.
+async fn agrees(ue_id: u64, sess: &AmfSess, ebis: &[u8]) -> bool {
+    let (Some(smf), Some(sm_context_ref)) = (named_smf(sess), &sess.sm_context_ref) else {
+        return false;
     };
     let psi = sess.psi;
     let at = smf.dial_checked().await;
@@ -217,15 +229,10 @@ async fn revoke(ue_id: u64, sess: AmfSess, asked_for: AskedFor) {
         Err(e) if crate::sbi_path::sm_context_lost_at(&e, &at) => {}
         Err(e) => {
             log::warn!("UE {ue_id}: PSI={psi} keeps its EPS bearer identities {ebis:?}: {e}");
-            return;
+            return false;
         }
     }
-    let ctx = amf_self();
-    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-    ctx.amf_ue_with_mut(ue_id, |ue| {
-        (ue.assigned_ebis).retain(|e| e.pdu_session_id != psi || !ebis.contains(&e.ebi));
-    });
-    log::info!("UE {ue_id}: the EPS bearer identities {ebis:?} of PSI={psi} are revoked");
+    true
 }
 
 /// Send the UE and the NG-RAN what the SMF of session `psi` has put into its answer (TS 29.502

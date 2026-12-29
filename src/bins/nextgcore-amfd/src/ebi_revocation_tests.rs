@@ -20,6 +20,7 @@ fn arp(priority_level: u8, cap: bool, vuln: bool) -> EbiArp {
 
 fn held(ebi: u8, pdu_session_id: u8, arp: EbiArp) -> AssignedEbi {
     AssignedEbi {
+        revocation: None,
         ebi,
         pdu_session_id,
         arp,
@@ -326,6 +327,33 @@ fn revoked_of(asked: &Asked) -> Vec<Value> {
         .iter()
         .map(|(_, b)| b["revokeEbiList"].clone())
         .collect()
+}
+
+/// The session gives the EBI back and gets it again before the SMF answers. The late yes is about
+/// the first assignment and takes nothing from the second one, which can be asked for anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_yes_is_about_its_own_assignment_3807() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_smf, port, asked) = smf(SbiResponse::no_content, WAIT + Duration::from_millis(500)).await;
+    let ue = ue_without_a_free_ebi(port);
+    let second = async {
+        while asked.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let low = arp_json(&arp(12, false, true));
+        let body = json!({ "pduSessionId": 2, "releasedEbiList": [8], "arpList": [low] });
+        let (status, answer) = assign_ebi(body).await;
+        assert_eq!(
+            (status, &answer["assignedEbiList"][0]["epsBearerId"]),
+            (200, &json!(8))
+        );
+    };
+    assert_eq!(tokio::join!(session_6_asks(), second).0 .0, 403);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(owner(ue, 8), Some(2));
+    assert_eq!(asks(6, 1).await.0, 403);
+    assert_eq!(revoked_of(&asked), [json!([8]), json!([8])]);
+    forget(ue);
 }
 
 /// Two sessions ask while the SMF has not answered yet. No EBI is asked for twice: the second

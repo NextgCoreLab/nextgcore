@@ -458,9 +458,10 @@ flow a session does not move there.
 - Not taken from: a session for emergency services, and one that moves to EPS.
 - An identity that is being taken is not asked for a second time: another request at that moment takes the next one, or gets none.
 
-An SMF that refuses, or does not answer, keeps its identity. So does an `smfd` from before 0.2.0, which does not know the request: amfd
-sees that in its answer. An SMF of another vendor that says yes to a `revokeEbiList` that it ignores would leave two sessions with the
-same identity. With such an SMF set `AMF_EBI_REVOCATION=0`: then a flow that finds no free identity gets none.
+An SMF that refuses, or does not answer, keeps its identity. So does an `smfd` from before 0.2.0, which does not know the request:
+amfd sees that in its answer, and it does no harm. An SMF of another vendor that says yes to a `revokeEbiList` that it ignores would
+leave two sessions with the same identity. With such an SMF set `AMF_EBI_REVOCATION=0`: then a flow that finds no free identity gets
+none.
 
 ## Idle move to EPS
 

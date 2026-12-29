@@ -5419,6 +5419,10 @@ pub struct AssignedEbi {
     pub pdu_session_id: u8,
     /// The ARP the SMF supplied for the flow this EBI maps.
     pub arp: EbiArp,
+    /// The running revocation of this assignment (#3807). A later assignment of the same EBI
+    /// has not got it.
+    #[serde(skip)]
+    pub revocation: Option<u64>,
 }
 
 /// EBI values an AMF may assign.

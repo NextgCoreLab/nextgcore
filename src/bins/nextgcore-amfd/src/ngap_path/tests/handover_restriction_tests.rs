@@ -397,6 +397,7 @@ async fn a_handover_to_the_eps_is_refused_where_it_is_restricted_3521() {
         a_ue(&mut server, ue, smf_port);
         server.ue_auth_state.with_mut(ue, |s| {
             s.amf_ue.assigned_ebis.push(crate::context::AssignedEbi {
+                revocation: None,
                 ebi: 6,
                 pdu_session_id: 1,
                 arp: crate::context::EbiArp {
