@@ -433,27 +433,33 @@ fn encode_gprs_timer3_seconds(seconds: u64) -> nextgcore_types::GprsTimer3 {
 /// back-off: a UE told to wait the wrong time is worse than one told nothing, because
 /// it acts on the value with full confidence.
 pub(crate) fn encode_gprs_timer2_seconds(seconds: u64) -> Option<nextgcore_types::GprsTimer2> {
-    // (unit code in bits 8-6, seconds per tick), coarsest first.
-    const UNITS: [(u8, u64); 3] = [(2, 360), (1, 60), (0, 2)];
     if seconds == 0 {
         // Unit 111 = "timer is deactivated" (TS 24.008 Table 10.5.163).
         return Some(nextgcore_types::GprsTimer2::new(0x07 << 5));
     }
-    for (unit, tick) in UNITS {
-        if seconds.is_multiple_of(tick) {
-            let ticks = seconds / tick;
-            if (1..=31).contains(&ticks) {
-                return Some(nextgcore_types::GprsTimer2::new(
-                    (unit << 5) | (ticks as u8 & 0x1F),
-                ));
-            }
-        }
+    let timer = gprs_timer2(seconds);
+    if timer.is_none() {
+        log::warn!(
+            "T3346 value {seconds}s is not representable as a GPRS Timer 2 \
+             (value x unit, value <= 31); omitting the back-off IE"
+        );
     }
-    log::warn!(
-        "T3346 value {seconds}s is not representable as a GPRS Timer 2 \
-         (value x unit, value <= 31); omitting the back-off IE"
-    );
-    None
+    timer
+}
+
+/// `seconds` as a GPRS Timer 2 in the coarsest unit that has it exactly, if one has. Zero is
+/// the value zero, not "deactivated": with T3502 they differ (TS 24.501 §5.3.8, §5.5.1.2.7).
+pub(crate) fn gprs_timer2(seconds: u64) -> Option<nextgcore_types::GprsTimer2> {
+    // (unit code in bits 8-6, seconds per tick), coarsest first.
+    const UNITS: [(u8, u64); 3] = [(2, 360), (1, 60), (0, 2)];
+    if seconds == 0 {
+        return Some(nextgcore_types::GprsTimer2::new(0));
+    }
+    UNITS.into_iter().find_map(|(unit, tick)| {
+        let ticks = seconds / tick;
+        (seconds.is_multiple_of(tick) && (1..=31).contains(&ticks))
+            .then(|| nextgcore_types::GprsTimer2::new((unit << 5) | ticks as u8))
+    })
 }
 
 /// Whether IMS voice over a PS session is supported in the registration area of a UE.
@@ -594,6 +600,10 @@ pub fn build_registration_accept_for_sessions(
         None => encode_gprs_timer3_seconds(t3512_of_all()),
     };
     let t3512_value = Some(t3512);
+    let t3502_value = crate::context::amf_self()
+        .read()
+        .ok()
+        .and_then(|ctx| ctx.t3502_value);
 
     // 5GS network feature support (IEI 0x21, TS 24.501 §9.11.3.5), carrying IWK N26.
     //
@@ -638,7 +648,7 @@ pub fn build_registration_accept_for_sessions(
             mico_indication: crate::power_saving::indication(amf_ue),
             service_area_list: crate::mobility_restrictions::service_area_list(amf_ue),
             t3512_value,
-            t3502_value: None,
+            t3502_value,
             // Behind IEs that are not made here ([`ConfiguredNssai::nssrg_ie`]).
             nssrg_information: None,
         });
@@ -1904,6 +1914,7 @@ mod tests {
 
     #[test]
     fn golden_registration_accept_full() {
+        let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
         // Exercises the GUTI (0x77 TLV-E) and Allowed-NSSAI (0x15, SD + SST-only)
         // branches that the minimal drift test does NOT cover. The expected wire
         // image is reconstructed from the OLD, still-present byte helpers
@@ -1995,6 +2006,7 @@ mod tests {
 
     #[test]
     fn golden_registration_accept_no_guti_no_nssai() {
+        let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
         // Omission path: tmsi == 0 -> no 0x77; empty NSSAI -> no 0x15.
         let mut ue = create_test_amf_ue();
         ue.next_guti.tmsi = 0;
@@ -2022,6 +2034,7 @@ mod tests {
 
     #[test]
     fn golden_registration_accept_3digit_mnc() {
+        let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
         // 3-digit MNC (310/260): to_nextgcore_plmn must use mnc_len=3 and the real 3rd
         // digit, NOT the 0xf filler used for 2-digit MNCs. Exercises the GUTI and
         // TAI PLMN bytes on the 3-digit path (analytically proven, now golden-locked
@@ -2059,6 +2072,7 @@ mod tests {
 
     #[test]
     fn golden_t3512_nine_minutes_unit_and_decode() {
+        let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
         // WSB-3 (Wave 6): the intended 9-minute T3512 default must encode as
         // GPRS timer 3 unit 101 (multiples of 1 minute) + value 9 → 0xA9, per
         // TS 24.501 §9.11.3.44 / TS 24.008 §10.5.7.4a Table 10.5.163b. The
@@ -2095,6 +2109,24 @@ mod tests {
         ue.next_guti.tmsi = 0;
         let out = build_registration_accept(&ue).unwrap();
         assert_eq!(&out[out.len() - 3..], &[0x5e, 0x01, 0xA9], "T3512 IE tail");
+    }
+
+    /// #3849, TS 24.501 §8.2.7.18: T3502 (IEI 0x16) comes after T3512, and only when it is set.
+    #[test]
+    fn t3502_is_in_the_registration_accept_when_it_is_set() {
+        let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
+        let ue = create_test_amf_ue();
+        let set = |timer| {
+            let ctx = crate::context::amf_self();
+            ctx.write().unwrap_or_else(|e| e.into_inner()).t3502_value = timer;
+        };
+        let without = build_registration_accept(&ue).expect("accept");
+        assert!(without.ends_with(&[0x5e, 0x01, 0xA9]), "{without:02x?}");
+        set(gprs_timer2(720));
+        let with = build_registration_accept(&ue);
+        set(None);
+        // Twice 6 minutes.
+        assert_eq!(with, Some([&without[..], &[0x16, 0x01, 0x42]].concat()));
     }
 
     #[test]
