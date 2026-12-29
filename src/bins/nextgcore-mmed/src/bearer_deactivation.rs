@@ -40,6 +40,8 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use nextgcore_gtp::v2::ProtocolOptions;
+
 use crate::context::MmeContext;
 
 /// T3495 (TS 24.301 Table 10.3.2): 8 s.
@@ -88,6 +90,8 @@ pub struct PendingDeactivation {
     /// #1282: the UE's PTI when the Delete Bearer Request answers its BEARER
     /// RESOURCE MODIFICATION REQUEST (TS 29.274 Table 7.2.9.2-1), else unassigned.
     pti: u8,
+    /// The protocol configuration options of the UE, from the first of its answers with some.
+    options: Option<ProtocolOptions>,
 }
 
 /// The deactivations waiting for the UE. Process-global like the S11 pending
@@ -252,6 +256,7 @@ pub fn start(
         reactivation,
         repaged: false,
         pti,
+        options: None,
     });
     for pdu in commands {
         // One that is not queued is lost like one on the radio: T3495 repeats it.
@@ -296,6 +301,7 @@ fn park_and_page(
         reactivation: true,
         repaged: false,
         pti,
+        options: None,
     });
     match crate::paging::reach(ctx, mme_ue_id) {
         crate::paging::Reach::Idle => {}
@@ -436,7 +442,11 @@ fn answer(p: &PendingDeactivation) {
         ),
     };
     match rsp {
-        Ok(rsp) => {
+        Ok(mut rsp) => {
+            // TS 29.274 Table 7.2.10.2-1: copied from the UE's answer.
+            if let Some(options) = &p.options {
+                rsp.add_ie(options.to_ie());
+            }
             if let Err(e) = crate::gtp_path::send_response_to_sgwc(p.peer, &rsp) {
                 log::error!("S11 Delete Bearer Response to {} failed: {e}", p.peer);
             }
@@ -447,7 +457,13 @@ fn answer(p: &PendingDeactivation) {
 
 /// Settle bearer `ebi` of `mme_ue_id`: delete it locally, and answer the
 /// Serving GW when it was the last one its request waited for.
-fn settle(ctx: &MmeContext, mme_ue_id: u64, ebi: u8, why: &str) -> bool {
+fn settle(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    ebi: u8,
+    why: &str,
+    options: Option<ProtocolOptions>,
+) -> bool {
     let done = {
         let mut list = pending();
         let Some(i) = list
@@ -458,6 +474,7 @@ fn settle(ctx: &MmeContext, mme_ue_id: u64, ebi: u8, why: &str) -> bool {
         };
         let p = &mut list[i];
         p.waiting.retain(|w| w.ebi != ebi);
+        p.options = p.options.take().or(options);
         let sess_id = p.sess_id;
         delete_locally(ctx, mme_ue_id, ebi, sess_id);
         log::info!("UE {mme_ue_id}: EPS bearer {ebi} deactivated ({why})");
@@ -510,15 +527,21 @@ pub fn settle_all_for_ue(ctx: &MmeContext, mme_ue_id: u64, why: &str) {
         .flat_map(|p| p.waiting.iter().map(|w| w.ebi))
         .collect();
     for ebi in ebis {
-        settle(ctx, mme_ue_id, ebi, why);
+        settle(ctx, mme_ue_id, ebi, why, None);
     }
 }
 
 /// DEACTIVATE EPS BEARER CONTEXT ACCEPT for `ebi` (TS 23.401 §5.4.4.1 step 7,
 /// TS 24.301 §6.4.4.3). Returns whether it answered a deactivation this module
 /// started.
-pub fn on_accept(ctx: &MmeContext, mme_ue_id: u64, ebi: u8) -> bool {
-    settle(ctx, mme_ue_id, ebi, "DEACTIVATE EPS BEARER CONTEXT ACCEPT")
+pub fn on_accept(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    ebi: u8,
+    options: Option<ProtocolOptions>,
+) -> bool {
+    let why = "DEACTIVATE EPS BEARER CONTEXT ACCEPT";
+    settle(ctx, mme_ue_id, ebi, why, options)
 }
 
 /// Drive T3495 (TS 24.301 §6.4.4.5): retransmit on expiry, and on the fifth
@@ -582,7 +605,7 @@ pub fn sweep(ctx: &MmeContext, now: Instant) {
         }
     }
     for (mme_ue_id, ebi, why) in settle_now {
-        settle(ctx, mme_ue_id, ebi, why);
+        settle(ctx, mme_ue_id, ebi, why, None);
     }
     for mme_ue_id in repage {
         let paging = ctx

@@ -65,6 +65,7 @@ pub(super) fn moves_here(seq: u32, imsi: &[u8], pgw_c_teid: u32) -> Gtp2Message 
     });
     let indication = Gtp2IndicationIe {
         oi: true,
+        epcosi: true,
         ..Default::default()
     };
     msg.add_ie(indication.to_ie(0));
@@ -160,6 +161,10 @@ async fn a_connection_that_exists_is_modified_at_its_pgw_3703() {
     assert_eq!(modify.len(), 1);
     let modify = &modify[0];
     assert_eq!(modify.header.teid, Some(PGW_C_TEID));
+    // #3811: that the extended PCO is supported.
+    let flags = modify.get_ie(Gtp2IeType::Indication as u8, 0).unwrap();
+    let flags = Gtp2IndicationIe::decode(&flags.value).unwrap();
+    assert_eq!((flags.epcosi, flags.hi), (true, false));
     let ue = sgwc_self().ue_find_by_imsi(&imsi).unwrap();
     let sess = sgwc_self().sess_find_by_id(ue.sess_ids[0]).unwrap();
     assert_eq!(f_teid(modify, 0).unwrap().teid, sess.sgw_s5c_teid);

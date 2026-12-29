@@ -1,8 +1,8 @@
 //! A changed Session-AMBR or default QoS of a session that is in EPS, or on its way (#3799).
 //!
 //! In EPS the MME has them, for itself, the eNB and the UE, and gets a change in an Update Bearer
-//! Request for the default bearer (TS 23.401 §5.4.2.1, §5.4.3, TS 29.274 §7.2.15). A UE in EPS gets
-//! no PDU SESSION MODIFICATION COMMAND. While the session moves, a change waits for the end of the
+//! Request for the default bearer (TS 23.401 §5.4.2.1, §5.4.3, TS 29.274 §7.2.15), with the mapped 5GS
+//! parameters that it changes for the UE (#3811). A UE in EPS gets no PDU SESSION MODIFICATION COMMAND. While the session moves, a change waits for the end of the
 //! move, and is told where the session is then. Back in 5GS, the UE and the NG-RAN are told what
 //! changed since they last had the session.
 //!
@@ -11,9 +11,10 @@
 
 use std::time::Duration;
 
-use nextgcore_gtp::v2::Gtp2BearerQosIe;
+use nextgcore_gtp::v2::{Gtp2BearerQosIe, ProtocolOptions};
 
 use crate::context::{smf_self, Qos, SmfBearer, SmfSess};
+use crate::eps_iwk;
 use crate::gtp_build::{build_update_bearer_request, gtp2_message_type, Gtp2Cause};
 use crate::release_in_eps::is_moving;
 use crate::session_modification::DefaultQos;
@@ -255,6 +256,8 @@ struct Update {
     bearer: SmfBearer,
     to: AtMme,
     has_qos: bool,
+    /// The change to the mapped 5GS parameters, for the UE. The ARP is none of them.
+    options: Option<ProtocolOptions>,
 }
 
 impl Update {
@@ -283,10 +286,18 @@ impl Update {
                 ..Default::default()
             };
         }
+        let ambr = (to.ambr != had.ambr).then_some((to.ambr.1, to.ambr.0));
+        let five_qi = |of: &AtMme| of.qos.as_ref().map(|qos| qos.qci);
+        let flow = (five_qi(&to) != five_qi(had)).then_some(&bearer);
+        let containers = eps_iwk::changed_5gs_containers(ambr, flow);
+        let extended = sess.extended_options;
+        let options = eps_iwk::build_options(&containers, extended)
+            .and_then(|contents| ProtocolOptions::new(extended, &contents));
         Some(Self {
             bearer,
             to,
             has_qos,
+            options,
         })
     }
 
@@ -304,7 +315,9 @@ impl Update {
         let ambr = &mut changed.session_ambr;
         (ambr.uplink, ambr.downlink) = self.to.ambr;
         let ebi = self.bearer.ebi;
-        let request = build_update_bearer_request(&changed, &self.bearer, None, None, self.has_qos);
+        let (bearer, options) = (&self.bearer, self.options.as_ref());
+        let request =
+            build_update_bearer_request(&changed, bearer, None, None, self.has_qos, options);
         log::info!(
             "session {id}: S5/S8 Update Bearer Request to {peer}, EBI {ebi}: APN-AMBR UL/DL {}/{} \
              bps, QCI {} ({})",

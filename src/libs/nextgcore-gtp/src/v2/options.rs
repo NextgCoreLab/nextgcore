@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 
-use super::ie::{Gtp2Ie, Gtp2IeType};
+use super::ie::{Gtp2BearerContextIe, Gtp2Ie, Gtp2IeType};
 use super::message::Gtp2Message;
 
 /// The PCO (TS 29.274 §8.13) or the extended PCO (§8.128) of a message: never both. The nodes
@@ -34,10 +34,18 @@ impl ProtocolOptions {
     /// The options of a message. With both IEs, which is an error of the sender, the extended
     /// ones.
     pub fn of(msg: &Gtp2Message) -> Option<Self> {
-        let read = |ie_type: Gtp2IeType, extended| {
-            let ie = msg.get_ie(ie_type as u8, 0)?;
-            Self::new(extended, &ie.value)
-        };
+        Self::read(|ie_type| msg.get_ie(ie_type, 0))
+    }
+
+    /// Those of a Bearer Context, which go before those of its message (TS 29.274 Tables 7.2.3-2
+    /// and 7.2.15-2).
+    pub fn of_bearer(bearer: &Gtp2BearerContextIe) -> Option<Self> {
+        Self::read(|ie_type| bearer.get_ie(ie_type, 0))
+    }
+
+    fn read<'a>(ie_of: impl Fn(u8) -> Option<&'a Gtp2Ie>) -> Option<Self> {
+        let read =
+            |ie_type: Gtp2IeType, extended| Self::new(extended, &ie_of(ie_type as u8)?.value);
         read(Gtp2IeType::Epco, true).or_else(|| read(Gtp2IeType::Pco, false))
     }
 

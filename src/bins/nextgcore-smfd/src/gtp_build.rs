@@ -917,6 +917,13 @@ pub struct BearerContextBuilder {
 }
 
 impl BearerContextBuilder {
+    /// Add the PCO or the ePCO to bearer context
+    pub fn add_options(mut self, options: &ProtocolOptions) -> Self {
+        let ie = options.to_ie();
+        self.add_ie(ie.ie_type, ie.instance, &ie.value);
+        self
+    }
+
     /// Add EBI to bearer context
     pub fn add_ebi(mut self, ebi: u8) -> Self {
         self.add_ie(gtp2_ie_type::EBI, 0, &[ebi & 0x0f]);
@@ -986,6 +993,7 @@ impl BearerContextBuilder {
 // ============================================================================
 
 use crate::context::{PduSessionType, Qos, SmfBearer, SmfSess};
+use nextgcore_gtp::v2::ProtocolOptions;
 
 /// IE instances of the Create Session Response, TS 29.274 Tables 7.2.2-1 and 7.2.2-2.
 pub mod csr_instance {
@@ -1287,6 +1295,7 @@ pub fn build_update_bearer_request(
     pti: Option<u8>,
     tft: Option<&[u8]>,
     include_qos: bool,
+    options: Option<&ProtocolOptions>,
 ) -> Vec<u8> {
     let mut builder =
         Gtp2MessageBuilder::new(gtp2_message_type::UPDATE_BEARER_REQUEST).teid(sess.sgw_s5c_teid);
@@ -1313,6 +1322,11 @@ pub fn build_update_bearer_request(
     // TFT
     if let Some(tft_data) = tft {
         bc_builder = bc_builder.add_tft(tft_data);
+    }
+
+    // The mapped 5GS parameters (#3811), for this bearer.
+    if let Some(options) = options {
+        bc_builder = bc_builder.add_options(options);
     }
 
     builder = bc_builder.end();
@@ -1732,7 +1746,7 @@ mod tests {
         let ebi = bearer.ebi;
         assert_eq!(
             ambr_of(build_update_bearer_request(
-                &sess, &bearer, None, None, false
+                &sess, &bearer, None, None, false, None
             )),
             (Some(vec![0; 8]), false, ebi, false, false),
             "a zero APN-AMBR is still sent"
@@ -1746,7 +1760,8 @@ mod tests {
                 &bearer,
                 Some(7),
                 Some(&tft),
-                true
+                true,
+                None
             )),
             (
                 Some(vec![0, 0, 0x03, 0xe8, 0, 0, 0x07, 0xd0]),
@@ -1804,7 +1819,7 @@ mod tests {
         );
         assert_eq!(
             sent(build_update_bearer_request(
-                &sess, &bearer, None, None, true
+                &sess, &bearer, None, None, true, None
             )),
             expected,
             "Update Bearer Request"

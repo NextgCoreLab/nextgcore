@@ -1255,6 +1255,8 @@ pub struct SmfSess {
     /// §6.5.1.2). `None` means the UE gave none, which is what TS 23.502 §4.11.1.2.2.2
     /// names as the case where *"session continuity from EPS to 5GS is not supported"*.
     pub eps_psi: Option<u8>,
+    /// #3811: in EPS, the UE, the MME and the SGW-C support the extended PCO.
+    pub extended_options: bool,
 }
 
 impl SmfSess {
@@ -1364,6 +1366,7 @@ impl SmfSess {
             mbs_session_id: None,
             is_redcap_ue: false,
             eps_psi: None,
+            extended_options: false,
         }
     }
 

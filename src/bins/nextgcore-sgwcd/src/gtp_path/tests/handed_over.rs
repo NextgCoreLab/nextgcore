@@ -75,7 +75,7 @@ async fn the_pgw_hears_of_a_handover_from_5gs_3707() {
         assert_eq!(cause_of(&modified), gtp_cause::REQUEST_ACCEPTED);
         assert_eq!(told().len(), usize::from(hi));
         if let Some(told) = told().first() {
-            assert!(flags(told).hi);
+            assert!(flags(told).hi && !flags(told).epcosi);
             assert_eq!(told.header.teid, Some(PGW_TEID));
             let endpoint = f_teid(told, 0).unwrap();
             let before = f_teid(&asked[0], 0).unwrap();

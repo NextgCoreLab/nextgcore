@@ -32,7 +32,7 @@ pub(super) struct Sgw {
     /// Its control TEID in a Modify Bearer Request, for a connection that it takes over.
     pub(super) takes_over: std::cell::Cell<Option<u32>>,
     /// Its options are the extended ones; whether it says that it supports them (#3775).
-    extended: std::cell::Cell<(bool, bool)>,
+    pub(super) extended: std::cell::Cell<(bool, bool)>,
     /// Its Handover Indication, and in a Create Session Request its Unauthenticated IMSI flag
     /// (#3707).
     pub(super) handover: std::cell::Cell<(bool, bool)>,
@@ -222,11 +222,12 @@ impl Sgw {
             if let Some(own) = self.takes_over.get() {
                 msg.add_ie(Gtp2FTeidIe::new_ipv4(7, own, [127, 0, 0, 1]).to_ie(0));
             }
-            if self.handover.get().0 {
-                let flags = Gtp2IndicationIe {
-                    hi: true,
-                    ..Default::default()
-                };
+            let flags = Gtp2IndicationIe {
+                hi: self.handover.get().0,
+                epcosi: self.extended.get().1,
+                ..Default::default()
+            };
+            if flags != Gtp2IndicationIe::default() {
                 msg.add_ie(flags.to_ie(0));
             }
             for (ebi, teid, address) in bearers {
@@ -592,6 +593,8 @@ async fn the_options_of_the_ue_do_not_come_back_3775() {
         let given = ProtocolOptions::of(&answer);
         let kind = given.as_ref().map(|o| o.extended());
         assert_eq!(kind, answered, "case {n}");
+        // #3811: a later message for the UE has the same kind.
+        assert_eq!(session(&answer).extended_options, as_epco || flag);
         if let Some(given) = given {
             // The S-NSSAI (0x1b), the Session-AMBR, the QoS rules and flow descriptions.
             let contents = given.contents();
