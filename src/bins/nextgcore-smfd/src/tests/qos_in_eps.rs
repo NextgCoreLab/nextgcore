@@ -9,7 +9,7 @@ use super::session_release::{contexts_of, until};
 use super::*;
 use crate::qos_in_eps::GUARD_FOR_TEST;
 use crate::session_modification::{update_binding, DefaultQos};
-use nextgcore_gtp::v2::{Gtp2IeType, Gtp2Message};
+use nextgcore_gtp::v2::{Gtp2IeType, Gtp2Message, ProtocolOptions};
 use policy::pdu_session_type::IPV4;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -158,6 +158,65 @@ async fn the_mme_is_told_a_changed_qos_3799() {
     completes(&reference).await;
     is_quiet(&reference).await;
     assert!(net.sgw.has_no_request().await);
+    net.end(&reference, supi).await;
+    net.stop().await;
+}
+
+/// The options that an Update Bearer Request has for the UE, in its Bearer Context.
+fn options(asked: &Gtp2Message) -> Option<ProtocolOptions> {
+    assert_eq!(ProtocolOptions::of(asked), None);
+    ProtocolOptions::of_bearer(&asked.bearer_context(0).unwrap().unwrap())
+}
+
+/// The UE gets the mapped 5GS parameters that change (TS 23.502 §4.11.1.5.4.3): the Session-AMBR
+/// (container 001DH) and the description of the default QoS flow (001FH), which has no ARP. They
+/// are in the ePCO when the SGW-C says that it is supported, else in the PCO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ue_is_told_its_changed_5gs_parameters_3811() {
+    alone!(_state);
+    let net = Net::new().await;
+    let supi = "imsi-001010000381101";
+    let (reference, teid) = net.session(supi).await;
+    decides(&reference, flow(9, 8)).await;
+    side_effects_settled().await;
+    cancel_gsm_timer_for_test(&reference);
+    net.sgw.extended.set((false, true));
+    net.moves_to_eps(&reference, teid).await;
+    is_quiet(&reference).await;
+    let qfi = lookup_policy_binding(&reference).unwrap().qfi;
+
+    // Downlink, uplink: a unit of 1 kbit/s (1) and the value.
+    let ambr = |dl: u16, ul: u16| {
+        let [dl, ul] = [dl, ul].map(|mbps| (mbps * 1000).to_be_bytes());
+        [&[0, 0x1d, 6, 1], &dl[..], &[1], &ul].concat()
+    };
+    // Create new, E, two parameters: the 5QI and the EPS bearer identity.
+    let description = |five_qi: u8| {
+        let head = [0, 0x1f, 9, qfi, 0x20, 0x42];
+        [&head[..], &[1, 1, five_qi, 7, 1, 0x50]].concat()
+    };
+    let mut both = rates(31, 61);
+    policy::merge_patch(&mut both, &flow(7, 7));
+    let cases = [
+        (true, rates(30, 60), ambr(60, 30)),
+        (true, flow(8, 8), description(8)),
+        (true, flow(8, 7), Vec::new()),
+        (false, both, [ambr(61, 31), description(7)].concat()),
+    ];
+    for (n, (extended, rule, containers)) in cases.into_iter().enumerate() {
+        net.sgw.extended.set((false, extended));
+        net.sgw.modify(teid, SGW_U).await;
+        decides(&reference, rule).await;
+        let asked = net.sgw.is_asked().await;
+        let expected = (!containers.is_empty()).then(|| [vec![0x80], containers].concat());
+        let expected = expected.and_then(|octets| ProtocolOptions::new(extended, &octets));
+        let got = options(&asked);
+        let contents = |o: &Option<ProtocolOptions>| o.as_ref().map(|o| o.contents().to_vec());
+        assert_eq!(contents(&got), contents(&expected), "case {n}");
+        assert_eq!(got, expected, "case {n}");
+        net.answered(&asked, teid, 16).await;
+    }
+    is_quiet(&reference).await;
     net.end(&reference, supi).await;
     net.stop().await;
 }
@@ -545,6 +604,8 @@ async fn a_session_that_moves_without_n26_3799() {
     net.sgw.takes_over.set(None);
     net.sgw.handover.set((true, false));
     for (ue, during) in [(0x10, true), (0x20, false)] {
+        // #3811: `during` is also whether it says that the ePCO is supported.
+        net.sgw.extended.set((false, during));
         let supi = supi(ue);
         let (reference, _) = establish(&supi, IPV4, net.amf.port).await;
         let teid = session_of(&reference).smf_n4_teid;
@@ -575,6 +636,7 @@ async fn a_session_that_moves_without_n26_3799() {
             let asked = net.sgw.is_asked().await;
             assert_eq!(asked.header.teid, Some(0x100 + u32::from(ue)));
             assert_eq!(told_at_any(&asked).0 .0, uplink, "{during}");
+            assert_eq!(options(&asked).map(|o| o.extended()), Some(during));
             net.answered(&asked, teid, 16).await;
             is_quiet(&reference).await;
         }

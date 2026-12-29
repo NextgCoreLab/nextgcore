@@ -121,6 +121,8 @@ pub struct ModifyBearerRequest {
     pub indication: Option<Vec<u8>>,
     /// #3707: the Handover Indication among them.
     pub handover: bool,
+    /// #3811: the Extended PCO Support Indication.
+    pub extended_options: bool,
     /// User Location Information
     pub uli: Option<Vec<u8>>,
 }
@@ -520,6 +522,9 @@ pub fn handle_modify_bearer_request(
     req: &ModifyBearerRequest,
 ) -> ModifyBearerResult {
     log::debug!("Modify Bearer Request");
+
+    // TS 29.274 Table 7.2.7-1 NOTE 18: without the flag, it is not supported any more.
+    sess.extended_options = req.extended_options;
 
     // Update SGW S5C TEID if present
     let sgw_relocation = if let Some(ref f_teid) = req.sender_f_teid {
@@ -981,6 +986,10 @@ fn parse_delete_session_request(msg: &Gtp2Message) -> DeleteSessionRequest {
 /// relocated, which is precisely how [`handle_modify_bearer_request`] distinguishes the two —
 /// so its absence is normal and not an error.
 fn parse_modify_bearer_request(msg: &Gtp2Message) -> ModifyBearerRequest {
+    let flags = msg
+        .get_ie(Gtp2IeType::Indication as u8, 0)
+        .and_then(|ie| Gtp2IndicationIe::decode(&ie.value).ok())
+        .unwrap_or_default();
     let mut req = ModifyBearerRequest {
         sender_f_teid: msg
             .get_ie(Gtp2IeType::FTeid as u8, 0)
@@ -995,10 +1004,8 @@ fn parse_modify_bearer_request(msg: &Gtp2Message) -> ModifyBearerRequest {
         indication: msg
             .get_ie(Gtp2IeType::Indication as u8, 0)
             .map(|ie| ie.value.to_vec()),
-        handover: msg
-            .get_ie(Gtp2IeType::Indication as u8, 0)
-            .and_then(|ie| Gtp2IndicationIe::decode(&ie.value).ok())
-            .is_some_and(|flags| flags.hi),
+        handover: flags.hi,
+        extended_options: flags.epcosi,
         uli: msg
             .get_ie(Gtp2IeType::Uli as u8, 0)
             .map(|ie| ie.value.to_vec()),
@@ -1549,7 +1556,7 @@ pub fn dispatch_s5s8_response(msg_type: u8, _raw: &[u8], peer: std::net::SocketA
 
 /// TS 29.274 Table 7.2.2-1: the answer has the ePCO when the UE, the MME and the SGW support it,
 /// which a request with one shows too, else the PCO.
-fn answers_extended(req: &CreateSessionRequest) -> bool {
+pub(crate) fn answers_extended(req: &CreateSessionRequest) -> bool {
     req.extended_options || req.epco.is_some()
 }
 
@@ -1956,6 +1963,7 @@ async fn create_session(
     bearer.qfi = bc.ebi;
     let eps_psi = crate::eps_iwk::pdu_session_id_from_pco(req.pco.as_deref(), req.epco.as_deref());
     let extended = answers_extended(&req);
+    sess.extended_options = extended;
     let mapped = eps_psi.map(|psi| {
         sess.eps_psi = Some(psi);
         sess.s_nssai = crate::eps_iwk::interworking_snssai();
@@ -2022,7 +2030,7 @@ async fn create_session(
             crate::context::merge_changed!(s, sess, sess_created;
                 sgw_s5c_teid, sgw_s5c_interface_type, sgw_s5c_ip, sgw_restart_counter,
                 sgw_attached_at, ipv4_addr, session_type, ue_session_type, session_ambr,
-                session_qos, upf_n4_seid, eps_psi, s_nssai, router);
+                session_qos, upf_n4_seid, eps_psi, extended_options, s_nssai, router);
         });
         if stored.is_none() {
             crate::close_router(sess.router);
@@ -2653,7 +2661,7 @@ async fn modify_bearer(
         ctx.sess_modify(sess.id, |s| {
             crate::context::merge_changed!(s, sess, sess_before;
                 sgw_s5c_teid, sgw_s5c_interface_type, sgw_s5c_ip, sgw_restart_counter,
-                sgw_attached_at, qos_flow_to_modify_list);
+                sgw_attached_at, extended_options, qos_flow_to_modify_list);
             s.moved_to_eps |= is_served && !s.epc && s.sm_context_ref.is_some();
         });
         for (bearer, before) in bearers.iter().zip(&bearers_before) {
@@ -4585,18 +4593,23 @@ mod tests {
         sock: &tokio::net::UdpSocket,
         msg_type: u8,
     ) -> (nextgcore_gtp::v2::Gtp2Message, std::net::SocketAddr) {
+        // Longer than T3 of the bearer requests (15 s), so a lost datagram is sent again.
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut others = Vec::new();
         let mut buf = vec![0u8; 4096];
         loop {
-            let (len, from) =
-                tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv_from(&mut buf))
-                    .await
-                    .unwrap_or_else(|_| panic!("no message type {msg_type} arrived"))
-                    .expect("recv");
+            let (len, from) = tokio::time::timeout_at(end, sock.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("no message type {msg_type} arrived, but the types {others:?}")
+                })
+                .expect("recv");
             let mut b = bytes::Bytes::copy_from_slice(&buf[..len]);
             let msg = nextgcore_gtp::v2::Gtp2Message::decode(&mut b).expect("decode");
             if msg.header.message_type == msg_type {
                 return (msg, from);
             }
+            others.push(msg.header.message_type);
         }
     }
 

@@ -126,6 +126,8 @@ struct Item {
     refused: Option<GtpCause>,
     /// For a modification: what it changes, and the bearer before it.
     modify: Option<Modify>,
+    /// The options of the PDN GW for the UE (#3811).
+    for_ue: Option<ProtocolOptions>,
 }
 
 impl Item {
@@ -297,6 +299,21 @@ struct Requested {
     qos_present: bool,
     sgw_s1u: Option<Gtp2FTeidIe>,
     pgw_s5u: Option<Gtp2FTeidIe>,
+    options: Option<ProtocolOptions>,
+}
+
+/// The options of the PDN GW that go with the Bearer Context `bc` of `msg`.
+fn options_of(msg: &Gtp2Message, bc: &Gtp2BearerContextIe) -> Option<ProtocolOptions> {
+    ProtocolOptions::of_bearer(bc).or_else(|| ProtocolOptions::of(msg))
+}
+
+/// Whether the UE can have `options`: not the extended ones without its support.
+fn can_have(
+    ue: &crate::context::MmeUe,
+    sess: &crate::context::MmeSess,
+    options: &ProtocolOptions,
+) -> bool {
+    !options.extended() || crate::s11_build::supports_extended_options(ue, sess)
 }
 
 fn ip_of(f: &Gtp2FTeidIe) -> IpAddr {
@@ -360,6 +377,7 @@ pub fn handle_create_bearer_request(raw: &[u8], seq: u32, peer: SocketAddr) {
                 .flatten()
                 .filter(|f| f.interface_type == iface::S1U_SGW_GTP_U),
             pgw_s5u: bc.fteid(1).ok().flatten(),
+            options: options_of(&msg, &bc),
         })
         .collect();
     let answer_now = |sgw_teid: u32, cause: GtpCause, n: usize| {
@@ -455,6 +473,7 @@ pub fn handle_create_bearer_request(raw: &[u8], seq: u32, peer: SocketAddr) {
             options: None,
             refused: Some(c),
             modify: None,
+            for_ue: None,
         };
         let (Some(tft), Some(qos)) = (r.tft, r.qos) else {
             // #1216 review: a Bearer QoS that is there but does not parse (under
@@ -512,6 +531,7 @@ pub fn handle_create_bearer_request(raw: &[u8], seq: u32, peer: SocketAddr) {
             options: None,
             refused: None,
             modify: None,
+            for_ue: r.options.filter(|o| can_have(&ue, &sess, o)),
         });
     }
     let p = PendingActivation {
@@ -765,6 +785,7 @@ fn handle_update_at(raw: &[u8], seq: u32, peer: SocketAddr, received: Instant) {
             options: None,
             refused: Some(c),
             modify: None,
+            for_ue: None,
         };
         let Some(bearer) = ctx
             .bearer_find_by_ebi(ue.id, ebi)
@@ -790,6 +811,10 @@ fn handle_update_at(raw: &[u8], seq: u32, peer: SocketAddr, received: Instant) {
             .get_ie(Gtp2IeType::BearerTft as u8, 0)
             .map(|ie| ie.value.to_vec())
             .filter(|t| !t.is_empty());
+        let options = options_of(&msg, bc).filter(|o| {
+            ctx.sess_find_by_id(bearer.sess_id)
+                .is_some_and(|sess| can_have(&ue, &sess, o))
+        });
         let mut next = bearer.clone();
         if let Some((qci, pl, pci, pvi, mbr_ul, mbr_dl, gbr_ul, gbr_dl)) = qos {
             next.qos.qci = qci;
@@ -833,6 +858,7 @@ fn handle_update_at(raw: &[u8], seq: u32, peer: SocketAddr, received: Instant) {
                 erab: qos_change,
                 arp_only,
             }),
+            for_ue: options,
         });
     }
     // The PDN connection's APN-AMBR: carried in the first bearer's NAS request,
@@ -874,8 +900,10 @@ fn handle_update_at(raw: &[u8], seq: u32, peer: SocketAddr, received: Instant) {
         .is_none_or(|e| e.mme_ue_id != ue.id);
     for i in items.iter_mut() {
         if let Some(m) = i.modify.as_ref() {
-            let arp_only_idle = idle && m.arp_only && !m.tft && m.apn_ambr.is_none();
-            if (!m.qos && !m.tft && m.apn_ambr.is_none()) || arp_only_idle {
+            // The options are for the UE alone (#3811).
+            let is_more = m.tft || m.apn_ambr.is_some() || i.for_ue.is_some();
+            let arp_only_idle = idle && m.arp_only;
+            if !is_more && (!m.qos || arp_only_idle) {
                 i.erab = Some(Ok(()));
                 i.nas = Some(Ok(()));
             } else if !m.erab {
@@ -935,7 +963,12 @@ fn prepare_modify(ctx: &MmeContext, p: &mut PendingActivation) -> Messages {
             continue;
         };
         let plain = crate::esm_build::build_modify_bearer_context_request_with_ambr(
-            &bearer, p.pti, m.qos, m.tft, m.apn_ambr,
+            &bearer,
+            p.pti,
+            m.qos,
+            m.tft,
+            m.apn_ambr,
+            item.for_ue.as_ref(),
         );
         let erab = m.erab;
         let ue_ambr = m
@@ -1107,6 +1140,7 @@ fn prepare(ctx: &MmeContext, p: &mut PendingActivation) -> Messages {
             &bearer,
             p.linked_ebi,
             p.pti,
+            item.for_ue.as_ref(),
         );
         let built = crate::nas_path::protect_esm(ctx, p.mme_ue_id, &plain)
             .map_err(|e| format!("not protected: {e:?}"))

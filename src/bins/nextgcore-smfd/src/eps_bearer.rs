@@ -1919,6 +1919,7 @@ pub async fn modify_on_command(
         Some(cmd.pti),
         tft.as_deref(),
         qos_changed,
+        None,
     );
     log::info!(
         "S5/S8 Update Bearer Request to {peer}: EBI {ebi}, PTI {}, TFT {}, QoS {}",
