@@ -1316,7 +1316,7 @@ impl AmfApp {
         // merely be redundant, it would DEADLOCK: `std::sync::RwLock` is not reentrant
         // and this function already holds the write guard.
         let timers = amf_section.time.unwrap_or_default();
-        Self::apply_timer_conf(&mut ctx, &timers)?;
+        Self::apply_timer_conf(&mut ctx, &timers);
 
         if let Some(pace) = amf_section.udm_restoration {
             pace.check()
@@ -1353,25 +1353,25 @@ impl AmfApp {
     /// maps 0 to the spec's "timer is deactivated" unit (TS 24.008
     /// Table 10.5.163b), so it is a meaningful configuration.
     ///
-    /// # Errors
-    ///
-    /// A T3502 that GPRS timer 2 cannot have.
-    fn apply_timer_conf(ctx: &mut context::AmfContext, timers: &TimeYaml) -> Result<()> {
+    /// A T3502 that GPRS timer 2 cannot have gives a warning and is not sent. It
+    /// does not stop the start: before #3849 the key had no effect.
+    fn apply_timer_conf(ctx: &mut context::AmfContext, timers: &TimeYaml) {
         if let Some(seconds) = timers.t3512.as_ref().and_then(|t| t.value) {
             log::info!("T3512 periodic registration update timer: {seconds}s");
             ctx.t3512_value = seconds;
         }
         if let Some(seconds) = timers.t3502.as_ref().and_then(|t| t.value) {
-            let Some(timer) = gmm_build::gprs_timer2(seconds) else {
-                anyhow::bail!(
-                    "amf.time.t3502: {seconds} s is not a value that the timer can have: up to 31 \
-                     times 2 s, 1 min or 6 min (TS 24.008 §10.5.7.4)"
+            ctx.t3502_value = gmm_build::gprs_timer2(seconds);
+            if ctx.t3502_value.is_some() {
+                log::info!("T3502 timer in the Registration Accept: {seconds}s");
+            } else {
+                log::warn!(
+                    "amf.time.t3502: {seconds} s cannot be sent: the timer can have up to 31 \
+                     times 2 s, 1 min or 6 min (TS 24.008 §10.5.7.4). The UEs use their \
+                     default of 12 minutes"
                 );
-            };
-            log::info!("T3502 timer in the Registration Accept: {seconds}s");
-            ctx.t3502_value = Some(timer);
+            }
         }
-        Ok(())
     }
 
     /// Resolve a PLMN ID from the typed YAML struct. `field` names the `plmn_id`
@@ -3898,16 +3898,16 @@ amf:
             t3502: None,
             t3512: Some(TimerValueYaml { value: Some(3240) }),
         };
-        AmfApp::apply_timer_conf(&mut ctx, &timers).unwrap();
+        AmfApp::apply_timer_conf(&mut ctx, &timers);
 
         assert_eq!(ctx.t3512_value, 3240, "YAML must win over the default");
         assert_eq!(ctx.t3502_value, None, "absent key: the IE is not sent");
     }
 
-    /// #3849: T3502 is a GPRS timer 2 (TS 24.008 §10.5.7.4); a value that it cannot have stops
-    /// the start.
+    /// #3849: T3502 is a GPRS timer 2 (TS 24.008 §10.5.7.4); a value that it cannot have is
+    /// not sent.
     #[test]
-    fn t3502_is_a_gprs_timer_2_or_stops_the_start() {
+    fn t3502_is_a_gprs_timer_2_or_is_not_sent() {
         for (seconds, octet) in [
             (0, Some(0)),
             (62, Some(0x1F)),
@@ -3925,8 +3925,7 @@ amf:
                 }),
                 t3512: None,
             };
-            let result = AmfApp::apply_timer_conf(&mut ctx, &timers);
-            assert_eq!(result.is_ok(), octet.is_some(), "{seconds} s");
+            AmfApp::apply_timer_conf(&mut ctx, &timers);
             assert_eq!(
                 ctx.t3502_value.map(|timer| timer.value),
                 octet,
@@ -3943,7 +3942,7 @@ amf:
         let mut ctx = context::AmfContext::new();
         let before = (ctx.t3512_value, ctx.t3502_value);
 
-        AmfApp::apply_timer_conf(&mut ctx, &TimeYaml::default()).unwrap();
+        AmfApp::apply_timer_conf(&mut ctx, &TimeYaml::default());
 
         assert_eq!((ctx.t3512_value, ctx.t3502_value), before);
     }
@@ -3957,7 +3956,7 @@ amf:
             t3502: None,
             t3512: Some(TimerValueYaml { value: Some(0) }),
         };
-        AmfApp::apply_timer_conf(&mut ctx, &timers).unwrap();
+        AmfApp::apply_timer_conf(&mut ctx, &timers);
         assert_eq!(ctx.t3512_value, 0, "0 means deactivated, not unset");
     }
 }
