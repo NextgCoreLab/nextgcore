@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::context::{smf_self, PduSessionType, PolicyBinding, SmfBearer, SmfSess, UpCnxState};
 use crate::gtp_build::{FTeid, Gtp2Cause};
 use crate::gtp_handler::{CreateSessionRequest, ModifyBearerRequest};
-use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, up_security};
+use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, unknown_downlink, up_security};
 
 /// How long the UE has between the two requests. No specification gives a value; it is longer than
 /// the MME repeats the ATTACH ACCEPT (T3450, 5 times 6 s, TS 24.301 Table 10.2.2).
@@ -327,9 +327,11 @@ pub(crate) async fn switch(
     let was_active = crate::up_connection_active(reference);
     let (teid, address) = (user.0, user.1.octets());
     let seid = sess.smf_n4_seid;
+    let before = unknown_downlink::begin(reference);
     let moved = crate::pfcp_session_modify(seid, upf_seid, teid, address, was_active, None).await;
     if let Err(e) = moved {
         log::error!("ref={reference}: the UPF did not take the downlink to the SGW ({e})");
+        unknown_downlink::failed(reference, &e, before);
         modify(&mut |s| {
             if matches!(s.takeover, Takeover::Switching) {
                 s.takeover = Takeover::Prepared(prepared.clone());

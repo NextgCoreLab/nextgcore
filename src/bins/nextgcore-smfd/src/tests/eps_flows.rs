@@ -1238,7 +1238,10 @@ async fn no_identity_without_interworking_3801() {
 fn a_flow_is_a_bearer_with_its_own_precedences_3801() {
     let mut downlink_only = rule("down", 10, 7000, (6, 4), json!({}));
     downlink_only["pccRules"]["down"]["flowInfos"][0]["flowDirection"] = json!("DOWNLINK");
-    let no_qci = rule("other", 11, 7002, (69, 4), json!({}));
+    let rates = json!({
+        "gbrUl": "64 Kbps", "gbrDl": "64 Kbps", "maxbrUl": "128 Kbps", "maxbrDl": "128 Kbps",
+    });
+    let no_qci = rule("other", 11, 7002, (86, 4), rates);
     // Three packet filters from precedence 254 on, of which there are two.
     let last = and_port(rule("last", 254, 7004, (5, 4), json!({})), "last", 7006);
     let last = and_port(last, "last", 7008);
@@ -1267,7 +1270,7 @@ fn a_flow_is_a_bearer_with_its_own_precedences_3801() {
     for (ebi, flow) in (5..).zip(&mut flows) {
         flow.ebi = Some(ebi);
     }
-    // 5QI 1, 5, 6, 7 and 69, which has none.
+    // 5QI 1, 5, 6, 7 and 86, which has none.
     assert_eq!(
         contexts(&rules, &flows).into_keys().collect::<Vec<_>>(),
         [5, 6, 7, 8]

@@ -16,6 +16,7 @@ pub mod deferred_location; // #3386: deferred 5GC-MT-LR (TS 23.273 §6.3.1, §6.
 pub mod demo_d440a; // nextgsim#462: demo d440a-ai-paging over paging.strategy recommended-first
 #[cfg(feature = "demo-d440c-nwdaf-paging")]
 pub mod demo_d440c; // nextgsim#464: demo d440c-nwdaf-paging over paging.strategy nwdaf-mobility
+mod ebi_revocation; // EPS bearer IDs of less important QoS flows (TS 23.502 §4.11.1.4.1)
 pub mod emergency; // #203: Emergency services (TS 23.167)
 mod eps_request; // the request with which an idle UE moves to EPS (TS 33.501 §8.5.2)
 pub mod event;
@@ -2056,6 +2057,7 @@ pub async fn run() -> Result<()> {
     // "The N26 exception"). Interworking without N26 is a specified mode (TS 23.501 §5.17.2.3),
     // and the UE is told so (IWK N26 = 1), so the degraded AMF is a conformant one; a metrics
     // listener has no such fallback.
+    ebi_revocation::init_from_env();
     {
         let n26_bind: Option<SocketAddr> = std::env::var("AMF_N26_ADDR").ok().and_then(|addr| {
             let port: u16 = std::env::var("AMF_N26_PORT")
