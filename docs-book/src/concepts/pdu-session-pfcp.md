@@ -11,7 +11,7 @@ A PDU session is the end-to-end user-plane pipe between a UE and a data network:
 | SMF | [`nextgcore-smfd`](../configuration/smf.md) | Owns the session: parses N1, calls PCF, drives N4/PFCP, builds the N1 accept + N2 setup transfer. |
 | UPF | [`nextgcore-upfd`](../configuration/upf.md) | The PFCP node: installs PDR/FAR/QER/URR, terminates N3 GTP-U, forwards packets via a TUN device. |
 | AMF | [`nextgcore-amfd`](../configuration/amf.md) | Relays N1 (NAS) to the UE and the opaque N2 transfer to the gNB; not covered in depth here. |
-| PCF | [`nextgcore-pcfd`](../configuration/pcf.md) | Authorizes Session-AMBR / 5QI via Npcf_SMPolicyControl (optional — a config-default is used when absent). |
+| PCF | [`nextgcore-pcfd`](../configuration/pcf.md) | Authorizes Session-AMBR / 5QI via Npcf_SMPolicyControl (a network without one: `smf.policy.no_pcf_listed`). |
 | NSACF | [`nextgcore-nsacfd`](../configuration/nsacf.md) | Optional per-slice PDU-session admission (fail-open when not deployed). |
 | PFCP model | `src/libs/nextgcore-pfcp` | Header/SEID model, IE-type registry, typed message structs. |
 | UDM | [`nextgcore-udmd`](../configuration/udm.md) | `Nudm_UECM` serving-SMF registration, `Nudm_SDM` sm-data get and subscribe (#79, #293). |
@@ -54,7 +54,7 @@ SMF ──201 multipart {SmContext, n1SmMsg, n2SmInfo}──▶ AMF ──▶ gN
 
 5. **UDM, then SM policy (PCF, or subscription / config default).** The SMF first registers with the UDM as the serving SMF (`udm::register_as_serving_smf`, `Nudm_UECM_Registration`), fetches the SM subscription data (`udm::fetch_sm_data`, `Nudm_SDM_Get sm-data`) and subscribes to changes (`udm::subscribe_sm_data`), all in `src/bins/nextgcore-smfd/src/udm.rs` (#79, #293). The subscribed Session-AMBR and default 5QI are the baseline; the PCF outranks them (TS 29.512 §4.2.2.5 / §4.2.2.6: the PCF authorises the Session-AMBR and default QoS "based on the operator's policy", with the subscribed values as input; TS 23.501 §5.7.2.7). `policy::resolve_pcf_endpoint()` then decides the source:
    - **PCF present:** `policy::sm_policy_create(...)` performs Npcf_SMPolicyControl_Create (per code comments, TS 29.512 §4.2.2) and returns a `PolicyDecision` (default 5QI, Session-AMBR UL/DL, PCC rules). A PCF *rejection* fails the session (cause #29-family); a PCF that is configured-but-**unreachable** is a hard `504` failure with cause #38 — no silent fallback.
-   - **No PCF:** `default_flow::local_decision(...)` takes the subscribed values, else a documented default (5QI 9, AMBR 100/100 Mbps). A subscribed default 5QI is never a GBR one (TS 23.501 §5.7.2.7); an entry of `smf.policy.gbr_default_flows` gives the sessions of a DNN a GBR default QoS flow, for example for XR.
+   - **No PCF:** when the NRF answers and lists no PCF for the session, the session is refused (504, cause #38), unless `smf.policy.no_pcf_listed` is `local_policy` (#2726). With that setting, or with neither `PCF_URI` nor an NRF, `default_flow::local_decision(...)` takes the subscribed values, else a documented default (5QI 9, AMBR 100/100 Mbps). A subscribed default 5QI is never a GBR one (TS 23.501 §5.7.2.7); an entry of `smf.policy.gbr_default_flows` gives the sessions of a DNN a GBR default QoS flow, for example for XR.
 
    The PCF gives the bit rates of a GBR default 5QI with it (TS 29.512 §4.2.6.3.3); without them the session is refused, because neither the NG-RAN nor the UE can be told of the flow.
 
@@ -168,9 +168,9 @@ Grounded in the code, not aspirational:
 - **Bespoke PFCP TLV codec with a hand-rolled response parser.** PFCP messages are built/parsed via each daemon's `n4_build`; `pfcp_session_establish` walks response TLVs manually, in parallel with the typed structs in `nextgcore-pfcp`.
 - **N1/N2 carried inline in CreateSMContext.** Establishment does not use `Namf_Communication` N1N2MessageTransfer (smfd-03); network-initiated release, modification and paging do.
 - **Release on request of the AMF.** An UpdateSMContext with `release: true` starts the network-initiated release (TS 29.502 §5.2.2.3.20). With the cause `REL_DUE_TO_SUBSCRIPTION_CHANGE` the UE is told 5GSM cause #8, else #36. The SMF does not release a session by itself when the operator bars the subscriber: that is for the AMF.
-- **IPv4, unless configured.** A DNN has IPv6 and IPv4v6 sessions when `smf.pdu_session_types` allows them (see [SMF](../configuration/smf.md#pdu-session-types-smfpdu_session_types)). Ethernet and Unstructured sessions are rejected.
+- **IPv4, unless configured.** A DNN has IPv6 and IPv4v6 sessions when `smf.pdu_session_types` allows them (see [SMF](../configuration/smf.md#pdu-session-types-smfpdu_session_types)). Ethernet sessions need an entry there too, and `--ethernet-tap` at the UPF (see [Ethernet sessions](../configuration/smf.md#ethernet-sessions-smfethernet)). Unstructured sessions are rejected.
 - **Userspace UPF forwarder, Linux-only TUN.** No eBPF/kernel offload; `data_plane.rs` uses `unsafe libc::read`/`write`; the macOS TUN path is a stub. The `nextgcore-tun` library is unused by the UPF.
-- **Optional NFs fail open.** A missing/unreachable NSACF (and a missing PCF) do not block the basic data path by design.
+- **A missing NSACF fails open, a missing PCF does not.** A missing or unreachable NSACF does not block a session. Without a PCF a session is refused, unless `smf.policy.no_pcf_listed` is `local_policy` (step 5).
 - **What is genuinely spec-faithful:** the N2 resource transfers use the codec generated from the TS 38.413 ASN.1 (`nextgcore-ngap-gen`), the PFCP F-TEID/F-SEID flag handling and SEID=0-on-new-session semantics follow TS 29.244, and the GTP-U path implements Echo, Error Indication, End Marker, QFI extension headers, uplink anti-spoofing, and DL buffering with Downlink Data Reports.
 
 ## How it is validated

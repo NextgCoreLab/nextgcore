@@ -18,9 +18,8 @@ peer on the far side of the N2 (NGAP) association.
 
 > **Honesty note:** This registration flow is validated by NextGCore's own unit
 > tests and matched-simulator docker E2E (nightly in `.github/workflows/ci.yml`),
-> **not** by third-party conformance certification. The implementation drives **5G-AKA
-> only** on the live path (the AMF's EAP-AKA′ Authentication-Request builder is
-> compiled but unreferenced — see *Simplifications and known gaps*), takes a
+> **not** by third-party conformance certification. The steps below are those of **5G-AKA**; a subscriber with EAP-AKA′ has other
+> messages in steps 6 to 8 (see the note after step 8). The implementation takes a
 > number of documented wire-format and control-plane shortcuts, and matches a
 > cooperative simulator peer rather than an arbitrary commercial UE/RAN. TS
 > numbers are quoted only where they appear in this repo's source comments,
@@ -42,8 +41,8 @@ Supporting libraries: `nextgcore-nas` (5GMM message codec, SUCI, NAS security),
 `nextgcore-ngap-gen` (the NGAP APER codec generated from the TS 38.413 ASN.1;
 the AMF's wrappers around it live in `src/bins/nextgcore-amfd/src/ngap_asn1.rs`,
 with the NGAP domain values they fill in, in `ngap_types.rs` beside them),
-and `nextgcore-sctp` (the N2 transport). The NSSF (`nextgcore-nssfd`) is listed here only to say what does
-**not** happen: it is **not** consulted during registration (see step 12).
+and `nextgcore-sctp` (the N2 transport). The NSSF (`nextgcore-nssfd`) is asked only for some registrations
+(see step 12).
 
 ## The N2 transport underneath
 
@@ -198,6 +197,12 @@ UE            gNB           AMF(amfd)        AUSF(ausfd)      UDM(udmd)     UDR(
    only when the original identity was a SUCI. Logs the E2E anchor
    `AUSF 5G-AKA confirmation: success=true`.
 
+   **With EAP-AKA′** the AUSF is the EAP server, and the AMF passes the EAP packets
+   on as they are (`ngap_path/eap_authentication.rs`, TS 33.501 §6.1.3.1): each
+   EAP-Request in an Authentication Request, each EAP-Response to the `eap-session`
+   of the AUSF. The final answer gives KSEAF. The Security Mode Command then has the
+   EAP-Success, or the Authentication Reject the EAP-Failure.
+
 ## Key hierarchy and NAS security-mode control
 
 9. **AMF derives the key hierarchy and selects algorithms.** Continuing in
@@ -269,17 +274,22 @@ UE            gNB           AMF(amfd)        AUSF(ausfd)      UDM(udmd)     UDR(
        This one is **fire-and-forget**: a failure logs a WARN and never fails the
        registration. It is what later triggers the URSP push (step 15).
 
-    **Allowed NSSAI is computed locally, not via NSSF.** `select_allowed_nssai`
+    **Allowed NSSAI is computed locally first.** `select_allowed_nssai`
     (`ngap_path.rs`) returns the UDM-subscribed S-NSSAIs if present, else the
     AMF's configured `plmn_support` default — the Requested NSSAI is never echoed
     back as authorization (per code comment amfd-06). An empty result is
-    Registration Reject **#62**. There is **no `Nnssf_NSSelection` call anywhere
-    in the registration path.**
+    Registration Reject **#62**. The NSSF is asked (`Nnssf_NSSelection`) when the UE
+    requests a subscribed S-NSSAI that this AMF does not serve, or at each initial
+    registration with `amf.ask_nssf: always`. The registration can then go on at
+    another AMF. See
+    [What the NSSF says about the slices](../configuration/amf.md#what-the-nssf-says-about-the-slices-3393)
+    and [Registration with AMF re-allocation](../configuration/amf.md#registration-with-amf-re-allocation-3274).
 
     **NSACF admission** then runs per Allowed S-NSSAI via
     `call_nsacf_ue_admission` (`sbi_path.rs`), POSTing
     `/nnsacf-nsac/v1/slices/ues`. A denial (403, or 200 with this SUPI in
-    `acuFailureList`) is Registration Reject **#69**. Note the real net behavior
+    `acuFailureList`) takes the S-NSSAI out of the Allowed NSSAI; when none is left,
+    it is Registration Reject **#62**. Note the real net behavior
     is **degrade-open**: `call_nsacf_ue_admission` catches transport errors and
     unexpected statuses and returns `admitted = true`, so an unreachable NSACF
     *admits* rather than blocks (see *Simplifications and known gaps*).
@@ -346,21 +356,14 @@ what runs *after* the UE is registered.
 Grounded in the code, these are the honest deviations from a textbook TS 23.502
 registration:
 
-- **5G-AKA only on the live path.** The AMF's EAP-AKA′ Authentication-Request
-  builder `build_eap_authentication_request` (`ngap_path.rs`) is marked
-  `#[allow(dead_code)]` and carries a source comment that it is **not yet called
-  by the live authentication path** — the EAP-AKA′ SBI looping is E2E-deferred.
-  The AUSF (`app.rs`, `eap_aka_prime.rs`) and UDM both implement the EAP-AKA′
-  surface, but a live registration only ever runs 5G-AKA.
 - **NSACF admission is effectively degrade-open.** The fail-closed
   "unreachable ⇒ not admitted" branch in `complete_registration` is in practice
   unreachable: `call_nsacf_ue_admission` (`sbi_path.rs`) intercepts transport
   errors and unexpected HTTP statuses and returns `admitted = true`. So a
   down/missing NSACF **admits** the UE. Only an explicit 403 / `acuFailureList`
-  denial blocks registration.
-- **No NSSF slice selection.** Allowed NSSAI is chosen locally
-  (`select_allowed_nssai`) from UDM subscription or AMF config; the NSSF is never
-  queried during registration.
+  denial of every S-NSSAI blocks registration.
+- **The NSSF is not asked for most UEs.** By default the Allowed NSSAI comes from the
+  UDM subscription or the AMF config alone (`select_allowed_nssai`), see step 12.
 - **Identity procedure is normally skipped.** Because the matched UE sends its
   SUCI directly in the initial Registration Request, the AMF never runs an
   Identity Request/Response exchange on the happy path; it only issues one for an
@@ -375,9 +378,8 @@ registration:
 - **Fire-and-forget policy legs behind kill-switches.** Both the UE-policy
   association (`AMF_UE_POLICY_ASSOC`) and its delivery (`PCF_UE_POLICY_DELIVERY`)
   can be disabled, restoring the pre-Wave-6 byte flow. The AMF serves the
-  `dereg-notify`, `ue-policy-notify`, `sm-context-status` and `ucmf-notify`
-  callbacks (`namf_server.rs`), but not the `am-policy-notify` URI it hands the
-  PCF in `Npcf_AMPolicyControl_Create`.
+  `dereg-notify`, `ue-policy-notify`, `sm-context-status`, `ucmf-notify` and
+  `am-policy-notify` callbacks (`namf_server.rs`).
 - **UECM identity is the NF instance id.** The AMF registers with the UDM
   (`Nudm_UECM_Registration`) under its `nfInstanceId`. Pin it with
   `NEXTGCORE_AMF_INSTANCE_ID`, as the Helm chart, the k8s manifest and compose
@@ -396,19 +398,20 @@ registration:
   `callbackReference` is `.../{supi}/sdmsubscription-notify/{token}`, one token
   per subscription, the UE's once the UDM accepted it (registration, and the
   takeover or restore re-subscription). A `ModificationNotification`
-  (TS 29.503 §5.2.2.5.2) on it updates the subscribed UE-AMBR, GPSI and
-  MPS/MCX priority as registration derives them, and is answered 204. The AMF
+  (TS 29.503 §5.2.2.5.2) on it updates the subscribed UE-AMBR, GPSI,
+  MPS/MCX priority and mobility restrictions as registration derives them, and is
+  answered 204. The AMF
   keeps the whole am-data, so a change of a member it does not act on is seen
   however the UDM encodes it (its own path, or a whole-resource replacement);
   so even a change of a member it could safely ignore, such as
   `supportedFeatures`, is refused. A
   change this AMF does not apply (another am-data member, the subscribed
-  S-NSSAIs, a removal of the UE-AMBR, or a UE-AMBR change for a CM-CONNECTED
-  UE) refuses the whole notification with 400 and a ProblemDetails, and nothing
+  S-NSSAIs, or a removal of the UE-AMBR) refuses the whole notification with 400 and a ProblemDetails, and nothing
   is applied; it is never answered 204. On an OAuth2-required listener it skips
-  the bearer only from a verified UDM. No UE Context Modification is sent: a
-  UE-AMBR change is applied only for a CM-IDLE UE, and reaches the gNB at its
-  next Initial Context Setup.
+  the bearer only from a verified UDM. The gNB of a
+  CM-CONNECTED UE gets a changed UE-AMBR in a UE Context Modification Request, that
+  of a CM-IDLE UE at its next Initial Context Setup (#1776). Changed mobility
+  restrictions reach the UE and its gNB with a Configuration Update Command (#3474).
 - **Config loading is lenient.** An unreadable/unparsable `amf.yaml` logs a
   warning and continues with built-in defaults (`load_config` in
   `lib.rs`) — a running AMF is not proof your config was applied. See the
