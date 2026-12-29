@@ -19,6 +19,7 @@ use policy::pdu_session_type::IPV4;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const COMPLETE: u8 = gsm_build::message_type::PDU_SESSION_MODIFICATION_COMPLETE;
@@ -90,6 +91,8 @@ async fn a_flow_loses_its_identity_3807() {
 
     // With one that this session does not have.
     assert_eq!(revoke(&reference, json!([taken, 15])).await.0, 204);
+    // The AMF has the messages for the UE before it gives the identity to another session.
+    assert!(!net.amf.no_transfer());
     assert_eq!((of(voice), of(video)), (Some(kept), None));
     assert_eq!(without_bearer("revoked"), counted + 1);
     let (n1, n2) = net.amf.transfer().await;
@@ -123,6 +126,33 @@ async fn a_flow_loses_its_identity_3807() {
     net.notify(&reference, third).await;
     let asked = net.amf.asked();
     assert_eq!(asked[0]["arpList"].as_array().unwrap().len(), 2);
+    release(&reference).await;
+    net.end().await;
+}
+
+/// The answer waits until the AMF has taken the messages for the UE. Meanwhile the session can
+/// change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ue_is_told_before_the_answer_3807() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let net = Net::new(with(&[voice(20)])).await;
+    let (reference, ..) = established("imsi-001010000038075", &net.amf).await;
+    net.amf.transfer_takes.store(1500, Ordering::SeqCst);
+    let mut revoked = Box::pin(revoke(&reference, json!([6])));
+    let taken = async {
+        until("a transfer", || !net.amf.no_transfer()).await;
+        let lock = SmContextLock::acquire(policy_apply_locks(), &reference);
+        let lock = tokio::time::timeout(Duration::from_secs(1), lock).await;
+        lock.expect("a change does not wait for the transfer");
+    };
+    tokio::select! {
+        biased;
+        answer = &mut revoked => panic!("answered before the AMF: {answer:?}"),
+        () = taken => {}
+    }
+    assert_eq!(revoked.await.0, 204);
     release(&reference).await;
     net.end().await;
 }
