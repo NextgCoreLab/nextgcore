@@ -14,6 +14,8 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
+#[path = "esm_information_tests.rs"]
+mod esm_information_tests;
 #[path = "without_n26_tests.rs"]
 mod without_n26_tests;
 
