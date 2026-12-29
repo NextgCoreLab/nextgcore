@@ -44158,10 +44158,18 @@ mod tests {
             .iter()
             .find_map(|b| srr_ops_1390(b).0.first().map(|c| c.0))
             .expect("the GTPUPM SRR");
-        await_n1n2_1385(&posts, 2).await;
+        // The policy change's alone: with this method the NG-RAN measures nothing.
+        assert_eq!(await_n1n2_1385(&posts, 1).await.len(), 1);
 
         // The PCF disables the rule's QoS monitoring; its Remove SRR is held on
         // its way to the PSA while the leg is synced.
+        assert_eq!(
+            upf.modification_bodies()
+                .iter()
+                .position(|b| tdr_updates_2208(b).iter().any(|(_, t)| t.is_none())),
+            None,
+            "IE 271 deactivated before the PCF asked for it"
+        );
         upf.clear_seen();
         cancel_gsm_timer(&reference, timer::SmfTimerId::T3591);
         let deactivated = |bodies: &[Vec<u8>]| {
@@ -44194,8 +44202,9 @@ mod tests {
             .iter()
             .position(|b| srr_ops_1390(b).1 == vec![srr_id])
             .expect("a Remove SRR");
+        let deactivated_at = deactivated(&bodies).expect("IE 271 deactivated");
         assert!(
-            removed_at < deactivated(&bodies).unwrap(),
+            removed_at < deactivated_at,
             "the Remove SRR before IE 271 is deactivated"
         );
         assert!(!qos_mon::active_on(&reference));
