@@ -1211,7 +1211,11 @@ mod tests {
         };
         let mut with_n26 = read(INTERWORKING);
         with_n26["mme"].as_mapping_mut().unwrap().remove("n26");
-        assert_eq!(with_n26, read(SHIPPED_CONFIG), "the two files differ in more than N26");
+        assert_eq!(
+            with_n26,
+            read(SHIPPED_CONFIG),
+            "the two files differ in more than N26"
+        );
     }
 
     #[test]

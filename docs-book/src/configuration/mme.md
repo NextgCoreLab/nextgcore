@@ -156,14 +156,14 @@ A UE can leave its APN and its protocol configuration options out of the attach 
 
 ## A UE from 5GS
 
+`deploy/eks/profiles/interworking` is an example with both cores. Its `mme.yaml` has N26 on port 2124, because S11 has 2123 on the same address, and the AMF has `AMF_N26_MME_ADDR` with that port.
+
 With N26 on, an idle UE that comes from 5GS keeps its PDU sessions as PDN connections (TS 23.502 §4.11.1.3.2, #3703).
 
 - `mmed` creates each PDN connection at the SGW-C, with all its bearers and the F-TEIDs of the PDN GW that the AMF gave.
 - The TRACKING AREA UPDATE ACCEPT waits for the SGW-C, at most 10 s after the request. It names the bearers that have a user plane.
 - A PDN connection that the SGW-C refuses, does not answer in time, or that has no F-TEID of its PDN GW is given up. An answer that comes later is deleted at the gateways. The UE sets the connection up again.
 - Update `sgwcd` before `mmed`: an older `sgwcd` takes the request for a new PDN connection.
-
-`deploy/eks/profiles/interworking` is an example with both cores. Its `mme.yaml` has N26 on port 2124, because S11 has 2123 on the same address, and the AMF has `AMF_N26_MME_ADDR` with that port.
 
 ### Without N26
 
