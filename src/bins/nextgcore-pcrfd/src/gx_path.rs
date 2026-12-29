@@ -97,6 +97,7 @@ pub mod flow_status {
 pub mod result_code {
     pub const DIAMETER_SUCCESS: u32 = 2001;
     pub const DIAMETER_COMMAND_UNSUPPORTED: u32 = 3001;
+    pub const DIAMETER_TOO_BUSY: u32 = 3004;
     pub const DIAMETER_APPLICATION_UNSUPPORTED: u32 = 3007;
     pub const DIAMETER_UNKNOWN_SESSION_ID: u32 = 5002;
     pub const DIAMETER_INVALID_AVP_VALUE: u32 = 5004;
@@ -332,6 +333,9 @@ pub enum GxRequestError {
     ApplicationUnsupported,
     /// CC-Request-Type UPDATE/TERMINATION for a session the PCRF does not know
     UnknownSession,
+    /// No room for another session (`--max-sess`); whether the request names this
+    /// PCRF in its Destination-Host
+    NoRoom { host_named: bool },
 }
 
 impl GxRequestError {
@@ -342,6 +346,11 @@ impl GxRequestError {
             GxRequestError::InvalidAvpValue(_) => result_code::DIAMETER_INVALID_AVP_VALUE,
             GxRequestError::ApplicationUnsupported => result_code::DIAMETER_APPLICATION_UNSUPPORTED,
             GxRequestError::UnknownSession => result_code::DIAMETER_UNKNOWN_SESSION_ID,
+            // RFC 6733 §7.1.3: DIAMETER_TOO_BUSY "MUST only be used when a specific
+            // server is requested"; the sender then tries another one. Without a
+            // Destination-Host, the refusal for no specified reason (§7.1.5).
+            GxRequestError::NoRoom { host_named: true } => result_code::DIAMETER_TOO_BUSY,
+            GxRequestError::NoRoom { host_named: false } => result_code::DIAMETER_UNABLE_TO_COMPLY,
         }
     }
 
@@ -1164,8 +1173,19 @@ pub fn handle_ccr(
     let mut abort_targets = Vec::new();
 
     let result = match info.cc_request_type {
+        cc_request_type::INITIAL_REQUEST if context.gx_session_add(&info.session_id).is_none() => {
+            let refused = pcrf_diam_stats().gx.inc_rx_ccr_over_limit();
+            log::warn!(
+                "Gx: {} sessions are there, the limit is {} (--max-sess); {refused} refused \
+                 since the start",
+                context.gx_session_count(),
+                context.max_sess()
+            );
+            Err(GxRequestError::NoRoom {
+                host_named: msg.destination_host().is_some(),
+            })
+        }
         cc_request_type::INITIAL_REQUEST => {
-            context.gx_session_add(&info.session_id);
             let installed: Vec<String> = authorized
                 .as_ref()
                 .map(|a| a.pcc_rules.iter().map(|r| r.name.clone()).collect())

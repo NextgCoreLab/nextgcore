@@ -233,7 +233,7 @@ pub struct PcrfContext {
 
     /// Context initialized flag
     initialized: AtomicBool,
-    /// Maximum sessions
+    /// The most Gx sessions at a time; 0 for no limit
     max_sess: AtomicUsize,
 
     /// Durable snapshot of the Gx/Rx session tables and the IP maps (#57).
@@ -284,7 +284,7 @@ impl PcrfContext {
             rx_sessions: RwLock::new(Vec::new()),
             rx_sid_hash: RwLock::new(HashMap::new()),
             initialized: AtomicBool::new(false),
-            max_sess: AtomicUsize::new(1024),
+            max_sess: AtomicUsize::new(0),
             state: nextgcore_core::state_store::StateStore::disabled(),
         }
     }
@@ -550,7 +550,9 @@ impl PcrfContext {
 
     // ========== Gx Session Management ==========
 
-    /// Add a new Gx session
+    /// The Gx session of `sid`, a new one if there is none. `None` when `max_sess`
+    /// sessions are there already. Sessions restored from the state file above the
+    /// limit stay.
     pub fn gx_session_add(&self, sid: &str) -> Option<usize> {
         // #57: scoped so both guards drop before `persist` re-reads them.
         let (idx, added) = {
@@ -559,6 +561,8 @@ impl PcrfContext {
 
             if let Some(&existing) = hash.get(sid) {
                 (existing, false)
+            } else if (1..=hash.len()).contains(&self.max_sess.load(Ordering::SeqCst)) {
+                return None;
             } else {
                 let session = PcrfGxSession::new(sid);
                 let idx = sessions.len();
@@ -709,6 +713,11 @@ impl PcrfContext {
             ipv4.clear();
             ipv6.clear();
         }
+    }
+
+    /// The most Gx sessions at a time; 0 for no limit
+    pub fn max_sess(&self) -> usize {
+        self.max_sess.load(Ordering::SeqCst)
     }
 
     /// Get Gx session count
