@@ -17372,6 +17372,7 @@ mod tests {
     mod log_identities;
     mod modification_command;
     mod moves_back_to_5gs;
+    mod moves_back_without_n26;
     mod moves_from_eps;
     mod moves_through_the_epc;
     mod moves_to_eps;
