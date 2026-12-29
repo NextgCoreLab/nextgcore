@@ -1,0 +1,438 @@
+"""The kubectl of test-scenario.sh: a small model of the cluster, of the AMFs, the gNBs and the UE.
+
+It knows the calls that scenario.sh makes and answers as the cluster would. What the programs log
+is made from lines.txt. The state is in $STUB between two calls; $STUB/clock is the time, and what
+is planned for a time happens at the first call after it.
+
+$FAULT is one deviation: `-WHO.LINE`, this line is never logged; `WHO.LINE=N=VALUE`, its Nth `{...}`
+has this value; or a name that the model below asks for."""
+import fcntl
+import json
+import os
+import re
+import sys
+import time
+
+HERE = os.environ['OVERLAY']
+STUB = os.environ['STUB']
+FAULT = os.environ.get('FAULT', '')
+SCENARIO = os.path.join(os.environ['OUT'], 'scenario')
+FIRST, SECOND = 'amf', 'amf-2'
+ID = {FIRST: '6b1d7e3c-0000-4000-8000-000000000af0', SECOND: '6b1d7e3c-0000-4000-8000-000000000af2'}
+LINES = {}
+for text in open(HERE + '/lines.txt'):
+    if not text.startswith('#') and text.strip():
+        who, name, line = text.rstrip('\n').split(None, 2)
+        LINES[who, name] = line
+
+
+def fault(name):
+    return FAULT == name
+
+
+class Cluster(dict):
+    """The state: the pods that run, their logs, and the UE."""
+
+    def now(self):
+        return int(open(STUB + '/clock').read())
+
+    def log(self, who, text):
+        self['logs'][who] = self['logs'].get(who, '') + text + '\n'
+
+    def say(self, who, name, *values):
+        """The line NAME of WHO, with VALUES for its {...}; 1 where none is given."""
+        source = 'gnb' if who.startswith('gnb-') else 'amf' if who == SECOND else who
+        text, values = LINES[source, name], list(values)
+        if FAULT == f'-{who}.{name}':
+            return
+        changed = re.fullmatch(rf'{who}\.{name}=(\d+)=(.*)', FAULT)
+        n = 0
+
+        def value(_):
+            nonlocal n
+            n += 1
+            if changed and int(changed[1]) == n:
+                return changed[2]
+            return str(values[n - 1]) if n <= len(values) else '1'
+        self.log(who, re.sub(r'\{[^}]*\}', value, text))
+
+    def plan(self, secs, what, *args):
+        self['plans'].append([self.now() + secs, what, args])
+
+    def due(self):
+        for item in sorted(self['plans'], key=lambda p: p[0]):
+            if item[0] <= self.now():
+                self['plans'].remove(item)
+                getattr(self, item[1])(*item[2])
+
+    def case(self, name):
+        return self['case'] == name
+
+    # --- what runs ---------------------------------------------------------------------------
+    def config(self, name):
+        path = f'{STUB}/{name}'
+        return open(path if os.path.exists(path) else f'{os.environ["FILES"]}/{name}').read()
+
+    def of(self, amf):
+        return self.config('amf.yaml' if amf == FIRST else 'two-amf.yaml')
+
+    def ue_has(self, text):
+        return text in self.config('two-ue.yaml')
+
+    def scale(self, name, n):
+        was, self['pods'][name] = self['pods'].get(name, 1), n
+        if n == was:
+            return
+        if name in (FIRST, SECOND):
+            self['logs'][name] = ''
+            self['at'][name] = 0
+            if n and self['pods'].get('gnb-two'):
+                self.say('gnb-0', 'ng-setup')
+        elif name == 'gnb-two':
+            for i in range(n):
+                self['logs'][f'gnb-{i}'] = ''
+                conf = self.config(f'two-gnb-{i}.yaml')
+                if '# off' not in conf.splitlines():
+                    for _ in range(1 if fault('one-amf') else conf.count('port: 38412')):
+                        self.say(f'gnb-{i}', 'ng-setup')
+        elif name == 'ue-two':
+            self['restarts'] = 0
+            self['ue'] = {}
+            self['logs']['ue'] = ''
+            if n:
+                self.started()
+
+    def ues(self):
+        return int(open(STUB + '/two-ues').read())
+
+    # --- the UE ------------------------------------------------------------------------------
+    def register(self, amf, sessions=1):
+        """An initial registration, with a challenge."""
+        self['ue'] = {'amf': amf, 'state': 'connected', 'sessions': sessions, 'address': 2, 'guti': amf}
+        self['at'][amf] += 1
+        self['udm'] = amf
+        self.say(amf, 'challenged')
+        self.say('ue', 'registering')
+        self.say('ue', 'registered')
+        for _ in range(sessions):
+            self.say('ue', 'session-active')
+        if 'AMF_UE_CONTEXT_DB_URI' in ' '.join(self['env']):
+            self['stored'] = amf
+
+    def started(self):
+        n = self.ues()
+        if n > 1:
+            two = {'even-share': 15, 'all-at-first': 0}.get(FAULT, 10)
+            self['at'] = {FIRST: n - two, SECOND: two}
+            for _ in range(n):
+                self.say('ue', 'registering')
+                self.say('ue', 'session-active')
+                self.say('ue', 'rrc-released')
+            self['ue'] = {'sessions': 0}
+            return
+        self.register(FIRST, self.config('two-ue.yaml').count('type: Ipv4,') or 1)
+        if 'handover_neighbours' not in self.config('two-gnb-0.yaml'):
+            return
+        if self.case('handover-fails'):
+            self.plan(60, 'fail')
+            self.plan(200, 'handover', SECOND)
+        else:
+            self.plan(60, 'handover', SECOND)
+            if self.case('there-and-back'):
+                self.plan(200, 'handover', FIRST)
+
+    def moves(self, to, sessions):
+        ue = self['ue']
+        if not fault('still-there'):
+            self['at'][ue['amf']] = 0
+        ue['amf'], ue['sessions'] = to, sessions
+        self['at'][to] = 1
+        self['udm'] = ue['amf'] if not fault('udm-late') else FIRST if to == SECOND else SECOND
+        ue['guti'] = to if not fault('old-guti') else ue['guti']
+
+    def handover(self, to):
+        ue, config = self['ue'], self.of(to)
+        if 'inter_amf_handover: false' in config and not fault('taken-anyway'):
+            self.say('gnb-0', 'preparation-failed')
+            return
+        lost = ue['sessions'] > 1 and '- sst: 2' not in config and not fault('slice-kept')
+        self.say(to, 'not-taken', 1, 'x', '[2]' if lost else '[]')
+        self.say('ue', 'handed-over')
+        algorithm = re.search(r'integrity_order: \[NIA(\d)', config)[1] if not fault('old-algorithm') else 2
+        derives = 'horizontal_derivation_at_handover: true'
+        derived = derives in self.of(FIRST) and derives in self.of(SECOND) and not fault('same-kamf')
+        self.say('ue', 'container', 0, algorithm, str(derived).lower())
+        if lost:
+            self.say('smf', 'release')
+        self.moves(to, 1 if lost else ue['sessions'])
+        self.say('smf', 'serving', 1, ID[to] if not fault('smf-late') else ID[FIRST if to == SECOND else SECOND])
+        if fault('challenged'):
+            self.say(to, 'challenged')
+        self.say('ue', 'registered')
+
+    def fail(self):
+        self.say('ue', 't304-end')
+        self.say('ue', 'old-keys')
+        self.say('gnb-0', 'returned')
+        self.say('gnb-0', 'cancel')
+        self.say(SECOND, 'arrival-ended')
+        if fault('context-left'):
+            self['at'][SECOND] = 1
+
+    def moves_idle(self):
+        """The idle UE registers at gNB 1."""
+        ue = self['ue']
+        self.say('ue', 'registering')
+        self.say(FIRST, 'transfer', 'MOBI_REG')
+        if self.case('cut-transfer'):
+            open(STUB + '/cut', 'w').write('nothing\n' if fault('not-cut') else 'cut\n')
+            return
+        self.moves(SECOND, 1)
+        self.say('ue', 'registered')
+        self.say(FIRST, 'transfer-status', 'TRANSFERRED')
+        self.say(FIRST, 'dereg-notify', 'UeRegistrationAreaChange', 'ThreeGppAccess')
+        self.say('smf', 'serving', 1, ID[SECOND])
+        if fault('other-address'):
+            ue['address'] = 3
+        if fault('session-released'):
+            self.say('smf', 'release')
+
+    def killed(self):
+        """The UE starts again: near the second gNB if the first one is stopped."""
+        self['restarts'] += 1
+        self['logs']['ue'] = ''
+        was = self['ue']['amf']
+        if self['gnb-stopped']:
+            self.say(FIRST, 'transfer', 'INIT_REG')
+            self.say(FIRST, 'dereg-notify', 'UeInitialRegistration', 'ThreeGppAccess')
+            if not fault('session-stays'):
+                self.say('smf', 'release')
+            if not fault('still-there'):
+                self['at'][FIRST] = 0
+            self.register(SECOND)
+        else:
+            if not fault('second-keeps'):
+                self['at'][was] = 0
+            stored = self.get('stored')
+            self.register(FIRST)
+            if fault('store-late'):
+                self['stored'] = stored
+
+    # --- the calls ---------------------------------------------------------------------------
+    def ping(self, by_ue):
+        ue = self['ue']
+        answer = '3 packets transmitted, {} received, 0% packet loss'
+        if not by_ue:  # the downlink of an idle UE
+            if ue['state'] == 'idle' and not fault('not-paged'):
+                self.say(FIRST, 'paged')
+            return answer.format(0)
+        if not ue.get('sessions') or fault('no-ping'):
+            return answer.format(0)
+        if ue['state'] == 'idle':
+            if self['pods'].get(ue['amf']) == 0:
+                if fault('no-takeover'):
+                    return answer.format(0)
+                self.say(SECOND, 'taken-over')
+                ue['amf'] = SECOND
+                self['at'][SECOND] = 1
+                self['stored'] = SECOND
+            self.say(ue['amf'], 'service-accept')
+            ue['state'] = 'connected'
+        return answer.format(3)
+
+    def signal(self, pod, process, which):
+        if pod == 'ue-two' and which == 'KILL':
+            self.killed()
+        elif pod == 'gnb-0':
+            self['gnb-stopped'] = which == 'STOP'
+        elif pod == 'smf':
+            stopped, self['smf-stopped'] = self['smf-stopped'], which == 'STOP'
+            if fault('no-stop') and which == 'STOP':
+                return ''
+            if stopped and which == 'CONT':
+                self.say('smf', 'serving', 1, ID[SECOND])
+                self.say(FIRST, 'transfer-status', 'TRANSFERRED' if fault('moved-anyway') else 'NOT_TRANSFERRED')
+                if not fault('no-correction'):
+                    self.say('smf', 'serving', 1, ID[FIRST])
+        return 'sent'
+
+    def http(self, pod, args):
+        url = args[-1]
+        if url.endswith(':9090/metrics'):
+            return f'# HELP x\namf_registered_ue_count {self["at"][pod]}\n'
+        if url.endswith('/imsi-999700000001001/context-data/amf-3gpp-access'):
+            return json.dumps({'amfInstanceId': ID.get(self.get('udm'), '')})
+        if url.endswith('/mbs-sessions/mbs-sess-1'):
+            self.peers('0043', 1)
+            if fault('released-twice'):
+                self.peers('0043', 1)
+            open(STUB + '/peers-end', 'w').close()
+            return '204'
+        if 'mbs-sessions' in ' '.join(args):
+            if args[args.index('-d') + 1].count('"tac"') != 2:
+                raise SystemExit('the area is not that of both gNBs')
+            if self['env'] != ['NEXTGCORE_SBI_OAUTH2_REQUIRE=0']:
+                return 'HTTP/2 201\r\n\r\n\n503'
+            self.peers('0044', 2 if fault('created-twice') else 1)
+            for amf in ID:
+                self.say(amf, 'mbs-set-up', 1, 77, 'failed the setup' if fault('setup-fails') else 'set up the session')
+            return 'HTTP/2 201\r\nLocation: http://mbsmf:7777/nmbsmf-mbssession/v1/mbs-sessions/mbs-sess-1\r\n\r\n{}\n201'
+        # Without a Location the scenario asks for `none`.
+        open(STUB + '/peers-end', 'w').close()
+        return '404'
+
+    def peers(self, code, times):
+        for amf in ID:
+            if fault('one-amf-only') and amf == SECOND:
+                continue
+            open(f'{STUB}/peer-{amf}', 'a').write(f'ngap={code}00 x\n' * times)
+
+    def shell(self, pod, args):
+        """sh -c SCRIPT ARGUMENT..."""
+        script, rest = args[2], args[3:]
+        if '/comm' in script:
+            return self.signal(pod, *rest)
+        if 'ping -c 1' in script:
+            n = {FIRST: self['at'][FIRST], SECOND: self['at'][SECOND]}
+            if fault('any-amf'):
+                n = {FIRST: 15, SECOND: 15}
+            for amf in ID:
+                for _ in range(n[amf]):
+                    self.say(amf, 'service-accept')
+            if fault('registers-again'):
+                self.say('ue', 'registering')
+            return 'good\n' * (29 if fault('one-silent') else 30)
+        raise SystemExit(f'sh: {script}')
+
+    def exec(self, args):
+        if args[0] == 'mongodb-0':
+            script = args[args.index('--eval') + 1]
+            if 'bulkWrite' in script:
+                return 'seeded 12' if fault('not-seeded') else 'seeded 30'
+            return ID.get(self.get('stored'), 'undefined')
+        pod, args = args[0].split('/')[-1].replace('gnb-two-', 'gnb-'), args[args.index('--') + 1:]
+        ue = self['ue']
+        if args[0] == 'curl':
+            return self.http(pod, args)
+        if args[0] == 'ping':
+            return self.ping(pod == 'ue-two')
+        if args[0] == 'sh':
+            return self.shell(pod, args)
+        if args == ['rm', '/two/off']:
+            if ue['state'] != 'idle' or not self['smf-stopped']:
+                raise SystemExit('the UE or the SMF is not ready')
+            return self.moves_idle()
+        if args[0] == 'ip':
+            return ''.join(f'{i}: uesimtun{i} inet 10.45.0.{ue["address"] + i}/32 scope global\n' for i in range(ue.get('sessions', 0)))
+        if args[0] == 'cat':
+            n = (1 if ue['guti'] == FIRST else 2) << 6
+            return json.dumps({'guti': [242, 153, 249, 7, 2, n >> 8, n & 255, 0, 0, 0, 1]})
+        if args[0] == '/two/nr-cli':
+            if args[1] == '--dump':
+                return 'gnb-1'
+            if args[3] == 'ue-list':
+                return 'ues:\n  - ue_id: 1\n    ran_ngap_id: 1'
+            if args[3] == 'ue-release 1' and not fault('not-idle'):
+                self.say('ue', 'rrc-released')
+                ue['state'] = 'idle'
+                if self.case('mobility-registration'):
+                    self.moves_idle()
+            return 'ok'
+        if args[0] == 'nr-cli':
+            return 'pdu-sessions:' + ''.join(f'\n- {i + 1}' for i in range(ue['sessions'])) + '\nqos-flows:\n- psi: 1'
+        raise SystemExit(f'exec: {args}')
+
+    def get_(self, args, joined):
+        if args[0] == 'configmap':
+            return self.config(re.search(r'\{\.data\.(\w+)\\\.yaml\}', joined)[1] + '.yaml')
+        app = re.search(r'app\.kubernetes\.io/name=([\w-]+)', joined)
+        if app and app[1] == 'mongodb':
+            return 'mongodb-0'
+        if app and joined.endswith('-o name'):
+            return f'pod/{app[1]}-0' if self['pods'].get(app[1], 1) else ''
+        if app:
+            return str(self['restarts'])
+        return ' '.join(f'{nf}={1 if fault("restart") and nf == "smf" else 0}' for nf in (FIRST, SECOND, 'smf', 'udm', 'pcf')) + ' '
+
+    def call(self, args):
+        joined = ' '.join(args)
+        verb, rest = args[0], args[1:]
+        if verb == 'exec':
+            return self.exec(rest)
+        if verb == 'logs':
+            who = rest[0].split('/')[-1].replace('gnb-two-', 'gnb-')
+            return self['logs'].get('ue' if who == 'ue-two' else who, '')
+        if verb == 'get':
+            return self.get_(rest, joined)
+        if verb == 'scale':
+            return self.scale(rest[0].split('/')[1], int(rest[1].split('=')[1]))
+        if verb == 'patch':
+            prefix = 'two-' if rest[1] == 'verify-two-amfs' else ''
+            for key, text in json.loads(args[-1])['data'].items():
+                open(f'{STUB}/{prefix}{key}', 'w').write(text)
+            return ''
+        if verb == 'set':
+            self['env'] = [e for e in rest[3:] if not e.endswith('-') and e != 'NEXTGCORE_SBI_OAUTH2_REQUIRE=1']
+            return ''
+        if verb == 'rollout' and rest[0] == 'status':
+            return ''
+        raise SystemExit(f'kubectl {joined}')
+
+
+NEW = {'pods': {FIRST: 1, SECOND: 0, 'gnb-two': 0, 'ue-two': 0, 'mbsmf': 0}, 'logs': {}, 'ue': {}, 'restarts': 0, 'env': [],
+       'at': {FIRST: 0, SECOND: 0}, 'plans': [], 'smf-stopped': False, 'gnb-stopped': False}
+
+
+def model(args):
+    with open(STUB + '/lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = STUB + '/state.json'
+        cluster = Cluster(json.load(open(path)) if os.path.exists(path) else NEW)
+        case = open(SCENARIO + '/case').read().strip() if os.path.exists(SCENARIO + '/case') else ''
+        if case != cluster.get('case'):  # each begins anew, but for the log of the SMF
+            smf = cluster['logs'].get('smf', 'an old line\n')
+            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={'smf': smf}, pods=cluster['pods'])
+        cluster.due()
+        answer = cluster.call(args)
+        json.dump(cluster, open(path, 'w'))
+    return answer
+
+
+def beside(name, end):
+    """A program that goes on beside the case: what comes into the file NAME, until there is END."""
+    done = 0
+    for _ in range(600):
+        over = os.path.exists(f'{STUB}/{end}')
+        text = open(f'{STUB}/{name}').read() if os.path.exists(f'{STUB}/{name}') else ''
+        sys.stdout.write(text[done:])
+        sys.stdout.flush()
+        done = len(text)
+        if over:
+            return
+        time.sleep(0.05)
+
+
+def main():
+    if sys.argv[1:3] != ['-n', 'nextg-demo']:
+        raise SystemExit(f'namespace: {sys.argv}')
+    args = sys.argv[3:]
+    if 'perl' in args:
+        pod, script = args[2], args[args.index('perl') + 2:]
+        sys.stdin.buffer.read()
+        if script[0] == '90':
+            if fault('no-socket'):
+                raise SystemExit('no packet socket: Operation not permitted')
+            print('watching', flush=True)
+            return beside('cut', 'cut')
+        setup = {'deployment/amf': ('4d', '01'), 'deployment/amf-2': ('4e', '02')}[pod]
+        if script[2:4] != ['gnb', '120'] or script[4][36:38] != setup[0] or script[4][54:56] != setup[1]:
+            raise SystemExit(f'peer: {script}')
+        if not (fault('no-ng') and pod == 'deployment/amf-2'):
+            print('ngap=2015 x', flush=True)
+        return beside('peer-' + pod.split('/')[1], 'peers-end')
+    answer = model(args)
+    if answer:
+        print(answer, end='' if str(answer).endswith('\n') else '\n')
+
+
+main()

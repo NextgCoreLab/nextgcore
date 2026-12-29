@@ -1,0 +1,49 @@
+# verify-two-amfs: UEs between two AMFs, checked on running pods. Not a demo, so no mode and no
+# toggles:
+#
+#   k8s/demo-check.sh verify-two-amfs                         every case, about an hour
+#   VERIFY_CASE=handover k8s/demo-check.sh verify-two-amfs    one of them (cases.txt lists them)
+#
+#   amf-2.yaml         the second AMF and its Service; not started
+#   gnb-two.yaml       up to three gNBs, the pods of one StatefulSet; not started
+#   ue-two.yaml        one UE or many; not started
+#   mbsmf.yaml         an MB-SMF, for the case broadcast; not started
+#   nrf.yaml           the NRF's configuration, with the AMF Sets of both AMFs
+#   cases.txt          the cases, and what must be seen in each
+#   lines.txt          the log lines that the cases look for, as they are in the sources
+#   scenario.sh        the run; see its header
+#   cases.sh           the steps of each case
+#   cut.pl             ends a gNB while its AMF is busy with a registration
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the
+#                      kubectl they use
+#
+# The first AMF and the other NFs are those of the demo base, but for one thing: the NFs ask for
+# access tokens. An AMF gives and takes a UE only to and from an AMF that it can verify, which
+# the token names. The pod of the SMF shares its process namespace, so that
+# scenario.sh can stop the SMF for a moment: PID 1 takes no SIGSTOP. ClusterIP only, no host path
+# but the UE's /dev/net/tun and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - amf-2.yaml
+  - gnb-two.yaml
+  - ue-two.yaml
+  - mbsmf.yaml
+patches:
+  - path: nrf.yaml
+  - target:
+      kind: Deployment
+      name: amf|amf-2|ausf|nssf|pcf|smf|udm
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_OAUTH2_REQUIRE, value: "1"}
+  - target:
+      kind: Deployment
+      name: smf
+    patch: |-
+      - op: add
+        path: /spec/template/spec/shareProcessNamespace
+        value: true
