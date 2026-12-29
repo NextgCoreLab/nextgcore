@@ -421,9 +421,12 @@ mod tests {
             "10.0.0.9:2123",
             "the order says nothing"
         );
-        // A failed lookup takes nothing away.
-        set.look_up("N26", answers(""), start);
-        assert_eq!(target(&set).unwrap(), "10.0.0.9:2123");
+        // While the name does not resolve, its last addresses stay, for any time.
+        for after in [Duration::ZERO, OLD_ADDRESS_HOLD, OLD_ADDRESS_HOLD * 100] {
+            set.look_up("N26", answers(""), start + after);
+            assert_eq!(target(&set).unwrap(), "10.0.0.9:2123");
+            assert!(set.has_at(ip("10.0.0.9"), start + after + OLD_ADDRESS_HOLD));
+        }
 
         set.look_up("N26", answers("10.0.0.7"), start);
         assert_eq!(target(&set).unwrap(), "10.0.0.7:2123");
