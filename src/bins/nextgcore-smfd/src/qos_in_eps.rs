@@ -206,7 +206,7 @@ async fn run(id: u64) {
         if !sess.in_eps() {
             in_5gs(&sess);
         } else if attempts < ATTEMPTS {
-            if let Some(outcome) = Box::pin(ask(&sess)).await {
+            if let Some(outcome) = Box::pin(ask_next(&sess)).await {
                 attempts = match outcome {
                     Outcome::Later => attempts + 1,
                     Outcome::Busy => attempts,
@@ -237,9 +237,9 @@ async fn run(id: u64) {
 
 /// Ask the MME for the first thing that it does not have: the default bearer, then those of the
 /// other QoS flows. `None` when it has all.
-async fn ask(sess: &SmfSess) -> Option<Outcome> {
+async fn ask_next(sess: &SmfSess) -> Option<Outcome> {
     let Some(update) = Update::of(sess) else {
-        return Some(eps_flow_changes::next(sess.id)?.ask(sess).await);
+        return Some(eps_flow_changes::next_step(sess.id)?.ask_sgw(sess).await);
     };
     let outcome = update.send(sess).await;
     if outcome != Outcome::Later {
@@ -364,12 +364,12 @@ impl Update {
             self.bearer.qos.index,
             if self.has_qos { "changed" } else { "as before" }
         );
-        update(sess, ebi, request).await.outcome
+        request_update(sess, ebi, request).await.outcome
     }
 }
 
 /// Send the Update Bearer Request `request` for the bearer `ebi`.
-pub(crate) async fn update(sess: &SmfSess, ebi: u8, request: Vec<u8>) -> Answer {
+pub(crate) async fn request_update(sess: &SmfSess, ebi: u8, request: Vec<u8>) -> Answer {
     let id = sess.id;
     let unknown = Answer {
         outcome: Outcome::Unknown,

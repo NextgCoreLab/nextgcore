@@ -5,7 +5,7 @@
 //! rates or packet filters is updated (§5.4.2.1, §5.4.3), and that of a flow that has gone is
 //! deleted (§5.4.4.1). The bearers of a session that has come without N26 are made here too.
 //!
-//! [`next`] compares what the rules want with the stored bearers, which are what the MME has, and
+//! [`next_step`] compares what the rules want with the stored bearers, which are what the MME has, and
 //! gives the first difference. The task of [`crate::qos_in_eps`] asks for one after the other, and
 //! looks again after each answer, so of many changes in a short time only the last state goes out.
 //! What an SGW-C refuses is asked for again when something else is wanted, or by another SGW-C.
@@ -27,7 +27,7 @@ use crate::gsm_build::{encode_qos_flow_descriptions, encode_qos_rules};
 use crate::gtp_build::{build_update_bearer_request, BearerQos, Gtp2Cause};
 use crate::gtp_path::S5S8Server;
 use crate::qos_flow::{deleted_rule, is_gbr, rules_on, Binding, QosFlow};
-use crate::qos_in_eps::{leaves, modify, update, Outcome};
+use crate::qos_in_eps::{leaves, modify, request_update, Outcome};
 
 /// What a UE in EPS has of a QoS flow for its time in 5GS (TS 23.502 §4.11.1.5.4.3), encoded.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -67,7 +67,7 @@ pub(crate) struct Wanted {
 
 /// The flows of `binding` that EPS can have. `taken` are the precedences of packet filters of the
 /// PDN connection's other bearers.
-pub(crate) fn wanted(binding: &PolicyBinding, taken: &[u8]) -> Vec<Wanted> {
+pub(crate) fn wanted_bearers(binding: &PolicyBinding, taken: &[u8]) -> Vec<Wanted> {
     let rules = &binding.pcc_sdf;
     let all = bearers_beside(rules, &binding.qos_flows, taken).into_iter();
     all.map(|b| Wanted {
@@ -106,14 +106,14 @@ pub(crate) struct Kept {
     left_out: BTreeSet<u8>,
 }
 
-fn sgw_c(sess: &SmfSess) -> (u32, IpAddr) {
+fn serving_sgw(sess: &SmfSess) -> (u32, IpAddr) {
     (sess.sgw_s5c_teid, sess.sgw_s5c_ip.clone())
 }
 
 /// Do not ask the SGW-C of session `id` again for `asked`.
 fn remember(id: u64, asked: Vec<Asked>) {
     modify(id, |s| {
-        let by = sgw_c(s);
+        let by = serving_sgw(s);
         let kept = &mut s.qos_changes.flows;
         if kept.refused_by != by {
             (kept.refused_by, kept.refused) = (by, Vec::new());
@@ -138,7 +138,7 @@ pub(crate) fn arrived(id: u64, given: Vec<Wanted>, moved: &[u8], flows: &[QosFlo
 /// The bearer of the flow `qfi` ends, not by a wish of this PGW-C.
 pub(crate) fn has_lost(sess: &SmfSess, binding: &PolicyBinding, qfi: u8) {
     let taken = (smf_self().read()).map_or_else(|_| Vec::new(), |ctx| of_others(&ctx, sess));
-    let mut all = wanted(binding, &taken).into_iter();
+    let mut all = wanted_bearers(binding, &taken).into_iter();
     if let Some(lost) = all.find(|w| w.form.qfi == qfi) {
         remember(sess.id, vec![Asked::Create(lost.form)]);
     }
@@ -269,7 +269,7 @@ fn for_ue(sess: &SmfSess, had: &AtUe, to: &AtUe, gone: &[u8]) -> (Option<Protoco
 }
 
 /// The next request for session `id`, which is in EPS.
-pub(crate) fn next(id: u64) -> Option<Step> {
+pub(crate) fn next_step(id: u64) -> Option<Step> {
     let handle = smf_self();
     let reference = handle.read().ok()?.sess_find_by_id(id)?.sm_context_ref?;
     let binding = crate::lookup_policy_binding(&reference)?;
@@ -282,7 +282,7 @@ pub(crate) fn next(id: u64) -> Option<Step> {
         let ctx = handle.read().ok()?;
         let sess = ctx.sess_find_by_id(id)?;
         let done = eps_bearer::allocate_precedences(&ctx, id, |ctx, held| {
-            found = look.at(ctx, &sess, &binding, held);
+            found = look.first_difference(ctx, &sess, &binding, held);
             let of_step = match &found {
                 Some(Found::Update(to)) => to.filters.iter().map(|f| f.precedence).collect(),
                 _ => Vec::new(),
@@ -333,7 +333,7 @@ struct Look {
 }
 
 impl Look {
-    fn at(
+    fn first_difference(
         &mut self,
         ctx: &SmfContext,
         sess: &SmfSess,
@@ -342,7 +342,7 @@ impl Look {
     ) -> Option<Found> {
         let mut taken = of_others(ctx, sess);
         taken.extend_from_slice(held);
-        let all = wanted(binding, &taken);
+        let all = wanted_bearers(binding, &taken);
         let flows = &binding.qos_flows;
         let chosen = chosen(&bearers_beside(&binding.pcc_sdf, flows, &taken));
         let bearers = (sess.bearer_ids.iter()).filter_map(|id| ctx.bearer_find_by_id(*id));
@@ -370,7 +370,8 @@ impl Look {
             Asked::Create(form) | Asked::Update(_, form) => all.iter().any(|w| w.form == *form),
             Asked::Delete(ebi) => bearers.iter().any(|(b, _)| b.ebi == *ebi),
         };
-        let is_current = |asked: &&Asked| memory.refused_by == sgw_c(sess) && is_wanted(asked);
+        let is_current =
+            |asked: &&Asked| memory.refused_by == serving_sgw(sess) && is_wanted(asked);
         let (refused, dropped) = memory.refused.iter().partition::<Vec<_>, _>(is_current);
         self.kept.dropped = dropped.into_iter().cloned().collect();
         let is_refused = |asked: &Asked| refused.contains(&asked);
@@ -435,6 +436,10 @@ impl Look {
             })));
         }
 
+        // One that the UPF does not let go counts.
+        if bearers.len() >= eps_flows::limit() {
+            return None;
+        }
         let waits = |qfi: &u8| {
             let w = all.iter().find(|w| w.form.qfi == *qfi && w.ebi.is_none())?;
             (!is_refused(&Asked::Create(w.form.clone()))).then_some(w)
@@ -461,24 +466,24 @@ async fn while_there<T: Send + 'static>(
 
 impl Step {
     /// Ask the SGW-C of `sess` for it.
-    pub(crate) async fn ask(self, sess: &SmfSess) -> Outcome {
+    pub(crate) async fn ask_sgw(self, sess: &SmfSess) -> Outcome {
         let id = sess.id;
         let server = crate::gtp_path::bearer_server();
         match self {
             Self::Delete(bearer) => {
-                let work = delete(server, sess.clone(), *bearer);
+                let work = end_bearer(server, sess.clone(), *bearer);
                 while_there(id, work).await.unwrap_or(Outcome::Busy)
             }
-            Self::Update(to, _reserved) => change(sess, *to).await,
+            Self::Update(to, _reserved) => change_bearer(sess, *to).await,
             Self::Create(wanted, options) => {
-                let work = create(server, sess.clone(), *wanted, options);
+                let work = make_bearer(server, sess.clone(), *wanted, options);
                 while_there(id, work).await.unwrap_or(Outcome::Busy)
             }
         }
     }
 }
 
-async fn delete(server: Option<Arc<S5S8Server>>, sess: SmfSess, bearer: SmfBearer) -> Outcome {
+async fn end_bearer(server: Option<Arc<S5S8Server>>, sess: SmfSess, bearer: SmfBearer) -> Outcome {
     let (id, ebi) = (sess.id, bearer.ebi);
     if being_deleted(id, ebi) {
         return Outcome::Busy;
@@ -510,7 +515,7 @@ async fn delete(server: Option<Arc<S5S8Server>>, sess: SmfSess, bearer: SmfBeare
     Outcome::Refused
 }
 
-async fn change(sess: &SmfSess, to: ToUpdate) -> Outcome {
+async fn change_bearer(sess: &SmfSess, to: ToUpdate) -> Outcome {
     let (id, ebi) = (sess.id, to.bearer.ebi);
     let (_procedure, is_free) = BearerProcedures::try_take(id, &[ebi]);
     if !is_free || being_deleted(id, ebi) {
@@ -528,10 +533,10 @@ async fn change(sess: &SmfSess, to: ToUpdate) -> Outcome {
         _ => "the packet filters",
     };
     log::info!("session {id}: S5/S8 Update Bearer Request, EBI {ebi}: {what} of its QoS flow");
-    let answer = update(sess, ebi, request).await;
+    let answer = request_update(sess, ebi, request).await;
     match answer.outcome {
         // Without an answer the MME may have it.
-        Outcome::Accepted | Outcome::Unknown => store(sess, &to, answer.is_taken_by_ue),
+        Outcome::Accepted | Outcome::Unknown => store_change(sess, &to, answer.is_taken_by_ue),
         Outcome::Refused if answer.of_bearer == Some(Gtp2Cause::ContextNotFound) => {
             eps_flows::bearer_ended(sess, &to.bearer).await;
         }
@@ -542,7 +547,7 @@ async fn change(sess: &SmfSess, to: ToUpdate) -> Outcome {
 }
 
 /// The MME has the change.
-fn store(sess: &SmfSess, to: &ToUpdate, is_taken_by_ue: bool) {
+fn store_change(sess: &SmfSess, to: &ToUpdate, is_taken_by_ue: bool) {
     let handle = smf_self();
     let Ok(ctx) = handle.read() else { return };
     // It can have ended meanwhile.
@@ -573,7 +578,7 @@ fn store(sess: &SmfSess, to: &ToUpdate, is_taken_by_ue: bool) {
     });
 }
 
-async fn create(
+async fn make_bearer(
     server: Option<Arc<S5S8Server>>,
     sess: SmfSess,
     wanted: Wanted,
@@ -582,7 +587,9 @@ async fn create(
     let reference = sess.sm_context_ref.clone().unwrap_or_default();
     let form = wanted.form.clone();
     let created = match server {
-        Some(server) => eps_flows::activate(&server, &reference, &wanted, options.as_ref()).await,
+        Some(server) => {
+            eps_flows::activate_flow(&server, &reference, &wanted, options.as_ref()).await
+        }
         None => Err(eps_flows::NotActivated::new("there is no S5/S8 interface")),
     };
     match created {
@@ -603,5 +610,88 @@ async fn create(
             remember(sess.id, vec![Asked::Create(form)]);
             Outcome::Refused
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use FlowDirection::{Bidirectional, DownlinkOnly, UplinkOnly};
+
+    fn filter(direction: FlowDirection, identifier: u8, precedence: u8, port: u16) -> PacketFilter {
+        PacketFilter {
+            direction,
+            identifier,
+            precedence,
+            flow_description: format!("permit out 17 from 192.0.2.1 {port} to assigned"),
+        }
+    }
+
+    fn change(had: &[PacketFilter], wanted: &[PacketFilter]) -> Option<(u8, Vec<u8>)> {
+        let change = tft_change(had, wanted)?;
+        let tft = eps_tft::decode(&change.tft).unwrap();
+        let identifiers = tft.filters.iter().map(|f| f.identifier).collect();
+        Some((tft.operation, identifiers))
+    }
+
+    /// The identifiers in `wanted` have no meaning.
+    #[test]
+    fn a_filter_keeps_its_identifier_3805() {
+        let had = [
+            filter(Bidirectional, 3, 10, 1),
+            filter(DownlinkOnly, 5, 11, 2),
+            filter(DownlinkOnly, 7, 12, 3),
+        ];
+        let same = [2, 0, 1].map(|n| PacketFilter {
+            identifier: 9,
+            ..had[n].clone()
+        });
+        assert_eq!(tft_change(&had, &same), None);
+        // The precedence of one, another one, and one more.
+        let mut other = had.clone();
+        other[1].precedence = 20;
+        assert_eq!(
+            change(&had, &other),
+            Some((op::REPLACE_PACKET_FILTERS, vec![5]))
+        );
+        let other = [had[0].clone(), had[2].clone(), filter(UplinkOnly, 0, 30, 4)];
+        assert_eq!(
+            change(&had, &other),
+            Some((op::REPLACE_PACKET_FILTERS, vec![5]))
+        );
+        let mut more = had.to_vec();
+        more.push(filter(UplinkOnly, 0, 30, 4));
+        assert_eq!(
+            change(&had, &more),
+            Some((op::REPLACE_PACKET_FILTERS, vec![0]))
+        );
+        // One fewer.
+        assert_eq!(
+            change(&had, &had[..2]),
+            Some((op::DELETE_PACKET_FILTERS, vec![7]))
+        );
+        // The only one for the uplink is the last to go.
+        let new = [filter(Bidirectional, 0, 10, 9)];
+        let first = tft_change(&had, &new).unwrap();
+        assert_eq!(first.filters, had[..1]);
+        assert_eq!(
+            change(&first.filters, &new),
+            Some((op::REPLACE_PACKET_FILTERS, vec![3]))
+        );
+    }
+
+    #[test]
+    fn the_bit_rates_are_compared_as_they_are_sent_3805() {
+        let form = |rate: u64| Form {
+            qfi: 1,
+            qos: Qos {
+                index: 1,
+                gbr_uplink: rate,
+                ..Default::default()
+            },
+            filters: Vec::new(),
+        };
+        assert_eq!(form(63_001), form(64_000));
+        assert_ne!(form(64_000), form(64_001));
     }
 }

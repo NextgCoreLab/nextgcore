@@ -180,9 +180,12 @@ pub(crate) fn chosen(bearers: &[Bearer]) -> Vec<u8> {
         let level = f.binding.arp.priority_level;
         (f.rates.is_none(), level, f.ebi.is_none())
     });
-    // The default flow has one of them.
-    let limit = usize::from(PER_SESSION.load(Ordering::Relaxed)).saturating_sub(1);
-    by_rank.iter().take(limit).map(|f| f.qfi).collect()
+    by_rank.iter().take(limit()).map(|f| f.qfi).collect()
+}
+
+/// How many flows of a session can have a bearer besides the default flow.
+pub(crate) fn limit() -> usize {
+    usize::from(PER_SESSION.load(Ordering::Relaxed)).saturating_sub(1)
 }
 
 /// The session for which the AMF is asked.
@@ -558,10 +561,11 @@ pub(crate) async fn downlinks(sess: &SmfSess, asked: &[u8]) -> Option<Downlinks>
             return Vec::new();
         }
         let given = sess.qos_changes.flows.given.clone();
-        given.unwrap_or_else(|| eps_flow_changes::wanted(binding, &[]))
+        given.unwrap_or_else(|| eps_flow_changes::wanted_bearers(binding, &[]))
     };
-    let has_some = |b: &PolicyBinding| {
-        b.qos_flows.iter().any(|f| f.ebi.is_some()) || given(b).iter().any(|w| w.ebi.is_some())
+    let has_some = |b: &PolicyBinding| match sess.in_eps() {
+        true => b.qos_flows.iter().any(|f| f.ebi.is_some()),
+        false => !(b.qos_flows.is_empty() && given(b).is_empty()),
     };
     crate::lookup_policy_binding(&reference).filter(has_some)?;
     let _applying = applying(&reference).await;
@@ -703,7 +707,7 @@ impl NotActivated {
 /// The dedicated bearer activation of TS 23.401 §5.4.1 for a flow of the session of
 /// `sm_context_ref`. The UPF needs nothing new for the uplink, since all bearers have the session's
 /// tunnel. `Ok(None)` when the flow or the session needs none any more, `Err` when it gets none.
-pub(crate) async fn activate(
+pub(crate) async fn activate_flow(
     server: &S5S8Server,
     sm_context_ref: &str,
     wanted: &Wanted,

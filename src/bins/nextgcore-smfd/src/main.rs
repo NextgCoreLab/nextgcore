@@ -17381,6 +17381,7 @@ mod tests {
     mod qos_notification;
     mod remote_anchor;
     mod restored;
+    mod rule_change_in_eps;
     pub(crate) mod secondary_auth;
     mod serving_smf_change;
     mod session_modification;

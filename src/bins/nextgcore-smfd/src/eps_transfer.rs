@@ -198,7 +198,7 @@ pub(crate) fn pdn_connection(
 
 /// The QoS flows as the MME gets them with [`pdn_connection`].
 pub(crate) fn given_flows(binding: &PolicyBinding, asked: &Asked) -> Vec<Wanted> {
-    let mut flows = eps_flow_changes::wanted(binding, &[]);
+    let mut flows = eps_flow_changes::wanted_bearers(binding, &[]);
     for flow in &mut flows {
         flow.ebi.take_if(|ebi| asked.keeps_back(*ebi));
     }
