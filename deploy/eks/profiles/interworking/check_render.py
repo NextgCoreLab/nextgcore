@@ -58,6 +58,12 @@ assert n26 or not [e for e in env("amf") if e.startswith("AMF_N26_")]
 # With and without N26.
 assert env("smf")["SMF_UDM"] == "1" and env("smf")["SMF_PGW_FQDN"]
 
+# A tenant of OpenShift cannot label a node, so no pod waits for a labelled one there (#3836).
+for name in ("epc.yaml", "iwk.yaml"):
+    bound = [d["metadata"]["name"] for d in load(name) if d["kind"] == "Deployment"
+             and "nextg.io/dataplane" in (pod_spec(d).get("nodeSelector") or {})]
+    assert not bound if platform == "openshift" else "sgwu" in bound, (name, bound)
+
 # The HSS is an NF of the 5GC, with a certificate of its own.
 assert env("hss")["HSS_NRF_URI"] == f"https://nrf.{namespace}.svc.cluster.local:7777"
 tls = [v["secret"] for v in pod_spec(deployments["hss"])["volumes"] if v["name"] == "sbi-tls"]
