@@ -349,7 +349,7 @@ pub fn nas_eps_send_attach_accept(
 /// * `enb_ue` - eNB UE context
 /// * `mme_ue` - MME UE context
 /// * `emm_cause` - EMM cause code
-/// * `esm_cause` - ESM cause code (optional)
+/// * `esm` - PTI of the UE's PDN CONNECTIVITY REQUEST and ESM cause code (optional)
 ///
 /// # Returns
 /// * `Ok(())` - Message sent successfully
@@ -359,7 +359,7 @@ pub fn nas_eps_send_attach_reject(
     enb_ue: &EnbUe,
     mme_ue: &MmeUe,
     emm_cause: EmmCause,
-    esm_cause: Option<EsmCause>,
+    esm: Option<(u8, EsmCause)>,
 ) -> NasResult<()> {
     if mme_ue.id == 0 {
         log::error!("UE(mme-ue) context has already been removed");
@@ -377,8 +377,11 @@ pub fn nas_eps_send_attach_reject(
         emm_cause
     );
 
-    // Build ESM PDN connectivity reject if ESM cause provided
-    let esm_message = esm_cause.map(esm_build::build_pdn_connectivity_reject);
+    // The UE ignores a PDN CONNECTIVITY REJECT without its PTI (TS 24.301 §7.3.1 a).
+    let action = esm_build::CreateAction::InAttachRequest;
+    let esm_message = esm.map(|(pti, cause)| {
+        esm_build::build_pdn_connectivity_reject_with_params(pti, cause, action)
+    });
 
     // Build EMM attach reject
     let emm_message = emm_build::build_attach_reject(emm_cause, esm_message.as_deref());
@@ -835,7 +838,7 @@ pub fn nas_eps_send_cs_service_notification(mme_ue: &mut MmeUe, enb_ue: &EnbUe) 
 /// * `Err(NasError)` - On error
 pub fn nas_eps_send_pdn_connectivity_reject(
     ctx: &MmeContext,
-    _sess: &MmeSess,
+    sess: &MmeSess,
     mme_ue: &MmeUe,
     enb_ue: &EnbUe,
     esm_cause: EsmCause,
@@ -858,14 +861,18 @@ pub fn nas_eps_send_pdn_connectivity_reject(
             enb_ue,
             mme_ue,
             EmmCause::EsmFailure,
-            Some(esm_cause),
+            Some((sess.pti, esm_cause)),
         );
     }
 
     let esm_message = protect_esm(
         ctx,
         mme_ue.id,
-        &esm_build::build_pdn_connectivity_reject(esm_cause),
+        &esm_build::build_pdn_connectivity_reject_with_params(
+            sess.pti,
+            esm_cause,
+            esm_build::CreateAction::InPdnConnectivityRequest,
+        ),
     )?;
 
     nas_eps_send_to_downlink_nas_transport(enb_ue, esm_message)
@@ -890,58 +897,6 @@ pub fn protect_esm(ctx: &MmeContext, mme_ue_id: u64, plain: &[u8]) -> NasResult<
         plain,
     )
     .ok_or(NasError::BuildFailed)
-}
-
-/// Send ESM information request message
-///
-/// # Arguments
-/// * `bearer` - Bearer context
-/// * `mme_ue` - MME UE context
-/// * `enb_ue` - eNB UE context
-///
-/// # Returns
-/// * `Ok(())` - Message sent successfully
-/// * `Err(NasError)` - On error
-pub fn nas_eps_send_esm_information_request(
-    ctx: &MmeContext,
-    bearer_id: u64,
-    mme_ue: &MmeUe,
-    enb_ue: &EnbUe,
-) -> NasResult<()> {
-    if mme_ue.id == 0 {
-        log::error!("UE(mme-ue) context has already been removed");
-        return Err(NasError::UeNotFound);
-    }
-
-    if enb_ue.id == 0 {
-        log::error!("S1 context has already been removed");
-        return Err(NasError::EnbUeNotFound);
-    }
-
-    // T3489 keeps the PLAIN message (#497): each (re)transmission is protected
-    // afresh, under the next downlink NAS COUNT, rather than replaying one. The
-    // bearer guard is released before `protect_esm` takes the UE pool's, so the
-    // two locks are never nested.
-    // The PTI is the one of the UE's request (TS 24.301 §6.6.1.2.2): it ignores another (§7.3.1 e).
-    let pti = ctx
-        .bearer_find_by_id(bearer_id)
-        .and_then(|b| ctx.sess_find_by_id(b.sess_id))
-        .map(|s| s.pti)
-        .ok_or(NasError::InvalidParameter)?;
-    let plain = {
-        let mut pool = ctx
-            .bearer_pool
-            .write()
-            .map_err(|_| NasError::InvalidParameter)?;
-        let bearer = pool.get_mut(&bearer_id).ok_or(NasError::InvalidParameter)?;
-        bearer
-            .t3489
-            .pkbuf
-            .get_or_insert_with(|| esm_build::build_esm_information_request(pti))
-            .clone()
-    };
-
-    nas_eps_send_to_downlink_nas_transport(enb_ue, protect_esm(ctx, mme_ue.id, &plain)?)
 }
 
 /// Send activate default bearer context request message

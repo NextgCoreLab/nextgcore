@@ -150,6 +150,10 @@ mme:
 
 **Security.** SBc-AP has no application-layer authentication. Run it on a private network, or under TS 33.210 network domain security (NDS/IP, IPsec), as for S1-MME. The `cbc` allowlist keeps unconfigured peers off; it is not authentication. The Helm chart, the k8s manifests and the compose files publish no port for it (no `ports:` or NodePort for 29168).
 
+## A UE that sends its APN protected
+
+A UE can leave its APN and its protocol configuration options out of the attach request and set the ESM information transfer flag instead (TS 24.301 §6.6.1.2). mmed asks for them with an ESM INFORMATION REQUEST after the security mode control. It repeats the request after 4 s and after 8 s. After 12 s without an answer it rejects the attach with the EMM cause #19 and the ESM cause #53 "ESM information not received". The times are fixed (T3489), also for a UE in CE mode. Without an APN in the answer the UE gets its first subscribed one.
+
 ## A UE from 5GS
 
 With N26 on, an idle UE that comes from 5GS keeps its PDU sessions as PDN connections (TS 23.502 §4.11.1.3.2, #3703).
