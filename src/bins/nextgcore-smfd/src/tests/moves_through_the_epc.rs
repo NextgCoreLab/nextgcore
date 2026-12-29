@@ -125,6 +125,7 @@ fn mme(sgw_c: SocketAddr, amf: SocketAddr) {
         any.parse().unwrap(),
         Gtp2XactConfig::default(),
         1,
+        "127.0.0.1".parse().unwrap(),
     );
     assert!(nextgcore_mmed::n26_path::install_server(n26.unwrap()));
     std::env::set_var(nextgcore_mmed::n26_path::N26_ENV_VAR, "1");

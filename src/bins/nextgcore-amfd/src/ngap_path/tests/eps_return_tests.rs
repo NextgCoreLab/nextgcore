@@ -184,7 +184,12 @@ async fn a_handover_back_leaves_one_record_3753() {
     let (_smf, smf, calls) = activating_smf().await;
     let mut server = capturing_ngap_server().await;
     add_gnb(&mut server).await;
-    let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1).await;
+    let n26 = crate::n26_path::N26Server::open(
+        "127.0.0.1:0".parse().unwrap(),
+        1,
+        "127.0.0.1".parse().unwrap(),
+    )
+    .await;
     let n26 = n26.expect("N26");
     let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mme = mme.local_addr().unwrap();

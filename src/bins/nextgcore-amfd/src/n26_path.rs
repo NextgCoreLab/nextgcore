@@ -29,6 +29,7 @@
 
 use crate::context::amf_self;
 use crate::context::log_name;
+use nextgcore_gtp::v2::peers::{Peer, PeerSet, GTPV2C_PORT};
 use nextgcore_gtp::v2::xact::{Gtp2XactConfig, Gtp2XactMgr};
 use nextgcore_gtp::v2::{
     Gtp2CauseIe, Gtp2FTeidIe, Gtp2Header, Gtp2Ie, Gtp2IeType, Gtp2Message, Gtp2MessageType,
@@ -91,72 +92,35 @@ static N26_ENABLED: AtomicBool = AtomicBool::new(false);
 /// The environment variable that turns the leg on.
 pub const N26_ENV_VAR: &str = "AMF_N26_INTERWORKING";
 
-/// The environment variable naming the target MME's N26 endpoint (#408).
+/// The environment variable naming the MMEs of N26 (#408, #3837): addresses or host names with
+/// an optional port (2123 by default), comma-separated. The AMF sends its requests to the first
+/// one, and takes N26 messages from all of them.
 ///
-/// `host:port`, comma-separated for several. #347 needed none of this because the AMF was
-/// purely **reactive** on N26: it answered a Context Request at the source address the
-/// datagram arrived from, so it never needed to know an MME's address. A Forward Relocation
-/// Request is **AMF-initiated**, so it does — and `grep -rn "mme_n26\|MME_ADDR"` over amfd
-/// returned nothing at `fd99448`.
-///
-/// Read from the environment rather than the YAML, matching `AMF_N26_ADDR` for the bind side
-/// and `AMF_SBI_ADDR` for SBI: amfd reads its endpoints from the environment and its
-/// *identities* (GUAMI, TAI, PLMN) from the config file, and a peer is an endpoint. The
-/// default port is TS 29.274 §4.1's **2123**, which is right for a peer MME because that is
-/// where an MME's S10/N26 socket listens — unlike the AMF's own bind default of 2124, which
-/// only differs because a combined-core host already has smfd's S5/S8 socket on 2123.
+/// Read from the environment rather than the YAML, as `AMF_N26_ADDR` is: amfd reads its
+/// endpoints from the environment and its identities (GUAMI, TAI, PLMN) from the config file.
 pub const N26_MME_ENV_VAR: &str = "AMF_N26_MME_ADDR";
 
-/// The configured target MME N26 endpoints (#408).
-///
-/// A `OnceLock<Vec<..>>` rather than a parameter, for the same reason [`N26_SERVER`] is one:
-/// the NGAP handler that originates a Forward Relocation Request threads no configuration.
-static N26_MME_PEERS: OnceLock<Vec<SocketAddr>> = OnceLock::new();
-
-/// The target MME N26 endpoints this AMF may send a Forward Relocation Request to.
-///
-/// Empty when none is configured, which is one of the three things
-/// [`forward_relocation_drivable`] requires — and the conjunct #347 never needed.
-pub fn mme_n26_peers() -> &'static [SocketAddr] {
-    N26_MME_PEERS.get().map(Vec::as_slice).unwrap_or(&[])
+/// The MMEs in `list`. An entry that is no peer is skipped with a log rather than failing the
+/// start: a typo in the interworking must not take the 5GS down, as in [`n26_open`].
+fn mme_peers(list: &str) -> PeerSet {
+    let entries = list.split(',').map(str::trim).filter(|e| !e.is_empty());
+    let peers = entries.filter_map(|entry| {
+        Peer::parse(entry, GTPV2C_PORT)
+            .map_err(|e| log::warn!("{N26_MME_ENV_VAR}: {e}; the entry is skipped"))
+            .ok()
+    });
+    PeerSet::new(peers.collect())
 }
 
-/// Read the MME peer list from the environment and record it. Called once from startup.
-///
-/// A malformed entry is **skipped with a log** rather than failing the whole list: an AMF that
-/// refused to start over one bad peer would turn an interworking typo into a total 5G outage,
-/// which is the same reasoning [`n26_open`] applies to a bind failure.
-pub fn init_mme_peers_from_env() -> usize {
-    let peers: Vec<SocketAddr> = std::env::var(N26_MME_ENV_VAR)
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter_map(|entry| {
-            // A bare address gets the peer default of 2123, so `AMF_N26_MME_ADDR=10.0.0.9`
-            // works the way an operator expects.
-            let candidate = if entry.contains(':') {
-                entry.to_string()
-            } else {
-                format!("{entry}:2123")
-            };
-            match candidate.parse::<SocketAddr>() {
-                Ok(addr) => Some(addr),
-                Err(e) => {
-                    log::warn!(
-                        "{N26_MME_ENV_VAR} entry {entry:?} is not a socket address ({e}); it is \
-                         skipped, so a Forward Relocation Request will not be sent to it"
-                    );
-                    None
-                }
-            }
-        })
-        .collect();
-    let count = peers.len();
-    if N26_MME_PEERS.set(peers).is_err() {
-        log::warn!("the N26 MME peer list is already installed; this one is dropped");
-    }
-    count
+/// `amf_n26_unknown_peer_total`.
+pub(crate) fn render_metrics(out: &mut String) {
+    let count = server().map_or(0, |server| server.peers.refused());
+    out.push_str(&format!(
+        "# HELP amf_n26_unknown_peer_total N26 messages of a sender that is not in \
+         {N26_MME_ENV_VAR}, not taken\n\
+         # TYPE amf_n26_unknown_peer_total counter\n\
+         amf_n26_unknown_peer_total {count}\n"
+    ));
 }
 
 /// Whether a **Forward Relocation procedure can actually be driven** right now (#408).
@@ -172,7 +136,8 @@ pub fn init_mme_peers_from_env() -> usize {
 /// split `inter_system_handover_refusal` itself uses, and necessary here because `N26_SERVER`
 /// is a `OnceLock` that a test cannot toggle back to empty.
 pub fn forward_relocation_drivable() -> bool {
-    is_forward_relocation_drivable(enabled(), server().is_some(), !mme_n26_peers().is_empty())
+    let has_peer = server().is_some_and(|server| server.mme().is_some());
+    is_forward_relocation_drivable(enabled(), server().is_some(), has_peer)
 }
 
 /// The drivability decision, as a pure function of its three inputs (#408 criterion 4).
@@ -188,10 +153,8 @@ pub fn forward_relocation_drivable() -> bool {
 ///    for the `Sender's F-TEID for Control Plane`, which Table 7.3.1-1
 ///    (`29274-j60.txt:17797`) makes **mandatory**: the request could not be *built*, never
 ///    mind sent.
-/// 3. `has_peer` — [`mme_n26_peers`] is non-empty. #347 needed no peer list because the AMF
-///    was purely **reactive** on N26, answering a Context Request at the address it arrived
-///    from. A Forward Relocation Request is AMF-initiated, and with no peer there is no
-///    destination.
+/// 3. `has_peer` — an MME of [`N26_MME_ENV_VAR`] has an address. Without one a Forward
+///    Relocation Request has no destination.
 ///
 /// Answering `true` when any of the three is false would forward a `HandoverRequired` the AMF
 /// cannot complete — strictly worse than an honest refusal, because the source gNB would wait
@@ -322,13 +285,18 @@ fn forward_relocation_outcomes() -> &'static OutcomeMap {
     FORWARD_RELOCATION_OUTCOMES.get_or_init(Default::default)
 }
 
-/// Take the record for the Forward Relocation Request at `seq`, if this AMF sent one.
+/// Take the record for the Forward Relocation Request at `seq`, if this AMF sent one to `peer`.
 ///
 /// `None` means either a response to a request this AMF did not send, or one whose record a
 /// first copy already consumed. Both are reasons NOT to continue, which is why the caller
 /// treats them the same way.
-pub fn take_pending_forward_relocation(seq: u32) -> Option<PendingForwardRelocation> {
-    pending_forward_relocations().lock().ok()?.remove(&seq)
+pub fn take_pending_forward_relocation(
+    seq: u32,
+    peer: SocketAddr,
+) -> Option<PendingForwardRelocation> {
+    let mut pending = pending_forward_relocations().lock().ok()?;
+    pending.get(&seq).filter(|asked| asked.peer == peer)?;
+    pending.remove(&seq)
 }
 
 fn record_pending_forward_relocation(seq: u32, pending: PendingForwardRelocation) {
@@ -850,6 +818,7 @@ impl N26Server {
                     return;
                 }
                 if attempt > 0 {
+                    server.peers.look_again();
                     log::info!(
                         "N26 Relocation Cancel Request (seq={seq}) to MME {}: no response, \
                          retransmission {attempt}/{}",
@@ -898,6 +867,8 @@ impl N26Server {
 
 /// The AMF's N26 GTPv2-C endpoint.
 pub struct N26Server {
+    /// The MMEs ([`N26_MME_ENV_VAR`]).
+    peers: PeerSet,
     socket: UdpSocket,
     local_addr: SocketAddr,
     restart_counter: u8,
@@ -918,7 +889,14 @@ struct N26Xact {
     /// Removed when the response is sent; an entry whose request never got one expires
     /// after [`N26_IN_FLIGHT_TTL`].
     in_flight: std::collections::HashMap<(SocketAddr, u32), std::time::Instant>,
+    /// The UE's TEID in each Context Response that accepted a transfer, keyed by
+    /// `(peer, sequence number)`, with when it was sent: what a Context Acknowledge answers.
+    contexts_given: std::collections::HashMap<(SocketAddr, u32), (u32, std::time::Instant)>,
 }
+
+/// How long a Context Acknowledge is waited for. The MME sends it when its SGW-C has answered
+/// for every PDN connection.
+const CONTEXT_ACKNOWLEDGE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The response-cache configuration of the N26 server (#755): a response is held at
 /// least as long as a request counts as in flight, so a retransmission arriving late in
@@ -944,27 +922,35 @@ pub fn server() -> Option<&'static Arc<N26Server>> {
     N26_SERVER.get()
 }
 
-/// Test-only: install `server` and the MME `peer` for the whole process, as the startup does.
-/// They are used only while [`set_for_test`] has the switch on.
+/// Test-only: install `server` for the whole process, as the startup does. It is used only while
+/// [`set_for_test`] has the switch on.
 #[cfg(test)]
-pub(crate) fn install_for_test(server: Arc<N26Server>, peer: SocketAddr) {
-    assert!(N26_SERVER.set(server).is_ok() && N26_MME_PEERS.set(vec![peer]).is_ok());
+pub(crate) fn install_for_test(server: Arc<N26Server>) {
+    assert!(N26_SERVER.set(server).is_ok());
 }
 
 impl N26Server {
-    /// Bind the N26 socket and spawn the receive loop.
-    pub async fn open(bind: SocketAddr, restart_counter: u8) -> Result<Arc<Self>, String> {
+    /// Bind the N26 socket and spawn the receive loop. `peers` are the MMEs that the AMF works
+    /// with; a message of another sender is not taken.
+    pub async fn open(
+        bind: SocketAddr,
+        restart_counter: u8,
+        peers: PeerSet,
+    ) -> Result<Arc<Self>, String> {
         let socket = UdpSocket::bind(bind)
             .await
             .map_err(|e| format!("bind {bind}: {e}"))?;
         let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
+        peers.start_lookups("N26").map_err(|e| e.to_string())?;
         let server = Arc::new(Self {
+            peers,
             socket,
             local_addr,
             restart_counter,
             xact: Mutex::new(N26Xact {
                 mgr: Gtp2XactMgr::new(n26_xact_config()),
                 in_flight: std::collections::HashMap::new(),
+                contexts_given: std::collections::HashMap::new(),
             }),
         });
 
@@ -1032,7 +1018,22 @@ impl N26Server {
         }
     }
 
+    /// The MME that the requests of this AMF go to, when it has an address.
+    fn mme(&self) -> Option<SocketAddr> {
+        self.peers.target(self.local_addr.ip())
+    }
+
     async fn handle_datagram(self: &Arc<Self>, data: &[u8], peer: SocketAddr) {
+        // #3837: N26 messages are taken from the configured peers.
+        if !self.peers.has(peer.ip()) {
+            if let Some(before) = self.peers.refuse() {
+                log::warn!(
+                    "[DROP] N26 message from {peer}, which is no address of {N26_MME_ENV_VAR} \
+                     ({before} more since the last line)"
+                );
+            }
+            return;
+        }
         let mut bytes = bytes::Bytes::copy_from_slice(data);
         let msg = match Gtp2Message::decode(&mut bytes) {
             Ok(m) => m,
@@ -1126,8 +1127,24 @@ impl N26Server {
                 );
                 return;
             }
-            // The TEID is the one that the Context Response gave: the UE's.
-            if let Some(teid) = msg.header.teid {
+            // The answer to a Context Response of this AMF, with the TEID that it gave: the UE's.
+            let teid = {
+                let mut xact = self.xact.lock().await;
+                let given = xact.contexts_given.get(&(peer, seq)).map(|(teid, _)| *teid);
+                let teid = given.filter(|teid| Some(*teid) == msg.header.teid);
+                if teid.is_some() {
+                    xact.contexts_given.remove(&(peer, seq));
+                }
+                teid
+            };
+            if teid.is_none() {
+                log::warn!(
+                    "N26 Context Acknowledge from MME {peer} (seq={seq}) answers no Context \
+                     Response; not acted on"
+                );
+                return;
+            }
+            if let Some(teid) = teid {
                 crate::n26_moved::has_moved(u64::from(teid), None);
             }
             log::info!(
@@ -1607,7 +1624,7 @@ impl N26Server {
 
         // Records are TAKEN, not read: a retransmitted or duplicated response must not drive
         // the preparation twice, which would send the source gNB two HandoverCommands.
-        let Some(pending) = take_pending_forward_relocation(seq) else {
+        let Some(pending) = take_pending_forward_relocation(seq, peer) else {
             log::debug!(
                 "N26 Forward Relocation Response (seq={seq}) from {peer} has no pending record; \
                  nothing continued. Either this AMF did not send the request, or a first copy \
@@ -1928,6 +1945,12 @@ impl N26Server {
             pdn_connections.len()
         );
         crate::n26_moved::offer(ue.id, &psis);
+        {
+            let (mut xact, now) = (self.xact.lock().await, std::time::Instant::now());
+            let given = &mut xact.contexts_given;
+            given.retain(|_, (_, at)| now.duration_since(*at) < CONTEXT_ACKNOWLEDGE_WAIT);
+            given.insert((peer, seq), (ue.id as u32, now));
+        }
         self.send(peer, &response).await;
     }
 
@@ -2059,9 +2082,9 @@ pub async fn send_forward_relocation_request(
          source address for the MANDATORY Sender's F-TEID (TS 29.274 Table 7.3.1-1)"
             .to_string()
     })?;
-    let peer = *mme_n26_peers()
-        .first()
-        .ok_or_else(|| format!("no target MME N26 peer configured ({N26_MME_ENV_VAR} unset)"))?;
+    let peer = server.mme().ok_or_else(|| {
+        format!("no MME has an address: {N26_MME_ENV_VAR} is unset, or its names do not resolve")
+    })?;
 
     // Derive from the CURRENT downlink count and advance it, in that order, under one lock.
     let ctx = amf_self();
@@ -2154,6 +2177,14 @@ pub async fn send_forward_relocation_request(
 
     crate::n26_moved::offer(ue.id, &psis);
     server.send(peer, &msg).await;
+    // An MME that does not answer can have another address by now.
+    tokio::spawn(async move {
+        tokio::time::sleep(n26_xact_config().t3_response).await;
+        let pending = pending_forward_relocations().lock();
+        if pending.is_ok_and(|pending| pending.contains_key(&seq)) {
+            server.peers.look_again();
+        }
+    });
     log::info!(
         "N26 Forward Relocation Request sent to MME {peer} (seq={seq}) for UE \
          {amf_ue_ngap_id}: {} PDN connection(s), a mapped EPS security context derived with \
@@ -2376,7 +2407,18 @@ pub async fn n26_open(bind: Option<SocketAddr>, restart_counter: u8) -> Result<(
         N26_ENABLED.store(false, Ordering::SeqCst);
         return Ok(());
     };
-    let server = N26Server::open(bind, restart_counter).await?;
+    let peers = mme_peers(&std::env::var(N26_MME_ENV_VAR).unwrap_or_default());
+    if peers.peers().is_empty() {
+        log::warn!(
+            "{N26_ENV_VAR} is set, but {N26_MME_ENV_VAR} names no MME: no N26 message is taken, \
+             and every UE is told IWK N26 = 1 ('interworking without N26 supported')"
+        );
+        N26_ENABLED.store(false, Ordering::SeqCst);
+    }
+    for peer in peers.peers() {
+        log::info!("N26 MME peer: {peer}");
+    }
+    let server = N26Server::open(bind, restart_counter, peers).await?;
     if N26_SERVER.set(server).is_err() {
         log::warn!("an N26 server is already installed; this one is dropped");
     }
@@ -2394,6 +2436,69 @@ mod tests {
     /// CreateSMContext, the one #2375 records, not the endpoint dialled when the SBI
     /// client failed over to another SMF; with no answering authority known, to the
     /// endpoint dialled.
+    /// Only the MMEs of the configuration are answered; without one, nobody is.
+    #[tokio::test]
+    async fn n26_messages_are_taken_from_the_configured_peers_3837() {
+        let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let types = [
+            Gtp2MessageType::EchoRequest,
+            Gtp2MessageType::ContextRequest,
+            Gtp2MessageType::ForwardRelocationRequest,
+            Gtp2MessageType::ForwardRelocationCompleteNotification,
+            Gtp2MessageType::RelocationCancelRequest,
+        ];
+        // Another port of the peer is no other sender.
+        for (list, taken) in [
+            ("", false),
+            ("192.0.2.1", false),
+            ("192.0.2.1,127.0.0.1:9", true),
+        ] {
+            let any = "127.0.0.1:0".parse().unwrap();
+            let server = N26Server::open(any, 1, mme_peers(list)).await.unwrap();
+            for (seq, kind) in (1..).zip(types) {
+                let msg = Gtp2Message::new(Gtp2Header::new(kind as u8, 0, seq)).encode();
+                mme.send_to(&msg, server.local_addr()).await.unwrap();
+                let mut buf = [0u8; 256];
+                let wait = std::time::Duration::from_millis(if taken { 5000 } else { 100 });
+                let answer = tokio::time::timeout(wait, mme.recv(&mut buf)).await;
+                assert_eq!(answer.is_ok(), taken, "{list:?}, type {}", kind as u8);
+            }
+            let refused = if taken { 0 } else { types.len() as u64 };
+            assert_eq!(server.peers.refused(), refused, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn an_mme_entry_that_is_no_peer_does_not_take_the_others_away_3837() {
+        let shown = |list| {
+            let set = mme_peers(list);
+            let peers: Vec<_> = set.peers().iter().map(Peer::to_string).collect();
+            peers.join(" ")
+        };
+        assert_eq!(
+            shown("10.0.0.999, mme:2124,,10.0.0.9"),
+            "mme:2124 10.0.0.9:2123"
+        );
+        assert_eq!(shown(""), "");
+    }
+
+    #[test]
+    fn a_relocation_response_is_taken_from_the_mme_that_was_asked_3837() {
+        let peer = "192.0.2.1:2123".parse().unwrap();
+        let pending = PendingForwardRelocation {
+            amf_ue_ngap_id: 38_370_001,
+            dl_count_used: 0,
+            peer,
+        };
+        const SEQ: u32 = 0x38_3701;
+        record_pending_forward_relocation(SEQ, pending);
+        for other in ["192.0.2.2:2123", "192.0.2.1:2124"] {
+            assert!(take_pending_forward_relocation(SEQ, other.parse().unwrap()).is_none());
+        }
+        assert!(take_pending_forward_relocation(SEQ, peer).is_some());
+        assert!(take_pending_forward_relocation(SEQ, peer).is_none(), "once");
+    }
+
     #[test]
     fn the_handover_steps_go_to_the_smf_that_answered_the_create_2403() {
         let endpoint = |d: crate::sbi_path::DialledSmf| (d.host, d.port);
@@ -2467,9 +2572,13 @@ mod tests {
     #[tokio::test]
     async fn only_responses_are_cached_and_held_for_the_in_flight_window() {
         assert!(n26_xact_config().response_hold >= N26_IN_FLIGHT_TTL);
-        let server = N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26 socket");
+        let server = N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26 socket");
         let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = sink.local_addr().unwrap();
         for request in [
@@ -2504,7 +2613,12 @@ mod tests {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         crate::test_support::init_context();
         clear_forward_relocation_state_for_test();
-        let server = N26Server::open("127.0.0.1:0".parse().unwrap(), 1).await;
+        let server = N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await;
         let server = server.expect("N26 socket");
         let mme = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = mme.local_addr().unwrap();
@@ -2584,9 +2698,13 @@ mod tests {
     /// response is still cached.
     #[tokio::test]
     async fn an_expired_cached_response_is_purged_by_the_next_request() {
-        let server = N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
-            .await
-            .expect("N26 socket");
+        let server = N26Server::open(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .expect("N26 socket");
         server.xact.lock().await.mgr = Gtp2XactMgr::new(Gtp2XactConfig {
             response_hold: std::time::Duration::from_millis(200),
             ..Gtp2XactConfig::default()

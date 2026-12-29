@@ -961,6 +961,7 @@ name = "nextgcore-gtp"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "log",
  "nextgcore-core",
  "thiserror",
 ]

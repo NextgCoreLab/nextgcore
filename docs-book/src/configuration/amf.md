@@ -124,7 +124,7 @@ At `info` and above the log names no subscriber (#2656): a UE is written as `ue-
 | `NEXTGCORE_SBI_ADVERTISE` | The host in the NRF NFProfile and every callback URI (#1322). Else `amf.sbi.server[0].advertise`, else the bind when it is not a wildcard. Before, the callbacks used `AMF_SBI_ADDR` or `127.0.0.1` even when the YAML set the bind. A wildcard is never advertised: with a wildcard bind and nothing to advertise, amfd refuses to start. |
 | `NRF_URI` | NRF URI; when set it is written into the SBI context when the SBI opens, overriding `sbi.client.nrf`. |
 | `AMF_N26_ADDR` / `AMF_N26_PORT` | Opens the N26 GTPv2-C endpoint for EPS↔5GS interworking (idle-mode context transfer, connected-mode handover). Unset = no N26. Port default `2124`. A bind failure is logged and N26 stays off; the AMF still serves 5GC. |
-| `AMF_N26_MME_ADDR` | Comma-separated target MME N26 endpoints for 5GS→EPS Forward Relocation; a bare address gets port `2123`. Malformed entries are skipped with a log. |
+| `AMF_N26_MME_ADDR` | The MMEs of N26, comma-separated: an address or a host name, with an optional port (`2123`). Requests go to the first one that has an address. N26 messages are taken from the configured peers. Unset, no N26 message is taken and N26 stays off, with a warning. An entry that is neither is skipped with a log. See [N26 peers](#n26-peers). |
 | `AMF_EBI_REVOCATION` | `1`/`true`: when a UE has no free EPS bearer identity, amfd takes that of a less important QoS flow for a flow that may pre-empt (TS 23.502 §4.11.1.4.1, #3807), see [below](#revocation-of-eps-bearer-identities). Default off. Turn it on only when every SMF handles `revokeEbiList`. |
 | `AMF_RESTART_COUNTER` | TS 23.007 restart counter sent on N26 (u8, default `0` = not available). |
 | `AUSF_SBI_ADDR` / `AUSF_SBI_PORT`, `UDM_SBI_ADDR` / `UDM_SBI_PORT`, `NSSF_SBI_ADDR` / `NSSF_SBI_PORT` | Fallback AUSF, UDM and NSSF when none is discoverable via the NRF. Port default `7777`. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds them ([Discovery by the SCP](overview.md#discovery-by-the-scp)). The same for `PCF_SBI_ADDR` / `PCF_SBI_PORT` and `SMF_SBI_ADDR` / `SMF_SBI_PORT` when a UE registers or asks for a PDU session. |
@@ -432,6 +432,16 @@ move to EPS. With `AMF_EBI_REVOCATION=1` amfd takes one from a less important fl
 - Not taken from: a session for emergency services, and one that moves to EPS.
 
 It is off by default, because it needs SMFs that handle `revokeEbiList`: one that ignores it would leave two sessions with the same identity.
+
+## N26 peers
+
+amfd (`AMF_N26_MME_ADDR`) and mmed (`mme.n26.client.amf`) take N26 messages from the configured peers (#3837). So each side names all the nodes that it works with.
+
+- A name must give the addresses that the peer sends from. In Kubernetes that is a headless Service. A Service with a cluster IP does not work.
+- Names are looked up at the start, every 10 s, and sooner after a request without an answer or a message of an unknown sender. A name that does not resolve yet does not stop the start, and one that does not resolve any more keeps its last addresses.
+- An address that a name no longer has still counts for 60 s.
+- Only the IP address counts, not the source port.
+- `amf_n26_unknown_peer_total` and `mme_n26_unknown_peer_total` count the messages of other senders.
 
 ## Idle move to EPS
 

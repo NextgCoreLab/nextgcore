@@ -162,7 +162,11 @@ fn an_idle_ue_moves_with_the_security_context_of_its_tau_request() {
     let _moving = Moving;
     let any = "127.0.0.1:0".parse().unwrap();
     let amf = runtime
-        .block_on(nextgcore_amfd::n26_path::N26Server::open(any, 1))
+        .block_on(nextgcore_amfd::n26_path::N26Server::open(
+            any,
+            1,
+            "127.0.0.1".parse().unwrap(),
+        ))
         .unwrap();
     crate::n26_path::serve_for_test();
     crate::n26_path::set_for_test(true);
@@ -174,7 +178,7 @@ fn an_idle_ue_moves_with_the_security_context_of_its_tau_request() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut ctx = MmeContext::new();
-    ctx.amf_n26_list = vec![relay.local_addr().unwrap()];
+    ctx.amf_n26 = relay.local_addr().unwrap().to_string().parse().unwrap();
     crate::moved_ue::clear_for_test();
     let (sgw, _route) = crate::idle_mode_tests::sgw(Default::default());
     ctx.sgwc_list = vec![sgw.local_addr().unwrap()];

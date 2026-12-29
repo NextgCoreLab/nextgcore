@@ -25,6 +25,7 @@
 //! That is why mmed has no HSS address and its S6a peer stays unconnected; see
 //! the filed follow-up. `mme.gtpc` clients wait on S11 (#51).
 
+use nextgcore_gtp::v2::peers::{Peer, PeerSet};
 use serde::Deserialize;
 
 use crate::context::{EpsTai0List, MmeContext, NetworkName, PlmnId, ServedGummei, ServedTai};
@@ -362,27 +363,29 @@ fn apply(ctx: &mut MmeContext, mme: MmeSection) -> usize {
             );
         }
 
+        let mut amfs = Vec::new();
         for peer in n26.client.and_then(|client| client.amf).unwrap_or_default() {
             let Some(address) = peer.address else {
                 continue;
             };
             let port = peer.port.unwrap_or(ctx.gtpc_port);
-            match parse_socket_addr(&address, port) {
-                Some(addr) => {
-                    log::info!("N26 AMF peer: {addr}");
-                    ctx.amf_n26_list.push(addr);
+            match Peer::parse(&address, port) {
+                Ok(peer) => {
+                    log::info!("N26 AMF peer: {peer}");
+                    amfs.push(peer);
                 }
-                None => log::warn!("Ignoring unparsable AMF N26 address '{address}'"),
+                Err(e) => log::warn!("mme.n26.client.amf: {e}; the entry is ignored"),
             }
         }
-        if ctx.amf_n26_list.len() > 1 {
+        if amfs.len() > 1 {
             log::warn!(
                 "{} AMF N26 peers configured; the first is used for every Context Request \
                  because TS 23.401 §4.3.19 old-CN-node resolution (by the GUTI's MME Group \
                  ID, via DNS) is not implemented",
-                ctx.amf_n26_list.len()
+                amfs.len()
             );
         }
+        ctx.amf_n26 = PeerSet::new(amfs);
     }
 
     // S1AP bind addresses. `S1apServer::bind` takes one address, so the first
@@ -1044,6 +1047,20 @@ mod tests {
 
     /// #1314 review: S11, N26 and SBc-AP bind the first IPv4 address of their list,
     /// else the first IPv6 one, as S1-MME does; a bracketed IPv6 address is kept.
+    #[test]
+    fn an_amf_of_n26_is_an_address_or_a_name_3837() {
+        let path = write_temp(
+            "nextgcore-mmed-3837.yaml",
+            "mme:\n  n26:\n    client:\n      amf:\n        - address: amf.core\n          \
+             port: 2124\n        - address: not a name\n        - address: 10.0.0.5:2125\n        \
+             - address: '[fd00::5]'\n",
+        );
+        let mut ctx = MmeContext::new();
+        assert!(load_config(&mut ctx, path.to_str().unwrap()));
+        let peers: Vec<_> = ctx.amf_n26.peers().iter().map(Peer::to_string).collect();
+        assert_eq!(peers, ["amf.core:2124", "10.0.0.5:2125", "[fd00::5]:2123"]);
+    }
+
     #[test]
     fn s11_n26_and_sbcap_bind_ipv4_first_else_ipv6() {
         assert_eq!(preferred_listen(&[]), None);
