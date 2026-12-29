@@ -4,8 +4,8 @@
 # what each must show, cases.sh has the steps.
 #
 # Each case starts gnb-ran and ue-ran with the settings that it needs, so their logs are those of
-# the case alone. It may change the configuration of the AMF or the SMF, which is taken back after it. The first
-# UE of the base is off during the run, so that the AMF has the UEs of the case only.
+# the case alone. It may change the configuration of the AMF or the SMF, which is taken back after
+# it. The first UE of the base is off during the run, so that the AMF has the UEs of the case only.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no NF may have restarted by itself.
@@ -54,7 +54,7 @@ mark() { # NF...: their logs begin here
 new_log() { echo 0 >"${S}/$1.from"; } # NF: it runs in another pod now
 lines() { # WHO NAME [VALUE...]
   local who="$1" pattern; shift
-  pattern="$(re "${who}" "$@")"
+  pattern="$(re "${who}" "$@")" || return
   log_of "${who}" | grep -aE -- "${pattern}"
 }
 count() { lines "$@" | wc -l | tr -d ' '; }
