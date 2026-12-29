@@ -1,0 +1,40 @@
+# PROFILE=interworking: the 5GS and the EPC as one core, in namespace
+# nextg-interworking (#3835, TS 23.501 §4.3.1 and §5.17.2):
+#   - the 5G profile, whose smf is also the PGW-C and whose upf is also the PGW-U;
+#   - the EPC of PROFILE=epc without a gateway and a store of its own (epc/);
+#   - N26 between amf and mme. N26=false of profile.env takes it out.
+#
+#   kubectl kustomize --load-restrictor LoadRestrictionsNone deploy/eks/profiles/interworking
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: nextg-interworking
+
+resources:
+  - ../5g
+  - epc
+
+patches:
+  - path: patches/amf-n26.yaml
+  - path: patches/smf-pgwc.yaml
+  - path: patches/hss-sbi.yaml
+  - path: patches/pgw-services.yaml
+  # One subscriber, two UEs: only one of them runs at a time (README).
+  - target:
+      kind: Deployment
+      name: lte-ue
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 0
+  - target:
+      kind: Namespace
+    patch: |-
+      - op: add
+        path: /metadata/labels/pod-security.kubernetes.io~1enforce
+        value: privileged
+
+labels:
+  - includeSelectors: false
+    pairs:
+      nextg.io/profile: interworking

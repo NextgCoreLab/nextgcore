@@ -17347,6 +17347,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 #[cfg(test)]
 mod tests {
     mod always_on;
+    mod bearers_without_n26;
     mod callback_uri;
     mod charged_sessions;
     pub(crate) mod dn_aaa;
@@ -47054,7 +47055,10 @@ mod shipped_config_tests {
         let text = cm["data"]["smf.yaml"]
             .as_str()
             .expect("the ConfigMap's smf.yaml");
-        serde_yaml::from_str::<super::SmfYaml>(text).expect("k8s smf.yaml");
+        let smf = serde_yaml::from_str::<super::SmfYaml>(text).expect("k8s smf.yaml");
+        // #3835: the profile `interworking` has this SMF as its PGW-C, so S5-C needs an address.
+        let gtpc = smf.smf.and_then(|s| s.gtpc).and_then(|g| g.server);
+        assert!(gtpc.is_some_and(|s| !s.is_empty()), "k8s smf.gtpc.server");
         // #1312 (#1317 review): and as the Helm chart renders it (CI installs helm
         // and sets NEXTGCORE_HELM_REQUIRED, so this is never skipped there).
         if let Some(text) = nextgcore_core::helm_render::helm_rendered_config(&root, "smf.yaml") {

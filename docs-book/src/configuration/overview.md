@@ -353,8 +353,8 @@ it follow the profile too**.
 `mbsmf`, `nsacf`, `nssf`, `nwdaf`, `pcf`, `tsctsf`, `ucmf` and `udr` install their
 outbound OAuth2 client under this profile even with their `sbi.oauth2.require` knob
 off. A consumer presents an NRF-issued token on each service request (TS 33.501
-§13.4.1.1.2), and the four NFs above require one under this profile. The knob
-still decides whether those NFs' own listeners require a token.
+§13.4.1.1.2). Under `dev` the knob decides whether an NF's own listener requires a
+token; under `production` it does so whatever the knob says.
 
 Every artefact this repo ships — `docker/rust/docker-compose.yml`,
 `k8s/manifests/`, and the Helm chart via `global.sbiProfile` — sets the explicit
@@ -373,10 +373,8 @@ what a peer advertised, so mixed was already broken.)
 
 The NFProfile each NF registers advertises, in `nfServices[].scheme`, the scheme
 its own SBI listener serves (#1791): `https` once the listener is TLS, `http`
-otherwise. Only `amf`, `ausf`, `smf` and `udm` take their listener's TLS from this
-profile. The other NFs still take it from their own `--tls` flag or TLS config,
-or serve cleartext only (`nssf`, `udr`), whatever the profile says (#1795). Their
-advertised scheme follows the listener in either case.
+otherwise. Under `production` that is always `https`. Under `dev` it follows the NF's
+own `--tls` flag or TLS config.
 
 ### NEF northbound exposure (issue #110)
 
@@ -400,8 +398,8 @@ rules the internal SBI ones do not.
   the same reason: an ignored group identifier used to fall through to
   network-wide scope.
 
-**Caller authentication is opt-in and off by default**, so the matched-simulator
-E2E path is unchanged:
+**Caller authentication** with a client certificate and a token is always on under
+the `production` SBI profile. Under `dev` it is off by default, and turned on with:
 
 | knob | effect |
 |---|---|

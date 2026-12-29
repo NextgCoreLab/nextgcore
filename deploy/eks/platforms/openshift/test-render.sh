@@ -256,7 +256,7 @@ case "\$*" in
                      echo 'Error from server (NotFound)' >&2; exit 1 ;;
   "get resourcequota -n "*" -o json") [[ -n "\${STUB_QUOTA:-}" ]] && { cat "\${STUB_QUOTA}"; exit 0; }
                      echo 'Error from server (Forbidden)' >&2; exit 1 ;;
-  "get pods -n "*" -l app.kubernetes.io/part-of in (nextg,nextgcore,nextgsim) -o json")
+  "get pods -n "*" -l app.kubernetes.io/part-of in (nextg,nextgcore,nextgsim,nextg-epc) -o json")
                      [[ -n "\${STUB_PODS:-}" ]] && { cat "\${STUB_PODS}"; exit 0; }
                      echo 'Error from server (Forbidden)' >&2; exit 1 ;;
   "get deployment amf -n "*" --ignore-not-found -o json")

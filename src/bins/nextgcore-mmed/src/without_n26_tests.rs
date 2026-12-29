@@ -143,13 +143,27 @@ fn a_further_connection_that_is_not_handed_over_ends_3707() {
 }
 
 /// TS 24.301 §6.5.1.6 b: #54 says that there is no such session, and only to a UE that asked for a
-/// handover. The other causes stay as they are.
+/// handover. The other causes are those of TS 29.274 Table C.1, for a new connection and for one
+/// that is handed over (#3841).
 #[test]
-fn a_ue_hears_that_there_is_no_session_to_hand_over_3707() {
+fn a_ue_hears_why_its_connection_is_refused_3707_3841() {
     let cases = [
         (0x370d, HANDOVER, CONTEXT_NOT_FOUND, 54),
-        (0x370e, INITIAL, CONTEXT_NOT_FOUND, 43),
+        (0x370e, INITIAL, CONTEXT_NOT_FOUND, 30),
         (0x370f, HANDOVER, 73, 26),
+        (0x3841, INITIAL, 83, 32),
+        (0x3842, INITIAL, 84, 26),
+        (0x3843, INITIAL, 91, 34),
+        (0x3844, INITIAL, 92, 29),
+        (0x3845, INITIAL, 93, 33),
+        (0x3846, INITIAL, 113, 26),
+        (0x3847, INITIAL, 120, 26),
+        (0x3848, INITIAL, 116, 55),
+        (0x3849, HANDOVER, 68, 32),
+        (0x384a, INITIAL, 89, 30),
+        (0x384b, INITIAL, 104, 112),
+        // No cause of TS 29.274.
+        (0x384c, INITIAL, 255, 30),
     ];
     for (tac, kind, cause, esm_cause) in cases {
         let (_guard, sgw, _route, ue) = setup(tac);

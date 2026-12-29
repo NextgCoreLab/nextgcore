@@ -481,6 +481,27 @@ sub case_framed_routes {
         routes => $routes, missing => metric('upf_framed_routes_not_installed_total'), after => metric('upf_framed_routes'));
 }
 
+# TSC Management Information (IE 199) beside the rule of a TSC flow: for a port of the NW-TT, for the
+# bridge, and for a port without its number, with a rule that must not come either.
+sub case_tsc {
+    associate();
+    my $s = session(ue => '10.45.0.7');
+    my $ping = reach($s);
+    my $pdr = sub { my ($id, $port, $qfi) = @_;
+        return pdr($id, 50 - $id, ie(20, "\1") . ie(93, "\x06", inet_aton $s->{ue}) . ie(23, pack 'CCn/a*', 1, 0, "permit out 17 from any $port to assigned"),
+            2, ie(109, pack 'N', $qfi)) . ie(7, ie(109, pack 'N', $qfi), ie(25, "\0"), ie(124, pack 'C', $qfi));
+    };
+    change($s, $pdr->(3, 5001, 5));
+    my $flows = sub { join ',', map { my $port = $_; reach($s, $port);
+            my $text = down($s, $port); got($text); map { $_->{qfi} // 'none' } grep { $_->{text} eq $text } seen('gpdu') } 5000, 5001 };
+    my $before = $flows->();
+    my $r = modify($s, ie(199, ie(202, "\xF1\xF2\xF3"), ie(197, pack 'N', 7)), ie(199, ie(266, "\xE1\xE2")));
+    my $echoed = join(',', map { unpack 'H*', $_ } @{ $r->{200} || [] }) || 'none';
+    my $bad = modify($s, ie(199, ie(202, "\xF4")), $pdr->(4, 5000, 6));
+    show(ping => $ping, flows => $before, containers => cause($r), echoed => $echoed,
+        without_port => join(':', cause($bad), $bad->{40} ? unpack 'n', $bad->{40}[0] : 'none'), after => $flows->());
+}
+
 # Rules with an IE the UPF does not apply: an Application ID (24), Redirect Information (38).
 sub case_rule_ies {
     associate();

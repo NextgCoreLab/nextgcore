@@ -14,9 +14,11 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde_json::{json, Value};
 
-use crate::context::{self, FlowDirection, PolicyBinding, SmfBearer, SmfSess};
+use crate::context::{self, FlowDirection, PolicyBinding, SmfBearer, SmfContext, SmfSess};
 use crate::eps_bearer::{self, assign_precedences, DISALLOW_UPLINK};
 use crate::eps_tft::{self, PacketFilter};
+use crate::gtp_build::build_create_bearer_request;
+use crate::gtp_path::S5S8Server;
 use crate::n4_build::{apply_action, FarParams, SessionModificationParams};
 use crate::pcc_sdf::{SdfRule, SdfUpdate};
 use crate::qos_flow::{is_gbr, QosFlow};
@@ -518,6 +520,25 @@ pub(crate) struct Downlinks {
     _applying: SmContextLock,
 }
 
+/// Add `bearer` to the list of the session. `ebi` is 0 as long as the MME has assigned none.
+fn store(ctx: &SmfContext, sess_id: u64, bearer: &Bearer, ebi: u8) -> Option<SmfBearer> {
+    let id = ctx.bearer_add(sess_id)?.id;
+    ctx.bearer_modify(id, |new| {
+        (new.ebi, new.qfi, new.qos) = (ebi, bearer.flow.qfi, bearer.qos());
+        new.is_of_qos_flow = true;
+    });
+    // So that no bearer activated in EPS gets a precedence of these.
+    for f in &bearer.filters {
+        if let Some(mut pf) = ctx.pf_add(id) {
+            (pf.direction, pf.identifier) = (f.direction, f.identifier);
+            pf.precedence = f.precedence;
+            pf.flow_description = Some(f.flow_description.clone());
+            ctx.pf_update(&pf);
+        }
+    }
+    ctx.bearer_find_by_id(id)
+}
+
 /// Take the `asked` bearers of the session's flows into its list, with the QoS of the flows.
 pub(crate) async fn downlinks(sess: &SmfSess, asked: &[u8]) -> Option<Downlinks> {
     let reference = sess.sm_context_ref.clone()?;
@@ -530,23 +551,8 @@ pub(crate) async fn downlinks(sess: &SmfSess, asked: &[u8]) -> Option<Downlinks>
         for b in bearers(&binding.pcc_sdf, &binding.qos_flows) {
             let ebi = b.flow.ebi.filter(|e| asked.contains(e));
             let ebi = ebi.filter(|e| ctx.bearer_find_by_ebi(sess.id, *e).is_none());
-            let Some((ebi, bearer)) = ebi.and_then(|e| Some((e, ctx.bearer_add(sess.id)?))) else {
-                continue;
-            };
-            added.push(bearer.id);
-            ctx.bearer_modify(bearer.id, |new| {
-                (new.ebi, new.qfi, new.qos) = (ebi, b.flow.qfi, b.qos());
-                new.is_of_qos_flow = true;
-            });
-            // So that no bearer activated in EPS gets a precedence of these.
-            for f in &b.filters {
-                if let Some(mut pf) = ctx.pf_add(bearer.id) {
-                    (pf.direction, pf.identifier) = (f.direction, f.identifier);
-                    pf.precedence = f.precedence;
-                    pf.flow_description = Some(f.flow_description.clone());
-                    ctx.pf_update(&pf);
-                }
-            }
+            let bearer = ebi.and_then(|ebi| store(&ctx, sess.id, &b, ebi));
+            added.extend(bearer.map(|b| b.id));
         }
     }
     Some(Downlinks {
@@ -625,6 +631,128 @@ impl Drop for Downlinks {
             }
         }
     }
+}
+
+/// The UE has taken the session of `sm_context_ref` to EPS without N26. Its flows get their
+/// bearers there, one after the other, from the MME: the dedicated bearer activation of TS 23.401
+/// §5.4.1. The UPF needs nothing new for the uplink, since all bearers have the session's tunnel.
+pub(crate) async fn activate(server: &S5S8Server, sm_context_ref: &str) {
+    let Some(binding) = crate::lookup_policy_binding(sm_context_ref) else {
+        return;
+    };
+    let flows = &binding.qos_flows;
+    let (possible, chosen) = {
+        let bearers = bearers(&binding.pcc_sdf, flows);
+        let possible: Vec<u8> = bearers.iter().map(|b| b.flow.qfi).collect();
+        (possible, chosen(&bearers))
+    };
+    let of = Asking {
+        supi: binding.supi.clone(),
+        psi: binding.psi,
+        ..Default::default()
+    };
+    note_left_out(&of, flows, &[], &possible, &chosen);
+    for qfi in chosen {
+        match activate_one(server, sm_context_ref, qfi).await {
+            Ok(Some(ebi)) => {
+                log::info!("ref={sm_context_ref}: QoS flow {qfi} has the EPS bearer {ebi}")
+            }
+            Ok(None) => {}
+            Err(why) => left_out(&of.supi, of.psi, qfi, "mme", &why),
+        }
+    }
+}
+
+/// The session of `sm_context_ref`, if it is in EPS and its flow `qfi` has no bearer there.
+fn waits_for_bearer(sm_context_ref: &str, qfi: u8) -> Option<(SmfSess, PolicyBinding)> {
+    let ctx = context::smf_self();
+    let sess = ctx.read().ok()?.sess_find_by_sm_context_ref(sm_context_ref);
+    let sess = sess.filter(|s| s.in_eps() && !s.handover.eps_to_5gs)?;
+    let binding = crate::lookup_policy_binding(sm_context_ref)?;
+    let waits = |f: &QosFlow| f.qfi == qfi && f.ebi.is_none();
+    (binding.release_command.is_none() && binding.qos_flows.iter().any(waits))
+        .then_some((sess, binding))
+}
+
+/// `Ok(None)` when the flow or the session needs none any more, `Err` when it gets none.
+async fn activate_one(
+    server: &S5S8Server,
+    sm_context_ref: &str,
+    qfi: u8,
+) -> Result<Option<u8>, String> {
+    let Some((sess, binding)) = waits_for_bearer(sm_context_ref, qfi) else {
+        return Ok(None);
+    };
+    let uplink = crate::lookup_upf_ul_endpoint(sm_context_ref);
+    let (uplink, peer) = (uplink.zip(eps_bearer::sgw_of(&sess))).ok_or("it has no tunnel")?;
+    let asked = {
+        let ctx = context::smf_self();
+        let ctx = ctx.read().map_err(|_| "no context")?;
+        let linked_ebi = eps_bearer::default_ebi(&ctx, &sess);
+        let bearers = bearers(&binding.pcc_sdf, &binding.qos_flows);
+        let bearer = bearers.iter().find(|b| b.flow.qfi == qfi);
+        bearer.zip(linked_ebi).and_then(|(b, linked_ebi)| {
+            let mut stored = store(&ctx, sess.id, b, 0)?;
+            stored.pgw_s5u_teid = uplink.0;
+            stored.pgw_s5u_addr = Some(uplink.1.into());
+            let request = build_create_bearer_request(&sess, &stored, linked_ebi, &b.tft()?, None);
+            Some((stored, linked_ebi, request))
+        })
+    };
+    let (mut bearer, linked_ebi, request) = asked.ok_or("the bearer table is full")?;
+    let id = bearer.id;
+    let remove = || {
+        if let Ok(ctx) = context::smf_self().read() {
+            ctx.bearer_remove(id);
+        }
+    };
+    let to = (peer, request, None);
+    let created = eps_bearer::create_there(server, &sess, &mut bearer, linked_ebi, to).await;
+    if let Err(refused) = created {
+        remove();
+        return Err(refused.end(server, &sess, linked_ebi, peer).await);
+    }
+
+    // The rules can have changed, and the UE can have left, while the MME asked it.
+    let applying = applying(sm_context_ref).await;
+    let is_same = |s: &SmfSess| s.id == sess.id && s.sgw_s5c_teid == sess.sgw_s5c_teid;
+    let now = waits_for_bearer(sm_context_ref, qfi).filter(|(s, _)| is_same(s));
+    let Some((_, mut binding)) = now else {
+        remove();
+        let why = "the QoS flow or the session has gone";
+        eps_bearer::delete_there(server, &sess, bearer.ebi, linked_ebi, peer, why).await;
+        return Ok(None);
+    };
+    let give = |f: &mut QosFlow| {
+        if f.qfi == qfi {
+            f.ebi = Some(bearer.ebi);
+        }
+    };
+    binding.qos_flows.iter_mut().for_each(give);
+    let mut downlinks = Downlinks {
+        reference: sm_context_ref.to_string(),
+        binding,
+        added: vec![id],
+        new_fars: Vec::new(),
+        _applying: applying,
+    };
+    let params = downlinks.change([&bearer].into_iter(), false);
+    if let Err(e) = crate::pfcp_modify_with(sess.smf_n4_seid, sess.upf_n4_seid, &params).await {
+        drop(downlinks);
+        let why = "the UPF did not take its downlink";
+        eps_bearer::delete_there(server, &sess, bearer.ebi, linked_ebi, peer, why).await;
+        return Err(format!("{why}: {e}"));
+    }
+    if let Ok(ctx) = context::smf_self().read() {
+        ctx.bearer_modify(id, |b| {
+            b.ebi = bearer.ebi;
+            b.sgw_s5u_teid = bearer.sgw_s5u_teid;
+            b.sgw_s5u_ip = bearer.sgw_s5u_ip.clone();
+        });
+    }
+    change_flows(sm_context_ref, give);
+    downlinks.done(false, &[]);
+    Ok(Some(bearer.ebi))
 }
 
 /// The downlink of a session goes to the NG-RAN, or into the buffer, with a PFCP message. Until it
