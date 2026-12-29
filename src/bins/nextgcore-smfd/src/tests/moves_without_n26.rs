@@ -674,12 +674,9 @@ async fn a_downlink_that_the_upf_has_confirmed_stays_3817() {
     assert!(session_of(&reference).dc_tunnel_fars.is_empty());
     assert!(!is_unknown());
 
-    // One that is known does not hide what begins while it is confirmed.
+    // The SMF does not touch a downlink that is on its way to the SGW.
     unknown_downlink::begin(&reference);
     change(&reference, |s| s.takeover = Takeover::Switching);
-    unknown_downlink::confirmed(&reference, true);
-    assert!(is_unknown());
-    // Nor does the SMF touch a downlink that is on its way to the SGW.
     upf.clear_seen();
     unknown_downlink::spawn_retry(&upf.client);
     tokio::time::sleep(Duration::from_millis(100)).await;

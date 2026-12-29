@@ -4606,6 +4606,7 @@ async fn pfcp_session_modify_with(
         .ok()
         .and_then(|ctx| ctx.sess_find_by_seid(smf_n4_seid));
     let reference = sess.as_ref().and_then(|s| s.sm_context_ref.clone());
+    let is_in_5gs = sess.as_ref().is_some_and(|s| !s.in_eps());
     let split = sess.filter(|s| !s.dc_tunnel_fars.is_empty());
     if let Some(sess) = split.as_ref() {
         split_collapse(sess, &mut params);
@@ -4618,15 +4619,22 @@ async fn pfcp_session_modify_with(
     let params = framed_routes::completed(smf_n4_seid, &params);
     let payload = build_session_modification_request(&params);
 
-    let (resp_type, resp_body) = client
+    // #3817: without a reference it goes to an SGW, and a session of 5GS moves with it.
+    let leaves_5gs = (reference.as_deref()).filter(|_| sm_context_ref.is_none() && is_in_5gs);
+    let begun = leaves_5gs.map(|r| (r, unknown_downlink::begin(r)));
+    let answer = client
         .session_request(
             pfcp_path::pfcp_message_type::SESSION_MODIFICATION_REQUEST,
             smf_n4_seid,
             Some(upf_seid),
             &payload,
         )
-        .await
-        .map_err(|e| pfcp_request_error("Session Modification", e))?;
+        .await;
+    if let (Some((reference, before)), Err(e)) = (begun, &answer) {
+        unknown_downlink::failed(reference, e, before);
+    }
+    let (resp_type, resp_body) =
+        answer.map_err(|e| pfcp_request_error("Session Modification", e))?;
 
     if resp_type != pfcp_path::pfcp_message_type::SESSION_MODIFICATION_RESPONSE {
         anyhow::bail!("unexpected PFCP response type {resp_type} to Session Modification");
@@ -4638,7 +4646,7 @@ async fn pfcp_session_modify_with(
                 back.done();
             }
             if let Some(reference) = &reference {
-                unknown_downlink::confirmed(reference, sm_context_ref.is_some());
+                unknown_downlink::confirmed(reference);
             }
             if let Some(sess) = split {
                 if let Ok(ctx) = smf_self().read() {
@@ -4657,10 +4665,11 @@ async fn pfcp_session_modify_with(
             if restoration::cause_means_session_gone(cause) {
                 restoration::reconcile_session_not_found(upf_seid).await;
             }
-            Err(pfcp_request_error(
-                "Session Modification",
-                pfcp_path::rejection(cause, &resp_body),
-            ))
+            let refused = pfcp_path::rejection(cause, &resp_body);
+            if let Some((reference, before)) = begun {
+                unknown_downlink::failed(reference, &refused, before);
+            }
+            Err(pfcp_request_error("Session Modification", refused))
         }
         None => anyhow::bail!("PFCP Session Modification Response missing mandatory Cause IE"),
     }
