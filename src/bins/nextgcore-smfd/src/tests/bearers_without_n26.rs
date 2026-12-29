@@ -26,7 +26,7 @@ const DELETE_BEARER: u8 = 99;
 
 /// A session with the PCF's `rules` that its UE has just taken to EPS: its reference and the
 /// PGW-C's control TEID.
-async fn in_eps(net: &Net, supi: &str) -> (String, u32) {
+pub(super) async fn in_eps(net: &Net, supi: &str) -> (String, u32) {
     net.sgw.handover.set((true, false));
     set_sgw_port_for_test(Some(net.sgw.port()));
     let (reference, ..) = established(supi, &net.amf).await;

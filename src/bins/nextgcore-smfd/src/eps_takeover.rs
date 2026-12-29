@@ -39,6 +39,9 @@ pub enum Takeover {
     Switching,
     /// It is in EPS, and the AMF has no SM context for it any more.
     Done,
+    /// #3777: the UE has asked for it in 5GS, see [`crate::back_from_eps`]. `is_set_up`: the NG-RAN
+    /// has the resources, and the UPF is asked to switch the downlink.
+    Returning { since: Instant, is_set_up: bool },
     /// It cannot go. The UE has been told that there is no such session, and has not used it in 5GS
     /// since.
     Refused,
@@ -87,11 +90,12 @@ impl Takeover {
         }
     }
 
-    /// Whether the session can leave 5GS at any moment, for no longer than `limit`.
+    /// Whether the session can leave its system at any moment, for no longer than `limit`.
     pub(crate) fn is_moving(&self, limit: Duration) -> bool {
         match self {
             Self::Prepared(p) => p.is_valid() && p.at.elapsed() < limit,
             Self::Switching => true,
+            Self::Returning { since, .. } => since.elapsed() < limit,
             Self::No | Self::Done | Self::Refused => false,
         }
     }

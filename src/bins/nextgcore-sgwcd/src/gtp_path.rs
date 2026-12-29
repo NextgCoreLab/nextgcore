@@ -8058,6 +8058,7 @@ mod tests {
     /// SGW-C's (and the UE context, which has no other).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_delete_bearer_response_carrying_the_lbi_releases_the_pdn_connection() {
+        use nextgcore_gtp::v2::cause::EPS_TO_5GS_MOBILITY;
         let ambient = crate::pfcp_path::process_state_test_guard().await;
         let sgwu = stand_in_sgwu(
             &ambient,
@@ -8079,13 +8080,19 @@ mod tests {
             Gtp2MessageType::DeleteBearerRequest,
             sess.sgw_s5c_teid,
             0x0710,
-            &[(Gtp2IeType::Ebi as u8, 0, &[5])],
+            &[
+                (Gtp2IeType::Ebi as u8, 0, &[5]),
+                (Gtp2IeType::Cause as u8, 0, &[EPS_TO_5GS_MOBILITY, 0]),
+            ],
         );
         pgw.sock
             .send_to(&dbr.encode(), server.local_addr())
             .await
             .unwrap();
         let at_mme = recv_s11(&mme).await.expect("relayed to the MME");
+        // #3777: the MME treats this cause in its own way.
+        let cause = at_mme.get_ie(Gtp2IeType::Cause as u8, 0).unwrap();
+        assert_eq!(cause.value[0], EPS_TO_5GS_MOBILITY);
         let mut rsp = Gtp2Message::new(nextgcore_gtp::v2::header::Gtp2Header::new(
             Gtp2MessageType::DeleteBearerResponse as u8,
             sgw_s11_teid,

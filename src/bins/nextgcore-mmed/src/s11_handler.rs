@@ -1425,6 +1425,31 @@ fn handle_delete_bearer_request(raw: &[u8], sequence_number: u32, peer: SocketAd
                     }
                 }
             }
+            DeleteBearerAction::MovedTo5gs {
+                mme_ue_id,
+                sgw_teid,
+                lbi,
+                sess_id,
+                is_last,
+            } => {
+                let gone = GtpCause::ContextNotFound;
+                crate::pdn_connection::stop(mme_ue_id, lbi);
+                crate::bearer_activation::settle_for_pdn(ctx, mme_ue_id, lbi, gone);
+                let why = "the UE has taken its last PDN connection to 5GS";
+                if is_last {
+                    crate::bearer_deactivation::settle_all_for_ue(ctx, mme_ue_id, why);
+                    crate::network_detach::detach_implicitly(ctx, mme_ue_id, why);
+                } else {
+                    crate::bearer_deactivation::delete_now(ctx, mme_ue_id, &[lbi], Some(sess_id));
+                    log::info!("UE {mme_ue_id}: it has taken PDN connection LBI {lbi} to 5GS");
+                }
+                crate::s11_build::build_delete_bearer_response_for_lbi(
+                    sgw_teid,
+                    lbi,
+                    GtpCause::RequestAccepted,
+                    sequence_number,
+                )
+            }
             DeleteBearerAction::PdnDeletedLocally { sgw_teid, lbi } => {
                 crate::s11_build::build_delete_bearer_response_for_lbi(
                     sgw_teid,
@@ -1477,6 +1502,9 @@ fn handle_delete_bearer_request(raw: &[u8], sequence_number: u32, peer: SocketAd
 /// GTPv2 cause "Reactivation requested" (TS 29.274 Table 8.4-1, value 8).
 pub use nextgcore_gtp::v2::cause::REACTIVATION_REQUESTED as GTP_CAUSE_REACTIVATION_REQUESTED;
 
+/// GTPv2 cause "EPS to 5GS Mobility" (TS 29.274 Table 8.4-1).
+const GTP_CAUSE_EPS_TO_5GS_MOBILITY: u8 = nextgcore_gtp::v2::cause::EPS_TO_5GS_MOBILITY;
+
 /// What a PGW-initiated Delete Bearer Request asks of this MME (#688).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteBearerAction {
@@ -1493,6 +1521,16 @@ pub enum DeleteBearerAction {
         lbi: u8,
         /// The detach type the cause calls for.
         detach_type: crate::emm_build::DetachTypeToUe,
+    },
+    /// #3777, TS 23.502 §4.11.2.3 step 10: the UE has taken the PDN connection to 5GS. It is
+    /// deleted here, and the steps of TS 23.401 §5.4.4.1 towards the UE are left out, also for a
+    /// connected one. The UE context goes with the last one.
+    MovedTo5gs {
+        mme_ue_id: u64,
+        sgw_teid: u32,
+        lbi: u8,
+        sess_id: u64,
+        is_last: bool,
     },
     /// A PDN connection that is not the UE's last, deleted in the MME only. The
     /// ESM DEACTIVATE EPS BEARER CONTEXT REQUEST toward the UE is not implemented
@@ -1634,8 +1672,17 @@ pub fn network_initiated_bearer_deletion(
                 })
             })
             .count();
+        let cause = message_cause(raw);
+        if cause == Some(GTP_CAUSE_EPS_TO_5GS_MOBILITY) {
+            return DeleteBearerAction::MovedTo5gs {
+                mme_ue_id,
+                sgw_teid,
+                lbi,
+                sess_id,
+                is_last: others_remaining == 0,
+            };
+        }
         if others_remaining == 0 {
-            let cause = message_cause(raw);
             let detach_type = if cause == Some(GTP_CAUSE_REACTIVATION_REQUESTED) {
                 crate::emm_build::DetachTypeToUe::ReAttachRequired
             } else {
@@ -4073,6 +4120,72 @@ mod pgw_initiated_delete_bearer_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// #3777, TS 23.502 §4.11.2.3 step 10: the UE has taken PDN connections to 5GS. Each goes
+    /// without a message to the UE, also when it is connected, and the UE context with the last
+    /// one.
+    #[test]
+    fn a_pdn_connection_that_moved_to_5gs_goes_without_signalling() {
+        let _guard = crate::gtp_path::lock_s11();
+        crate::bearer_deactivation::clear_for_test();
+        let (sgw, _route) = sgw_route();
+        let ctx = crate::context::mme_self();
+        let peer = sgw.local_addr().unwrap();
+        for is_idle in [false, true] {
+            let (mme_ue_id, teid) = ue(ctx, &[5, 6]);
+            let enb_ue_id = ctx.mme_ue_find_by_id(mme_ue_id).unwrap().enb_ue_id;
+            let enb_id = ctx.enb_ue_find_by_id(enb_ue_id).unwrap().enb_id;
+            crate::s1ap_path::tap_enb_for_test(enb_id);
+            if is_idle {
+                idle(ctx, mme_ue_id);
+            }
+            let moved = |lbi, sequence| {
+                let cause = Some(GTP_CAUSE_EPS_TO_5GS_MOBILITY);
+                let kind = crate::s11_build::message_type::DELETE_BEARER_REQUEST;
+                dispatch_initial(&dbr_lbi(teid, lbi, cause), kind, sequence, peer);
+                assert_eq!(
+                    delete_bearer_responses(&sgw),
+                    vec![(sequence, 16, Some(lbi))]
+                );
+                crate::s1ap_path::take_tapped_for_test(enb_id)
+            };
+
+            assert!(moved(6, 0x3777).is_empty());
+            let left = ctx.mme_ue_find_by_id(mme_ue_id).unwrap();
+            assert_eq!(left.sess_list.len(), 1);
+            assert!(ctx.bearer_find_by_ebi(mme_ue_id, 6).is_none());
+            assert!(ctx.bearer_find_by_ebi(mme_ue_id, 5).is_some());
+
+            let at_enb = moved(5, 0x3778);
+            assert!(ctx.mme_ue_is_gone(mme_ue_id));
+            assert_eq!(crate::bearer_deactivation::pending_count(), 0);
+            // A connected UE only loses its S1 connection.
+            assert_eq!(at_enb.len(), usize::from(!is_idle));
+            for pdu in at_enb {
+                use nextgcore_s1ap_gen::generated as g;
+                assert!(matches!(
+                    nextgcore_s1ap_gen::decode(&pdu),
+                    Ok(g::S1AP_PDU::InitiatingMessage(g::InitiatingMessage {
+                        value: g::InitiatingMessageValue::Id_UEContextRelease(_),
+                        ..
+                    }))
+                ));
+            }
+        }
+    }
+
+    /// The same cause for a PDN connection that the MME does not have.
+    #[test]
+    fn a_moved_pdn_connection_that_is_not_known() {
+        let ctx = ctx();
+        let (mme_ue_id, teid) = ue(&ctx, &[5]);
+        let request = dbr_lbi(teid, 9, Some(GTP_CAUSE_EPS_TO_5GS_MOBILITY));
+        assert!(matches!(
+            network_initiated_bearer_deletion(&ctx, teid, &request),
+            DeleteBearerAction::NoContext { lbi: Some(9), .. }
+        ));
+        assert!(ctx.mme_ue_find_by_id(mme_ue_id).is_some());
     }
 
     /// #734, TS 23.401 §5.4.4.1 steps 4c-8 end to end on the process-global

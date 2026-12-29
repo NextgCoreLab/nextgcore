@@ -1309,6 +1309,11 @@ pub(crate) async fn delete_pdn_connection_locally(sess: &crate::context::SmfSess
         log::debug!("PDN connection {} ({reason}): already gone", sess.id);
         return;
     };
+    // #3777: the UE has asked for it in 5GS.
+    if let Some(reference) = crate::back_from_eps::left_eps(sess) {
+        crate::back_from_eps::buffer(&reference).await;
+        return;
+    }
     // #3701: with an SM context, as after a move from 5GS, that goes too.
     if let Some(reference) = sm_context_of(sess) {
         log::info!(
@@ -2363,6 +2368,13 @@ async fn delete_session(
                 reject(server, kind, 0, sequence_number, peer, cause).await;
             }
         }
+        return;
+    }
+
+    // #3777: the UE has asked for it in 5GS.
+    if let Some(reference) = crate::back_from_eps::left_eps(&sess) {
+        answer_delete_session(server, sequence_number, &sess, peer).await;
+        crate::back_from_eps::buffer(&reference).await;
         return;
     }
 

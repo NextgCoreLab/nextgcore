@@ -48,7 +48,7 @@ pub(crate) async fn released_as(id: Option<u64>, sm_context_ref: &str, command: 
         return true;
     }
     // A cancelled move from EPS has taken the SM context with it, but not the PDN connection.
-    if let Some(request) = Request::new(&sess, is_reactivation(command)) {
+    if let Some(request) = Request::new(&sess, reactivation(is_reactivation(command))) {
         request.send().await;
     }
     crate::gtp_handler::delete_pdn_connection_locally(&sess, "the network releases it").await;
@@ -80,7 +80,7 @@ pub(crate) fn is_moving(sess: &SmfSess) -> bool {
 
 fn moves_within(sess: &SmfSess, limit: Duration) -> bool {
     match sess.in_eps() {
-        true => sess.handover.eps_to_5gs,
+        true => sess.handover.eps_to_5gs || sess.takeover.is_moving(limit),
         false => {
             sess.asked_for_eps_at.is_some_and(|t| t.elapsed() < limit)
                 || sess.takeover.is_moving(limit)
@@ -104,6 +104,10 @@ fn is_reactivation(command: &[u8]) -> bool {
     command.last() == Some(&REACTIVATION_REQUESTED)
 }
 
+fn reactivation(is_reactivation: bool) -> Option<Gtp2Cause> {
+    is_reactivation.then_some(Gtp2Cause::ReactivationRequested)
+}
+
 /// The Delete Bearer Request that ends a PDN connection at its SGW-C (TS 29.274 §7.2.9.2).
 #[derive(Debug)]
 pub(crate) struct Request {
@@ -116,10 +120,15 @@ impl Request {
     pub(crate) fn of(sm_context_ref: &str) -> Option<Self> {
         let command = crate::lookup_policy_binding(sm_context_ref).and_then(|b| b.release_command);
         let is_reactivation = command.is_some_and(|c| is_reactivation(&c));
-        Self::new(&session_of(sm_context_ref)?, is_reactivation)
+        Self::new(&session_of(sm_context_ref)?, reactivation(is_reactivation))
     }
 
-    fn new(sess: &SmfSess, is_reactivation: bool) -> Option<Self> {
+    /// For `sess`, as it was in EPS: the UE has taken it to 5GS (TS 23.502 §4.11.2.3 step 10).
+    pub(crate) fn after_move(sess: &SmfSess) -> Option<Self> {
+        Self::new(sess, Some(Gtp2Cause::EpsTo5gsMobility))
+    }
+
+    fn new(sess: &SmfSess, cause: Option<Gtp2Cause>) -> Option<Self> {
         if !sess.in_eps() {
             return None;
         }
@@ -132,12 +141,11 @@ impl Request {
             log::warn!("session {}: its SGW-C has no known address", sess.id);
             return None;
         };
-        let cause = is_reactivation.then_some(Gtp2Cause::ReactivationRequested);
         let message = build_delete_bearer_request(sess, default.ebi, default.ebi, None, cause);
         Some(Self { peer, message })
     }
 
-    /// The session ends here whatever the answer is, so nothing waits for it. The S5/S8 server
+    /// The PDN connection ends here whatever the answer is, so nothing waits for it. The S5/S8 server
     /// repeats the request until it has one.
     pub(crate) async fn send(self) {
         let Some(server) = crate::gtp_path::bearer_server() else {

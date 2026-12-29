@@ -76,6 +76,25 @@ pub fn delete_pdn_connections_locally(ctx: &MmeContext, mme_ue_id: u64) -> usize
     before - sessions.len()
 }
 
+/// Forget the UE `mme_ue_id` because `reason`, without a message to it. Its S1 connection is
+/// released, if it has one.
+pub fn detach_implicitly(ctx: &MmeContext, mme_ue_id: u64, reason: &str) {
+    let Some(mme_ue) = ctx.mme_ue_find_by_id(mme_ue_id) else {
+        return;
+    };
+    let deleted = delete_pdn_connections_locally(ctx, mme_ue_id);
+    let enb_ue = ctx
+        .enb_ue_find_by_id(mme_ue.enb_ue_id)
+        .filter(|enb_ue| enb_ue.mme_ue_id == mme_ue_id);
+    ctx.mme_ue_remove(mme_ue_id);
+    if let Some(enb_ue) = &enb_ue {
+        crate::nas_dispatch::release_ue_context(ctx, enb_ue);
+    }
+    log::info!(
+        "UE {mme_ue_id}: implicit detach after {reason}; {deleted} PDN connection(s) deleted"
+    );
+}
+
 /// Detach `mme_ue_id` from the network side because `reason`, with
 /// `detach_type` (TS 24.301 §5.5.2.3.1).
 pub fn mme_initiated_detach(

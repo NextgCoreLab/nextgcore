@@ -85,6 +85,7 @@ mod n4_release; // #2658: N4 session deletions until the UPF confirms them
 mod n6_delay; // #1502: N6 delay measurement, provisioned over N4 association (TS 29.244 §5.33.8)
 mod ndp; // #2668: the SMF as the router of an IPv6 session
 use nextgcore_sbi::owner_binding; // #1860, on the shared #1865 helper
+mod back_from_eps; // #3777: a session comes from EPS without N26
 mod ipv6_pools; // #2668: a /64 for each IPv6 session
 mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
 mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
@@ -4965,6 +4966,10 @@ fn session_setup_flows(
             e_rab_id: bearer.assigned_ebi(),
         });
     }
+    // #3777: those of a session on its way from EPS are the MME's.
+    if back_from_eps::is_at_sgw(sm_context_ref) {
+        flows.iter_mut().for_each(|f| f.e_rab_id = None);
+    }
     flows
 }
 
@@ -6108,6 +6113,7 @@ async fn adopt_existing_session(
             policy::gsm_cause::PDU_SESSION_DOES_NOT_EXIST,
         );
     }
+    back_from_eps::begin(&reference);
     let activated = activate_user_plane(&reference).await;
     let n2 = activated
         .http
@@ -6115,6 +6121,7 @@ async fn adopt_existing_session(
         .iter()
         .find_map(|p| (p.content_id.as_deref() == Some("n2SmInfo")).then(|| p.data.to_vec()));
     let Some(n2) = n2.filter(|_| activated.status == 200) else {
+        back_from_eps::give_up(&reference);
         return refuse(500, "SYSTEM_FAILURE", policy::gsm_cause::NETWORK_FAILURE);
     };
     let old_uri = binding.sm_context_status_uri.clone();
@@ -6127,9 +6134,14 @@ async fn adopt_existing_session(
         b.qos_unsynced.ue_flows.clear();
         b.qos_unsynced.ue_default_flow = false;
     });
-    let Some(binding) = taken_over else {
+    let Some(mut binding) = taken_over else {
         return refuse(500, "SYSTEM_FAILURE", policy::gsm_cause::NETWORK_FAILURE);
     };
+    // #3777, TS 24.501 §6.1.4.2: no mapped EPS bearer contexts. The identities are the MME's.
+    if back_from_eps::is_at_sgw(&reference) {
+        let of_mme = binding.eps_bearer_ids();
+        binding.drop_eps_bearer_ids(&of_mme);
+    }
     if let Ok(ctx) = smf_self().read() {
         ctx.sess_modify_by_sm_context_ref(&reference, |sess| {
             sess.pti = create.n1.pti;
@@ -6242,6 +6254,10 @@ fn created_sm_context_ref(response: &SbiResponse) -> Option<String> {
 /// UDM, EASDF and EBI effects. PDU_SES_EST was announced before the 201 was built,
 /// so PDU_SES_REL is too.
 fn spawn_abandoned_create_release(sm_context_ref: String) {
+    // #3777: it goes on in EPS.
+    if back_from_eps::give_up(&sm_context_ref) {
+        return;
+    }
     session_metrics::observe_abandoned_release();
     log::warn!(
         "SM context {sm_context_ref}: its CreateSMContext was abandoned by the AMF after \
@@ -8267,6 +8283,8 @@ fn mark_up_cnx_state(sm_context_ref: &str, state: context::UpCnxState) {
             // #3707: the UE asks for the user plane, so it is in 5GS. Any other word about it is
             // older than the takeover.
             match (state, &sess.takeover) {
+                // #3777: in EPS until the NG-RAN has the resources.
+                (context::UpCnxState::Activating, eps_takeover::Takeover::Returning { .. }) => {}
                 (context::UpCnxState::Activating, _) => eps_takeover::is_in_5gs(sess),
                 (_, eps_takeover::Takeover::Done) => return,
                 _ => {}
@@ -10125,6 +10143,8 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
             let activating = n2_sm_info_type == "PDU_RES_SETUP_RSP";
             let failed = |mut answer: serde_json::Value| {
                 if activating {
+                    // #3777: one that comes from EPS goes on there.
+                    back_from_eps::give_up(sm_context_ref);
                     mark_up_cnx_state(sm_context_ref, context::UpCnxState::Deactivated);
                     answer["upCnxState"] = "DEACTIVATED".into();
                 }
@@ -10199,6 +10219,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     None,
                 );
             };
+            back_from_eps::is_set_up_by_ran(sm_context_ref);
             match pfcp_session_modify(
                 smf_n4_seid_for(sm_context_ref),
                 upf_seid,
@@ -10216,6 +10237,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     // #540: the gNB holds the session's user plane again -- after
                     // establishment, a Service Request re-activation or a path switch.
                     Box::pin(eps_to_5gs::limit::end_leftover(sm_context_ref)).await;
+                    Box::pin(back_from_eps::end(sm_context_ref)).await;
                     mark_up_cnx_state(sm_context_ref, context::UpCnxState::Activated);
                     // #1390: a QOS_MON subscription covering the session, not yet
                     // installed on it, is now. After an Xn path switch the new gNB
@@ -10322,6 +10344,12 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
         }
         "PDU_RES_SETUP_FAIL" | "PATH_SWITCH_SETUP_FAIL" => {
             log::warn!("SM Context Update ({n2_sm_info_type}): AN resource failure for ref={sm_context_ref}");
+            // #3777: the downlink stays at the SGW.
+            if back_from_eps::give_up(sm_context_ref) {
+                let response_body = serde_json::json!({ "upCnxState": "DEACTIVATED" });
+                return SbiResponse::with_status(200)
+                    .with_body(response_body.to_string(), "application/json");
+            }
             if let Some(upf_seid) = lookup_upf_seid(sm_context_ref) {
                 if let Err(e) =
                     pfcp_deactivate_dl_far(smf_n4_seid_for(sm_context_ref), upf_seid).await
@@ -10394,7 +10422,10 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                 // also when the UPF does not answer: it may have applied the change, and
                 // DEACTIVATED is what the AMF is told either way.
                 mark_up_cnx_state(sm_context_ref, context::UpCnxState::Deactivated);
-                if let Some(upf_seid) = lookup_upf_seid(sm_context_ref) {
+                // #3777: the downlink of a session on its way from EPS is at the SGW.
+                let seid = lookup_upf_seid(sm_context_ref)
+                    .filter(|_| !back_from_eps::is_at_sgw(sm_context_ref));
+                if let Some(upf_seid) = seid {
                     if let Err(e) =
                         pfcp_deactivate_dl_far(smf_n4_seid_for(sm_context_ref), upf_seid).await
                     {
