@@ -15,7 +15,7 @@ case_wrong_key() {
 case_overload() {
   local at after=never
   # Congested with four registered UEs, until two of them are gone.
-  amf_env AMF_NAS_CONGESTION_THRESHOLD=4 AMF_OVERLOAD_REDUCE_PERCENT=99 AMF_T3346_SECS=600 || return
+  nf_env amf AMF_NAS_CONGESTION_THRESHOLD=4 AMF_OVERLOAD_REDUCE_PERCENT=99 AMF_T3346_SECS=600 || return
   start_gnb && start_ues 4 1001 || return
   await 90 gnb overloaded || { seen="overloaded=0"; return; }
   # Of 100 new UEs 99 are refused: the first may pass, and the AMF rejects it.
@@ -33,7 +33,7 @@ case_overload() {
   seen+=" stopped=$(count gnb not-overloaded) registered=$(count second registered)"
 }
 case_congestion() {
-  amf_env AMF_NAS_CONGESTION=1 AMF_T3346_SECS=5 || return
+  nf_env amf AMF_NAS_CONGESTION=1 AMF_T3346_SECS=5 || return
   start_gnb && start_ues 1 1001 && await 90 ue t3346 || { seen="${seen:-no T3346}"; return; }
   sleep 120
   seen="rejected=$(count amf congested) t3346=$(lines ue t3346 | sed -nE 's/.*started: ([0-9]+)s.*/\1/p' | head -1)"
@@ -41,7 +41,12 @@ case_congestion() {
 }
 
 # --- the RRC connection ----------------------------------------------------------------------
-as_failures() { echo $(($(count ue as-refused) + $(count ue as-discarded) + $(count gnb as-refused) + $(count gnb as-discarded))); }
+as_failures() { # [GNB...]
+  local n who
+  n=$(($(count ue as-refused) + $(count ue as-discarded)))
+  for who in "${@:-gnb}"; do n=$((n + $(count "${who}" as-refused) + $(count "${who}" as-discarded))); done
+  echo "${n}"
+}
 case_as_security() {
   start_gnb && start_ue 1001 || return
   await 20 gnb as-answer '[0-9]+' '[0-9]+' 'ACTIVE'
@@ -173,22 +178,26 @@ case_ue_ambr() {
   seen="up=${up:-none} down=${down:-none}"
   seen+=" dscp=$(sed -nE 's/^out .* dscp=([0-9]+) type=255 .* to=5001$/\1/p' "${S}/tap.txt" | sort -u | xargs)"
 }
+gbr_flow() { # UE-ADDRESS: an AF asks for a flow for UDP with port 5001 of the server; the status of the PCF
+  post pcf http://127.0.0.1:7777/npcf-policyauthorization/v1/app-sessions "{\"ascReqData\": {
+    \"notifUri\": \"http://127.0.0.1:1/af\", \"suppFeat\": \"0\", \"ueIpv4\": \"$1\", \"dnn\": \"internet\",
+    \"medComponents\": {\"1\": {\"medCompN\": 1, \"medType\": \"AUDIO\", \"fStatus\": \"ENABLED\", \"marBwUl\": \"1 Mbps\", \"marBwDl\": \"1 Mbps\",
+      \"medSubComps\": {\"1\": {\"fNum\": 1, \"fDescs\": [\"permit out 17 from 10.45.0.1 5001 to $1\"]}}}}}}"
+}
+two_flows() { cli ue0 ps-list >"${S}/ps-list.txt"; (($(grep -c 'qfi:' "${S}/ps-list.txt") == 2)); }
+default_qfi() { awk '/qfi:/ {q = $NF} /five-qi: 9$/ {print q; exit}' "${S}/ps-list.txt"; }
 case_qos_rules() {
   local ue status qfi default flows
   start_gnb && start_ue 1001 || return
   ue="$(ue_address)"
-  status="$(post pcf http://127.0.0.1:7777/npcf-policyauthorization/v1/app-sessions "{\"ascReqData\": {
-    \"notifUri\": \"http://127.0.0.1:1/af\", \"suppFeat\": \"0\", \"ueIpv4\": \"${ue}\", \"dnn\": \"internet\",
-    \"medComponents\": {\"1\": {\"medCompN\": 1, \"medType\": \"AUDIO\", \"fStatus\": \"ENABLED\", \"marBwUl\": \"1 Mbps\", \"marBwDl\": \"1 Mbps\",
-      \"medSubComps\": {\"1\": {\"fNum\": 1, \"fDescs\": [\"permit out 17 from 10.45.0.1 5001 to ${ue}\"]}}}}}}")"
-  two_flows() { cli ue0 ps-list >"${S}/ps-list.txt"; (($(grep -c 'qfi:' "${S}/ps-list.txt") == 2)); }
+  status="$(gbr_flow "${ue}")"
   wait_for 30 two_flows
   flows="$(grep -c 'qfi:' "${S}/ps-list.txt")"
   wire_bg tap.txt gnb-ran tap 8 2152 || { seen="no capture: $(cat "${S}/tap.txt")"; return; }
   wire ue-ran send 3 0.2 "${ue}" 10.45.0.1 5001 5002 >"${S}/send.txt"
   wait "${wired}"
   qfi_to() { sed -nE "s/^out .* type=255 qfi=([0-9a-z]+) to=$1\$/\1/p" "${S}/tap.txt" | sort -u | xargs; }
-  default="$(awk '/qfi:/ {q = $NF} /five-qi: 9$/ {print q; exit}' "${S}/ps-list.txt")"
+  default="$(default_qfi)"
   qfi="$(qfi_to 5001)"
   seen="created=${status} flows=${flows} rates=$(grep -q 'fbr-uplink:' "${S}/ps-list.txt" && echo yes || echo no)"
   seen+=" port-5001=$([[ "${qfi}" =~ ^[0-9]+$ && "${qfi}" != "${default}" ]] && echo new || echo "${qfi:-none}")"
@@ -543,4 +552,247 @@ case_config_checks() {
   start_ue 1001 "${key}" || return
   # shellcheck disable=SC2016  # the backquotes are in the line
   seen="refused=${refused} sent=${sent} registered=yes ue-warnings=$(count ue unknown-key 'unknown key `misspelt_key`.*') gnb-warnings=$(count gnb unknown-key 'unknown key `misspelt_key`.*')"
+}
+
+# --- handovers -------------------------------------------------------------------------------
+ngap() { grep -hE -- "^$1 .* ngap=$2 " "${@:3}"; } # WAY MESSAGE FILE...
+RESTRICTIONS='006e40[0-9a-f]{4}99f907'             # the Mobility Restriction List for 999-70, up to its PLMN
+has() { grep -qE -- "$1" && echo yes || echo no; }  # REGEX
+tap_n2() { # SECS: at both gNBs, into tap.txt and tap2.txt
+  wire_bg tap.txt gnb-ran tap "$1" 38412 && taps="${wired}" && wire_bg tap2.txt gnb2-ran tap "$1" 38412 \
+    && taps+=" ${wired}" || { seen="no capture: $(cat "${S}/tap.txt" "${S}/tap2.txt")"; return 1; }
+}
+end_taps() {
+  # shellcheck disable=SC2086  # one word for each process
+  kill ${taps} 2>/dev/null
+}
+case_n2_handover() {
+  local taps
+  walk 60 2.5 85
+  start_gnbs 1 && tap_n2 240 && start_ue 1001 "${walk[@]}" || return
+  seen="ping=$(ping_dn)"
+  release_ue || { seen+=" and the UE is not idle"; return; }
+  seen+=" ping=$(ping_dn)"
+  await 120 gnb2 ho-notify
+  seen+=" notified=$(count gnb2 ho-notify) verified=$(count gnb2 ho-arrival) ping=$(ping_dn)"
+  cli ue0 deregister normal >/dev/null
+  wait_for 30 no_session
+  sleep 5
+  end_taps
+  seen+=" failures=$(as_failures gnb gnb2)"
+  seen+=" in-setup=$(ngap in initiating/14 "${S}/tap.txt" | head -1 | has "${RESTRICTIONS}")"
+  seen+=" in-request=$(ngap in initiating/13 "${S}/tap2.txt" | has "${RESTRICTIONS}")"
+  seen+=" errors=$(ngap '(in|out)' initiating/9 "${S}/tap.txt" "${S}/tap2.txt" | wc -l | tr -d ' ')"
+}
+case_cancel_for_release() {
+  local two='{type: Ipv4, s_nssai: {sst: 1, sd: null}, apn: "internet", is_emergency: false}' uri status host
+  # The UE goes to the cell of the base's gNB, PCI 16. gnb-ran takes that for the cell of gnb2-ran,
+  # whose NCI gives the same PCI, and gnb2-ran is stopped: the preparation has no answer.
+  start_gnb 'sim_position: {x: 120, y: 0, z: 0}' 'handover_neighbours: [{nci: 0x000000400, tac: 1}]' 'ngap_tngreloc_prep_secs: 30' \
+    && start_gnb2 'nci: 0x000000400' 'sim_position: {x: 500, y: 0, z: 0}' || return
+  walk 45 5 50 85
+  host="$(sed -nE 's/^gnb_search_list: .*"gnb2-ran\.([^"]+)".*/\1/p' <<<"${walk[0]}")"
+  # In single quotes the name stays that of the base's gNB.
+  start_ue 1001 "gnb_search_list: [\"gnb.${host}\", 'gnb.${host}']" 'sim_position: {x: 85, y: 0, z: 0}' "${walk[2]}" \
+    "sessions: [${two}, ${two}]" || return
+  two_sessions() { (($(addresses | wc -l) == 2)); }
+  wait_for 30 two_sessions || { seen="the UE has not two sessions"; return; }
+  uri="$(dereg_uri 1001 smf-registrations/1)"
+  [[ -n "${uri}" ]] || { seen="the UDM has no registration of the SMF for session 1"; return; }
+  signal gnb2-ran nr-gnb STOP || { seen="gnb2-ran is not stopped"; return; }
+  await 90 gnb ho-required || { seen="no handover was asked for"; return; }
+  status="$(post udm "${uri}" '{"deregReason": "PDU_SESSION_REACTIVATION_REQUIRED", "accessType": "3GPP_ACCESS", "pduSessionId": 1}')"
+  await 30 ue session-released 1
+  seen="status=${status} interrupted=$(count gnb ho-interrupted)"
+  seen+=" order=$(in_order gnb ho-required ho-interrupted ho-cancel ho-cancelled session-released && echo yes || echo no)"
+  seen+=" released=$(count ue session-released 1) ping=$(ping_dn 3 uesimtun1)"
+  signal gnb2-ran nr-gnb CONT
+}
+case_qos_flows() {
+  local ue status new old tap
+  start_gnb && start_ue 1001 || return
+  ue="$(ue_address)"
+  status="$(gbr_flow "${ue}")"
+  wait_for 30 two_flows && await 20 gnb flows-remapped '[0-9]+' '.*new DRB.*' ''
+  old="$(default_qfi)" new="$(awk '/qfi:/ {print $NF}' "${S}/ps-list.txt" | grep -vx "${old:-none}" | head -1)"
+  seen="created=${status} new-drb=$(count gnb flows-remapped '[0-9]+' '.*new DRB.*' '')"
+  wire_bg tap.txt gnb-ran tap 45 2152 || { seen="no capture: $(cat "${S}/tap.txt")"; return; }
+  tap="${wired}"
+  ping_dn >"${S}/ping.txt"
+  status="$(sed -nE 's/^out .* type=255 qfi=([0-9a-z]+) to=none$/\1/p' "${S}/tap.txt" | sort -u | xargs)"
+  seen+=" uplink=$([[ -n "${status}" && "${status}" == "${old}" ]] && echo default || echo "${status:-none}")"
+  nb_cli "xn-path-switch $(ue_id) $(ids amf_ngap_id)" >"${S}/path-switch.txt"
+  await 30 gnb path-switched
+  seen+=" switched=$(count gnb path-switched)"
+  # The flow is for what comes from port 5001 of the server.
+  wire upf send 2 0.1 10.45.0.1:5001 "${ue}" 6001 >"${S}/send.txt"
+  wire upf send 2 0.1 10.45.0.1 "${ue}" 6002 >>"${S}/send.txt"
+  sleep 3
+  kill "${tap}" 2>/dev/null
+  flow_to() { # PORT
+    local qfi
+    qfi="$(sed -nE "s/^in .* type=255 qfi=([0-9a-z]+) to=$1\$/\1/p" "${S}/tap.txt" | sort -u | xargs)"
+    case "${qfi:-none}" in "${new}") echo new ;; "${old}") echo default ;; *) echo "${qfi:-none}" ;; esac
+  }
+  seen+=" downlink=$(flow_to 6001)+$(flow_to 6002) ping=$(ping_dn)"
+}
+case_location() {
+  local ip id ended
+  walk 75 2.5 85
+  start_gnbs 1 && start_ue 1001 "${walk[@]}" || return
+  ip="$("${K[@]}" get pods -l app.kubernetes.io/name=ue-ran -o jsonpath='{.items[0].status.podIP}')"
+  wire_bg notified.txt ue-ran notified 240 8080 || { seen="no consumer: $(cat "${S}/notified.txt")"; return; }
+  asked() { echo "$(count amf location-control '[0-9]+' 'each change of the serving cell')+$(count amf location-control '[0-9]+' 'the presence in 1 area\(s\)')"; }
+  presence() { grep -aoE '"presenceState": ?"[A-Z_]+"' "${S}/notified.txt" | tail -1 | cut -d'"' -f4; }
+  is_present() { [[ "$(presence)" == "$1" ]]; }
+  sbi 20 amf namf-evts/v1/subscriptions --data "{\"subscription\": {\"eventList\": [{\"type\": \"LOCATION_REPORT\"},
+      {\"type\": \"PRESENCE_IN_AOI_REPORT\", \"areaList\": [{\"presenceInfo\": {\"ncgiList\": [
+        {\"plmnId\": {\"mcc\": \"999\", \"mnc\": \"70\"}, \"nrCellId\": \"000000020\"}]}}]}],
+    \"eventNotifyUri\": \"http://${ip}:8080/verify-ran\", \"notifyCorrelationId\": \"verify-ran\",
+    \"nfId\": \"3fa85f64-5717-4562-b3fc-2c963f66afa6\", \"supi\": \"imsi-999700000001001\"}}" >"${S}/subscription.json"
+  id="$(from_json 'd["subscriptionId"]' <"${S}/subscription.json")"
+  [[ -n "${id}" ]] || { seen="no subscription: $(head -c 300 "${S}/subscription.json")"; return; }
+  wait_for 30 is_present IN_AREA
+  seen="asked=$(asked) presence=$(presence)"
+  sbi 20 amf namf-loc/v1/imsi-999700000001001/provide-loc-info --data '{"reqCurrentLoc": true}' >"${S}/location.json"
+  seen+=" current=$(from_json 'str(d["currentLoc"]).lower()' <"${S}/location.json")"
+  mark amf
+  await 120 gnb2 ho-notify
+  wait_for 30 is_present OUT_OF_AREA
+  seen+=" asked=$(asked) presence=$(presence)"
+  seen+=" cell=$(grep -aoE '"nrCellId": ?"000000030"' "${S}/notified.txt" | tail -1 | cut -d'"' -f4)"
+  sbi 20 amf "namf-evts/v1/subscriptions/${id}" -X DELETE >/dev/null
+  await 20 amf location-control '[0-9]+' 'no more .*' && ended=yes || ended=no
+  seen+=" ended=${ended}"
+  kill "${wired}" 2>/dev/null
+}
+lose_radio() { # SECS: the gNB is silent; an exec for each signal would take too long
+  # shellcheck disable=SC2016  # expanded in the pod
+  on gnb-ran sh -c 'p="$(grep -lx nr-gnb /proc/[0-9]*/comm | cut -d/ -f3)"; kill -s STOP "$p" && sleep "$0"; kill -s CONT "$p"' "$1" 2>/dev/null
+}
+new_session() { # one more, by NAS
+  local n
+  n="$(count ue session-active)"
+  cli ue0 ps-establish --type IPv4 --apn internet --sst 1 >/dev/null
+  await_n 30 $((n + 1)) ue session-active && echo yes || echo no
+}
+case_srb2() {
+  local again=no
+  walk 120 2.5 85
+  start_gnbs 1 && start_ue 1001 "${walk[@]}" || return
+  await 20 gnb srb2
+  # The UE gives a cell up after 2 to 2.5 s without an answer, and then looks for one for 1 s.
+  for _ in 1 2 3 4 5; do
+    answered
+    lose_radio 2.2
+    if await 6 ue re-established; then again=yes; break; fi
+  done
+  seen="srb2=$(count gnb srb2) re-established=${again} session=$(new_session)"
+  await 180 gnb2 ho-notify
+  seen+=" notified=$(count gnb2 ho-notify) session=$(new_session)"
+  start_ues 1 1010 'sessions: []' && await 60 ue registered || { seen+=" and the UE without a session is not registered"; return; }
+  sleep 3
+  lose_radio 5
+  await_n 60 2 ue registered
+  seen+=" re-establishing=$(count ue re-establishing) registered=$(count ue registered)"
+}
+
+# --- areas -----------------------------------------------------------------------------------
+two_areas() { # the AMF serves the tracking areas 1 and 2
+  nf_with amf '/^ *tai:$/,/^ *tac:/ s/^( *)  tac: 1$/&\
+\1- plmn_id: {mcc: "999", mnc: "70"}\
+\1  tac: 2/'
+}
+FORBIDDEN='{"op": "ADD", "path": "/forbiddenAreas", "newValue": [{"tacs": ["000002"]}]}'
+service_area() { # TYPE TAC...
+  local type="$1"; shift
+  printf '{"op": "ADD", "path": "/serviceAreaRestriction", "newValue": {"restrictionType": "%s", "areas": [{"tacs": [%s]}]}}' \
+    "${type}" "$(printf '"%s"\n' "$@" | paste -sd, -)"
+}
+ALLOWED='{"op": "REMOVE", "path": "/forbiddenAreas"}'
+ANYWHERE='{"op": "REMOVE", "path": "/serviceAreaRestriction"}'
+case_forbidden_area() {
+  local taps
+  walk 90 2 85 35 85
+  two_areas && start_gnbs 2 && tap_n2 300 && start_ue 1001 "${walk[@]}" || return
+  told() { # MESSAGE TAC: the last list in it
+    ngap in "$1" "${S}/tap.txt" | grep -E "${RESTRICTIONS}" | tail -1 | has "${RESTRICTIONS}[0-9a-f]{0,60}$2"
+  }
+  is_told() { [[ "$(told "$@")" == yes ]]; }
+  seen="status=$(notify_am_data 1001 "${FORBIDDEN}" "$(service_area ALLOWED_AREAS 000001)")"
+  wait_for 20 is_told initiating/4 000002
+  seen+=" told=$(told initiating/4 000002)"
+  release_ue || { seen+=" and the UE is not idle"; return; }
+  ping_dn >"${S}/ping.txt"
+  seen+=" in-setup=$(told initiating/14 000002)"
+  seen+=" status=$(notify_am_data 1001 "$(service_area ALLOWED_AREAS 000001 000003)")"
+  wait_for 20 is_told initiating/4 000003
+  seen+=" told=$(told initiating/4 000003)"
+  await 120 gnb ho-forbidden '[0-9]+' 48
+  sleep 5
+  seen+=" forbidden=$(count gnb ho-forbidden '[0-9]+' 48) required=$(count gnb ho-required)"
+  seen+=" status=$(notify_am_data 1001 "${ALLOWED}" "${ANYWHERE}")"
+  await 150 gnb2 ho-notify
+  seen+=" notified=$(count gnb2 ho-notify) ping=$(ping_dn)"
+  end_taps
+}
+case_forbidden_area_amf() {
+  walk 75 2 85 35 85
+  # 8 is the priority level of the subscribers' default flow.
+  two_areas && start_gnbs 2 'emergency_arp_priority_level: 8' && start_ue 1001 "${walk[@]}" || return
+  seen="status=$(notify_am_data 1001 "${FORBIDDEN}")"
+  await 120 gnb ho-failure
+  sleep 5
+  seen+=" refused=$(count amf ho-not-allowed) cause=$(lines gnb ho-failure | sed -nE 's/.*(HoTargetNotAllowed).*/\1/p' | tail -1)"
+  seen+=" prepared=$(count smf ho-preparing) requests=$(count gnb2 ho-request) ping=$(ping_dn)"
+  seen+=" status=$(notify_am_data 1001 "${ALLOWED}")"
+  await 150 gnb2 ho-notify
+  seen+=" notified=$(count gnb2 ho-notify) ping=$(ping_dn)"
+}
+stream_over_handovers() { # 1000 packets/s to the UE, which goes to gnb2-ran and back
+  local ue
+  walk 60 5 85 35
+  start_gnbs 1 && start_ue 1001 "${walk[@]}" || return
+  ue="$(ue_address)"
+  wire_bg numbers.txt ue-ran numbers 10 6001 || { seen="no receiver in the UE"; return; }
+  wire upf send 90 9.824 10.45.0.1 "${ue}" 6001 >"${S}/send.txt"
+  wait "${wired}"
+  both() { echo $(($(count gnb "$1") + $(count gnb2 "$1"))); }
+  seen="handovers=$(both ho-notify) $(sed -nE 's/^received=[1-9][0-9]* //p' "${S}/numbers.txt")"
+  seen+=" forwarded=$(both forwarded) no-end-marker=$(both no-end-marker)"
+}
+case_forwarding() { stream_over_handovers; }
+case_no_forwarding() { nf_env smf SMF_N2_INDIRECT_FORWARDING=off && stream_over_handovers; }
+case_ng_removal() {
+  local amf ue before n
+  start_gnbs 1 && start_ue 1001 || return
+  ue="$(ue_address)"
+  amf="$(nb_cli amf-list | awk '$2 == "id:" {print $3; exit}')"
+  before="$(count gnb page)" n="$(count ue rrc-released)"
+  nb_cli "ng-removal ${amf:-none}" >"${S}/ng-removal.txt"
+  await 30 gnb ng-removed
+  seen="agreed=$(count amf ng-removed) removed=$(count gnb ng-removed)"
+  seen+=" idle=$(await_n 30 $((n + 1)) ue rrc-released && echo yes || echo no)"
+  dn_pings "${ue}" >"${S}/ping.txt"
+  await 15 gnb2 page
+  seen+=" paged=$(count gnb2 page) at-the-first=$(($(count gnb page) - before))"
+}
+case_non_allowed_area() {
+  local ue status
+  walk 120 2.5 85
+  two_areas && start_gnbs 2 && start_ue 1001 "${walk[@]}" || return
+  ue="$(ue_address)"
+  status="$(notify_am_data 1001 "$(service_area NOT_ALLOWED_AREAS 000001)")"
+  sleep 5
+  release_ue || { seen="the UE is not idle"; return; }
+  wire_bg tap-ue.txt ue-ran tap 200 6001 || { seen="no capture in the UE"; return; }
+  data() { wire upf send 2 0.01 10.45.0.1 "${ue}" 6001 >"${S}/send.txt"; }
+  arrived() { grep -cE "^in [^ ]+ ${ue}:6001 " "${S}/tap-ue.txt"; }
+  has_arrived() { (($(arrived) >= 1)); }
+  for _ in 1 2 3; do data; sleep 5; done
+  seen="status=${status} refused=$(count amf transfer-refused) unreachable=$(count smf unreachable)"
+  seen+=" pages=$(($(count gnb page) + $(count gnb2 page))) before=$(arrived)"
+  await 150 smf paging-again && wait_for 30 has_arrived
+  seen+=" again=$(count smf paging-again) arrived=$(arrived)"
+  kill "${wired}" 2>/dev/null
 }
