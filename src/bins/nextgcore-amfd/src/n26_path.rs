@@ -2514,6 +2514,7 @@ mod tests {
             let mut ue = AmfUe::new(ue_id, 1);
             for psi in 1..=3 {
                 ue.assigned_ebis.push(crate::context::AssignedEbi {
+                    revocation: None,
                     ebi: 4 + psi,
                     pdu_session_id: psi,
                     arp: crate::context::EbiArp {

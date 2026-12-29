@@ -157,6 +157,7 @@ impl Rig {
         ue.ul_count_established = true;
         ue.dl_count = 7;
         ue.assigned_ebis.push(crate::context::AssignedEbi {
+            revocation: None,
             ebi: 5,
             pdu_session_id: PSI,
             arp: crate::context::EbiArp {

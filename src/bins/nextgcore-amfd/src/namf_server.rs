@@ -7709,6 +7709,7 @@ pub(crate) fn allocated_ebis(psi: u8, list: &Value) -> Vec<AssignedEbi> {
                 .and_then(|v| u8::try_from(v).ok())
                 .filter(|ebi| EBI_ASSIGNABLE.contains(ebi))?;
             Some(AssignedEbi {
+                revocation: None,
                 ebi,
                 pdu_session_id: psi,
                 arp: parse_arp(entry.get("arp")?, "arp").ok()?,
@@ -8130,6 +8131,7 @@ fn allocate_ebis(
         match next_free_ebi(&held) {
             Some(ebi) => {
                 let assignment = AssignedEbi {
+                    revocation: None,
                     ebi,
                     pdu_session_id,
                     arp: arp.clone(),
@@ -14192,11 +14194,13 @@ mod tests {
         };
         ue.assigned_ebis = vec![
             AssignedEbi {
+                revocation: None,
                 ebi: 5,
                 pdu_session_id: 7,
                 arp: arp.clone(),
             },
             AssignedEbi {
+                revocation: None,
                 ebi: 6,
                 pdu_session_id: 8,
                 arp,

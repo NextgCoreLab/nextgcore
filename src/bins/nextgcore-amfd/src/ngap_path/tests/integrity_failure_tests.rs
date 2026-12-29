@@ -1367,6 +1367,7 @@ async fn a_failed_reauthentication_takes_back_only_its_own_changes() {
             assert_eq!(s.amf_ue.ul_count, 5, "{what}: accepted");
             s.policy_association_id = None;
             s.amf_ue.assigned_ebis.push(crate::context::AssignedEbi {
+                revocation: None,
                 ebi: 6,
                 pdu_session_id: 5,
                 arp: crate::context::EbiArp {

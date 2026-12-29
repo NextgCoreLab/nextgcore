@@ -23562,6 +23562,7 @@ pub(crate) fn seed_eps_to_5gs_ue(ue: &mut AmfUe, prep: &crate::n26_path::EpsToFi
                 .allocated_ebi_arps
                 .iter()
                 .map(|(ebi, arp)| crate::context::AssignedEbi {
+                    revocation: None,
                     ebi: *ebi,
                     pdu_session_id: psi,
                     arp: arp.clone(),
@@ -23577,6 +23578,7 @@ pub(crate) fn seed_eps_to_5gs_ue(ue: &mut AmfUe, prep: &crate::n26_path::EpsToFi
                 .allocated_ebis
                 .iter()
                 .map(|ebi| crate::context::AssignedEbi {
+                    revocation: None,
                     ebi: *ebi,
                     pdu_session_id: psi,
                     arp: crate::context::EbiArp {
@@ -38823,6 +38825,7 @@ mod tests {
                 sess.sm_context_ref = Some(format!("ref-2736-{index}"));
                 guard.sess_update(&sess);
                 ue.assigned_ebis.push(crate::context::AssignedEbi {
+                    revocation: None,
                     ebi: 5 + index,
                     pdu_session_id: psi,
                     arp: crate::context::EbiArp {
@@ -39320,6 +39323,7 @@ mod tests {
             guard.amf_ue_publish(&ue, 291, 9_291);
             let mut ue = guard.amf_ue_find_by_supi(supi).expect("stored ue");
             ue.assigned_ebis.push(crate::context::AssignedEbi {
+                revocation: None,
                 ebi: 5,
                 pdu_session_id: 5,
                 arp: crate::context::EbiArp {
