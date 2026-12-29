@@ -2064,6 +2064,7 @@ async fn create_session(
         n4.upf_teid,
         bearer.ebi
     );
+    crate::eps_takeover::end_replaced(&req);
 
     if let (Some(ends), Some(tunnel)) = (sess.router, crate::cp_tunnel::global()) {
         let gap = crate::cp_tunnel::advertisement_gap;

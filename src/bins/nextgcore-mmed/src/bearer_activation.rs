@@ -43,7 +43,9 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2IeType, Gtp2Message};
+use nextgcore_gtp::v2::{
+    Gtp2BearerContextIe, Gtp2CauseIe, Gtp2FTeidIe, Gtp2IeType, Gtp2Message, ProtocolOptions,
+};
 
 use crate::context::{IpAddr, MmeContext};
 use crate::s11_build::{f_teid_interface as iface, GtpCause};
@@ -118,6 +120,8 @@ struct Item {
     erab: Option<Result<(), GtpCause>>,
     /// The UE's answer: ACCEPT, or the cause to report.
     nas: Option<Result<(), GtpCause>>,
+    /// The protocol configuration options in that answer.
+    options: Option<ProtocolOptions>,
     /// Settled before signalling (no EBI, a missing IE, ...).
     refused: Option<GtpCause>,
     /// For a modification: what it changes, and the bearer before it.
@@ -448,6 +452,7 @@ pub fn handle_create_bearer_request(raw: &[u8], seq: u32, peer: SocketAddr) {
             deadline: Instant::now(),
             erab: None,
             nas: None,
+            options: None,
             refused: Some(c),
             modify: None,
         };
@@ -504,6 +509,7 @@ pub fn handle_create_bearer_request(raw: &[u8], seq: u32, peer: SocketAddr) {
             deadline: Instant::now(),
             erab: None,
             nas: None,
+            options: None,
             refused: None,
             modify: None,
         });
@@ -756,6 +762,7 @@ fn handle_update_at(raw: &[u8], seq: u32, peer: SocketAddr, received: Instant) {
             deadline: Instant::now(),
             erab: None,
             nas: None,
+            options: None,
             refused: Some(c),
             modify: None,
         };
@@ -816,6 +823,7 @@ fn handle_update_at(raw: &[u8], seq: u32, peer: SocketAddr, received: Instant) {
             deadline: Instant::now(),
             erab: None,
             nas: None,
+            options: None,
             refused: None,
             modify: Some(Modify {
                 prior: bearer,
@@ -1023,6 +1031,7 @@ fn answer_modify(ctx: &MmeContext, p: &PendingActivation) {
     for bc in &contexts {
         rsp.add_bearer_context(0, bc);
     }
+    add_options(&mut rsp, p);
     log::info!(
         "S11 Update Bearer Response to {} (seq {}): cause {}, {done} of {} bearer(s) modified \
          (TS 23.401 §5.4.2.1 step 8)",
@@ -1190,6 +1199,29 @@ fn update(ctx: &MmeContext, op: Op, mme_ue_id: u64, ebi: u8, f: impl FnOnce(&mut
     true
 }
 
+/// The UE's answer for `ebi`, with the protocol configuration options in it.
+fn on_ue_answer(
+    ctx: &MmeContext,
+    op: Op,
+    mme_ue_id: u64,
+    ebi: u8,
+    outcome: Result<(), GtpCause>,
+    options: Option<ProtocolOptions>,
+) -> bool {
+    update(ctx, op, mme_ue_id, ebi, |i| {
+        i.nas = Some(outcome);
+        i.options = options;
+    })
+}
+
+/// The PCO or the ePCO of the response, copied from the UE's answer (TS 29.274 Tables 7.2.4-1 and
+/// 7.2.16-1). The message has one for all its bearers: the first that the UE gave.
+fn add_options(rsp: &mut Gtp2Message, p: &PendingActivation) {
+    if let Some(options) = p.items.iter().find_map(|i| i.options.as_ref()) {
+        rsp.add_ie(options.to_ie());
+    }
+}
+
 /// Step 5: the E-RAB SETUP RESPONSE of `mme_ue_id`: `set_up` E-RAB ids (the eNB's
 /// F-TEIDs are already stored by `s1ap_handler`) and `failed` ones.
 ///
@@ -1229,16 +1261,25 @@ pub fn on_erab_modify(ctx: &MmeContext, mme_ue_id: u64, modified: &[u8], failed:
 
 /// MODIFY EPS BEARER CONTEXT ACCEPT for `ebi` (TS 24.301 §6.4.3.3). Returns whether
 /// it answered a modification this module started.
-pub fn on_modify_accept(ctx: &MmeContext, mme_ue_id: u64, ebi: u8) -> bool {
-    update(ctx, Op::Update, mme_ue_id, ebi, |i| i.nas = Some(Ok(())))
+pub fn on_modify_accept(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    ebi: u8,
+    options: Option<ProtocolOptions>,
+) -> bool {
+    on_ue_answer(ctx, Op::Update, mme_ue_id, ebi, Ok(()), options)
 }
 
 /// MODIFY EPS BEARER CONTEXT REJECT for `ebi` (TS 24.301 §6.4.3.4): the bearer keeps
 /// its QoS and TFT, "UE refuses" (TS 29.274 §7.2.16).
-pub fn on_modify_reject(ctx: &MmeContext, mme_ue_id: u64, ebi: u8) -> bool {
-    update(ctx, Op::Update, mme_ue_id, ebi, |i| {
-        i.nas = Some(Err(GtpCause::UeRefuses))
-    })
+pub fn on_modify_reject(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    ebi: u8,
+    options: Option<ProtocolOptions>,
+) -> bool {
+    let refused = Err(GtpCause::UeRefuses);
+    on_ue_answer(ctx, Op::Update, mme_ue_id, ebi, refused, options)
 }
 
 /// The eNB refused `ebi`'s E-RAB SETUP because a handover is triggered: the
@@ -1266,6 +1307,7 @@ fn requeue_for_handover(ctx: &MmeContext, op: Op, mme_ue_id: u64, ebi: u8) -> bo
         item.retries = 0;
         item.erab = None;
         item.nas = None;
+        item.options = None;
     }
     p.parked = Parked::Handover;
     p.handover_park = Some((enb_ue_id, Instant::now() + T3485_DURATION));
@@ -1278,16 +1320,25 @@ fn requeue_for_handover(ctx: &MmeContext, op: Op, mme_ue_id: u64, ebi: u8) -> bo
 
 /// Step 7: ACTIVATE DEDICATED EPS BEARER CONTEXT ACCEPT for `ebi`. Returns whether it
 /// answered an activation this module started.
-pub fn on_accept(ctx: &MmeContext, mme_ue_id: u64, ebi: u8) -> bool {
-    update(ctx, Op::Create, mme_ue_id, ebi, |i| i.nas = Some(Ok(())))
+pub fn on_accept(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    ebi: u8,
+    options: Option<ProtocolOptions>,
+) -> bool {
+    on_ue_answer(ctx, Op::Create, mme_ue_id, ebi, Ok(()), options)
 }
 
 /// ACTIVATE DEDICATED EPS BEARER CONTEXT REJECT for `ebi` (TS 24.301 §6.4.2.5): the
 /// bearer is not created, "UE refuses" (TS 29.274 §7.2.4).
-pub fn on_reject(ctx: &MmeContext, mme_ue_id: u64, ebi: u8) -> bool {
-    update(ctx, Op::Create, mme_ue_id, ebi, |i| {
-        i.nas = Some(Err(GtpCause::UeRefuses))
-    })
+pub fn on_reject(
+    ctx: &MmeContext,
+    mme_ue_id: u64,
+    ebi: u8,
+    options: Option<ProtocolOptions>,
+) -> bool {
+    let refused = Err(GtpCause::UeRefuses);
+    on_ue_answer(ctx, Op::Create, mme_ue_id, ebi, refused, options)
 }
 
 /// Take the activations of `mme_ue_id` parked for `why`.
@@ -1488,6 +1539,7 @@ fn answer_op(ctx: &MmeContext, p: &PendingActivation) {
     for bc in &contexts {
         rsp.add_bearer_context(0, bc);
     }
+    add_options(&mut rsp, p);
     release_erabs(ctx, p.mme_ue_id, &release);
     log::info!(
         "S11 Create Bearer Response to {} (seq {}): cause {}, {set_up} of {} bearer(s) set up \
