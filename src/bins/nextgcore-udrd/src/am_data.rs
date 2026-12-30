@@ -1,6 +1,6 @@
 //! The members of the am-data that a subscriber record has in their own format (#3884): the
 //! `am_data` of the record, an `AccessAndMobilitySubscriptionData` (TS 29.503 §6.1.6.2.4) with
-//! the members of [`MEMBERS`]. The other members come from other fields of the record.
+//! the members of `MEMBERS`. The other members come from other fields of the record.
 
 use serde_json::{json, Map, Value};
 
