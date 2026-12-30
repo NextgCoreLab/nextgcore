@@ -724,10 +724,11 @@ def missing_own_sbi(renders):
     return errors
 
 
-def check_nrf_server_name(where, table, uris, name):
+def check_nrf_server_name(where, table, uris, name, prefix):
     """The client expects the name of the NRF that its URIs dial (nrf without a URI), and that
-    NRF is a row of type NRF. There is one name, so there can be one NRF."""
-    dialled = sorted({re.split(r'[.:]', host)[0] for _, host in uris}) or ['nrf']
+    NRF is a row of type NRF. There is one name, so there can be one NRF. `prefix` is what the
+    Services have before the row."""
+    dialled = sorted({re.split(r'[.:]', host)[0].removeprefix(prefix) for _, host in uris}) or ['nrf']
     errors = ['%s dials the NRF %s, which is no row of type NRF in certs/nf-identities.txt'
               % (where, d) for d in dialled if table.get(d, ('',))[0] != 'NRF']
     if len(dialled) > 1:
@@ -738,8 +739,9 @@ def check_nrf_server_name(where, table, uris, name):
     return errors
 
 
-def check_k8s(table, fname, docs):
-    """Rule 6 for one rendered kustomization (a list of documents)."""
+def check_k8s(table, fname, docs, prefix=''):
+    """Rule 6 for one rendered kustomization (a list of documents), or for one release of the
+    chart, whose Services are <release>-<row>."""
     errors = []
     configmaps = {}
     for d in docs:
@@ -878,7 +880,8 @@ def check_k8s(table, fname, docs):
             for var, base in sorted(want_files.items()):
                 if os.path.basename(env.get(var, '')) != base:
                     errors.append('%s: %s is %r, not <dir>/%s' % (w, var, env.get(var), base))
-            errors += check_nrf_server_name(w, table, uris, env.get('NEXTGCORE_NRF_TLS_SERVER_NAME'))
+            errors += check_nrf_server_name(w, table, uris,
+                                            env.get('NEXTGCORE_NRF_TLS_SERVER_NAME'), prefix)
     return errors
 
 
@@ -1095,7 +1098,7 @@ def check_helm(release, docs, version=None, types=None, derived=None):
             errors.append('%s: Deployment %s-%s must run one pod, strategy Recreate (one '
                           'nfInstanceId, one certificate)' % (where, release, row))
     if version is None:
-        return errors + check_k8s(table, where, docs)
+        return errors + check_k8s(table, where, docs, release + '-')
     for name, d in sorted(deps.items()):
         row = name[len(release) + 1:]
         for v in ((d.get('spec') or {}).get('template') or {}).get('spec', {}).get('volumes') or []:
@@ -1576,6 +1579,12 @@ def self_test():
             edit(docs)
         return check_k8s(t2, 'r', docs)
     assert second_nrf() == [], second_nrf()
+    # The release of the chart is before the row, and is no part of the name.
+    for prefix, count in (('ci-', 0), ('', 2)):
+        docs = copy.deepcopy(good6)
+        docs[0]['data']['amf.yaml'] = docs[0]['data']['amf.yaml'].replace('//nrf.', '//ci-nrf.')
+        errs = check_k8s(t6, 'r', docs, prefix)
+        assert len(errs) == count, (prefix, errs)
     for edit, needle in (
             (amf_env_set('NEXTGCORE_NRF_TLS_SERVER_NAME', 'nrf'), "SERVER_NAME is 'nrf', not nrf-2"),
             (lambda d: d[0]['data'].update({'amf.yaml': good6[0]['data']['amf.yaml']}),
