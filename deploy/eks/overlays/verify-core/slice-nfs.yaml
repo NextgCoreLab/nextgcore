@@ -1,0 +1,690 @@
+# The NFs of the cases with network slice instances (cases-slice.sh starts and stops them):
+#
+#   smf-nsi-1   an SMF of the instance `nsi-1`
+#   smf-nsi-2   one of the instance `Slice A, 1`
+#   smf-nsi-3   one of the instance `nsi-3`, registered at nrf-2 only. That NRF knows no other
+#               NF, so this SMF is told where the UDM and the PCF are
+#   nrf-2       a second NRF
+#
+# The SMFs use the UPF of the base, each with addresses of its own from the UPF's subnet. The
+# certificates are rows of docker/rust/certs/nf-identities.txt.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: verify-core-slices
+data:
+  smf-nsi-1.yaml: |
+    logger:
+      level: info
+    smf:
+      nsi_list: [nsi-1]
+      sbi:
+        server:
+          - address: 0.0.0.0
+            port: 7777
+        client:
+          nrf:
+            - uri: https://nrf.nextg-system.svc.cluster.local:7777
+      gtpc:
+        server:
+          - address: 0.0.0.0
+      gtpu:
+        server:
+          - address: 0.0.0.0
+      session:
+        - subnet: 10.45.64.0/20
+          gateway: 10.45.64.1
+      dns:
+        - 8.8.8.8
+      mtu: 1400
+  smf-nsi-2.yaml: |
+    logger:
+      level: info
+    smf:
+      nsi_list: ["Slice A, 1"]
+      sbi:
+        server:
+          - address: 0.0.0.0
+            port: 7777
+        client:
+          nrf:
+            - uri: https://nrf.nextg-system.svc.cluster.local:7777
+      gtpc:
+        server:
+          - address: 0.0.0.0
+      gtpu:
+        server:
+          - address: 0.0.0.0
+      session:
+        - subnet: 10.45.80.0/20
+          gateway: 10.45.80.1
+      dns:
+        - 8.8.8.8
+      mtu: 1400
+  smf-nsi-3.yaml: |
+    logger:
+      level: info
+    smf:
+      nsi_list: [nsi-3]
+      sbi:
+        server:
+          - address: 0.0.0.0
+            port: 7777
+        client:
+          nrf:
+            - uri: https://nrf-2.nextg-system.svc.cluster.local:7777
+      gtpc:
+        server:
+          - address: 0.0.0.0
+      gtpu:
+        server:
+          - address: 0.0.0.0
+      session:
+        - subnet: 10.45.96.0/20
+          gateway: 10.45.96.1
+      dns:
+        - 8.8.8.8
+      mtu: 1400
+  nrf-2.yaml: |
+    logger:
+      level: info
+    nrf:
+      serving:
+        - plmn_id:
+            mcc: "999"
+            mnc: "70"
+      sbi:
+        server:
+          - address: 0.0.0.0
+            advertise: nrf-2.nextg-system.svc.cluster.local
+            port: 7777
+            tls:
+              enabled: true
+              cert: /etc/nextgcore/certs/nrf-2.crt
+              key: /etc/nextgcore/certs/nrf-2.key
+              ca: /etc/nextgcore/certs/ca.crt
+              client_auth: optional
+              min_version: "1.2"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: smf-nsi-1
+  labels:
+    app.kubernetes.io/name: smf-nsi-1
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: smf-nsi-1
+  ports:
+    - name: pfcp
+      port: 8805
+      targetPort: 8805
+      protocol: UDP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smf-nsi-1
+  labels:
+    app.kubernetes.io/name: smf-nsi-1
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: smf-nsi-1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: smf-nsi-1
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # #1617: the nf-tls files are group fsGroup, mode 0440.
+      securityContext:
+        fsGroup: 999
+      terminationGracePeriodSeconds: 45
+      initContainers:
+        # As in k8s/manifests/smf.yaml: the addresses of the file become the pod's.
+        - name: rewrite-advertise-addr
+          image: busybox:1.36
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          command:
+            - sh
+            - -c
+            - sed "s|^\( *- address:\) *0\.0\.0\.0 *$|\1 $POD_IP|" /tmp/config-template/smf-nsi-1.yaml >/etc/nextgcore-resolved/smf.yaml
+          volumeMounts:
+            - name: config
+              mountPath: /tmp/config-template
+              readOnly: true
+            - name: config-resolved
+              mountPath: /etc/nextgcore-resolved
+        - name: wait-nrf
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z -w 2 nrf.nextg-system.svc.cluster.local 7777; do echo waiting for nrf; sleep 2; done']
+      containers:
+        - name: smf-nsi-1
+          image: nextgcore-rust/smf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgcore/smf.yaml"]
+          ports:
+            - containerPort: 7777
+              name: sbi
+            - containerPort: 8805
+              name: pfcp
+              protocol: UDP
+            - containerPort: 9090
+              name: metrics
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/smf-nsi-1.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/smf-nsi-1.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            # Pinned to the urn:uuid of smf-nsi-1.crt (docker/rust/certs/nf-identities.txt).
+            - name: NEXTGCORE_SMF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000005f1"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+            - name: NEXTGCORE_SBI_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: SMF_SHUTDOWN_BUDGET_SECS
+              value: "43"
+            - name: NEXTGCORE_METRICS_BIND
+              value: "0.0.0.0"
+            - name: SMF_PFCP_ADDR
+              value: "0.0.0.0"
+            - name: SMF_PFCP_NODE_ID
+              value: "smf-nsi-1.nextg-system.svc.cluster.local"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: SMF_PFCP_ADVERTISE_ADDR
+              value: "$(POD_IP)"
+            - name: UPF_PFCP_ADDR
+              value: "upf.nextg-system.svc.cluster.local"
+            - name: UPF_PFCP_PORT
+              value: "8805"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+            - name: config-resolved
+              mountPath: /etc/nextgcore/smf.yaml
+              subPath: smf.yaml
+              readOnly: true
+            - name: logs
+              mountPath: /var/log/nextgcore
+      volumes:
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-smf-nsi-1
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: verify-core-slices
+        - name: config-resolved
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: smf-nsi-2
+  labels:
+    app.kubernetes.io/name: smf-nsi-2
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: smf-nsi-2
+  ports:
+    - name: pfcp
+      port: 8805
+      targetPort: 8805
+      protocol: UDP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smf-nsi-2
+  labels:
+    app.kubernetes.io/name: smf-nsi-2
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: smf-nsi-2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: smf-nsi-2
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # #1617: the nf-tls files are group fsGroup, mode 0440.
+      securityContext:
+        fsGroup: 999
+      terminationGracePeriodSeconds: 45
+      initContainers:
+        # As in k8s/manifests/smf.yaml: the addresses of the file become the pod's.
+        - name: rewrite-advertise-addr
+          image: busybox:1.36
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          command:
+            - sh
+            - -c
+            - sed "s|^\( *- address:\) *0\.0\.0\.0 *$|\1 $POD_IP|" /tmp/config-template/smf-nsi-2.yaml >/etc/nextgcore-resolved/smf.yaml
+          volumeMounts:
+            - name: config
+              mountPath: /tmp/config-template
+              readOnly: true
+            - name: config-resolved
+              mountPath: /etc/nextgcore-resolved
+        - name: wait-nrf
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z -w 2 nrf.nextg-system.svc.cluster.local 7777; do echo waiting for nrf; sleep 2; done']
+      containers:
+        - name: smf-nsi-2
+          image: nextgcore-rust/smf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgcore/smf.yaml"]
+          ports:
+            - containerPort: 7777
+              name: sbi
+            - containerPort: 8805
+              name: pfcp
+              protocol: UDP
+            - containerPort: 9090
+              name: metrics
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/smf-nsi-2.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/smf-nsi-2.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            # Pinned to the urn:uuid of smf-nsi-2.crt (docker/rust/certs/nf-identities.txt).
+            - name: NEXTGCORE_SMF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000005f2"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+            - name: NEXTGCORE_SBI_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: SMF_SHUTDOWN_BUDGET_SECS
+              value: "43"
+            - name: NEXTGCORE_METRICS_BIND
+              value: "0.0.0.0"
+            - name: SMF_PFCP_ADDR
+              value: "0.0.0.0"
+            - name: SMF_PFCP_NODE_ID
+              value: "smf-nsi-2.nextg-system.svc.cluster.local"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: SMF_PFCP_ADVERTISE_ADDR
+              value: "$(POD_IP)"
+            - name: UPF_PFCP_ADDR
+              value: "upf.nextg-system.svc.cluster.local"
+            - name: UPF_PFCP_PORT
+              value: "8805"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+            - name: config-resolved
+              mountPath: /etc/nextgcore/smf.yaml
+              subPath: smf.yaml
+              readOnly: true
+            - name: logs
+              mountPath: /var/log/nextgcore
+      volumes:
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-smf-nsi-2
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: verify-core-slices
+        - name: config-resolved
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: smf-nsi-3
+  labels:
+    app.kubernetes.io/name: smf-nsi-3
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: smf-nsi-3
+  ports:
+    - name: pfcp
+      port: 8805
+      targetPort: 8805
+      protocol: UDP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smf-nsi-3
+  labels:
+    app.kubernetes.io/name: smf-nsi-3
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: smf-nsi-3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: smf-nsi-3
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # #1617: the nf-tls files are group fsGroup, mode 0440.
+      securityContext:
+        fsGroup: 999
+      terminationGracePeriodSeconds: 45
+      initContainers:
+        # As in k8s/manifests/smf.yaml: the addresses of the file become the pod's.
+        - name: rewrite-advertise-addr
+          image: busybox:1.36
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          command:
+            - sh
+            - -c
+            - sed "s|^\( *- address:\) *0\.0\.0\.0 *$|\1 $POD_IP|" /tmp/config-template/smf-nsi-3.yaml >/etc/nextgcore-resolved/smf.yaml
+          volumeMounts:
+            - name: config
+              mountPath: /tmp/config-template
+              readOnly: true
+            - name: config-resolved
+              mountPath: /etc/nextgcore-resolved
+        - name: wait-nrf
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z -w 2 nrf-2.nextg-system.svc.cluster.local 7777; do echo waiting for nrf-2; sleep 2; done']
+      containers:
+        - name: smf-nsi-3
+          image: nextgcore-rust/smf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgcore/smf.yaml"]
+          ports:
+            - containerPort: 7777
+              name: sbi
+            - containerPort: 8805
+              name: pfcp
+              protocol: UDP
+            - containerPort: 9090
+              name: metrics
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/smf-nsi-3.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/smf-nsi-3.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf-2
+            # Pinned to the urn:uuid of smf-nsi-3.crt (docker/rust/certs/nf-identities.txt).
+            - name: NEXTGCORE_SMF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000005f3"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+            - name: NEXTGCORE_SBI_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: SMF_SHUTDOWN_BUDGET_SECS
+              value: "43"
+            - name: NEXTGCORE_METRICS_BIND
+              value: "0.0.0.0"
+            - name: SMF_PFCP_ADDR
+              value: "0.0.0.0"
+            - name: SMF_PFCP_NODE_ID
+              value: "smf-nsi-3.nextg-system.svc.cluster.local"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: SMF_PFCP_ADVERTISE_ADDR
+              value: "$(POD_IP)"
+            - name: UPF_PFCP_ADDR
+              value: "upf.nextg-system.svc.cluster.local"
+            - name: UPF_PFCP_PORT
+              value: "8805"
+            # Its NRF knows neither.
+            - name: UDM_SBI_ADDR
+              value: udm.nextg-system.svc.cluster.local
+            - name: PCF_URI
+              value: http://pcf.nextg-system.svc.cluster.local:7777
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+            - name: config-resolved
+              mountPath: /etc/nextgcore/smf.yaml
+              subPath: smf.yaml
+              readOnly: true
+            - name: logs
+              mountPath: /var/log/nextgcore
+      volumes:
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-smf-nsi-3
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: verify-core-slices
+        - name: config-resolved
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nrf-2
+  labels:
+    app.kubernetes.io/name: nrf-2
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: nrf-2
+  ports:
+    - name: sbi
+      port: 7777
+      targetPort: 7777
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nrf-2
+  labels:
+    app.kubernetes.io/name: nrf-2
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nrf-2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nrf-2
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # #1617: the nf-tls files are group fsGroup, mode 0440.
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: nrf-2
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgcore/nrf.yaml", "--sbi-addr", "0.0.0.0"]
+          ports:
+            - containerPort: 7777
+              name: sbi
+            - containerPort: 9090
+              name: metrics
+          env:
+            # Pinned to the urn:uuid of nrf-2.crt (docker/rust/certs/nf-identities.txt).
+            - name: NEXTGCORE_NRF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000000f2"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+            - name: NEXTGCORE_METRICS_BIND
+              value: "0.0.0.0"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+            - name: config
+              mountPath: /etc/nextgcore/nrf.yaml
+              subPath: nrf-2.yaml
+              readOnly: true
+            - name: logs
+              mountPath: /var/log/nextgcore
+      volumes:
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-nrf-2
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: verify-core-slices
+        - name: logs
+          emptyDir: {}

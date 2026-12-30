@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-tests of verify-core, no cluster (CI runs every overlay's):
 #   1. scenario.sh against a stub kubectl that plays the core and ue-core. Its lines are written
-#      after the source of amfd, smfd, udmd, udrd, ausfd, nr-ue and nr-gnb. The scenario passes, one case can be run
+#      after the source of amfd, smfd, nssfd, nrfd, udmd, udrd, ausfd, nr-ue and nr-gnb. The scenario passes, one case can be run
 #      alone, and each case fails on every answer that is not the one it needs;
 #   2. the render: what scenario.sh changes is there, no published port and no toggles.
 # Needs kubectl (kustomize only) and python3 with PyYAML.
@@ -25,13 +25,37 @@ assert get('ConfigMap', 'verify-core-ue')['data'] == {'ue.yaml': ''}
 assert not any(d['kind'] == 'Service' and d['metadata']['name'] == 'ue-core' for d in docs)
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 # What the stub gives scenario.sh is what the cluster has.
-for nf in ('amf', 'pcf', 'udm'):
+for nf in ('amf', 'nssf', 'pcf', 'udm'):
     open(f'{sys.argv[1]}/{nf}.yaml', 'w').write(get('ConfigMap', 'nextgcore-configs')['data'][f'{nf}.yaml'])
 env = {e['name']: e.get('value') for e in get('Deployment', 'udr')['spec']['template']['spec']['containers'][0]['env']}
 assert env['NEXTGCORE_UDR_STATE_FILE'].startswith('/var/lib/nextgcore/')
 env = {e['name']: e.get('value') for e in get('Deployment', 'udm')['spec']['template']['spec']['containers'][0]['env']}
 assert env['RUST_LOG'] == 'info' # what udm_is sets it back to
-open(sys.argv[1] + '/ue.yaml', 'w').write(get('ConfigMap', 'nextgsim-configs')['data']['ue.yaml'])
+for name in ('ue.yaml', 'gnb.yaml'):
+    open(sys.argv[1] + '/' + name, 'w').write(get('ConfigMap', 'nextgsim-configs')['data'][name])
+# The SMFs of the network slice instances and the second NRF.
+files, ids, nets = get('ConfigMap', 'verify-core-slices')['data'], set(), set()
+only = lambda nf: next(iter(get('Deployment', nf)['spec']['template']['spec']['containers']))
+envs = lambda nf: {e['name']: e.get('value') for e in only(nf)['env']}
+for nf, base, nrf, lists in (('smf-nsi-1', 'smf', 'nrf', ['nsi-1']), ('smf-nsi-2', 'smf', 'nrf', ['Slice A, 1']),
+                             ('smf-nsi-3', 'smf', 'nrf-2', ['nsi-3']), ('nrf-2', 'nrf', None, None)):
+    d = get('Deployment', nf)
+    pod, c = d['spec']['template']['spec'], only(nf)
+    assert d['spec']['replicas'] == 0 and not pod.get('hostNetwork') and c['name'] == nf and c['image'] == only(base)['image'], nf
+    assert not any('hostPath' in v for v in pod['volumes']) and {'secret': f'nf-tls-{nf}'} in [
+        {'secret': v['secret']['secretName']} for v in pod['volumes'] if 'secret' in v], nf
+    ids.add(envs(nf).get('NEXTGCORE_SMF_INSTANCE_ID') or envs(nf)['NEXTGCORE_NRF_INSTANCE_ID'])
+    if base == 'smf':
+        conf = yaml.safe_load(files[f'{nf}.yaml'])['smf']
+        assert conf['nsi_list'] == lists and conf['sbi']['client']['nrf'][0]['uri'].startswith(f'https://{nrf}.'), nf
+        assert envs(nf)['NEXTGCORE_NRF_TLS_SERVER_NAME'] == nrf, nf
+        assert envs(nf)['SMF_PFCP_NODE_ID'] in envs('upf')['UPF_PFCP_ALLOWED_PEERS'].split(','), nf
+        assert get('Service', nf)['spec']['clusterIP'] == 'None', nf
+        nets.add(conf['session'][0]['subnet'])
+    # A setting that the base gets later on is missed here.
+    assert not set(envs(base)) - set(envs(nf)) - {'RUST_BACKTRACE'}, (nf, set(envs(base)) - set(envs(nf)))
+assert len(ids) == 4 and len(nets) == 3
+assert envs('upf')['UPF_PFCP_ALLOWED_PEERS'].split(',')[0].startswith('smf-pfcp.')
 PY
 
 stub_kubectl <<'STUB'
@@ -58,8 +82,80 @@ ambr() { # what the gNB has for the UE with a session
   else gnb 'UE[1]: UE-AMBR in use, bit/s: DL Some(1000000000), UL Some(1000000000)'; fi
 }
 session() { # DNN
-  amf "Calling SMF SM Context Create: smf:7777, PSI=1, SST=1, DNN=$1, redcap=false"
+  choose_smf
+  amf "Calling SMF SM Context Create: $(ip_of "$(cat "${STUB}/smf")"):7777, PSI=1, SST=1, DNN=$1, redcap=false"
   if ! fault no-session; then set_ address psi-1; ambr; fi
+}
+on() { [[ ! -e "${STUB}/off-$1" ]] && { [[ "$1" != smf-nsi-* && "$1" != nrf-2 ]] || has "on-$1"; }; } # NF
+conf() { cat "${STUB}/$1.yaml" 2>/dev/null || cat "${FILES}/$1.yaml"; } # NF
+ip_of() { case "$1" in smf) echo 10.0.0.1 ;; smf-nsi-*) echo "10.0.0.1${1: -1}" ;; esac; }
+choose_smf() { # for a session on SST 1: into $STUB/smf, and what the AMF says
+  local id nrf smf=smf
+  id="$(conf nssf | sed -nE 's/^ *nsi_id: "(.*)"$/\1/p')" nrf="$(conf nssf | grep -A2 '^      nsi:' | sed -nE 's/.*uri: (.*)/\1/p')"
+  echo smf >"${STUB}/smf"
+  if ! grep -q '^  ask_nssf: always$' <(conf amf) || [[ -z "${id}" ]]; then return; fi
+  if [[ "${nrf}" == https://nrf-2:7777 ]]; then
+    if [[ "$(cat "${STUB}/others" 2>/dev/null)" == "${nrf}" ]] || fault any-nrf; then
+      if ! fault nrf-not-asked; then
+        echo '[2026-12-30T09:02:38.285Z INFO  nextgcore_nrfd] NF Discovery: target=SMF, requester=AMF' >>"${STUB}/nrf-2.log"
+        smf=smf-nsi-3
+      fi
+    else fault not-named || amf "The NRF ${nrf} of a network slice instance is not asked: it is not in NEXTGCORE_NRF_OTHER_INSTANCES"; fi
+  elif [[ "${id}" == nsi-1 ]] && on smf-nsi-1; then smf=smf-nsi-1
+  elif [[ "${id}" == 'Slice A, 1' ]] && on smf-nsi-2 && ! fault comma; then smf=smf-nsi-2
+  elif ! on smf || fault other-first; then smf=smf-nsi-1; fi
+  if fault any-smf; then smf=smf; fi
+  echo "${smf}" >"${STUB}/smf"
+  if fault not-logged; then return; fi
+  case "${smf}:${id}" in
+    smf:*) amf "PDU session on 1: the SMF lists no network slice instance, so it serves [\"${id}\"] too" ;;
+    "smf-nsi-1:nsi-1" | "smf-nsi-2:Slice A, 1" | "smf-nsi-3:nsi-3") amf "PDU session on 1: the SMF is one of network slice instance [\"${id}\"]" ;;
+    *) amf "PDU session on 1: no SMF of network slice instance [\"${id}\"] is known or can be reached, so it goes to one of another instance" ;;
+  esac
+}
+slices() { # what the UE gets when it registers
+  local wants=1
+  if grep -q 'sst: 2' "${STUB}/ue.yaml"; then wants=2; fi
+  if [[ "${wants}" == 1 ]] || grep -q '^        - sst: 2$' <(conf amf); then
+    amf "UE 1: Allowed NSSAI [$([[ "${wants}" == 1 ]] && echo 1 || { fault one-of-two && echo 1 || echo '1, 2'; })], rejected for the PLMN [], for the registration area []"
+    if fault always-configured; then ue 'The network configured 2 S-NSSAI(s): they replace the configured NSSAI'; fi
+    return
+  fi
+  amf "UE 1: Allowed NSSAI [1], rejected for the PLMN [$(fault rejected-in-plmn && echo 2)], for the registration area [$(fault rejected-in-plmn || echo 2)]"
+  fault not-configured || ue 'The network configured 2 S-NSSAI(s): they replace the configured NSSAI'
+}
+reports() { grep -q '^  report_slices: true$' <(conf amf) && on amf && ! fault no-report; }
+gnb_group() { conf gnb | sed -nE 's/^slice_groups: \[\{id: ([0-9]+),.*/\1/p'; }
+settle() { # what the time brings: the AMF takes out what the gNB no longer has, or reports again
+  local t
+  t="$(now)"
+  if has out-at && ((t >= $(cat "${STUB}/out-at"))) && ! fault group-stays; then
+    clear_ out-at
+    if on gnb; then echo "$(gnb_group)" >"${STUB}/doc-amf"; else fault report-stays || clear_ doc-amf; fi
+    tell
+  fi
+  if has again-at && ((t >= $(cat "${STUB}/again-at"))); then
+    clear_ again-at; if reports && on gnb && ! fault not-again; then gnb_group >"${STUB}/doc-amf"; tell; fi
+  fi
+}
+gnb_reports() { # the gNB is there: its group goes to the NSSF, with the one of a minute ago
+  if ! reports; then return; fi
+  local before
+  before="$(cat "${STUB}/doc-amf" 2>/dev/null)"
+  if [[ -n "${before}" && "${before}" != "$(gnb_group)" ]]; then
+    echo "${before} $(gnb_group)" >"${STUB}/doc-amf"; echo "$(($(now) + 60))" >"${STUB}/out-at"
+  else gnb_group >"${STUB}/doc-amf"; clear_ out-at; fi
+}
+tell() { # the UE gets the slice groups of the area, when they are other ones than it has
+  local now_ held
+  now_="$(cat "${STUB}/doc-other" "${STUB}/doc-amf" 2>/dev/null | xargs)" held="$(cat "${STUB}/groups" 2>/dev/null)"
+  if ! has registered || ! grep -q '^slice_groups: true$' "${STUB}/ue.yaml" || ! grep -q '^  ask_nssf: always$' <(conf amf); then return; fi
+  if [[ "${now_}" == "${held}" ]] && ! { fault told-again && has connected-before; }; then set_ connected-before; return; fi
+  if has idle; then if fault idle-paged; then page; fi; fault idle-told || return; fi
+  if fault not-told-groups; then return; fi
+  echo "${now_}" >"${STUB}/groups"
+  if [[ -z "${now_}" ]]; then fault groups-stay && return; fault no-new-nssai || ue 'The network configured 1 S-NSSAI(s): they replace the configured NSSAI'; fi
+  ue "Slice groups (NSAG): [$(for g in ${now_}; do echo "${g} with priority 255 for 1"; done | paste -sd, - | sed 's/,/, /g')]"
 }
 asked() { # METHOD PATH: a request that the UDM gets
   if [[ "$(cat "${STUB}/level" 2>/dev/null)" != *debug* ]] || fault no-debug; then return; fi
@@ -106,6 +202,7 @@ register() {
   if fault two-associations; then amf 'Npcf_AMPolicyControl_Create OK (polAssoId=2)'; fi
   amf "[ue-1] Registration Complete (5G-TMSI=$(tmsi))"
   set_ registered; clear_ idle emergency; fault no-result || set_ result
+  slices; tell
   fault mark-stays || clear_ marked
   echo first >"${STUB}/holder"
   asked POST /nudm-ueau/v1/suci-0-999-70-0000-0-0-0000000101/security-information/generate-auth-data
@@ -126,7 +223,7 @@ register() {
 }
 start_ue() {
   : >"${STUB}/ue-core.log"
-  clear_ registered idle mute address emergency registered-again psi-1 psi-2
+  clear_ registered idle mute address emergency registered-again psi-1 psi-2 groups connected-before
   fault no-plmns || ue 'Equivalent-PLMN list updated: 999-71, 999-72'
   register
 }
@@ -178,12 +275,51 @@ due() { # T3512 of the idle UE
   amf "Registration Accept (update) sent to UE 2 (5G-TMSI=$(tmsi), 0 re-activated PDU session(s))"
   amf "[ue-1] Registration Complete (5G-TMSI=$(fault other-confirmed && echo 0xdeadbeef || tmsi))"
 }
-connected() { clear_ idle; ambr; }
+connected() { clear_ idle; ambr; tell; }
 answer() { printf '%s\n%s' "$2" "$1"; } # STATUS BODY
 received() { echo "10 packets transmitted, $1 received"; }
+settle
 case "$*" in
   "rollout status deployment/"*) ;;
-  "rollout restart deployment/amf") : >"${STUB}/amf.log"; clear_ registered address idle first ;;
+  "rollout restart deployment/nrf") ;;
+  "rollout restart deployment/gnb") clear_ no-cli-there; if fault no-gnb-again; then exit 1; fi; : >"${STUB}/gnb.log"; set_ no-cli-there; gnb_reports ;;
+  "scale deployment/gnb --replicas=0") set_ off-gnb; echo "$(($(now) + 60))" >"${STUB}/out-at" ;;
+  "scale deployment/gnb --replicas=1") if has off-gnb; then clear_ off-gnb; set_ no-cli-there; gnb_reports; fi ;;
+  "scale deployment/nssf --replicas=0") set_ off-nssf; clear_ doc-other doc-amf ;;
+  "scale deployment/nssf --replicas=1") clear_ off-nssf; echo "$(($(now) + 30))" >"${STUB}/again-at" ;;
+  "scale deployment/amf --replicas=0")
+    set_ off-amf; clear_ registered address idle out-at
+    fault report-stays || clear_ doc-amf ;;
+  "scale deployment/amf --replicas=1") if has off-amf; then clear_ off-amf; : >"${STUB}/amf.log"; gnb_reports; fi ;;
+  "scale deployment/smf --replicas=0") set_ off-smf ;;
+  "scale deployment/smf --replicas=1") clear_ off-smf ;;
+  "scale deployment/smf-nsi-"[123]" --replicas=0" | "scale deployment/nrf-2 --replicas=0") nf="${2#*/}"; clear_ "on-${nf}" ;;
+  "scale deployment/smf-nsi-"[123]" --replicas=1" | "scale deployment/nrf-2 --replicas=1")
+    nf="${2#*/}"; if fault no-smfs; then exit 1; fi; set_ "on-${nf}"; if [[ "${nf}" == nrf-2 ]]; then : >"${STUB}/nrf-2.log"; fi ;;
+  "set env deployment/amf NEXTGCORE_NRF_OTHER_INSTANCES="*) echo "${4#*=}" >"${STUB}/others" ;;
+  "set env deployment/amf NEXTGCORE_NRF_OTHER_INSTANCES-") clear_ others ;;
+  "get pods -l app.kubernetes.io/part-of=nextgcore -o jsonpath="*)
+    echo '10.0.0.9 amf'; for nf in smf smf-nsi-1 smf-nsi-2 smf-nsi-3; do if on "${nf}"; then echo "$(ip_of "${nf}") ${nf}"; fi; done ;;
+  "logs deploy/nrf-2 -c nrf-2") cat "${STUB}/nrf-2.log" 2>/dev/null ;;
+  "exec deploy/nssf -c nssf -- curl "*" http://127.0.0.1:9090/metrics")
+    if ! on nssf; then exit 1; fi
+    printf 'nssf_subscriptions %s\nnssf_nssai_availability_nfs %s\n' "$({ on amf || fault subscription-kept; } && echo 1 || echo 0)" \
+      "$(cat "${STUB}/doc-amf" "${STUB}/doc-other" 2>/dev/null | wc -l | xargs)" ;;
+  "exec deploy/pcf -c pcf -- curl "*" -X DELETE http://nssf:7777/nnssf-nssaiavailability/v1/nssai-availability/7c0f3a52-0000-4000-8000-000000000002") clear_ doc-other; tell ;;
+  "exec deploy/pcf -c pcf -- curl "*" -X PUT "*" http://nssf:7777/nnssf-nssaiavailability/v1/nssai-availability/7c0f3a52-0000-4000-8000-000000000002")
+    if fault report-refused; then answer 403 '{}'; exit; fi
+    python3 -c 'import json, sys
+(d,) = json.loads(sys.argv[1])["supportedNssaiAvailabilityData"]
+assert d["tai"] == {"plmnId": {"mcc": "999", "mnc": "70"}, "tac": "000001"} and d["supportedSnssaiList"] == [{"sst": 1}]
+print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 1; i < $#; i++)); do if [[ "${!i}" == -d ]]; then i=$((i + 1)); echo "${!i}"; fi; done)" >"${STUB}/doc-other" || exit 1
+    answer 200 '{}'; tell ;;
+  "exec deploy/pcf -c pcf -- curl "*" --cacert /etc/nextgcore/certs/ca.crt --cert /etc/nextgcore/certs/pcf.crt --key /etc/nextgcore/certs/pcf.key https://nrf"*":7777/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-"*)
+    all="$*" list="" nf=""
+    case "${all: -4}" in 05f0) nf=smf ;; 05f1) nf=smf-nsi-1 list='"nsi-1"' ;; 05f2) nf=smf-nsi-2 list='"Slice A, 1"' ;; 05f3) nf=smf-nsi-3 list='"nsi-3"' ;; esac
+    if [[ "${nf}" == smf-nsi-3 && "${all}" != *https://nrf-2:* ]] && ! fault at-both || { [[ -n "${nf}" ]] && ! on "${nf}"; }; then answer 404 '{}'; exit; fi
+    if fault no-lists; then list=""; fi
+    answer 200 "{\"nfInstanceId\": \"x\"${list:+, \"nsiList\": [${list}]}}" ;;
+  "rollout restart deployment/amf") : >"${STUB}/amf.log"; clear_ registered address idle first; if ! reports; then clear_ doc-amf out-at; else gnb_reports; fi ;;
   "rollout restart deployment/pcf") ;;
   "rollout restart deployment/ue-core") start_ue ;;
   "scale deployment/udm --replicas=0") set_ udm-off ;;
@@ -212,7 +348,8 @@ case "$*" in
     if fault out-of-range; then values="46 62 60 50 52 90"; fi
     for s in ${values}; do amf "NAS congestion: rejecting registration from UE 9 with 5GMM #22 and a ${s}s T3346 back-off (TS 24.501 §5.3.9)"; done ;;
   "get pods -l app.kubernetes.io/name=udm -o name") if fault udm-stays; then echo pod/udm-1; fi ;;
-  "get pods -l app.kubernetes.io/name=ue-core -o name" | "get pods -l app.kubernetes.io/name=udr -o name") ;;
+  "get pods -l app.kubernetes.io/name=smf-nsi-2 -o name") if fault smf-stays; then echo pod/smf-1; fi ;;
+  "get pods -l app.kubernetes.io/name="*" -o name") ;;
   "logs deploy/amf -c amf") due; cat "${STUB}/amf.log" ;;
   "logs deploy/udm -c udm" | "logs deploy/udr -c udr" | "logs deploy/smf -c smf" | "logs deploy/ausf -c ausf")
     cat "${STUB}/${*: -1}.log" 2>/dev/null ;;
@@ -222,6 +359,8 @@ case "$*" in
   "get configmap nextgcore-configs -o jsonpath={.data.pcf\\.yaml}") cat "${FILES}/pcf.yaml"; if fault two-policies; then echo '  policy:'; fi ;;
   "get configmap nextgcore-configs -o jsonpath={.data.udm\\.yaml}") cat "${FILES}/udm.yaml"; if fault two-udms; then echo 'udm:'; fi ;;
   "get configmap nextgsim-configs -o jsonpath={.data.ue\\.yaml}") cat "${FILES}/ue.yaml" ;;
+  "get configmap nextgsim-configs -o jsonpath={.data.gnb\\.yaml}") cat "${FILES}/gnb.yaml" ;;
+  "get configmap nextgcore-configs -o jsonpath={.data.nssf\\.yaml}") cat "${FILES}/nssf.yaml"; if fault two-nssfs; then echo '      nsi:'; fi ;;
   "patch configmap "*) patched "$@" ;;
   "get pod -l app.kubernetes.io/name=mongodb -o jsonpath="*) echo mongodb-0 ;;
   "exec mongodb-0 -- mongosh "*"db.subscribers.replaceOne"*)
@@ -300,9 +439,10 @@ case "$*" in
       connected
     fi
     received 10 ;;
-  "exec deploy/gnb -c gnb -- test -x /tmp/nr-cli") ! fault no-cli ;;
+  "exec deploy/gnb -c gnb -- test -x /tmp/nr-cli") ! fault no-cli && ! has no-cli-there ;;
   "exec deploy/ue -c ue -- sh -c cat "*) echo nr-cli ;;
-  "exec -i deploy/gnb -c gnb -- sh -c "*) cat >/dev/null; ! fault no-cli ;;
+  "exec -i deploy/gnb -c gnb -- sh -c "*) # the first UE has to be there to give it
+    cat >/dev/null; if fault no-cli || { has no-cli-there && ! has first; }; then exit 1; fi; clear_ no-cli-there ;;
   "exec deploy/gnb -c gnb -- /tmp/nr-cli --dump") echo gnb-1 ;;
   "exec deploy/gnb -c gnb -- /tmp/nr-cli gnb-1 --exec ue-list") printf 'ues:\n  - ue_id: 4\n    amf_ngap_id: 2\n' ;;
   "exec deploy/gnb -c gnb -- /tmp/nr-cli gnb-1 --exec ue-release 4")
@@ -380,8 +520,8 @@ case "$*" in
     if fault create-404; then answer 404 '{"error": {"cause": "CONTEXT_NOT_FOUND"}}'
     elif fault create-plain; then answer 403 '{"cause": "HANDOVER_FAILURE"}'
     else answer 403 '{"error": {"status": 403, "cause": "HANDOVER_FAILURE"}}'; fi ;;
-  "get pods -l app.kubernetes.io/name in (amf,ausf,gnb,pcf,smf,udm,udr) -o jsonpath="*)
-    printf 'amf=0 ausf=0 gnb=0 pcf=0 smf=%s udm=0 udr=0 ' "$(fault restarted && echo 1 || echo 0)" ;;
+  "get pods -l app.kubernetes.io/name in (amf,ausf,gnb,nssf,pcf,smf,udm,udr) -o jsonpath="*)
+    printf 'amf=0 ausf=0 gnb=0 nssf=0 pcf=0 smf=%s udm=0 udr=0 ' "$(fault restarted && echo 1 || echo 0)" ;;
   *) echo "unexpected: kubectl $*" | tee -a "${FILES}/unexpected" >&2; exit 1 ;;
 esac
 STUB
@@ -389,11 +529,14 @@ STUB
 restored() { # DIR: the NFs have their configuration back, and the first UE is on
   cmp -s "${T}/amf.yaml" "$1/stub/amf.yaml" && cmp -s "${T}/pcf.yaml" "$1/stub/pcf.yaml" \
     && [[ -e "$1/stub/first" && ! -e "$1/stub/threshold" && ! -e "$1/stub/udm-off" && ! -e "$1/stub/udr-off" ]] || return 1
-  # The UDM is changed by some of the cases only.
+  # These are changed by some of the cases only.
+  local f
+  for f in nssf gnb; do [[ ! -e "$1/stub/${f}.yaml" ]] || cmp -s "${T}/${f}.yaml" "$1/stub/${f}.yaml" || return 1; done
+  for f in off-amf off-gnb off-nssf off-smf on-smf-nsi-1 on-smf-nsi-2 on-smf-nsi-3 on-nrf-2 others no-cli-there; do [[ ! -e "$1/stub/${f}" ]] || return 1; done
   [[ ! -e "$1/stub/udm.yaml" ]] || { cmp -s "${T}/udm.yaml" "$1/stub/udm.yaml" && [[ "$(cat "$1/stub/level")" == info ]]; }
 }
 passes plmns resync guti paged dnn slice sos policy ambr area barred withdrawn silent create congestion \
-  steering update result purge outage emergency loss takeover framed nested quiet
+  steering update result purge outage emergency loss takeover framed nested quiet configured instances other-nrf nsag report
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
 python3 - "${T}" <<'PY' && ok "what the NFs and ue-core are given" || nok "what the NFs and ue-core are given"
 import sys, yaml
@@ -412,7 +555,23 @@ assert open_ == {'category': 'verify-open', 'service_area': {}}
 was, udm = load('udm.yaml'), load('good/scenario/udm-steer.yaml')
 assert udm['udm'].pop('sor') == {'ack_ind': True, 'steering': [{'plmnId': {'mcc': '001', 'mnc': '01'}, 'accessTechList': ['NR']}]}
 assert udm['udm'].pop('upu') == {'ack_ind': True, 'data': [{'defaultConfNssai': [{'sst': 1}]}]} and udm == was
-was, ue = load('ue.yaml'), load('good/scenario/ue-core.yaml')
+was = load('good/scenario/amf-core.yaml')
+asks, reports, two = (load(f'good/scenario/amf-{n}.yaml') for n in ('asks', 'reports', 'two'))
+assert asks['amf'].pop('ask_nssf') == 'always' and asks == was
+assert reports['amf'].pop('ask_nssf') == 'always' and reports['amf'].pop('report_slices') is True and reports == was
+assert two['amf']['plmn_support'][0]['s_nssai'].pop() == {'sst': 2} and two == was
+was = load('nssf.yaml')
+for name, nsi, nrf in (('1', 'nsi-1', None), ('comma', 'Slice A, 1', None), ('far', 'nsi-3', 'https://nrf-2:7777')):
+    nssf = load(f'good/scenario/nssf-{name}.yaml')
+    (one,), (base,) = nssf['nssf']['sbi']['client']['nsi'], was['nssf']['sbi']['client']['nsi']
+    assert one == {'uri': nrf or base['uri'], 'nsi_id': nsi, 's_nssai': {'sst': 1}}, one
+    nssf['nssf']['sbi']['client']['nsi'] = [base]
+    assert nssf == was
+was = load('gnb.yaml')
+for n in (7, 8):
+    gnb = load(f'good/scenario/gnb-{n}.yaml')
+    assert gnb.pop('slice_groups') == [{'id': n, 'slices': [{'sst': 1, 'sd': None}]}] and gnb == was
+was, ue = load('ue.yaml'), load('alone-quiet/scenario/ue-core.yaml')
 assert ue.pop('supi')['value'] == '999700000000101' and was.pop('supi') and ue == was
 for case, sessions in (('ambr', []), ('dnn', [{'type': 'Ipv4', 's_nssai': {'sst': 1, 'sd': None}, 'apn': None, 'is_emergency': False}])):
     assert load(f'alone-{case}/scenario/ue-core.yaml')['sessions'] == sessions
@@ -548,6 +707,39 @@ identity-logged|quiet|identities=2
 always-loud|quiet|requests=2
 no-debug|quiet|ueau=no uecm=no sdm=no names=0
 both-logged|quiet|SUCI with SUPI=1
+not-configured|configured|one is served: allowed 1, rejected /2, configured ;
+rejected-in-plmn|configured|rejected 2/
+one-of-two|configured|both: allowed 1, rejected
+always-configured|configured|rejected /, configured 2
+no-smfs|instances|the SMFs did not start
+no-lists|instances|at the NRF: 200 None
+any-smf|instances|nsi-1: smf no
+comma|instances|Slice A, 1: smf no
+smf-stays|instances|without it: no session
+other-first|instances|without it: smf-nsi-1 no
+not-logged|instances|nsi-1: smf-nsi-1 no
+no-session|instances|nsi-1: no session
+no-smfs|other-nrf|smf-nsi-3 is not at nrf-2
+at-both|other-nrf|own NRF: 200
+nrf-not-asked|other-nrf|may ask: smf asked=no
+any-nrf|other-nrf|may not: smf-nsi-3 asked=yes said=no
+not-named|other-nrf|asked=no said=no
+no-answer|other-nrf|ping=no
+report-refused|nsag|connected: 403
+not-told-groups|nsag|connected: 200 , again 0
+told-again|nsag|again 1
+groups-stay|nsag|gone  with 0
+no-new-nssai|nsag|gone none with 0
+idle-paged|nsag|idle: pages=2 told=0
+idle-told|nsag|told=2
+stays-connected|nsag|ue-core is not idle
+subscription-kept|nsag|AMF off: subscriptions=1
+no-report|report|the AMF has not reported
+not-told-groups|report|group ;
+group-stays|report|gNB anew: reported=yes group 7 on 1, 8 on 1
+not-again|report|NSSF anew: no
+report-stays|report|then yes
+no-gnb-again|report|the AMF has not reported
 FAULTS
 i=0
 while IFS='|' read -r fault case text; do # each in a directory of its own, four at a time
@@ -563,8 +755,9 @@ done <"${T}/faults"
 grep -q '^PASS result: ' <(run removal-noted result removal-noted; cat "${T}/removal-noted/log") && ok "a result that is marked as removed" || nok "a result that is marked as removed"
 stops two-policies 'has not the lines to change'
 stops two-udms 'udm.yaml has not the line to change'
+stops two-nssfs 'nssf.yaml or gnb.yaml has not the lines to change'
 stops no-cli 'the gNB does not get nr-cli'
 stops no-seed 'FAIL plmns: ue-core did not start'
-stops restarted 'containers restarted, or are not there: amf=0 ausf=0 gnb=0 pcf=0 smf=1'
+stops restarted 'containers restarted, or are not there: amf=0 ausf=0 gnb=0 nssf=0 pcf=0 smf=1'
 [[ ! -e "${T}/unexpected" ]] && ok "no other request" || { nok "other requests"; sort "${T}/unexpected" | uniq -c | head; }
 finish
