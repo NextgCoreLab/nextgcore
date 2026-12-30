@@ -8,6 +8,7 @@
 #
 #   me=ADDRESS         the own address (default: the one that reaches UPF)
 #   pfcp=, gtpu=, metrics=PORT          of the UPF (8805, 2152, 9090)
+#   ue=ADDRESS         of the UE in the case `address` (10.45.0.7)
 #
 # It tells what it saw, `key=value` pairs on lines that are printed at once, and judges nothing:
 # scenario.sh does. Exit 1 if the UPF does not answer, or refuses what it must accept.
@@ -326,7 +327,7 @@ sub case_fteid { # a session only: which address do its F-TEIDs carry?
 
 sub case_address {
     associate();
-    my $s = session(ue => '10.45.0.7');
+    my $s = session(ue => $arg{ue} // '10.45.0.7');
     show(fteid => $s->{address}, upf => $upf, ping => reach($s));
 }
 

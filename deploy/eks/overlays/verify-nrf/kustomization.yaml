@@ -9,6 +9,8 @@
 #   profiles.json      the NF profiles, in the form of the NRF's state file
 #   cases.txt          the requests and the answers
 #   seen.py            an answer in the last column of cases.txt
+#   store.sh           the requests of the case `store`, to an NRF process of its own
+#   listener.pl        the receiver of the notifications in that case
 #   scenario.sh        the run; see its header
 #   recorded.tsv       answers of a real NRF, for test-scenario.sh
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
@@ -25,5 +27,7 @@ configMapGenerator:
   - name: verify-nrf-profiles
     files:
       - profiles.json
+      - store.sh
+      - listener.pl
 generatorOptions:
   disableNameSuffixHash: true

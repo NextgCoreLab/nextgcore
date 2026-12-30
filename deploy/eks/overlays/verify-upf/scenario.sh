@@ -7,6 +7,8 @@
 #   n3-address        #2742  The F-TEIDs carry the UPF's N3 address: that of the pod, and with
 #                            PFCP and GTP-U on two addresses the GTP-U one. With --gtpu-addr
 #                            0.0.0.0 alone the UPF ends and names --gtpu-advertise-addr.
+#   nat               #2767  A UPF with a pool of a /24 and no rule of a wrapper: its own NAT rule
+#                            names that pool, and what a UE sends to N6 is answered.
 #   idle-wake         #2743  An Update FAR with the Apply Action alone (BUFF, later FORW): one
 #                            report, the buffered packet arrives, on the same tunnel.
 #   error-indication  #2744  One that names the TEID of another gNB's tunnel ends nothing and is
@@ -81,7 +83,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
+CASES="n3-address nat idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
 CASES+=" smf-tunnel"
 CASES+=" framed-routes"
 CASES+=" tsc"
@@ -150,6 +152,30 @@ case_n3-address() {
   seen="${told}, two addresses: ${two:-nothing}, 0.0.0.0: exit=${exit:-none} named=$((none > 0))"
   [[ -n "$(field upf "${told}")" && "$(field fteid "${told}")" == "$(field upf "${told}")" && "$(field ping "${told}")" == yes ]] \
     && [[ "${two}" == "fteid=127.0.0.12" && "${none}" != 0 ]] && number "${exit}" && ((exit != 0 && exit != 124))
+}
+
+# A third upfd in the pod, beside the one of the pod, with other ports, a TUN device and a pool of
+# its own, that the rule of wrapper.sh does not cover. Its rule does not go with it.
+OWN_POOL='export UPF_METRICS_PORT=9099
+/usr/local/bin/nf-binary -c /etc/nextgcore/upf.yaml --pfcp-addr "${POD_IP}" --pfcp-port 18805 --gtpu-addr "${POD_IP}" --gtpu-port 12152 \
+  --tun-ifname verifytun --tun-ip 10.47.3.1 --tun-prefix 24 >/tmp/own-pool.log 2>&1 &
+upf=$!
+sleep "$0"
+kill "${upf}"; wait "${upf}"
+iptables -t nat -S POSTROUTING | sed -n "/ verifytun /{s/^-A //;p;}" | tee /tmp/own-pool.rules
+while read -r rule; do iptables -t nat -D ${rule}; done </tmp/own-pool.rules'
+case_nat() {
+  local pid rules
+  "${K[@]}" exec deploy/verify-upf -c upf -- sh -c "${OWN_POOL}" "${VERIFY_NAT_SECS:-40}" >"${S}/nat-rules.txt" 2>"${S}/nat.err" &
+  pid=$!
+  # It looks up the names of its allowed peers before it takes an association.
+  own_pool() { peer address pfcp=18805 gtpu=12152 ue=10.47.3.7 && [[ "$(field ping "${told}")" == yes ]]; }
+  wait_for 20 own_pool
+  seen="ping=$(field ping "${told}")"
+  wait "${pid}"
+  rules="$(sort -u "${S}/nat-rules.txt")"
+  seen+=" rule: ${rules:-none}"
+  [[ "${seen}" == "ping=yes rule: POSTROUTING -s 10.47.3.0/24 ! -o verifytun -j MASQUERADE" ]]
 }
 
 case_idle-wake() { as_told idle-wake "ping=yes reports=1 idle=0 woken=yes teid=101 after=yes"; }
