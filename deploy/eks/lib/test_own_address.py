@@ -36,6 +36,7 @@ ASKS_LOOPBACK = {
     "verify-exposure/ees.sh": (1, ["ees/ees"]),
     "verify-lmf/scenario.sh": (1, ["lmf/lmf"]),
     "verify-n2/scenario.sh": (1, ["mbsmf/mbsmf"]),
+    "verify-n32/scenario.sh": (1, ["sepp-home/sepp"]),
     "verify-nrf/scenario.sh": (1, ["nrf-verify/nrf"]),
     "verify-nssf/scenario.sh": (2, ["nssf-verify/nssf"]),
     "verify-nwdaf/scenario.sh": (1, ["nwdaf/nwdaf"]),

@@ -83,7 +83,9 @@ compose files in step:
      gets it through the pod's fsGroup with 0440;
    - an NRF's nrf.yaml serves TLS from its own Secret with client_auth optional;
    - a container that names an NRF URI outside a comment mounts an nf-tls
-     Secret, or its own (next), and no NRF URI is http://;
+     Secret, or its own (next), and no NRF URI is http://. The NRF of a PLMN by its name in
+     the home network domain (TS 23.003 §28.3.2.3.2) is reached through SEPPs, and has no
+     certificate of this CA;
    - an NF whose NRF is in another deployment (the hss of the EPC profile,
      OWN_SBI) takes the settings from the ConfigMap <name>-sbi (envFrom) and the
      certificate from the Secret <name>-sbi-tls at /etc/nextgcore/tls. Both are
@@ -169,6 +171,7 @@ OWN_SBI_CONFIG = re.compile(r'^([a-z0-9-]+)-sbi$')
 OWN_SBI_SECRET = re.compile(r'^([a-z0-9-]+)-sbi-tls$')
 COMMENT_LINE = re.compile(r'^[ \t]*#.*$', re.M)
 K8S_URI = re.compile(r'(https?)://([^\s"\'/]*nrf[^\s"\'/]*)', re.I)
+PLMN_NRF = re.compile(r'^nrf\.5gc\.mnc\d{3}\.mcc\d{3}\.3gppnetwork\.org(:\d+)?$', re.I)
 # nextgsim#485: D446C's agent C (id, nf_instance_id) sends a token it made itself. It
 # has no certificate and no row, because the demo shows that such a caller is refused.
 NO_IDENTITY_AGENT = ('agent-c', 'd446c000-0485-4000-8000-00000000000c')
@@ -809,6 +812,7 @@ def check_k8s(table, fname, docs, prefix=''):
             mounted = [(secrets[m['name']], m) for m in c.get('volumeMounts') or []
                        if m.get('name') in secrets]
             errors += check_own_sbi(where, table, c, pod, configmaps)
+            uris = [uri for uri in uris if not PLMN_NRF.match(uri[1])]
             if not mounted:
                 # An init container that only copies a config is not a client.
                 if c in (pod.get('containers') or []) and uris and not own_sbi(c, pod)[1]:
@@ -1712,6 +1716,12 @@ def self_test():
     assert len(errs) == 1 and 'container mme names an NRF URI but mounts no' in errs[0], errs
     errs = epc_with(lambda d: d[0]['data'].update({'hss.yaml': nrf_uri}))
     assert errs == [], errs
+    # The NRF of another PLMN, by its name in the home network domain, and not a like name.
+    plmn_nrf = 'nrf:\n  other_nrf:\n    - uri: https://nrf.5gc.mnc070.mcc999.3gppnetwork.org:7443\n'
+    for text, wanted in ((plmn_nrf, 0), (plmn_nrf.replace('https', 'http'), 1), (plmn_nrf + nrf_uri, 1),
+                         (plmn_nrf.replace('.org', '.org.ns.svc'), 1)):
+        errs = epc_with(lambda d: d[0]['data'].update({'mme.yaml': text}))
+        assert len(errs) == wanted, (text, errs)
     epc_cases = [
         (lambda d: hss(d)['containers'][0].pop('envFrom'), (), 'go together'),
         (lambda d: hss(d)['containers'][0]['volumeMounts'].pop(), (), 'go together'),
