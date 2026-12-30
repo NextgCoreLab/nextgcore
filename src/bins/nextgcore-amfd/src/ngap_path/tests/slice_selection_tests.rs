@@ -375,6 +375,32 @@ async fn a_registration_without_a_served_slice_is_refused() {
     );
 }
 
+/// #3974: a UE whose list of subscribed slices is empty gets no slice, whatever it asks for.
+/// One without a list gets those of the PLMN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_list_of_slices_allows_none_3974() {
+    let empty = serde_json::json!({ "defaultSingleNssais": [] });
+    let (_, sent, _) = register(3_974_101, &[s(1)], empty.clone(), None).await;
+    let refused = [0x7E, 0, 0x44, 62];
+    assert!(
+        has(&sent, &[0x7E, 0, 0x44, 62, 0x69, 2, 0x10, 1]),
+        "a REGISTRATION REJECT #62 with SST 1 for the PLMN: {sent:02x?}"
+    );
+    let (_, sent, _) = register(3_974_102, &[], empty.clone(), None).await;
+    assert!(has(&sent, &refused), "{sent:02x?}");
+    // The NSSF is not asked for it, also with `amf.ask_nssf: always`.
+    let nssf = Some(nssf_with(nsag_7()));
+    let requested = [s(1)];
+    let run = register(3_974_104, &requested, empty, nssf);
+    let (_, sent, selections) = ALWAYS_ASKED.scope((None, None), run).await;
+    assert!(has(&sent, &refused), "{sent:02x?}");
+    assert_eq!(selections, vec![]);
+
+    let (allowed, sent, _) = register(3_974_103, &[s(1)], serde_json::json!({}), None).await;
+    assert_eq!(allowed, Some(vec![s(1)]));
+    assert!(!has(&sent, &refused), "{sent:02x?}");
+}
+
 /// An Emergency Registration is not refused for want of a subscribed slice (TS 23.502
 /// §4.12.2.3): it gets the emergency S-NSSAI, here the AMF's first one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -63,19 +63,17 @@ pub(crate) fn session_data_from_document(
     for slice_val in slice_array {
         if let Bson::Document(slice_doc) = slice_val {
             // Check SST presence
-            let sst = match slice_doc.get_i32(NEXTGCORE_SST_STRING) {
-                Ok(s) => s as u8,
-                Err(_) => {
-                    log::error!("No SST");
-                    continue;
-                }
+            let Some(sst) = crate::subscription::parse_slice_sst(slice_doc) else {
+                log::error!("No SST");
+                continue;
             };
-
-            // Parse SD: absent or unparseable is "no SD", as in the subscription read.
-            let sd = crate::subscription::parse_slice_sd(slice_doc);
 
             // Check S-NSSAI match
             if let Some(req_snssai) = s_nssai {
+                // #3974: a slice whose SD cannot be read is none, as in the subscription read.
+                let (Some(sd), _) = crate::subscription::parse_slice_sd(slice_doc) else {
+                    continue;
+                };
                 if req_snssai.sst != sst {
                     continue;
                 }
