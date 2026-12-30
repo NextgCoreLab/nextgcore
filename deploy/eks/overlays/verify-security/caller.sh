@@ -2,8 +2,8 @@
 # The requests of the pod `callers`, sent by scenario.sh. NF is one whose certificate the pod
 # has; its instance ID and its NF type come from nf-identities.txt.
 #
-#   caller.sh register NF ID TYPE            its profile at the NRF, which no other NF finds: the
-#                                            status
+#   caller.sh register NF ID TYPE            its profile at the NRF, which only the UDM finds, so that
+#                                            it knows the NF type behind an SCP: the status
 #   caller.sh leave NF ID                    the end of that profile: the status
 #   caller.sh token NF ID TYPE PEER SCOPE    an access token for the NF type PEER: `token`, or the
 #                                            status and the error of the NRF
@@ -42,7 +42,7 @@ curl_as() { # CERTIFICATE [CURL ARGS]
 case "$1" in
   register)
     curl_as "$2" -o /dev/null -w '%{http_code}\n' -X PUT -H 'Content-Type: application/json' \
-      -d "{\"nfInstanceId\":\"$3\",\"nfType\":\"$4\",\"nfStatus\":\"UNDISCOVERABLE\",\"fqdn\":\"$2\",\"heartBeatTimer\":3600}" \
+      -d "{\"nfInstanceId\":\"$3\",\"nfType\":\"$4\",\"nfStatus\":\"REGISTERED\",\"allowedNfTypes\":[\"UDM\"],\"fqdn\":\"$2\",\"heartBeatTimer\":3600}" \
       "${nrf}/nnrf-nfm/v1/nf-instances/$3" ;;
   leave)
     curl_as "$2" -o /dev/null -w '%{http_code}\n' -X DELETE "${nrf}/nnrf-nfm/v1/nf-instances/$3" ;;

@@ -92,8 +92,11 @@ core_env() { # NAME=VALUE...: at each NF of the core, which then is at the NRF a
   "${K[@]}" set env "${CORE[@]/#/deployment/}" "$@" >/dev/null || return
   for nf in "${CORE[@]}"; do rolled "${nf}" && wait_for 60 registered "${nf}" || { seen+="${nf} does not start with $*"; return 1; }; done
 }
-nrf_is() { # FILE: the NRF runs with $S/FILE
-  patch_file nextgcore-configs nrf.yaml "${S}/$1" && roll nrf
+nrf_is() { # FILE: the NRF runs with $S/FILE. It then has another key with the same ID (#3963), so the
+           # NFs have to start again as well: here those that `core_env` does not start
+  local nf
+  patch_file nextgcore-configs nrf.yaml "${S}/$1" && roll nrf || return
+  for nf in bsf nssf udr; do roll "${nf}" && wait_for 60 registered "${nf}" || { seen+="${nf} does not start again; "; return 1; }; done
 }
 through_scp() { # own|scp: the NFs find the producers themselves, or the SCP does
   RELAYED=yes
@@ -122,8 +125,8 @@ directly() { # the NFs of the base as they were
   ((rc)) || RELAYED=""
   return "${rc}"
 }
-passed_on() { # METHOD RESOURCE: by the SCP, a request for the UDM about the UE of the base
-  yes_if in_log scp "SCP: $1 /${REGISTRATIONS}/$2[ ?]"
+passed_on() { # RESOURCE: the SCP chose the UDM for this registration. It does not log the subscriber
+  yes_if in_log scp "SCP: PUT (https?://[^/ ]+)?/nudm-uecm/v1/[^/ ]+/registrations/$1 -> .*\\(producer $(id_of udm),"
 }
 RECORD="" # while the record of the UE of the base has more than before
 record() { # JAVASCRIPT: an update of that record
@@ -243,15 +246,21 @@ case_scp() {
     seen=""
     through_scp "${way}" || return 1
     registrations scp/udm || return 1
-    seen+="; the SCP passed on: AMF=$(passed_on PUT amf-3gpp-access) SMF=$(passed_on PUT smf-registrations/1) end=$(passed_on DELETE smf-registrations/1)"
     seen+="; no-certificate=$(ask scp-1 - smf-2-UDM scp/udm GET "${at}")"
-    [[ "${way}" == own ]] || seen+=" found=$(ask scp-2 smf-2 "${mine}" scp GET "${at}") other-name=$(ask scp-3 amf-2 "${mine}" scp GET "${at}") $(get scp-3 'd["cause"]')"
+    if [[ "${way}" == own ]]; then
+      # The SCP has no line for these requests.
+      stop scp && roll ue || return 1
+      seen+="; without the SCP: session=$(yes_if wait_for 40 has_address ue)"
+    else
+      seen+=" found=$(ask scp-2 smf-2 "${mine}" scp GET "${at}") other-name=$(ask scp-3 amf-2 "${mine}" scp GET "${at}") $(get scp-3 'd["cause"]')"
+      seen+="; the SCP found the UDM for: AMF=$(passed_on amf-3gpp-access) SMF=$(passed_on smf-registrations/1)"
+    fi
     all+="${all:+ | }${way}: ${seen}"
   done
   seen="${all}"
   directly || return 1
-  [[ "${seen}" == "own: ${REGISTERED}; the SCP passed on: AMF=yes SMF=yes end=yes; no-certificate=000 | \
-scp: ${REGISTERED}; the SCP passed on: AMF=yes SMF=yes end=yes; no-certificate=000 found=200 other-name=403 ACCESS_TOKEN_DENIED" ]]
+  [[ "${seen}" == "own: ${REGISTERED}; no-certificate=000; without the SCP: session=no | \
+scp: ${REGISTERED}; no-certificate=000 found=200 other-name=403 ACCESS_TOKEN_DENIED; the SCP found the UDM for: AMF=yes SMF=yes" ]]
 }
 case_nswo() {
   local steered

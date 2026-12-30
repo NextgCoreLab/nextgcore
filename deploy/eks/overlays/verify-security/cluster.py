@@ -55,8 +55,9 @@ def refuse(status, **more):
 
 def start_ue():
     """The UE registers and gets its session, unless the UDM refuses the tokens of the core."""
-    refused = state['issuer'] != IDS['nrf'][0] and not fault('any-issuer')
+    refused = state['issuer'] != IDS['nrf'][0] and not fault('any-issuer') or bool(state['old-key'])
     refused = refused or (fault('ue-stays-away') and state['left'])
+    refused = refused or (state['relay'].get('amf', {}).get('NEXTGCORE_SBI_SCP') and not state['pods']['scp'] and not fault('past-the-scp'))
     state['ue'] = {'up': not refused, 'rejected': refused and not fault('no-reject')}
     if refused:
         return
@@ -70,13 +71,15 @@ def start_ue():
 def relayed(nf, method, resource):
     """The SCP has a line for a request of an NF that has it."""
     if state['relay'].get(nf, {}).get('NEXTGCORE_SBI_SCP') and not fault('past-the-scp'):
-        state['scp'].append(f'SCP: {method} /nudm-uecm/v1/imsi-999700000000001/registrations/{resource} -> https://udm:7777')
+        if state['relay'][nf].get('NEXTGCORE_SBI_SCP_DISCOVERY') and not fault('not-by-the-scp'):
+            state['scp'].append(f'SCP: {method} /nudm-uecm/v1/<redacted>/registrations/{resource} -> https://udm:7777 '
+                                f'(producer {IDS["udm"][0]}, attempt 1)')
 
 
 try:
     state = json.load(open(STATE))
 except FileNotFoundError:
-    state = {'pods': {'mbsmf': 0, 'scp': 0}, 'scp': [], 'relay': {}, 'record': {}, 'nrf': NRF, 'running': NRF, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False}
+    state = {'pods': {'mbsmf': 0, 'scp': 0}, 'scp': [], 'relay': {}, 'record': {}, 'nrf': NRF, 'running': NRF, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False, 'old-key': []}
     start_ue()
 
 
@@ -256,7 +259,6 @@ if args[:2] == ['exec', 'deploy/ue']:
     if args[8] == 'ps-release-all':
         state['ue']['up'] = False
         state['smf'] = state['smf'] if fault('smf-stays') else None
-        relayed('smf', 'DELETE', 'smf-registrations/1?smf-instance-id=x')
         state['amf'] = None if fault('amf-goes') else state['amf']
     else:
         assert args[8] == 'deregister normal', args
@@ -284,6 +286,7 @@ if args[:2] == ['get', 'pods']:
     end(' '.join(f'{c}={1 if c == "udm" and fault("restarted") else 0}' for c in asked if state['pods'].get(c, 1)))
 if args[:2] == ['set', 'env'] and args[2] == 'deployment/amf':
     assert args[2:7] == ['deployment/' + n for n in CORE], args
+    state['old-key'] = [nf for nf in state['old-key'] if nf not in CORE]
     for nf in CORE:
         for name, _, value in (a.partition('=') for a in args[7:]):
             state['relay'].setdefault(nf, {})[name.rstrip('-')] = value
@@ -296,7 +299,10 @@ if args[:3] == ['patch', 'configmap', 'nextgcore-configs']:
     state['nrf'] = json.loads(args[-1])['data']['nrf.yaml']
     end()
 if args[:3] == ['rollout', 'restart', 'deployment/nrf']:
-    state['running'] = state['nrf']
+    state['running'], state['old-key'] = state['nrf'], [nf for nf in BASE if nf != 'nrf']
+    end()
+if args[:2] == ['rollout', 'restart'] and args[2].split('/')[1] in state['old-key']:
+    state['old-key'].remove(args[2].split('/')[1])
     end()
 if args[:2] == ['set', 'env']:
     assert args[2] == 'deployment/udm' and not state['pods']['udm'], args

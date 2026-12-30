@@ -116,7 +116,7 @@ given_back() { python3 - "$1/stub/state.json" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
 sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or s['pods']['scp'] != 0 or s['record']
-         or any(v for e in s['relay'].values() for v in e.values()) or 'terminators' in s['nrf'] + s['running'] or not s['pods'].get('udm', 1) or s['profiles'] != [])
+         or any(v for e in s['relay'].values() for v in e.values()) or 'terminators' in s['nrf'] + s['running'] or not s['pods'].get('udm', 1) or s['profiles'] != [] or bool(s['old-key']))
 PY
 }
 given_back "${T}/good" && ok "all is as before" || nok "all is as before"
@@ -170,7 +170,8 @@ ends-all mbs-owner end-other=204
 any-issuer issuer nrf-2: 200
 other-claim issuer ACCESS_TOKEN_CLAIM_MISMATCH/aud
 no-reject issuer refused=no
-past-the-scp scp the SCP passed on: AMF=no SMF=no end=no
+past-the-scp scp without the SCP: session=yes
+not-by-the-scp scp the SCP found the UDM for: AMF=no SMF=no
 scp-asks-nobody scp no-certificate=200
 scp-takes-any-name scp other-name=200
 nswo-for-all nswo not allowed: EAP_AKA_PRIME
