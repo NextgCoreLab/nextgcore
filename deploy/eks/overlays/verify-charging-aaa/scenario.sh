@@ -8,6 +8,11 @@
 # /tmp/plan in its pod what it grants (chf.pl). The steps of a case put what they see into `seen`,
 # which cases.txt has an expression for.
 #
+# The cases aaa-* have no CHF. The UE's session is one of the DNN `office`, whose DN-AAA server
+# (aaa.pl) authenticates it by RADIUS and EAP-MD5; /tmp/plan in its pod says what that authorizes. The
+# secret, the identity and the password are made for each run and are in the Secret verify-dn-aaa until
+# its end, and in no file under $OUT.
+#
 # The data network is in the UPF's pod: net.pl there has a DNS server, a web server, a page, and a
 # counter of what the UE sends. So what the UPF let through is known without asking the UPF.
 #
@@ -26,6 +31,7 @@ source "${here}/../../lib/verify.sh"
 UE=999700000000301
 WEB=192.0.2.80 PAGE=192.0.2.10 DNS=192.0.2.53 # as in net.pl
 IFACE=uesimtun0
+BEHIND=192.0.2.65 STATIC=10.45.7.7 # a host behind the UE, and the address that the DN-AAA server gives
 NR_CLI_OF=ue-1
 
 # --- inside the pods -------------------------------------------------------------------------
@@ -41,8 +47,9 @@ hosts() { # add|del: the addresses of the data network
 }
 has_iface() { in_pod ue-1 ip link show "${IFACE}" >/dev/null 2>&1; }
 no_iface() { in_pod ue-1 true && ! has_iface; }
-metric() { # NF NAME: its value, 0 without it
-  in_pod "$1" curl -s --max-time 10 http://127.0.0.1:9090/metrics | awk -v m="$2" '$1 ~ "^" m "([{]|$)" {n += $NF} END {print n + 0}'
+metric() { # NF NAME [LABEL]: its value, 0 without it
+  in_pod "$1" curl -s --max-time 10 http://127.0.0.1:9090/metrics \
+    | awk -v m="$2" -v l="${3:-}" '$1 ~ "^" m "([{]|$)" && index($1, l) {n += $NF} END {print n + 0}'
 }
 
 # --- the traffic -----------------------------------------------------------------------------
@@ -95,10 +102,12 @@ stop() { # DEPLOYMENT...: until they have no pod
   for d in "$@"; do wait_for 90 no_pod "${d}" || return 1; done
 }
 smf_restarts=0
-smf_is() { # NAME: the SMF runs with $S/NAME.yaml
+smf_is() { # NAME: the SMF runs with $S/NAME.yaml, smf-aaa with the subscriptions of the UDM
+  local udm=SMF_UDM-
   [[ "${SMF_NOW}" != "$1" ]] || return 0
   SMF_NOW="not known"
-  stop ue-1 && patch_file nextgcore-configs smf.yaml "${S}/$1.yaml" && roll smf || return 1
+  [[ "$1" != smf-aaa ]] || udm=SMF_UDM=1
+  stop ue-1 && "${K[@]}" set env deployment/smf -c smf "${udm}" >/dev/null && patch_file nextgcore-configs smf.yaml "${S}/$1.yaml" && roll smf || return 1
   smf_restarts=0 SMF_NOW="$1"
 }
 charged_as() { # online|offline: what the PCF gets from the UDR for this UE
@@ -305,6 +314,117 @@ print(*(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(sys.argv[1]) + s)) f
   seen+="; passed=$(came window)/$(came no-window) group-77=$(octets 77) others=$(octets 9)"
 }
 
+# --- the DN-AAA server -----------------------------------------------------------------------
+AAA="" # the address of its pod
+random() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
+aaa() { # a new secret and user, the server, and an SMF configuration with it
+  local name
+  [[ -z "${AAA}" ]] || return 0
+  for name in shared password wrong; do random >"${P}/${name}"; done
+  printf 'u%s@office.example' "$(random)" >"${P}/identity"
+  "${K[@]}" delete secret verify-dn-aaa --ignore-not-found >/dev/null \
+    && "${K[@]}" create secret generic verify-dn-aaa --from-file="${P}" >/dev/null || { seen="no Secret for the DN-AAA server"; return 1; }
+  is_ready() { log_of aaa | grep -qx ready; }
+  scale aaa 1 && wait_for 60 is_ready || { seen="the DN-AAA server does not start"; return 1; }
+  AAA="$("${K[@]}" get pods -l app.kubernetes.io/name=aaa -o jsonpath='{.items[0].status.podIP}')"
+  settings '  secondary_authentication:' '    - dnn: office' '      when: always' '      dynamic_authorization: true' '      timeout_ms: 1000' \
+    '      attempts: 2' '      servers:' "        - {address: ${AAA:-none}, secret_file: /dn-aaa/shared}" >"${S}/smf-aaa.yaml"
+}
+aaa_plan() { # WORD...: see aaa.pl
+  "${K[@]}" exec -i deploy/aaa -c aaa -- sh -c 'cat >/tmp/plan.new && mv /tmp/plan.new /tmp/plan' <<<"$* id=${SECONDS}-${RANDOM}" && sleep 1
+}
+since() { tail -n "+$(($1 + 1))"; }                                                     # LINES: without the first ones
+aaa_did() { log_of aaa | since "${aaa_lines}"; }                                        # since the UE started
+ue_said() { "${K[@]}" logs deploy/ue-1 -c ue 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'; }
+result() { log_of smf | since "${smf_lines}" | sed -nE "s/.*: secondary authentication for DNN $1: ([a-z_]+).*/\1/p" | head -1; } # DNN
+cause() { ue_said | sed -nE "s/.*PDU Session $1: .*\(#([0-9]+)\).*/\1/p" | head -1; }      # Establishment Reject|Release Command
+or_none() { grep . || echo none; }
+how() { # DNN: how the authentication went at the server, the SMF and the UE
+  printf 'server=%s smf=%s ue=%s' \
+    "$(aaa_did | awk '{print $1} $1 ~ /^(accept|reject|unanswered)$/ {exit}' | paste -sd , - | or_none)" "$(result "$1" | or_none)" \
+    "$(ue_said | sed -nE 's/.*Secondary authentication of PDU session [0-9]+: (EAP-[A-Za-z]+).*/\1/p' | head -1 | or_none)"
+}
+at_upf() { # N: the sessions there, which become N if the SMF is still busy with the last one
+  has() { [[ "$(metric upf upf_pfcp_sessions)" == "$1" ]]; }
+  wait_for 30 has "$1"
+  metric upf upf_pfcp_sessions
+}
+passes() { traffic "$1" 1 20 20; printf '%s/20' "$(came "$1")"; }                       # RUN
+aaa_ue() { # DNN [MEMBERS]: ue-1 starts anew for a session of this DNN, with these secondary_auth
+  local session="{type: Ipv4, s_nssai: {sst: 1, sd: null}, apn: $1, is_emergency: false${2:+, secondary_auth: {identity: 'IDENTITY', $2\}}}"
+  aaa || return 1
+  smf_is smf-aaa || { seen+="the SMF is not ready"; return 1; }
+  stop ue-1 || { seen+="ue-1 does not stop"; return 1; }
+  aaa_lines="$(log_of aaa | wc -l)" smf_lines="$(log_of smf | wc -l)"
+  ue_file "${UE}" <<<"sessions: [${session}]" >"${S}/ue-1.yaml" && sed "s/'IDENTITY'/$(cat "${P}/identity")/" "${S}/ue-1.yaml" >"${P}/ue-1.yaml" \
+    && subscriber "${UE}" 821000000301 "const o = JSON.parse(JSON.stringify(s.slice[0].session[0])); o.name = 'office'; s.slice[0].session.push(o);" \
+    && patch_file verify-charging-aaa-sim ue-1.yaml "${P}/ue-1.yaml" && scale ue-1 1 || { seen+="ue-1 did not start"; return 1; }
+}
+accepted() { aaa_ue "$@" && { wait_for 120 has_iface || { seen+="ue-1 has no session: $(how "$1")"; return 1; }; }; }
+RIGHT='password_file: /dn-aaa/password'
+steps_aaa-accept() {
+  local before
+  aaa_plan_first || return
+  accepted office "${RIGHT}" || return
+  before="$(metric smf smf_secondary_authentication_total '"accepted"')"
+  seen="in the request: $(how office) passed=$(passes in-request) at-upf=$(at_upf 1)"
+  accepted office "${RIGHT}, identity_in_request: false" || return
+  seen+="; when asked: $(how office) passed=$(passes when-asked) at-upf=$(at_upf 1)"
+  accepted internet || return
+  seen+="; without a server: $(how internet) passed=$(passes no-server) at-upf=$(at_upf 1)"
+  seen+="; counted=$(($(metric smf smf_secondary_authentication_total '"accepted"') - before))"
+}
+aaa_plan_first() { aaa && aaa_plan "$@"; } # what the server does from now on
+refused() { # RESULT [MEMBERS]: the UE gets no session, and why
+  local before
+  smf_is smf-aaa || { seen="the SMF is not ready"; return 1; }
+  before="$(metric smf smf_secondary_authentication_total "\"$1\"")"
+  aaa_ue office "${2:-}" || return 1
+  has_reject() { [[ -n "$(cause 'Establishment Reject')" ]]; }
+  wait_for 120 has_reject || { seen="ue-1 gets no reject: $(how office)"; return 1; }
+  seen="$(how office) cause=$(cause 'Establishment Reject')"
+  seen+=" counted=$([[ "$(metric smf smf_secondary_authentication_total "\"$1\"")" -gt "${before}" ]] && echo yes || echo no)"
+  seen+=" session=$(no_iface && echo no || echo yes) at-upf=$(at_upf 0)"
+}
+steps_aaa-wrong-password() { aaa_plan_first && refused rejected 'password_file: /dn-aaa/wrong'; }
+steps_aaa-no-credentials() { aaa_plan_first && refused not_possible; }
+steps_aaa-silent() { aaa_plan_first silent && refused no_server "${RIGHT}"; }
+asks() { # disconnect|coa=UP,DOWN [forged]: what the SMF answers to the server
+  local before what="${1%%=*}"
+  before="$(aaa_did | grep -c "^${what} ")"
+  aaa_plan "$@"
+  is_answered() { (($(aaa_did | grep -c "^${what} ") > before)); }
+  wait_for 15 is_answered || { echo unsent; return; }
+  aaa_did | sed -nE "s/^${what} answer=//p" | tail -1
+}
+steps_aaa-authorizes() {
+  local n
+  aaa_plan_first ambr=10,20 "address=${STATIC}" route=192.0.2.64/28 && accepted office "${RIGHT}" || return
+  seen="address=$(address ue-1) down=$(ue_said | sed -nE 's/.*Establishment Accept: .* AMBR DL unit 6 value ([0-9]+).*/\1/p' | tail -1 | or_none)"
+  in_pod ue-1 ip addr add "${BEHIND}/32" dev lo >"${S}/behind.txt" 2>&1
+  seen+=" behind=$([[ "$(net ue-1 behind "${BEHIND}")" == ready ]] && net upf ask "${BEHIND}" 5)/5"
+  traffic up-to-10 1 2000 500
+  seen+=" passed=$(came up-to-10); change: answer=$(asks coa=2,6)"
+  has_ambr() { ue_said | grep -q 'Session-AMBR now DL'; }
+  wait_for 60 has_ambr
+  seen+=" now=$(ue_said | sed -nE 's/.*Session-AMBR now DL ([0-9]+) \(unit 6\) \/ UL ([0-9]+) \(unit 6\).*/\2,\1/p' | tail -1 | or_none)"
+  sleep 3
+  traffic up-to-2 1 2000 500
+  n="$(came up-to-2)"
+  seen+=" passed=$( ((n >= 800 && n <= 1500)) && echo about-half || echo "${n}")"
+}
+steps_aaa-ends() {
+  local before
+  aaa_plan_first "address=${STATIC}" && accepted office "${RIGHT}" || return
+  before="$(metric smf smf_dn_aaa_requests_total '"not_proven"')"
+  seen="wrong secret: answer=$(asks disconnect forged) not-proven=$(($(metric smf smf_dn_aaa_requests_total '"not_proven"') - before))"
+  seen+=" passed=$(passes still-there); right one: answer=$(asks disconnect)"
+  wait_for 60 no_iface || { seen+=" and ue-1 keeps its session"; return 1; }
+  seen+=" cause=$(cause 'Release Command') at-upf=$(at_upf 0)"
+  aaa_plan "address=${STATIC}" && accepted office "${RIGHT}" || return
+  seen+="; again: address=$(address ue-1)"
+}
+
 # --- the run ---------------------------------------------------------------------------------
 wanted() { awk -v c="$1" '$1 == c {sub(/^[^ ]+ [^ ]+ /, ""); print; exit}' "${here}/cases.txt"; } # CASE
 for c in ${CASES}; do
@@ -315,20 +435,24 @@ for f in core:smf sim:gnb sim:ue; do
   config "nextg${f%:*}-configs" "${f#*:}.yaml" >"${S}/${f#*:}.yaml" && [[ -s "${S}/${f#*:}.yaml" ]] || die "no ${f#*:}.yaml"
 done
 [[ "$(grep -c '^smf:$' "${S}/smf.yaml")" == 1 && "$(grep -c '^  dns:$' "${S}/smf.yaml")" == 1 ]] || die "smf.yaml has not the lines that are needed"
-charging() { # LINE...: smf.yaml with the CHF, the UE's DNS server and these settings of smf.charging
-  awk -v dns="${DNS}" -v more="$(printf '    %s\\n' "$@")" '
+settings() { # LINE...: smf.yaml with the UE's DNS server and these lines under `smf:`
+  awk -v dns="${DNS}" -v more="$(printf '%s\\n' "$@")" '
     skip && /^    / {next}
     {skip = 0}
     /^  dns:$/ {print "  dns: [" dns "]"; skip = 1; next}
     {print}
-    /^smf:$/ {printf "  charging:\n    chf: http://chf:8000\n%s", more}' "${S}/smf.yaml"
+    /^smf:$/ {printf "%s", more}' "${S}/smf.yaml"
 }
-charging 'volume_limit_bytes: 1000000' >"${S}/smf-offline.yaml"
-charging 'default_rating_group: 9' "redirect_addresses: [${PAGE}]" \
-  "filter_lists: {top-up: [\"permit out 6 from ${PAGE} 8080 to assigned\"]}" >"${S}/smf-online.yaml"
+CHF=('  charging:' '    chf: http://chf:8000')
+settings "${CHF[@]}" '    volume_limit_bytes: 1000000' >"${S}/smf-offline.yaml"
+settings "${CHF[@]}" '    default_rating_group: 9' "    redirect_addresses: [${PAGE}]" \
+  "    filter_lists: {top-up: [\"permit out 6 from ${PAGE} 8080 to assigned\"]}" >"${S}/smf-online.yaml"
+P="$(mktemp -d)" || die "no directory for the secrets"
 restore() {
   net upf stop >/dev/null; hosts del
-  smf_is smf && stop ue-1 gnb-2 || return 1
+  smf_is smf && stop ue-1 gnb-2 aaa || return 1
+  "${K[@]}" delete secret verify-dn-aaa --ignore-not-found >/dev/null || return 1
+  rm -rf "${P}"
   [[ "${GNB_CHANGED}" == no ]] || { patch_file nextgsim-configs gnb.yaml "${S}/gnb.yaml" && roll gnb; } || return 1
   scale ue 1
 }
@@ -342,7 +466,7 @@ scale ue 0 || die "the first UE does not stop"
 run_cases
 charges
 for nf in pcf smf upf; do log_of "${nf}" >"${S}/${nf}.log"; done
-[[ "$(restarts chf gnb gnb-2 pcf smf udr ue-1 upf | tee "${S}/restarts.txt")" =~ ^chf=0\ gnb=0\ pcf=0\ smf=${smf_restarts}\ udr=0\ (ue=0\ )?upf=0$ ]] \
+[[ "$(restarts aaa chf gnb gnb-2 pcf smf udr ue-1 upf | tee "${S}/restarts.txt")" =~ ^(aaa=0\ )?chf=0\ gnb=0\ pcf=0\ smf=${smf_restarts}\ udr=0\ (ue=0\ )?upf=0$ ]] \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
 [[ -z "${failed}" ]] || verdict
 trap - EXIT

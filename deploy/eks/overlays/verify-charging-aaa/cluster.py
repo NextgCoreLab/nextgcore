@@ -1,5 +1,5 @@
-"""The kubectl of test-scenario.sh: a small model of the cluster, of the SMF with its CHF, of the
-PCF, and of the UPF with the data network behind it.
+"""The kubectl of test-scenario.sh: a small model of the cluster, of the SMF with its CHF and its
+DN-AAA server, of the PCF, and of the UPF with the data network behind it.
 
 It knows the calls that scenario.sh makes and answers as the cluster would. The traffic of the UE
 goes through a model of the quota and of the counters, and the log of the CHF is written as chf.pl
@@ -33,7 +33,8 @@ try:
 except FileNotFoundError:
     state = {'pods': {}, 'smf': open(FILES + '/smf.yaml').read(), 'smf_log': [], 'chf': ['up'], 'plan': {}, 'runs': {},
              's': None, 'sessions': 0, 'rule': '', 'online': False, 'cell': 1, 'restarts': 0, 'apps': {}, 'policies': {},
-             'asked': 0, 'window': 0, 'not_charged': 0, 'hosts': 0}
+             'asked': 0, 'window': 0, 'not_charged': 0, 'hosts': 0, 'env': '', 'secret': None, 'aaa': [], 'aaa_plan': {},
+             'ue_log': [], 'counts': {}, 'upf': 0, 'rate': None, 'address': '10.45.0.2', 'behind': False, 'taken': []}
     state['smf_log'].append('Charging is off: no CHF is configured (smf.charging.chf), named by the PCF, or')
 
 
@@ -86,7 +87,8 @@ def packet(port):
     """One of 1000 octets through the UPF: whether it passes."""
     s = state['s']
     if s is None:
-        return state['rule'] != '' or True
+        state['tokens'] = state.get('tokens', 0) + 1
+        return state['rate'] is None or state['tokens'] % 4 < state['rate']  # of 4 Mbps
     group = 1
     if not state['rule']:
         group = 77 if port == 5004 and state['apps'].get('5004') and window() else 9
@@ -185,15 +187,99 @@ def net(pod, args):
         end(web(args[1], int(args[2])))
     if mode == 'open':
         end('no' if web(args[1], int(args[2])) == 'none' else 'yes')
+    if mode == 'behind':
+        assert args[1] == '192.0.2.65' and state['behind']
+        end('ready')
+    if mode == 'ask':
+        end('0' if 'route' not in state['aaa_plan'] or fault('no-route') else args[2])
     if mode == 'lookup':
         s = state['s']
         end('none' if s and s['over'] and not fault('dns-passes') else '192.0.2.80')
     sys.exit(f'net.pl {mode}')
 
 
+def count(name, result):
+    key = f'{name}{{result="{result}"}}'
+    state['counts'][key] = state['counts'].get(key, 0) + (0 if fault('result-not-counted') else 1)
+
+
+def authentication(own):
+    """Of the UE with this secondary_auth, by the DN-AAA server: whether it is accepted."""
+    plan, log = state['aaa_plan'], state['aaa']
+    says = lambda what: log.append(f'{what} user=known dnn=office' if what in ('identity', 'md5') else what)
+    end_with = lambda result: state['smf_log'].append(f'ref=2: secondary authentication for DNN office: {result}') or \
+        count('smf_secondary_authentication_total', result)
+    eap = lambda how: state['ue_log'].append(f'\x1b[32m INFO\x1b[0m Secondary authentication of PDU session 1: EAP-{how}')
+    if own is None:
+        end_with('not_possible')
+        return fault('accepted-without')
+    says('identity')
+    if plan.get('silent'):
+        log += ['unanswered', 'identity user=known dnn=office', 'unanswered']
+        end_with('no_server')
+        return fault('open-without-server')
+    log += ['challenge', 'md5 user=known dnn=office']
+    right = own['password_file'] == '/dn-aaa/password' or fault('any-password')
+    says('accept' if right else 'reject')
+    end_with('accepted' if right else 'rejected')
+    if not fault('no-eap-result'):
+        eap('Success' if right else 'Failure')
+    return right
+
+
+def dn_aaa_session():
+    """The session of the UE's file, in a core with a DN-AAA server for the DNN office."""
+    session = re.search(r'^sessions: \[(.*)\]$', file_of('ue-1.yaml'), re.M)[1]
+    dnn = re.search(r'apn: (\w+)', session)[1]
+    own = re.search(r'secondary_auth: \{identity: u[0-9a-f]{32}@office\.example, password_file: ([\w/-]+)', session)
+    assert state['env'] == 'SMF_UDM=1' and 'address: 10.0.0.9, secret_file: /dn-aaa/shared' in state['smf']
+    assert dnn in ('office', 'internet') and ('identity' in session) == bool(own), session
+    assert dnn != 'office' or "o.name = 'office'" in state['seed']
+    state['upf'], state['rate'], state['address'], plan = 0, None, '10.45.0.2', state['aaa_plan']
+    if fault('asks-twice') and 'identity_in_request: false' in session:
+        state['aaa'].append('dropped')
+    if (dnn == 'office' or fault('asked-for-all')) and not fault('not-asked'):
+        if not authentication(own and {'password_file': own[1]}):
+            state['ue_log'].append(f"PDU Session Establishment Reject: cause X (#{'26' if fault('other-cause') else '29'})")
+            state['upf'] = 1 if fault('left-at-upf') else 0
+            return
+        if not fault('not-authorized'):
+            state['address'] = plan.get('address', state['address'])
+    if state['address'] in state['taken']:
+        state['address'] = '10.45.0.3'
+    down = plan.get('ambr', '1000,1000').split(',')[1]
+    state['ue_log'].append(f"PDU Session Establishment Accept: PDU session 1 established: type 1, AMBR DL unit 6 value {down}")
+    state['upf'], state['ue'] = 1, True
+
+
+def dn_aaa_asks():
+    plan, log = state['aaa_plan'], state['aaa']
+    if plan.get('disconnect') or plan.get('coa'):
+        what = 'coa' if plan.get('coa') else 'disconnect'
+        if plan.get('forged') and not fault('takes-forged'):
+            count('smf_dn_aaa_requests_total', 'not_proven')
+            log.append(f'{what} answer=none')
+            return
+        log.append(f"{what} answer={'nak:503' if fault('nak') else 'ack'}")
+        if fault('nak') or fault('ack-alone'):
+            return
+        if what == 'coa':
+            up, down = plan['coa'].split(',')
+            state['ue_log'].append(f'PDU session 1: Session-AMBR now DL {down} (unit 6) / UL {up} (unit 6)')
+            state['rate'] = 0 if fault('all-stopped') else None if fault('not-at-upf') else int(up)
+        else:
+            state['ue_log'].append('PDU Session Release Command: PSI=1, cause X (#29)')
+            state['ue'], state['upf'] = False, 1 if fault('left-at-upf') else 0
+            if fault('address-kept'):
+                state['taken'].append(state['address'])
+
+
 def start_ue():
+    state['ue_log'], state['behind'] = [], False
     if fault('no-session'):
         return
+    if 'secondary_authentication:' in state['smf']:
+        return dn_aaa_session()
     has_chf = 'chf: http://chf:8000' in state['smf']
     if has_chf and not fault('chf-not-asked'):
         state['s'] = {'n': 0, 'open': {}, 'since': 0, 'grant': None, 'left': 0, 'over': False}
@@ -291,6 +377,11 @@ def run(pod, command):
         net(pod, command[2:])
     if command[0] == 'sh' and 'own-sbi' in command:
         own_sbi(pod, command[4], command[5:])
+    if command[0] == 'sh' and '/tmp/plan' in command[2] and pod == 'aaa':
+        words = sys.stdin.read().split()
+        state['aaa_plan'] = dict(w.split('=', 1) if '=' in w else (w, '1') for w in words)
+        dn_aaa_asks()
+        end()
     if command[0] == 'sh' and '/tmp/plan' in command[2]:
         new_plan(json.loads(sys.stdin.read()))
         end()
@@ -304,6 +395,9 @@ def run(pod, command):
         end('node') if command[1] == '--dump' else nr_cli(pod, command[3])
     if text in ('true', 'test -x /tmp/nr-cli'):
         end()
+    if text == 'ip addr add 192.0.2.65/32 dev lo' and pod == 'ue-1':
+        state['behind'] = True
+        end()
     if text.startswith('ip addr add ') or text.startswith('ip addr del '):
         assert re.fullmatch(r'ip addr (add|del) 192\.0\.2\.(80|10|53)/32 dev lo', text), text
         state['hosts'] += 1 if command[2] == 'add' else -1
@@ -313,11 +407,12 @@ def run(pod, command):
     if text == 'ip link show uesimtun0':
         end(code=0 if state.get('ue') else 1)
     if text == 'ip -4 -o addr show uesimtun0':
-        end('9: uesimtun0    inet 10.45.0.2/24 scope global')
+        end(f"9: uesimtun0    inet {state['address']}/24 scope global")
     if text == 'date +%s':
         end('1767225660')
     if text == 'curl -s --max-time 10 http://127.0.0.1:9090/metrics':
-        end(f'# HELP smf_pcc_rules_not_charged_total x\nsmf_pcc_rules_not_charged_total {state["not_charged"]}')
+        end('\n'.join(['# HELP smf_pcc_rules_not_charged_total x', f'smf_pcc_rules_not_charged_total {state["not_charged"]}',
+                        f'upf_pfcp_sessions {state["upf"]}', *(f'{k} {v}' for k, v in state['counts'].items())]))
     sys.exit(f'{pod}: {text}')
 
 
@@ -333,9 +428,10 @@ if args[0] == 'exec':
         rule = re.search(r"description: '([^']*)'", args[-1])
         state['rule'] = rule[1] if rule else ''
         assert state['rule'] in ('', CHARGED, ALL), state['rule']
+        state['seed'] = args[-1]
         end('seeded ' + re.search(r"s\.imsi = '(\d+)'", args[-1])[1])
     pod, command = args[0].split('/')[1], args[args.index('--') + 1:]
-    if not state['pods'].get(pod, 0 if pod in ('ue-1', 'gnb-2') else 1):
+    if not state['pods'].get(pod, 0 if pod in ('aaa', 'ue-1', 'gnb-2') else 1):
         sys.exit(f'no pod of {pod}')
     run(pod, command)
 if args[:2] == ['get', 'configmap']:
@@ -347,10 +443,25 @@ if args[:2] == ['patch', 'configmap']:
 if args[:2] == ['rollout', 'restart']:
     assert not state['pods'].get('ue-1'), 'the UE is on while its network restarts'
     if args[2] == 'deployment/smf':
-        state['smf'], state['smf_log'], state['restarts'] = file_of('smf.yaml'), [], 0
+        state['smf'], state['smf_log'], state['restarts'], state['counts'] = file_of('smf.yaml'), [], 0, {}
         if 'chf:' not in state['smf']:
             state['smf_log'].append('Charging is off: no CHF is configured (smf.charging.chf)')
     end()
+if args[:5] == ['set', 'env', 'deployment/smf', '-c', 'smf']:
+    assert args[5:] in (['SMF_UDM=1'], ['SMF_UDM-']), text
+    state['env'] = args[5].rstrip('-') if args[5].endswith('=1') else ''
+    end()
+if text == 'delete secret verify-dn-aaa --ignore-not-found':
+    state['secret'] = None
+    end()
+if args[:4] == ['create', 'secret', 'generic', 'verify-dn-aaa']:
+    files = args[4].split('=', 1)[1]
+    state['secret'] = sorted(os.listdir(files))
+    assert state['secret'] == ['identity', 'password', 'shared', 'wrong'], state['secret']
+    values = {open(f'{files}/{name}').read() for name in state['secret']}
+    assert len(values) == 4 and min(map(len, values)) >= 32
+    open(STUB + '/secrets', 'w').write('\n'.join(sorted(values)))
+    end(code=1 if fault('no-secret') else 0)
 if args[:2] == ['rollout', 'status']:
     end()
 if args[0] == 'scale':
@@ -361,21 +472,29 @@ if args[0] == 'scale':
             start_ue()
         elif not n:
             state['ue'], state['s'] = False, None
+    if name == 'aaa' and n:
+        assert state['secret']
+        state['aaa'] = [] if fault('no-server') else ['ready']
     state['pods'][name] = n
     end()
 if args[:2] == ['get', 'pods'] and '-o name' in text:
     end('pod/x' if state['pods'].get(re.search(r'name=(\S+)', text)[1]) else '')
+if args[:2] == ['get', 'pods'] and 'podIP' in text:
+    end('10.0.0.9')
 if args[:2] == ['get', 'pod']:
     end('mongo-0')
 if args[:2] == ['get', 'pods']:
-    counts = {c: 0 for c in ('chf', 'gnb', 'pcf', 'smf', 'udr', 'ue', 'upf')}
+    counts = {c: 0 for c in ('aaa', 'chf', 'gnb', 'pcf', 'smf', 'udr', 'ue', 'upf')}
     counts['smf'] = state['restarts']
     counts['upf'] = 1 if fault('restarted') else 0
     asked = re.search(r'name in \((.*?)\)', text)[1].split(',')
+    if not state['pods'].get('aaa'):
+        del counts['aaa']
     end(' '.join(f'{c}={n}' for c, n in counts.items() if c in asked or c == 'ue' and 'ue-1' in asked))
 if args[0] == 'logs':
     name = args[1].split('/')[1]
     if name == 'chf':
         flush()
-    end('\n'.join({'chf': state['chf'], 'smf': state['smf_log']}.get(name, ['a line'])))
+    logs = {'chf': state['chf'], 'smf': state['smf_log'], 'aaa': state['aaa'], 'ue-1': state['ue_log']}
+    end('\n'.join(logs.get(name, ['a line'])))
 sys.exit(f'not known: {text}')

@@ -1,6 +1,7 @@
 # ue-1, the UE of verify-charging-aaa, IMSI 999700000000301, and gnb-2, the gNB that it goes to in
 # the case offline. scenario.sh writes the subscriber and the configuration of both
-# (verify-charging-aaa-sim) and then starts them. The UE has the rights of the UE of the base, and
+# (verify-charging-aaa-sim) and then starts them. The UE has the password for the DN-AAA server, and a
+# wrong one, when there are some. The UE has the rights of the UE of the base, and
 # gnb-2 those of the gNB: none.
 apiVersion: apps/v1
 kind: Deployment
@@ -48,12 +49,22 @@ spec:
               mountPath: /etc/nextgsim/ue.yaml
               subPath: ue-1.yaml
               readOnly: true
+            - name: dn-aaa
+              mountPath: /dn-aaa
+              readOnly: true
             - name: dev-tun
               mountPath: /dev/net/tun
       volumes:
         - name: config
           configMap:
             name: verify-charging-aaa-sim
+        - name: dn-aaa
+          secret:
+            secretName: verify-dn-aaa
+            optional: true
+            items:
+              - {key: password, path: password}
+              - {key: wrong, path: wrong}
         - name: dev-tun
           hostPath:
             path: /dev/net/tun

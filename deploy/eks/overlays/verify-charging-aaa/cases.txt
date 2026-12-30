@@ -26,3 +26,19 @@ restrict #3626 ^with a quota: web=200 https=yes; after it: web=none dns=none pag
 # the rating group 77 of the policy, at the PCF, and at the CHF for all that the flow carries; then
 # it has the default one. An unknown policy changes nothing, and the AF hears that.
 transfer-policy #2874,#2849 ^created=201 auth=none; unknown: created=201 auth=TP_NOT_KNOWN; in the window: 5004:77 5005:none; after it: 5004:none 5005:none; passed=100/100 group-77=100000 others=100000$
+# aaa-accept: the DN-AAA server of the DNN accepts the UE, which has its identity in the request, or
+# gives it when the SMF asks. A session of a DNN without a server is as before.
+aaa-accept #2670 ^in the request: server=identity,challenge,md5,accept smf=accepted ue=EAP-Success passed=20/20 at-upf=1; when asked: server=identity,challenge,md5,accept smf=accepted ue=EAP-Success passed=20/20 at-upf=1; without a server: server=none smf=none ue=none passed=20/20 at-upf=1; counted=1$
+# aaa-wrong-password: the server rejects the UE, which gets the EAP Failure with 5GSM cause #29.
+aaa-wrong-password #2670 ^server=identity,challenge,md5,reject smf=rejected ue=EAP-Failure cause=29 counted=yes session=no at-upf=0$
+# aaa-no-credentials: a UE that knows of no authentication has no identity: the server is not asked.
+aaa-no-credentials #2670 ^server=none smf=not_possible ue=none cause=29 counted=yes session=no at-upf=0$
+# aaa-silent: the server does not answer. The UE is refused, without an EAP message.
+aaa-silent #2670 ^server=identity,unanswered smf=no_server ue=none cause=29 counted=yes session=no at-upf=0$
+# aaa-authorizes: the server gives the session an address, 10/20 Mbps and a network behind the UE, in
+# place of the 1 Gbps of the subscription. A host in that network answers one in the data network.
+# 4 Mbps pass, and after a CoA-Request with 2/6 Mbps about half of it: 1000 of 2000, and a burst.
+aaa-authorizes #3682 ^address=10\.45\.7\.7/[0-9]+ down=20 behind=5/5 passed=2000; change: answer=ack now=2,6 passed=about-half$
+# aaa-ends: a Disconnect-Request that is made with another secret gets no answer, and the session
+# stays. The right one ends it, with cause #29 for the UE, and the address is free again.
+aaa-ends #3682 ^wrong secret: answer=none not-proven=1 passed=20/20; right one: answer=ack cause=29 at-upf=0; again: address=10\.45\.7\.7/[0-9]+$

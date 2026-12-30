@@ -22,6 +22,9 @@
 #                      #2720  session. ONE_TIME, ImmeRep and expiry.
 #   subscription       #2731  A DNN or session type that is not subscribed is refused, and so is a
 #                             session when the UDM does not answer. A running one stays.
+#   secondary-auth     #2670  A subscription that asks for a secondary authentication, for a DNN without
+#                             a DN-AAA server: no session, and one warning for each such DNN. The
+#                             server itself is in verify-charging-aaa.
 #   dns-delete         #3050  The DNS context of a session is deleted at the EASDF that has it, when
 #                             the NRF lists another one first by then. That EASDF is overloaded at
 #                             first, and asked again.
@@ -135,6 +138,7 @@ CASES+=" charging"
 CASES+=" charging-kept"
 CASES+=" charging-online"
 CASES+=" framed-routes"
+CASES+=" secondary-auth"
 CASES+=" tsc"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"

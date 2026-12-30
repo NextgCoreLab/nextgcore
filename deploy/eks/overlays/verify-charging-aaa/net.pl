@@ -8,6 +8,7 @@
 #                              counter for the datagrams of `send`
 #   report RUN                 `RECEIVED IN-A-ROW`: how many datagrams of the run came, and how many
 #                              of them before the first gap
+#   ask ADDRESS N              how many answers come to N datagrams for `behind`
 #   stop                       ends the servers
 # In the UE's pod, through the interface of its session:
 #   send RUN FROM TO RATE PORT the datagrams FROM to TO of a run, RATE each second. Each is an IP
@@ -16,6 +17,8 @@
 #                              an answer. A name is looked up first
 #   lookup NAME                its address, or `none`
 #   open HOST PORT             `yes` when a TCP connection is made, else `no`
+#   behind ADDRESS             a host behind the UE, which has this address: it sends back what comes
+#                              from the session for 30 s, without this process
 use strict;
 use warnings;
 use Socket;
@@ -29,6 +32,7 @@ my %ADDRESS = ('web.example' => $WEB, 'page.example' => $PAGE);
 my $SHIFT = $ENV{NET_PORT_SHIFT} // 0;
 my ($IFACE, $PID) = ($ENV{NET_IFACE} // 'uesimtun0', $ENV{NET_PID} // '/tmp/net.pid');
 my @COUNTED = (5004, 5005);
+my $BEHIND = 5006;
 use constant { PAYLOAD => 972, BIND_TO_DEVICE => 25, PATIENCE => 4 };
 my ($mode, @args) = @ARGV;
 
@@ -56,6 +60,13 @@ sub answer_dns { # QUERY: the answer, an address or NXDOMAIN
     return substr($q, 0, 2) . pack('n5', $address ? 0x8180 : 0x8183, 1, $is_a ? 1 : 0, 0, 0) . $question
         . ($is_a ? pack('nnnNn', 0xC00C, 1, 1, 1, 4) . inet_aton($address) : '');
 }
+sub away { # goes on without this process, which has the ID of the other one
+    defined(my $pid = fork) or die "no process: $!\n";
+    return $pid if $pid;
+    POSIX::setsid();
+    open STDIN, '<', '/dev/null'; open STDOUT, '>', '/dev/null'; open STDERR, '>', '/dev/null';
+    return 0;
+}
 sub hosts {
     stop();
     my $udp = sub { IO::Socket::INET->new(Proto => 'udp', LocalAddr => $_[0], LocalPort => $_[1] + $SHIFT, ReuseAddr => 1) || die "no port $_[1]: $!\n" };
@@ -63,16 +74,13 @@ sub hosts {
     my %is = map { (fileno $_->[0]) => $_ } [$udp->($DNS, 53), 'dns'], (map { [$udp->($WEB, $_), 'count'] } @COUNTED),
         [$tcp->($WEB, 80), 'web'], [$tcp->($WEB, 443), 'nothing'], [$tcp->($PAGE, 8080), 'page'];
     setsockopt $_->[0], SOL_SOCKET, SO_RCVBUF, 4 << 20 for grep { $_->[1] eq 'count' } values %is;
-    defined(my $pid = fork) or die "no process: $!\n";
-    if ($pid) {
+    if (my $pid = away()) {
         open my $f, '>', $PID or die "$PID: $!\n";
         print $f $pid;
         close $f;
         print "ready\n";
         return;
     }
-    POSIX::setsid();
-    open STDIN, '<', '/dev/null'; open STDOUT, '>', '/dev/null'; open STDERR, '>', '/dev/null';
     $SIG{PIPE} = 'IGNORE';
     my (%came, %row);
     while (1) {
@@ -101,6 +109,16 @@ sub report {
     $s->send("report $_[0]");
     ready($s, 2) && defined $s->recv(my $said, 100) or die "the counter does not answer\n";
     print "$said\n";
+}
+sub ask {
+    my ($address, $n) = @_;
+    my $s = IO::Socket::INET->new(Proto => 'udp', LocalAddr => $WEB, PeerAddr => $address, PeerPort => $BEHIND + $SHIFT) or die "$!\n";
+    my $back = 0;
+    for (1 .. $n) {
+        $s->send("asked $_");
+        $back++ if ready($s, 0.5) && defined $s->recv(my $said, 100);
+    }
+    return $back;
 }
 
 # --- in the UE's pod --------------------------------------------------------------------------
@@ -142,6 +160,16 @@ sub get {
     my ($status) = $text =~ m{^HTTP/1\.[01] (\d+)} or return 'none';
     return $text =~ /^Location: *(\S+)/im ? "$status:$1" : $status;
 }
+sub behind {
+    my $s = through(SOCK_DGRAM, 'udp');
+    bind $s, to($_[0], $BEHIND) or die "not this address: $!\n";
+    return print "ready\n" if away();
+    my $end = now() + 30;
+    while ((my $left = $end - now()) > 0) {
+        next unless ready($s, $left) && defined(my $from = recv $s, my $data, 100, 0);
+        send $s, $data, 0, $from;
+    }
+}
 sub send_run {
     my ($run, $from, $to, $rate, $port) = @_;
     my $s = through(SOCK_DGRAM, 'udp');
@@ -158,6 +186,8 @@ sub send_run {
 if ($mode eq 'hosts') { hosts() }
 elsif ($mode eq 'stop') { stop() }
 elsif ($mode eq 'report') { report(@args) }
+elsif ($mode eq 'ask') { print ask(@args), "\n" }
+elsif ($mode eq 'behind') { behind(@args) }
 elsif ($mode eq 'send') { print send_run(@args), "\n" }
 elsif ($mode eq 'get') { print get(@args), "\n" }
 elsif ($mode eq 'lookup') { print lookup(@args) // 'none', "\n" }
