@@ -10,7 +10,7 @@ use super::moves_back_to_5gs::{acknowledge, connection, ends, prepare, GNB};
 use super::moves_to_eps::{ends_settled, establish, goes_to, session_of};
 use super::session_release::until;
 use super::*;
-use crate::gtp_path::set_sgw_port_for_test;
+use crate::gtp_path::{set_sgw_port_for_test, S5S8_SERVER_FOR_TEST};
 use crate::n2_transfer::test_view;
 use n4_build::pfcp_ie as ie;
 use nextgcore_gtp::v2::{Gtp2BearerContextIe, Gtp2CauseIe, Gtp2Header, Gtp2IeType, Gtp2Message};
@@ -20,15 +20,16 @@ use std::net::Ipv4Addr;
 
 const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// The SUPI of the UE 0x50 of `Sgw::create`.
-const SUPI: &str = "imsi-9019700000453205";
+pub(super) const SUPI: &str = "imsi-9019700000453205";
 const CREATE_BEARER: u8 = 95;
 const DELETE_BEARER: u8 = 99;
 
 /// A session with the PCF's `rules` that its UE has just taken to EPS: its reference and the
 /// PGW-C's control TEID.
-async fn in_eps(net: &Net, supi: &str) -> (String, u32) {
+pub(super) async fn in_eps(net: &Net, supi: &str) -> (String, u32) {
     net.sgw.handover.set((true, false));
     set_sgw_port_for_test(Some(net.sgw.port()));
+    *S5S8_SERVER_FOR_TEST.lock().unwrap() = Some(net.sgw.pgw.clone());
     let (reference, ..) = established(supi, &net.amf).await;
     net.amf.asked();
     let pco = [0x80, 0x00, 0x1A, 1, 5];
@@ -40,6 +41,7 @@ async fn in_eps(net: &Net, supi: &str) -> (String, u32) {
 
 async fn end(net: Net) {
     set_sgw_port_for_test(None);
+    *S5S8_SERVER_FOR_TEST.lock().unwrap() = None;
     net.end().await;
 }
 
@@ -348,6 +350,7 @@ async fn a_flow_with_ipv6_filters_gets_its_bearer_3818() {
     let _tunnel = tunnel_to(&net.upf.client, true).await;
     net.sgw.handover.set((true, false));
     set_sgw_port_for_test(Some(net.sgw.port()));
+    *S5S8_SERVER_FOR_TEST.lock().unwrap() = Some(net.sgw.pgw.clone());
     let (reference, _) = establish(SUPI, IPV4V6, net.amf.port).await;
     let pco = [0x80, 0x00, 0x1A, 1, 5];
     let to = (0x3805, HERE);

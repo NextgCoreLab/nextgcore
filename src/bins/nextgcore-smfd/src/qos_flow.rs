@@ -423,7 +423,7 @@ impl QosFlow {
     }
 
     /// The flow for the UE (TS 24.501 §9.11.4.12).
-    fn description(&self) -> QosFlowDescription {
+    pub(crate) fn description(&self) -> QosFlowDescription {
         use qos_flow_param_id as id;
         let mut params = description_params(self.binding.five_qi, self.rates);
         if let Some(w) = self.binding.aver_window {
@@ -473,6 +473,15 @@ pub(crate) fn qos_rule(qri: u8, qfi: u8, precedence: u8, filters: &[UeFilter]) -
         segregation: false,
         qfi,
     })
+}
+
+/// The deletion of the QoS rule `qri`.
+pub(crate) fn deleted_rule(qri: u8) -> QosRule {
+    QosRule {
+        identifier: qri,
+        code: qos_rule_code::DELETE_EXISTING_QOS_RULE,
+        ..Default::default()
+    }
 }
 
 /// No QoS rule of a session has the precedence of another one (TS 24.501 §9.11.4.13), and those of
@@ -745,6 +754,13 @@ pub(crate) fn all_for_ue(rules: &[SdfRule], flows: &[QosFlow]) -> AuthorizedQos 
     }
 }
 
+/// The encoded QoS rules of the flow `qfi`, by their identifiers.
+pub(crate) fn rules_on(rules: &[SdfRule], qfi: u8) -> BTreeMap<u8, Vec<u8>> {
+    let of_ue = rules.iter().filter_map(ue_rule).filter(|r| r.qfi == qfi);
+    let encoded = |r: QosRule| (r.identifier, encode_qos_rules(&[r]));
+    of_ue.map(encoded).collect()
+}
+
 /// Those `unsynced` names, for a PDU SESSION MODIFICATION COMMAND: created as they are
 /// now, or deleted. The UE processes them in order, so the deletions come first: a new
 /// rule may have the precedence of one that is gone.
@@ -754,11 +770,7 @@ pub(crate) fn changes_for_ue(
     flows: &[QosFlow],
 ) -> AuthorizedQos {
     let now = all_for_ue(rules, flows);
-    let gone = |identifier: &u8| QosRule {
-        identifier: *identifier,
-        code: qos_rule_code::DELETE_EXISTING_QOS_RULE,
-        ..Default::default()
-    };
+    let gone = |identifier: &u8| deleted_rule(*identifier);
     let gone_flow = |identifier: &u8| QosFlowDescription {
         identifier: *identifier,
         code: qos_flow_description_code::DELETE_NEW_QOS_FLOW_DESCRIPTION,

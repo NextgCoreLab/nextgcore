@@ -406,7 +406,7 @@ impl FTeid {
 // ============================================================================
 
 /// Bearer QoS parameters
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BearerQos {
     /// Pre-emption Capability (1 bit)
     pub pre_emption_capability: bool,

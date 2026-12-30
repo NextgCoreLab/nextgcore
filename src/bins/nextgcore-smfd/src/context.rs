@@ -826,6 +826,8 @@ pub struct SmfBearer {
     pub rule_of_ue: Option<crate::eps_rules::RuleOfUe>,
     /// The one it has after the Update Bearer Request that is on its way.
     pub next_rule_of_ue: Option<crate::eps_rules::RuleOfUe>,
+    /// What the UE has of the QoS flow for 5GS, if it is the bearer of one (#3805).
+    pub at_ue: crate::eps_flow_changes::AtUe,
 }
 
 impl SmfBearer {
@@ -862,6 +864,7 @@ impl SmfBearer {
             is_ebi_revoked: false,
             rule_of_ue: None,
             next_rule_of_ue: None,
+            at_ue: Default::default(),
         }
     }
 
@@ -1275,6 +1278,7 @@ impl SmfSess {
     pub fn is_in_5gs(&mut self) {
         (self.epc, self.moved_to_eps) = (false, false);
         crate::eps_takeover::is_in_5gs(self);
+        self.qos_changes.is_back();
         self.sgw_s5c_ip = IpAddr::default();
         (self.sgw_restart_counter, self.sgw_attached_at) = (None, None);
     }
@@ -3543,6 +3547,13 @@ impl SmfContext {
             };
             let before = map.get(&smf_seid).cloned();
             match (msg_type, cause) {
+                // #3899: seen after the answer to the deletion. Under this guard, as an end of
+                // the session removes these peers last.
+                (mt::SESSION_MODIFICATION_REQUEST, Some(1))
+                    if before.is_none() && !self.has_n4_session(smf_seid) =>
+                {
+                    return false;
+                }
                 (mt::SESSION_ESTABLISHMENT_REQUEST | mt::SESSION_MODIFICATION_REQUEST, Some(1)) => {
                     let fars = map.entry(smf_seid).or_default();
                     if msg_type == mt::SESSION_ESTABLISHMENT_REQUEST {
@@ -3565,6 +3576,21 @@ impl SmfContext {
             self.persist_soon();
         }
         changed
+    }
+
+    /// Whether the N4 session of `smf_seid` has not ended: its UPF is recorded, or its leg at
+    /// an I-UPF. A state file of 0.1.0 does not name the UPF; its sessions have an SM context.
+    fn has_n4_session(&self, smf_seid: u64) -> bool {
+        if crate::iupf::is_leg_seid(smf_seid) {
+            let psa_seid = crate::iupf::psa_seid_of(smf_seid);
+            return read_through(&self.iupf_legs, "iupf_legs").contains_key(&psa_seid);
+        }
+        if read_through(&self.session_upfs, "session_upfs").contains_key(&smf_seid) {
+            return true;
+        }
+        let sess = self.sess_find_by_seid(smf_seid);
+        sess.and_then(|s| s.sm_context_ref)
+            .is_some_and(|r| read_through(&self.pfcp_sessions, "pfcp_sessions").contains_key(&r))
     }
 
     /// Whether `smf_seid` is a 5G session's, the kind the snapshot carries.
@@ -6684,6 +6710,105 @@ mod tests {
         assert!(!m.contains_key(&0x0777), "only restored sessions' peers");
         drop(m);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The requests of [`late_modification`]: one that gives FAR 2 a peer.
+    fn far_2_toward(ip: [u8; 4]) -> Vec<u8> {
+        use crate::n4_build::{build_session_modification_request, SessionModificationParams};
+        build_session_modification_request(&SessionModificationParams {
+            update_fars_activate: vec![(2, 0, Some((0x0100, 0x78, Some(ip), None)), false)],
+            ..Default::default()
+        })
+    }
+
+    /// #3899: the answer to a modification can be seen after that to the deletion. It brings
+    /// no session back. One that is there gets its first peer, also one from the state file of
+    /// 0.1.0, which does not name the UPF, and the leg at an I-UPF.
+    #[test]
+    fn a_late_modification_brings_no_session_back_3899() {
+        let accepted = [0u8, 19, 0, 1, 1];
+        let moved = far_2_toward([10, 0, 0, 6]);
+        let mut ctx = SmfContext::new();
+        ctx.init(64, 256, 512);
+        let old = ctx.sm_context_add("imsi-001010000003899", 5).unwrap();
+        let reference = old.sm_context_ref.clone().unwrap();
+        let (psa, leg) = (0x3899, crate::iupf::leg_seid(0x3899));
+        let upf = "upf:8805".to_string();
+        ctx.session_upfs.write().unwrap().insert(psa, upf);
+        ctx.iupf_legs.write().unwrap().insert(
+            psa,
+            serde_json::from_value(serde_json::json!({
+                "smfSeid": leg, "upfSeid": 1, "n3": [1, [10, 0, 0, 1]],
+                "n9": [2, [10, 0, 0, 1]], "psaUl": [3, [10, 0, 0, 2]],
+            }))
+            .unwrap(),
+        );
+        ctx.pfcp_sessions
+            .write()
+            .unwrap()
+            .insert(reference.clone(), 0x99);
+        let has = |seid: u64| ctx.far_peers.read().unwrap().contains_key(&seid);
+        let all = [psa, leg, old.smf_n4_seid];
+        for seid in all {
+            // The establishment gave no peer.
+            assert!(!ctx.note_far_edits(seid, 50, &[], &accepted));
+            assert!(ctx.note_far_edits(seid, 52, &moved, &accepted));
+            assert!(has(seid), "{seid:#x} is there");
+            assert!(ctx.note_far_edits(seid, 54, &[], &accepted));
+        }
+        ctx.session_upfs.write().unwrap().remove(&psa);
+        ctx.iupf_legs.write().unwrap().remove(&psa);
+        ctx.pfcp_sessions.write().unwrap().remove(&reference);
+        for seid in all {
+            assert!(!ctx.note_far_edits(seid, 52, &moved, &accepted));
+            assert!(!has(seid), "{seid:#x} is gone");
+        }
+    }
+
+    /// #3899: the same while the session ends, whichever comes first.
+    #[tokio::test]
+    async fn no_peer_stays_of_a_session_that_ends_meanwhile_3899() {
+        let _state = PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = SeededState::track();
+        smf_context_init(64, 256, 512);
+        let accepted = [0u8, 19, 0, 1, 1];
+        let moved = far_2_toward([10, 0, 0, 6]);
+        let handle = smf_self();
+        for n in 0..300u64 {
+            let (seid, reference) = {
+                let ctx = handle.read().unwrap();
+                let sess = ctx.sm_context_add("imsi-001010000003899", 5).unwrap();
+                let reference = sess.sm_context_ref.clone().unwrap();
+                let seid = derive_cp_n4_seid(&reference);
+                let upf = "upf:8805".to_string();
+                ctx.session_upfs.write().unwrap().insert(seid, upf);
+                let mut sessions = ctx.pfcp_sessions.write().unwrap();
+                sessions.insert(reference.clone(), 0x99);
+                (seid, reference)
+            };
+            let note = |kind, request: &[u8]| {
+                crate::up_path::note_session_request(seid, kind, request, &accepted);
+            };
+            std::thread::scope(|threads| {
+                threads.spawn(|| (0..20).for_each(|_| note(52, &moved)));
+                if n.is_multiple_of(2) {
+                    // As a session in EPS, or one whose UPF has restarted.
+                    let ctx = handle.read().unwrap();
+                    ctx.pfcp_sessions.write().unwrap().remove(&reference);
+                    drop(ctx);
+                    note(54, &[]);
+                    note(52, &moved);
+                    crate::pfcp_path::forget_session_peer(seid);
+                } else {
+                    crate::take_sm_context(&reference);
+                }
+            });
+            let ctx = handle.read().unwrap();
+            let left = ctx.far_peers.read().unwrap().contains_key(&seid);
+            drop(ctx);
+            crate::take_sm_context(&reference);
+            assert!(!left, "round {n}");
+        }
     }
 
     /// #1028 review M1: the N3 peer a modification installs or moves is persisted
