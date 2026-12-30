@@ -246,12 +246,11 @@ async fn only_a_request_that_fits_ends_a_session_3682() {
     let set = handle.write().unwrap().set_state_file(path.clone());
     set.unwrap();
     let (outcome, _) = answered.take(&good, HERE, NOW + WINDOW).await;
-    let on_disk = std::fs::read(&path);
+    let on_disk = crate::context::state_records::file_for_test(&path).unwrap();
     handle.write().unwrap().clear_state_file_for_test();
     let _ = std::fs::remove_file(&path);
     assert_eq!(outcome, Outcome::Ack);
     assert!(!is_there());
-    let on_disk: serde_json::Value = serde_json::from_slice(&on_disk.unwrap()).unwrap();
     let on_disk = &on_disk["policyBindings"];
     assert!(on_disk[&reference]["release_command"].is_array());
     {

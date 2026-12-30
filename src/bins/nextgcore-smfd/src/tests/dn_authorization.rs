@@ -254,7 +254,7 @@ async fn a_change_without_a_pcf_3682() {
     // One change after the other, the subscription's too.
     let before = SmContextLock::acquire(followed_locks(), &reference).await;
     assert_eq!(asked(&reference, 1, &[(26, &second)]).await, (44, None));
-    let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let on_disk = crate::context::state_records::file_for_test(&path).unwrap();
     handle.write().unwrap().clear_state_file_for_test();
     let _ = std::fs::remove_file(&path);
     let on_disk = &on_disk["policyBindings"][&reference]["dn_aaa"]["authorization"];

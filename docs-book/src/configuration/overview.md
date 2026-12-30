@@ -242,8 +242,9 @@ fetches the lists itself.
 ### Durable state snapshots
 
 Ten NFs can persist their long-lived runtime state in a file and reload it at boot. For all
-but udrd it is a full-store JSON snapshot, rewritten on every mutation; udrd appends each
-change to a log (#2978, see [UDR](./udr.md)), as udmd does with its own state file.
+but udrd and smfd it is a full-store JSON snapshot, rewritten on every mutation; those two
+append each change to a log (#2978, see [UDR](./udr.md); #3232, see
+[SMF](./smf.md#state-file)), as udmd does with its own state file.
 They are: **nrfd** (NF registry),
 **nssfd** (NSSAI-availability subscriptions and data), **nsacfd** (admission
 counters), **udrd** (the non-subscriber resource trees), **nefd** (TS 29.122

@@ -849,10 +849,7 @@ async fn a_report_is_on_disk_before_it_is_sent_3157() {
         if req.header.uri.ends_with("/update") {
             let (info, body) = pcf.updates.last().unwrap();
             let key = info.rsplit('=').next().unwrap();
-            let state: Value = std::fs::read(&file)
-                .ok()
-                .and_then(|state| serde_json::from_slice(&state).ok())
-                .unwrap_or_default();
+            let state = crate::context::state_records::file_for_test(&file).unwrap_or_default();
             let bindings = state["policyBindings"].as_object();
             let held = |b: &Value| {
                 let held = &b["usage"]["unanswered"];

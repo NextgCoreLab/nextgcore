@@ -250,12 +250,14 @@ impl UdmRestoration {
         let smf = smf_self();
         let smf = smf.read().unwrap_or_else(PoisonError::into_inner);
         let mut sessions = smf.policy_bindings.write();
-        let sessions = sessions.as_mut().map_err(|_| ());
+        let Ok(sessions) = sessions.as_mut() else {
+            return Vec::new();
+        };
         let mut affected = Vec::new();
-        for (of, b) in sessions.ok().into_iter().flat_map(|all| all.iter_mut()) {
-            if among.is_some_and(|among| !among.contains(of)) || !is_affected(loss, b) {
-                continue;
-            }
+        let is_one = |of: &String, b: &PolicyBinding| {
+            among.is_none_or(|among| among.contains(of)) && is_affected(loss, b)
+        };
+        sessions.change_each(is_one, |of, b| {
             if loss.moves_udm() {
                 b.sdm_subscription_udm = None;
             }
@@ -268,7 +270,7 @@ impl UdmRestoration {
             if owed.registration || owed.subscription.is_some() {
                 affected.push((of.clone(), owed));
             }
-        }
+        });
         affected
     }
 
