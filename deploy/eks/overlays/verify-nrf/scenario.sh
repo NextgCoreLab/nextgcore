@@ -12,6 +12,8 @@
 #   dnn            #2717  The DNN is served in a slice that was asked for.
 #   subscribers    #2710  The ranges of a map entry, of the CHF and of the PCF count, and one
 #                         entry covers all that was asked for. Digits do not cover a NAI (#3540).
+#   area           #3514  Of two SMFs with a tracking area each, the one that serves the TAI.
+#   mbs            #3629  The MB-SMF of an MBS session, by its range of TMGIs or its list of sessions.
 #   access         #2709  allowedNssais, allowedPlmns and allowedNfDomains hide an NF from others,
 #                         and from a requester whose value is not known. The producer's own PLMN
 #                         is allowed, the list of a service prevails, and the slices of a
@@ -30,7 +32,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="service-map allowed-types slices dnn subscribers access cut token"
+CASES="service-map allowed-types slices dnn subscribers area mbs access cut token"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

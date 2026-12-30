@@ -23,6 +23,8 @@
 #                    request passes both.
 #   plmn      #3068  A target in another PLMN is reached through the SEPP. Without a SEPP the
 #                    answer is 504, also for an address where a producer listens.
+#   area      #3514  Of two SMFs with a tracking area each, the one that serves the TAI, also when
+#                    one was asked for right after the other.
 #   notify    #3070  A notification gets to the default subscription for its class of N1
 #                    messages, at the callback URI of that. Without one it is refused.
 #
@@ -34,7 +36,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="query address share location token binding next plmn notify"
+CASES="query address share location token binding next plmn area notify"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 SCP=http://127.0.0.1:7790
@@ -67,6 +69,12 @@ ask() {
     abroad-pinned)
       args+=(-H "3gpp-Sbi-Target-apiRoot: http://127.0.0.1:7801"
         -H '3gpp-Sbi-Discovery-target-plmn-list: [{"mcc":"002","mnc":"02"}]')
+      ;;
+    area-*)
+      args+=(-H "3gpp-Sbi-Discovery-target-nf-type: SMF"
+        -H "3gpp-Sbi-Discovery-requester-nf-type: $4"
+        -H "3gpp-Sbi-Discovery-service-names: nnrf-nfm"
+        -H "3gpp-Sbi-Discovery-tai: {\"plmnId\":{\"mcc\":\"999\",\"mnc\":\"70\"},\"tac\":\"${3#area-}\"}")
       ;;
     notify-*)
       args+=(-H "3gpp-Sbi-Callback: Namf_Communication_N1MessageNotify"

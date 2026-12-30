@@ -81,6 +81,8 @@
 #                             the PCFs known from before are used, and there is no local policy. A PCF
 #                             that is overloaded is asked again, and only its refusal is one of the
 #                             subscriber (#2728).
+#   pcf-busy           #3535  The PCF asks for 20 s of rest: the UE has to wait about so long, not 10
+#                             minutes, and has its session then.
 #   default-qos        #2723  The PCF gets the subscribed default QoS with the session and when it
 #                             changes, and the UE and the gNB what the PCF makes of it.
 #   gbr-default        #2741  The 5QI of the default QoS flow is the PCF's, whatever the DNN is called. A
@@ -126,7 +128,7 @@ set -uo pipefail
 CASE="${VERIFY_CASE:-all}"
 CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription dns-delete not-charged"
 CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
-CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos gbr-default eps-move"
+CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice pcf-busy default-qos gbr-default eps-move"
 CASES+=" ipv6"
 CASES+=" ethernet"
 CASES+=" charging"
