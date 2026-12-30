@@ -426,10 +426,12 @@ pub async fn retrieve(state: &UeIdState, request: &SbiRequest) -> SbiResponse {
             )
         }
     };
+    let ue = nextgcore_sbi::log_redact::log_ue(&supi);
+    nextgcore_demo::demo_log!(debug, DEMO_KEY, "ueid: {ue} is {supi}, {external_id}");
     nextgcore_demo::demo_log!(
         info,
         DEMO_KEY,
-        "ueid ipv4={} afId={} af={af} externalId={external_id}",
+        "ueid ipv4={} afId={} af={af} ue={ue}",
         req.ipv4,
         req.af_id
     );
@@ -476,7 +478,7 @@ async fn bsf_supi(bsf_uri: &str, ipv4: std::net::Ipv4Addr) -> Lookup {
                 Some(s) if s.starts_with("imsi-") && crate::valid_ue_identity(&s) => {
                     Lookup::Found(s)
                 }
-                Some(s) => Lookup::NotFound(format!("the binding's supi {s:?} is not usable")),
+                Some(_) => Lookup::NotFound("the binding's supi is not usable".into()),
                 None => Lookup::NotFound("the binding carries no supi".into()),
             }
         }
@@ -518,9 +520,9 @@ async fn udm_external_id(udm_uri: Option<String>, supi: &str) -> Lookup {
                 .and_then(|v| v.get("gpsi")?.as_str().map(str::to_string));
             match gpsi.as_deref().map(external_id_of_gpsi) {
                 Some(Some(e)) => Lookup::Found(e.to_string()),
-                Some(None) => Lookup::NotFound(format!(
-                    "the UDM's gpsi {gpsi:?} is not an extid-username@realm"
-                )),
+                Some(None) => {
+                    Lookup::NotFound("the UDM's gpsi is not an extid-username@realm".into())
+                }
                 None => Lookup::NotFound("the UDM returned no EXT_ID gpsi".into()),
             }
         }
@@ -761,6 +763,11 @@ mod tests {
     /// with its `extid-` prefix.
     #[test]
     fn retrieval_answers_the_bare_external_identifier() {
+        nextgcore_core::test_log::init();
+        let ue = nextgcore_sbi::log_redact::log_ue(SUPI);
+        let named = nextgcore_core::test_log::watch(format!("af={AF_SUB} ue={ue}"));
+        let debug = nextgcore_core::test_log::watch(format!("ueid: {ue} is {SUPI}, {EXT}"));
+        let external = nextgcore_core::test_log::watch(EXT);
         runtime().block_on(async {
             let (_b, bsf_uri, bsf_seen) = stub(bsf).await;
             let (_u, udm_uri, udm_seen) = stub(udm).await;
@@ -778,6 +785,14 @@ mod tests {
                 Some("EXT_ID")
             );
         });
+        // #3882: the line names the UE with `log_ue`, and a debug line says who that is.
+        assert!(!named.records().is_empty() && !debug.records().is_empty());
+        for line in external.records() {
+            assert!(
+                ["DEBUG", "TRACE"].iter().any(|l| line.starts_with(l)),
+                "{line}"
+            );
+        }
     }
 
     /// No External Identifier is a 404, and never the MSISDN instead. Neither is

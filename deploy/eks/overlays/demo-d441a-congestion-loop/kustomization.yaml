@@ -23,7 +23,8 @@
 #                       congestion-status through it).
 #   patches/ue-log-level.yaml   UE-V without its per-packet log lines.
 #   At debug, kubelet rotated the gNB and UE logs within a run on devtest1 and
-#   the captures lost asserted lines; every asserted line is info or warn.
+#   the captures lost asserted lines; every asserted line is info or warn, but
+#   for the few debug lines of pcfd's congestion_loop (pcf-state.yaml).
 #
 # Images: pcfd and nwdafd with --features demo-d441a-congestion-loop
 # (profiles/demo/profile.env adds them for this overlay); the gNB with nextgsim

@@ -532,9 +532,11 @@ impl LocationSample {
             loc,
             ts,
         } = self;
+        let ue = nextgcore_sbi::log_redact::log_ue(&supi);
+        log::debug!("ue-mobility: {ue} is {supi}");
         line(
             demo_active(),
-            &format!("ue-mobility ingest supi={supi} cell={}", describe(&loc)),
+            &format!("ue-mobility ingest ue={ue} cell={}", describe(&loc)),
         );
         engine.ingest_ue_location(&supi, cell, loc, ts);
         INGESTED.fetch_add(1, Ordering::Relaxed);

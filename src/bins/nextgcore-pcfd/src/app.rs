@@ -17887,6 +17887,9 @@ mod tests {
         crate::test_support::init_context();
         let peers = start_policy_data_peers(std::collections::HashMap::new()).await;
         let (ue_v, ue_b) = ("imsi-001010000465001", "imsi-001010000465002");
+        nextgcore_core::test_log::init();
+        let named = nextgcore_core::test_log::watch(log_ue(ue_b));
+        let by_supi = nextgcore_core::test_log::watch(ue_b);
         seed_subscriber_1383(ue_v);
         seed_subscriber_1383(ue_b);
         let pol_v = create_for_1383(ue_v, 1, "10.45.65.1", peers.smf_port).await;
@@ -18029,6 +18032,34 @@ mod tests {
             None,
             "restored: no cap recorded"
         );
+
+        // #3882: the lines name the UE with `log_ue`, and a debug line says who that is.
+        let gone = Action::Throttle {
+            sess_id: u64::MAX,
+            sm_policy_id: "none".into(),
+            supi: ue_b.into(),
+        };
+        assert!(crate::congestion_loop::execute(&s, &gone, obs(96)).is_none());
+        let of_the_loop = |watch: &nextgcore_core::test_log::Watch| {
+            let mut lines = watch.records();
+            lines.retain(|l| l.contains("::congestion_loop: "));
+            lines
+        };
+        let ue = log_ue(ue_b);
+        let lines = of_the_loop(&named);
+        for part in [
+            format!("action=throttle(ue={ue})"),
+            format!("action=restore(ue={ue})"),
+            format!("no session data for {ue}"),
+        ] {
+            assert!(lines.iter().any(|l| l.contains(&part)), "{part}: {lines:?}");
+        }
+        let lines = of_the_loop(&by_supi);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in lines {
+            assert!(line.starts_with("DEBUG "), "{line}");
+            assert!(line.ends_with(&format!("{ue} is {ue_b}")), "{line}");
+        }
         peers.udr.stop().await.ok();
         peers.smf.stop().await.ok();
     }

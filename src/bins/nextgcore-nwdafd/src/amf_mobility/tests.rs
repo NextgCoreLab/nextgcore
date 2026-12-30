@@ -359,6 +359,11 @@ fn a_notify_without_a_report_list_is_400() {
 async fn location_reports_become_a_ue_mobility_answer() {
     let _serving = ServingOnThisThread::new();
     let ctx = fresh_ctx("chain");
+    nextgcore_core::test_log::init();
+    let ue = nextgcore_sbi::log_redact::log_ue(SUPI);
+    let ingests =
+        nextgcore_core::test_log::watch(format!("ue-mobility ingest ue={ue} cell=00101-0000000"));
+    let by_supi = nextgcore_core::test_log::watch(SUPI);
     for (cell, ts) in [
         ("000000010", "2026-11-11T10:00:00Z"),
         ("000000010", "2026-11-11T10:00:20Z"),
@@ -370,6 +375,18 @@ async fn location_reports_become_a_ue_mobility_answer() {
             &amf_notification(SUPI, cell, "000001", ts),
         );
         assert_eq!(resp.status, 204);
+    }
+    // #3882: the lines name the UE with `log_ue`, and a debug line says who that is.
+    assert!(ingests.records().len() >= 3, "{:?}", ingests.records());
+    let mut lines = by_supi.records();
+    lines.retain(|l| l.contains("ue-mobility"));
+    assert!(lines.len() >= 3, "{lines:?}");
+    for line in lines {
+        assert!(line.starts_with("DEBUG "), "{line}");
+        assert!(
+            line.ends_with(&format!("ue-mobility: {ue} is {SUPI}")),
+            "{line}"
+        );
     }
     let resp = handle_analytics_info_query_with_ctx(&ctx, &ue_mobility_get(&[SUPI], "")).await;
     assert_eq!(resp.status, 200);

@@ -38,26 +38,28 @@ put() { local f="${work}/$1"; shift; printf '%s\n' "$@" >"${f}"; echo "${f}"; }
 # kubelet stamp at 13:SS (seconds) plus LINE.                           SS LINE
 at() { printf '2026-11-12T13:%s.000000000Z %s' "$1" "$2"; }
 
-UE_V=imsi-999700000000001 UE_B=imsi-999700000000002 CELL="${D441A_CELL}"
+UE_V=ue-0000000a UE_B=ue-0000000b SUPI_V=imsi-999700000000001 SUPI_B=imsi-999700000000002 CELL="${D441A_CELL}"
 nw() { printf '[2026-11-12T13:00:00.000Z INFO  nextgcore_nwdafd::ran_congestion] [demo:d441a-congestion-loop] %s' "$1"; }
 pc() { printf '[2026-11-12T13:00:00.000Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: %s' "$1"; }
 ingest() { nw "ran-ingest cell=${CELL} tai=99970-000001 occupancy=$1% served_kbps=3603/5000 connected_ues=2 amf_ues_in_area=${2:-2} from=6b1d7e3c-0000-4000-8000-00000000465a"; }
 refused="$(nw 'ran-ingest refused (401): Unauthorized("missing or malformed Bearer [REDACTED]"); nothing ingested')"
 udc() { nw "udc GET USER_DATA_CONGESTION kind=$1 cell=000000010 congLevel=$2 → 200"; }
-throttle() { pc "observed=congLevel=91(ran-user-data-congestion) action=throttle(supi=$1) sm_policy_id=a705 ambr=1000000/1000000 bps (subscribed 1000000000/1000000000 bps, floor 500 kbps)"; }
-restore() { pc "observed=congLevel=0(ran-user-data-congestion) action=restore(supi=$1) sm_policy_id=a705 reason=below-threshold"; }
+throttle() { pc "observed=congLevel=91(ran-user-data-congestion) action=throttle(ue=$1) sm_policy_id=a705 ambr=1000000/1000000 bps (subscribed 1000000000/1000000000 bps, floor 500 kbps)"; }
+# pcfd's debug line on whose name NAME is, before each throttle and restore.  NAME SUPI
+named() { pc "$1 is $2" | sed 's/ INFO  / DEBUG /'; }
+restore() { pc "observed=congLevel=0(ran-user-data-congestion) action=restore(ue=$1) sm_policy_id=a705 reason=below-threshold"; }
 smf_cap='[2026-11-12T13:00:00.000Z INFO  nextgcore_smfd] Applying PCF-updated policy to ref=2: AMBR UL/DL=1000000/1000000 bps, 5QI=9'
 smf_up='[2026-11-12T13:00:00.000Z INFO  nextgcore_smfd] Applying PCF-updated policy to ref=2: AMBR UL/DL=1000000000/1000000000 bps, 5QI=9'
 qer='[2026-11-12T13:00:00.000Z INFO  nextgcore_upfd] Installed 1 QERs for SEID=0x2'
 n1='2026-11-12T13:00:00.000000Z  INFO nextgsim_ue::app::task: PDU session 1: network set Session-AMBR DL 1 (unit 6) / UL 1 (unit 6)'
 
-# One loop-mode capture directory. Overrides: NW PCF SMF UPF UEB (one line per
+# One loop-mode capture directory. Overrides: NW NAMED PCF SMF UPF UEB (one line per
 # array element). The default is a complete statistics run whose LAST nwdafd
 # line is the refused tokenless POST (the devtest1 shape).
 mkdir_run() {
   local d="${work}/$1"; mkdir -p "${d}"
   printf '%s\n' "${NW[@]}"  >"${d}/nwdaf-chain.txt"
-  printf '%s\n' "${PCF[@]}" >"${d}/pcf-chain.txt"
+  printf '%s\n' "${NAMED[@]}" "${PCF[@]}" >"${d}/pcf-chain.txt"
   printf '%s\n' "${SMF[@]}" >"${d}/smf-chain.txt"
   printf '%s\n' "${UPF[@]}" >"${d}/upf-chain.txt"
   printf '%s\n' "${UEB[@]}" >"${d}/ue-b-chain.txt"
@@ -66,6 +68,7 @@ mkdir_run() {
 defaults() {
   NW=("$(at 10:00 "$(ingest 20.0)")" "$(at 11:00 "$(udc statistics 20)")" "$(at 20:00 "$(ingest 95.0)")"
       "$(at 21:00 "$(udc statistics 95)")" "$(at 50:00 "$(ingest 1.0)")" "$(at 59:00 "${refused}")")
+  NAMED=("$(at 10:00 "$(named "${UE_V}" "${SUPI_V}")")" "$(at 10:01 "$(named "${UE_B}" "${SUPI_B}")")")
   PCF=("$(at 21:10 "$(throttle "${UE_B}")")" "$(at 50:10 "$(restore "${UE_B}")")")
   SMF=("$(at 21:20 "${smf_cap}")" "$(at 50:20 "${smf_up}")")
   UPF=("$(at 21:30 "${qer}")" "$(at 50:30 "${qer}")")
@@ -81,7 +84,7 @@ breaks "the refused tokenless POST is not an ingest" '' d441a_ingests "$(put i2.
 # 10 s before the default restore), 15 s of quiet polls, min_hold_secs 10.
 #                                                       DIR KIND [T_STOP] [MIN_HOLD]
 T_STOP_DEFAULT='2026-11-12T13:50:00.000000000Z'
-chain() { d441a_chain "$1" "${CELL}" "${UE_V}" "${UE_B}" "$2" "${3:-${T_STOP_DEFAULT}}" 15 "${4:-10}"; }
+chain() { d441a_chain "$1" "${CELL}" "${SUPI_V}" "${SUPI_B}" "$2" "${3:-${T_STOP_DEFAULT}}" 15 "${4:-10}"; }
 defaults
 holds "statistics chain, refused POST last" chain "$(mkdir_run ok-stat)" statistics
 defaults
@@ -101,6 +104,12 @@ defaults; PCF=("$(at 21:10 "$(throttle "${UE_B}")")" "$(at 22:10 "$(throttle "${
 breaks "two throttles" "expected exactly one throttle" chain "$(mkdir_run twothrottles)" statistics
 defaults; PCF=("$(at 21:10 "$(throttle "${UE_V}")")" "$(at 50:10 "$(restore "${UE_V}")")")
 breaks "UE-V throttled" "UE-V was throttled or restored" chain "$(mkdir_run uev)" statistics
+defaults; NAMED=("${NAMED[0]}")
+breaks "no debug line on the throttled UE" "no debug line of pcfd says who ${UE_B} is" chain "$(mkdir_run noname)" statistics
+defaults; PCF=("${PCF[@]/ue=${UE_B}/supi=${SUPI_B}}")
+breaks "a SUPI in the line" "has no name of a UE" chain "$(mkdir_run supi)" statistics
+defaults; NAMED=("$(at 10:01 "$(named "${UE_B}" imsi-999700000000003)")")
+breaks "a third UE throttled" "expected exactly one throttle of ${SUPI_B}" chain "$(mkdir_run third)" statistics
 defaults; PCF=("$(at 10:30 "$(throttle "${UE_B}")")" "$(at 50:10 "$(restore "${UE_B}")")")
 breaks "throttle before the UDC answer" "the throttle precedes the UDC answer" chain "$(mkdir_run ooo)" statistics
 defaults; SMF=("$(at 50:20 "${smf_up}")")
