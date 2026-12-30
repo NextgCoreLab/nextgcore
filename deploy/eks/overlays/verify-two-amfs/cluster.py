@@ -467,7 +467,9 @@ class Cluster(dict):
             return f'pod/{app[1]}-0' if self['pods'].get(app[1], 1) else ''
         if app:
             return str(self['restarts'])
-        return ' '.join(f'{nf}={1 if fault("restart") and nf == "smf" else 0}' for nf in (FIRST, SECOND, 'smf', 'udm', 'pcf')) + ' '
+        # Of `restarts`: an app without a pod is not in the answer.
+        apps = re.search(r'app\.kubernetes\.io/name in \(([^)]*)\)', joined)[1].split(',')
+        return ''.join(f'{nf}={1 if fault("restart") and nf == "smf" else 0} ' for nf in apps if self['pods'].get(nf, 1))
 
     def call(self, args):
         joined = ' '.join(args)

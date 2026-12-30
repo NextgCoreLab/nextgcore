@@ -55,8 +55,8 @@ selected() { # AMF: the slices of its last registration
 case_amf_of_slices() {
   # An AMF of the dev profile that asks for tokens takes no registration from another one: the
   # request has none. With AMF_UNSAFE_ACCEPT_ANY_AMF it takes one from anybody, so this case does not
-  # cover how an AMF of the production profile knows the other one: by its certificate. No AMF serves SST 3, so the gNB does not choose the AMF by the slices, but by
-  # the capacity.
+  # cover how an AMF of the production profile knows the other one: by its certificate.
+  # No AMF serves SST 3, so the gNB does not choose the AMF by the slices, but by the capacity.
   without_tokens || return
   amfs 's/^( *set:) 1$/\1 2/' '' "${SST_2}"'
 s/^( *)amf_name: .*/&\
@@ -72,10 +72,12 @@ s/^( *)amf_name: .*/&\
   wait_for 40 answered
   seen+="; no answer: passed-on=$(count amf passed-on) left-open=$(count amf left-open) $(selected amf) ping=$(ping_dn) at=$(settled_at first)"
   signal amf-2 nf-binary CONT
+  mkdir -p "${S}/amf-of-slices" && log_of amf-2 >"${S}/amf-of-slices/amf-2-first.log" # it ends with the pod
   stop amf-2 && kill_ue && await_n 90 2 amf allowed && wait_for 120 has_session || { seen+=" and the UE is not back"; return; }
   wait_for 40 answered
   seen+="; not there: passed-on=$(count amf passed-on) left-open=$(count amf left-open) selections=$(count amf allowed) $(selected amf)"
   seen+=" ping=$(ping_dn) at=$(settled_at first) $(ues 1 0)"
+  start amf-2 || seen+=" and the second AMF does not start again"
 }
 
 # --- two AMF Sets, an idle UE ----------------------------------------------------------------
