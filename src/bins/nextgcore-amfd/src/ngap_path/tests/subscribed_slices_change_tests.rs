@@ -364,7 +364,9 @@ async fn a_ue_without_a_slice_registers_again_3912() {
         );
         assert_eq!(rig.allowed(id), []);
         let ending = if emergency { vec![2] } else { vec![1, 2] };
-        assert_eq!(rig.server.sessions_without_slice(id), ending);
+        let mut found = rig.server.sessions_without_slice(id);
+        found.sort_unstable();
+        assert_eq!(found, ending);
         assert!(!got.released);
         let got = rig.complete(id, 0).await;
         assert_eq!(got.released, !emergency);
