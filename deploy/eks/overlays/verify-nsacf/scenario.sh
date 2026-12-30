@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The run of verify-nsacf, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
-# In the pod verify-nsacf, peer.pl starts the NSACF of the image and is everything around it: the
-# NRF, two AMFs, an SMF and an NWDAF. VERIFY_CASE is one of these cases, or `all`, in this order:
+# In the pod verify-nsacf, peer.pl starts the NSACF of the image, or three for the last cases, and
+# is everything around it: the NRF, two AMFs, an SMF and an NWDAF. VERIFY_CASE is one of these
+# cases, or `all`, in this order:
 #
 #   amf-change   #2995  A UE that moved to another AMF stays counted when the old AMF takes it out.
 #   restart      #2996  A slice that is full is full after a restart, and after a second one. The
@@ -21,6 +22,11 @@
 #                       releases it, and is not when only the new one does.
 #   roaming      #3002  A visited PLMN is told its own quota, and never the limit of the slice,
 #                       also after a new limit for one SD at runtime, and a restart.
+#   shares       #3008  Two NSACFs, each for an area, take no more UEs and sessions together than the
+#                       primary one allows, while it is away and after its restart too.
+#   area-change  #3008  A UE that goes to the other area keeps the slice when it is full for others.
+#                       Its place is free again when it leaves while the primary one is away.
+#   shares-back  #3008  What one area does not use, the other one gets.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -29,7 +35,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="amf-change restart two-legs move one-access new-limit threshold periodic at-once per-access smf-change roaming"
+CASES="amf-change restart two-legs move one-access new-limit threshold periodic at-once per-access smf-change roaming shares area-change shares-back"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
