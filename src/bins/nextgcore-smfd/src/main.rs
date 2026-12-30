@@ -85,6 +85,7 @@ mod n4_release; // #2658: N4 session deletions until the UPF confirms them
 mod n6_delay; // #1502: N6 delay measurement, provisioned over N4 association (TS 29.244 §5.33.8)
 mod ndp; // #2668: the SMF as the router of an IPv6 session
 use nextgcore_sbi::owner_binding; // #1860, on the shared #1865 helper
+mod eps_flow_changes; // #3805: changed PCC rules of a session that is in EPS
 mod ipv6_pools; // #2668: a /64 for each IPv6 session
 mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
 mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
@@ -9555,9 +9556,14 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
     }?;
     if let Ok(ctx) = smf_self().read() {
         if let Ok(mut m) = ctx.upf_ul_endpoints.write() {
+            // #3899: the session can have ended meanwhile.
+            let sessions = ctx.pfcp_sessions.read().ok()?;
+            if !sessions.contains_key(sm_context_ref) {
+                return None;
+            }
             m.insert(sm_context_ref.to_string(), endpoint);
         }
-        // After the write guard drops: `persist` reads the same map.
+        // After the guards drop: `persist` reads the same maps.
         ctx.persist();
     }
     log::info!(
@@ -11427,16 +11433,13 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
         ue_reachability::forget(record);
     }
     // #994, #1031: the GTP-U peers of its FARs and its UPF binding, under the SEID
-    // the next line forgets.
+    // that is forgotten with them.
     let smf_seid = ctx
         .cp_n4_seids
         .read()
         .ok()
         .and_then(|m| m.get(sm_context_ref).copied())
         .unwrap_or_else(|| context::derive_cp_n4_seid(sm_context_ref));
-    if let Ok(mut m) = ctx.far_peers.write() {
-        m.remove(&smf_seid);
-    }
     if let Ok(mut m) = ctx.session_upfs.write() {
         m.remove(&smf_seid);
     }
@@ -11444,6 +11447,10 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
         if let Ok(mut m) = map.write() {
             m.remove(sm_context_ref);
         }
+    }
+    // #3899: after those, without which no late answer of the UPF brings them back.
+    if let Ok(mut m) = ctx.far_peers.write() {
+        m.remove(&smf_seid);
     }
     if let Ok(mut m) = ctx.upf_ul_endpoints.write() {
         m.remove(sm_context_ref);
@@ -15094,6 +15101,7 @@ fn retrieve_sm_context(
     let binding = binding.filter(moves);
     let has = binding.as_ref().map(session_modification::DefaultQos::of);
     let given = has.as_ref().map(qos_in_eps::AtMme::of);
+    let flows = (binding.as_ref()).map(|b| eps_flow_changes::wanted_bearers(b, &[]));
     let connection = match binding {
         Some(b) => eps_transfer::pdn_connection(&sess, &b, uplink, pgw_c, asked),
         None => Ok(None),
@@ -15109,7 +15117,7 @@ fn retrieve_sm_context(
                     s.asked_for_eps_at = Some(now);
                     // It goes over N26 then.
                     eps_takeover::is_in_5gs(s);
-                    s.qos_changes.at_mme = given;
+                    s.qos_changes.is_given(given, flows);
                 });
             }
             base64::engine::general_purpose::STANDARD.encode(&bytes)
@@ -17393,6 +17401,7 @@ mod tests {
     mod qos_notification;
     mod remote_anchor;
     mod restored;
+    mod rule_change_in_eps;
     pub(crate) mod secondary_auth;
     mod serving_smf_change;
     mod session_modification;
@@ -29604,6 +29613,8 @@ mod tests {
             ctx.sess_update(&sess);
             (sess.id, sess.smf_n4_seid)
         };
+        // As the establishment does.
+        pfcp_path::record_session_upf(smf_seid, &upf.client);
         // The S5-U FAR toward the SGW-U at 127.0.0.9, learnt from the SMF's request.
         pfcp_session_modify(smf_seid, upf.upf_seid, 0x5u32, [127, 0, 0, 9], false, None)
             .await
@@ -38183,6 +38194,27 @@ mod tests {
             "the ACTIVATING answer names the recorded F-TEID {:#x}",
             recovered.0
         );
+    }
+
+    /// #3899: the context ends while the UPF is asked for its endpoint. None is recorded.
+    #[tokio::test]
+    async fn an_endpoint_is_not_recorded_for_an_ended_context_3899() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let upf = pfcp_path::stand_in::associated_upf().await;
+        const REF: &str = "91241";
+        restore_without_endpoint(REF, "imsi-001010000091241", upf.upf_seid, 1);
+        upf.clear_seen();
+        upf.delay_modifications(150);
+        let ends = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            take_sm_context(REF)
+        };
+        let (recovered, ended) = tokio::join!(recover_upf_ul_endpoint(REF), ends);
+        upf.delay_modifications(0);
+        assert!(ended.is_some());
+        assert_recovery_mods(&upf.modification_bodies());
+        assert_eq!((recovered, lookup_upf_ul_endpoint(REF)), (None, None));
     }
 
     /// #1230 review 2: a handover preparation of a context without its endpoint

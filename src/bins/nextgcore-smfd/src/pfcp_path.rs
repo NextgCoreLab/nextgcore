@@ -870,6 +870,10 @@ pub fn forget_session_peer(smf_n4_seid: u64) {
         if let Ok(mut map) = ctx.session_upfs.write() {
             map.remove(&smf_n4_seid);
         }
+        // #3899: after the binding, without which no late answer brings them back.
+        if let Ok(mut map) = ctx.far_peers.write() {
+            map.remove(&smf_n4_seid);
+        }
     }
     forget_session_bridge_info(smf_n4_seid);
 }

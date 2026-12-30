@@ -644,6 +644,11 @@ async fn a_change_of_the_default_flow_leaves_the_other_bearers_3799() {
     );
     net.sgw.accepts(&asked, teid, 5, (0x3805, HERE)).await;
     let is_told = || !session_of(&reference).qos_changes.is_told_for_test();
+    // #3805: the rule that had the QoS of the default flow gets a flow of its own, for which the
+    // MME is asked then. It does not take it.
+    let asked = net.sgw.is_asked().await;
+    assert_eq!(asked.header.message_type, 95);
+    net.sgw.answers(&asked, teid, 0, (0, HERE), 94).await;
     until("the answer is taken", is_told).await;
     assert!(net.sgw.has_no_request().await);
     assert_eq!(others(), before);
@@ -804,8 +809,12 @@ async fn a_flow_without_its_bearer_goes_on_over_the_default_one_3801() {
     let bodies = net.notify(&reference, gone).await;
     assert_eq!(fars(&bodies[0], ie::REMOVE_FAR), [0xA6]);
     assert_eq!(ebi(1), None);
-    let bearers = eps_to_5gs::session_bearers(&session_of(&reference));
-    assert_eq!(bearers.iter().map(|b| b.ebi).collect::<Vec<_>>(), [5, 7]);
+    let listed = || eps_to_5gs::session_bearers(&session_of(&reference));
+    until("the bearer has gone", || {
+        listed().iter().map(|b| b.ebi).collect::<Vec<_>>() == [5, 7]
+    })
+    .await;
+    let bearers = listed();
     // A new one in EPS goes over the default bearer.
     let bodies = net.notify(&reference, voice(20)).await;
     let new = downlink(&reference, "voice");

@@ -598,10 +598,11 @@ pub fn begin_unrestorable_at_boot() -> tokio::task::JoinHandle<(usize, usize)> {
             if let Ok(mut m) = ctx.upf_ul_endpoints.write() {
                 m.remove(r);
             }
-            if let Ok(mut m) = ctx.far_peers.write() {
+            if let Ok(mut m) = ctx.session_upfs.write() {
                 m.remove(&seid);
             }
-            if let Ok(mut m) = ctx.session_upfs.write() {
+            // #3899: after what says that there is a session.
+            if let Ok(mut m) = ctx.far_peers.write() {
                 m.remove(&seid);
             }
             // #2208 (R43 M2 on #2243): its I-UPF leg, released below.

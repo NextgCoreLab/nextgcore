@@ -12,10 +12,12 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use nextgcore_gtp::v2::ProtocolOptions;
 use serde_json::{json, Value};
 
 use crate::context::{self, FlowDirection, PolicyBinding, SmfBearer, SmfContext, SmfSess};
 use crate::eps_bearer::{self, assign_precedences, DISALLOW_UPLINK};
+use crate::eps_flow_changes::{self, AtUe, Wanted};
 use crate::eps_tft::{self, PacketFilter};
 use crate::gtp_build::build_create_bearer_request;
 use crate::gtp_path::S5S8Server;
@@ -100,6 +102,15 @@ impl Bearer<'_> {
 /// the UE has of the `rules`, in the order of the rules' precedence; no two of the session have
 /// the same one (TS 24.501 §6.3.2.4 b) 4) ii)).
 pub(crate) fn bearers<'a>(rules: &[SdfRule], flows: &'a [QosFlow]) -> Vec<Bearer<'a>> {
+    bearers_beside(rules, flows, &[])
+}
+
+/// [`bearers`] that do not use the precedences `taken` by packet filters of other bearers.
+pub(crate) fn bearers_beside<'a>(
+    rules: &[SdfRule],
+    flows: &'a [QosFlow],
+    taken: &[u8],
+) -> Vec<Bearer<'a>> {
     let mut rules: Vec<&SdfRule> = rules.iter().filter(|r| r.flow.is_some()).collect();
     rules.sort_by_key(|r| (r.precedence, &r.rule_id));
     let (mut qfis, mut filters) = (Vec::new(), Vec::new());
@@ -118,13 +129,15 @@ pub(crate) fn bearers<'a>(rules: &[SdfRule], flows: &'a [QosFlow]) -> Vec<Bearer
             });
         }
     }
-    if assign_precedences(&mut filters, &[]).is_err() {
+    if assign_precedences(&mut filters, taken).is_err() {
         // Too many at the end of the range. Their order is what counts.
-        for (rank, f) in (0..=u8::MAX).zip(&mut filters) {
-            f.precedence = rank;
+        let free = (0..=u8::MAX).filter(|p| !taken.contains(p));
+        for (precedence, f) in free.zip(&mut filters) {
+            f.precedence = precedence;
         }
     }
-    let taken: Vec<u8> = filters.iter().map(|f| f.precedence).collect();
+    let of_rules = filters.iter().map(|f| f.precedence);
+    let taken: Vec<u8> = of_rules.chain(taken.iter().copied()).collect();
     let mut free = (0..=u8::MAX).rev().filter(|p| !taken.contains(p));
     let bearer = |flow: &'a QosFlow| {
         let qci = gsm_build::qci_for_5qi(flow.binding.five_qi)?;
@@ -161,15 +174,18 @@ pub(crate) fn contexts(rules: &[SdfRule], flows: &[QosFlow]) -> BTreeMap<u8, Vec
 
 /// The flows that get an identity, the most important first: a GBR flow before the others, then
 /// by the priority level of the ARP. Of equal ones, that which has an identity keeps it.
-fn chosen(bearers: &[Bearer]) -> Vec<u8> {
+pub(crate) fn chosen(bearers: &[Bearer]) -> Vec<u8> {
     let mut by_rank: Vec<&QosFlow> = bearers.iter().map(|b| b.flow).collect();
     by_rank.sort_by_key(|f| {
         let level = f.binding.arp.priority_level;
         (f.rates.is_none(), level, f.ebi.is_none())
     });
-    // The default flow has one of them.
-    let limit = usize::from(PER_SESSION.load(Ordering::Relaxed)).saturating_sub(1);
-    by_rank.iter().take(limit).map(|f| f.qfi).collect()
+    by_rank.iter().take(limit()).map(|f| f.qfi).collect()
+}
+
+/// How many flows of a session can have a bearer besides the default flow.
+pub(crate) fn limit() -> usize {
+    usize::from(PER_SESSION.load(Ordering::Relaxed)).saturating_sub(1)
 }
 
 /// The session for which the AMF is asked.
@@ -226,8 +242,8 @@ pub(crate) async fn at_establishment(
 }
 
 /// The PCC rules of the session with `binding` are now `rules`, on `flows`: ask for what the new
-/// ones need, and give back what the others had. A session in EPS keeps what it has, since its
-/// identities are the MME's.
+/// ones need, and give back what the others had. For a session in EPS the MME has the identities,
+/// and is asked once the rules are in force ([`crate::eps_flow_changes`]).
 pub(crate) async fn follow(
     sm_context_ref: &str,
     binding: &PolicyBinding,
@@ -240,7 +256,9 @@ pub(crate) async fn follow(
         .ok()
         .and_then(|ctx| ctx.sess_find_by_sm_context_ref(sm_context_ref));
     if let Some(sess) = sess.filter(SmfSess::in_eps) {
-        remove_bearers(&sess, |b| !flows.iter().any(|f| f.qfi == b.qfi));
+        // The answer of the MME finds no flow for these.
+        let is_gone = |b: &SmfBearer| !flows.iter().any(|f| f.qfi == b.qfi);
+        remove_bearers(&sess, |b| b.ebi == 0 && is_gone(b));
         return Assigned::default();
     }
     if !eps_iwk::enabled() || binding.mapped_eps_bearer_id.is_none() {
@@ -410,7 +428,7 @@ pub(crate) fn give_back(binding: &PolicyBinding, ebis: Vec<u8>) {
     drop(Assigned { of, ebis });
 }
 
-fn left_out(supi: &str, psi: u8, qfi: u8, reason: &'static str, why: &str) {
+pub(crate) fn left_out(supi: &str, psi: u8, qfi: u8, reason: &'static str, why: &str) {
     log::warn!(
         "[{}] PSI {psi}: QoS flow {qfi} has no EPS bearer ({why}); in EPS its packets go over \
          the default bearer",
@@ -513,6 +531,8 @@ async fn applying(sm_context_ref: &str) -> SmContextLock {
 pub(crate) struct Downlinks {
     reference: String,
     binding: PolicyBinding,
+    /// The flows as the MME was given them, if the session is on its way.
+    given: Vec<Wanted>,
     /// The bearers that the SGW-C names for the first time.
     added: Vec<u64>,
     /// The identities whose flows get a FAR of their own.
@@ -520,44 +540,53 @@ pub(crate) struct Downlinks {
     _applying: SmContextLock,
 }
 
-/// Add `bearer` to the list of the session. `ebi` is 0 as long as the MME has assigned none.
-fn store(ctx: &SmfContext, sess_id: u64, bearer: &Bearer, ebi: u8) -> Option<SmfBearer> {
+/// Add the bearer of `flow` to the list of the session. `ebi` is 0 as long as the MME has assigned
+/// none.
+fn store(ctx: &SmfContext, sess_id: u64, flow: &Wanted, ebi: u8) -> Option<SmfBearer> {
     let id = ctx.bearer_add(sess_id)?.id;
-    ctx.bearer_modify(id, |new| {
-        (new.ebi, new.qfi, new.qos) = (ebi, bearer.flow.qfi, bearer.qos());
+    let form = &flow.form;
+    let added = ctx.bearer_modify(id, |new| {
+        (new.ebi, new.qfi, new.qos) = (ebi, form.qfi, form.qos.clone());
         new.is_of_qos_flow = true;
-    });
+        new.at_ue = flow.at_ue.clone();
+        new.clone()
+    })?;
     // So that no bearer activated in EPS gets a precedence of these.
-    for f in &bearer.filters {
-        if let Some(mut pf) = ctx.pf_add(id) {
-            (pf.direction, pf.identifier) = (f.direction, f.identifier);
-            pf.precedence = f.precedence;
-            pf.flow_description = Some(f.flow_description.clone());
-            ctx.pf_update(&pf);
-        }
-    }
+    eps_bearer::set_filters(ctx, &added, &form.filters);
     ctx.bearer_find_by_id(id)
 }
 
-/// Take the `asked` bearers of the session's flows into its list, with the QoS of the flows.
+/// Take the `asked` bearers of the session's flows into its list, as the MME was given them.
 pub(crate) async fn downlinks(sess: &SmfSess, asked: &[u8]) -> Option<Downlinks> {
     let reference = sess.sm_context_ref.clone()?;
-    let has_some = |b: &PolicyBinding| b.qos_flows.iter().any(|f| f.ebi.is_some());
+    let given = |binding: &PolicyBinding| {
+        if sess.in_eps() {
+            return Vec::new();
+        }
+        let given = sess.qos_changes.flows.given.clone();
+        given.unwrap_or_else(|| eps_flow_changes::wanted_bearers(binding, &[]))
+    };
+    let has_some = |b: &PolicyBinding| match sess.in_eps() {
+        true => b.qos_flows.iter().any(|f| f.ebi.is_some()),
+        false => !(b.qos_flows.is_empty() && given(b).is_empty()),
+    };
     crate::lookup_policy_binding(&reference).filter(has_some)?;
     let _applying = applying(&reference).await;
     let binding = crate::lookup_policy_binding(&reference).filter(has_some)?;
+    let given = given(&binding);
     let mut added = Vec::new();
     if let Ok(ctx) = context::smf_self().read() {
-        for b in bearers(&binding.pcc_sdf, &binding.qos_flows) {
-            let ebi = b.flow.ebi.filter(|e| asked.contains(e));
+        for flow in &given {
+            let ebi = flow.ebi.filter(|e| asked.contains(e));
             let ebi = ebi.filter(|e| ctx.bearer_find_by_ebi(sess.id, *e).is_none());
-            let bearer = ebi.and_then(|ebi| store(&ctx, sess.id, &b, ebi));
+            let bearer = ebi.and_then(|ebi| store(&ctx, sess.id, flow, ebi));
             added.extend(bearer.map(|b| b.id));
         }
     }
     Some(Downlinks {
         reference,
         binding,
+        given,
         added,
         new_fars: Vec::new(),
         _applying,
@@ -610,9 +639,16 @@ impl Downlinks {
     pub(crate) fn done(mut self, is_move: bool, asked: &[u8]) {
         self.added.clear();
         let is_gone = |f: &QosFlow| is_move && f.ebi.is_some_and(|e| !asked.contains(&e));
+        // One that the AMF has assigned meanwhile has no meaning in EPS.
+        let was_given = |f: &QosFlow| {
+            let mut given = self.given.iter();
+            given.any(|w| w.form.qfi == f.qfi && w.binding == f.binding)
+        };
         for f in self.binding.qos_flows.iter().filter(|f| is_gone(f)) {
-            let why = "the MME did not take it";
-            left_out(&self.binding.supi, self.binding.psi, f.qfi, "mme", why);
+            if was_given(f) {
+                let why = "the MME did not take it";
+                left_out(&self.binding.supi, self.binding.psi, f.qfi, "mme", why);
+            }
         }
         change_flows(&self.reference, |f| {
             f.has_own_far |= f.ebi.is_some_and(|e| self.new_fars.contains(&e));
@@ -620,6 +656,16 @@ impl Downlinks {
                 f.ebi = None;
             }
         });
+        if is_move {
+            let ctx = context::smf_self();
+            let ctx = ctx.read().ok();
+            let sess = ctx.and_then(|ctx| ctx.sess_find_by_sm_context_ref(&self.reference));
+            let binding = crate::lookup_policy_binding(&self.reference);
+            if let Some((sess, binding)) = sess.zip(binding) {
+                let given = std::mem::take(&mut self.given);
+                eps_flow_changes::arrived(sess.id, given, asked, &binding.qos_flows);
+            }
+        }
     }
 }
 
@@ -633,74 +679,66 @@ impl Drop for Downlinks {
     }
 }
 
-/// The UE has taken the session of `sm_context_ref` to EPS without N26. Its flows get their
-/// bearers there, one after the other, from the MME: the dedicated bearer activation of TS 23.401
-/// §5.4.1. The UPF needs nothing new for the uplink, since all bearers have the session's tunnel.
-pub(crate) async fn activate(server: &S5S8Server, sm_context_ref: &str) {
-    let Some(binding) = crate::lookup_policy_binding(sm_context_ref) else {
-        return;
-    };
-    let flows = &binding.qos_flows;
-    let (possible, chosen) = {
-        let bearers = bearers(&binding.pcc_sdf, flows);
-        let possible: Vec<u8> = bearers.iter().map(|b| b.flow.qfi).collect();
-        (possible, chosen(&bearers))
-    };
-    let of = Asking {
-        supi: binding.supi.clone(),
-        psi: binding.psi,
-        ..Default::default()
-    };
-    note_left_out(&of, flows, &[], &possible, &chosen);
-    for qfi in chosen {
-        match activate_one(server, sm_context_ref, qfi).await {
-            Ok(Some(ebi)) => {
-                log::info!("ref={sm_context_ref}: QoS flow {qfi} has the EPS bearer {ebi}")
-            }
-            Ok(None) => {}
-            Err(why) => left_out(&of.supi, of.psi, qfi, "mme", &why),
-        }
-    }
-}
-
-/// The session of `sm_context_ref`, if it is in EPS and its flow `qfi` has no bearer there.
-fn waits_for_bearer(sm_context_ref: &str, qfi: u8) -> Option<(SmfSess, PolicyBinding)> {
+/// The session of `sm_context_ref`, if it is in EPS and its flow `wanted` has no bearer there.
+fn waits_for_bearer(sm_context_ref: &str, wanted: &Wanted) -> Option<(SmfSess, PolicyBinding)> {
     let ctx = context::smf_self();
     let sess = ctx.read().ok()?.sess_find_by_sm_context_ref(sm_context_ref);
     let sess = sess.filter(|s| s.in_eps() && !s.handover.eps_to_5gs)?;
     let binding = crate::lookup_policy_binding(sm_context_ref)?;
-    let waits = |f: &QosFlow| f.qfi == qfi && f.ebi.is_none();
+    // Another flow can have its QFI by now.
+    let is_it = |f: &QosFlow| f.qfi == wanted.form.qfi && f.binding == wanted.binding;
+    let waits = |f: &QosFlow| is_it(f) && f.ebi.is_none();
     (binding.release_command.is_none() && binding.qos_flows.iter().any(waits))
         .then_some((sess, binding))
 }
 
-/// `Ok(None)` when the flow or the session needs none any more, `Err` when it gets none.
-async fn activate_one(
+/// Why a flow has got no bearer.
+pub(crate) struct NotActivated {
+    pub(crate) why: String,
+    pub(crate) is_temporary: bool,
+}
+
+impl NotActivated {
+    pub(crate) fn new(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            is_temporary: false,
+        }
+    }
+}
+
+/// The dedicated bearer activation of TS 23.401 §5.4.1 for a flow of the session of
+/// `sm_context_ref`. The UPF needs nothing new for the uplink, since all bearers have the session's
+/// tunnel. `Ok(None)` when the flow or the session needs none any more, `Err` when it gets none.
+pub(crate) async fn activate_flow(
     server: &S5S8Server,
     sm_context_ref: &str,
-    qfi: u8,
-) -> Result<Option<u8>, String> {
-    let Some((sess, binding)) = waits_for_bearer(sm_context_ref, qfi) else {
+    wanted: &Wanted,
+    options: Option<&ProtocolOptions>,
+) -> Result<Option<u8>, NotActivated> {
+    let qfi = wanted.form.qfi;
+    let Some((sess, _)) = waits_for_bearer(sm_context_ref, wanted) else {
         return Ok(None);
     };
     let uplink = crate::lookup_upf_ul_endpoint(sm_context_ref);
-    let (uplink, peer) = (uplink.zip(eps_bearer::sgw_of(&sess))).ok_or("it has no tunnel")?;
+    let ends = uplink.zip(eps_bearer::sgw_of(&sess));
+    let (uplink, peer) = ends.ok_or_else(|| NotActivated::new("it has no tunnel"))?;
     let asked = {
         let ctx = context::smf_self();
-        let ctx = ctx.read().map_err(|_| "no context")?;
+        let ctx = ctx.read().map_err(|_| NotActivated::new("no context"))?;
         let linked_ebi = eps_bearer::default_ebi(&ctx, &sess);
-        let bearers = bearers(&binding.pcc_sdf, &binding.qos_flows);
-        let bearer = bearers.iter().find(|b| b.flow.qfi == qfi);
-        bearer.zip(linked_ebi).and_then(|(b, linked_ebi)| {
-            let mut stored = store(&ctx, sess.id, b, 0)?;
+        let tft = eps_tft::encode(eps_tft::op::CREATE_NEW_TFT, &wanted.form.filters).ok();
+        linked_ebi.zip(tft).and_then(|(linked_ebi, tft)| {
+            let mut stored = store(&ctx, sess.id, wanted, 0)?;
             stored.pgw_s5u_teid = uplink.0;
             stored.pgw_s5u_addr = Some(uplink.1.into());
             let request =
-                build_create_bearer_request(&sess, &stored, linked_ebi, &b.tft()?, None, None);
+                build_create_bearer_request(&sess, &stored, linked_ebi, &tft, None, options);
             Some((stored, linked_ebi, request))
         })
     };
-    let (mut bearer, linked_ebi, request) = asked.ok_or("the bearer table is full")?;
+    let (mut bearer, linked_ebi, request) =
+        asked.ok_or_else(|| NotActivated::new("the bearer table is full"))?;
     let id = bearer.id;
     let remove = || {
         if let Ok(ctx) = context::smf_self().read() {
@@ -709,15 +747,20 @@ async fn activate_one(
     };
     let to = (peer, request, None);
     let created = eps_bearer::create_there(server, &sess, &mut bearer, linked_ebi, to).await;
-    if let Err(refused) = created {
-        remove();
-        return Err(refused.end(server, &sess, linked_ebi, peer).await);
-    }
+    let is_taken_by_ue = match created {
+        Ok(is_taken) => is_taken,
+        Err(refused) => {
+            remove();
+            let is_temporary = refused.is_temporary;
+            let why = refused.end(server, &sess, linked_ebi, peer).await;
+            return Err(NotActivated { why, is_temporary });
+        }
+    };
 
     // The rules can have changed, and the UE can have left, while the MME asked it.
     let applying = applying(sm_context_ref).await;
     let is_same = |s: &SmfSess| s.id == sess.id && s.sgw_s5c_teid == sess.sgw_s5c_teid;
-    let now = waits_for_bearer(sm_context_ref, qfi).filter(|(s, _)| is_same(s));
+    let now = waits_for_bearer(sm_context_ref, wanted).filter(|(s, _)| is_same(s));
     let Some((_, mut binding)) = now else {
         remove();
         let why = "the QoS flow or the session has gone";
@@ -733,6 +776,7 @@ async fn activate_one(
     let mut downlinks = Downlinks {
         reference: sm_context_ref.to_string(),
         binding,
+        given: Vec::new(),
         added: vec![id],
         new_fars: Vec::new(),
         _applying: applying,
@@ -742,13 +786,16 @@ async fn activate_one(
         drop(downlinks);
         let why = "the UPF did not take its downlink";
         eps_bearer::delete_there(server, &sess, bearer.ebi, linked_ebi, peer, why).await;
-        return Err(format!("{why}: {e}"));
+        return Err(NotActivated::new(format!("{why}: {e}")));
     }
     if let Ok(ctx) = context::smf_self().read() {
         ctx.bearer_modify(id, |b| {
             b.ebi = bearer.ebi;
             b.sgw_s5u_teid = bearer.sgw_s5u_teid;
             b.sgw_s5u_ip = bearer.sgw_s5u_ip.clone();
+            if !is_taken_by_ue {
+                b.at_ue = AtUe::default();
+            }
         });
     }
     change_flows(sm_context_ref, give);
@@ -809,6 +856,8 @@ pub(crate) async fn bearer_ended(sess: &SmfSess, bearer: &SmfBearer) {
     if let Some(binding) = crate::lookup_policy_binding(&reference) {
         let mut flows = binding.qos_flows.iter();
         if let Some(flow) = flows.find(|f| f.ebi == Some(bearer.ebi)) {
+            // It gets no other one until it changes.
+            eps_flow_changes::has_lost(sess, &binding, flow.qfi);
             let mut params = SessionModificationParams::default();
             to_session_far(&binding, flow, &mut params);
             let done = crate::pfcp_modify_with(sess.smf_n4_seid, sess.upf_n4_seid, &params).await;
@@ -827,4 +876,27 @@ pub(crate) async fn bearer_ended(sess: &SmfSess, bearer: &SmfBearer) {
         }
     }
     remove_bearers(sess, |b| b.id == bearer.id);
+}
+
+/// The flow of the EPS bearer `ebi` loses it: its packets go over the default bearer from now on.
+/// Nothing to do when it has gone itself.
+pub(crate) async fn to_default_bearer(sess: &SmfSess, ebi: u8) -> anyhow::Result<()> {
+    let reference = sess.sm_context_ref.clone().unwrap_or_default();
+    let _applying = applying(&reference).await;
+    let Some(binding) = crate::lookup_policy_binding(&reference) else {
+        return Ok(());
+    };
+    if let Some(flow) = binding.qos_flows.iter().find(|f| f.ebi == Some(ebi)) {
+        let mut params = SessionModificationParams::default();
+        to_session_far(&binding, flow, &mut params);
+        if !params.remove_far_ids.is_empty() {
+            crate::pfcp_modify_with(sess.smf_n4_seid, sess.upf_n4_seid, &params).await?;
+        }
+        change_flows(&reference, |f| {
+            if f.ebi == Some(ebi) {
+                (f.ebi, f.has_own_far) = (None, false);
+            }
+        });
+    }
+    Ok(())
 }

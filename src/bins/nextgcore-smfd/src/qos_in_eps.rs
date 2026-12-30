@@ -15,6 +15,7 @@ use std::time::Duration;
 use nextgcore_gtp::v2::{Gtp2BearerQosIe, ProtocolOptions};
 
 use crate::context::{smf_self, Qos, SmfBearer, SmfSess};
+use crate::eps_flow_changes::{self, Kept, Wanted};
 use crate::eps_iwk;
 use crate::gtp_build::{build_update_bearer_request, gtp2_message_type, Gtp2Cause};
 use crate::release_in_eps::is_moving;
@@ -85,6 +86,22 @@ pub struct Changes {
     /// One task at a time tells of the changes, and looks again when there are newer ones.
     count: u64,
     is_told: bool,
+    /// Of the bearers of the other QoS flows (#3805).
+    pub(crate) flows: Kept,
+}
+
+impl Changes {
+    /// An MME has been given the PDN connection, and over N26 the `flows` with it.
+    pub(crate) fn is_given(&mut self, at_mme: Option<AtMme>, flows: Option<Vec<Wanted>>) {
+        self.at_mme = at_mme;
+        self.flows = Kept::default();
+        self.flows.given = flows;
+    }
+
+    /// The session is in 5GS again.
+    pub(crate) fn is_back(&mut self) {
+        self.flows = Kept::default();
+    }
 }
 
 #[cfg(test)]
@@ -101,7 +118,7 @@ fn away(sm_context_ref: &str) -> Option<SmfSess> {
     sess.filter(|s| s.in_eps() || is_moving(s))
 }
 
-fn modify<R>(id: u64, change: impl FnOnce(&mut SmfSess) -> R) -> Option<R> {
+pub(crate) fn modify<R>(id: u64, change: impl FnOnce(&mut SmfSess) -> R) -> Option<R> {
     smf_self().read().ok()?.sess_modify(id, change)
 }
 
@@ -188,18 +205,22 @@ async fn run(id: u64) {
         let seen = sess.qos_changes.count;
         if !sess.in_eps() {
             in_5gs(&sess);
-        } else if let Some(update) = Update::of(&sess).filter(|_| attempts < ATTEMPTS) {
-            let outcome = update.send(&sess).await;
-            attempts = match outcome {
-                Outcome::Later => attempts + 1,
-                _ => 0,
-            };
-            if outcome != Outcome::Later {
-                modify(id, |s| s.qos_changes.at_mme = Some(update.to));
-            } else if attempts < ATTEMPTS {
-                until_changed(id, seen, guard()).await;
+        } else if attempts < ATTEMPTS {
+            if let Some(outcome) = Box::pin(ask_next(&sess)).await {
+                attempts = match outcome {
+                    Outcome::Later => attempts + 1,
+                    Outcome::Busy => attempts,
+                    _ => 0,
+                };
+                match outcome {
+                    Outcome::Later if attempts < ATTEMPTS => {
+                        until_changed(id, seen, guard()).await;
+                    }
+                    Outcome::Busy => tokio::time::sleep(PAUSE).await,
+                    _ => {}
+                }
+                continue;
             }
-            continue;
         }
         crate::context::interleave("qos_in_eps");
         let is_done = modify(id, |s| {
@@ -212,6 +233,19 @@ async fn run(id: u64) {
         }
         attempts = 0;
     }
+}
+
+/// Ask the MME for the first thing that it does not have: the default bearer, then those of the
+/// other QoS flows. `None` when it has all.
+async fn ask_next(sess: &SmfSess) -> Option<Outcome> {
+    let Some(update) = Update::of(sess) else {
+        return Some(eps_flow_changes::next_step(sess.id)?.ask_sgw(sess).await);
+    };
+    let outcome = update.send(sess).await;
+    if outcome != Outcome::Later {
+        modify(sess.id, |s| s.qos_changes.at_mme = Some(update.to));
+    }
+    Some(outcome)
 }
 
 /// Wait for `limit`, or until the session changes or goes.
@@ -242,7 +276,7 @@ fn in_5gs(sess: &SmfSess) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Outcome {
+pub(crate) enum Outcome {
     Accepted,
     /// The MME, or the SGW-C, does not take it.
     Refused,
@@ -250,6 +284,17 @@ enum Outcome {
     Later,
     /// No answer, or nobody to ask: the MME may have it or not.
     Unknown,
+    /// Nothing was asked: another procedure has the bearer, or the session has changed.
+    Busy,
+}
+
+/// The answer to an Update Bearer Request.
+pub(crate) struct Answer {
+    pub(crate) outcome: Outcome,
+    /// The cause of the bearer.
+    pub(crate) of_bearer: Option<Gtp2Cause>,
+    /// The UE has not refused its 5GS parameters.
+    pub(crate) is_taken_by_ue: bool,
 }
 
 /// The change that the MME gets.
@@ -303,15 +348,6 @@ impl Update {
     }
 
     async fn send(&self, sess: &SmfSess) -> Outcome {
-        let id = sess.id;
-        let (server, peer) = (
-            crate::gtp_path::bearer_server(),
-            crate::eps_bearer::sgw_peer(sess),
-        );
-        let (Some(server), Some(peer)) = (server, peer) else {
-            log::warn!("session {id}: no SGW-C to tell the changed QoS");
-            return Outcome::Unknown;
-        };
         let mut changed = sess.clone();
         let ambr = &mut changed.session_ambr;
         (ambr.uplink, ambr.downlink) = self.to.ambr;
@@ -320,51 +356,73 @@ impl Update {
         let request =
             build_update_bearer_request(&changed, bearer, None, None, self.has_qos, options);
         log::info!(
-            "session {id}: S5/S8 Update Bearer Request to {peer}, EBI {ebi}: APN-AMBR UL/DL {}/{} \
-             bps, QCI {} ({})",
+            "session {}: S5/S8 Update Bearer Request, EBI {ebi}: APN-AMBR UL/DL {}/{} bps, QCI {} \
+             ({})",
+            sess.id,
             ambr_of(&changed).0,
             ambr_of(&changed).1,
             self.bearer.qos.index,
             if self.has_qos { "changed" } else { "as before" }
         );
-        let kind = gtp2_message_type::UPDATE_BEARER_REQUEST;
-        let answer = tokio::select! {
-            answer = server.request(peer, request, kind, None) => answer,
-            // The MME that has the request does not have the session any more.
-            () = leaves(id) => return Outcome::Unknown,
-        };
-        let answer = answer.and_then(|raw| {
-            crate::eps_rules::refused_by_ue(&raw, id, ebi);
-            crate::eps_bearer::parse_update_bearer_response(&raw)
-        });
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(e) => {
-                log::warn!("session {id}: the MME may not have the changed QoS: {e}");
-                return Outcome::Unknown;
-            }
-        };
-        let bearer = (answer.bearer_context).filter(|b| b.ebi == ebi);
-        let causes = [Some(answer.cause), bearer.map(|b| b.cause)];
-        if causes == [Some(Gtp2Cause::RequestAccepted); 2] {
-            log::info!("session {id}: the MME has the changed QoS");
-            return Outcome::Accepted;
+        request_update(sess, ebi, request).await.outcome
+    }
+}
+
+/// Send the Update Bearer Request `request` for the bearer `ebi`.
+pub(crate) async fn request_update(sess: &SmfSess, ebi: u8, request: Vec<u8>) -> Answer {
+    let id = sess.id;
+    let unknown = Answer {
+        outcome: Outcome::Unknown,
+        of_bearer: None,
+        is_taken_by_ue: true,
+    };
+    let (server, peer) = (
+        crate::gtp_path::bearer_server(),
+        crate::eps_bearer::sgw_peer(sess),
+    );
+    let (Some(server), Some(peer)) = (server, peer) else {
+        log::warn!("session {id}: no SGW-C to tell the changed QoS");
+        return unknown;
+    };
+    let kind = gtp2_message_type::UPDATE_BEARER_REQUEST;
+    let answer = tokio::select! {
+        answer = server.request(peer, request, kind, None) => answer,
+        // The MME that has the request does not have the session any more.
+        () = leaves(id) => return unknown,
+    };
+    let mut is_taken_by_ue = true;
+    let answer = answer.and_then(|raw| {
+        is_taken_by_ue = !crate::eps_rules::refused_by_ue(&raw, id, ebi);
+        crate::eps_bearer::parse_update_bearer_response(&raw)
+    });
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(e) => {
+            log::warn!("session {id}: the MME may not have the changed QoS: {e}");
+            return unknown;
         }
+    };
+    let bearer = (answer.bearer_context).filter(|b| b.ebi == ebi);
+    let of_bearer = bearer.map(|b| b.cause);
+    let causes = [Some(answer.cause), of_bearer];
+    let outcome = if causes == [Some(Gtp2Cause::RequestAccepted); 2] {
+        log::info!("session {id}: the MME has the changed QoS of EPS bearer {ebi}");
+        Outcome::Accepted
+    } else {
         log::warn!(
-            "session {id}: the MME keeps the QoS of before ({causes:?}); the UPF has the new one"
+            "session {id}: the MME keeps the QoS of before for EPS bearer {ebi} ({causes:?}); the \
+             UPF has the new one"
         );
-        let is_temporary = |c: &Option<Gtp2Cause>| {
-            use Gtp2Cause as C;
-            let of_now = [
-                C::TemporarilyRejectedDueToHandoverInProgress,
-                C::UeIsTemporarilyNotReachableDueToPowerSaving,
-            ];
-            c.is_some_and(|c| of_now.contains(&c))
-        };
-        match causes.iter().any(is_temporary) {
+        let mut causes = causes.into_iter().flatten();
+        match causes.any(crate::eps_bearer::is_temporary) {
             true => Outcome::Later,
             false => Outcome::Refused,
         }
+    };
+    Answer {
+        outcome,
+        of_bearer,
+        is_taken_by_ue,
     }
 }
 
@@ -372,7 +430,12 @@ fn ambr_of(sess: &SmfSess) -> (u64, u64) {
     (sess.session_ambr.uplink, sess.session_ambr.downlink)
 }
 
-async fn leaves(id: u64) {
+/// The Session-AMBR that the MME of `sess` is to have, in its requests.
+pub(crate) fn set_wanted_ambr(sess: &mut SmfSess) {
+    (sess.session_ambr.uplink, sess.session_ambr.downlink) = AtMme::wanted(sess).ambr;
+}
+
+pub(crate) async fn leaves(id: u64) {
     while session_now(id).is_some_and(|s| s.in_eps()) {
         tokio::time::sleep(PAUSE).await;
     }
