@@ -113,6 +113,12 @@ pub const NEXTGCORE_UPU_INFO_STRING: &str = "upu_info";
 /// #3884: more members of the Access and Mobility Subscription data of the subscriber, by
 /// their names in TS 29.503 `AccessAndMobilitySubscriptionData`, a document or its JSON text.
 pub const NEXTGCORE_AM_DATA_STRING: &str = "am_data";
+/// #3909: the slice groups of a slice of the subscriber (NSSRG, TS 23.501 §5.15.12), an array
+/// of TS 29.571 `NsSrg`.
+pub const NEXTGCORE_NSSRG_STRING: &str = "nssrg";
+/// #3909: whether a UE that does not know the slice groups is told of all of its slices all the
+/// same, the `suppressNssrgInd` of a TS 29.503 `Nssai`.
+pub const NEXTGCORE_SUPPRESS_NSSRG_STRING: &str = "suppress_nssrg";
 /// Dynamically allocated PDN-GW identity, per APN (nextgcore #56).
 pub const NEXTGCORE_PGW_ID_STRING: &str = "pgw_id";
 pub const NEXTGCORE_DOWNLINK_STRING: &str = "downlink";
@@ -344,6 +350,8 @@ pub struct NextgcoreSliceData {
     pub default_indicator: bool,
     pub session: Vec<NextgcoreSession>,
     pub num_of_session: usize,
+    /// #3909: its groups ([`NEXTGCORE_NSSRG_STRING`]), each once.
+    pub nssrg: Vec<String>,
 }
 
 /// Subscription data
@@ -398,6 +406,8 @@ pub struct NextgcoreSubscriptionData {
     /// #3884: more members of the am-data ([`NEXTGCORE_AM_DATA_STRING`]) as provisioned, as
     /// JSON text. `None` when none is provisioned.
     pub am_data: Option<String>,
+    /// #3909: [`NEXTGCORE_SUPPRESS_NSSRG_STRING`], `None` when it is not provisioned.
+    pub suppress_nssrg: Option<bool>,
 }
 
 /// The Closed Access Groups of a subscriber in one PLMN (TS 29.503 `CagInfo`).

@@ -693,6 +693,7 @@ pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubsc
 
     subscription_data.cag_infos = parse_cag_infos(document);
     subscription_data.internal_group_ids = parse_internal_group_ids(document);
+    subscription_data.suppress_nssrg = document.get_bool(NEXTGCORE_SUPPRESS_NSSRG_STRING).ok();
 
     // Parse slice array
     parse_subscribed_slices(document, &mut subscription_data);
@@ -936,6 +937,14 @@ fn parse_slice_data(doc: &Document) -> Option<NextgcoreSliceData> {
     // Default indicator
     if let Ok(di) = doc.get_bool(NEXTGCORE_DEFAULT_INDICATOR_STRING) {
         slice_data.default_indicator = di;
+    }
+
+    // #3909
+    let groups = doc.get_array(NEXTGCORE_NSSRG_STRING).into_iter().flatten();
+    for group in groups.filter_map(|g| g.as_str().filter(|g| !g.is_empty())) {
+        if !slice_data.nssrg.iter().any(|g| g == group) {
+            slice_data.nssrg.push(group.to_string());
+        }
     }
 
     // Parse sessions
@@ -1214,6 +1223,27 @@ mod tests {
         assert_eq!(read(doc! { "am_data": document }).as_deref(), Some(text));
         assert_eq!(read(doc! { "am_data": text }).as_deref(), Some(text));
         assert_eq!(read(doc! {}), None);
+    }
+
+    #[test]
+    fn the_slice_groups_of_a_record_are_read_3909() {
+        let read = |document| parse_subscription_document(&document);
+        let data = read(doc! { "suppress_nssrg": true, "slice": [
+            { "sst": 1, "nssrg": ["2", "1", "2"] },
+            { "sst": 2, "nssrg": ["", 1, "1"] },
+            { "sst": 3, "nssrg": "1" },
+            { "sst": 4 },
+        ] });
+        let groups: Vec<_> = data.slice.iter().map(|s| s.nssrg.clone()).collect();
+        assert_eq!(groups, [vec!["2", "1"], vec!["1"], vec![], vec![]]);
+        assert_eq!(data.suppress_nssrg, Some(true));
+        for (document, suppress) in [
+            (doc! { "suppress_nssrg": false }, Some(false)),
+            (doc! { "suppress_nssrg": "true" }, None),
+            (doc! {}, None),
+        ] {
+            assert_eq!(read(document).suppress_nssrg, suppress);
+        }
     }
 
     /// Every subscriber lookup and provisioning entry point resolves its

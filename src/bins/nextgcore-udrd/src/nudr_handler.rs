@@ -498,46 +498,8 @@ fn build_am_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
         );
     }
 
-    // NSSAI - default and single NSSAIs
-    if data.num_of_slice > 0 {
-        let mut default_nssais = Vec::new();
-        let mut single_nssais = Vec::new();
-
-        for slice in &data.slice {
-            let mut nssai_json = serde_json::Map::new();
-            nssai_json.insert(
-                "sst".to_string(),
-                serde_json::Value::Number(slice.s_nssai.sst.into()),
-            );
-            if slice.s_nssai.has_sd() {
-                nssai_json.insert(
-                    "sd".to_string(),
-                    serde_json::Value::String(format!("{:06x}", slice.s_nssai.sd.v)),
-                );
-            }
-
-            let val = serde_json::Value::Object(nssai_json);
-            if slice.default_indicator {
-                default_nssais.push(val);
-            } else {
-                single_nssais.push(val);
-            }
-        }
-
-        let mut nssai = serde_json::Map::new();
-        if !default_nssais.is_empty() {
-            nssai.insert(
-                "defaultSingleNssais".to_string(),
-                serde_json::Value::Array(default_nssais),
-            );
-        }
-        if !single_nssais.is_empty() {
-            nssai.insert(
-                "singleNssais".to_string(),
-                serde_json::Value::Array(single_nssais),
-            );
-        }
-        am.insert("nssai".to_string(), serde_json::Value::Object(nssai));
+    if let Some(nssai) = crate::am_data::nssai(data) {
+        am.insert("nssai".to_string(), nssai);
     }
 
     serde_json::Value::Object(am)
@@ -866,6 +828,14 @@ fn extract_request_info(event: &UdrEvent) -> Option<(String, Vec<String>)> {
 mod tests {
     use super::*;
     use crate::event::{SbiEventData, SbiMessage, SbiRequest};
+
+    #[test]
+    fn the_am_data_has_the_slices_with_their_groups_3909() {
+        let data = crate::am_data::with_groups_for_test();
+        let am = build_am_data(&data);
+        assert_eq!(Some(&am["nssai"]), crate::am_data::nssai(&data).as_ref());
+        assert!(am["nssai"]["additionalSnssaiData"].is_object());
+    }
 
     fn create_test_event(method: &str, resource_components: Vec<&str>) -> UdrEvent {
         UdrEvent {
