@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The run of verify-two-nfs, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
-# VERIFY_CASE is a case of cases.sh, or `all`.
+# VERIFY_CASE is a case of cases.sh, or `all`. The scenario.sh of verify-scp-nfs is this one, with
+# cases of its own in CASES_FILE.
 #
 # Each case starts the core anew with the files that it needs, then further NFs and one or two
 # UEs. What an NF was asked is read from its metrics (counts.py), which name no subscriber. The UE
@@ -14,12 +15,14 @@
 # shellcheck disable=SC2034,SC2154  # shared with cases.sh and lib/verify.sh
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+before_case() { :; } # a file of cases may have another one, and name FURTHER NFs and pods to LOG
 # shellcheck source=cases.sh
-source "${here}/cases.sh"
+source "${CASES_FILE:-${here}/cases.sh}"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
 BASE=(nrf udr udm ausf nssf pcf bsf smf amf)                             # in the order of their start
-SECOND=(ausf-2 udm-2 udr-2 udr-3 pcf-2 smf-2 easdf easdf-2 easdf-3 nef) # none runs between two cases
+# shellcheck disable=SC2206  # the words of FURTHER are names
+SECOND=(ausf-2 udm-2 udr-2 udr-3 pcf-2 smf-2 easdf easdf-2 easdf-3 nef ${FURTHER:-}) # none runs between two cases
 IDS="${here}/../../../../docker/rust/certs/nf-identities.txt"
 
 # --- NFs -------------------------------------------------------------------------------------
@@ -58,9 +61,11 @@ env_back() {
   done
   env_set=()
 }
-registered() { # NF. The NEF has no metrics
-  if [[ "$1" == nef ]]; then in_log nef 'NEF registered with NRF successfully'
-  else [[ "$(metric "$1" nextgcore_nrf_registered)" == 1 ]]; fi
+registered() { # NF
+  case "$1" in
+    nef | dccf | lmf) in_log "$1" ' registered with NRF successfully' ;; # they have no metrics
+    *) [[ "$(metric "$1" nextgcore_nrf_registered)" == 1 ]] ;;
+  esac
 }
 start() { # NF...: further ones, with the files that the case has for them
   local d
@@ -192,7 +197,7 @@ trap 'finish || say "the core has not its files back"' EXIT
 for c in ${CASES}; do
   [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
   seen=""
-  if clean && "case_${c//-/_}"; then v=PASS; else v=FAIL failed+=" ${c}"; fi
+  if clean && before_case && "case_${c//-/_}"; then v=PASS; else v=FAIL failed+=" ${c}"; fi
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
   mkdir -p "${S}/${c}"
   for f in "${S}"/now/*.yaml; do
@@ -202,6 +207,7 @@ for c in ${CASES}; do
     python3 "${here}/counts.py" "${S}/${d}.mark" "${S}/${d}.metrics" >"${S}/${c}/${d}.asked"
   done
   for d in ue-1 ue-2; do log_of_ue "${d}" >"${S}/${c}/${d}.log"; done
+  for d in ${LOG:-}; do log_of "${d}" >"${S}/${c}/${d}.log"; done
 done
 trap - EXIT
 finish || die "the core has not its files back"

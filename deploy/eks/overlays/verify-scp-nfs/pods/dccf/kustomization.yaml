@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../verify-two-nfs/pods/nf
+labels:
+  - includeSelectors: true
+    pairs:
+      app.kubernetes.io/name: dccf
+patches:
+  - target:
+      kind: Deployment
+      name: nf
+    patch: |-
+      - {op: replace, path: /metadata/name, value: dccf}
+      - {op: replace, path: /spec/template/spec/containers/0/name, value: dccf}
+      - {op: replace, path: /spec/template/spec/containers/0/image, value: "nextgcore-rust/dccf:latest"}
+      - {op: replace, path: /spec/template/spec/containers/0/env/1/value, value: /etc/nextgcore/certs/dccf.crt}
+      - {op: replace, path: /spec/template/spec/containers/0/env/2/value, value: /etc/nextgcore/certs/dccf.key}
+      - {op: replace, path: /spec/template/spec/containers/0/volumeMounts/0/subPath, value: dccf.yaml}
+      - {op: add, path: /spec/template/spec/volumes/-, value: {name: nf-tls, secret: {secretName: nf-tls-dccf, defaultMode: 0440}}}
+      # Pinned to the urn:uuid of dccf.crt (docker/rust/certs/nf-identities.txt).
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_DCCF_INSTANCE_ID, value: "6b1d7e3c-0000-4000-8000-00000000dccf"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NF_ARGS, value: "--sbi-addr $(NEXTGCORE_SBI_ADVERTISE) --sbi-port 7777 --nrf-uri https://nrf.nextg-system.svc.cluster.local:7777 --coordination"}

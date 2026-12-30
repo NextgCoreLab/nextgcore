@@ -108,23 +108,8 @@ kill "${af}"; wait "${af}" 2>/dev/null
 stub_kubectl <<'STUB'
 exec python3 "${OVERLAY}/cluster.py" "$@"
 STUB
-as_before() { # DIR: the base has its files, its environment and its pods back
-  python3 - "$1/stub" "${T}" <<'PY'
-import json, os, sys
-stub, files = sys.argv[1:]
-state = json.load(open(stub + '/state.json'))
-for f in ('nrf', 'udr', 'udm', 'ausf', 'nssf', 'pcf', 'bsf', 'smf', 'amf', 'gnb'):
-    path = f'{stub}/{f}.yaml'
-    assert not os.path.exists(path) or open(path).read() == open(f'{files}/{f}.yaml').read(), f
-assert not any(state['env'].values()), state['env']
-assert {n for n, up in state['pods'].items() if up} == {'nrf', 'udr', 'udm', 'ausf', 'nssf', 'pcf', 'bsf', 'smf', 'amf', 'gnb', 'ue'}
-assert not any(db == 'verify_two_nfs' for db, _ in state['subscribers'])
-assert not os.path.exists(stub + '/unexpected'), open(stub + '/unexpected').read()
-PY
-}
-cases=(slices restored policy-retry first-down ranges routing policy-data groups easdf nef)
-faults=()
-fails() { faults+=("$1|$2|$3"); } # FAULT CASES TEXT: with FAULT each of CASES fails, with TEXT in one of them
+# shellcheck source=test-cases.sh
+source "${here}/test-cases.sh"
 fails any-smf slices 'asked=2/1'
 fails not-again slices 'again=no'
 fails no-back-off slices 'back-off=no'
@@ -157,38 +142,5 @@ fails deleted-at-first nef '2: 201 udm-2 report=1 DELETE=204 udm;'
 fails no-priority 'restored policy-retry first-down easdf' 'the NRF answers smf 403'
 fails not-registered 'first-down routing groups nef' 'udm-2 is not registered'
 fails no-start 'slices restored' 'smf-2 did not start'
-
-# All of these runs take minutes one after the other: some at a time, and `run` gives what came out
-one_run() { # NAME CASE FAULT
-  local rc=0
-  run "$@" || rc=$?
-  echo "${rc}" >"${T}/$1/rc"
-}
-at_once="$(getconf _NPROCESSORS_ONLN)"
-queue() {
-  while (($(jobs -rp | grep -c .) >= at_once)); do sleep 0.2; done
-  one_run "$@" &
-}
-queue good all ''
-for c in "${cases[@]}"; do queue "alone-${c}" "${c}" ''; done
-queue nothing nothing ''
-queue stays all stays
-for f in "${faults[@]}"; do
-  IFS='|' read -r fault of _ <<<"${f}"
-  for c in ${of}; do queue "fault-${fault}-${c}" "${c}" "${fault}"; done
-done
-wait
-run() { return "$(cat "${T}/$1/rc")"; }
-passes "${cases[@]}"
-as_before "${T}/good" && ok "the base is as before" || nok "the base is not as before"
-for f in "${faults[@]}"; do
-  IFS='|' read -r fault of text <<<"${f}"
-  good=yes logs=()
-  for c in ${of}; do
-    d="${T}/fault-${fault}-${c}" logs+=("${T}/fault-${fault}-${c}/log")
-    grep -q "^FAIL ${c}: " "${d}/log" && [[ "$(cat "${d}/rc")" != 0 ]] && as_before "${d}" || good=no
-  done
-  [[ "${good}" == yes ]] && grep -qF -- "${text}" "${logs[@]}" && ok "${fault}: ${of} fails" || { nok "${fault}"; cat "${logs[@]}"; }
-done
-stops stays 'the UE of the base does not stop'
+test_cases slices restored policy-retry first-down ranges routing policy-data groups easdf nef
 finish
