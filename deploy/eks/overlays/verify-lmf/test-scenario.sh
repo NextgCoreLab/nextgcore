@@ -23,15 +23,40 @@ position without measurements), lenient (ASSURED does not count), pages (sends L
 the request says), leftover (a failed periodic request stays), takes-all (any transfer),
 accepts (what it does not have). For `event`: stays-connected (the gNB does not release the UE),
 no-deferred (the AMF refuses), silent (the UE reports nothing), goes-on (it reports after the
-cancellation), untold (it does not hear of that)."""
+cancellation), untold (it does not hear of that). For `lpp`: no-lpp-bit (the UE says with RACS that
+it has no LPP), mute (it does not answer), unregistered (it does not register without RACS),
+no-config (its configuration is not there)."""
 import json, os, sys
 STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
 assert sys.argv[1:3] == ['-n', 't'], sys.argv
 args = sys.argv[3:]
-if args[0] == 'rollout':
-    sys.exit(BREAK == 'rollout')
 def there(name):
     return os.path.exists(f'{STATE}.{name}')
+if args[0] == 'rollout':
+    if args[1:] == ['restart', 'deployment/ue']:
+        for name in ('answered', 'cancelled', 'idle'):
+            if there(name):
+                os.remove(f'{STATE}.{name}')
+    sys.exit(BREAK == 'rollout')
+CONFIG = os.path.dirname(STATE) + '/ue.yaml'
+def racs(): # what the UE runs with
+    text = open(CONFIG).read() if os.path.exists(CONFIG) else ''
+    return 'racs_store_assigned_id: false' not in text
+if args[:3] == ['get', 'configmap', 'nextgsim-configs']:
+    assert args[3:] == ['-o', r'jsonpath={.data.ue\.yaml}'], args
+    if BREAK != 'no-config':
+        print(open(os.environ['STUB_UE']).read(), end='')
+    sys.exit()
+if args[:3] == ['patch', 'configmap', 'nextgsim-configs']:
+    open(CONFIG, 'w').write(json.loads(args[-1])['data']['ue.yaml'])
+    sys.exit()
+if args[1:6] == ['deploy/ue', '-c', 'ue', '--', 'nr-cli']:
+    if args[6:] == ['--dump']:
+        print('ue-1')
+    else:
+        assert args[6:] == ['ue-1', '--exec', 'status'], args
+        print('rm-state: RM-' + ('DEREGISTERED' if BREAK == 'unregistered' and not racs() else 'REGISTERED'))
+    sys.exit()
 def note(name, text=''):
     with open(f'{STATE}.{name}', 'a') as f:
         f.write(text)
@@ -40,6 +65,10 @@ if args[0] == 'logs':
     # The UE's log has a line of an earlier run. The LMF's has one more report at each look.
     if args[1] == 'deploy/ue':
         print(CANCELLED + ('\n' + CANCELLED if there('cancelled') and BREAK != 'untold' else ''))
+        if there('answered'):
+            print(' INFO nextgsim_ue::nas::lpp: LPP RequestCapabilities (E-CID asked for: true, NR E-CID: true); answering')
+            print(' INFO nextgsim_ue::nas::lpp: LPP RequestLocationInformation NR E-CID (ss-rsrp=true ss-rsrq=true); '
+                  'reporting PCI 1 ssb-ARFCN 632628 ss-rsrp=Some(76)')
     elif there('asked'):
         if BREAK != 'silent' and (BREAK == 'goes-on' or not there('cancelled')):
             note('reports', 'x')
@@ -52,6 +81,8 @@ if args[1:6] == ['deploy/ue', '-c', 'ue', '--', 'sh']:
     sys.exit()
 if args[1:3] == ['-i', 'deploy/gnb']:
     sys.exit(sys.stdin.read() != 'nr-cli\n')
+if args[1:6] == ['deploy/gnb', '-c', 'gnb', '--', 'test']:
+    sys.exit(1) # no nr-cli yet
 if args[1:6] == ['deploy/gnb', '-c', 'gnb', '--', '/tmp/nr-cli']:
     if args[6:] == ['--dump']:
         print('gnb-1')
@@ -67,6 +98,15 @@ if args[1:7] == ['deploy/amf', '-c', 'amf', '--', 'sh', '-c'] and args[8] == 'ow
     b = json.loads(args[args.index('--data-raw') + 1])
     if operation == 'provide-loc-info':
         print('{"currentLoc":false} 200' if there('idle') else '{"currentLoc":true,"ratType":"NR"} 200', end='')
+    elif operation == 'provide-pos-info' and b['lcsLocation'] == 'CURRENT_LOCATION':
+        assert b == {'lcsClientType': 'VALUE_ADDED_SERVICES', 'lcsLocation': 'CURRENT_LOCATION'}
+        if BREAK == 'mute': # the AMF answers with what it has
+            print('{"ncgi":{"nrCellId":"000000010"}} 200', end='')
+            sys.exit()
+        if not (BREAK == 'no-lpp-bit' and racs()):
+            note('answered')
+        print('{"locationEstimate":{"shape":"POINT_UNCERTAINTY_CIRCLE","uncertainty":500.0},"positioningDataList":'
+              '[{"method":"CELLID","mode":"CONVENTIONAL","usage":"SUCCESS_RESULTS_USED"}],"ncgi":{"nrCellId":"000000010"}} 200', end='')
     elif operation == 'provide-pos-info':
         assert b['lcsLocation'] == 'DEFERRED_LOCATION' and b['ldrType'] == 'BEING_INSIDE_AREA'
         info = b['areaEventInfo']
@@ -135,11 +175,17 @@ STUB
 chmod +x "${T}/bin/kubectl" "${T}/bin/date"
 run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   mkdir -p "${T}/$1"
-  PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_POLL=0 VERIFY_CASE="$2" \
+  PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" STUB_UE="${T}/ue.yaml" NAMESPACE=t VERIFY_POLL=0 VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 5 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in cell periodic transfer refused event; do
+"${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
+python3 - "${T}" <<'PY' || nok "no ue.yaml in the render"
+import sys, yaml
+maps = [d for d in yaml.safe_load_all(open(sys.argv[1] + '/render.yaml')) if d and d['metadata']['name'] == 'nextgsim-configs']
+open(sys.argv[1] + '/ue.yaml', 'w').write(maps[0]['data']['ue.yaml'])
+PY
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 6 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in cell periodic transfer refused event lpp; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -160,9 +206,20 @@ no-deferred event
 silent event
 goes-on event
 untold event
+no-lpp-bit lpp
+mute lpp
+unregistered lpp
+no-config lpp
 FAULTS
+python3 - "${T}" <<'PY' && ok "the UE gets each configuration, and its own back" || nok "the configurations of the UE"
+import sys, yaml
+load = lambda f: yaml.safe_load(open(f'{sys.argv[1]}/{f}'))
+own = load('ue.yaml')
+assert own['supi'] and load('good/ue.yaml') == own and load('bad-unregistered/ue.yaml') == own
+for racs in ('true', 'false'):
+    assert load(f'good/scenario/ue-racs-{racs}.yaml') == dict(own, racs_store_assigned_id=racs == 'true')
+PY
 
-"${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
 python3 - "${T}/render.yaml" "${here}/scenario.sh" <<'PY' && ok "the render" || nok "the render"
 import sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
@@ -174,7 +231,9 @@ assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork')
 assert c['image'].startswith('nextgcore-rust/lmf')
 assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
 assert [v['secret']['secretName'] for v in pod['volumes'] if 'secret' in v] == ['nf-tls-lmf']
-(cell,) = yaml.safe_load(get('ConfigMap', 'verify-lmf-config')['data']['lmf.yaml'])['lmf']['positioning']['cells']
+cell, gnb = yaml.safe_load(get('ConfigMap', 'verify-lmf-config')['data']['lmf.yaml'])['lmf']['positioning']['cells']
+nci = yaml.safe_load(get('ConfigMap', 'nextgsim-configs')['data']['gnb.yaml'])['nci']
+assert gnb['nrCgi'] == f'999-70-{nci:09x}'
 mcc, mnc, nci = cell['nrCgi'].split('-')
 assert f'located {nci} ' in open(sys.argv[2]).read() and (mcc, mnc) == ('999', '70')
 labels = d['spec']['template']['metadata']['labels'].items()

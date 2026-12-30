@@ -248,6 +248,7 @@ register() {
     if fault resync-twice; then resync; fi
     if fault resync-fails; then return; fi
   fi
+  asks
   amf 'Npcf_AMPolicyControl_Create OK (polAssoId=1)'
   if fault two-associations; then amf 'Npcf_AMPolicyControl_Create OK (polAssoId=2)'; fi
   amf "[ue-1] Registration Complete (5G-TMSI=$(tmsi))"
@@ -333,6 +334,44 @@ due() { # T3512 of the idle UE
   amf "[ue-1] Registration Complete (5G-TMSI=$(fault other-confirmed && echo 0xdeadbeef || tmsi))"
 }
 connected() { clear_ idle; ambr; tell; }
+# A UE that saves power (cases-power.sh). The times are those of the clock above.
+saves() { grep -q "^power_saving: {$1" "${STUB}/ue.yaml" 2>/dev/null; }
+long_cycle() { grep -q '^  extended_drx: {max_cycle_ms: 40960}$' "${STUB}/amf.yaml" 2>/dev/null || fault long-default; }
+asks() { # with its registration
+  saves edrx || return
+  if fault no-edrx; then return; fi
+  if long_cycle; then ue 'Extended DRX: cycle 40960 ms, Paging Time Window 20480 ms'; else ue 'Extended DRX: cycle 10240 ms'; fi
+}
+sleeps() { # what the time brings for a UE in MICO mode that is idle since $STUB/since
+  saves mico && has idle && has registered || return
+  local t=$(($(now) - $(cat "${STUB}/since")))
+  if ((t >= 20)) && ! has asleep && ! fault no-sleep; then
+    set_ asleep; ue 'Not listening for pages: MICO mode'; amf 'UE 1: asleep in MICO mode, not paged until it is back'
+  fi
+  if ((t >= 40)) && has mute && ! has late; then
+    set_ late; fault not-late || amf 'UE 1: in MICO mode, late with its registration'
+    if fault early-gone; then gone; fi
+  elif ((t >= 100)) && has late && ! fault never-gone; then gone; fi
+}
+unreachable() { # the packet waits at the UPF
+  if fault not-refused; then return; fi
+  smf 'N1N2MessageTransfer (paging, UE ue-00000001, PSI 1, QFI Some(1)) → amf:7777: status=504'
+  fault not-extended || smf 'ref=1: the UPF buffers downlink data for 90s'
+}
+packet() { # one, to the idle UE; the time until its answer
+  if saves mico && has asleep; then
+    unreachable
+    if fault paged-asleep; then page; fi
+    fault stays-away || amf 'Registration Request from CM-IDLE: UE 1 resumes as 2 (integrity verified, TS 24.501 §4.4.6)'
+    if fault paged-twice; then page; page; fi
+    clear_ asleep; fault short-wait && echo 41000 || echo 95000
+  elif saves edrx && { long_cycle || fault refused-default; }; then
+    echo x >>"${STUB}/packets"
+    if { (($(wc -l <"${STUB}/packets") % 3 == 0)) && ! fault always-paged; } || fault never-paged; then unreachable; echo 14000
+    else page; fault gnb-ignores || gnb 'PCCH Paging in extended DRX: cycle 40960 ms, Paging Time Window 20480 ms, waiting 900 ms'; echo 950; fi
+  else page; echo 700; fi
+  connected
+}
 answer() { printf '%s\n%s' "$2" "$1"; } # STATUS BODY
 received() { echo "10 packets transmitted, $1 received"; }
 settle
@@ -408,11 +447,11 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "get pods -l app.kubernetes.io/name=udm -o name") if fault udm-stays; then echo pod/udm-1; fi ;;
   "get pods -l app.kubernetes.io/name=smf-nsi-2 -o name") if fault smf-stays; then echo pod/smf-1; fi ;;
   "get pods -l app.kubernetes.io/name="*" -o name") ;;
-  "logs deploy/amf -c amf") due; cat "${STUB}/amf.log" ;;
+  "logs deploy/amf -c amf") due; sleeps; cat "${STUB}/amf.log" ;;
   "logs deploy/udm -c udm" | "logs deploy/udr -c udr" | "logs deploy/smf -c smf" | "logs deploy/ausf -c ausf" | "logs deploy/pcf -c pcf")
     cat "${STUB}/${*: -1}.log" 2>/dev/null ;;
   "logs deploy/gnb -c gnb") cat "${STUB}/gnb.log" 2>/dev/null ;;
-  "logs deploy/ue-core -c ue") cat "${STUB}/ue-core.log" 2>/dev/null ;;
+  "logs deploy/ue-core -c ue") sleeps; cat "${STUB}/ue-core.log" 2>/dev/null ;;
   "get configmap nextgcore-configs -o jsonpath={.data.amf\\.yaml}") cat "${FILES}/amf.yaml" ;;
   "get configmap nextgcore-configs -o jsonpath={.data.pcf\\.yaml}") cat "${FILES}/pcf.yaml"; if fault two-policies; then echo '  policy:'; fi ;;
   "get configmap nextgcore-configs -o jsonpath={.data.udm\\.yaml}") cat "${FILES}/udm.yaml"; if fault two-udms; then echo 'udm:'; fi ;;
@@ -500,6 +539,11 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "exec deploy/ue-core -c ue -- ping -c 5 -W 2 -I uesimtun0 10.45.0.1") connected ;;
   "exec deploy/ue-core -c ue -- sh -c ip route add blackhole "*) if fault not-mute; then exit 1; fi; set_ mute ;;
   "exec deploy/ue-core -c ue -- sh -c ip route del blackhole "*) if fault stays-mute; then exit 1; fi; clear_ mute; page; connected; confirm ;;
+  "exec deploy/upf -c upf -- ping -c 1 -W "*" 10.45.0.3")
+    time=0.4
+    if has idle; then time="$(packet)"; fi
+    if fault no-answer || { fault packet-lost && [[ "${time}" == 95000 || "${time}" == 14000 ]]; }; then echo '1 packets transmitted, 0 received, 100% packet loss'; exit 1; fi
+    echo "64 bytes from 10.45.0.3: icmp_seq=1 ttl=64 time=${time} ms"; echo '1 packets transmitted, 1 received, 0% packet loss' ;;
   "exec deploy/upf -c upf -- ping "*" 10.45.0.2")
     if has first-idle && ! fault first-not-paged; then page; clear_ first-idle; received 10; else received 0; fi ;;
   "exec deploy/upf -c upf -- ping "*" 10.45.0.3" | "exec deploy/upf -c upf -- ping "*" 10.45.200.7")
@@ -523,7 +567,8 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "exec deploy/gnb -c gnb -- /tmp/nr-cli gnb-1 --exec ue-list") printf 'ues:\n  - ue_id: 4\n    amf_ngap_id: 2\n' ;;
   "exec deploy/gnb -c gnb -- /tmp/nr-cli gnb-1 --exec ue-release 4")
     if fault stays-connected; then exit; fi
-    set_ idle first-idle; echo "$(($(now) + 60))" >"${STUB}/due" ;;
+    set_ idle first-idle; clear_ asleep late; now >"${STUB}/since"
+    echo "$(($(now) + $(saves mico && echo 9999 || echo 60)))" >"${STUB}/due" ;;
   "exec deploy/pcf -c pcf -- curl "*"/policy-data/ues/imsi-999700000000101/am-data")
     if fault no-policy-data; then answer 500 '{}'; exit; fi
     if [[ "$*" != *" -X PUT "* ]]; then answer 200 "$(cat "${STUB}/nested")"; exit; fi
@@ -628,7 +673,7 @@ restored() { # DIR: the NFs have their configuration back, and the first UE is o
 }
 passes plmns resync guti paged dnn slice sos policy ambr area barred withdrawn silent create congestion \
   steering update result purge outage emergency loss takeover framed nested quiet configured slice-groups instances other-nrf nsag report \
-  rules group static qos ended idle rat
+  rules group static qos ended idle rat mico edrx
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
 python3 - "${T}" <<'PY' && ok "what the NFs and ue-core are given" || nok "what the NFs and ue-core are given"
 import sys, yaml
@@ -665,7 +710,7 @@ for n in (7, 8):
     assert gnb.pop('slice_groups') == [{'id': n, 'slices': [{'sst': 1, 'sd': None}]}] and gnb == was
 was, ue = load('ue.yaml'), load('good/scenario/ue-core.yaml')
 assert ue.pop('supi')['value'] == '999700000000101' and was.pop('supi')
-assert ue.pop('redcap') is False and ue == was # of `rat`, the last case
+assert ue.pop('power_saving') == {'edrx_cycle_ms': 40960} and ue == was # of `edrx`, the last case
 for case, sessions in (('ambr', []), ('dnn', [{'type': 'Ipv4', 's_nssai': {'sst': 1, 'sd': None}, 'apn': None, 'is_emergency': False}])):
     assert load(f'alone-{case}/scenario/ue-core.yaml')['sessions'] == sessions
 PY
@@ -885,6 +930,31 @@ registration-kept|idle|back: registration=200
 no-rat|rat|redcap: true: NR NR_REDCAP
 udr-without-rat|rat|redcap: true: NR_REDCAP NR no
 no-access-type|rat|NR_REDCAP NR_REDCAP no access type=1
+no-gnb|mico|active: paged=no
+no-answer|mico|active: paged=yes ping=no
+stays-connected|mico|ue-core is not idle
+no-sleep|mico|ue-core does not sleep
+not-refused|mico|asleep: refused=no
+not-extended|mico|refused=yes buffers=no
+paged-asleep|mico|buffers=yes pages=1
+stays-away|mico|pages=0 back=no
+packet-lost|mico|back=yes ping=no
+short-wait|mico|after more than 60 s=no
+paged-twice|mico|paged twice=yes
+not-mute|mico|ue-core is not idle, or not mute
+not-late|mico|gone: late=no
+early-gone|mico|late=yes registration=404
+never-gone|mico|4 minutes later=200
+no-edrx|edrx|40.96 s: given=no
+never-paged|edrx|in a window: never paged at once
+always-paged|edrx|between two: never refused
+gnb-ignores|edrx|in a window: gNB=no
+not-extended|edrx|between two: buffers=no
+packet-lost|edrx|buffers=yes ping=no
+no-answer|edrx|in a window: gNB=yes ping=no
+long-default|edrx|10.24 s: given=no
+refused-default|edrx|paged at once=2/3
+stays-connected|edrx|ue-core is not idle
 FAULTS
 i=0
 while IFS='|' read -r fault case text; do # each in a directory of its own, four at a time

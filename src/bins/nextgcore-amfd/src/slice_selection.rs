@@ -198,12 +198,8 @@ pub(crate) fn snssai_from_json(v: &serde_json::Value) -> Option<SNssai> {
 
 /// An `Snssai` as the key of a map, `1` or `1-00000A` (TS 29.571 §5.4.4.2).
 fn snssai_from_key(key: &str) -> Option<SNssai> {
-    let (sst, sd) = match key.split_once('-') {
-        Some((sst, sd)) => (sst, Some(u32::from_str_radix(sd, 16).ok()?)),
-        None => (key, None),
-    };
-    let sst = sst.parse().ok()?;
-    Some(normal(&SNssai { sst, sd }))
+    let (sst, sd) = nextgcore_sbi::snssai_key::parse(key)?;
+    Some(SNssai { sst, sd })
 }
 
 /// The same, to be sent.

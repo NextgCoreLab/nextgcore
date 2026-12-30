@@ -1,0 +1,112 @@
+# The profile, and an address that the certificate names: its subjectAltName has the short name of
+# the NF, which is the name of its Service too. The NRF advertises nothing.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: nrf, namespace: nextg-demo}
+spec:
+  template:
+    spec:
+      containers:
+        - name: nrf
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: udr, namespace: nextg-demo}
+spec:
+  template:
+    spec:
+      containers:
+        - name: udr
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            - {name: NEXTGCORE_SBI_ADVERTISE, value: udr, valueFrom: null}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: udm, namespace: nextg-demo}
+spec:
+  template:
+    spec:
+      containers:
+        - name: udm
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            - {name: NEXTGCORE_SBI_ADVERTISE, value: udm, valueFrom: null}
+            - {name: UDR_SBI_ADDR, value: udr}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ausf, namespace: nextg-demo}
+spec:
+  template:
+    spec:
+      containers:
+        - name: ausf
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            - {name: NEXTGCORE_SBI_ADVERTISE, value: ausf, valueFrom: null}
+            - {name: UDM_SBI_ADDR, value: udm}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: nssf, namespace: nextg-demo}
+spec:
+  template:
+    spec:
+      containers:
+        - name: nssf
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            - {name: NEXTGCORE_SBI_ADVERTISE, value: nssf, valueFrom: null}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: pcf, namespace: nextg-demo}
+spec:
+  template:
+    spec:
+      containers:
+        - name: pcf
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            - {name: NEXTGCORE_SBI_ADVERTISE, value: pcf, valueFrom: null}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: bsf, namespace: nextg-demo}
+spec:
+  template:
+    spec:
+      containers:
+        - name: bsf
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            - {name: NEXTGCORE_SBI_ADVERTISE, value: bsf, valueFrom: null}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: smf, namespace: nextg-demo}
+spec:
+  template:
+    spec:
+      containers:
+        - name: smf
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            - {name: NEXTGCORE_SBI_ADVERTISE, value: smf, valueFrom: null}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: amf, namespace: nextg-demo}
+spec:
+  template:
+    spec:
+      containers:
+        - name: amf
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            - {name: NEXTGCORE_SBI_ADVERTISE, value: amf, valueFrom: null}
+            - {name: SMF_SBI_ADDR, value: smf}
+            - {name: AUSF_SBI_ADDR, value: ausf}

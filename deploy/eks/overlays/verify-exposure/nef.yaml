@@ -24,6 +24,14 @@ data:
     logger: {level: info}
     nef:
       sbi: {oauth2: {require: true}}
+  # The AF may ask for QoS for IP flows of a UE. The 5QI at the PCF is 7.
+  qos.yaml: |
+    logger: {level: info}
+    nef:
+      af_qos:
+        - af: 6b1d7e3c-0000-4000-8000-0000000480af
+          scs_as_ids: [verify]
+          qos_references: {verify: {pcf_reference: "7"}}
 ---
 apiVersion: v1
 kind: Service
@@ -79,7 +87,8 @@ spec:
                 if [ ! -e /tmp/off ]; then
                   nf-binary -c "/config/$(cat /tmp/config 2>/dev/null || echo nef).yaml" \
                     --sbi-addr 0.0.0.0 --sbi-port 7777 --state-file /tmp/nef-state.json \
-                    --nrf-uri https://nrf.nextg-system.svc.cluster.local:7777 &
+                    --nrf-uri https://nrf.nextg-system.svc.cluster.local:7777 \
+                    --bsf-uri http://bsf.nextg-system.svc.cluster.local:7777 &
                   echo $! >/tmp/nf.pid
                   wait $!
                   echo "the NEF has ended"
