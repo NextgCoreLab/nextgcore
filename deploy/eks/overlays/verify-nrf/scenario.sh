@@ -20,6 +20,8 @@
 #                         registered requester count before those it sends.
 #   cut            #2701  An answer cut by `limit` has the number of NFs that matched, and its
 #                         searchId gives them all, without one that fails the filter.
+#   nsac-areas     #3008  An NSACF is found by its NSAC service area, and the primary one by the
+#                         area ENTIRE_PLMN.
 #   token          #2709  A token for an NF type names the producers that allow the consumer when
 #                         others do not. A slice that its registered profile does not have does not
 #                         count, and a PLMN that it does not have gets no token.
@@ -32,7 +34,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="service-map allowed-types slices dnn subscribers area mbs access cut token"
+CASES="service-map allowed-types slices dnn subscribers area mbs access cut nsac-areas token"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
