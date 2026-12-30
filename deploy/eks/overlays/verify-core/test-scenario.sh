@@ -610,7 +610,9 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     elif fault create-plain; then answer 403 '{"cause": "HANDOVER_FAILURE"}'
     else answer 403 '{"error": {"status": 403, "cause": "HANDOVER_FAILURE"}}'; fi ;;
   "get pods -l app.kubernetes.io/name in (amf,ausf,gnb,nssf,pcf,smf,udm,udr) -o jsonpath="*)
-    printf 'amf=0 ausf=0 gnb=0 nssf=0 pcf=0 smf=%s udm=0 udr=0 ' "$(fault restarted && echo 1 || echo 0)" ;;
+    for nf in amf ausf gnb nssf pcf smf udm udr; do # one without a pod is not in the answer
+      if ! has "off-${nf}" && ! has "${nf}-off"; then printf '%s=%s ' "${nf}" "$([[ "${nf}" == smf ]] && fault restarted && echo 1 || echo 0)"; fi
+    done ;;
   *) echo "unexpected: kubectl $*" | tee -a "${FILES}/unexpected" >&2; exit 1 ;;
 esac
 STUB
