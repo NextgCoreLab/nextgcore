@@ -888,14 +888,14 @@ async fn select_slices(
     };
     let nf_id = amf_instance_id();
     let requested = &ue.requested_nssai;
-    let subscribed = &subscription.slices;
-    *slices = crate::slice_selection::select(requested, subscribed, &supported, add_subscribed);
+    *slices = subscription.select(requested, &supported, add_subscribed);
     let knows_groups = ue.gmm_capability.nssrg;
     // #2815, TS 23.501 §5.15.5.2.1 (B): a requested and subscribed slice this AMF does not
     // serve is the NSSF's to decide.
     let is_needed = known.is_some() || !slices.rejected_in_area.is_empty();
     // `amf.ask_nssf`: for the rest that it says.
     let is_asked = always_ask
+        && !subscription.has_none
         && match ue.registration_type {
             gmm_build::registration_type::EMERGENCY => false,
             gmm_build::registration_type::INITIAL => true,

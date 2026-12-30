@@ -345,13 +345,27 @@ async fn an_idle_ue_is_told_when_it_comes_back_3912() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ue_without_a_slice_registers_again_3912() {
     rig!(rig, None);
-    for (id, emergency) in [(3_912_301, false), (3_912_302, true)] {
+    loses_every_slice(&mut rig, [3_912_301, 3_912_302], only_third()).await;
+}
+
+/// #3974: so does one whose list of subscribed slices is empty now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_whose_list_of_slices_is_empty_registers_again_3974() {
+    rig!(rig, None);
+    let empty = json!({ "defaultSingleNssais": [] });
+    loses_every_slice(&mut rig, [3_974_001, 3_974_002], empty).await;
+}
+
+/// The slices of two UEs change to `nssai`, of which the AMF serves none. The second UE has an
+/// emergency session.
+async fn loses_every_slice(rig: &mut Rig, ids: [u64; 2], nssai: Value) {
+    for (id, emergency) in ids.into_iter().zip([false, true]) {
         let supi = rig.ue(id);
         if emergency {
             let dnn = rig.server.emergency.emergency_dnn().to_string();
             change_session(id, 1, |session| session.dnn = Some(dnn));
         }
-        subscribe(&supi, only_third()).await;
+        subscribe(&supi, nssai.clone()).await;
         let got = rig.run(id).await;
         assert_eq!(got.nas.len(), 1);
         let command = &got.nas[0];
@@ -480,7 +494,7 @@ async fn unreadable_slices_are_refused_3912() {
         json!({ "op": "REMOVE", "path": "/nssai" }),
         set(Value::Null),
         set(json!({})),
-        set(json!({ "defaultSingleNssais": [] })),
+        set(json!({ "defaultSingleNssais": [], "singleNssais": [{ "sst": 1 }] })),
         set(json!({ "defaultSingleNssais": [{ "sst": 256 }] })),
         set(json!({ "defaultSingleNssais": [{ "sst": 1 }], "singleNssais": "2" })),
     ] {

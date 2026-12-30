@@ -6,7 +6,7 @@ use crate::mongoc::DbiResult;
 pub fn nextgcore_dbi_active_sessions(supi: &str) -> DbiResult<Vec<crate::types::NextgcoreSession>> {
     let subscription_data = crate::subscription::nextgcore_dbi_subscription_data(supi)?;
     let mut sessions = Vec::new();
-    for slice in &subscription_data.slice {
+    for slice in subscription_data.all_slices() {
         for session in &slice.session {
             sessions.push(session.clone());
         }

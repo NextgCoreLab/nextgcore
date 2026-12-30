@@ -5472,6 +5472,10 @@ fn warn_of_unusable_info(data: &nextgcore_dbi::types::NextgcoreSubscriptionData)
              have the format of TS 29.503, or the UDR does not take it from there; not served"
         );
     }
+    // #3974: what no slice is made of, or with leading zeros.
+    for remark in &data.slice_remarks {
+        log::warn!("the slices of a subscriber record: {remark} (TS 29.571 §5.4.4.2)");
+    }
     if let Some(why) = am_data::wrong_groups(data) {
         log::warn!("the slice groups of a subscriber record: {why} (TS 29.503 §6.1.6.2.2)");
     }
@@ -9512,6 +9516,51 @@ udr:
         am_data_watch_pass().await;
         udm.stop().await.expect("stop");
         udr.stop().await.expect("stop");
+    }
+
+    /// #3974: a slice whose `sd` cannot be read is in no data set. When no slice can be read,
+    /// the am-data have an empty list, and without slices in the record they have none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_record_without_a_readable_slice_gives_no_slice_3974() {
+        use nextgcore_dbi::mongodb::bson::{doc, Bson};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _store = DbiTestStore::enable().await;
+        let (_udr, client) = start_udr().await;
+        let (supi, imsi) = ("imsi-001019900039741", "001019900039741");
+        let slice = |sst: i32, sd: &str| {
+            let session = vec![doc! { "name": "internet", "type": 1 }];
+            doc! { "sst": sst, "sd": sd, "default_indicator": true, "session": session }
+        };
+        let (good, bad) = (|| slice(1, "00000a"), || slice(2, "xyz"));
+        let one = json!({ "defaultSingleNssais": [{ "sst": 1, "sd": "00000a" }] });
+        let none = json!({ "defaultSingleNssais": [] });
+        for (slices, nssai, count) in [
+            (Some(Bson::from(vec![good(), bad()])), Some(&one), 1),
+            (Some(Bson::from(vec![slice(1, "a"), bad()])), Some(&one), 1),
+            (Some(Bson::from(vec![bad()])), Some(&none), 0),
+            (Some(Bson::from(good())), Some(&none), 0),
+            // The WebUI writes it when the request has no slices.
+            (Some(Bson::Array(Vec::new())), None, 0),
+            (None, None, 0),
+        ] {
+            let mut record = ambr_document(imsi, 1, 2);
+            record.remove("slice");
+            record.extend(slices.map(|slices| ("slice".to_string(), slices)));
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+            let get = |path: String| {
+                let client = &client;
+                async move { json_of(&client.get(&path).await.expect("GET")) }
+            };
+            let data = |name| get(data_store::provisioned_data_path(supi, name));
+            assert_eq!(data("am-data").await.get("nssai"), nssai);
+            let of = |value: &serde_json::Value| value.as_object().map_or(0, |all| all.len());
+            let selection = data("smf-selection-subscription-data").await;
+            assert_eq!(of(&selection["subscribedSnssaiInfos"]), count);
+            let sessions = data("sm-data").await;
+            assert_eq!(sessions.as_array().map_or(0, Vec::len), count, "{sessions}");
+            let policy = get(format!("/nudr-dr/v2/policy-data/ues/{supi}/sm-data")).await;
+            assert_eq!(of(&policy["smPolicySnssaiData"]), count);
+        }
     }
 
     /// #3909: the slice groups of the record are in the am-data, alone and among all data sets,
