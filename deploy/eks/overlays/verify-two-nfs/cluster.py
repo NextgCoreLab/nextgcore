@@ -59,6 +59,8 @@ class Cluster(dict):
             self['smf_of'] = {}
         if nf == 'gnb':
             self.log(nf, 'Received NG Setup Response from AMF')
+        elif nf == 'nef':
+            self.log(nf, 'NEF registered with NRF successfully (id=x)')
         elif nf in ('ue-1', 'ue-2'):
             self.register(nf)
         elif kind(nf) not in ('ue', 'nrf') and nf not in self['known']:
@@ -202,7 +204,7 @@ class Cluster(dict):
 
     # --- what the pods answer ----------------------------------------------------------------
     def metrics(self, nf):
-        if not self.runs(nf):
+        if not self.runs(nf) or nf == 'nef':
             sys.exit(7)
         print(f'process_start_time_seconds {self["start"][nf]}')
         print(f'nextgcore_nrf_registered {0 if fault("not-registered") and nf == "udm-2" else 1}')

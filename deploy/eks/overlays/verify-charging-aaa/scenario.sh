@@ -452,6 +452,7 @@ restore() {
   net upf stop >/dev/null; hosts del
   smf_is smf && stop ue-1 gnb-2 aaa || return 1
   "${K[@]}" delete secret verify-dn-aaa --ignore-not-found >/dev/null || return 1
+  : >"${P}/ue-1.yaml" && patch_file verify-charging-aaa-sim ue-1.yaml "${P}/ue-1.yaml" || return 1 # it has the identity
   rm -rf "${P}"
   [[ "${GNB_CHANGED}" == no ]] || { patch_file nextgsim-configs gnb.yaml "${S}/gnb.yaml" && roll gnb; } || return 1
   scale ue 1

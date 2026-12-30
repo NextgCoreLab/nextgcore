@@ -19,9 +19,10 @@
 #
 # The data network is in the UPF's own pod: three addresses of its loopback interface, which
 # scenario.sh adds and takes away. ENABLE_DATAPLANE=true is needed. The UE has the rights of the
-# base's UE, the CHF and the DN-AAA server have none. scenario.sh makes the secret and the password of
-# the DN-AAA server for each run, in the Secret verify-dn-aaa, and deletes it at the end. ClusterIP only, no host path but /dev/net/tun and no node change, so
-# EKS, kind and OpenShift run the same render.
+# base's UE, the CHF and the DN-AAA server have none. scenario.sh makes the secret and the password
+# of the DN-AAA server for each run, in the Secret verify-dn-aaa, and deletes it at the end.
+# ClusterIP only, no host path but /dev/net/tun and no node change, so EKS, kind and OpenShift run
+# the same render.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: nextg-demo

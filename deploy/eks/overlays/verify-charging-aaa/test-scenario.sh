@@ -213,6 +213,7 @@ passes "${cases[@]}"
 given_back() {
   local f
   for f in smf.yaml gnb.yaml; do [[ ! -e "$1/stub/${f}" ]] || cmp -s "$1/stub/${f}" "${T}/${f}" || return 1; done
+  [[ ! -s "$1/stub/ue-1.yaml" ]] || return 1
   python3 -c 'import json, sys
 s = json.load(open(sys.argv[1] + "/stub/state.json"))
 sys.exit([s["pods"].get(n, 0) for n in ("ue", "ue-1", "gnb-2", "aaa")] + [s["hosts"], s["env"], s["secret"]] != [1, 0, 0, 0, 0, "", None])' "$1"
