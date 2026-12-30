@@ -128,10 +128,11 @@ const Subscriber = new Schema({
   // Closed Access Groups by PLMN, '001-01' (TS 29.503 CagInfo). None is set by default.
   cag_infos: {
     $type: Map,
-    of: {
+    // A schema of its own: mongoose would read a plain object without the typeKey.
+    of: new Schema({
       allowedCagList: [{ $type: String, match: /^[A-Fa-f0-9]{8}$/ }],
       cagOnlyIndicator: Boolean
-    }
+    }, { typeKey: '$type', _id: false })
   },
   // Steering of roaming, { steeringContainer, ackInd } (TS 29.503 SorInfo), and UE parameters
   // update, { upuDataList, upuAckInd } (TS 29.503 UpuInfo). The UDR checks them.
