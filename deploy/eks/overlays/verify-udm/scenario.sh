@@ -13,8 +13,8 @@
 #   auth     #2787  The first UE is authenticated in two invented serving networks. Each result
 #                   is removed by its own ID only, and that of the other network stays.
 #   access   #3202  The first UE gets a vector at a CAG cell only with a CAG that its record allows
-#                   in this PLMN; not for Disaster Roaming, which is not configured, and not
-#                   for NSWO, which the UDM does not have.
+#            #2657  in this PLMN; not for Disaster Roaming, which is not configured, and not
+#                   for NSWO, which its record does not allow, nor with the name of the PLMN.
 #   sqn      #2782  10 vectors of the first UE asked for at the same time move the SQN in the
 #                   database by 10 steps.
 #   purge    #2774  A purge of the AMF registration of the first UE without a GUAMI, and one with
@@ -166,11 +166,11 @@ record() { # UPDATE: of the first UE in the database, JavaScript with its docume
     print('changed ' + db.subscribers.updateOne(who, $1).modifiedCount);" >"${S}/record.txt" 2>&1
   grep -q '^changed 1$' "${S}/record.txt"
 }
-vector() { # NAME [MEMBERS]: a vector of the first UE is asked for; the status and the cause.
+vector() { # NAME [MEMBERS [NETWORK]]: a vector of the first UE is asked for; the status and the cause.
   # The keys in the answer are not kept.
   "${K[@]}" exec deploy/pcf -c pcf -- curl -s --http2-prior-knowledge --max-time 40 -w '\n%{http_code}' -X POST \
     -H 'content-type: application/json' \
-    -d "{\"servingNetworkName\":\"5G:mnc070.mcc999.3gppnetwork.org\",\"ausfInstanceId\":\"5a4e8f2c-0000-4000-8000-000000003202\"${2:-}}" \
+    -d "{\"servingNetworkName\":\"${3:-5G:mnc070.mcc999.3gppnetwork.org}\",\"ausfInstanceId\":\"5a4e8f2c-0000-4000-8000-000000003202\"${2:-}}" \
     "${UDM}/nudm-ueau/v1/${SUPI}/security-information/generate-auth-data" </dev/null 2>/dev/null | python3 -c '
 import json, sys
 body, _, status = sys.stdin.read().rpartition("\n")
@@ -187,8 +187,9 @@ case_access() {
   record "{\$set: {cag_infos: {'999-70': {allowedCagList: ['0000000A']}}}}" || { seen+=" the database is not changed: $(tail -1 "${S}/record.txt")"; return 1; }
   seen+="; subscribed: $(vector access-allowed "${at}"); another CAG: $(vector access-other ',"cellCagInfo":["0000000B"]')"
   record '{$unset: {cag_infos: 1}}' || { seen+="; the CAG is not removed"; rc=1; }
-  seen+="; disaster: $(vector access-disaster ',"disasterRoamingInd":true'); NSWO: $(vector access-nswo ',"nswoInd":true')"
-  [[ "${rc}" == 0 && "${seen}" == "not subscribed: 403 AUTHENTICATION_REJECTED; subscribed: 200; another CAG: 403 AUTHENTICATION_REJECTED; disaster: 403 AUTHENTICATION_REJECTED; NSWO: 501 UNSUPPORTED_AUTHENTICATION_METHOD" ]]
+  seen+="; disaster: $(vector access-disaster ',"disasterRoamingInd":true'); NSWO: $(vector access-nswo ',"nswoInd":true' 5G:NSWO)"
+  seen+="; NSWO in the PLMN: $(vector access-nswo-plmn ',"nswoInd":true')"
+  [[ "${rc}" == 0 && "${seen}" == "not subscribed: 403 AUTHENTICATION_REJECTED; subscribed: 200; another CAG: 403 AUTHENTICATION_REJECTED; disaster: 403 AUTHENTICATION_REJECTED; NSWO: 403 AUTHENTICATION_REJECTED; NSWO in the PLMN: 403 SERVING_NETWORK_NOT_AUTHORIZED" ]]
 }
 steps() { # the SQN of the first UE in the database, in steps of 32
   local pod

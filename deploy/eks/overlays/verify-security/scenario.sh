@@ -30,6 +30,14 @@
 #                         PLMNs gets a token for each, with which the AUSF authenticates a UE of
 #                         that PLMN and not of the other one, and none for a third PLMN. A session
 #                         in the second PLMN is not checked. Its subscriber stays in the database.
+#   amf-sender     #2823  The AMF takes a UE from an AMF only, and from one that the NRF lists: 403 to
+#                  #3274  an SMF, and to an AMF whose profile has gone. The UE stays where it is.
+#                         The requests have no UE context in them, so no UE moves: verify-two-amfs has
+#                         the UEs that go from one AMF to the other.
+#   nrf-redirect   #3360  The NRF of the AMF answers each request with 307 to a second NRF. The AMF
+#                  #3950  registers at none while that one is not in NEXTGCORE_NRF_OTHER_INSTANCES,
+#                         and there when it is; its heartbeats go straight there. Only the AMF
+#                         moves, so no UE registers meanwhile.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen; exit 0
 # only if all pass and no container has restarted. At the end, also of a run that is stopped, the
@@ -37,7 +45,7 @@
 # inside the namespace: no port-forward, nothing published. Captures, which have no token, under
 # $OUT/scenario/.
 set -uo pipefail
-CASES="credentials registrations mbs-owner issuer scp nswo plmns"
+CASES="credentials registrations mbs-owner issuer scp nswo plmns amf-sender nrf-redirect"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
@@ -99,8 +107,9 @@ core_env() { # NAME=VALUE...: at each NF of the core, which then is at the NRF a
   "${K[@]}" set env "${CORE[@]/#/deployment/}" "$@" >/dev/null || return
   for nf in "${CORE[@]}"; do rolled "${nf}" && wait_for 60 registered "${nf}" || { seen+="${nf} does not start with $*"; return 1; }; done
 }
-nrf_is() { # FILE NF...: the NRF runs with $S/FILE. It then has another key with the same ID (#3963), so
-           # the NFs have to start again as well: here these
+nrf_is() { # FILE NF...: the NRF runs with $S/FILE. It has no state file, so it then knows no NF and has
+           # another key. The NFs come back by themselves (#3963), but at different times: these start
+           # again here, so that the case goes on with all of them
   local nf
   patch_file nextgcore-configs nrf.yaml "${S}/$1" && roll nrf || return
   for nf in "${@:2}"; do roll "${nf}" && wait_for 60 registered "${nf}" || { seen+="${nf} does not start again; "; return 1; }; done
@@ -183,6 +192,25 @@ in_both() { # the UE, in the second PLMN and then in the first
   enter smf-2 UDM nudm-uecm || return 1
   seen+="001-01=$(registers two "${SECOND_UE}") 999-70=$(registers one "${FIRST_UE}")"
 }
+REDIRECTED="" # while the NRF of the AMF is nrf-front
+redirected() { # it is
+  config nextgcore-configs amf.yaml >"${S}/amf-own.yaml"
+  sed -E 's#https://nrf\.[a-z0-9.-]+:7777#https://nrf-front:7777#' "${S}/amf-own.yaml" >"${S}/amf-front.yaml"
+  [[ "$(grep -c 'https://nrf-front:7777' "${S}/amf-front.yaml")" == 1 ]] || { seen+="amf.yaml has not one NRF"; return 1; }
+  REDIRECTED=yes
+  scale nrf-2 1 && scale nrf-front 1 || { seen+="the second NRF does not start"; return 1; }
+  patch_file nextgcore-configs amf.yaml "${S}/amf-front.yaml" && roll amf || { seen+="the AMF does not start"; return 1; }
+}
+other_nrfs() { # =URI|-: the AMF has this list, or none
+  "${K[@]}" set env deployment/amf "NEXTGCORE_NRF_OTHER_INSTANCES$1" >/dev/null && rolled amf
+}
+own_nrf() { # the AMF as it was, and the UE at the new one
+  local nf rc=0
+  other_nrfs - && patch_file nextgcore-configs amf.yaml "${S}/amf-own.yaml" && roll amf && wait_for 60 registered amf && roll ue || rc=1
+  for nf in nrf-front nrf-2; do scale "${nf}" 0 || rc=1; done
+  ((rc)) || REDIRECTED=""
+  return "${rc}"
+}
 RECORD="" # while the record of the UE of the base has more than before
 record() { # JAVASCRIPT: an update of that record
   local pod
@@ -205,6 +233,7 @@ restore() {
   [[ -z "${ISSUER}" ]] || issuer "$(id_of nrf)" || rc=1
   [[ -z "${RELAYED}" ]] || directly || rc=1
   [[ -z "${PLMNS}" ]] || one_plmn || rc=1
+  [[ -z "${REDIRECTED}" ]] || own_nrf || rc=1
   [[ -z "${RECORD}" ]] || record "{\$unset: {'security.nswoAllowed': '', sor_info: ''}}" && RECORD="" || rc=1
   scale mbsmf 0 || rc=1
   for nf in smf-2 amf-2 nef sbi-rt-nef nswof; do call leave "${nf}" "$(id_of "${nf}")" >/dev/null; done
@@ -354,6 +383,37 @@ case_plmns() {
   [[ "${seen}" == "direct: 001-01=yes 999-70=yes; for 999-70: token 999-70=201 001-01=403 SERVING_NETWORK_NOT_AUTHORIZED; \
 for 001-01: token 999-70=403 SERVING_NETWORK_NOT_AUTHORIZED 001-01=201; for 001-02: 400 invalid_request | \
 scp: 001-01=yes 999-70=yes" ]]
+}
+case_amf-sender() {
+  local at="namf-comm/v1/ue-contexts/imsi-${FIRST_UE}" amf="${REGISTRATIONS}/amf-3gpp-access"
+  local reader=(smf-2 smf-2-UDM udm GET)
+  ue_ready && enter smf-2 UDM nudm-uecm && ask stays "${reader[@]}" "${amf}" >/dev/null \
+    && enter smf-2 AMF namf-comm && enter amf-2 AMF namf-comm || return 1
+  # The AMF looks at who sends it before it reads the body. For one that it takes, that one is wrong.
+  seen="an-SMF=$(ask s1 smf-2 smf-2-AMF amf PUT "${at}" '{}') $(get s1 'd["error"]["cause"]')"
+  seen+=" an-AMF=$(ask s2 amf-2 amf-2-AMF amf PUT "${at}" '{}') $(get s2 'd["error"]["cause"]')"
+  call leave amf-2 "$(id_of amf-2)" >/dev/null
+  seen+=" without-its-profile=$(ask s3 amf-2 amf-2-AMF amf PUT "${at}" '{}') $(get s3 'd["error"]["cause"]')"
+  ask stays-after "${reader[@]}" "${amf}" >/dev/null
+  seen+="; the UE: same=$(yes_if cmp -s "${S}/stays.json" "${S}/stays-after.json") session=$(yes_if has_address ue)"
+  [[ "${seen}" == "an-SMF=403 HANDOVER_FAILURE an-AMF=400 MANDATORY_IE_MISSING \
+without-its-profile=403 HANDOVER_FAILURE; the UE: same=yes session=yes" ]]
+}
+case_nrf-redirect() {
+  local nf amf there to=https://nrf-2:7777
+  amf="$(id_of amf)" there="NF ${amf} \\(AMF\\) registered"
+  redirected || return 1
+  seen="not listed: refused=$(yes_if wait_for 60 in_log amf "not following a 307 redirect of the NRF to ${to}")"
+  seen+=" registered=$(yes_if wait_for 20 registered amf) at-nrf-2=$(yes_if in_log nrf-2 "${there}")"
+  other_nrfs "=${to}" || { seen+="; the AMF does not start with the list"; return 1; }
+  seen+="; listed: registered=$(yes_if wait_for 60 registered amf) at-nrf-2=$(yes_if in_log nrf-2 "${there}")"
+  # The NRF wants a heartbeat every 10 s.
+  seen+=" missed=$(yes_if wait_for 60 in_log nrf-2 "NF instance ${amf} missed heartbeat")"
+  seen+=" by-the-first=$(yes_if in_log nrf-front '^PATCH ') registered=$(yes_if registered amf)"
+  for nf in nrf-front nrf-2; do log_of "${nf}" >"${S}/${nf}.log"; done
+  own_nrf && ue_ready || return 1
+  [[ "${seen}" == "not listed: refused=yes registered=no at-nrf-2=no; \
+listed: registered=yes at-nrf-2=yes missed=no by-the-first=no registered=yes" ]]
 }
 
 for nf in callers "${BASE[@]}"; do rolled "${nf}" || die "${nf} did not become ready"; done

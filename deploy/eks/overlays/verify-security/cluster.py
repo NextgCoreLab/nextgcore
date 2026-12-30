@@ -22,7 +22,8 @@ for line in open(os.environ['IDS']):
 SMF = '6b1d7e3c-de00-4000-8000-0000000005f0'  # nextg-demo has an ID of its own for it
 BASE = ['amf', 'ausf', 'bsf', 'nrf', 'nssf', 'pcf', 'smf', 'udm', 'udr']
 # Which NF types get a token for a service (allowedNfTypes).
-USERS = {'nudm-uecm': ['AMF', 'SMF'], 'nudm-sdm': ['AMF', 'SMF'], 'nausf-auth': ['AMF', 'NSWOF'], 'nmbsmf-mbssession': ['NEF']}
+USERS = {'nudm-uecm': ['AMF', 'SMF'], 'nudm-sdm': ['AMF', 'SMF'], 'nausf-auth': ['AMF', 'NSWOF'], 'nmbsmf-mbssession': ['NEF'],
+         'namf-comm': ['AMF', 'SMF']}
 GUAMI = {'plmnId': {'mcc': '999', 'mnc': '70'}, 'amfId': '020040'}
 # The configurations that the scenario changes, as test-scenario.sh has them from the render.
 FILES = {n: open(f'{os.environ["FILES"]}/{n}.yaml').read() for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue')}
@@ -34,10 +35,17 @@ def fault(name):
     return FAULT == name
 
 
+def save():
+    """In one step: in a pipe of scenario.sh another call reads it meanwhile."""
+    with open(f'{STATE}.{os.getpid()}', 'w') as new:
+        json.dump(state, new)
+    os.replace(new.name, STATE)
+
+
 def end(text='', code=0):
     if text != '':
         print(text)
-    json.dump(state, open(STATE, 'w'))
+    save()
     sys.exit(code)
 
 
@@ -96,10 +104,22 @@ def relayed(nf, method, resource):
                                 f'(producer {IDS["udm"][0]}, attempt 1)')
 
 
+def at_front():
+    """The AMF has the NRF that redirects."""
+    if 'https://nrf-front:7777' not in state['runs']['amf']:
+        return False
+    assert state['pods']['nrf-2'] and state['pods']['nrf-front'], 'no such NRF'
+    return True
+
+
+def at_nrf_2():
+    return at_front() and (state['others'] == 'https://nrf-2:7777' and not fault('list-ignored') or fault('follows-any'))
+
+
 try:
     state = json.load(open(STATE))
 except FileNotFoundError:
-    state = {'pods': {'mbsmf': 0, 'scp': 0}, 'scp': [], 'relay': {}, 'record': {}, 'files': dict(FILES), 'runs': dict(FILES), 'starts': 0, 'second': None, 'seeded': False, 'plmns': {}, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False, 'old-key': []}
+    state = {'pods': {'mbsmf': 0, 'scp': 0, 'nrf-2': 0, 'nrf-front': 0}, 'others': '', 'scp': [], 'relay': {}, 'record': {}, 'files': dict(FILES), 'runs': dict(FILES), 'starts': 0, 'second': None, 'seeded': False, 'plmns': {}, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False, 'old-key': []}
     start_ue()
 
 
@@ -160,13 +180,24 @@ def ask(cert, name, host, method, path, body=None):
             refuse(401)
         if host == 'udm' and state['issuer'] != IDS['nrf'][0] and not fault('any-issuer'):
             refuse(403, cause='ACCESS_TOKEN_CLAIM_MISMATCH', invalidParams=[{'param': 'aud' if fault('other-claim') else 'iss'}])
-        if held['peer'] != {'udm': 'UDM', 'mbsmf': 'MB_SMF'}[host] and not fault('any-audience'):
+        if held['peer'] != {'udm': 'UDM', 'mbsmf': 'MB_SMF', 'amf': 'AMF'}[host] and not fault('any-audience'):
             refuse(403, cause='ACCESS_TOKEN_CLAIM_MISMATCH', invalidParams=[{'param': 'aud'}])
         if held['service'] not in (service, 'nausf-auth') and not fault('any-service'):
             refuse(403)
         if cert not in ('-', 'foreign') and held['owner'] != cert and not fault('any-holder'):
             refuse(401)
-    (udm if host == 'udm' else mbsmf)(cert, method, path, body)
+    {'udm': udm, 'mbsmf': mbsmf, 'amf': amf}[host](cert, method, path, body)
+
+
+def amf(cert, method, path, body):
+    """CreateUEContext without a UE context: who sends it."""
+    assert (method, path, body) == ('PUT', f'namf-comm/v1/ue-contexts/imsi-{FIRST}', '{}')
+    if fault('takes-the-ue'):
+        state['amf'] = {**state['amf'], 'amfInstanceId': IDS['amf-2'][0]}
+    if (IDS[cert][1] != 'AMF' and not fault('from-any-type')) or (cert not in state['profiles'] and not fault('from-the-unlisted')) \
+            or fault('from-nobody'):
+        answer(403, {'error': {'status': 403, 'cause': 'HANDOVER_FAILURE'}})
+    answer(400, {'error': {'status': 400, 'cause': 'MANDATORY_IE_MISSING'}})
 
 
 def udm(cert, method, path, body):
@@ -285,6 +316,8 @@ if args[:2] == ['exec', 'deploy/callers']:
     assert args[2:7] == ['-c', 'callers', '--', 'sh', '/verify/caller.sh'], args
     caller(*args[7:])
 if args[0] == 'exec' and 'nextgcore_nrf_registered' not in text and text.endswith('http://127.0.0.1:9090/metrics'):
+    if args[1] == 'deploy/amf' and at_front() and not at_nrf_2():
+        end('nextgcore_nrf_registered 0')
     end(f'nextgcore_nrf_registered {0 if fault("never-registers") and args[1] == "deploy/mbsmf" else 1}')
 if args[:2] == ['exec', 'deploy/ue']:
     assert args[2:5] == ['-c', 'ue', '--'], args
@@ -304,6 +337,15 @@ if args[:2] == ['exec', 'deploy/ue']:
     end('done')
 if args[0] == 'logs':
     name = args[1].split('/')[1]
+    if name == 'amf' and at_front() and not at_nrf_2() and not fault('says-nothing'):
+        end('not following a 307 redirect of the NRF to https://nrf-2:7777: it is not in NEXTGCORE_NRF_OTHER_INSTANCES')
+    if name == 'nrf-2':
+        assert state['pods'][name]
+        end((f'NF {IDS["amf"][0]} (AMF) registered (heartbeat every 10s)\n' if at_nrf_2() and not fault('registers-elsewhere') else '')
+            + (f'NF instance {IDS["amf"][0]} missed heartbeat, marking SUSPENDED' if at_nrf_2() and fault('no-heartbeat') else ''))
+    if name == 'nrf-front':
+        assert state['pods'][name]
+        end('listening\nPOST /oauth2/token' + (f'\nPATCH /nnrf-nfm/v1/nf-instances/{IDS["amf"][0]}' if fault('asks-the-first') else ''))
     if name == 'scp':
         end('\n'.join(state['scp']))
     if name == 'ue' and state['record'].get('sor_info') and not fault('no-steering'):
@@ -321,6 +363,10 @@ if args[:2] == ['get', 'pods']:
     asked = re.search(r'in \((.*?)\)', text)[1].split(',')
     assert sorted(asked) == sorted(['callers', *BASE]), asked
     end(' '.join(f'{c}={1 if c == "udm" and fault("restarted") else 0}' for c in asked if state['pods'].get(c, 1)))
+if args[:3] == ['set', 'env', 'deployment/amf'] and args[3].startswith('NEXTGCORE_NRF_OTHER_INSTANCES'):
+    state['others'] = '' if args[3].endswith('-') else args[3].split('=')[1]
+    state['runs']['amf'] = state['files']['amf']
+    end()
 if args[:2] == ['set', 'env'] and args[2] == 'deployment/amf':
     assert args[2:7] == ['deployment/' + n for n in CORE], args
     state['old-key'] = [nf for nf in state['old-key'] if nf not in CORE]
@@ -355,7 +401,7 @@ if args[:2] == ['set', 'env']:
     assert args[2] == 'deployment/udm' and not state['pods']['udm'], args
     if fault('waits') and not os.path.exists(STUB + '/waits'):
         state['issuer'] = args[3].split('=')[1]
-        json.dump(state, open(STATE, 'w'))
+        save()
         open(STUB + '/waits', 'w').close()
         while not os.path.exists(STUB + '/go'):
             time.sleep(0.1)

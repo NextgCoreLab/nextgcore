@@ -271,7 +271,7 @@ async fn another_sm_context_ends_the_wait_2670() {
     let (ue, ran) = (26_700_013u64, 26_715);
     ue_ready_for_sessions(&mut server, ue, ran);
     uplink(&mut server, ue, ran, &REQUEST).await;
-    assert!(record_amf_session(ue, 5, "other", 1, None));
+    assert!(record_amf_session(ue, 5, "other", 1, None, None));
     server.sm_context_refs.insert((ue, 5), "other".to_string());
     let waits = server.accepts_to_come.get_mut(&(ue, 5)).unwrap();
     waits.set_since(Instant::now().checked_sub(ACCEPT_LIMIT).unwrap());

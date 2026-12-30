@@ -198,7 +198,7 @@ async fn a_phone_without_a_usim_gets_its_emergency_session_2803_2730() {
     server.ue_auth_state.with_mut(subscriber, |s| {
         s.amf_ue.pei = Some(imei.to_string());
     });
-    assert!(record_amf_session(subscriber, 6, "sub-1", 1, None));
+    assert!(record_amf_session(subscriber, 6, "sub-1", 1, None, None));
 
     let has_session = |id: u64, psi: u8| {
         let ctx = crate::context::amf_self();

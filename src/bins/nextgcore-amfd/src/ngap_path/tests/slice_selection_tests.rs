@@ -19,13 +19,13 @@ pub(super) type Query = std::collections::HashMap<String, serde_json::Value>;
 /// and Mobility data the features.
 #[derive(Default)]
 pub(super) struct Asked {
-    selections: Vec<Query>,
-    session_slices: Vec<serde_json::Value>,
-    session_dnns: Vec<Option<String>>,
-    subscriptions: Vec<serde_json::Value>,
-    am_data_features: Vec<Option<String>>,
-    released: Vec<(String, String)>,
-    counts: Vec<(String, u64)>,
+    pub(super) selections: Vec<Query>,
+    pub(super) session_slices: Vec<serde_json::Value>,
+    pub(super) session_dnns: Vec<Option<String>>,
+    pub(super) subscriptions: Vec<serde_json::Value>,
+    pub(super) am_data_features: Vec<Option<String>>,
+    pub(super) released: Vec<(String, String)>,
+    pub(super) counts: Vec<(String, u64)>,
 }
 
 /// The Access and Mobility Subscription data with the subscribed slices `nssai`, and what
@@ -375,6 +375,32 @@ async fn a_registration_without_a_served_slice_is_refused() {
     );
 }
 
+/// #3974: a UE whose list of subscribed slices is empty gets no slice, whatever it asks for.
+/// One without a list gets those of the PLMN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_list_of_slices_allows_none_3974() {
+    let empty = serde_json::json!({ "defaultSingleNssais": [] });
+    let (_, sent, _) = register(3_974_101, &[s(1)], empty.clone(), None).await;
+    let refused = [0x7E, 0, 0x44, 62];
+    assert!(
+        has(&sent, &[0x7E, 0, 0x44, 62, 0x69, 2, 0x10, 1]),
+        "a REGISTRATION REJECT #62 with SST 1 for the PLMN: {sent:02x?}"
+    );
+    let (_, sent, _) = register(3_974_102, &[], empty.clone(), None).await;
+    assert!(has(&sent, &refused), "{sent:02x?}");
+    // The NSSF is not asked for it, also with `amf.ask_nssf: always`.
+    let nssf = Some(nssf_with(nsag_7()));
+    let requested = [s(1)];
+    let run = register(3_974_104, &requested, empty, nssf);
+    let (_, sent, selections) = ALWAYS_ASKED.scope((None, None), run).await;
+    assert!(has(&sent, &refused), "{sent:02x?}");
+    assert_eq!(selections, vec![]);
+
+    let (allowed, sent, _) = register(3_974_103, &[s(1)], serde_json::json!({}), None).await;
+    assert_eq!(allowed, Some(vec![s(1)]));
+    assert!(!has(&sent, &refused), "{sent:02x?}");
+}
+
 /// An Emergency Registration is not refused for want of a subscribed slice (TS 23.502
 /// §4.12.2.3): it gets the emergency S-NSSAI, here the AMF's first one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -668,20 +694,22 @@ pub(super) async fn update(
         state.amf_ue.am_data = (!before.no_am_data).then(|| am_data_of(&nssai));
     });
     hold_session(&mut server, id, 1, &format!("one-{id}"), port);
-    record_amf_session(id, 1, &format!("one-{id}"), 1, None);
+    record_amf_session(id, 1, &format!("one-{id}"), 1, None, None);
     if !before.user_plane_down {
         server.up_active.insert((id, 1));
     }
     if before.emergency {
-        hold_session(&mut server, id, 2, &format!("sos-{id}"), port);
-        let ctx = crate::context::amf_self();
-        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-        let mut sess = ctx.sess_find_by_psi(id, 2).expect("PSI 2");
-        sess.dnn = Some(server.emergency.emergency_dnn().to_string());
-        ctx.sess_update(&sess);
+        let asks = Asks {
+            emergency: true,
+            ..Default::default()
+        };
+        // Its first message.
+        establish(&mut server, (id, ran), 2, asks, 0).await;
+        assert!(holds_session(&server, id, 2));
+        take_sent_ngap(&mut server);
     }
 
-    let nas = ue_protect(&request, 0);
+    let nas = ue_protect(&request, u8::from(before.emergency));
     let _ = server
         .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(id, ran, &nas))
         .await;
@@ -965,15 +993,9 @@ struct Asks {
     emergency: bool,
 }
 
-/// Ask for the PDU session `psi`: the `dnn` of each SM context at the SMF, and the 5GMM cause
-/// the 5GSM message came back with.
-async fn ask(
-    server: &mut NgapServer,
-    asked: &Arc<std::sync::Mutex<Asked>>,
-    (ue, ran): (u64, u32),
-    psi: u8,
-    asks: Asks,
-) -> (Vec<Option<String>>, Option<u8>) {
+/// Send the UE's request for the PDU session `psi`, its message number `count`, and apply what
+/// the SMF answers.
+async fn establish(server: &mut NgapServer, (ue, ran): (u64, u32), psi: u8, asks: Asks, count: u8) {
     let sm = [0x2E, psi, 0x01, 0xC1, 0xFF, 0xFF];
     let mut inner = vec![0x7E, 0x00, 0x67, 0x01, 0, sm.len() as u8];
     inner.extend_from_slice(&sm);
@@ -987,14 +1009,27 @@ async fn ask(
         inner.extend_from_slice(&[0x25, dnn.len() as u8 + 1, dnn.len() as u8]);
         inner.extend_from_slice(dnn.as_bytes());
     }
-    asked.lock().expect("asked").session_dnns.clear();
-    take_sent_ngap(server);
-    let nas = ue_protect(&inner, psi - 1);
+    let nas = ue_protect(&inner, count);
     server
         .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &nas))
         .await
         .expect("handled");
     settle_establishments(server).await;
+}
+
+/// Ask for the PDU session `psi`: the `dnn` of each SM context at the SMF, and the 5GMM cause
+/// the 5GSM message came back with.
+async fn ask(
+    server: &mut NgapServer,
+    asked: &Arc<std::sync::Mutex<Asked>>,
+    (ue, ran): (u64, u32),
+    psi: u8,
+    asks: Asks,
+) -> (Vec<Option<String>>, Option<u8>) {
+    let sm = [0x2E, psi, 0x01, 0xC1, 0xFF, 0xFF];
+    asked.lock().expect("asked").session_dnns.clear();
+    take_sent_ngap(server);
+    establish(server, (ue, ran), psi, asks, psi - 1).await;
     let dnns = asked.lock().expect("asked").session_dnns.clone();
     let returned = sent_to(server, ue).into_iter().find_map(|sent| match sent {
         Sent::DownlinkNas { nas_pdu, .. } if has(&nas_pdu, &sm) => {

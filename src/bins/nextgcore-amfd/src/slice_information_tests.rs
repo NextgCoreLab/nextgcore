@@ -402,13 +402,13 @@ fn a_registered_ue_has_other_groups_or_not() {
 fn the_ie_of_a_configuration_update_command() {
     let priorities = Priorities::from([(7, 3)]);
     let mut ue = ue();
-    assert_eq!(update_ie(&ue, &priorities), None);
+    assert_eq!(update_ie(&ue, None, &priorities), None);
     ue.slice_information = Some(Box::new(SliceInformation {
         groups: vec![group(7, &[1], &[])],
         ..Default::default()
     }));
     let wanted = vec![0x73, 0, 6, 5, 7, 2, 1, 1, 3];
-    assert_eq!(update_ie(&ue, &priorities), Some(wanted));
+    assert_eq!(update_ie(&ue, None, &priorities), Some(wanted));
     ue.gmm_capability.nsag = false;
-    assert_eq!(update_ie(&ue, &priorities), None);
+    assert_eq!(update_ie(&ue, None, &priorities), None);
 }

@@ -21,7 +21,7 @@ const AT_ONCE: Duration = Duration::from_millis(500);
 
 /// Give `ue` an SM context for `psi` held at the blackholed SMF.
 fn hold_blackholed(server: &mut NgapServer, ue: u64, psi: u8, sm_ref: &str) {
-    record_amf_session(ue, psi, sm_ref, SLICE.0, SLICE.1);
+    record_amf_session(ue, psi, sm_ref, SLICE.0, SLICE.1, None);
     server.sm_context_refs.insert((ue, psi), sm_ref.to_string());
     server
         .sm_context_smfs

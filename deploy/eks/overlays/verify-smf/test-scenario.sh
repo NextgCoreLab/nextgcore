@@ -25,7 +25,9 @@ status=201 body=40000 n1=2e0501c1ffff91 header=200 path=/nsmf-pdusession/v1/sm-c
 type=6 cause=1
 type=51 fteid=9 ue=10.45.0.9 mbr=50/100 cp=77
 WANT
-perl "${here}/peer.pl" self-test dir="${T}/peer" >"${T}/got" 2>&1
+echo '{}' >"${T}/state.json"
+perl "${here}/peer.pl" self-test dir="${T}/peer" state="${T}/state.json" >"${T}/got" 2>&1
+[[ ! -e "${T}/state.json" ]] && ok "a case starts without the sessions of another one" || nok "the state file of another case is still there"
 diff "${T}/want" "${T}/got" && ok "peer.pl reads and writes HTTP/2, JSON and PFCP" || nok "peer.pl"
 missing=""
 for c in ${CASES}; do grep -q "^sub case_${c//-/_} {" "${here}/peer.pl" || missing+=" ${c}"; done

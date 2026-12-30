@@ -1,0 +1,37 @@
+name: Stale pull requests
+
+# Once a day: a pull request without an update for 7 days gets a comment and is closed. An update is
+# a push, a comment, a review or a changed label. The branch stays, and it can be reopened.
+# Left open: a pull request with the label `keep-open`, and one with `dependencies`, as Dependabot
+# does not offer an update again once its pull request was closed.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: stale-prs
+
+jobs:
+  close:
+    name: Close stale pull requests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Comment and close
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DAYS: "7"
+        run: |
+          set -euo pipefail
+          stale="$(gh pr list --state open --limit 500 --json number,updatedAt,labels --jq '
+            .[] | select((.updatedAt | fromdateiso8601) < now - (env.DAYS | tonumber) * 86400)
+            | select(any(.labels[].name; . == "keep-open" or . == "dependencies") | not) | .number')"
+          for pr in ${stale}; do
+            echo "closing #${pr}"
+            gh pr close "${pr}" --comment "Closed: this pull request had no update for ${DAYS} days. \
+          The branch is still there. To go on with it, reopen it, or ask here. The label \`keep-open\` keeps a pull request open."
+          done

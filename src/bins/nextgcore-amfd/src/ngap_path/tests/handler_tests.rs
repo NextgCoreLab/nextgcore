@@ -250,7 +250,7 @@ pub(super) fn hold_session(
     sm_ref: &str,
     smf_port: u16,
 ) {
-    record_amf_session(amf_ue_ngap_id, psi, sm_ref, SLICE.0, SLICE.1);
+    record_amf_session(amf_ue_ngap_id, psi, sm_ref, SLICE.0, SLICE.1, None);
     server
         .sm_context_refs
         .insert((amf_ue_ngap_id, psi), sm_ref.to_string());
@@ -269,7 +269,7 @@ pub(super) fn record_session(
     sm_ref: &str,
     smf_port: Option<u16>,
 ) {
-    record_amf_session(ue, psi, sm_ref, SLICE.0, SLICE.1);
+    record_amf_session(ue, psi, sm_ref, SLICE.0, SLICE.1, None);
     server.sm_context_refs.insert((ue, psi), sm_ref.to_string());
     let authority = smf_port.map(|port| format!("127.0.0.1:{port}"));
     server.record_session_smf((ue, psi), authority.as_deref(), SessionSmf::default());
@@ -2989,6 +2989,55 @@ pub(super) fn sent_to(server: &mut NgapServer, ue: u64) -> Vec<Sent> {
             _ => false,
         })
         .collect()
+}
+
+/// The AMF UE NGAP ID of an NGAP message, if it is about one UE.
+fn ue_of(pdu: &[u8]) -> Option<u64> {
+    if let Some((id, ..)) = decoded_release_command(pdu) {
+        return Some(id);
+    }
+    // The length, then the number.
+    let id = crate::ngap_asn1::find_protocol_ie_value(pdu, g::ID_AMF_UE_NGAP_ID)?;
+    let number = id.get(1..)?;
+    Some(number.iter().fold(0, |id, b| (id << 8) | u64::from(*b)))
+}
+
+/// Drop what was captured for other UEs than `id`. After a pass of the NAS timers there can be
+/// some: the pass is over the UE store that all tests of the process share.
+pub(super) fn keep_sent_to(server: &mut NgapServer, id: u64) {
+    let sent = server.sent_ngap.as_mut().expect("capture enabled");
+    sent.retain(|(_, _, pdu)| ue_of(pdu).is_none_or(|ue| ue == id));
+}
+
+/// The NAS timer of UE `id` runs out for the last time. The same pass sends an AUTHENTICATION
+/// REQUEST again to another UE, and releases a third one: as with UEs of other tests.
+pub(super) async fn last_expiry_beside_others(server: &mut NgapServer, id: u64) {
+    server.ue_auth_state.with_mut(id, |s| {
+        let retx = s.retx.as_mut().expect("a timer");
+        retx.retries = u32::MAX / 2;
+        retx.deadline = Instant::now();
+    });
+    let others = [(id + 50, 0), (id + 51, u32::MAX / 2)];
+    for (other, retries) in others {
+        let nas = [0x7E, 0, message_type::AUTHENTICATION_REQUEST, 0, 2, 0, 0];
+        let mut ue = UeNasContext::new(other, 7, ASSOC, false);
+        ue.retx = Some(NasRetx {
+            timer: NasProcTimer::T3560,
+            deadline: Instant::now(),
+            retries,
+            ngap_pdu: ngap_asn1::build_downlink_nas_transport_asn1(other, 7, &nas)
+                .expect("a message"),
+            nas: RetxNas::Plain,
+        });
+        server.ue_auth_state.insert(other, ue);
+    }
+    server.process_nas_timers().await.expect("timers");
+    let sent = server.sent_ngap.as_ref().expect("capture enabled");
+    let told: Vec<_> = sent.iter().filter_map(|(_, _, pdu)| ue_of(pdu)).collect();
+    for (other, _) in others {
+        assert!(told.contains(&other), "{other} is not in {told:?}");
+        server.forget_ue(other);
+    }
 }
 
 pub(super) const MOD_CMD: [u8; 5] = [0x2E, 0x02, 0x01, 0xCB, 0x59]; // PDU SESSION MODIFICATION COMMAND
@@ -7220,7 +7269,7 @@ fn the_ngap_allowed_nssai_falls_back_to_the_emergency_slice_2033() {
 /// A protected UL NAS TRANSPORT carrying `sm` for PSI `sm[1]`, with Request type
 /// `request_type` and, when given, the S-NSSAI (IEI 0x22) and DNN (IEI 0x25) IEs
 /// (TS 24.501 §8.2.10).
-fn ul_nas_transport_2041(
+pub(super) fn ul_nas_transport_2041(
     sm: &[u8],
     request_type: u8,
     s_nssai_sst: Option<u8>,
@@ -7243,7 +7292,7 @@ fn ul_nas_transport_2041(
 }
 
 /// A stand-in SMF that records each CreateSMContext body, and answers it.
-async fn create_body_recording_smf_2041() -> (
+pub(super) async fn create_body_recording_smf_2041() -> (
     nextgcore_sbi::server::SbiServer,
     u16,
     Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
@@ -7668,7 +7717,7 @@ async fn a_service_request_after_the_smf_lost_its_state_releases_the_session_230
     let stored = idle_ue_for_update(old_id, tmsi);
     let ue_keys = stored.amf_ue.clone();
     server.ue_auth_state.insert(old_id, stored);
-    record_amf_session(old_id, 5, "gone-2309-idle-5", SLICE.0, SLICE.1);
+    record_amf_session(old_id, 5, "gone-2309-idle-5", SLICE.0, SLICE.1, None);
     server
         .sm_context_refs
         .insert((old_id, 5), "gone-2309-idle-5".to_string());

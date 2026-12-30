@@ -117,9 +117,18 @@ impl NgapServer {
     /// Release the PDU sessions of a UE, but one for emergency services, as its subscription
     /// does not allow them any more. The SMF tells the UE.
     pub(super) fn release_sessions_by_subscription(&mut self, amf_ue_ngap_id: u64) {
+        self.release_some_sessions_by_subscription(amf_ue_ngap_id, |_| true);
+    }
+
+    /// [`Self::release_sessions_by_subscription`] for the ones that `ends` names.
+    pub(super) fn release_some_sessions_by_subscription(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        ends: impl Fn(u8) -> bool,
+    ) {
         let (_, emergency) = self.held_and_emergency_sessions(amf_ue_ngap_id);
         for (psi, sm_context_ref, owner) in self.releasable_sessions(amf_ue_ngap_id) {
-            if psi < 16 && emergency & (1 << psi) != 0 {
+            if !ends(psi) || (psi < 16 && emergency & (1 << psi) != 0) {
                 continue;
             }
             self.sbi_offload

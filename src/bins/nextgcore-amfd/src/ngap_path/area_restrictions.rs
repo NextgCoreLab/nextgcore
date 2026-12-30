@@ -79,13 +79,12 @@ impl NgapServer {
             ctx.sess_list_for_ue(amf_ue_ngap_id)
         };
         let assigned = self.emergency_pdu_session(amf_ue_ngap_id);
-        let dnn = Some(self.emergency.emergency_dnn());
         sessions
             .iter()
             .filter(|s| s.psi < 16)
             .fold((0, 0), |(held, emergency), s| {
                 let bit = 1 << s.psi;
-                let is_one = s.dnn.as_deref() == dnn || assigned == Some(s.psi);
+                let is_one = is_emergency_dnn(s.dnn.as_deref()) || assigned == Some(s.psi);
                 (held | bit, emergency | if is_one { bit } else { 0 })
             })
     }

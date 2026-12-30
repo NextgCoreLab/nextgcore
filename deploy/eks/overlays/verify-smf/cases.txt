@@ -123,7 +123,7 @@ edge-dns deleted=1 late_report=404/DNS_CONTEXT_NOT_FOUND
 edge-dns refused_dns=198\.51\.100\.53
 # usage (#3157): the threshold at the UPF, the same report from the UPF twice with a PCF that answers 503
 # first (5100 sent two times, not four), the next threshold, and the rest in the delete.
-usage features=110 threshold=5000
+usage features=4000110 threshold=5000
 usage reported=5100,5100 next_threshold=3000
 usage rest=700
 # pcf-choice (#2725 #2726 #2728): requests at the first PCF, which serves another DNN, and at the second; an NRF

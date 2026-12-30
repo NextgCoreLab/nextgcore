@@ -22,7 +22,8 @@ pub fn normal(s: &SNssai) -> SNssai {
     }
 }
 
-fn holds(list: &[SNssai], s: &SNssai) -> bool {
+/// Whether `s` is in `list`.
+pub(crate) fn holds(list: &[SNssai], s: &SNssai) -> bool {
     list.iter().any(|x| normal(x) == normal(s))
 }
 
@@ -75,14 +76,62 @@ pub struct Subscription {
     /// A UE that does not support the groups is configured with every subscribed slice all
     /// the same (`suppressNssrgInd`).
     pub suppress_groups: bool,
+    /// The UDM has a list of slices and none is in it (#3974): the UE may use none. Without
+    /// a list it may use those of the PLMN.
+    pub has_none: bool,
 }
 
 impl Subscription {
+    /// [`select`] for the slices of this subscription.
+    pub fn select(
+        &self,
+        requested: &[SNssai],
+        supported: &[SNssai],
+        add_subscribed: bool,
+    ) -> Selection {
+        if !self.has_none {
+            return select(requested, &self.slices, supported, add_subscribed);
+        }
+        let mut out = Selection::default();
+        for s in requested.iter().map(normal) {
+            if !out.rejected_in_plmn.contains(&s) {
+                out.rejected_in_plmn.push(s);
+            }
+        }
+        out
+    }
+
     pub fn from_json(nssai: &serde_json::Value) -> Self {
+        let slices = subscribed_from_json(nssai);
         Self {
-            slices: subscribed_from_json(nssai),
+            has_none: slices.is_empty() && nssai["defaultSingleNssais"].is_array(),
+            slices,
             suppress_groups: nssai["suppressNssrgInd"] == true,
         }
+    }
+
+    /// Whether `other` says the same, in any order.
+    pub(crate) fn is_same_as(&self, other: &Self) -> bool {
+        let has_all = |a: &Self, b: &Self| b.slices.iter().all(|s| a.slices.contains(s));
+        self.suppress_groups == other.suppress_groups
+            && self.has_none == other.has_none
+            && has_all(self, other)
+            && has_all(other, self)
+    }
+
+    /// Whether all of `nssai` can be read: there is a default S-NSSAI, and each one is one. Or
+    /// its list is there and empty (#3974).
+    pub(crate) fn is_readable(nssai: &serde_json::Value) -> bool {
+        let is_empty = |list: &serde_json::Value| list.as_array().is_some_and(Vec::is_empty);
+        if is_empty(&nssai["defaultSingleNssais"]) && nssai.get("singleNssais").is_none() {
+            return true;
+        }
+        let all_are_slices = |list: &serde_json::Value| {
+            let list = list.as_array().filter(|list| !list.is_empty());
+            list.is_some_and(|list| list.iter().all(|s| snssai_from_json(s).is_some()))
+        };
+        all_are_slices(&nssai["defaultSingleNssais"])
+            && nssai.get("singleNssais").is_none_or(all_are_slices)
     }
 }
 
@@ -654,6 +703,30 @@ mod tests {
         assert_eq!(got.allowed, vec![s(1)]);
         assert_eq!(got.rejected_in_area, vec![s(2)]);
         assert!(select(&[], &sub, &[s(3)], false).allowed.is_empty());
+    }
+
+    /// #3974: a subscriber with a list of slices that has none gets no slice, and not those of
+    /// the PLMN as one without a list does.
+    #[test]
+    fn a_subscription_with_no_slice_in_its_list_allows_none_3974() {
+        let of = |nssai| Subscription::from_json(&nssai);
+        let none = of(serde_json::json!({ "defaultSingleNssais": [] }));
+        assert!(none.has_none);
+        for add_subscribed in [false, true] {
+            let got = none.select(&[s(1), s(1)], &[s(1), s(2)], add_subscribed);
+            assert!(got.allowed.is_empty() && got.rejected_in_area.is_empty());
+            assert_eq!(got.rejected_in_plmn, [s(1)]);
+            assert!(none.select(&[], &[s(1)], add_subscribed).allowed.is_empty());
+        }
+        for list in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({ "defaultSingleNssais": [{ "sst": 1 }] }),
+        ] {
+            let other = of(list);
+            assert!(!other.has_none && !other.is_same_as(&none) && !none.is_same_as(&other));
+            assert_eq!(other.select(&[s(1)], &[s(1)], false).allowed, [s(1)]);
+        }
     }
 
     /// The emergency slice is allowed although the subscription refuses it, and is then not

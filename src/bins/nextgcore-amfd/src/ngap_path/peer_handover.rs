@@ -146,9 +146,8 @@ impl NgapServer {
             }
             of_sessions
         });
-        let emergency_dnn = self.emergency.emergency_dnn();
         sessions.retain(|s| {
-            let goes_on = s.dnn.as_deref() == Some(emergency_dnn)
+            let goes_on = is_emergency_dnn(s.dnn.as_deref())
                 || crate::slice_selection::session_goes_on(&s.s_nssai, &allowed, &allowed);
             if !goes_on {
                 not_taken.push(s.psi);

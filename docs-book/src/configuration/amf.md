@@ -277,6 +277,20 @@ With `report_slices: true` the AMF reports to the NSSF (Nnssf_NSSAIAvailability,
 - An NSSF without a state file loses the reports when it restarts. The AMF sends the whole report again when the NRF tells of a change of the NSSF, and every 5 minutes. **With several AMFs give the NSSF a state file:** without one, the areas of the AMFs that have not reported again yet are without slices until they do.
 - The waits after a failure are those of the subscription, see [What the NSSF says about the slices](#what-the-nssf-says-about-the-slices-3393).
 
+## The subscribed slices of a registered UE change (#3912)
+
+When the UDM notifies other subscribed slices (`nssai` of the am-data), the AMF selects the slices of the UE again, as in a registration and from what the UE requested last, with the NSSF and the NSACF where they are used (TS 23.501 §5.15.5.2.2, TS 23.502 §4.2.4.2). There is no setting for it.
+
+- **The UE** gets a CONFIGURATION UPDATE COMMAND with the Allowed, the Configured and the Rejected NSSAI and the indication "Network slicing subscription changed" (TS 24.501 §5.4.4). A slice that is rejected for the PLMN is never in the Configured NSSAI of the same message. One that is rejected for the registration area stays in it, because the UE can use it in another area.
+- **The gNB** gets the new Allowed NSSAI with the command, or in the next INITIAL CONTEXT SETUP REQUEST.
+- **PDU sessions** on a slice that is gone are released by the SMF: when the UE has answered, when it has not answered the last repetition of the command, or when its connection is lost. A new session on such a slice is refused at once.
+- **An idle UE** is not paged for the command. It is told on its next connection, or in the REGISTRATION ACCEPT. The release of a session is asked for at once, and the SMF's message for the UE can page it.
+- **Without any slice left** the command asks the UE to register, and has no Allowed NSSAI. After the answer the AMF releases the connection. It does not do so while the UE has an emergency session, which is never released for this.
+
+A change that the UE was not told yet is kept with the UE context, and the slices are selected again after a restart of the AMF. The AMF refuses a notification that removes `nssai` or that has no readable default S-NSSAI (400).
+
+Not done: the acknowledgement to the UDM (`subscribed-snssais-ack`), and the replacement of a slice by another one.
+
 ## Network Slice Admission Control (#1876)
 
 With an NSACF configured or discoverable, a registering UE is counted in on each Allowed S-NSSAI with Nnsacf_NSAC_NumOfUEsUpdate INCREASE, and counted out again with DECREASE (TS 23.502 §4.2.11.2). Before #1876 the AMF only ever sent the INCREASE.
@@ -676,7 +690,7 @@ When SMFs are known, none serves the session and the NRF has none that does, the
 | #91 | An SMF serves the slice in the TAI, but none serves the DNN there | does not ask for this DNN and slice again until the back-off timer that comes with it has run out: 32 to 62 seconds, at random, so that the UEs do not all come back at once |
 | #90 | No SMF serves the slice, or none in the TAI | may ask again when it wants to |
 
-A DNN that is not subscribed also gives #91, but without a timer. When an SMF refuses the session, the UE gets the reject of the SMF with its cause, and follows the rules of that cause (TS 24.501 §6.4.1.4). Some last until it is switched off.
+A DNN that is not subscribed also gives #91, but without a timer. So does the emergency DNN `sos` in a request that is not an emergency one, also when it is subscribed. When an SMF refuses the session, the UE gets the reject of the SMF with its cause, and follows the rules of that cause (TS 24.501 §6.4.1.4). Some last until it is switched off.
 
 When the NRF does not answer, the AMF tries again for up to 12 seconds, as for an SMF that cannot be reached.
 

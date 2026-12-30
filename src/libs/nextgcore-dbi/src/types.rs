@@ -404,8 +404,14 @@ pub struct NextgcoreSubscriptionData {
     pub network_access_mode: i32,
     pub subscribed_rau_tau_timer: i32,
     pub ambr: NextgcoreAmbr,
+    /// The slices whose S-NSSAI can be read. EPS has no slices: see [`Self::all_slices`].
     pub slice: Vec<NextgcoreSliceData>,
     pub num_of_slice: usize,
+    /// #3974: those whose `sd` cannot be read. No NF serves them in 5GS: without the SD they
+    /// would be another slice.
+    pub slices_with_wrong_sd: Vec<NextgcoreSliceData>,
+    /// #3974: what is wrong with the `sst` and `sd` of the slices, one text for each.
+    pub slice_remarks: Vec<String>,
     pub mme_host: Option<String>,
     pub mme_realm: Option<String>,
     pub purge_flag: bool,
@@ -455,6 +461,11 @@ pub struct NextgcoreCagInfo {
 impl NextgcoreSubscriptionData {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The slices for EPS, where only their sessions count, and no S-NSSAI does.
+    pub fn all_slices(&self) -> impl Iterator<Item = &NextgcoreSliceData> {
+        self.slice.iter().chain(&self.slices_with_wrong_sd)
     }
 
     /// The operator determined barring of the subscriber, as the number of its bit in TS

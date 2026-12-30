@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use crate::ngap_mcast::Tmgi;
 use crate::operator_barring::{self, Bar};
 use crate::policy_end::{spawn_policy_end, PolicyKind};
+use crate::slice_selection::Subscription;
 
 use crate::am_policy::InUse;
 use crate::context::{
@@ -1466,6 +1467,8 @@ fn handle_data_loss_callback(token: &str, request: &SbiRequest) -> SbiResponse {
 /// - An applied change of the mobility restrictions queues the UE for a CONFIGURATION UPDATE
 ///   COMMAND, which its NG-RAN node gets its new list with (TS 23.501 §5.3.4.1.2). A UE that
 ///   may not be registered any more where it is, is deregistered.
+/// - An applied change of the subscribed slices queues the UE for a new slice selection
+///   (#3912).
 /// - An applied bar of packet services queues the UE for its deregistration, or the release
 ///   of its PDU sessions, which is the AMF's to do (TS 29.503 Table 6.1.6.2.8-1, NOTE 2).
 fn handle_sdm_notify_callback(
@@ -1503,6 +1506,7 @@ fn handle_sdm_notify_callback(
     // TS 29.507 §4.2.3.2: the PCF decides on a changed subscribed UE-AMBR or service area.
     let mut report = None;
     let mut groups_changed = false;
+    let mut slices_changed = false;
     let mut for_ue = false;
     let outcome = guard.ue_store().with_mut(ue.id, |state| {
         // Again under the lock: a re-subscription may have replaced the token.
@@ -1526,6 +1530,8 @@ fn handle_sdm_notify_callback(
             if let Some(doc) = new.am_data {
                 let groups = crate::event_targets::GROUPS;
                 groups_changed = current.doc.get(groups) != doc.get(groups);
+                let slices = |doc: &serde_json::Value| Subscription::from_json(&doc["nssai"]);
+                slices_changed = !slices(&current.doc).is_same_as(&slices(&doc));
                 crate::sdm_notify::adopt_am_data(supi, ue, doc);
                 report = crate::am_policy::subscription_change(&current.doc, ue)
                     .map(|change| (ue.clone(), change));
@@ -1542,7 +1548,11 @@ fn handle_sdm_notify_callback(
                 }
                 (_, refused) => refused.map(|cause| (Bar::Registration, cause)),
             };
-            (before, InUse::by(ue), ends, ue.clone())
+            let result = (before, InUse::by(ue), ends, ue.clone());
+            if slices_changed {
+                state.subscribed_slices_changed();
+            }
+            result
         }))
     });
     // #1776, TS 23.502 §4.5.1: a changed UE-AMBR is the UE context at NG-RAN to
@@ -1556,6 +1566,9 @@ fn handle_sdm_notify_callback(
     if let Some(Some(Ok((before, now, ends, _)))) = &outcome {
         if !matches!(ends, Some((Bar::Registration, _))) {
             before.queue_changes(&guard, ue.id, now);
+            if slices_changed {
+                guard.subscribed_slices_changed_add(ue.id);
+            }
             // Not for a UE that is deregistered now: it is not paged for the information.
             if for_ue {
                 guard.ue_information_add(ue.id);
@@ -5906,7 +5919,7 @@ fn transfer_is_restricted(
         (Some(n2), _) => n2.ngap_ie_type == NgapIeType::PduResRelCmd,
         (None, n1) => n1.as_ref().and_then(|n1| n1.get(3)) == Some(&PDU_SESSION_RELEASE_COMMAND),
     };
-    let is_for_emergency = sess.dnn.as_deref() == Some(crate::emergency::EMERGENCY_DNN);
+    let is_for_emergency = crate::emergency::is_emergency_dnn(sess.dnn.as_deref());
     !releases && !is_for_emergency && mobility_restrictions::service_is_restricted(ue)
 }
 
@@ -15934,7 +15947,16 @@ mod tests {
             ),
             (
                 json!([ambr, {"op": "REPLACE", "path": "/nssai",
-                              "newValue": {"defaultSingleNssais": [{"sst": 2}]}}]),
+                              "newValue": {"singleNssais": [{"sst": 2}]}}]),
+                MALFORMED,
+            ),
+            (
+                json!([ambr, {"op": "REPLACE", "path": "/nssai",
+                              "newValue": {"defaultSingleNssais": [{"sd": "00000A"}]}}]),
+                MALFORMED,
+            ),
+            (
+                json!([ambr, {"op": "REMOVE", "path": "/nssai"}]),
                 NOT_ALLOWED,
             ),
             (

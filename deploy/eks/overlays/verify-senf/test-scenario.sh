@@ -45,7 +45,7 @@ args = sys.argv[1:]
 url = args[-1]
 def answer(body='', head=''):
     json.dump(s, open(STATE, 'w'))
-    print(head + body)
+    print(head + body, end='')  # as curl gives it: a body has no newline at its end
     sys.exit()
 if url.endswith(':9090/metrics'):
     answer(f"senf_tracker_tracks 1\nsenf_tracker_tracks_confirmed_total {int(s['seen'] >= 4)}")

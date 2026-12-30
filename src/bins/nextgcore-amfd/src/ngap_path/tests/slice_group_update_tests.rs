@@ -2,7 +2,10 @@
 //! of the NSSF names to the CONFIGURATION UPDATE COMMAND, through the handlers.
 
 use super::am_policy_tests::{locks, registered_ue, sent};
-use super::handler_tests::{registration_accept_of_plain, ue_protect, uplink_nas_transport, ASSOC};
+use super::handler_tests::{
+    keep_sent_to, last_expiry_beside_others, registration_accept_of_plain, ue_protect,
+    uplink_nas_transport, ASSOC,
+};
 use super::slice_selection_tests::NssfEnv;
 use super::*;
 use crate::context::Tai5gs;
@@ -383,18 +386,17 @@ async fn a_lost_command_is_sent_again() {
     let _env = NssfEnv::set(nssf.port);
     let mut server = capturing_ngap_server().await;
     for (id, by_timer) in [(3_716_301u64, true), (3_716_302, false)] {
+        let commands = |server: &mut NgapServer| {
+            keep_sent_to(server, id);
+            commands(server)
+        };
         let ran = ue_with(&mut server, id, &[7]);
         nssf.gives(&[]);
         changed_in(&[tac_of(id)]);
         run(&mut server).await;
         assert_eq!(commands(&mut server), [CONFIGURED]);
         if by_timer {
-            server.ue_auth_state.with_mut(id, |s| {
-                let retx = s.retx.as_mut().expect("T3555");
-                retx.retries = u32::MAX / 2;
-                retx.deadline = Instant::now();
-            });
-            server.process_nas_timers().await.expect("timers");
+            last_expiry_beside_others(&mut server, id).await;
         } else {
             let ended = server
                 .ue_auth_state
@@ -567,7 +569,7 @@ async fn a_refused_ue_does_not_hold_up_the_others() {
         assert_eq!(commands(&mut server), wanted, "{status}");
         let kept = |id| {
             let ue = server.ue_auth_state.get(id).expect("the UE").amf_ue;
-            crate::slice_information::update_ie(&ue, &Default::default())
+            crate::slice_information::update_ie(&ue, None, &Default::default())
         };
         let kept = ids.map(kept).into_iter().flatten();
         let kept = kept.filter(|ie| *ie == nsag(7)).count();

@@ -35,7 +35,7 @@ pub struct ConfiguredDnn {
 
 /// The network identifier of `dnn`, without the operator identifier a UE may add
 /// (TS 23.003 §9A: `<NI>.mnc<MNC>.mcc<MCC>.gprs`).
-fn network_identifier(dnn: &str) -> &str {
+pub(crate) fn network_identifier(dnn: &str) -> &str {
     let labels: Vec<&str> = dnn.rsplitn(4, '.').collect();
     let digits = |label: &str, name: &str| {
         label.len() == 6
@@ -53,7 +53,8 @@ fn network_identifier(dnn: &str) -> &str {
     }
 }
 
-fn same_dnn(a: &str, b: &str) -> bool {
+/// Whether two DNNs have the same Network Identifier.
+pub(crate) fn same_dnn(a: &str, b: &str) -> bool {
     network_identifier(a).eq_ignore_ascii_case(network_identifier(b))
 }
 

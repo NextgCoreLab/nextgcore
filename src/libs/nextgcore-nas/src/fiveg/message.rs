@@ -347,6 +347,8 @@ pub struct RegistrationAccept {
     pub pdu_session_reactivation_result_error_cause: Option<Vec<u8>>,
     /// MICO indication (IEI B-, TS 24.501 §9.11.3.31).
     pub mico_indication: Option<MicoIndication>,
+    /// Network slicing indication (IEI 9-, TS 24.501 §9.11.3.36), the lower half of its octet.
+    pub network_slicing_indication: Option<u8>,
     /// Service area list (IEI 0x27, TS 24.501 §9.11.3.49), the octets of the IE's value.
     pub service_area_list: Option<Vec<u8>>,
     /// T3512 value
@@ -416,6 +418,9 @@ impl RegistrationAccept {
         }
         if let Some(mico) = self.mico_indication {
             buf.put_u8(0xB0 | mico.encode());
+        }
+        if let Some(indication) = self.network_slicing_indication {
+            buf.put_u8(0x90 | (indication & 0x0F));
         }
         if let Some(ref areas) = self.service_area_list {
             buf.put_u8(0x27); // IEI
@@ -552,6 +557,10 @@ impl RegistrationAccept {
                         &mut msg.pdu_session_reactivation_result_error_cause,
                         Some(opaque_tlv_e(buf)?),
                     );
+                }
+                0x90..=0x9F => {
+                    buf.skip(1)?;
+                    set_first(&mut msg.network_slicing_indication, Some(iei & 0x0F));
                 }
                 0xB0..=0xBF => {
                     buf.skip(1)?;
@@ -1834,6 +1843,8 @@ pub struct ConfigurationUpdateCommand {
     pub network_daylight_saving_time: Option<u8>,
     /// LADN information
     pub ladn_information: Option<Vec<u8>>,
+    /// Network slicing indication (IEI 9-, TS 24.501 §9.11.3.36), the lower half of its octet.
+    pub network_slicing_indication: Option<u8>,
     /// Configured NSSAI
     pub configured_nssai: Option<Nssai>,
     /// Rejected NSSAI
@@ -1841,6 +1852,8 @@ pub struct ConfigurationUpdateCommand {
 }
 
 impl ConfigurationUpdateCommand {
+    /// The IEs go in the order of TS 24.501 Table 8.2.19.1.1: the UE ignores one that is out
+    /// of sequence (§7.6.2).
     pub fn encode(&self, buf: &mut BytesMut) {
         if let Some(ind) = self.configuration_update_indication {
             buf.put_u8(0xD0 | (ind & 0x0F)); // IEI D- (half-byte)
@@ -1857,14 +1870,10 @@ impl ConfigurationUpdateCommand {
             buf.put_u8(0x15); // IEI
             allowed_nssai.encode(buf);
         }
-        if let Some(ref configured_nssai) = self.configured_nssai {
-            buf.put_u8(0x31); // IEI
-            configured_nssai.encode(buf);
-        }
-        if let Some(ref rejected_nssai) = self.rejected_nssai {
-            buf.put_u8(0x11); // IEI
-            buf.put_u8(rejected_nssai.len() as u8);
-            buf.put_slice(rejected_nssai);
+        if let Some(ref sal) = self.service_area_list {
+            buf.put_u8(0x27); // IEI
+            buf.put_u8(sal.len() as u8);
+            buf.put_slice(sal);
         }
         if let Some(ref full_name) = self.full_name_for_network {
             buf.put_u8(0x43); // IEI
@@ -1894,10 +1903,17 @@ impl ConfigurationUpdateCommand {
             buf.put_u16(ladn.len() as u16);
             buf.put_slice(ladn);
         }
-        if let Some(ref sal) = self.service_area_list {
-            buf.put_u8(0x27); // IEI
-            buf.put_u8(sal.len() as u8);
-            buf.put_slice(sal);
+        if let Some(indication) = self.network_slicing_indication {
+            buf.put_u8(0x90 | (indication & 0x0F)); // IEI 9- (half-byte)
+        }
+        if let Some(ref configured_nssai) = self.configured_nssai {
+            buf.put_u8(0x31); // IEI
+            configured_nssai.encode(buf);
+        }
+        if let Some(ref rejected_nssai) = self.rejected_nssai {
+            buf.put_u8(0x11); // IEI
+            buf.put_u8(rejected_nssai.len() as u8);
+            buf.put_slice(rejected_nssai);
         }
     }
 
@@ -1910,6 +1926,10 @@ impl ConfigurationUpdateCommand {
                 0xD0 => {
                     buf.skip(1)?;
                     msg.configuration_update_indication = Some(iei & 0x0F);
+                }
+                0x90 => {
+                    buf.skip(1)?;
+                    set_first(&mut msg.network_slicing_indication, Some(iei & 0x0F));
                 }
                 0x77 => {
                     buf.skip(1)?;

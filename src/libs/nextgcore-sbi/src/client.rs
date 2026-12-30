@@ -985,10 +985,12 @@ impl SbiClient {
 
         if scheme == UriScheme::Https {
             let connector = self.build_tls_connector()?;
-            // The configured name stands in for the configured host only: a
-            // redirect or alternate elsewhere is verified as itself.
+            // The configured name stands in for the configured host and port only: a
+            // redirect or alternate elsewhere, also on that host, is verified as itself.
+            let configured =
+                port == self.config.port && host.eq_ignore_ascii_case(&self.config.host);
             let verify_as = match &self.config.tls_server_name {
-                Some(name) if host.eq_ignore_ascii_case(&self.config.host) => name.as_str(),
+                Some(name) if configured => name.as_str(),
                 _ => host.trim_start_matches('[').trim_end_matches(']'),
             };
             let server_name = ServerName::try_from(verify_as.to_string())

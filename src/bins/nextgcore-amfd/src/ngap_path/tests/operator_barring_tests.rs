@@ -17,10 +17,10 @@ fn barred(value: &str) -> Value {
     json!({ "defaultSingleNssais": [{ "sst": 1 }], "amData": { "odbPacketServices": value } })
 }
 
-type Updates = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+pub(super) type Updates = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 
 /// An SMF that records the paths and the bodies it gets.
-async fn smf() -> (nextgcore_sbi::server::SbiServer, u16, Updates) {
+pub(super) async fn smf() -> (nextgcore_sbi::server::SbiServer, u16, Updates) {
     let seen = Updates::default();
     let sink = seen.clone();
     let (server, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(
@@ -38,7 +38,7 @@ async fn smf() -> (nextgcore_sbi::server::SbiServer, u16, Updates) {
 }
 
 /// The sessions that the SMF was asked to release because of the subscription.
-async fn released(seen: &Updates, n: usize) -> Vec<String> {
+pub(super) async fn released(seen: &Updates, n: usize) -> Vec<String> {
     for _ in 0..250 {
         if seen.lock().expect("seen").len() >= n {
             break;
@@ -59,7 +59,7 @@ async fn released(seen: &Updates, n: usize) -> Vec<String> {
     paths
 }
 
-fn modify(psi: u8) -> String {
+pub(super) fn modify(psi: u8) -> String {
     format!("/nsmf-pdusession/v1/sm-contexts/sm-x-{psi}/modify")
 }
 

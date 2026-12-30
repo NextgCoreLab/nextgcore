@@ -799,6 +799,7 @@ pub struct AmfContext {
     service_area_update_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The tracking areas whose slice groups changed, for the NGAP task (#3716).
     slice_groups_changed: RwLock<Vec<Tai5gs>>,
+    subscribed_slices_changed: RwLock<std::collections::BTreeSet<u64>>,
     /// The tracking areas of the connected gNBs, as the NGAP task has them.
     served_areas: RwLock<Vec<ServedArea>>,
     /// UEs that a notification of the UDM has information for (#3494), for the NGAP task.
@@ -1882,6 +1883,7 @@ impl AmfContext {
             ue_ambr_modification_queue: RwLock::new(std::collections::BTreeSet::new()),
             service_area_update_queue: RwLock::new(std::collections::BTreeSet::new()),
             slice_groups_changed: RwLock::default(),
+            subscribed_slices_changed: RwLock::default(),
             served_areas: RwLock::default(),
             ue_information_queue: RwLock::new(std::collections::BTreeSet::new()),
             smf_correction_queue: RwLock::new(std::collections::BTreeMap::new()),
@@ -2676,9 +2678,11 @@ impl AmfContext {
     /// Request; an unauthenticated emergency UE has none (TS 23.502 §4.12.2.3: "The AMF
     /// shall not send the Allowed NSSAI in the Registration Accept message"), so NGAP
     /// names the emergency S-NSSAI while the NAS Accept still omits the IE. It used to
-    /// be the empty list, which does not encode: the UE never got its Accept.
+    /// be the empty list, which does not encode: the UE never got its Accept. A UE that no
+    /// slice is left for (#3912) has none either, until it registers again.
     pub fn ngap_allowed_nssai(&self, ue: &AmfUe) -> Vec<SNssai> {
-        if ue.allowed_nssai.is_empty() && ue.unauthenticated_emergency {
+        let has_none = ue.unauthenticated_emergency || ue.no_slice_left;
+        if ue.allowed_nssai.is_empty() && has_none {
             return vec![self.emergency_s_nssai()];
         }
         ue.allowed_nssai.clone()
@@ -3290,6 +3294,20 @@ impl AmfContext {
     /// Take what [`Self::slice_groups_changed_add`] queued.
     pub fn slice_groups_changed_drain(&self) -> Vec<Tai5gs> {
         let queue = self.slice_groups_changed.write();
+        std::mem::take(&mut *queue.unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Queue the UE for the NGAP task: its subscribed slices changed.
+    pub fn subscribed_slices_changed_add(&self, amf_ue_ngap_id: u64) {
+        let queue = self.subscribed_slices_changed.write();
+        queue
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(amf_ue_ngap_id);
+    }
+
+    /// Take what [`Self::subscribed_slices_changed_add`] queued.
+    pub fn subscribed_slices_changed_drain(&self) -> std::collections::BTreeSet<u64> {
+        let queue = self.subscribed_slices_changed.write();
         std::mem::take(&mut *queue.unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -5636,6 +5654,11 @@ pub struct AmfUe {
     /// The new Configured NSSAI that the next Registration Accept has. As
     /// [`Self::rejected_nssai_in_plmn`].
     pub configured_nssai: Option<Box<crate::configured_nssai::ConfiguredNssai>>,
+    /// The next Registration Accept says that the subscribed slices changed. As
+    /// [`Self::configured_nssai`].
+    pub slicing_subscription_changed: bool,
+    /// Its subscription changed, and none of the slices is served here any more.
+    pub no_slice_left: bool,
     /// The power saving that the registration request asks for.
     pub power_saving_asked: crate::power_saving::Asked,
     /// MICO mode, as the last Registration Accept gave it.
@@ -5923,6 +5946,9 @@ impl std::fmt::Debug for AmfUe {
         d.field("rejected_nssai", &self.rejected_nssai);
         d.field("rejected_nssai_in_plmn", &self.rejected_nssai_in_plmn);
         d.field("configured_nssai", &self.configured_nssai);
+        let changed = &self.slicing_subscription_changed;
+        d.field("slicing_subscription_changed", changed);
+        d.field("no_slice_left", &self.no_slice_left);
         d.field("power_saving_asked", &self.power_saving_asked);
         d.field("mico", &self.mico);
         d.field("extended_drx", &self.extended_drx);
@@ -6490,6 +6516,8 @@ impl AmfUe {
             rejected_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai_in_plmn: Vec::new(),
             configured_nssai: None,
+            slicing_subscription_changed: false,
+            no_slice_left: false,
             power_saving_asked: Default::default(),
             mico: None,
             extended_drx: None,

@@ -5,7 +5,7 @@
 //! check one yet. So the answer is made from what the NRF holds, nothing is stored,
 //! and what the caller sent is neither logged nor repeated in the answer.
 
-use super::{nrf_instance_id, nrf_signing_key, NRF_KID};
+use super::{nrf_instance_id, nrf_kid, nrf_signing_key};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use nextgcore_nrfd::nnrf_handler::same_nf_instance_id;
@@ -46,7 +46,7 @@ pub(super) fn handle_retrieve_key(request: &SbiRequest) -> SbiResponse {
         return send_not_found("the issuer is not this NRF", Some("UNKNOWN_ISSUER"));
     }
     let parameter = |name: &str| wanted.header_parameters.get(name).map(String::as_str);
-    if parameter("kid") != Some(NRF_KID) || !matches!(parameter("alg"), None | Some("ES256")) {
+    if parameter("kid") != Some(nrf_kid()) || !matches!(parameter("alg"), None | Some("ES256")) {
         return send_bad_request(
             "no key of this NRF has these header parameters",
             Some("KEY_IDENTIFICATION_FAIL"),

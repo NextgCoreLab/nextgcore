@@ -622,7 +622,6 @@ fn queue_ue_context_modification(amf_ue_ngap_id: u64) {
 
 /// What a completion has to know of the emergency services.
 struct Emergency {
-    dnn: String,
     /// The registration is, or updates, one for emergency services.
     registered: bool,
 }
@@ -847,8 +846,7 @@ async fn complete_with_subscription(
         }),
         serving_network: serde_json::json!({ "mcc": serving_mcc, "mnc": serving_mnc }),
     };
-    let sessions =
-        context_transfer::take_over_sessions(ue, &allowed, &emergency.dnn, &serving, until).await;
+    let sessions = context_transfer::take_over_sessions(ue, &allowed, &serving, until).await;
     Ok(Admission {
         am_data,
         smf_select_data: ue.amf_ue.smf_select_data.take(),
@@ -888,14 +886,14 @@ async fn select_slices(
     };
     let nf_id = amf_instance_id();
     let requested = &ue.requested_nssai;
-    let subscribed = &subscription.slices;
-    *slices = crate::slice_selection::select(requested, subscribed, &supported, add_subscribed);
+    *slices = subscription.select(requested, &supported, add_subscribed);
     let knows_groups = ue.gmm_capability.nssrg;
     // #2815, TS 23.501 §5.15.5.2.1 (B): a requested and subscribed slice this AMF does not
     // serve is the NSSF's to decide.
     let is_needed = known.is_some() || !slices.rejected_in_area.is_empty();
     // `amf.ask_nssf`: for the rest that it says.
     let is_asked = always_ask
+        && !subscription.has_none
         && match ue.registration_type {
             gmm_build::registration_type::EMERGENCY => false,
             gmm_build::registration_type::INITIAL => true,
@@ -1001,21 +999,21 @@ async fn select_slices(
 
 /// The slices of a registration update ([`NgapServer::begin_slice_selection`]).
 pub(super) struct Reselected {
-    supi: String,
-    access_type: &'static str,
+    pub(super) supi: String,
+    pub(super) access_type: &'static str,
     requested: Vec<SNssai>,
     /// What the UDM answered, when the record had no Access and Mobility data.
     am_data: Option<serde_json::Value>,
     /// As `am_data`.
     smf_select_data: Option<Box<serde_json::Value>>,
-    slices: crate::slice_selection::Selection,
-    outcome: std::result::Result<crate::nsac::Admitted, GmmCause>,
+    pub(super) slices: crate::slice_selection::Selection,
+    pub(super) outcome: std::result::Result<crate::nsac::Admitted, GmmCause>,
 }
 
 /// Select the slices of a registration update. `ue` is a copy of its record with what it
 /// requests now, and `elsewhere` the slices it had at another AMF. `None` when its subscribed
 /// slices are not known.
-async fn reselect_slices(
+pub(super) async fn reselect_slices(
     ue: Box<crate::context::AmfUe>,
     supi: String,
     udm: Option<(String, u16)>,
@@ -1155,8 +1153,10 @@ impl NgapServer {
         let Some(supi) = state.amf_ue.supi.clone() else {
             return false;
         };
-        if requested.is_empty()
-            || crate::slice_selection::same_slices(requested, &state.amf_ue.requested_nssai)
+        // #3912: a UE without a slice gets one, or none, as it is subscribed now.
+        let names_no_other = requested.is_empty()
+            || crate::slice_selection::same_slices(requested, &state.amf_ue.requested_nssai);
+        if (names_no_other && !state.amf_ue.no_slice_left)
             || state.amf_ue.unauthenticated_emergency
             || self.emergency.emergency_context(amf_ue_ngap_id).is_some()
         {
@@ -1205,7 +1205,7 @@ impl NgapServer {
         // An emergency session is subject to no slice of the UE.
         let (for_emergency, sessions): (Vec<_>, Vec<_>) = sessions
             .into_iter()
-            .partition(|s| s.dnn.as_deref() == Some(self.emergency.emergency_dnn()));
+            .partition(|s| is_emergency_dnn(s.dnn.as_deref()));
         let Some(mut state) = self.ue_auth_state.remove(amf_ue_ngap_id) else {
             return Ok(());
         };
@@ -1270,6 +1270,8 @@ impl NgapServer {
             .map(|s| s.psi)
             .collect();
         ue.requested_nssai = requested;
+        state.registration_selected_the_slices();
+        let ue = &state.amf_ue;
         log::info!(
             "UE {amf_ue_ngap_id}: registration update, Allowed NSSAI [{}], rejected for the PLMN \
              [{}], for the registration area [{}]; PDU sessions that end: {ended:?}",
@@ -1287,7 +1289,7 @@ impl NgapServer {
     /// The registration update was replaced, or ended with the connection or the record: the
     /// NSACF counts the UE on the slices it has. The slice selection of a procedure that runs
     /// now settles that itself.
-    fn undo_slice_selection(&mut self, done: &Reselected) {
+    pub(super) fn undo_slice_selection(&mut self, done: &Reselected) {
         let records = self.ue_auth_state.find_all_by_supi(&done.supi);
         if records.iter().any(|(_, s)| s.procedure.step.is_some())
             || self.completions.contains_key(&done.supi)
@@ -1323,7 +1325,6 @@ impl NgapServer {
         );
         let udm = self.pinned_udm();
         let emergency = Emergency {
-            dnn: self.emergency.emergency_dnn().to_string(),
             registered: self.is_emergency_registered(amf_ue_ngap_id, copy.amf_ue.registration_type),
         };
         self.begin_step(
@@ -1537,6 +1538,7 @@ impl NgapServer {
         crate::steering::take_from(&mut document, &mut state.amf_ue);
         state.amf_ue.am_data = Some(document).filter(serde_json::Value::is_object);
         state.amf_ue.smf_select_data = smf_select_data;
+        state.registration_selected_the_slices();
         // TS 23.501 §5.3.4.1.2: "The AMF deletes the list of TAs that have been used up under
         // the maximum allowed number of Tracking Areas quota at every Initial Registration."
         if state.amf_ue.registration_type == gmm_build::registration_type::INITIAL {
@@ -1848,10 +1850,7 @@ impl NgapServer {
 /// The size of the future that completes the registration of `ue`, and of that of its calls.
 #[cfg(test)]
 pub(super) fn completion_sizes(ue: Box<UeNasContext>) -> (usize, usize) {
-    let emergency = || Emergency {
-        dnn: "sos".to_string(),
-        registered: false,
-    };
+    let emergency = || Emergency { registered: false };
     let now = Instant::now();
     let all = complete_at_peers(ue.clone(), String::new(), None, emergency(), now);
     let (mut done, mut ue, emergency) = (Completed::nothing(String::new()), ue, emergency());

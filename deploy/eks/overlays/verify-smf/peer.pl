@@ -637,7 +637,6 @@ sub case_upf_away {
 # A UPF that sets a session up and whose answer is lost. Then it is heard again, or the SMF is
 # killed first, or the UPF is the one that starts again.
 sub case_silent_upf {
-    unlink $arg{state};
     start('', ARGS => ['--state-file', $arg{state}]);
     my $stays = session(1, 5);
     for my $then (qw(heard smf-killed upf-restarted)) {
@@ -1070,7 +1069,6 @@ sub case_ue_qos {
 }
 # The access of the UE in the policy create, its changes, and the revalidation time.
 sub case_policy_access {
-    unlink $arg{state};
     start('', ARGS => ['--state-file', $arg{state}]);
     my $network = sub { return { mcc => \'"262"', mnc => \"\"$_[0]\"" } };
     my $at = sub { my $plmn = $network->('01');
@@ -2021,4 +2019,5 @@ sub case_self_test {
 }
 
 my $run = main->can("case_" . $case =~ tr/-/_/r) or die "no case $case\n";
+unlink $arg{state}; # the sessions of the case before would come back
 $run->();

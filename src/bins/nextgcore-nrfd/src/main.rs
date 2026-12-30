@@ -1411,8 +1411,26 @@ fn nrf_policy() -> &'static NrfPolicy {
 /// JWKS in a later stage) without sharing a secret.
 static NRF_SIGNING_KEY: OnceLock<p256::ecdsa::SigningKey> = OnceLock::new();
 
-/// Key id advertised in the JWT header and (later) the JWKS document.
-const NRF_KID: &str = "nrf-es256";
+/// The ID of [`nrf_signing_key`] in the tokens and in the key set: the RFC 7638 thumbprint of the
+/// public key. Another key has another ID, so an NF that holds the old key set sees at the first
+/// new token that it has to read it again (#3963).
+fn nrf_kid() -> &'static str {
+    static KID: OnceLock<String> = OnceLock::new();
+    KID.get_or_init(|| key_thumbprint(nrf_signing_key().verifying_key()))
+}
+
+/// The JWK SHA-256 thumbprint of `key` (RFC 7638 §3): over the required members of an EC key, in
+/// this order and without spaces.
+fn key_thumbprint(key: &p256::ecdsa::VerifyingKey) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let jwk = nextgcore_sbi::oauth::es256_public_jwk(key, "");
+    let (x, y) = (&jwk["x"], &jwk["y"]);
+    let members = format!(r#"{{"crv":"P-256","kty":"EC","x":{x},"y":{y}}}"#);
+    URL_SAFE_NO_PAD.encode(Sha256::digest(members))
+}
 
 /// The NRF's own SBI URI, set once at startup from CLI args.
 static NRF_SELF_URI: OnceLock<String> = OnceLock::new();
@@ -1615,12 +1633,9 @@ fn generate_signing_key() -> p256::ecdsa::SigningKey {
 
 /// Load the signing key from `path`, or generate one and persist it there.
 ///
-/// Issue #64 gap 4: the key used to be generated per process under a FIXED `kid`
-/// (`nrf-es256`). So every restart, and every additional HA NRF instance, published
-/// a DIFFERENT public key under the SAME `kid` — a producer that had cached the
-/// JWKS then rejected still-valid tokens, which surfaces as sporadic 401s during
-/// rollout and failover with no obvious cause. TS 33.501 §13.4.1 assumes a stable
-/// NRF signing key.
+/// Issue #64 gap 4: without the file every restart, and every additional HA NRF instance,
+/// has a key of its own, and a producer that has read the new key set refuses the tokens
+/// that the old key signed. TS 33.501 §13.4.1 assumes a stable NRF signing key.
 ///
 /// Format is the raw 32-byte scalar, hex-encoded. Deliberately not PKCS#8/PEM: that
 /// needs a p256 feature this build does not enable, and the normal operator flow is
@@ -1640,8 +1655,8 @@ fn load_or_create_signing_key(path: &std::path::Path) -> anyhow::Result<p256::ec
     let existed = path.exists();
     let key = nextgcore_sbi::oauth::load_or_create_es256_key(path).map_err(|e| {
         anyhow::anyhow!(
-            "{e}. This is the --signing-key-file: a new key under the same kid \
-             '{NRF_KID}' would invalidate every outstanding access token, so it is not \
+            "{e}. This is the --signing-key-file: a new key would \
+             invalidate every outstanding access token, so it is not \
              regenerated automatically."
         )
     })?;
@@ -1669,8 +1684,8 @@ fn nrf_signing_key() -> &'static p256::ecdsa::SigningKey {
                 log::warn!(
                     "no --signing-key-file configured: generating an EPHEMERAL ES256 key. \
                      Every restart and every additional NRF replica will publish a \
-                     different key under kid '{NRF_KID}', so previously issued tokens \
-                     will be rejected (issue #64)."
+                     different key, so previously issued tokens will be rejected \
+                     (issue #64)."
                 );
                 generate_signing_key()
             }
@@ -1951,8 +1966,9 @@ async fn main() -> Result<()> {
     }
     NRF_TOKEN_EXPIRES_IN.set(args.token_expires_in).ok();
     log::info!(
-        "access-token lifetime: {}s (kid {NRF_KID})",
-        nrf_token_expires_in()
+        "access-token lifetime: {}s (kid {})",
+        nrf_token_expires_in(),
+        nrf_kid()
     );
 
     // #1617 step b: TLS on the one SBI listener, from the command line, the
@@ -4387,7 +4403,7 @@ fn nrf_jwks_json() -> serde_json::Value {
             "crv": "P-256",
             "use": "sig",
             "alg": "ES256",
-            "kid": NRF_KID,
+            "kid": nrf_kid(),
             "x": URL_SAFE_NO_PAD.encode(x),
             "y": URL_SAFE_NO_PAD.encode(y),
         }]
@@ -7194,7 +7210,7 @@ fn grant_access_token(
     // Issue #64 gap 4: operator-configurable via --token-expires-in.
     let expires_in = nrf_token_expires_in();
 
-    let header_json = format!(r#"{{"alg":"ES256","typ":"JWT","kid":"{NRF_KID}"}}"#);
+    let header_json = format!(r#"{{"alg":"ES256","typ":"JWT","kid":"{}"}}"#, nrf_kid());
     // Issue #64 gap 2 (TS 33.501 §13.4.1.1): the token subject is the
     // AUTHENTICATED client identity, not the value the body asserted. Both
     // binding checks force the two equal whenever an identity was proven, so this
@@ -7704,6 +7720,21 @@ mod tests {
         assert_eq!(args.tls_key, Some("/path/to/key.pem".to_string()));
     }
 
+    /// The thumbprint is that of another implementation for the key of RFC 7517 appendix A.1.
+    #[test]
+    fn the_key_id_is_the_thumbprint_of_the_key_3963() {
+        let jwk = serde_json::json!({ "kty": "EC", "crv": "P-256",
+            "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+            "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM" });
+        let key = nextgcore_sbi::oauth::parse_es256_jwk(&jwk).expect("a key");
+        let id = "cn-I_WNMClehiVp51i_0VpOENW1upEerA8sEam5hn-s";
+        assert_eq!(key_thumbprint(&key), id);
+
+        let other = generate_signing_key();
+        assert_ne!(key_thumbprint(other.verifying_key()), id);
+        assert_eq!(nrf_kid(), key_thumbprint(nrf_signing_key().verifying_key()));
+    }
+
     #[test]
     fn test_jwks_public_key_verifies_signed_token() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -7720,7 +7751,7 @@ mod tests {
         let jwks = nrf_jwks_json();
         let key = &jwks["keys"][0];
         assert_eq!(key["alg"], "ES256");
-        assert_eq!(key["kid"], NRF_KID);
+        assert_eq!(key["kid"], nrf_kid());
         let x = URL_SAFE_NO_PAD.decode(key["x"].as_str().unwrap()).unwrap();
         let y = URL_SAFE_NO_PAD.decode(key["y"].as_str().unwrap()).unwrap();
         let point = EncodedPoint::from_affine_coordinates(
@@ -13072,7 +13103,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        let header = format!(r#"{{"alg":"ES256","typ":"JWT","kid":"{NRF_KID}"}}"#);
+        let header = format!(r#"{{"alg":"ES256","typ":"JWT","kid":"{}"}}"#, nrf_kid());
         let claims = serde_json::json!({
             "iss": iss, "sub": sub, "aud": aud, "scope": scope,
             "exp": (now + exp_offset) as u64, "iat": now as u64,
