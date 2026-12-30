@@ -10775,11 +10775,8 @@ udr:
         udr.stop().await.expect("stop");
     }
 
-    /// **nextgsim#480**: identity-data answers for an `extid-` GPSI, the key a
-    /// NEF's T8 `externalId` reaches the UDR with (via the UDM's
-    /// id-translation-result), and lists the External Identifier among the GPSIs
-    /// when asked by SUPI (the direction the NEF's UE ID retrieval reads). The
-    /// mirror's `extid` lookup is the Mongo `{extid: <value>}` query.
+    /// #3878: at info level and above the lines of a request do not have the SUPI or the
+    /// SUCI, and a debug line says whose name they have.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_log_of_a_request_names_the_ue_at_debug_only_3878() {
         assert!(
@@ -10834,7 +10831,12 @@ udr:
         assert!(supis.iter().any(|l| l.contains(&whose)), "{supis:#?}");
     }
 
-    #[tokio::test]
+    /// **nextgsim#480**: identity-data answers for an `extid-` GPSI, the key a
+    /// NEF's T8 `externalId` reaches the UDR with (via the UDM's
+    /// id-translation-result), and lists the External Identifier among the GPSIs
+    /// when asked by SUPI (the direction the NEF's UE ID retrieval reads). The
+    /// mirror's `extid` lookup is the Mongo `{extid: <value>}` query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_http_identity_data_by_external_id() {
         let (udr, client, _listener, _cb, _rx) = start_udr_and_listener().await;
         let _dbi = DbiTestStore::enable().await;
