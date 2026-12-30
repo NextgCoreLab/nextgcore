@@ -32,6 +32,7 @@ spec:
         - name: nrf
           image: {{ include "nextgcore.image" (dict "global" .Values.global "nf" .Values.nrf) }}
           imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+          {{- include "nextgcore.nfResources" (dict "root" . "nf" "nrf") | nindent 10 }}
           # --sbi-addr overrides nrf.sbi.server (#1311; loopback with neither,
           # #1308): every pod
           # interface, so the Service and the other NFs reach it.

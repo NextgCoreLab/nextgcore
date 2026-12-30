@@ -131,6 +131,9 @@ done
 | `mongodb.enabled` | `true` | `false` to use an existing MongoDB (see External MongoDB below). |
 | `mongodb.uriSecret.name`, `mongodb.uriSecret.key` | `""`, `uri` | Your Secret with the URI of the existing MongoDB, credentials included. |
 | `mongodb.externalUri` | `""` | The same for a MongoDB without access control: a URI without credentials. |
+| `global.initContainers.image` | `busybox:1.36` | #3965: a copy in your own registry, with its whole name. `global.image.registry` is for the NF images only. |
+| `global.resources`, `<nf>.resources`, `global.initContainers.resources`, `mongodb.init.resources` | `{}` | #3965: requests and limits of the NFs (an NF's own replace the common ones), of their init containers and of the seed Job. Set them in a namespace with a ResourceQuota. |
+| `global.fsGroup` | `999` | #3965: empty where the cluster chooses the group, as OpenShift does under restricted-v2. |
 | `global.siteId` | `""` | Set it, always (see Install): the render fails while it is empty and any NF's id is derived. Salts every derived NF instance id. |
 | `<nf>.nfInstanceId` | `""` | Pin an NF's id outright, e.g. to match a certificate your PKI issued. `<nf>.replicas` must stay 1: every pod would share the id, and the render fails on purpose. |
 | `global.nrfTls.secretVersion` | `""` | The nf-tls Secret version the pods mount (see NF -> NRF TLS). Empty: `nf-tls-<nf>`, which nothing creates. |

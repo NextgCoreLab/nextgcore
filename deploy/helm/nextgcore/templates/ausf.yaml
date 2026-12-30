@@ -32,12 +32,13 @@ spec:
     spec:
       {{- include "nextgcore.nrfTlsPodSecurity" . | nindent 6 }}
       initContainers:
-        {{- include "nextgcore.advertiseInit" (dict "nf" "ausf") | nindent 8 }}
+        {{- include "nextgcore.advertiseInit" (dict "root" . "nf" "ausf") | nindent 8 }}
         {{- include "nextgcore.waitForNrf" . | nindent 8 }}
       containers:
         - name: ausf
           image: {{ include "nextgcore.image" (dict "global" .Values.global "nf" .Values.ausf) }}
           imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+          {{- include "nextgcore.nfResources" (dict "root" . "nf" "ausf") | nindent 10 }}
           args: ["-c", "/etc/nextgcore/ausf.yaml"]
           ports:
             - name: sbi

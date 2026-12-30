@@ -46,12 +46,13 @@ spec:
       {{- end }}
       terminationGracePeriodSeconds: {{ .Values.smf.terminationGracePeriodSeconds }}
       initContainers:
-        {{- include "nextgcore.advertiseInit" (dict "nf" "smf") | nindent 8 }}
+        {{- include "nextgcore.advertiseInit" (dict "root" . "nf" "smf") | nindent 8 }}
         {{- include "nextgcore.waitForNrf" . | nindent 8 }}
       containers:
         - name: smf
           image: {{ include "nextgcore.image" (dict "global" .Values.global "nf" .Values.smf) }}
           imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+          {{- include "nextgcore.nfResources" (dict "root" . "nf" "smf") | nindent 10 }}
           args: ["-c", "/etc/nextgcore/smf.yaml"]
           ports:
             - name: sbi
