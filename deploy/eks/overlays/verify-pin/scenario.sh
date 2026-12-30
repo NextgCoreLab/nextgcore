@@ -14,17 +14,25 @@
 #   update    #3372  A gateway changes its address and keeps its role; another UE gets 403.
 #   server    #3373  An application server registers, and the owner of a PIN finds it by its
 #                    service. Another identity is refused, and it is gone at its time.
+#   switch    #3586  An application session goes from a phone to a television: the PEMC is asked,
+#                    then the application server is told. When the PEMC refuses, nobody is told.
+#   gateways  #3137  A session of a camera goes through the second gateway: the application server
+#                    is told. When that gateway is gone, the camera has the default one again.
+#   services  #3731  The PEMC names two services of a television. One ends at its time, the other
+#                    one is taken back. The television itself cannot name one.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the PIN server.
 # Captures under $OUT/scenario/.
 set -uo pipefail
+set +B # bash 3.2 expands the braces of a JSON body inside "$(...)"
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="join gateway silent expiry handover update server"
+CASES="join gateway silent expiry handover update server switch gateways services"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 WAIT="${VERIFY_WAIT_S:-15}"
+PEER=http://127.0.0.1:7780
 # A run's own owners: a PIN of an earlier run counts for its owner.
 RUN="${VERIFY_RUN:-$(date +%s)}"
 say() { printf '[scenario] %s\n' "$*"; }
@@ -52,9 +60,29 @@ print("-" if v is None else str(v).lower() if isinstance(v, bool) else v)' "$1" 
 }
 want() { [[ "$1" == "$2" ]] || wrong+="; $3 gave '$1', want '$2'"; }
 pin() { ask "$1" POST pins "{\"ueId\":\"$1\",\"securityCredentials\":\"verify\"$2}" | field pinId; }
-# element CALLER PIN TYPE [CAPABILITY]
+# element CALLER PIN TYPE [CAPABILITY [MORE]]: MORE begins with a comma
 element() {
-  ask "$1" POST "pins/$2/elements" "{\"elementType\":\"$3\",\"ueIdentifier\":\"$1\",\"securityCredentials\":\"verify\",\"capabilities\":[\"${4:-}\"],\"pineAddress\":\"192.0.2.7\",\"port\":7000}"
+  ask "$1" POST "pins/$2/elements" "{\"elementType\":\"$3\",\"ueIdentifier\":\"$1\",\"securityCredentials\":\"verify\",\"capabilities\":[\"${4:-}\"],\"pineAddress\":\"192.0.2.7\",\"port\":7000${5:-}}"
+}
+told() { # PIN MEMBER...: what peer.pl got about the PIN, those members of each; - for none
+  "${K[@]}" logs deploy/pin -c peer 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    if line.startswith("got "):
+        b = json.loads(line[4:])
+        if b and b.get("pinId") == sys.argv[1]:
+            print(*(b.get(m, "-") for m in sys.argv[2:]))' "$@" 2>/dev/null
+}
+until_told() { # PIN N: N messages, or the time is over
+  local i
+  for ((i = 0; i < WAIT; i++)); do
+    (($(told "$1" pinId | wc -l) < $2)) || break
+    sleep 1
+  done
+}
+# subscribe PIN switch|continuity: the application server, to that event of the PIN
+subscribe() {
+  ask verify-as POST "service-$2-subscriptions" "{\"asId\":\"verify-as\",\"securityCredentials\":\"verify\",\"pinId\":\"$1\",\"subscribedEvent\":\"SERVICE_$(tr a-z A-Z <<<"$2")\",\"notificationUri\":\"${PEER}/as\"}"
 }
 of_pin() { ask "$1" GET "pins/$2" '{}' | field "$3"; }
 
@@ -186,6 +214,71 @@ server() {
   seen="a named server registers and is found by its service until its time ends"
 }
 
+switch() {
+  local owner="verify-${RUN}-switch" p pemc phone tv a
+  p="$(pin "${owner}" ',"allowedUeIds":["verify-friend"]')"
+  phone="$(element verify-friend "${p}" ELEMENT player | field pinClientId)"
+  tv="$(element "${owner}" "${p}" ELEMENT player | field pinClientId)"
+  pemc="$(element "${owner}" "${p}" MANAGEMENT "" ",\"notificationUri\":\"${PEER}/pemc\"" | field elementId)"
+  a="$(subscribe "${p}" switch)"
+  want "${a%% *}" 201 "the subscription"
+  # move SESSION: the phone asks for it, after a heartbeat of the PEMC
+  move() {
+    ask "${owner}" PUT "pins/${p}/elements/${pemc}/heartbeat" '{}' >/dev/null
+    ask verify-friend POST "pins/${p}/service-switch" "{\"pinClientId\":\"${phone}\",\"securityCredentials\":\"verify\",\"applicationClientId\":\"player\",\"applicationServerId\":\"verify-as\",\"applicationSessionId\":\"$1\"}"
+  }
+  a="$(move film)"
+  want "${a%% *} $(field targetPinClientId <<<"${a}")" "200 ${tv}" "the switch"
+  until_told "${p}" 2
+  a="$(move refused)"
+  want "${a%% *} $(field cause <<<"${a}")" "409 SWITCH_REFUSED" "the switch that the PEMC refuses"
+  sleep 2 # for a message that must not come
+  want "$(told "${p}" requestType event applicationSessionId targetPinClientId | paste -sd , -)" \
+    "SERVICE_SWITCH_CONFIGURE - film ${tv},- SERVICE_SWITCH film ${tv},SERVICE_SWITCH_CONFIGURE - refused ${tv}" \
+    "what the PEMC and the application server got"
+  seen="the PEMC and then the application server get the switch to the television, a refused one stops at the PEMC"
+}
+
+gateways() {
+  local owner="verify-${RUN}-gateways" p pemc one two camera a
+  p="$(pin "${owner}" '')"
+  pemc="$(element "${owner}" "${p}" MANAGEMENT | field elementId)"
+  one="$(element "${owner}" "${p}" GATEWAY | field elementId)"
+  two="$(element "${owner}" "${p}" GATEWAY | field elementId)"
+  camera="$(element "${owner}" "${p}" ELEMENT | field elementId)"
+  through() { ask "${owner}" GET "pins/${p}/elements/${camera}" '{}' | field gatewayId; }
+  want "$(through)" "${one}" "the gateway of the camera"
+  a="$(subscribe "${p}" continuity)"
+  want "${a%% *}" 201 "the subscription"
+  a="$(ask "${owner}" POST "pins/${p}/service-continuity" "{\"requesterPineId\":\"${pemc}\",\"securityCredentials\":\"verify\",\"pineId\":\"${camera}\",\"sourcePegcId\":\"${one}\",\"targetPegcId\":\"${two}\",\"applicationClientId\":\"viewer\",\"applicationServerId\":\"verify-as\",\"applicationSessionId\":\"stream\"}")"
+  want "${a%% *} $(field pegcId <<<"${a}")" "200 ${two}" "the change"
+  want "$(through)" "${two}" "the gateway of the camera after it"
+  until_told "${p}" 1
+  want "$(told "${p}" event pegcId pineIds | paste -sd , -)" "SERVICE_CONTINUITY ${two} ['${camera}']" "what the application server got"
+  ask "${owner}" PUT "pins/${p}/elements/${two}/availability" '{"available":false}' >/dev/null
+  want "$(through)" "${one}" "the gateway of the camera when the second one is gone"
+  seen="the camera goes through the second gateway and the application server knows it, later through the default one"
+}
+
+services() {
+  local owner="verify-${RUN}-services" p tv a
+  p="$(pin "${owner}" ',"allowedUeIds":["verify-friend"]')"
+  element "${owner}" "${p}" MANAGEMENT >/dev/null
+  tv="$(element verify-friend "${p}" ELEMENT | field elementId)"
+  offers() { ask "${owner}" GET "pins/${p}/elements/${tv}" '{}' | field services | grep -oE "'serviceId': '[a-z]+'" | cut -d "'" -f 4 | sort | paste -sd , -; }
+  a="$(ask "${owner}" POST "pins/${p}/elements/${tv}/services" '{"services":[{"serviceId":"cast"},{"serviceId":"radio","validityDuration":5}]}')"
+  want "${a%% *} $(grep -o 'serviceId' <<<"${a}" | wc -l | tr -d ' ')" "200 2" "the two services"
+  sleep 6
+  want "$(offers)" cast "the services after the time of one"
+  a="$(ask "${owner}" POST "pins/${p}/elements/${tv}/services/deregistration" '{"services":[{"serviceId":"cast"}]}')"
+  want "${a%% *}" 200 "the end of the other one"
+  want "$(offers)" "" "the services after it"
+  a="$(ask verify-friend POST "pins/${p}/elements/${tv}/services" '{"services":[{"serviceId":"own"}]}')"
+  want "${a%% *} $(field cause <<<"${a}")" "403 PEMC_REQUIRES_OWNER" "a service that the television names"
+  want "$(offers)" "" "the services after the refusal"
+  seen="the PEMC names two services, one ends at its time and one is taken back; the television cannot name one"
+}
+
 "${K[@]}" rollout status deployment/pin --timeout=180s >/dev/null || die "pin did not become ready"
 : >"${S}/results.txt"
 failed=""
@@ -198,5 +291,6 @@ for c in ${CASES}; do
   printf '%s\n' "${v}" | tee -a "${S}/results.txt"
 done
 "${K[@]}" logs deploy/pin -c pin >"${S}/pin.log" 2>/dev/null
+"${K[@]}" logs deploy/pin -c peer >"${S}/peer.log" 2>/dev/null
 [[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
 say "PASS: $(grep -c . "${S}/results.txt") case(s)"
