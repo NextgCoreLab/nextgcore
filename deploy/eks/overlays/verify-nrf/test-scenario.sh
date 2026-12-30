@@ -75,10 +75,10 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" OUT="${T}/$1" \
     "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 8 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 10 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(sed 's/:.*//' "${T}/good/scenario/seen.txt")" == "$(awk '!/^(#|$)/ {print $1}' "${here}/cases.txt")" ]] \
   && ok "every request is sent" || nok "every request is sent"
-for c in service-map allowed-types slices dnn subscribers access cut token; do
+for c in service-map allowed-types slices dnn subscribers area mbs access cut token; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -102,7 +102,7 @@ while IFS=$'\t' read -r name now before; do
   fi
   if [[ "${answer}" == - ]]; then fails "${name}" "${c}" filled; else fails "${name}" "${c}" empty; fi
 done <"${here}/recorded.tsv"
-[[ "$(sort -u "${T}/olds" | grep -c .)" == 8 ]] && ok "each case fails on the NRF before its fix" || nok "each case fails on the NRF before its fix"
+[[ "$(sort -u "${T}/olds" | grep -c .)" == 10 ]] && ok "each case fails on the NRF before its fix" || nok "each case fails on the NRF before its fix"
 fails allowed-named allowed-types error
 fails allowed-named allowed-types gone
 

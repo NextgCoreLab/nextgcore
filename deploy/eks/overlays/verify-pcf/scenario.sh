@@ -44,6 +44,10 @@
 #   usage-limit     #2873         Two PDU sessions share the usage limit of a subscriber. What the SMF
 #                                 reports is taken off in the UDR and gives the next threshold. When
 #                                 the rest of one session uses the limit up, the other is stopped.
+#   moved-address   #2852         An address goes from one PDU session to another: an AF that asks for it
+#                                 gets the session that has it now, and the BSF names it once.
+#   udr-data-set    #3599         The PCF asks no UDR that has no policy data, also not when an SCP
+#                                 searches. When no other is left, the local default applies.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -52,7 +56,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding policy-kept am-policy policy-array usage-limit"
+CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding policy-kept am-policy policy-array usage-limit moved-address udr-data-set"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

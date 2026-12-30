@@ -167,7 +167,7 @@ sub message { my ($stream, $body, @headers) = @_;
 
 my (%listener, %connection); # by file number
 my %role; # NAME => { port, answer => sub (REQUEST) -> [STATUS, BODY, HEADERS...] or undef, no answer }
-my @seen; # the requests of the PCF: { role, at, method, path, json, part }
+my @seen; # the requests of the PCF: { role, at, method, path, json, part, headers }
 sub seen { my ($role, $path, $since) = @_;
     return grep { $_->{role} eq $role && $_->{at} >= ($since // 0) && $_->{path} =~ $path } @seen;
 }
@@ -213,7 +213,7 @@ sub complete { # a request of the PCF, or the answer to one of ours
         return hang_up($c);
     }
     my $r = { role => $c->{role}{name}, at => now, method => $s->{headers}{':method'},
-        path => $s->{headers}{':path'}, json => $json, part => $part, c => $c, stream => $stream };
+        path => $s->{headers}{':path'}, json => $json, part => $part, headers => $s->{headers}, c => $c, stream => $stream };
     push @seen, $r;
     my $answer = $c->{role}{answer}->($r);
     respond($c, $stream, @$answer) if $answer;
@@ -305,8 +305,8 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
 
 # --- the PCF --------------------------------------------------------------------------------------
 my $state; # the PCF's state file, if it is to have one
-sub start { # [YAML]: more of the PCF's configuration
-    my $more = $_[0] // '';
+sub start { # [YAML [ENVIRONMENT]]: more of the PCF's configuration
+    my ($more, %env) = (@_, @_ ? () : '');
     stop("something listens on port $SBI") if listening();
     mkdir $arg{dir};
     open my $f, '>', "$arg{dir}/pcf.yaml" or stop("$arg{dir}: $!");
@@ -318,7 +318,7 @@ sub start { # [YAML]: more of the PCF's configuration
         delete $ENV{$_} for grep { /^(PCF|DB_|NRF|NEXTGCORE|RUST|OTEL)/ } keys %ENV;
         # T3501 is one second here, and so is the first of the waits before a parked command.
         %ENV = (%ENV, NEXTGCORE_SBI_PROFILE => 'dev', RUST_LOG => 'info', OTEL_EXPORTER_OTLP_ENDPOINT => 'http://127.0.0.1:1',
-            PCF_METRICS_PORT => $METRICS, NEXTGCORE_METRICS_BIND => '127.0.0.1', PCF_T3501_SECS => 1);
+            PCF_METRICS_PORT => $METRICS, NEXTGCORE_METRICS_BIND => '127.0.0.1', PCF_T3501_SECS => 1, %env);
         $ENV{NEXTGCORE_PCF_STATE_FILE} = $state if $state;
         open STDOUT, '>>', "$arg{dir}/pcf.log";
         open STDERR, '>&', \*STDOUT;
@@ -726,6 +726,94 @@ sub case_bsf_binding {
     my $asked = grep { $_ eq 'UE_MAC_CH' } @{ $decision->{policyCtrlReqTriggers} };
     ask('POST', "$at/update", { repPolicyCtrlReqTriggers => ['UE_MAC_CH'], ueMac => '0a-00-00-28-69-01' });
     show(ethernet => $made->(5, 0, 'macAddr48'), asked => $asked);
+}
+
+sub case_moved_address {
+    my (%held, $n);
+    role(bsf => sub { my ($r) = @_;
+        my ($id) = $r->{path} =~ m{/pcfBindings/([^/?]+)$};
+        if ($r->{method} eq 'POST') { $held{ $id = ++$n } = $r->{json}; return [201, $r->{json}, 'location', at('bsf') . "/nbsf-management/v1/pcfBindings/$id"] }
+        return [204] unless defined $id; # nobody is found
+        return [404, { status => 404, cause => 'BINDING_NOT_FOUND' }] unless $held{$id};
+        if ($r->{method} eq 'DELETE') { delete $held{$id}; return [204] }
+        my %all = (%{ $held{$id} }, %{ $r->{json} || {} }); # a PATCH: null takes a member away
+        $held{$id} = { map { defined $all{$_} ? ($_ => $all{$_}) : () } keys %all };
+        return [200, $held{$id}];
+    });
+    $SERVICE{BSF} = ['nbsf-management'];
+    start();
+    my $address = '10.45.0.9';
+    for my $end ('update', 'delete') {
+        my $first = $end eq 'update' ? 1 : 3;
+        my ($old, $new) = map { scalar sm_policy(supi => "imsi-00101000000285$_", pduSessionId => $_, notificationUri => at('smf') . "/callback/$_",
+            ipv4Address => $_ == $first ? \"\"$address\"" : \"\"10.45.1.$_\"") } $first, $first + 1;
+        my $got = ask('POST', "$new/update", { repPolicyCtrlReqTriggers => ['UE_IP_CH'], ipv4Address => \"\"$address\"", relIpv4Address => \"\"10.45.1.@{[$first + 1]}\"" });
+        my $left = $end eq 'delete' ? ask('POST', "$old/delete", {})
+            : ask('POST', "$old/update", { repPolicyCtrlReqTriggers => ['UE_IP_CH'], relIpv4Address => \"\"$address\"" });
+        my $since = now;
+        my $af = ask('POST', '/npcf-policyauthorization/v1/app-sessions', { ascReqData => { notifUri => at('af') . '/af', suppFeat => \'"0"',
+            ueIpv4 => \"\"$address\"", medComponents => { 1 => { medCompN => 1, medType => 'AUDIO', marBwUl => '128 Kbps', marBwDl => '128 Kbps',
+                medSubComps => { 1 => { fNum => 1, fDescs => ['permit out 17 from 192.0.2.1 to assigned'] } } } } } });
+        run(5, sub { seen('smf', qr{^/callback/\d+/update$}, $since) });
+        my ($told) = map { $_->{path} =~ /(\d+)/ } seen('smf', qr{^/callback/\d+/update$}, $since);
+        my $named = sub { return grep { ($_->{ipv4Addr} // '') eq $address } values %held };
+        run(10, sub { $named->() == 1 });
+        show(first => $end, took => $got->{status}, gave => $left->{status}, af => $af->{status},
+            on => !defined $told ? 'none' : $told == $first + 1 ? 'second' : 'first', bindings => scalar $named->());
+        ask('POST', "$_/delete", {}) for $end eq 'delete' ? $new : ($old, $new);
+    }
+}
+
+sub signing_key { # a new P-256 key in a file, for the assertions that a request to an SCP needs
+    open my $random, '<', '/dev/urandom' or stop("/dev/urandom: $!");
+    read($random, my $secret, 32) == 32 or stop('no random numbers');
+    my $pem = base64(pack('H*', '3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420') . $secret);
+    my $name = 'PRIVATE KEY';
+    mkdir $arg{dir};
+    open my $f, '>', "$arg{dir}/cca.key" or stop("$arg{dir}: $!");
+    print $f "-----BEGIN $name-----\n", $pem =~ s/(.{64})/$1\n/gr, "\n-----END $name-----\n";
+    return "$arg{dir}/cca.key";
+}
+
+sub case_udr_data_set {
+    my $spare = 1; # the UDR `spare`, first by its priority, has no policy data
+    my $there = 1; # the one with it
+    role(spare => sub { return [404, { status => 404, cause => 'DATA_NOT_FOUND' }] });
+    my $others = $role{nrf}{answer};
+    my $found = sub { return [200, { validityPeriod => 5, nfInstances => [map { my ($name, $priority, @sets) = @$_; {
+        nfInstanceId => "35990000-0000-4000-8000-00000000000$priority", nfType => 'UDR', nfStatus => 'REGISTERED', priority => $priority,
+        ipv4Addresses => ['127.0.0.1'], (@sets ? (udrInfo => { supportedDataSets => \@sets }) : ()), nfServices => [{ serviceInstanceId => 'dr',
+            serviceName => 'nudr-dr', scheme => 'http', nfServiceStatus => 'REGISTERED', ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{$name}{port} }] }] } }
+        ($spare ? ['spare', 1, 'SUBSCRIPTION'] : ()), ($there ? ['udr', 2] : ())] }] };
+    role(nrf => sub { my ($r) = @_; return $r->{path} =~ /target-nf-type=UDR/ ? $found->() : $others->($r) });
+    # An SCP that takes the data set at its word: it goes to the UDR that has it.
+    role(scp => sub { my ($r) = @_;
+        return [204] if ($r->{headers}{'3gpp-sbi-discovery-target-nf-type'} // '') ne 'UDR';
+        return ($r->{headers}{'3gpp-sbi-discovery-data-set'} // '') =~ /P_UE|POLICY/ ? $role{udr}{answer}->($r) : [404, { status => 404, cause => 'DATA_NOT_FOUND' }];
+    });
+    my $policy = sub { # whether the decision has the bit rate of the UDR, and what the spare UDR got
+        my $since = now;
+        my (undef, $decision) = sm_policy();
+        my ($data) = seen('udr', qr{/sm-data}, $since);
+        ($data) = grep { ($_->{headers}{'3gpp-sbi-discovery-data-set'} // '') ne '' } seen('scp', qr{/sm-data}, $since) unless $data;
+        return ($data ? 'udr' : 'default', scalar(() = seen('spare', qr{/policy-data/}, $since)), $decision->{sessRules} ? 'yes' : 'no');
+    };
+    my $told = sub { open my $f, '<', "$arg{dir}/pcf.log" or return 0; return scalar grep { / WARN / && /P_UE/ } <$f> };
+    for my $by ('pcf', 'scp') {
+        start('', $by eq 'scp' ? (NEXTGCORE_SBI_SCP => at('scp'), NEXTGCORE_SBI_SCP_DISCOVERY => 'scp',
+            NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE => signing_key()) : ());
+        my ($data, $asked, $decided) = $policy->();
+        show(search => $by, data => $data, spare => $asked, decided => $decided, warned => $told->());
+        last if $by eq 'scp';
+        $there = 0;
+        run(8);
+        ($data, $asked, $decided) = $policy->();
+        $policy->();
+        show(search => $by, udr => 'gone', data => $data, spare => $asked, decided => $decided, warned => $told->());
+        $there = 1;
+        kill TERM => $pcf;
+        waitpid $pcf, 0;
+    }
 }
 
 sub case_ue_qos {

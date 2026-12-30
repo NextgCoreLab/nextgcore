@@ -43,6 +43,14 @@ chf-nai          subscribers    disc      target-nf-type=CHF&requester-nf-type=S
 chf-other-gpsi   subscribers    disc      target-nf-type=CHF&requester-nf-type=SMF&gpsi=msisdn-99123  -
 pcf-supi         subscribers    disc      target-nf-type=PCF&requester-nf-type=SMF&target-nf-instance-id=policy&supi=imsi-999700000000150  policy
 pcf-other-supi   subscribers    disc      target-nf-type=PCF&requester-nf-type=SMF&target-nf-instance-id=policy&supi=imsi-999700000000200  -
+area-of-1        area           disc      target-nf-type=SMF&requester-nf-type=AMF&dnn=area&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000001"}  area-1
+area-of-2        area           disc      target-nf-type=SMF&requester-nf-type=AMF&dnn=area&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"00000f"}  area-2
+area-of-none     area           disc      target-nf-type=SMF&requester-nf-type=AMF&dnn=area&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000010"}  -
+area-not-asked   area           disc      target-nf-type=SMF&requester-nf-type=AMF&dnn=area  area-1 + area-2
+mbs-range-1      mbs            disc      target-nf-type=MB_SMF&requester-nf-type=SMF&mbs-session-id-list=[{"tmgi":{"mbsServiceId":"100000","plmnId":{"mcc":"999","mnc":"70"}}}]  mbs-low
+mbs-range-2      mbs            disc      target-nf-type=MB_SMF&requester-nf-type=SMF&mbs-session-id-list=[{"tmgi":{"mbsServiceId":"2fffff","plmnId":{"mcc":"999","mnc":"70"}}}]  mbs-high
+mbs-listed       mbs            disc      target-nf-type=MB_SMF&requester-nf-type=SMF&mbs-session-id-list=[{"tmgi":{"mbsServiceId":"300001","plmnId":{"mcc":"999","mnc":"70"}}}]  mbs-high
+mbs-none         mbs            disc      target-nf-type=MB_SMF&requester-nf-type=SMF&mbs-session-id-list=[{"tmgi":{"mbsServiceId":"300002","plmnId":{"mcc":"999","mnc":"70"}}}]  -
 access-unknown   access         disc      target-nf-type=BSF&requester-nf-type=NSSF  -
 access-slice     access         disc      target-nf-type=BSF&requester-nf-type=NSSF&requester-snssais=[{"sst":27}]  for-slice + two-levels
 access-plmn      access         disc      target-nf-type=BSF&requester-nf-type=NSSF&requester-plmn-list=[{"mcc":"001","mnc":"01"}]  for-plmn

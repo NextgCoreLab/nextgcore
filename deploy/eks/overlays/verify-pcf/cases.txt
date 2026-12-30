@@ -53,3 +53,12 @@ policy-array earlier=204 updates=2\+2
 usage-limit first=800000000 second=400000000
 usage-limit report=200 next=200000000 saved=400000000
 usage-limit delete=204 saved=0 other=DISABLED
+# moved-address (#2852): the first session's address goes to the second one, then the first reports the release,
+# or ends: whose session an AF gets that asks for the address, and how many bindings at the BSF name it.
+moved-address first=update took=200 gave=200 af=201 on=second bindings=1
+moved-address first=delete took=200 gave=204 af=201 on=second bindings=1
+# udr-data-set (#3599): a UDR without policy data comes first in the list. By the PCF's own search and by an SCP, and
+# when only that UDR is left: the local default, and one warning.
+udr-data-set search=pcf data=udr spare=0 decided=yes warned=0
+udr-data-set search=pcf udr=gone data=default spare=0 decided=yes warned=1
+udr-data-set search=scp data=udr spare=0 decided=yes warned=0
