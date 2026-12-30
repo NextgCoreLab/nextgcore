@@ -6791,26 +6791,21 @@ mod tests {
             };
             std::thread::scope(|threads| {
                 threads.spawn(|| (0..20).for_each(|_| note(52, &moved)));
-                if n % 2 == 0 {
+                if n.is_multiple_of(2) {
+                    // As a session in EPS, or one whose UPF has restarted.
+                    let ctx = handle.read().unwrap();
+                    ctx.pfcp_sessions.write().unwrap().remove(&reference);
+                    drop(ctx);
                     note(54, &[]);
                     crate::pfcp_path::forget_session_peer(seid);
-                    handle
-                        .read()
-                        .unwrap()
-                        .pfcp_sessions
-                        .write()
-                        .unwrap()
-                        .remove(&reference);
+                } else {
+                    crate::take_sm_context(&reference);
                 }
-                crate::take_sm_context(&reference);
             });
-            let left = handle
-                .read()
-                .unwrap()
-                .far_peers
-                .read()
-                .unwrap()
-                .contains_key(&seid);
+            let ctx = handle.read().unwrap();
+            let left = ctx.far_peers.read().unwrap().contains_key(&seid);
+            drop(ctx);
+            crate::take_sm_context(&reference);
             assert!(!left, "round {n}");
         }
     }
