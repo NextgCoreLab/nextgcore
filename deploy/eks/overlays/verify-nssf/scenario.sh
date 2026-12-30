@@ -17,6 +17,10 @@
 #                     home slice it is 403, without a home NSSF 504.
 #   nsag       #2990  A UE that supports slice groups (NSAG) gets those of its area for its
 #                     Configured NSSAI, at registration and at an update; another UE gets none.
+#   replacement  #2994
+#                     A consumer hears once that a slice is replaced and by which one, nothing
+#                     after a restart of the NSSF, and then that the slice is back. This is an
+#                     NSSF of its own in the same pod, see replacement.pl.
 #
 # cases.txt has the requests of each case and the answers. A case that fails does not stop
 # the others. Each prints PASS or FAIL with what was seen; exit 0 only if all pass.
@@ -27,7 +31,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="ranges changes merged home-plmn groups home-nssf nsag"
+CASES="ranges changes merged home-plmn groups home-nssf nsag replacement"
 WAIT="${VERIFY_WAIT:-10}" # seconds for a notification
 RUN="run$(date -u +%H%M%S)$$"
 K=(kubectl -n "${NAMESPACE}")
@@ -51,6 +55,12 @@ ask() {
   fi
   "${K[@]}" exec deploy/nssf-verify -c nssf -- curl -sS --http2-prior-knowledge --max-time 10 \
     -w '\n%{http_code}\n' "${args[@]}" >"${S}/$1.json" 2>"${S}/$1.err" </dev/null
+}
+# step N: line N of what replacement.pl prints. It runs at step 1.
+step() {
+  [[ "$1" != 1 ]] || "${K[@]}" exec deploy/nssf-verify -c nssf -- perl /verify/replacement.pl \
+    >"${S}/replacement.txt" 2>"${S}/replacement.err" </dev/null
+  sed -n "$1p" "${S}/replacement.txt"
 }
 # told SUBSCRIPTION WANT: how many notifications were tried, once it is WANT or $WAIT is over.
 # A second more, for one too many.
@@ -80,6 +90,8 @@ for c in ${CASES}; do
     sent=$((sent + 1))
     if [[ "${method}" == TOLD ]]; then
       seen="$(told "${of}" "${answer}")"
+    elif [[ "${method}" == STEP ]]; then
+      seen="$(step "${of}")"
     else
       ask "${name}" "${method}" "${of}" "${body}"
       seen="$(python3 "${here}/seen.py" <"${S}/${name}.json")"

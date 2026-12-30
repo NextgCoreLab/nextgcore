@@ -47,6 +47,13 @@ if args[0] == 'logs':
         line = f'WARN Availability notification to http://127.0.0.1:9/{run}-{of}/*** failed: refused'
         print('\n'.join([line] * int(count)))
     sys.exit(0)
+if args[0] == 'exec' and args[-1] == '/verify/replacement.pl':
+    assert args == 'exec deploy/nssf-verify -c nssf -- perl /verify/replacement.pl'.split(), args
+    for name, _, method, _, _, _ in cases:
+        if method == 'STEP':
+            wrong = fault if broken == name else ''
+            print('other' if wrong in ('error', 'gone') else answers[name][wrong == 'old'])
+    sys.exit(0)
 head = 'exec deploy/nssf-verify -c nssf -- curl -sS --http2-prior-knowledge --max-time 10 -w'.split()
 assert args[:len(head)] == head, args
 assert args[len(head)] == r'\n%{http_code}\n', args
@@ -83,10 +90,10 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" STUB_STATE="${T}/$1/state" VERIFY_WAIT=2 \
     NAMESPACE=t VERIFY_CASE="$2" OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 7 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 8 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(sed 's/:.*//' "${T}/good/scenario/seen.txt")" == "$(awk '!/^(#|$)/ {print $1}' "${here}/cases.txt")" ]] \
   && ok "every request is sent" || nok "every request is sent"
-for c in ranges changes merged home-plmn groups home-nssf nsag; do
+for c in ranges changes merged home-plmn groups home-nssf nsag replacement; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -113,16 +120,20 @@ while IFS=$'\t' read -r name now before; do
     fails "${name}" "${c}" error
   fi
 done <"${here}/recorded.tsv"
-[[ "$(sort -u "${T}/olds" | grep -c .)" == 7 ]] && ok "each case fails on the NSSF before its fix" || nok "each case fails on the NSSF before its fix"
+[[ "$(sort -u "${T}/olds" | grep -c .)" == 8 ]] && ok "each case fails on the NSSF before its fix" || nok "each case fails on the NSSF before its fix"
 fails group-absent groups gone
 
+perl "${here}/replacement.pl" nssf=/nonexistent dir="${T}/nssf" port=17833 >"${T}/none" 2>&1 && nok "an NSSF that ends" \
+  || { [[ "$(cat "${T}/none")" == error=* ]] && ok "an NSSF that ends is an error of replacement.pl" || nok "an NSSF that ends"; }
+
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
-python3 - "${T}/render.yaml" "${here}/nssf.yaml" <<'PY' && ok "the render" || nok "the render"
+python3 - "${T}/render.yaml" "${here}/nssf.yaml" "${here}/replacement.pl" <<'PY' && ok "the render" || nok "the render"
 import sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
 text = open(sys.argv[2]).read()
 assert get('ConfigMap', 'verify-nssf-config')['data']['nssf.yaml'] == text
+assert get('ConfigMap', 'verify-nssf-config')['data']['replacement.pl'] == open(sys.argv[3]).read()
 assert yaml.safe_load(text)['nssf']['sbi']['server'] == [{'address': '127.0.0.1', 'port': 7777}]
 d = get('Deployment', 'nssf-verify')
 pod = d['spec']['template']['spec']

@@ -4,8 +4,9 @@
 #   case    the VERIFY_CASE that sends it
 #   method  GET: a slice selection (TS 29.531 §6.1.3.2.3.1). PUT: an availability document
 #           (§6.2.3.2.3.1). POST: a subscription (§6.2.3.3.3.1). TOLD: no request, the number
-#           of notifications that were tried for a subscription
-#   of      the AMF whose document it is, or the subscription
+#           of notifications that were tried for a subscription. STEP: a line that
+#           replacement.pl prints
+#   of      the AMF whose document it is, the subscription, or the number of the line
 #   body    or the parameters of a GET; scenario.sh percent-encodes the values. @RUN@ is
 #           different in each run
 #   answer  the status, then the cause, or:
@@ -52,3 +53,8 @@ nsag-told  nsag  GET  -  slice-info-request-for-registration={"subscribedNssai":
 nsag-update  nsag  GET  -  slice-info-request-for-ue-cu={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}],"nsagSupported":true}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000601"}  200 allowed=1 configured=1 nsag=7:1
 nsag-other-area  nsag  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}],"nsagSupported":true}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000602"}  200 allowed=1 configured=1 nsag=9:1
 nsag-not-asked  nsag  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}]}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000601"}  200 allowed=1 configured=1
+repl-subscribe  replacement  STEP  1  -  201
+repl-nothing  replacement  STEP  2  -  0
+repl-replaced  replacement  STEP  3  -  [{"snssai":{"sst":1,"sd":"000001"},"status":"UNAVAILABLE","altSnssai":{"sst":2}}]
+repl-restart  replacement  STEP  4  -  0
+repl-back  replacement  STEP  5  -  [{"snssai":{"sst":1,"sd":"000001"},"status":"AVAILABLE","nsReplTerminInd":"ALL_UES_TERMINATION"}]
