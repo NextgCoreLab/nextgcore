@@ -514,11 +514,7 @@ fn build_smf_selection_data(
 
     for slice in &data.slice {
         // Build S-NSSAI key string
-        let snssai_key = if slice.s_nssai.has_sd() {
-            format!("{:02x}-{:06x}", slice.s_nssai.sst, slice.s_nssai.sd.v)
-        } else {
-            format!("{:02x}", slice.s_nssai.sst)
-        };
+        let snssai_key = crate::am_data::snssai_key(slice);
 
         // Build DNN info list for this slice
         let dnn_infos: Vec<serde_json::Value> = slice
@@ -727,11 +723,7 @@ pub fn handle_policy_data(event: &UdrEvent, stream_id: u64) {
                             let mut sm_policy_snssai_data = serde_json::Map::new();
 
                             for slice in &subscription_data.slice {
-                                let snssai_key = if slice.s_nssai.has_sd() {
-                                    format!("{:02x}-{:06x}", slice.s_nssai.sst, slice.s_nssai.sd.v)
-                                } else {
-                                    format!("{:02x}", slice.s_nssai.sst)
-                                };
+                                let snssai_key = crate::am_data::snssai_key(slice);
 
                                 // Build snssai object
                                 let mut snssai_json = serde_json::Map::new();

@@ -127,14 +127,11 @@ fn snssai(slice: &NextgcoreSliceData) -> Value {
     snssai
 }
 
-/// The slice as the key of a map (TS 29.571 `Snssai`): the SST in decimal digits, and the SD.
-fn snssai_key(slice: &NextgcoreSliceData) -> String {
-    let sst = slice.s_nssai.sst;
-    if slice.s_nssai.has_sd() {
-        format!("{sst}-{:06x}", slice.s_nssai.sd.v)
-    } else {
-        sst.to_string()
-    }
+/// The slice as the key of a map.
+pub fn snssai_key(slice: &NextgcoreSliceData) -> String {
+    let s_nssai = &slice.s_nssai;
+    let sd = s_nssai.has_sd().then_some(s_nssai.sd.v);
+    nextgcore_sbi::snssai_key::key(s_nssai.sst, sd)
 }
 
 /// A subscriber with SST 1 as default in group 1, and SST 128 with an SD in groups 1 and 2.

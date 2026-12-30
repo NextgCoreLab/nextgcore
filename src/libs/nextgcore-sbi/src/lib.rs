@@ -91,6 +91,7 @@ pub mod revocation; // certificate revocation lists for TLS peers (#2928)
 pub mod scp;
 pub mod search_again;
 pub mod security;
+pub mod snssai_key; // an S-NSSAI as the key of a map (#3911)
 pub mod subscriber; // which subscribers an NF serves, compared and set (#3511)
 pub mod sweep; // one bounded per-peer sweep for refresh/renew/release passes (#2186)
 pub mod test_support; // Shared test helpers (NOT cfg(test): other crates' tests use it)

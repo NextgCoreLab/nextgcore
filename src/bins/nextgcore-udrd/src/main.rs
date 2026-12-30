@@ -3207,7 +3207,7 @@ async fn derived_sm_policy(supi: &str) -> Result<serde_json::Value, Box<SbiRespo
 /// Does `entry`'s `snssai` object match the requested one?
 ///
 /// Compared field-wise on `sst`/`sd` rather than by map key, because the key
-/// spelling is a UDR-side convention (`"01-000001"`) while the consumer sends a
+/// spelling can differ (`"1-00000a"`, `"1-00000A"`, `"01-00000a"` before #3911) while the consumer sends a
 /// JSON `Snssai` — matching on the key would make the filter depend on how this
 /// UDR happens to format it.
 fn snssai_entry_matches(entry: &serde_json::Value, want: &serde_json::Value) -> bool {
@@ -3859,11 +3859,7 @@ fn build_sm_policy_data(
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut sm_policy_snssai_data = serde_json::Map::new();
     for slice in &data.slice {
-        let snssai_key = if slice.s_nssai.has_sd() {
-            format!("{:02x}-{:06x}", slice.s_nssai.sst, slice.s_nssai.sd.v)
-        } else {
-            format!("{:02x}", slice.s_nssai.sst)
-        };
+        let snssai_key = am_data::snssai_key(slice);
         let mut snssai_json = serde_json::Map::new();
         snssai_json.insert(
             "sst".to_string(),
@@ -5496,11 +5492,7 @@ fn build_smf_selection_data(
     let mut smf_sel = serde_json::Map::new();
     let mut snssai_infos = serde_json::Map::new();
     for slice in &data.slice {
-        let snssai_key = if slice.s_nssai.has_sd() {
-            format!("{:02x}-{:06x}", slice.s_nssai.sst, slice.s_nssai.sd.v)
-        } else {
-            format!("{:02x}", slice.s_nssai.sst)
-        };
+        let snssai_key = am_data::snssai_key(slice);
         // `defaultDnnIndicator` is emitted ONLY when provisioned true (#264, TS 29.503
         // `DnnInfo`; TS 23.501 §5.6.1). The member is typed `boolean` with no default and
         // carries one meaning -- "this is the subscribed default" -- so emitting `false` on
@@ -12869,7 +12861,7 @@ udr:
             slice: vec![NextgcoreSliceData {
                 // `new(1, None)` rather than `NextgcoreSNssai { sst: 1, ..Default::default() }`:
                 // `Default` leaves `sd.v` at 0, and `has_sd()` is `sd.v != NO_SD_VALUE`, so a
-                // defaulted S-NSSAI claims to carry an SD of 0 and keys itself "01-000000".
+                // defaulted S-NSSAI claims to carry an SD of 0 and keys itself "1-000000".
                 // The constructor writes the no-SD sentinel, which is what an SST-only
                 // subscription actually looks like.
                 s_nssai: NextgcoreSNssai::new(1, None),
@@ -12883,9 +12875,42 @@ udr:
         }
     }
 
+    /// #3911: the slices are the keys that TS 29.571 has for them, the SST in decimal digits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_maps_of_slices_have_the_keys_of_the_specification_3911() {
+        use nextgcore_dbi::mongodb::bson::doc;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _dbi = DbiTestStore::enable().await;
+        let (udr, client) = start_udr().await;
+        let (supi, imsi) = ("imsi-001019900039111", "001019900039111");
+        let session = || vec![doc! { "name": "internet", "type": 1 }];
+        let mut record = ambr_document(imsi, 1, 2);
+        record.insert(
+            "slice",
+            vec![
+                doc! { "sst": 1, "session": session() },
+                doc! { "sst": 80, "session": session() },
+                doc! { "sst": 128, "sd": "00000A", "session": session() },
+            ],
+        );
+        nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        let selection = data_store::provisioned_data_path(supi, "smf-selection-subscription-data");
+        let policy = format!("/nudr-dr/v2/policy-data/ues/{supi}/sm-data");
+        for (path, member) in [
+            (selection, "subscribedSnssaiInfos"),
+            (policy, "smPolicySnssaiData"),
+        ] {
+            let body = json_of(&client.get(&path).await.expect("GET"));
+            let mut keys = Vec::from_iter(body[member].as_object().expect("a map").keys());
+            keys.sort();
+            assert_eq!(keys, ["1", "128-00000a", "80"], "{member}");
+        }
+        udr.stop().await.expect("stop");
+    }
+
     /// The `dnnInfos` entry for `dnn` out of the single slice the fixture builds.
     fn dnn_info(smf_sel: &serde_json::Value, dnn: &str) -> serde_json::Value {
-        smf_sel["subscribedSnssaiInfos"]["01"]["dnnInfos"]
+        smf_sel["subscribedSnssaiInfos"]["1"]["dnnInfos"]
             .as_array()
             .expect("dnnInfos must be an array")
             .iter()
