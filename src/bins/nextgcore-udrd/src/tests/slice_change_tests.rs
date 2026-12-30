@@ -194,11 +194,19 @@ async fn a_notification_has_the_mark_3971() {
     assert_eq!(am_data_watch_pass().await, 1);
     let told = drain(&mut rx)[0]["notifyItems"][0]["changes"].clone();
     assert_eq!(told[0]["op"], "REMOVE");
+    assert_eq!(read(supi, None).await, None, "there is nothing to mark");
     other.extend(slices(&[1, 2]));
+    other.insert("msisdn", vec!["4917753"]);
     provision(supi, other);
     assert_eq!(am_data_watch_pass().await, 1);
     let told = drain(&mut rx)[0]["notifyItems"][0]["changes"].clone();
-    assert!(told[0]["newValue"][TIME].is_string(), "{told}");
+    let new = |path: &str| {
+        let mut changes = told.as_array().expect("changes").iter();
+        let change = changes.find(|change| change["path"] == path);
+        change.expect("changed")["newValue"].clone()
+    };
+    assert!(new("/nssai")[TIME].is_string(), "{told}");
+    assert_eq!(new("/gpsis"), json!(["msisdn-4917753"]), "no slices");
     remove_watchers_of(supi);
     for server in [udr, listener, udm] {
         server.stop().await.expect("stop");
@@ -248,6 +256,37 @@ async fn one_change_has_one_time_at_all_udrs_3971() {
         );
         last = new;
     }
+}
+
+/// Another UDR finds the change between the read and the write of this one: its time counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_time_of_the_faster_udr_counts_3971() {
+    const SUPI: &str = "imsi-001019900039716";
+    const LATER: i64 = 4_000_000_000;
+    fn after_another(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> Option<Value> {
+        let old = given_slices(SUPI).expect("read").expect("kept");
+        if old.changed_at.is_none() {
+            let new = nextgcore_dbi::given_slices::GivenSlices {
+                nssai: json!({ "defaultSingleNssais": [{ "sst": 2 }] }).to_string(),
+                changed_at: Some(LATER),
+                is_open: true,
+                ack: None,
+            };
+            let replaced = nextgcore_dbi::given_slices::replace_given_slices;
+            assert!(replaced(SUPI, Some(&old), &new).expect("written"));
+        }
+        nssai_of(data)
+    }
+    let _dbi = DbiTestStore::enable().await;
+    provision(SUPI, slices(&[1]));
+    assert_eq!(read(SUPI, None).await, None);
+    provision(SUPI, slices(&[2]));
+    let read = nextgcore_udrd::slice_change::read(SUPI, None, after_another);
+    let time = read.await.expect("read").1.expect("a mark");
+    assert_eq!(
+        nextgcore_sbi::datetime::rfc3339_to_epoch(&time),
+        Some(LATER as u64)
+    );
 }
 
 /// A UDR that is new to the subscribers takes the slices that it finds for given. But a consumer
