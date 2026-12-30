@@ -2,6 +2,7 @@
 //! `am_data` of the record, an `AccessAndMobilitySubscriptionData` (TS 29.503 §6.1.6.2.4) with
 //! the members of `MEMBERS`. The other members come from other fields of the record.
 
+use nextgcore_dbi::types::{NextgcoreSliceData, NextgcoreSubscriptionData};
 use serde_json::{json, Map, Value};
 
 /// A member and what is right in a value of it, `None` when nothing is.
@@ -61,6 +62,98 @@ pub fn provisioned(text: &str) -> (Map<String, Value>, Vec<String>) {
     }
     left_out.extend(given.into_iter().map(|(name, _)| name));
     (served, left_out)
+}
+
+/// The slices of the subscriber, a TS 29.503 `Nssai` (§6.1.6.2.2), `None` without any. With
+/// them the groups that are provisioned (#3909, NSSRG, TS 23.501 §5.15.12).
+pub fn nssai(data: &NextgcoreSubscriptionData) -> Option<Value> {
+    if data.num_of_slice == 0 {
+        return None;
+    }
+    let mut nssai = Map::new();
+    let of_kind = |default: bool| -> Vec<Value> {
+        let slices = data.slice.iter().filter(|s| s.default_indicator == default);
+        slices.map(snssai).collect()
+    };
+    for (member, slices) in [
+        ("defaultSingleNssais", of_kind(true)),
+        ("singleNssais", of_kind(false)),
+    ] {
+        if !slices.is_empty() {
+            nssai.insert(member.to_string(), slices.into());
+        }
+    }
+    let mut more = Map::new();
+    for slice in data.slice.iter().filter(|s| !s.nssrg.is_empty()) {
+        more.entry(snssai_key(slice))
+            .or_insert_with(|| json!({ "subscribedNsSrgList": slice.nssrg }));
+    }
+    if !more.is_empty() {
+        nssai.insert("additionalSnssaiData".to_string(), more.into());
+    }
+    if let Some(suppress) = data.suppress_nssrg {
+        nssai.insert("suppressNssrgInd".to_string(), suppress.into());
+    }
+    Some(nssai.into())
+}
+
+/// What is wrong with the slice groups of the subscriber, if there are any. They are served all
+/// the same: without them the UE could use slices together that the operator keeps apart.
+pub fn wrong_groups(data: &NextgcoreSubscriptionData) -> Option<&'static str> {
+    if data.slice.iter().all(|s| s.nssrg.is_empty()) {
+        return None;
+    }
+    if data.slice.iter().any(|s| s.nssrg.is_empty()) {
+        return Some("a slice has none and others have one, so the UE is not allowed to use it");
+    }
+    let groups = |s: &NextgcoreSliceData| {
+        let mut groups = s.nssrg.clone();
+        groups.sort_unstable();
+        groups
+    };
+    let mut defaults = data.slice.iter().filter(|s| s.default_indicator);
+    let Some(first) = defaults.next().map(groups) else {
+        return Some("no slice is a default one");
+    };
+    let differ = defaults.any(|s| groups(s) != first);
+    differ.then_some("the default slices do not have the same ones")
+}
+
+fn snssai(slice: &NextgcoreSliceData) -> Value {
+    let mut snssai = json!({ "sst": slice.s_nssai.sst });
+    if slice.s_nssai.has_sd() {
+        snssai["sd"] = format!("{:06x}", slice.s_nssai.sd.v).into();
+    }
+    snssai
+}
+
+/// The slice as the key of a map (TS 29.571 `Snssai`): the SST in decimal digits, and the SD.
+fn snssai_key(slice: &NextgcoreSliceData) -> String {
+    let sst = slice.s_nssai.sst;
+    if slice.s_nssai.has_sd() {
+        format!("{sst}-{:06x}", slice.s_nssai.sd.v)
+    } else {
+        sst.to_string()
+    }
+}
+
+/// A subscriber with SST 1 as default in group 1, and SST 128 with an SD in groups 1 and 2.
+#[cfg(test)]
+pub(crate) fn with_groups_for_test() -> NextgcoreSubscriptionData {
+    let slice = |sst, sd, default_indicator, groups: &[&str]| NextgcoreSliceData {
+        s_nssai: nextgcore_dbi::types::NextgcoreSNssai::new(sst, sd),
+        default_indicator,
+        nssrg: groups.iter().map(|g| g.to_string()).collect(),
+        ..Default::default()
+    };
+    NextgcoreSubscriptionData {
+        slice: vec![
+            slice(1, None, true, &["1"]),
+            slice(128, Some(0x0a), false, &["1", "2"]),
+        ],
+        num_of_slice: 2,
+        ..Default::default()
+    }
 }
 
 /// Restrict `rat` in `am`, for each role that has a list of its own too.
@@ -195,6 +288,68 @@ mod tests {
     fn read(given: Value) -> (Value, Vec<String>) {
         let (served, left_out) = provisioned(&given.to_string());
         (served.into(), left_out)
+    }
+
+    #[test]
+    fn the_slices_have_their_groups_3909() {
+        let mut data = with_groups_for_test();
+        let mut expected = json!({
+            "defaultSingleNssais": [{ "sst": 1 }],
+            "singleNssais": [{ "sst": 128, "sd": "00000a" }],
+            "additionalSnssaiData": {
+                "1": { "subscribedNsSrgList": ["1"] },
+                "128-00000a": { "subscribedNsSrgList": ["1", "2"] },
+            },
+        });
+        assert_eq!(nssai(&data), Some(expected.clone()));
+        for suppress in [true, false] {
+            data.suppress_nssrg = Some(suppress);
+            expected["suppressNssrgInd"] = suppress.into();
+            assert_eq!(nssai(&data), Some(expected.clone()));
+        }
+        // Without groups the members are absent, as an empty map or list may not be sent.
+        data.suppress_nssrg = None;
+        data.slice.iter_mut().for_each(|s| s.nssrg.clear());
+        let plain = json!({ "defaultSingleNssais": [{ "sst": 1 }],
+            "singleNssais": [{ "sst": 128, "sd": "00000a" }] });
+        assert_eq!(nssai(&data), Some(plain));
+        data.slice.remove(0);
+        let only = json!({ "singleNssais": [{ "sst": 128, "sd": "00000a" }] });
+        assert_eq!(nssai(&data), Some(only));
+        assert_eq!(nssai(&NextgcoreSubscriptionData::default()), None);
+    }
+
+    /// TS 29.503 §6.1.6.2.2, NOTE 2 and NOTE 3.
+    #[test]
+    fn groups_that_do_not_fit_together_are_named_3909() {
+        let of = |slices: &[(bool, &[&str])]| {
+            let slice = |(default_indicator, groups): &(bool, &[&str])| NextgcoreSliceData {
+                default_indicator: *default_indicator,
+                nssrg: groups.iter().map(|g| g.to_string()).collect(),
+                ..Default::default()
+            };
+            let slice = slices.iter().map(slice).collect();
+            wrong_groups(&NextgcoreSubscriptionData {
+                slice,
+                ..Default::default()
+            })
+        };
+        for right in [
+            &[][..],
+            &[(true, &[][..]), (false, &[])],
+            &[(true, &["1"]), (false, &["2"])],
+            &[(true, &["1", "2"]), (true, &["2", "1"])],
+        ] {
+            assert_eq!(of(right), None, "{right:?}");
+        }
+        for (wrong, why) in [
+            (&[(true, &["1"][..]), (false, &[])][..], "has none"),
+            (&[(true, &["1"]), (true, &["1", "2"])], "the same ones"),
+            (&[(false, &["1"])], "default one"),
+        ] {
+            let named = of(wrong).unwrap_or_default();
+            assert!(named.contains(why), "{wrong:?}: {named}");
+        }
     }
 
     #[test]

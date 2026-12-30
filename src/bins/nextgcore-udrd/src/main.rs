@@ -5402,42 +5402,8 @@ fn build_am_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
             }),
         );
     }
-    if data.num_of_slice > 0 {
-        let mut default_nssais = Vec::new();
-        let mut single_nssais = Vec::new();
-        for slice in &data.slice {
-            let mut nssai_json = serde_json::Map::new();
-            nssai_json.insert(
-                "sst".to_string(),
-                serde_json::Value::Number(slice.s_nssai.sst.into()),
-            );
-            if slice.s_nssai.has_sd() {
-                nssai_json.insert(
-                    "sd".to_string(),
-                    serde_json::Value::String(format!("{:06x}", slice.s_nssai.sd.v)),
-                );
-            }
-            let val = serde_json::Value::Object(nssai_json);
-            if slice.default_indicator {
-                default_nssais.push(val);
-            } else {
-                single_nssais.push(val);
-            }
-        }
-        let mut nssai = serde_json::Map::new();
-        if !default_nssais.is_empty() {
-            nssai.insert(
-                "defaultSingleNssais".to_string(),
-                serde_json::Value::Array(default_nssais),
-            );
-        }
-        if !single_nssais.is_empty() {
-            nssai.insert(
-                "singleNssais".to_string(),
-                serde_json::Value::Array(single_nssais),
-            );
-        }
-        am.insert("nssai".to_string(), serde_json::Value::Object(nssai));
+    if let Some(nssai) = am_data::nssai(data) {
+        am.insert("nssai".to_string(), nssai);
     }
     if !data.internal_group_ids.is_empty() {
         let groups = data.internal_group_ids.clone();
@@ -5518,6 +5484,9 @@ fn warn_of_unusable_info(data: &nextgcore_dbi::types::NextgcoreSubscriptionData)
             "{left_out:?} in the am_data of a subscriber record: a part or all of it does not \
              have the format of TS 29.503, or the UDR does not take it from there; not served"
         );
+    }
+    if let Some(why) = am_data::wrong_groups(data) {
+        log::warn!("the slice groups of a subscriber record: {why} (TS 29.503 §6.1.6.2.2)");
     }
 }
 
@@ -9714,6 +9683,80 @@ udr:
         udr.stop().await.expect("stop");
     }
 
+    /// #3909: the slice groups of the record are in the am-data, alone and among all data sets,
+    /// and a change of them is told to who watches it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_of_the_slice_groups_is_told_3909() {
+        use nextgcore_dbi::mongodb::bson::{doc, Document};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, _l, _p, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        let (supi, imsi) = ("imsi-001019900039091", "001019900039091");
+        let provision = |members: Document| {
+            let mut record = ambr_document(imsi, 1, 2);
+            record.extend(members);
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        };
+        let slices = |first: Document, second: Document| {
+            let mut slices = [
+                doc! { "sst": 1, "default_indicator": true },
+                doc! { "sst": 200, "sd": "00000A" },
+            ];
+            slices[0].extend(first);
+            slices[1].extend(second);
+            slices.to_vec()
+        };
+        provision(doc! { "slice": slices(doc! {}, doc! {}) });
+        let (udm, port, mut rx) = status_listener(204).await;
+        let path = data_store::provisioned_data_path(supi, "am-data");
+        let body = json!({
+            "callbackReference": format!("http://127.0.0.1:{port}/am"),
+            "monitoredResourceUris": [&path],
+        });
+        let subscriptions = "/nudr-dr/v2/subscription-data/subs-to-notify";
+        let resp = client.post_json(subscriptions, &body).await.expect("POST");
+        assert_eq!(resp.status, 201);
+        let id = json_of(&resp)["subscriptionId"].clone();
+        let plain = json!({ "defaultSingleNssais": [{ "sst": 1 }],
+            "singleNssais": [{ "sst": 200, "sd": "00000a" }] });
+        let mut grouped = plain.clone();
+        grouped["additionalSnssaiData"] = json!({
+            "1": { "subscribedNsSrgList": ["1"] },
+            "200-00000a": { "subscribedNsSrgList": ["2"] },
+        });
+        let mut suppressed = grouped.clone();
+        suppressed["suppressNssrgInd"] = true.into();
+        let groups = || slices(doc! { "nssrg": ["1"] }, doc! { "nssrg": ["2"] });
+        let mut before = plain.clone();
+        for (members, served) in [
+            (doc! { "slice": groups() }, &grouped),
+            (
+                doc! { "slice": groups(), "suppress_nssrg": true },
+                &suppressed,
+            ),
+            (doc! { "slice": slices(doc! {}, doc! {}) }, &plain),
+        ] {
+            provision(members);
+            am_data_watch_pass().await;
+            let told = drain(&mut rx);
+            assert_eq!(told.len(), 1);
+            let change = json!({ "op": "REPLACE", "path": "/nssai", "origValue": before,
+                "newValue": served });
+            assert_eq!(told[0]["notifyItems"][0]["changes"], json!([change]));
+            let resp = client.get(&path).await.expect("GET");
+            assert_eq!(json_of(&resp)["nssai"], *served);
+            let all = path.strip_suffix("/am-data").expect("the data set");
+            let resp = client.get(all).await.expect("GET");
+            assert_eq!(json_of(&resp)["amData"]["nssai"], *served);
+            before = served.clone();
+        }
+        let path = format!("{subscriptions}/{}", id.as_str().expect("id"));
+        assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
+        am_data_watch_pass().await;
+        udm.stop().await.expect("stop");
+        udr.stop().await.expect("stop");
+    }
+
     /// #2833, #3211: the groups of the record are the `internalGroupIds` of the am-data and of
     /// each entry of the sm-data.
     #[test]
@@ -12833,6 +12876,7 @@ udr:
                 default_indicator: true,
                 num_of_session: 2,
                 session: vec![internet, ims],
+                ..Default::default()
             }],
             num_of_slice: 1,
             ..Default::default()
