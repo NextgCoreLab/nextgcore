@@ -1,0 +1,84 @@
+# The consumer of verify-callbacks: the stock NRF image, which has curl, OpenSSL and Perl,
+# without its NRF. It has the certificate of the row probe-af, so its Service has that name: an
+# NF compares the host of an `https` URI with the certificate.
+apiVersion: v1
+kind: Service
+metadata:
+  name: probe-af
+  labels:
+    app.kubernetes.io/name: consumer
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  clusterIP: None # every port of the pod, without a list of them
+  selector:
+    app.kubernetes.io/name: consumer
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer
+  labels:
+    app.kubernetes.io/name: consumer
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: consumer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: consumer
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: consumer
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["perl", "/verify/consumer.pl"]
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/probe-af.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/probe-af.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            # The urn:uuid of the certificate (nf-identities.txt), its ID at the AMF.
+            - name: PROBE_AF_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000480af"
+          readinessProbe:
+            tcpSocket:
+              port: 7791 # a listener with TLS would take the probe for its connection
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+            - name: script
+              mountPath: /verify
+              readOnly: true
+      volumes:
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-probe-af
+            defaultMode: 0440
+        - name: script
+          configMap:
+            name: verify-callbacks
