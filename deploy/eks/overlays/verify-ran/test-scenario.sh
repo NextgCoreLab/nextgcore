@@ -34,7 +34,7 @@ assert get('ConfigMap', 'verify-ran')['data'] == {'gnb.yaml': '', 'gnb2.yaml': '
 assert yaml.dump(get('Deployment', 'gnb2-ran')).replace('gnb2', 'gnb') == yaml.dump(get('Deployment', 'gnb-ran'))
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 # cluster.py gives scenario.sh what the cluster has.
-for file, cm in ('amf.yaml', 'nextgcore-configs'), ('smf.yaml', 'nextgcore-configs'), ('gnb.yaml', 'nextgsim-configs'), ('ue.yaml', 'nextgsim-configs'):
+for file, cm in ('amf.yaml', 'nextgcore-configs'), ('smf.yaml', 'nextgcore-configs'), ('pcf.yaml', 'nextgcore-configs'), ('gnb.yaml', 'nextgsim-configs'), ('ue.yaml', 'nextgsim-configs'):
     open(f'{T}/{file}', 'w').write(get('ConfigMap', cm)['data'][file])
 PY
 
@@ -94,6 +94,7 @@ sed 's/^/# /' "${T}/good/log"
 run nothing nothing && nok "an unknown case passed" \
   || { grep -qF "no case 'nothing'" "${T}/nothing/log" && ok "an unknown case" || nok "an unknown case"; }
 cmp "${T}/good/stub/amf.yaml" "${T}/amf.yaml" && cmp "${T}/good/stub/smf.yaml" "${T}/smf.yaml" \
+  && cmp "${T}/good/stub/pcf.yaml" "${T}/pcf.yaml" \
   && ok "the NFs have their configurations back" || nok "the NFs have their configurations back"
 
 # FAULT CASE TEXT: with FAULT (see cluster.py), CASE fails, and TEXT is what was seen.
@@ -235,6 +236,18 @@ goes-anyway forbidden-area-amf refused=0
 smf-asked forbidden-area-amf prepared=3
 target-asked forbidden-area-amf requests=3
 gnb.ho-failure=3=Unspecified forbidden-area-amf cause= prepared
+not-taken rfsp-change 3: applied=no
+index-not-told rfsp-change 3: applied=yes gnb=none pcf=3
+pcf-not-told rfsp-change gnb=3 pcf=None
+category-ignored rfsp-change category: gnb=4 pcf=4
+subscribed-wins rfsp-change reported=yes gnb=5 pcf=7
+-pcf.am-updated rfsp-change reported=no
+category-stays rfsp-change without: gnb=7 pcf=7
+gnb-silent rfsp-change unanswered=4
++ue.rrc-setup rfsp-change connections=2
+loses rfsp-change lost=4
+no-capture rfsp-change no capture
+no-udr rfsp-change a subscriber keeps its category
 gap forwarding lost=3
 out-of-order forwarding reordered=7
 -gnb2.forwarded forwarding forwarded=1
