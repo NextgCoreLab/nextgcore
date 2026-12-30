@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import time
 
 HERE = os.environ['OVERLAY']
 STUB = os.environ['STUB']
@@ -222,6 +223,10 @@ class Cluster(dict):
             self['forbidden'] = ['0002']
         self.say('amf', 'sdm-applied', 1, '')
         if self.case('rfsp-change'):
+            if fault('waits') and 'rfspIndex: 5' in given:  # the run is stopped here
+                open(STUB + '/waits', 'w').close()
+                while not os.path.exists(STUB + '/go'):
+                    time.sleep(0.1)
             self['rfsp'] = int(re.search(r'rfspIndex: (\d+)', given)[1])
             if not fault('pcf-not-told'):
                 self['rfsp-pcf'] = self['rfsp']
@@ -843,7 +848,7 @@ def main():
         case = open(SCENARIO + '/case').read().strip() if os.path.exists(SCENARIO + '/case') else ''
         if case != cluster.get('case'):  # each begins anew
             logs = cluster['logs']
-            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={nf: logs.get(nf, '') for nf in ('amf', 'smf', 'udm')},
+            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={nf: logs.get(nf, '') for nf in ('amf', 'smf', 'udm', 'pcf')},
                               pods=cluster['pods'])
         cluster.catch_up()
         answer = cluster.call(args)

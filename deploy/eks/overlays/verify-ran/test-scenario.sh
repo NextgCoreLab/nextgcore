@@ -97,6 +97,23 @@ cmp "${T}/good/stub/amf.yaml" "${T}/amf.yaml" && cmp "${T}/good/stub/smf.yaml" "
   && cmp "${T}/good/stub/pcf.yaml" "${T}/pcf.yaml" \
   && ok "the NFs have their configurations back" || nok "the NFs have their configurations back"
 
+# A run that is stopped while the UE has a category and the PCF another configuration.
+mkdir -p "${T}/stopped/stub"
+echo 1000 >"${T}/stopped/stub/clock"
+PATH="${T}/bin:${PATH}" STUB="${T}/stopped/stub" FILES="${T}" FAULT=waits NAMESPACE=nextg-demo VERIFY_CASE=rfsp-change \
+  VERIFY_POLL=0 OUT="${T}/stopped" "${here}/scenario.sh" >"${T}/stopped/log" 2>&1 & stopped=$!
+until [[ -e "${T}/stopped/stub/waits" ]] || ! kill -0 "${stopped}" 2>/dev/null; do /bin/sleep 0.1; done
+cp "${T}/stopped/stub/pcf.yaml" "${T}/stopped/pcf-then.yaml"
+kill -TERM "${stopped}"
+: >"${T}/stopped/stub/go"
+wait "${stopped}"
+if ! cmp -s "${T}/stopped/pcf-then.yaml" "${T}/pcf.yaml" && cmp "${T}/stopped/stub/pcf.yaml" "${T}/pcf.yaml" \
+  && python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["category"] is not False)' "${T}/stopped/stub/state.json"; then
+  ok "a run that is stopped gives back the PCF and the category"
+else
+  nok "a run that is stopped gives back the PCF and the category"; cat "${T}/stopped/log"
+fi
+
 # FAULT CASE TEXT: with FAULT (see cluster.py), CASE fails, and TEXT is what was seen.
 cat >"${T}/faults" <<'FAULTS'
 +ue.auth-failure wrong-key failures=6

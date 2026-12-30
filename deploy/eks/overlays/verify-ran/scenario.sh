@@ -5,7 +5,8 @@
 #
 # Each case starts gnb-ran and ue-ran with the settings that it needs, so their logs are those of
 # the case alone. A case with a handover starts gnb2-ran as well. A case may change the
-# configuration of the AMF, the SMF or the PCF, which is taken back after it. The first UE of the base is off during the run, so that the AMF has the UEs of the case only.
+# configuration of the AMF, the SMF or the PCF, which is taken back after it. The first UE of the
+# base is off during the run, so that the AMF has the UEs of the case only.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no NF may have restarted by itself.
