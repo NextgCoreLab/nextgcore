@@ -26,6 +26,10 @@ pub(super) struct Asked {
     pub(super) am_data_features: Vec<Option<String>>,
     pub(super) released: Vec<(String, String)>,
     pub(super) counts: Vec<(String, u64)>,
+    /// The acknowledgements that the slices arrived, as path and body.
+    pub(super) acknowledged: Vec<(String, serde_json::Value)>,
+    /// The answer to them, 204 with none.
+    pub(super) acknowledgement_status: Option<u16>,
 }
 
 /// The Access and Mobility Subscription data with the subscribed slices `nssai`, and what
@@ -124,6 +128,12 @@ async fn stand_in_with(
                     let features = req.http.params.get("supported-features").cloned();
                     sink.lock().expect("sink").am_data_features.push(features);
                     return json(200, am_data_of(&nssai));
+                }
+                if uri.ends_with("/subscribed-snssais-ack") {
+                    assert_eq!(method, "PUT");
+                    let mut sink = sink.lock().expect("sink");
+                    sink.acknowledged.push((uri, body));
+                    return SResp::with_status(sink.acknowledgement_status.unwrap_or(204));
                 }
                 if uri.ends_with("/smf-select-data") {
                     return smf_select

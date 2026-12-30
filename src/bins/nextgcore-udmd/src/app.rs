@@ -6,7 +6,7 @@
 //! - Subscription management
 //! - UE context management (AMF/SMF registration)
 
-use crate::sdm_udr::information;
+use crate::sdm_udr::{information, slice_change};
 use crate::slice_groups;
 use crate::{
     timer_manager, timer_type_to_timer_id, udm_context_final, udm_context_init, udm_sbi_close,
@@ -1123,7 +1123,7 @@ fn sdm_allowed_methods(parts: &[&str]) -> Option<&'static [&'static str]> {
     match resource {
         "am-data" => match tail {
             "" => Some(&["GET"]),
-            "sor-ack" | "upu-ack" => Some(&["PUT"]),
+            "sor-ack" | "upu-ack" | "subscribed-snssais-ack" => Some(&["PUT"]),
             _ => None,
         },
         // #226: every TS 29.503 per-SUPI SDM data set this UDM routes. The three
@@ -1185,6 +1185,9 @@ async fn route_nudm_sdm(
         // udmd#1: SoR / UPU acknowledgement (TS 29.503 5.2.2.6, PUT).
         ("am-data", "sor-ack", "PUT") => Box::pin(handle_sor_ack(supi, request)).await,
         ("am-data", "upu-ack", "PUT") => Box::pin(handle_upu_ack(supi, request)).await,
+        ("am-data", "subscribed-snssais-ack", "PUT") => {
+            Box::pin(handle_slices_ack(supi, request)).await
+        }
         ("smf-select-data", "", "GET") => Box::pin(handle_get_smf_select_data(supi, request)).await,
         ("sm-data", "", "GET") => Box::pin(handle_get_sm_data(supi, request)).await,
         ("nssai", "", "GET") => Box::pin(handle_get_nssai(supi, request)).await,
@@ -2852,6 +2855,7 @@ pub async fn handle_get_sm_data(supi: &str, request: &SbiRequest) -> SbiResponse
 pub async fn handle_get_nssai(supi: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("Get NSSAI: {ue}", ue = log_ue(supi));
 
+    let changed = slice_change::time_of(supi);
     // Query UDR for am-data which contains NSSAI
     match crate::udm_nudr_dr_send_provisioned_data_get(supi, "am-data", 0, 0).await {
         Ok(udr_response) if udr_response.is_success() => {
@@ -2859,8 +2863,10 @@ pub async fn handle_get_nssai(supi: &str, request: &SbiRequest) -> SbiResponse {
             if let Some(body) = &udr_response.http.content {
                 if let Ok(am_data) = serde_json::from_str::<serde_json::Value>(body) {
                     if let Some(nssai) = am_data.get("nssai") {
+                        let nssai = slice_groups::nssai_for(features_of(request), nssai);
+                        let nssai = slice_change::in_nssai(nssai, changed.as_deref());
                         return SbiResponse::with_status(200)
-                            .with_json_body(&slice_groups::nssai_for(features_of(request), nssai))
+                            .with_json_body(&nssai)
                             .unwrap_or_else(|_| SbiResponse::with_status(200));
                     }
                 }
@@ -4144,6 +4150,46 @@ pub async fn handle_upu_ack(supi: &str, request: &SbiRequest) -> SbiResponse {
         information::acknowledged(supi, sent).await;
     }
     answer
+}
+
+/// The acknowledgement of a change of the subscribed slices (TS 29.503 §5.2.2.6.4, #3959).
+/// Without a provisioningTime that is a DateTime it is refused. One of an older change, or one
+/// that is repeated, is taken and ends nothing.
+pub async fn handle_slices_ack(supi: &str, request: &SbiRequest) -> SbiResponse {
+    let (supi, _) = split_snpn_supi(supi);
+    let Some(body) = request.http.content.as_deref() else {
+        return send_bad_request("Missing request body", Some("MISSING_BODY"));
+    };
+    let ack: serde_json::Value = match serde_json::from_str(body) {
+        Ok(ack) => ack,
+        Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
+    };
+    let time = match ack.get("provisioningTime").map(serde_json::Value::as_str) {
+        Some(Some(time)) if nextgcore_sbi::datetime::rfc3339_to_epoch(time).is_some() => time,
+        Some(_) => {
+            return send_bad_request(
+                "provisioningTime is not a DateTime",
+                Some("MANDATORY_IE_INCORRECT"),
+            )
+        }
+        None => {
+            return send_bad_request(
+                "provisioningTime is mandatory",
+                Some("MANDATORY_IE_MISSING"),
+            )
+        }
+    };
+    let is_acknowledged =
+        ack["ueNotReachable"] != true && slice_change::acknowledged(supi, time).await;
+    log::info!(
+        "Acknowledgement of the subscribed slices: {ue}, {}",
+        match is_acknowledged {
+            true => "the UE has them",
+            false => "not of the last change",
+        },
+        ue = log_ue(supi)
+    );
+    SbiResponse::with_status(204)
 }
 
 /// Constant-time byte-slice comparison (fold-XOR over all bytes), the same

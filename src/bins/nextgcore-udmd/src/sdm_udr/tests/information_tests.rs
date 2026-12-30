@@ -548,6 +548,7 @@ async fn a_waiting_change_survives_a_restart_2790() {
         let queued = Queued {
             changes: am_data(change),
             pending: None,
+            slices_changed: None,
         };
         restore_queue(supi, Some(VecDeque::from([queued])));
         persist_locked(&held, &[Rec::Queue(supi)])
@@ -584,6 +585,7 @@ fn the_state_is_read_by_the_version_before_and_after_2790() {
         resync: true,
         waiting: BTreeMap::from([("sorInfo".to_string(), 7)]),
         acknowledged: serde_json::from_value(json!({"digest": "00"})).unwrap(),
+        slices_changed: Some("2026-12-30T08:00:00Z".to_string()),
     };
     let saved = serde_json::to_value(&new).unwrap();
     assert_eq!(serde_json::from_value::<Told>(saved.clone()).unwrap(), new);

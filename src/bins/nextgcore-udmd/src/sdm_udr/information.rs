@@ -219,7 +219,11 @@ async fn done(supi: &str, sent: &BTreeMap<String, u64>, generation: u64) {
 
 /// Change what is kept of `supi` and write it, if `change` says that it did. With a
 /// `generation`, only while it is the current one.
-async fn change_told(supi: &str, generation: Option<u64>, change: impl FnOnce(&mut Told) -> bool) {
+pub(super) async fn change_told(
+    supi: &str,
+    generation: Option<u64>,
+    change: impl FnOnce(&mut Told) -> bool,
+) {
     let held = STATE_LOCK.lock().await;
     if generation.is_some_and(|of| of != GENERATION.load(Ordering::SeqCst)) {
         return;
@@ -378,21 +382,27 @@ pub(crate) async fn forget_acknowledged(supi: &str) {
 pub(crate) struct Marks {
     waiting: BTreeMap<String, u64>,
     seq: u64,
+    slices_changed: Option<String>,
 }
 
 pub(crate) fn marks(supi: &str) -> Marks {
-    let Told { waiting, seq, .. } = told(supi).unwrap_or_default();
-    Marks { waiting, seq }
+    let told = told(supi).unwrap_or_default();
+    Marks {
+        waiting: told.waiting,
+        seq: told.seq,
+        slices_changed: told.slices_changed,
+    }
 }
 
 /// `am_data`, as the UDR gave it for `supi`, with the information for the UE protected, or
-/// without it. The changes that waited `before` the UDR was asked are then on their way.
+/// without it, and with the time of a change of the slices that the UE has not acknowledged. The changes that waited `before` the UDR was asked are then on their way.
 ///
 /// Information that changed since then is sent after this answer, also when the AMF has it
 /// already: the older one in the answer has the later counter, and the UE would keep it
 /// (#3573).
 pub(crate) async fn protected_am_data(supi: &str, am_data: String, before: Marks) -> String {
     let _turn = tokio::time::timeout(TURN_WAIT, turn(supi).lock()).await;
+    let am_data = slice_change::in_am_data(am_data, before.slices_changed.as_deref());
     let read: Value = serde_json::from_str(&am_data).unwrap_or_default();
     let am_data = crate::sor::maybe_inject_sor_info(supi, am_data).await;
     let am_data = crate::upu::maybe_inject_upu_info(supi, am_data).await;
@@ -437,10 +447,13 @@ pub(crate) async fn protected_am_data(supi: &str, am_data: String, before: Marks
 static SWEPT: Mutex<Option<String>> = Mutex::new(None);
 
 /// Forget the acknowledged UE parameters of subscribers that are gone, or that have none any
-/// more. Those with a leg are left out: a change is told for them. At most
+/// more, and the change of the slices of those that are gone. Those with a leg are left out: a change is told for them. At most
 /// [`SWEEP_MAX_LOOKUPS`] are looked up, and none after a UDR that does not answer.
 pub(super) async fn sweep_acknowledged() {
-    let known = |(supi, told): (&String, &Told)| told.acknowledged.is_some().then(|| supi.clone());
+    let known = |(supi, told): (&String, &Told)| {
+        let is_kept = told.acknowledged.is_some() || told.slices_changed.is_some();
+        is_kept.then(|| supi.clone())
+    };
     let kept: BTreeSet<String> = lock(&TOLD)
         .as_ref()
         .map(|all| all.iter().filter_map(known).collect())
@@ -455,7 +468,10 @@ pub(super) async fn sweep_acknowledged() {
     for supi in without_leg.take(SWEEP_MAX_LOOKUPS) {
         *lock(&SWEPT) = Some(supi.clone());
         let gone = match udr_call(supi, SbiRequest::get(udr_data_path(supi, "am-data"))).await {
-            Ok(resp) if resp.status == 404 => true,
+            Ok(resp) if resp.status == 404 => {
+                slice_change::forget(supi).await;
+                true
+            }
             Ok(resp) if resp.status == 200 => {
                 json_body(&resp).is_some_and(|am_data| !crate::upu::has_source(&am_data))
             }

@@ -7,6 +7,12 @@
 //! the PDU sessions of a slice that is gone when the UE has answered, does not answer, or has
 //! lost its connection. An idle UE is not paged for the command, but the release of a session
 //! pages it.
+//!
+//! The UDM gives the slices a `provisioningTime` until the UE has acknowledged them. When it
+//! has, the UDM gets that time back (TS 23.502 §4.2.4.2 step 2b, #3959), and the AMF takes it
+//! out of the subscription that it holds. So slices with a time are news for the UE at each
+//! registration, whatever happened to an earlier message: also after a restart, at another AMF,
+//! and when the acknowledgement did not reach the UDM.
 
 use std::collections::BTreeSet;
 
@@ -27,6 +33,20 @@ pub(super) struct SliceNews {
     pub(super) configured: Option<Box<ConfiguredNssai>>,
     pub(super) rejected_in_plmn: Vec<SNssai>,
     pub(super) rejected_in_area: Vec<SNssai>,
+    /// The `provisioningTime` of the slices, if the UDM wants an acknowledgement.
+    time: Option<String>,
+}
+
+impl SliceNews {
+    /// Only that they changed, with what `ue` is subscribed to.
+    fn of_subscription(ue: &AmfUe) -> Self {
+        let knows_groups = ue.gmm_capability.nssrg;
+        Self {
+            configured: ConfiguredNssai::of_subscription(&subscription_of(ue), knows_groups),
+            time: time_of(ue),
+            ..Self::default()
+        }
+    }
 }
 
 /// The change of the subscribed slices of a UE, as far as something is left to do for it.
@@ -71,6 +91,14 @@ fn subscription_of(ue: &AmfUe) -> Subscription {
     nssai.map(Subscription::from_json).unwrap_or_default()
 }
 
+/// The time of the subscribed slices that the UE has not acknowledged.
+fn time_of(ue: &AmfUe) -> Option<String> {
+    let time = &ue.am_data.as_ref()?["nssai"][PROVISIONING_TIME];
+    time.as_str().map(str::to_string)
+}
+
+const PROVISIONING_TIME: &str = "provisioningTime";
+
 impl UeNasContext {
     /// The record has other subscribed slices now.
     pub(crate) fn subscribed_slices_changed(&mut self) {
@@ -88,14 +116,20 @@ impl UeNasContext {
         }
     }
 
-    /// The UE has answered it.
-    pub(super) fn slice_news_arrived(&mut self) {
+    /// The UE has answered it. What the UDM is to be told, for
+    /// [`NgapServer::acknowledge_slices`].
+    pub(super) fn slice_news_arrived(&mut self) -> Option<String> {
         let change = &mut self.slice_change;
-        if change.sent.take().is_some() {
-            // Not when another command follows this one.
-            change.ends_now = change.owed.is_none();
-            change.disconnects = change.ends_now && self.amf_ue.no_slice_left;
+        let news = change.sent.take()?;
+        // Not when another command follows this one.
+        change.ends_now = change.owed.is_none();
+        change.disconnects = change.ends_now && self.amf_ue.no_slice_left;
+        if news.time.is_some() && news.time == time_of(&self.amf_ue) {
+            let nssai = self.amf_ue.am_data.as_mut().map(|data| &mut data["nssai"]);
+            let nssai = nssai.and_then(serde_json::Value::as_object_mut);
+            nssai.and_then(|nssai| nssai.remove(PROVISIONING_TIME));
         }
+        news.time
     }
 
     /// A registration has selected the slices: only that they changed is still to be told, with
@@ -104,22 +138,28 @@ impl UeNasContext {
         self.amf_ue.no_slice_left = false;
         let change = &mut self.slice_change;
         let sent = change.sent.take();
-        if change.owed.take().or(sent).is_none() {
-            return;
+        if change.owed.take().or(sent).is_some() {
+            change.owed = Some(Box::new(SliceNews::of_subscription(&self.amf_ue)));
         }
-        let subscription = subscription_of(&self.amf_ue);
-        let knows_groups = self.amf_ue.gmm_capability.nssrg;
-        change.owed = Some(Box::new(SliceNews {
-            configured: ConfiguredNssai::of_subscription(&subscription, knows_groups),
-            ..SliceNews::default()
-        }));
+    }
+
+    /// The UDM says that the slices changed, and nothing else tells the UE. One that is
+    /// registered for emergency services is not told.
+    fn news_of_the_udm(&self) -> Option<Box<SliceNews>> {
+        let emergency = crate::gmm_build::registration_type::EMERGENCY;
+        if self.slice_change.due || self.amf_ue.registration_type == emergency {
+            return None;
+        }
+        time_of(&self.amf_ue)?;
+        Some(Box::new(SliceNews::of_subscription(&self.amf_ue)))
     }
 
     /// The REGISTRATION ACCEPT that is to be made says it.
     pub(super) fn accept_has_the_slice_news(&mut self) {
+        let of_udm = self.news_of_the_udm();
         let change = &mut self.slice_change;
         let sent = change.sent.take();
-        let Some(news) = change.owed.take().or(sent) else {
+        let Some(news) = change.owed.take().or(sent).or(of_udm) else {
             return;
         };
         let ue = &mut self.amf_ue;
@@ -387,6 +427,7 @@ impl NgapServer {
                     crate::slice_selection::shown(&rejected_in_plmn),
                     crate::slice_selection::shown(&rejected_in_area),
                 );
+                let time = time_of(ue);
                 let change = &mut s.slice_change;
                 change.due = false;
                 change.silent = false;
@@ -395,6 +436,7 @@ impl NgapServer {
                     configured,
                     rejected_in_plmn,
                     rejected_in_area,
+                    time,
                 }));
                 s.gnb_owes_slices = !s.cm_idle && s.initial_context_setup_request_sent;
             });
@@ -440,6 +482,27 @@ impl NgapServer {
             let request_type = self.ul_request_types.get(&(*ue, *psi)).copied();
             *ue == id && !is_emergency_request_type(request_type) && !holds(&allowed, &p.s_nssai)
         })
+    }
+
+    /// Tell the UDM that UE `id` has the slices of `time`. It goes to the UDM that has the
+    /// subscription. Nothing waits for it.
+    pub(super) fn acknowledge_slices(&self, id: u64, time: Option<String>) {
+        let Some(time) = time else {
+            return;
+        };
+        let of_ue = |s: &UeNasContext| {
+            let supi = s.amf_ue.supi.clone()?;
+            Some((supi, s.sdm_subscription_udm.clone(), s.sbi_priority()))
+        };
+        let Some((supi, udm, priority)) = self.ue_auth_state.with(id, of_ue).flatten() else {
+            return;
+        };
+        let udm = udm.or_else(|| self.pinned_udm());
+        let of = supi.clone();
+        let udm = async move {
+            udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm, &of).await
+        };
+        crate::steering::acknowledge_slices(id, supi, &time, udm, priority);
     }
 
     fn release_sessions_without_slice(&mut self, id: u64) {

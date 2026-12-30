@@ -64,8 +64,10 @@ impl Rig {
         asked: Arc<std::sync::Mutex<Asked>>,
     ) -> Self {
         let held = (NssfEnv::set(port), Serves::set(&[S1, S2]));
+        let mut server = capturing_ngap_server().await;
+        server.udm_override = Some(("127.0.0.1".to_string(), port));
         Self {
-            server: capturing_ngap_server().await,
+            server,
             asked,
             seen,
             smf_port,
@@ -125,6 +127,44 @@ impl Rig {
         let handled = self.server.handle_uplink_nas_transport(ASSOC, &pdu).await;
         handled.expect("handled");
         self.run(id).await
+    }
+
+    /// The UE sends a REGISTRATION COMPLETE.
+    async fn registers(&mut self, id: u64, count: u8) {
+        let plain = [0x7E, 0, message_type::REGISTRATION_COMPLETE];
+        let pdu = uplink_nas_transport(id, ran_of(id), &ue_protect(&plain, count));
+        let handled = self.server.handle_uplink_nas_transport(ASSOC, &pdu).await;
+        handled.expect("handled");
+    }
+
+    /// The times that the UDM was told are with the UE since the last call, when there are
+    /// `n`, or more.
+    async fn acknowledged(&self, id: u64, n: usize) -> Vec<Value> {
+        let all = || self.asked.lock().expect("asked").acknowledged.len();
+        for _ in 0..250 {
+            if all() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // A window for one too many.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let supi = format!("imsi-00101{id:010}");
+        let path = format!("/nudm-sdm/v2/{supi}/am-data/subscribed-snssais-ack");
+        let told = std::mem::take(&mut self.asked.lock().expect("asked").acknowledged);
+        let of = told.into_iter().map(|(at, body)| {
+            assert_eq!(at, path);
+            assert_eq!(body.as_object().expect("a body").len(), 1, "{body}");
+            body["provisioningTime"].clone()
+        });
+        of.collect()
+    }
+
+    /// The time in the subscription that the AMF holds.
+    fn time(&self, id: u64) -> Value {
+        let nssai = |s: &UeNasContext| s.amf_ue.am_data.as_ref().expect("held")["nssai"].clone();
+        let nssai = self.server.ue_auth_state.with(id, nssai).expect("the UE");
+        nssai["provisioningTime"].clone()
     }
 
     /// A mobility registration update of the UE for both slices, with both sessions: the plain
@@ -216,14 +256,13 @@ macro_rules! rig {
 
 /// A connected UE gets the command, and its gNB the Allowed NSSAI. The session of the slice
 /// that is gone ends after the COMPLETE, and the other one stays. The same slices again, in
-/// another order or with another time, change nothing.
+/// another notation, change nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connected_ue_loses_a_slice_and_its_session_3912() {
     rig!(rig, None);
     let id = 3_912_001;
     let supi = rig.ue(id);
-    let mut same = both();
-    same["provisioningTime"] = json!("2026-12-30T08:00:00Z");
+    let same = json!({ "singleNssais": [{ "sst": 2, "sd": "00000A" }], "defaultSingleNssais": [{ "sst": 1, "sd": "FFFFFF" }] });
     subscribe(&supi, same).await;
     assert_eq!(rig.run(id).await, Got::default());
 
@@ -540,6 +579,137 @@ async fn a_ue_without_a_slice_that_registers_3912() {
             assert_eq!(nas[0][2..4], [message_type::REGISTRATION_REJECT, 62]);
         }
         rig.server.forget_ue(id);
+    }
+}
+
+fn at(mut nssai: Value, second: u8) -> Value {
+    nssai["provisioningTime"] = json!(time(second));
+    nssai
+}
+
+fn time(second: u8) -> String {
+    format!("2026-12-30T08:00:{second:02}Z")
+}
+
+/// The UDM is told that the UE has the slices after its COMPLETE, with the time of the change
+/// that the command had, also when there is a newer one by then. Without a time it is told
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_udm_gets_the_acknowledgement_of_the_ue_3959() {
+    rig!(rig, None);
+    let id = 3_959_001;
+    let supi = rig.ue(id);
+    subscribe(&supi, at(only_first(), 1)).await;
+    assert_eq!(rig.run(id).await.nas, [without_second()]);
+    assert_eq!(
+        rig.acknowledged(id, 0).await,
+        NOTHING,
+        "not after the command"
+    );
+    assert_eq!(rig.time(id), time(1));
+
+    subscribe(&supi, at(both(), 2)).await;
+    assert_eq!(rig.run(id).await, Got::default());
+    assert_eq!(rig.complete(id, 0).await.nas.len(), 1, "the next command");
+    assert_eq!(rig.acknowledged(id, 1).await, [time(1)]);
+    assert_eq!(rig.time(id), time(2), "the newer one is open");
+    rig.complete(id, 1).await;
+    assert_eq!(rig.acknowledged(id, 1).await, [time(2)]);
+    assert_eq!(rig.time(id), Value::Null);
+    rig.complete(id, 2).await;
+    assert_eq!(rig.acknowledged(id, 0).await, NOTHING, "once");
+
+    // The same slices: the UDM says with the time that the UE is to be told.
+    subscribe(&supi, at(both(), 3)).await;
+    assert_eq!(rig.run(id).await.nas.len(), 1);
+    rig.complete(id, 3).await;
+    assert_eq!(rig.acknowledged(id, 1).await, [time(3)]);
+
+    subscribe(&supi, only_first()).await;
+    assert_eq!(rig.run(id).await.nas, [without_second()]);
+    rig.complete(id, 4).await;
+    assert_eq!(rig.acknowledged(id, 0).await, NOTHING, "no time");
+    rig.server.forget_ue(id);
+}
+
+/// An older UDM answers 404. It is not asked again, and nothing changes for the UE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udm_without_the_resource_changes_nothing_3959() {
+    rig!(rig, None);
+    let id = 3_959_101;
+    let supi = rig.ue(id);
+    rig.asked.lock().expect("asked").acknowledgement_status = Some(404);
+    subscribe(&supi, at(only_first(), 1)).await;
+    rig.run(id).await;
+    assert_eq!(rig.complete(id, 0).await, Got::default());
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(rig.acknowledged(id, 1).await, [time(1)], "one try");
+    assert_eq!(released(&rig.seen, 1).await, [modify(2)]);
+    assert_eq!(rig.allowed(id), [S1]);
+    assert_eq!(rig.run(id).await, Got::default());
+    assert!(!rig.is_owed(id));
+    rig.server.forget_ue(id);
+}
+
+/// Slices with a time are news at a registration: the REGISTRATION ACCEPT says that they
+/// changed until a REGISTRATION COMPLETE has come, and then no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_tells_the_change_of_the_udm_3959() {
+    rig!(rig, None);
+    let id = 3_959_201;
+    rig.ue(id);
+    let accept = |nas: &[Vec<u8>]| {
+        assert_eq!(nas.len(), 1, "{nas:02x?}");
+        super::handler_tests::registration_accept_of_plain(&nas[0])
+    };
+    let nas = rig.updates(id, 0).await;
+    assert_eq!(accept(&nas).network_slicing_indication, None);
+    rig.registers(id, 1).await;
+    assert_eq!(rig.acknowledged(id, 0).await, NOTHING);
+
+    rig.change(id, |s| {
+        s.amf_ue.am_data.as_mut().expect("held")["nssai"] = at(both(), 1);
+    });
+    for count in [2, 3] {
+        // The first one has no COMPLETE.
+        let nas = rig.updates(id, count).await;
+        let accept = accept(&nas);
+        assert_eq!(accept.network_slicing_indication, Some(1), "{count}");
+        let configured = accept.configured_nssai.expect("configured");
+        assert_eq!(configured.s_nssai_list.len(), 2);
+    }
+    assert_eq!(rig.acknowledged(id, 0).await, NOTHING);
+    rig.registers(id, 4).await;
+    assert_eq!(rig.acknowledged(id, 1).await, [time(1)]);
+    assert_eq!(rig.time(id), Value::Null);
+    let nas = rig.updates(id, 5).await;
+    assert_eq!(accept(&nas).network_slicing_indication, None);
+    rig.server.forget_ue(id);
+}
+
+/// The same for an initial registration, with the am-data that the UDM gives for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_initial_registration_tells_the_change_of_the_udm_3959() {
+    use crate::gmm_build::registration_type::INITIAL;
+    let _serves = Serves::set(&[S1, S2]);
+    for (id, nssai, wanted) in [
+        (3_959_301, both(), None),
+        (3_959_302, at(both(), 1), Some(1)),
+    ] {
+        let answer = super::slice_selection_tests::messages_to_a_ue(
+            false,
+            INITIAL,
+            id,
+            &[S1, S2],
+            nssai,
+            None,
+        );
+        let (allowed, sent, _) = answer.await;
+        assert_eq!(allowed, Some(vec![S1, S2]));
+        let accepts: Vec<_> = sent.iter().filter_map(|pdu| decode_ics(pdu)).collect();
+        assert_eq!(accepts.len(), 1);
+        let accept = registration_accept_of(accepts[0].nas_pdu.as_ref().expect("the accept"));
+        assert_eq!(accept.network_slicing_indication, wanted);
     }
 }
 

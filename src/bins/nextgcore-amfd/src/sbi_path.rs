@@ -6593,8 +6593,8 @@ pub async fn call_pcf_ue_policy_update_serving_amf(
     Ok(())
 }
 
-/// Nudm_SDM_Info: PUT `/nudm-sdm/v2/{supi}/am-data/{resource}`, `sor-ack` or `upu-ack` (TS
-/// 29.503 §5.2.2.6), with the `AcknowledgeInfo` `info`.
+/// Nudm_SDM_Info: PUT `/nudm-sdm/v2/{supi}/am-data/{resource}`, `sor-ack`, `upu-ack` or
+/// `subscribed-snssais-ack` (TS 29.503 §5.2.2.6), with the `AcknowledgeInfo` `info`.
 pub(crate) async fn call_udm_sdm_ack(
     udm: &Producer,
     supi: &str,
