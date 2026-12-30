@@ -219,6 +219,86 @@ async fn a_change_just_before_the_shutdown_is_written_3232() {
     assert_eq!(after, serde_json::json!({ "3232": 7 }));
 }
 
+/// The shutdown comes in the middle of a change that has not read the context yet, alone and
+/// while a write waits for that change too. Nobody waits for another for ever, and the change
+/// is in the file. In a process of its own, which can be ended when it hangs.
+#[test]
+fn the_shutdown_waits_for_a_change_and_not_it_for_the_shutdown_3232() {
+    let dir = std::env::temp_dir().join(format!("smf-3232-shutdown-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ends = Vec::new();
+    for with_write in ["", "with a write"] {
+        let path = dir.join(format!("state{}.json", with_write.len()));
+        let mut smf = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "state_writer::tests::shut_down_3232"])
+            .args(["--ignored", "--nocapture"])
+            .env(SHUT_DOWN_FILE, &path)
+            .env(SHUT_DOWN_WITH_WRITE, with_write)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let end = loop {
+            if let Some(status) = smf.try_wait().unwrap() {
+                break status.success().then_some("ended").unwrap_or("failed");
+            }
+            if start.elapsed() > Duration::from_secs(60) {
+                smf.kill().unwrap();
+                smf.wait().unwrap();
+                break "hung";
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let sessions = file_for_test(&path).map(|state| state["pfcpSessions"].clone());
+        ends.push((with_write, end, sessions));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let there = Some(serde_json::json!({ "3232": 7 }));
+    let good = ["", "with a write"].map(|w| (w, "ended", there.clone()));
+    assert_eq!(ends, good);
+}
+
+/// How [`shut_down_3232`] is told of its file, and whether a write runs as well.
+const SHUT_DOWN_FILE: &str = "SMF_TEST_3232_SHUT_DOWN_FILE";
+const SHUT_DOWN_WITH_WRITE: &str = "SMF_TEST_3232_SHUT_DOWN_WITH_WRITE";
+
+#[test]
+#[ignore = "the_shutdown_waits_for_a_change_and_not_it_for_the_shutdown_3232 runs it"]
+fn shut_down_3232() {
+    // By hand, with the other ignored tests, it has nothing to do.
+    let Some(path) = std::env::var_os(SHUT_DOWN_FILE) else {
+        return;
+    };
+    let with_write = std::env::var_os(SHUT_DOWN_WITH_WRITE).is_some_and(|w| !w.is_empty());
+    let _state = PROCESS_STATE_TEST_LOCK.blocking_lock();
+    let _seeded = SeededState::track();
+    smf_context_init(64, 256, 512);
+    let handle = smf_self();
+    let set = handle.write().unwrap().set_state_file(path.into());
+    set.unwrap();
+    // Long enough for a thread to come to where it waits.
+    let let_it_wait = || std::thread::sleep(Duration::from_millis(300));
+    std::thread::scope(|scope| {
+        let change = crate::context::state_records::change();
+        if with_write {
+            scope.spawn(|| write_global_state().unwrap());
+            let_it_wait();
+        }
+        let shutdown = scope.spawn(crate::context::smf_context_final);
+        let_it_wait();
+        assert!(!shutdown.is_finished(), "it does not wait for the change");
+        {
+            let ctx = handle.read().unwrap();
+            let mut sessions = ctx.pfcp_sessions.write().unwrap();
+            sessions.insert("3232".to_string(), 7);
+        }
+        // Nobody asks for a write: the ones that wait have the change.
+        drop(change);
+    });
+    handle.write().unwrap().clear_state_file_for_test();
+}
+
 /// How the process that [`a_kill_during_a_write_loses_no_answered_change_3232`] kills is
 /// told of its file.
 const KILLED_FILE: &str = "SMF_TEST_3232_STATE_FILE";

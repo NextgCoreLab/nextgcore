@@ -2701,24 +2701,18 @@ impl SmfContext {
         );
     }
 
-    /// Finalize the SMF context
-    pub fn fini(&mut self) {
+    /// The end of the SMF: what changed is written for the last time.
+    ///
+    /// Shared, and nothing is cleared: tasks still run (the PFCP listener, the N4 retrier), and
+    /// one may be in a change of several records, which this waits for
+    /// (`state_records::RUNNING`). What they change afterwards is written as before, so the
+    /// file never has an emptied state (#191).
+    pub fn fini(&self) {
         if !self.initialized.load(Ordering::SeqCst) {
             return;
         }
-
-        // Issue #191: DISABLE the store before clearing anything. `ue_remove_all`
-        // empties every list and releases every IP, and smfd has background tasks
-        // (the PFCP listener, the association loop, the timer loop) that can still
-        // reach a mutation during shutdown -- so a persist reached afterwards would
-        // write an empty snapshot over a good one and lose every live session and
-        // its address. Disabling first is the only ordering that cannot lose data
-        // regardless of what runs next.
-        // #3232: what the writer thread was asked for and has not taken yet is written
-        // here, for the last time.
+        // #3232: what the writer thread was asked for and has not taken yet, too.
         self.persist_now();
-        self.set_state(None);
-        self.ue_remove_all();
         self.initialized.store(false, Ordering::SeqCst);
         log::info!("SMF context finalized");
     }
@@ -3669,46 +3663,6 @@ impl SmfContext {
             imsi_hash.remove(&ue.imsi);
         }
         Some(ue)
-    }
-
-    /// Remove all UEs
-    pub fn ue_remove_all(&self) {
-        if let (Ok(mut smf_ue_list), Ok(mut supi_hash), Ok(mut imsi_hash)) = (
-            self.smf_ue_list.write(),
-            self.supi_hash.write(),
-            self.imsi_hash.write(),
-        ) {
-            smf_ue_list.clear();
-            supi_hash.clear();
-            imsi_hash.clear();
-        }
-
-        // Clear sessions, bearers, and PFs
-        if let Ok(mut sess_list) = self.sess_list.write() {
-            sess_list.clear();
-        }
-        if let Ok(mut bearer_list) = self.bearer_list.write() {
-            bearer_list.clear();
-        }
-        if let Ok(mut pf_list) = self.pf_list.write() {
-            pf_list.clear();
-        }
-        // Clear hash tables
-        if let Ok(mut ipv4_hash) = self.ipv4_hash.write() {
-            ipv4_hash.clear();
-        }
-        if let Ok(mut ipv6_hash) = self.ipv6_hash.write() {
-            ipv6_hash.clear();
-        }
-        if let Ok(mut smf_n4_seid_hash) = self.smf_n4_seid_hash.write() {
-            smf_n4_seid_hash.clear();
-        }
-        if let Ok(mut s5c_teid_hash) = self.s5c_teid_hash.write() {
-            s5c_teid_hash.clear();
-        }
-        if let Ok(mut n1n2message_hash) = self.n1n2message_hash.write() {
-            n1n2message_hash.clear();
-        }
     }
 
     /// Find UE by SUPI
@@ -4782,7 +4736,7 @@ pub fn smf_self() -> Arc<RwLock<SmfContext>> {
 
 /// Initialize the global SMF context
 pub fn smf_context_init(max_ue: usize, max_sess: usize, max_bearer: usize) {
-    // #779: not a wipe (`SmfContext::init` is idempotent; only `fini` clears), but
+    // #779: not a wipe (`SmfContext::init` is idempotent), but
     // every test that calls this goes on to read or write the process-wide context,
     // and under the #308 rule those readers and writers hold the ambient lock. This
     // makes the serial CI run name a test that forgets it.
@@ -5325,7 +5279,7 @@ fn read_through<'a, T>(lock: &'a RwLock<T>, what: &str) -> std::sync::RwLockRead
 /// Finalize the global SMF context
 pub fn smf_context_final() {
     let ctx = smf_self();
-    if let Ok(mut context) = ctx.write() {
+    if let Ok(context) = ctx.read() {
         context.fini();
     };
 }

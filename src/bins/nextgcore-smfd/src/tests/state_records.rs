@@ -530,6 +530,52 @@ async fn after_a_failed_write_the_next_has_everything_3232() {
     assert_eq!(state(&file.start()), state(&ctx));
 }
 
+/// A panic during a write, once the notes are taken: the next write has everything, as after
+/// a write that failed. With a write of what changed, and with a compaction.
+#[tokio::test]
+async fn after_a_panic_in_a_write_the_next_has_everything_3232() {
+    /// The context of a write that panics when it lets go of it.
+    struct Panics<'a>(&'a SmfContext);
+    impl Deref for Panics<'_> {
+        type Target = SmfContext;
+        fn deref(&self) -> &SmfContext {
+            self.0
+        }
+    }
+    impl Drop for Panics<'_> {
+        fn drop(&mut self) {
+            panic!("a panic of the test, in a write");
+        }
+    }
+    let _state = PROCESS_STATE_TEST_LOCK.lock().await;
+    for whole in [false, true] {
+        let file = File::new("panic");
+        let ctx = file.start();
+        create(&ctx, 1);
+        let records = ctx.state.clone().unwrap();
+        // Nobody asks for a write of it.
+        ctx.pfcp_sessions
+            .write()
+            .unwrap()
+            .insert("2".to_string(), 7);
+        let from = file.lines(0).len();
+        let panicking = || super::write(&records, Panics(&ctx), whole);
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(panicking));
+        assert!(ended.is_err());
+        assert_eq!(file.lines(from).len(), 0, "it wrote nothing");
+        assert!(lock(&records).behind);
+
+        update(&ctx, 1);
+        assert!(!lock(&records).behind);
+        assert_eq!(state(&file.start()), state(&ctx));
+        // And then changes only.
+        let from = file.lines(0).len();
+        update(&ctx, 1);
+        release(&ctx, 1);
+        assert_eq!(file.lines(from).len(), 1);
+    }
+}
+
 /// The log does not grow for ever: when it is due it is rewritten with what is there. When
 /// that fails, the changes go on being appended, and it is not tried for each of them.
 #[tokio::test]

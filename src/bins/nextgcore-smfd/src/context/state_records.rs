@@ -299,7 +299,7 @@ fn hash(value: &Value) -> u64 {
 /// The state file, and what it has.
 pub(crate) struct Records {
     log: StateLog,
-    /// The file has not all of the state before: nothing yet, or a write failed.
+    /// The file has not all of the state before: nothing yet, or a write failed or panicked.
     behind: bool,
     /// The log is due for a compaction, not before this time.
     compact_at: Option<Instant>,
@@ -460,18 +460,19 @@ impl Records {
         Ok(ops.0)
     }
 
-    /// Write `batch`: the whole state when it has it, else what changed.
-    fn write(&mut self, mut batch: Batch) -> Result<(), String> {
-        let result = self.try_write(&mut batch);
+    /// Write `batch`: the whole state when it has it, else what changed. `behind`: the file
+    /// had not all of the state before.
+    fn write(&mut self, mut batch: Batch, behind: bool) -> Result<(), String> {
+        let result = self.try_write(&mut batch, behind);
         // What failed is not in the file, and its notes are gone.
         self.behind = result.is_err();
         self.others = batch.others;
         result
     }
 
-    fn try_write(&mut self, batch: &mut Batch) -> Result<(), String> {
+    fn try_write(&mut self, batch: &mut Batch, behind: bool) -> Result<(), String> {
         if batch.whole {
-            let changes = match self.behind {
+            let changes = match behind {
                 true => None,
                 false => Some(self.changes(batch)?),
             };
@@ -579,9 +580,12 @@ pub(super) fn write(
     let mut records = lock(state);
     let started = Instant::now();
     ctx.persist_writes.fetch_add(1, Ordering::Relaxed);
-    let batch = ctx.take_batch(whole || records.behind);
+    // From here to the end of a good write the file lacks what the notes say, also when a
+    // panic ends this.
+    let behind = std::mem::replace(&mut records.behind, true);
+    let batch = ctx.take_batch(whole || behind);
     drop(ctx);
-    let result = records.write(batch);
+    let result = records.write(batch, behind);
     crate::state_writer::observe(started.elapsed(), result.is_err());
     result.map(|()| records.is_due())
 }
@@ -697,6 +701,14 @@ fn document(ops: Vec<Value>) -> Result<Value, String> {
 
 /// Held shared by a change of several records ([`change`]), and exclusively while the records
 /// are taken for a write.
+///
+/// The order of the locks: `SM_CONTEXT_TAKE`, this one, and then the maps and the records of
+/// the process (`n4_release`, `usage_mon`, `reconcile`, the pools), of which nobody has a guard
+/// when a change begins or a write is asked for. The lock of the global context has no place in
+/// it: a write and [`SmfContext::change`] take it before this one, [`change`] after it. So it
+/// is taken shared only once tasks run. One that waits for it exclusively would stop a change
+/// that has this one, for which it may be waiting itself; that is why the shutdown
+/// ([`SmfContext::fini`]) takes it shared too.
 static RUNNING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 thread_local! {
