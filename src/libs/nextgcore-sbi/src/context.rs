@@ -334,6 +334,15 @@ pub fn search_result_validity(search_result: &serde_json::Value) -> Duration {
 /// to the endpoint clears it at once.
 pub const ENDPOINT_HOLD_DOWN: Duration = Duration::from_secs(30);
 
+/// How many endpoints with evicted instances are remembered; the oldest goes first.
+const MAX_EVICTED: usize = 1024;
+
+/// The instances that were at an endpoint when they were evicted, and when that was.
+struct Evicted {
+    at: Instant,
+    instances: Vec<NfInstance>,
+}
+
 /// A transport failure recorded against an endpoint (#664).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EndpointFailure {
@@ -385,6 +394,8 @@ pub struct SbiContext {
     /// Endpoints (`host:port`) whose last transport attempt failed (#664).
     /// A std lock: never held across an await, and read from sync sort keys.
     failed_endpoints: std::sync::RwLock<HashMap<String, EndpointFailure>>,
+    /// Endpoints (`host:port`) whose instances were evicted, and these (#3896).
+    evicted: std::sync::RwLock<HashMap<String, Evicted>>,
     /// NRF re-discovery, registered by the NF (#664).
     rediscovery: std::sync::RwLock<Option<RediscoveryHook>>,
 }
@@ -409,6 +420,7 @@ impl SbiContext {
             subscriptions: RwLock::new(HashMap::new()),
             nrf_uri: RwLock::new(None),
             failed_endpoints: std::sync::RwLock::new(HashMap::new()),
+            evicted: std::sync::RwLock::new(HashMap::new()),
             rediscovery: std::sync::RwLock::new(None),
         }
     }
@@ -713,7 +725,35 @@ impl SbiContext {
                 inst.id
             );
         }
+        if !taken.is_empty() {
+            self.remember_evicted(format!("{host}:{port}"), &taken);
+        }
         taken
+    }
+
+    fn remember_evicted(&self, endpoint: String, instances: &[NfInstance]) {
+        let Ok(mut evicted) = self.evicted.write() else {
+            return;
+        };
+        if evicted.len() >= MAX_EVICTED && !evicted.contains_key(&endpoint) {
+            let oldest = evicted.iter().min_by_key(|(_, e)| e.at);
+            if let Some(oldest) = oldest.map(|(endpoint, _)| endpoint.clone()) {
+                evicted.remove(&oldest);
+            }
+        }
+        let instances = instances.to_vec();
+        let at = Instant::now();
+        evicted.insert(endpoint, Evicted { at, instances });
+    }
+
+    /// The instances that were evicted from `host:port` last (#3896). A consumer that
+    /// chose one of them earlier still sends its next requests there.
+    pub(crate) fn evicted_from(&self, host: &str, port: u16) -> Vec<NfInstance> {
+        let evicted = self.evicted.read();
+        evicted
+            .ok()
+            .and_then(|e| Some(e.get(&format!("{host}:{port}"))?.instances.clone()))
+            .unwrap_or_default()
     }
 
     /// Drop every entry past its validity deadline, returning how many went.
