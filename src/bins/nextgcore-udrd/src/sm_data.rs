@@ -3,13 +3,14 @@
 //! #3910: the `type` of a session is the PDU session type of TS 24.501 §9.11.4.11. An Ethernet
 //! session may have limits beside it: `allowed_mac_addresses` and `allowed_vlan_tags`. A DNN
 //! whose type or limits cannot be read is left out, since an SMF takes a DNN without types, or
-//! without limits, as one that allows all.
+//! without limits, as one that allows all. The same holds for a `secondary_auth` that is neither
+//! true nor false (#3947): the SMF would let the UE in without the authentication.
 
 use nextgcore_dbi::types::session_type::{
     ABSENT, ETHERNET, IPV4, IPV4V6, IPV6, UNREADABLE, UNSTRUCTURED,
 };
 use nextgcore_dbi::types::{
-    NextgcoreArp, NextgcoreIp, NextgcoreSession, NextgcoreSubscriptionData,
+    NextgcoreArp, NextgcoreIp, NextgcoreSecondaryAuth, NextgcoreSession, NextgcoreSubscriptionData,
 };
 use serde_json::{json, Map, Value};
 
@@ -21,6 +22,9 @@ type Limits = Vec<(&'static str, Vec<Value>)>;
 
 /// The `PduSessionType` of a session and its limits, or why it is not served.
 fn served_type(session: &NextgcoreSession) -> Result<(&'static str, Limits), String> {
+    if session.secondary_auth == NextgcoreSecondaryAuth::Unreadable {
+        return Err("its secondary_auth is neither true nor false".into());
+    }
     match session.session_type {
         IPV4 => Ok(("IPV4", Limits::new())),
         IPV6 => Ok(("IPV6", Limits::new())),
@@ -205,6 +209,9 @@ pub fn build_sm_data(data: &NextgcoreSubscriptionData) -> Value {
                 for (member, limit) in limits {
                     config[member] = limit.into();
                 }
+                if sess.secondary_auth == NextgcoreSecondaryAuth::Needed {
+                    config["secondaryAuth"] = true.into();
+                }
                 // An Ethernet session has no address.
                 if matches!(sess.session_type, ABSENT | IPV4 | IPV6 | IPV4V6) {
                     for (list, member, routes) in [
@@ -344,6 +351,37 @@ mod tests {
         }
         let served = dnns(&data(vec![any, right, ims]));
         assert_eq!(served.as_object().unwrap().len(), 3);
+    }
+
+    /// #3947: a DNN has `secondaryAuth` when the record asks for it, and is left out when the
+    /// record has something that is no answer; the wildcard DNN does not stand in for it.
+    #[test]
+    fn a_dnn_asks_for_the_secondary_authentication_of_the_record_3947() {
+        use NextgcoreSecondaryAuth::{Needed, NotNeeded, Unreadable};
+        for kind in [ABSENT, IPV4, ETHERNET] {
+            let with = |secondary_auth| NextgcoreSession {
+                secondary_auth,
+                ..session("office", kind)
+            };
+            let served = dnns(&data(vec![with(Needed), session("internet", IPV4)]));
+            assert_eq!(served["office"]["secondaryAuth"], true);
+            for (dnn, of) in [
+                ("internet", &served),
+                ("office", &dnns(&data(vec![with(NotNeeded)]))),
+            ] {
+                let config = of[dnn].as_object().unwrap();
+                assert!(!config.contains_key("secondaryAuth"), "{config:?}");
+            }
+            let wrong = data(vec![
+                with(Unreadable),
+                session("*", IPV4),
+                session("ims", IPV4),
+            ]);
+            let served = dnns(&wrong);
+            assert_eq!(Vec::from_iter(served.as_object().unwrap().keys()), ["ims"]);
+            let why = "its secondary_auth is neither true nor false".to_string();
+            assert_eq!(unusable_sessions(&wrong), [("office", why)]);
+        }
     }
 
     /// The limits are those of an Ethernet session alone, which has no address and no route.

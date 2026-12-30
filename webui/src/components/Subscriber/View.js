@@ -373,7 +373,10 @@ const View = ({ visible, disableOnClickOutside, subscriber, onEdit, onDelete, on
                       <div className="body">
                         <div className="large_data">
                           {session.name} {session.default_dnn_indicator ==
-                              true ? "(Default DNN)" : ""}
+                              true ? "(Default DNN)" : ""} {
+                              session.secondary_auth === true ? "(Secondary authentication)" :
+                              session.secondary_auth == null || session.secondary_auth === false ? "" :
+                              "(secondary_auth cannot be read)"}
                         </div>
                         <div className="medium_data">{
                             session.type === 1 ? "IPv4" :

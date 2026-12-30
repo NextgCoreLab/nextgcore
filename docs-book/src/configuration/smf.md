@@ -832,7 +832,7 @@ A data network can want to authenticate the UE itself, with a DN-AAA server, bef
 |-----|---------|
 | `dnn` | The data network. |
 | `s_nssai` | As in `smf.session`; optional. The entry that names a session most closely is used. |
-| `when` | `always`; or `subscribed`: when the subscription of the UE has `secondaryAuth` true (TS 29.503). The subscription is read only with `SMF_UDM=1`. |
+| `when` | `always`; or `subscribed`: when the subscription of the UE has `secondaryAuth` true (TS 29.503); in the subscriber record of the UDR here that is [`secondary_auth`](./udr.md) of the session. The subscription is read only with `SMF_UDM=1`. |
 | `servers` | The DN-AAA servers, each with `address` (an IP address), `port` (1812) and `secret_file`. The next one is asked when one does not answer. |
 | `timeout_ms` | How long the first wait for an answer is, 100 to 10000 (2000). Each next wait is twice as long, up to 16 s. |
 | `attempts` | How often one server gets a request, 1 to 5 (3). |

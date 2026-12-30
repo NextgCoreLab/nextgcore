@@ -695,6 +695,41 @@ async fn the_subscription_and_the_setting_decide_2670() {
     drop((srv, udm_srv));
 }
 
+/// #3947: the subscriber record decides, by what the UDR makes of it. With a value that is
+/// neither true nor false there is no session, not one without the authentication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_subscriber_record_asks_for_it_3947() {
+    use nextgcore_dbi::mongodb::bson::{doc, Bson};
+    rig!(_upf);
+    let (udm_srv, _, subscription, _calls) = udm_answering().await;
+    let (srv, port, _posts) = amf((200, "N1_N2_TRANSFER_INITIATED")).await;
+    let (address, seen) = server().await;
+    let _set = Set::new("subscribed", address);
+    let supi = "imsi-001010000039470";
+    let denied = (403, "DNN_DENIED".to_string(), Some(27));
+    for (value, expected) in [
+        (None, Some((201, String::new(), None))),
+        (Some(Bson::Boolean(false)), Some((201, String::new(), None))),
+        (Some("true".into()), Some(denied.clone())),
+        (Some(1.into()), Some(denied)),
+        (Some(Bson::Boolean(true)), None),
+    ] {
+        let mut session = doc! { "type": 1 };
+        session.extend(value.clone().map(|v| ("secondary_auth".to_string(), v)));
+        let data = super::ethernet_sessions::served_by_the_udr(supi, session);
+        *subscription.lock().unwrap() = (200, data.to_string());
+        let answer = handle_sm_context_create(&asks(supi, 1, port, true)).await;
+        match expected {
+            Some(expected) => assert_eq!(outcome(&answer), expected, "{value:?}"),
+            None => assert!(!early(&answer).is_empty()),
+        }
+    }
+    until("asks the server", || !seen.lock().unwrap().is_empty()).await;
+    side_effects_settled().await;
+    udm::set_for_test(false);
+    drop((srv, udm_srv));
+}
+
 /// There is no PDN connection where a PDU session needs the authentication.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pdn_connection_does_not_go_around_it_2670() {
