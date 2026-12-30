@@ -91,7 +91,7 @@ pub fn parse(key: &str) -> Option<Slice> {
 
 /// The entry of the slice in `map`, whose keys are slices in either form. An SST alone is no
 /// match for a slice with an SD.
-pub fn find<'a>(map: &'a Map<String, Value>, sst: u8, sd: Option<u32>) -> Option<&'a Value> {
+pub fn find(map: &Map<String, Value>, sst: u8, sd: Option<u32>) -> Option<&Value> {
     let form = form_of_all(map.keys());
     let wanted = (sst, sd.filter(|sd| *sd != NO_SD));
     let entry = map
