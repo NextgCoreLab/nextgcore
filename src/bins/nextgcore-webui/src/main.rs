@@ -652,6 +652,10 @@ fn check_slice(slice: &Document, name: &str) -> Result<(), String> {
         // The PDU session type of TS 24.501 9.11.4.11: IPv4, IPv6, IPv4v6, Unstructured,
         // Ethernet. IPv4v6 without it.
         check_integer(session, "type", 1..=5, &name)?;
+        // The core takes nothing else for an answer (#3947).
+        if matches!(session.get("secondary_auth"), Some(value) if value.as_bool().is_none()) {
+            return Err(format!("{name}.secondary_auth must be true or false"));
+        }
         if let Some(ambr) = object(session, "ambr", &name)? {
             check_ambr(ambr, &format!("{name}.ambr"))?;
         }
@@ -1246,7 +1250,8 @@ function row(s){
 
 function sliceText(sl){
   const type=t=>SESSION_TYPES[t===undefined?3:t]||'type '+t;
-  const sessions=list(sl.session).map(x=>(x.name??'-')+' ('+type(x.type)+')');
+  const auth=v=>v===true?', secondary authentication':v===false||v==null?'':', secondary_auth cannot be read';
+  const sessions=list(sl.session).map(x=>(x.name??'-')+' ('+type(x.type)+auth(x.secondary_auth)+')');
   return 'SST:'+(sl.sst??'-')+(sl.sd?'/SD:'+sl.sd:'')+(sessions.length?' '+sessions.join(', '):'');
 }
 

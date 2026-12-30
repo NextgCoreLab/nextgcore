@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-use nextgcore_dbi::types::session_type;
+use nextgcore_dbi::types::{session_type, NextgcoreSecondaryAuth};
 use nextgcore_diameter::s6a::{self, EUtranVector};
 use nextgcore_diameter::{avp_code, Avp, AvpData, DiameterMessage, NEXTGCORE_3GPP_VENDOR_ID};
 
@@ -980,6 +980,12 @@ pub fn subscription_data_from_db(
     let mut context_id = 1u32;
     for slice in &db.slice {
         for session in &slice.session {
+            // #3947: the UDR does not serve it either, so nothing would say that it may need a
+            // secondary authentication.
+            if session.secondary_auth == NextgcoreSecondaryAuth::Unreadable {
+                log::debug!("a session of a subscriber record is no APN: its secondary_auth");
+                continue;
+            }
             // #3910: an Ethernet session, or one with a type that is not known, is no PDN
             // connection of an IP type.
             let pdn_type = match session.session_type {
@@ -2442,6 +2448,34 @@ mod tests {
         assert_eq!(sent(1, 8), Some(0b1_0000_0000));
         assert_eq!(sent(0, 0), None, "service granted");
         assert_eq!((sent(1, 9), sent(1, -1)), (None, None));
+    }
+
+    /// #3947: a session whose `secondary_auth` cannot be read is no APN. One that needs it is an
+    /// APN, which the SMF refuses.
+    #[test]
+    fn a_session_with_an_unreadable_secondary_auth_is_no_apn_3947() {
+        use nextgcore_dbi::types::{NextgcoreSession, NextgcoreSliceData};
+        use NextgcoreSecondaryAuth::{Needed, NotNeeded, Unreadable};
+        let session = |(name, secondary_auth): (&str, _)| NextgcoreSession {
+            name: Some(name.into()),
+            secondary_auth,
+            ..Default::default()
+        };
+        let sessions = [
+            ("wrong", Unreadable),
+            ("office", Needed),
+            ("internet", NotNeeded),
+        ];
+        let slice = NextgcoreSliceData {
+            session: sessions.map(session).into(),
+            ..Default::default()
+        };
+        let sub = subscription_data_from_db(&nextgcore_dbi::NextgcoreSubscriptionData {
+            slice: vec![slice],
+            ..Default::default()
+        });
+        let apns = sub.apn_configs.iter().map(|a| a.service_selection.as_str());
+        assert_eq!(Vec::from_iter(apns), ["office", "internet"]);
     }
 
     /// #3910: a session that is not of an IP type is no APN, and the others keep theirs, the

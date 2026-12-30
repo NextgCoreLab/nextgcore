@@ -7,7 +7,9 @@
 #                                    `eth TYPE` for a frame, `vlan ID TYPE` for one with a
 #                                    C-TAG, or `other`
 #   frames IFACE SECS                the frames that come in: `SOURCE DESTINATION TYPE`
-#   send IFACE TO TYPE N [VLAN]      N frames with this Ethertype, one each 0.2 s
+#   send IFACE TO TYPE N [VLAN [SOURCE]]
+#                                    N frames with this Ethertype, one each 0.2 s; without a tag if
+#                                    VLAN is `none`, and from the address of IFACE or from SOURCE
 #   udp FROM PORT TO PORT N          N datagrams, the same, IPv4 or IPv6
 #   arp IFACE FROM TO SECS           asks who has the IPv4 address TO, and prints the MAC address
 #                                    of the first answer, or `none`
@@ -130,9 +132,10 @@ sub frames {
 }
 
 sub send_frames {
-    my ($iface, $to, $type, $n, $vlan) = @_;
+    my ($iface, $to, $type, $n, $vlan, $source) = @_;
     my $s = raw($iface);
-    my $frame = bytes($to) . bytes(of($iface, 'address')) . (defined $vlan ? pack 'nn', 0x8100, $vlan : '') . pack('H4', $type) . "\0" x 46;
+    my $frame = bytes($to) . bytes($source // of($iface, 'address'))
+        . (($vlan // 'none') ne 'none' ? pack 'nn', 0x8100, $vlan : '') . pack('H4', $type) . "\0" x 46;
     for (1 .. $n) {
         send $s, $frame, 0, address($iface) or die "not sent: $!\n";
         nap(0.2);

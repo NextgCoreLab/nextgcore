@@ -945,7 +945,8 @@ fn parse_slice_data(doc: &Document) -> Option<NextgcoreSliceData> {
     Some(slice_data)
 }
 
-/// Read the type of a session and the limits of an Ethernet session (#3910).
+/// Read the type of a session, the limits of an Ethernet session (#3910), and whether it needs a
+/// secondary authentication (#3947).
 pub(crate) fn parse_session_type(doc: &Document, session: &mut NextgcoreSession) {
     use crate::types::session_type::{ABSENT, UNREADABLE};
     let member = |name: &str| doc.get(name).filter(|v| **v != Bson::Null);
@@ -962,6 +963,11 @@ pub(crate) fn parse_session_type(doc: &Document, session: &mut NextgcoreSession)
     let json = |name| member(name).map(|v| v.clone().into_relaxed_extjson().to_string());
     session.allowed_mac_addresses = json(NEXTGCORE_ALLOWED_MAC_ADDRESSES_STRING);
     session.allowed_vlan_tags = json(NEXTGCORE_ALLOWED_VLAN_TAGS_STRING);
+    session.secondary_auth = match member(NEXTGCORE_SECONDARY_AUTH_STRING) {
+        None | Some(Bson::Boolean(false)) => NextgcoreSecondaryAuth::NotNeeded,
+        Some(Bson::Boolean(true)) => NextgcoreSecondaryAuth::Needed,
+        Some(_) => NextgcoreSecondaryAuth::Unreadable,
+    };
 }
 
 /// Parse session from BSON document
@@ -1156,6 +1162,27 @@ mod tests {
         let tags = doc! { "allowed_vlan_tags": [{ "vlanTagValue": "0007" }] };
         let tags = parse_session(&tags).allowed_vlan_tags;
         assert_eq!(tags.as_deref(), Some(r#"[{"vlanTagValue":"0007"}]"#));
+    }
+
+    /// #3947: only true and false say something. What cannot be read is told apart from "no".
+    #[test]
+    fn a_session_says_whether_it_needs_a_secondary_authentication_3947() {
+        use NextgcoreSecondaryAuth::{Needed, NotNeeded, Unreadable};
+        assert_eq!(parse_session(&doc! {}).secondary_auth, NotNeeded);
+        for (value, expected) in [
+            (Bson::Boolean(true), Needed),
+            (Bson::Boolean(false), NotNeeded),
+            (Bson::Null, NotNeeded),
+            (Bson::from("true"), Unreadable),
+            (Bson::from("false"), Unreadable),
+            (Bson::from(""), Unreadable),
+            (Bson::Int32(1), Unreadable),
+            (Bson::Int32(0), Unreadable),
+            (Bson::from(vec![true]), Unreadable),
+        ] {
+            let read = parse_session(&doc! { "secondary_auth": value.clone() });
+            assert_eq!(read.secondary_auth, expected, "{value:?}");
+        }
     }
 
     /// #3930: a bit rate that the store has as another kind of number is not 0.

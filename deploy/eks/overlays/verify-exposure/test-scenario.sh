@@ -417,7 +417,8 @@ assert was.pop('supi') and was.pop('gnb_search_list') and ue == was
 PY
 ! grep -rq Bearer "${T}/good" && ok "no token in the captures" || nok "a token in the captures"
 
-cat >"${T}/faults" <<'FAULTS'
+after_fault() { restored "$1"; }
+fails_alone <<'FAULTS'
 no-report|location|201 area=none
 short-tac|location|area=999700001 cell=False
 with-cell|location|cell=True
@@ -501,21 +502,12 @@ no-start|location|ue-exposure has not registered
 no-seed|refused|no subscriber
 no-seed|groups|no subscriber
 FAULTS
-i=0
-while IFS='|' read -r fault case text; do # each in a directory of its own, four at a time
-  run "${fault}-${case}" "${case}" "${fault}" </dev/null &
-  i=$((i + 1)); ((i % 4)) || wait
-done <"${T}/faults"
-wait
-while IFS='|' read -r fault case text; do
-  d="${T}/${fault}-${case}"
-  grep -q "^FAIL ${case}: " "${d}/log" && grep -qF -- "${text}" "${d}/log" && restored "${d}" \
-    && ok "${fault}: ${case} fails" || { nok "${fault}: ${case} fails, ${text}"; cat "${d}/log"; }
-done <"${T}/faults"
-stops two-areas 'has not the lines to change'
-stops no-cli 'the gNB does not get nr-cli'
-stops no-af 'the AF, the EES or the NEF did not start'
-stops crashes 'and was stopped'
-stops restarted 'containers restarted, or are not there: af=0 amf=0 bsf=0 ees=0 gnb=0 nef=0 pcf=0 smf=0 udm=0 udr=1 upf=0'
+stops_all <<'STOPS'
+two-areas|has not the lines to change
+no-cli|the gNB does not get nr-cli
+no-af|the AF, the EES or the NEF did not start
+crashes|and was stopped
+restarted|containers restarted, or are not there: af=0 amf=0 bsf=0 ees=0 gnb=0 nef=0 pcf=0 smf=0 udm=0 udr=1 upf=0
+STOPS
 [[ ! -e "${T}/unexpected" ]] && ok "no other request" || { nok "other requests"; sort "${T}/unexpected" | uniq -c | head; }
 finish

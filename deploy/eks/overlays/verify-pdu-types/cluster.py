@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import time
 
 STUB, FILES = os.environ['STUB'], os.environ['FILES']
 FAULT = os.environ.get('FAULT', '')
@@ -32,7 +33,8 @@ def end(text='', code=0):
 try:
     state = json.load(open(STATE))
 except FileNotFoundError:
-    state = {'pods': {}, 'ues': {}, 'smf': '', 'answers': {'arp': 0, 'nd': 0}, 'apps': {}, 'knows': []}
+    state = {'pods': {}, 'ues': {}, 'smf': '', 'answers': {'arp': 0, 'nd': 0}, 'apps': {}, 'knows': [],
+             'udm': False, 'records': {}, 'warnings': 0, 'told': 0, 'seen': []}
 
 
 def file_of(key):
@@ -41,12 +43,36 @@ def file_of(key):
     return open(path if os.path.exists(path) else f'{FILES}/{key}').read()
 
 
+def factory(ue):
+    """What the subscriber record of a UE has for the DNN `factory`: type, address, tag."""
+    record = state['records'].get(ue, '')
+    kind = re.search(r'type: (\d+)', record)
+    mac = re.search(r"allowed_mac_addresses: \['([0-9a-f:]+)'\]", record)
+    tag = re.search(r"vlanTagValue: '(\d{4})', vid: '(\d{3})'", record)
+    return int(kind[1]) if kind else 3, mac and mac[1], tag and int(tag[2], 16)
+
+
+def read_by_smf(ue):
+    """The SMF reads the subscription: the 5GSM cause of its refusal, if it refuses."""
+    kind, mac, tag = factory(ue)
+    asked = state['ues'][ue]['kind']
+    if not state['udm']:
+        return None
+    if kind not in (1, 2, 3, 4, 5):
+        state['warnings'] += 1
+        return 28 if fault('other-refusal') else 27
+    if (kind == 5) != (asked == 'Ethernet') and not fault('any-type-' + asked):
+        return 28
+    state['ues'][ue]['limits'] = None if fault('no-limits') else [mac, tag]
+    return None
+
+
 def start_ue(name):
     kind = re.search(r'\{type: (\w+)', file_of(name + '.yaml'))[1]
     dnn = re.search(r'apn: (\w+)', file_of(name + '.yaml'))[1]
-    allowed = re.search(rf'dnn: {dnn}, allowed: \[(\w+)\]', state['smf'])
-    allowed = allowed[1] if allowed else 'IPV4'
-    given = kind.upper() == allowed or (allowed == 'IPV4V6' and kind != 'Ethernet') or kind == 'Ipv4' == allowed
+    allowed = re.search(rf'dnn: {dnn}, allowed: \[([\w, ]+)\]', state['smf'])
+    allowed = allowed[1].split(', ') if allowed else ['IPV4']
+    given = kind.upper() in allowed or ('IPV4V6' in allowed and kind != 'Ethernet')
     addresses = []
     if kind in ('Ipv4', 'Ipv4v6') and not fault('no-ipv4'):
         addresses.append(FOUR[name] + '/24')
@@ -58,6 +84,9 @@ def start_ue(name):
             addresses.append(GLOBAL[name] + '/64')
     state['ues'][name] = {'kind': kind, 'up': given and not fault('no-session'), 'addresses': addresses,
                           'cm': 'CM-CONNECTED', 'flow': None, 'gate': 'ENABLED', 'more': 0, 'dad': False}
+    ue = state['ues'][name]
+    ue['refused'] = read_by_smf(name) if dnn == 'factory' and given else None
+    ue['up'] = ue['up'] and ue['refused'] is None
 
 
 def capture(line, file='n3.txt'):
@@ -131,11 +160,52 @@ def question(what, target):
     end(MAC['ue-1'] if any(a.startswith(target + '/') for a in ue['addresses']) else 'none')
 
 
+def limited(pod, args):
+    """Frames in a session with one allowed address and tag."""
+    to, kind, vlan = args[1], args[2], args[4]
+    own = args[5] if len(args) > 5 else MAC[pod]
+    mac, tag = state['ues']['ue-1'].get('limits') or [None, None]
+    right = (tag is None or vlan == str(tag) or fault('any-tag') or (vlan == 'none' and fault('no-tag-passes')))
+    if pod == 'upf':
+        right = (right or fault('any-tag-down')) and to in state['seen'] and not fault('nothing-down')
+    else:
+        right = right and (mac in (None, own) or fault('any-address')) and not fault('nothing-up')
+    line = ('out' if pod == 'upf' else 'in') + ' qfi=1 ' + (f'eth {kind}' if vlan == 'none' else f'vlan {vlan} {kind}')
+    if pod == 'upf' and not right:
+        end('sent 3')
+    for _ in range(3):
+        capture(line)
+        if right:
+            capture(f'{own} {to} {kind}', 'down.txt' if pod == 'upf' else 'up.txt')
+    if right and pod != 'upf':
+        state['seen'].append(own)
+    end('sent 3')
+
+
+def sm_data():
+    """The answer of the UDM for ue-1."""
+    if fault('waits'):  # the run is stopped here
+        open(STUB + '/waits', 'w').close()
+        while not os.path.exists(STUB + '/go'):
+            time.sleep(0.1)
+        sys.exit(1)
+    kind, mac, tag = factory('ue-1')
+    if kind == 9:
+        state['warnings'] += 0 if fault('no-warning') else 1
+        end(json.dumps([{'singleNssai': {'sst': 1}, 'dnnConfigurations': {'internet': {}}}]))
+    config = {'pduSessionTypes': {'allowedSessionTypes': ['IPV4V6' if fault('sm-data-type') else {5: 'ETHERNET', 3: 'IPV4V6'}[kind]]}}
+    if mac and not fault('sm-data-limits'):
+        config.update(allowedMacAddresses=[mac.replace(':', '-')], vlanTagAllowed=[{'vlanTagValue': f'{tag:04x}'}])
+    end(json.dumps([{'singleNssai': {'sst': 1}, 'dnnConfigurations': {'factory': config}}]))
+
+
 def perl(pod, mode, args):
     if mode in ('n3', 'frames'):
         end('no packet socket: Operation not permitted' if fault('no-capture') else 'ready')
     if mode == 'send':
         kind = args[2]
+        if kind.startswith('88d'):
+            limited(pod, args)
         if len(args) > 4:
             way, file = ('out', 'down.txt') if pod == 'upf' else ('in', 'up.txt')
             for _ in range(3):
@@ -177,6 +247,12 @@ def nr_cli(pod, command):
     if command == 'ps-release-all':
         state['ues'][pod]['up'] = fault('interface-stays')
         end('released')
+    if command == 'ps-establish --type Ethernet --apn factory --sst 1':
+        ue = state['ues'][pod]
+        kept = ue['limits'] if fault('old-limits') else None
+        ue['refused'] = read_by_smf(pod)
+        ue['up'], ue['limits'] = ue['refused'] is None, kept or ue['limits']
+        end('Initiating PDU session establishment')
     sys.exit(f'nr-cli {command}')
 
 
@@ -226,6 +302,9 @@ def af(method, path, body):
 
 def shell(pod, script, args):
     ue = state['ues'].get(pod)
+    if 'exec curl' in script and pod == 'udm':
+        assert args[0] == 'nudm-sdm/v2/imsi-999700000000201/sm-data', args
+        sm_data()
     if 'command -v nr-cli' in script or script.startswith('cat >/tmp/nr-cli'):
         end('' if 'chmod' in script else 'nr-cli', 1 if fault('no-nr-cli') else 0)
     if script == 'ip rule && ip -6 rule':
@@ -299,7 +378,14 @@ text = ' '.join(args)
 if args[0] == 'exec':
     args = args[2:] if args[1] == '-i' else args[1:]
     if args[0] == 'mongo-0':
-        end('seeded ' + re.search(r"s\.imsi = '(\d+)'", args[-1])[1])
+        imsi = re.search(r"s\.imsi = '(\d+)'", args[-1])[1]
+        ue = 'ue-' + imsi[-1]
+        state['records'][ue] = re.search(r"name: 'factory', default_dnn_indicator: false(.*)\}\];", args[-1])[1]
+        if state['udm'] and state['pods'].get(ue) and state['ues'][ue]['up']:
+            state['told'] += 0 if fault('not-told') else 1
+            if fault('changes-at-once'):
+                read_by_smf(ue)
+        end('seeded ' + imsi)
     pod, command = args[0].split('/')[1], args[args.index('--') + 1:]
     if not state['pods'].get(pod, 0 if pod.startswith('ue-') else 1):
         sys.exit(f'no pod of {pod}')
@@ -313,6 +399,12 @@ if args[:2] == ['patch', 'configmap']:
 if args[:2] == ['rollout', 'restart']:
     assert not any(state['pods'].get(u) for u in ('ue-1', 'ue-2')), 'the UEs are on while the SMF restarts'
     state['smf'] = file_of('smf.yaml')
+    end()
+if args[:3] == ['set', 'env', 'deployment/smf']:
+    assert args[3] in ('SMF_UDM=1', 'SMF_UDM-'), args
+    if fault('no-set-env') and args[3] == 'SMF_UDM=1':
+        sys.exit('forbidden')
+    state['udm'] = args[3] == 'SMF_UDM=1'
     end()
 if args[:2] == ['rollout', 'status']:
     end()
@@ -330,5 +422,13 @@ if args[:2] == ['get', 'pod']:
 if args[:2] == ['get', 'pods']:
     end(' '.join(f'{c}={1 if c == "upf" and fault("restarted") else 0}' for c in ('gnb', 'pcf', 'smf', 'ue', 'ue', 'upf')))
 if args[0] == 'logs':
+    pod = args[1].split('/')[1]
+    if pod == 'udr':
+        who = '[imsi-999700000000201] ' if fault('named') else ''
+        end('\n'.join([f'{who}the DNN "factory" of a subscriber record is not served: its type 9 is not known'] * state['warnings']))
+    if pod == 'smf':
+        end('\n'.join(['Nudm_SDM_Notification for ref=1'] * state['told']) or 'a line')
+    if pod.startswith('ue-') and state['ues'][pod].get('refused'):
+        end(f'PDU Session Establishment Reject: cause X (#{state["ues"][pod]["refused"]})')
     end('a line')
 sys.exit(f'not known: {text}')

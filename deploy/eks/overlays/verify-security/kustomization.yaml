@@ -7,7 +7,9 @@
 #   production.yaml    the profile, and addresses that the certificates name
 #   callers.yaml       a pod with the certificates of NFs that do not run here
 #   caller.sh          its requests
+#   nswo.pl            the answer of a UE to EAP-AKA', for caller.sh
 #   mbsmf.yaml         an MB-SMF, started by its case
+#   scp.yaml           an SCP, started by its case
 #   scenario.sh        the run; see its header
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the
 #                      kubectl they use
@@ -24,10 +26,12 @@ resources:
   - ../demo
   - callers.yaml
   - mbsmf.yaml
+  - scp.yaml
 configMapGenerator:
   - name: verify-security
     files:
       - caller.sh
+      - nswo.pl
 generatorOptions:
   disableNameSuffixHash: true
 patches:

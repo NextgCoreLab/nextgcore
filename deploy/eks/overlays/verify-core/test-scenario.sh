@@ -714,7 +714,8 @@ assert ue.pop('power_saving') == {'edrx_cycle_ms': 40960} and ue == was # of `ed
 for case, sessions in (('ambr', []), ('dnn', [{'type': 'Ipv4', 's_nssai': {'sst': 1, 'sd': None}, 'apn': None, 'is_emergency': False}])):
     assert load(f'alone-{case}/scenario/ue-core.yaml')['sessions'] == sessions
 PY
-cat >"${T}/faults" <<'FAULTS'
+after_fault() { restored "$1"; }
+fails_alone <<'FAULTS'
 no-plmns|plmns|FAIL plmns:
 no-resync|resync|1: registered after 0/0
 resync-twice|resync|1: registered after 2/2
@@ -956,23 +957,14 @@ long-default|edrx|10.24 s: given=no
 refused-default|edrx|paged at once=2/3
 stays-connected|edrx|ue-core is not idle
 FAULTS
-i=0
-while IFS='|' read -r fault case text; do # each in a directory of its own, four at a time
-  run "${fault}-${case}" "${case}" "${fault}" </dev/null &
-  i=$((i + 1)); ((i % 4)) || wait
-done <"${T}/faults"
-wait
-while IFS='|' read -r fault case text; do
-  d="${T}/${fault}-${case}"
-  grep -q "^FAIL ${case}: " "${d}/log" && grep -qF -- "${text}" "${d}/log" && restored "${d}" \
-    && ok "${fault}: ${case} fails" || { nok "${fault}: ${case} fails, ${text}"; cat "${d}/log"; }
-done <"${T}/faults"
 grep -q '^PASS result: ' <(run removal-noted result removal-noted; cat "${T}/removal-noted/log") && ok "a result that is marked as removed" || nok "a result that is marked as removed"
-stops two-policies 'has not the lines to change'
-stops two-udms 'udm.yaml has not the line to change'
-stops two-nssfs 'nssf.yaml or gnb.yaml has not the lines to change'
-stops no-cli 'the gNB does not get nr-cli'
-stops no-seed 'FAIL plmns: ue-core did not start'
-stops restarted 'containers restarted, or are not there: amf=0 ausf=0 gnb=0 nssf=0 pcf=0 smf=1'
+stops_all <<'STOPS'
+two-policies|has not the lines to change
+two-udms|udm.yaml has not the line to change
+two-nssfs|nssf.yaml or gnb.yaml has not the lines to change
+no-cli|the gNB does not get nr-cli
+no-seed|FAIL plmns: ue-core did not start
+restarted|containers restarted, or are not there: amf=0 ausf=0 gnb=0 nssf=0 pcf=0 smf=1
+STOPS
 [[ ! -e "${T}/unexpected" ]] && ok "no other request" || { nok "other requests"; sort "${T}/unexpected" | uniq -c | head; }
 finish
