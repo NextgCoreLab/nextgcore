@@ -250,12 +250,31 @@ areas_back() { # what `areas` did
   areas_on="" smf_changed=""
   return "${rc}"
 }
+WITH_TOKENS=(deployment/ausf deployment/nssf deployment/pcf deployment/smf deployment/udm) # and the AMFs
+tokens_off=""
+tokens() { # 0|1: whether these NFs ask for access tokens and use them
+  local d
+  "${K[@]}" set env "${WITH_TOKENS[@]}" "NEXTGCORE_SBI_OAUTH2_REQUIRE=$1" >/dev/null || return
+  for d in "${WITH_TOKENS[@]}"; do up "${d#*/}" || return; done
+}
+without_tokens() { # and the NSSF names the AMF Set of the second AMF
+  config nextgcore-configs nssf.yaml >"${S}/nssf.yaml" \
+    && awk '{print} /^nssf:$/ {print "  amf_set_id: \"999-70-02-002\""}' "${S}/nssf.yaml" >"${S}/nssf-set.yaml" || return
+  grep -q '^  amf_set_id: ' "${S}/nssf-set.yaml" || { seen="nssf.yaml has not what the case changes"; return 1; }
+  tokens_off=1
+  patch_file nextgcore-configs nssf.yaml "${S}/nssf-set.yaml" && tokens 0 || { seen="the NFs did not start without tokens"; return 1; }
+}
+tokens_back() { # what `without_tokens` did
+  [[ -n "${tokens_off}" ]] || return 0
+  patch_file nextgcore-configs nssf.yaml "${S}/nssf.yaml" && tokens 1 && tokens_off=""
+}
 finish() {
-  signal smf nf-binary CONT
+  signal smf nf-binary CONT; signal amf-2 nf-binary CONT
   stop ue-two; stop gnb-two; stop mbsmf; stop amf-2; stop amf
   local rc=0
   env_back || rc=1
   areas_back || rc=1
+  tokens_back || rc=1
   patch_file nextgcore-configs amf.yaml "${S}/amf.yaml" && start amf || rc=1
   size gnb 1; size ue 1
   return "${rc}"
@@ -273,11 +292,12 @@ for c in ${CASES}; do
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
   mkdir -p "${S}/${c}"
   for who in ue amf amf-2 smf ${areas_on:+${NSACFS}} $(for ((n = 0; n < gnbs; n++)); do echo "gnb-${n}"; done); do log_of "${who}" >"${S}/${c}/${who}.log"; done
-  signal smf nf-binary CONT
+  signal smf nf-binary CONT; signal amf-2 nf-binary CONT
   r="$(restarts amf amf-2 smf udm pcf)"
   [[ "${r}" == "amf-2=0 amf=0 pcf=0 smf=0 udm=0" ]] || restarted+=" [${c}: ${r}]"
   env_back || die "after ${c}: the AMFs have not their environment back"
   areas_back || die "after ${c}: the SMF has not its configuration back"
+  tokens_back || die "after ${c}: the NFs have not their settings back"
 done
 [[ -z "${restarted}" ]] || die "containers restarted, or are not there:${restarted}"
 trap - EXIT

@@ -20,6 +20,8 @@ spec:
         app.kubernetes.io/name: amf-2
         app.kubernetes.io/part-of: nextgcore
     spec:
+      # scenario.sh stops the AMF for a moment (kustomization.yaml).
+      shareProcessNamespace: true
       # #1617: the nf-tls files are group fsGroup, mode 0440, so the NF reads its key as
       # the image's non-root user.
       securityContext:
