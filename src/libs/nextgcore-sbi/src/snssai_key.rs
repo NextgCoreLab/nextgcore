@@ -174,6 +174,10 @@ mod tests {
         // No writer mixes them. One key of the specification decides, wherever it is.
         assert_eq!(found(&["01", "80", "9"], 80, None).as_deref(), Some("80"));
         assert_eq!(found(&["9", "80", "0a"], 128, None), None);
+        assert_eq!(found(&["1", "80", "fe"], 128, None), None);
+        // A zero or a letter in one other key is enough for the old form.
+        assert_eq!(found(&["01", "80"], 128, None).as_deref(), Some("80"));
+        assert_eq!(found(&["80", "fe"], 128, None).as_deref(), Some("80"));
         // What is no slice says nothing.
         assert_eq!(found(&["x", "*", "80"], 80, None).as_deref(), Some("80"));
         assert_eq!(found(&[], 1, None), None);
