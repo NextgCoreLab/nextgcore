@@ -50,36 +50,45 @@ pub(crate) struct ServedTls {
     current: RwLock<Arc<ServerConfig>>,
 }
 
-impl ServedTls {
-    /// Read the files of `config` for the listener on `listener`. The second
-    /// value is what they held, for [`ServedTls::watch`].
-    fn load(config: &SbiServerConfig, listener: &str) -> SbiResult<(Self, Contents)> {
+/// The TLS files of a listener that does not have its port yet: whatever is wrong
+/// with them is found before a client can connect (#3876).
+pub(crate) struct LoadedTls {
+    config: SbiServerConfig,
+    tls: Arc<ServerConfig>,
+    not_after: Option<u64>,
+    seen: Contents,
+}
+
+impl LoadedTls {
+    /// Read the files of `config`.
+    pub(crate) fn read(config: &SbiServerConfig) -> SbiResult<Self> {
         // Read before the configuration is built: a file that changes between the
         // two then differs at the next look.
         let seen = Contents::read(config);
         let (tls, not_after) = config.build_tls_config(false)?;
-        let served = Self {
+        Ok(Self {
             config: config.clone(),
-            listener: listener.to_string(),
-            current: RwLock::new(tls),
-        };
-        served.publish(not_after);
-        Ok((served, seen))
+            tls,
+            not_after,
+            seen,
+        })
     }
 
-    /// Read the files of `config`, and look at them again until `stopped`
+    /// Serve them on `listener`, and look at the files again until `stopped`
     /// changes or its sender is gone.
-    pub(crate) fn start(
-        config: &SbiServerConfig,
-        listener: &str,
-        stopped: watch::Receiver<bool>,
-    ) -> SbiResult<Arc<Self>> {
-        let (served, seen) = Self::load(config, listener)?;
-        let served = Arc::new(served);
-        tokio::spawn(served.clone().watch(seen, stopped));
-        Ok(served)
+    pub(crate) fn serve(self, listener: &str, stopped: watch::Receiver<bool>) -> Arc<ServedTls> {
+        let served = Arc::new(ServedTls {
+            config: self.config,
+            listener: listener.to_string(),
+            current: RwLock::new(self.tls),
+        });
+        served.publish(self.not_after);
+        tokio::spawn(served.clone().watch(self.seen, stopped));
+        served
     }
+}
 
+impl ServedTls {
     /// The acceptor for a connection that arrives now.
     pub(crate) fn acceptor(&self) -> TlsAcceptor {
         TlsAcceptor::from(

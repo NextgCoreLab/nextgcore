@@ -1,9 +1,12 @@
-//! The PDN type of a connection that starts in EPS (#3542, TS 23.401 §5.3.1.1).
+//! The PDN type of a connection that starts in EPS (#3542, TS 23.401 §5.3.1.1), or that a UE takes
+//! there from 5GS without N26 (#3818).
 //!
 //! What an APN may have is configured as for 5GS ([`crate::session_types`]). The numbers of the
 //! IP types are the same in EPS and 5GS. No other type is served here.
 
+use crate::context::{PduSessionType, SmfSess};
 use crate::gtp_build::Gtp2Cause;
+use crate::gtp_handler::CreateSessionRequest;
 use crate::policy::pdu_session_type::{IPV4, IPV4V6, IPV6};
 use crate::session_types::{Allowed, Refused};
 
@@ -60,6 +63,32 @@ impl Asked {
             false => Gtp2Cause::NewPdnTypeDueToNetworkPreference,
         };
         Some((selected, cause))
+    }
+}
+
+/// The cause of the answer to `req`, whose UE wants to keep the PDU session `sess`. The connection
+/// has all addresses of the session, or `Err`: with "Context Not Found" the UE asks for a new one.
+/// `either`: the DNN has both IP versions, so that the UE can have the other one with a second
+/// connection.
+pub(crate) fn of_session(
+    sess: &SmfSess,
+    req: &CreateSessionRequest,
+    either: bool,
+) -> Result<Gtp2Cause, Gtp2Cause> {
+    let asked = req.pdn_type;
+    if ![IPV4, IPV6, IPV4V6].contains(&asked) {
+        return Err(Gtp2Cause::PreferredPdnTypeNotSupported);
+    }
+    let address = sess.address();
+    let held = address.pdu_session_type();
+    let is_ip = !address.is_none() && sess.session_type == PduSessionType::of(held);
+    match (held, asked) {
+        _ if !is_ip => Err(Gtp2Cause::ContextNotFound),
+        (IPV4V6, IPV4V6) if !req.dual_address_bearer => Err(Gtp2Cause::ContextNotFound),
+        _ if held == asked => Ok(Gtp2Cause::RequestAccepted),
+        (_, IPV4V6) if either => Ok(Gtp2Cause::NewPdnTypeDueToSingleAddressBearerOnly),
+        (_, IPV4V6) => Ok(Gtp2Cause::NewPdnTypeDueToNetworkPreference),
+        _ => Err(Gtp2Cause::ContextNotFound),
     }
 }
 

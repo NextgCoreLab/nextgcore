@@ -537,6 +537,40 @@ async fn a_change_of_the_conditions_closes_a_container_2737() {
     chf.stop().await;
 }
 
+/// #3860: the CHF gets the RAT type that the AMF gave. When it changes, the usage until then
+/// is reported at once, with the RAT type that it was on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chf_hears_of_another_rat_type_3860() {
+    alone!(_state);
+    let chf = Chf::start(limits(0)).await;
+    let net = Net::new(9, all_traffic()).await;
+    update(
+        &net,
+        merged(at_cell("000000001", "000001"), json!({ "ratType": "NR" })),
+    )
+    .await;
+    until("the conditions", || {
+        let session = net.binding().usage.charging.expect("charged");
+        let conditions = serde_json::to_string(&session.conditions).unwrap();
+        conditions.contains("000000001")
+    })
+    .await;
+    net.uplink(OTHER, 2).await;
+    net.until_counted(2000).await;
+    update(&net, json!({ "ratType": "EUTRA" })).await;
+    chf.until("the Update", |g| g.requests.len() == 2).await;
+    let body = chf.got().requests[1].1.clone();
+    assert_eq!(triggers(&body), ["RAT_CHANGE"]);
+    let used = containers(&body, 10);
+    assert_eq!(used[0]["totalVolume"], 2000);
+    assert_eq!(used[0]["pDUContainerInformation"]["rATType"], "NR");
+    let session = &body["pDUSessionChargingInformation"]["pduSessionInformation"];
+    assert_eq!(session["ratType"], "EUTRA", "the session as it is now");
+    net.release().await;
+    chf.until("the Termination", Got::done).await;
+    chf.stop().await;
+}
+
 /// The number of changes is a limit, too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_changes_are_limited_2737() {

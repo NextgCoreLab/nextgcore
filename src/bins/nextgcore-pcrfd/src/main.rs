@@ -68,8 +68,8 @@ struct Args {
     #[arg(long)]
     diameter_addr: Option<String>,
 
-    /// Maximum number of sessions
-    #[arg(long, default_value = "1024")]
+    /// The most Gx sessions at a time; the CCR of a further one is refused. 0: no limit
+    #[arg(long, default_value_t = 0)]
     max_sess: usize,
 
     /// JSON snapshot file for the Gx/Rx session tables (#57).
@@ -648,7 +648,7 @@ mod tests {
         assert_eq!(args.config, "/etc/nextgcore/pcrf.yaml");
         assert_eq!(args.log_level, None);
         assert_eq!(args.diameter_config, None);
-        assert_eq!(args.max_sess, 1024);
+        assert_eq!(args.max_sess, 0, "no limit");
         assert_eq!(args.db_name, None);
         assert!(!args.kill);
     }

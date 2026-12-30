@@ -83,6 +83,9 @@ struct Records<T> {
     unauthenticated: BTreeSet<u64>,
     /// And those for which [`UeIdentity::is_unauthenticated_emergency`] does.
     unauthenticated_emergency: BTreeSet<u64>,
+    /// And those of the UEs that are registered. A provisional record is none of them: it
+    /// stands for a UE that has another record.
+    registered: BTreeSet<u64>,
 }
 
 impl<T: UeIdentity> Records<T> {
@@ -97,6 +100,10 @@ impl<T: UeIdentity> Records<T> {
             (
                 ue.is_some_and(T::is_unauthenticated_emergency),
                 &mut self.unauthenticated_emergency,
+            ),
+            (
+                ue.is_some_and(|ue| ue.is_registered() && !ue.is_provisional()),
+                &mut self.registered,
             ),
         ] {
             if belongs {
@@ -145,6 +152,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
                 ues: HashMap::new(),
                 unauthenticated: BTreeSet::new(),
                 unauthenticated_emergency: BTreeSet::new(),
+                registered: BTreeSet::new(),
             }),
         }
     }
@@ -375,6 +383,11 @@ impl<T: Clone + UeIdentity> UeStore<T> {
         guard.unauthenticated_emergency.iter().copied().collect()
     }
 
+    /// How many UEs are registered, without a look at each record (#3864).
+    pub fn registered_len(&self) -> usize {
+        self.read().registered.len()
+    }
+
     /// How many UEs are live.
     pub fn len(&self) -> usize {
         self.read().ues.len()
@@ -391,6 +404,7 @@ impl<T: Clone + UeIdentity> UeStore<T> {
         guard.ues.clear();
         guard.unauthenticated.clear();
         guard.unauthenticated_emergency.clear();
+        guard.registered.clear();
     }
 
     /// Remove every record for which `pred` returns false, returning the ids
@@ -476,6 +490,8 @@ mod tests {
     struct TestUe {
         amf_ue: AmfUe,
         ran_ue_ngap_id: u32,
+        registered: bool,
+        provisional: bool,
     }
 
     impl UeIdentity for TestUe {
@@ -484,6 +500,12 @@ mod tests {
         }
         fn amf_ue_mut(&mut self) -> &mut AmfUe {
             &mut self.amf_ue
+        }
+        fn is_provisional(&self) -> bool {
+            self.provisional
+        }
+        fn is_registered(&self) -> bool {
+            self.registered
         }
         fn is_unauthenticated(&self) -> bool {
             self.amf_ue.supi.is_none()
@@ -499,6 +521,8 @@ mod tests {
         TestUe {
             amf_ue,
             ran_ue_ngap_id: id as u32,
+            registered: false,
+            provisional: false,
         }
     }
 
@@ -533,6 +557,77 @@ mod tests {
         held(&[11]);
         store.clear();
         held(&[]);
+    }
+
+    /// #3864: every method that writes a record keeps the number of registered UEs right.
+    #[test]
+    fn the_registered_ues_follow_every_write() {
+        let store = UeStore::<TestUe>::new();
+        let held = |expected: usize, what: &str| {
+            assert_eq!(store.registered_len(), expected, "{what}");
+            let counted = store.count_matching(|u| u.registered && !u.provisional);
+            assert_eq!(counted, expected, "{what}");
+        };
+        let registered = |id| TestUe {
+            registered: true,
+            ..ue(id, Some("imsi-001010000000001"))
+        };
+        for id in 1..=4 {
+            store.insert(id, ue(id, None));
+        }
+        held(0, "none has registered");
+        for id in 1..=3 {
+            store.with_mut(id, |u| u.registered = true);
+        }
+        held(3, "registered");
+        store.with_mut(1, |u| u.ran_ue_ngap_id = 100);
+        store.insert(1, registered(1));
+        held(3, "written again");
+        store.insert(5, registered(5));
+        held(4, "inserted registered");
+        store.with_mut(1, |u| u.registered = false);
+        held(3, "deregistered");
+        assert!(store.update(1, registered(1)));
+        held(4, "updated");
+        assert!(store.update(1, ue(1, None)));
+        held(3, "updated to an unregistered one");
+        assert!(!store.update(50, registered(50)));
+        held(3, "no record to update");
+
+        assert!(store.move_to(2, 20, |u| Some(u.clone())));
+        held(3, "moved");
+        assert!(store.move_to(20, 3, |u| Some(u.clone())));
+        held(2, "moved onto another registered one");
+        assert!(!store.move_to(3, 30, |_| None));
+        held(2, "not moved");
+        assert!(store.move_to(5, 6, |u| Some(TestUe {
+            registered: false,
+            ..u.clone()
+        })));
+        held(1, "moved and not registered any more");
+
+        store.insert(
+            7,
+            TestUe {
+                provisional: true,
+                ..registered(7)
+            },
+        );
+        held(1, "a provisional copy is no second UE");
+        store.with_mut(7, |u| u.provisional = false);
+        held(2, "it is the UE now");
+        store.with_mut(7, |u| u.amf_ue.uecm_dereg_token = Some("t".into()));
+        assert!(store.end_udm_registration(7).is_some());
+        held(2, "the registration at the UDM has ended");
+
+        store.remove(7);
+        store.remove(7);
+        held(1, "removed, once");
+        store.insert(8, registered(8));
+        store.retain_ids(|u| u.ran_ue_ngap_id != 8);
+        held(1, "dropped");
+        store.clear();
+        held(0, "cleared");
     }
 
     /// The defect #341 is about, as a store-level property: what the NGAP path

@@ -149,16 +149,10 @@ pub fn occupancy_threshold() -> Option<usize> {
     }
 }
 
-/// Whether the AMF is currently under NAS-level congestion, given `registered_ues`.
-///
-/// The count is passed in rather than read here so this stays a pure decision: the
-/// caller already holds the context lock, and taking it again inside would invert a lock
-/// order for no reason.
-pub fn is_active(registered_ues: usize) -> bool {
-    if is_forced() {
-        return true;
-    }
-    occupancy_threshold().is_some_and(|threshold| registered_ues >= threshold)
+/// Whether the AMF is currently under NAS-level congestion. `registered_ues` gives the number
+/// of registered UEs; it is asked only when there is a threshold to compare it with.
+pub fn is_active(registered_ues: impl FnOnce() -> usize) -> bool {
+    is_forced() || occupancy_threshold().is_some_and(|threshold| registered_ues() >= threshold)
 }
 
 /// The T3346 back-off in seconds for one more UE that is refused: a random one around the
@@ -247,20 +241,21 @@ mod tests {
     #[test]
     fn the_shipped_default_is_never_congested() {
         let _g = guard();
-        assert!(!is_active(0));
+        assert!(!is_active(|| 0));
         assert!(
-            !is_active(1_000_000),
+            !is_active(|| 1_000_000),
             "with no threshold configured, no occupancy is congestion"
         );
+        assert!(!is_active(|| panic!("the UEs are not counted then")));
     }
 
     #[test]
     fn occupancy_crosses_at_the_threshold_not_past_it() {
         let _g = guard();
         std::env::set_var("AMF_NAS_CONGESTION_THRESHOLD", "10");
-        assert!(!is_active(9));
-        assert!(is_active(10), "the threshold itself is congested");
-        assert!(is_active(11));
+        assert!(!is_active(|| 9));
+        assert!(is_active(|| 10), "the threshold itself is congested");
+        assert!(is_active(|| 11));
         std::env::remove_var("AMF_NAS_CONGESTION_THRESHOLD");
     }
 
@@ -268,9 +263,9 @@ mod tests {
     fn a_forced_posture_ignores_occupancy() {
         let _g = guard();
         let previous = set_forced(true);
-        assert!(is_active(0), "a declaration does not need a UE count");
+        assert!(is_active(|| 0), "a declaration does not need a UE count");
         set_forced(previous);
-        assert!(!is_active(0));
+        assert!(!is_active(|| 0));
     }
 
     /// #2008: a posture a test sets is seen by that test's thread only. Before, a
@@ -286,8 +281,8 @@ mod tests {
         let _g = guard();
         let previous = set_forced(true);
         std::env::set_var("AMF_NAS_CONGESTION_THRESHOLD", "10");
-        assert!(is_active(0), "the test that forced it is congested");
-        let sibling = std::thread::spawn(|| (is_forced(), is_active(1_000_000)))
+        assert!(is_active(|| 0), "the test that forced it is congested");
+        let sibling = std::thread::spawn(|| (is_forced(), is_active(|| 1_000_000)))
             .join()
             .expect("sibling");
         assert_eq!(
@@ -304,7 +299,7 @@ mod tests {
         let _g = guard();
         std::env::set_var("AMF_NAS_CONGESTION_THRESHOLD", "lots");
         assert!(
-            !is_active(1_000_000),
+            !is_active(|| 1_000_000),
             "a typo must not silently enable load shedding"
         );
         std::env::remove_var("AMF_NAS_CONGESTION_THRESHOLD");

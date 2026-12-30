@@ -502,6 +502,9 @@ struct PagingYaml {
 #[derive(Debug, Default, Deserialize)]
 struct AmfSection {
     amf_name: Option<String>,
+    /// TS 23.501 §5.19.3, TS 38.413 §9.3.1.32: the weight with which a gNB gives this AMF its
+    /// new UEs. 255 when absent.
+    relative_capacity: Option<u8>,
     network_name: Option<NetworkNameYaml>,
     guami: Option<Vec<GuamiYaml>>,
     tai: Option<Vec<TaiYaml>>,
@@ -1186,6 +1189,9 @@ impl AmfApp {
             log::info!("AMF name: {name}");
             ctx.amf_name = Some(name);
         }
+        ctx.relative_capacity = amf_section
+            .relative_capacity
+            .unwrap_or(context::DEFAULT_RELATIVE_CAPACITY);
 
         // Network name
         if let Some(nn) = amf_section.network_name {
@@ -2962,7 +2968,8 @@ mod tests {
         };
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai.yaml",
-            "amf:\n  amf_name: amf-2033\n  allow_all_subscribed_nssai: true\n  \
+            "amf:\n  amf_name: amf-2033\n  relative_capacity: 100\n  \
+             allow_all_subscribed_nssai: true\n  \
              inter_amf_handover: false\n  security:\n    \
              horizontal_derivation_at_handover: true\n  emergency:\n    \
              s_nssai: { sst: 1, sd: 8243 }\n  default_dnn:\n    \
@@ -2997,6 +3004,13 @@ mod tests {
                 .allow_all_subscribed_nssai
         };
         assert!(policy());
+        // #3874
+        let capacity = || {
+            let ctx = context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.relative_capacity
+        };
+        assert_eq!(capacity(), 100);
         assert!(!namf_server::inter_amf_handover::is_on());
         assert!(namf_server::handover_to_amf::derives_kamf());
         let default_dnn = || {
@@ -3044,6 +3058,8 @@ mod tests {
         };
         assert_eq!(mico(), (set, set_drx));
         for (setting, wrong) in [
+            ("relative_capacity", "relative_capacity: 256"),
+            ("relative_capacity", "relative_capacity: -1"),
             ("nsac_service_area", "nsac_service_area: ' '"),
             ("nsac_service_area", "nsac_service_area: ENTIRE_PLMN"),
             ("mico", "mico: { max_t3512: 3601 }"),
@@ -3111,6 +3127,7 @@ mod tests {
             .expect("loads");
         remove_fixture(&path);
         assert!(!policy());
+        assert_eq!(capacity(), 255);
         assert!(namf_server::inter_amf_handover::is_on());
         assert!(!namf_server::handover_to_amf::derives_kamf());
         assert_eq!(default_dnn(), vec![]);

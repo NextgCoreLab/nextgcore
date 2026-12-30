@@ -15,6 +15,9 @@ use std::sync::{Arc, RwLock};
 // Constants
 // ============================================================================
 
+/// The Relative AMF Capacity without a setting: the most there is (TS 38.413 §9.3.1.32).
+pub const DEFAULT_RELATIVE_CAPACITY: u8 = 255;
+
 /// Maximum number of served GUAMI
 pub const NEXTGCORE_MAX_NUM_OF_SERVED_GUAMI: usize = 8;
 /// Maximum number of supported TA
@@ -629,7 +632,7 @@ pub struct AmfContext {
     pub amf_name: Option<String>,
 
     // NGSetupResponse
-    /// Relative capacity
+    /// `amf.relative_capacity`
     pub relative_capacity: u8,
 
     // Generator for unique identification
@@ -1831,7 +1834,7 @@ impl AmfContext {
             short_name: NetworkName::default(),
             full_name: NetworkName::default(),
             amf_name: None,
-            relative_capacity: 255,
+            relative_capacity: DEFAULT_RELATIVE_CAPACITY,
             amf_ue_ngap_id_generator: AtomicU64::new(FIRST_AMF_UE_NGAP_ID),
             gnb_list: RwLock::new(HashMap::new()),
             amf_ue_list: RwLock::new(HashMap::new()),
@@ -2636,7 +2639,9 @@ impl AmfContext {
             .unwrap_or_default()
     }
 
-    pub fn amf_ue_count(&self) -> usize {
+    /// The length of the list, which has not the UEs that registered over NGAP.
+    #[cfg(test)]
+    fn amf_ue_count(&self) -> usize {
         self.amf_ue_list.read().map(|l| l.len()).unwrap_or(0)
     }
 
@@ -6037,6 +6042,16 @@ impl AmfUe {
     /// The bit of PDU session `psi` (TS 24.007 §11.2.3.1b: 1 to 15) in a set of sessions.
     pub(crate) fn psi_bit(psi: u8) -> u16 {
         1u16.checked_shl(psi.into()).unwrap_or(0)
+    }
+
+    /// The `RatType` (TS 29.571 §5.4.3.2) that the UE uses, by its cell: E-UTRA at an
+    /// ng-eNB, else NR, which is NR RedCap for a UE that said so (TS 23.501 §5.41).
+    pub fn rat_type(&self) -> &'static str {
+        match (self.nr_cgi.eutra, self.redcap_indication) {
+            (true, _) => "EUTRA",
+            (false, true) => "NR_REDCAP",
+            (false, false) => "NR",
+        }
     }
 
     /// Record that the UE's location (`nr_tai`/`nr_cgi`) was acquired now.
