@@ -17,6 +17,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CASES=""
 # shellcheck source=cases-nef.sh
 source "${here}/cases-nef.sh"
+# shellcheck source=cases-ees.sh
+source "${here}/cases-ees.sh"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
 UE=999700000000111 MSISDN=821000000111
@@ -58,12 +60,16 @@ REPORTS='[r for n in d for r in n.get("monitoringEventReports", [])]'
 REVOKED='[r for n in d for r in n.get("consentsRevoked", [])]'
 some_got() { [[ "$(got "len($1)")" =~ ^[1-9] ]]; } # EXPR
 
-ask() { # NAME AF METHOD PATH [BODY]: an AF asks the NEF; the body into $S/NAME.json, the status printed
-  local name="$1"; shift
-  "${K[@]}" exec deploy/af -c af -- sh /af/af.sh ask "$@" </dev/null >"${S}/${name}.txt" 2>/dev/null
+answer() { # NAME POD SCRIPT...: a request that SCRIPT sends in the pod; the body into $S/NAME.json, the status printed
+  local name="$1" pod="$2"; shift 2
+  "${K[@]}" exec "deploy/${pod}" -c "${pod}" -- sh "$@" </dev/null >"${S}/${name}.txt" 2>/dev/null
   tail -2 "${S}/${name}.txt" | head -1 | tr -d '\r' >"${S}/${name}.location"
   sed '$d' "${S}/${name}.txt" | sed '$d' >"${S}/${name}.json"
   tail -1 "${S}/${name}.txt"
+}
+ask() { # NAME AF METHOD PATH [BODY]: an AF asks the NEF
+  local name="$1"; shift
+  answer "${name}" af /af/af.sh ask "$@"
 }
 id_of() { sed 's|.*/||' "${S}/$1.location"; } # NAME: the last part of its Location
 t8() { # MONITORING_TYPE [MEMBERS]: a T8 subscription of the AF for ue-exposure
@@ -159,11 +165,11 @@ restore() {
 gnb_cli gnb ue-list >"${S}/gnb.txt" || die "the gNB does not get nr-cli"
 trap 'restore || say "the NFs have not their configuration back"' EXIT
 patch_file nextgcore-configs amf.yaml "${S}/amf-two-areas.yaml" && roll amf || die "the AMF did not start with two tracking areas"
-rolled af && rolled nef && wait_for 60 in_log nef 'NextGCore NEF ready' || die "the AF or the NEF did not start"
+rolled af && rolled ees && rolled nef && wait_for 60 in_log nef 'NextGCore NEF ready' || die "the AF, the EES or the NEF did not start"
 
 run_cases
 for nf in amf nef udm; do log_of "${nf}" >"${S}/${nf}.log"; done
-[[ "$(restarts af amf gnb nef smf udm udr | tee "${S}/restarts.txt")" == "af=0 amf=0 gnb=0 nef=0 smf=0 udm=0 udr=0" ]] \
+[[ "$(restarts af amf ees gnb nef smf udm udr | tee "${S}/restarts.txt")" == "af=0 amf=0 ees=0 gnb=0 nef=0 smf=0 udm=0 udr=0" ]] \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
 [[ "$(nef_ends)" == "${NEF_STOPS}" ]] || die "the NEF has ended $(nef_ends) times, and was stopped ${NEF_STOPS} times"
 [[ -z "${failed}" ]] || verdict

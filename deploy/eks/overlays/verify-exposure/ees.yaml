@@ -1,0 +1,114 @@
+# The EES of verify-exposure. It asks the NEF for the location of a UE. An EEC comes with a token
+# of its ECS (ees.eec_tokens), an EAS with one of the NRF. The init container makes the keys of
+# both, with which ees.sh signs the tokens. They exist in this pod only.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: verify-exposure-ees-config
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+data:
+  ees.yaml: |
+    ees:
+      eec_tokens:
+        audience: ees.verify
+        issuers:
+          - issuer: ecs.verify
+            jwks_file: /keys/ecs.jwks
+      ue_location:
+        nef_uri: http://nef:7777
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ees
+  labels:
+    app.kubernetes.io/name: ees
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ees
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ees
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      initContainers:
+        - name: keys
+          image: nextgcore-rust/ees:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/ees/ees.sh", "keys", "/keys"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: ees
+              mountPath: /ees
+              readOnly: true
+            - name: keys
+              mountPath: /keys
+      containers:
+        - name: ees
+          image: nextgcore-rust/ees:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/config/ees.yaml", "--sbi-addr", "0.0.0.0", "--sbi-port", "7777",
+            "--oauth2-jwks-file", "/keys/nrf.jwks"]
+          ports:
+            - containerPort: 7777
+              name: sbi
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            # The NEF notifies at this address.
+            - name: NEXTGCORE_SBI_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: RUST_LOG
+              value: info
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: ees
+              mountPath: /ees
+              readOnly: true
+            - name: keys
+              mountPath: /keys
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: verify-exposure-ees-config
+        - name: ees
+          configMap:
+            name: verify-exposure-ees
+        - name: keys
+          emptyDir: {}

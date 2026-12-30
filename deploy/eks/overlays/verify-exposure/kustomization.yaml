@@ -7,10 +7,12 @@
 #   nef.yaml           the NEF, which scenario.sh can stop and start in its pod
 #   af.yaml            the AF: a pod with curl and a receiver of notifications
 #   af.pl, af.sh       that receiver, and the requests of the AF
+#   ees.yaml, ees.sh   the EES, and the requests of an EEC and of an EAS
 #   ran.yaml           ue-exposure, the UE that the cases use, and gnb-2 in tracking area 2
 #   udr-2.yaml         a UDR for other subscribers; gnb-2, udr-2 and the UE are not started
 #   scenario.sh        the run and what its cases share
 #   cases-nef.sh       the cases of the NEF
+#   cases-ees.sh       those of the EES
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
 # The other NFs, the gNB and the first UE are those of the demo base. ClusterIP only, no host
@@ -23,6 +25,7 @@ resources:
   - ../demo
   - nef.yaml
   - af.yaml
+  - ees.yaml
   - ran.yaml
   - udr-2.yaml
 configMapGenerator:
@@ -30,5 +33,8 @@ configMapGenerator:
     files:
       - af.pl
       - af.sh
+  - name: verify-exposure-ees
+    files:
+      - ees.sh
 generatorOptions:
   disableNameSuffixHash: true

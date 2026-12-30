@@ -19,7 +19,7 @@
 #                    the loss of connectivity once.
 #   loss      #3628  The UDR has lost its data. The AMF registers the UE at the UDM again, and then
 #             #3675  the NEF its subscription; the authentication status is there again. The NEF
-#                    stores its mappings of UE IDs again, and logs no MSISDN. The AF gets the loss
+#                    stores its mappings of UE IDs again, counts them, and logs no MSISDN. The AF gets the loss
 #                    of connectivity once when the UE leaves.
 #   groups    #3602  Two UDRs have different subscribers, and udr-2 also the data of any UE. The
 #                    NEF stores a mapping at udr-2 only.
@@ -178,12 +178,16 @@ case_loss() {
   status() { # of the UE's authentication status at the UDR
     at udr "subscription-data/imsi-${UE}/authentication-data/authentication-status" -o /dev/null -w '%{http_code}'
   }
+  restored_mappings() { # the counter of the NEF, which started anew after the mappings were made
+    "${K[@]}" exec deploy/nef -c nef -- curl -s --max-time 10 http://127.0.0.1:9090/metrics </dev/null 2>/dev/null \
+      | sed -n 's/^nef_udr_restoration_mappings_total{result="restored"} //p'
+  }
   wait_for 180 restored
   seen+="; restored: mappings=$(mappings_at udr "${MSISDN}")$(mappings_at udr "${second}")"
   for m in "${MSISDN}" "${second}"; do
     seen+=" $(ask "found-${m}" probe-af POST /nnef-ueid/v1/get-ueid-mapping "{\"gpsi\":\"msisdn-${m}\"}") $(get "found-${m}" 'd["appLayerId"]')"
   done
-  seen+=" event=$(order) authentication=$(status) logged=$(times nef "${MSISDN}|${second}")"
+  seen+=" counted=$(restored_mappings) event=$(order) authentication=$(status) logged=$(times nef "${MSISDN}|${second}")"
   seen+=" own=$(ask loss-own probe-af GET "${T8}/$(id_of loss)")"
 
   mark
@@ -191,7 +195,7 @@ case_loss() {
   wait_for 60 some_got "${REPORTS}"
   seen+="; lost: reasons=$(lost)"
   ask loss-end probe-af DELETE "${T8}/$(id_of loss)" >/dev/null
-  [[ "${seen}" == "mappings: 201 201; made: 201; restored: mappings=11 200 verify-${MSISDN} 200 verify-${second} event=after authentication=200 logged=0 own=200; lost: reasons=6" ]]
+  [[ "${seen}" == "mappings: 201 201; made: 201; restored: mappings=11 200 verify-${MSISDN} 200 verify-${second} counted=2 event=after authentication=200 logged=0 own=200; lost: reasons=6" ]]
 }
 
 case_groups() {
