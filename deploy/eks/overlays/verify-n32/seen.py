@@ -2,6 +2,7 @@
 """What one request of verify-n32 gave, in the columns of cases.txt.
 
 Usage: seen.py DIR NAME WHY
+       seen.py DIR NAME        only "status cause via", of NAME.txt alone
 
 DIR has, of the request NAME and the subscription sent after it (NAME.after):
 
@@ -23,7 +24,7 @@ import sys
 
 SEPP = '2.0 SEPP-sepp.5gc.mnc{}.mcc{}.3gppnetwork.org'
 HOME, VISITED = SEPP.format('070', '999'), SEPP.format('001', '001')
-VIA = {f'{HOME}, {VISITED}': 'both', HOME: 'home', VISITED: 'visited', None: '-'}
+VIA = {f'{HOME}, {VISITED}': 'both', f'{VISITED}, {HOME}': 'back', HOME: 'home', VISITED: 'visited', None: '-'}
 SUBSCRIPTIONS = '/nnrf-nfm/v1/subscriptions'
 REDIRECT = 'https://udm2.5gc.mnc070.mcc999.3gppnetwork.org:7444' + SUBSCRIPTIONS
 # curl's exit codes for a connection that the server ends in the TLS handshake. With
@@ -97,6 +98,10 @@ def seen(directory, name, why):
 
 
 def main(argv):
+    if len(argv) == 3:
+        status, headers, body = answer(read(*argv[1:2], f'{argv[2]}.txt'))
+        print(status, body.get('cause', '-'), VIA.get(headers.get('via'), repr(headers.get('via'))))
+        return 0
     if len(argv) != 4:
         sys.exit(__doc__)
     line = seen(*argv[1:])

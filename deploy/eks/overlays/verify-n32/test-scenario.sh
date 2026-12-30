@@ -32,6 +32,7 @@ sepp-home/sepp home sepp.5gc.mnc070.mcc999
 sepp-home/nrf home nrf.5gc.mnc070.mcc999
 sepp-home/udm home udm.5gc.mnc070.mcc999
 sepp-visited/sepp visited sepp.5gc.mnc001.mcc001
+sepp-visited/nrf visited nrf.5gc.mnc001.mcc001
 n32-peer/visited visited sepp.5gc.mnc001.mcc001
 n32-peer/other other sepp.5gc.mnc002.mcc002
 n32-peer/wrong-ca other sepp.5gc.mnc001.mcc001
@@ -54,6 +55,23 @@ lists sepp-visited home && ok "the visited SEPP has the list of the home CA" || 
 revoked="$(awk '/BEGIN X509 CRL/ {k++} k == 2' "${T}/pki/sepp-home/peer-crls.pem" | openssl crl -noout -text | sed -n 's/.*Serial Number: *//p')"
 [[ "serial=${revoked}" == "$(openssl x509 -in "${T}/pki/n32-peer/revoked.crt" -noout -serial)" ]] \
   && ok "only n32-peer/revoked is revoked" || nok "revoked: ${revoked}"
+# The lists for --n32-crl-host.
+L="${T}/pki/lists"
+serials() { openssl crl -inform DER -in "${L}/$1.crl" -noout -text | sed -n 's/.*Serial Number: *//p' | sort | xargs; }
+serial_of() { openssl x509 -in "${T}/pki/n32-peer/$1.crt" -noout -serial | cut -d= -f2; }
+for c in home:sepp-visited/home visited:sepp-home/visited other:sepp-home/other other-next:sepp-home/other; do
+  openssl crl -inform DER -in "${L}/${c%%:*}.crl" -noout -CAfile "${T}/pki/${c#*:}-ca.crt" 2>&1 | grep -q 'verify OK' \
+    && ok "the list ${c%%:*} is signed by its CA" || nok "the list ${c%%:*}"
+done
+[[ "$(serials other)" == "$(serial_of revoked)" && "$(serials other-next)" == "$(printf '%s\n' "$(serial_of revoked)" "$(serial_of other)" | sort | xargs)" ]] \
+  && ok "the next list also names n32-peer/other" || nok "lists: $(serials other), $(serials other-next)"
+python3 - "$(openssl crl -inform DER -in "${L}/other.crl" -noout -nextupdate | cut -d= -f2)" <<'PY' && ok "the first list of 002-02 ends within 10 minutes" || nok "the end of the first list"
+import calendar, sys, time
+left = calendar.timegm(time.strptime(sys.argv[1], '%b %d %H:%M:%S %Y GMT')) - time.time()
+assert 400 < left <= 600, left
+PY
+openssl x509 -in "${T}/pki/n32-peer/other.crt" -noout -text | grep -q 'URI:http://n32-crl:8080/other.crl' \
+  && ok "a certificate names the list of its CA" || nok "no distribution point"
 [[ -z "$(find "${T}/pki" -name '*ca*.key' ! -name wrong-ca.key)" && ! -e "${T}/pki/ca" ]] \
   && ok "no CA key is left" || nok "a CA key is left"
 
@@ -71,7 +89,7 @@ head -c 60 "${STUB_DIR}/request"; sleep 0.3; tail -c +61 "${STUB_DIR}/request"
 head -c "$(cat "${STUB_DIR}/length")" >"${STUB_DIR}/answer"
 STUB
 chmod +x "${T}/tls/openssl"
-target() { # STATUS BODY [PARTS]
+target() { # STATUS BODY [PARTS] [URIS]
   local d="${T}/work/$1" pid
   rm -rf "${d}"
   mkdir -p "${d}"
@@ -91,7 +109,8 @@ PY
   pid=$!
   for _ in $(seq 50); do [[ -s "${d}/answer" ]] && break; sleep 0.1; done
   kill "${pid}"; wait "${pid}" 2>/dev/null
-  if cmp -s "${d}/answer" "${d}/want" && grep -qxF "[target] request: ${#2} bytes${3:-} sha256=$(printf '%s' "$2" | openssl dgst -sha256 -r | cut -d' ' -f1)" "${d}/log"; then
+  if cmp -s "${d}/answer" "${d}/want" && grep -qxF "[target] request: ${#2} bytes${3:-} sha256=$(printf '%s' "$2" | openssl dgst -sha256 -r | cut -d' ' -f1)" "${d}/log" \
+    && [[ "$(sed -n 's/^\[target\] uris: //p' "${d}/log")" == "${4:-}" ]]; then
     ok "target.sh answers $1 and logs the hash of the body"
   else nok "target.sh, $1: $(cat "${d}/log")"; fi
 }
@@ -99,6 +118,7 @@ PY
 target 204 $'--b1\r\nA: b\r\n\r\nx\ny\r\n--b1\r\n\r\nz\r\n--b1--\r\n' " parts=$(printf '\r\nA: b\r\n\r\nx\ny\r\n\r\n\r\nz\r\n--\r\n' | openssl dgst -sha256 -r | cut -d' ' -f1)"
 target 307 'body with redirect-307 in it'
 target 308 'body with redirect-308 in it'
+target 204 '{"a":"https://x.y:1/b","c":["http://[::1]:2"]}' '' 'https://x.y:1 http://[::1]:2'
 target 204 'another body'
 grep -qx -- -Verify "${T}/work/204/args" && ok "target.sh requires a client certificate" || nok "target.sh takes any client"
 
@@ -109,8 +129,9 @@ cat >"${T}/bin/kubectl" <<'STUB'
 """Answers as cases.txt says, and keeps its calls and the logs in STUB_DIR/<case that
 runs>. STUB_BREAK: secret | patch | target | nrf | handshake | leak | restart | stays | first |
 second (no failed first or no second handshake of the visited SEPP), or
-<request>:<fault>, where a request is answered otherwise."""
-import hashlib, json, os, re, sys
+<request>:<fault>, where a request is answered otherwise. check() has the faults of the checks
+that are no request of cases.txt."""
+import base64, hashlib, json, os, re, sys
 args = sys.argv[3:]  # -n NAMESPACE
 D, BREAK, CASE = (os.environ.get(k, '') for k in ('STUB_DIR', 'STUB_BREAK', 'VERIFY_CASE'))
 D = os.path.join(D, CASE)
@@ -128,7 +149,14 @@ if args[0] == 'create':
     sys.exit(BREAK == 'secret' or not os.path.isdir(args[4].split('=')[1]))
 elif args[0] == 'patch':
     sys.exit(BREAK == 'patch')
+elif args[0] == 'get' and args[1].startswith('deployment/'):
+    print('' if BREAK == 'args' else '["-c", "x", "--n32-crl", "%s", "--n32f-target-port", "7443"]' % args[1][11:], end='')
+    sys.exit(0)
 elif args[0] in ('scale', 'rollout'):
+    if args[1:] == ['deployment/sepp-visited', '--replicas=1'] and CASE == 'prins' and BREAK != 'silent':
+        add('sepp', f'[t WARN  nextgcore_seppd::n32c_handler] [{VISITED}] the modification policy of the peer SEPP is not the peerModifiable of --peer-intermediary: x')
+    if args[1:] == ['deployment/sepp-visited', '--replicas=' + '10'[BREAK != 'early']] and BREAK != 'untold':
+        add('sepp', '[t INFO  nextgcore_seppd::n32_server] N32-f context 1 terminated: context and keys deleted')
     if args[1:] == ['deployment/sepp-home', '--replicas=0']:
         for log in ('nrf', 'sepp', 'target'):  # a new pod has new logs
             open(path(log), 'w').close()
@@ -136,7 +164,7 @@ elif args[0] in ('scale', 'rollout'):
 elif args[0] == 'logs':
     if args[1] == 'deploy/sepp-visited':
         if BREAK != 'handshake':
-            if CASE.startswith('recovery') and BREAK != 'first':
+            if (CASE.startswith('recovery') or CASE == 'crl') and BREAK != 'first':
                 print(f'[t ERROR nextgcore_seppd::peer_link] Peer SEPP [{HOME}] handshake failed, trying again: x')
             mode = 'PRINS (keys established)' if CASE.endswith('prins') else 'TLS'
             pods = 1 + (BREAK != 'second' and text('calls').count('scale deployment/sepp-home --replicas=0'))
@@ -156,12 +184,72 @@ elif args[0] == 'get' and args[-1] == 'name':
     print('pod/x' if BREAK == 'stays' else '', end='')
     sys.exit(0)
 elif args[0] == 'get':
-    print(f'sepp=0 nrf={int(BREAK == "restart")} target=0 sepp=0 peer=0 ', end='')
+    print(f'sepp=0 nrf={int(BREAK == "restart")} target=0 sepp=0 nrf=0 peer=0 crl=0 ', end='')
     sys.exit(0)
-assert args[:6] == ['exec', '-i', 'deploy/n32-peer', '-c', 'peer', '--'], args
+def reply(status, head={}, answer=None):
+    if status == 'tls':
+        print('\n[curl] status=000 exit=56')
+        sys.exit(56)
+    print(f'HTTP/2 {status} \r\n' + ''.join(f'{k}: {v}\r\n' for k, v in head.items()) + '\r\n'
+          + (json.dumps(answer) if answer else '') + f'\n[curl] status={status} exit=0')
+    sys.exit(0)
+def check():
+    """The requests of the checks: by what they are, as the programs would answer."""
+    url, given = args[-1], [a for i, a in enumerate(args) if args[i - 1] in ('-H', '--data-urlencode')]
+    of = lambda name, sep: next((a.split(sep, 1)[1] for a in given if a.split(sep)[0] == name), '')
+    crt, body = os.path.basename(args[args.index('--cert') + 1]), sys.stdin.read()
+    add('checks', ' '.join([args[2], crt, url]))
+    root, both = of('3gpp-Sbi-Target-apiRoot', ': '), {'via': f'2.0 SEPP-{HOME}, 2.0 SEPP-{VISITED}'}
+    name = lambda n, host, port, fault: f'https://{host}:{port}' if BREAK == fault else f'https://{n * 63}.{n * 9}.hidden.{host.split(".", 1)[1]}:{port}'
+    nrf, home, visited = f'nrf.{VISITED[5:]}', HOME[5:], VISITED[5:]
+    if '/nf-instances/' in url:
+        nf = json.loads(body)
+        assert (nf['nfType'], crt, args[2]) in (('UDM', 'udm.crt', 'deploy/sepp-home'), ('AMF', 'nf.crt', 'deploy/n32-peer')), nf
+        assert (nf['nfType'] == 'UDM') == bool(of('Authorization', ': '))
+        reply(201 if BREAK != 'unregistered' or nf['nfType'] == 'AMF' else 401, {}, nf)
+    if url.endswith('/oauth2/token'):
+        assert json.loads(of('targetPlmn', '=')) == {'mcc': '999', 'mnc': '70'} and of('targetNfType', '=') == 'UDM'
+        if of('scope', '=') != 'nudm-sdm' and BREAK != 'any-scope':
+            reply(400, {}, {'error': 'invalid_scope'})
+        claims = {'iss': 'x09' if BREAK == 'own-token' else 'x02', 'sub': 'x06', 'aud': 'UDM', 'scope': of('scope', '='),
+                  'consumerPlmnId': {'mcc': '001', 'mnc': '01'}, 'producerPlmnId': {'mcc': '999', 'mnc': '70'}}
+        if BREAK == 'no-plmn':
+            del claims['consumerPlmnId']
+        reply(200, {}, {'access_token': 'eyJ4Ijox.' + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=') + '.c2ln'})
+    if 'redirect-307' in body:
+        assert nrf in body and '//198.51.100.7:8080' in body
+        # The home NF gets the members in another order.
+        amf = 'https://198.51.100.7:8080' if BREAK == 'bare-address' else name('b', 'x.' + visited, 8080, None)
+        add('target', '[target] uris: ' + amf + ' ' + name('a', nrf, 7443, 'bare-name'))
+        reply(307, dict(both, location=name('c', f'udm2.{home}', 7444, 'bare-location') + '/nnrf-nfm/v1/subscriptions'))
+    if url.endswith('/bootstrapping'):
+        assert args[2] == 'deploy/sepp-home' and crt == 'udm.crt'
+        if root != name('a', nrf, 7443, 'bare-name') and BREAK != 'forged-taken':
+            reply(400)
+        if BREAK == 'lost':
+            reply(404, {'via': f'2.0 SEPP-{HOME}'})
+        reply(200, {'via': f'2.0 SEPP-{VISITED}, 2.0 SEPP-{HOME}'}, {'self': name('a', nrf, 7443, 'bare-link') + '/bootstrapping'})
+    if 'n32c-handshake' in url:
+        assert crt in ('other.crt', 'revoked.crt') and json.loads(body)['sender'] == SEPP.format('002', '002')
+        renewed = len(text('lists').splitlines()) == 4 and BREAK != 'not-renewed'
+        if BREAK == 'not-fetched' or crt == 'revoked.crt' and BREAK != 'revoked-taken' or crt == 'other.crt' and renewed:
+            why = 'UnknownRevocationStatus' if BREAK in ('not-fetched', 'ended') else 'Revoked'
+            if crt == 'other.crt': # one line in a minute, and that is it
+                add('sepp', f'[t WARN  nextgcore_sbi::tls] client certificate refused: ["{SEPP.format("002", "002")}"]: against the CA of that name: invalid peer certificate: {why} (0 more')
+            reply('tls')
+        reply(200, {}, {'selectedSecCapability': 'TLS'})
+    assert url.endswith('/nnrf-nfm/v1/subscriptions') and crt == 'nf.crt', args
+    reply(403 if BREAK == 'cut-off' else 201, both, {'subscriptionId': 'x'})
+if args[4] == 'crl':
+    assert args[:6] == ['exec', '-i', 'deploy/n32-peer', '-c', 'crl', '--'] and sys.stdin.buffer.read(1) == b'0'
+    add('lists', re.search(r'/www/(\w+)\.crl$', args[-1])[1])
+    sys.exit(BREAK == 'publish')
 rows = [r.split(None, 10) for r in open(os.environ['STUB_CASES']) if r.strip() and r[0] != '#']
 rows = [r for r in rows if r[1] == CASE or CASE == 'tls' and r[1] != 'prins' and r[1][:8] != 'recovery']
 i = len(text('sent').splitlines())
+if i == 2 * len(rows):
+    check()
+assert args[:6] == ['exec', '-i', 'deploy/n32-peer', '-c', 'peer', '--'], args
 name, _, to, cert, status, cause, via, location, arrived, _, why = rows[i // 2]
 why, after = why.strip(), i % 2 == 1
 fault = BREAK.partition(':')[2] if BREAK.partition(':')[0] == name else ''
@@ -236,7 +324,7 @@ run() { # NAME CASE [BREAK]: scenario.sh with the stub; its output in $T/NAME/lo
   local d="${T}/$1"
   mkdir -p "${d}/stub" "${d}/out"; echo 0 >"${d}/stub/now"
   PATH="${T}/bin:${PATH}" STUB_DIR="${d}/stub" STUB_CASES="${here}/cases.txt" STUB_BREAK="${3:-}" \
-    NAMESPACE=t VERIFY_CASE="$2" OUT="${d}/out" "${here}/scenario.sh" >"${d}/log" 2>&1
+    NAMESPACE=t VERIFY_POLL=10 VERIFY_CASE="$2" OUT="${d}/out" "${here}/scenario.sh" >"${d}/log" 2>&1
   echo $? >"${d}/rc"
   return "$(cat "${d}/rc")"
 }
@@ -261,15 +349,47 @@ judge() {
   done
 }
 total="$(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 !~ /^(prins|recovery-.*)$/' | wc -l | tr -d ' ')"
-run good all && grep -qxF "[scenario] PASS: ${total} requests" "${T}/good/log" \
-  && grep -qxF '[scenario] PASS: 8 requests' "${T}/good/log" && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-[[ "$(grep -cE '^\[scenario\] case [a-z-]+: PASS$' "${T}/good/log")" == 13 ]] && ok "thirteen cases" || nok "thirteen cases"
-grep -qxF '[scenario] PASS: tls recovery-tls prins recovery-prins' "${T}/good/log" && ok "four runs" || nok "four runs"
+total=$((total + 4)) # token-other-plmn
+run good all && grep -qxF "[scenario] PASS: ${total} checks" "${T}/good/log" \
+  && grep -qxF '[scenario] PASS: 13 checks' "${T}/good/log" && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+[[ "$(grep -cE '^\[scenario\] case [a-z-]+: PASS$' "${T}/good/log")" == 18 ]] && ok "18 cases" || nok "18 cases"
+grep -qxF '[scenario] PASS: tls recovery-tls hiding-tls crl prins recovery-prins hiding-prins' "${T}/good/log" && ok "seven runs" || nok "seven runs"
 stopped="$(sed -nE 's/^(scale|delete|get) (deployment.|secret )?(sepp-home|pods).*/\1/p' "${T}/good/stub/all/calls" | xargs)"
-[[ "${stopped}" == "scale delete get scale delete get scale delete get" ]] && ok "new pods for each run" || nok "between the runs: ${stopped}"
-for c in prins:2 recovery-prins:0; do
-  [[ "$(grep -c '^patch' "${T}/good/stub/${c%:*}/calls")" == "${c#*:}" ]] && ok "PRINS mode is set once: ${c}" || nok "PRINS mode is set once: ${c}"
-done
+[[ "${stopped}" == "get scale delete get scale delete get scale delete get scale delete get scale delete get scale delete get" ]] && ok "new pods for each run" || nok "between the runs: ${stopped}"
+# added DIR: the arguments that each patch adds to those of the render, "NAME: ARGUMENT..."; and
+# "- ARGUMENT..." for what it leaves out.
+added() {
+  sed -n '/^patch/{s/^patch deployment.\([^ ]*\) --type=json -p /\1 /;p;}' "$1/calls" | python3 -c '
+import json, sys
+for line in sys.stdin:
+    name, _, ops = line.partition(" ")
+    (op,) = json.loads(ops)
+    assert (op["op"], op["path"]) == ("replace", "/spec/template/spec/containers/0/args")
+    base, value = ["-c", "x", "--n32-crl", name, "--n32f-target-port", "7443"], op["value"]
+    out = [] if "--n32-crl" in value else base[2:4]
+    kept = [a for a in base if a not in out]
+    assert value[:len(kept)] == kept, value
+    print(name + ":", *value[len(kept):], *["-", *out] if out else [])' | sed 's/5gc.mnc070.mcc999.3gppnetwork.org/HOME/g; s/5gc.mnc001.mcc001.3gppnetwork.org/VISITED/g'
+}
+K=/etc/nextgcore/pki/hiding.key
+hide_home="--hide-domain HOME --hide-network 192.0.2.0/24 --topology-hiding-key ${K} --peer-sepp sepp.VISITED=https://sepp-visited:7778"
+hide_visited="--hide-domain VISITED --hide-network 198.51.100.0/24 --topology-hiding-key ${K}"
+prins_home="--prins --peer-security sepp.VISITED=prins" prins_visited="--prins --peer-security sepp.HOME=prins"
+while IFS='|' read -r c home visited; do
+  got="$(added "${T}/good/stub/${c}")"
+  [[ "${got}" == "sepp-home:${home:+ ${home}}
+sepp-visited:${visited:+ ${visited}}" ]] && ok "the arguments of ${c}" || nok "the arguments of ${c}: ${got}"
+done <<ARGS
+recovery-tls||
+hiding-tls|${hide_home}|${hide_visited}
+crl|--n32-crl-host n32-crl:8080 - --n32-crl sepp-home|--n32-crl-host n32-crl:8080 - --n32-crl sepp-visited
+prins|${prins_home} --peer-intermediary sepp.VISITED=/etc/nextgcore/intermediary.json|${prins_visited}
+recovery-prins|${prins_home}|${prins_visited}
+hiding-prins|${prins_home} ${hide_home}|${prins_visited} ${hide_visited}
+ARGS
+[[ "$(xargs <"${T}/good/stub/crl/lists")" == "home visited other other" ]] && ok "the lists are published" || nok "the lists"
+[[ "$(sed -nE 's/^(scale deployment.([^ ]*)|exec.*(crl|peer) -- (sh|curl)) .*/\2\3/p' "${T}/good/stub/crl/calls" | uniq | head -4 | xargs)" == "n32-peer crl sepp-home sepp-visited" ]] \
+  && ok "the lists are there before the SEPPs" || nok "the order of crl"
 A="${T}/good/stub/tls"
 order="$(sed -n 's/^scale deployment\/\([^ ]*\) .*/\1/p' "${A}/calls" | xargs)"
 grep -q '^patch' "${A}/calls" && nok "TLS mode has no patch" || ok "TLS mode has no patch"
@@ -320,6 +440,8 @@ sends() { [[ "$(cat "${A}/$1.body")" == "$2" ]] && ok "the body of $1" || nok "t
 sends handshake-name '{"sender": "sepp.5gc.mnc001.mcc001.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "002", "mnc": "02"}]}'
 sends handshake-plmn '{"sender": "sepp.5gc.mnc002.mcc002.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "001", "mnc": "01"}]}'
 sends rate '{"sender": "sepp.5gc.mnc002.mcc002.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "002", "mnc": "02"}]}'
+sends enc-block '{"verify": {"nested": [{"encBlockIndex": 0}]}}'
+sends enc-block-escaped '{"verify": {"nested": [{"encBlock\u0049ndex": 0}]}}'
 has rate 'https://sepp.5gc.mnc070.mcc999.3gppnetwork.org:7778/n32c-handshake/v1/exchange-capability?n=[1-300]'
 sends redirect-308 '{"nfStatusNotificationUri": "https://amf.5gc.mnc001.mcc001.3gppnetwork.org/verify/redirect-308"}'
 has multipart 'Content-Type: multipart/related; boundary=n32'
@@ -333,18 +455,9 @@ PY
 multipart multipart '{"empty": {}, "n1SmMsg": {"contentId": "n1"}}'
 
 # PRINS mode: both SEPPs are set to it before they start, and the requests.
-run prins prins && grep -qxF '[scenario] PASS: 8 requests' "${T}/prins/log" && ok "PRINS mode" || { nok "PRINS mode"; cat "${T}/prins/log"; }
+run prins prins && grep -qxF '[scenario] PASS: 13 checks' "${T}/prins/log" && ok "PRINS mode" || { nok "PRINS mode"; cat "${T}/prins/log"; }
 A="${T}/prins/stub/prins"
-patched="$(sed -n '/^patch/{s/^patch deployment.\([^ ]*\) --type=json -p /\1 /;p;}' "${A}/calls" | python3 -c '
-import json, sys
-for line in sys.stdin:
-    name, _, ops = line.partition(" ")
-    ops = json.loads(ops)
-    assert all(o["op"] == "add" and o["path"] == "/spec/template/spec/containers/0/args/-" for o in ops)
-    print(name, *(o["value"] for o in ops))')"
-[[ "${patched}" == "sepp-home --prins --peer-security sepp.5gc.mnc001.mcc001.3gppnetwork.org=prins
-sepp-visited --prins --peer-security sepp.5gc.mnc070.mcc999.3gppnetwork.org=prins" ]] && ok "both SEPPs only take PRINS" || nok "patched: ${patched}"
-[[ "$(sed -nE 's/^(patch|scale) .*/\1/p' "${A}/calls" | xargs)" == "patch patch scale scale scale" ]] && ok "set before they start" || nok "set before they start"
+[[ "$(sed -nE 's/^(patch|scale) .*/\1/p' "${A}/calls" | xargs)" == "patch patch scale scale scale scale scale" ]] && ok "set before they start" || nok "set before they start"
 for c in prins-get prins-path prins-post prins-multipart prins-direct.after; do has "${c}" "${P}/nf.crt" ::sepp-visited:7777; lacks "${c}" "${VIA}"; done
 for c in prins-direct prins-tls-offer; do has "${c}" "${P}/visited.crt" ::sepp-home:7778; done
 has prins-direct "${NRF}" "${VIA}"
@@ -365,7 +478,7 @@ for c in tls:3 prins:2; do
 done
 
 # One case alone, and each request answered otherwise: that one fails, and no other.
-run alone redirect && grep -qxF '[scenario] PASS: 2 requests' "${T}/alone/log" && ok "one case alone" || { nok "one case alone"; cat "${T}/alone/log"; }
+run alone redirect && grep -qxF '[scenario] PASS: 2 checks' "${T}/alone/log" && ok "one case alone" || { nok "one case alone"; cat "${T}/alone/log"; }
 while read -r name case _ _ status _ _ _ _ _ why; do
   case "${status}" in
     201) faults="refused altered via location" ;;
@@ -382,8 +495,33 @@ while read -r name case _ _ status _ _ _ _ _ why; do
   done
 done < <(grep -vE '^(#|$)' "${here}/cases.txt")
 fails "FAIL token/token-plmn: " token token-plmn:cause
+while read -r name case fault; do fails "FAIL ${case}/${name}: " "${case}" "${fault}"; done <<'FAULTS'
+udm token-other-plmn unregistered
+token token-other-plmn own-token
+token token-other-plmn no-plmn
+scope token-other-plmn any-scope
+name hiding-tls bare-name
+address hiding-tls bare-address
+location hiding-tls bare-location
+links hiding-tls bare-link
+forged hiding-tls forged-taken
+name hiding-prins bare-name
+first crl first
+revoked crl revoked-taken
+reason crl ended
+served crl cut-off
+prins-policy/warnings prins silent
+prins-stop/after prins untold
+prins-stop/again prins cut-off
+FAULTS
+fails "hiding-tls/back: seen 404" hiding-tls lost
+fails "crl/other: seen tls" crl not-fetched
+fails "crl/renewed: seen 200" crl not-renewed
+fails "prins-stop/before: seen ended" prins early
+fails "cannot publish the revocation list home" crl publish
+fails "cannot read the arguments of sepp-home" origin args
 fails "cannot create Secret" origin secret
-fails "cannot set sepp-home to PRINS mode" prins patch
+fails "cannot set the arguments of sepp-home" prins patch
 fails "did not complete in PRINS mode" prins handshake
 fails "the target NF does not listen" origin target
 fails "the home NRF does not listen" origin nrf
@@ -392,8 +530,8 @@ fails "a subscriber identifier or a token is in sepp-visited.log" origin leak
 fails "containers restarted" origin restart
 fails "no case 'nothing'" nothing
 fails "did not end" all stays
-fails "recovery-prins: tls" all post:refused
-fails "recovery-prins: prins" all prins-post:refused
+fails "hiding-prins: tls" all post:refused
+fails "hiding-prins: prins" all prins-post:refused
 fails "recovery-prins: recovery-tls" recovery recovery-tls-again:refused
 fails "did not log a failed handshake" recovery-tls first
 fails "no second handshake" recovery-tls second
@@ -418,6 +556,9 @@ for name in ('sepp-home', 'sepp-visited', 'n32-peer'):
     for c in pod['containers']:
         assert 'securityContext' not in c, (name, c['name'])
         assert not any('hostPort' in p for p in c.get('ports', [])), (name, c['name'])
+(port,) = get('Service', 'n32-crl')['spec']['ports']
+(crl,) = [c for c in get('Deployment', 'n32-peer')['spec']['template']['spec']['containers'] if c['name'] == 'crl']
+assert port['port'] == crl['ports'][0]['containerPort'] == 8080 and '8080' in crl['command'] # as in the certificates
 script = get('ConfigMap', 'verify-n32-target')['data']['target.sh']
 assert script == open(sys.argv[2]).read()
 target = next(c for c in get('Deployment', 'sepp-home')['spec']['template']['spec']['containers'] if c['name'] == 'target')

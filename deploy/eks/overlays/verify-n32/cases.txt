@@ -34,6 +34,9 @@
 # The case prins has the SEPPs in PRINS mode, with new pods. There the subscription after
 # each request is one of an NF through both SEPPs (prins-post).
 #
+# The requests enc-block have a member encBlockIndex in an object of the body, in
+# enc-block-escaped with a JSON escape in the name.
+#
 # In the cases recovery-* the visited SEPP starts first. The home SEPP is replaced by a new
 # pod after *-late. In TLS mode the next request gets its refusal, and the one after it
 # goes through; in PRINS mode the visited SEPP sends the refused request again itself.
@@ -56,6 +59,8 @@ multipart           multipart    sepps  nf        204     -                     
 scp-named           scp          sepps  nf        204     -                                both  -         body     1       -
 scp-plmn            scp          sepps  nf        204     -                                both  -         body     1       -
 telescopic          telescopic   sepps  nf        201     -                                both  nrf       body     1       -
+enc-block           enc-block    sepps  nf        400     OPTIONAL_IE_INCORRECT            -     -         -        0       encBlockIndex is a name of N32-f
+enc-block-escaped   enc-block    sepps  nf        400     OPTIONAL_IE_INCORRECT            -     -         -        0       encBlockIndex is a name of N32-f
 rate                rate         home   other     429     NF_CONGESTION_RISK               -     -         -        0       Too many messages from this SEPP
 prins-get           prins        sepps  nf        200     -                                both  -         query    1       N32-f PRINS request verified: GET
 prins-path          prins        sepps  nf        404     NF_NOT_FOUND                     both  -         path     1       N32-f PRINS request verified: GET nnrf-nfm
@@ -65,6 +70,7 @@ prins-redirect-308  prins        sepps  nf        308     -                     
 prins-multipart     prins        sepps  nf        204     -                                both  -         body     1       N32-f PRINS request verified: POST nudm-uecm
 prins-direct        prins        home   visited   403     CONTEXT_NOT_FOUND                -     -         -        0       No established N32-c context with TLS
 prins-tls-offer     prins        home   visited   403     NEGOTIATION_NOT_ALLOWED          -     -         -        0       No mutually supported security capability
+prins-enc-block     prins        sepps  nf        400     OPTIONAL_IE_INCORRECT            -     -         -        0       encBlockIndex is a name of N32-f
 recovery-tls-late     recovery-tls    sepps  nf  201  -                  both  nrf  body  1  -
 recovery-tls-gone     recovery-tls    sepps  nf  403  CONTEXT_NOT_FOUND  visited  -  -  0  No established N32-c context
 recovery-tls-again    recovery-tls    sepps  nf  201  -                  both  nrf  body  1  -

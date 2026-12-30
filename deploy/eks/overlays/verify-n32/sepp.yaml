@@ -25,6 +25,31 @@ data:
       sbi:
         oauth2:
           require_server: true
+  # Asks the home NRF for the access tokens of producers in 999-70.
+  nrf-visited.yaml: |
+    logger:
+      level: info
+    nrf:
+      serving:
+        - plmn_id:
+            mcc: "001"
+            mnc: "01"
+      sbi:
+        server:
+          - address: 0.0.0.0
+            advertise: nrf.5gc.mnc001.mcc001.3gppnetwork.org
+            port: 7443
+      sepp_uri: https://sepp.5gc.mnc001.mcc001.3gppnetwork.org:7777
+      other_nrf:
+        - plmn_id:
+            mcc: "999"
+            mnc: "70"
+          uri: https://nrf.5gc.mnc070.mcc999.3gppnetwork.org:7443
+  # What the operators agreed that intermediaries of 001-01 may change (--peer-intermediary).
+  # The visited SEPP announces nothing, so the home SEPP warns.
+  intermediary.json: |
+    {"peerModifiable": [{"apiSignature": "{apiRoot}/nudm-sdm/v2/{supi}/am-data", "apiMethod": "GET",
+      "IeList": [{"ieLoc": "HEADER", "ieType": "NONSENSITIVE", "rspIe": "Cache-Control"}]}]}
 ---
 apiVersion: v1
 kind: Service
@@ -152,6 +177,10 @@ spec:
               mountPath: /etc/nextgcore/sepp-home.yaml
               subPath: sepp-home.yaml
               readOnly: true
+            - name: config
+              mountPath: /etc/nextgcore/intermediary.json
+              subPath: intermediary.json
+              readOnly: true
           readinessProbe:
             tcpSocket:
               port: 7778
@@ -259,6 +288,9 @@ spec:
     - name: sbi
       port: 7777
       targetPort: 7777
+    - name: nrf
+      port: 7443
+      targetPort: 7443
     - name: n32
       port: 7778
       targetPort: 7778
@@ -287,6 +319,11 @@ spec:
       # The key files are group fsGroup, mode 0440 (#1617); 999 is the image's group.
       securityContext:
         fsGroup: 999
+      hostAliases:
+        - ip: 127.0.0.1
+          hostnames:
+            - sepp.5gc.mnc001.mcc001.3gppnetwork.org
+            - nrf.5gc.mnc001.mcc001.3gppnetwork.org
       containers:
         - name: sepp
           image: nextgcore-rust/sepp:latest
@@ -317,6 +354,8 @@ spec:
             - "sepp.5gc.mnc070.mcc999.3gppnetwork.org=/etc/nextgcore/pki/home-ca.crt"
             - "--n32-crl"
             - "/etc/nextgcore/pki/peer-crls.pem"
+            - "--n32f-target-port"
+            - "7443"
           ports:
             - containerPort: 7777
               name: sbi
@@ -358,6 +397,59 @@ spec:
               port: 7778
             initialDelaySeconds: 2
             periodSeconds: 5
+        # The NRF of 001-01. It reaches the SEPP by the name in its certificate (hostAliases).
+        - name: nrf
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-c"
+            - "/etc/nextgcore/nrf-visited.yaml"
+            - "--sbi-addr"
+            - "0.0.0.0"
+            - "--sbi-port"
+            - "7443"
+            - "--tls"
+            - "--tls-cert"
+            - "/etc/nextgcore/pki/nrf.crt"
+            - "--tls-key"
+            - "/etc/nextgcore/pki/nrf.key"
+            - "--tls-ca-cert"
+            - "/etc/nextgcore/pki/visited-ca.crt"
+            - "--nf-instance-id"
+            - "5e990000-0032-4000-8000-000000000009"
+          ports:
+            - containerPort: 7443
+              name: nrf
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "production"
+            - name: NEXTGCORE_SBI_TLS_CERT
+              value: /etc/nextgcore/pki/nrf.crt
+            - name: NEXTGCORE_SBI_TLS_KEY
+              value: /etc/nextgcore/pki/nrf.key
+            - name: NEXTGCORE_SBI_TLS_CA
+              value: /etc/nextgcore/pki/visited-ca.crt
+            - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
+              value: /etc/nextgcore/pki/nrf.crt
+            - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
+              value: /etc/nextgcore/pki/nrf.key
+            - name: RUST_LOG
+              value: info
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: pki
+              mountPath: /etc/nextgcore/pki
+              readOnly: true
+            - name: config
+              mountPath: /etc/nextgcore/nrf-visited.yaml
+              subPath: nrf-visited.yaml
+              readOnly: true
       volumes:
         - name: pki
           secret:
@@ -366,6 +458,23 @@ spec:
         - name: config
           configMap:
             name: verify-n32-configs
+---
+# The distribution point that the certificates name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: n32-crl
+  labels:
+    app.kubernetes.io/name: n32-peer
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: n32-peer
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -409,7 +518,29 @@ spec:
             - name: pki
               mountPath: /etc/nextgcore/pki
               readOnly: true
+        # The revocation lists, for the case crl. scenario.sh writes them.
+        - name: crl
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/www"]
+          ports:
+            - containerPort: 8080
+              name: http
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: www
+              mountPath: /www
       volumes:
+        - name: www
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         - name: pki
           secret:
             secretName: n32-peer-pki
