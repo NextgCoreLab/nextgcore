@@ -31,9 +31,7 @@
 //!   the ones held);
 //! - a removal of the subscribed UE-AMBR (the AMF has no other UE-AMBR to fall back
 //!   to);
-//! - a change of the subscribed S-NSSAIs (the Allowed NSSAI is decided at
-//!   registration and a change needs a UE Configuration Update, which this handler
-//!   does not drive);
+//! - a removal of the subscribed S-NSSAIs;
 //! - a changed mobility restriction with a value that this AMF cannot read, and so not
 //!   enforce ([`crate::mobility_restrictions`]).
 //!
@@ -47,6 +45,9 @@
 //! Retries are idempotent: `ADD`/`REPLACE` set a member to the new value, and a
 //! `REMOVE` of a member already absent changes nothing. `MOVE`, and a path into an
 //! array, are refused: §5.2.2.5.2 has the UDM replace arrays whole.
+//!
+//! After a change of the subscribed S-NSSAIs the slices of the UE are selected again
+//! (#3912, `ngap_path::subscribed_slices_change`). The answer does not wait for that.
 //!
 //! A change of the subscribed UE-AMBR is applied whatever the UE's CM state (#1776).
 //! TS 23.502 §4.5.1 has the AMF update "UE context stored at AN to modify the
@@ -508,14 +509,20 @@ fn check_applicable(
     }
     // #1776: a change of the UE-AMBR is not refused for a CM-CONNECTED UE; the Namf
     // handler has the NGAP task modify its UE context at NG-RAN (TS 23.502 §4.5.1).
-    // The whole `nssai` member: the default and the other subscribed S-NSSAIs (TS 29.503
-    // §6.1.6.2.2) both decide the Allowed NSSAI at registration (R13 M1, #2794).
     if before.get("nssai") != after.get("nssai") {
-        return Err(NotApplied::NotAllowed(
-            "a change of the subscribed S-NSSAIs: the Allowed NSSAI is decided at \
-             registration, and changing it needs a UE Configuration Update"
-                .to_string(),
-        ));
+        match after.get("nssai").filter(|nssai| !nssai.is_null()) {
+            None => {
+                return Err(NotApplied::NotAllowed(
+                    "removal of nssai: the AMF has no other S-NSSAIs for the UE".to_string(),
+                ))
+            }
+            Some(nssai) if !crate::slice_selection::Subscription::is_readable(nssai) => {
+                return Err(NotApplied::Malformed(
+                    "nssai is not a list of S-NSSAIs with a default one".to_string(),
+                ))
+            }
+            Some(_) => {}
+        }
     }
     Ok(())
 }
@@ -808,30 +815,27 @@ mod tests {
         assert!(change("1000 Kbps").is_ok(), "the same rate: applied");
     }
 
-    /// #1748 (R13 M1): a change of `nssai.singleNssais`, the non-default subscribed
-    /// S-NSSAIs, is refused like a change of the defaults: nothing here acts on it,
-    /// so a 204 would tell the UDM an ignored change was applied. `nssai` as held
-    /// is not a change.
-    ///
-    /// REVERT-VERIFIED: with the whole-member comparison replaced by one of the
-    /// parsed defaults only, the `singleNssais` case is Ok.
+    /// #3912: a change of the subscribed S-NSSAIs is applied, the default ones or the others.
+    /// One that cannot be read is malformed, and a removal is refused.
     #[test]
-    fn a_change_of_the_non_default_s_nssais_is_refused_1748() {
+    fn a_change_of_the_subscribed_s_nssais_is_applied_3912() {
         let current = held(json!({"nssai": {"defaultSingleNssais": [{"sst": 1}]}}));
         let replace = |nssai: Value| {
-            applied_am_data(
-                SUPI,
-                &current,
-                None,
-                &notification(json!([{"op": "REPLACE", "path": "/nssai", "newValue": nssai}])),
-            )
+            let change = json!([{"op": "REPLACE", "path": "/nssai", "newValue": nssai}]);
+            applied_am_data(SUPI, &current, None, &notification(change))
         };
-        assert!(matches!(
-            replace(json!({"defaultSingleNssais": [{"sst": 1}],
-                           "singleNssais": [{"sst": 2, "sd": "000002"}]})),
-            Err(NotApplied::NotAllowed(ref d)) if d.contains("S-NSSAIs")
-        ));
-        assert!(replace(json!({"defaultSingleNssais": [{"sst": 1}]})).is_ok());
+        for nssai in [
+            json!({"defaultSingleNssais": [{"sst": 1}], "singleNssais": [{"sst": 2, "sd": "000002"}]}),
+            json!({"defaultSingleNssais": [{"sst": 3}]}),
+        ] {
+            let applied = replace(nssai.clone()).map(|doc| doc["nssai"].clone());
+            assert_eq!(applied, Ok(nssai));
+        }
+        let unreadable =
+            replace(json!({"defaultSingleNssais": [{"sst": 1}], "singleNssais": [{}]}));
+        assert!(matches!(unreadable, Err(NotApplied::Malformed(_))));
+        let removed = replace(Value::Null);
+        assert!(matches!(removed, Err(NotApplied::NotAllowed(_))));
     }
 
     /// #1748: `subscriptionId` names the subscription; one this UE does not hold is

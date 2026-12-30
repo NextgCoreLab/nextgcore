@@ -77,6 +77,7 @@
 //! and trust domain as the UDR's subscriber K/OPc, so it needs the same access control
 //! (authentication, network policy). No key or COUNT is logged (#861).
 
+use super::subscribed_slices_change::SliceChange;
 use super::ue_context_writer::UeContextWriter;
 use super::{NgapServer, SessionSmf, UeNasContext};
 use crate::context::{
@@ -278,6 +279,10 @@ pub struct StoredUeContext {
     /// `AmfUe::slice_information`. Absent in a record written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_information: Option<Box<crate::slice_information::SliceInformation>>,
+    /// Its subscribed slices changed, and something is left to do for it (#3912). Absent when
+    /// not, and in a record written before it was kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slices_changed: bool,
     /// `AmfUe::am_policy`. Absent in a record written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub am_policy: Option<Box<crate::am_policy::AmPolicy>>,
@@ -994,6 +999,7 @@ impl NgapServer {
             requested_nssai: ue.requested_nssai.clone(),
             allowed_nssai: ue.allowed_nssai.clone(),
             rejected_nssai: ue.rejected_nssai.clone(),
+            slices_changed: state.slice_change.is_open() || ue.no_slice_left,
             ue_ambr: ue.ue_ambr.clone(),
             gmm_capability: ue.gmm_capability.clone(),
             ue_security_capability: ue.ue_security_capability.clone(),
@@ -1292,6 +1298,9 @@ impl NgapServer {
             );
             return None;
         };
+        if rec.slices_changed {
+            self.slice_changes.open.insert(id);
+        }
         // #1692: the restored 5G-TMSIs are in use before anything can allocate one:
         // they were allocated before the restart, or by another AMF of the set.
         crate::context::tmsi_registry_hold(
@@ -1458,6 +1467,7 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.pre_1518_callbacks = !rec.callback_tokens;
     ue.policy_association = rec.policy_association.clone();
     ue.ue_policy_association = rec.ue_policy_association.clone();
+    *state.slice_change = SliceChange::restored(rec.slices_changed);
     state.suci = rec.suci.clone();
     state.registered = true;
     state.restored = true;

@@ -567,7 +567,7 @@ async fn a_refused_ue_does_not_hold_up_the_others() {
         assert_eq!(commands(&mut server), wanted, "{status}");
         let kept = |id| {
             let ue = server.ue_auth_state.get(id).expect("the UE").amf_ue;
-            crate::slice_information::update_ie(&ue, &Default::default())
+            crate::slice_information::update_ie(&ue, None, &Default::default())
         };
         let kept = ids.map(kept).into_iter().flatten();
         let kept = kept.filter(|ie| *ie == nsag(7)).count();

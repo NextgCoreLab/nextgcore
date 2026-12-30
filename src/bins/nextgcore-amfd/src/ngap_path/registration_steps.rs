@@ -1001,21 +1001,21 @@ async fn select_slices(
 
 /// The slices of a registration update ([`NgapServer::begin_slice_selection`]).
 pub(super) struct Reselected {
-    supi: String,
-    access_type: &'static str,
+    pub(super) supi: String,
+    pub(super) access_type: &'static str,
     requested: Vec<SNssai>,
     /// What the UDM answered, when the record had no Access and Mobility data.
     am_data: Option<serde_json::Value>,
     /// As `am_data`.
     smf_select_data: Option<Box<serde_json::Value>>,
-    slices: crate::slice_selection::Selection,
-    outcome: std::result::Result<crate::nsac::Admitted, GmmCause>,
+    pub(super) slices: crate::slice_selection::Selection,
+    pub(super) outcome: std::result::Result<crate::nsac::Admitted, GmmCause>,
 }
 
 /// Select the slices of a registration update. `ue` is a copy of its record with what it
 /// requests now, and `elsewhere` the slices it had at another AMF. `None` when its subscribed
 /// slices are not known.
-async fn reselect_slices(
+pub(super) async fn reselect_slices(
     ue: Box<crate::context::AmfUe>,
     supi: String,
     udm: Option<(String, u16)>,
@@ -1155,8 +1155,10 @@ impl NgapServer {
         let Some(supi) = state.amf_ue.supi.clone() else {
             return false;
         };
-        if requested.is_empty()
-            || crate::slice_selection::same_slices(requested, &state.amf_ue.requested_nssai)
+        // #3912: a UE without a slice gets one, or none, as it is subscribed now.
+        let names_no_other = requested.is_empty()
+            || crate::slice_selection::same_slices(requested, &state.amf_ue.requested_nssai);
+        if (names_no_other && !state.amf_ue.no_slice_left)
             || state.amf_ue.unauthenticated_emergency
             || self.emergency.emergency_context(amf_ue_ngap_id).is_some()
         {
@@ -1270,6 +1272,8 @@ impl NgapServer {
             .map(|s| s.psi)
             .collect();
         ue.requested_nssai = requested;
+        state.registration_selected_the_slices();
+        let ue = &state.amf_ue;
         log::info!(
             "UE {amf_ue_ngap_id}: registration update, Allowed NSSAI [{}], rejected for the PLMN \
              [{}], for the registration area [{}]; PDU sessions that end: {ended:?}",
@@ -1287,7 +1291,7 @@ impl NgapServer {
     /// The registration update was replaced, or ended with the connection or the record: the
     /// NSACF counts the UE on the slices it has. The slice selection of a procedure that runs
     /// now settles that itself.
-    fn undo_slice_selection(&mut self, done: &Reselected) {
+    pub(super) fn undo_slice_selection(&mut self, done: &Reselected) {
         let records = self.ue_auth_state.find_all_by_supi(&done.supi);
         if records.iter().any(|(_, s)| s.procedure.step.is_some())
             || self.completions.contains_key(&done.supi)
@@ -1537,6 +1541,7 @@ impl NgapServer {
         crate::steering::take_from(&mut document, &mut state.amf_ue);
         state.amf_ue.am_data = Some(document).filter(serde_json::Value::is_object);
         state.amf_ue.smf_select_data = smf_select_data;
+        state.registration_selected_the_slices();
         // TS 23.501 §5.3.4.1.2: "The AMF deletes the list of TAs that have been used up under
         // the maximum allowed number of Tracking Areas quota at every Initial Registration."
         if state.amf_ue.registration_type == gmm_build::registration_type::INITIAL {

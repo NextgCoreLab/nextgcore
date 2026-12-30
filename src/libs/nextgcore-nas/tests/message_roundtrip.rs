@@ -911,10 +911,38 @@ fn gmm_configuration_update_command() {
             universal_time_and_local_time_zone: Some([0x26, 0x06, 0x10, 0x12, 0x00, 0x00, 0x40]),
             network_daylight_saving_time: Some(0x01),
             ladn_information: Some(vec![0x05, 0x6C, 0x61, 0x64, 0x6E, 0x31]),
+            network_slicing_indication: Some(0x01),
             configured_nssai: Some(test_nssai()),
             rejected_nssai: Some(vec![0x11, 0x02]),
         },
     ));
+}
+
+/// The IEs go in the order of TS 24.501 Table 8.2.19.1.1: the UE ignores one that is out of
+/// sequence (§7.6.2).
+#[test]
+fn the_ies_of_a_configuration_update_command_are_in_sequence_3912() {
+    let message = FiveGmmMessage::ConfigurationUpdateCommand(ConfigurationUpdateCommand {
+        configuration_update_indication: Some(0x01),
+        allowed_nssai: Some(test_nssai()),
+        service_area_list: Some(vec![0x00]),
+        network_daylight_saving_time: Some(0x01),
+        network_slicing_indication: Some(0x01),
+        configured_nssai: Some(test_nssai()),
+        rejected_nssai: Some(vec![0x10, 0x02]),
+        ..Default::default()
+    });
+    let mut nssai = bytes::BytesMut::new();
+    test_nssai().encode(&mut nssai);
+    let wanted = [
+        &[0x7E, 0x00, 0x54, 0xD1, 0x15][..],
+        &nssai,
+        &[0x27, 1, 0x00, 0x49, 1, 0x01, 0x91, 0x31],
+        &nssai,
+        &[0x11, 2, 0x10, 0x02],
+    ]
+    .concat();
+    assert_eq!(build_5gmm_message(&message).to_vec(), wanted);
 }
 
 #[test]

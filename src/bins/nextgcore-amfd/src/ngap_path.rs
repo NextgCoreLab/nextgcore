@@ -454,6 +454,7 @@ mod running_authentication;
 pub(crate) mod sdm_subscription;
 mod serving_network;
 pub(crate) mod slice_group_updates;
+pub(crate) mod subscribed_slices_change;
 pub mod udm_restoration;
 /// #686: UE contexts survive an AMF restart.
 pub mod ue_context_store;
@@ -1753,6 +1754,8 @@ pub struct UeNasContext {
     slice_groups_owed: Option<Box<slice_group_updates::GroupsUpdate>>,
     /// What the command that waits for its COMPLETE told of them.
     slice_groups_sent: Option<Box<slice_group_updates::GroupsUpdate>>,
+    /// Its subscribed slices changed (#3912).
+    pub(crate) slice_change: Box<subscribed_slices_change::SliceChange>,
     /// The Mobility Restriction List that the UE's NG-RAN node has, `None` without one.
     gnb_restrictions: Option<Box<crate::mobility_restriction_list::MobilityRestrictionList>>,
     /// The UE's pending 5G-GUTI was seen in clear: it is not given to the UE again
@@ -2556,6 +2559,7 @@ impl UeNasContext {
             service_area_owed: false,
             slice_groups_owed: None,
             slice_groups_sent: None,
+            slice_change: Default::default(),
             gnb_restrictions: None,
             pending_guti_in_clear: false,
             location_evaluated: None,
@@ -3087,6 +3091,7 @@ pub struct NgapServer {
     sbi_offload: crate::sbi_offload::SbiOffload,
     /// The UEs whose slice groups may have changed.
     slice_group_updates: slice_group_updates::SliceGroupUpdates,
+    slice_changes: subscribed_slices_change::SliceChanges,
     /// The steps of registrations (#2797), with permits of their own, and those without an
     /// answer yet, by number.
     registration_offload: crate::sbi_offload::SbiOffload,
@@ -4039,6 +4044,7 @@ impl NgapServer {
             registration_offload: crate::sbi_offload::SbiOffload::new(MAX_REGISTRATION_STEPS),
             registration_steps: HashMap::new(),
             slice_group_updates: slice_group_updates::SliceGroupUpdates::new(),
+            slice_changes: subscribed_slices_change::SliceChanges::new(),
             next_registration_step: 1,
             completions: HashMap::new(),
             ue_policy_creates: HashSet::new(),
@@ -4240,6 +4246,7 @@ impl NgapServer {
         self.process_ue_ambr_modifications().await;
         self.process_service_area_updates().await;
         self.process_slice_group_updates();
+        self.process_slice_changes().await;
         self.process_ue_information().await;
         self.process_smf_corrections();
         self.process_waiting_as_keys().await;
@@ -6729,6 +6736,7 @@ impl NgapServer {
                         })
                     ) {
                         state.retx = None;
+                        state.slice_news_arrived();
                         // #889: the UE radio capability ID (or its deletion) the
                         // Accept carried is valid now (TS 24.501 §5.5.1.2.4).
                         crate::racs::commit_in_flight(&mut state.amf_ue);
@@ -6792,6 +6800,7 @@ impl NgapServer {
                     if was_pending {
                         state.retx = None;
                         state.groups_update_arrived();
+                        state.slice_news_arrived();
                         // #889: what the command carried is delivered (§5.4.4.3).
                         crate::racs::commit_in_flight(&mut state.amf_ue);
                         // #570: a command that only carried a UE radio capability ID
@@ -10123,6 +10132,7 @@ impl NgapServer {
             return Ok(());
         }
         self.end_policies_of_emergency_registered(amf_ue_ngap_id);
+        let without_slice = self.sessions_without_slice(amf_ue_ngap_id);
         let Some(mut state) = self.ue_auth_state.remove(amf_ue_ngap_id) else {
             return Ok(());
         };
@@ -10131,7 +10141,18 @@ impl NgapServer {
         // status releases what the UE no longer has, and its Uplink data status
         // re-activates user planes. Both outcomes are reported in the Accept.
         let update = state.registered && state.amf_ue.security_context_available;
-        let reselected = state.slices_reselected.take();
+        let mut reselected = state.slices_reselected.take();
+        // The accept ends the sessions of the slices that its subscription lost.
+        if update && std::mem::take(&mut state.slice_change.ends_sessions) {
+            let sessions = reselected.get_or_insert_default();
+            sessions.extend(
+                without_slice
+                    .iter()
+                    .filter(|psi| !sessions.contains(psi))
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+        }
         // The UE moved here from another AMF with its sessions (TS 23.502 §4.2.2.2.2 step
         // 17): the same applies to them, and the ones that did not come are reported.
         let moved_in = state.sessions_moved_in;
@@ -10343,6 +10364,7 @@ impl NgapServer {
             state.prepare_new_guti(&self.served_guamis());
         }
         state.accept_has_the_groups();
+        state.accept_has_the_slice_news();
         let configured = state.amf_ue.configured_nssai.as_ref();
         let nssrg_ie = configured.and_then(|c| c.nssrg_ie());
         let nsag_ie = {
@@ -12937,8 +12959,8 @@ impl NgapServer {
     /// registration or a configuration update calls again.
     ///
     /// The command also tells the UE a service area that it does not know yet
-    /// (`service_area_owed`) and new slice groups (`slice_groups_owed`), without a new 5G-GUTI
-    /// when none is owed.
+    /// (`service_area_owed`), new slices (`slice_change`) and new slice groups
+    /// (`slice_groups_owed`), without a new 5G-GUTI when none is owed.
     async fn reallocate_guti_via_configuration_update(
         &mut self,
         association_id: u64,
@@ -12957,15 +12979,26 @@ impl NgapServer {
         let Some(protected) = self.protect_nas(amf_ue_ngap_id, &plain) else {
             return Ok(());
         };
+        // Its COMPLETE is waited for.
+        let has_slices = |s: &UeNasContext| s.slice_change.sent.is_some();
+        if self.ue_auth_state.with(amf_ue_ngap_id, has_slices) == Some(true) {
+            self.slice_changes.open.insert(amf_ue_ngap_id);
+        }
+        let for_gnb = |s: &UeNasContext| s.gnb_owes_slices.then(|| s.amf_ue.allowed_nssai.clone());
+        let allowed = self.ue_auth_state.with(amf_ue_ngap_id, for_gnb).flatten();
         let ngap_pdu = self
             .send_nas_with_restrictions(
                 association_id,
                 amf_ue_ngap_id,
                 ran_ue_ngap_id,
                 &protected,
-                &[],
+                &allowed.clone().unwrap_or_default(),
             )
             .await?;
+        if allowed.is_some() {
+            self.ue_auth_state
+                .with_mut(amf_ue_ngap_id, |s| s.gnb_owes_slices = false);
+        }
         // Armed only once the command has been HANDED TO THE TRANSPORT: a timer
         // supervising a message that never left would abort a procedure that never
         // started. The `?` above is what enforces that ordering.
@@ -12980,7 +13013,7 @@ impl NgapServer {
         );
         log::info!(
             "Configuration Update Command sent to UE {amf_ue_ngap_id} (5G-GUTI, service \
-             area, slice groups), T3555 armed"
+             area, slices, slice groups), T3555 armed"
         );
         Ok(())
     }
@@ -13592,34 +13625,45 @@ impl NgapServer {
             // stays current meanwhile, so a UE that never answers is still addressable.
             let service_area = std::mem::take(&mut state.service_area_owed);
             let groups = state.slice_groups_owed.take();
-            if state.guti_reallocation_owed || !(service_area || groups.is_some()) {
+            let news = state.slice_change.owed.take();
+            let is_due = service_area || groups.is_some() || news.is_some();
+            if state.guti_reallocation_owed || !is_due {
                 state.prepare_new_guti(&served);
             }
+            let of_groups = groups.as_ref().and_then(|g| g.configured.clone());
+            let of_news = news.as_ref().and_then(|news| news.configured.clone());
+            let configured = of_news.or(of_groups);
             let param = crate::gmm_build::ConfigurationUpdateCommandParam {
                 // Acknowledgement requested: without it there is no COMPLETE, so the
                 // AMF could never know whether the UE adopted the new identity.
                 acknowledgement_requested: true,
-                registration_requested: false,
+                // TS 24.501 §5.4.4.2: "registration requested" without an Allowed NSSAI.
+                registration_requested: news.is_some() && state.amf_ue.no_slice_left,
+                slices: news.as_ref().map(|news| crate::gmm_build::ChangedSlices {
+                    allowed: state.amf_ue.allowed_nssai.clone(),
+                    rejected_in_plmn: news.rejected_in_plmn.clone(),
+                    rejected_in_area: news.rejected_in_area.clone(),
+                }),
                 // The COMPLETE makes a pending 5G-GUTI the valid one, so it goes along.
                 guti: state.guti_is_pending(),
                 service_area,
                 // Handed over, the UE has the registration area of the other AMF.
                 tai_list: state.from_amf == peer_handover::FromAmf::Arrived,
-                configured_nssai: groups
-                    .as_ref()
-                    .and_then(|g| g.configured.as_ref())
-                    .map(|configured| configured.to_nas()),
+                configured_nssai: configured.as_ref().map(|c| c.to_nas()),
                 ..Default::default()
             };
             let mut command = gmm_build::build_configuration_update_command(&state.amf_ue, &param)?;
             // Behind the other IEs (TS 24.501 Table 8.2.19.1.1).
-            if let Some(groups) = &groups {
-                let nssrg = groups.configured.as_ref().and_then(|c| c.nssrg_ie());
-                command.extend(nssrg.into_iter().flatten());
-                let nsag = crate::slice_information::update_ie(&state.amf_ue, &priorities);
+            let nssrg = configured.as_ref().and_then(|c| c.nssrg_ie());
+            command.extend(nssrg.into_iter().flatten());
+            if groups.is_some() || configured.is_some() {
+                let configured = configured.as_deref();
+                let nsag =
+                    crate::slice_information::update_ie(&state.amf_ue, configured, &priorities);
                 command.extend(nsag.into_iter().flatten());
-                state.slice_groups_sent = Some(groups.clone());
             }
+            state.slice_groups_sent = groups;
+            state.slice_change.sent = news;
             Some(command)
         })?
     }
@@ -17246,11 +17290,16 @@ impl NgapServer {
             .as_ref()
             .map(|d| crate::slice_selection::subscribed_from_json(&d["nssai"]))
             .unwrap_or_default();
-        crate::slice_selection::session_slice(
-            self.ul_named_slices.get(&key),
-            &state.amf_ue.allowed_nssai,
-            &subscribed,
-        )
+        let mut allowed = state.amf_ue.allowed_nssai.clone();
+        // #3912: none on a slice that is no longer subscribed, or without a slice.
+        if state.slice_change.due {
+            let slices: Vec<SNssai> = subscribed.iter().map(|s| s.s_nssai.clone()).collect();
+            allowed.retain(|s| crate::slice_selection::holds(&slices, s));
+        }
+        if allowed.is_empty() && (state.slice_change.due || state.amf_ue.no_slice_left) {
+            return None;
+        }
+        crate::slice_selection::session_slice(self.ul_named_slices.get(&key), &allowed, &subscribed)
     }
 
     /// The DNN of a new PDU session on `slice` for which the UE named `requested`
@@ -17418,6 +17467,9 @@ impl NgapServer {
                     if let Err(e) = self.apply_slice_groups(*answer).await {
                         log::warn!("The changed slice groups were not sent to a UE: {e}");
                     }
+                }
+                crate::sbi_offload::SbiOutcome::ChangedSlices(selected) => {
+                    self.apply_changed_slices(*selected);
                 }
                 crate::sbi_offload::SbiOutcome::SupersedeReleased { barrier } => {
                     // A barrier already lifted (deadline, or its UE gone) has nobody
@@ -20091,6 +20143,7 @@ impl NgapServer {
             let outcome: Result<()> = match timer {
                 NasProcTimer::T3550 => {
                     state.registration_is_not_acknowledged();
+                    state.slice_news_is_lost(true);
                     self.ue_auth_state.insert(amf_ue_ngap_id, state);
                     self.release_after_registration_update(
                         association_id,
@@ -20155,6 +20208,7 @@ impl NgapServer {
                     // UE's side of the procedure; the network-side rule is §5.4.4.6, and
                     // it is the one that supplies the collapse rule above.)
                     state.groups_update_is_lost();
+                    state.slice_news_is_lost(true);
                     log::warn!(
                         "T3555 aborted for UE {amf_ue_ngap_id}: no Configuration Update \
                          Complete after four retransmissions. BOTH 5G-GUTIs stay valid \
@@ -27438,6 +27492,7 @@ fn registration_accept_once(
     amf_ue.rejected_nssai.clear();
     amf_ue.rejected_nssai_in_plmn.clear();
     amf_ue.configured_nssai = None;
+    amf_ue.slicing_subscription_changed = false;
     accept
 }
 
@@ -29882,10 +29937,12 @@ fn abort_on_ng_release(amf_ue_ngap_id: u64, state: &mut UeNasContext) -> Aborted
         }
         NasProcTimer::T3550 => {
             state.registration_is_not_acknowledged();
+            state.slice_news_is_lost(false);
             AbortedProcedure::None
         }
         NasProcTimer::T3555 => {
             state.groups_update_is_lost();
+            state.slice_news_is_lost(false);
             AbortedProcedure::None
         }
         NasProcTimer::T3560 => AbortedProcedure::None,
@@ -30131,6 +30188,8 @@ mod tests {
     mod smf_selection_tests;
     /// #3494: steering of roaming through the AMF.
     mod steering_tests;
+    /// #3912: the subscribed slices of a registered UE that change.
+    mod subscribed_slices_change_tests;
     /// #3511: the AUSF and the UDM that serve the UE.
     mod subscriber_selection_tests;
     /// #3286: the access token for the AUSF is of the UE's serving PLMN.

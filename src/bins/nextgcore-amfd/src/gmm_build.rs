@@ -7,7 +7,7 @@ use bytes::{BufMut, BytesMut};
 // nas-06: the conformant 5GMM encoder library. amfd is migrating its hand-rolled
 // builders onto nextgcore-nas message-by-message (Phase 1 = the cause-only builders).
 use nextgcore_nas::common::types as nextgcore_types;
-use nextgcore_nas::fiveg::ie::{FiveGsIdentityType, Nssai, PduSessionStatus};
+use nextgcore_nas::fiveg::ie::{FiveGsIdentityType, PduSessionStatus};
 use nextgcore_nas::fiveg::message as nextgcore_msg;
 use nextgcore_nas::fiveg::types as nextgcore_ftypes;
 
@@ -239,6 +239,16 @@ pub struct ConfigurationUpdateCommandParam {
     pub tai_list: bool,
     /// The new Configured NSSAI
     pub configured_nssai: Option<nextgcore_nas::fiveg::ie::Nssai>,
+    /// The subscribed slices changed: these are the ones of the UE now
+    pub slices: Option<ChangedSlices>,
+}
+
+/// The slices of a UE whose subscription changed.
+#[derive(Debug, Clone, Default)]
+pub struct ChangedSlices {
+    pub allowed: Vec<crate::context::SNssai>,
+    pub rejected_in_plmn: Vec<crate::context::SNssai>,
+    pub rejected_in_area: Vec<crate::context::SNssai>,
 }
 
 // ============================================================================
@@ -557,23 +567,7 @@ pub fn build_registration_accept_for_sessions(
     } else {
         &amf_ue.allowed_nssai
     };
-    let allowed_nssai = if nssai_source.is_empty() {
-        None
-    } else {
-        Some(Nssai {
-            length: 0,
-            s_nssai_list: nssai_source
-                .iter()
-                .map(|s| match s.sd {
-                    Some(sd) => nextgcore_types::SNssai::with_sd(
-                        s.sst,
-                        [(sd >> 16) as u8, (sd >> 8) as u8, sd as u8],
-                    ),
-                    None => nextgcore_types::SNssai::new(s.sst),
-                })
-                .collect(),
-        })
-    };
+    let allowed_nssai = allowed_nssai(nssai_source);
 
     // T3512 value (IEI 0x5E, GPRS timer 3 — TS 24.501 §9.11.3.44 / TS 24.008
     // §10.5.7.4a Table 10.5.163b).
@@ -646,6 +640,9 @@ pub fn build_registration_accept_for_sessions(
                 restricted.flat_map(|psi| [psi, cause]).collect()
             }),
             mico_indication: crate::power_saving::indication(amf_ue),
+            network_slicing_indication: amf_ue
+                .slicing_subscription_changed
+                .then_some(NETWORK_SLICING_SUBSCRIPTION_CHANGED),
             service_area_list: crate::mobility_restrictions::service_area_list(amf_ue),
             t3512_value,
             t3502_value,
@@ -718,6 +715,24 @@ pub fn encode_tai_list(tai: &crate::context::Tai5gs) -> Vec<u8> {
     data.push((tai.tac >> 8) as u8);
     data.push(tai.tac as u8);
     data
+}
+
+/// The Network slicing indication "Network slicing subscription changed" (TS 24.501
+/// Table 9.11.3.36.1, NSSCI in bit 1).
+const NETWORK_SLICING_SUBSCRIPTION_CHANGED: u8 = 1;
+
+/// The Allowed NSSAI IE, `None` without a slice.
+fn allowed_nssai(slices: &[crate::context::SNssai]) -> Option<nextgcore_nas::fiveg::ie::Nssai> {
+    let one = |s: &crate::context::SNssai| match s.sd {
+        Some(sd) => {
+            nextgcore_types::SNssai::with_sd(s.sst, [(sd >> 16) as u8, (sd >> 8) as u8, sd as u8])
+        }
+        None => nextgcore_types::SNssai::new(s.sst),
+    };
+    (!slices.is_empty()).then(|| nextgcore_nas::fiveg::ie::Nssai {
+        length: 0,
+        s_nssai_list: slices.iter().map(one).collect(),
+    })
 }
 
 /// Rejected S-NSSAI cause "S-NSSAI not available in the current PLMN or SNPN" (TS 24.501
@@ -1232,12 +1247,14 @@ pub fn build_configuration_update_command(
         None
     };
 
+    let slices = param.slices.as_ref();
     let msg = nextgcore_msg::FiveGmmMessage::ConfigurationUpdateCommand(
         nextgcore_msg::ConfigurationUpdateCommand {
             configuration_update_indication,
             guti,
             tai_list: param.tai_list.then(|| registration_area(amf_ue)),
-            allowed_nssai: None,
+            allowed_nssai: slices.and_then(|s| allowed_nssai(&s.allowed)),
+            network_slicing_indication: slices.map(|_| NETWORK_SLICING_SUBSCRIPTION_CHANGED),
             service_area_list: param.service_area.then(|| {
                 use crate::mobility_restrictions::{all_areas_allowed, service_area_list};
                 service_area_list(amf_ue).unwrap_or_else(|| all_areas_allowed(amf_ue))
@@ -1249,7 +1266,8 @@ pub fn build_configuration_update_command(
             network_daylight_saving_time: None,
             ladn_information: None,
             configured_nssai: param.configured_nssai.clone(),
-            rejected_nssai: None,
+            rejected_nssai: slices
+                .and_then(|s| rejected_nssai(&s.rejected_in_plmn, &s.rejected_in_area)),
         },
     );
     Some(nextgcore_msg::build_5gmm_message(&msg).to_vec())
@@ -2190,6 +2208,7 @@ mod tests {
             service_area: false,
             tai_list: false,
             configured_nssai: None,
+            slices: None,
         };
         let mut expected = vec![0x7e, 0x00, 0x54, 0xd3];
         let g = encode_guti(&ue.next_guti);
