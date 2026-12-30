@@ -101,6 +101,7 @@ fn preparation(
     let session = |psi: u8, sm_ref: &str| crate::n26_path::EpsHoSession {
         smf: crate::sbi_path::DialledSmf::at(("127.0.0.1".to_string(), smf)),
         linked_ebi: 4 + psi,
+        dnn: "internet".to_string(),
         apn_ambr_kbps: Some((1000, 1000)),
         created: crate::sbi_path::EpsHandoverCreated {
             sm_context_ref: sm_ref.to_string(),
@@ -254,6 +255,12 @@ async fn a_handover_back_leaves_one_record_3753() {
         assert_eq!(found(supi), Some((id, false)));
         assert_eq!(server.ue_auth_state.find_all_by_supi(supi).len(), 1);
         assert_eq!(sessions_of(id), named(&[(1, "back"), (4, "late")]));
+        {
+            let ctx = crate::context::amf_self();
+            let sessions = ctx.read().unwrap().sess_list_for_ue(id);
+            let on_its_dnn = |s: &crate::context::AmfSess| s.dnn.as_deref() == Some("internet");
+            assert!(sessions.iter().all(on_its_dnn), "#3973: {sessions:?}");
+        }
         let ue = server.ue_auth_state.get(id).expect("the UE");
         assert!(ue.registered && !ue.is_provisional());
         assert_eq!((ue.association_id, ue.ran_ue_ngap_id), (ASSOC, 77));

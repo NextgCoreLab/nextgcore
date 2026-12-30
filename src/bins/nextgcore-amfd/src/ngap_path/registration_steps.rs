@@ -622,7 +622,6 @@ fn queue_ue_context_modification(amf_ue_ngap_id: u64) {
 
 /// What a completion has to know of the emergency services.
 struct Emergency {
-    dnn: String,
     /// The registration is, or updates, one for emergency services.
     registered: bool,
 }
@@ -847,8 +846,7 @@ async fn complete_with_subscription(
         }),
         serving_network: serde_json::json!({ "mcc": serving_mcc, "mnc": serving_mnc }),
     };
-    let sessions =
-        context_transfer::take_over_sessions(ue, &allowed, &emergency.dnn, &serving, until).await;
+    let sessions = context_transfer::take_over_sessions(ue, &allowed, &serving, until).await;
     Ok(Admission {
         am_data,
         smf_select_data: ue.amf_ue.smf_select_data.take(),
@@ -1207,7 +1205,7 @@ impl NgapServer {
         // An emergency session is subject to no slice of the UE.
         let (for_emergency, sessions): (Vec<_>, Vec<_>) = sessions
             .into_iter()
-            .partition(|s| s.dnn.as_deref() == Some(self.emergency.emergency_dnn()));
+            .partition(|s| is_emergency_dnn(s.dnn.as_deref()));
         let Some(mut state) = self.ue_auth_state.remove(amf_ue_ngap_id) else {
             return Ok(());
         };
@@ -1327,7 +1325,6 @@ impl NgapServer {
         );
         let udm = self.pinned_udm();
         let emergency = Emergency {
-            dnn: self.emergency.emergency_dnn().to_string(),
             registered: self.is_emergency_registered(amf_ue_ngap_id, copy.amf_ue.registration_type),
         };
         self.begin_step(
@@ -1853,10 +1850,7 @@ impl NgapServer {
 /// The size of the future that completes the registration of `ue`, and of that of its calls.
 #[cfg(test)]
 pub(super) fn completion_sizes(ue: Box<UeNasContext>) -> (usize, usize) {
-    let emergency = || Emergency {
-        dnn: "sos".to_string(),
-        registered: false,
-    };
+    let emergency = || Emergency { registered: false };
     let now = Instant::now();
     let all = complete_at_peers(ue.clone(), String::new(), None, emergency(), now);
     let (mut done, mut ue, emergency) = (Completed::nothing(String::new()), ue, emergency());

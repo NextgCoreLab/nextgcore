@@ -493,7 +493,7 @@ async fn some_sessions_are_not_asked_3807() {
     let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_smf, port, asked) = smf(SbiResponse::no_content, Duration::ZERO).await;
     let changes: [fn(&mut AmfSess); 4] = [
-        |s| s.dnn = Some(EMERGENCY_DNN.into()),
+        |s| s.dnn = Some(crate::emergency::EMERGENCY_DNN.into()),
         |s| s.eps_move = EpsMove::Offered,
         |s| s.eps_move = EpsMove::Moved,
         |s| s.sm_context_resource_uri = None,

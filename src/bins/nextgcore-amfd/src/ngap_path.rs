@@ -27,6 +27,7 @@ use nextgcore_sctp::{
 };
 
 use crate::context::{AmfGnb, AmfUe, Guti5gs, PlmnId, SNssai, UeSecurityCapability};
+use crate::emergency::is_emergency_dnn;
 use crate::event::AmfEvent;
 use crate::gmm_build::{self, message_type, mobile_identity_type, security_header, GmmCause};
 use crate::gmm_handler::payload_container_type;
@@ -1405,14 +1406,18 @@ fn record_status_nonce(amf_ue_ngap_id: u64, psi: u8, nonce: Option<&str>) {
 
 /// Record PDU session `psi` of `amf_ue_ngap_id` in the AMF context's session
 /// store -- where the Namf N1N2MessageTransfer handler and the Service Request's
-/// re-activation find it (#540) -- unless it is already there. Returns whether the
-/// session is recorded: `false` when the table is full (#756).
+/// re-activation find it (#540). One that is already there is replaced. Returns whether
+/// the session is recorded: `false` when the table is full (#756).
+///
+/// `dnn` is the one that the SMF was asked for: that of the UE, or the one that the AMF
+/// chose (#3973). `None` when the SMF decided it.
 fn record_amf_session(
     amf_ue_ngap_id: u64,
     psi: u8,
     sm_context_ref: &str,
     sst: u8,
     sd: Option<u32>,
+    dnn: Option<&str>,
 ) -> bool {
     let ctx = crate::context::amf_self();
     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -1425,6 +1430,7 @@ fn record_amf_session(
             sess.sm_context_ref = Some(sm_context_ref.to_string());
             sess.s_nssai.sst = sst;
             sess.s_nssai.sd = sd;
+            sess.dnn = dnn.map(str::to_string);
             sess.eps_move = Default::default();
             guard.sess_update(&sess);
             true
@@ -3659,7 +3665,6 @@ fn set_establishment_cause(ue: &mut AmfUe, rrc_establishment_cause: u8) {
 /// Takes the locks of the UE store and of the context, one after the other.
 fn session_sbi_priority(
     ues: &crate::ue_store::UeStore<UeNasContext>,
-    emergency_dnn: &str,
     (ue, psi): crate::sbi_offload::SbiKey,
 ) -> Option<u8> {
     let of_ue = ues.with_mut(ue, |s| s.sbi_priority()).flatten();
@@ -3668,7 +3673,7 @@ fn session_sbi_priority(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .sess_find_by_psi(ue, psi)
-        .is_some_and(|s| s.dnn.as_deref() == Some(emergency_dnn));
+        .is_some_and(|s| is_emergency_dnn(s.dnn.as_deref()));
     crate::sbi_path::higher_priority(
         of_ue,
         on_emergency_dnn.then(crate::sbi_path::emergency_message_priority),
@@ -3928,9 +3933,8 @@ impl NgapServer {
         let emergency = crate::emergency::EmergencyHandler::new();
         let sbi_offload = {
             let ues = Arc::clone(&ue_auth_state);
-            let emergency_dnn = emergency.emergency_dnn().to_string();
             crate::sbi_offload::SbiOffload::new(MAX_OFFLOADED_SBI)
-                .prioritised_by(move |key| session_sbi_priority(&ues, &emergency_dnn, key))
+                .prioritised_by(move |key| session_sbi_priority(&ues, key))
         };
 
         Ok(Self {
@@ -16844,8 +16848,8 @@ impl NgapServer {
         let forced_full = std::mem::take(&mut self.fail_next_session_record);
         #[cfg(not(test))]
         let forced_full = false;
-        let recorded =
-            !forced_full && record_amf_session(amf_ue_ngap_id, psi, &resp.sm_context_ref, sst, sd);
+        let recorded = !forced_full
+            && record_amf_session(amf_ue_ngap_id, psi, &resp.sm_context_ref, sst, sd, dnn);
         self.sync_session_smf((amf_ue_ngap_id, psi));
         if recorded {
             // #1518: the nonce of the smContextStatusUri this SMF was given.
@@ -16911,7 +16915,7 @@ impl NgapServer {
         // for some OTHER DNN is not establishing the emergency session
         // and must not be recorded as one.
         let emergency_dnn = self.emergency.emergency_dnn().to_string();
-        let on_emergency_dnn = dnn.is_none_or(|d| d == emergency_dnn);
+        let on_emergency_dnn = dnn.is_none() || is_emergency_dnn(dnn);
         if on_emergency_dnn
             && self
                 .emergency
@@ -17309,6 +17313,9 @@ impl NgapServer {
     /// #2041, TS 24.501 §5.4.5.2.5 a) v), vii) and viii): for an "initial emergency request"
     /// or an "existing emergency PDU session" it is the emergency DNN of this AMF, whatever
     /// the UE named. So a UE registered for emergency services reaches no other DNN.
+    ///
+    /// The emergency DNN is for these requests alone (#3973): a session on it is one for
+    /// emergency services (TS 23.501 §5.16.4.1).
     fn new_session_dnn(
         &self,
         amf_ue_ngap_id: u64,
@@ -17326,14 +17333,16 @@ impl NgapServer {
             .unwrap_or_else(|e| e.into_inner())
             .default_dnn
             .clone();
-        crate::smf_selection::determine_dnn(data.as_deref(), slice, requested, &configured).map_err(
-            |_| {
-                (
-                    GmmCause::DnnNotSupportedOrNotSubscribedInTheSlice,
-                    ": its DNN is not subscribed for the S-NSSAI",
-                )
-            },
-        )
+        let refused = |why| (GmmCause::DnnNotSupportedOrNotSubscribedInTheSlice, why);
+        let dnn =
+            crate::smf_selection::determine_dnn(data.as_deref(), slice, requested, &configured)
+                .map_err(|_| refused(": its DNN is not subscribed for the S-NSSAI"))?;
+        if is_emergency_dnn(dnn.as_deref()) {
+            return Err(refused(
+                ": the emergency DNN is for emergency requests only",
+            ));
+        }
+        Ok(dnn)
     }
 
     /// Start one off-task re-selection attempt (#796): SMF selection (NRF discovery
@@ -24154,6 +24163,7 @@ impl NgapServer {
             {
                 amf_sess.sm_context_ref = Some(sess.created.sm_context_ref.clone());
                 amf_sess.sm_context_status_nonce = Some(sess.status_nonce.clone());
+                amf_sess.dnn = Some(sess.dnn.clone());
                 if let Some(s_nssai) = used {
                     amf_sess.s_nssai = s_nssai;
                 }
@@ -30181,6 +30191,8 @@ mod tests {
     /// #3398: a registration that goes on without an SDM subscription.
     mod sdm_subscription_tests;
     mod serving_network_tests;
+    /// #3973: the DNN of an established PDU session.
+    mod session_dnn_tests;
     /// #3716: the slice groups of registered UEs that change.
     mod slice_group_update_tests;
     /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
@@ -39676,11 +39688,11 @@ mod tests {
             }
         }
         let _forget = ForgetSessions(ue);
-        record_amf_session(ue, 1, "ref-743-1", 1, None);
-        record_amf_session(ue, 2, "ref-743-2", 2, Some(0x01_0203));
+        record_amf_session(ue, 1, "ref-743-1", 1, None, None);
+        record_amf_session(ue, 2, "ref-743-2", 2, Some(0x01_0203), None);
         // #743 follow-up: PSI 3 has no record; PSI 4's record holds no slice (SST 0, what
         // a writer that had none leaves). Both fall back to the first allowed S-NSSAI.
-        record_amf_session(ue, 4, "ref-743-4", 0, None);
+        record_amf_session(ue, 4, "ref-743-4", 0, None, None);
         let (_smf, smf_port, _seen) = handover_smf().await;
         for (psi, r) in [
             (1u8, "ref-743-1"),
@@ -51159,8 +51171,8 @@ mod tests {
     fn an_established_session_is_recorded_for_the_namf_side() {
         crate::context::amf_context_init(64, 1024, 4096);
         let ue = 7_540_001u64;
-        record_amf_session(ue, 5, "smctx-540", 1, Some(0x010203));
-        record_amf_session(ue, 5, "smctx-540b", 1, Some(0x010203));
+        record_amf_session(ue, 5, "smctx-540", 1, Some(0x010203), None);
+        record_amf_session(ue, 5, "smctx-540b", 1, Some(0x010203), None);
         let guard = crate::context::amf_self();
         let guard = guard.read().unwrap();
         let sess = guard.sess_find_by_psi(ue, 5).expect("recorded");
@@ -55843,6 +55855,7 @@ mod eps_to_5gs_tests {
         crate::n26_path::EpsHoSession {
             smf: crate::sbi_path::DialledSmf::at(("127.0.0.1".to_string(), port)),
             linked_ebi: psi,
+            dnn: "internet".to_string(),
             apn_ambr_kbps: None,
             created: crate::sbi_path::EpsHandoverCreated {
                 sm_context_ref: sm_ref.to_string(),
@@ -56330,6 +56343,7 @@ mod eps_to_5gs_tests {
         crate::n26_path::EpsHoSession {
             smf: crate::sbi_path::DialledSmf::at((smf.0.to_string(), smf.1)),
             linked_ebi: psi,
+            dnn: "internet".to_string(),
             apn_ambr_kbps: None,
             created: crate::sbi_path::EpsHandoverCreated {
                 sm_context_ref: sm_ref.to_string(),

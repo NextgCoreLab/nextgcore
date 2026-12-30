@@ -668,20 +668,22 @@ pub(super) async fn update(
         state.amf_ue.am_data = (!before.no_am_data).then(|| am_data_of(&nssai));
     });
     hold_session(&mut server, id, 1, &format!("one-{id}"), port);
-    record_amf_session(id, 1, &format!("one-{id}"), 1, None);
+    record_amf_session(id, 1, &format!("one-{id}"), 1, None, None);
     if !before.user_plane_down {
         server.up_active.insert((id, 1));
     }
     if before.emergency {
-        hold_session(&mut server, id, 2, &format!("sos-{id}"), port);
-        let ctx = crate::context::amf_self();
-        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-        let mut sess = ctx.sess_find_by_psi(id, 2).expect("PSI 2");
-        sess.dnn = Some(server.emergency.emergency_dnn().to_string());
-        ctx.sess_update(&sess);
+        let asks = Asks {
+            emergency: true,
+            ..Default::default()
+        };
+        // Its first message.
+        establish(&mut server, (id, ran), 2, asks, 0).await;
+        assert!(holds_session(&server, id, 2));
+        take_sent_ngap(&mut server);
     }
 
-    let nas = ue_protect(&request, 0);
+    let nas = ue_protect(&request, u8::from(before.emergency));
     let _ = server
         .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(id, ran, &nas))
         .await;
@@ -965,15 +967,9 @@ struct Asks {
     emergency: bool,
 }
 
-/// Ask for the PDU session `psi`: the `dnn` of each SM context at the SMF, and the 5GMM cause
-/// the 5GSM message came back with.
-async fn ask(
-    server: &mut NgapServer,
-    asked: &Arc<std::sync::Mutex<Asked>>,
-    (ue, ran): (u64, u32),
-    psi: u8,
-    asks: Asks,
-) -> (Vec<Option<String>>, Option<u8>) {
+/// Send the UE's request for the PDU session `psi`, its message number `count`, and apply what
+/// the SMF answers.
+async fn establish(server: &mut NgapServer, (ue, ran): (u64, u32), psi: u8, asks: Asks, count: u8) {
     let sm = [0x2E, psi, 0x01, 0xC1, 0xFF, 0xFF];
     let mut inner = vec![0x7E, 0x00, 0x67, 0x01, 0, sm.len() as u8];
     inner.extend_from_slice(&sm);
@@ -987,14 +983,27 @@ async fn ask(
         inner.extend_from_slice(&[0x25, dnn.len() as u8 + 1, dnn.len() as u8]);
         inner.extend_from_slice(dnn.as_bytes());
     }
-    asked.lock().expect("asked").session_dnns.clear();
-    take_sent_ngap(server);
-    let nas = ue_protect(&inner, psi - 1);
+    let nas = ue_protect(&inner, count);
     server
         .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &nas))
         .await
         .expect("handled");
     settle_establishments(server).await;
+}
+
+/// Ask for the PDU session `psi`: the `dnn` of each SM context at the SMF, and the 5GMM cause
+/// the 5GSM message came back with.
+async fn ask(
+    server: &mut NgapServer,
+    asked: &Arc<std::sync::Mutex<Asked>>,
+    (ue, ran): (u64, u32),
+    psi: u8,
+    asks: Asks,
+) -> (Vec<Option<String>>, Option<u8>) {
+    let sm = [0x2E, psi, 0x01, 0xC1, 0xFF, 0xFF];
+    asked.lock().expect("asked").session_dnns.clear();
+    take_sent_ngap(server);
+    establish(server, (ue, ran), psi, asks, psi - 1).await;
     let dnns = asked.lock().expect("asked").session_dnns.clone();
     let returned = sent_to(server, ue).into_iter().find_map(|sent| match sent {
         Sent::DownlinkNas { nas_pdu, .. } if has(&nas_pdu, &sm) => {

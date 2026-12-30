@@ -232,7 +232,6 @@ fn transferred_session(psi: u8, context: &serde_json::Value) -> Option<Transferr
 pub(super) async fn take_over_sessions(
     ue: &UeNasContext,
     allowed: &[SNssai],
-    emergency_dnn: &str,
     amf: &ServingAmf,
     until: tokio::time::Instant,
 ) -> Option<SessionTakeover> {
@@ -249,7 +248,7 @@ pub(super) async fn take_over_sessions(
     let (sessions, mut refused) = transferred_sessions(&pending.ue_context);
     let requested = &ue.amf_ue.requested_nssai;
     let (sessions, no_slice): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|s| {
-        s.dnn.as_deref() == Some(emergency_dnn)
+        is_emergency_dnn(s.dnn.as_deref())
             || crate::slice_selection::session_goes_on(
                 &s.s_nssai,
                 // One that names no slice asks for the default ones.
@@ -284,7 +283,7 @@ pub(super) async fn take_over_sessions(
         });
         let priority = crate::sbi_path::higher_priority(
             priority,
-            (session.dnn.as_deref() == Some(emergency_dnn))
+            is_emergency_dnn(session.dnn.as_deref())
                 .then(crate::sbi_path::emergency_message_priority),
         );
         updates.spawn(with_priority(priority, async move {
@@ -388,21 +387,14 @@ impl NgapServer {
             dnn,
             ebis,
         } = session;
-        if !record_amf_session(amf_ue_ngap_id, psi, &sm_ref, s_nssai.sst, s_nssai.sd) {
+        let (sst, sd) = (s_nssai.sst, s_nssai.sd);
+        if !record_amf_session(amf_ue_ngap_id, psi, &sm_ref, sst, sd, dnn.as_deref()) {
             return false;
         }
         self.sm_context_refs.insert((amf_ue_ngap_id, psi), sm_ref);
         self.sm_context_smfs.insert((amf_ue_ngap_id, psi), smf);
         self.sync_session_smf((amf_ue_ngap_id, psi));
         record_status_nonce(amf_ue_ngap_id, psi, nonce);
-        {
-            let ctx = crate::context::amf_self();
-            let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut sess) = guard.sess_find_by_psi(amf_ue_ngap_id, psi) {
-                sess.dnn = dnn;
-                guard.sess_update(&sess);
-            }
-        }
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
             let held = &mut s.amf_ue.assigned_ebis;
             held.retain(|e| e.pdu_session_id != psi);

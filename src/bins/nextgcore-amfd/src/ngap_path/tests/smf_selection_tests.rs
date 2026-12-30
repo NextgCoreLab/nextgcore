@@ -227,7 +227,7 @@ async fn an_emergency_session_goes_to_any_smf_last_2813() {
     }
 
     let ue = 28_130_025;
-    asks(&mut server, (ue, 281_325), &slice, "sos", None).await;
+    asks(&mut server, (ue, 281_325), &slice, "internet", None).await;
     assert_refused(&mut server, 90, "a normal session");
     assert_eq!(of_c.load(SeqCst), 1);
     server.forget_ue(ue);

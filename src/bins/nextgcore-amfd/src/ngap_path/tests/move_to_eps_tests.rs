@@ -374,7 +374,7 @@ async fn a_session_in_the_eps_is_not_released_3746() {
     hold_session(&mut server, ue, 1, "ref-3746-1", port);
     crate::n26_moved::offer(ue, &[1]);
     crate::n26_moved::has_moved(ue, None);
-    record_amf_session(ue, 1, "ref-3746-anew", 1, None);
+    record_amf_session(ue, 1, "ref-3746-anew", 1, None, None);
     let ctx = crate::context::amf_self();
     let session = ctx.read().unwrap().sess_find_by_psi(ue, 1).unwrap();
     assert_eq!(session.eps_move, EpsMove::No);

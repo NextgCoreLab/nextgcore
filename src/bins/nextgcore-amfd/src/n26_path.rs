@@ -475,6 +475,8 @@ pub struct EpsHoSession {
     pub smf: crate::sbi_path::DialledSmf,
     /// The PDN connection's default bearer, from the MME.
     pub linked_ebi: u8,
+    /// The Network Identifier of the PDN connection's APN: the DNN of the session.
+    pub dnn: String,
     /// The PDN connection's APN-AMBR from the MME, (uplink, downlink) kbps.
     pub apn_ambr_kbps: Option<(u32, u32)>,
     /// What the SMF answered (step 7).
@@ -1461,6 +1463,7 @@ impl N26Server {
                     sessions.push(EpsHoSession {
                         smf: eps_ho_session_smf((smf_host, smf_port), &created),
                         linked_ebi: pdn.linked_ebi,
+                        dnn: crate::smf_selection::network_identifier(&pdn.apn).to_string(),
                         apn_ambr_kbps: pdn.apn_ambr_kbps,
                         created,
                         status_nonce,

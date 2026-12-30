@@ -10,6 +10,12 @@ use std::collections::HashMap;
 /// The DNN of the PDU sessions for emergency services (TS 23.501 §5.16.4.1).
 pub(crate) const EMERGENCY_DNN: &str = "sos";
 
+/// Whether `dnn` is [`EMERGENCY_DNN`], in upper or lower case, with an operator identifier or
+/// without one (TS 23.003 §9A).
+pub(crate) fn is_emergency_dnn(dnn: Option<&str>) -> bool {
+    dnn.is_some_and(|dnn| crate::smf_selection::same_dnn(dnn, EMERGENCY_DNN))
+}
+
 // ============================================================================
 // Unauthenticated-emergency policy (#361)
 // ============================================================================
@@ -700,6 +706,22 @@ mod tests {
 
         handler.set_ims_pcscf("10.0.0.100:5060");
         assert_eq!(handler.ims_pcscf(), Some("10.0.0.100:5060"));
+    }
+
+    #[test]
+    fn the_emergency_dnn_is_known_however_it_is_written_3973() {
+        for (dnn, is_one) in [
+            (Some("sos"), true),
+            (Some("SOS"), true),
+            (Some("sos.mnc001.mcc001.gprs"), true),
+            (Some("Sos.MNC001.MCC001.GPRS"), true),
+            (Some("sos.example"), false),
+            (Some("internet"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(is_emergency_dnn(dnn), is_one, "{dnn:?}");
+        }
     }
 
     #[test]
