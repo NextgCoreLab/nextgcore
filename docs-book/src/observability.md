@@ -24,6 +24,7 @@ NextGCore ships a Docker-based observability stack (Prometheus, Grafana, Jaeger)
 | `nextgcore-bsfd` | the shared SBI, NRF-client and process families, and the BSF families (below) | 9090, or `BSF_METRICS_PORT` |
 | `nextgcore-seppd` | the shared SBI and process families (it is no NRF client), and `sepp_n32_peer_established` for each peer SEPP, `sepp_n32_rate_limited_total` | 9090, or `SEPP_METRICS_PORT` |
 | `nextgcore-nssfd` | the shared SBI, NRF-client and process families, and the NSSF families (below) | 9090, or `NSSF_METRICS_PORT` |
+| `nextgcore-nefd` | the shared SBI, NRF-client and process families, and the NEF families (below) | 9090, or `NEF_METRICS_PORT` |
 | `nextgcore-easdfd` | the shared SBI, NRF-client and process families, and the DNS context, query and report families ([EASDF](configuration/easdf.md#metrics)) | 9090, or `EASDF_METRICS_PORT` |
 | `nextgcore-udmd` (NES) | NES energy gauges, only with `--features nes`: served on the UDM endpoint above, and on their own listener only when NES `metrics_port` differs from `UDM_METRICS_PORT` | NES `metrics_port` (default 9090) |
 | `nextgcore-nsacfd` | slice-SLA observe gauges, only with `--features sla-observe` | its `metrics_port` when > 0 |
@@ -55,7 +56,7 @@ The other NF daemons serve **no** Prometheus metrics over HTTP:
 | `nextgcore-pind` | none | |
 | `nextgcore-scpd` | none | |
 | `nextgcore-sgwcd` | none | |
-| `nextgcore-nefd`, `nextgcore-tsctsf`, `nextgcore-ucmfd` | none | |
+| `nextgcore-tsctsf`, `nextgcore-ucmfd` | none | |
 
 Apart from the `serve_metrics` callers above, the NF crates use `nextgcore-metrics` only for the start-up line about OpenTelemetry (see Tracing).
 
@@ -227,6 +228,22 @@ Each NF's `metrics.rs`. Every `result` is `success` for a 2xx answer, else `fail
 | `nssf_selection_refusals_total` | counter | `reason` | Nnssf_NSSelection_Get refusals: every 403 `SNSSAI_NOT_SUPPORTED` (each scenario's TS 29.531 step 2b) and every 400 for a missing or incorrect `subscribedNssai`, `requestedNssai`, `sNssaiForMapping` or `supi`, by reason (`subscribed_nssai_missing`, `subscribed_nssai_incorrect`, `requested_nssai_incorrect`, `snssai_for_mapping_missing`, `supi_incorrect`, `no_permitted_snssai`, `subscription_unconfirmed`, `restricted_for_home_plmn`, `unavailable_in_ta`, `no_nsi_for_snssai`, `refused_by_home_nssf`, `no_snssai_mapping`). Generic request errors are in `nssf_selections_total` only |
 | `nssf_availability_operations_total` | counter | `operation` (`update`, `patch`, `delete`, `subscribe`, `unsubscribe`, `modify_subscription`), `result` | Nnssf_NSSAIAvailability operations (§5.3) |
 | `nssf_nssai_availability_nfs`, `nssf_subscriptions`, `nssf_network_slice_instances` | gauge | | stored availability documents, subscriptions, configured slice instances |
+
+### NEF families (#3889)
+
+| Metric | Type | Labels | Counts |
+|---|---|---|---|
+| `nef_producer_reports_dropped_total` | counter | `reason` (`unrecognised_type`, `mismatched_type`, `not_reachable`, `no_location`) | reports of the AMF or the UDM that are not forwarded to the AF |
+| `nef_af_notifications_given_up_total` | counter | `reason` | notifications that no AF got |
+| `nef_southbound_unsubscribes_pending` | gauge | | unsubscribes at the AMF or the UDM that failed and are parked (#1877) |
+| `nef_southbound_unsubscribes_parked_total` | counter | `producer` | unsubscribes that were parked |
+| `nef_southbound_unsubscribes_reconciled_total` | counter | `result` | parked unsubscribes that ended |
+| `nef_udm_restoration_waiting_subscriptions` | gauge | | event subscriptions not yet restored at the UDM after a data loss |
+| `nef_udm_restoration_subscriptions_total` | counter | `result` (`restored`, `given_up`) | event subscriptions that left that restoration |
+| `nef_udr_restoration_waiting_mappings` | gauge | | UE ID mappings not yet restored at the UDR after a data loss (#3675) |
+| `nef_udr_restoration_mappings_total` | counter | `result` (`restored`, `given_up`) | UE ID mappings that left that restoration |
+
+With the demo D445A on there is `nef_ueid_requests_total` by `outcome` too.
 
 ### TSCTSF and MB-SMF delete reconcilers (#1817)
 

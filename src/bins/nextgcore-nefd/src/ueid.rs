@@ -510,12 +510,13 @@ async fn udm_external_id(udm_uri: Option<String>, supi: &str) -> Lookup {
     let path = format!("/nudm-sdm/v2/{supi}/id-translation-result?requested-gpsi-type=EXT_ID");
     match client.get(&path).await {
         Ok(r) if r.status == 200 => {
-            let gpsi = r
-                .http
-                .content
-                .as_deref()
-                .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
-                .and_then(|v| v.get("gpsi")?.as_str().map(str::to_string));
+            let body = r.http.content.as_deref().unwrap_or("null");
+            let result: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            // #3883: `supi` is mandatory in an IdTranslationResult.
+            if !result["supi"].is_string() {
+                return Lookup::Unavailable("UDM id-translation-result carried no supi".into());
+            }
+            let gpsi = result["gpsi"].as_str().map(str::to_string);
             match gpsi.as_deref().map(external_id_of_gpsi) {
                 Some(Some(e)) => Lookup::Found(e.to_string()),
                 Some(None) => {
@@ -562,7 +563,9 @@ mod tests {
         .await;
         let (_udm, udm_port, udm_seen) = stand_in::oauth2_producer(&sk, NfType::Udm, |_| {
             SbiResponse::with_status(200)
-                .with_json_body(&serde_json::json!({ "gpsi": "extid-af1661@example.com" }))
+                .with_json_body(&serde_json::json!({
+                    "supi": "imsi-001010000001661", "gpsi": "extid-af1661@example.com"
+                }))
                 .expect("json")
         })
         .await;
@@ -812,7 +815,9 @@ mod tests {
             let port = nextgcore_sbi::test_support::refused_port();
             let dead = format!("http://127.0.0.1:{port}");
             let t = token(&signing_key(), "NEF", SERVICE_NAME);
-            for (bsf_at, udm_at) in [(&dead, &udm_uri), (&bsf_uri, &dead)] {
+            // #3883: 200, and no IdTranslationResult.
+            let (_n, no_result, _) = stub(|_, _| SbiResponse::with_status(200)).await;
+            for (bsf_at, udm_at) in [(&dead, &udm_uri), (&bsf_uri, &dead), (&bsf_uri, &no_result)] {
                 let st = state(bsf_at, udm_at).await;
                 let refused = retrieve(&st, &request(IP, Some(&t))).await;
                 assert_eq!(refused.status, 503, "BSF {bsf_at}, UDM {udm_at}");
@@ -1184,11 +1189,12 @@ mod tests {
         );
     }
 
-    /// The `/metrics` body names the outcomes; `nextg_demo_enabled` is
-    /// render_common's, present only once a demo is installed.
+    /// The outcomes are named; `nextg_demo_enabled` is render_common's, present only
+    /// once a demo is installed.
     #[test]
     fn metrics_render_the_outcomes() {
-        let out = crate::render_prometheus();
+        let mut out = String::new();
+        render_metrics(&mut out);
         for o in ["answered", "unauthorized", "forbidden", "not_found"] {
             assert!(
                 out.contains(&format!("nef_ueid_requests_total{{outcome=\"{o}\"}}")),

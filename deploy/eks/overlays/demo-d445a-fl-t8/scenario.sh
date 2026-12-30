@@ -512,8 +512,8 @@ d445a_gates() {
   # shellcheck disable=SC2016  # expanded by the container's sh
   m="$("${K[@]}" exec deploy/nef -c nef -- sh -c 'curl -s --max-time 3 http://127.0.0.1:9090/metrics; echo "rc=$?"' 2>&1)"
   if ! grep -q 'DEMO MODE ACTIVE' "${S}/nef-kill.log" && [[ "$(status "${r}")" == 404 ]] && grep -q 'Resource not found' <<<"${r}" \
-     && ! grep -q nextg_demo_enabled <<<"${m}"; then
-    gate PASS "nefd kill switch (demo.enabled false, d445a-fl-t8.enabled true): no banner, UE ID route 404 'Resource not found', no /metrics ($(tail -1 <<<"${m}"))"
+     && ! grep -qE 'nextg_demo_enabled|nef_ueid_requests_total' <<<"${m}"; then
+    gate PASS "nefd kill switch (demo.enabled false, d445a-fl-t8.enabled true): no banner, UE ID route 404 'Resource not found', no demo in /metrics ($(tail -1 <<<"${m}"))"
   else gate FAIL "nefd kill switch: banner=$(grep -c 'DEMO MODE ACTIVE' "${S}/nef-kill.log") route=$(status "${r}") metrics=$(tail -1 <<<"${m}" | head -c 80)"; fi
   sed 's/mode: t8-exclusion/mode: bogus/' "${S}/nef-on.yaml" >"${S}/nef-bogus.yaml"
   nef_with "${S}/nef-bogus.yaml"

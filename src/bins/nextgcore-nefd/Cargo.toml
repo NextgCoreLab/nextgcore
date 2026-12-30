@@ -14,7 +14,7 @@ path = "src/main.rs"
 default = []
 ## nextgsim#480 (demo d445a-fl-t8): TS 29.522 UE ID retrieval for an AF
 ## (POST /3gpp-ueid/v1/retrieve: BSF by UE address, then the UDM's EXT_ID
-## GPSI), the demo's T8 delivery line, and /metrics while the demo is on. Served
+## GPSI), the demo's T8 delivery line, and its own metrics. Served
 ## only with the demo: block active as well. Off by default.
 demo-d445a-fl-t8 = []
 

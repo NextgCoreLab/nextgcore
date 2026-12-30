@@ -72,6 +72,7 @@ impl Nef {
                 std::fs::write(&config, "nef: {}\n").unwrap();
                 cmd.env("NEXTGCORE_SBI_PROFILE", "dev")
                     .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+                    .env("NEF_METRICS_PORT", "0")
                     .env("RUST_LOG", "info")
                     .env("NEF_RECONCILE_INTERVAL_SECS", "1")
                     .env_remove("NEXTGCORE_SBI_OAUTH2_REQUIRE")
@@ -207,12 +208,13 @@ async fn the_udm_that_serves_the_subscriber_is_asked_3548() {
     }
     assert_eq!(searches(&nrf), 0, "the profiles are kept");
 
-    // Nobody serves it: the NRF is asked once more, and no UDM.
+    // Nobody serves it: the NRF is asked once more, and no UDM. So none has said that it does
+    // not know the GPSI (#3883).
     for _ in 0..3 {
         let (status, _) = nef.subscribe(("supi", &supi(OF_NOBODY))).await;
         assert_eq!(status, 503);
         let (status, _) = nef.subscribe(("msisdn", OF_NOBODY)).await;
-        assert_eq!(status, 404);
+        assert_eq!(status, 503);
     }
     assert_eq!(searches(&nrf), 1);
     assert_eq!((a.got(), b.got()), (vec![], vec![]));

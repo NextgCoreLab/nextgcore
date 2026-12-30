@@ -39,6 +39,7 @@ pub fn assert_callback_base_follows_listener(
                     .env(TlsPaths::CA_ENV, pki.file("ca.crt"))
                     .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
                     .env_remove("NEXTGCORE_SBI_ADVERTISE");
+                super::tls_option::any_metrics_port(cmd);
             });
         let wanted = format!("Callback base: {scheme}://127.0.0.1:{}", nf.port());
         let log = nf.log();

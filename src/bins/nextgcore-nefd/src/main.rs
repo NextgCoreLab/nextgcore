@@ -67,6 +67,8 @@ mod af_policy; // nef.af_policy: what each AF may monitor
 mod af_qos; // #3025: AF sessions with QoS (TS 29.122 AsSessionWithQoS)
 mod consent;
 mod context;
+#[cfg(test)]
+mod gpsi_tests;
 mod location_accuracy; // #2323: T8 accuracy -> AMF locationFilterList, under nef.cell_location_afs
 mod location_info; // #2636: AMF UserLocation -> TS 29.122 LocationInfo, under the negotiated features
 mod mapping_restoration; // #3675: the UE ID mappings go to the UDR again after a data loss there
@@ -811,20 +813,14 @@ async fn main() -> Result<()> {
         );
     }
 
-    // nextgsim#480: this NEF's /metrics (nextg_demo_enabled and the UE ID
-    // outcomes), only while the demo is active. NEXTGCORE_METRICS_BIND, loopback
-    // by default.
-    #[cfg(feature = "demo-d445a-fl-t8")]
-    let _metrics = if ueid::serving() {
-        nextgcore_metrics::nf::serve_nf_metrics(
-            "NEF",
-            "NEF_METRICS_PORT",
-            Arc::new(render_prometheus),
-        )
-        .await
-    } else {
-        None
-    };
+    // #3889: the Prometheus endpoint, on NEXTGCORE_METRICS_BIND (loopback by default,
+    // #837) and NEF_METRICS_PORT (9090).
+    let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
+        "NEF",
+        "NEF_METRICS_PORT",
+        Arc::new(render_prometheus),
+    )
+    .await;
 
     // #1791: the NFProfile advertises the scheme this listener serves.
     let sbi_scheme = sbi_server_config.scheme;
@@ -1494,8 +1490,10 @@ async fn handle_monitoring_subscription_create_inner(
         Some(supi) => SouthboundTarget::Supi(supi.to_string()),
         None => match &af_target {
             Some(t) => match supi_of_gpsi(&t.gpsi()).await {
-                Some(resolved) => SouthboundTarget::Supi(resolved),
-                None => {
+                Ok(Some(resolved)) => SouthboundTarget::Supi(resolved),
+                // #3883: the AF takes a 404 as final, and tries again after a 503.
+                Err(why) => return producer_unavailable("the SUPI of a GPSI", &why),
+                Ok(None) => {
                     // 404 rather than 500: TS 29.122's failure for a target the
                     // network cannot identify. The AF asked about a UE this
                     // network cannot resolve, which is its request's problem,
@@ -3444,9 +3442,11 @@ fn build_southbound_subscribe(
 /// This is the identity translation TS 33.501 §5.9.2.3 requires of the NEF, and
 /// TS 23.501 §6.2.5.0 names as one of its core functions.
 ///
-/// **It fails closed, and that is the security fix.** Every failure — no UDM
-/// configured, unreachable, non-200, or a body with no `supi` — returns `None`,
-/// and the caller then REJECTS the subscription. What must never happen is the
+/// `Ok(None)` when the UDM says that it does not know the GPSI. An error says why
+/// the UDM could not be asked, or gave no usable answer (#3883).
+///
+/// **It fails closed, and that is the security fix.** The caller REJECTS the
+/// subscription in both cases. What must never happen is the
 /// old behaviour, where an unresolvable target fell through to a network-wide
 /// `anyUE` subscription: a request the NEF could not satisfy became a request for
 /// far more than was asked.
@@ -3455,7 +3455,7 @@ fn build_southbound_subscribe(
 /// GPSI. An `extid-` GPSI resolves once the subscriber record carries the
 /// External Identifier (`extid`, nextgsim#480), which is what lets a T8 request
 /// name the UE by the `externalId` UE ID retrieval handed the AF.
-async fn supi_of_gpsi(gpsi: &str) -> Option<String> {
+async fn supi_of_gpsi(gpsi: &str) -> Result<Option<String>, String> {
     let service = nextgcore_sbi::types::SbiServiceType::NudmSdm;
     resolve_gpsi_to_supi(producer::udm(service, gpsi).await, gpsi).await
 }
@@ -3464,57 +3464,34 @@ async fn supi_of_gpsi(gpsi: &str) -> Option<String> {
 async fn resolve_gpsi_to_supi(
     udm: Result<producer::Peer, producer::Missing>,
     gpsi: &str,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let client = udm
         .map_err(|e| e.to_string())
-        .and_then(|udm| udm.client(nextgcore_sbi::types::NfType::Udm));
-    let client = match client {
-        Ok(client) => client,
-        Err(why) => {
-            log::warn!(
-                "{why}; cannot resolve a GPSI to a SUPI \
-                 (subscription will be refused rather than widened to anyUE)"
-            );
-            return None;
-        }
-    };
+        .and_then(|udm| udm.client(nextgcore_sbi::types::NfType::Udm))?;
     let path = format!("/nudm-sdm/v2/{gpsi}/id-translation-result");
-    match client.get(&path).await {
-        Ok(response) if response.status == 200 => {
-            let supi = response
-                .http
-                .content
-                .as_deref()
-                .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
-                .and_then(|v| v.get("supi")?.as_str().map(str::to_string));
-            match supi {
-                // A SUPI is interpolated into southbound resource paths, so it
-                // gets the same character-set guard as an AF-supplied identity:
-                // the UDM is more trusted than an AF, but "more trusted" is not
-                // "unvalidated".
-                Some(supi) if valid_ue_identity(&supi) => Some(supi),
-                Some(_) => {
-                    log::warn!("UDM returned a SUPI outside the identity charset for a GPSI");
-                    None
-                }
-                None => {
-                    log::warn!("UDM id-translation-result for a GPSI carried no supi");
-                    None
-                }
-            }
-        }
-        Ok(response) => {
-            log::warn!(
-                "UDM id-translation-result for a GPSI returned status {}",
-                response.status
-            );
-            None
-        }
-        Err(e) => {
-            log::warn!("UDM id-translation-result for a GPSI failed: {e}");
-            None
-        }
+    let response = client
+        .get(&path)
+        .await
+        .map_err(|e| format!("UDM id-translation-result failed: {e}"))?;
+    match response.status {
+        200 => {}
+        404 => return Ok(None),
+        status => return Err(format!("UDM id-translation-result answered {status}")),
     }
+    let supi = response
+        .http
+        .content
+        .as_deref()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+        .and_then(|v| v.get("supi")?.as_str().map(str::to_string))
+        .ok_or("UDM id-translation-result carried no supi")?;
+    // A SUPI is interpolated into southbound resource paths, so it gets the same
+    // character-set guard as an AF-supplied identity: the UDM is more trusted than
+    // an AF, but "more trusted" is not "unvalidated".
+    if !valid_ue_identity(&supi) {
+        return Err("UDM returned a SUPI outside the identity charset".to_string());
+    }
+    Ok(Some(supi))
 }
 
 /// POST the southbound subscribe to the producer and extract the created
@@ -3795,10 +3772,8 @@ pub(crate) async fn try_southbound_unsubscribe(southbound: &SouthboundRef) -> bo
 /// `not_reachable`: an AMF reachability report whose state is not REACHABLE
 /// (UNREACHABLE, REGULATORY_ONLY or absent), which is no UE_REACHABILITY event
 /// (issue #1443). `no_location`: a location report for a UE_MOBILITY event that does not say
-/// where the UE is (#3019). nefd
-/// serves `/metrics` only in a `demo-d445a-fl-t8` build with that demo on
-/// (nextgsim#480); otherwise this is read in-process (tests). Every drop is also
-/// logged.
+/// where the UE is (#3019). Every
+/// drop is also logged.
 pub static DROPPED_PRODUCER_REPORTS: nextgcore_metrics::nf::CounterFamily =
     nextgcore_metrics::nf::CounterFamily::new(
         "nef_producer_reports_dropped_total",
@@ -4158,10 +4133,9 @@ fn demo_registry() -> nextgcore_demo::DemoRegistry {
     nextgcore_demo::DemoRegistry::new(&specs)
 }
 
-/// The `/metrics` body of a build with a demo: the families every NF shares
-/// (including `nextg_demo_enabled` while a demo is active), the dropped
-/// producer reports, and the UE ID outcomes.
-#[cfg(feature = "demo-d445a-fl-t8")]
+/// The `/metrics` body: the families every NF shares (including
+/// `nextg_demo_enabled` while a demo is active), those of the NEF, and while the
+/// demo D445A is active the UE ID outcomes.
 fn render_prometheus() -> String {
     let mut out = nextgcore_metrics::nf::render_common(&nextgcore_metrics::nf::NfIdentity {
         nf: "nef",
@@ -4173,7 +4147,10 @@ fn render_prometheus() -> String {
     southbound_reconcile::render(&mut out);
     udm_restoration::render(&mut out);
     mapping_restoration::render(&mut out);
-    ueid::render_metrics(&mut out);
+    #[cfg(feature = "demo-d445a-fl-t8")]
+    if ueid::serving() {
+        ueid::render_metrics(&mut out);
+    }
     out
 }
 
@@ -9682,8 +9659,9 @@ mod tests {
                     &monitoring_request(body),
                     NorthboundApi::T8MonitoringEvent,
                 ));
+                // 503: no UDM is there to say whose GPSI it is (#3883).
                 assert!(
-                    response.status == 400 || response.status == 404,
+                    [400, 503].contains(&response.status),
                     "{monitoring_type} / {label}: expected a refusal, got {} -- an unresolvable \
                      target must never become an anyUE subscription",
                     response.status
@@ -9740,43 +9718,6 @@ mod tests {
             );
             }
         }
-    }
-
-    /// **Criterion 2.** A GPSI that cannot be resolved refuses the subscription
-    /// and issues no southbound subscribe.
-    ///
-    /// Asserted through the store rather than a mock producer: with no AMF/UDM
-    /// URI configured the southbound leg cannot run at all, so "no subscription
-    /// stored" is the observable that a southbound subscribe was not the outcome.
-    /// Against this repo's own udmd the resolution fails with 501, which is the
-    /// same path.
-    #[test]
-    fn an_unresolvable_gpsi_is_rejected_and_issues_no_southbound_subscribe() {
-        let _guard = lock_globals();
-        reset_context();
-
-        let response = block_on(handle_monitoring_subscription_create(
-            "af1",
-            &monitoring_request(serde_json::json!({
-                "monitoringType": "LOCATION_REPORTING",
-                "monitorExpireTime": "2099-01-01T00:00:00Z",
-                "notificationDestination": "http://af.example.com:8080/cb",
-                "msisdn": "491700000001",
-            })),
-            NorthboundApi::T8MonitoringEvent,
-        ));
-        assert_eq!(
-            response.status, 404,
-            "an unresolvable target UE is a 404, not a silent widening"
-        );
-        let body: serde_json::Value =
-            serde_json::from_str(response.http.content.as_deref().unwrap()).unwrap();
-        assert_eq!(body["cause"], "UE_NOT_FOUND");
-        assert_eq!(
-            nef_self().read().unwrap().subscription_count(),
-            0,
-            "nothing is stored, so nothing was subscribed southbound"
-        );
     }
 
     /// **Criterion 4, the guard.** No path through the notification builder emits
@@ -10336,7 +10277,7 @@ mod southbound_oauth2_1661_tests {
             })
             .await;
 
-        assert_eq!(gpsi, None);
+        assert!(gpsi.is_err(), "{gpsi:?}");
         assert!(!matches!(sub, SouthboundOutcome::Live(..)), "{sub:?}");
         assert_eq!(
             seen.load(std::sync::atomic::Ordering::SeqCst),
@@ -10418,7 +10359,10 @@ mod southbound_oauth2_1661_tests {
             })
             .await;
 
-        assert_eq!(bare_gpsi, None, "refused 401 without a token");
+        assert!(
+            bare_gpsi.is_err(),
+            "refused 401 without a token: {bare_gpsi:?}"
+        );
         assert!(
             !matches!(bare_sub, SouthboundOutcome::Live(..)),
             "{bare_sub:?}"
@@ -10446,7 +10390,7 @@ mod southbound_oauth2_1661_tests {
             stand_in::bearer_requests(&udm_seen, "DELETE", "/ee-subscriptions/ee-1661"),
             1
         );
-        assert_eq!(gpsi.as_deref(), Some("imsi-001010000001661"));
+        assert_eq!(gpsi, Ok(Some("imsi-001010000001661".to_string())));
         match sub {
             SouthboundOutcome::Live(
                 SouthboundRef {
