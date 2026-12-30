@@ -395,6 +395,9 @@ struct SavedSdmSubscription {
     /// #2733: absent in a record written before it.
     #[serde(default)]
     filter: crate::sm_data::SdmFilter,
+    /// #3913: absent in a record written before it.
+    #[serde(default)]
+    slice_groups: bool,
     /// #1865 (R32 on #1936 M1): the verified consumer that created it, so it is
     /// still that consumer's after a restart. Absent in a record written before
     /// #1865; see [`restored_owner`].
@@ -470,6 +473,7 @@ fn saved(s: UdmSdmSubscription) -> SavedSdmSubscription {
         callback_reference: s.callback_reference,
         monitored_resource_uris: s.monitored_resource_uris,
         filter: s.filter,
+        slice_groups: s.slice_groups,
         owner: s.owner,
         implicit: s.implicit,
         expiry: s.expiry,
@@ -698,6 +702,7 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
                 sub.id = s.id;
                 sub.owner = owner;
                 sub.filter = s.filter;
+                sub.slice_groups = s.slice_groups;
                 sub.implicit = s.implicit;
                 sub.expiry = s.expiry;
                 sub.unregistered_expiry = s.unregistered_expiry;
@@ -1655,8 +1660,13 @@ fn notify_items(sub: &UdmSdmSubscription, changes: &BySet<Vec<Value>>) -> Vec<Va
         let Some((data_set, query)) = data_set_of(supi, uri) else {
             continue;
         };
+        let am_data = || match sub.slice_groups {
+            true => of("am-data").to_vec(),
+            false => crate::slice_groups::changes_without_groups(of("am-data").to_vec()),
+        };
         let changes = match data_set {
-            "nssai" => nssai_changes(of("am-data")),
+            "am-data" => am_data(),
+            "nssai" => nssai_changes(&am_data()),
             "sm-data" => sm_data_changes(of("sm-data"), query, &sub.filter),
             "uc-data" => uc_data_changes(of("uc-data"), query),
             _ => of(data_set).to_vec(),
@@ -2311,6 +2321,7 @@ mod tests {
 
     mod information_tests;
     mod restored_tests;
+    mod slice_groups_tests;
     mod upstream_tests;
 
     /// #1865 (R32 on #1936 M1): a restored SDM subscription keeps its verified
@@ -2327,6 +2338,7 @@ mod tests {
             callback_reference: Some("http://amf/cb".into()),
             monitored_resource_uris: vec![],
             filter: Default::default(),
+            slice_groups: false,
             owner: owner.map(str::to_string),
             implicit: false,
             expiry: None,
@@ -3957,6 +3969,7 @@ mod tests {
             callback_reference: Some(format!("{amf_base}/cb/sdm-notify/m")),
             monitored_resource_uris: vec![format!("/nudm-sdm/v2/{supi}/am-data")],
             filter: Default::default(),
+            slice_groups: false,
             // A #1836 snapshot predates #1865: no owner.
             owner: None,
             implicit: false,
@@ -4086,6 +4099,7 @@ mod tests {
                 callback_reference: Some("http://127.0.0.1:9/cb/sdm-notify/r".to_string()),
                 monitored_resource_uris: vec![format!("/nudm-sdm/v2/{supi}/am-data")],
                 filter: Default::default(),
+                slice_groups: false,
                 // A record written before #1865 has no owner.
                 owner: None,
                 implicit: false,
@@ -4193,6 +4207,7 @@ mod tests {
                 callback_reference: Some("http://127.0.0.1:9/cb/sdm-notify/s".to_string()),
                 monitored_resource_uris: vec![format!("/nudm-sdm/v2/{supi}/am-data")],
                 filter: Default::default(),
+                slice_groups: false,
                 // A record written before #1865 has no owner.
                 owner: None,
                 implicit: false,

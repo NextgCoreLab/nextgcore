@@ -6163,7 +6163,8 @@ pub(crate) async fn call_udm_sdm_get_nssai(
 ) -> SbiResult<crate::slice_selection::Subscription> {
     let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
     let failed = |e: String| SbiError::RequestFailed(format!("SDM nssai failed: {e}"));
-    let response = client.get(&format!("/nudm-sdm/v2/{supi}/nssai")).await;
+    let path = format!("/nudm-sdm/v2/{supi}/nssai?supported-features={SDM_FEATURES}");
+    let response = client.get(&path).await;
     let response = response.map_err(|e| failed(e.to_string()))?;
     if !response.is_success() {
         return Err(peer_status("SDM nssai", &response));

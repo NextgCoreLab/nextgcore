@@ -505,6 +505,8 @@ pub struct UdmSdmSubscription {
     pub monitored_resource_uris: Vec<String>,
     /// What of the sm-data it is for
     pub filter: crate::sm_data::SdmFilter,
+    /// #3913: it knows the slice groups (feature Nssrg in its `supportedFeatures`).
+    pub(crate) slice_groups: bool,
     /// #1865: the verified NF Instance ID of the consumer that created this
     /// subscription (`nextgcore_sbi::owner_binding`), the only one that may
     /// modify or remove it. Never the self-declared `nfInstanceId`. `None` when
@@ -576,6 +578,7 @@ impl UdmSdmSubscription {
             callback_reference: None,
             monitored_resource_uris: Vec::new(),
             filter: Default::default(),
+            slice_groups: false,
             owner: None,
             implicit: false,
             expiry: None,
@@ -601,6 +604,7 @@ impl UdmSdmSubscription {
             callback_reference,
             monitored_resource_uris,
             filter: Default::default(),
+            slice_groups: false,
             owner: None,
             implicit: false,
             expiry: None,

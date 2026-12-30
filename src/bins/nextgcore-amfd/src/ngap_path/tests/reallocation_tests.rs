@@ -472,6 +472,13 @@ async fn a_registration_goes_to_the_amf_of_its_slices_3274() {
     assert_eq!(rig.at_udm(), 0);
     assert!(rig.server.passed_on.is_empty());
 
+    // #3913: a UDM gives the slice groups only to an AMF that knows them.
+    let [question] = &rig.got("/nssai")[..] else {
+        panic!("one question for the subscribed slices");
+    };
+    let features = question.http.params.get("supported-features");
+    assert_eq!(features.map(String::as_str), Some("400"));
+
     let [request] = &rig.passed_on()[..] else {
         panic!("one N1MessageNotify");
     };
