@@ -6797,6 +6797,7 @@ mod tests {
                     ctx.pfcp_sessions.write().unwrap().remove(&reference);
                     drop(ctx);
                     note(54, &[]);
+                    note(52, &moved);
                     crate::pfcp_path::forget_session_peer(seid);
                 } else {
                     crate::take_sm_context(&reference);

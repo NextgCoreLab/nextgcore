@@ -29605,6 +29605,8 @@ mod tests {
             ctx.sess_update(&sess);
             (sess.id, sess.smf_n4_seid)
         };
+        // As the establishment does.
+        pfcp_path::record_session_upf(smf_seid, &upf.client);
         // The S5-U FAR toward the SGW-U at 127.0.0.9, learnt from the SMF's request.
         pfcp_session_modify(smf_seid, upf.upf_seid, 0x5u32, [127, 0, 0, 9], false, None)
             .await
