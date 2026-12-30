@@ -1,0 +1,194 @@
+# The two NRFs of the case nrf-redirect, which starts them:
+#   nrf-2       an NRF of its own. As the one of the base it names the AMF of an AMF Set: the
+#               production profile takes no other one
+#   nrf-front   answers each request with 307 to nrf-2 (redirect.pl). It has the certificate of the
+#               NRF of the base, as it stands where the AMF has its NRF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nrf-2
+data:
+  nrf-2.yaml: |
+    logger:
+      level: info
+    nrf:
+      serving:
+        - plmn_id:
+            mcc: "999"
+            mnc: "70"
+      sbi:
+        server:
+          - address: 0.0.0.0
+            advertise: nrf-2
+            port: 7777
+            tls:
+              enabled: true
+              cert: /etc/nextgcore/certs/nrf-2.crt
+              key: /etc/nextgcore/certs/nrf-2.key
+              ca: /etc/nextgcore/certs/ca.crt
+              client_auth: optional
+              min_version: "1.2"
+      nf_set_allowlist:
+        - nf_set_id: set001.region02.amfset.5gc.mnc070.mcc999
+          nf_types: [AMF]
+          nf_instance_ids: [6b1d7e3c-0000-4000-8000-000000000af0]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nrf-2
+  labels:
+    app.kubernetes.io/name: nrf-2
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: nrf-2
+  ports:
+    - {name: sbi, port: 7777, targetPort: 7777}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nrf-2
+  labels:
+    app.kubernetes.io/name: nrf-2
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nrf-2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nrf-2
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # The files of nf-tls are group fsGroup, mode 0440, and the image has a non-root user.
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: nrf-2
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgcore/nrf.yaml", "--sbi-addr", "0.0.0.0"]
+          ports:
+            - {containerPort: 7777, name: sbi}
+          env:
+            # The urn:uuid of nrf-2.crt (docker/rust/certs/nf-identities.txt).
+            - {name: NEXTGCORE_NRF_INSTANCE_ID, value: 6b1d7e3c-0000-4000-8000-0000000000f2}
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            - {name: NEXTGCORE_SBI_TLS_CA, value: /etc/nextgcore/certs/ca.crt}
+            - {name: NEXTGCORE_SBI_TLS_CERT, value: /etc/nextgcore/certs/nrf-2.crt}
+            - {name: NEXTGCORE_SBI_TLS_KEY, value: /etc/nextgcore/certs/nrf-2.key}
+            - {name: NEXTGCORE_SBI_TLS_CLIENT_CERT, value: /etc/nextgcore/certs/nrf-2.crt}
+            - {name: NEXTGCORE_SBI_TLS_CLIENT_KEY, value: /etc/nextgcore/certs/nrf-2.key}
+            - {name: RUST_LOG, value: info}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - {name: nf-tls, mountPath: /etc/nextgcore/certs, readOnly: true}
+            - {name: config, mountPath: /etc/nextgcore/nrf.yaml, subPath: nrf-2.yaml, readOnly: true}
+      volumes:
+        - name: nf-tls
+          secret: {secretName: nf-tls-nrf-2, defaultMode: 0440}
+        - name: config
+          configMap: {name: nrf-2}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nrf-front
+  labels:
+    app.kubernetes.io/name: nrf-front
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: nrf-front
+  ports:
+    - {name: sbi, port: 7777, targetPort: 7777}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nrf-front
+  labels:
+    app.kubernetes.io/name: nrf-front
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nrf-front
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nrf-front
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      securityContext:
+        fsGroup: 999
+      # Its first process is the script, which does not end by itself on SIGTERM.
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: nrf-front
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - perl
+            - /verify/redirect.pl
+            - "7777"
+            - /etc/nextgcore/certs/nrf.crt
+            - /etc/nextgcore/certs/nrf.key
+            - /etc/nextgcore/certs/ca.crt
+            - https://nrf-2:7777
+          ports:
+            - {containerPort: 7777, name: sbi}
+          env:
+            - {name: CALLER_IDS, value: 6b1d7e3c-0000-4000-8000-0000000000f0}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 1
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - {name: nf-tls, mountPath: /etc/nextgcore/certs, readOnly: true}
+            - {name: script, mountPath: /verify, readOnly: true}
+            # Not read: check-nf-identities.py looks here for the files of a pod with this certificate.
+            - {name: config, mountPath: /etc/nextgcore/nrf.yaml, subPath: nrf.yaml, readOnly: true}
+      volumes:
+        - name: nf-tls
+          secret: {secretName: nf-tls-nrf, defaultMode: 0440}
+        - name: script
+          configMap: {name: verify-security}
+        - name: config
+          configMap: {name: nextgcore-configs}

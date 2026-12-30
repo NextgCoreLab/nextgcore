@@ -2,9 +2,9 @@
 # The requests of the pod `callers`, sent by scenario.sh. NF is one whose certificate the pod
 # has; its instance ID and its NF type come from nf-identities.txt.
 #
-#   caller.sh register NF ID TYPE [PLMN...]  its profile at the NRF, which only the UDM and the AUSF
-#                                            find, so that they know the NF type behind an SCP: the
-#                                            status. A PLMN is MCC-MNC
+#   caller.sh register NF ID TYPE [PLMN...]  its profile at the NRF, which only the UDM, the AUSF and
+#                                            the AMF find: they look up who sends a request. Out comes
+#                                            the status. A PLMN is MCC-MNC
 #   caller.sh leave NF ID                    the end of that profile: the status
 #   caller.sh token NF ID TYPE PEER SCOPE [PLMN]
 #                                            an access token for the NF type PEER, on behalf of the
@@ -48,7 +48,7 @@ case "$1" in
     shift 4
     for p; do plmns="${plmns}${plmns:+,}$(plmn "${p}")"; done
     curl_as "${nf}" -o /dev/null -w '%{http_code}\n' -X PUT -H 'Content-Type: application/json' \
-      -d "{\"nfInstanceId\":\"${id}\",\"nfType\":\"${type}\",${plmns:+\"plmnList\":[${plmns}],}\"nfStatus\":\"REGISTERED\",\"allowedNfTypes\":[\"UDM\",\"AUSF\"],\"fqdn\":\"${nf}\",\"heartBeatTimer\":3600}" \
+      -d "{\"nfInstanceId\":\"${id}\",\"nfType\":\"${type}\",${plmns:+\"plmnList\":[${plmns}],}\"nfStatus\":\"REGISTERED\",\"allowedNfTypes\":[\"UDM\",\"AUSF\",\"AMF\"],\"fqdn\":\"${nf}\",\"heartBeatTimer\":3600}" \
       "${nrf}/nnrf-nfm/v1/nf-instances/${id}" ;;
   leave)
     curl_as "$2" -o /dev/null -w '%{http_code}\n' -X DELETE "${nrf}/nnrf-nfm/v1/nf-instances/$3" ;;

@@ -21,6 +21,7 @@ docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 ids = {l.split()[0]: l.split()[2] for l in open(sys.argv[2]) if l.strip() and l[0] != '#'}
 deployments = {d['metadata']['name']: d for d in docs if d['kind'] == 'Deployment'}
 services = {d['metadata']['name'] for d in docs if d['kind'] == 'Service'}
+maps = {d['metadata']['name']: d['data'] for d in docs if d['kind'] == 'ConfigMap'}
 def env_of(name):
     env = {}
     for e in deployments[name]['spec']['template']['spec']['containers'][0]['env']:
@@ -30,14 +31,14 @@ def env_of(name):
     return env
 nfs = {n for n in deployments if n != 'upf' and any(e.get('name') == 'NEXTGCORE_SBI_PROFILE'
        for e in deployments[n]['spec']['template']['spec']['containers'][0].get('env', []))}
-assert nfs == {'amf', 'ausf', 'bsf', 'mbsmf', 'nrf', 'nssf', 'pcf', 'scp', 'smf', 'udm', 'udr'}, nfs
+assert nfs == {'amf', 'ausf', 'bsf', 'mbsmf', 'nrf', 'nrf-2', 'nssf', 'pcf', 'scp', 'smf', 'udm', 'udr'}, nfs
 for n in nfs:
     env, certs = env_of(n), '/etc/nextgcore/certs/'
     assert env['NEXTGCORE_SBI_PROFILE'] == 'production', n
     got = [env['NEXTGCORE_SBI_TLS_' + k] for k in ('CA', 'CERT', 'KEY', 'CLIENT_CERT', 'CLIENT_KEY')]
     assert got == [certs + f for f in ('ca.crt', n + '.crt', n + '.key', n + '.crt', n + '.key')], (n, got)
     assert n in services, n
-    if n != 'nrf':
+    if n not in ('nrf', 'nrf-2'):
         assert env['NEXTGCORE_SBI_ADVERTISE'] == n and env['NEXTGCORE_SBI_TOKEN_ISSUERS'] == ids['nrf'], n
     for k, v in env.items(): # a name of another NF is one that its certificate has
         if re.fullmatch('(AMF|AUSF|SMF|UDM|UDR)_SBI_ADDR', k) and v is not None:
@@ -48,6 +49,19 @@ scp = deployments['scp']['spec']
 args = scp['template']['spec']['containers'][0]['args']
 assert scp['replicas'] == 0 and args[args.index('--nf-instance-id') + 1] == ids['scp'] and '--tls' in args
 assert [args[i + 1] for i, a in enumerate(args) if a == '--plmn-id'] == ['999:70', '001:01']
+# The second NRF has its own certificate and ID, and takes the AMF Set that the first one takes.
+env = env_of('nrf-2')
+assert env['NEXTGCORE_NRF_INSTANCE_ID'] == ids['nrf-2']
+volumes = {v['name']: v for v in deployments['nrf-2']['spec']['template']['spec']['volumes']}
+assert volumes['nf-tls']['secret']['secretName'] == 'nf-tls-nrf-2'
+assert volumes['config']['configMap']['name'] == 'nrf-2'
+own = yaml.safe_load(maps['nrf-2']['nrf-2.yaml'])
+sets = [e for e in yaml.safe_load(maps['nextgcore-configs']['nrf.yaml'])['nrf']['nf_set_allowlist'] if ids['amf'] in e['nf_instance_ids']]
+assert own['nrf']['nf_set_allowlist'] == sets and own['nrf']['sbi']['server'][0]['advertise'] == 'nrf-2'
+front = deployments['nrf-front']['spec']['template']['spec']
+assert front['containers'][0]['command'][-1] == 'https://nrf-2:7777' and front['volumes'][0]['secret']['secretName'] == 'nf-tls-nrf'
+for n in ('nrf-2', 'nrf-front'):
+    assert deployments[n]['spec']['replicas'] == 0 and n in services, n
 pod = deployments['callers']['spec']['template']['spec']
 (c,) = pod['containers']
 assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
@@ -60,7 +74,6 @@ env = {e['name']: e['value'] for e in c['env']}
 assert env['CALLER_IDS'].split() == [ids[n] for n in secrets] and env['NEXTGCORE_NRF_TLS_SERVER_NAME'] == 'nrf'
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 # What the model gives scenario.sh is what the cluster has.
-maps = {d['metadata']['name']: d['data'] for d in docs if d['kind'] == 'ConfigMap'}
 for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue'):
     with open(f'{sys.argv[3]}/{n}.yaml', 'w') as f:
         f.write(maps['nextgsim-configs' if n in ('gnb', 'ue') else 'nextgcore-configs'][f'{n}.yaml'])
@@ -117,12 +130,12 @@ rm "${T}/bin/curl"
 # --- scenario.sh ---------------------------------------------------------------------------------
 printf '#!/usr/bin/env bash\nexec python3 -S "%s/cluster.py" "$@"\n' "${here}" >"${T}/bin/kubectl"
 chmod +x "${T}/bin/kubectl"
-passes credentials registrations mbs-owner issuer scp nswo plmns
+passes credentials registrations mbs-owner issuer scp nswo plmns amf-sender nrf-redirect
 given_back() { python3 - "$1/stub/state.json" "${T}" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
 files = {n: open(f'{sys.argv[2]}/{n}.yaml').read() for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue')}
-sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or s['pods']['scp'] != 0 or s['record']
+sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or s['pods']['scp'] != 0 or s['pods']['nrf-2'] or s['pods']['nrf-front'] or s['others'] or s['record']
          or any(v for e in s['relay'].values() for v in e.values()) or s['files'] != files or s['runs'] != files or not s['pods'].get('udm', 1) or s['profiles'] != [] or bool(s['old-key']))
 PY
 }
@@ -143,6 +156,11 @@ want['ausf']['ausf']['serving_networks'] = ['999-70', '001-01']
 want['gnb']['plmn'] = want['ue']['hplmn'] = {'mcc': 1, 'mnc': 1, 'long_mnc': False}
 want['ue']['supi']['value'] = '001010000000001'
 assert new == want
+front = yaml.safe_load(open(sys.argv[2] + '/amf-front.yaml'))
+nrf, = front['amf']['sbi']['client']['nrf']
+assert nrf['uri'] == 'https://nrf-front:7777'
+nrf['uri'] = base['amf']['amf']['sbi']['client']['nrf'][0]['uri']
+assert front == base['amf']
 sbi = want['nrf']['nrf']['sbi']
 sbi['oauth2'] = {'trust_forwarded_client_cert': True, 'trusted_xfcc_terminators': ['urn:uuid:6b1d7e3c-0000-4000-8000-000000005c90']}
 sbi['server'][0]['tls']['client_auth'] = 'required'
@@ -216,6 +234,16 @@ old-registration plmns direct: 001-01=no 999-70=no
 token-of-the-first plmns for 001-01: token 999-70=201 001-01=403
 any-network plmns for 999-70: token 999-70=201 001-01=201
 any-plmn plmns for 001-02: token
+from-any-type amf-sender an-SMF=400
+from-nobody amf-sender an-AMF=403
+from-the-unlisted amf-sender without-its-profile=400
+takes-the-ue amf-sender the UE: same=no
+follows-any nrf-redirect not listed: refused=no registered=yes at-nrf-2=yes
+says-nothing nrf-redirect not listed: refused=no registered=no
+list-ignored nrf-redirect listed: registered=no
+registers-elsewhere nrf-redirect listed: registered=yes at-nrf-2=no
+no-heartbeat nrf-redirect missed=yes
+asks-the-first nrf-redirect by-the-first=yes
 FAULTS
 ahead < <(while read -r fault name _; do echo "fault-${fault}|${name}|${fault}"; done <"${T}/faults")
 while read -r fault name text; do
@@ -224,6 +252,6 @@ while read -r fault name text; do
     && ok "${fault}: ${name} fails" || { nok "${fault}: ${name}"; cat "${T}/${d}/log"; }
 done <"${T}/faults"
 after_fault() { given_back "$1"; }
-fails no-profile 'credentials registrations mbs-owner issuer scp nswo plmns' 'the NRF answers 403 to the profile of'
+fails no-profile 'credentials registrations mbs-owner issuer scp nswo plmns amf-sender' 'the NRF answers 403 to the profile of'
 stops restarted "containers restarted"
 finish
