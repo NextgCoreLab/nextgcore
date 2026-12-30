@@ -59,18 +59,24 @@ class Cluster(dict):
             self['smf_of'] = {}
         if nf == 'gnb':
             self.log(nf, 'Received NG Setup Response from AMF')
-        elif nf == 'nef':
-            self.log(nf, 'NEF registered with NRF successfully (id=x)')
+        elif nf in ('nef', 'dccf', 'lmf'):
+            self.log(nf, f'{nf.upper()} registered with NRF successfully (id=x)')
         elif nf in ('ue-1', 'ue-2'):
             self.register(nf)
         elif kind(nf) not in ('ue', 'nrf') and nf not in self['known']:
             self['known'].append(nf)
-        if kind(nf) == 'udr' and self.env('pcf', 'PCF_POLICY_DATA_AUDIT_SECS') and not fault('no-new-subscription'):
+        if kind(nf) == 'udr' and self.env('pcf', 'PCF_POLICY_DATA_AUDIT_SECS'):
+            self.new_udr(nf)
+
+    def new_udr(self, nf):  # one of a group of its own
+        if not fault('no-new-subscription'):
             self.ask(nf, 'nudr-dr POST policy-data/subs-to-notify 201')
 
     def scale(self, nf, n):
         was, self['pods'][nf] = self['pods'].get(nf, 0), n
         if n and not was:
+            if nf in self['off']:  # that mark is in the pod
+                self['off'].remove(nf)
             self.begin(nf)
         if was and not n:
             if nf in self['known']:
@@ -204,7 +210,7 @@ class Cluster(dict):
 
     # --- what the pods answer ----------------------------------------------------------------
     def metrics(self, nf):
-        if not self.runs(nf) or nf == 'nef':
+        if not self.runs(nf) or nf in ('nef', 'dccf', 'lmf'):
             sys.exit(7)
         print(f'process_start_time_seconds {self["start"][nf]}')
         print(f'nextgcore_nrf_registered {0 if fault("not-registered") and nf == "udm-2" else 1}')
@@ -294,6 +300,17 @@ class Cluster(dict):
         self['subscribers'] = [s for s in self['subscribers'] if s[1] != imsi] + [[where, imsi]]
         print('no such database' if fault('no-second-db') and where == SECOND_DB else f'seeded {imsi}')
 
+    def ue_command(self, ue, command):
+        if command == 'deregister normal':
+            self.leave(ue)
+        elif command == 'ps-establish IPv4 --sst 1 --dnn internet':
+            self.session(ue, '1', 'internet')
+        else:
+            sys.exit(f'unexpected command of a UE: {command}')
+
+    def in_pod(self, nf, command):
+        sys.exit(f'unexpected command: {command}')
+
     # --- kubectl -----------------------------------------------------------------------------
     def call(self, args):
         line = ' '.join(args)
@@ -343,35 +360,39 @@ class Cluster(dict):
                 self.curl(name, command)
             elif command[:2] == ['nr-cli', '--dump']:
                 print('ue0')
-            elif command[0] == 'nr-cli' and command[-1] == 'deregister normal':
-                self.leave(name)
-            elif command[0] == 'nr-cli' and command[-1] == 'ps-establish IPv4 --sst 1 --dnn internet':
-                self.session(name, '1', 'internet')
+            elif command[0] == 'nr-cli':
+                self.ue_command(name, command[-1])
             elif command[:2] == ['sh', '-c'] and 'kill -s KILL' in command[2]:
                 self.kill(name)
             elif command == ['rm', '/state/off']:
                 self.revive(name)
             else:
-                sys.exit(f'unexpected command: {command}')
+                self.in_pod(name, command)
         else:
             sys.exit(f'unexpected call: {line}')
 
 
-with open(STUB + '/lock', 'w') as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    path = STUB + '/state.json'
-    if os.path.exists(path):
-        cluster = Cluster(json.load(open(path)))
-    else:
-        cluster = Cluster(pods={nf: 1 for nf in BASE}, off=[], env={}, logs={}, asked={}, has={}, start={}, starts=0,
-                          known=[], priority={}, owed={}, ue={}, smf_of={}, warned=0,
-                          subscribers=[[FIRST_DB, '999700000000001']])
-        for nf in BASE:
-            cluster.begin(nf)
-    try:
-        cluster.call(sys.argv[1:])
-    except (AssertionError, KeyError, TypeError, IndexError) as e:
-        open(STUB + '/unexpected', 'a').write(f'{type(e).__name__} {e}: {" ".join(sys.argv[1:])[:300]}\n')
-        sys.exit(1)
-    finally:
-        json.dump(cluster, open(path, 'w'))
+def main(model, pods):
+    """One call of kubectl, for a `model` that begins with these `pods`."""
+    with open(STUB + '/lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = STUB + '/state.json'
+        if os.path.exists(path):
+            cluster = model(json.load(open(path)))
+        else:
+            cluster = model(pods={nf: 1 for nf in pods}, off=[], env={}, logs={}, asked={}, has={}, start={}, starts=0,
+                            known=[], priority={}, owed={}, ue={}, smf_of={}, warned=0,
+                            subscribers=[[FIRST_DB, '999700000000001']])
+            for nf in pods:
+                cluster.begin(nf)
+        try:
+            cluster.call(sys.argv[1:])
+        except (AssertionError, KeyError, TypeError, IndexError) as e:
+            open(STUB + '/unexpected', 'a').write(f'{type(e).__name__} {e}: {" ".join(sys.argv[1:])[:300]}\n')
+            sys.exit(1)
+        finally:
+            json.dump(cluster, open(path, 'w'))
+
+
+if __name__ == '__main__':
+    main(Cluster, BASE)

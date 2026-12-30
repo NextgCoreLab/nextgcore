@@ -1,0 +1,7 @@
+# For each NF whose requests go through the SCP.
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value: {name: NEXTGCORE_SBI_SCP, value: "http://scp.nextg-system.svc.cluster.local:7777"}
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value: {name: cca, mountPath: /etc/nextgcore/cca, readOnly: true}
