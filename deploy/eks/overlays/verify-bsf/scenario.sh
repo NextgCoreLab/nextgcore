@@ -14,6 +14,8 @@
 #   combination #3014 The first and the last session of a pair are told, once each when 40 come and
 #                     go at the same time; an event the BSF does not know is not in the answer.
 #   consumers  #3017  The profile lets every consumer of TS 29.521 use the service.
+#   stale      #3210  The PCF is asked about its bindings of a PDU session, a UE and an MBS session.
+#                     Those that it calls invalid go, the others stay. Takes a minute.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -22,7 +24,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="known event same-pcf pairs combination consumers"
+CASES="known event same-pcf pairs combination consumers stale"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

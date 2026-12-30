@@ -29,3 +29,9 @@ combination now known=+pair:internet
 combination now sessions=40 told=+pair:internet,-pair:internet
 consumers before allowed=AF,NEF,PCF,SCP,SMF
 consumers now allowed=5G_DDNMF,AF,MBSF,NEF,NWDAF,PCF,SCP,SMF,TSCTSF
+stale before kind=mbs asked=0 delete=204/204 unanswered=none
+stale before kind=ue asked=0 delete=204/204 unanswered=none
+stale before kind=pdu asked=2 delete=404/204 unanswered=none
+stale now kind=mbs asked=2 delete=404/204 unanswered=0
+stale now kind=ue asked=2 delete=404/204 unanswered=0
+stale now kind=pdu asked=2 delete=404/204 unanswered=0
