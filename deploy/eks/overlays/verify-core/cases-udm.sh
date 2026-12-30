@@ -159,6 +159,9 @@ case_emergency() {
   seen+=" stays=$(yes_if stays) registered=$(yes_if registered)"
   [[ "${seen}" == "barred: held=yes sessions=1 registered=yes ended=yes registered=no; lifted: held=yes sessions=1 registered=yes stays=yes registered=yes" ]]
 }
+restart_udr() { # SHELL COMMAND in the UDR's pod before it
+  "${K[@]}" exec deploy/udr -c udr -- sh -c "$1" >"${S}/state-file.txt" 2>&1 && mark && stop udr && scale udr 1
+}
 case_loss() {
   local file='"${NEXTGCORE_UDR_STATE_FILE:?}"'
   start_core </dev/null || return 1
@@ -167,9 +170,6 @@ case_loss() {
   smf_told() { said smf 'A data loss at the UDR: [1-9][0-9]* PDU sessions of this SMF are to be restored'; }
   restored() { [[ "$(ask lost-amf "${UE_DATA}/context-data/amf-3gpp-access") $(ask lost-smf "${UE_DATA}/context-data/smf-registrations/1")" == "200 200" ]]; }
   none_waits() { [[ "$(metric amf amf_udm_restoration_waiting_ues) $(metric smf smf_udm_restoration_waiting_sessions)" == "0 0" ]]; }
-  restart_udr() { # SHELL COMMAND in the UDR's pod before it
-    "${K[@]}" exec deploy/udr -c udr -- sh -c "$1" >"${S}/state-file.txt" 2>&1 && mark && stop udr && scale udr 1
-  }
   wait_for 30 restored || { seen="the UDR has not both registrations"; return 1; }
   lose() {
     restart_udr "$1" || { seen+="the UDR did not start again"; return 1; }
