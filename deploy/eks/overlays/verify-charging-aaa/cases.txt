@@ -29,6 +29,10 @@ transfer-policy #2874,#2849 ^created=201 auth=none; unknown: created=201 auth=TP
 # aaa-accept: the DN-AAA server of the DNN accepts the UE, which has its identity in the request, or
 # gives it when the SMF asks. A session of a DNN without a server is as before.
 aaa-accept #2670 ^in the request: server=identity,challenge,md5,accept smf=accepted ue=EAP-Success passed=20/20 at-upf=1; when asked: server=identity,challenge,md5,accept smf=accepted ue=EAP-Success passed=20/20 at-upf=1; without a server: server=none smf=none ue=none passed=20/20 at-upf=1; counted=1$
+# aaa-subscribed: the SMF asks the server only for a UE whose subscriber record wants that: nothing
+# in it, then `secondary_auth: true`. The text "true" is no answer: no session, 5GSM cause #27, and
+# the UDR warns with the name of the DNN and without the subscriber. It needs a UDR with #3947.
+aaa-subscribed #3947 ^not asked for: server=none smf=none ue=none passed=20/20 at-upf=1; asked for: server=identity,challenge,md5,accept smf=accepted ue=EAP-Success passed=20/20 at-upf=1; a text: server=none smf=none ue=none cause=27 session=no at-upf=0 warned=yes$
 # aaa-wrong-password: the server rejects the UE, which gets the EAP Failure with 5GSM cause #29.
 aaa-wrong-password #2670 ^server=identity,challenge,md5,reject smf=rejected ue=EAP-Failure cause=29 counted=yes session=no at-upf=0$
 # aaa-no-credentials: a UE that knows of no authentication has no identity: the server is not asked.

@@ -102,11 +102,11 @@ stop() { # DEPLOYMENT...: until they have no pod
   for d in "$@"; do wait_for 90 no_pod "${d}" || return 1; done
 }
 smf_restarts=0
-smf_is() { # NAME: the SMF runs with $S/NAME.yaml, smf-aaa with the subscriptions of the UDM
+smf_is() { # NAME: the SMF runs with $S/NAME.yaml, smf-aaa* with the subscriptions of the UDM
   local udm=SMF_UDM-
   [[ "${SMF_NOW}" != "$1" ]] || return 0
   SMF_NOW="not known"
-  [[ "$1" != smf-aaa ]] || udm=SMF_UDM=1
+  [[ "$1" != smf-aaa* ]] || udm=SMF_UDM=1
   stop ue-1 && "${K[@]}" set env deployment/smf -c smf "${udm}" >/dev/null && patch_file nextgcore-configs smf.yaml "${S}/$1.yaml" && roll smf || return 1
   smf_restarts=0 SMF_NOW="$1"
 }
@@ -329,6 +329,7 @@ aaa() { # a new secret and user, the server, and an SMF configuration with it
   AAA="$("${K[@]}" get pods -l app.kubernetes.io/name=aaa -o jsonpath='{.items[0].status.podIP}')"
   settings '  secondary_authentication:' '    - dnn: office' '      when: always' '      dynamic_authorization: true' '      timeout_ms: 1000' \
     '      attempts: 2' '      servers:' "        - {address: ${AAA:-none}, secret_file: /dn-aaa/shared}" >"${S}/smf-aaa.yaml"
+  sed 's/^      when: always$/      when: subscribed/' "${S}/smf-aaa.yaml" >"${S}/smf-aaa-subscribed.yaml"
 }
 aaa_plan() { # WORD...: see aaa.pl
   "${K[@]}" exec -i deploy/aaa -c aaa -- sh -c 'cat >/tmp/plan.new && mv /tmp/plan.new /tmp/plan' <<<"$* id=${SECONDS}-${RANDOM}" && sleep 1
@@ -350,14 +351,15 @@ at_upf() { # N: the sessions there, which become N if the SMF is still busy with
   metric upf upf_pfcp_sessions
 }
 passes() { traffic "$1" 1 20 20; printf '%s/20' "$(came "$1")"; }                       # RUN
+AAA_SMF=smf-aaa ASKS="" # the SMF's configuration, and what the subscriber record has as secondary_auth
 aaa_ue() { # DNN [MEMBERS]: ue-1 starts anew for a session of this DNN, with these secondary_auth
   local session="{type: Ipv4, s_nssai: {sst: 1, sd: null}, apn: $1, is_emergency: false${2:+, secondary_auth: {identity: 'IDENTITY', $2\}}}"
   aaa || return 1
-  smf_is smf-aaa || { seen+="the SMF is not ready"; return 1; }
+  smf_is "${AAA_SMF}" || { seen+="the SMF is not ready"; return 1; }
   stop ue-1 || { seen+="ue-1 does not stop"; return 1; }
   aaa_lines="$(log_of aaa | wc -l)" smf_lines="$(log_of smf | wc -l)"
   ue_file "${UE}" <<<"sessions: [${session}]" >"${S}/ue-1.yaml" && sed "s/'IDENTITY'/$(cat "${P}/identity")/" "${S}/ue-1.yaml" >"${P}/ue-1.yaml" \
-    && subscriber "${UE}" 821000000301 "const o = JSON.parse(JSON.stringify(s.slice[0].session[0])); o.name = 'office'; s.slice[0].session.push(o);" \
+    && subscriber "${UE}" 821000000301 "const o = JSON.parse(JSON.stringify(s.slice[0].session[0])); o.name = 'office';${ASKS:+ o.secondary_auth = ${ASKS};} s.slice[0].session.push(o);" \
     && patch_file verify-charging-aaa-sim ue-1.yaml "${P}/ue-1.yaml" && scale ue-1 1 || { seen+="ue-1 did not start"; return 1; }
 }
 accepted() { aaa_ue "$@" && { wait_for 120 has_iface || { seen+="ue-1 has no session: $(how "$1")"; return 1; }; }; }
@@ -385,6 +387,21 @@ refused() { # RESULT [MEMBERS]: the UE gets no session, and why
   seen="$(how office) cause=$(cause 'Establishment Reject')"
   seen+=" counted=$([[ "$(metric smf smf_secondary_authentication_total "\"$1\"")" -gt "${before}" ]] && echo yes || echo no)"
   seen+=" session=$(no_iface && echo no || echo yes) at-upf=$(at_upf 0)"
+}
+steps_aaa-subscribed() {
+  local AAA_SMF=smf-aaa-subscribed ASKS="" udr_lines
+  aaa_plan_first && accepted office "${RIGHT}" || return
+  seen="not asked for: $(how office) passed=$(passes not-asked-for) at-upf=$(at_upf 1)"
+  ASKS=true
+  accepted office "${RIGHT}" || return
+  seen+="; asked for: $(how office) passed=$(passes asked-for) at-upf=$(at_upf 1)"
+  ASKS="'true'" udr_lines="$(log_of udr | wc -l)"
+  aaa_ue office "${RIGHT}" || return
+  has_reject() { [[ -n "$(cause 'Establishment Reject')" ]]; }
+  wait_for 120 has_reject || { seen+="; ue-1 gets no reject: $(how office)"; return 1; }
+  log_of udr | since "${udr_lines}" | grep 'its secondary_auth is neither true nor false' >"${S}/udr-warnings.txt"
+  seen+="; a text: $(how office) cause=$(cause 'Establishment Reject') session=$(no_iface && echo no || echo yes) at-upf=$(at_upf 0)"
+  seen+=" warned=$(if grep -q "${UE}" "${S}/udr-warnings.txt"; then echo with-the-subscriber; elif grep -q '"office"' "${S}/udr-warnings.txt"; then echo yes; else echo no; fi)"
 }
 steps_aaa-wrong-password() { aaa_plan_first && refused rejected 'password_file: /dn-aaa/wrong'; }
 steps_aaa-no-credentials() { aaa_plan_first && refused not_possible; }
