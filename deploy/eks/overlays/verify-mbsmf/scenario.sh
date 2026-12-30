@@ -35,6 +35,9 @@
 #   session-change     #3109  The AF makes a session inactive and active and changes a rate: so it is
 #                             at the MB-UPF, and one that this refuses is not changed. The AMF
 #                             gets the new area of a broadcast session.
+#   served             #3116  The NRF has the slice, the area and the TMGI range of the MB-SMF. A TMGI
+#                             that it allocates is in the range. A session outside of it is at the
+#                             NRF until it is released.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -48,7 +51,7 @@ set -uo pipefail
 CASE="${VERIFY_CASE:-all}"
 CASES="qos-flows bad-service-info own-events immediate-report one-time expiry session-restart"
 CASES+=" transport-request n4mb no-mb-upf ingress create-answers mb-upf-restart deletion-retry"
-CASES+=" ran-tunnels session-change"
+CASES+=" ran-tunnels session-change served"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

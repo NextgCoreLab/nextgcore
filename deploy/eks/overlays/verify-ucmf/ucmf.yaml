@@ -1,4 +1,6 @@
 # The UCMF that verify-ucmf asks. scenario.sh runs curl in the pod, as the AF and the AMF.
+# For the case switch-type, /var/lib/ucmf outlives the container: it has the state, and a
+# configuration that scenario.sh writes there is used at the next start.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,6 +8,7 @@ metadata:
 data:
   ucmf.yaml: |
     ucmf:
+      state_file: /var/lib/ucmf/state.json
       manufacturer_assigned:
         tacs: ["35999999"]
 ---
@@ -41,9 +44,14 @@ spec:
         - name: ucmf
           image: nextgcore-rust/ucmf:latest
           imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              c=/var/lib/ucmf/ucmf.yaml; [ -e "$c" ] || c=/etc/ucmf/ucmf.yaml
+              exec /usr/local/bin/nf-binary --config "$c" "$@"
+            - ucmf
           args:
-            - "--config"
-            - "/etc/ucmf/ucmf.yaml"
             - "--sbi-addr"
             - "0.0.0.0"
             - "--sbi-port"
@@ -72,8 +80,9 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            # `debug` has a line for each request.
             - name: RUST_LOG
-              value: info
+              value: info,nextgcore_ucmfd=debug
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -94,6 +103,8 @@ spec:
             - name: config
               mountPath: /etc/ucmf
               readOnly: true
+            - name: state
+              mountPath: /var/lib/ucmf
             - name: nf-tls
               mountPath: /etc/nextgcore/certs
               readOnly: true
@@ -101,6 +112,8 @@ spec:
         - name: config
           configMap:
             name: verify-ucmf-config
+        - name: state
+          emptyDir: {}
         - name: nf-tls
           secret:
             secretName: nf-tls-ucmf
