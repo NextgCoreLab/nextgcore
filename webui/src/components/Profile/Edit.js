@@ -190,8 +190,8 @@ const schema = {
                 "type": {
                   "type": "number",
                   "title": "Type*",
-                  "enum": [1, 2, 3],
-                  "enumNames": ["IPv4", "IPv6", "IPv4v6"],
+                  "enum": [1, 2, 3, 5],
+                  "enumNames": ["IPv4", "IPv6", "IPv4v6", "Ethernet"],
                   "default": 3,
                 },
                 "lbo_roaming_allowed": {

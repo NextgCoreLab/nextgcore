@@ -964,6 +964,25 @@ fn parse_slice_data(doc: &Document) -> Option<NextgcoreSliceData> {
     Some(slice_data)
 }
 
+/// Read the type of a session and the limits of an Ethernet session (#3910).
+pub(crate) fn parse_session_type(doc: &Document, session: &mut NextgcoreSession) {
+    use crate::types::session_type::{ABSENT, UNREADABLE};
+    let member = |name: &str| doc.get(name).filter(|v| **v != Bson::Null);
+    let number = |value: &Bson| match value {
+        Bson::Int32(n) => Some(*n),
+        Bson::Int64(n) => i32::try_from(*n).ok(),
+        // The mongo shell writes every number as a double.
+        Bson::Double(n) if n.fract() == 0.0 && n.abs() < f64::from(i32::MAX) => Some(*n as i32),
+        _ => None,
+    };
+    session.session_type = member(NEXTGCORE_TYPE_STRING).map_or(ABSENT, |value| {
+        number(value).filter(|n| *n != ABSENT).unwrap_or(UNREADABLE)
+    });
+    let json = |name| member(name).map(|v| v.clone().into_relaxed_extjson().to_string());
+    session.allowed_mac_addresses = json(NEXTGCORE_ALLOWED_MAC_ADDRESSES_STRING);
+    session.allowed_vlan_tags = json(NEXTGCORE_ALLOWED_VLAN_TAGS_STRING);
+}
+
 /// Parse session from BSON document
 fn parse_session(doc: &Document) -> NextgcoreSession {
     let mut session = NextgcoreSession::default();
@@ -972,9 +991,7 @@ fn parse_session(doc: &Document) -> NextgcoreSession {
         session.name = Some(name.to_string());
     }
 
-    if let Ok(session_type) = doc.get_i32(NEXTGCORE_TYPE_STRING) {
-        session.session_type = session_type;
-    }
+    parse_session_type(doc, &mut session);
 
     if let Ok(lbo) = doc.get_bool(NEXTGCORE_LBO_ROAMING_ALLOWED_STRING) {
         session.lbo_roaming_allowed = lbo;
@@ -1128,6 +1145,36 @@ mod tests {
         assert_eq!(sqn_has_seq_of(0x40), range(0x40, 0x60));
         let other = doc! { "security.sqn": { "$not": { "$type": "long" } } };
         assert_eq!(sqn_has_seq_of(0), doc! { "$or": [range(0, 0x20), other] });
+    }
+
+    /// #3910: a type that is absent is not the same as one that cannot be read.
+    #[test]
+    fn the_type_of_a_session_is_read_or_is_unreadable_3910() {
+        use crate::types::session_type::{ABSENT, UNREADABLE};
+        for (kind, expected) in [
+            (Bson::Int32(5), 5),
+            (Bson::Int64(5), 5),
+            (Bson::Double(5.0), 5),
+            (Bson::Int32(77), 77),
+            (Bson::Null, ABSENT),
+            (Bson::Int32(0), UNREADABLE),
+            (Bson::Double(1.5), UNREADABLE),
+            (Bson::Double(f64::NAN), UNREADABLE),
+            (Bson::Int64(1 << 32 | 1), UNREADABLE),
+            (Bson::Double(4_294_967_297.0), UNREADABLE),
+            (Bson::from("5"), UNREADABLE),
+            (Bson::from(vec![5]), UNREADABLE),
+        ] {
+            let read = parse_session(&doc! { "type": kind.clone() });
+            assert_eq!(read.session_type, expected, "{kind:?}");
+        }
+        let read = parse_session(&doc! { "allowed_mac_addresses": Bson::Null });
+        assert_eq!(read.session_type, ABSENT);
+        assert_eq!(read.allowed_mac_addresses, None);
+        assert_eq!(read.allowed_vlan_tags, None);
+        let tags = doc! { "allowed_vlan_tags": [{ "vlanTagValue": "0007" }] };
+        let tags = parse_session(&tags).allowed_vlan_tags;
+        assert_eq!(tags.as_deref(), Some(r#"[{"vlanTagValue":"0007"}]"#));
     }
 
     /// #3202: the CAG IDs of each PLMN; what is not one, or not a PLMN, allows nothing.

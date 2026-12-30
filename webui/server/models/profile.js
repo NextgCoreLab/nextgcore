@@ -80,6 +80,10 @@ const Profile = new Schema({
       // Networks behind the UE, "192.0.2.0/24" and "2001:db8::/32" (TS 23.501 5.6.14).
       ipv4_framed_routes: { $type: [String], default: undefined },
       ipv6_framed_routes: { $type: [String], default: undefined },
+      // Limits of an Ethernet session (type 5): "02-00-00-00-00-0A", and VlanTagValue objects
+      // of TS 29.503.
+      allowed_mac_addresses: { $type: [String], default: undefined },
+      allowed_vlan_tags: { $type: [Schema.Types.Mixed], default: undefined },
       // nextgcore #264: DnnInfo.defaultDnnIndicator (TS 29.503). Which DNN a UE
       // gets inside this slice when it requests none (TS 23.501 5.6.1). Distinct
       // from the slice-level `default_indicator` above, which picks the slice.
