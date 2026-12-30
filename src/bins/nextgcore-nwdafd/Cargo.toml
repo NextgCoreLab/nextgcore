@@ -101,6 +101,7 @@ hex.workspace = true
 proptest.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 base64.workspace = true
+nextgcore-core = { workspace = true, features = ["test-log"] }
 # nextgsim#482: the dev PKI for the test that runs the real nrfd as a process.
 nextgcore-sbi = { workspace = true, features = ["test-support"] }
 # G2-1 strict-peer test: our REAL nrfd (registry + NF_PROFILE_CHANGED notify

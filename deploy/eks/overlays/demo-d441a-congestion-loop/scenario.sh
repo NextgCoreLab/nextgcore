@@ -33,10 +33,11 @@
 #   statistics / prediction
 #     ordered chain by kubelet timestamp: nwdafd "ran-ingest cell=99970-000000010",
 #     nwdafd "udc GET USER_DATA_CONGESTION kind=<statistics|prediction> ...
-#     congLevel=... → 200", pcfd "action=throttle(supi=imsi-999700000000002)",
+#     congLevel=... → 200", pcfd "action=throttle(ue=<UE-B>)",
 #     smfd "Applying PCF-updated policy ... AMBR UL/DL=1000000/1000000 bps",
 #     upfd "Installed 1 QERs for SEID=", UE-B "network set Session-AMBR" (before
-#     the restore), then pcfd "action=restore(supi=imsi-999700000000002)";
+#     the restore), then pcfd "action=restore(ue=<UE-B>)"
+#     (pcfd's debug line "<name> is <SUPI>" says whom a name stands for);
 #     exactly one throttle and one restore, none for UE-V; the restore after UE-B
 #     stops and within D441A_RESTORE_SLACK_SECS of the earliest pcfd can restore
 #     (restore_after_polls x poll_ms after the stop, min_hold_secs after the
@@ -195,11 +196,20 @@ t1 = ingests[0][0]
 t2, _ = first(nw, rf"udc GET USER_DATA_CONGESTION kind={kind} cell=\S+ congLevel=\d+.* → 200", t1, "UDC 200")
 throttles = [(t, m) for t, m in pcf if "action=throttle(" in m]
 restores = [(t, m) for t, m in pcf if "action=restore(" in m]
-if any(ue_v in m for _, m in throttles + restores):
+# pcfd names the UE as `ue-<8 hex digits>` and says at debug level whose name it is.
+supis = dict(re.findall(r"congestion-loop: (ue-[0-9a-f]{8}) is (imsi-\d+)", "\n".join(m for _, m in pcf)))
+def supi_of(line):
+    if "(ue=ue-" not in line:
+        fail(f"pcfd's line has no name of a UE: {line}")
+    name = re.search(r"action=\w+\(ue=([^)]*)", line).group(1)
+    if name not in supis:
+        fail(f"no debug line of pcfd says who {name} is")
+    return supis[name]
+if any(supi_of(m) == ue_v for _, m in throttles + restores):
     fail("UE-V was throttled or restored")
-if len(throttles) != 1 or ue_b not in throttles[0][1]:
+if len(throttles) != 1 or supi_of(throttles[0][1]) != ue_b:
     fail(f"expected exactly one throttle of {ue_b}, got {[m for _, m in throttles]}")
-if len(restores) != 1 or ue_b not in restores[0][1]:
+if len(restores) != 1 or supi_of(restores[0][1]) != ue_b:
     fail(f"expected exactly one restore of {ue_b}, got {[m for _, m in restores]}")
 t3 = throttles[0][0]
 if t3 < t2:

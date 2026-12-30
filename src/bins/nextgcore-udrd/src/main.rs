@@ -1291,68 +1291,55 @@ async fn handle_subscription_data(
     method: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    // parts[3] = {supi} or {suci}
-    let supi_or_suci = match parts.get(3) {
+    // parts[3] = {ueId}, a VarUeId: a SUPI or a GPSI (TS 29.505 §5.2)
+    let ue_id = match parts.get(3) {
         Some(s) => *s,
         None => return send_bad_request("Missing SUPI", Some("MISSING_SUPI")),
     };
+    // #3888: a SUCI is not a VarUeId. The UDM de-conceals it (TS 33.501 §6.12.5).
+    if ue_id.starts_with("suci-") {
+        log::warn!(
+            "[{ue}] Refused a SUCI as the ueId of subscription-data",
+            ue = log_ue(ue_id)
+        );
+        return send_bad_request(
+            "The ueId is a SUPI or a GPSI, not a SUCI",
+            Some("MANDATORY_IE_INCORRECT"),
+        );
+    }
 
     // identity-data is defined for ANY VarUeId, SUPI or GPSI (TS 29.505
     // §5.2.19 "Retrieve identity data by SUPI or GPSI") -- resolving a GPSI is
     // the whole point of the resource -- so it is dispatched before the
     // SUPI-shaped validation below, which would reject `msisdn-`/`extid-`.
     if parts.get(4).copied() == Some("identity-data") {
-        return handle_identity_data(supi_or_suci, method, request).await;
+        return handle_identity_data(ue_id, method, request).await;
     }
     // #2260: lcs-privacy-data is also keyed by any VarUeId (TS 29.505
     // `/subscription-data/{ueId}/lcs-privacy-data`); the NEF reads it by GPSI.
     if parts.get(4).copied() == Some("lcs-privacy-data") && parts.len() == 5 {
-        return handle_lcs_privacy_data(supi_or_suci, method).await;
+        return handle_lcs_privacy_data(ue_id, method).await;
     }
     if parts.get(4).copied() == Some("uc-data") && parts.len() == 5 {
-        return handle_uc_data(supi_or_suci, method, request).await;
+        return handle_uc_data(ue_id, method, request).await;
     }
 
-    // Convert SUCI to IMSI if needed
-    // SUCI format: suci-{type}-{mcc}-{mnc}-{routing}-{scheme}-{msin}
-    // For null scheme (0), IMSI = MCC + MNC + MSIN
-    let supi = if supi_or_suci.starts_with("suci-") {
-        let suci_parts: Vec<&str> = supi_or_suci.split('-').collect();
-        if suci_parts.len() >= 7 && suci_parts[1] == "0" {
-            let mcc = suci_parts[2];
-            let mnc = suci_parts[3];
-            let msin = suci_parts[6..].join("");
-            let imsi = format!("imsi-{mcc}{mnc}{msin}");
-            let ue = log_ue(&imsi);
-            log::info!("Converted a SUCI to the SUPI of {ue}");
-            log::debug!("{ue} is {imsi}");
-            imsi
-        } else {
-            log::warn!("[{ue}] Unsupported SUCI format", ue = log_ue(supi_or_suci));
-            return send_bad_request(
-                &format!("Unsupported SUCI: {supi_or_suci}"),
-                Some("INVALID_SUCI"),
-            );
-        }
-    } else if supi_or_suci.starts_with("imsi-") {
-        supi_or_suci.to_string()
-    } else if supi_or_suci.starts_with("nai-")
-        || supi_or_suci.starts_with("gci-")
-        || supi_or_suci.starts_with("gli-")
-    {
+    let supi = if ue_id.starts_with("imsi-") {
+        ue_id.to_string()
+    } else if ue_id.starts_with("nai-") || ue_id.starts_with("gci-") || ue_id.starts_with("gli-") {
         // TS 29.571 VarUeId forms: NAI / GCI / GLI are spec-valid identifiers
         // but are not backed by the subscriber DB in this UDR instance.
         // Return 404 NOT_FOUND (not 400) so the caller knows the form is
         // syntactically valid but not provisioned (udrd-06).
         log::info!(
             "[{ue}] VarUeId form not in subscriber DB, returning 404",
-            ue = log_ue(supi_or_suci)
+            ue = log_ue(ue_id)
         );
         return send_not_found(
-            &format!("VarUeId form not in subscriber DB: {supi_or_suci}"),
+            &format!("VarUeId form not in subscriber DB: {ue_id}"),
             Some("NOT_FOUND"),
         );
-    } else if supi_or_suci.starts_with("extgroupid-") {
+    } else if ue_id.starts_with("extgroupid-") {
         // TS 29.571 external group identifiers target group subscriptions;
         // not supported in this Nudr_DataRepository instance (udrd-06).
         return send_error(
@@ -1362,11 +1349,8 @@ async fn handle_subscription_data(
             Some("NOT_SUPPORTED"),
         );
     } else {
-        log::warn!("[{ue}] Invalid SUPI type", ue = log_ue(supi_or_suci));
-        return send_bad_request(
-            &format!("Invalid SUPI type: {supi_or_suci}"),
-            Some("INVALID_SUPI"),
-        );
+        log::warn!("[{ue}] Invalid SUPI type", ue = log_ue(ue_id));
+        return send_bad_request(&format!("Invalid SUPI type: {ue_id}"), Some("INVALID_SUPI"));
     };
     let supi = supi.as_str();
 
@@ -8226,7 +8210,7 @@ udr:
 
     /// Recognized VarUeId forms that are not DB-backed must return 404,
     /// not 400 INVALID_SUPI.  extgroupid- must return 501.
-    /// imsi- and suci- must be unchanged.
+    /// imsi- must be unchanged.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_varueid_routing() {
         // #1686: the 404s below are a reachable store's "no such subscriber". With
@@ -8250,6 +8234,33 @@ udr:
             resp.status, 404,
             "imsi- should 404 (not provisioned), not 400"
         );
+
+        // #3888: suci- is no VarUeId, whatever its scheme and the resource are, and the
+        // answer has nothing of it. The UDM de-conceals it (TS 33.501 §6.12.5).
+        for suci in [
+            "suci-0-001-01-0000-0-0-0000000001",
+            "suci-0-001-01-0000-1-1-0a1b2c3d4e5f",
+            "suci-1-example.com-0000-0-0-user",
+            "suci-0-001",
+        ] {
+            for resource in [
+                "authentication-data/authentication-subscription",
+                "provisioned-data/am-data",
+                "00101/provisioned-data/am-data",
+                "context-data/amf-3gpp-access",
+                "identity-data",
+                "lcs-privacy-data",
+                "uc-data",
+            ] {
+                let path = format!("/nudr-dr/v2/subscription-data/{suci}/{resource}");
+                let resp = client.get(&path).await.expect("GET suci");
+                assert_eq!(resp.status, 400, "{path}");
+                let problem = resp.http.content.as_deref().expect("a problem");
+                assert!(!problem.contains("suci-"), "{problem}");
+                let problem: serde_json::Value = serde_json::from_str(problem).unwrap();
+                assert_eq!(problem["cause"], "MANDATORY_IE_INCORRECT", "{path}");
+            }
+        }
 
         // nai- is a valid VarUeId, returns 404 (not 400 INVALID_SUPI)
         let resp = client
@@ -10764,11 +10775,8 @@ udr:
         udr.stop().await.expect("stop");
     }
 
-    /// **nextgsim#480**: identity-data answers for an `extid-` GPSI, the key a
-    /// NEF's T8 `externalId` reaches the UDR with (via the UDM's
-    /// id-translation-result), and lists the External Identifier among the GPSIs
-    /// when asked by SUPI (the direction the NEF's UE ID retrieval reads). The
-    /// mirror's `extid` lookup is the Mongo `{extid: <value>}` query.
+    /// #3878: at info level and above the lines of a request do not have the SUPI or the
+    /// SUCI, and a debug line says whose name they have.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_log_of_a_request_names_the_ue_at_debug_only_3878() {
         assert!(
@@ -10784,7 +10792,7 @@ udr:
         let supis = nextgcore_core::test_log::watch(DIGITS);
         let sucis = nextgcore_core::test_log::watch(suci);
         let named = nextgcore_core::test_log::watch(log_ue(&supi));
-        let converted = nextgcore_core::test_log::watch("Converted a SUCI to the SUPI of ue-");
+        let refused = nextgcore_core::test_log::watch(format!("[{}] Refused a SUCI", log_ue(suci)));
         let data = "/nudr-dr/v2/subscription-data";
         for path in [
             format!("{data}/{supi}/identity-data"),
@@ -10811,7 +10819,7 @@ udr:
             let info = |l: &&String| !l.starts_with("DEBUG ") && l.contains(part);
             assert!(named.iter().any(|l| info(&l)), "{part}: {named:#?}");
         }
-        assert!(!converted.records().is_empty(), "no line on the SUCI");
+        assert!(!refused.records().is_empty(), "no line on the SUCI");
         let (supis, sucis) = (supis.records(), sucis.records());
         assert!(!sucis.is_empty(), "no debug line on the SUCI");
         for line in supis.iter().chain(&sucis) {
@@ -10823,7 +10831,12 @@ udr:
         assert!(supis.iter().any(|l| l.contains(&whose)), "{supis:#?}");
     }
 
-    #[tokio::test]
+    /// **nextgsim#480**: identity-data answers for an `extid-` GPSI, the key a
+    /// NEF's T8 `externalId` reaches the UDR with (via the UDM's
+    /// id-translation-result), and lists the External Identifier among the GPSIs
+    /// when asked by SUPI (the direction the NEF's UE ID retrieval reads). The
+    /// mirror's `extid` lookup is the Mongo `{extid: <value>}` query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_http_identity_data_by_external_id() {
         let (udr, client, _listener, _cb, _rx) = start_udr_and_listener().await;
         let _dbi = DbiTestStore::enable().await;

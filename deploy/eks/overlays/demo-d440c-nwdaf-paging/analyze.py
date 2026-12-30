@@ -147,8 +147,12 @@ def analyze(d, mode, variant):
     idle = r.find("ue", r"CM state changed to: CM-IDLE", after=t_rel)
     r.check(idle is not None, "UE CM-IDLE after the release")
     if variant != "revert":
+        # nwdafd names the UE as `ue-<8 hex digits>` and says at debug level whose name it is.
+        named = r.find("nwdaf", r"ue-mobility: ue-[0-9a-f]{8} is %s$" % SUPI)
+        r.check(named is not None, "nwdafd's debug line names the UE %s" % SUPI)
+        name = re.search(r"ue-[0-9a-f]{8}", named[1]).group(0) if named else "none"
         ingests = [re.search(r"cell=99970-(\d{9})", l).group(1)
-                   for _, l in r.every("nwdaf", r"ue-mobility ingest supi=%s cell=99970-\d{9}" % SUPI,
+                   for _, l in r.every("nwdaf", r"ue-mobility ingest ue=%s cell=99970-\d{9}" % name,
                                        after=t_start, before=t_rel)]
         want = [CELL[c] for c in "ABCABCABCA"]
         r.result["ingested_cells"] = len(ingests)

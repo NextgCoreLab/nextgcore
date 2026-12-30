@@ -13,7 +13,8 @@
 #   on        ordered chain, nwdafd and amfd lines by kubelet timestamp:
 #             amfd "Event subscription created: id=<id>", nwdafd "subscribed to
 #             AMF LOCATION_REPORT id=<id>", nwdafd "ue-mobility ingest
-#             supi=<supi> cell=99970-000000010" with an amfd "Event notification
+#             ue=<name> cell=99970-000000010" (its debug line "<name> is
+#             <supi>" says whose name it is) with an amfd "Event notification
 #             delivered: sub=<id>" for it, then "... cell=99970-000000020" with
 #             its delivery; the GET is 200 with ueMobs[0].locInfos
 #             holding both cells, a schema-valid UeMobility; the profile lists
@@ -69,7 +70,7 @@ say "restarting the UE (handover notifies before: ${HO_BEFORE})"
 wait_for 240 sh -c "[ \$(kubectl -n ${NAMESPACE} logs deploy/amf | grep -c 'HandoverNotify from association') -gt ${HO_BEFORE} ]" \
   || bad "no N2 handover (HandoverNotify at amfd) within 240 s"
 if [[ "${DEMO_MODE}" == on ]]; then
-  wait_for 60 sh -c "kubectl -n ${NAMESPACE} logs deploy/nwdaf | grep -q 'ue-mobility ingest supi=${SUPI} cell=${CELL_B}'" \
+  wait_for 60 sh -c "kubectl -n ${NAMESPACE} logs deploy/nwdaf | grep -qE 'ue-mobility ingest ue=ue-[0-9a-f]{8} cell=${CELL_B}'" \
     || bad "no ingest of cell ${CELL_B} within 60 s of the handover"
 fi
 sleep 5
@@ -140,9 +141,13 @@ sub_id = re.search(r"id=(\S+)", m_sub).group(1)
 created = [t for t, _, m in amf if f"Event subscription created: id={sub_id}" in m]
 if not created or created[0] > t_sub:
     fail(f"amfd did not create subscription {sub_id} before nwdafd logged it")
+# nwdafd names the UE as `ue-<8 hex digits>` and says at debug level whose name it is.
+names = {n for _, _, m in nwdaf for n in re.findall(rf"ue-mobility: (ue-[0-9a-f]{{8}}) is {supi}$", m)}
+if not names:
+    fail(f"no debug line of nwdafd names {supi}")
 def ingest(cell, after):
     for t, _, m in nwdaf:
-        if t >= after and f"ue-mobility ingest supi={supi} cell={cell}" in m:
+        if t >= after and any(f"ue-mobility ingest ue={n} cell={cell}" in m for n in names):
             return t
     fail(f"no ingest of {cell} after {after.isoformat()}")
 t_a = ingest(a, t_sub)

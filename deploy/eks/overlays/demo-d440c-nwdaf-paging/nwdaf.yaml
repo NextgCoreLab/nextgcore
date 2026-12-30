@@ -105,8 +105,10 @@ spec:
               value: "6b1d7e3c-0000-4000-8000-00000000fdaf"
             - name: NEXTGCORE_SBI_PROFILE
               value: "dev"
+            # At debug the module logs which SUPI a name in its lines stands for;
+            # the demo's scripts read it.
             - name: RUST_LOG
-              value: info
+              value: "info,nextgcore_nwdafd::amf_mobility=debug"
             # /metrics on the pod IP for the in-pod scrape; reached through the
             # ClusterIP Service only.
             - name: NEXTGCORE_METRICS_BIND

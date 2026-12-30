@@ -217,17 +217,6 @@ fn line(demo: bool, msg: &str) {
     }
 }
 
-/// The scripts of the demo read which UE a cell is of (#3882). In any other run the log
-/// does not name the subscriber (#3878).
-fn ingest_line(demo: bool, supi: &str, cell: &str) -> String {
-    let ue = if demo {
-        supi.to_string()
-    } else {
-        nextgcore_sbi::log_redact::log_ue(supi)
-    };
-    format!("ue-mobility ingest supi={ue} cell={cell}")
-}
-
 fn demo_active() -> bool {
     nextgcore_demo::active_mode(DEMO_KEY).is_some()
 }
@@ -543,8 +532,12 @@ impl LocationSample {
             loc,
             ts,
         } = self;
-        let demo = demo_active();
-        line(demo, &ingest_line(demo, &supi, &describe(&loc)));
+        let ue = nextgcore_sbi::log_redact::log_ue(&supi);
+        log::debug!("ue-mobility: {ue} is {supi}");
+        line(
+            demo_active(),
+            &format!("ue-mobility ingest ue={ue} cell={}", describe(&loc)),
+        );
         engine.ingest_ue_location(&supi, cell, loc, ts);
         INGESTED.fetch_add(1, Ordering::Relaxed);
     }

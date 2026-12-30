@@ -36,6 +36,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -481,6 +482,9 @@ pub fn execute(
     obs: Option<Observation>,
 ) -> Option<tokio::task::JoinHandle<crate::sbi_path::RestoreOutcome>> {
     let ctx = crate::context::pcf_self();
+    let (Action::Throttle { supi, .. } | Action::Restore { supi, .. }) = action;
+    let ue = log_ue(supi);
+    nextgcore_demo::demo_log!(debug, DEMO_KEY, "congestion-loop: {ue} is {supi}");
     match action {
         Action::Throttle {
             sess_id,
@@ -495,7 +499,7 @@ pub fn execute(
                 nextgcore_demo::demo_log!(
                     warn,
                     DEMO_KEY,
-                    "congestion-loop: no session data for {supi}; not throttled"
+                    "congestion-loop: no session data for {ue}; not throttled"
                 );
                 return None;
             };
@@ -506,7 +510,7 @@ pub fn execute(
             nextgcore_demo::demo_log!(
                 info,
                 DEMO_KEY,
-                "congestion-loop: observed={}(ran-user-data-congestion) action=throttle(supi={supi}) \
+                "congestion-loop: observed={}(ran-user-data-congestion) action=throttle(ue={ue}) \
                  sm_policy_id={sm_policy_id} ambr={}/{} bps (subscribed {}/{} bps, floor {} kbps){}",
                 observed(obs),
                 cap.uplink_bps,
@@ -535,13 +539,13 @@ pub fn execute(
         Action::Restore {
             sess_id,
             sm_policy_id,
-            supi,
             why,
+            ..
         } => {
             nextgcore_demo::demo_log!(
                 info,
                 DEMO_KEY,
-                "congestion-loop: observed={}(ran-user-data-congestion) action=restore(supi={supi}) \
+                "congestion-loop: observed={}(ran-user-data-congestion) action=restore(ue={ue}) \
                  sm_policy_id={sm_policy_id} reason={why}{}",
                 observed(obs),
                 if s.dry_run { " dry-run" } else { "" }
@@ -629,8 +633,8 @@ pub fn spawn(settings: Settings, mode: &'static str) {
         info,
         DEMO_KEY,
         "congestion-loop: on (mode={mode}; asking USER_DATA_CONGESTION {} for {} cell(s); \
-         throttle at congLevel>={} to {} kbps (floor {} kbps), restore below {}; protected={:?} \
-         best_effort={:?} max_sessions={}{})",
+         throttle at congLevel>={} to {} kbps (floor {} kbps), restore below {}; {} protected and \
+         {} best-effort UE(s), max_sessions={}{})",
         if mode == "prediction" {
             "predictions"
         } else {
@@ -641,10 +645,17 @@ pub fn spawn(settings: Settings, mode: &'static str) {
         settings.throttle_kbps.max(settings.floor_kbps),
         settings.floor_kbps,
         settings.restore_below,
-        settings.protected_supis,
-        settings.best_effort_supis,
+        settings.protected_supis.len(),
+        settings.best_effort_supis.len(),
         settings.max_sessions,
         if settings.dry_run { "; dry-run" } else { "" }
+    );
+    nextgcore_demo::demo_log!(
+        debug,
+        DEMO_KEY,
+        "congestion-loop: protected={:?} best_effort={:?}",
+        settings.protected_supis,
+        settings.best_effort_supis
     );
     tokio::spawn(run(settings, mode == "prediction"));
 }

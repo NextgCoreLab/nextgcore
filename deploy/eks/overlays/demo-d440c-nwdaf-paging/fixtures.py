@@ -100,7 +100,8 @@ def build(arm):
     amf(-200, "Decoded Initial UE Message: ran_ue_ngap_id=1, nas_pdu_len=23, nci=0x10, tac=1, cause=3")
     amf(-200, "Initial UE Message: ran_ue_ngap_id=1, nas_pdu_len=23, tac=1, nci=0x10")
     if arm != "revert":
-        nwdaf(-200, "ue-mobility ingest supi=%s cell=99970-000000010 tac=0001" % SUPI)
+        f["nwdaf"].append(core(-200, "nwdafd::amf_mobility", "ue-mobility: %s is %s" % (UE, SUPI), "DEBUG"))
+        nwdaf(-200, "ue-mobility ingest ue=%s cell=99970-000000010 tac=0001" % UE)
 
     # The restarted UE: t = 0 is its first line.
     # Cell ids are the UE's RLS discovery order, not the NCI: here B is 0.
@@ -116,14 +117,14 @@ def build(arm):
     amf(2.1, "Initial UE Message: ran_ue_ngap_id=2, nas_pdu_len=23, tac=1, nci=0x10")
     ue(2.4, "nextgsim_ue::app::task", "CM state changed to: CM-CONNECTED")
     if arm != "revert":
-        nwdaf(2.5, "ue-mobility ingest supi=%s cell=99970-000000010 tac=0001" % SUPI)
+        nwdaf(2.5, "ue-mobility ingest ue=%s cell=99970-000000010 tac=0001" % UE)
     ue(3.2, "nr_ue", "PDU Session 1 is now ACTIVE (IPv4: Some([10, 45, 0, 2]))")
     ue(60.3, "nextgsim_ue::rls::task", "Simulated motion started: sim_route from (30, 17, 0) at 60.3 s after start-up")
     cells = {"A": "000000010", "B": "000000020", "C": "000000030"}
     for i, (t, c) in enumerate(zip((72.1, 89.0, 106.2, 124.0, 140.1, 155.2, 172.0, 188.1, 204.3), "BCABCABCA")):
         amf(t, "HandoverNotify from association %d (amf_ue_ngap_id=2, ran_ue_ngap_id=%d)" % ("ABC".index(c) + 1, i + 2))
         if arm != "revert":
-            nwdaf(t + 0.002, "ue-mobility ingest supi=%s cell=99970-%s tac=0001" % (SUPI, cells[c]))
+            nwdaf(t + 0.002, "ue-mobility ingest ue=%s cell=99970-%s tac=0001" % (UE, cells[c]))
     # The release at the dwell's far point (60.3 + 172.8 s).
     ue(233.2, "nextgsim_ue::rrc::task", "Received RRC Release from cell 1")
     ue(233.2, "nextgsim_ue::app::task", "CM state changed to: CM-IDLE")

@@ -25,3 +25,7 @@ spec:
           env:
             - name: NEXTGCORE_PCF_STATE_FILE
               value: /var/log/nextgcore/pcf-state.json
+            # At debug the loop logs which SUPI a name in its lines stands for;
+            # scenario.sh reads it.
+            - name: RUST_LOG
+              value: "info,nextgcore_pcfd::congestion_loop=debug"
