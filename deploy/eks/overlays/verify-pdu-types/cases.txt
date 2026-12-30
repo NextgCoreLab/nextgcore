@@ -24,3 +24,11 @@ nd-proxy #3554 ^host=3 ue=3 answer=ue-1 state=CM-IDLE by-upf=1; same address: re
 # and for an IPv6 one: only its packets have the new QFI, both ways, so the UE has the rule too.
 # While the AF disables the flow, only its packets stop.
 ipv6-flow #3783 ^ipv4v6: created=201 up=new down=new other=default/default disabled=200 down=none other=default enabled=200 down=new; ipv6: created=201 up=new down=new other=default/default$
+# subscription: the SMF reads the subscription (SMF_UDM=1), and its own settings allow every type for
+# `factory`. A record with type 5, one allowed address and the VLAN tag 7: of the frames of UE 1 on
+# N3 only those with both arrive, and of those of the host only the ones with the tag 7. With
+# another address in the record the session keeps the old one, and the next session has the new
+# one. The type of the record decides: no IPv4 with type 5 and no Ethernet with type 3 (cause
+# #28), and no session with a type that is not known (#27), which the UDR warns of at each read,
+# without the subscriber.
+subscription #3910 ^sm-data: ETHERNET address=yes tag=0007; first: right=1/3 other-tag=1/0 no-tag=1/0 other-address=1/0 down=1/3 down-other-tag=0/0; changed: sm-data=yes told=yes old=1/3 new=1/0; again: old=1/0 new=1/3; ipv4=28 ethernet=28; type 9: refused=27 warnings=1 named=0$

@@ -157,14 +157,7 @@ any-issuer issuer nrf-2: 200
 other-claim issuer ACCESS_TOKEN_CLAIM_MISMATCH/aud
 no-reject issuer refused=no
 FAULTS
-# Some at a time: JOBS, or 4.
-running=0
-while read -r fault name _; do
-  run "fault-${fault}" "${name}" "${fault}" &
-  running=$((running + 1))
-  ((running % ${JOBS:-4})) || wait
-done <"${T}/faults"
-wait
+ahead < <(while read -r fault name _; do echo "fault-${fault}|${name}|${fault}"; done <"${T}/faults")
 while read -r fault name text; do
   d="fault-${fault}"
   grep "^FAIL ${name}: " "${T}/${d}/log" | grep -qF -- "${text}" && given_back "${T}/${d}" \

@@ -167,7 +167,7 @@ STUB
 passes ue slices
 all="amf=tls+clear smf=tls+clear udm=tls+clear bsf=tls+clear udr=tls+clear"
 grep -qxF "PASS ue: ${all}" "${T}/good/log" && ok "what is seen" || nok "what is seen"
-while IFS='|' read -r fault case text; do fails "${fault}" "${case}" "${text}"; done <<FAULTS
+fails_all <<FAULTS
 clear-only-amf|ue|${all/amf=tls+clear/amf=clear}
 clear-only-smf|ue|${all/smf=tls+clear/smf=clear}
 clear-only-udm|ue|${all/udm=tls+clear/udm=clear}
@@ -184,6 +184,8 @@ kept|ue|udr answered 404 to the end of a subscription
 no-session|ue|the UE has no session
 no-slices|slices|the NSSF answered 403 to the slices
 FAULTS
-stops restarted "containers restarted, or are not there: amf=0 bsf=0 consumer=0 nssf=0 smf=0 udm=1 udr=0"
-stops no-rollout "consumer did not become ready"
+stops_all <<'STOPS'
+restarted|containers restarted, or are not there: amf=0 bsf=0 consumer=0 nssf=0 smf=0 udm=1 udr=0
+no-rollout|consumer did not become ready
+STOPS
 finish

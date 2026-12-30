@@ -128,7 +128,7 @@ assert sos.pop('sessions') == [{'type': 'Ipv4', 's_nssai': None, 'apn': None, 'i
 assert sos == {k: v for k, v in ue.items() if k != 'sessions'}
 PY
 run in-plmn all in-plmn && ok "SST 3 may be rejected for the PLMN" || { nok "SST 3 for the PLMN"; cat "${T}/in-plmn/log"; }
-while IFS='|' read -r f c text; do fails "${f}" "${c}" "${text}"; done <<'FAULTS'
+fails_all <<'FAULTS'
 first-ue|allowed|first UE on SST 1: 0
 default|allowed|allowed=[1] plmn=[3, 9]
 not-told|allowed|plmn=[9] area=[]
@@ -156,7 +156,9 @@ no-pei|emergency|registered by PEI:  session at the SMF: no
 no-create|emergency|registered by PEI: yes session at the SMF: no
 no-emergency-address|emergency|session at the SMF: yes address=none
 FAULTS
-stops two-slices 'has not the one slice SST 1'
-stops no-seed 'the subscriber 999700000000003: MongoServerError'
-stops restarted 'containers restarted, or are not there: amf=0 nssf=0 ue=1'
+stops_all <<'STOPS'
+two-slices|has not the one slice SST 1
+no-seed|the subscriber 999700000000003: MongoServerError
+restarted|containers restarted, or are not there: amf=0 nssf=0 ue=1
+STOPS
 finish
