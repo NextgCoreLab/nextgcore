@@ -4,6 +4,7 @@
 //! Ported from lib/dbi/session.c in the C implementation.
 
 use mongodb::bson::{doc, Bson, Document};
+use nextgcore_core::log_ue::log_ue;
 
 use crate::mongoc::{get_subscriber_collection, DbiError, DbiResult};
 use crate::types::*;
@@ -103,7 +104,7 @@ pub(crate) fn session_data_from_document(
 
     log::error!(
         "Cannot find SUPI[{}] S_NSSAI[SST:{} SD:0x{:x}] DNN[{}] in DB",
-        supi_id,
+        log_ue(supi_id),
         s_nssai.map(|s| s.sst).unwrap_or(0),
         s_nssai.map(|s| s.sd.v).unwrap_or(0),
         dnn

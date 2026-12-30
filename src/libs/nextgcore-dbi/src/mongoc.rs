@@ -30,7 +30,10 @@ pub fn bound_store_timeouts(options: &mut ClientOptions) {
 }
 
 /// Database interface error types
-#[derive(Error, Debug)]
+///
+/// Callers log these errors, so neither `Display` nor `Debug` shows the identity of a
+/// subscriber (#3878). The identity stays in the variant for the caller.
+#[derive(Error)]
 pub enum DbiError {
     #[error("MongoDB error: {0}")]
     MongoDb(#[from] mongodb::error::Error),
@@ -47,13 +50,13 @@ pub enum DbiError {
     InvalidDbUri,
     #[error("Database not initialized")]
     NotInitialized,
-    #[error("Invalid SUPI format: {0}")]
+    #[error("Invalid SUPI format")]
     InvalidSupi(String),
     /// The `{ueId}` type prefix is not one the subscriber store is keyed by
     /// ([`crate::types::NEXTGCORE_UE_ID_TYPES`]). A request error, not a storage one.
-    #[error("Unsupported ueId type: {0}")]
+    #[error("Unsupported ueId type")]
     UnsupportedUeIdType(String),
-    #[error("Subscriber not found: {0}")]
+    #[error("Subscriber not found")]
     SubscriberNotFound(String),
     #[error("Field not found: {0}")]
     FieldNotFound(String),
@@ -81,6 +84,16 @@ impl DbiError {
             DbiError::NoDbUri | DbiError::InvalidDbUri => true,
             DbiError::MongoDb(e) => matches!(*e.kind, ErrorKind::InvalidArgument { .. }),
             _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for DbiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The driver's own `Debug` says more than its `Display`.
+            DbiError::MongoDb(e) => f.debug_tuple("MongoDb").field(e).finish(),
+            _ => std::fmt::Display::fmt(self, f),
         }
     }
 }
@@ -276,6 +289,28 @@ pub fn reset_for_tests() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3878: the callers log these errors, with `{e}` and with `{e:?}`.
+    #[test]
+    fn an_error_does_not_show_the_subscriber_3878() {
+        const SUPI: &str = "imsi-001010000003878";
+        for (error, text) in [
+            (
+                DbiError::SubscriberNotFound(SUPI.into()),
+                "Subscriber not found",
+            ),
+            (DbiError::InvalidSupi(SUPI.into()), "Invalid SUPI format"),
+            (
+                DbiError::UnsupportedUeIdType(SUPI.into()),
+                "Unsupported ueId type",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+            assert_eq!(format!("{error:?}"), text);
+        }
+        let field = DbiError::FieldNotFound("security".into());
+        assert_eq!(format!("{field:?}"), "Field not found: security");
+    }
 
     /// #1462: every shipped URI shape (docker, k8s/Helm/EKS, EPC) sets neither
     /// timeout, and gets both bounded at 1 s instead of the driver's 30 s.

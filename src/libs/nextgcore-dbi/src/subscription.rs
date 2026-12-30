@@ -4,6 +4,7 @@
 //! Ported from lib/dbi/subscription.c in the C implementation.
 
 use mongodb::bson::{doc, Bson, Document};
+use nextgcore_core::log_ue::log_ue;
 use nextgcore_crypt::milenage::milenage_opc;
 use serde::{Deserialize, Serialize};
 
@@ -154,9 +155,10 @@ pub(crate) fn parse_auth_info(security: &Document, supi: &str) -> NextgcoreDbiAu
                 // seeing no OPc fails authentication, which is the correct
                 // outcome. Serving OP would authenticate against the wrong key.
                 log::error!(
-                    "OPc derivation from OP failed for {supi}: {e:?}. \
+                    "OPc derivation from OP failed for {ue}: {e:?}. \
                      Authentication will fail for this subscriber -- \
-                     provision opc directly, or fix the k/op values."
+                     provision opc directly, or fix the k/op values.",
+                    ue = log_ue(supi)
                 );
             }
         }
@@ -210,9 +212,10 @@ pub(crate) fn parse_auth_info(security: &Document, supi: &str) -> NextgcoreDbiAu
                     auth_info.use_topc = true;
                 }
                 Err(e) => log::error!(
-                    "TUAK TOPc derivation from TOP failed for {supi}: {e}. TUAK \
+                    "TUAK TOPc derivation from TOP failed for {ue}: {e}. TUAK \
                      authentication will fail for this subscriber -- provision topc \
-                     directly, or fix the k/top values."
+                     directly, or fix the k/top values.",
+                    ue = log_ue(supi)
                 ),
             }
         }

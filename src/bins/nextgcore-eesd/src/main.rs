@@ -99,6 +99,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use nextgcore_sbi::callback_auth::OAuth2CallbackExemption;
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
     send_bad_request, send_error, send_method_not_allowed, send_not_found, SbiServer,
@@ -3162,7 +3163,7 @@ fn apply_act_result(
     let Some(t_eas_endpoint) = t_eas_endpoint else {
         log::info!(
             "ACR_COMPLETE for ueId={} not emitted: the T-EAS endpoint is unknown here",
-            info.ue_id
+            log_ue(&info.ue_id)
         );
         return Ok(());
     };

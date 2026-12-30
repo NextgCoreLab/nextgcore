@@ -1,0 +1,70 @@
+# ue-two: the UEs of verify-two-amfs, as many as `ues` of the ConfigMap verify-two-amfs says, in one
+# process. scenario.sh writes their subscribers and their configuration and then starts them.
+# /state outlives the container, not the pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ue-two
+  labels:
+    app.kubernetes.io/name: ue-two
+    app.kubernetes.io/part-of: nextgsim
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ue-two
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ue-two
+        app.kubernetes.io/part-of: nextgsim
+    spec:
+      # So that scenario.sh can stop and kill the UE.
+      shareProcessNamespace: true
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: ue
+          image: nextgsim-ue:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgsim/ue.yaml", "-n", "$(UES)"]
+          env:
+            - name: RUST_LOG
+              value: info
+            - name: UES
+              valueFrom:
+                configMapKeyRef:
+                  name: verify-two-amfs
+                  key: ues
+          securityContext:
+            privileged: true
+            capabilities:
+              add:
+                - NET_ADMIN
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nextgsim/ue.yaml
+              subPath: ue.yaml
+              readOnly: true
+            - name: state
+              mountPath: /state
+            - name: dev-tun
+              mountPath: /dev/net/tun
+      volumes:
+        - name: config
+          configMap:
+            name: verify-two-amfs
+        - name: state
+          emptyDir: {}
+        - name: dev-tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice

@@ -237,6 +237,40 @@ case_upf_loss() {
   seen+=" ping=$(ping_dn)"
 }
 
+timing_advance() { # of the UE in microseconds, or `none`
+  cli ue0 location | sed -nE 's/^timing_advance_us: ([0-9]+).*/\1/p' | grep . || echo none
+}
+case_satellite() {
+  local ta=none first="" psi step command
+  start_gnb 'location: {latitude_deg: 48.14, longitude_deg: 11.58}' \
+    && start_ue 1001 'location: {latitude_deg: 48.14, longitude_deg: 11.58}' || return
+  psi="$(sessions)"
+  has_moved() { local now; now="$(timing_advance)"; [[ "${now}" != "${ta}" ]] && ta="${now}"; }
+  # The fastest of five round trips, against the one on the ground at first: longer by the timing
+  # advance, to some ms.
+  round_trip() {
+    local tun fastest
+    tun="$(addresses | awk 'NR == 1 {print $1}')"
+    on ue-ran ping -c 5 -W 5 -I "${tun:-none}" 10.45.0.1 >"${S}/round-trip.txt" 2>/dev/null
+    fastest="$(sed -nE 's#.*min/avg/max.* = ([0-9.]+)/.*#\1#p' "${S}/round-trip.txt")"
+    : "${first:=${fastest}}"
+    seen+=" ping=$(received <"${S}/round-trip.txt") delay=$(awk -v now="${fastest}" -v first="${first}" -v ta="${ta}" '
+      BEGIN {more = now - first - ta / 1000; low = ta == "none" ? -3 : -1; high = ta == "none" ? 3 : 6
+        print (now != "" && more >= low && more <= high ? "right" : now "-" first)}')"
+  }
+  seen="ground=$(timing_advance)"
+  round_trip
+  for step in 'leo gnb satellite on leo' 'moved ue location 52.52 13.40' 'geo gnb satellite on geo' 'back gnb satellite off'; do
+    command="${step#* }"
+    if [[ "${command%% *}" == gnb ]]; then nb_cli "${command#* }"; else cli ue0 "${command#* }"; fi >"${S}/moved.txt"
+    wait_for 60 has_moved || { seen+=" ${step%% *}=${ta}, as before"; return; }
+    seen+=" ${step%% *}=${ta}"
+    round_trip
+  done
+  seen+=" registered=$(count ue registered) released=$(count ue rrc-released)"
+  seen+=" session=$([[ -n "${psi}" && "$(sessions)" == "${psi}" ]] && echo same || echo other)"
+}
+
 # --- the AMF goes away, many UEs -------------------------------------------------------------
 case_amf_pause() {
   local at setups back=no

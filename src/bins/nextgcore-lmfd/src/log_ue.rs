@@ -89,6 +89,9 @@ mod tests {
                     ".latitude",
                     ".longitude",
                     "{uplink:?}",
+                    // #3878: a path with the UE in it, not through `path_without_ue`.
+                    " p.path",
+                    " old.path",
                 ] {
                     assert!(
                         !call.contains(word),

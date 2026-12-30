@@ -306,8 +306,12 @@ pub async fn route(method: &str, request: &SbiRequest) -> SbiResponse {
             SbiResponse::with_status(200).with_body(answer.to_string(), "application/json")
         }
         many => {
+            let asked = match query {
+                MapUeIdQuery::ByGpsi(_) => "a GPSI",
+                MapUeIdQuery::ByAppLayerId(_) => "an Application Layer ID",
+            };
             log::warn!(
-                "Nnef_UEId UE ID mapping retrieval: the UDR maps {query:?} to {} identifiers; \
+                "Nnef_UEId UE ID mapping retrieval: the UDR maps {asked} to {} identifiers; \
                  the mapping is 1:1 (TS 29.522 §4.4.32.1), so none is returned",
                 many.len()
             );

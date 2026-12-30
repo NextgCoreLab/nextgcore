@@ -145,6 +145,12 @@ no-notification gtpu-extension-headers notifications=0
 -gnb.path-down upf-loss down=0
 -gnb.notify upf-loss notify=0
 -gnb.drb-released upf-loss drb-released=0
+no-delay satellite leo=4002 ping=5 delay=1.2-1.2
+delay-stays satellite back=none ping=5 delay=240-1.2
+ue-stays satellite moved=4002, as before
+stays-near satellite geo=5328, as before
+new-session satellite registered=2 released=1 session=other
+no-ping satellite ping=0 delay=-
 slow-loss amf-pause lost-after=1
 gnb.ues-released=1=0 amf-pause released=0
 one-less storm registered=199

@@ -293,7 +293,8 @@ pub fn redact_callback_tokens(uri: &str) -> String {
 
 /// A subscriber-supplied callback URI as it may be logged by the NF that calls
 /// it: scheme and authority kept, the last path segment replaced by
-/// [`REDACTED`], the query dropped. The NRF cannot know which part of a third
+/// [`REDACTED`], the segments before it as [`redact_uri`] shows them (#3878: one can be a
+/// SUPI), the query dropped. The NRF cannot know which part of a third
 /// party's callback URI is secret; the last segment is where a per-subscription
 /// token goes (TS 29.510 leaves `nfStatusNotificationUri` opaque).
 pub fn redact_last_segment(uri: &str) -> String {
@@ -305,22 +306,15 @@ pub fn redact_last_segment(uri: &str) -> String {
     let path = uri[path_at..].trim_end_matches('/');
     match path.rfind('/') {
         Some(last) if last + 1 < path.len() => {
-            format!("{}{}/{REDACTED}", &uri[..path_at], &path[..last])
+            let before = redact_uri(&path[..last]);
+            format!("{}{before}/{REDACTED}", &uri[..path_at])
         }
         _ => uri.to_string(),
     }
 }
 
-/// The name of a UE for a log line at info level or above (#2656): the same for one
-/// identity (SUPI, SUCI, GPSI or PEI) in all lines of one run of the NF, and it says
-/// nothing of the identity. The key is random and not kept, so nobody can try the
-/// SUPIs one after the other. An NF that uses it logs at debug level which identity a
-/// name stands for.
-pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> String {
-    static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
-    let name = std::hash::BuildHasher::hash_one(KEY.get_or_init(Default::default), ue.as_ref());
-    format!("ue-{:08x}", name as u32)
-}
+/// See [`nextgcore_core::log_ue`], where the libraries below this one have it, too.
+pub use nextgcore_core::log_ue::log_ue;
 
 /// What a callback URI that cannot be read as `http(s)://authority/...` is
 /// named as: no part of it.
@@ -689,6 +683,11 @@ mod tests {
         assert_eq!(
             redact_last_segment("http://10.0.0.1:7777/namf-callback/v1/nf-status-notify/s3cr3t"),
             "http://10.0.0.1:7777/namf-callback/v1/nf-status-notify/<redacted>"
+        );
+        assert_eq!(
+            redact_last_segment("http://udm.example.com/nudm-sdm/v2/imsi-001010000003878/cb"),
+            format!("http://udm.example.com/nudm-sdm/v2/{REDACTED}/{REDACTED}"),
+            "#3878: an identity before the last segment"
         );
         assert_eq!(
             redact_last_segment("http://smf.example.com/notify?token=s3cr3t"),

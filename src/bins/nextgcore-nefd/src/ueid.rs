@@ -476,7 +476,7 @@ async fn bsf_supi(bsf_uri: &str, ipv4: std::net::Ipv4Addr) -> Lookup {
                 Some(s) if s.starts_with("imsi-") && crate::valid_ue_identity(&s) => {
                     Lookup::Found(s)
                 }
-                Some(s) => Lookup::NotFound(format!("the binding's supi {s:?} is not usable")),
+                Some(_) => Lookup::NotFound("the binding's supi is not usable".into()),
                 None => Lookup::NotFound("the binding carries no supi".into()),
             }
         }
@@ -518,9 +518,9 @@ async fn udm_external_id(udm_uri: Option<String>, supi: &str) -> Lookup {
                 .and_then(|v| v.get("gpsi")?.as_str().map(str::to_string));
             match gpsi.as_deref().map(external_id_of_gpsi) {
                 Some(Some(e)) => Lookup::Found(e.to_string()),
-                Some(None) => Lookup::NotFound(format!(
-                    "the UDM's gpsi {gpsi:?} is not an extid-username@realm"
-                )),
+                Some(None) => {
+                    Lookup::NotFound("the UDM's gpsi is not an extid-username@realm".into())
+                }
                 None => Lookup::NotFound("the UDM returned no EXT_ID gpsi".into()),
             }
         }

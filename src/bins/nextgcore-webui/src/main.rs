@@ -659,6 +659,15 @@ fn is_unavailable(e: &DbiError) -> bool {
     }
 }
 
+/// A request path as a log line may show it: `/api/subscribers/{imsi}` without the IMSI
+/// (#3878).
+fn logged_path(path: &str) -> String {
+    match path.strip_prefix("/api/subscribers/") {
+        Some("count") | None => nextgcore_sbi::log_redact::redact_uri(path),
+        Some(_) => format!("/api/subscribers/{}", nextgcore_sbi::log_redact::REDACTED),
+    }
+}
+
 /// Require a valid bearer token on every `/api` request (issue #118).
 ///
 /// Before this the `/api/subscribers*` routes carried no authentication at all,
@@ -681,7 +690,7 @@ async fn require_api_token(
         log::warn!(
             "INSECURE: serving {} {} with authentication disabled (--insecure-dev)",
             request.method(),
-            request.uri().path()
+            logged_path(request.uri().path())
         );
         return next.run(request).await;
     };
@@ -699,7 +708,7 @@ async fn require_api_token(
             log::warn!(
                 "rejected unauthenticated {} {}",
                 request.method(),
-                request.uri().path()
+                logged_path(request.uri().path())
             );
             (
                 StatusCode::UNAUTHORIZED,
@@ -1317,6 +1326,25 @@ async fn serve_tls(
 mod tests {
     use super::*;
     use mongodb::bson::{doc, Bson};
+
+    /// #3878: the IMSI is the last segment, without the `imsi-` that marks it elsewhere.
+    #[test]
+    fn a_logged_path_does_not_have_the_imsi_3878() {
+        for (path, logged) in [
+            (
+                "/api/subscribers/999700000000001",
+                "/api/subscribers/<redacted>",
+            ),
+            (
+                "/api/subscribers/999700000000001/x",
+                "/api/subscribers/<redacted>",
+            ),
+            ("/api/subscribers/count", "/api/subscribers/count"),
+            ("/api/subscribers", "/api/subscribers"),
+        ] {
+            assert_eq!(logged_path(path), logged);
+        }
+    }
 
     fn good_subscriber() -> Subscriber {
         Subscriber {
