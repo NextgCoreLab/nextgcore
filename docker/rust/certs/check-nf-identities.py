@@ -74,7 +74,9 @@ compose files in step:
      ca.crt) and sets NEXTGCORE_NRF_TLS_SERVER_NAME=nrf: the URIs dial the
      cluster FQDN or a ClusterIP, nrf.crt names DNS:nrf. An NF that dials another
      NRF (nrf-2) sets that one's name instead. The NRF that a client dials is a row
-     of type NRF, and a client dials one NRF only;
+     of type NRF, and a client dials one NRF only. Two allowances: a host that is
+     a shell variable ($...) is not compared, and in a Helm render the release name
+     before the name of the Service is left out;
    - the key is mode 0400 or 0440, and a nextgcore image (non-root) reading it
      gets it through the pod's fsGroup with 0440;
    - an NRF's nrf.yaml serves TLS from its own Secret with client_auth optional;
