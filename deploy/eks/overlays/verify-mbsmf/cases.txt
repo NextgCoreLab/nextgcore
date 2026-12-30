@@ -60,3 +60,8 @@ session-change activity=ACTIVE status=204 changes=2 action=0008 added=none remov
 session-change rate=8 status=204 flows=QOS_INFO:1-2-3000000/8000000 mbr=00000000000000001f40
 session-change rate=9 status=500 flows=QOS_INFO:1-2-3000000/8000000
 session-change area=204 updates=1 at_amf=000002 kind=MBS_SES_REQ
+# served (#3116): 311601 is in the TMGI range, so only 311500 is listed.
+served sst=1 dnn=tv tac=000001 tmgis=311600-3116ff
+served allocate=200 tmgi=in
+served before=none created=311500
+served release=204 listed=none
