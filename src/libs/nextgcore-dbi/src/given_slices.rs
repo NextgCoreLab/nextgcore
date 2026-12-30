@@ -162,7 +162,15 @@ mod tests {
         assert!(!write(&collection, "imsi-1", Some(&old), &new).expect("answered"));
         let commands = mongo.commands();
         let updates = commands.iter().filter(|c| c.contains_key("update"));
-        assert_eq!(updates.count(), 2);
+        assert_eq!(updates.clone().count(), 2);
+        for update in updates {
+            let update = update.get_array("updates").expect("one")[0].as_document();
+            let filter = update.expect("one").get_document("q").expect("a filter");
+            let read = doc! {
+                "_id": "imsi-1", "nssai": "a", "changed_at": null, "is_open": false, "ack": null,
+            };
+            assert_eq!(*filter, read);
+        }
     }
 
     /// The same at a real MongoDB, at `NEXTG_TEST_MONGO_URI` when that is set.
