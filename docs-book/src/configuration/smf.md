@@ -941,7 +941,7 @@ Resolution, in order:
 
 Failure causes are distinct so an operator can tell a provisioning gap from an unreachable UDM: `MANDATORY_IE_MISSING` for "the subscription supplies no usable default", `500 SYSTEM_FAILURE` for "no UDM endpoint" or "the UDM answered with an error or an unusable body", and `504 PEER_NOT_RESPONDING` for "the UDM did not answer" (#1097).
 
-**Limit worth knowing:** nothing in this tree emits `defaultDnnIndicator` — the subscription DB has no such field and `udrd`'s `build_smf_selection_data` writes only the DNN name. So against this tree's own UDM/UDR, rule 3 is what makes it work, and a subscriber with **two or more DNNs on one S-NSSAI cannot establish a DNN-less PDU session** (it is refused, with the candidates named). Tracked as issue #264 (`decision`).
+**Limit worth knowing:** `udrd` sends `defaultDnnIndicator` only for a DNN whose `default_dnn_indicator` is set in the subscription. A subscriber with **two or more DNNs on one S-NSSAI, none of them marked, cannot establish a DNN-less PDU session** (it is refused, with the candidates named), unless `amf.default_dnn` names one. The AMF applies rules 2 and 3 itself when it has the subscription data (#2814, #3980), so the SMF sees such a request only when the AMF could not choose.
 
 No `single-nssai` query parameter is sent, even though TS 29.503 §5.2.2.2.1 allows scoping: the value is JSON and must be percent-encoded, but the shared SBI server stores query values verbatim without decoding them (issue #65), so a scoped query cannot round-trip to the in-tree UDM. The S-NSSAI's entry is selected locally by key instead.
 

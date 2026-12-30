@@ -88,11 +88,20 @@ async fn an_established_session_has_its_dnn_3973() {
         assert_eq!(create["dnn"], wanted, "PSI {psi}, {asked:?}");
         assert_eq!(dnn_of(ue, psi).as_deref(), Some(wanted), "PSI {psi}");
     }
+    // #3980: the only DNN of the slice, without a flag.
+    server.ue_auth_state.with_mut(ue, |s| {
+        let infos = json!([{ "dnn": "ims" }]);
+        let data = json!({ "subscribedSnssaiInfos": { "01": { "dnnInfos": infos } } });
+        s.amf_ue.smf_select_data = Some(Box::new(data));
+    });
+    asks(&mut server, (ue, ran), 4, 9, (INITIAL, None)).await;
+    let create = seen.lock().expect("seen").pop().expect("a create");
+    assert_eq!(create["dnn"], "ims");
     // Neither the UE nor the AMF has one: the SMF decides, and the AMF does not know it.
     server
         .ue_auth_state
         .with_mut(ue, |s| s.amf_ue.smf_select_data = None);
-    asks(&mut server, (ue, ran), 4, 8, (INITIAL, None)).await;
+    asks(&mut server, (ue, ran), 5, 8, (INITIAL, None)).await;
     let create = seen.lock().expect("seen").pop().expect("a create");
     assert_eq!((create.get("dnn"), dnn_of(ue, 8)), (None, None));
 
@@ -107,6 +116,7 @@ async fn an_established_session_has_its_dnn_3973() {
         (5, of_session("web")),
         (6, of_session("web")),
         (7, of_session(&emergency_dnn)),
+        (9, of_session("ims")),
     ];
 
     let path = format!("/namf-comm/v1/ue-contexts/{supi}/transfer");
