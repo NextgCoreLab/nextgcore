@@ -8,6 +8,7 @@
 #                      uses none
 #   nssf.yaml          its configuration
 #   cases.txt          the requests and the answers
+#   replacement.pl     the case `replacement`, which needs a consumer and a restart
 #   seen.py            an answer in the last column of cases.txt
 #   scenario.sh        the run; see its header
 #   recorded.tsv       answers of a real NSSF, for test-scenario.sh
@@ -25,5 +26,6 @@ configMapGenerator:
   - name: verify-nssf-config
     files:
       - nssf.yaml
+      - replacement.pl
 generatorOptions:
   disableNameSuffixHash: true
