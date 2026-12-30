@@ -386,7 +386,17 @@ class Cluster(dict):
         if self.case('periodic-registration') and n > 100:
             for _ in range(3):
                 self.say('ue', 't3512-end' if fault('connected-update') else 't3512-restart')
-        return f'{n} packets transmitted, {n} received, 0% packet loss'
+        trip = 1.2 + (0 if fault('no-delay') or not by_ue else (self.advance() or 0) / 1000)
+        if fault('delay-stays') and self.get('was-in-orbit'):
+            trip = 240
+        return f'{n} packets transmitted, {n} received, 0% packet loss\nrtt min/avg/max/mdev = {trip}/{trip + 1}/{trip + 9}/0.5 ms'
+
+    def advance(self):
+        """The timing advance of the UE of the case satellite, in microseconds."""
+        orbit = self.get('orbit')
+        if fault('stays-near') and orbit:
+            orbit = 'leo'
+        return {None: None, 'leo': 5328.3 if self.get('far') else 4002.8, 'geo': 238895.0}[orbit]
 
     def signal(self, name, which):
         ue = self['ue']
@@ -420,6 +430,11 @@ class Cluster(dict):
             if ue.get('new-flow'):
                 flows.append((2, 1, '' if fault('no-rates') else '  gfbr-uplink: 1000000\n  mfbr-uplink: 1000000\n'))
             return text + 'qos-flows:\n' + ''.join(f'- psi: 1\n  qfi: {q}\n  five-qi: {f}\n{r}' for q, f, r in flows)
+        if words[0] == 'location':
+            if len(words) > 1 and not fault('ue-stays'):
+                self['far'] = True
+            ta = self.advance()
+            return 'latitude_deg: 48.140000\n' + (f'timing_advance_us: {ta}\ndoppler_hz: 0.0\n' if ta else '')
         if words[0] == 'deregister':
             self['registered'] = 0
             ue['sessions'], ue['state'] = [], 'idle'
@@ -484,6 +499,13 @@ class Cluster(dict):
             ncc = 0 if fault('old-ncc') else ue.get('ncc', 0)
             self.say('ue', 'suspended', '0x1', '5', 1, ncc)
             ue['state'], ue['t380'] = 'inactive', int(words[2]) if len(words) > 2 else 0
+        if words[0] == 'satellite':
+            self['orbit'] = words[2] if words[1] == 'on' else None
+            self['was-in-orbit'] = words[1] == 'off'
+            if words[1] == 'off' and fault('new-session'):
+                self.say('ue', 'rrc-released')
+                self.say('ue', 'registered')
+                ue['sessions'] = [2]
         if words[0] == 'amf-list':
             return 'amfs:\n  - id: 2\n    name: amf'
         if words[0] == 'ng-removal' and words[1] == '2':
