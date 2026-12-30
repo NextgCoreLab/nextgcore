@@ -160,7 +160,7 @@ spec:
           command:
             - sh
             - -c
-            - sed "s|^\( *- address:\) *0\.0\.0\.0 *$|\1 $POD_IP|" /tmp/config-template/smf-nsi-1.yaml >/etc/nextgcore-resolved/smf.yaml
+            - sed "s|^\( *- address:\) *0\.0\.0\.0 *$|\1 $POD_IP|" /tmp/config-template/smf.yaml >/etc/nextgcore-resolved/smf.yaml
           volumeMounts:
             - name: config
               mountPath: /tmp/config-template
@@ -260,6 +260,9 @@ spec:
         - name: config
           configMap:
             name: verify-core-slices
+            items:
+              - key: smf-nsi-1.yaml
+                path: smf.yaml
         - name: config-resolved
           emptyDir: {}
         - name: logs
@@ -319,7 +322,7 @@ spec:
           command:
             - sh
             - -c
-            - sed "s|^\( *- address:\) *0\.0\.0\.0 *$|\1 $POD_IP|" /tmp/config-template/smf-nsi-2.yaml >/etc/nextgcore-resolved/smf.yaml
+            - sed "s|^\( *- address:\) *0\.0\.0\.0 *$|\1 $POD_IP|" /tmp/config-template/smf.yaml >/etc/nextgcore-resolved/smf.yaml
           volumeMounts:
             - name: config
               mountPath: /tmp/config-template
@@ -419,6 +422,9 @@ spec:
         - name: config
           configMap:
             name: verify-core-slices
+            items:
+              - key: smf-nsi-2.yaml
+                path: smf.yaml
         - name: config-resolved
           emptyDir: {}
         - name: logs
@@ -478,7 +484,7 @@ spec:
           command:
             - sh
             - -c
-            - sed "s|^\( *- address:\) *0\.0\.0\.0 *$|\1 $POD_IP|" /tmp/config-template/smf-nsi-3.yaml >/etc/nextgcore-resolved/smf.yaml
+            - sed "s|^\( *- address:\) *0\.0\.0\.0 *$|\1 $POD_IP|" /tmp/config-template/smf.yaml >/etc/nextgcore-resolved/smf.yaml
           volumeMounts:
             - name: config
               mountPath: /tmp/config-template
@@ -583,6 +589,9 @@ spec:
         - name: config
           configMap:
             name: verify-core-slices
+            items:
+              - key: smf-nsi-3.yaml
+                path: smf.yaml
         - name: config-resolved
           emptyDir: {}
         - name: logs
