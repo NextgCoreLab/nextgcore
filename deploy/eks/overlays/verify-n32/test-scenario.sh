@@ -420,12 +420,20 @@ own="$(sed -n 's/^Authorization: Bearer //p' "${A}/get.args")"
 for c in post direct register origin-plmn telescopic multipart.after; do has "${c}" "Authorization: Bearer ${own}"; done
 [[ "$(grep -c '^Authorization' "${A}/token-plmn.args")" == 1 ]] && ok "one token in token-plmn" || nok "tokens in token-plmn"
 python3 - "$(cat "${T}/pki/token")" "$(cat "${T}/pki/sepp-home/nrf-token.key")" <<'PY' && ok "the token of pki.sh" || nok "the token of pki.sh"
-import base64, json, sys
+import base64, hashlib, json, subprocess, sys
 token, key = sys.argv[1:]
 dec = lambda s: base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
 head, claims, signature = map(dec, token.split('.'))
 assert len(key) == 64 and int(key, 16) and len(signature) == 64
 assert json.loads(claims)['sub'].endswith('06') and json.loads(claims)['iss'].endswith('02')
+# The key ID is the thumbprint of the public key that belongs to the NRF's file.
+der = bytes.fromhex('303102010104 20' + key + 'a00a06082a8648ce3d030107')
+public = subprocess.run(['openssl', 'ec', '-inform', 'DER', '-pubout', '-outform', 'DER'], input=der,
+                        check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+enc = lambda b: base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+jwk = {'crv': 'P-256', 'kty': 'EC', 'x': enc(public[-64:-32]), 'y': enc(public[-32:])}
+thumbprint = hashlib.sha256(json.dumps(jwk, separators=(',', ':')).encode()).digest()
+assert json.loads(head)['kid'] == enc(thumbprint)
 PY
 has register PUT
 lacks post "${VIA}"

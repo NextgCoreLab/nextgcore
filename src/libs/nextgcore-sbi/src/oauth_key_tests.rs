@@ -235,6 +235,97 @@ async fn unknown_key_names_do_not_each_ask_the_nrf() {
     assert_eq!(nrf.asked(), 3);
 }
 
+/// A key name that somebody made up does not keep a new key of the NRF waiting for long (#3963).
+#[tokio::test]
+async fn a_new_key_right_after_a_made_up_name_is_known_soon_3963() {
+    let nrf = KeyNrf::start(Some(jwks_for(&key(7), "k1"))).await;
+    let cache = JwksCache::new(&nrf.uri);
+    cache.seed(jwks_for(&key(7), "k1")).await;
+    let made_up = cache.authorize(Some(&bearer(9, "made-up"))).await;
+    assert!(made_up.is_err() && nrf.asked() == 1, "{made_up:?}");
+
+    nrf.set(Some(jwks_for(&key(9), "k2")));
+    let (since, token) = (Instant::now(), bearer(9, "k2"));
+    while cache.authorize(Some(&token)).await.is_err() {
+        assert!(since.elapsed() < Duration::from_secs(4), "still refused");
+        // Others go on with names of their own.
+        let _ = cache.authorize(Some(&bearer(9, "made-up-too"))).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(nrf.asked(), 2);
+}
+
+/// The NRF starts again with another key. A producer that kept running takes the first new token,
+/// and a consumer that still holds an old one gets its answer with a new one (#3963).
+#[tokio::test]
+async fn a_restarted_nrf_costs_no_request_3963() {
+    use crate::client::SbiClient;
+    use crate::test_support::oauth2::oauth2_client_for;
+    use crate::types::NfType;
+
+    // The key of the NRF, and how many tokens it has given.
+    let seed = Arc::new(std::sync::atomic::AtomicU8::new(7));
+    let given = Arc::new(AtomicUsize::new(0));
+    let (now, count) = (seed.clone(), given.clone());
+    let (_nrf, nrf) = crate::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
+        let n = now.load(Ordering::SeqCst);
+        let kid = format!("k{n}");
+        let answer = if req.header.uri.contains("token") {
+            count.fetch_add(1, Ordering::SeqCst);
+            let token = es256_access_token(&key(n), &kid, "UDM", "nudm-sdm");
+            serde_json::json!({ "access_token": token, "token_type": "Bearer", "expires_in": 3600 })
+        } else {
+            jwks_for(&key(n), &kid)
+        };
+        async move {
+            SbiResponse::with_status(200)
+                .with_json_body(&answer)
+                .expect("JSON")
+        }
+    })
+    .await;
+
+    let (listener, udm) = crate::test_support::bound_listener().into_parts();
+    let mut config =
+        crate::server::SbiServerConfig::new(udm).with_expected_audience_nf_type(NfType::Udm);
+    config.require_oauth2 = true;
+    config.oauth2_jwks_uri = Some(format!("http://{nrf}/jwks"));
+    let producer = SbiServer::on_listener(config, listener);
+    producer
+        .start(|_req: SbiRequest| async { SbiResponse::with_status(200) })
+        .await
+        .expect("the producer starts");
+
+    let consumer = || {
+        SbiClient::with_host_port("127.0.0.1", udm.port())
+            .with_oauth2(oauth2_client_for(nrf.port(), NfType::Amf), NfType::Udm)
+    };
+    let ask = |client: SbiClient| async move {
+        let request = SbiRequest::get("/nudm-sdm/v2/imsi-1/am-data");
+        client.send_request(request).await.expect("sent").status
+    };
+    let (first, second) = (consumer(), consumer());
+    assert_eq!(
+        (ask(first.clone()).await, given.load(Ordering::SeqCst)),
+        (200, 1)
+    );
+    seed.store(9, Ordering::SeqCst);
+    assert_eq!((ask(second).await, given.load(Ordering::SeqCst)), (200, 2));
+    assert_eq!((ask(first).await, given.load(Ordering::SeqCst)), (200, 3));
+    producer.stop().await.expect("stopped");
+}
+
+/// The name of the certificate of the NF's own NRF is for its host and port (#3955).
+#[test]
+fn the_nrf_is_its_host_and_its_port_3955() {
+    let at = |uri: &str| dial_target(uri).expect("an address");
+    let own = Some("https://NRF.example:7777");
+    assert!(is_at(own, &at("https://nrf.example:7777/oauth2/token")));
+    assert!(!is_at(own, &at("https://nrf.example:7778/oauth2/token")));
+    assert!(!is_at(own, &at("https://nrf-2.example:7777/oauth2/token")));
+    assert!(!is_at(None, &at("https://nrf.example:7777/oauth2/token")));
+}
+
 /// While the NRF cannot be asked, a token with an unknown key name may be good:
 /// it is not called invalid, and the NRF is not asked for each one.
 #[tokio::test]

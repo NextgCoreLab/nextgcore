@@ -123,7 +123,7 @@ cp ca/visited.crt n32-peer/visited-ca.crt
 
 key ca/token.key
 python3 - "${id}02" "${id}06" "${id}07" <<'PY'
-import base64, json, re, subprocess, sys, time
+import base64, hashlib, json, re, subprocess, sys, time
 nrf, nf, udm = sys.argv[1:]
 openssl = lambda *a, **k: subprocess.run(['openssl', *a], check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **k).stdout
 text = openssl('ec', '-in', 'ca/token.key', '-noout', '-text').decode()
@@ -131,12 +131,15 @@ scalar = re.sub(r'[^0-9a-f]', '', re.search(r'priv:([0-9a-f:\s]*)pub:', text)[1]
 with open('sepp-home/nrf-token.key', 'w') as f:
     f.write(scalar[-64:].zfill(64))
 enc = lambda b: base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+# The NRF names its key by its thumbprint (RFC 7638).
+public = bytes.fromhex(re.sub(r'[^0-9a-f]', '', re.search(r'pub:([0-9a-f:\s]*)', text)[1]))[-64:]
+kid = enc(hashlib.sha256(f'{{"crv":"P-256","kty":"EC","x":"{enc(public[:32])}","y":"{enc(public[32:])}"}}'.encode()).digest())
 now = int(time.time())
 home, visited = {'mcc': '999', 'mnc': '70'}, {'mcc': '001', 'mnc': '01'}
 for name, subject, plmn in ('token', nf, visited), ('token-udm', udm, home):
     claims = {'iss': nrf, 'sub': subject, 'aud': 'NRF', 'scope': 'nnrf-nfm nnrf-disc', 'iat': now, 'exp': now + 172800,
               'consumerPlmnId': plmn, 'producerPlmnId': home}
-    signed = '.'.join(enc(json.dumps(o).encode()) for o in ({'alg': 'ES256', 'typ': 'JWT', 'kid': 'nrf-es256'}, claims))
+    signed = '.'.join(enc(json.dumps(o).encode()) for o in ({'alg': 'ES256', 'typ': 'JWT', 'kid': kid}, claims))
     der = openssl('dgst', '-sha256', '-sign', 'ca/token.key', input=signed.encode())
     # SEQUENCE { INTEGER r, INTEGER s } to r || s (RFC 7518 §3.4).
     r, rest = der[4:4 + der[3]], der[4 + der[3]:]
