@@ -337,10 +337,16 @@ pub const ENDPOINT_HOLD_DOWN: Duration = Duration::from_secs(30);
 /// How many endpoints with evicted instances are remembered; the oldest goes first.
 const MAX_EVICTED: usize = 1024;
 
-/// The instances that were at an endpoint when they were evicted, and when that was.
+/// How often the NRF is asked, at most, for requests to one endpoint that has no
+/// instance any more. The first one after the eviction is not counted.
+const SEARCH_FOR_EVICTED: Duration = Duration::from_secs(5);
+
+/// The instances that were at an endpoint when they were evicted, when that was, and when
+/// the NRF was last asked for others.
 struct Evicted {
     at: Instant,
     instances: Vec<NfInstance>,
+    searched: Instant,
 }
 
 /// A transport failure recorded against an endpoint (#664).
@@ -743,17 +749,49 @@ impl SbiContext {
         }
         let instances = instances.to_vec();
         let at = Instant::now();
-        evicted.insert(endpoint, Evicted { at, instances });
+        evicted.insert(
+            endpoint,
+            Evicted {
+                at,
+                instances,
+                searched: at,
+            },
+        );
     }
 
-    /// The instances that were evicted from `host:port` last (#3896). A consumer that
-    /// chose one of them earlier still sends its next requests there.
-    pub(crate) fn evicted_from(&self, host: &str, port: u16) -> Vec<NfInstance> {
-        let evicted = self.evicted.read();
-        evicted
-            .ok()
-            .and_then(|e| Some(e.get(&format!("{host}:{port}"))?.instances.clone()))
-            .unwrap_or_default()
+    /// The instances that served `service` at `host:port` and were evicted last (#3896). A
+    /// consumer that chose one of them earlier still sends its next requests there. An
+    /// address may be another NF's by now, so one without the service is not named.
+    pub(crate) fn evicted_from(
+        &self,
+        service: SbiServiceType,
+        (host, port): (&str, u16),
+    ) -> Vec<NfInstance> {
+        let Ok(evicted) = self.evicted.read() else {
+            return Vec::new();
+        };
+        let known = evicted.get(&format!("{host}:{port}"));
+        let known = known.map_or(&[][..], |e| &e.instances);
+        let host = canonical_host(host);
+        let served = known.iter().filter(|i| i.serves_at(service, &host, port));
+        served.cloned().collect()
+    }
+
+    /// Whether the NRF may be asked now for another instance than those evicted from
+    /// `host:port`; it counts as asked then.
+    pub(crate) fn may_search_for_evicted(&self, (host, port): (&str, u16)) -> bool {
+        let Ok(mut evicted) = self.evicted.write() else {
+            return false;
+        };
+        let Some(known) = evicted.get_mut(&format!("{host}:{port}")) else {
+            return false;
+        };
+        let now = Instant::now();
+        let may = now.duration_since(known.searched) >= SEARCH_FOR_EVICTED;
+        if may {
+            known.searched = now;
+        }
+        may
     }
 
     /// Drop every entry past its validity deadline, returning how many went.
