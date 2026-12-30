@@ -1,0 +1,322 @@
+# Three NSACFs for one slice (#3008): the primary one, and one for each of the NSAC service areas
+# north, that of the first AMF, and south, that of the second AMF and of the SMF. Only the cases
+# slice-areas and slice-areas-handover start them. The admin port is on the pod's loopback;
+# scenario.sh reads the counts there.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nsacf
+  labels:
+    app.kubernetes.io/name: nsacf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nsacf
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nsacf
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      securityContext:
+        fsGroup: 999
+      initContainers:
+        - name: wait-nrf
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z -w 2 nrf.nextg-system.svc.cluster.local 7777; do echo waiting for nrf; sleep 2; done']
+      containers:
+        - name: nsacf
+          image: nextgcore-rust/nsacf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgcore/nsacf.yaml", "--state-file", "/state/nsacf.json", "--admin-port", "7790"]
+          ports:
+            - containerPort: 7777
+              name: sbi
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/nsacf.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/nsacf.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            # Pinned to the urn:uuid of nsacf.crt (docker/rust/certs/nf-identities.txt).
+            - name: NEXTGCORE_NSACF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-00000005acf0"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+            - name: NEXTGCORE_SBI_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nextgcore/nsacf.yaml
+              subPath: nsacf.yaml
+              readOnly: true
+            - name: state
+              mountPath: /state
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: verify-two-amfs-nsacf
+        - name: state
+          emptyDir: {}
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-nsacf
+            defaultMode: 0440
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nsacf-north
+  labels:
+    app.kubernetes.io/name: nsacf-north
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nsacf-north
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nsacf-north
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      securityContext:
+        fsGroup: 999
+      initContainers:
+        - name: wait-nrf
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z -w 2 nrf.nextg-system.svc.cluster.local 7777; do echo waiting for nrf; sleep 2; done']
+      containers:
+        - name: nsacf-north
+          image: nextgcore-rust/nsacf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgcore/nsacf-north.yaml", "--state-file", "/state/nsacf.json", "--admin-port", "7790"]
+          ports:
+            - containerPort: 7777
+              name: sbi
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/nsacf-north.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/nsacf-north.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            # Pinned to the urn:uuid of nsacf-north.crt (docker/rust/certs/nf-identities.txt).
+            - name: NEXTGCORE_NSACF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-00000005acfa"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+            - name: NEXTGCORE_SBI_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nextgcore/nsacf-north.yaml
+              subPath: nsacf-north.yaml
+              readOnly: true
+            - name: state
+              mountPath: /state
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: verify-two-amfs-nsacf
+        - name: state
+          emptyDir: {}
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-nsacf-north
+            defaultMode: 0440
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nsacf-south
+  labels:
+    app.kubernetes.io/name: nsacf-south
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nsacf-south
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nsacf-south
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      securityContext:
+        fsGroup: 999
+      initContainers:
+        - name: wait-nrf
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z -w 2 nrf.nextg-system.svc.cluster.local 7777; do echo waiting for nrf; sleep 2; done']
+      containers:
+        - name: nsacf-south
+          image: nextgcore-rust/nsacf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgcore/nsacf-south.yaml", "--state-file", "/state/nsacf.json", "--admin-port", "7790"]
+          ports:
+            - containerPort: 7777
+              name: sbi
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/nsacf-south.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/nsacf-south.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            # Pinned to the urn:uuid of nsacf-south.crt (docker/rust/certs/nf-identities.txt).
+            - name: NEXTGCORE_NSACF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-00000005acfb"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+            - name: NEXTGCORE_SBI_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nextgcore/nsacf-south.yaml
+              subPath: nsacf-south.yaml
+              readOnly: true
+            - name: state
+              mountPath: /state
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: verify-two-amfs-nsacf
+        - name: state
+          emptyDir: {}
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-nsacf-south
+            defaultMode: 0440
+---
+# Of three UEs, one place is for UEs that change their area.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: verify-two-amfs-nsacf
+data:
+  nsacf.yaml: |
+    nsacf:
+      sbi:
+        server:
+          - address: 0.0.0.0
+            port: 7777
+      nrf:
+        uri: https://nrf.nextg-system.svc.cluster.local:7777
+      slice_quotas:
+        - sst: 1
+          role: primary
+          max_ues: 3
+          max_pdu_sessions: 2
+          grant_step: 1
+          reserved_ues: 1
+  nsacf-north.yaml: |
+    nsacf:
+      sbi:
+        server:
+          - address: 0.0.0.0
+            port: 7777
+      nrf:
+        uri: https://nrf.nextg-system.svc.cluster.local:7777
+      nsac_service_areas: [north]
+      slice_quotas:
+        - sst: 1
+          role: distributed
+  nsacf-south.yaml: |
+    nsacf:
+      sbi:
+        server:
+          - address: 0.0.0.0
+            port: 7777
+      nrf:
+        uri: https://nrf.nextg-system.svc.cluster.local:7777
+      nsac_service_areas: [south]
+      slice_quotas:
+        - sst: 1
+          role: distributed

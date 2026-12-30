@@ -27,6 +27,16 @@ for kind, name, base in (('Deployment', 'amf-2', 'amf'), ('StatefulSet', 'gnb-tw
     assert d['metadata']['namespace'] == 'nextg-demo' and d['spec']['replicas'] == 0 and c['image'] == b['image'], name
     assert not p.get('hostNetwork') and c['name'] == {'gnb-two': 'gnb', 'ue-two': 'ue'}.get(name, name), name
 assert get('Deployment', 'mbsmf')['spec']['replicas'] == 0
+rows = {line.split()[0]: line.split()[1:3] for line in open(here + '/../../../../docker/rust/certs/nf-identities.txt') if line.startswith('nsacf')}
+slices = {}
+for name in ('nsacf', 'nsacf-north', 'nsacf-south'):
+    d, (c,) = get('Deployment', name), pod(name)['containers']
+    assert d['spec']['replicas'] == 0 and c['name'] == name and c['image'] == pod('amf')['containers'][0]['image'].replace('/amf:', '/nsacf:'), name
+    assert rows[name] == ['NSACF', env(name)['NEXTGCORE_NSACF_INSTANCE_ID']], name
+    assert {v['secret']['secretName'] for v in pod(name)['volumes'] if 'secret' in v} == {'nf-tls-' + name}
+    conf = yaml.safe_load(data('verify-two-amfs-nsacf')[name + '.yaml'])['nsacf']
+    slices[name] = (conf.get('nsac_service_areas'), conf['slice_quotas'][0]['role'])
+assert slices == {'nsacf': (None, 'primary'), 'nsacf-north': (['north'], 'distributed'), 'nsacf-south': (['south'], 'distributed')}, slices
 assert pod('gnb-two', 'StatefulSet')['shareProcessNamespace'] and pod('ue-two')['shareProcessNamespace'] and pod('smf')['shareProcessNamespace']
 # The two AMFs differ in who they are only.
 first, second = env('amf'), env('amf-2')
@@ -47,7 +57,7 @@ assert get('Service', 'gnb-two')['spec']['publishNotReadyAddresses'] and get('St
 assert data('verify-two-amfs') == {'amf.yaml': '', 'gnb-0.yaml': '', 'gnb-1.yaml': '', 'gnb-2.yaml': '', 'ue.yaml': '', 'ues': '1'}
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 # cluster.py gives scenario.sh what the cluster has.
-for file, cm in ('amf.yaml', 'nextgcore-configs'), ('gnb.yaml', 'nextgsim-configs'), ('ue.yaml', 'nextgsim-configs'):
+for file, cm in ('amf.yaml', 'nextgcore-configs'), ('smf.yaml', 'nextgcore-configs'), ('gnb.yaml', 'nextgsim-configs'), ('ue.yaml', 'nextgsim-configs'):
     open(f'{T}/{file}', 'w').write(data(cm)[file])
 PY
 
@@ -59,6 +69,8 @@ def source(who):
     if who not in text:
         roots = [f'{core}{who}d'] if who not in ('ue', 'gnb') else [f'{sim}/nextgsim-{who}', f'{sim}/nextgsim-common']
         files = [f for r in roots for f in glob.glob(r + '/src/**/*.rs', recursive=True)]
+        if who in ('amf', 'smf'):  # they choose their NSACF with this
+            files.append(here + '/../../../../src/libs/nextgcore-sbi/src/nsacf_selection.rs')
         assert files, f'no source of {who}'
         text[who] = re.sub(r'\\\n\s*', '', '\n'.join(open(f).read() for f in files))
     return text[who]
@@ -90,6 +102,7 @@ sed 's/^/# /' "${T}/good/log"
 run nothing nothing && nok "an unknown case passed" \
   || { grep -qF "no case 'nothing'" "${T}/nothing/log" && ok "an unknown case" || nok "an unknown case"; }
 cmp "${T}/good/stub/amf.yaml" "${T}/amf.yaml" && ok "the AMF has its configuration back" || nok "the AMF has its configuration back"
+cmp "${T}/good/stub/smf.yaml" "${T}/smf.yaml" && ok "the SMF has its configuration back" || nok "the SMF has its configuration back"
 # What the programs read is YAML, and says what the case is about.
 python3 - "${T}/good" <<'PY' && ok "the settings of the last cases" || nok "the settings of the last cases"
 import sys, yaml
@@ -163,6 +176,23 @@ challenged there-and-back challenges=3
 still-there there-and-back second=1
 old-algorithm other-integrity nia=2
 challenged other-integrity challenges=2
+-amf.nsac-refused slice-areas refused=0
+never-full slice-areas moved=0+2+0
+session-with-ue slice-areas north=1+1+0/1+0+0
+as-new-ue slice-areas moved=0+1+0
+counted-twice slice-areas moved=1+1+1
+no-ping slice-areas ping=0
+stays-counted slice-areas left=0+0+1/0+1+0
+no-fallback slice-areas without-north=-+0+0
+told-twice slice-areas told=2
+other-refused slice-areas nsacf-north answers 403
+-ue.handed-over slice-areas-handover handed-over=0
+as-new-ue slice-areas-handover moved=0+1+0
+counted-twice slice-areas-handover moved=1+1+1
+stays-counted slice-areas-handover left=0+0+1/0+1+0
+no-fallback slice-areas-handover without-south=1+-+0/0+-+0
+told-twice slice-areas-handover told=2
+-smf.nsacf-of-plmn slice-areas-handover told=0
 created-twice broadcast first=2015,0044,0044
 one-amf-only broadcast second=2015 set-up
 setup-fails broadcast set-up=0+0

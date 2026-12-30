@@ -241,11 +241,21 @@ size ue 0 && size gnb 0 && wait_for 90 gone ue && wait_for 90 gone gnb || die "t
 # shellcheck source=cases.sh
 source "${here}/cases.sh"
 
+NSACFS="nsacf nsacf-north nsacf-south"
+areas_on="" smf_changed=""
+areas_back() { # what `areas` did
+  local nf rc=0
+  [[ -z "${areas_on}" ]] || for nf in ${NSACFS}; do stop "${nf}" || rc=1; done
+  [[ -z "${smf_changed}" ]] || { patch_file nextgcore-configs smf.yaml "${S}/smf.yaml" && roll smf || rc=1; }
+  areas_on="" smf_changed=""
+  return "${rc}"
+}
 finish() {
   signal smf nf-binary CONT
   stop ue-two; stop gnb-two; stop mbsmf; stop amf-2; stop amf
   local rc=0
   env_back || rc=1
+  areas_back || rc=1
   patch_file nextgcore-configs amf.yaml "${S}/amf.yaml" && start amf || rc=1
   size gnb 1; size ue 1
   return "${rc}"
@@ -262,11 +272,12 @@ for c in ${CASES}; do
   if [[ "${seen}" =~ ${must} ]]; then v=PASS; else v=FAIL failed+=" ${c}"; fi
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
   mkdir -p "${S}/${c}"
-  for who in ue amf amf-2 smf $(for ((n = 0; n < gnbs; n++)); do echo "gnb-${n}"; done); do log_of "${who}" >"${S}/${c}/${who}.log"; done
+  for who in ue amf amf-2 smf ${areas_on:+${NSACFS}} $(for ((n = 0; n < gnbs; n++)); do echo "gnb-${n}"; done); do log_of "${who}" >"${S}/${c}/${who}.log"; done
   signal smf nf-binary CONT
   r="$(restarts amf amf-2 smf udm pcf)"
   [[ "${r}" == "amf-2=0 amf=0 pcf=0 smf=0 udm=0" ]] || restarted+=" [${c}: ${r}]"
   env_back || die "after ${c}: the AMFs have not their environment back"
+  areas_back || die "after ${c}: the SMF has not its configuration back"
 done
 [[ -z "${restarted}" ]] || die "containers restarted, or are not there:${restarted}"
 trap - EXIT

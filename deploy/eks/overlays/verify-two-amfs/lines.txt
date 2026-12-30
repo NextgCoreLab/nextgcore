@@ -24,6 +24,9 @@ amf service-accept     Service Accept sent to UE {amf_ue_ngap_id}
 amf not-taken          UE {id}: AMF {} hands it over; PDU sessions not taken: {not_taken:?}
 amf arrival-ended      UE {id}: the handover from another AMF has ended: {:?}
 amf taken-over         taken over from AMF instance it was stored by, as UE {id}
+amf nsac-refused       NSACF admitted no S-NSSAI of the Allowed NSSAI; rejecting the registration with 5GMM #62
+amf nsacf-of-plmn      the NRF knows no NSACF for NSAC service area {area:?} and {slice}: the one for the entire PLMN is taken
 amf mbs-set-up         Broadcast MBS session {}: NG-RAN node {:#x} {}
 smf serving            SM Context Update for ref={sm_context_ref}: serving AMF is now {serving_nf_id}
+smf nsacf-of-plmn      the NRF knows no NSACF for NSAC service area {area:?} and {slice}: the one for the entire PLMN is taken
 smf release            SM Context Release request for ref={sm_context_ref}

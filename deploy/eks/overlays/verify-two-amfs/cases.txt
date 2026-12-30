@@ -38,6 +38,16 @@ handover-fails #2839,nextgsim#1041,nextgsim#1073 ^expired=[1-9] old-keys=yes ret
 there-and-back #3578 ^ping=3 handed-over=1 registered=2 ping=3 at=second handed-over=2 registered=3 ping=3 at=first new-kamf=2 challenges=1 first=1 second=0$
 # other-integrity: the second AMF allows NIA1 only: a UE that has NIA2 uses NIA1 there.
 other-integrity #3578 ^handed-over=1 nia=1 registered=2 ping=3 challenges=1 second=1$
+# slice-areas: the first AMF is in the NSAC service area north, the second one and the SMF in south, each
+# with an NSACF; a primary one has the limit. Counts are UEs/sessions at north+south+primary. Both
+# areas are full (one place each): a new UE is refused. Once there is a place, it registers, and its
+# session is counted in the south. Idle, it goes to the south, which is full: it keeps the slice and is
+# counted at the primary one. After it left all is 0. Without the NSACF of the north, the AMF tells
+# once that it takes the primary one.
+slice-areas #3008 ^refused=[1-9] north=1\+1\+0/0\+1\+0 ping=[1-3] at=second moved=0\+1\+1/0\+1\+0 left=0\+0\+0/0\+0\+0 without-north=-\+0\+1/-\+1\+0 told=1$
+# slice-areas-handover: the same with a handover. Then the NSACF of the south goes away: the SMF tells
+# once that it takes the primary one, from the second session on.
+slice-areas-handover #3008 ^north=1\+1\+0/0\+1\+0 handed-over=1 ping=3 at=second moved=0\+1\+1/0\+1\+0 left=0\+0\+0/0\+0\+0 without-south=1\+-\+0/0\+-\+1 told=1$
 # broadcast: a broadcast session with the tracking areas of both: one at each AMF, and each gNB sets it
 # up once and releases it once. The gNBs are of this overlay's making, as nextgsim's has no MBS.
 broadcast #3117 ^created=201 first=2015,0044 second=2015,0044 set-up=1\+1 deleted=204 first=2015,0044,0043 second=2015,0044,0043$
