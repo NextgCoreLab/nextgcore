@@ -11,9 +11,17 @@
 #   profiles.json      the NF profiles of the producers, as the NRF's state file
 #   cases.txt          the requests and the answers
 #   seen.py            the answers in the last column of cases.txt
+#   relay.yaml         a second pod, for the cases that need producers and NRFs that fail, refuse
+#                      or are busy, and consumers with a certificate
+#   relay.sh           the requests of those cases, run in that pod; see its header
+#   relay.json         the NF profiles of its NRFs
+#   upstream.pl        its producers
 #   scenario.sh        the run; see its header
 #   recorded.txt       answers of a real SCP, for test-scenario.sh
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The SCPs and NRFs of these two pods speak plaintext to each other, on the loopback of their pod.
+# Only `requester` has TLS. The SCP and the NRF of a deployment use TLS.
 #
 # No Service, no port, no privilege, no host path and no node change, so EKS, kind and
 # OpenShift run the same render.
@@ -23,10 +31,16 @@ namespace: nextg-demo
 resources:
   - ../demo
   - scp.yaml
+  - relay.yaml
 configMapGenerator:
   - name: verify-scp-profiles
     files:
       - profiles.json
       - scp-2.yaml
+  - name: verify-scp-relay
+    files:
+      - relay.sh
+      - relay.json
+      - upstream.pl
 generatorOptions:
   disableNameSuffixHash: true
