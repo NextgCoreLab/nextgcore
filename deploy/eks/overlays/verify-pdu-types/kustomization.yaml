@@ -14,10 +14,10 @@
 #                      kubectl they use
 #
 # The data networks are in the UPF's own pod, so no second network is attached and no node is
-# changed: a bridge with the TAP device of the UPF is the Ethernet one, and an address of the pod
-# the IPv6 one. The UPF has the rights that it has in the base, and no more. ClusterIP only, no
+# changed: the pod's end of the UPF's TAP device is the host in the Ethernet one, and an address
+# of the pod the one in the IPv6 one. The UPF has the rights that it has in the base, and no more. ClusterIP only, no
 # host path but /dev/net/tun, so EKS, kind and OpenShift run the same render. The nodes need a
-# kernel with IPv6, bridges and VLAN interfaces.
+# kernel with IPv6.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: nextg-demo

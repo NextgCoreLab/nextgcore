@@ -2,10 +2,10 @@
 # regular expression that what was seen must match. The steps are in scenario.sh.
 #
 # ethernet: two UEs with Ethernet sessions, and a host in the data network. The interface has the
-# MTU that the SMF gives. UE 1 reaches the host, UE 2, and the host in a VLAN; UE 2 sees no frame
-# for UE 1 alone. The longest frame arrives and a longer one does not. The interface goes with
+# MTU that the SMF gives. UE 1 reaches the host and UE 2. Frames of a VLAN have their tag on
+# N3 and arrive, both ways. UE 2 sees no frame for UE 1 alone. The longest frame arrives and a longer one does not. The interface goes with
 # the session.
-ethernet nextgsim#1024,#3509 ^mtu=1378 host=3 ue-2=3 vlan=3 others=0 longest=3 longer=0 released=yes$
+ethernet nextgsim#1024,#3509 ^mtu=1378 host=3 ue-2=3 vlan-up=1/3 vlan-down=1/3 others=0 longest=3 longer=0 released=yes$
 # ethernet-flow: an AF asks for a flow with one Ethertype, by a description for each direction:
 # its frames have a QFI of their own both ways, and others the default one. The same with an IP
 # session and `permit out` and `permit in`. Both kinds of descriptions in one media subcomponent

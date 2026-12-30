@@ -57,7 +57,7 @@ def start_ue(name):
         if not fault('no-prefix'):
             addresses.append(GLOBAL[name] + '/64')
     state['ues'][name] = {'kind': kind, 'up': given and not fault('no-session'), 'addresses': addresses,
-                          'vlan': False, 'cm': 'CM-CONNECTED', 'flow': None, 'gate': 'ENABLED', 'more': 0, 'dad': False}
+                          'cm': 'CM-CONNECTED', 'flow': None, 'gate': 'ENABLED', 'more': 0, 'dad': False}
 
 
 def capture(line, file='n3.txt'):
@@ -86,7 +86,6 @@ def ping(pod, args):
         good = {
             '192.0.2.1': '192.0.2.11' in have,
             '192.0.2.12': '192.0.2.12/24' in other.get('addresses', []),
-            '198.51.100.1': ue.get('vlan'),
             'fe80::1': 'fe80::11' in have,
             '10.45.0.1': FOUR.get(pod) in have,
             '2001:db8:46::1': GLOBAL.get(pod) in have,
@@ -137,6 +136,13 @@ def perl(pod, mode, args):
         end('no packet socket: Operation not permitted' if fault('no-capture') else 'ready')
     if mode == 'send':
         kind = args[2]
+        if len(args) > 4:
+            way, file = ('out', 'down.txt') if pod == 'upf' else ('in', 'up.txt')
+            for _ in range(3):
+                capture(f'{way} qfi=1 ' + (f'eth {kind}' if fault('untagged-' + way) else f'vlan {args[4]} {kind}'))
+                if not fault('tagged-lost-' + way):
+                    capture(f'{MAC[pod]} {args[1]} {kind}', file)
+            end('sent 3')
         seen_on_n3('ue-1', 'out' if pod == 'upf' else 'in', f'eth {kind}', 'flow' if kind == '88b5' else 'other')
         end('sent 3')
     if mode == 'udp':
@@ -222,9 +228,6 @@ def shell(pod, script, args):
     ue = state['ues'].get(pod)
     if 'command -v nr-cli' in script or script.startswith('cat >/tmp/nr-cli'):
         end('' if 'chmod' in script else 'nr-cli', 1 if fault('no-nr-cli') else 0)
-    if 'type vlan id 7' in script:
-        ue['vlan'] = True
-        end()
     if script == 'ip rule && ip -6 rule':
         rules = ['0:	from all lookup local', '32766:	from all lookup main', '32767:	from all lookup default',
                  '0:	from all lookup local', '32766:	from all lookup main']
@@ -259,7 +262,7 @@ def run(pod, command):
         end('' if fault('no-route') else '2001:db8:cafe::/48 dev ogstun metric 1024 pref medium')
     if text == 'cat /sys/class/net/uesimtun0/mtu':
         end('1400' if fault('mtu') else '1378')
-    if re.fullmatch(r'cat /sys/class/net/(uesimtun0|br0)/address', text):
+    if re.fullmatch(r'cat /sys/class/net/(uesimtun0|tap0)/address', text):
         end(MAC[pod])
     if text == 'ip -4 -o addr show uesimtun0':
         end('\n'.join(f'9: uesimtun0    inet {a} scope global' for a in ue['addresses'] if ':' not in a))

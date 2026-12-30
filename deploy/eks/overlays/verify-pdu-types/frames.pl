@@ -4,9 +4,10 @@
 #
 #   n3 SECS                          what the G-PDUs carry that this pod gets and sends, one line
 #                                    each: `in|out qfi=N`, and `udp FROM TO` with the ports,
-#                                    `eth TYPE` for a frame, or `other`
+#                                    `eth TYPE` for a frame, `vlan ID TYPE` for one with a
+#                                    C-TAG, or `other`
 #   frames IFACE SECS                the frames that come in: `SOURCE DESTINATION TYPE`
-#   send IFACE TO TYPE N             N frames with this Ethertype, one each 0.2 s
+#   send IFACE TO TYPE N [VLAN]      N frames with this Ethertype, one each 0.2 s
 #   udp FROM PORT TO PORT N          N datagrams, the same, IPv4 or IPv6
 #   arp IFACE FROM TO SECS           asks who has the IPv4 address TO, and prints the MAC address
 #                                    of the first answer, or `none`
@@ -71,7 +72,9 @@ sub pdu {
     } elsif ($version == 6 && $n >= 40 && unpack('x4n', $p) == $n - 40) {
         ($proto, $at) = (unpack('x6C', $p), 40);
     } else {
-        return $n >= 14 ? 'eth ' . unpack 'x12H4', $p : 'other';
+        return 'other' if $n < 14;
+        my ($type, $tag, $inner) = unpack 'x12H4' . ($n < 18 ? '' : 'nH4'), $p;
+        return $type eq '8100' && defined $tag ? sprintf 'vlan %d %s', $tag & 0xfff, $inner : "eth $type";
     }
     return $proto == 17 && $n >= $at + 8 ? join ' ', 'udp', unpack "x${at}nn", $p : 'other';
 }
@@ -127,9 +130,9 @@ sub frames {
 }
 
 sub send_frames {
-    my ($iface, $to, $type, $n) = @_;
+    my ($iface, $to, $type, $n, $vlan) = @_;
     my $s = raw($iface);
-    my $frame = bytes($to) . bytes(of($iface, 'address')) . pack('H4', $type) . "\0" x 46;
+    my $frame = bytes($to) . bytes(of($iface, 'address')) . (defined $vlan ? pack 'nn', 0x8100, $vlan : '') . pack('H4', $type) . "\0" x 46;
     for (1 .. $n) {
         send $s, $frame, 0, address($iface) or die "not sent: $!\n";
         nap(0.2);

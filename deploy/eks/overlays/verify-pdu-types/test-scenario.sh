@@ -60,7 +60,7 @@ first="$(start "${T}/small.sh" "${T}/sys")"
 adds="$(grep -c ' add ' "${T}/ip.log")"
 touch "${T}/there"; : >"${T}/ip.log"
 second="$(start "${T}/small.sh" "${T}/sys")"
-[[ "${first}" == "${second}" && "${first}" == *$'\nnet/ipv6/conf/all/disable_ipv6 0\nthe wrapper' && "${adds}" == 3 ]] \
+[[ "${first}" == "${second}" && "${first}" == *$'\nnet/ipv6/conf/all/disable_ipv6 0\nthe wrapper' && "${adds}" == 1 ]] \
   && ! grep -q ' add ' "${T}/ip.log" && [[ "$(cat "${T}/sys/net/ipv6/conf/all/disable_ipv6")" == 0 ]] \
   && ok "start.sh, and again" || nok "start.sh, and again: ${first} / ${second}"
 grep -qF 'a kernel without IPv6' <<<"$(start "${T}/base.sh" "${T}/none")" && ok "a node without IPv6" || nok "a node without IPv6"
@@ -82,6 +82,7 @@ my $six = pack('NnCC', 6 << 28, 8, 17, 64) . 'x' x 32 . $udp;
 is(gpdu(gtp(5, $four)), 'qfi=5 udp 5004 6000');
 is(gpdu(gtp(6, $six)), 'qfi=6 udp 5004 6000');
 is(gpdu(gtp(1, "\x45" x 12 . "\x88\xb5" . $four)), 'qfi=1 eth 88b5');
+is(gpdu(gtp(1, 'x' x 12 . pack('nnH4', 0x8100, 0x6007, '88b7') . 'x' x 46)), 'qfi=1 vlan 7 88b7');
 is(gpdu(gtp(1, 'x' x 5)), 'qfi=1 other');
 is(gpdu(pack('CCnN', 0x30, 255, 28, 7) . $four), 'qfi=none udp 5004 6000');
 defined gpdu(pack('CCnN', 0x30, 1, 0, 0)) and die "an Echo Request\n";
@@ -123,7 +124,10 @@ no-capture ethernet no capture: no packet socket
 mtu ethernet mtu=1400
 no-ping-192.0.2.1 ethernet host=0
 no-ping-192.0.2.12 ethernet ue-2=0
-no-ping-198.51.100.1 ethernet vlan=0
+untagged-in ethernet vlan-up=0/3
+untagged-out ethernet vlan-down=0/3
+tagged-lost-in ethernet vlan-up=1/0
+tagged-lost-out ethernet vlan-down=1/0
 floods ethernet others=1
 long-lost ethernet longest=0
 long-passes ethernet longer=3

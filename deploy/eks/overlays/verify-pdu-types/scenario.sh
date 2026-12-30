@@ -22,7 +22,7 @@ CASES="$(awk '!/^#/ && NF {print $1}' "${here}/cases.txt" | xargs)"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
 
-HOST=192.0.2.1 HOST_LINK=fe80::1 HOST_VLAN=198.51.100.1    # in the Ethernet network
+HOST=192.0.2.1 HOST_LINK=fe80::1 # in the Ethernet network
 HOST4=10.45.0.1 HOST6=2001:db8:46::1 UES6=2001:db8:cafe:   # for the sessions of the DNN `internet`
 IFACE=uesimtun0
 
@@ -100,7 +100,7 @@ idle() { [[ "$(state ue-1)" == CM-IDLE ]]; }
 to_idle() { # the gNB asks for the end of each connection; then ue-1 stays idle for 5 s
   local id
   # An entry that was used is checked some seconds later, which would wake the UE.
-  in_pod upf ip neigh flush dev br0 >>"${S}/addresses.txt" 2>&1
+  in_pod upf ip neigh flush dev tap0 >>"${S}/addresses.txt" 2>&1
   in_pod ue-1 ip neigh flush dev "${IFACE}" >>"${S}/addresses.txt" 2>&1
   for _ in 1 2 3; do
     for id in $(gnb_ues gnb | awk '{print $1}'); do gnb_cli gnb "ue-release ${id}" >>"${S}/ue-release.txt"; done
@@ -139,15 +139,23 @@ qfi() { # DEPLOYMENT WAY WHAT: `new`, `default`, or the QFIs that WHAT has in th
 
 # --- the cases -------------------------------------------------------------------------------
 steps_ethernet() {
-  local one mtu bad
+  local one mtu bad n3 up
   : >"${S}/pings.txt"
   ues smf-types Ethernet Ethernet && with_address ue-1 192.0.2.11/24 && with_address ue-2 192.0.2.12/24 || return
   mtu="$(in_pod ue-1 cat "/sys/class/net/${IFACE}/mtu" | tr -d '\r')"
   seen="mtu=${mtu} host=$(pings ue-1 "${HOST}") ue-2=$(pings ue-1 192.0.2.12)"
-  in_pod ue-1 sh -c "ip link add link ${IFACE} name vlan7 type vlan id 7 && ip address add 198.51.100.11/24 dev vlan7 && ip link set vlan7 up" \
-    >>"${S}/addresses.txt" 2>&1 || { seen+=" and no VLAN interface"; return 1; }
-  seen+=" vlan=$(pings ue-1 "${HOST_VLAN}")"
   one="$(mac ue-1 "${IFACE}")"
+  # Frames of VLAN 7: the tag is there on N3, and they arrive.
+  watch n3.txt upf n3 12 || return
+  n3="${watched}"
+  watch up.txt upf frames tap0 10 || return
+  up="${watched}"
+  watch down.txt ue-1 frames "${IFACE}" 8 || return
+  wire ue-1 send "${IFACE}" "$(mac upf tap0)" 88b7 3 7 >"${S}/sent.txt"
+  wire upf send tap0 "${one}" 88b8 3 7 >>"${S}/sent.txt"
+  wait "${n3}" "${up}" "${watched}"
+  seen+=" vlan-up=$(sort -u "${S}/n3.txt" | grep -c '^in .* vlan 7 88b7$')/$(grep -c ' 88b7$' "${S}/up.txt")"
+  seen+=" vlan-down=$(sort -u "${S}/n3.txt" | grep -c '^out .* vlan 7 88b8$')/$(grep -c ' 88b8$' "${S}/down.txt")"
   watch frames.txt ue-2 frames "${IFACE}" 10 || return
   pings ue-1 "${HOST}" >/dev/null
   wait "${watched}"
@@ -163,7 +171,7 @@ steps_ethernet-flow() {
   ues smf-types Ethernet Ipv4 && with_address ue-1 192.0.2.11/24 || return
   # The PCF knows the session by the MAC address, once the UE has used it.
   pings ue-1 "${HOST}" >/dev/null
-  ue="$(mac ue-1 "${IFACE}")" host="$(mac upf br0)"
+  ue="$(mac ue-1 "${IFACE}")" host="$(mac upf tap0)"
   local own="${ue//:/-}" far="${host//:/-}"
   asked() { status="$(flow eth-flow ueMac "${own}" "\"ethfDescs\": [
     {\"ethType\": \"88B5\", \"fDir\": \"DOWNLINK\", \"sourceMacAddr\": \"${far}\", \"destMacAddr\": \"${own}\"},
@@ -173,8 +181,8 @@ steps_ethernet-flow() {
   wait_for 30 two_flows ue-1
   seen="ethernet: created=${status}"
   watch n3.txt upf n3 15 || return
-  wire upf send br0 "${ue}" 88b5 3 >"${S}/sent.txt"
-  wire upf send br0 "${ue}" 88b6 3 >>"${S}/sent.txt"
+  wire upf send tap0 "${ue}" 88b5 3 >"${S}/sent.txt"
+  wire upf send tap0 "${ue}" 88b6 3 >>"${S}/sent.txt"
   wire ue-1 send "${IFACE}" "${host}" 88b5 3 >>"${S}/sent.txt"
   wire ue-1 send "${IFACE}" "${host}" 88b6 3 >>"${S}/sent.txt"
   wait "${watched}"
@@ -234,7 +242,7 @@ asks() { # QUESTION FROM TO METRIC: the host asks for the address of the idle ue
   local before one answer
   before="$(metric upf "$4")" one="$(mac ue-1 "${IFACE}")"
   to_idle || return
-  answer="$(wire upf "$1" br0 "$2" "$3" 15 | tail -1)"
+  answer="$(wire upf "$1" tap0 "$2" "$3" 15 | tail -1)"
   sleep 3
   seen+="answer=$(who "${answer}" "${one:-none}") state=$(state ue-1) by-upf=$(by_upf "$4" "${before}")"
 }
@@ -252,8 +260,8 @@ steps_nd-proxy() {
   local before
   ues smf-proxies Ethernet Ethernet && with_address ue-1 fe80::11/64 && with_address ue-2 fe80::12/64 || return
   # The UPF learns the address from an answer of the UE to the host.
-  in_pod upf ip neigh flush dev br0 >>"${S}/addresses.txt" 2>&1
-  seen="host=$(pings upf "fe80::11%br0") ue=$(pings ue-1 "${HOST_LINK}%${IFACE}") "
+  in_pod upf ip neigh flush dev tap0 >>"${S}/addresses.txt" 2>&1
+  seen="host=$(pings upf "fe80::11%tap0") ue=$(pings ue-1 "${HOST_LINK}%${IFACE}") "
   asks ns "${HOST_LINK}" fe80::11 upf_ethernet_nd_answers_total || return
   before="$(metric upf upf_ethernet_nd_answers_total)"
   in_pod ue-2 ip address add fe80::11/64 dev "${IFACE}" >>"${S}/addresses.txt" 2>&1
