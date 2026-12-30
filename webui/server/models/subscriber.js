@@ -91,6 +91,15 @@ const Subscriber = new Schema({
       // of TS 29.503.
       allowed_mac_addresses: { $type: [String], default: undefined },
       allowed_vlan_tags: { $type: [Schema.Types.Mixed], default: undefined },
+      // A DN-AAA server authenticates the UE (DnnConfiguration.secondaryAuth, TS 29.503).
+      // Not Boolean, which would make true or false of other values in silence.
+      secondary_auth: {
+        $type: Schema.Types.Mixed,
+        validate: {
+          validator: v => v == null || typeof v === 'boolean',
+          message: 'secondary_auth must be true or false'
+        }
+      },
       // nextgcore #264: DnnInfo.defaultDnnIndicator (TS 29.503). Which DNN a UE
       // gets inside this slice when it requests none (TS 23.501 5.6.1). Distinct
       // from the slice-level `default_indicator` above, which picks the slice.

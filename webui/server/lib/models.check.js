@@ -11,7 +11,23 @@ assert(files.length > 0);
 const models = {};
 for (const file of files) models[path.basename(file, '.js')] = require(path.join(dir, file));
 
-const owner = { subscriber: { imsi: '001010000000001' } };
+const session = more => ({ slice: [{ sst: 1, session: [Object.assign({ name: 'office' }, more)] }] });
+const owner = { subscriber: { imsi: '001010000000001' }, profile: { title: 'office' } };
+
+// #3947: a session keeps its secondary_auth, and one that is no answer is not made into one.
+for (const name of ['subscriber', 'profile']) {
+  for (const value of [undefined, true, false, null, 'true', 'no', '', 0, 1]) {
+    const more = value === undefined ? {} : { secondary_auth: value };
+    const record = new models[name](Object.assign(session(more), owner[name]));
+    const kept = record.toObject().slice[0].session[0];
+    assert.strictEqual(kept.secondary_auth, value, `${name} ${value}`);
+    assert.strictEqual('secondary_auth' in kept, value !== undefined, name);
+    const right = value == null || typeof value === 'boolean';
+    const error = record.validateSync();
+    assert.strictEqual(error === undefined, right, `${name} ${value}: ${error}`);
+    assert(right || /secondary_auth must be true or false/.test(error.message), error);
+  }
+}
 
 // #3961: the members of a CagInfo.
 const cag = list => new models.subscriber(Object.assign({

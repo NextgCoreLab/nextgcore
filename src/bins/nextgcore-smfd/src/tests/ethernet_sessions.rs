@@ -14,6 +14,7 @@ use crate::ethernet::Mac;
 use crate::pfcp_path::stand_in::{self, create_pdrs, StandInUpf};
 use crate::pfcp_path::{find_ie, PfcpClient};
 use n4_build::pfcp_ie as ie;
+use nextgcore_dbi::mongodb::bson::{doc, Document};
 use policy::pdu_session_type::{ETHERNET, IPV4, IPV4V6, IPV6, UNSTRUCTURED};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -199,11 +200,22 @@ async fn a_ue_gets_an_ethernet_session_where_it_may_3509() {
     srv.stop().await.ok();
 }
 
+/// The sm-data that the UDR makes of a subscriber record with this session to "internet".
+pub(super) fn served_by_the_udr(supi: &str, session: Document) -> Value {
+    let mut entry = doc! { "name": "internet" };
+    entry.extend(session);
+    let slice = doc! { "sst": 1, "sd": "010203", "session": [entry] };
+    let record = doc! { "slice": [slice] };
+    nextgcore_dbi::test_store::provision_subscriber_slices(supi, &[]);
+    nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+    let data = nextgcore_dbi::subscription::nextgcore_dbi_subscription_data(supi).unwrap();
+    nextgcore_udrd::sm_data::build_sm_data(&data)
+}
+
 /// #3910: a subscriber record allows an Ethernet session, with its limits, by what the UDR makes
 /// of it. One whose type or limits cannot be read allows no session at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscriber_record_allows_an_ethernet_session_3910() {
-    use nextgcore_dbi::mongodb::bson::{doc, Document};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _seeded = crate::context::SeededState::track();
@@ -213,16 +225,6 @@ async fn a_subscriber_record_allows_an_ethernet_session_3910() {
     smf_context_init(64, 256, 512);
     let _config = Configured::new(POOL, BESIDE);
     let (srv, _, answer, _) = udm_answering().await;
-    let served = |supi: &str, session: Document| {
-        let mut entry = doc! { "name": "internet" };
-        entry.extend(session);
-        let slice = doc! { "sst": 1, "sd": "010203", "session": [entry] };
-        let record = doc! { "slice": [slice] };
-        nextgcore_dbi::test_store::provision_subscriber_slices(supi, &[]);
-        nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
-        let data = nextgcore_dbi::subscription::nextgcore_dbi_subscription_data(supi).unwrap();
-        nextgcore_udrd::sm_data::build_sm_data(&data)
-    };
     let macs = || vec!["02-00-00-00-00-0A", "02:00:00:00:00:0b"];
     let tags = || vec![doc! { "vlanTagValue": "0007", "vid": "007" }];
     let limited = doc! { "type": 5, "allowed_mac_addresses": macs(), "allowed_vlan_tags": tags() };
@@ -245,7 +247,7 @@ async fn a_subscriber_record_allows_an_ethernet_session_3910() {
         ),
     ]) {
         let supi = format!("imsi-0010100000391{n:02}");
-        let data = served(&supi, session.clone());
+        let data = served_by_the_udr(&supi, session.clone());
         *answer.lock().unwrap() = (200, data.to_string());
         let resp = make(&supi, 5, Some(requested)).await;
         let limits = match expected {

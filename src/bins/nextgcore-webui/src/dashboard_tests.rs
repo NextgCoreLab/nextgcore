@@ -431,6 +431,58 @@ async fn a_record_in_another_form_is_shown_3930() {
     assert_eq!(done["table"], json!([row]));
 }
 
+/// #3947: the page shows whether a session needs a secondary authentication, keeps it, and
+/// refuses to save a value that is no answer.
+#[tokio::test]
+async fn a_secondary_authentication_is_shown_and_kept_3947() {
+    let with = |value: Bson| {
+        let mut record = full_record();
+        session(&mut record, 0).insert("secondary_auth", value);
+        record
+    };
+    for (value, shown, saved) in [
+        (
+            Bson::Boolean(true),
+            "lan (Ethernet, secondary authentication)",
+            true,
+        ),
+        (Bson::Boolean(false), "lan (Ethernet)", true),
+        (
+            "yes".into(),
+            "lan (Ethernet, secondary_auth cannot be read)",
+            false,
+        ),
+        (
+            0.into(),
+            "lan (Ethernet, secondary_auth cannot be read)",
+            false,
+        ),
+    ] {
+        let page = Dashboard::new(Some(with(value.clone()))).await;
+        let steps = format!("openEdit('{IMSI}'); set('fMsisdn','491700000009'); await saveSub();");
+        let Some(done) = page.run(&steps).await else {
+            return;
+        };
+        let slices = done["table"][0][5].as_str().unwrap();
+        assert!(slices.contains(&format!("{shown},")), "{slices}");
+        let mut record = page.record();
+        let numbers = vec![if saved {
+            "491700000009"
+        } else {
+            "491700000001"
+        }];
+        let numbers: Bson = numbers.into();
+        assert_eq!(record.get("msisdn"), Some(&numbers), "{value:?}");
+        assert_eq!(session(&mut record, 0).get("secondary_auth"), Some(&value));
+        let alerts = done["alerts"].to_string();
+        assert_eq!(
+            alerts.contains("session[0].secondary_auth"),
+            !saved,
+            "{alerts}"
+        );
+    }
+}
+
 /// The API says which member is wrong, for a create and an update.
 #[tokio::test]
 async fn a_member_that_the_core_cannot_read_is_refused_3930() {
@@ -481,6 +533,14 @@ async fn a_member_that_the_core_cannot_read_is_refused_3930() {
         (
             in_session("qos", json!({ "arp": "VALUE" })),
             "session[0].qos.arp",
+        ),
+        (
+            in_session("secondary_auth", json!("VALUE")),
+            "slice[0].session[0].secondary_auth",
+        ),
+        (
+            in_session("secondary_auth", json!(1)),
+            "slice[0].session[0].secondary_auth",
         ),
         (rate(json!(-1), json!(3)), "ambr.downlink.value"),
         (rate(json!(1), json!(5)), "ambr.downlink.unit"),
