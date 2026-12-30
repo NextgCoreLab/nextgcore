@@ -101,6 +101,14 @@
 #      the deploy given no key and no mode; a failing scenario, or none, -> FAIL;
 #      a demo banner -> FAIL; a mode, a DEMO_VARIANT, a malformed VERIFY_CASE or
 #      an unknown component -> exit 2 before any deploy
+#  14. PLATFORM=openshift, a project that stays: the deploy gets the platform, the
+#      project and p2, the e2e the project and the tools container; the waits and
+#      the pod lists select our labels; the teardown gets this run's render, never
+#      a namespace delete; a core that is there already, no project or no
+#      KUBECONFIG -> exit 2 before any deploy and nothing torn down; an object left
+#      by the run -> teardown=incomplete naming it, what was there before and what
+#      another object owns are not; a project that cannot be listed ->
+#      teardown=unknown; a teardown that works the second time -> ok
 # Needs bash (3.2 or later), python3 and coreutils or BSD userland only.
 # Exit 0 when all hold.
 # shellcheck disable=SC2016,SC2034,SC2317,SC2329  # check() evals its single-quoted conditions
@@ -145,10 +153,19 @@ if [[ -n "${FAKE_BADBYTE:-}" ]]; then
   echo "deploy after-bad-byte"
 fi
 if [[ "${FAKE_API_DOWN:-}" == teardown ]]; then touch "${FAKE_NS}.down"; fi
+if [[ "${PLATFORM:-}" == openshift ]]; then
+  echo "deploy project=${OPENSHIFT_PROJECT} phase=${OPENSHIFT_PHASE} mirror=${OPENSHIFT_IMAGE_MIRROR} tools=${OPENSHIFT_E2E_TOOLS}"
+  if grep -qxF "${FAKE_TAKEN:-none}" "${OPENSHIFT_PRESENT}"; then echo "refused: ${FAKE_TAKEN}"; exit 1; fi
+  echo "kind: Deployment" >"${OPENSHIFT_APPLIED}"
+  printf 'Deployment amf <none>\nPod amf-1 ReplicaSet\n' >>"${FAKE_PROJECT}"
+  if [[ -n "${FAKE_LEFT:-}" ]]; then echo "${FAKE_LEFT}" >>"${FAKE_PROJECT}"; fi
+  exit "${FAKE_DEPLOY_RC:-0}"
+fi
 EOF
 cat > "${T}/deploy/eks/e2e-internet.sh" <<'EOF'
 #!/bin/bash
 echo "token eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"
+echo "e2e ns=${NAMESPACE-unset} tools=${E2E_TOOLS_CONTAINER-unset}"
 # FAKE_E2E unset: a passing e2e. "die": an environment error (rc 2). Else the
 # comma-separated steps that FAIL, in e2e-internet.sh's line format. To break
 # one part of the KIND_SKIP_INTERNET_TCP rule at a time: FAKE_E2E_OMIT (steps
@@ -751,6 +768,90 @@ if command -v python3 >/dev/null 2>&1; then
 else
   echo "skip host sleep: no python3 on this host to read the clocks with"
 fi
+
+# PLATFORM=openshift. The project is a file, "<Kind> <name> <owner's kind>" a line.
+mkdir -p "${T}/osbin" "${T}/deploy/eks/platforms/openshift"
+cat > "${T}/osbin/kubectl" <<'EOF'
+#!/bin/bash
+echo "$*" >>"${FAKE_PROJECT}.calls"
+down() { [[ "${FAKE_API_DOWN:-}" == always || -f "${FAKE_NS}.down" ]]; }
+case "$*" in
+  "config current-context") echo "${FAKE_CONTEXT-the-project/user}"; exit 0 ;;
+  *" custom-columns="*) down && exit 1; cat "${FAKE_PROJECT}"; exit 0 ;;
+  *"get deployments,statefulsets,jobs,pods,"*"-o name")
+    down && { echo "Unable to connect to the server" >&2; exit 1; }
+    if grep -q '^Deployment amf ' "${FAKE_PROJECT}"; then echo "deployment.apps/amf"; fi; exit 0 ;;
+esac
+a=()
+while [[ $# -gt 0 ]]; do if [[ "$1" == -l ]]; then shift; else a+=("$1"); fi; shift; done
+exec "${FAKE_BASE}/kubectl" "${a[@]}"
+EOF
+cat > "${T}/deploy/eks/platforms/openshift/teardown.sh" <<'EOF'
+#!/bin/bash
+n=$(($(wc -l <"${FAKE_PROJECT}.torn") + 1))
+echo "project=${OPENSHIFT_PROJECT} platform=${PLATFORM} render=$(cat "$1")" >>"${FAKE_PROJECT}.torn"
+[[ "${n}" -gt "${FAKE_TEARDOWN_FAILS:-0}" ]] || { echo "still there, Bearer teardowntoken0123456789"; exit 1; }
+grep -vE '^(Deployment amf|Pod amf-1) ' "${FAKE_PROJECT}" >"${FAKE_PROJECT}.new"; mv "${FAKE_PROJECT}.new" "${FAKE_PROJECT}"
+EOF
+chmod +x "${T}/osbin/kubectl" "${T}/deploy/eks/platforms/openshift/teardown.sh"
+# os VAR=value ...: one run of verify-v1 in a project that holds a build cache.
+os() {
+  rm -rf "${T}/out/verify-v1/os" "${T}/ns.down" "${T}/ns.clock"
+  : >"${T}/project.calls"; : >"${T}/project.torn"
+  printf 'Deployment nextg-builder <none>\nPersistentVolumeClaim cache <none>\n' >"${T}/project"
+  if [[ "$1" == HELD=1 ]]; then echo 'Deployment amf <none>' >>"${T}/project"; shift; fi
+  env PATH="${T}/osbin:${T}/bin:${PATH}" FAKE_BASE="${T}/bin" FAKE_PROJECT="${T}/project" FAKE_NS="${T}/ns" FAKE_MARK="${MARK}" \
+    OUT_ROOT="${T}/out" TMPDIR="${T}/tmp" YES=true PLATFORM=openshift OPENSHIFT_PROJECT=proj-a KUBECONFIG=/dev/null VERIFY_CASE=os \
+    "$@" "${T}/k8s/demo-check.sh" verify-v1 >"${T}/os.log" 2>&1; rc=$?
+  L="${T}/out/verify-v1/os/latest"
+}
+torn() { wc -l <"${T}/project.torn" | tr -d ' '; }
+renders() { find "${T}/out/verify-v1/os/" -maxdepth 1 -name '*.applied.yaml*' | wc -l | tr -d ' '; }
+os FAKE=1
+check "openshift: PASS, teardown=ok, cluster=openshift and not the context's name" \
+  '[[ ${rc} == 0 ]] && one_verdict "VERDICT: PASS" && grep -qx "teardown=ok" "${L}/verdict.txt" && grep -q " cluster=openshift namespace=proj-a " "${L}/verdict.txt" && ! grep -rq "the-project/user" "${L}/"'
+check "openshift: the deploy gets the project, p2, the mirror and the tools" \
+  'grep -qx "deploy project=proj-a phase=p2 mirror=true tools=true" "${L}/deploy.log"'
+check "openshift: the e2e gets the project and the tools container, the scenario the project" \
+  'grep -qx "e2e ns=proj-a tools=e2e-tools" "${L}/e2e-internet.log" && grep -q " ns=proj-a " "${L}/scenario-env.txt"'
+check "openshift: torn down once, with this run's render, which is gone" \
+  '[[ "$(cat "${T}/project.torn")" == "project=proj-a platform=openshift render=kind: Deployment" && $(renders) == 0 ]]'
+check "openshift: no namespace is read, made or deleted" '! grep -qE "(get|create|delete) (namespace|project)" "${T}/project.calls"'
+OURS_L='-l app.kubernetes.io/part-of in (nextg,nextgcore,nextgsim,nextg-epc)'
+check "openshift: the wait and every list of pods select our labels" \
+  'grep -qF "wait --for=condition=Available deployment ${OURS_L} " "${T}/project.calls" && [[ "$(grep -c "get pods" "${T}/project.calls")" == "$(grep -cF "get pods ${OURS_L} " "${T}/project.calls")" ]]'
+check "openshift: what was there before is there still" '[[ "$(cat "${T}/project")" == "$(printf "Deployment nextg-builder <none>\nPersistentVolumeClaim cache <none>")" ]]'
+os HELD=1 FAKE=1
+check "openshift: a core is there already: exit 2 naming it, no deploy, no teardown" \
+  '[[ ${rc} == 2 && $(torn) == 0 && ! -e "${L}/deploy.log" ]] && grep -q "project proj-a holds a core already (deployment.apps/amf" "${T}/os.log"'
+os FAKE_TAKEN=PersistentVolumeClaim/cache
+check "openshift: the render has an object of the project: exit 2, nothing applied or torn down" \
+  '[[ ${rc} == 2 && $(torn) == 0 && $(renders) == 0 ]] && grep -q "refused before anything was applied to project proj-a" "${T}/os.log" && grep -q "^PersistentVolumeClaim cache " "${T}/project"'
+os FAKE_API_DOWN=always
+check "openshift: a project that cannot be listed: exit 2, no deploy" '[[ ${rc} == 2 && $(torn) == 0 && ! -e "${L}/deploy.log" ]]'
+os OPENSHIFT_PROJECT=
+check "openshift: no OPENSHIFT_PROJECT: exit 2" '[[ ${rc} == 2 ]] && grep -q "set OPENSHIFT_PROJECT" "${T}/os.log"'
+os KUBECONFIG=
+check "openshift: no KUBECONFIG: exit 2" '[[ ${rc} == 2 ]] && grep -q "set KUBECONFIG" "${T}/os.log"'
+os FAKE_CONTEXT=
+check "openshift: no current context: exit 2, not the default context" '[[ ${rc} == 2 ]] && grep -q "no current context" "${T}/os.log"'
+os FAKE_DEPLOY_RC=1
+check "openshift: a failed deploy is torn down with its render" '[[ ${rc} == 1 && $(torn) == 1 ]] && grep -qx "FAIL: deploy" "${L}/verdict.txt" && grep -qx "teardown=ok" "${L}/verdict.txt"'
+os FAKE_TEARDOWN_FAILS=1
+check "openshift: the teardown works the second time: ok, its output scrubbed" \
+  '[[ ${rc} == 0 && $(torn) == 2 ]] && grep -qx "teardown=ok" "${L}/verdict.txt" && ! grep -rq teardowntoken "${L}/"'
+os FAKE_TEARDOWN_FAILS=9
+check "openshift: a teardown that fails twice: incomplete, FAIL, the render kept" \
+  '[[ ${rc} == 1 && $(torn) == 2 && $(renders) == 2 ]] && one_verdict "VERDICT: FAIL (teardown incomplete)" && grep -q "platforms/openshift/teardown.sh .*[.]applied[.]yaml" "${L}/run.log"'
+os FAKE_LEFT='Secret of-a-scenario <none>'
+check "openshift: an object that the run leaves: incomplete, naming it alone" \
+  '[[ ${rc} == 1 ]] && one_verdict "VERDICT: FAIL (teardown incomplete)" && grep -qE "since the start of the run: Secret/of-a-scenario $" "${L}/run.log"'
+os FAKE_LEFT='Pod nextgcore-7-build Build'
+check "openshift: a pod that another object owns is not counted" '[[ ${rc} == 0 ]] && grep -qx "teardown=ok" "${L}/verdict.txt"'
+os FAKE_API_DOWN=teardown
+check "openshift: the project cannot be listed at the end: teardown=unknown, FAIL" '[[ ${rc} == 1 ]] && one_verdict "VERDICT: FAIL (teardown unknown)"'
+os KEEP=true
+check "openshift: KEEP=true: nothing torn down, the render kept" '[[ ${rc} == 0 && $(torn) == 0 ]] && grep -q "remove it with: OPENSHIFT_PROJECT=proj-a" "${L}/run.log"'
 
 # GNU and BSD sed both take -i with an attached suffix.
 sed -i.orig 's|  scrub <"${f}" >"${f}.scrub" \&\& mv "${f}.scrub" "${f}"|  :|' "${T}/k8s/demo-check.sh" \

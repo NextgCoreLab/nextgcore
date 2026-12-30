@@ -289,6 +289,12 @@ is "p1 apply: it is never created, labelled or applied as a Namespace" \
   '! called "create namespace" && ! called "label namespace" && ! grep -q "^kind: Namespace" "${T}/applied.yaml"'
 is "p1 apply: the render is saved for teardown before the apply" \
   '[[ -s ${T}/applied.yaml ]] && ! called "^apply -f /" && grep -q "namespace: ${PROJ}" "${T}/applied.yaml"'
+echo ConfigMap/nextgcore-configs >"${T}/present"
+rm -f "${T}/applied.yaml"
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 OPENSHIFT_PRESENT="${T}/present"
+is "p1 apply: OPENSHIFT_PRESENT names an object of the render: refused, nothing saved or created" \
+  '[[ ${rc} != 0 && ! -e ${T}/applied.yaml ]] && grep -q "holds ConfigMap/nextgcore-configs already" "${T}/out" && ! called "^create" && ! called "^apply"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1
 is "p1 apply: it went on to the Secrets (the stub stops it there)" \
   '[[ ${rc} != 0 ]] && called "^create secret generic udm-hnet-keys"'
 # #2688: DTLS on N2 is kept on a run without N2_DTLS, and never lost because a read failed.
@@ -372,7 +378,7 @@ print(" ".join(d["kind"].lower() + "/" + d["metadata"]["name"] for d in yaml.saf
 is "teardown: deletes exactly the render's objects, in the project" \
   '[[ ${rc} == 0 ]] && called "^delete -n ${PROJ} --ignore-not-found --cascade=foreground --wait=true --timeout=180s ${want}$"'
 is "teardown: and the deploy's Secrets" \
-  'called "^delete secret -n ${PROJ} --ignore-not-found -l nextg.io/nf-tls-ca$" && called "^delete secret -n ${PROJ} --ignore-not-found -l nextg.io/n2-tls-ca$" && called "^delete secret -n ${PROJ} --ignore-not-found udm-hnet-keys grafana-admin mongodb-exporter$"'
+  'called "^delete secret -n ${PROJ} --ignore-not-found -l nextg.io/nf-tls-ca$" && called "^delete secret -n ${PROJ} --ignore-not-found -l nextg.io/n2-tls-ca$" && called "^delete secret -n ${PROJ} --ignore-not-found -l nextg.io/scenario$" && called "^delete secret -n ${PROJ} --ignore-not-found udm-hnet-keys grafana-admin mongodb-exporter$"'
 is "teardown: never the project itself" '! called "delete namespace" && ! called "delete project" && ! called "^patch"'
 teardown "${T}/p2.yaml" STUB_LEFT=pod/nrf-1
 is "teardown: a pod left fails it, naming the pod" '[[ ${rc} != 0 ]] && grep -q "pod/nrf-1" "${T}/out"'

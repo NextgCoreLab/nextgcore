@@ -41,6 +41,10 @@
 #   KUBE_CONTEXT       kubeconfig context to deploy into (default devtest1). The
 #                      run uses a private copy of that context; your current
 #                      context is neither used nor changed.
+#   PLATFORM=openshift run in a project of an OpenShift cluster, as a user of
+#                      that project (see "OpenShift" below). Unset, eks or kind:
+#                      as described above, in the namespace nextg-demo.
+#   OPENSHIFT_PROJECT  the project, required with PLATFORM=openshift
 #   YES=true           do not ask for confirmation
 #   KEEP=true          leave the namespace up afterwards
 #   OUT_ROOT           artefact root (default /tmp/eks-val/demos)
@@ -102,6 +106,28 @@
 # both bursts' loss; "none" when no retry ran. A PASS after a retry needs the
 # in-cluster ping (every hop of the core) to have lost nothing.
 #
+# OpenShift. The project is given: it holds other things too (image builds, a
+# cache), so it is never created, labelled or deleted, and nothing in it is
+# touched that this run did not make.
+#   - KUBECONFIG must name the project's own file; its current context is used
+#     unless KUBE_CONTEXT names another. verdict.txt says cluster=openshift.
+#   - The deploy is PLATFORM=openshift's, OPENSHIFT_PHASE=p2, with the images of
+#     the project (OPENSHIFT_IMAGE_MIRROR, default true) and with the tools of
+#     the e2e in the ue and upf pods (OPENSHIFT_E2E_TOOLS): a project user may
+#     not add ephemeral containers. The OPENSHIFT_* knobs of
+#     deploy/eks/platforms/openshift/platform.env pass through.
+#   - The run is refused (exit 2) when the project holds anything of a core
+#     already: objects labelled part-of nextg, nextgcore, nextgsim or nextg-epc;
+#     and, before anything is applied, when the render has an object that the
+#     project holds.
+#   - The waits, the pod list, the logs and the scrapes are of those objects only.
+#   - The teardown is platforms/openshift/teardown.sh with the render that this
+#     run applied, tried twice. Then the project's objects are compared with
+#     those before the deploy: a new one that no other object owns is named in
+#     run.log and gives teardown=incomplete. It is not deleted. The render is
+#     beside the artefacts, not in them, as <UTC>.applied.yaml, and goes away
+#     with the deployment: while it is there, there is something to tear down.
+#
 # Private by default: nothing here publishes a port or opens a port-forward.
 # Metrics are read with `kubectl exec` inside each pod; the artefacts hold no
 # Secret, and log lines are scrubbed of bearer tokens, JWTs and 128-bit and
@@ -152,6 +178,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CORE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 EKS_DIR="${CORE_DIR}/deploy/eks"
 NS="nextg-demo"
+OPENSHIFT=no
+if [[ "${PLATFORM:-}" == openshift ]]; then
+  OPENSHIFT=yes
+  NS="${OPENSHIFT_PROJECT:-}"
+  [[ "${NS}" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] \
+    || { echo "PLATFORM=openshift: set OPENSHIFT_PROJECT to the project to run in" >&2; exit 2; }
+  [[ -n "${KUBECONFIG:-}" ]] \
+    || { echo "PLATFORM=openshift: set KUBECONFIG to the project's own kubeconfig" >&2; exit 2; }
+fi
 
 VARIANT="${DEMO_VARIANT:-}"
 [[ -z "${VARIANT}" || "${VARIANT}" =~ ${NAME_RE} ]] \
@@ -172,7 +207,14 @@ fi
 [[ -f "${EKS_DIR}/overlays/${OVERLAY}/kustomization.yaml" ]] \
   || { echo "no overlay deploy/eks/overlays/${OVERLAY}/" >&2; exit 2; }
 
+CLUSTER="" # what the artefacts call it: a context of OpenShift has the user's name in it
+if [[ "${OPENSHIFT}" == yes ]]; then
+  CLUSTER=openshift
+  KUBE_CONTEXT="${KUBE_CONTEXT:-$(kubectl config current-context 2>/dev/null)}"
+  [[ -n "${KUBE_CONTEXT}" ]] || { echo "PLATFORM=openshift: the KUBECONFIG has no current context" >&2; exit 2; }
+fi
 KUBE_CONTEXT="${KUBE_CONTEXT:-devtest1}"
+CLUSTER="${CLUSTER:-${KUBE_CONTEXT}}"
 OUT_ROOT="${OUT_ROOT:-/tmp/eks-val/demos}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 ARM="${MODE}${VARIANT:++${VARIANT}}"
@@ -298,9 +340,16 @@ KCFG="$(mktemp -t nextg-demo-kcfg-XXXXXX)"
 chmod 600 "${KCFG}"
 trap 'rm -f "${KCFG}"' EXIT   # replaced by on_exit below, which also removes it
 kubectl config view --minify --flatten --context "${KUBE_CONTEXT}" > "${KCFG}" 2>/dev/null \
-  || fail_env "kubeconfig has no context ${KUBE_CONTEXT}"
+  || fail_env "kubeconfig has no context ${CLUSTER}"
 export KUBECONFIG="${KCFG}"
 K=(kubectl -n "${NS}")
+# The pods and Deployments of the run: in a project there are others.
+OURS=() EVERY=(--all)
+if [[ "${OPENSHIFT}" == yes ]]; then
+  OURS=(-l 'app.kubernetes.io/part-of in (nextg,nextgcore,nextgsim,nextg-epc)')
+  EVERY=("${OURS[@]}")
+fi
+APPLIED="${OUT}.applied.yaml"
 
 # Nothing is ours until deploy-eks.sh is about to create the namespace
 # (TORN_DOWN=false there), so no early exit can tear down a namespace this run
@@ -314,8 +363,18 @@ on_exit() { teardown; rm -f "${KCFG}"; }
 # with the API unreachable, "not found" cannot be told apart from "could not
 # ask" (#2326). NS_ERR is kubectl's last line then, scrubbed: it goes into
 # run.log, in teardown after the artefacts were scrubbed.
+# On OpenShift the project is always there: present is a core in it, OURS_NAMES.
 ns_probe() {
   local out rc
+  if [[ "${OPENSHIFT}" == yes ]]; then
+    out="$("${K[@]}" get deployments,statefulsets,jobs,pods,services,configmaps,persistentvolumeclaims \
+      "${OURS[@]}" -o name 2>&1)"; rc=$?
+    OURS_NAMES="$(grep -E '^[a-z.]+/[^ ]+$' <<<"${out}" | tr '\n' ' ')"
+    if [[ ${rc} -ne 0 ]]; then
+      NS_STATE=unknown; NS_ERR="$(tail -n 1 <<<"${out}" | scrub)"; NS_ERR="${NS_ERR:0:200}"
+    elif [[ -n "${OURS_NAMES}" ]]; then NS_STATE=present; else NS_STATE=absent; fi
+    return
+  fi
   out="$(kubectl get namespace "${NS}" --ignore-not-found -o name 2>&1)"; rc=$?
   if [[ ${rc} -ne 0 ]]; then
     NS_STATE=unknown; NS_ERR="$(printf '%s\n' "${out}" | tail -n 1 | scrub)"; NS_ERR="${NS_ERR:0:200}"
@@ -325,13 +384,59 @@ ns_probe() {
     NS_STATE=absent
   fi
 }
+# project_objects <file>: Kind/name of what the project holds and no other object
+# owns (a pod of a Deployment and a ConfigMap of a build have an owner), and in
+# <file>.all of everything.
+project_objects() {
+  "${K[@]}" get deployments,statefulsets,daemonsets,jobs,cronjobs,services,configmaps,secrets,persistentvolumeclaims,networkpolicies,serviceaccounts,roles,rolebindings,pods \
+    --no-headers -o custom-columns='K:.kind,N:.metadata.name,O:.metadata.ownerReferences[0].kind' \
+    >"$1.list" 2>>"${OUT}/run.log" || { rm -f "$1.list"; return 1; }
+  awk '$3 == "<none>" { print $1 "/" $2 }' "$1.list" | LC_ALL=C sort >"$1"
+  awk '{ print $1 "/" $2 }' "$1.list" >"$1.all"
+  rm -f "$1.list"
+}
+# OpenShift: what this run applied, and only that; then nothing new may be left.
+teardown_project() {
+  local try new
+  TEARDOWN=ok
+  # deploy-eks.sh saves the render before it creates anything.
+  if [[ -s "${APPLIED}" ]]; then
+    for try in 1 2; do
+      log "teardown: deleting what this run applied to project ${NS} (try ${try})"
+      TEARDOWN=ok
+      env -u PROFILE PLATFORM=openshift OPENSHIFT_PROJECT="${NS}" \
+        "${EKS_DIR}/platforms/openshift/teardown.sh" "${APPLIED}" 2>&1 | scrub >>"${OUT}/run.log"
+      [[ "${PIPESTATUS[0]}" == 0 ]] && break
+      TEARDOWN=incomplete
+    done
+  fi
+  if ! project_objects "${APPLIED}.after"; then
+    TEARDOWN=unknown
+    log "teardown: cannot list what project ${NS} holds"
+  else
+    new="$(LC_ALL=C comm -13 "${APPLIED}.before" "${APPLIED}.after" | tr '\n' ' ')"
+    if [[ -n "${new}" ]]; then
+      TEARDOWN=incomplete
+      log "teardown: new in project ${NS} since the start of the run: ${new}"
+    fi
+  fi
+  rm -f "${APPLIED}.after" "${APPLIED}.after.all" "${APPLIED}.before.all"
+  if [[ "${TEARDOWN}" == ok ]]; then
+    rm -f "${APPLIED}" "${APPLIED}.before"
+    log "teardown: project ${NS} holds nothing of this run"
+  else
+    log "teardown: the render is kept: OPENSHIFT_PROJECT=${NS} deploy/eks/platforms/openshift/teardown.sh ${APPLIED}"
+  fi
+}
 teardown() {
   [[ "${TORN_DOWN}" == true ]] && return
   TORN_DOWN=true
   if [[ "${KEEP:-false}" == true ]]; then
     log "KEEP=true: namespace ${NS} left up"
+    [[ "${OPENSHIFT}" == no ]] || log "remove it with: OPENSHIFT_PROJECT=${NS} deploy/eks/platforms/openshift/teardown.sh ${APPLIED}"
     return
   fi
+  if [[ "${OPENSHIFT}" == yes ]]; then teardown_project; return; fi
   ns_probe
   if [[ "${NS_STATE}" == unknown ]]; then
     TEARDOWN=unknown
@@ -358,7 +463,7 @@ trap on_exit EXIT
 
 # #2524: /version, readable by any authenticated user; `kubectl cluster-info`
 # lists kube-system's Services, which a user of one namespace cannot.
-kubectl get --raw /version >/dev/null 2>&1 || fail_env "cannot reach cluster ${KUBE_CONTEXT}"
+kubectl get --raw /version >/dev/null 2>&1 || fail_env "cannot reach cluster ${CLUSTER}"
 # KIND_SKIP_INTERNET_TCP=true: kind only. kind starts every node's kubelet
 # with a kind://<provider>/<cluster>/<node> providerID. EKS nodes carry
 # aws:///..., and the providerID is immutable once set. Every node must
@@ -383,36 +488,51 @@ fi
 ns_probe
 if [[ "${NS_STATE}" == present ]]; then
   TORN_DOWN=true   # not ours: never delete a namespace this run did not create
+  [[ "${OPENSHIFT}" == no ]] \
+    || fail_env "project ${NS} holds a core already (${OURS_NAMES:0:200}): tear that one down first"
   fail_env "namespace ${NS} already exists (another demo run?). Delete it or wait."
 elif [[ "${NS_STATE}" == unknown ]]; then
   # Deploying now could land in another run's namespace, and teardown would then delete it.
   fail_env "cannot tell whether namespace ${NS} exists (${NS_ERR}); not deploying"
 fi
 
-log "cluster=${KUBE_CONTEXT} namespace=${NS} overlay=${OVERLAY} key=${KEY} mode=${MODE}${VARIANT:+ variant=${VARIANT}}"
+if [[ "${OPENSHIFT}" == yes ]]; then
+  project_objects "${APPLIED}.before" || fail_env "cannot list what project ${NS} holds; not deploying"
+fi
+
+log "cluster=${CLUSTER} namespace=${NS} overlay=${OVERLAY} key=${KEY} mode=${MODE}${VARIANT:+ variant=${VARIANT}}"
 log "artefacts: ${OUT}"
 if [[ "${SKIP_INET}" == true ]]; then
   log "KIND_SKIP_INTERNET_TCP=true on kind (${KIND_NODES}): the base e2e's curl https is reported SKIPPED (environment) if it is the e2e's only failure"
 fi
 if [[ "${YES:-false}" != true ]]; then
-  read -r -p "Deploy ${OVERLAY} into ${KUBE_CONTEXT}/${NS}? [y/N] " reply
-  [[ "${reply}" =~ ^[Yy]$ ]] || { TORN_DOWN=true; log "aborted"; exit 2; }
+  read -r -p "Deploy ${OVERLAY} into ${CLUSTER}/${NS}? [y/N] " reply
+  [[ "${reply}" =~ ^[Yy]$ ]] || { TORN_DOWN=true; rm -f "${APPLIED}.before" "${APPLIED}.before.all"; log "aborted"; exit 2; }
 fi
 
 # --- 1. deploy ---------------------------------------------------------------
 TORN_DOWN=false   # deploy-eks.sh creates the namespace: from here on it is ours
 ASLEEP0="$(asleep_s)"   # and host sleep from here on voids the run (#2336)
+PLATFORM_ENV=() E2E_ENV=()
+if [[ "${OPENSHIFT}" == yes ]]; then
+  PLATFORM_ENV=(PLATFORM=openshift OPENSHIFT_PROJECT="${NS}" OPENSHIFT_PHASE=p2 OPENSHIFT_APPLIED="${APPLIED}"
+    OPENSHIFT_IMAGE_MIRROR="${OPENSHIFT_IMAGE_MIRROR:-true}" OPENSHIFT_E2E_TOOLS=true
+    OPENSHIFT_PRESENT="${APPLIED}.before.all")
+  E2E_ENV=(NAMESPACE="${NS}" E2E_TOOLS_CONTAINER=e2e-tools)
+fi
 log "deploying (deploy-eks.sh PROFILE=demo, log: deploy.log)"
 if ! echo y | env PROFILE=demo DEMO_OVERLAY="${OVERLAY}" DEMO_KEY="${DEMO_KEY}" DEMO_MODE="${DEMO_MODE}" \
     ENABLE_DATAPLANE="${ENABLE_DATAPLANE:-true}" EPHEMERAL_STORAGE="${EPHEMERAL_STORAGE:-true}" \
-    "${EKS_DIR}/deploy-eks.sh" >"${OUT}/deploy.log" 2>&1; then
+    ${PLATFORM_ENV[@]+"${PLATFORM_ENV[@]}"} "${EKS_DIR}/deploy-eks.sh" >"${OUT}/deploy.log" 2>&1; then
   DEPLOY_OK=false
   log "deploy-eks.sh FAILED (tail of deploy.log follows)"; tail -20 "${OUT}/deploy.log" | tee -a "${OUT}/run.log"
+  # No saved render: deploy-eks.sh stopped before it made anything.
+  [[ "${OPENSHIFT}" == no || -e "${APPLIED}" ]] || fail_env "refused before anything was applied to project ${NS}"
 else
   DEPLOY_OK=true
 fi
 if [[ "${DEPLOY_OK}" == true ]]; then
-  "${K[@]}" wait --for=condition=Available deployment --all --timeout=600s >>"${OUT}/run.log" 2>&1 \
+  "${K[@]}" wait --for=condition=Available deployment "${EVERY[@]}" --timeout=600s >>"${OUT}/run.log" 2>&1 \
     || { DEPLOY_OK=false; log "not every Deployment became Available within 600 s"; }
 fi
 
@@ -420,7 +540,7 @@ fi
 E2E_RC=skipped; SCEN_RC=none
 if [[ "${DEPLOY_OK}" == true ]]; then
   log "base e2e (PROFILE=demo e2e-internet.sh, log: e2e-internet.log)"
-  PROFILE=demo "${EKS_DIR}/e2e-internet.sh" >"${OUT}/e2e-internet.log" 2>&1; E2E_RC=$?
+  env PROFILE=demo ${E2E_ENV[@]+"${E2E_ENV[@]}"} "${EKS_DIR}/e2e-internet.sh" >"${OUT}/e2e-internet.log" 2>&1; E2E_RC=$?
   SCEN="${EKS_DIR}/overlays/${OVERLAY}/scenario.sh"
   if [[ -x "${SCEN}" ]]; then
     log "scenario ${OVERLAY}/scenario.sh (log: scenario.log)"
@@ -443,11 +563,11 @@ fi
 # log-chain.txt came out empty and a leak was not seen (#2327).
 export LC_ALL=C
 log "capturing pods, events, logs and /metrics"
-"${K[@]}" get pods -o wide >"${OUT}/pods.txt" 2>&1
-"${K[@]}" get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{range .spec.containers[*]}{.image}{" "}{end}{"\n"}{end}' \
+"${K[@]}" get pods ${OURS[@]+"${OURS[@]}"} -o wide >"${OUT}/pods.txt" 2>&1
+"${K[@]}" get pods ${OURS[@]+"${OURS[@]}"} -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{range .spec.containers[*]}{.image}{" "}{end}{"\n"}{end}' \
   >"${OUT}/images.txt" 2>&1
 "${K[@]}" get events --sort-by=.lastTimestamp -o wide 2>&1 | scrub >"${OUT}/events.txt"
-for pod in $("${K[@]}" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+for pod in $("${K[@]}" get pods ${OURS[@]+"${OURS[@]}"} -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
   for c in $("${K[@]}" get pod "${pod}" -o jsonpath='{.spec.initContainers[*].name} {.spec.containers[*].name}' 2>/dev/null); do
     "${K[@]}" logs "${pod}" -c "${c}" --timestamps 2>/dev/null | scrub >"${OUT}/logs/${pod}_${c}.log"
     [[ -s "${OUT}/logs/${pod}_${c}.log" ]] || rm -f "${OUT}/logs/${pod}_${c}.log"
@@ -562,7 +682,7 @@ fi
 # The image of the first pod of a Deployment, from images.txt ("<pod>\t<image> ").
 image_of() { awk -F'\t' -v d="$1" 'index($1, d "-") == 1 { split($2, i, " "); print i[1]; exit }' "${OUT}/images.txt"; }
 {
-  echo "key=${KEY} mode=${MODE} variant=${VARIANT:-none} overlay=${OVERLAY} cluster=${KUBE_CONTEXT} namespace=${NS} at=${STAMP}"
+  echo "key=${KEY} mode=${MODE} variant=${VARIANT:-none} overlay=${OVERLAY} cluster=${CLUSTER} namespace=${NS} at=${STAMP}"
   # sim= is never read from a checkout: ../nextgsim need not be the tree the
   # images were built from (git -C resolves it from CORE_DIR's physical path),
   # so the deployed image references are the record, plus SIM_SHA if passed.

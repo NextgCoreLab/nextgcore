@@ -12,6 +12,7 @@
 #   two in-cluster targets  each pinged once, both PASS
 #   no summary line         FAIL "?% loss", no retry
 #   e2e-internet.sh         sources the lib and runs no ping of its own
+#   E2E_TOOLS_CONTAINER     no `kubectl debug`; the tools and the capture run in it
 # shellcheck disable=SC2034  # RC, CALLS and E2E are read inside check()'s eval strings
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -110,6 +111,41 @@ check "e2e-internet.sh sources lib/e2e-ping.sh and calls e2e_ping_steps with the
   'grep -q "source \"\${SCRIPT_DIR}/lib/e2e-ping.sh\"" "${E2E}" && grep -qxF "e2e_ping_steps ue_ping \"\${TUN}\" \"\${PING_TARGET}\" \${INCLUSTER_TARGETS[@]+\"\${INCLUSTER_TARGETS[@]}\"}" "${E2E}"'
 check "e2e-internet.sh has no other ping of its own (one ping -I outside comments: ue_ping)" \
   '[[ $(grep -v "^ *#" "${E2E}" | grep -c "ping -I" | tr -d " ") == 1 ]] && grep -q "^ue_ping() { dbg ping -I " "${E2E}"'
+
+# E2E_TOOLS_CONTAINER: the whole script against a stub cluster, up to its verdict (a FAIL:
+# the stub has no NF logs). Nothing is added to a pod, and the tools run in that container,
+# the PFCP capture at the UPF. Without it, the control, `kubectl debug` is called.
+mkdir "${T}/bin"
+cat >"${T}/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"${STUB_LOG}"
+case "$*" in
+  *" debug "*) exit 1 ;;
+  *"get pods -l app.kubernetes.io/name=ue "*) echo ue-1 ;;
+  *"get pods -l app.kubernetes.io/name=smf "*) echo smf-1 ;;
+  *"get pods -l app.kubernetes.io/name"*upf*) echo upf-1 ;;
+  *hostIP*) echo 10.0.0.1 ;;
+  *".status.containerStatuses[?(@.name=='e2e-tools')]"*) echo 2026-01-01T00:00:00Z ;;
+  *"ip -4 -o addr show |"*) echo uesimtun0 ;;
+  *"ip -4 -o addr show dev"*) echo 10.45.0.2 ;;
+  *tshark*) echo "Heartbeat Request, Load Control Information" ;;
+esac
+exit 0
+STUB
+chmod +x "${T}/bin/kubectl"
+# whole [VAR=value]...: the calls are in ${T}/log, the output in OUT.
+whole() {
+  : >"${T}/log"
+  OUT="$(env PATH="${T}/bin:${PATH}" STUB_LOG="${T}/log" PROFILE=demo NAMESPACE=proj STATS_WAIT=0 "$@" "${BASH}" "${E2E}" 2>&1)"
+}
+whole E2E_TOOLS_CONTAINER=e2e-tools
+check "the tools container: no container is added to a pod" '! grep -q " debug " "${T}/log" && has "UE IP on uesimtun0: 10.45.0.2"'
+check "the tools container: the UE's tools run in it" \
+  'grep -q "exec ue-1 -c e2e-tools -- dig " "${T}/log" && ! grep "exec ue-1 " "${T}/log" | grep -vq "exec ue-1 -c e2e-tools -- "'
+check "the tools container: the PFCP capture runs in the UPF pod's" \
+  'grep -q "exec upf-1 -c e2e-tools -- tshark " "${T}/log" && has "PASS  UPF compute-aware-upf: PFCP Heartbeat Request carries Load Control Information"'
+whole FAKE=1
+check "no tools container: kubectl debug, and its refusal ends the run" 'grep -q " debug ue-1 " "${T}/log" && has "ERROR kubectl debug failed"'
 
 if [[ ${bad} == 0 ]]; then echo "test-e2e-ping: all checks passed"; else echo "test-e2e-ping: FAILED"; fi
 exit "${bad}"

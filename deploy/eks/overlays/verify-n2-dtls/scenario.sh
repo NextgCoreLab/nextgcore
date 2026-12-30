@@ -104,6 +104,7 @@ case_wrong-ca() {
     && [[ -s "${d}/right-ca.crt" ]] \
     && "${K[@]}" create secret generic n2-gnb-other-ca --from-file="ca.crt=${d}/right-ca.crt" \
       --from-file="tls.crt=${d}/n2-gnb.crt" --from-file="tls.key=${d}/n2-gnb.key" >/dev/null \
+    && "${K[@]}" label secret n2-gnb-other-ca nextg.io/scenario=verify-n2-dtls >/dev/null \
     || { seen="no certificate of another CA"; ok=1; }
   rm -rf "${d:?}"
   ((ok)) || refused wrong-ca "$(assocs failed)" dtls-gnb.yaml n2-gnb-other-ca 2 "${set_up_before}" || ok=1

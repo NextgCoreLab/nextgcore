@@ -208,6 +208,27 @@ class Phases(unittest.TestCase):
         self.assertEqual(rep["privileged"], ["Deployment/ue"])
         self.assertNotIn("serviceAccountName", pod_of(by_name(out)["nrf"]))
 
+    def test_the_e2e_tools_go_into_the_privileged_ue_and_upf_only(self):
+        priv = {"privileged": True}
+        docs = [d for d in base() if d["metadata"]["name"] != "upf"]
+        docs.append(deployment("upf", containers=[container("upf", f"{REG}/upf:t1", sc=priv)]))
+        out, _, rep = run(docs, "p2", tools=f"{REG}/netshoot:v1")
+        for name, d in by_name(out).items():
+            names = [c["name"] for c in pod_of(d)["containers"]]
+            self.assertEqual("e2e-tools" in names, name in ("ue", "upf"), name)
+        # The NF's container stays the first: scenarios and scrapes take it by index.
+        tools = pod_of(by_name(out)["ue"])["containers"]
+        self.assertEqual(tools[0]["name"], "ue")
+        self.assertEqual(tools[-1]["image"], f"{REG}/netshoot:v1")
+        self.assertEqual(tools[-1]["securityContext"]["capabilities"], {"drop": ["ALL"], "add": ["NET_ADMIN", "NET_RAW"]})
+        self.assertNotIn("privileged", tools[-1]["securityContext"])
+        self.assertIn("limits", tools[-1]["resources"])
+        self.assertAlmostEqual(rep["limits"][0], run(docs, "p2")[2]["limits"][0] + 0.4)
+        with self.assertRaisesRegex(Refused, "e2e-tools"):  # an unprivileged upf
+            run(phase="p2", tools="x:1")
+        with self.assertRaisesRegex(Refused, "needs p2"):
+            run(docs, "p1", tools="x:1")
+
     def test_epc_phases(self):
         # PROFILE=epc (#2561): p1 is the EPC control plane, p1b adds the eNB,
         # p2 the privileged lte-ue, sgwu and pgwu.
@@ -402,6 +423,19 @@ class Cli(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertEqual(r.stdout, "")
                 self.assertIn("openshift:", r.stderr)
+
+    def test_an_object_that_the_project_holds_is_refused(self):
+        for held, rc in (("ConfigMap/amf-config", 1), ("Secret/udm-hnet-keys", 1),
+                         ("Deployment/grafana", 0),  # dropped from the render
+                         ("Deployment/amf-config", 0), ("ConfigMap/kube-root-ca.crt", 0)):
+            with self.subTest(held=held), tempfile.NamedTemporaryFile("w") as f:
+                f.write(f"Deployment/nextg-builder\n{held}\n")
+                f.flush()
+                r = self.cli("--namespace", NS, "--phase", "p1", "--present", f.name)
+                self.assertEqual(r.returncode, rc, r.stderr)
+                self.assertEqual(rc == 1, f"holds {held} already" in r.stderr, r.stderr)
+        r = self.cli("--namespace", NS, "--phase", "p1", "--present", "/no/such/file")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
 
     def test_main_returns_0(self):
         devnull = open(os.devnull, "w")
