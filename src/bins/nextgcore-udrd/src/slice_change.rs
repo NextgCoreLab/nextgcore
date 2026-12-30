@@ -6,15 +6,27 @@
 //! slices are compared with the ones given last whenever they are read: for an NF, or by the
 //! provisioning watch. A change while the UE is not registered is found at its next
 //! registration. The first read of a subscriber marks nothing.
+//!
+//! What was given last is in the database ([`nextgcore_dbi::given_slices`]), so that all UDRs
+//! at it agree. It is read before the record: slices that differ from it are then newer, also
+//! when another UDR reads at the same time. It is written only if nobody else wrote it since,
+//! and not at all when nothing changed.
 
-use crate::data_store::{DocRef, UdrDataStore};
-use serde_json::{json, Value};
-
-/// The documents by SUPI: `nssai` as given last, `provisioningTime` of its last change,
-/// `isOpen` until the UE has acknowledged that one, and `ack`, the resource.
-pub const COLLECTION: &str = "subscribed-snssais";
+use nextgcore_dbi::given_slices::GivenSlices;
+use nextgcore_dbi::given_slices::{forget_given_slices, given_slices, replace_given_slices};
+use nextgcore_dbi::subscription::nextgcore_dbi_subscription_data;
+use nextgcore_dbi::types::NextgcoreSubscriptionData;
+use nextgcore_dbi::{run_blocking, DbiError, DbiResult};
+use nextgcore_sbi::log_redact::log_ue;
+use serde_json::Value;
 
 const TIME: &str = "provisioningTime";
+
+/// How often a write is tried that others were faster with.
+const TRIES: usize = 5;
+
+/// The `nssai` of the am-data of a record.
+pub type NssaiOf = fn(&NextgcoreSubscriptionData) -> Option<Value>;
 
 /// `value` with its arrays in one order: the order of the slices is no change.
 fn in_order(value: &Value) -> Value {
@@ -32,52 +44,118 @@ fn in_order(value: &Value) -> Value {
     }
 }
 
-fn open_time(doc: &Value) -> Option<String> {
-    let time = doc[TIME].as_str().filter(|_| doc["isOpen"] == true);
-    time.map(str::to_string)
+/// `nssai` as it is stored. Without slices it is empty.
+fn text_of(nssai: Option<&Value>) -> String {
+    nssai
+        .map(|nssai| in_order(nssai).to_string())
+        .unwrap_or_default()
 }
 
-fn epoch(time: &Value) -> Option<u64> {
-    nextgcore_sbi::datetime::rfc3339_to_epoch(time.as_str()?)
+fn open_time(given: &GivenSlices) -> Option<String> {
+    let time = given.changed_at.filter(|_| given.is_open)?;
+    Some(nextgcore_sbi::datetime::epoch_to_rfc3339(
+        u64::try_from(time).ok()?,
+    ))
 }
 
-/// The mark of the slices of `supi`, which are `nssai` now. `None` when the UE has them, or has
-/// none.
-pub fn mark(ds: &UdrDataStore, supi: &str, nssai: Option<&Value>) -> Option<String> {
-    let now = nssai.map_or(Value::Null, in_order);
-    if let Some(doc) = ds.doc_get(COLLECTION, supi) {
-        if doc["nssai"] == now {
-            return open_time(&doc);
+fn epoch(time: &Value) -> Option<i64> {
+    let time = nextgcore_sbi::datetime::rfc3339_to_epoch(time.as_str()?)?;
+    i64::try_from(time).ok()
+}
+
+/// `given` after a change to the slices `now`.
+fn changed(given: &GivenSlices, now: String) -> GivenSlices {
+    let is_open = !now.is_empty();
+    let changed_at = match is_open {
+        // Never the time of the change before, whose acknowledgement may still come.
+        true => {
+            let clock = i64::try_from(nextgcore_sbi::datetime::now_epoch_secs()).unwrap_or(0);
+            Some(
+                given
+                    .changed_at
+                    .map_or(clock, |before| clock.max(before + 1)),
+            )
         }
+        false => given.changed_at,
+    };
+    GivenSlices {
+        nssai: now,
+        changed_at,
+        is_open,
+        ack: given.ack.clone(),
     }
-    let changed = ds.update(DocRef::Doc(COLLECTION, supi), |doc| {
-        let Some(doc) = doc else {
-            return Ok(json!({ "nssai": now }));
+}
+
+/// The record of `supi`, and the mark of its slices, which `nssai_of` takes from it. There is
+/// none when the UE has them, or has none. `told` are the slices that a consumer has, for a
+/// subscriber whose slices were not kept yet.
+///
+/// The mark is left out when it cannot be read or written; the next read finds the change.
+pub async fn read(
+    supi: &str,
+    told: Option<Value>,
+    nssai_of: NssaiOf,
+) -> DbiResult<(NextgcoreSubscriptionData, Option<String>)> {
+    let supi = supi.to_string();
+    run_blocking(move || read_now(&supi, told.as_ref(), nssai_of)).await
+}
+
+fn read_now(
+    supi: &str,
+    told: Option<&Value>,
+    nssai_of: NssaiOf,
+) -> DbiResult<(NextgcoreSubscriptionData, Option<String>)> {
+    let unmarked = |data, why: &dyn std::fmt::Display| {
+        let ue = log_ue(supi);
+        log::warn!("[{ue}] a change of the slices is not marked now: {why}");
+        Ok((data, None))
+    };
+    for _ in 0..TRIES {
+        let given = match given_slices(supi) {
+            Ok(given) => given,
+            // The record cannot be read either, and the consumer does not wait twice.
+            Err(e @ (DbiError::Timeout(_) | DbiError::Busy)) => return Err(e),
+            Err(e) => return unmarked(nextgcore_dbi_subscription_data(supi)?, &e),
         };
-        if doc["nssai"] == now {
-            return Err(open_time(doc));
+        let data = match nextgcore_dbi_subscription_data(supi) {
+            Err(DbiError::SubscriberNotFound(id)) => {
+                if given.is_some() {
+                    if let Err(e) = forget_given_slices(supi) {
+                        log::warn!("[{}] its slices are still kept: {e}", log_ue(supi));
+                    }
+                }
+                return Err(DbiError::SubscriberNotFound(id));
+            }
+            read => read?,
+        };
+        let now = text_of(nssai_of(&data).as_ref());
+        let new = match (&given, told) {
+            (Some(given), _) if given.nssai == now => return Ok((data, open_time(given))),
+            (Some(given), _) => changed(given, now),
+            (None, Some(told)) if text_of(Some(told)) != now => {
+                changed(&GivenSlices::default(), now)
+            }
+            (None, _) => GivenSlices {
+                nssai: now,
+                ..GivenSlices::default()
+            },
+        };
+        match replace_given_slices(supi, given.as_ref(), &new) {
+            Ok(true) => return Ok((data, open_time(&new))),
+            Ok(false) => {}
+            Err(e) => return unmarked(data, &e),
         }
-        let mut doc = doc.clone();
-        doc["isOpen"] = (!now.is_null()).into();
-        if !now.is_null() {
-            // Never the time of the change before, whose acknowledgement may still come.
-            let clock = nextgcore_sbi::datetime::now_epoch_secs();
-            let time = epoch(&doc[TIME]).map_or(clock, |before| clock.max(before + 1));
-            doc[TIME] = nextgcore_sbi::datetime::epoch_to_rfc3339(time).into();
-        }
-        doc["nssai"] = now;
-        Ok(doc)
-    });
-    match changed {
-        Ok((doc, _)) => open_time(&doc),
-        Err(mark) => mark,
     }
+    unmarked(
+        nextgcore_dbi_subscription_data(supi)?,
+        &"it changes all the time",
+    )
 }
 
-/// `am_data` of `supi` with the mark in its slices.
-pub fn marked(ds: &UdrDataStore, supi: &str, mut am_data: Value) -> Value {
-    if let Some(time) = mark(ds, supi, am_data.get("nssai")) {
-        am_data["nssai"][TIME] = time.into();
+/// `am_data` with the mark `time` in its slices.
+pub fn marked(mut am_data: Value, time: Option<&str>) -> Value {
+    if let (Some(time), Some(nssai)) = (time, am_data.get_mut("nssai")) {
+        nssai[TIME] = time.into();
     }
     am_data
 }
@@ -90,17 +168,12 @@ pub fn put_into(changes: &mut [Value], time: &str) {
     }
 }
 
-/// Forget `supi`, a subscriber that is gone.
-pub fn forget(ds: &UdrDataStore, supi: &str) {
-    if ds.doc_get(COLLECTION, supi).is_some() {
-        ds.doc_remove(COLLECTION, supi);
-    }
-}
-
 /// The `NssaiAckData` of `supi`.
-pub fn acknowledgement(ds: &UdrDataStore, supi: &str) -> Option<Value> {
-    let doc = ds.doc_get(COLLECTION, supi)?;
-    doc.get("ack").cloned()
+pub async fn acknowledgement(supi: &str) -> DbiResult<Option<Value>> {
+    let supi = supi.to_string();
+    let given = run_blocking(move || given_slices(&supi)).await?;
+    let ack = given.and_then(|given| given.ack);
+    Ok(ack.and_then(|ack| serde_json::from_str(&ack).ok()))
 }
 
 /// What `body` lacks to be an `NssaiAckData`: the member, and whether it is there.
@@ -125,15 +198,24 @@ pub fn wrong_member(body: &Value) -> Option<(&'static str, bool)> {
 }
 
 /// Store `ack`, an `NssaiAckData`. `ACK_RECEIVED` with the time of the mark ends it; one for an
-/// older change does not. False when nothing is known of `supi`.
-pub fn acknowledge(ds: &UdrDataStore, supi: &str, ack: Value) -> bool {
-    let stored = ds.update(DocRef::Doc(COLLECTION, supi), |doc| {
-        let mut doc = doc.ok_or(())?.clone();
-        if ack["ueUpdateStatus"] == "ACK_RECEIVED" && epoch(&ack[TIME]) == epoch(&doc[TIME]) {
-            doc["isOpen"] = false.into();
+/// older change does not. False when no slices of `supi` were given.
+pub async fn acknowledge(supi: &str, ack: &Value) -> DbiResult<bool> {
+    let supi = supi.to_string();
+    let time = epoch(&ack[TIME]).filter(|_| ack["ueUpdateStatus"] == "ACK_RECEIVED");
+    let ack = ack.to_string();
+    run_blocking(move || {
+        for _ in 0..TRIES {
+            let Some(given) = given_slices(&supi)? else {
+                return Ok(false);
+            };
+            let mut new = given.clone();
+            new.is_open &= time.is_none() || time != given.changed_at;
+            new.ack = Some(ack.clone());
+            if new == given || replace_given_slices(&supi, Some(&given), &new)? {
+                return Ok(true);
+            }
         }
-        doc["ack"] = ack;
-        Ok::<_, ()>(doc)
-    });
-    stored.is_ok()
+        Err(DbiError::Retry)
+    })
+    .await
 }

@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use nextgcore_dbi::fake_mongo::FakeMongo;
 use nextgcore_dbi::mongodb::bson::{doc, oid::ObjectId, Bson, Document};
+use nextgcore_dbi::store::Store;
 use nextgcore_dbi::{nextgcore_dbi_session_data, nextgcore_dbi_subscription_data, test_store};
 use serde_json::{json, Value};
 
-use crate::{build_router, AppState, SharedState, DASHBOARD_HTML};
+use crate::{build_router, db_delete_subscriber, AppState, SharedState, DASHBOARD_HTML};
 
 const IMSI: &str = "999700000000001";
 const K: &str = "465B5CE8B199B49FAA5F0A2EE238A6BC";
@@ -635,4 +636,33 @@ async fn a_new_subscriber_has_no_empty_lists_3988() {
         .await;
     let read: serde_json::Value = serde_json::from_str(&read.1).unwrap();
     assert_eq!((&read["slice"], &read["msisdn"]), (&json!([]), &json!([])));
+}
+
+/// What the UDR keeps about the slices of a subscriber goes with the subscriber, and only then.
+#[test]
+fn the_kept_slices_go_with_the_subscriber_3971() {
+    for deleted in [0, 1] {
+        let store = FakeMongo::start(move |command| {
+            let is_delete = command.contains_key("delete");
+            is_delete.then(|| doc! { "ok": 1, "n": deleted })
+        });
+        let of = Store::connect(&store.uri("")).expect("connects");
+        let done = db_delete_subscriber(&of.collection("subscribers"), "001010000003971");
+        assert_eq!(done.expect("answered"), deleted == 1);
+        let commands = store.commands();
+        let of_slices = commands
+            .iter()
+            .filter(|c| c.get_str("delete") == Ok("given_slices"))
+            .map(|c| c.get_array("deletes").expect("one")[0].as_document());
+        let of_slices: Vec<_> = of_slices
+            .map(|one| {
+                one.expect("one")
+                    .get_document("q")
+                    .expect("a filter")
+                    .clone()
+            })
+            .collect();
+        let wanted = vec![doc! { "_id": "imsi-001010000003971" }; deleted as usize];
+        assert_eq!(of_slices, wanted);
+    }
 }

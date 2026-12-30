@@ -164,14 +164,28 @@ async fn the_mark_of_the_udr_goes_to_the_consumers_3959() {
     assert_eq!(told["/nssai"]["newValue"][TIME], SECOND);
     let docs = super::told(SUPI).expect("told").docs;
     assert_eq!(docs["am-data"], slices(&[3]));
+}
 
-    // A UDR of an older version marks nothing.
+/// A UDR of an older version marks nothing and does not have the resource: the change is told as
+/// before, and the AMF that acknowledges one all the same does not have to repeat it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+async fn a_udr_of_an_older_version_marks_nothing_3971() {
+    let udr = keeping_udr().await;
+    let _locks = setup(&udr.1).await;
+    let rig = Rig::new(udr).await;
+    rig.subscribe("am-data").await;
     let told = rig.change(slices(&[4])).await;
     assert_eq!(told["/am-data"]["newValue"], slices(&[4])["nssai"]);
+    assert_eq!(rig.time().await, Value::Null);
+    let (_old, base, _) = stub(404).await;
+    let port = base.rsplit(':').next().expect("port");
+    std::env::set_var("UDR_SBI_PORT", port);
+    assert_eq!(rig.acknowledge(json!({ TIME: FIRST })).await.0, 204);
 }
 
 /// The acknowledgement goes to the UDR with the time that the AMF gave. The AMF is told when the
-/// UDR did not take it, but not when it does not have the resource.
+/// UDR did not take it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
 async fn the_acknowledgement_goes_to_the_udr_3971() {
@@ -188,10 +202,6 @@ async fn the_acknowledgement_goes_to_the_udr_3971() {
     rig.udr.lock().unwrap().down = true;
     let failed = (502, json!("INBOUND_SERVER_ERROR"));
     assert_eq!(rig.acknowledge(json!({ TIME: FIRST })).await, failed);
-    let (_old, base, _) = stub(404).await;
-    let port = base.rsplit(':').next().expect("port");
-    std::env::set_var("UDR_SBI_PORT", port);
-    assert_eq!(rig.acknowledge(json!({ TIME: FIRST })).await.0, 204);
 }
 
 /// What is no `AcknowledgeInfo` is refused and does not reach the UDR, and only PUT is allowed.

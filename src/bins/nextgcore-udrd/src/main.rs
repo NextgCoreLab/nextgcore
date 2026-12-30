@@ -1365,7 +1365,7 @@ async fn handle_subscription_data(
         "provisioned-data" => handle_provisioned_data(supi, parts, 5, method, request).await,
         "context-data" => handle_context_data(supi, parts, method, request).await,
         "ue-update-confirmation-data" if parts.len() == 6 && parts[5] == "subscribed-snssais" => {
-            handle_slices_ack(supi, method, request)
+            handle_slices_ack(supi, method, request).await
         }
         // #87: the Parameter Provision documents the UDM's Nudm_PP producer
         // reads and writes (TS 29.505 §5.2.13).
@@ -1400,15 +1400,15 @@ async fn handle_subscription_data(
 
 /// `/subscription-data/{ueId}/ue-update-confirmation-data/subscribed-snssais` (TS 29.505
 /// §5.2.25B, #3971): whether the UE has acknowledged the last change of its slices.
-fn handle_slices_ack(supi: &str, method: &str, request: &SbiRequest) -> SbiResponse {
-    let ds = data_store::store();
+async fn handle_slices_ack(supi: &str, method: &str, request: &SbiRequest) -> SbiResponse {
     let unknown = |cause| send_not_found("No acknowledgement of the slices", Some(cause));
     match method {
-        "GET" => match slice_change::acknowledgement(ds, supi) {
-            Some(ack) => {
+        "GET" => match slice_change::acknowledgement(supi).await {
+            Ok(Some(ack)) => {
                 SbiResponse::with_status(200).with_body(ack.to_string(), "application/json")
             }
-            None => unknown("DATA_NOT_FOUND"),
+            Ok(None) => unknown("DATA_NOT_FOUND"),
+            Err(e) => store_read_failure(supi, "ue-update-confirmation-data", &e),
         },
         "PUT" => {
             let ack = match parse_json_body(request) {
@@ -1425,9 +1425,10 @@ fn handle_slices_ack(supi: &str, method: &str, request: &SbiRequest) -> SbiRespo
             let path = format!(
                 "/nudr-dr/v2/subscription-data/{supi}/ue-update-confirmation-data/subscribed-snssais"
             );
-            let _in_order = change_in_order();
-            if !slice_change::acknowledge(ds, supi, ack.clone()) {
-                return unknown("USER_NOT_FOUND");
+            match slice_change::acknowledge(supi, &ack).await {
+                Ok(true) => {}
+                Ok(false) => return unknown("USER_NOT_FOUND"),
+                Err(e) => return store_read_failure(supi, "ue-update-confirmation-data", &e),
             }
             notify_subscription_data_change(supi, &path, Some(&ack));
             SbiResponse::with_status(204)
@@ -3064,34 +3065,26 @@ async fn handle_provisioned_data(
 
     log::info!("[{ue}] GET provisioned-data/{dataset}", ue = log_ue(supi));
 
-    let subscription_data =
-        match nextgcore_dbi::subscription::nextgcore_dbi_subscription_data_async(supi.to_string())
-            .await
-        {
-            Ok(data) => data,
-            Err(e) => {
-                if matches!(e, nextgcore_dbi::DbiError::SubscriberNotFound(_)) {
-                    slice_change::forget(data_store::store(), supi);
-                }
-                return store_read_failure(supi, "provisioned-data", &e);
-            }
-        };
-    let marked = |am_data| slice_change::marked(data_store::store(), supi, am_data);
+    // Partial retrieval of the combined set by `dataset-names` (udrd-03); without it all.
+    let requested = request.http.params.get("dataset-names");
+    let requested = requested.and_then(|raw| parse_dataset_names(raw));
+    let include = |name: &str| -> bool { requested.as_ref().is_none_or(|set| set.contains(name)) };
+
+    let read = if dataset == "am-data" || (dataset.is_empty() && include("AM")) {
+        slice_change::read(supi, None, nssai_of).await
+    } else {
+        let read = nextgcore_dbi::subscription::nextgcore_dbi_subscription_data_async(supi.into());
+        read.await.map(|data| (data, None))
+    };
+    let (subscription_data, mark) = match read {
+        Ok(read) => read,
+        Err(e) => return store_read_failure(supi, "provisioned-data", &e),
+    };
+    let marked = |am_data| slice_change::marked(am_data, mark.as_deref());
 
     let response = match dataset {
         "" => {
             // Combined provisioned-data GET (TS 29.504 §6.1 / TS 29.505 §5.4.2.8).
-            // When `dataset-names` is present, return only the requested members;
-            // absent param returns the full default set (udrd-03).
-            let requested = request
-                .http
-                .params
-                .get("dataset-names")
-                .and_then(|raw| parse_dataset_names(raw));
-
-            let include =
-                |name: &str| -> bool { requested.as_ref().is_none_or(|set| set.contains(name)) };
-
             let mut combined = serde_json::Map::new();
             if include("AM") {
                 warn_of_unusable_info(&subscription_data);
@@ -4246,6 +4239,11 @@ fn provisioned_data_set(
     }
 }
 
+/// The slices of a record as the am-data has them.
+fn nssai_of(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> Option<serde_json::Value> {
+    build_am_data(data).get("nssai").cloned()
+}
+
 /// `supi`'s provisioned data, or `None` when it cannot be read now.
 async fn read_watched_data(
     supi: &str,
@@ -4268,14 +4266,19 @@ async fn am_data_watch_baseline(sub_id: &str) {
     else {
         return;
     };
-    let Some(data) = read_watched_data(&supi).await else {
+    let sets = data_store::watched_data_sets(&sub, &supi);
+    let data = if sets.contains(&"am-data") {
+        // #3971: what a change of the slices is compared with.
+        let read = slice_change::read(&supi, None, nssai_of).await;
+        read.ok().map(|(data, _)| std::sync::Arc::new(data))
+    } else {
+        read_watched_data(&supi).await
+    };
+    let Some(data) = data else {
         return;
     };
-    for set in data_store::watched_data_sets(&sub, &supi) {
+    for set in sets {
         if let Some(now) = provisioned_data_set(&data, set) {
-            if set == "am-data" {
-                slice_change::mark(data_store::store(), &supi, now.get("nssai"));
-            }
             let key = data_store::notified_key(sub_id, set);
             data_store::store().doc_put(data_store::DATA_NOTIFIED_COLLECTION, &key, now);
         }
@@ -4413,13 +4416,32 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
     let mut supis: Vec<String> = due.iter().map(|(supi, _)| supi.clone()).collect();
     supis.sort();
     supis.dedup();
+    // The am-data that each was told: only when its slices are others now is their mark needed.
+    let mut told_am_data = std::collections::HashMap::<String, Vec<serde_json::Value>>::new();
+    for (supi, sub) in &due {
+        if let Some(told) = ds.doc_get(NOTIFIED, &data_store::notified_key(&sub.id, "am-data")) {
+            told_am_data.entry(supi.clone()).or_default().push(told);
+        }
+    }
     let mut reads = tokio::task::JoinSet::new();
     for supi in supis {
         let limit = limit.clone();
+        let mut told = told_am_data.remove(&supi).unwrap_or_default();
         reads.spawn(async move {
             let _permit = limit.acquire_owned().await.ok();
-            let now = read_watched_data(&supi).await;
-            (supi, now)
+            let Some(now) = read_watched_data(&supi).await else {
+                return (supi, None);
+            };
+            let nssai = nssai_of(&now);
+            told.retain(|told| told.get("nssai") != nssai.as_ref());
+            let Some(mut told) = told.pop() else {
+                return (supi, Some((now, None)));
+            };
+            let told = told["nssai"].take();
+            match slice_change::read(&supi, Some(told), nssai_of).await {
+                Ok((data, mark)) => (supi, Some((std::sync::Arc::new(data), mark))),
+                Err(_) => (supi, Some((now, None))),
+            }
         });
     }
     let mut read = std::collections::HashMap::new();
@@ -4432,7 +4454,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
     // One notification per changed subscription, concurrently.
     let mut sends = tokio::task::JoinSet::new();
     for (supi, sub) in due {
-        let Some(data) = read.get(&supi) else {
+        let Some((data, mark)) = read.get(&supi) else {
             continue;
         };
         let mut changed = Vec::new();
@@ -4441,10 +4463,6 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
             let Some(now) = provisioned_data_set(data, set) else {
                 continue;
             };
-            // #3971: not in what the subscriber was told, or its end would be a change.
-            let mark = (set == "am-data")
-                .then(|| slice_change::mark(ds, &supi, now.get("nssai")))
-                .flatten();
             let key = data_store::notified_key(&sub.id, set);
             match ds.doc_get(NOTIFIED, &key) {
                 None => {
@@ -4453,7 +4471,8 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
                 Some(told) if told == now => {}
                 Some(told) => {
                     let mut changes = data_store::provisioned_data_changes(&told, &now);
-                    if let Some(time) = &mark {
+                    // #3971: not in what the subscriber was told, or its end would be a change.
+                    if let Some(time) = mark.as_deref().filter(|_| set == "am-data") {
                         slice_change::put_into(&mut changes, time);
                     }
                     changed.push((data_store::provisioned_data_path(&supi, set), changes));
