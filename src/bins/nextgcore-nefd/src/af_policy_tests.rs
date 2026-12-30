@@ -248,7 +248,7 @@ fn a_refusal_comes_before_any_southbound_call() {
         );
     }
 
-    // The stand-in knows no GPSI: 404 is the UDM's answer.
+    // The stand-in answers a GET with 204, which names no SUPI: 503 (#3883).
     let covered = vec![
         t8(Some(AF), "msisdn", "491700000001"),
         nnef("inside", "UE_MOBILITY", supi),
@@ -256,7 +256,7 @@ fn a_refusal_comes_before_any_southbound_call() {
     ];
     let got = answers(policies(LIST, true).unwrap(), covered);
     let status: Vec<u16> = got.iter().map(|(a, _)| a.status).collect();
-    assert_eq!(status, [404, 201, 201]);
+    assert_eq!(status, [503, 201, 201]);
     assert!(got[0].1 > 0, "the UDM was asked");
 
     // No list: `production` refuses, `dev` does not.

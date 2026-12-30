@@ -510,18 +510,19 @@ async fn udm_external_id(udm_uri: Option<String>, supi: &str) -> Lookup {
     let path = format!("/nudm-sdm/v2/{supi}/id-translation-result?requested-gpsi-type=EXT_ID");
     match client.get(&path).await {
         Ok(r) if r.status == 200 => {
-            let gpsi = r
-                .http
-                .content
-                .as_deref()
-                .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
-                .and_then(|v| v.get("gpsi")?.as_str().map(str::to_string));
-            match gpsi.as_deref().map(external_id_of_gpsi) {
+            let body = r.http.content.as_deref().unwrap_or("null");
+            let result: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let gpsi = result["gpsi"].as_str();
+            match gpsi.map(external_id_of_gpsi) {
                 Some(Some(e)) => Lookup::Found(e.to_string()),
                 Some(None) => Lookup::NotFound(format!(
                     "the UDM's gpsi {gpsi:?} is not an extid-username@realm"
                 )),
-                None => Lookup::NotFound("the UDM returned no EXT_ID gpsi".into()),
+                None if result["supi"].is_string() => {
+                    Lookup::NotFound("the UDM returned no EXT_ID gpsi".into())
+                }
+                // #3883: `supi` is mandatory in an IdTranslationResult.
+                None => Lookup::Unavailable("UDM id-translation-result carried no supi".into()),
             }
         }
         Ok(r) if r.status == 404 => Lookup::NotFound("the UDM answered 404".into()),
@@ -812,7 +813,9 @@ mod tests {
             let port = nextgcore_sbi::test_support::refused_port();
             let dead = format!("http://127.0.0.1:{port}");
             let t = token(&signing_key(), "NEF", SERVICE_NAME);
-            for (bsf_at, udm_at) in [(&dead, &udm_uri), (&bsf_uri, &dead)] {
+            // #3883: 200, and no IdTranslationResult.
+            let (_n, no_result, _) = stub(|_, _| SbiResponse::with_status(200)).await;
+            for (bsf_at, udm_at) in [(&dead, &udm_uri), (&bsf_uri, &dead), (&bsf_uri, &no_result)] {
                 let st = state(bsf_at, udm_at).await;
                 let refused = retrieve(&st, &request(IP, Some(&t))).await;
                 assert_eq!(refused.status, 503, "BSF {bsf_at}, UDM {udm_at}");
