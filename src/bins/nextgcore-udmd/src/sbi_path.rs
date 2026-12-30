@@ -540,15 +540,18 @@ async fn known_or_discovered(
 pub(crate) fn register_rediscovery_hook() {
     global_context().set_rediscovery_hook(std::sync::Arc::new(|nf_type, _service| {
         Box::pin(async move {
+            // The UDM has no use for others, so there is nothing to ask again.
             if !matches!(nf_type, NfType::Udr | NfType::Ausf) {
-                return;
+                return true;
             }
             let Ok((host, port)) = nrf_endpoint().await else {
-                return;
+                return false;
             };
-            if let Err(e) = bounded_search(discover_type(&host, port, nf_type)).await {
+            let found = bounded_search(discover_type(&host, port, nf_type)).await;
+            if let Err(e) = &found {
                 log::debug!("Re-discovery of the {} failed: {e}", nf_type.to_str());
             }
+            found.is_ok()
         })
     }));
 }

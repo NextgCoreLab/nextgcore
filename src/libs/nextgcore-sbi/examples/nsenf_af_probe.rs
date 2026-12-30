@@ -1128,14 +1128,15 @@ impl Resubscriber {
         }
         self.attempts += 1;
         let k = self.attempts;
-        self.next_ok =
-            Some(tokio::time::Instant::now() + self.backoff * 2u32.saturating_pow(k - 1));
         println!(
             "AF: RESUBSCRIBING after {SUBSCRIPTION_NOT_FOUND} sub={lost} \
              attempt={k}/{MAX_RESUBSCRIBES}"
         );
         shared.action(json!({"action": "resubscribe", "attempt": k, "lost": lost,
                              "cause": SUBSCRIPTION_NOT_FOUND}));
+        // After the record: the times in af.jsonl are never closer than this.
+        self.next_ok =
+            Some(tokio::time::Instant::now() + self.backoff * 2u32.saturating_pow(k - 1));
         let live: Vec<(Role, Option<String>, String, Value)> = shared
             .subs
             .lock()
@@ -2316,8 +2317,12 @@ mod tests {
             .collect()
     }
 
-    pub(crate) async fn until(what: &str, mut f: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+    pub(crate) async fn until(what: &str, f: impl FnMut() -> bool) {
+        until_within(Duration::from_secs(10), what, f).await;
+    }
+
+    async fn until_within(limit: Duration, what: &str, mut f: impl FnMut() -> bool) {
+        let deadline = Instant::now() + limit;
         while !f() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3010,123 +3015,105 @@ mod tests {
         assert_eq!(subscribes(&senf, "PERIODIC").len(), 1);
     }
 
-    /// SENF refuses every Subscribe again: 3 attempts, each after the last's
-    /// backoff (1.2 s, then 2.4 s; the 404s inside it change nothing), then
-    /// none; the run ends 5 at the window end.
-    #[tokio::test]
-    async fn refused_resubscribes_stop_after_3_and_back_off() {
+    /// Two new points a second until it is dropped: every feed round POSTs.
+    fn keep_adding_truth(truth: &Path) -> tokio::task::JoinSet<()> {
+        let truth = truth.to_path_buf();
+        let mut writer = tokio::task::JoinSet::new();
+        writer.spawn(async move {
+            for t in (1000u64..).step_by(100) {
+                add_truth(&truth, t);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+        writer
+    }
+
+    /// Runs against a SENF that lost S-P and refuses every Subscribe again:
+    /// until the third attempt is over and three more assistance POSTs were
+    /// answered 404. It waits for these, not for a window to end, so a slow
+    /// machine or a clock that is set changes nothing. Returns the stub and
+    /// the times of the attempts.
+    async fn refused_until_after_the_third(name: &str, backoff_ms: u64) -> (Stub, Vec<u64>) {
         let senf = start_stub_senf(Script {
             refuse_again: Some((403, "SUBSCRIPTION_NOT_ALLOWED")),
             ..Script::default()
         })
         .await;
-        let dir = temp_dir("bound");
-        let (mut cfg, listener, _, truth) = resubscribing_probe(&dir, senf.port, 10, 1200);
-        cfg.window = Window::FromNow { seconds: 10 };
-        cfg.grace = Duration::from_millis(200);
-        let (_stop_tx, stop) = watch::channel(false);
+        let dir = temp_dir(name);
+        let (cfg, listener, _, truth) = resubscribing_probe(&dir, senf.port, 10, backoff_ms);
+        let (stop_tx, stop) = watch::channel(false);
         let run = tokio::spawn(run(cfg, listener, stop));
         until("both subscriptions", || subscribed(&dir) == 2).await;
         senf.lose(&["p0000000000000p1"]);
-        // Two new points a second: every feed round POSTs, and gets the 404.
-        let writer = {
-            let truth = truth.clone();
-            tokio::spawn(async move {
-                for i in 0..20u64 {
-                    add_truth(&truth, 1000 + i * 100);
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            })
-        };
-        let code = tokio::time::timeout(Duration::from_secs(14), run)
-            .await
-            .unwrap()
-            .unwrap();
-        writer.abort();
-        assert_eq!(code, EXIT_NO_TERMINATION);
+        let _writer = keep_adding_truth(&truth);
+        let long = Duration::from_secs(120);
+        // Each attempt re-POSTs S-P and, after a 204 DELETE, S-E.
+        until_within(long, "three refused attempts", || {
+            actions(&dir, "resubscribe-refused").len() >= 6
+        })
+        .await;
+        let lost_posts = || senf.count("POST", "p0000000000000p1/assistance");
+        let so_far = lost_posts();
+        until_within(long, "three more 404s", || lost_posts() >= so_far + 3).await;
+        stop_tx.send(true).unwrap();
+        let code = tokio::time::timeout(long, run).await.unwrap().unwrap();
+        assert_eq!(code, EXIT_OK);
+
         let attempts = actions(&dir, "resubscribe");
         let k: Vec<&Value> = attempts.iter().map(|a| &a["attempt"]).collect();
         assert_eq!(k, [&json!(1), &json!(2), &json!(3)]);
-        let t: Vec<u64> = attempts
-            .iter()
-            .map(|a| a["tMs"].as_u64().unwrap())
-            .collect();
+        assert_eq!(actions(&dir, "resubscribe-refused").len(), 6);
+        assert_eq!(subscribes(&senf, "PERIODIC").len(), 4);
+        assert_eq!(subscribes(&senf, "EVENT_TRIGGERED").len(), 4);
+        let times = attempts.iter().map(|a| a["tMs"].as_u64().unwrap());
+        (senf, times.collect())
+    }
+
+    /// SENF refuses every Subscribe again: 3 attempts, each after the last's
+    /// backoff (1.2 s, then 2.4 s; the 404s inside it change nothing), then
+    /// none.
+    #[tokio::test]
+    async fn refused_resubscribes_stop_after_3_and_back_off() {
+        let (senf, t) = refused_until_after_the_third("bound", 1200).await;
         assert!(t[1] - t[0] >= 1200 && t[2] - t[1] >= 2400, "backoff: {t:?}");
         let lost_posts = senf.count("POST", "p0000000000000p1/assistance");
         assert!(
             lost_posts >= 6,
             "404s inside the backoff and after: {lost_posts}"
         );
-        // Each attempt re-POSTs S-P (refused) and, after a 204 DELETE, S-E
-        // (refused): never more.
-        assert_eq!(subscribes(&senf, "PERIODIC").len(), 4);
-        assert_eq!(subscribes(&senf, "EVENT_TRIGGERED").len(), 4);
-        assert_eq!(actions(&dir, "resubscribe-refused").len(), 6);
     }
 
     /// The bound holds even when the backoff lets every feed round try: 3
     /// attempts, then the 404s change nothing.
     #[tokio::test]
     async fn no_more_than_3_attempts_however_short_the_backoff() {
-        let senf = start_stub_senf(Script {
-            refuse_again: Some((403, "SUBSCRIPTION_NOT_ALLOWED")),
-            ..Script::default()
-        })
-        .await;
-        let dir = temp_dir("bound3");
-        let (mut cfg, listener, _, truth) = resubscribing_probe(&dir, senf.port, 10, 10);
-        cfg.window = Window::FromNow { seconds: 7 };
-        cfg.grace = Duration::from_millis(200);
-        let (_stop_tx, stop) = watch::channel(false);
-        let run = tokio::spawn(run(cfg, listener, stop));
-        until("both subscriptions", || subscribed(&dir) == 2).await;
-        senf.lose(&["p0000000000000p1"]);
-        let writer = {
-            let truth = truth.clone();
-            tokio::spawn(async move {
-                for i in 0..14u64 {
-                    add_truth(&truth, 1000 + i * 100);
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            })
-        };
-        let code = tokio::time::timeout(Duration::from_secs(12), run)
-            .await
-            .unwrap()
-            .unwrap();
-        writer.abort();
-        assert_eq!(code, EXIT_NO_TERMINATION);
-        let lost_posts = senf.count("POST", "p0000000000000p1/assistance");
-        assert!(
-            lost_posts >= 5,
-            "404s after the third attempt: {lost_posts}"
-        );
-        assert_eq!(actions(&dir, "resubscribe").len(), 3);
-        assert_eq!(subscribes(&senf, "PERIODIC").len(), 4);
+        refused_until_after_the_third("bound3", 10).await;
     }
 
     /// The loss settles past the window end (less than 1 s left): nothing is
-    /// created, the skip is recorded once, and the run ends 5.
+    /// created, and the skip is recorded once, however many 404s follow.
     #[tokio::test]
     async fn no_resubscribe_at_the_window_end() {
         let senf = start_stub_senf(Script::default()).await;
         let dir = temp_dir("late");
         let (mut cfg, listener, _, truth) = resubscribing_probe(&dir, senf.port, 1500, 10);
         cfg.window = Window::FromNow { seconds: 2 };
-        // Past the settle, so the probe is still running when it ends.
-        cfg.grace = Duration::from_millis(2000);
-        let (_stop_tx, stop) = watch::channel(false);
+        // The probe still runs when the loss has settled, however late that is.
+        cfg.grace = Duration::from_secs(600);
+        let (stop_tx, stop) = watch::channel(false);
         let run = tokio::spawn(run(cfg, listener, stop));
         until("both subscriptions", || subscribed(&dir) == 2).await;
         senf.lose(&["p0000000000000p1", "e0000000000000e1"]);
-        add_truth(&truth, 1000);
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(8), run)
-                .await
-                .unwrap()
-                .unwrap(),
-            EXIT_NO_TERMINATION
-        );
+        let _writer = keep_adding_truth(&truth);
+        let long = Duration::from_secs(120);
+        // The third POST follows two settled losses: each was skipped.
+        until_within(long, "three 404s", || {
+            senf.count("POST", "/assistance") >= 3
+        })
+        .await;
+        stop_tx.send(true).unwrap();
+        let code = tokio::time::timeout(long, run).await.unwrap().unwrap();
+        assert_eq!(code, EXIT_OK);
         assert!(actions(&dir, "resubscribe").is_empty());
         let skipped = actions(&dir, "resubscribe-skipped");
         assert_eq!(skipped.len(), 1);

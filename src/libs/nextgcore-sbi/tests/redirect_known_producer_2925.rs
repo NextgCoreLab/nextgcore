@@ -25,7 +25,7 @@ async fn turn() -> tokio::sync::MutexGuard<'static, ()> {
     static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let turn = TURN.lock().await;
     global_context().clear_nf_instances().await;
-    global_context().set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+    global_context().set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
     turn
 }
 
@@ -465,6 +465,7 @@ async fn an_unknown_producer_is_looked_for_at_the_nrf_once() {
             global_context()
                 .add_nf_instance(instance("sdm-new", port, SbiServiceType::NudmSdm))
                 .await;
+            true
         })
     }));
     for _ in 0..2 {
