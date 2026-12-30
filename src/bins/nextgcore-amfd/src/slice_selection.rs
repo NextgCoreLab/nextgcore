@@ -22,7 +22,8 @@ pub fn normal(s: &SNssai) -> SNssai {
     }
 }
 
-fn holds(list: &[SNssai], s: &SNssai) -> bool {
+/// Whether `s` is in `list`.
+pub(crate) fn holds(list: &[SNssai], s: &SNssai) -> bool {
     list.iter().any(|x| normal(x) == normal(s))
 }
 
@@ -83,6 +84,24 @@ impl Subscription {
             slices: subscribed_from_json(nssai),
             suppress_groups: nssai["suppressNssrgInd"] == true,
         }
+    }
+
+    /// Whether `other` says the same, in any order.
+    pub(crate) fn is_same_as(&self, other: &Self) -> bool {
+        let has_all = |a: &Self, b: &Self| b.slices.iter().all(|s| a.slices.contains(s));
+        self.suppress_groups == other.suppress_groups
+            && has_all(self, other)
+            && has_all(other, self)
+    }
+
+    /// Whether all of `nssai` can be read: there is a default S-NSSAI, and each one is one.
+    pub(crate) fn is_readable(nssai: &serde_json::Value) -> bool {
+        let all_are_slices = |list: &serde_json::Value| {
+            let list = list.as_array().filter(|list| !list.is_empty());
+            list.is_some_and(|list| list.iter().all(|s| snssai_from_json(s).is_some()))
+        };
+        all_are_slices(&nssai["defaultSingleNssais"])
+            && nssai.get("singleNssais").is_none_or(all_are_slices)
     }
 }
 

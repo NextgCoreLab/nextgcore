@@ -91,6 +91,21 @@ impl ConfiguredNssai {
         Self::for_ue(all.collect(), subscription, knows_groups)
     }
 
+    /// Without the slices in `rejected`. `None` when nothing is left.
+    pub(crate) fn without(
+        mut self: Box<Self>,
+        rejected: &[SNssai],
+        subscription: &Subscription,
+    ) -> Option<Box<Self>> {
+        let before = self.slices.len();
+        self.slices
+            .retain(|c| !crate::slice_selection::holds(rejected, &c.s_nssai));
+        if self.slices.len() != before && self.groups.is_some() {
+            self.groups = nssrg_information(&self.slices, subscription);
+        }
+        (!self.slices.is_empty()).then_some(self)
+    }
+
     /// Whether it has `s`.
     pub(crate) fn has(&self, s: &SNssai) -> bool {
         self.slices.iter().any(|c| normal(&c.s_nssai) == normal(s))

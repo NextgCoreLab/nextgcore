@@ -19,13 +19,13 @@ pub(super) type Query = std::collections::HashMap<String, serde_json::Value>;
 /// and Mobility data the features.
 #[derive(Default)]
 pub(super) struct Asked {
-    selections: Vec<Query>,
-    session_slices: Vec<serde_json::Value>,
-    session_dnns: Vec<Option<String>>,
-    subscriptions: Vec<serde_json::Value>,
-    am_data_features: Vec<Option<String>>,
-    released: Vec<(String, String)>,
-    counts: Vec<(String, u64)>,
+    pub(super) selections: Vec<Query>,
+    pub(super) session_slices: Vec<serde_json::Value>,
+    pub(super) session_dnns: Vec<Option<String>>,
+    pub(super) subscriptions: Vec<serde_json::Value>,
+    pub(super) am_data_features: Vec<Option<String>>,
+    pub(super) released: Vec<(String, String)>,
+    pub(super) counts: Vec<(String, u64)>,
 }
 
 /// The Access and Mobility Subscription data with the subscribed slices `nssai`, and what

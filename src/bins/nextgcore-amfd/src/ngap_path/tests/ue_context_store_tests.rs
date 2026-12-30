@@ -1854,6 +1854,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
             sd: Some(SLICE_SD),
         }],
         rejected_nssai: Vec::new(),
+        slices_changed: false,
         ue_ambr: Default::default(),
         am_policy: None,
         assigned_tacs: Vec::new(),
@@ -3246,6 +3247,34 @@ async fn a_taken_over_ue_has_its_policy_and_the_answer_of_the_pcf_2832() {
     assert_eq!(crate::am_policy::rfsp(&ue.amf_ue), Some(5), "of the answer");
     assert_eq!(ue.amf_ue.assigned_tacs, [5, 6], "#3474: of the record");
     crash(&mut peer, id);
+}
+
+/// #3912: a change of the subscribed slices that the UE was not told yet outlives a restart of
+/// the AMF, which selects its slices again. Without one nothing is done.
+#[tokio::test]
+async fn a_change_of_the_slices_outlives_a_restart_3912() {
+    crate::context::amf_context_init(64, 1024, 4096);
+    for (id, is_changed) in [(6_860_611u64, true), (6_860_612, false)] {
+        let backend = Arc::new(MemoryBackend::default());
+        let mut server = storing_server(&backend).await;
+        let supi = format!("imsi-00101000{id}");
+        seed_registered_ue(&mut server, id, id as u32, &supi, "ref-3912", 7777, false);
+        if is_changed {
+            let change = |s: &mut UeNasContext| s.subscribed_slices_changed();
+            server.ue_auth_state.with_mut(id, change);
+        }
+        store_now(&mut server).await;
+        crash(&mut server, id);
+        let rec = backend.get(&supi).expect("stored");
+        assert_eq!(rec.slices_changed, is_changed);
+
+        let mut after = restoring_server().await;
+        let new_id = after.install_restored(&rec).expect("restored");
+        assert_eq!(after.slice_changes.open.contains(&new_id), is_changed);
+        let is_due = |s: &UeNasContext| s.slice_change.due;
+        assert_eq!(after.ue_auth_state.with(new_id, is_due), Some(is_changed));
+        after.forget_ue(new_id);
+    }
 }
 
 /// nextgsim#488: the time the stored location was acquired survives a restart, so a

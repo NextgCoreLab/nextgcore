@@ -130,7 +130,7 @@ impl std::fmt::Debug for GroupsAnswer {
 
 impl UeNasContext {
     /// Whether the record is not to be changed: a registration is under way.
-    fn is_registering(&self) -> bool {
+    pub(super) fn is_registering(&self) -> bool {
         !self.registered || self.procedure.step.is_some()
     }
 

@@ -5,6 +5,7 @@
 use bytes::{BufMut as _, BytesMut};
 use serde_json::Value;
 
+use crate::configured_nssai::ConfiguredNssai;
 use crate::context::{AmfUe, PlmnId, SNssai, Tai5gs};
 use crate::slice_selection::{normal, snssai_from_json};
 
@@ -299,10 +300,15 @@ fn tai_from_json(tai: &Value) -> Option<Tai5gs> {
 /// so they go with each one. `None` when there is nothing to tell.
 pub(crate) fn accept_ie(ue: &AmfUe, priorities: &Priorities) -> Option<Vec<u8>> {
     let held = ue.slice_information.as_ref()?;
-    let configured = ue.configured_nssai.as_ref();
+    let configured = ue.configured_nssai.as_deref();
     if !knows_groups(ue) || !(held.due || configured.is_some()) {
         return None;
     }
+    information_ie(ACCEPT_IEI, &groups_in(held, configured), priorities)
+}
+
+/// The groups of the UE, with the slices that are in its new Configured NSSAI only.
+fn groups_in(held: &SliceInformation, configured: Option<&ConfiguredNssai>) -> Vec<SliceGroup> {
     let mut groups = held.groups.clone();
     if let Some(configured) = configured {
         for group in &mut groups {
@@ -310,14 +316,19 @@ pub(crate) fn accept_ie(ue: &AmfUe, priorities: &Priorities) -> Option<Vec<u8>> 
         }
         groups.retain(|group| !group.slices.is_empty());
     }
-    information_ie(ACCEPT_IEI, &groups, priorities)
+    groups
 }
 
 /// The NSAG information IE for a CONFIGURATION UPDATE COMMAND, the last one of it. The UE
-/// replaces the groups it has (§4.6.2.2). `None` when `ue` has none.
-pub(crate) fn update_ie(ue: &AmfUe, priorities: &Priorities) -> Option<Vec<u8>> {
+/// replaces the groups it has (§4.6.2.2). `None` when `ue` has none. `configured` is the new
+/// Configured NSSAI in the same command.
+pub(crate) fn update_ie(
+    ue: &AmfUe,
+    configured: Option<&ConfiguredNssai>,
+    priorities: &Priorities,
+) -> Option<Vec<u8>> {
     let held = ue.slice_information.as_ref().filter(|_| knows_groups(ue))?;
-    information_ie(UPDATE_IEI, &held.groups, priorities)
+    information_ie(UPDATE_IEI, &groups_in(held, configured), priorities)
 }
 
 fn information_ie(iei: u8, groups: &[SliceGroup], priorities: &Priorities) -> Option<Vec<u8>> {
