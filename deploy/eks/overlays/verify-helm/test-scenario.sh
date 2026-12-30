@@ -98,6 +98,11 @@ for tool in kubectl helm; do
   printf '#!/usr/bin/env bash\nexec python3 "%s/cluster.py" %s "$@"\n' "${here}" "${tool}" >"${T}/bin/${tool}"
   chmod +x "${T}/bin/${tool}"
 done
+# The certificates take the most time, so all runs have the same ones.
+mkdir "${T}/tls"
+PATH="${T}/bin:${PATH}" STUB="${T}/tls" FILES="${T}" "${here}/../../../helm/nf-tls-secrets.sh" chart nextg-demo -f "${T}/base.yaml" >"${T}/tls/version" \
+  && python3 -c 'import json, sys; json.dump(json.load(open(sys.argv[1]))["tls"], open(sys.argv[2], "w"))' "${T}/tls/state.json" "${T}/tls.json" \
+  && ok "the certificates" || nok "the certificates"
 as_it_was() { # DIR: the base runs as before, nothing is left, and no capture holds the password
   python3 - "${T}" "$1" "${here}" <<'PY'
 import base64, json, os, subprocess, sys
@@ -119,28 +124,32 @@ after_fault() { as_it_was "$1"; }
 passes seed ready session store secret
 as_it_was "${T}/good" && ok "the base is as it was" || nok "the base is as it was"
 
-fails job-runs seed 'job=0'
-fails not-seeded seed 'subscribers=0'
-fails open seed 'without-password=answered'
-fails not-ready ready 'pcf= amf=1'
-fails pcf-without ready 'opened=udr,amf'
-fails amf-without ready 'opened=udr,pcf'
-fails no-session "session store secret" 'the UE has no session'
-fails no-record "session store secret" 'the record of the UE is not changed'
-fails other-ambr session 'down=1000000kbps'
-fails no-ping session 'ping=no'
-fails no-context store 'contexts=none'
-fails in-configmap secret 'configmaps=2'
-fails in-pod secret 'workloads=2'
-fails in-event secret 'events=2'
-fails in-log secret 'logs=2'
-fails in-seed secret 'logs=1'
-fails in-release secret 'release=2'
-fails blind secret 'secret=0'
-fails no-logs secret 'logs-of=0'
-stops restarted 'containers restarted'
-stops install 'the chart is not installed'
+fails_all <<'LIST'
+job-runs|seed|job=0
+not-seeded|seed|subscribers=0
+open|seed|without-password=answered
+not-ready|ready|pcf= amf=1
+pcf-without|ready|opened=udr,amf
+amf-without|ready|opened=udr,pcf
+no-session|session store secret|the UE has no session
+no-record|session store secret|the record of the UE is not changed
+other-ambr|session|down=1000000kbps
+no-ping|session|ping=no
+no-context|store|contexts=none
+in-configmap|secret|configmaps=2
+in-pod|secret|workloads=2
+in-event|secret|events=2
+in-log|secret|logs=2
+in-seed|secret|logs=1
+in-release|secret|release=2
+blind|secret|secret=0
+no-logs|secret|logs-of=0
+LIST
+stops_all <<'LIST'
+restarted|containers restarted
+install|the chart is not installed
+stays|the base is not as it was
+base-off|the base is not as it was
+LIST
 as_it_was "${T}/install" && ok "the base is as it was after a failed install" || nok "the base is as it was after a failed install"
-stops stays 'the base is not as it was'
-stops base-off 'the base is not as it was'
 finish

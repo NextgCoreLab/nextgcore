@@ -40,7 +40,7 @@ except FileNotFoundError:
     items = json.load(open(FILES + '/base.json'))['items']
     state = {'replicas': {d['metadata']['name']: d['spec'].get('replicas', 1) for d in items}, 'secrets': {}, 'tls': {},
              'release': None, 'text': '', 'job': False, 'ambr': None, 'attached': None, 'users': [], 'gnb': None}
-    if os.path.exists(FILES + '/tls.json'):  # made by the first run
+    if os.path.exists(FILES + '/tls.json'):  # made before the runs
         state['tls'] = json.load(open(FILES + '/tls.json'))
 
 
@@ -121,7 +121,6 @@ if args[:2] != ['-n', 'nextg-demo']:
         s = json.loads(json.dumps(yaml.safe_load(sys.stdin), default=str))
         s['metadata']['creationTimestamp'] = '2026-01-01T00:00:00Z'
         state['tls'].setdefault(s['metadata']['labels']['nextg.io/nf-tls-ca'], []).append(s)
-        json.dump(state['tls'], open(FILES + '/tls.json', 'w'))
         end()
     refuse('outside the namespace')
 
