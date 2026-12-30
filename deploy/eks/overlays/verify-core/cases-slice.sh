@@ -80,7 +80,7 @@ serving_smf() { # the SMF at which the last session was created
 profile() { # LAST DIGITS OF THE ID: the status and `nsiList` of this profile at the NRF
   printf '%s %s' "$(ask profile "https://nrf:7777/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-00000000$1" "${TLS[@]}")" "$(get profile 'd.get("nsiList")')"
 }
-lists() { echo "$(profile 05f1); $(profile 05f2); $(profile 05f0)"; }
+lists() { echo "$(profile 15f1); $(profile 15f2); $(profile 05f0)"; }
 LISTS="200 ['nsi-1']; 200 ['Slice A, 1']; 200 None"
 listed() { [[ "$(lists)" == "${LISTS}" ]]; }
 all_known() { # the NRF has every NF that the cases need, after its restart
@@ -146,9 +146,9 @@ case_instances() {
 case_other-nrf() {
   local not_asked='The NRF https://nrf-2:7777 of a network slice instance is not asked'
   asked() { log_of nrf-2 | grep -c 'NF Discovery: target=SMF, requester=AMF'; }
-  far() { [[ "$(ask far "${OTHER_NRF}/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-0000000005f3" "${TLS[@]}")" == 200 ]]; }
+  far() { [[ "$(ask far "${OTHER_NRF}/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-0000000015f3" "${TLS[@]}")" == 200 ]]; }
   udm_is udm && scale nrf-2 1 && scale smf-nsi-3 1 && wait_for 90 far || { seen="smf-nsi-3 is not at nrf-2"; return 1; }
-  seen="own NRF: $(profile 05f3 | cut -d' ' -f1)"
+  seen="own NRF: $(profile 15f3 | cut -d' ' -f1)"
   nssf_is nssf-far && other_nrfs "${OTHER_NRF}" && amf_is amf-asks && fresh </dev/null || { seen+="; may ask: no session"; return 1; }
   seen+="; may ask: $(serving_smf) asked=$(yes_if [ "$(asked)" -ge 1 ]) ping=$(yes_if ping_ue)"
   local before

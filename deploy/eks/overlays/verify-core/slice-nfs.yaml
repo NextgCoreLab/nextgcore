@@ -194,7 +194,7 @@ spec:
               value: nrf
             # Pinned to the urn:uuid of smf-nsi-1.crt (docker/rust/certs/nf-identities.txt).
             - name: NEXTGCORE_SMF_INSTANCE_ID
-              value: "6b1d7e3c-0000-4000-8000-0000000005f1"
+              value: "6b1d7e3c-0000-4000-8000-0000000015f1"
             - name: NEXTGCORE_SBI_PROFILE
               value: "dev"
             - name: RUST_LOG
@@ -356,7 +356,7 @@ spec:
               value: nrf
             # Pinned to the urn:uuid of smf-nsi-2.crt (docker/rust/certs/nf-identities.txt).
             - name: NEXTGCORE_SMF_INSTANCE_ID
-              value: "6b1d7e3c-0000-4000-8000-0000000005f2"
+              value: "6b1d7e3c-0000-4000-8000-0000000015f2"
             - name: NEXTGCORE_SBI_PROFILE
               value: "dev"
             - name: RUST_LOG
@@ -518,7 +518,7 @@ spec:
               value: nrf-2
             # Pinned to the urn:uuid of smf-nsi-3.crt (docker/rust/certs/nf-identities.txt).
             - name: NEXTGCORE_SMF_INSTANCE_ID
-              value: "6b1d7e3c-0000-4000-8000-0000000005f3"
+              value: "6b1d7e3c-0000-4000-8000-0000000015f3"
             - name: NEXTGCORE_SBI_PROFILE
               value: "dev"
             - name: RUST_LOG

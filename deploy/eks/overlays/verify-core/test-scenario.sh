@@ -320,7 +320,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     answer 200 '{}'; tell ;;
   "exec deploy/pcf -c pcf -- curl "*" --cacert /etc/nextgcore/certs/ca.crt --cert /etc/nextgcore/certs/pcf.crt --key /etc/nextgcore/certs/pcf.key https://nrf"*":7777/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-"*)
     all="$*" list="" nf=""
-    case "${all: -4}" in 05f0) nf=smf ;; 05f1) nf=smf-nsi-1 list='"nsi-1"' ;; 05f2) nf=smf-nsi-2 list='"Slice A, 1"' ;; 05f3) nf=smf-nsi-3 list='"nsi-3"' ;; esac
+    case "${all: -4}" in 05f0) nf=smf ;; 15f1) nf=smf-nsi-1 list='"nsi-1"' ;; 15f2) nf=smf-nsi-2 list='"Slice A, 1"' ;; 15f3) nf=smf-nsi-3 list='"nsi-3"' ;; esac
     if [[ "${nf}" == smf-nsi-3 && "${all}" != *https://nrf-2:* ]] && ! fault at-both || { [[ -n "${nf}" ]] && ! on "${nf}"; }; then answer 404 '{}'; exit; fi
     if fault no-lists; then list=""; fi
     answer 200 "{\"nfInstanceId\": \"x\"${list:+, \"nsiList\": [${list}]}}" ;;
