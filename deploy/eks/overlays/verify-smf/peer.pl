@@ -829,6 +829,21 @@ sub case_subscription {
     show(sessions => at_upf(), registrations => $put - $delete);
 }
 
+# A subscription with secondaryAuth for two DNNs, and no DN-AAA server for either.
+sub case_secondary_auth {
+    my $log = "$arg{dir}/smf.log";
+    my $from = -s $log // 0;
+    my $needs = { %{ dnn('IPV4', 30, 60) }, secondaryAuth => $true };
+    my $sm = { internet => $needs, ims => $needs, other => dnn('IPV4', 30, 60) };
+    role(udm => udm(\$sm));
+    start('', with_udm());
+    my $answer = sub { my ($ue, $dnn) = @_; return outcome(answer(create($ue, 5, dnn => $dnn))) };
+    show(internet => $answer->(1, 'internet'), again => $answer->(2, 'internet'), ims => $answer->(3, 'ims'), other => $answer->(4, 'other'), upf => at_upf());
+    open my $f, '<', $log or stop("no log: $!");
+    seek $f, $from, 0;
+    show(counted => metric('smf_secondary_authentication_total{result="not_possible"}'), named => join(',', map { /DNN (\S+): the subscription asks for a secondary/ } <$f>));
+}
+
 sub case_admission {
     my $free = { map { $_ => dnn('IPV4', 30, 60) } qw(internet ims other) };
     my ($sm, $more) = ($free, {});

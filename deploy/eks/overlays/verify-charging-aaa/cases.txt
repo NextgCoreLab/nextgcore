@@ -1,0 +1,44 @@
+# The cases of verify-charging-aaa, in the order of a full run: CASE, the issues, and the extended
+# regular expression that what was seen must match. The steps are in scenario.sh. A datagram of the
+# UE is an IP packet of 1000 octets. `used=all` says that the CHF was told of as many octets as came
+# through the UPF, in all requests together, each counted once.
+#
+# no-chf: without a CHF the traffic of a charged rule passes. The log says once that charging is
+# off and once whose rule is not charged, the metric counts it, and the CHF hears of nothing.
+no-chf #2737 ^passed=100 off=1 not-charged=1 counted=yes sessions=0/0$
+# offline: a report after each 1,000,000 octets, one with the change of the cell, and the last one
+# with the release. The sequence numbers have no gap.
+offline #2737 ^passed=2[56][0-9][0-9] opened=1 volume-limit=2 cell-change=yes released=1 numbers=in-order used=all$
+# offline-away: the CHF is away for 20 s, while the UE sends on. Nothing is lost and nothing twice.
+offline-away #2737 ^before=1 passed=2700 meanwhile=1200 opened=1 volume-limit=2 released=1 numbers=in-order used=all$
+# online: a quota of 1,000,000 octets with a threshold of 200,000, the same again, and a last one.
+# Each new quota takes the place of what is left, so 800,000 + 800,000 + 1,000,000 octets and a
+# little more pass, without a gap. Then nothing does, until the CHF asks for a request and gives a
+# quota again.
+online #2737 ^passed=2[67][0-9][0-9] in-a-row=yes thresholds=2 exhausted=1 then=0 asked=204 again=100 how=ONLINE_CHARGING used=all$
+# redirect: after the last quota HTTP is redirected to the page, which the UE finds and loads, and
+# HTTPS does not pass. The same after a restart of the SMF. With another quota all passes. What was
+# used without a quota is reported as offline.
+redirect #3626 ^with a quota: web=200 https=yes; after it: web=302:http://page.example:8080/ page=200 https=no; after a restart: web=302:http://page.example:8080/ page=200 https=no; again: asked=204 web=200 https=yes offline-usage=yes$
+# restrict: the same with RESTRICT_ACCESS and a filterId: only what is in the list of that name.
+restrict #3626 ^with a quota: web=200 https=yes; after it: web=none dns=none page=200 https=no; again: asked=204 web=200 https=yes offline-usage=yes$
+# transfer-policy: an AF names a background data transfer policy. In its time window the flow has
+# the rating group 77 of the policy, at the PCF, and at the CHF for all that the flow carries; then
+# it has the default one. An unknown policy changes nothing, and the AF hears that.
+transfer-policy #2874,#2849 ^created=201 auth=none; unknown: created=201 auth=TP_NOT_KNOWN; in the window: 5004:77 5005:none; after it: 5004:none 5005:none; passed=100/100 group-77=100000 others=100000$
+# aaa-accept: the DN-AAA server of the DNN accepts the UE, which has its identity in the request, or
+# gives it when the SMF asks. A session of a DNN without a server is as before.
+aaa-accept #2670 ^in the request: server=identity,challenge,md5,accept smf=accepted ue=EAP-Success passed=20/20 at-upf=1; when asked: server=identity,challenge,md5,accept smf=accepted ue=EAP-Success passed=20/20 at-upf=1; without a server: server=none smf=none ue=none passed=20/20 at-upf=1; counted=1$
+# aaa-wrong-password: the server rejects the UE, which gets the EAP Failure with 5GSM cause #29.
+aaa-wrong-password #2670 ^server=identity,challenge,md5,reject smf=rejected ue=EAP-Failure cause=29 counted=yes session=no at-upf=0$
+# aaa-no-credentials: a UE that knows of no authentication has no identity: the server is not asked.
+aaa-no-credentials #2670 ^server=none smf=not_possible ue=none cause=29 counted=yes session=no at-upf=0$
+# aaa-silent: the server does not answer. The UE is refused, without an EAP message.
+aaa-silent #2670 ^server=identity,unanswered smf=no_server ue=none cause=29 counted=yes session=no at-upf=0$
+# aaa-authorizes: the server gives the session an address, 10/20 Mbps and a network behind the UE, in
+# place of the 1 Gbps of the subscription. A host in that network answers one in the data network.
+# 4 Mbps pass, and after a CoA-Request with 2/6 Mbps about half of it: 1000 of 2000, and a burst.
+aaa-authorizes #3682 ^address=10\.45\.7\.7/[0-9]+ down=20 behind=5/5 passed=2000; change: answer=ack now=2,6 passed=about-half$
+# aaa-ends: a Disconnect-Request that is made with another secret gets no answer, and the session
+# stays. The right one ends it, with cause #29 for the UE, and the address is free again.
+aaa-ends #3682 ^wrong secret: answer=none not-proven=1 passed=20/20; right one: answer=ack cause=29 at-upf=0; again: address=10\.45\.7\.7/[0-9]+$

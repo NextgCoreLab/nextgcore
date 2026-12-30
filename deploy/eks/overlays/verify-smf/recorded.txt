@@ -285,6 +285,10 @@ framed-routes before second=1 answer=201/EST-ACCEPT uplink=none downlink=none pc
 framed-routes before older=1 n1=none cause=none upf=yes
 framed-routes before changed=204 n1=none cause=none upf=yes
 framed-routes before refused=1 answer=201/EST-ACCEPT uplink=none downlink=none pcf=none left=none
+secondary-auth now internet=403/EST-REJECT-29 again=403/EST-REJECT-29 ims=403/EST-REJECT-29 other=201/EST-ACCEPT upf=1
+secondary-auth now counted=3 named=internet,ims
+secondary-auth before internet=201/EST-ACCEPT again=201/EST-ACCEPT ims=201/EST-ACCEPT other=201/EST-ACCEPT upf=4
+secondary-auth before counted=none named=
 tsc now tscu=1 notify=204 downlink=512:3/4-769:3/4 uplink=512:3/4-769:3/4 containers=00ca0003f1f2f300c5000400000007,010a0002e1e2 told=0
 tsc now removed=204 downlink=none uplink=none containers=none session=200
 tsc now tscu=0 notify=204 downlink=512:3/4-769:3/4 uplink=512:3/4-769:3/4 containers=none told=1
