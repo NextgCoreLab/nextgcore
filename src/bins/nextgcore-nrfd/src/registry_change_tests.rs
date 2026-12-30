@@ -77,6 +77,19 @@ async fn an_update_never_brings_a_deregistered_nf_back() {
     assert_eq!(patch(id, json!([])).await.status, 404);
 }
 
+/// A restore lists the NFs and then arms their timers. One that is removed in between
+/// gets none.
+#[tokio::test]
+async fn a_restore_arms_no_timer_of_a_removed_nf() {
+    let id = "27050000-0000-4000-8000-000000000003";
+    let armed = || HEARTBEAT_TIMERS.lock().expect("lock").contains_key(id);
+    register(id, json!({})).await;
+    disarm_heartbeat_timer(id);
+    assert!(rearm_restored_heartbeat(id) && armed());
+    assert_eq!(deregister(id).await, 204);
+    assert!(!rearm_restored_heartbeat(id) && !armed());
+}
+
 /// #2707: discovery, profile retrieval and a subscription each take the consumer's
 /// features, and the NRF names its own.
 #[tokio::test]
