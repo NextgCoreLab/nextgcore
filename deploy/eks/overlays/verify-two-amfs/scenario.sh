@@ -11,8 +11,8 @@
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no NF may have restarted by itself.
 #
-# Not here, as they need a core with the production profile: a second AMF whose certificate names
-# another NF instance than its NRF profile, and one without a client certificate.
+# The cases production-* run with the `production` SBI profile at every NF, the others with `dev`.
+# Not here: an AMF without a client certificate, as an NF does not start without one in that profile.
 #
 # Everything goes through kubectl inside the namespace: no port-forward, nothing published.
 # Captures under $OUT/scenario/.
@@ -240,6 +240,8 @@ size ue 0 && size gnb 0 && wait_for 90 gone ue && wait_for 90 gone gnb || die "t
 # Each case_* sets `seen`. cases.txt says what it must be.
 # shellcheck source=cases.sh
 source "${here}/cases.sh"
+# shellcheck source=production.sh
+source "${here}/production.sh"
 
 NSACFS="nsacf nsacf-north nsacf-south"
 areas_on="" smf_changed=""
@@ -251,22 +253,31 @@ areas_back() { # what `areas` did
   return "${rc}"
 }
 WITH_TOKENS=(deployment/ausf deployment/nssf deployment/pcf deployment/smf deployment/udm) # and the AMFs
-tokens_off=""
+tokens_off="" nssf_changed=""
 tokens() { # 0|1: whether these NFs ask for access tokens and use them
   local d
   "${K[@]}" set env "${WITH_TOKENS[@]}" "NEXTGCORE_SBI_OAUTH2_REQUIRE=$1" >/dev/null || return
   for d in "${WITH_TOKENS[@]}"; do up "${d#*/}" || return; done
 }
-without_tokens() { # and the NSSF names the AMF Set of the second AMF
+nssf_names_second() { # the AMF Set of the second AMF, once it starts again
   config nextgcore-configs nssf.yaml >"${S}/nssf.yaml" \
     && awk '{print} /^nssf:$/ {print "  amf_set_id: \"999-70-02-002\""}' "${S}/nssf.yaml" >"${S}/nssf-set.yaml" || return
   grep -q '^  amf_set_id: ' "${S}/nssf-set.yaml" || { seen="nssf.yaml has not what the case changes"; return 1; }
+  nssf_changed=1
+  patch_file nextgcore-configs nssf.yaml "${S}/nssf-set.yaml"
+}
+nssf_back() { # what `nssf_names_second` did
+  [[ -n "${nssf_changed}" ]] || return 0
+  patch_file nextgcore-configs nssf.yaml "${S}/nssf.yaml" && roll nssf && nssf_changed=""
+}
+without_tokens() { # and the NSSF names the second AMF
+  nssf_names_second || { seen="${seen:-the NSSF cannot be changed}"; return 1; }
   tokens_off=1
-  patch_file nextgcore-configs nssf.yaml "${S}/nssf-set.yaml" && tokens 0 || { seen="the NFs did not start without tokens"; return 1; }
+  tokens 0 || { seen="the NFs did not start without tokens"; return 1; }
 }
 tokens_back() { # what `without_tokens` did
   [[ -n "${tokens_off}" ]] || return 0
-  patch_file nextgcore-configs nssf.yaml "${S}/nssf.yaml" && tokens 1 && tokens_off=""
+  tokens 1 && tokens_off=""
 }
 finish() {
   signal smf nf-binary CONT; signal amf-2 nf-binary CONT
@@ -274,7 +285,9 @@ finish() {
   local rc=0
   env_back || rc=1
   areas_back || rc=1
+  nssf_back || rc=1
   tokens_back || rc=1
+  out_of_production || rc=1
   patch_file nextgcore-configs amf.yaml "${S}/amf.yaml" && start amf || rc=1
   size gnb 1; size ue 1
   return "${rc}"
@@ -286,6 +299,7 @@ for c in ${CASES}; do
   [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
   printf '%s\n' "${c}" >"${S}/case" # where a run is, or was stopped
   seen="" gnbs=0
+  [[ "${c}" == production-* ]] || out_of_production || die "before ${c}: the NFs have not their environment back"
   "case_${c//-/_}"
   must="$(sed -nE "s/^${c} [^ ]+ //p" "${here}/cases.txt")"
   if [[ "${seen}" =~ ${must} ]]; then v=PASS; else v=FAIL failed+=" ${c}"; fi
@@ -297,6 +311,7 @@ for c in ${CASES}; do
   [[ "${r}" == "amf-2=0 amf=0 pcf=0 smf=0 udm=0" ]] || restarted+=" [${c}: ${r}]"
   env_back || die "after ${c}: the AMFs have not their environment back"
   areas_back || die "after ${c}: the SMF has not its configuration back"
+  nssf_back || die "after ${c}: the NSSF has not its configuration back"
   tokens_back || die "after ${c}: the NFs have not their settings back"
 done
 [[ -z "${restarted}" ]] || die "containers restarted, or are not there:${restarted}"

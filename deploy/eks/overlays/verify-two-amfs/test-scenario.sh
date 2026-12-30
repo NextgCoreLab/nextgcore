@@ -14,7 +14,7 @@ source "${here}/../../lib/verify-test.sh"
 
 render
 python3 - "${T}" "${here}" <<'PY' && ok "the render" || nok "the render"
-import re, sys, yaml
+import json, re, sys, yaml
 T, here = sys.argv[1:]
 docs = [d for d in yaml.safe_load_all(open(T + '/render.yaml')) if d]
 get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
@@ -57,6 +57,11 @@ assert get('Service', 'gnb-two')['spec']['publishNotReadyAddresses'] and get('St
 assert data('verify-two-amfs') == {'amf.yaml': '', 'gnb-0.yaml': '', 'gnb-1.yaml': '', 'gnb-2.yaml': '', 'ue.yaml': '', 'ues': '1'}
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 # cluster.py gives scenario.sh what the cluster has.
+nfs = ('nrf', 'udr', 'udm', 'ausf', 'nssf', 'pcf', 'bsf', 'smf', 'amf', 'amf-2')
+json.dump({nf: pod(nf)['containers'][0]['env'] for nf in nfs}, open(T + '/environments.json', 'w'))
+for nf in nfs:  # production.sh takes these files for the profile
+    assert [v['secret']['secretName'] for v in pod(nf)['volumes'] if v['name'] == 'nf-tls'] == ['nf-tls-' + nf], nf
+    assert {m['mountPath'] for m in pod(nf)['containers'][0]['volumeMounts'] if m['name'] == 'nf-tls'} == {'/etc/nextgcore/certs'}, nf
 for file, cm in ('amf.yaml', 'nextgcore-configs'), ('nssf.yaml', 'nextgcore-configs'), ('smf.yaml', 'nextgcore-configs'), ('gnb.yaml', 'nextgsim-configs'), ('ue.yaml', 'nextgsim-configs'):
     open(f'{T}/{file}', 'w').write(data(cm)[file])
 PY
@@ -106,7 +111,8 @@ cmp "${T}/good/stub/smf.yaml" "${T}/smf.yaml" && ok "the SMF has its configurati
 cmp "${T}/good/stub/nssf.yaml" "${T}/nssf.yaml" && grep -q '"tokens": "1"' "${T}/good/stub/state.json" \
   && ok "the NSSF and the tokens are as before" || nok "the NSSF and the tokens are as before"
 # What the programs read is YAML, and says what the case is about.
-python3 - "${T}/good" <<'PY' && ok "the settings of the last cases" || nok "the settings of the last cases"
+run handover handover
+python3 - "${T}/handover" <<'PY' && ok "the settings of the case handover" || nok "the settings of the case handover"
 import sys, yaml
 read = lambda name: yaml.safe_load(open(f'{sys.argv[1]}/scenario/{name}'))
 first, second = read('amf-first.yaml')['amf'], read('amf-second.yaml')['amf']
@@ -208,6 +214,16 @@ one-amf-only broadcast second=2015 set-up
 setup-fails broadcast set-up=0+0
 released-twice broadcast first=2015,0044,0043,0043
 no-ng broadcast a gNB has no AMF: 2015
+-ue.handed-over production-handover handed-over=0
+smf-late production-handover smf-has=first
+still-there production-handover first=1 second=1
+not-registered production-handover udr is not at the NRF
+any-server production-other-amf refused=0
+other-reason production-other-amf not-given=no
+no-ping production-other-amf ping=0
+not-moved production-slices passed-on=0
+refused production-slices taken=0
+one-slice production-slices allowed=1 rejected
 restart handover containers restarted
 not-seeded handover the subscribers: seeded 12
 FAULTS
@@ -226,18 +242,25 @@ given_back() { # RUN
   cmp "${T}/$1/stub/nssf.yaml" "${T}/nssf.yaml" && cmp "${T}/$1/stub/amf.yaml" "${T}/amf.yaml" && python3 - "${T}/$1/stub/state.json" <<'PY'
 import json, sys
 state = json.load(open(sys.argv[1]))
-got = {k: state[k] for k in ('tokens', 'env', 'amf-2-stopped')}
-assert got == {'tokens': '1', 'env': [], 'amf-2-stopped': False}, got
+got = {k: state[k] for k in ('tokens', 'env', 'amf-2-stopped', 'environments')}
+assert got == {'tokens': '1', 'env': [], 'amf-2-stopped': False, 'environments': {}}, got
+assert 'amf_set_id' not in state['nssf'], 'the NSSF was not started again'
 PY
 }
-row="$(grep -n '^refused amf-of-slices ' "${T}/faults" | cut -d: -f1)"
-given_back "fault-${row}" && ok "a case that fails gives its settings back" || nok "a case that fails gives its settings back"
-mkdir -p "${T}/cut/stub"
-echo 1000 >"${T}/cut/stub/clock"
-PATH="${T}/bin:${PATH}" STUB="${T}/cut/stub" FILES="${T}" FAULT=interrupted NAMESPACE=nextg-demo VERIFY_CASE=amf-of-slices \
-  VERIFY_POLL=0 OUT="${T}/cut" bash -c 'echo $$ >"${STUB}/pid"; exec "$0"' "${here}/scenario.sh" >"${T}/cut/log" 2>&1
-[[ $? == 143 ]] && ! grep -q '^\(PASS\|FAIL\) ' "${T}/cut/log" && given_back cut \
-  && ok "a scenario that is stopped gives its settings back" || { nok "a scenario that is stopped gives its settings back"; cat "${T}/cut/log"; }
+while read -r c cut; do
+  row="$(grep -n "^refused ${c} " "${T}/faults" | cut -d: -f1)"
+  given_back "fault-${row}" && ok "${c} gives its settings back when it fails" || nok "${c} gives its settings back when it fails"
+  d="${T}/cut-${c}"
+  mkdir -p "${d}/stub"
+  echo 1000 >"${d}/stub/clock"
+  PATH="${T}/bin:${PATH}" STUB="${d}/stub" FILES="${T}" FAULT="${cut}" NAMESPACE=nextg-demo VERIFY_CASE="${c}" \
+    VERIFY_POLL=0 OUT="${d}" bash -c 'echo $$ >"${STUB}/pid"; exec "$0"' "${here}/scenario.sh" >"${d}/log" 2>&1 </dev/null
+  [[ $? == 143 ]] && ! grep -q '^\(PASS\|FAIL\) ' "${d}/log" && given_back "cut-${c}" \
+    && ok "${c} gives its settings back when it is stopped" || { nok "${c} gives its settings back when it is stopped"; cat "${d}/log"; }
+done <<'CUT'
+amf-of-slices interrupted
+production-slices interrupted-in-production
+CUT
 
 i=0
 while read -r fault case text; do
