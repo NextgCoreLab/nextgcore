@@ -1,0 +1,24 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../nf
+labels:
+  - includeSelectors: true
+    pairs:
+      app.kubernetes.io/name: easdf-2
+patches:
+  - target:
+      kind: Deployment
+      name: nf
+    patch: |-
+      - {op: replace, path: /metadata/name, value: easdf-2}
+      - {op: replace, path: /spec/template/spec/containers/0/name, value: easdf-2}
+      - {op: replace, path: /spec/template/spec/containers/0/image, value: "nextgcore-rust/easdf:latest"}
+      - {op: replace, path: /spec/template/spec/containers/0/env/1/value, value: /etc/nextgcore/certs/easdf-2.crt}
+      - {op: replace, path: /spec/template/spec/containers/0/env/2/value, value: /etc/nextgcore/certs/easdf-2.key}
+      - {op: replace, path: /spec/template/spec/containers/0/volumeMounts/0/subPath, value: easdf-2.yaml}
+      - {op: add, path: /spec/template/spec/volumes/-, value: {name: nf-tls, secret: {secretName: nf-tls-easdf-2, defaultMode: 0440}}}
+      # Pinned to the urn:uuid of easdf-2.crt (docker/rust/certs/nf-identities.txt).
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_EASDF_INSTANCE_ID, value: "6b1d7e3c-0000-4000-8000-0000000ea5d2"}
