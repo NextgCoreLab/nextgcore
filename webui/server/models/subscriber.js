@@ -132,7 +132,10 @@ const Subscriber = new Schema({
   // Steering of roaming, { steeringContainer, ackInd } (TS 29.503 SorInfo), and UE parameters
   // update, { upuDataList, upuAckInd } (TS 29.503 UpuInfo). The UDR checks them.
   sor_info: Schema.Types.Mixed,
-  upu_info: Schema.Types.Mixed
+  upu_info: Schema.Types.Mixed,
+  // More members of the am-data (TS 29.503 AccessAndMobilitySubscriptionData), for example
+  // { forbiddenAreas: [{ tacs: ['000002'] }], rfspIndex: 3 }. The UDR checks them.
+  am_data: Schema.Types.Mixed
 
 }, { typeKey: '$type' });
 
