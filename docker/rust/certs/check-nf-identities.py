@@ -727,8 +727,9 @@ def missing_own_sbi(renders):
 def check_nrf_server_name(where, table, uris, name, prefix):
     """The client expects the name of the NRF that its URIs dial (nrf without a URI), and that
     NRF is a row of type NRF. There is one name, so there can be one NRF. `prefix` is what the
-    Services have before the row."""
-    dialled = sorted({re.split(r'[.:]', host)[0].removeprefix(prefix) for _, host in uris}) or ['nrf']
+    Services have before the row. A host that a script has in a variable is not known here."""
+    dialled = sorted({re.split(r'[.:]', host)[0].removeprefix(prefix) for _, host in uris
+                      if not host.startswith('$')}) or ['nrf']
     errors = ['%s dials the NRF %s, which is no row of type NRF in certs/nf-identities.txt'
               % (where, d) for d in dialled if table.get(d, ('',))[0] != 'NRF']
     if len(dialled) > 1:
@@ -1580,11 +1581,11 @@ def self_test():
         return check_k8s(t2, 'r', docs)
     assert second_nrf() == [], second_nrf()
     # The release of the chart is before the row, and is no part of the name.
-    for prefix, count in (('ci-', 0), ('', 2)):
+    for host, prefix, count in (('ci-nrf', 'ci-', 0), ('ci-nrf', '', 2), ('${nrf}', '', 0)):
         docs = copy.deepcopy(good6)
-        docs[0]['data']['amf.yaml'] = docs[0]['data']['amf.yaml'].replace('//nrf.', '//ci-nrf.')
+        docs[0]['data']['amf.yaml'] = docs[0]['data']['amf.yaml'].replace('//nrf.', '//%s.' % host)
         errs = check_k8s(t6, 'r', docs, prefix)
-        assert len(errs) == count, (prefix, errs)
+        assert len(errs) == count, (host, prefix, errs)
     for edit, needle in (
             (amf_env_set('NEXTGCORE_NRF_TLS_SERVER_NAME', 'nrf'), "SERVER_NAME is 'nrf', not nrf-2"),
             (lambda d: d[0]['data'].update({'amf.yaml': good6[0]['data']['amf.yaml']}),
