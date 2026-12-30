@@ -29,13 +29,9 @@ for name in nfs:
     pod = get('Deployment', name)['spec']['template']
     c = pod['spec']['containers'][0]
     env = {e['name']: e.get('value') for e in c['env']}
-    label = next(e for e in c['env'] if e['name'] == 'NF_NAME')['valueFrom']['fieldRef']['fieldPath']
-    assert label == "metadata.labels['app.kubernetes.io/name']" and pod['metadata']['labels']['app.kubernetes.io/name'] == name, name
     assert env['NEXTGCORE_SBI_SCP'] == SCP and 'NEXTGCORE_SBI_SCP_DISCOVERY' not in env, name
-    assert env['NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE'] == '/etc/nextgcore/cca/$(NF_NAME)-cca.key', name
-    assert env['NEXTGCORE_SBI_CCA_CERT_FILE'] == '/etc/nextgcore/cca/$(NF_NAME)-cca.crt', name
-    names = [e['name'] for e in c['env']]
-    assert names.index('NF_NAME') < names.index('NEXTGCORE_SBI_CCA_CERT_FILE'), f'{name}: $(NF_NAME) is not expanded'
+    assert env['NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE'] == f'/etc/nextgcore/cca/{name}-cca.key', name
+    assert env['NEXTGCORE_SBI_CCA_CERT_FILE'] == f'/etc/nextgcore/cca/{name}-cca.crt', name
     assert {'name': 'cca', 'secret': {'secretName': f'nf-tls-{name}-cca', 'defaultMode': 0o440}} in pod['spec']['volumes'], name
     assert {'name': 'cca', 'mountPath': '/etc/nextgcore/cca', 'readOnly': True} in c['volumeMounts'], name
 for name in ('dccf', 'lmf'):

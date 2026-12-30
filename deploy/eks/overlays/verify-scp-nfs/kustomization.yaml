@@ -8,8 +8,8 @@
 #   ../verify-two-nfs  the further NFs, the UEs, and the run (its scenario.sh)
 #   ../verify-scp-chain/scp   the SCP
 #   pods/              a DCCF and an LMF, not started
-#   scp-client.yaml    what an NF needs to send its requests through the SCP, and to sign for them. That
-#                      the SCP finds the producers is set by a case, for the NFs that it is about
+#   scp-client.yaml    what every NF needs to send its requests through the SCP. That the SCP finds the
+#                      producers is set by a case, for the NFs that it is about
 #   nrf.yaml           the NRF's configuration: the CA for assertions, and results that end at once
 #   scenario.sh        calls that of ../verify-two-nfs with cases.sh
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); behind_scp.py is the kubectl
@@ -44,52 +44,85 @@ patches:
                     value: info,nextgcore_scpd=debug
   - path: scp-client.yaml
     target: {kind: Deployment, name: "amf|ausf|bsf|nssf|pcf|smf|udm|udr|ausf-2|pcf-2|smf-2|udm-2|udr-2|nef|dccf|lmf"}
-  # Made at the deployment by k8s/nf-tls-secrets.sh, because they are mounted here.
+  # The key and certificate for the client credentials assertions of each (TS 33.501 §13.4.1.3).
+  # Each Secret is made at the deployment by k8s/nf-tls-secrets.sh, because it is mounted here.
   - target: {kind: Deployment, name: amf}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-amf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/amf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/amf-cca.crt}}
   - target: {kind: Deployment, name: ausf}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-ausf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/ausf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/ausf-cca.crt}}
   - target: {kind: Deployment, name: bsf}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-bsf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/bsf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/bsf-cca.crt}}
   - target: {kind: Deployment, name: nssf}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-nssf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/nssf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/nssf-cca.crt}}
   - target: {kind: Deployment, name: pcf}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-pcf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/pcf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/pcf-cca.crt}}
   - target: {kind: Deployment, name: smf}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-smf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/smf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/smf-cca.crt}}
   - target: {kind: Deployment, name: udm}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-udm-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/udm-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/udm-cca.crt}}
   - target: {kind: Deployment, name: udr}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-udr-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/udr-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/udr-cca.crt}}
   - target: {kind: Deployment, name: ausf-2}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-ausf-2-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/ausf-2-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/ausf-2-cca.crt}}
   - target: {kind: Deployment, name: pcf-2}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-pcf-2-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/pcf-2-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/pcf-2-cca.crt}}
   - target: {kind: Deployment, name: smf-2}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-smf-2-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/smf-2-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/smf-2-cca.crt}}
   - target: {kind: Deployment, name: udm-2}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-udm-2-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/udm-2-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/udm-2-cca.crt}}
   - target: {kind: Deployment, name: udr-2}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-udr-2-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/udr-2-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/udr-2-cca.crt}}
   - target: {kind: Deployment, name: nef}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-nef-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/nef-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/nef-cca.crt}}
   - target: {kind: Deployment, name: dccf}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-dccf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/dccf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/dccf-cca.crt}}
   - target: {kind: Deployment, name: lmf}
     patch: |-
       - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-lmf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/lmf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/lmf-cca.crt}}

@@ -1,17 +1,7 @@
-# For each NF whose requests go through the SCP. The certificate for its client credentials assertions
-# (TS 33.501 §13.4.1.3) is in the volume `cca`, under the name of the Deployment.
+# For each NF whose requests go through the SCP.
 - op: add
   path: /spec/template/spec/containers/0/env/-
   value: {name: NEXTGCORE_SBI_SCP, value: "http://scp.nextg-system.svc.cluster.local:7777"}
-- op: add
-  path: /spec/template/spec/containers/0/env/-
-  value: {name: NF_NAME, valueFrom: {fieldRef: {fieldPath: "metadata.labels['app.kubernetes.io/name']"}}}
-- op: add
-  path: /spec/template/spec/containers/0/env/-
-  value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/$(NF_NAME)-cca.key}
-- op: add
-  path: /spec/template/spec/containers/0/env/-
-  value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/$(NF_NAME)-cca.crt}
 - op: add
   path: /spec/template/spec/containers/0/volumeMounts/-
   value: {name: cca, mountPath: /etc/nextgcore/cca, readOnly: true}
