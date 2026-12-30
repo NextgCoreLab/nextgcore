@@ -106,6 +106,31 @@ impl UeNasContext {
         self.slice_change.count = self.slice_change.count.wrapping_add(1);
     }
 
+    /// The UE came by a handover, and its subscription is known now (#3960). The AMF that it
+    /// comes from may not have told it of a change: the UDM still marks one, or the UE has a
+    /// slice that is not subscribed. That its slices are fewer than the subscribed ones is no
+    /// sign: the NSSF, the area or the NSACF can be the reason. True when there is a change.
+    pub(super) fn arrived_with_a_slice_change(&mut self) -> bool {
+        let ue = &mut self.amf_ue;
+        let nssai = ue.am_data.as_ref().map(|data| &data["nssai"]);
+        if !nssai.is_some_and(serde_json::Value::is_object) {
+            return false;
+        }
+        let subscribed = subscription_of(ue).slices.into_iter().map(|x| x.s_nssai);
+        let subscribed: Vec<SNssai> = subscribed.collect();
+        let has_gone = ue.allowed_nssai.iter().any(|x| !holds(&subscribed, x));
+        if time_of(ue).is_none() && !has_gone {
+            return false;
+        }
+        // The other AMF does not say what the UE requested. Without that it would get the
+        // default slices only.
+        if ue.requested_nssai.is_empty() {
+            ue.requested_nssai.clone_from(&ue.allowed_nssai);
+        }
+        self.subscribed_slices_changed();
+        true
+    }
+
     /// The message that told the UE has no COMPLETE.
     pub(super) fn slice_news_is_lost(&mut self, on_this_connection: bool) {
         let change = &mut self.slice_change;
@@ -282,6 +307,8 @@ impl NgapServer {
             return Next::Nothing;
         }
         let starts_session = self.starts_session_without_slice(id);
+        // It gets one command, with its 5G-GUTI, unless it registers before.
+        let has_time_to_register = self.arrivals.contains_key(&id);
         let has_emergency_session = self.held_and_emergency_sessions(id).1 != 0;
         let next = self.ue_auth_state.with_mut(id, |s| {
             if !s.slice_change.is_open() && !s.slice_change.disconnects {
@@ -318,7 +345,9 @@ impl NgapServer {
                     change.silent = false;
                     Next::Nothing
                 }
-                Some(_) if is_set_up && !change.silent && s.retx.is_none() => {
+                Some(_)
+                    if is_set_up && !change.silent && !has_time_to_register && s.retx.is_none() =>
+                {
                     Next::Tell(connection.0, connection.1)
                 }
                 _ => Next::Later,
