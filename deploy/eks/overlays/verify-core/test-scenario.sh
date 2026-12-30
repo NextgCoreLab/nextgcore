@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-tests of verify-core, no cluster (CI runs every overlay's):
 #   1. scenario.sh against a stub kubectl that plays the core and ue-core. Its lines are written
-#      after the source of amfd, nr-ue and nr-gnb. The scenario passes, one case can be run
+#      after the source of amfd, smfd, udmd, udrd, ausfd, nr-ue and nr-gnb. The scenario passes, one case can be run
 #      alone, and each case fails on every answer that is not the one it needs;
 #   2. the render: what scenario.sh changes is there, no published port and no toggles.
 # Needs kubectl (kustomize only) and python3 with PyYAML.
@@ -25,8 +25,12 @@ assert get('ConfigMap', 'verify-core-ue')['data'] == {'ue.yaml': ''}
 assert not any(d['kind'] == 'Service' and d['metadata']['name'] == 'ue-core' for d in docs)
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 # What the stub gives scenario.sh is what the cluster has.
-for nf in ('amf', 'pcf'):
+for nf in ('amf', 'pcf', 'udm'):
     open(f'{sys.argv[1]}/{nf}.yaml', 'w').write(get('ConfigMap', 'nextgcore-configs')['data'][f'{nf}.yaml'])
+env = {e['name']: e.get('value') for e in get('Deployment', 'udr')['spec']['template']['spec']['containers'][0]['env']}
+assert env['NEXTGCORE_UDR_STATE_FILE'].startswith('/var/lib/nextgcore/')
+env = {e['name']: e.get('value') for e in get('Deployment', 'udm')['spec']['template']['spec']['containers'][0]['env']}
+assert env['RUST_LOG'] == 'info' # what udm_is sets it back to
 open(sys.argv[1] + '/ue.yaml', 'w').write(get('ConfigMap', 'nextgsim-configs')['data']['ue.yaml'])
 PY
 
@@ -37,6 +41,9 @@ set_() { local f; for f in "$@"; do : >"${STUB}/${f}"; done; }
 clear_() { local f; for f in "$@"; do rm -f "${STUB:?}/${f:?}"; done; }
 amf() { echo "[2026-12-29T16:21:08.366Z INFO  nextgcore_amfd::ngap_path] $*" >>"${STUB}/amf.log"; }
 ue() { echo "2026-12-29T16:21:08.366Z  INFO nr_ue: $*" >>"${STUB}/ue-core.log"; }
+udm() { echo "[2026-12-29T16:21:08.366Z INFO  nextgcore_udmd::app] $*" >>"${STUB}/udm.log"; }
+smf() { echo "[2026-12-29T16:21:08.366Z INFO  nextgcore_smfd] $*" >>"${STUB}/smf.log"; }
+ausf() { echo "[2026-12-29T16:21:08.366Z INFO  nextgcore_ausfd::app] $*" >>"${STUB}/ausf.log"; }
 gnb() { echo "2026-12-29T16:21:08.366Z  INFO nr_gnb: $*" >>"${STUB}/gnb.log"; }
 now() { cat "${STUB}/clock"; }
 new_tmsi() { # the next one, into $STUB/tmsi
@@ -52,7 +59,28 @@ ambr() { # what the gNB has for the UE with a session
 }
 session() { # DNN
   amf "Calling SMF SM Context Create: smf:7777, PSI=1, SST=1, DNN=$1, redcap=false"
-  if ! fault no-session; then set_ address; ambr; fi
+  if ! fault no-session; then set_ address psi-1; ambr; fi
+}
+asked() { # METHOD PATH: a request that the UDM gets
+  if [[ "$(cat "${STUB}/level" 2>/dev/null)" != *debug* ]] || fault no-debug; then return; fi
+  udm "Request for $([[ "$2" == *suci-* ]] && echo ue-00000001 || echo ue-00000002): $1 $2"
+}
+parameters() { # the UE parameters go to the UE
+  if fault no-parameters; then return; fi
+  ue 'The home network sent a new default configured NSSAI'
+  udm '[ue-00000002] UPU-MAC-I_UE verified — ack recorded'
+}
+steering() {
+  if fault no-steering; then return; fi
+  ue 'Steering of roaming: 1 preferred PLMN(s)'
+  if fault wrong-mac; then udm '[ue-00000002] SoR-MAC-I_UE mismatch — ack rejected, state unchanged'; return; fi
+  udm '[ue-00000002] SoR-MAC-I_UE verified — ack recorded'
+}
+lose() { # the UDR has started without its state
+  if fault udm-not-told; then return; fi
+  udm 'A UDR may have lost data: the subscriptions at the UDR are checked now'
+  fault amf-not-told || amf 'A data loss at the UDR: 1 UEs of this AMF are to be restored at the UDM'
+  fault smf-not-told || smf 'A data loss at the UDR: 1 PDU sessions of this SMF are to be restored at the UDM'
 }
 resync() {
   ue 'Sending Authentication Failure (cause #21)'
@@ -60,6 +88,8 @@ resync() {
 }
 register() {
   new_tmsi
+  if has udr-off; then set_ waiting; ue 'Registration Reject: cause ProtocolErrorUnspecified (#111)'; return; fi
+  clear_ waiting
   if has barred && ! fault bar-forgotten; then ue "Registration Reject: cause PlmnNotAllowed (#$(fault other-bar && echo 11 || echo 15))"; return; fi
   if has no-slice; then
     if fault unprotected; then ue '#62 without integrity protection: the TA is barred until T3247 expires'; fi
@@ -75,27 +105,54 @@ register() {
   amf 'Npcf_AMPolicyControl_Create OK (polAssoId=1)'
   if fault two-associations; then amf 'Npcf_AMPolicyControl_Create OK (polAssoId=2)'; fi
   amf "[ue-1] Registration Complete (5G-TMSI=$(tmsi))"
-  set_ registered; clear_ idle emergency
+  set_ registered; clear_ idle emergency; fault no-result || set_ result
+  fault mark-stays || clear_ marked
+  echo first >"${STUB}/holder"
+  asked POST /nudm-ueau/v1/suci-0-999-70-0000-0-0-0000000101/security-information/generate-auth-data
+  asked PUT /nudm-uecm/v1/imsi-999700000000101/registrations/amf-3gpp-access
+  asked GET /nudm-sdm/v2/imsi-999700000000101/am-data
+  if fault both-logged; then udm 'suci-0-999-70-0000-0-0-0000000101 is imsi-999700000000101'; fi
+  if fault identity-logged; then udm 'AMF Registration: imsi-999700000000101'; else udm 'AMF Registration: ue-00000002'; fi
+  if fault always-loud; then udm 'Request for ue-00000002: GET /nudm-sdm/v2/x'; fi
+  if grep -q '^  sor: ' "${STUB}/udm.yaml" 2>/dev/null; then steering; parameters; fi
+  if fault parameters-again && has parameters; then parameters; fi
   if grep -q 'sessions: \[\]' "${STUB}/ue.yaml"; then
     if fault early-ambr; then ambr; fi
   elif grep -q 'apn: null' "${STUB}/ue.yaml" && has flipped && ! fault old-default && ! fault fixed-dnn; then session verify
-  else session internet; fi
+  else
+    session internet
+    if grep -q 'is_emergency: true' "${STUB}/ue.yaml" && ! fault one-session; then set_ psi-2; fi
+  fi
 }
 start_ue() {
   : >"${STUB}/ue-core.log"
-  clear_ registered idle mute address emergency registered-again
+  clear_ registered idle mute address emergency registered-again psi-1 psi-2
   fault no-plmns || ue 'Equivalent-PLMN list updated: 999-71, 999-72'
   register
 }
 gone() { # the UE is deregistered
   has emergency || fault association-stays || amf 'Npcf_AMPolicyControl_Delete OK (polAssoId=1)'
+  if has udm-off && ! fault not-tried; then
+    amf '[ue-1] the purge of the registration at the UDM failed (attempt 1): Request failed'
+    amf '[ue-1] the end of SDM subscription 1 failed (attempt 1 of 5): Request failed; retrying in 1s'
+    set_ owed
+  else ends; fi
+  fault ausf-keeps || ausf 'Authentication 7 deleted'
+  fault result-stays || clear_ result
+  clear_ registered address idle emergency psi-1 psi-2
+}
+ends() { # what the UDM gets of a deregistration
   fault subscription-stays || amf '[ue-1] Nudm_SDM_Unsubscribe OK (subscriptionId=1)'
-  amf '[ue-1] Nudm_UECM amf-3gpp-access purge OK'
-  clear_ registered address idle emergency
+  fault purge-lost || amf '[ue-1] Nudm_UECM amf-3gpp-access purge OK'
 }
 page() { amf "Paging sent to $(fault no-gnb && echo 0 || echo 1)/1 gNB(s) in the registration area: 5G-S-TMSI=(1, 0, $(tmsi)), attempt 1"; }
 request() { amf 'Network-initiated Deregistration Request sent to UE 1'; }
 network_ends() {
+  if has psi-2 && ! fault not-held; then
+    amf 'UE 1: not deregistered as long as it uses emergency services; its other PDU sessions are released'
+    fault normal-stays || clear_ psi-1
+    return
+  fi
   if has idle; then
     page
     if has mute; then
@@ -129,6 +186,19 @@ case "$*" in
   "rollout restart deployment/amf") : >"${STUB}/amf.log"; clear_ registered address idle first ;;
   "rollout restart deployment/pcf") ;;
   "rollout restart deployment/ue-core") start_ue ;;
+  "scale deployment/udm --replicas=0") set_ udm-off ;;
+  "scale deployment/udm --replicas=1")
+    if has udm-off; then : >"${STUB}/udm.log"; clear_ udm-off; fi
+    if has owed; then clear_ owed; ends; fi ;;
+  "scale deployment/udr --replicas=0") set_ udr-off ;;
+  "scale deployment/udr --replicas=1")
+    if ! has udr-off; then exit; fi
+    clear_ udr-off; : >"${STUB}/udr.log"
+    if has file-damaged && ! fault other-line; then echo '[2026-12-29T16:21:08.366Z ERROR nextgcore_udrd::data_store] UDR state load failed, starting EMPTY and refusing to overwrite the file: x' >>"${STUB}/udr.log"; fi
+    if has file-damaged || has file-missing || fault always-told; then lose; fi
+    clear_ file-missing
+    if has waiting && ! fault no-retry; then register; fi ;;
+  "set env deployment/udm RUST_LOG="*) echo "${4#RUST_LOG=}" >"${STUB}/level" ;;
   "set env deployment/amf AMF_NAS_CONGESTION_THRESHOLD=1") set_ threshold ;;
   "set env deployment/amf AMF_NAS_CONGESTION_THRESHOLD-") clear_ threshold ;;
   "scale deployment/ue --replicas=1") set_ first; clear_ first-idle ;;
@@ -141,17 +211,22 @@ case "$*" in
     if fault one-value; then values="60 60 60 60 60 60"; fi
     if fault out-of-range; then values="46 62 60 50 52 90"; fi
     for s in ${values}; do amf "NAS congestion: rejecting registration from UE 9 with 5GMM #22 and a ${s}s T3346 back-off (TS 24.501 §5.3.9)"; done ;;
-  "get pods -l app.kubernetes.io/name=ue-core -o name") ;;
+  "get pods -l app.kubernetes.io/name=udm -o name") if fault udm-stays; then echo pod/udm-1; fi ;;
+  "get pods -l app.kubernetes.io/name=ue-core -o name" | "get pods -l app.kubernetes.io/name=udr -o name") ;;
   "logs deploy/amf -c amf") due; cat "${STUB}/amf.log" ;;
+  "logs deploy/udm -c udm" | "logs deploy/udr -c udr" | "logs deploy/smf -c smf" | "logs deploy/ausf -c ausf")
+    cat "${STUB}/${*: -1}.log" 2>/dev/null ;;
   "logs deploy/gnb -c gnb") cat "${STUB}/gnb.log" 2>/dev/null ;;
   "logs deploy/ue-core -c ue") cat "${STUB}/ue-core.log" 2>/dev/null ;;
   "get configmap nextgcore-configs -o jsonpath={.data.amf\\.yaml}") cat "${FILES}/amf.yaml" ;;
   "get configmap nextgcore-configs -o jsonpath={.data.pcf\\.yaml}") cat "${FILES}/pcf.yaml"; if fault two-policies; then echo '  policy:'; fi ;;
+  "get configmap nextgcore-configs -o jsonpath={.data.udm\\.yaml}") cat "${FILES}/udm.yaml"; if fault two-udms; then echo 'udm:'; fi ;;
   "get configmap nextgsim-configs -o jsonpath={.data.ue\\.yaml}") cat "${FILES}/ue.yaml" ;;
   "patch configmap "*) patched "$@" ;;
   "get pod -l app.kubernetes.io/name=mongodb -o jsonpath="*) echo mongodb-0 ;;
   "exec mongodb-0 -- mongosh "*"db.subscribers.replaceOne"*)
-    clear_ no-slice barred flipped wrong-key slow sqn-zero
+    clear_ no-slice barred flipped wrong-key slow sqn-zero parameters framed
+    if [[ "$*" == *'.ipv4_framed_routes = ["192.0.2.0/24"];'*'.lbo_roaming_allowed = true;'* ]]; then set_ framed; fi
     [[ "$*" != *'s.slice[0].sst = 2;'* ]] || set_ no-slice
     if fault no-seed; then echo MongoServerError; else echo 'seeded 999700000000101'; fi ;;
   "exec mongodb-0 -- mongosh "*"db.subscribers.updateOne({imsi: '999700000000101'}, "*)
@@ -161,9 +236,14 @@ case "$*" in
       *"'security.sqn': NumberLong(0)"*) set_ sqn-zero ;;
       *"'security.k': '0'.repeat(32)"*) set_ wrong-key ;;
       *"'slice.0.session.0.default_dnn_indicator': false, 'slice.0.session.1.default_dnn_indicator': true"*) set_ flipped ;;
-      *"ambr: {uplink: {value: 400, unit: 2}, downlink: {value: 500, unit: 2}}"*) set_ slow; fault ambr-kept || ambr ;;
+      *"ambr: {uplink: {value: 400, unit: 2}, downlink: {value: 500, unit: 2}}"*) 
+        set_ slow; fault ambr-kept || ambr
+        fault subscriptions-gone || amf 'UE 1: Nudm_SDM data change notification applied, and queued for the UE and the NG-RAN' ;;
       *"{subscriber_status: 1, operator_determined_barring: 0}"*) set_ barred; fault bar-later || network_ends ;;
-      *"{subscriber_status: 0}"*) fault bar-stays || clear_ barred ;;
+      *"{subscriber_status: 0}"*)
+        fault bar-stays || clear_ barred
+        amf 'UE 1: Nudm_SDM data change notification applied, and queued for the UE and the NG-RAN' ;;
+      *"upu_info: {upuDataList: [{defaultConfNssai: [{sst: 1}]}], upuAckInd: true}"*) set_ parameters; parameters ;;
       *) echo "unexpected record: $*" >&2; exit 1 ;;
     esac ;;
   "exec deploy/ue-core -c ue -- nr-cli --dump") echo ue-101 ;;
@@ -172,7 +252,15 @@ case "$*" in
   "exec deploy/ue-core -c ue -- nr-cli ue-101 --exec status")
     due
     has registered && echo 'rm-state: RM-REGISTERED' || echo 'rm-state: RM-DEREGISTERED'
-    has registered && ! has idle && echo 'cm-state: CM-CONNECTED' || echo 'cm-state: CM-IDLE' ;;
+    has registered && ! has idle && echo 'cm-state: CM-CONNECTED' || echo 'cm-state: CM-IDLE'
+    if has psi-1 || has psi-2; then echo 'pdu-sessions:'; else echo 'pdu-sessions: []'; fi
+    for i in 1 2; do if has "psi-${i}"; then echo "- ${i}"; fi; done
+    printf 'qos-flows:\n- psi: 1\n  qfi: 1\n' ;;
+  "exec deploy/ue-core -c ue -- nr-cli ue-101 --exec ps-release 2")
+    clear_ psi-2
+    if fault not-ended; then exit; fi
+    if has barred; then amf 'UE 1: its emergency session has ended, and it is deregistered now'; network_ends
+    else amf 'UE 1: its emergency session has ended, and it may stay'; fi ;;
   "exec deploy/ue-core -c ue -- nr-cli ue-101 --exec deregister "*) gone; set_ registered-again ;;
   "exec deploy/ue-core -c ue -- nr-cli ue-101 --exec enable-5gs") echo 'Enabling 5GS services'; register ;;
   "exec deploy/ue-core -c ue -- nr-cli ue-101 --exec emergency-register")
@@ -222,6 +310,16 @@ case "$*" in
     set_ idle first-idle; echo "$(($(now) + 60))" >"${STUB}/due" ;;
   "exec deploy/pcf -c pcf -- curl "*"/policy-data/ues/imsi-999700000000101/am-data")
     if fault no-policy-data; then answer 500 '{}'; exit; fi
+    if [[ "$*" != *" -X PUT "* ]]; then answer 200 "$(cat "${STUB}/nested")"; exit; fi
+    if [[ "$*" == *'"verify":'* ]]; then
+      all="$*" # a pattern on $* itself would be for each argument
+      brackets="${all//[^[]/}" # as many as the document has levels
+      if ((${#brackets} > $(fault any-depth && echo 99 || echo 64) || ${#brackets} > $(fault half-depth && echo 32 || echo 99))); then
+        answer 400 '{"cause": "INVALID_MSG_FORMAT"}'; exit
+      fi
+      body="${all#* -d }"; echo "${body% http://*}" >"${STUB}/nested"
+      answer 204 ''; exit
+    fi
     answer 204 ''
     clear_ fast fenced
     case "$*" in
@@ -238,7 +336,43 @@ case "$*" in
     esac ;;
   "exec deploy/pcf -c pcf -- curl "*"/registrations/amf-3gpp-access/dereg-amf")
     if fault not-withdrawn; then answer 403 '{}'; exit; fi
+    if [[ "$*" == *'{"deregReason":"5GS_TO_EPS_MOBILITY"}'* ]]; then
+      answer 204 ''
+      fault not-marked || set_ marked
+      fault eps-not-told || amf '[ue-1] Deregistration notify: reason=FiveGsToEpsMobility, access=ThreeGppAccess'; exit
+    fi
     answer 204 ''; network_ends ;;
+  "exec deploy/pcf -c pcf -- curl "*" -X PUT "*"/registrations/amf-3gpp-access")
+    id="$(sed -nE 's/.*"amfInstanceId": "([^"]*)".*/\1/p' <<<"$*")"
+    if [[ "$*" == *'"udrRestartInd": true, "lastSynchronizationTime": "2020-01-01T00:00:00Z"'* ]] && ! fault old-accepted \
+      && ! { fault forgets && [[ "$(cat "${STUB}/holder")" != first ]]; }; then answer 403 '{"cause": "INVALID_GUAMI"}'; exit; fi
+    if fault new-refused; then answer 403 '{"cause": "INVALID_GUAMI"}'; exit; fi
+    echo "${id}" >"${STUB}/holder"; answer 200 '{}' ;;
+  "exec deploy/pcf -c pcf -- curl "*"/subscription-data/imsi-999700000000101/context-data/amf-3gpp-access")
+    if fault not-restored; then answer 404 '{}'; exit; fi
+    answer 200 "{\"amfInstanceId\": \"$(cat "${STUB}/holder")\", \"registrationTime\": \"2026-12-29T16:21:08Z\"$(has marked && echo ', "purgeFlag": true')$(fault members-kept && echo ', "udrRestartInd": true')}" ;;
+  "exec deploy/pcf -c pcf -- curl "*"/subscription-data/imsi-999700000000101/context-data/smf-registrations/1") answer 200 '{}' ;;
+  "exec deploy/pcf -c pcf -- curl "*"/subscription-data/imsi-999700000000101/authentication-data/authentication-status")
+    if has result; then answer 200 '{"success": true}'
+    elif fault removal-noted; then answer 200 '{"success": true, "authRemovalInd": true}'
+    else answer 404 '{}'; fi ;;
+  "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/ue-context-in-smf-data")
+    answer 200 "$(fault no-smf-data && echo '{}' || echo '{"pduSessions": {"1": {"dnn": "internet", "smfInstanceId": "6b1d7e3c-0000-4000-8000-000000000001", "plmnId": {"mcc": "999", "mnc": "70"}, "singleNssai": {"sst": 1}}}}')" ;;
+  "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/ue-context-in-amf-data")
+    if has marked && ! fault still-named; then answer 404 '{}'; else answer 200 '{}'; fi ;;
+  "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/sm-data")
+    answer 200 "[{\"dnnConfigurations\": {\"internet\": {$(has framed && ! fault no-route && echo '"ipv4FrameRouteList": [{"ipv4Mask": "192.0.2.0/24"}]')}}}]" ;;
+  "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/smf-select-data")
+    answer 200 "{\"subscribedSnssaiInfos\": {\"1\": {\"dnnInfos\": [{\"dnn\": \"internet\"$(has framed && ! fault no-breakout && echo ', "lboRoamingAllowed": true')}]}}}" ;;
+  "exec deploy/pcf -c pcf -- curl "*'"supiOrSuci":"imsi-999700000000101"'*" http://ausf:7777/nausf-auth/v1/ue-authentications")
+    if ! has udr-off; then answer 201 '{}'; elif fault unknown-user; then answer 404 '{"cause": "USER_NOT_FOUND"}'
+    else answer 500 '{"cause": "AV_GENERATION_PROBLEM"}'; fi ;;
+  "exec deploy/udr -c udr -- sh -c echo damaged >\"\${NEXTGCORE_UDR_STATE_FILE:?}\"") fault no-shell && exit 1; set_ file-damaged ;;
+  "exec deploy/udr -c udr -- sh -c rm \"\${NEXTGCORE_UDR_STATE_FILE:?}\"") clear_ file-damaged; set_ file-missing ;;
+  "exec deploy/udr -c udr -- sh -c true") ;;
+  "exec deploy/amf -c amf -- curl "*" http://127.0.0.1:9090/metrics")
+    printf '# TYPE x gauge\namf_udm_restoration_waiting_ues %s\n' "$(fault still-waits && echo 1 || echo 0)" ;;
+  "exec deploy/smf -c smf -- curl "*" http://127.0.0.1:9090/metrics") echo 'smf_udm_restoration_waiting_sessions 0' ;;
   "exec deploy/pcf -c pcf -- curl "*"/registrations/amf-3gpp-access")
     if has registered || fault registration-stays; then answer 200 '{}'; else answer 404 '{}'; fi ;;
   "exec deploy/pcf -c pcf -- curl "*"/namf-comm/v1/ue-contexts/imsi-"*)
@@ -246,19 +380,22 @@ case "$*" in
     if fault create-404; then answer 404 '{"error": {"cause": "CONTEXT_NOT_FOUND"}}'
     elif fault create-plain; then answer 403 '{"cause": "HANDOVER_FAILURE"}'
     else answer 403 '{"error": {"status": 403, "cause": "HANDOVER_FAILURE"}}'; fi ;;
-  "get pods -l app.kubernetes.io/name in (amf,gnb,pcf,smf,udm,udr) -o jsonpath="*)
-    printf 'amf=0 gnb=0 pcf=0 smf=%s udm=0 udr=0 ' "$(fault restarted && echo 1 || echo 0)" ;;
+  "get pods -l app.kubernetes.io/name in (amf,ausf,gnb,pcf,smf,udm,udr) -o jsonpath="*)
+    printf 'amf=0 ausf=0 gnb=0 pcf=0 smf=%s udm=0 udr=0 ' "$(fault restarted && echo 1 || echo 0)" ;;
   *) echo "unexpected: kubectl $*" | tee -a "${FILES}/unexpected" >&2; exit 1 ;;
 esac
 STUB
 
 restored() { # DIR: the NFs have their configuration back, and the first UE is on
   cmp -s "${T}/amf.yaml" "$1/stub/amf.yaml" && cmp -s "${T}/pcf.yaml" "$1/stub/pcf.yaml" \
-    && [[ -e "$1/stub/first" && ! -e "$1/stub/threshold" ]]
+    && [[ -e "$1/stub/first" && ! -e "$1/stub/threshold" && ! -e "$1/stub/udm-off" && ! -e "$1/stub/udr-off" ]] || return 1
+  # The UDM is changed by some of the cases only.
+  [[ ! -e "$1/stub/udm.yaml" ]] || { cmp -s "${T}/udm.yaml" "$1/stub/udm.yaml" && [[ "$(cat "$1/stub/level")" == info ]]; }
 }
-passes plmns resync guti paged dnn slice sos policy ambr area barred withdrawn silent create congestion
+passes plmns resync guti paged dnn slice sos policy ambr area barred withdrawn silent create congestion \
+  steering update result purge outage emergency loss takeover framed nested quiet
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
-python3 - "${T}" <<'PY' && ok "what the AMF, the PCF and ue-core are given" || nok "what the AMF, the PCF and ue-core are given"
+python3 - "${T}" <<'PY' && ok "what the NFs and ue-core are given" || nok "what the NFs and ue-core are given"
 import sys, yaml
 load = lambda f: yaml.safe_load(open(sys.argv[1] + '/' + f))
 was, amf, refuses = load('amf.yaml'), load('good/scenario/amf-core.yaml'), load('good/scenario/amf-refuses.yaml')
@@ -272,6 +409,9 @@ fast, fenced, open_ = pcf['pcf']['policy'].pop('am_categories')
 assert pcf == was and fast['ue_ambr'] == {'uplink': '40 Mbps', 'downlink': '50 Mbps'} and fast['rfsp'] == 7
 assert fenced['service_area'] == {'restrictionType': 'NOT_ALLOWED_AREAS', 'areas': [{'tacs': ['000001']}]}
 assert open_ == {'category': 'verify-open', 'service_area': {}}
+was, udm = load('udm.yaml'), load('good/scenario/udm-steer.yaml')
+assert udm['udm'].pop('sor') == {'ack_ind': True, 'steering': [{'plmnId': {'mcc': '001', 'mnc': '01'}, 'accessTechList': ['NR']}]}
+assert udm['udm'].pop('upu') == {'ack_ind': True, 'data': [{'defaultConfNssai': [{'sst': 1}]}]} and udm == was
 was, ue = load('ue.yaml'), load('good/scenario/ue-core.yaml')
 assert ue.pop('supi')['value'] == '999700000000101' and was.pop('supi') and ue == was
 for case, sessions in (('ambr', []), ('dnn', [{'type': 'Ipv4', 's_nssai': {'sst': 1, 'sd': None}, 'apn': None, 'is_emergency': False}])):
@@ -356,6 +496,58 @@ no-record|ambr|the UE-AMBR is not changed
 no-record|barred|the bar is not set
 no-session|plmns|has no session
 no-start|slice|ue-core did not start
+no-steering|steering|steering=0/0 parameters=1/1
+wrong-mac|steering|steering=1/0 parameters=1/1 refused=1
+no-parameters|steering|steering=1/1 parameters=0/0
+no-parameters|update|changed: parameters=0/0
+parameters-again|update|again: parameters=1/1
+no-record|update|the UE parameters are not set
+no-result|result|registered: 404 success=none
+ausf-keeps|result|AUSF=no UDR=yes
+result-stays|result|AUSF=yes UDR=no
+no-smf-data|purge|session: none SMF=no
+not-withdrawn|purge|ended: 403
+eps-not-told|purge|AMF told=no
+not-marked|purge|purgeFlag=none
+still-named|purge|purgeFlag=True AMF data: 200
+mark-stays|purge|again: purgeFlag=True
+udm-stays|outage|the UDM is not off
+not-tried|outage|failed=no/no
+purge-lost|outage|failed=yes/yes arrived=no
+subscription-stays|outage|arrived=yes/no
+registration-stays|outage|registration: 200
+unknown-user|outage|AUSF 404 USER_NOT_FOUND
+no-retry|outage|UDR back: registered=no
+one-session|emergency|ue-core has not both sessions
+no-record|emergency|the bar is not set
+not-held|emergency|held=no
+normal-stays|emergency|held=yes sessions=2
+not-ended|emergency|ended=no registered=yes
+bar-stays|emergency|stays=no registered=no
+no-shell|loss|the UDR did not start again
+udm-not-told|loss|told=no/no/no
+amf-not-told|loss|told=yes/no/yes
+smf-not-told|loss|told=yes/yes/no
+not-restored|loss|the UDR has not both registrations
+still-waits|loss|waiting=some
+subscriptions-gone|loss|change=no
+other-line|loss|unreadable=no
+always-told|loss|normal: told=yes
+no-answer|loss|registered=yes ping=no
+old-accepted|takeover|older: 200 None second
+new-refused|takeover|new: 403 INVALID_GUAMI first
+forgets|takeover|UDM anew: 200 None third
+members-kept|takeover|members=1
+no-route|framed|sm-data: 200 none
+no-breakout|framed|selection: 200 none
+no-answer|framed|ping=no
+no-policy-data|nested|the policy data is not stored
+any-depth|nested|65: 204
+half-depth|nested|64: 400
+identity-logged|quiet|identities=2
+always-loud|quiet|requests=2
+no-debug|quiet|ueau=no uecm=no sdm=no names=0
+both-logged|quiet|SUCI with SUPI=1
 FAULTS
 i=0
 while IFS='|' read -r fault case text; do # each in a directory of its own, four at a time
@@ -368,9 +560,11 @@ while IFS='|' read -r fault case text; do
   grep -q "^FAIL ${case}: " "${d}/log" && grep -qF -- "${text}" "${d}/log" && restored "${d}" \
     && ok "${fault}: ${case} fails" || { nok "${fault}: ${case} fails, ${text}"; cat "${d}/log"; }
 done <"${T}/faults"
+grep -q '^PASS result: ' <(run removal-noted result removal-noted; cat "${T}/removal-noted/log") && ok "a result that is marked as removed" || nok "a result that is marked as removed"
 stops two-policies 'has not the lines to change'
+stops two-udms 'udm.yaml has not the line to change'
 stops no-cli 'the gNB does not get nr-cli'
 stops no-seed 'FAIL plmns: ue-core did not start'
-stops restarted 'containers restarted, or are not there: amf=0 gnb=0 pcf=0 smf=1'
+stops restarted 'containers restarted, or are not there: amf=0 ausf=0 gnb=0 pcf=0 smf=1'
 [[ ! -e "${T}/unexpected" ]] && ok "no other request" || { nok "other requests"; sort "${T}/unexpected" | uniq -c | head; }
 finish

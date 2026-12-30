@@ -16,34 +16,41 @@
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CASES=""
+UE=999700000000101 UDM=http://udm:7777 UDR=http://udr:7777/nudr-dr/v2
 # shellcheck source=cases-amf.sh
 source "${here}/cases-amf.sh"
+# shellcheck source=cases-udm.sh
+source "${here}/cases-udm.sh"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
-UE=999700000000101 UDM=http://udm:7777 UDR=http://udr:7777/nudr-dr/v2
 
 # --- what the cases share --------------------------------------------------------------------
 yes_if() { if "$@"; then printf yes; else printf no; fi; } # CMD...
 ue_log() { "${K[@]}" logs deploy/ue-core -c ue 2>/dev/null; }
-mark() { # from here on is what since_amf, since_ue and since_gnb give
+mark() { # from here on is what since_<name> gives
   AMF_FROM="$(log_of amf | wc -l)" UE_FROM="$(ue_log | wc -l)" GNB_FROM="$(log_of gnb | wc -l)"
+  UDM_FROM="$(log_of udm | wc -l)" SMF_FROM="$(log_of smf | wc -l)"
   return 0 # a log that is not there yet has no lines
 }
 since_amf() { log_of amf | tail -n "+$((AMF_FROM + 1))"; }
 since_ue() { ue_log | tail -n "+$((UE_FROM + 1))"; }
 since_gnb() { log_of gnb | tail -n "+$((GNB_FROM + 1))"; }
-said() { "since_$1" | grep -E -- "$2" >/dev/null; } # amf|ue|gnb REGEX; reads all, so no SIGPIPE
-times() { "since_$1" | grep -cE -- "$2"; }          # amf|ue|gnb REGEX
-at_least() { (($(times "$2" "$3") >= $1)); }        # N amf|ue|gnb REGEX
+since_udm() { log_of udm | tail -n "+$((UDM_FROM + 1))"; }
+since_smf() { log_of smf | tail -n "+$((SMF_FROM + 1))"; }
+said() { "since_$1" | grep -E -- "$2" >/dev/null; } # amf|ue|gnb|udm|smf REGEX; reads all, so no SIGPIPE
+times() { "since_$1" | grep -cE -- "$2"; }          # amf|ue|gnb|udm|smf REGEX
+at_least() { (($(times "$2" "$3") >= $1)); }        # N amf|ue|gnb|udm|smf REGEX
 
 state() { ue_cli "${2:-ue-core}" status | sed -nE "s/^$1: \"?([A-Z-]+)\"?.*/\1/p"; } # rm-state|cm-state [DEPLOYMENT]
 registered() { [[ "$(state rm-state)" == RM-REGISTERED ]]; }
 not_registered() { [[ "$(state rm-state)" == RM-DEREGISTERED ]]; }
 idle() { [[ "$(state cm-state "$@")" == CM-IDLE ]]; } # [DEPLOYMENT]
+stop() { # DEPLOYMENT: until it has no pod
+  no_pod() { [[ -z "$("${K[@]}" get pods -l "app.kubernetes.io/name=$1" -o name)" ]]; }
+  scale "$1" 0 && wait_for 90 no_pod "$1"
+}
 start_ue() { # [JAVASCRIPT]: ue-core anew, its settings from stdin, its record changed by JAVASCRIPT
-  ue_file "${UE}" >"${S}/ue-core.yaml" && scale ue-core 0 || return 1
-  ue_gone() { [[ -z "$("${K[@]}" get pods -l app.kubernetes.io/name=ue-core -o name)" ]]; }
-  wait_for 90 ue_gone && subscriber "${UE}" 821000000101 "${1:-}" \
+  ue_file "${UE}" >"${S}/ue-core.yaml" && stop ue-core && subscriber "${UE}" 821000000101 "${1:-}" \
     && patch_file verify-core-ue ue.yaml "${S}/ue-core.yaml" && mark && UE_FROM=0 && scale ue-core 1
 }
 fresh() { # [JAVASCRIPT]: the same, and it has registered and has its session
@@ -106,17 +113,18 @@ amf_is() { # NAME [THRESHOLD]: the AMF runs with $S/NAME.yaml and this congestio
 }
 
 # --- set-up ----------------------------------------------------------------------------------
-AMF_NOW=amf
-config nextgcore-configs amf.yaml >"${S}/amf.yaml" && config nextgcore-configs pcf.yaml >"${S}/pcf.yaml" \
-  || die "no amf.yaml or pcf.yaml"
+AMF_NOW=amf UDM_NOW=udm
+for nf in amf pcf udm; do config nextgcore-configs "${nf}.yaml" >"${S}/${nf}.yaml" || die "no ${nf}.yaml"; done
 restore() {
   local rc=0
+  scale udr 1 && scale udm 1 && udm_is udm || rc=1
   amf_is amf || rc=1
   patch_file nextgcore-configs pcf.yaml "${S}/pcf.yaml" && roll pcf || rc=1
   scale ue-core 0 && scale ue 1 || rc=1
   return "${rc}"
 }
 set_up_amf || die "amf.yaml or pcf.yaml has not the lines to change"
+set_up_udm || die "udm.yaml has not the line to change"
 # The gNB has no nr-cli: it gets the one of the first UE, before that is off.
 gnb_cli gnb ue-list >"${S}/gnb.txt" || die "the gNB does not get nr-cli"
 trap 'restore || say "the NFs have not their configuration back"' EXIT
@@ -125,7 +133,7 @@ scale ue 0 && amf_is amf-core || die "the AMF did not start"
 
 run_cases
 log_of amf >"${S}/amf.log"
-[[ "$(restarts amf gnb pcf smf udm udr | tee "${S}/restarts.txt")" == "amf=0 gnb=0 pcf=0 smf=0 udm=0 udr=0" ]] \
+[[ "$(restarts amf ausf gnb pcf smf udm udr | tee "${S}/restarts.txt")" == "amf=0 ausf=0 gnb=0 pcf=0 smf=0 udm=0 udr=0" ]] \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
 [[ -z "${failed}" ]] || verdict
 trap - EXIT
