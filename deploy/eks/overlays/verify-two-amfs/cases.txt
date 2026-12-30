@@ -54,6 +54,10 @@ other-integrity #3578 ^handed-over=1 nia=1 registered=2 ping=3 challenges=1 seco
 # counted at the primary one. After it left all is 0. Without the NSACF of the north, the AMF tells
 # once that it takes the primary one.
 slice-areas #3008 ^refused=[1-9] north=1\+1\+0/0\+1\+0 ping=[1-3] at=second moved=0\+1\+1/0\+1\+0 left=0\+0\+0/0\+0\+0 without-north=-\+0\+1/-\+1\+0 told=1$
+# no-answer: the same areas. The program of the idle UE is stopped, and the reachability timers of the
+# AMF, 20 s each here, run out. It has no registration, subscription and policy association any more, and no
+# UE and session are counted.
+no-answer #2807 ^counted=1\+0\+0/0\+1\+0 implicit=1 purged=1 unsubscribed=1 policy-ended=1 left=0\+0\+0/0\+0\+0 first=0 second=0$
 # slice-areas-handover: the same with a handover. Then the NSACF of the south goes away: the SMF tells
 # once that it takes the primary one, from the second session on.
 slice-areas-handover #3008 ^north=1\+1\+0/0\+1\+0 handed-over=1 ping=3 at=second moved=0\+1\+1/0\+1\+0 left=0\+0\+0/0\+0\+0 without-south=1\+-\+0/0\+-\+1 told=1$
