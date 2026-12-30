@@ -2,11 +2,13 @@
 # The requests of the pod `callers`, sent by scenario.sh. NF is one whose certificate the pod
 # has; its instance ID and its NF type come from nf-identities.txt.
 #
-#   caller.sh register NF ID TYPE            its profile at the NRF, which only the UDM finds, so that
-#                                            it knows the NF type behind an SCP: the status
+#   caller.sh register NF ID TYPE [PLMN...]  its profile at the NRF, which only the UDM and the AUSF
+#                                            find, so that they know the NF type behind an SCP: the
+#                                            status. A PLMN is MCC-MNC
 #   caller.sh leave NF ID                    the end of that profile: the status
-#   caller.sh token NF ID TYPE PEER SCOPE    an access token for the NF type PEER: `token`, or the
-#                                            status and the error of the NRF
+#   caller.sh token NF ID TYPE PEER SCOPE [PLMN]
+#                                            an access token for the NF type PEER, on behalf of the
+#                                            PLMN: `token`, or the status and the error of the NRF
 #   caller.sh changed NF PEER                a copy of that token with another signature
 #   caller.sh foreign NF ID                  a certificate `foreign` with the names of NF, of
 #                                            another CA than the one of the core
@@ -30,6 +32,7 @@ umask 077
 certs=/etc/nextgcore/certs own=/tmp/callers port=7777
 nrf="https://${NEXTGCORE_NRF_TLS_SERVER_NAME:-nrf}:${port}"
 mkdir -p "${own}"
+plmn() { printf '{"mcc":"%s","mnc":"%s"}' "${1%-*}" "${1#*-}"; } # MCC-MNC
 curl_as() { # CERTIFICATE [CURL ARGS]
   as="$1"; shift
   case "${as}" in
@@ -41,14 +44,17 @@ curl_as() { # CERTIFICATE [CURL ARGS]
 }
 case "$1" in
   register)
-    curl_as "$2" -o /dev/null -w '%{http_code}\n' -X PUT -H 'Content-Type: application/json' \
-      -d "{\"nfInstanceId\":\"$3\",\"nfType\":\"$4\",\"nfStatus\":\"REGISTERED\",\"allowedNfTypes\":[\"UDM\"],\"fqdn\":\"$2\",\"heartBeatTimer\":3600}" \
-      "${nrf}/nnrf-nfm/v1/nf-instances/$3" ;;
+    nf="$2" id="$3" type="$4" plmns=""
+    shift 4
+    for p; do plmns="${plmns}${plmns:+,}$(plmn "${p}")"; done
+    curl_as "${nf}" -o /dev/null -w '%{http_code}\n' -X PUT -H 'Content-Type: application/json' \
+      -d "{\"nfInstanceId\":\"${id}\",\"nfType\":\"${type}\",${plmns:+\"plmnList\":[${plmns}],}\"nfStatus\":\"REGISTERED\",\"allowedNfTypes\":[\"UDM\",\"AUSF\"],\"fqdn\":\"${nf}\",\"heartBeatTimer\":3600}" \
+      "${nrf}/nnrf-nfm/v1/nf-instances/${id}" ;;
   leave)
     curl_as "$2" -o /dev/null -w '%{http_code}\n' -X DELETE "${nrf}/nnrf-nfm/v1/nf-instances/$3" ;;
   token)
     answer="$(curl_as "$2" -w '\n%{http_code}' -d grant_type=client_credentials -d "nfInstanceId=$3" -d "nfType=$4" \
-      -d "targetNfType=$5" -d "scope=$6" "${nrf}/oauth2/token")"
+      -d "targetNfType=$5" -d "scope=$6" ${7:+--data-urlencode "requesterPlmn=$(plmn "$7")"} "${nrf}/oauth2/token")"
     printf '%s' "${answer}" | sed -nE 's/.*"access_token": ?"([^"]+)".*/Authorization: Bearer \1/p' >"${own}/$2-$5"
     if [ -s "${own}/$2-$5" ]; then echo token
     else printf '%s\n' "${answer}" | sed -nE '$h; s/.*"error": ?"([^"]+)".*/\1/p; ${g; p;}' | sort | xargs; fi ;;

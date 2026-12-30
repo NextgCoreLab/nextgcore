@@ -24,13 +24,9 @@ BASE = ['amf', 'ausf', 'bsf', 'nrf', 'nssf', 'pcf', 'smf', 'udm', 'udr']
 # Which NF types get a token for a service (allowedNfTypes).
 USERS = {'nudm-uecm': ['AMF', 'SMF'], 'nudm-sdm': ['AMF', 'SMF'], 'nausf-auth': ['AMF', 'NSWOF'], 'nmbsmf-mbssession': ['NEF']}
 GUAMI = {'plmnId': {'mcc': '999', 'mnc': '70'}, 'amfId': '020040'}
-
-NRF = '''nrf:
-      sbi:
-        server:
-          - tls:
-              client_auth: optional
-'''
+# The configurations that the scenario changes, as test-scenario.sh has them from the render.
+FILES = {n: open(f'{os.environ["FILES"]}/{n}.yaml').read() for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue')}
+FIRST, SECOND = '999700000000001', '001010000000001'
 CORE = ['amf', 'ausf', 'pcf', 'smf', 'udm']
 
 
@@ -58,14 +54,38 @@ def start_ue():
     refused = state['issuer'] != IDS['nrf'][0] and not fault('any-issuer') or bool(state['old-key'])
     refused = refused or (fault('ue-stays-away') and state['left'])
     refused = refused or (state['relay'].get('amf', {}).get('NEXTGCORE_SBI_SCP') and not state['pods']['scp'] and not fault('past-the-scp'))
+    imsi = re.search('value: "([0-9]+)"', state['runs']['ue'])[1]
+    refused = refused or not in_its_plmn(imsi)
     state['ue'] = {'up': not refused, 'rejected': refused and not fault('no-reject')}
     if refused:
         return
+    if fault('old-registration') and state['runs']['nrf'] != FILES['nrf']:
+        return
+    state['starts'] += 1
+    if imsi == SECOND:
+        state['second'] = {'amfInstanceId': IDS['amf'][0], 'registrationTime': f'start {state["starts"]}'}
+        return
     state['amf'] = None if fault('no-registration') else \
-        {'amfInstanceId': IDS['amf-2' if fault('other-amf') else 'amf'][0], 'guami': GUAMI}
+        {'amfInstanceId': IDS['amf-2' if fault('other-amf') else 'amf'][0], 'guami': GUAMI, 'registrationTime': f'start {state["starts"]}'}
     state['smf'] = {'smfInstanceId': IDS['smf-2'][0] if fault('other-smf') else SMF, 'pduSessionId': 1}
     relayed('amf', 'PUT', 'amf-3gpp-access')
     relayed('smf', 'PUT', 'smf-registrations/1')
+
+
+def in_its_plmn(imsi):
+    """Whether the gNB, the AMF, the AUSF and the NRF serve the PLMN of the UE, and its token is for it."""
+    mcc, mnc = ('999', '70') if imsi == FIRST else ('001', '01')
+    runs, entry = state['runs'], f'mcc: "{mcc}"\\s+mnc: "{mnc}"'
+    if imsi == SECOND and not (state['seeded'] and 'hplmn: {mcc: 1, mnc: 1, long_mnc: false}' in runs['ue']):
+        return False
+    if imsi == SECOND and (fault('first-plmn-only') or fault('first-plmn-by-the-scp') and state['pods']['scp']):
+        return False
+    lists = re.search(r'^  tai:\n(.*)^  plmn_support:\n(.*?)^  \w', runs['amf'], re.M | re.S)
+    networks = re.search(r'^ausf:\n  serving_networks: (.*)', runs['ausf'], re.M)
+    return bool(re.search(rf'^  mcc: {int(mcc)}\n  mnc: {int(mnc)}$', runs['gnb'], re.M)
+                and re.search(entry, lists[1]) and re.search(entry, lists[2])
+                and (not networks or f'{mcc}-{mnc}' in json.loads(networks[1]))
+                and re.search(rf'^  serving:\n(    .*\n)*?.*{entry}', runs['nrf'], re.M))
 
 
 def relayed(nf, method, resource):
@@ -79,12 +99,12 @@ def relayed(nf, method, resource):
 try:
     state = json.load(open(STATE))
 except FileNotFoundError:
-    state = {'pods': {'mbsmf': 0, 'scp': 0}, 'scp': [], 'relay': {}, 'record': {}, 'nrf': NRF, 'running': NRF, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False, 'old-key': []}
+    state = {'pods': {'mbsmf': 0, 'scp': 0}, 'scp': [], 'relay': {}, 'record': {}, 'files': dict(FILES), 'runs': dict(FILES), 'starts': 0, 'second': None, 'seeded': False, 'plmns': {}, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False, 'old-key': []}
     start_ue()
 
 
 # --- the callers -------------------------------------------------------------------------------
-def token(cert, nf_id, kind, peer, service):
+def token(cert, nf_id, kind, peer, service, plmn=None):
     """What the NRF says to a request for a token."""
     owner = next((n for n in IDS if IDS[n] == (nf_id, kind)), None)
     if (cert == '-' and not fault('nobody-gets-one')) or (cert not in ('-', owner) and not fault('any-name')):
@@ -95,7 +115,11 @@ def token(cert, nf_id, kind, peer, service):
         end('400 invalid_client')
     if peer == 'MB_SMF' and not state['pods']['mbsmf']:
         end('400 invalid_client')
-    state['tokens'][f'{cert}-{peer}'] = {'owner': owner, 'peer': peer, 'service': service, 'good': True}
+    of = state['plmns'].get(owner) or ['999-70']
+    if plmn and plmn not in of and not fault('any-plmn'):
+        end('400 invalid_request')
+    state['tokens'][f'{cert}-{peer}'] = {'owner': owner, 'peer': peer, 'service': service, 'good': True,
+                                         'plmn': of[0] if fault('token-of-the-first') else plmn or of[0]}
     end('token')
 
 
@@ -108,7 +132,7 @@ def ask(cert, name, host, method, path, body=None):
         cert = 'smf-2' if cert == '-' else cert
         if ':' in name:
             # The SCP asks for the token with the certificate of the consumer, if the NRF takes it.
-            assert host == 'scp' and 'trusted_xfcc_terminators' in state['running'], 'the SCP gets no token'
+            assert host == 'scp' and 'trusted_xfcc_terminators' in state['runs']['nrf'], 'the SCP gets no token'
             uuid, kind, peer, service = name.split(':')
             if IDS[cert] != (uuid, kind) and not fault('scp-takes-any-name'):
                 refuse(403, cause='ACCESS_TOKEN_DENIED')
@@ -120,6 +144,14 @@ def ask(cert, name, host, method, path, body=None):
     if (cert == '-' and not fault('no-client-check')) or (cert == 'foreign' and not fault('any-ca')):
         answer('000')
     held = state['tokens'].get(name)
+    if host == 'ausf':
+        assert (method, path) == ('POST', 'nausf-auth/v1/ue-authentications') and held['service'] == 'nausf-auth' and cert == held['owner']
+        body = json.loads(body)
+        mnc, mcc = re.fullmatch(r'5G:mnc(\d{3})\.mcc(\d{3})\.3gppnetwork\.org', body['servingNetworkName']).groups()
+        assert body['supiOrSuci'] == f'suci-0-{mcc}-{mnc[1:]}-0-0-0-0000000001'
+        if held['plmn'] != f'{mcc}-{mnc[1:]}' and not fault('any-network'):
+            refuse(403, cause='SERVING_NETWORK_NOT_AUTHORIZED')
+        answer(201, {'authType': '5G_AKA'})
     service = path.split('/')[0]
     if name == '-' and not fault('no-token-check'):
         refuse(401)
@@ -138,7 +170,9 @@ def ask(cert, name, host, method, path, body=None):
 
 
 def udm(cert, method, path, body):
-    assert path.startswith('nudm-uecm/v1/imsi-999700000000001/registrations/'), path
+    if (method, path) == ('GET', f'nudm-uecm/v1/imsi-{SECOND}/registrations/amf-3gpp-access'):
+        answer(200, state['second']) if state['second'] else refuse(404)
+    assert path.startswith(f'nudm-uecm/v1/imsi-{FIRST}/registrations/'), path
     resource, _, query = path.split('/', 4)[4].partition('?')
     which = {'amf-3gpp-access': 'amf', 'smf-registrations/1': 'smf'}[resource]
     if method == 'GET':
@@ -183,7 +217,7 @@ def mbsmf(cert, method, path, body):
 
 def nswo(name, network, imsi):
     """The AUSF and the UDM: who asks, for which network, and what the record allows."""
-    assert sys.stdin.read() == '00aa 00bb\n' and imsi == '999700000000001'
+    assert re.fullmatch('[0-9a-f]{32} [0-9a-f]{32}\n', sys.stdin.read()) and imsi == FIRST
     assert state['tokens'][f'{name}-AUSF']['service'] == 'nausf-auth'
     if network != '5G:NSWO' and not fault('nswof-for-the-5gs'):
         end('403 SERVING_NETWORK_NOT_AUTHORIZED')
@@ -198,7 +232,8 @@ def nswo(name, network, imsi):
 
 def caller(what, *more):
     if what == 'register':
-        name, uuid, kind = more
+        name, uuid, kind, *plmns = more
+        state['plmns'][name] = plmns
         assert IDS[name] == (uuid, kind) and name != 'pcf', more
         if fault('no-profile'):
             end('403')
@@ -233,6 +268,10 @@ if args[:3] == ['exec', '-i', 'deploy/callers']:
 if 'name=mongodb' in text:
     end('mongodb-0')
 if args[:2] == ['exec', 'mongodb-0']:
+    if 'replaceOne' in args[-1]:
+        assert f"s.imsi = '{SECOND}'" in args[-1], args
+        state['seeded'] = not fault('not-seeded')
+        end(f'seeded {SECOND}' if state['seeded'] else 'an error')
     assert "updateOne({imsi: '999700000000001'}" in args[-1], args
     if fault('no-such-record'):
         end('matched 0')
@@ -242,8 +281,6 @@ if args[:2] == ['exec', 'mongodb-0']:
         if '$set' in args[-1] and name in args[-1]:
             state['record'][name] = True
     end('matched 1')
-if args[:3] == ['get', 'configmap', 'nextgsim-configs']:
-    end('imsi: 1\nkey: [0x00, 0xAA]\nop: [0x00, 0xBB]\nop_type: Opc')
 if args[:2] == ['exec', 'deploy/callers']:
     assert args[2:7] == ['-c', 'callers', '--', 'sh', '/verify/caller.sh'], args
     caller(*args[7:])
@@ -288,21 +325,31 @@ if args[:2] == ['set', 'env'] and args[2] == 'deployment/amf':
     assert args[2:7] == ['deployment/' + n for n in CORE], args
     state['old-key'] = [nf for nf in state['old-key'] if nf not in CORE]
     for nf in CORE:
+        state['runs'].update({nf: state['files'][nf]} if nf in FILES else {})
         for name, _, value in (a.partition('=') for a in args[7:]):
             state['relay'].setdefault(nf, {})[name.rstrip('-')] = value
-    if state['relay']['amf'].get('NEXTGCORE_SBI_SCP_DISCOVERY') and 'client_auth: required' not in state['running']:
+    if state['relay']['amf'].get('NEXTGCORE_SBI_SCP_DISCOVERY') and 'client_auth: required' not in state['runs']['nrf']:
         sys.exit('the NRF does not take the certificates of the SCP')
     end()
-if args[:3] == ['get', 'configmap', 'nextgcore-configs']:
-    end(state['nrf'])
-if args[:3] == ['patch', 'configmap', 'nextgcore-configs']:
-    state['nrf'] = json.loads(args[-1])['data']['nrf.yaml']
+if args[:2] == ['get', 'configmap']:
+    name = re.fullmatch(r'jsonpath=\{\.data\.(\w+)\\\.yaml\}', args[-1])[1]
+    assert args[2] == ('nextgsim-configs' if name in ('gnb', 'ue') else 'nextgcore-configs'), args
+    print(state['files'][name], end='')
     end()
-if args[:3] == ['rollout', 'restart', 'deployment/nrf']:
-    state['running'], state['old-key'] = state['nrf'], [nf for nf in BASE if nf != 'nrf']
+if args[:2] == ['patch', 'configmap']:
+    ((name, content),) = json.loads(args[-1])['data'].items()
+    name = name.removesuffix('.yaml')
+    assert args[2] == ('nextgsim-configs' if name in ('gnb', 'ue') else 'nextgcore-configs') and name in FILES, args
+    state['files'][name] = content
     end()
-if args[:2] == ['rollout', 'restart'] and args[2].split('/')[1] in state['old-key']:
-    state['old-key'].remove(args[2].split('/')[1])
+if args[:2] == ['rollout', 'restart'] and args[2] != 'deployment/ue':
+    name = args[2].split('/')[1]
+    if name in FILES:
+        state['runs'][name] = state['files'][name]
+    if name == 'nrf':
+        state['old-key'] = [nf for nf in BASE if nf != 'nrf']
+    elif name != 'gnb':
+        state['old-key'] = [nf for nf in state['old-key'] if nf != name]
     end()
 if args[:2] == ['set', 'env']:
     assert args[2] == 'deployment/udm' and not state['pods']['udm'], args
@@ -322,6 +369,7 @@ if args[0] == 'scale':
     end()
 if args[:2] == ['rollout', 'restart']:
     assert args[2] == 'deployment/ue', args
+    state['runs']['ue'] = state['files']['ue']
     start_ue()
     end()
 if args[:2] == ['rollout', 'status']:

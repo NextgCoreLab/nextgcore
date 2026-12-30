@@ -15,7 +15,7 @@ source "${here}/../../lib/verify-test.sh"
 export IDS="${here}/../../../../docker/rust/certs/nf-identities.txt"
 
 render
-python3 - "${T}/render.yaml" "${IDS}" <<'PY' && ok "the render" || nok "the render"
+python3 - "${T}/render.yaml" "${IDS}" "${T}" <<'PY' && ok "the render" || nok "the render"
 import re, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 ids = {l.split()[0]: l.split()[2] for l in open(sys.argv[2]) if l.strip() and l[0] != '#'}
@@ -47,6 +47,7 @@ assert env_of('mbsmf')['NEXTGCORE_MB_SMF_INSTANCE_ID'] == ids['mbsmf'] and deplo
 scp = deployments['scp']['spec']
 args = scp['template']['spec']['containers'][0]['args']
 assert scp['replicas'] == 0 and args[args.index('--nf-instance-id') + 1] == ids['scp'] and '--tls' in args
+assert [args[i + 1] for i, a in enumerate(args) if a == '--plmn-id'] == ['999:70', '001:01']
 pod = deployments['callers']['spec']['template']['spec']
 (c,) = pod['containers']
 assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
@@ -58,6 +59,11 @@ assert all(mounts[n] == '/etc/nextgcore/certs/' + n and n in ids for n in secret
 env = {e['name']: e['value'] for e in c['env']}
 assert env['CALLER_IDS'].split() == [ids[n] for n in secrets] and env['NEXTGCORE_NRF_TLS_SERVER_NAME'] == 'nrf'
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
+# What the model gives scenario.sh is what the cluster has.
+maps = {d['metadata']['name']: d['data'] for d in docs if d['kind'] == 'ConfigMap'}
+for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue'):
+    with open(f'{sys.argv[3]}/{n}.yaml', 'w') as f:
+        f.write(maps['nextgsim-configs' if n in ('gnb', 'ue') else 'nextgcore-configs'][f'{n}.yaml'])
 PY
 
 # --- caller.sh ---------------------------------------------------------------------------------
@@ -111,20 +117,41 @@ rm "${T}/bin/curl"
 # --- scenario.sh ---------------------------------------------------------------------------------
 printf '#!/usr/bin/env bash\nexec python3 -S "%s/cluster.py" "$@"\n' "${here}" >"${T}/bin/kubectl"
 chmod +x "${T}/bin/kubectl"
-passes credentials registrations mbs-owner issuer scp nswo
-given_back() { python3 - "$1/stub/state.json" <<'PY'
+passes credentials registrations mbs-owner issuer scp nswo plmns
+given_back() { python3 - "$1/stub/state.json" "${T}" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
+files = {n: open(f'{sys.argv[2]}/{n}.yaml').read() for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue')}
 sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or s['pods']['scp'] != 0 or s['record']
-         or any(v for e in s['relay'].values() for v in e.values()) or 'terminators' in s['nrf'] + s['running'] or not s['pods'].get('udm', 1) or s['profiles'] != [] or bool(s['old-key']))
+         or any(v for e in s['relay'].values() for v in e.values()) or s['files'] != files or s['runs'] != files or not s['pods'].get('udm', 1) or s['profiles'] != [] or bool(s['old-key']))
 PY
 }
 given_back "${T}/good" && ok "all is as before" || nok "all is as before"
 [[ -z "$(grep -rl eyJ "${T}/good/scenario")" ]] && ok "no token in the captures" || nok "no token in the captures"
+# The files that it wrote are the ones of the base with these changes, and no other.
+python3 - "${T}" "${T}/good/scenario" <<'PY' && ok "the files of the cases" || nok "the files of the cases"
+import copy, sys, yaml
+base, new = ({n: yaml.safe_load(open(f'{d}/{p}{n}.yaml')) for n in names} for d, p, names in (
+    (sys.argv[1], '', ('nrf', 'amf', 'ausf', 'gnb', 'ue')), (sys.argv[2], 'two-', ('nrf', 'amf', 'ausf', 'gnb', 'ue'))))
+with_scp = yaml.safe_load(open(sys.argv[2] + '/nrf-scp.yaml'))
+want = copy.deepcopy(base)
+second = lambda e: {**e, 'plmn_id': {'mcc': '001', 'mnc': '01'}}
+want['nrf']['nrf']['serving'] += [second(e) for e in want['nrf']['nrf']['serving']]
+for key in ('tai', 'plmn_support'):
+    want['amf']['amf'][key] += [second(e) for e in want['amf']['amf'][key]]
+want['ausf']['ausf']['serving_networks'] = ['999-70', '001-01']
+want['gnb']['plmn'] = want['ue']['hplmn'] = {'mcc': 1, 'mnc': 1, 'long_mnc': False}
+want['ue']['supi']['value'] = '001010000000001'
+assert new == want
+sbi = want['nrf']['nrf']['sbi']
+sbi['oauth2'] = {'trust_forwarded_client_cert': True, 'trusted_xfcc_terminators': ['urn:uuid:6b1d7e3c-0000-4000-8000-000000005c90']}
+sbi['server'][0]['tls']['client_auth'] = 'required'
+assert with_scp == want['nrf'], with_scp
+PY
 # The same for a run that is stopped while the UDM has the other ID.
 mkdir -p "${T}/stopped/stub"
 echo 1000 >"${T}/stopped/stub/clock"
-PATH="${T}/bin:${PATH}" STUB="${T}/stopped/stub" FAULT=waits NAMESPACE=nextg-demo VERIFY_CASE=issuer VERIFY_POLL=0 \
+PATH="${T}/bin:${PATH}" STUB="${T}/stopped/stub" FILES="${T}" FAULT=waits NAMESPACE=nextg-demo VERIFY_CASE=issuer VERIFY_POLL=0 \
   OUT="${T}/stopped" "${here}/scenario.sh" >"${T}/stopped/log" 2>&1 & stopped=$!
 until [[ -e "${T}/stopped/stub/waits" ]] || ! kill -0 "${stopped}" 2>/dev/null; do sleep 0.1; done
 given_back "${T}/stopped" && changed=no || changed=yes
@@ -182,6 +209,13 @@ nswof-for-the-5gs nswo for-the-5GS: EAP_AKA_PRIME
 kausf-replaced nswo steered=no check-failed=yes
 no-steering nswo steered=no check-failed=no
 no-such-record nswo the record is not changed
+not-seeded plmns no settings for two PLMNs
+first-plmn-only plmns direct: 001-01=no 999-70=yes
+first-plmn-by-the-scp plmns scp: 001-01=no 999-70=yes
+old-registration plmns direct: 001-01=no 999-70=no
+token-of-the-first plmns for 001-01: token 999-70=201 001-01=403
+any-network plmns for 999-70: token 999-70=201 001-01=201
+any-plmn plmns for 001-02: token
 FAULTS
 # Some at a time: JOBS, or 4.
 running=0
@@ -197,6 +231,6 @@ while read -r fault name text; do
     && ok "${fault}: ${name} fails" || { nok "${fault}: ${name}"; cat "${T}/${d}/log"; }
 done <"${T}/faults"
 after_fault() { given_back "$1"; }
-fails no-profile 'credentials registrations mbs-owner issuer scp nswo' 'the NRF answers 403 to the profile of'
+fails no-profile 'credentials registrations mbs-owner issuer scp nswo plmns' 'the NRF answers 403 to the profile of'
 stops restarted "containers restarted"
 finish

@@ -49,6 +49,9 @@ spec:
             - "https://nrf.nextg-system.svc.cluster.local:7777"
             - "--plmn-id"
             - "999:70"
+            # The second PLMN of the case plmns.
+            - "--plmn-id"
+            - "001:01"
             - "--scp-fqdn"
             - "scp"
             # The urn:uuid of scp.crt (docker/rust/certs/nf-identities.txt).
