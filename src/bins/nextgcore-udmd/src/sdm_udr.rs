@@ -61,7 +61,7 @@
 //! deduplicate on (TS 29.503 §6.1.6.2.21).
 //!
 //! Each SUPI has one queue and at most one worker emptying it (`enqueue_locked`,
-//! [`delivery`]). A consumer is told the changes one at a time, in the order the UDR
+//! `delivery`). A consumer is told the changes one at a time, in the order the UDR
 //! sent them: a later change cannot overtake an earlier one, and that includes a
 //! resent one (#1836): its next change waits until it has answered, or been given up.
 //! The other consumers do not wait for it (#3983): after a restart of an AMF the
@@ -117,8 +117,12 @@ pub(crate) mod information;
 /// so the shared log redaction hides it.
 pub const UDR_DATA_CHANGE_SEGMENT: &str = "udr-data-change";
 
-/// The bound on one UDR or consumer call.
+/// The bound on one consumer call, and on what a consumer waits for the UDR.
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The bound on one UDR call. The SBI client needs 5 s to see that an address is gone, and asks
+/// another UDR then (#3984): with less time each call ends before that and goes there again.
+const UDR_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// The provisioned data sets whose changes are told: the name at this UDM (TS 29.503
 /// §6.1.3.1) and the one at the UDR (TS 29.505 §5.2.1).
@@ -855,11 +859,11 @@ pub(crate) fn leg_body(base: &str, supi: &str, token: &str) -> Value {
     })
 }
 
-/// Send `request` to a UDR that serves `supi`, bounded by [`CALL_TIMEOUT`]. The path of a leg
+/// Send `request` to a UDR that serves `supi`, bounded by [`UDR_TIMEOUT`]. The path of a leg
 /// does not have the SUPI.
 async fn udr_call(supi: &str, request: SbiRequest) -> Result<SbiResponse, String> {
     tokio::time::timeout(
-        CALL_TIMEOUT,
+        UDR_TIMEOUT,
         Box::pin(crate::sbi_path::send_nudr_dr_for(
             Subscriber::named(supi),
             0,
@@ -3045,6 +3049,8 @@ mod tests {
         dropped: BTreeSet<String>,
         /// So many PATCHes are answered 503 first.
         refused: usize,
+        /// The time that each answer takes.
+        slow: Duration,
         /// The am-data a GET answers.
         am_data: Value,
         /// (method, path, body) of every request.
@@ -3073,6 +3079,8 @@ mod tests {
                         .and_then(|b| serde_json::from_str(b).ok())
                         .unwrap_or(Value::Null);
                     let (method, path) = (req.header.method.clone(), req.header.uri.clone());
+                    let slow = st.lock().expect("udr").slow;
+                    tokio::time::sleep(slow).await;
                     let mut st = st.lock().expect("udr");
                     st.seen.push((method.clone(), path.clone(), body.clone()));
                     match method.as_str() {
@@ -3443,6 +3451,22 @@ mod tests {
             vec![json!(["msisdn-2"]), json!(["msisdn-3"])],
             "not told again"
         );
+        clear_legs();
+    }
+
+    /// #3984: a call to a UDR may take as long as the client needs to see that an address is gone
+    /// (5 s) and to ask the next UDR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_udr_call_lasts_until_another_udr_is_asked_3984() {
+        let (_udr, udr_base, udr) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        set_notify_base(Some("http://127.0.0.1:9".to_string()));
+        let supi = "imsi-001010000039841";
+        sdm_subscribe(supi, "http://127.0.0.1:9/cb/sdm-notify/a").await;
+        udr.lock().expect("udr").slow = Duration::from_millis(5_500);
+        let checked = refresh_each(|s| s == supi).await;
+        assert_eq!(checked, [(supi.to_string(), Refreshed::Kept)]);
         clear_legs();
     }
 
