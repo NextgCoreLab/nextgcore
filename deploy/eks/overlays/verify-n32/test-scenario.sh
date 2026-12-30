@@ -126,6 +126,8 @@ SEPP = 'sepp.5gc.mnc{}.mcc{}.3gppnetwork.org'
 HOME, VISITED = SEPP.format('070', '999'), SEPP.format('001', '001')
 if args[0] == 'create':
     sys.exit(BREAK == 'secret' or not os.path.isdir(args[4].split('=')[1]))
+elif args[0] == 'label':
+    sys.exit(args[3:] != ['nextg.io/scenario=verify-n32'])
 elif args[0] == 'patch':
     sys.exit(BREAK == 'patch')
 elif args[0] in ('scale', 'rollout'):

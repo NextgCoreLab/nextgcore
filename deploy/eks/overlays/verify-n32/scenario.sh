@@ -90,6 +90,8 @@ trap 'rm -rf "${P}"' EXIT
 for d in sepp-home sepp-visited n32-peer; do
   # create, not apply, which would copy the keys into an annotation.
   "${K[@]}" create secret generic "${d}-pki" --from-file="${P}/pki/${d}" >/dev/null || die "cannot create Secret ${d}-pki"
+  # For the teardown in a project that stays.
+  "${K[@]}" label secret "${d}-pki" nextg.io/scenario=verify-n32 >/dev/null || die "cannot label Secret ${d}-pki"
 done
 own="$(cat "${P}/pki/token")" || die "no access token"
 rm -rf "${P}/pki"

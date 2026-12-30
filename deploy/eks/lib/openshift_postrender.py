@@ -5,6 +5,7 @@ OpenShift project under the restricted-v2 SCC (specs/openshift-profile.md).
     openshift_postrender.py <render> --namespace NS --phase p1|p1b|p2
         [--observability] [--images REGISTRY/PREFIX [--mirror] [--image-tag NAME=TAG ...]]
         [--quota-cpu CORES] [--quota-memory QUANTITY] [--no-dataplane-node]
+        [--e2e-tools IMAGE]
 
 The result goes to stdout, a summary to stderr. deploy-eks.sh calls it through
 platforms/openshift's platform_postrender, after its own rewrites (advertise
@@ -55,6 +56,11 @@ every container the apply will create. It is fail-closed: a render it cannot mak
    the project, and then refuses any image outside REGISTRY/PREFIX.
 7. Nodes, under --no-dataplane-node: no pod is bound to a node labelled
    nextg.io/dataplane, which a tenant cannot set.
+8. Tools, under --e2e-tools IMAGE (p2 only): the pods of the Deployments ue and
+   upf get a container `e2e-tools` with that image, which sleeps until
+   e2e-internet.sh runs its tools in it. A tenant may not add the ephemeral
+   container that the script uses elsewhere. Both pods are privileged already;
+   a render where one is missing or is not is refused.
 """
 
 import argparse
@@ -85,6 +91,7 @@ DEFAULT_REQUESTS = {"cpu": "10m", "memory": "32Mi"}
 DEFAULT_LIMITS = {"busybox": {"cpu": "100m", "memory": "64Mi"},
                   None: {"cpu": "500m", "memory": "512Mi"}}
 MIRRORED = ("busybox", "mongo")
+E2E_TOOLS_IN = ("ue", "upf")
 
 
 class Refused(Exception):
@@ -253,10 +260,23 @@ def set_images(spec, images, mirror, tags, where):
         c["image"] = img
 
 
+def e2e_tools(image):
+    """The container that e2e-internet.sh runs ip, ping, dig, curl and tshark in. It ends at
+    once on SIGTERM, so that a pod that a scenario stops is gone as fast as without it."""
+    return {"name": "e2e-tools", "image": image,
+            "command": ["sh", "-c", "trap 'exit 0' TERM; sleep infinity & wait"],
+            "resources": {"requests": {"cpu": "10m", "memory": "32Mi"},
+                          "limits": {"cpu": "200m", "memory": "256Mi"}},
+            "securityContext": {"runAsUser": 0, "allowPrivilegeEscalation": False,
+                                "capabilities": {"drop": ["ALL"], "add": ["NET_ADMIN", "NET_RAW"]}}}
+
+
 def finalize(docs, namespace, phase, observability=False, images=None, mirror=False,
-             tags=None, quota_cpu="14", quota_memory="56Gi", dataplane_node=True):
+             tags=None, quota_cpu="14", quota_memory="56Gi", dataplane_node=True, tools=None):
     if phase not in PHASES:
         raise Refused(f"phase {phase!r}: one of {', '.join(PHASES)}")
+    if tools and phase != "p2":
+        raise Refused(f"--e2e-tools needs p2, not {phase}")
     tags = dict(tags or {})
     if (mirror or tags) and not images:
         raise Refused("--mirror and --image-tag need --images REGISTRY/PREFIX")
@@ -276,7 +296,7 @@ def finalize(docs, namespace, phase, observability=False, images=None, mirror=Fa
     def selects(sel, labels):
         return bool(sel) and all(labels.get(k) == v for k, v in sel.items())
 
-    out, report = [], {"dropped": [], "privileged": [], "kept": []}
+    out, report = [], {"dropped": [], "privileged": [], "kept": [], "tools": []}
     for d in docs:
         kind, name = d.get("kind"), d.get("metadata", {}).get("name", "?")
         if kind == "Namespace":
@@ -311,6 +331,9 @@ def finalize(docs, namespace, phase, observability=False, images=None, mirror=Fa
                 # the data-plane UPF and the UE) is kept as rendered
                 spec["serviceAccountName"] = "default"
                 report["privileged"].append(f"{kind}/{name}")
+                if tools and kind == "Deployment" and name in E2E_TOOLS_IN:
+                    spec["containers"].append(e2e_tools(tools))
+                    report["tools"].append(name)
             else:
                 restrict(spec)
                 report["kept"].append(f"{kind}/{name}")
@@ -325,6 +348,9 @@ def finalize(docs, namespace, phase, observability=False, images=None, mirror=Fa
     if set(tags) - used:
         raise Refused(f"--image-tag for {sorted(set(tags) - used)}: no container of the render "
                       f"runs {images}/<that name>")
+
+    if tools and sorted(report["tools"]) != sorted(E2E_TOOLS_IN):
+        raise Refused(f"--e2e-tools: the render has privileged Deployments {report['tools']}, not {list(E2E_TOOLS_IN)}")
 
     # the quota, over what is left
     mc = mb = 0.0
@@ -359,6 +385,7 @@ def main(argv=None):
     ap.add_argument("--quota-cpu", default="14")
     ap.add_argument("--quota-memory", default="56Gi")
     ap.add_argument("--no-dataplane-node", action="store_true")
+    ap.add_argument("--e2e-tools", default="")
     a = ap.parse_args(argv)
     # An EKS profile's namespace is refused by finalize's leftover check.
     if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", a.namespace):
@@ -375,7 +402,7 @@ def main(argv=None):
         docs = list(yaml.safe_load_all(open(a.render)))
         _, text, rep = finalize(docs, a.namespace, a.phase, a.observability, a.images or None,
                                 a.mirror, tags, a.quota_cpu, a.quota_memory,
-                                not a.no_dataplane_node)
+                                not a.no_dataplane_node, a.e2e_tools or None)
     except (Refused, KeyError, ValueError) as e:
         print(f"openshift: refused: {e}", file=sys.stderr)
         return 1

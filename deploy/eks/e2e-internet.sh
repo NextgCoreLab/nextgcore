@@ -30,6 +30,12 @@
 # `kubectl debug --target=<ue> --profile=netadmin` netshoot container. The pod
 # shares one network namespace, so the debug container sees the UE's TUN.
 #
+# E2E_TOOLS_CONTAINER=<name>: the tools are in this container of the UE pod and of
+# the UPF pod instead, which the deploy put there, and nothing is added to a pod
+# (PLATFORM=openshift with OPENSHIFT_E2E_TOOLS=true: a tenant may not add
+# ephemeral containers). The PROFILE=6g PFCP capture then runs at the UPF, which
+# sends the Heartbeat Request, not at the SMF, which receives it.
+#
 # Why a policy route. The UE container's main routing table only knows eth0.
 # `ping -I`/`curl --interface` bind to the TUN, but DNS (dig -b) and any reply
 # path would otherwise follow the main table out of eth0 - "internet works"
@@ -118,6 +124,7 @@ DNS_SERVER="${DNS_SERVER:-8.8.8.8}"
 HTTP_HOST="${HTTP_HOST:-example.com}"
 DEBUG_IMAGE="${DEBUG_IMAGE:-nicolaka/netshoot:v0.13}"
 DEBUG_TTL="${DEBUG_TTL:-300}"
+E2E_TOOLS_CONTAINER="${E2E_TOOLS_CONTAINER:-}"
 RT_TABLE="${RT_TABLE:-145}"
 # The UPF logs its counters every 30 s; allow one full period plus slack.
 STATS_WAIT="${STATS_WAIT:-45}"
@@ -205,17 +212,21 @@ read -r UL0 DL0 < <(upf_counters)
 echo "UPF counters before: UL=${UL0} DL=${DL0} pkts"
 
 # ---- debug container ------------------------------------------------------
-DBG="e2e-inet-$(date +%s)"
-"${KUBECTL[@]}" debug "${UE_POD}" --target="${UE_CONTAINER}" --profile=netadmin \
-  --image="${DEBUG_IMAGE}" --container="${DBG}" -- sleep "${DEBUG_TTL}" >/dev/null \
-  || die "kubectl debug failed"
+if [[ -n "${E2E_TOOLS_CONTAINER}" ]]; then
+  DBG="${E2E_TOOLS_CONTAINER}" STATUSES=containerStatuses
+else
+  DBG="e2e-inet-$(date +%s)" STATUSES=ephemeralContainerStatuses
+  "${KUBECTL[@]}" debug "${UE_POD}" --target="${UE_CONTAINER}" --profile=netadmin \
+    --image="${DEBUG_IMAGE}" --container="${DBG}" -- sleep "${DEBUG_TTL}" >/dev/null \
+    || die "kubectl debug failed"
+fi
 for _ in $(seq 1 60); do
   state="$("${KUBECTL[@]}" get pod "${UE_POD}" \
-    -o jsonpath="{.status.ephemeralContainerStatuses[?(@.name=='${DBG}')].state.running.startedAt}")"
+    -o jsonpath="{.status.${STATUSES}[?(@.name=='${DBG}')].state.running.startedAt}")"
   [[ -n "${state}" ]] && break
   sleep 2
 done
-[[ -n "${state:-}" ]] || die "debug container ${DBG} never started"
+[[ -n "${state:-}" ]] || die "container ${DBG} of ${UE_POD} does not run"
 dbg() { "${KUBECTL[@]}" exec "${UE_POD}" -c "${DBG}" -- "$@"; }
 
 if [[ -z "${TUN}" ]]; then
@@ -352,8 +363,9 @@ if [[ "${PROFILE}" == 6g || "${PROFILE}" == demo ]]; then
   # (1800 s), and the EXIT trap stops it when this run created it. A caller that
   # sets CAPTURE_TTL explicitly asks for it to outlive the run, so it is kept
   # until then, and a capture container still running is REUSED within its TTL
-  # rather than adding another (#1333 review).
-  SMF_POD="$(running_pod app.kubernetes.io/name=smf)"
+  # rather than adding another (#1333 review). With E2E_TOOLS_CONTAINER the
+  # capture runs in that container of the UPF pod, and none of this applies.
+  CAP_AT="$(running_pod app.kubernetes.io/name=smf)"
   if [[ -n "${CAPTURE_TTL:-}" ]]; then
     CAPTURE_KEEP=true
   else
@@ -362,41 +374,45 @@ if [[ "${PROFILE}" == 6g || "${PROFILE}" == demo ]]; then
   fi
   [[ "${CAPTURE_TTL}" =~ ^[1-9][0-9]*$ ]] \
     || die "CAPTURE_TTL must be a whole number of seconds (got '${CAPTURE_TTL}')"
-  CAP="$("${KUBECTL[@]}" get pod "${SMF_POD}" -o json 2>/dev/null | python3 -c '
+  CAP="$("${KUBECTL[@]}" get pod "${CAP_AT}" -o json 2>/dev/null | python3 -c '
 import json, sys
 st = json.load(sys.stdin).get("status", {}).get("ephemeralContainerStatuses", [])
 up = [c["name"] for c in st if c["name"].startswith("e2e-6g-pfcp") and "running" in c.get("state", {})]
 print(up[0] if up else "")' 2>/dev/null)"
   attached=false
-  if [[ -n "${CAP}" ]]; then
+  CAP_STATUSES=ephemeralContainerStatuses
+  if [[ -n "${E2E_TOOLS_CONTAINER}" ]]; then
     attached=true
-    echo "reusing capture container ${CAP} on ${SMF_POD}"
-  elif [[ -n "${SMF_POD}" ]]; then
+    CAP="${E2E_TOOLS_CONTAINER}" CAP_AT="${UPF_PODS[0]}" CAP_STATUSES=containerStatuses
+  elif [[ -n "${CAP}" ]]; then
+    attached=true
+    echo "reusing capture container ${CAP} on ${CAP_AT}"
+  elif [[ -n "${CAP_AT}" ]]; then
     CAP="e2e-6g-pfcp-$(date +%s)"
-    "${KUBECTL[@]}" debug "${SMF_POD}" --target=smf --profile=netadmin \
+    "${KUBECTL[@]}" debug "${CAP_AT}" --target=smf --profile=netadmin \
       --image="${DEBUG_IMAGE}" --container="${CAP}" -- \
       sh -c "echo \$\$ > /tmp/e2e-capture.pid; exec sleep ${CAPTURE_TTL}" >/dev/null 2>&1 \
       && attached=true
     if "${attached}" && ! "${CAPTURE_KEEP}"; then
       CAP_CREATED="${CAP}"
-      CAP_POD="${SMF_POD}"
+      CAP_POD="${CAP_AT}"
     fi
   fi
   if "${attached}"; then
     for _ in $(seq 1 60); do
-      st="$("${KUBECTL[@]}" get pod "${SMF_POD}" \
-        -o jsonpath="{.status.ephemeralContainerStatuses[?(@.name=='${CAP}')].state.running.startedAt}")"
+      st="$("${KUBECTL[@]}" get pod "${CAP_AT}" \
+        -o jsonpath="{.status.${CAP_STATUSES}[?(@.name=='${CAP}')].state.running.startedAt}")"
       [[ -n "${st}" ]] && break
       sleep 2
     done
-    HB="$("${KUBECTL[@]}" exec "${SMF_POD}" -c "${CAP}" -- \
+    HB="$("${KUBECTL[@]}" exec "${CAP_AT}" -c "${CAP}" -- \
       tshark -i any -f 'udp port 8805' -a duration:25 -Y 'pfcp.msg_type == 1' -V 2>/dev/null)"
     if grep -q 'Load Control Information' <<<"${HB}"; then
       pass "UPF compute-aware-upf: PFCP Heartbeat Request carries Load Control Information ($(grep -m1 -E 'Load Metric|Metric:' <<<"${HB}" | sed 's/^ *//'))"
     elif grep -q 'Heartbeat Request' <<<"${HB}"; then
       fail "UPF compute-aware-upf: Heartbeat Requests seen without Load Control Information (built without --features compute-aware-upf?)"
     else
-      fail "UPF compute-aware-upf: no PFCP Heartbeat Request captured on ${SMF_POD} in 25 s"
+      fail "UPF compute-aware-upf: no PFCP Heartbeat Request captured on ${CAP_AT} in 25 s"
     fi
   else
     fail "UPF compute-aware-upf: could not attach a capture container to the smf pod"

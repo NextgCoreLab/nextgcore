@@ -12,7 +12,8 @@
 # deploy/eks/rendered.applied.openshift.yaml). Its objects are deleted by kind
 # and name in the project, then the Secrets deploy-eks.sh created next to them:
 # the nf-tls-* and n2-tls-* ones (by their labels) and udm-hnet-keys, grafana-admin
-# and mongodb-exporter. Exits non-zero when any of them is still there.
+# and mongodb-exporter; and the Secrets a scenario made (label nextg.io/scenario).
+# Exits non-zero when any of them is still there.
 set -euo pipefail
 
 EKS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -54,6 +55,7 @@ printf 'teardown: deleting %d objects from %s in %s\n' "${#OBJS[@]}" "${RENDER}"
 kubectl delete -n "${NS}" --ignore-not-found --cascade=foreground --wait=true --timeout=180s "${OBJS[@]}"
 kubectl delete secret -n "${NS}" --ignore-not-found -l nextg.io/nf-tls-ca
 kubectl delete secret -n "${NS}" --ignore-not-found -l nextg.io/n2-tls-ca
+kubectl delete secret -n "${NS}" --ignore-not-found -l nextg.io/scenario
 kubectl delete secret -n "${NS}" --ignore-not-found "${SECRETS[@]}"
 
 # nothing of ours may be left: the render's objects, their pods, our Secrets.
@@ -61,6 +63,7 @@ kubectl delete secret -n "${NS}" --ignore-not-found "${SECRETS[@]}"
 left="$(kubectl get -n "${NS}" --ignore-not-found -o name "${OBJS[@]}" "${SECRETS[@]/#/secret/}")"
 left+="$(kubectl get secret -n "${NS}" -l nextg.io/nf-tls-ca -o name)"
 left+="$(kubectl get secret -n "${NS}" -l nextg.io/n2-tls-ca -o name)"
+left+="$(kubectl get secret -n "${NS}" -l nextg.io/scenario -o name)"
 left+="$(kubectl get pods -n "${NS}" -l 'app.kubernetes.io/part-of in (nextg,nextgcore,nextgsim,nextg-epc)' -o name)"
 if [[ -n "${left}" ]]; then
   printf 'teardown: still present in %s:\n%s\n' "${NS}" "${left}" >&2
