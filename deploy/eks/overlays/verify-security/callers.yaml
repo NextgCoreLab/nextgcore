@@ -1,0 +1,72 @@
+# The pod that sends the requests of the cases (caller.sh): the stock NRF image, which has curl and
+# OpenSSL, with the certificates of NFs that do not run in this overlay, and that of the PCF.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: callers
+  labels:
+    app.kubernetes.io/name: callers
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: callers
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: callers
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 1
+      # The files of nf-tls are group fsGroup, mode 0440, and the image has a non-root user.
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: callers
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          env:
+            # The host that caller.sh dials for the NRF, a name that nrf.crt has.
+            - {name: NEXTGCORE_NRF_TLS_SERVER_NAME, value: nrf}
+            # The instance IDs that the certificates name, for check-nf-identities.py. scenario.sh
+            # reads them from nf-identities.txt, and nothing in the container uses this.
+            - name: CALLER_IDS
+              value: >-
+                6b1d7e3c-0000-4000-8000-0000000005f2
+                6b1d7e3c-0000-4000-8000-000000000af2
+                6b1d7e3c-0000-4000-8000-000000000cf0
+                6b1d7e3c-0000-4000-8000-000000000ef0
+                6b1d7e3c-0000-4000-8000-00000000457e
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - {name: smf-2, mountPath: /etc/nextgcore/certs/smf-2, readOnly: true}
+            - {name: amf-2, mountPath: /etc/nextgcore/certs/amf-2, readOnly: true}
+            - {name: pcf, mountPath: /etc/nextgcore/certs/pcf, readOnly: true}
+            - {name: nef, mountPath: /etc/nextgcore/certs/nef, readOnly: true}
+            - {name: sbi-rt-nef, mountPath: /etc/nextgcore/certs/sbi-rt-nef, readOnly: true}
+            - {name: script, mountPath: /verify, readOnly: true}
+      volumes:
+        - name: smf-2
+          secret: {secretName: nf-tls-smf-2, defaultMode: 0440}
+        - name: amf-2
+          secret: {secretName: nf-tls-amf-2, defaultMode: 0440}
+        - name: pcf
+          secret: {secretName: nf-tls-pcf, defaultMode: 0440}
+        - name: nef
+          secret: {secretName: nf-tls-nef, defaultMode: 0440}
+        - name: sbi-rt-nef
+          secret: {secretName: nf-tls-sbi-rt-nef, defaultMode: 0440}
+        - name: script
+          configMap: {name: verify-security}

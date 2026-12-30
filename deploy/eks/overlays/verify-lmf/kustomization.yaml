@@ -4,9 +4,10 @@
 #   k8s/demo-check.sh verify-lmf                       every case
 #   VERIFY_CASE=cell k8s/demo-check.sh verify-lmf      one of them (scenario.sh)
 #
-#   lmf.yaml           lmfd of the stock image, with one configured cell
-#   scenario.sh        the run; see its header. Case `event` uses the gNB and the UE of the demo
-#                      base; the UE needs nextgsim#974
+#   lmf.yaml           lmfd of the stock image, with two configured cells
+#   scenario.sh        the run; see its header. Cases `event` and `lpp` use the gNB and the UE of
+#                      the demo base, and `lpp` starts that UE anew. The UE needs nextgsim#974
+#                      and nextgsim#960
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
 # No Service, no published port, no privilege, no host path and no node change, so EKS,

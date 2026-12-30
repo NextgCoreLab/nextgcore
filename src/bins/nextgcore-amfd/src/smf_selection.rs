@@ -10,6 +10,7 @@ use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::{global_context, NfInstance};
 use nextgcore_sbi::delegated::{Factor, Producer, Wanted};
 use nextgcore_sbi::log_redact::target_origin;
+use nextgcore_sbi::snssai_key;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 use nextgcore_sbi::uri_encode::encode_query_value;
 use serde_json::{json, Map, Value};
@@ -60,16 +61,8 @@ fn same_dnn(a: &str, b: &str) -> bool {
 /// slice of it that has no entry of its own, as the SMF reads it.
 fn dnn_infos<'a>(data: &'a Value, slice: &SNssai) -> Option<&'a Vec<Value>> {
     let slices = data.get("subscribedSnssaiInfos")?.as_object()?;
-    let of = |key: &str| {
-        let entry = slices.iter().find(|(k, _)| k.eq_ignore_ascii_case(key));
-        entry.map(|(_, info)| info)
-    };
-    let sst = format!("{:02x}", slice.sst);
-    normal(slice)
-        .sd
-        .and_then(|sd| of(&format!("{sst}-{sd:06x}")))
-        .or_else(|| of(&sst))
-        .or_else(|| of(&format!("{sst}-ffffff")))?
+    snssai_key::find(slices, slice.sst, slice.sd)
+        .or_else(|| snssai_key::find(slices, slice.sst, None))?
         .get("dnnInfos")?
         .as_array()
 }
@@ -954,6 +947,36 @@ mod tests {
             determine_dnn(Some(&both), &other, Some("ims"), &[]),
             some("ims")
         );
+    }
+
+    /// #3911: the keys of a UDR of this version and of an older one. The entry of another slice
+    /// is not taken for one that has none.
+    #[test]
+    fn the_slice_is_found_under_the_key_of_either_version_3911() {
+        let slice = |sst, sd| SNssai { sst, sd };
+        let one = |dnn: &str| json!({ "dnnInfos": [{ "dnn": dnn }] });
+        let new = json!({ "subscribedSnssaiInfos": {
+            "1": one("a"), "80": one("b"), "128-00000a": one("c") } });
+        let old = json!({ "subscribedSnssaiInfos": {
+            "01": one("a"), "50": one("b"), "80-00000a": one("c") } });
+        for data in [&new, &old] {
+            for (slice, dnn) in [
+                (slice(1, None), "a"),
+                (slice(80, None), "b"),
+                (slice(80, Some(7)), "b"),
+                (slice(128, Some(0xA)), "c"),
+            ] {
+                let own = determine_dnn(Some(data), &slice, Some(dnn), &[]);
+                assert_eq!(own, some(dnn), "{data} {slice:?}");
+                let refused = determine_dnn(Some(data), &slice, Some("d"), &[]);
+                assert_eq!(refused, Err("d".to_string()), "{data} {slice:?}");
+            }
+            // No entry: nothing is refused.
+            for slice in [slice(128, None), slice(50, None)] {
+                let unknown = determine_dnn(Some(data), &slice, Some("d"), &[]);
+                assert_eq!(unknown, some("d"), "{data} {slice:?}");
+            }
+        }
     }
 
     /// Without data for the slice the SMF decides, on the DNN the UE named.

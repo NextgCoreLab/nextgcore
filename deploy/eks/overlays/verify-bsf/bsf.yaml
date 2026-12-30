@@ -1,5 +1,5 @@
 # A pod that only waits. scenario.sh runs peer.pl in it, which starts the BSF for each case and
-# talks to it over the pod's loopback.
+# talks to it over the pod's loopback. The case stop-ees starts the EES of the other container.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,7 +22,8 @@ spec:
     spec:
       terminationGracePeriodSeconds: 1
       containers:
-        - name: bsf
+        - &waits
+          name: bsf
           image: nextgcore-rust/bsf:latest
           imagePullPolicy: IfNotPresent
           command: ["sleep", "infinity"]
@@ -41,6 +42,9 @@ spec:
             - name: script
               mountPath: /verify
               readOnly: true
+        - <<: *waits
+          name: ees
+          image: nextgcore-rust/ees:latest
       volumes:
         - name: script
           configMap:

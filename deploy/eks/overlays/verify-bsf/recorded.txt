@@ -1,4 +1,5 @@
 # What peer.pl printed for a real BSF, before and after the fixes: CASE before|now LINE.
+# stop and stop-ees: "before" is the NF of now with the priority of its last requests put back to 24.
 known before nothing_there=none
 known before both_there=none
 known before replaced=none
@@ -35,3 +36,13 @@ stale before kind=pdu asked=2 delete=404/204 unanswered=none
 stale now kind=mbs asked=2 delete=404/204 unanswered=0
 stale now kind=ue asked=2 delete=404/204 unanswered=0
 stale now kind=pdu asked=2 delete=404/204 unanswered=0
+stop before at=nrf delete=0 priority=none
+stop before ended=yes
+stop now at=nrf delete=1 priority=16
+stop now ended=yes
+stop-ees before at=nrf delete=0 priority=none
+stop-ees before at=ecs delete=0 priority=none
+stop-ees before ended=yes
+stop-ees now at=nrf delete=1 priority=16
+stop-ees now at=ecs delete=1 priority=16
+stop-ees now ended=yes

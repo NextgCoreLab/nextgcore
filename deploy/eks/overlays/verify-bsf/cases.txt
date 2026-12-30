@@ -17,3 +17,8 @@ consumers allowed=5G_DDNMF,AF,MBSF,NEF,NWDAF,PCF,SCP,SMF,TSCTSF
 stale kind=mbs asked=2 delete=404/204 unanswered=0
 stale kind=ue asked=2 delete=404/204 unanswered=0
 stale kind=pdu asked=2 delete=404/204 unanswered=0
+stop at=nrf delete=1 priority=16
+stop ended=yes
+stop-ees at=nrf delete=1 priority=16
+stop-ees at=ecs delete=1 priority=16
+stop-ees ended=yes

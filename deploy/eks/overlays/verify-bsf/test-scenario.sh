@@ -40,8 +40,10 @@ cat >"${T}/bin/kubectl" <<'STUB'
 case "$*" in
   "-n t rollout status deployment/verify-bsf "*) [[ "${FAULT}" != gone ]]; exit ;;
   "-n t get pods -l app.kubernetes.io/name=verify-bsf -o jsonpath="*)
-    [[ "${FAULT}" == restarted ]] && printf 'bsf=1 ' || printf 'bsf=0 '; exit ;;
-  "-n t exec deploy/verify-bsf -c bsf -- cat /tmp/verify-bsf/bsf.log") echo log; exit ;;
+    [[ "${FAULT}" == restarted ]] && printf 'bsf=1 ees=0 ' || printf 'bsf=0 ees=0 '; exit ;;
+  "-n t exec deploy/verify-bsf -c "???" -- cat /tmp/verify-bsf/bsf.log") echo log; exit ;;
+  "-n t exec deploy/verify-bsf -c ees -- perl /verify/peer.pl stop-ees dir=/tmp/verify-bsf") ;;
+  *" stop-ees "*) echo "not in the image of the BSF: $*" >&2; exit 64 ;;
   "-n t exec deploy/verify-bsf -c bsf -- perl /verify/peer.pl "*" dir=/tmp/verify-bsf") ;;
   *) echo "unexpected: $*" >&2; exit 64 ;;
 esac
@@ -101,9 +103,11 @@ assert get('ConfigMap', 'verify-bsf-peer')['data']['peer.pl'] == open(sys.argv[2
 d = get('Deployment', 'verify-bsf')
 pod = d['spec']['template']['spec']
 assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork')
-assert [c['name'] for c in pod['containers']] == ['bsf']
+assert [c['name'] for c in pod['containers']] == ['bsf', 'ees']
 image = get('Deployment', 'bsf')['spec']['template']['spec']['containers'][0]['image']
-assert [c['image'] for c in pod['containers']] == [image]
+assert [c['image'] for c in pod['containers']] == [image, image.replace('/bsf', '/ees')]
+profile = open(sys.argv[2].replace('overlays/verify-bsf/peer.pl', 'profiles/demo/profile.env')).read()
+assert 'ees:nextgcore-eesd' in profile.split('  verify-bsf | verify-ecs)')[1].split(';;')[0]
 for c in pod['containers']:
     assert 'ports' not in c
     assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}

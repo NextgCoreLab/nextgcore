@@ -3060,28 +3060,15 @@ fn select_default_dnn(
     sst: u8,
     sd: Option<&str>,
 ) -> Result<String, DefaultDnnError> {
-    // `subscribedSnssaiInfos` is keyed by the TS 29.571 S-NSSAI string form:
-    // `{sst:02x}` or `{sst:02x}-{sd}` (udrd's `build_smf_selection_data`).
-    let key = match sd {
-        Some(sd) => format!("{sst:02x}-{sd}"),
-        None => format!("{sst:02x}"),
-    };
-    let infos = smf_sel_data
-        .get("subscribedSnssaiInfos")
-        .and_then(|i| i.as_object());
-    // #1878: the SD is hex in either case (TS 29.571 §5.4.4.2), so the key is
-    // compared that way too.
-    let lookup = |want: &str| {
-        infos.and_then(|i| {
-            i.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(want))
-                .map(|(_, v)| v)
-        })
-    };
+    // The key is the S-NSSAI (TS 29.571), of an older UDR with the SST in hexadecimal digits
+    // (#3911).
+    let sd = sd.and_then(|sd| u32::from_str_radix(sd, 16).ok());
+    let infos = smf_sel_data["subscribedSnssaiInfos"].as_object();
+    let lookup = |sd| nextgcore_sbi::snssai_key::find(infos?, sst, sd);
     // Fall back to the key with no SD when the exact key is absent: a subscription
     // provisioned without an SD still applies to a request that carries one, the
     // same widening `nsacfd`'s quota lookup does.
-    let entry = lookup(&key).or_else(|| lookup(&format!("{sst:02x}")));
+    let entry = lookup(sd).or_else(|| lookup(None));
 
     let dnn_infos = entry
         .and_then(|e| e.get("dnnInfos"))
@@ -21823,7 +21810,7 @@ mod tests {
             "SST 9 is not subscribed"
         );
 
-        // 5. The key form is the TS 29.571 S-NSSAI string `{sst:02x}[-{sd}]`, and a
+        // 5. The key is the TS 29.571 S-NSSAI string, and a
         //    subscription provisioned without an SD still applies to a request that
         //    carries one.
         let with_sd = serde_json::json!({
@@ -21842,6 +21829,25 @@ mod tests {
             Ok("no-sd".to_string()),
             "an unmatched SD widens to the no-SD entry"
         );
+
+        // 6. #3911: the keys of a UDR of this version and of an older one. SST 128 has no
+        //    entry in either, and does not get that of SST 80.
+        let one = |dnn: &str| serde_json::json!({ "dnnInfos": [{ "dnn": dnn }] });
+        for keys in [["1", "80", "200-0A0B0C"], ["01", "50", "c8-0A0B0C"]] {
+            let data = serde_json::json!({ "subscribedSnssaiInfos": {
+                keys[0]: one("a"), keys[1]: one("b"), keys[2]: one("c") } });
+            for (sst, sd, dnn) in [(1, None, "a"), (80, None, "b"), (200, Some("0a0b0c"), "c")] {
+                assert_eq!(select_default_dnn(&data, sst, sd), Ok(dnn.to_string()));
+            }
+            for sst in [128, 50, 200] {
+                let none = select_default_dnn(&data, sst, None);
+                assert_eq!(
+                    none,
+                    Err(DefaultDnnError::NoSubscribedDnn),
+                    "{keys:?} {sst}"
+                );
+            }
+        }
     }
 
     /// **Issue #204.** Every `DefaultDnnError` maps to a cause that distinguishes

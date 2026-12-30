@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# The run of verify-security, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
+# VERIFY_CASE is one of these cases, or `all`, in this order:
+#
+#   credentials    #63    The UDM answers an NF with its certificate and its token. It does not
+#                  #1665  with no certificate, with one of another CA, without TLS, without a
+#                  #2912  token, with a changed one, with that of another NF, for another NF type
+#                         or for another service. The NRF gives no token to an NF type that has no
+#                         business with the UDM, nor in the name of another NF. No log has a token.
+#   registrations  #2775  The UE of the base has a session: its AMF and its SMF are registered at
+#                         the UDM. A second AMF, a second SMF and an SMF at the registration of
+#                         the AMF get 403, and nothing has changed. The registration of the SMF
+#                         ends with the session, and that of the AMF when the UE leaves.
+#   mbs-owner      #3121  Two consumers create an MBS session each. Each sees its own only, and
+#                         gets 403 for the other one.
+#   issuer         #2913  Every NF takes the tokens of the NRF of the base only. The UDM is told
+#                         the ID of another NRF: it refuses them for their `iss`, and the UE does
+#                         not register until the UDM has the first ID again.
+#
+# Not here: the same through an SCP.
+#
+# A case that fails does not stop the others. Each prints PASS or FAIL with what was seen; exit 0
+# only if all pass and no container has restarted. At the end, also of a run that is stopped, the
+# UDM has its setting back and the callers have left the NRF. Everything goes through kubectl
+# inside the namespace: no port-forward, nothing published. Captures, which have no token, under
+# $OUT/scenario/.
+set -uo pipefail
+CASES="credentials registrations mbs-owner issuer"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../lib/verify.sh
+source "${here}/../../lib/verify.sh"
+IDS="${here}/../../../../docker/rust/certs/nf-identities.txt"
+BASE=(amf ausf bsf nrf nssf pcf smf udm udr)
+REGISTRATIONS="nudm-uecm/v1/imsi-${FIRST_UE}/registrations"
+MBS=nmbsmf-mbssession/v1/mbs-sessions
+
+# --- the callers ---------------------------------------------------------------------------------
+call() { "${K[@]}" exec deploy/callers -c callers -- sh /verify/caller.sh "$@" </dev/null 2>/dev/null; }
+id_of() { awk -v n="$1" '$1 == n {print $3}' "${IDS}"; }                                    # NF
+as() { awk -v n="$1" '$1 == n {print $1, $3, $2}' "${IDS}"; }                              # NF: with its ID and type
+token() { # NF PEER SERVICE [NF]: what the NRF says to a request with the certificate of the last one
+  local who
+  read -ra who <<<"$(as "$1")"
+  call token "${4:-$1}" "${who[@]:1}" "$2" "$3"
+}
+enter() { # NF PEER SERVICE: it has a profile and a token
+  local who got
+  read -ra who <<<"$(as "$1")"
+  got="$(call register "${who[@]}")"
+  [[ "${got}" == 20[01] ]] || { seen+="the NRF answers ${got:-nothing} to the profile of $1"; return 1; }
+  got="$(token "$@")"
+  [[ "${got}" == token ]] || { seen+="the NRF gives $1 no token for $3: ${got:-nothing}"; return 1; }
+}
+ask() { # NAME CERTIFICATE TOKEN HOST METHOD PATH [BODY]: the status; $S/NAME.json and .location
+  local name="$1"; shift
+  call ask "$@" >"${S}/answer.txt"
+  sed '$d' "${S}/answer.txt" | sed '$d' >"${S}/${name}.json"
+  sed '$d' "${S}/answer.txt" | tail -1 >"${S}/${name}.location"
+  tail -1 "${S}/answer.txt" | grep . || echo none
+}
+get() { # NAME EXPRESSION of the answer `d`
+  python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "${S}/$1.json" "$2" 2>/dev/null || echo unreadable
+}
+answers() { [[ "$(ask "$@")" == "${status}" ]]; } # as ask, until `status`
+
+# --- the core ------------------------------------------------------------------------------------
+stop() { # DEPLOYMENT: until it has no pod
+  no_pod() { [[ -z "$("${K[@]}" get pods -l "app.kubernetes.io/name=$1" -o name)" ]]; }
+  scale "$1" 0 && wait_for 90 no_pod "$1"
+}
+registered() { # NF: at the NRF
+  "${K[@]}" exec "deploy/$1" -c "$1" -- curl -sf --max-time 5 http://127.0.0.1:9090/metrics 2>/dev/null \
+    | grep -qx 'nextgcore_nrf_registered 1'
+}
+ISSUER="" # of the UDM, while it is not that of the base
+issuer() { # ID: the UDM takes the tokens of this NRF
+  ISSUER="$1"
+  stop udm && "${K[@]}" set env deployment/udm "NEXTGCORE_SBI_TOKEN_ISSUERS=$1" >/dev/null && scale udm 1 \
+    && wait_for 60 registered udm || { seen+="the UDM does not start with the issuer $1"; return 1; }
+  [[ "$1" != "$(id_of nrf)" ]] || ISSUER=""
+}
+ue_ready() { # the UE of the base has its session, anew unless it has one
+  has_address ue || { roll ue && wait_for 180 has_address ue; } || { seen+="the UE has no session"; return 1; }
+}
+yes_if() { if "$@"; then echo yes; else echo no; fi; }
+restore() {
+  local nf rc=0
+  [[ -z "${ISSUER}" ]] || issuer "$(id_of nrf)" || rc=1
+  scale mbsmf 0 || rc=1
+  for nf in smf-2 amf-2 nef sbi-rt-nef; do call leave "${nf}" "$(id_of "${nf}")" >/dev/null; done
+  return "${rc}"
+}
+
+# --- the cases -----------------------------------------------------------------------------------
+case_credentials() {
+  local at="${REGISTRATIONS}/amf-3gpp-access" nf n=0
+  ue_ready && enter smf-2 UDM nudm-uecm && enter amf-2 AUSF nausf-auth && enter amf-2 UDM nudm-sdm || return 1
+  call foreign smf-2 "$(id_of smf-2)" && call changed smf-2 UDM || { seen="no other certificate or token was made"; return 1; }
+  seen="right=$(ask right smf-2 smf-2-UDM udm GET "${at}") no-certificate=$(ask no-certificate - smf-2-UDM udm GET "${at}")"
+  seen+=" other-CA=$(ask other-ca foreign smf-2-UDM udm GET "${at}") no-TLS=$(call plain udm "${at}")"
+  seen+=" no-token=$(ask no-token smf-2 - udm GET "${at}") changed=$(ask changed smf-2 changed udm GET "${at}")"
+  seen+=" of-another=$(ask of-another amf-2 smf-2-UDM udm GET "${at}")"
+  seen+=" for-the-AUSF=$(ask for-ausf amf-2 amf-2-AUSF udm GET "${at}")/$(get for-ausf 'd["invalidParams"][0]["param"]')"
+  seen+=" other-service=$(ask other-service amf-2 amf-2-UDM udm GET "${at}") again=$(ask again smf-2 smf-2-UDM udm GET "${at}")"
+  seen+="; NRF: PCF=$(token pcf UDM nudm-uecm) other-name=$(token smf-2 UDM nudm-uecm amf-2)"
+  seen+=" no-certificate=$(token smf-2 UDM nudm-uecm -)"
+  for nf in "${BASE[@]}"; do n=$((n + $(log_of "${nf}" | grep -cE 'eyJ[A-Za-z0-9_-]{10}'))); done
+  seen+="; tokens in the logs=${n}"
+  [[ "${seen}" == "right=200 no-certificate=000 other-CA=000 no-TLS=000 no-token=401 changed=401 of-another=401 \
+for-the-AUSF=403/aud other-service=403 again=200; NRF: PCF=400 unauthorized_client other-name=400 invalid_client \
+no-certificate=400 invalid_client; tokens in the logs=0" ]]
+}
+case_registrations() {
+  local amf="${REGISTRATIONS}/amf-3gpp-access" smf="${REGISTRATIONS}/smf-registrations/1" smf_id status
+  local reader=(smf-2 smf-2-UDM udm GET)
+  smf_id="$("${K[@]}" get deployment smf -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="NEXTGCORE_SMF_INSTANCE_ID")].value}')"
+  ue_ready && enter smf-2 UDM nudm-uecm && enter amf-2 UDM nudm-uecm || return 1
+  seen="AMF=$(ask amf "${reader[@]}" "${amf}") $(yes_if [ "$(get amf 'd["amfInstanceId"]')" = "$(id_of amf)" ])"
+  seen+=" SMF=$(ask smf "${reader[@]}" "${smf}") $(yes_if [ "$(get smf 'd["smfInstanceId"]')" = "${smf_id}" ])"
+  seen+="; refused: AMF by-an-AMF=$(ask r1 amf-2 amf-2-UDM udm PUT "${amf}" "$(cat "${S}/amf.json")")"
+  seen+=" end=$(ask r2 amf-2 amf-2-UDM udm PATCH "${amf}" "{\"guami\":$(get amf 'json.dumps(d["guami"])'),\"purgeFlag\":true}")"
+  seen+=" by-an-SMF=$(ask r3 smf-2 smf-2-UDM udm PUT "${amf}" "$(cat "${S}/amf.json")")"
+  seen+=" SMF by-an-SMF=$(ask r4 smf-2 smf-2-UDM udm PUT "${smf}" "$(cat "${S}/smf.json")")"
+  seen+=" end=$(ask r5 smf-2 smf-2-UDM udm DELETE "${smf}") as-the-SMF=$(ask r6 smf-2 smf-2-UDM udm DELETE "${smf}?smf-instance-id=${smf_id}")"
+  ask amf-after "${reader[@]}" "${amf}" >/dev/null
+  ask smf-after "${reader[@]}" "${smf}" >/dev/null
+  seen+=" same=$(yes_if cmp -s "${S}/amf.json" "${S}/amf-after.json")/$(yes_if cmp -s "${S}/smf.json" "${S}/smf-after.json")"
+  status=404
+  ue_cli ue ps-release-all >"${S}/ps-release.txt"
+  wait_for 60 answers released "${reader[@]}" "${smf}"
+  seen+="; released: SMF=$(ask released "${reader[@]}" "${smf}") AMF=$(ask amf-released "${reader[@]}" "${amf}")"
+  ue_cli ue 'deregister normal' >"${S}/deregister.txt"
+  wait_for 60 answers left "${reader[@]}" "${amf}"
+  seen+="; left: AMF=$(ask left "${reader[@]}" "${amf}")"
+  roll ue && ue_ready || return 1
+  [[ "${seen}" == "AMF=200 yes SMF=200 yes; refused: AMF by-an-AMF=403 end=403 by-an-SMF=403 SMF by-an-SMF=403 end=403 \
+as-the-SMF=403 same=yes/yes; released: SMF=404 AMF=200; left: AMF=404" ]]
+}
+case_mbs-owner() {
+  local nf n=0 own other session=()
+  scale mbsmf 1 && wait_for 60 registered mbsmf || { seen="the MB-SMF is not registered"; return 1; }
+  for nf in nef sbi-rt-nef; do
+    enter "${nf}" MB_SMF nmbsmf-mbssession || return 1
+    n=$((n + 1))
+    seen+="${seen:+ }$(ask "created-${n}" "${nf}" "${nf}-MB_SMF" mbsmf POST "${MBS}" '{"mbsSession":{"tmgiAllocReq":true,"serviceType":"MULTICAST"}}')"
+    session+=("$(sed 's|.*/||' "${S}/created-${n}.location")")
+  done
+  n=0
+  for nf in nef sbi-rt-nef; do
+    own="${session[n]:-none}" other="${session[1 - n]:-none}" n=$((n + 1))
+    seen+="; ${nf}: list=$(ask "list-${n}" "${nf}" "${nf}-MB_SMF" mbsmf GET "${MBS}")"
+    seen+="/$(yes_if [ "$(get "list-${n}" '" ".join(s["mbsSessionId"] for s in d["mbsSessions"])')" = "${own}" ])"
+    seen+=" own=$(ask "own-${n}" "${nf}" "${nf}-MB_SMF" mbsmf GET "${MBS}/${own}") other=$(ask "other-${n}" "${nf}" "${nf}-MB_SMF" mbsmf GET "${MBS}/${other}")"
+    seen+=" end-other=$(ask "end-other-${n}" "${nf}" "${nf}-MB_SMF" mbsmf DELETE "${MBS}/${other}")"
+  done
+  seen+="; end: $(ask end-1 nef nef-MB_SMF mbsmf DELETE "${MBS}/${session[0]}") $(ask end-2 sbi-rt-nef sbi-rt-nef-MB_SMF mbsmf DELETE "${MBS}/${session[1]}")"
+  [[ "${seen}" == "201 201; nef: list=200/yes own=200 other=403 end-other=403; \
+sbi-rt-nef: list=200/yes own=200 other=403 end-other=403; end: 204 204" ]]
+}
+case_issuer() {
+  local at="${REGISTRATIONS}/amf-3gpp-access" rejected
+  enter smf-2 UDM nudm-uecm || return 1
+  seen="nrf-2: "
+  issuer "$(id_of nrf-2)" || return 1
+  seen+="$(ask iss smf-2 smf-2-UDM udm GET "${at}") $(get iss 'd["cause"]')/$(get iss 'd["invalidParams"][0]["param"]')"
+  roll ue || return 1
+  rejected=$(yes_if wait_for 90 in_log ue 'Registration Reject: cause')
+  seen+=" UE: refused=${rejected} session=$(yes_if has_address ue)"
+  issuer "$(id_of nrf)" || return 1
+  roll ue && ue_ready || return 1
+  seen+="; nrf: $(ask back smf-2 smf-2-UDM udm GET "${at}") UE: session=yes"
+  [[ "${seen}" == "nrf-2: 403 ACCESS_TOKEN_CLAIM_MISMATCH/iss UE: refused=yes session=no; nrf: 200 UE: session=yes" ]]
+}
+
+for nf in callers "${BASE[@]}"; do rolled "${nf}" || die "${nf} did not become ready"; done
+trap 'restore || say "the UDM has not its setting back"' EXIT
+trap 'exit 1' INT TERM
+run_cases
+for nf in "${BASE[@]}"; do log_of "${nf}" >"${S}/${nf}.log"; done
+trap - EXIT
+restore || die "the UDM has not its setting back"
+[[ "$(restarts callers "${BASE[@]}" | tee "${S}/restarts.txt")" == "amf=0 ausf=0 bsf=0 callers=0 nrf=0 nssf=0 pcf=0 smf=0 udm=0 udr=0" ]] \
+  || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
+verdict

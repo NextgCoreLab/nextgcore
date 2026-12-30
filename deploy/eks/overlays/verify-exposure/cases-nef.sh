@@ -23,7 +23,12 @@
 #                    of connectivity once when the UE leaves.
 #   groups    #3602  Two UDRs have different subscribers, and udr-2 also the data of any UE. The
 #                    NEF stores a mapping at udr-2 only.
-CASES+=" location events consent refused late loss groups"
+#   framed    #3563  ue-exposure has the network 203.0.113.0/24 behind it (a framed route). A host
+#                    there and the data network reach each other, the binding at the BSF has the
+#                    route, and an AF gets QoS for the address of the host. When the subscriber
+#                    gets another network instead, the session is released with cause 39, the AF is
+#                    told that its session is over, and the UE comes back with the new network.
+CASES+=" location events consent refused late loss groups framed"
 
 # The Ranging/SL privacy profile that lets the AF store mappings for a UE (TS 29.503).
 RANGING="s.ranging_sl_privacy = {rangingSlUnrelatedClass: {rangingSlExternalUnrelatedClass:
@@ -209,4 +214,39 @@ case_groups() {
   ask groups-end probe-af DELETE "${path}/$(id_of groups)" >/dev/null
   { scale udr-2 0 && udr_is udr; } || { seen+=" the UDR has not its configuration back"; return 1; }
   [[ "${seen}" == "201 read=200 udr=0 udr-2=1" ]]
+}
+
+case_framed() {
+  local net=203.0.113 new=198.51.100 upf=10.45.0.1 qos=/3gpp-as-session-with-qos/v1/verify/subscriptions
+  binding() { # NETWORK: whose session the BSF finds for a host of it, with the framed routes
+    sbi 10 bsf "nbsf-management/v1/pcfBindings?ipv4Addr=$1.9" | evaluate 'd["supi"] + " " + ",".join(d["ipv4FrameRouteList"])'
+  }
+  bound() { [[ "$(binding "$1")" == "imsi-${UE} $1.0/24" ]]; } # NETWORK
+  pings() { # POD CONTAINER ADDRESS [OPTIONS]: whether one of five is answered
+    "${K[@]}" exec "deploy/$1" -c "$2" -- ping -c 5 -W 2 "${@:4}" "$3" </dev/null 2>&1 | tee "${S}/ping-$1.txt" \
+      | grep -E '[1-9][0-9]* (packets )?received' >/dev/null
+  }
+  traffic() { # NETWORK: its host is an address in the pod of the UE, which answers by the session
+    wait_for 60 has_address ue-exposure && "${K[@]}" exec deploy/ue-exposure -c ue -- \
+      sh -c "ip addr replace $1.9/32 dev lo && ip route replace ${upf}/32 dev uesimtun0" >"${S}/host.txt" 2>&1 \
+      || { printf 'no host'; return; }
+    printf 'to the host=%s from it=%s' "$(yes_if pings upf upf "$1.9")" "$(yes_if pings ue-exposure ue "${upf}" -I "$1.9")"
+  }
+  told() { got '" ".join(e["event"] for n in d for e in n.get("eventReports", []))'; }
+  told_of() { [[ " $(told) " == *" $1 "* ]]; } # EVENT
+  released() { "${K[@]}" logs deploy/ue-exposure -c ue 2>/dev/null | grep -c 'PDU Session Release Command: .*(#39)'; }
+
+  nef_is qos && fresh "s.slice[0].session[0].ipv4_framed_routes = ['${net}.0/24'];" || return 1
+  wait_for 60 bound "${net}"
+  seen="binding=$(binding "${net}") $(traffic "${net}")"
+  mark
+  seen+="; AF: $(ask framed probe-af POST "${qos}" "{\"ueIpv4Addr\":\"${net}.9\",\"qosReference\":\"verify\",\"notificationDestination\":\"http://af:7780/\",\"flowInfo\":[{\"flowId\":1,\"flowDescriptions\":[\"permit out 17 from ${upf} 7480 to ${net}.9\"]}]}")"
+  wait_for 60 told_of SUCCESSFUL_RESOURCES_ALLOCATION
+  seen+=" told=$(told) released=$(released)"
+
+  record "{\$set: {'slice.0.session.0.ipv4_framed_routes': ['${new}.0/24']}}" || return 1
+  wait_for 90 bound "${new}"
+  wait_for 30 told_of SESSION_TERMINATION
+  seen+="; changed: released=$(released) told=$(told) old=$(binding "${net}") binding=$(binding "${new}") $(traffic "${new}")"
+  [[ "${seen}" == "binding=imsi-${UE} ${net}.0/24 to the host=yes from it=yes; AF: 201 told=SUCCESSFUL_RESOURCES_ALLOCATION released=0; changed: released=1 told=SUCCESSFUL_RESOURCES_ALLOCATION SESSION_TERMINATION old=none binding=imsi-${UE} ${new}.0/24 to the host=yes from it=yes" ]]
 }

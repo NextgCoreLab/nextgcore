@@ -1,0 +1,64 @@
+#!/bin/sh
+# The requests of the pod `callers`, sent by scenario.sh. NF is one whose certificate the pod
+# has; its instance ID and its NF type come from nf-identities.txt.
+#
+#   caller.sh register NF ID TYPE            its profile at the NRF, which no other NF finds: the
+#                                            status
+#   caller.sh leave NF ID                    the end of that profile: the status
+#   caller.sh token NF ID TYPE PEER SCOPE    an access token for the NF type PEER: `token`, or the
+#                                            status and the error of the NRF
+#   caller.sh changed NF PEER                a copy of that token with another signature
+#   caller.sh foreign NF ID                  a certificate `foreign` with the names of NF, of
+#                                            another CA than the one of the core
+#   caller.sh ask CERTIFICATE TOKEN HOST METHOD PATH [BODY]
+#                                            the body of the answer, then its Location and its
+#                                            status, a line each; `-` is no certificate or no
+#                                            token, a token is NF-PEER, 000 is no answer
+#   caller.sh plain HOST PATH                the status over HTTP/2 without TLS
+#
+# Tokens and keys stay in this pod. Neither is ever printed.
+set -u
+umask 077
+certs=/etc/nextgcore/certs own=/tmp/callers port=7777
+nrf="https://${NEXTGCORE_NRF_TLS_SERVER_NAME:-nrf}:${port}"
+mkdir -p "${own}"
+curl_as() { # CERTIFICATE [CURL ARGS]
+  as="$1"; shift
+  case "${as}" in
+    -) ;;
+    foreign) set -- --cert "${own}/foreign.crt" --key "${own}/foreign.key" "$@" ;;
+    *) set -- --cert "${certs}/${as}/${as}.crt" --key "${certs}/${as}/${as}.key" "$@" ;;
+  esac
+  curl -s --http2 --max-time 30 --cacert "${certs}/smf-2/ca.crt" "$@"
+}
+case "$1" in
+  register)
+    curl_as "$2" -o /dev/null -w '%{http_code}\n' -X PUT -H 'Content-Type: application/json' \
+      -d "{\"nfInstanceId\":\"$3\",\"nfType\":\"$4\",\"nfStatus\":\"UNDISCOVERABLE\",\"fqdn\":\"$2\",\"heartBeatTimer\":3600}" \
+      "${nrf}/nnrf-nfm/v1/nf-instances/$3" ;;
+  leave)
+    curl_as "$2" -o /dev/null -w '%{http_code}\n' -X DELETE "${nrf}/nnrf-nfm/v1/nf-instances/$3" ;;
+  token)
+    answer="$(curl_as "$2" -w '\n%{http_code}' -d grant_type=client_credentials -d "nfInstanceId=$3" -d "nfType=$4" \
+      -d "targetNfType=$5" -d "scope=$6" "${nrf}/oauth2/token")"
+    printf '%s' "${answer}" | sed -nE 's/.*"access_token": ?"([^"]+)".*/Authorization: Bearer \1/p' >"${own}/$2-$5"
+    if [ -s "${own}/$2-$5" ]; then echo token
+    else printf '%s\n' "${answer}" | sed -nE '$h; s/.*"error": ?"([^"]+)".*/\1/p; ${g; p;}' | sort | xargs; fi ;;
+  changed) # the first character of the signature
+    sed -E 's/\.A([^.]*)$/.B\1/; t
+      s/\.[^.]([^.]*)$/.A\1/' "${own}/$2-$3" >"${own}/changed" ;;
+  foreign)
+    cd "${own}" || exit
+    for f in foreign-ca foreign; do openssl ecparam -name prime256v1 -genkey -noout -out "${f}.key" || exit; done
+    openssl req -new -x509 -sha256 -days 2 -subj '/CN=another CA' -key foreign-ca.key -out foreign-ca.crt
+    printf '%s\n' 'extendedKeyUsage=serverAuth,clientAuth' "subjectAltName=URI:urn:uuid:$3,DNS:$2" >foreign.ext
+    openssl req -new -sha256 -subj "/CN=$2" -key foreign.key \
+      | openssl x509 -req -sha256 -days 2 -CA foreign-ca.crt -CAkey foreign-ca.key -set_serial 1 -extfile foreign.ext -out foreign.crt 2>/dev/null ;;
+  ask)
+    if [ "$3" = - ]; then token=X-No-Token: ; else token="@${own}/$3"; fi
+    curl_as "$2" -w '\n%header{location}\n%{http_code}\n' -X "$5" -H 'Content-Type: application/json' -H "${token}" \
+      ${7:+-d "$7"} "https://$4:${port}/$6" ;;
+  plain)
+    curl -s --http2-prior-knowledge --max-time 10 -o /dev/null -w '%{http_code}\n' "http://$2:${port}/$3" ;;
+  *) echo "usage: see the head of this file" >&2; exit 2 ;;
+esac
