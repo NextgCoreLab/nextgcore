@@ -72,8 +72,9 @@ compose files in step:
    - a client other than the NRF names its pair and the CA with
      NEXTGCORE_NRF_TLS_CLIENT_CERT / _KEY / _CA (files <name>.crt, <name>.key,
      ca.crt) and sets NEXTGCORE_NRF_TLS_SERVER_NAME=nrf: the URIs dial the
-     cluster FQDN or a ClusterIP, nrf.crt names DNS:nrf. An NF whose only NRF is
-     another row of type NRF (nrf-2) sets that row's name;
+     cluster FQDN or a ClusterIP, nrf.crt names DNS:nrf. An NF that dials another
+     NRF (nrf-2) sets that one's name instead. The NRF that a client dials is a row
+     of type NRF, and a client dials one NRF only;
    - the key is mode 0400 or 0440, and a nextgcore image (non-root) reading it
      gets it through the pod's fsGroup with 0440;
    - an NRF's nrf.yaml serves TLS from its own Secret with client_auth optional;
@@ -723,12 +724,18 @@ def missing_own_sbi(renders):
     return errors
 
 
-def nrf_server_name(table, uris):
-    """The name in the certificate of the NRF that these URIs dial: another row of type NRF
-    where they name that one alone, else nrf."""
-    hosts = {re.split(r'[.:]', host)[0] for _, host in uris}
-    rows = {h for h in hosts if h in table and table[h][0] == 'NRF'}
-    return rows.pop() if len(rows) == 1 else 'nrf'
+def check_nrf_server_name(where, table, uris, name):
+    """The client expects the name of the NRF that its URIs dial (nrf without a URI), and that
+    NRF is a row of type NRF. There is one name, so there can be one NRF."""
+    dialled = sorted({re.split(r'[.:]', host)[0] for _, host in uris}) or ['nrf']
+    errors = ['%s dials the NRF %s, which is no row of type NRF in certs/nf-identities.txt'
+              % (where, d) for d in dialled if table.get(d, ('',))[0] != 'NRF']
+    if len(dialled) > 1:
+        errors.append('%s dials %s with one NEXTGCORE_NRF_TLS_SERVER_NAME'
+                      % (where, ' and '.join(dialled)))
+    elif name != dialled[0]:
+        errors.append('%s: NEXTGCORE_NRF_TLS_SERVER_NAME is %r, not %s' % (where, name, dialled[0]))
+    return errors
 
 
 def check_k8s(table, fname, docs):
@@ -871,10 +878,7 @@ def check_k8s(table, fname, docs):
             for var, base in sorted(want_files.items()):
                 if os.path.basename(env.get(var, '')) != base:
                     errors.append('%s: %s is %r, not <dir>/%s' % (w, var, env.get(var), base))
-            server = nrf_server_name(table, uris)
-            if env.get('NEXTGCORE_NRF_TLS_SERVER_NAME') != server:
-                errors.append('%s: NEXTGCORE_NRF_TLS_SERVER_NAME is %r, not %s'
-                              % (w, env.get('NEXTGCORE_NRF_TLS_SERVER_NAME'), server))
+            errors += check_nrf_server_name(w, table, uris, env.get('NEXTGCORE_NRF_TLS_SERVER_NAME'))
     return errors
 
 
@@ -1579,7 +1583,12 @@ def self_test():
             # One name cannot fit two NRFs.
             (lambda d: d[0]['data'].update({'amf.yaml': d[0]['data']['amf.yaml']
                                             + good6[0]['data']['amf.yaml'].replace('amf:', 'more:')}),
-             "SERVER_NAME is 'nrf-2', not nrf"),
+             'dials nrf and nrf-2 with one NEXTGCORE_NRF_TLS_SERVER_NAME'),
+            (lambda d: d[0]['data'].update({'amf.yaml': d[0]['data']['amf.yaml'].replace(
+                'nrf-2', 'nrf-3')}) or amf_env_set('NEXTGCORE_NRF_TLS_SERVER_NAME', 'nrf-3')(d),
+             'dials the NRF nrf-3, which is no row of type NRF'),
+            (lambda d: d[0]['data'].update({'nrf.yaml': d[0]['data']['nrf.yaml'].replace(
+                'optional', 'none')}), 'client_auth'),
             (lambda d: d[0]['data'].update({'nrf.yaml': d[0]['data']['nrf.yaml'].replace(
                 'nrf-2.key', 'nrf.key')}), "tls.key is '/etc/nextgcore/certs/nrf.key'")):
         errs = second_nrf(edit)
