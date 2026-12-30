@@ -7,6 +7,7 @@
 //! - UE context management (AMF/SMF registration)
 
 use crate::sdm_udr::information;
+use crate::slice_groups;
 use crate::{
     timer_manager, timer_type_to_timer_id, udm_context_final, udm_context_init, udm_sbi_close,
     udm_sbi_open, udm_self, SbiServerConfig, UdmEeSubscription, UdmEvent, UdmSdmSubscription,
@@ -2359,6 +2360,12 @@ fn sdm_query_params(request: &SbiRequest) -> std::collections::HashMap<String, S
     params
 }
 
+/// The `supported-features` of the consumer.
+fn features_of(request: &SbiRequest) -> Option<&str> {
+    let features = request.http.params.get("supported-features");
+    features.map(String::as_str)
+}
+
 pub async fn handle_get_am_data(supi: &str, request: &SbiRequest) -> SbiResponse {
     let (supi, snpn_nid) = split_snpn_supi(supi);
     if let Some(nid) = snpn_nid {
@@ -2390,6 +2397,7 @@ pub async fn handle_get_am_data(supi: &str, request: &SbiRequest) -> SbiResponse
             // Nausf_UPUProtection (TS 33.501 §6.15.2.1, same fail-closed rule).
             let mut response = SbiResponse::with_status(200);
             if let Some(body) = udr_response.http.content {
+                let body = slice_groups::am_data_for(features_of(request), body);
                 let body = information::protected_am_data(supi, body, marks).await;
                 response = response.with_body(body, "application/json");
             }
@@ -2500,7 +2508,8 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
                         sets.extend(map);
                         // #2790: as in `handle_get_am_data`.
                         if let Some(am_data) = sets.get("amData") {
-                            let body = am_data.to_string();
+                            let features = features_of(request);
+                            let body = slice_groups::am_data_for(features, am_data.to_string());
                             let body = information::protected_am_data(supi, body, marks).await;
                             sets.insert(
                                 "amData".to_string(),
@@ -2840,7 +2849,7 @@ pub async fn handle_get_sm_data(supi: &str, request: &SbiRequest) -> SbiResponse
     }
 }
 
-pub async fn handle_get_nssai(supi: &str, _request: &SbiRequest) -> SbiResponse {
+pub async fn handle_get_nssai(supi: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("Get NSSAI: {ue}", ue = log_ue(supi));
 
     // Query UDR for am-data which contains NSSAI
@@ -2851,7 +2860,7 @@ pub async fn handle_get_nssai(supi: &str, _request: &SbiRequest) -> SbiResponse 
                 if let Ok(am_data) = serde_json::from_str::<serde_json::Value>(body) {
                     if let Some(nssai) = am_data.get("nssai") {
                         return SbiResponse::with_status(200)
-                            .with_json_body(nssai)
+                            .with_json_body(&slice_groups::nssai_for(features_of(request), nssai))
                             .unwrap_or_else(|_| SbiResponse::with_status(200));
                     }
                 }
@@ -2997,6 +3006,7 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
     );
     sub.owner = owner;
     sub.filter = filter;
+    sub.slice_groups = slice_groups::are_known(sub_data["supportedFeatures"].as_str());
     sub.implicit = lifetime.implicit;
     sub.expiry = lifetime.expiry;
     let subscription_id = sub.id.clone();

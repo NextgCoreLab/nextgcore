@@ -1,5 +1,6 @@
 # The PIN server that verify-pin asks. The dev profile takes the caller from a header, and
 # the short times let scenario.sh see a PEMC go silent. scenario.sh runs curl in the pod.
+# `peer` has the same image, and runs peer.pl instead: it gets what the PIN server sends.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,6 +23,8 @@ spec:
     spec:
       # #1617: the nf-tls files are group fsGroup, mode 0440, so the NF reads its key as
       # the image's non-root user.
+      # peer.pl has no handler for the end, so it is not waited for.
+      terminationGracePeriodSeconds: 5
       securityContext:
         fsGroup: 999
       initContainers:
@@ -85,7 +88,29 @@ spec:
             - name: nf-tls
               mountPath: /etc/nextgcore/certs
               readOnly: true
+        - name: peer
+          image: nextgcore-rust/pin:latest
+          imagePullPolicy: IfNotPresent
+          command: ["perl", "/verify/peer.pl"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: peer
+              mountPath: /verify
+              readOnly: true
       volumes:
+        - name: peer
+          configMap:
+            name: verify-pin-peer
         - name: nf-tls
           secret:
             secretName: nf-tls-pin

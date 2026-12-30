@@ -4,6 +4,7 @@
 # For mb-upf-restart and deletion-retry `now` is the MB-SMF of #3113 and `before` is efbc539b4.
 # For ran-tunnels and session-change `now` is the MB-SMF of #3118 and `before` is that of #3113.
 # For create-answers `now` is the MB-SMF of #3120 and #3121 and `before` is 57840a516.
+# For served `now` is the MB-SMF of 10ec50a85 and `before` is the one before #3116.
 # n4mb: the MB-SMF is real and the UPF is not. A small PFCP responder accepted the session without
 # an answer to the MBS IEs, and in a second run refused it with cause 73 and PDR 1; `now` was the
 # same. The UPF of the image has not been seen in this case yet.
@@ -87,3 +88,11 @@ session-change before activity=ACTIVE status=204 changes=0 action=none added=non
 session-change before rate=8 status=204 flows=QOS_INFO:1-2-3000000/8000000 mbr=none
 session-change before rate=9 status=204 flows=QOS_INFO:1-2-3000000/9000000
 session-change before area=204 updates=0 at_amf=none kind=none
+served now sst=1 dnn=tv tac=000001 tmgis=311600-3116ff
+served now allocate=200 tmgi=in
+served now before=none created=311500
+served now release=204 listed=none
+served before sst=none dnn=none tac=none tmgis=-
+served before allocate=200 tmgi=out
+served before before=none created=none
+served before release=204 listed=none

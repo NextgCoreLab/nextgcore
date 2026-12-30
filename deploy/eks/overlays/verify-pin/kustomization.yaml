@@ -5,6 +5,7 @@
 #   VERIFY_CASE=join k8s/demo-check.sh verify-pin      one of them (scenario.sh)
 #
 #   pin.yaml           pind of the stock image, with short times
+#   peer.pl            the PEMC and the application server, which take what pind sends
 #   scenario.sh        the run; see its header
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
@@ -16,3 +17,9 @@ namespace: nextg-demo
 resources:
   - ../demo
   - pin.yaml
+configMapGenerator:
+  - name: verify-pin-peer
+    files:
+      - peer.pl
+generatorOptions:
+  disableNameSuffixHash: true

@@ -314,13 +314,14 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
 }
 
 # --- the MB-SMF -----------------------------------------------------------------------------------
-sub start { # ENVIRONMENT, more arguments in ARGS
+sub start { # ENVIRONMENT, more arguments in ARGS, `mbsmf.served` in SERVED
     my (%env) = @_;
     my $more = delete $env{ARGS} || [];
+    my $served = delete $env{SERVED};
     stop("something listens on port $SBI") if listening();
     mkdir $arg{dir};
     open my $f, '>', "$arg{dir}/mbsmf.yaml" or stop("$arg{dir}: $!");
-    print $f "mbsmf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n";
+    print $f "mbsmf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n", $served ? "  served: $served\n" : '';
     close $f;
     unlink "$arg{dir}/mbsmf.log";
     $mbsmf = fork // stop("fork: $!");
@@ -350,8 +351,10 @@ sub names { return join(',', map { $_->{gNbId}{gNBValue} } @{ $_[0] || [] }) || 
 sub flow { my ($n, $qi, %more) = @_; return ($n => { mbsMedCompNum => $n, mbsQoSReq => { '5qi' => $qi, %more } }) }
 
 my @update_statuses; # what the AMF says to the next ContextUpdates, then 204
+my $profile = {}; # of the MB-SMF at the NRF
 role(nrf => sub { my ($r) = @_;
-    return [201, $r->{json}] if $r->{method} eq 'PUT';
+    if ($r->{method} eq 'PUT') { $profile = $r->{json}; return [201, $profile] }
+    if ($r->{method} eq 'PATCH') { $_->{path} =~ m{^/(\w+)$} and $profile->{$1} = $_->{value} for @{ $r->{json} } }
     return [204] if $r->{method} ne 'GET';
     return [200, { validityPeriod => 60, nfInstances => [{ nfInstanceId => '6b1d7e3c-0000-4000-8000-000000003119', nfType => 'AMF', nfStatus => 'REGISTERED',
         ipv4Addresses => ['127.0.0.1'], nfServices => [{ serviceInstanceId => 'bc', serviceName => 'namf-mbs-bc', scheme => 'http',
@@ -722,6 +725,28 @@ sub case_deletion_retry {
     run(30, sub { pfcp(54) >= 2 });
     run(12);
     show(deletions => scalar(() = pfcp(54)));
+}
+
+# What the NRF has about the MB-SMF: what it serves, and a multicast session that is not in its
+# TMGI range, for as long as there is one.
+sub case_served {
+    start(SERVED => '{slices: [{s_nssai: {sst: 1}, dnn: [tv]}], tmgi: {start: "311600", end: "3116ff"}, '
+        . 'tai: [{plmn_id: {mcc: "001", mnc: "01"}, tac: ["000001"]}]}');
+    my $info = $profile->{mbSmfInfo} || {};
+    my ($slice, $range) = map { $info->{$_}{1} || {} } qw(sNssaiInfoList tmgiRangeList);
+    show(sst => $slice->{sNssai}{sst}, dnn => $slice->{dnnInfoList}[0]{dnn}, tac => $info->{taiList}[0]{tac},
+        tmgis => ($range->{mbsServiceIdStart} // '') . '-' . ($range->{mbsServiceIdEnd} // ''));
+    my $r = ask('POST', '/nmbsmf-tmgi/v1/tmgi', { tmgiNumber => 1 });
+    show(allocate => $r->{status}, tmgi => ($r->{json}{tmgiList}[0]{mbsServiceId} // '') =~ /^3116[0-9a-f]{2}$/i ? 'in' : 'out');
+    my $listed = sub { join(',', sort map { $_->{mbsSessionId}{tmgi}{mbsServiceId} } values %{ $profile->{mbSmfInfo}{mbsSessionList} || {} }) || 'none' };
+    my $before = $listed->();
+    my @at = map { created($_, 'MULTICAST') } qw(311601 311500);
+    run(10, sub { $listed->() ne 'none' });
+    run(1);
+    show(before => $before, created => $listed->());
+    my $status = ask('DELETE', $at[1])->{status};
+    run(10, sub { $listed->() eq 'none' });
+    show(release => $status, listed => $listed->());
 }
 
 sub case_self_test {
