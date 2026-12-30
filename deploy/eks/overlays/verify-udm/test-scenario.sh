@@ -161,10 +161,12 @@ if parts[1:3] == ['nudm-uecm', 'v1'] and parts[4:] == ['registrations', 'amf-3gp
 if parts[4:] == ['security-information', 'generate-auth-data']:
     assert parts[1:4] == ['nudm-ueau', 'v1', supi] and args[:2] == ['-X', 'POST'], args
     body = json.loads(args[args.index('-d') + 1])
-    assert body.pop('servingNetworkName') == '5G:mnc070.mcc999.3gppnetwork.org' and body.pop('ausfInstanceId'), body
+    network, plmn = body.pop('servingNetworkName'), '5G:mnc070.mcc999.3gppnetwork.org'
+    assert network in (plmn, '5G:NSWO') and body.pop('ausfInstanceId'), body
     rejected = {'cause': 'AUTHENTICATION_REJECTED'}
     if FAULT != 'ignores-access':
-        if body.get('nswoInd'): answer(501, {'cause': 'UNSUPPORTED_AUTHENTICATION_METHOD'})
+        if network != ('5G:NSWO' if body.get('nswoInd') else plmn): answer(403, {'cause': 'SERVING_NETWORK_NOT_AUTHORIZED'})
+        if body.get('nswoInd') and FAULT != 'allows-nswo': answer(403, rejected)
         if body.get('disasterRoamingInd'): answer(403, rejected)
         if 'cellCagInfo' in body and not (state.get('cag') and body['cellCagInfo'] == ['0000000A'] and FAULT != 'no-cag'): answer(403, rejected)
     if FAULT != 'same-sqn' or not os.path.exists(os.path.join(STUB, 'vectors')):
@@ -265,7 +267,8 @@ waits|silent|registered=000 deregistered=000
 no-id|auth|made=201,201 without an ID
 any-id|auth|by the other ID=204
 all-networks|auth|removed=204,404
-ignores-access|access|not subscribed: 200; subscribed: 200; another CAG: 200; disaster: 200; NSWO: 200
+ignores-access|access|not subscribed: 200; subscribed: 200; another CAG: 200; disaster: 200; NSWO: 200; NSWO in the PLMN: 200
+allows-nswo|access|NSWO: 200; NSWO in the PLMN: 403 SERVING_NETWORK_NOT_AUTHORIZED
 no-cag|access|subscribed: 403 AUTHENTICATION_REJECTED; another
 same-sqn|sqn|10 vectors, 0 steps
 purges|purge|no GUAMI: 204 none; another: 204 none; registration: 200

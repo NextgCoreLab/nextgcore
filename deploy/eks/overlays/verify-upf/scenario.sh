@@ -132,12 +132,13 @@ number() { [[ "$1" =~ ^[0-9]+$ ]]; }
 # Each case_* sets `seen`, and returns 0 if that is what must be seen.
 
 # A second upfd in the pod, on loopback, for as long as peer.pl asks it for a session.
+# Its end takes some seconds, and case nat needs its metrics port.
 # The upf image has perl as the amf one does: both are Dockerfile.nf on Dockerfile.core.
 TWO_ADDRESSES='export UPF_PFCP_ALLOWED_PEERS=127.0.0.13 UPF_METRICS_PORT=9099
 /usr/local/bin/nf-binary -c /etc/nextgcore/upf.yaml --pfcp-addr 127.0.0.11 --gtpu-addr 127.0.0.12 --no-dataplane >/dev/null 2>&1 &
 sleep 3
 perl /verify/peer.pl fteid 127.0.0.11 me=127.0.0.13
-kill $!'
+kill $!; wait $!'
 NO_ADDRESS='export UPF_METRICS_PORT=9099
 timeout 10 /usr/local/bin/nf-binary -c /etc/nextgcore/upf.yaml --pfcp-addr 127.0.0.11 --gtpu-addr 0.0.0.0 2>&1
 echo "exit=$?"'
