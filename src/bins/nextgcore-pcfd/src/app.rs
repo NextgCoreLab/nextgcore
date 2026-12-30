@@ -1656,6 +1656,10 @@ pub async fn handle_am_policy_create(request: &SbiRequest) -> SbiResponse {
         return send_bad_request("suppFeat is required", Some("MANDATORY_IE_MISSING"));
     };
 
+    // #3921: to the end of this function; a change of the policy data meanwhile is looked up
+    // after it.
+    let open = crate::policy_create::OpenAm::begin(supi);
+
     // The subscriber's AM policy data before the association exists, so a failed
     // UDR read (#1597) refuses the create without leaving one behind.
     let policy_doc = match sbi_path::pcf_udr_am_policy_data(supi).await {
@@ -1705,6 +1709,7 @@ pub async fn handle_am_policy_create(request: &SbiRequest) -> SbiResponse {
                 updated.triggers = triggers.clone();
                 updated.am_policy = am_policy.clone();
                 updated.am_subscribed = subscribed;
+                updated.create = open.create.clone();
                 if let Ok(context) = ctx.read() {
                     context.ue_am_update(&updated);
                 }
@@ -3784,6 +3789,9 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
 
     match sess {
         Some(mut sess) => {
+            // #3921: to the end of this function, so before the SMF is answered nothing is
+            // notified, and a change of the policy data meanwhile is looked up after it.
+            let _open = crate::policy_create::OpenSm::begin(&sess, supi);
             log::info!(
                 "SM Policy created for {} PDU Session {} (id={})",
                 log_ue(supi),
@@ -4419,6 +4427,8 @@ impl PoliciesOfUe {
     /// Resolved before any await: the guard must not be held across one (the crate's lock
     /// rule), and the re-reads are async.
     fn find(ue_id: String) -> Option<Self> {
+        // #3921: looked up when the create of the AM policy ends.
+        let am_later = crate::policy_create::defer_am(&ue_id);
         let (sessions, ue_am) = {
             let ctx = pcf_self();
             let guard = ctx.read().ok()?;
@@ -4430,7 +4440,8 @@ impl PoliciesOfUe {
                     .collect(),
                 None => Vec::new(),
             };
-            (sessions, guard.ue_am_find_by_supi(&ue_id))
+            let ue_am = guard.ue_am_find_by_supi(&ue_id).filter(|_| !am_later);
+            (sessions, ue_am)
         };
         // #1261: the UE's AM and UE policy associations are re-evaluated too. TS 29.513
         // §5.1.2.2 step 1 and §5.6.2.2.2 step 1 both name "the subscriber policy data of
@@ -4473,8 +4484,10 @@ impl PoliciesOfUe {
 async fn reauthorise_sm_sessions(
     udr: &Producer,
     ue_id: &str,
-    sessions: Vec<crate::context::PcfSess>,
+    mut sessions: Vec<crate::context::PcfSess>,
 ) -> usize {
+    // #3921: those whose create is open are looked up when it ends.
+    sessions.retain(|sess| !sess.create.defer());
     if sessions.is_empty() {
         return 0;
     }
@@ -4486,6 +4499,48 @@ async fn reauthorise_sm_sessions(
     let sent = changed.into_iter();
     sent.filter(|id| sbi_path::pcf_sbi_send_smpolicycontrol_update_notify(*id))
         .count()
+}
+
+/// The policy data of `supi` changed while the create of the session `sess_id` was open
+/// (#3921): what the create read may be from before the change.
+pub(crate) async fn sm_policy_data_changed_in_create(supi: String, sess_id: u64) {
+    let Some(udr) = udr_after_create(&supi).await else {
+        return;
+    };
+    let find = || pcf_self().read().ok()?.sess_find_by_id(sess_id);
+    let Some(sess) = find() else {
+        return;
+    };
+    let id = sess.sm_policy_id.clone();
+    let sent = reauthorise_sm_sessions(&udr, &supi, vec![sess]).await;
+    log::info!(
+        "[{id}] Policy-data change during the create: SM policy notified: {}",
+        sent > 0
+    );
+}
+
+/// [`sm_policy_data_changed_in_create`] for the AM policy of `supi`.
+pub(crate) async fn am_policy_data_changed_in_create(supi: String) {
+    let Some(udr) = udr_after_create(&supi).await else {
+        return;
+    };
+    let find = || pcf_self().read().ok()?.ue_am_find_by_supi(&supi);
+    let Some(ue_am) = find() else {
+        return;
+    };
+    let id = ue_am.association_id.clone();
+    let sent = reevaluate_am_policy(&udr, ue_am).await;
+    log::info!("[{id}] Policy-data change during the create: AM policy notified: {sent}");
+}
+
+async fn udr_after_create(supi: &str) -> Option<Producer> {
+    match sbi_path::pcf_udrs().await {
+        Ok(udrs) => udrs.of(supi).ok().flatten(),
+        Err(e) => {
+            log::warn!("Policy-data change during a policy create: UDR discovery failed: {e}");
+            None
+        }
+    }
 }
 
 /// Store the new SmPolicyDnnData of `sessions`. Returns those whose data changed, and an
@@ -19763,3 +19818,7 @@ mod pc_event_tests;
 #[cfg(test)]
 #[path = "usage_mon_tests.rs"]
 mod usage_mon_tests;
+
+#[cfg(test)]
+#[path = "policy_create_tests.rs"]
+mod policy_create_tests;

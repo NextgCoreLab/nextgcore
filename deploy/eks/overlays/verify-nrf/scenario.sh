@@ -25,8 +25,15 @@
 #   token          #2709  A token for an NF type names the producers that allow the consumer when
 #                         others do not. A slice that its registered profile does not have does not
 #                         count, and a PLMN that it does not have gets no token.
+#   store          #2706  With an ETag a profile is changed only as long as it is the one that the
+#                  #2715  consumer knows, and a member that is not there cannot be replaced.
+#                  #2713  Two subscriptions with one callback URI are told each by its own ID.
+#                  #2711  Heartbeats with the load of an NF are not written to the state file.
+#                  #2702  An NRF that has ended, or was killed, comes back with its instance ID, its
+#                         key, the profiles and the subscriptions. Takes half a minute.
 #
-# cases.txt has the requests of each case and the answers. A case that fails does not stop
+# cases.txt has the requests of each case and the answers, except of `store`, which store.sh runs
+# with a second NRF process in the pod. A case that fails does not stop
 # the others. Each prints PASS or FAIL with what was seen; exit 0 only if all pass.
 #
 # The requests are sent in the pod of nrf-verify, whose NRF listens on loopback only.
@@ -34,7 +41,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="service-map allowed-types slices dnn subscribers area mbs access cut nsac-areas token"
+CASES="service-map allowed-types slices dnn subscribers area mbs access cut nsac-areas token store"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -80,6 +87,32 @@ ask() {
     | sed -E 's/("access_token":")[^".]*\.([^".]*)\.[^"]*/\1-.\2.-/' >"${S}/$1.json"
 }
 
+# What store.sh must print.
+STORED='without_token=401
+registered=201,201
+discovery=200
+subscribed=201,201
+same_tag=200
+old_tag=412
+tag_changed=yes
+absent=409
+notified=each
+heartbeats=200,200,200 tag=no written=no
+restarted_token=200 capacity=20 heartbeat=200 change=200
+restarted_notified=each
+killed_token=200 capacity=40 heartbeat=200 change=200
+killed_notified=each
+issuer=own runs_as=3'
+store() {
+  local line
+  "${K[@]}" exec deploy/nrf-verify -c nrf -- bash /verify/store.sh >"${S}/store.txt" 2>"${S}/store.err" </dev/null
+  while read -r line; do
+    sent=$((sent + 1))
+    grep -qxF -- "${line}" "${S}/store.txt" \
+      || wrong+="; store gave '$(grep -m 1 -F -- "${line%%=*}=" "${S}/store.txt" || grep -m 1 '^error=' "${S}/store.txt")', want '${line}'"
+  done <<<"${STORED}"
+}
+
 "${K[@]}" rollout status deployment/nrf-verify --timeout=180s >/dev/null || die "nrf-verify did not become ready"
 : >"${S}/results.txt"
 failed=""
@@ -94,6 +127,7 @@ for c in ${CASES}; do
     printf '%s: %s\n' "${name}" "${seen}" >>"${S}/seen.txt"
     [[ "${seen}" == "${answer}" ]] || wrong+="; ${name} gave '${seen}', want '${answer}'"
   done < <(grep -vE '^(#|$)' "${here}/cases.txt")
+  [[ "${c}" != store ]] || store
   [[ "${sent}" -gt 0 ]] || wrong="; no request in cases.txt"
   if [[ -z "${wrong}" ]]; then v="PASS ${c}: ${sent} answers"
   else v="FAIL ${c}: ${wrong#; }" failed+=" ${c}"; fi

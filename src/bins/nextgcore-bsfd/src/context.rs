@@ -8,7 +8,7 @@
 //! event subscriptions — lives in process memory and is lost on restart. The
 //! `bsf_bindings` MongoDB helpers below exist, but the daemon never calls
 //! `nextgcore_mongoc_init` / `nextgcore_dbi_init`, so every upsert, delete and load
-//! is a best-effort no-op logging at debug. There is no config key and no
+//! does nothing; one line at the start says so. There is no config key and no
 //! environment variable that would supply a database URI.
 //!
 //! **Restoring bindings would be worse than losing them**, which is why this is a
@@ -42,7 +42,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use nextgcore_dbi::mongoc::{nextgcore_mongoc, DbiResult};
+use nextgcore_dbi::mongoc::{nextgcore_mongoc, DbiError, DbiResult};
 use nextgcore_dbi::run_blocking;
 
 /// Maximum number of IP addresses for PCF
@@ -2032,45 +2032,48 @@ fn bsf_db_load_all_bindings() -> DbiResult<Vec<BsfSess>> {
 //
 // The mongodb sync driver blocks; calling it from SBI handlers stalls the
 // tokio runtime. These wrappers offload with `run_blocking`,
-// mirroring the nextgcore-dbi `*_async` pattern. Failures are logged at debug level
-// (DB persistence is best-effort; bindings remain in memory).
+// mirroring the nextgcore-dbi `*_async` pattern. Persistence is best-effort: a binding
+// stays in memory whatever the database answers.
 // ---------------------------------------------------------------------------
+
+/// The text of a database `failure`, `None` when there is no database (#3922): then there is
+/// nothing to persist, and the start has said so.
+fn with_database(failure: DbiError) -> Option<String> {
+    match failure {
+        DbiError::NotInitialized => None,
+        failure => Some(failure.to_string()),
+    }
+}
 
 /// Persist a binding off-thread.
 pub async fn persist_binding_async(sess: BsfSess) {
-    let binding_id = sess.binding_id.clone();
     let result = run_blocking(move || bsf_db_upsert_binding(&sess)).await;
-    match result {
-        Ok(()) => {}
+    if let Some(e) = result.err().and_then(with_database) {
         // Previously logged at debug level, i.e. invisible in every shipped
         // deployment (RUST_LOG=info).
         // The BSF still answers discovery correctly from memory, so nothing looks
         // wrong until a restart loses this binding -- having reported success for a
         // write that did not happen.
-        Err(e) => log::error!(
-            "BSF binding {binding_id} was NOT confirmed as persisted: {e}. It may exist in \
-             memory only and be lost on restart, even though the create was answered \
-             successfully."
-        ),
+        log::error!(
+            "A BSF binding was NOT confirmed as persisted: {e}. It may exist in memory only \
+             and be lost on restart, even though the create was answered successfully."
+        );
     }
 }
 
 /// Remove a persisted binding off-thread.
 pub async fn unpersist_binding_async(binding_id: String) {
-    let id = binding_id.clone();
-    let result = run_blocking(move || bsf_db_delete_binding(&id)).await;
-    match result {
-        Ok(()) => {}
+    let result = run_blocking(move || bsf_db_delete_binding(&binding_id)).await;
+    if let Some(e) = result.err().and_then(with_database) {
         // Worse than a lost write: the row survives, so load_persisted_bindings_async
         // REINSTALLS this binding at the next boot. The BSF then reports a PCF
         // binding for a session that was deliberately deleted, and a consumer routes
         // policy to a PCF that is not serving it. Reconciling that is #193's job;
         // being loud about it is this function's.
-        Err(e) => log::error!(
-            "BSF binding {binding_id} was deleted from memory but the \
-             database did not confirm it: {e}. It may be RESURRECTED on the next restart \
-             and reported as live."
-        ),
+        log::error!(
+            "A BSF binding was deleted from memory but the database did not confirm it: {e}. \
+             It may be RESURRECTED on the next restart and reported as live."
+        );
     }
 }
 
@@ -2088,13 +2091,18 @@ pub async fn load_persisted_bindings_async() {
             };
             log::info!("Loaded {count} persisted BSF bindings from database");
         }
-        // An empty BSF is not a quiet condition: it answers "no binding" -- with a
-        // 404, authoritatively -- for sessions that HAVE one, and a consumer cannot
-        // tell that apart from a session that was never bound.
-        Err(e) => log::error!(
-            "BSF bindings could NOT be loaded from the database: {e}. Starting with ZERO \
-             bindings, so discovery will report no binding for sessions that have one."
-        ),
+        Err(e) => match with_database(e) {
+            // An empty BSF is not a quiet condition: it answers "no binding" -- with a
+            // 404, authoritatively -- for sessions that HAVE one, and a consumer cannot
+            // tell that apart from a session that was never bound.
+            Some(e) => log::error!(
+                "BSF bindings could NOT be loaded from the database: {e}. Starting with ZERO \
+                 bindings, so discovery will report no binding for sessions that have one."
+            ),
+            None => log::info!(
+                "The bindings and subscriptions are in memory only: a restart loses them"
+            ),
+        },
     }
 }
 
@@ -2150,6 +2158,36 @@ pub fn get_sess_load() -> i32 {
 
 #[cfg(test)]
 mod persistence_visibility_guards {
+    use super::{bsf_db_delete_binding, bsf_db_load_all_bindings, bsf_db_upsert_binding};
+    use super::{with_database, BsfSess, DbiError};
+
+    /// #3922: without a database nothing has failed; with one, every failure is told, without
+    /// the binding.
+    #[test]
+    fn only_a_database_can_fail_3922() {
+        let sess = BsfSess::new(1);
+        let without = [
+            bsf_db_upsert_binding(&sess).err(),
+            bsf_db_delete_binding(&sess.binding_id).err(),
+            bsf_db_load_all_bindings().err(),
+        ];
+        for failure in without {
+            assert_eq!(
+                with_database(failure.expect("this test has no database")),
+                None
+            );
+        }
+        let of_a_database = [
+            DbiError::Busy,
+            DbiError::Timeout(std::time::Duration::from_secs(5)),
+            DbiError::Retry,
+        ];
+        for failure in of_a_database {
+            let text = failure.to_string();
+            assert_eq!(with_database(failure), Some(text));
+        }
+    }
+
     /// A BSF binding-persistence failure must never be logged below `warn`.
     ///
     /// All three DB-failure arms — persist, unpersist, load-at-boot — were

@@ -21,6 +21,8 @@ UE=999700000000101 UDM=http://udm:7777 UDR=http://udr:7777/nudr-dr/v2
 source "${here}/cases-amf.sh"
 # shellcheck source=cases-udm.sh
 source "${here}/cases-udm.sh"
+# shellcheck source=cases-slice.sh
+source "${here}/cases-slice.sh"
 # shellcheck source=cases-smf.sh
 source "${here}/cases-smf.sh"
 # shellcheck source=../../lib/verify.sh
@@ -119,11 +121,12 @@ amf_is() { # NAME [THRESHOLD]: the AMF runs with $S/NAME.yaml and this congestio
 }
 
 # --- set-up ----------------------------------------------------------------------------------
-AMF_NOW=amf UDM_NOW=udm
-for nf in amf pcf udm; do config nextgcore-configs "${nf}.yaml" >"${S}/${nf}.yaml" || die "no ${nf}.yaml"; done
+AMF_NOW=amf UDM_NOW=udm NSSF_NOW=nssf GNB_NOW=gnb OTHERS_NOW=""
+for nf in amf nssf pcf udm; do config nextgcore-configs "${nf}.yaml" >"${S}/${nf}.yaml" || die "no ${nf}.yaml"; done
 restore() {
   local rc=0
   scale udr 1 && scale udm 1 && udm_is udm || rc=1
+  restore_slices || rc=1
   amf_is amf || rc=1
   patch_file nextgcore-configs pcf.yaml "${S}/pcf.yaml" && roll pcf || rc=1
   scale ue-core 0 && scale ue 1 || rc=1
@@ -131,6 +134,7 @@ restore() {
 }
 set_up_amf || die "amf.yaml or pcf.yaml has not the lines to change"
 set_up_udm || die "udm.yaml has not the line to change"
+set_up_slices || die "amf.yaml, nssf.yaml or gnb.yaml has not the lines to change"
 # The gNB has no nr-cli: it gets the one of the first UE, before that is off.
 gnb_cli gnb ue-list >"${S}/gnb.txt" || die "the gNB does not get nr-cli"
 trap 'restore || say "the NFs have not their configuration back"' EXIT
@@ -139,7 +143,7 @@ scale ue 0 && amf_is amf-core || die "the AMF did not start"
 
 run_cases
 log_of amf >"${S}/amf.log"
-[[ "$(restarts amf ausf gnb pcf smf udm udr | tee "${S}/restarts.txt")" == "amf=0 ausf=0 gnb=0 pcf=0 smf=0 udm=0 udr=0" ]] \
+[[ "$(restarts amf ausf gnb nssf pcf smf udm udr | tee "${S}/restarts.txt")" == "amf=0 ausf=0 gnb=0 nssf=0 pcf=0 smf=0 udm=0 udr=0" ]] \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
 [[ -z "${failed}" ]] || verdict
 trap - EXIT

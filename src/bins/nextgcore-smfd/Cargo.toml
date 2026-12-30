@@ -97,6 +97,10 @@ nextgcore-sgwcd = { path = "../nextgcore-sgwcd" }
 # #3703: a UE that moves to EPS goes through the MME's, the SGW-C's and this PGW-C's REAL
 # handlers in one process. Dev-only, not linked.
 nextgcore-mmed = { path = "../nextgcore-mmed" }
+# #3910: what the REAL udrd makes of a subscriber record is what this SMF reads. Dev-only, not
+# linked.
+nextgcore-udrd = { path = "../nextgcore-udrd" }
+nextgcore-dbi = { workspace = true, features = ["test-helpers"] }
 proptest.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 # #1381: the coalesced-write tests run on a paused tokio clock, so which path wrote

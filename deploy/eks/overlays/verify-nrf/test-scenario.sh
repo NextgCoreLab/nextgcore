@@ -19,7 +19,7 @@ nok() { n=$((n + 1)); bad=$((bad + 1)); echo "not ok ${n} - $*"; }
 mkdir -p "${T}/bin"
 cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env python3
-"""kubectl of the self-test. STUB_BREAK: rollout, or <request>:<fault> with the fault old (the
+"""kubectl of the self-test. STUB_BREAK: rollout, store|<from>|<to> (of store.txt), or <request>:<fault> with the fault old (the
 answer before the fix), empty (no NF), filled (an NF more), error (a ProblemDetails) or gone
 (curl fails)."""
 import json, os, sys
@@ -30,6 +30,14 @@ args = sys.argv[3:]
 if args[0] == 'rollout':
     sys.exit(BREAK == 'rollout')
 if args[0] == 'logs':
+    sys.exit(0)
+if args == 'exec deploy/nrf-verify -c nrf -- bash /verify/store.sh'.split():
+    told = open(os.environ['STUB_STORE']).read()
+    if BREAK.startswith('store|'):
+        _, was, now = BREAK.replace('\\n', '\n').split('|')
+        assert told.count(was) == 1, was
+        told = told.replace(was, now)
+    print(told, end='')
     sys.exit(0)
 head = ('exec deploy/nrf-verify -c nrf -- curl -sS --http2-prior-knowledge --max-time 10').split()
 assert args[:len(head)] == head, args
@@ -70,15 +78,33 @@ else:
     print(answers[name][fault == 'old'])
 STUB
 chmod +x "${T}/bin/kubectl"
+# What store.sh printed with a real NRF.
+cat >"${T}/store.txt" <<'STORE'
+without_token=401
+registered=201,201
+discovery=200
+subscribed=201,201
+same_tag=200
+old_tag=412
+tag_changed=yes
+absent=409
+notified=each
+heartbeats=200,200,200 tag=no written=no
+restarted_token=200 capacity=20 heartbeat=200 change=200
+restarted_notified=each
+killed_token=200 capacity=40 heartbeat=200 change=200
+killed_notified=each
+issuer=own runs_as=3
+STORE
 run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   mkdir -p "${T}/$1"
-  PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" OUT="${T}/$1" \
+  PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_STORE="${T}/store.txt" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" OUT="${T}/$1" \
     "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 11 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 12 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(sed 's/:.*//' "${T}/good/scenario/seen.txt")" == "$(awk '!/^(#|$)/ {print $1}' "${here}/cases.txt")" ]] \
   && ok "every request is sent" || nok "every request is sent"
-for c in service-map allowed-types slices dnn subscribers area mbs access cut nsac-areas token; do
+for c in service-map allowed-types slices dnn subscribers area mbs access cut nsac-areas token store; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -103,6 +129,28 @@ while IFS=$'\t' read -r name now before; do
   if [[ "${answer}" == - ]]; then fails "${name}" "${c}" filled; else fails "${name}" "${c}" empty; fi
 done <"${here}/recorded.tsv"
 [[ "$(sort -u "${T}/olds" | grep -c .)" == 11 ]] && ok "each case fails on the NRF before its fix" || nok "each case fails on the NRF before its fix"
+while read -r fault; do
+  run "store-${fault//[^a-z0-9]/-}" store "store|${fault}" && { nok "store: ${fault}"; continue; }
+  [[ "$(grep -c '^FAIL store: store gave ' "${T}/store-${fault//[^a-z0-9]/-}/log")" == 1 ]] && ok "store fails: ${fault}" || nok "store: ${fault}"
+done <<'FAULTS'
+without_token=401|without_token=200
+registered=201,201|registered=201,403
+discovery=200|discovery=401
+subscribed=201,201|subscribed=201,400
+same_tag=200|same_tag=412
+old_tag=412|old_tag=200
+tag_changed=yes|tag_changed=no
+absent=409|absent=200
+absent=409\nnotified=each|absent=409\nnotified=none
+written=no|written=yes
+capacity=20|capacity=none
+restarted_token=200|restarted_token=401
+restarted_notified=each|restarted_notified=none
+capacity=40|capacity=20
+killed_notified=each|killed_notified=none
+issuer=own|issuer=none
+runs_as=3|runs_as=1
+FAULTS
 fails allowed-named allowed-types error
 fails allowed-named allowed-types gone
 
@@ -112,7 +160,8 @@ import json, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
 text = open(sys.argv[2]).read()
-assert get('ConfigMap', 'verify-nrf-profiles')['data']['profiles.json'] == text
+files = get('ConfigMap', 'verify-nrf-profiles')['data']
+assert files['profiles.json'] == text and {'store.sh', 'listener.pl'} < set(files)
 profiles = json.loads(text)['profiles']
 for key in ('nfInstanceId', 'nfInstanceName'):
     assert len({p[key] for p in profiles}) == len(profiles), key

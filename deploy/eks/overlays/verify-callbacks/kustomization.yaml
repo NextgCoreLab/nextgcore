@@ -1,0 +1,42 @@
+# verify-callbacks: a consumer whose listener has TLS is notified over TLS, and one that gives
+# an `http` callback URI in clear, checked on running pods. Not a demo, so no mode and no
+# toggles:
+#
+#   k8s/demo-check.sh verify-callbacks                       every case
+#   VERIFY_CASE=slices k8s/demo-check.sh verify-callbacks    one of them (scenario.sh)
+#
+#   consumer.yaml      the consumer: a pod that takes notifications
+#   consumer.pl        its listeners, one with TLS and one in clear for each NF
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The NFs, the gNB and the UE are those of the demo base. The base gives its NFs a certificate
+# for the NRF only. Here the NFs that are checked use it for a callback URI too. ClusterIP only,
+# no host path and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - consumer.yaml
+configMapGenerator:
+  - name: verify-callbacks
+    files:
+      - consumer.pl
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  # Kubernetes puts the values of the variables before them in.
+  - target:
+      kind: Deployment
+      name: ^(amf|bsf|nssf|smf|udm|udr)$
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CA, value: $(NEXTGCORE_NRF_TLS_CA)}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CLIENT_CERT, value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CLIENT_KEY, value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)}

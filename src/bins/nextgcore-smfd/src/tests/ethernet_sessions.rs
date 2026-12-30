@@ -199,6 +199,83 @@ async fn a_ue_gets_an_ethernet_session_where_it_may_3509() {
     srv.stop().await.ok();
 }
 
+/// #3910: a subscriber record allows an Ethernet session, with its limits, by what the UDR makes
+/// of it. One whose type or limits cannot be read allows no session at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscriber_record_allows_an_ethernet_session_3910() {
+    use nextgcore_dbi::mongodb::bson::{doc, Document};
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let stand_in = stand_in::associated_upf().await;
+    stand_in.client.forwards_ethernet_for_test(true).await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    let _config = Configured::new(POOL, BESIDE);
+    let (srv, _, answer, _) = udm_answering().await;
+    let served = |supi: &str, session: Document| {
+        let mut entry = doc! { "name": "internet" };
+        entry.extend(session);
+        let slice = doc! { "sst": 1, "sd": "010203", "session": [entry] };
+        let record = doc! { "slice": [slice] };
+        nextgcore_dbi::test_store::provision_subscriber_slices(supi, &[]);
+        nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        let data = nextgcore_dbi::subscription::nextgcore_dbi_subscription_data(supi).unwrap();
+        nextgcore_udrd::sm_data::build_sm_data(&data)
+    };
+    let macs = || vec!["02-00-00-00-00-0A", "02:00:00:00:00:0b"];
+    let tags = || vec![doc! { "vlanTagValue": "0007", "vid": "007" }];
+    let limited = doc! { "type": 5, "allowed_mac_addresses": macs(), "allowed_vlan_tags": tags() };
+    let denied = (403, "DNN_DENIED".to_string(), Some(27));
+    let other_type = (403, "PDUTYPE_DENIED".to_string(), Some(28));
+    for (n, (session, requested, expected)) in (0..).zip([
+        (doc! { "type": 5 }, ETHERNET, Ok(json!([[], []]))),
+        (limited.clone(), ETHERNET, Ok(json!([macs().len(), 1]))),
+        (doc! { "type": 5 }, IPV4, Err(other_type.clone())),
+        (doc! { "type": 1 }, ETHERNET, Err(other_type.clone())),
+        // As ever without a type.
+        (doc! {}, ETHERNET, Err(other_type)),
+        (doc! {}, IPV4, Ok(Value::Null)),
+        (doc! { "type": 9 }, ETHERNET, Err(denied.clone())),
+        (doc! { "type": 9 }, IPV4, Err(denied.clone())),
+        (
+            doc! { "type": 5, "allowed_mac_addresses": ["any"] },
+            ETHERNET,
+            Err(denied),
+        ),
+    ]) {
+        let supi = format!("imsi-0010100000391{n:02}");
+        let data = served(&supi, session.clone());
+        *answer.lock().unwrap() = (200, data.to_string());
+        let resp = make(&supi, 5, Some(requested)).await;
+        let limits = match expected {
+            Ok(limits) => limits,
+            Err(refusal) => {
+                assert_eq!(outcome(&resp), refusal, "{session}");
+                continue;
+            }
+        };
+        assert_eq!(accept(&resp).0, requested, "{session}");
+        let (reference, binding) = contexts_of(&supi).remove(0);
+        let made = serde_json::to_value(&binding.ethernet).unwrap();
+        if limits.is_null() {
+            assert!(made.is_null(), "{session}");
+        } else if limits == json!([2, 1]) {
+            assert_eq!(
+                made["macs"],
+                json!(["02-00-00-00-00-0A", "02-00-00-00-00-0B"])
+            );
+            assert_eq!(made["vlans"][0]["vid"], 7, "{made}");
+            assert!(made["vlans"][0]["pcp"].is_null(), "{made}");
+        } else {
+            assert_eq!(json!([made["macs"], made["vlans"]]), limits, "{session}");
+        }
+        release(&reference).await;
+        side_effects_settled().await;
+    }
+    srv.stop().await.ok();
+}
+
 /// What the UPF is asked for, with the limits of the subscription; what the UE, the NG-RAN and
 /// the PCF are told; and that nobody makes a DNS context or asks for an EPS bearer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

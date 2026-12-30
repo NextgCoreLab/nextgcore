@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import time
 
 HERE = os.environ['OVERLAY']
 STUB = os.environ['STUB']
@@ -221,8 +222,28 @@ class Cluster(dict):
         if fault('stays-forbidden') and not areas:
             self['forbidden'] = ['0002']
         self.say('amf', 'sdm-applied', 1, '')
+        if self.case('rfsp-change'):
+            if fault('waits') and 'rfspIndex: 5' in given:  # the run is stopped here
+                open(STUB + '/waits', 'w').close()
+                while not os.path.exists(STUB + '/go'):
+                    time.sleep(0.1)
+            self['rfsp'] = int(re.search(r'rfspIndex: (\d+)', given)[1])
+            if not fault('pcf-not-told'):
+                self['rfsp-pcf'] = self['rfsp']
+                self.say('pcf', 'am-updated', 'am-1')
+            if not self.get('category') or fault('subscribed-wins'):
+                self.index(self['rfsp'])
+            return
         if not fault('gnb-not-told') and not (fault('change-not-told') and '0003' in self['service-area']):
             self.ngap('in', 'initiating/4', self.restrictions())
+
+    def index(self, n):
+        """The gNB gets another RFSP index, in the octets of the codec, and answers."""
+        if fault('index-not-told'):
+            return
+        self.ngap('in', 'initiating/40', f'000a40020001005540020001001f400200{n - 1:02x}')
+        if not fault('gnb-silent'):
+            self.ngap('out', 'successful/40')
 
     def count(self):
         return int(open(STUB + '/ues').read()) if os.path.exists(STUB + '/ues') else 1
@@ -283,6 +304,8 @@ class Cluster(dict):
         ue['sessions'], ue['next'] = list(range(1, asked + 1)), asked + 1
         if not asked:
             return
+        if self.case('rfsp-change'):
+            self.say('pcf', 'am-created', 'ue-1', 'am-1')
         if self.case('srb2'):
             self.say('gnb', 'srb2')
         for _ in range(n):
@@ -382,6 +405,8 @@ class Cluster(dict):
         if not ue.get('sessions') or fault('no-ping'):
             return f'{n} packets transmitted, 0 received, 100% packet loss'
         self.sends()
+        if self.case('rfsp-change') and n > 100:
+            return f'{n} packets transmitted, {n - (4 if fault("loses") else 0)} received, 0% packet loss'
         if self.case('qos-flows'):
             self.packet(f'out 10.0.0.2:2152 10.0.0.3:2152 dscp=0 type=255 qfi={2 if fault("ping-on-new") else 1} to=none')
         if self.case('periodic-registration') and n > 100:
@@ -543,7 +568,18 @@ class Cluster(dict):
         if url.endswith('namf-evts/v1/subscriptions/sub-1') and 'DELETE' in args:
             self.say('amf', 'location-control', 1, 'no more reports')
             return ''
+        if url.endswith('/npcf-am-policy-control/v1/policies/am-1'):
+            return json.dumps({'supi': 'imsi-1', **({'rfsp': 7 if self.get('category') else self['rfsp-pcf']} if 'rfsp-pcf' in self else {})})
         data = json.loads(args[args.index('--data') + 1])
+        if url.endswith('/policy-data/ues/imsi-999700000001001/am-data') and args[-2:-1] == ['PUT']:
+            if fault('no-udr'):
+                return '500'
+            if data['subscCats'] and 'am_categories: [{category: verify-rfsp, rfsp: 7}]' not in self.config('pcf.yaml'):
+                raise SystemExit('the PCF does not have the category')
+            if not fault('category-ignored') and not (fault('category-stays') and not data['subscCats']):
+                self['category'] = bool(data['subscCats'])
+                self.index(7 if self['category'] else self.get('rfsp-pcf', 0))
+            return '204'
         if url.endswith('/provide-loc-info'):
             return json.dumps({'currentLoc': not fault('last-known')})
         if url.endswith('namf-evts/v1/subscriptions'):
@@ -765,7 +801,7 @@ class Cluster(dict):
             return str(self.get('exit', ''))
         if app:
             return str(self['restarts'].get(app[1], 0))
-        return ' '.join(f'{nf}={1 if fault("restart") and nf == "smf" else 0}' for nf in ('amf', 'smf', 'udm', 'pcf')) + ' '
+        return ' '.join(f'{nf}={1 if fault("restart") and nf == "smf" else 0}' for nf in ('amf', 'smf', 'udm', 'pcf') if self['pods'].get(nf, 1)) + ' '
 
     def call(self, args):
         joined = ' '.join(args)
@@ -812,7 +848,7 @@ def main():
         case = open(SCENARIO + '/case').read().strip() if os.path.exists(SCENARIO + '/case') else ''
         if case != cluster.get('case'):  # each begins anew
             logs = cluster['logs']
-            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={nf: logs.get(nf, '') for nf in ('amf', 'smf', 'udm')},
+            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={nf: logs.get(nf, '') for nf in ('amf', 'smf', 'udm', 'pcf')},
                               pods=cluster['pods'])
         cluster.catch_up()
         answer = cluster.call(args)

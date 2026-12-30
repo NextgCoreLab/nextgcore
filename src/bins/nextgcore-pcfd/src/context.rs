@@ -191,6 +191,13 @@ pub struct PcfUeAm {
     /// an ownerless record is frozen and could otherwise never be removed.
     #[serde(default)]
     pub ownerless_until: Option<i64>,
+    /// #3921: whether the AMF has the answer to its create ([`crate::policy_create`]).
+    #[serde(skip)]
+    pub create: std::sync::Arc<crate::policy_create::PolicyCreate>,
+    /// #3921: held while an UpdateNotify is sent and sent again, so that an older change
+    /// does not reach the AMF after a newer one.
+    #[serde(skip)]
+    pub notify_order: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 /// UE Route Selection Policy rule (TS 24.526)
@@ -257,6 +264,8 @@ impl PcfUeAm {
             owner: None,
             ownerless_until: None,
             id,
+            create: Default::default(),
+            notify_order: Default::default(),
             association_id: Uuid::new_v4().to_string(),
             supi: supi.to_string(),
             notification_uri: None,
@@ -646,6 +655,10 @@ pub struct PcfSess {
     /// the session shares it.
     #[serde(skip)]
     pub sm_notify_order: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// #3921: whether the SMF has the answer to its create ([`crate::policy_create`]). Every
+    /// copy of the session shares it.
+    #[serde(skip)]
+    pub create: std::sync::Arc<crate::policy_create::PolicyCreate>,
     /// #2854: a task is repeating the notify until the SMF takes the removals. Every
     /// copy of the session shares it.
     #[serde(skip)]
@@ -839,6 +852,7 @@ impl PcfSess {
             sm_removals: Default::default(),
             af_outcomes: Default::default(),
             sm_notify_order: Default::default(),
+            create: Default::default(),
             sm_removal_retry: Default::default(),
             policy_triggers: Vec::new(),
             ue_macs: Vec::new(),
@@ -2628,6 +2642,7 @@ impl PcfContext {
         let mut association_id_hash = write_through_poison(&self.association_id_hash);
 
         if let Some(ue_am) = ue_am_list.remove(&id) {
+            ue_am.create.settle();
             // #2841: at a re-registration the AMF makes the new association first
             // and deletes the old one afterwards, so the SUPI may name another.
             if supi_am_hash.get(&ue_am.supi) == Some(&id) {

@@ -5,9 +5,11 @@
 #   VERIFY_CASE=dnn k8s/demo-check.sh verify-core    one of them (cases-*.sh list them)
 #
 #   ue-core.yaml       ue-core, the UE that the cases use; not started
+#   slice-nfs.yaml     SMFs of network slice instances and a second NRF; not started
 #   scenario.sh        the run and what its cases share
 #   cases-amf.sh       the cases of the AMF
 #   cases-udm.sh       the cases of the UDM, the UDR and the AUSF
+#   cases-slice.sh     the cases with network slices: the AMF with the NSSF, SMFs and NRFs
 #   cases-smf.sh       the cases of the SMF and the PCF
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
@@ -20,3 +22,22 @@ namespace: nextg-demo
 resources:
   - ../demo
   - ue-core.yaml
+  - slice-nfs.yaml
+patches:
+  # The UPF takes the associations of these SMFs too.
+  - target:
+      kind: Deployment
+      name: upf
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: upf
+      spec:
+        template:
+          spec:
+            containers:
+              - name: upf
+                env:
+                  - name: UPF_PFCP_ALLOWED_PEERS
+                    value: "smf-pfcp.nextg-system.svc.cluster.local,smf-nsi-1.nextg-system.svc.cluster.local,smf-nsi-2.nextg-system.svc.cluster.local,smf-nsi-3.nextg-system.svc.cluster.local"

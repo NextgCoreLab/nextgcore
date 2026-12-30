@@ -645,6 +645,31 @@ pub(crate) async fn deliver_notification(
     body: &serde_json::Value,
     what: &str,
 ) -> bool {
+    let known = crate::policy_create::PolicyCreate::default();
+    deliver_after_create(
+        callback,
+        notification_uri,
+        alternates,
+        suffix,
+        body,
+        what,
+        &known,
+    )
+    .await
+}
+
+/// [`deliver_notification`] of an association that `create` made: a 404 is tried again while
+/// the answer to the create can be on its way (#3921).
+async fn deliver_after_create(
+    callback: nextgcore_sbi::callback::Callback,
+    notification_uri: &str,
+    alternates: &[String],
+    suffix: &str,
+    body: &serde_json::Value,
+    what: &str,
+    create: &crate::policy_create::PolicyCreate,
+) -> bool {
+    let mut early_wait = crate::policy_create::FIRST_EARLY_WAIT;
     for (endpoint_idx, notify_uri) in std::iter::once(notification_uri)
         .chain(alternates.iter().map(String::as_str))
         .enumerate()
@@ -654,12 +679,31 @@ pub(crate) async fn deliver_notification(
             if !backoff.is_zero() {
                 tokio::time::sleep(backoff).await;
             }
-            match send_notification_post_answer(callback, notify_uri, suffix, body, NOTIFY_ANSWER_TIMEOUT).await {
+            let send = || {
+                send_notification_post_answer(
+                    callback,
+                    notify_uri,
+                    suffix,
+                    body,
+                    NOTIFY_ANSWER_TIMEOUT,
+                )
+            };
+            let mut answer = send().await;
+            while matches!(answer, Ok((404, _))) && create.answer_on_its_way() {
+                log::info!(
+                    "{what} notification: the association is not known yet (404); sent again"
+                );
+                tokio::time::sleep(early_wait).await;
+                early_wait *= 2;
+                answer = send().await;
+            }
+            match answer {
                 Ok((status, _)) if (200..300).contains(&status) => {
                     log::info!(
                         "{what} notification delivered ({status}) to {notify_uri}{suffix} \
                          (notify_uri {endpoint_idx}, attempt {attempt})", notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
                     );
+                    create.settle();
                     return true;
                 }
                 Ok((status, _)) if (400..500).contains(&status) => {
@@ -744,29 +788,37 @@ pub fn pcf_sbi_send_am_policy_control_notify(
     changes: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
     // Copy out what we need, then drop the guards (lock-order rule).
-    let info = crate::context::pcf_self().read().ok().and_then(|ctx| {
-        ctx.ue_am_find_by_id(pcf_ue_am_id).and_then(|ue| {
-            ue.notification_uri
-                .clone()
-                .map(|uri| (uri, ue.alt_notif_uris.clone(), ue.association_id.clone()))
-        })
-    });
-    let Some((uri, alternates, association_id)) = info else {
+    let ue_am = crate::context::pcf_self()
+        .read()
+        .ok()
+        .and_then(|ctx| ctx.ue_am_find_by_id(pcf_ue_am_id));
+    let Some((ue_am, uri)) = ue_am.and_then(|ue| Some((ue.clone(), ue.notification_uri?))) else {
         log::warn!("[ue_am_id={pcf_ue_am_id}] AM policy notify: no notification URI stored");
         return false;
     };
     let changes = serde_json::Value::Object(changes.clone());
-    let body = build_am_policy_update(&association_id, &[], Some(&changes));
+    let body = build_am_policy_update(&ue_am.association_id, &[], Some(&changes));
     // Reliable: retried, then to the consumer's alternate endpoints (TS 29.500
     // §6.10).
-    spawn_notification_with_alternates(
-        nextgcore_sbi::callback::Callback::NPCF_AM_POLICY_UPDATE,
-        uri,
-        alternates,
-        "/update",
-        body,
-        "AM policy",
-    )
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        log::warn!("AM policy notification skipped: no async runtime");
+        return false;
+    };
+    runtime.spawn(async move {
+        let _turn = ue_am.notify_order.lock().await;
+        let callback = nextgcore_sbi::callback::Callback::NPCF_AM_POLICY_UPDATE;
+        deliver_after_create(
+            callback,
+            &uri,
+            &ue_am.alt_notif_uris,
+            "/update",
+            &body,
+            "AM policy",
+            &ue_am.create,
+        )
+        .await;
+    });
+    true
 }
 
 /// Build a TS 29.507 `PolicyUpdate` for an AM policy association.
@@ -1266,11 +1318,13 @@ pub(crate) async fn post_current_decision(
     )
     .await;
     if let Ok((200..=299, answer)) = &answer {
+        sess.create.settle();
         change(&mut |stored| sm_notify::confirm(stored, &prepared));
         record_notify_answer(&sess.sm_policy_id, answer.as_deref(), what);
         return Ok(PostedDecision::Delivered { sd, arp, ambr });
     }
-    let unknown = matches!(answer, Ok((404, _)));
+    // #3921: right after the create, a 404 is one more try of the caller.
+    let unknown = matches!(answer, Ok((404, _))) && !sess.create.answer_on_its_way();
     let mut prepared = Some(prepared);
     change(&mut |stored| {
         if let Some(prepared) = prepared.take() {
@@ -1281,7 +1335,7 @@ pub(crate) async fn post_current_decision(
         }
     });
     match answer? {
-        (404, _) => Ok(PostedDecision::Gone),
+        (404, _) if unknown => Ok(PostedDecision::Gone),
         (s, _) => Err(format!("the SMF answered {s}")),
     }
 }

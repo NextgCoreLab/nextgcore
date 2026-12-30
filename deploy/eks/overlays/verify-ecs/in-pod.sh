@@ -1,5 +1,6 @@
 # Run by scenario.sh with `sh -s CASE` in the container `ees`, which has the certificate of
-# an EES. Prints lines `NAME VALUE` for scenario.sh to compare.
+# an EES, or for the cases of an EEC in `ees-eec`, which has the keys for its tokens. Prints lines
+# `NAME VALUE` for scenario.sh to compare. No token is among them.
 set -u
 certs=${CERTS:-/etc/nextgcore/certs}
 out=$(mktemp)
@@ -19,7 +20,37 @@ register() { # EESID EASID SECONDS: the status
 provision=/eecs-serviceprovisioning/v1/request
 target=/eecs-targeteesdiscovery/v1/ees-profiles
 found() { grep -o '"eesId":"[^"]*"' "$out" | cut -d'"' -f4 | xargs; }
+b64() { openssl base64 -A | tr '+/' '-_' | tr -d =; }
+token() { # KEY CLAIMS: a JWT for the services of an EEC, signed with ES256 (RFC 7518 §3.4)
+  signed="$(printf '{"alg":"ES256","kid":"k"}' | b64).$(printf '{%s,"scope":"eees-eecregistration eees-easdiscovery","exp":%s}' \
+    "$2" "$(($(date +%s) + 600))" | b64)"
+  # The signature is the two numbers of the DER one, with 32 octets each.
+  printf '%s.%s' "$signed" "$(printf %s "$signed" | openssl dgst -sha256 -sign "${KEYS:-/keys}/$1.key" \
+    | openssl asn1parse -inform DER | sed -n 's/.*INTEGER *://p' \
+    | perl -ne 'chomp; print pack "H*", ("0" x (64 - length)) . $_' | b64)"
+}
+eec='"iss":"ecs.verify","client_id":"eec-1","sub":"msisdn-821000003186","aud":"ees.verify"'
+ask_ees() { # TOKEN PATH BODY: the status
+  (umask 077; printf 'Authorization: Bearer %s' "$1" >"$out.token")
+  # The EES may have just been started.
+  curl -sS --max-time 10 --retry 20 --retry-delay 1 --retry-connrefused --http2-prior-knowledge -H "@$out.token" -H 'content-type: application/json' \
+    --data-raw "$3" -o "$out" -w '%{http_code}' "http://127.0.0.1:7834/$2"
+}
 case "$1" in
+  eec-token)
+    path=eees-eecregistration/v1/registrations
+    own="$(token ecs "$eec")"
+    echo "own $(ask_ees "$own" $path '{"eecId":"eec-1","ueId":"msisdn-821000003186"}')"
+    echo "other-ue $(ask_ees "$own" $path '{"eecId":"eec-1","ueId":"msisdn-821000009999"}')"
+    echo "other-key $(ask_ees "$(token nrf "$eec")" $path '{"eecId":"eec-1","ueId":"msisdn-821000003186"}')"
+    ;;
+  requestor)
+    path=eees-easdiscovery/v1/eas-profiles/request-discovery
+    nf="$(token nrf '"iss":"nrf","sub":"6b1d7e3c-0000-4000-8000-000000003727","aud":"AF"')"
+    echo "object $(ask_ees "$nf" $path '{"requestorId":{"eecId":"eec-1"}}')"
+    echo "string $(ask_ees "$nf" $path '{"requestorId":"eec-1"}')"
+    echo "two $(ask_ees "$nf" $path '{"requestorId":{"eecId":"eec-1","easId":"eas-1"}}')"
+    ;;
   register)
     # The ECS starts 20 s after the EES.
     n=0
@@ -57,4 +88,4 @@ case "$1" in
     echo "after $(call GET "$target?ees-id=s&eas-id=eas-s")"
     ;;
 esac
-rm -f "$out"
+rm -f "$out" "$out.token"

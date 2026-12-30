@@ -97,13 +97,15 @@ pub(crate) enum SmNotify {
 
 /// What came of one attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Attempt {
+pub(crate) enum Attempt {
     /// 2xx.
     Taken,
     /// 4xx: the same again would not help.
     Refused,
     /// 5xx, or no answer.
     Failed,
+    /// 404 right after the create: the SMF may not have the answer to it yet (#3921).
+    TooEarly,
     /// Nothing to send any more.
     Over,
 }
@@ -288,16 +290,23 @@ fn inactive(pcc_rule_ids: Vec<String>) -> Vec<(String, bool)> {
 /// Deliver `kind` for `sess_id`: up to three attempts, each in its turn. A 4xx is not
 /// repeated (TS 29.500 §6.10). The AFs whose rules it was to install are told when the
 /// SMF did not take them (#2845).
-async fn deliver(sess_id: u64, kind: SmNotify, what: &str) -> Attempt {
+pub(crate) async fn deliver(sess_id: u64, kind: SmNotify, what: &str) -> Attempt {
     // The changes this delivery is for. One made later has a delivery of its own, which
     // may still succeed when this one is given up.
     let mut own = None;
+    let mut early_wait = crate::policy_create::FIRST_EARLY_WAIT;
     for n in 0..sbi_path::NOTIFY_ATTEMPTS_PER_ENDPOINT {
         let backoff = sbi_path::notify_backoff(n);
         if !backoff.is_zero() {
             tokio::time::sleep(backoff).await;
         }
-        let outcome = attempt(sess_id, kind, what, &mut own).await;
+        let mut outcome = attempt(sess_id, kind, what, &mut own).await;
+        // Ends a few seconds after the create: a 404 is a refusal then.
+        while outcome == Attempt::TooEarly {
+            tokio::time::sleep(early_wait).await;
+            early_wait *= 2;
+            outcome = attempt(sess_id, kind, what, &mut own).await;
+        }
         if outcome != Attempt::Failed {
             return outcome;
         }
@@ -347,8 +356,17 @@ async fn attempt(
         Ok((status, answer)) if (200..300).contains(&status) => {
             log::info!("[sm_policy_id={id}] {what} notification delivered ({status}) to {to}");
             change(sess_id, |stored| confirm(stored, &prepared));
+            sess.create.settle();
             sbi_path::record_notify_answer(id, answer.as_deref(), what);
             Attempt::Taken
+        }
+        Ok((404, _)) if sess.create.answer_on_its_way() => {
+            log::info!(
+                "[sm_policy_id={id}] {what} notification: {to} does not know the association \
+                 yet (404); sent again"
+            );
+            change(sess_id, |stored| not_taken(stored, prepared));
+            Attempt::TooEarly
         }
         Ok((status, answer)) if (400..500).contains(&status) => {
             log::warn!(
@@ -414,7 +432,7 @@ async fn repeat_removals(sess_id: u64) {
             break;
         }
         let outcome = attempt(sess_id, SmNotify::AfRules, "AF rule removal", &mut None).await;
-        if outcome != Attempt::Failed {
+        if !matches!(outcome, Attempt::Failed | Attempt::TooEarly) {
             break;
         }
     }

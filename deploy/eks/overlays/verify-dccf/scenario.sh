@@ -19,6 +19,12 @@
 #                             with 403 without its consent, and collected with it. When the
 #                             consent is taken back the subscription ends, here and at the AMF.
 #                             The DCCF starts again before and after it.
+#   transfer    #3321         With access tokens required, a DCCF hands over the subscription of an
+#                             NWDAF. The report of the AMF goes to the consumer. Once the NWDAF
+#                             has used the new URI the subscription is its own, and the DCCF
+#                             cannot delete it. No log has the ID of the subscription. The DCCF
+#                             starts again before and after it. The case is the DCCF as well,
+#                             with its certificate.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the DCCF.
@@ -26,7 +32,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="registered collect refused ends api shutdown consent"
+CASES="registered collect refused ends api shutdown consent transfer"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 API=/ndccf-datamanagement/v1
@@ -36,13 +42,17 @@ die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 [[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
 mkdir -p "${S}" || die "cannot write ${S}"
 
-in_pod() { "${K[@]}" exec deploy/dccf -c dccf -- curl -sS --max-time 20 "$@" </dev/null; }
+as="" # the NF, `dccf` or `nwdaf`, whose access token goes with the requests, see `token`
+in_pod() { "${K[@]}" exec deploy/dccf -c "${as:-dccf}" -- "$@" </dev/null 2>>"${S}/curl.err"; }
+request() { # METHOD PATH BODY [CURL ARGS]: to the DCCF
+  local method="$1" path="$2" body="$3" more=(); shift 3
+  [[ -z "${body}" ]] || more=(-H 'content-type: application/json' --data-raw "${body}")
+  [[ -z "${as}" ]] || more+=(-H @/tmp/verify-token)
+  in_pod curl -sS --max-time 20 --http2-prior-knowledge "$@" -X "${method}" ${more[@]+"${more[@]}"} "http://127.0.0.1:7777${path}"
+}
 # send METHOD PATH [BODY]: "<status> <location>".
 send() {
-  local body=()
-  [[ $# -lt 3 ]] || body=(-H 'content-type: application/json' --data-raw "$3")
-  in_pod --http2-prior-knowledge -o /dev/null -D - -X "$1" ${body[@]+"${body[@]}"} \
-    "http://127.0.0.1:7777$2" 2>>"${S}/curl.err" | tr -d '\r' \
+  request "$1" "$2" "${3:-}" -o /dev/null -D - | tr -d '\r' \
     | awk 'tolower($1) ~ /^http/ {s = $2} tolower($1) == "location:" {l = $2} END {print s, l}'
 }
 # subscription CONSUMER DATA [MORE]: the body of a data subscription.
@@ -56,10 +66,10 @@ logged() { "${K[@]}" logs deploy/dccf -c dccf --tail=-1 2>/dev/null | grep -c --
 registered() { # the services an NF of each type is shown
   local type want got
   while read -r type want; do
-    got="$(in_pod --http2 --cacert /etc/nextgcore/certs/ca.crt --cert /etc/nextgcore/certs/dccf.crt \
+    got="$(in_pod curl -sS --max-time 20 --http2 --cacert /etc/nextgcore/certs/ca.crt --cert /etc/nextgcore/certs/dccf.crt \
       --key /etc/nextgcore/certs/dccf.key -G --data-urlencode target-nf-type=DCCF \
       --data-urlencode "requester-nf-type=${type}" https://nrf:7777/nnrf-disc/v1/nf-instances \
-      2>>"${S}/curl.err" | tee "${S}/registered-${type}.json" | python3 -c '
+      | tee "${S}/registered-${type}.json" | python3 -c '
 import json, sys
 nfs = json.load(sys.stdin)["nfInstances"]
 print(",".join(sorted(s["serviceName"] for nf in nfs for s in nf.get("nfServices", []))) or "-")' 2>/dev/null)"
@@ -168,10 +178,10 @@ record() { # UPDATE: of the first UE in the database
     "print('matched ' + db.subscribers.updateOne({imsi: '999700000000001'}, $1).matchedCount)" </dev/null >"${S}/record.txt" 2>&1
   grep -q '^matched 1$' "${S}/record.txt"
 }
-# with_consent OP: add the config file to the command line of the DCCF, or remove it.
-with_consent() {
+# with_config OP CASE: add the config file of the case to the command line of the DCCF, or remove it.
+with_config() {
   local at=/spec/template/spec/containers/0/args/0 patch
-  patch="{\"op\":\"$1\",\"path\":\"${at}\",\"value\":\"--config=/etc/nextgcore/config/consent.yaml\"}"
+  patch="{\"op\":\"$1\",\"path\":\"${at}\",\"value\":\"--config=/etc/nextgcore/config/$2.yaml\"}"
   "${K[@]}" patch deployment/dccf --type=json -p "[${patch}]" >/dev/null 2>>"${S}/curl.err" \
     && "${K[@]}" rollout status deployment/dccf --timeout=120s >/dev/null && registered_at_nrf
 }
@@ -191,7 +201,7 @@ subscribe_until() {
 consent() {
   local got uri
   record '{$unset: {user_consent: 1}}' || { wrong+="; the database is not changed: $(tail -1 "${S}/record.txt")"; return; }
-  if with_consent add; then
+  if with_config add consent; then
     got="$(subscribe_until 403)"
     [[ "${got}" == "403 " ]] || wrong+="; without a consent '${got}', want 403"
     [[ "$(logged 'created producer subscription on')" == 0 ]] || wrong+="; the AMF was asked without a consent"
@@ -212,9 +222,73 @@ consent() {
   else
     wrong+="; the DCCF does not start with consent required"
   fi
-  with_consent remove || wrong+="; the DCCF is not as before again"
+  with_config remove consent || wrong+="; the DCCF is not as before again"
   record '{$unset: {user_consent: 1}}' || wrong+="; the consent is not removed"
   seen="403 without the consent, collected with it, ended when it was taken back"
+}
+
+# at_nrf TYPE token|leave, in the container ${as}: register the NF of its certificate, but for the
+# DCCF, which has done so, and get its access token for the DCCF. The token stays in the container.
+at_nrf() {
+  # shellcheck disable=SC2016  # expanded in the pod
+  in_pod sh -c '
+    umask 077
+    nrf() {
+      path="$1"; shift
+      curl -sS --http2 --max-time 10 --cacert "$NEXTGCORE_NRF_TLS_CA" --cert "$NEXTGCORE_NRF_TLS_CLIENT_CERT" \
+        --key "$NEXTGCORE_NRF_TLS_CLIENT_KEY" "$@" "https://nrf:7777/$path"
+    }
+    id="${NEXTGCORE_NWDAF_INSTANCE_ID:-$NEXTGCORE_DCCF_INSTANCE_ID}" profile="nnrf-nfm/v1/nf-instances/$id"
+    [ "$2" = token ] || { rm -f /tmp/verify-token; nrf "$profile" -o /dev/null -X DELETE; exit; }
+    [ "$1" = DCCF ] || nrf "$profile" -o /dev/null -X PUT -H "content-type: application/json" \
+      -d "{\"nfInstanceId\":\"$id\",\"nfType\":\"$1\",\"nfStatus\":\"REGISTERED\",\"heartBeatTimer\":600,\"ipv4Addresses\":[\"127.0.0.1\"]}"
+    nrf oauth2/token -d grant_type=client_credentials -d "nfInstanceId=$id" -d "nfType=$1" \
+      -d targetNfType=DCCF -d scope=ndccf-datamanagement \
+      | sed -nE "s/.*\"access_token\": ?\"([^\"]+)\".*/Authorization: Bearer \1/p" >/tmp/verify-token
+    [ -s /tmp/verify-token ]' at-nrf "$1" "$2"
+}
+
+transfer() {
+  local got uri id sent nf method want data='{"amfDataSub":{"eventList":[{"type":"LOCATION_REPORT","immediateFlag":true}],"supi":"imsi-999700000000001"}}'
+  data="$(subscription t1 "${data}" ',"suppFeat":"48"')"
+  if with_config add transfer && as=dccf at_nrf DCCF token && as=nwdaf at_nrf NWDAF token; then
+    got="$(send POST "${API}/transfer-data-sub" "${data}")"
+    [[ "${got}" == "401 " ]] || wrong+="; without a token '${got}', want 401"
+    # Nobody listens at the URI of the consumer, and the log says that a report did not get there.
+    sent="$(logged 'fanout POST .* failed')"
+    as=dccf
+    got="$(request POST "${API}/transfer-data-sub" "${data}" | python3 -c '
+import json, sys
+a = json.load(sys.stdin)
+print(a.get("suppFeat"), a["newSubscriptionUri"])' 2>/dev/null)"
+    uri="/${got#*//*/}" id="${got##*/}"
+    [[ "${got}" == "48 http"*"${SUBSCRIPTIONS}/"?* ]] || wrong+="; the transfer gave '${got%/*}', want suppFeat 48 and a data subscription"
+    for _ in $(seq 10); do
+      [[ "$(logged 'fanout POST .* failed')" == "${sent}" ]] || break
+      sleep "${POLL_SECONDS:-1}"
+    done
+    [[ "$(logged 'fanout POST .* failed')" -gt "${sent}" ]] || wrong+="; no report went to the consumer"
+    while read -r nf method want; do
+      as="${nf}"
+      if [[ "${method}" == PUT ]]; then got="$(send PUT "${uri}" "${data}")"; else got="$(send DELETE "${uri}")"; fi
+      [[ "${got}" == "${want} " ]] || wrong+="; ${method} of the ${nf} gave '${got}', want ${want}"
+    done <<'WANT'
+nwdaf PUT 200
+dccf DELETE 403
+nwdaf DELETE 204
+WANT
+    as=""
+    for nf in dccf amf; do
+      # shellcheck disable=SC2015  # a log that cannot be read is an error too
+      "${K[@]}" logs "deploy/${nf}" -c "${nf}" --tail=-1 >"${S}/transfer-${nf}.log" 2>/dev/null \
+        && ! grep -qF -- "${id:-none}" "${S}/transfer-${nf}.log" || wrong+="; the log of the ${nf} has the ID, or cannot be read"
+    done
+  else
+    wrong+="; the DCCF does not start with access tokens required, or the NRF gave none"
+  fi
+  as=nwdaf at_nrf NWDAF leave
+  with_config remove transfer || wrong+="; the DCCF is not as before again"
+  seen="handed over, the report sent to the consumer, and since its PUT only the NWDAF can delete it"
 }
 
 registered_at_nrf() { # The DCCF registers after it listens.

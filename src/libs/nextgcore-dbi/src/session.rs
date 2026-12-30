@@ -123,9 +123,7 @@ fn parse_session_data(doc: &Document, dnn: &str) -> DbiResult<NextgcoreSessionDa
     }
 
     // Parse session type
-    if let Ok(session_type) = doc.get_i32(NEXTGCORE_TYPE_STRING) {
-        session_data.session.session_type = session_type;
-    }
+    crate::subscription::parse_session_type(doc, &mut session_data.session);
 
     // Parse LBO roaming allowed
     if let Ok(lbo) = doc.get_bool(NEXTGCORE_LBO_ROAMING_ALLOWED_STRING) {
@@ -349,6 +347,18 @@ fn parse_pcc_rule_qos(doc: &Document) -> NextgcoreQos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3910: this parser and that of the subscription data read the type alike.
+    #[test]
+    fn a_session_has_its_type_and_its_ethernet_limits_3910() {
+        let macs = r#"["02-00-00-00-00-0a"]"#;
+        let session = mongodb::bson::doc! { "type": 5,
+        "allowed_mac_addresses": ["02-00-00-00-00-0a"], "allowed_vlan_tags": "7" };
+        let read = parse_session_data(&session, "lan").unwrap().session;
+        assert_eq!(read.session_type, crate::types::session_type::ETHERNET);
+        assert_eq!(read.allowed_mac_addresses.as_deref(), Some(macs));
+        assert_eq!(read.allowed_vlan_tags.as_deref(), Some(r#""7""#));
+    }
 
     /// #2873: a PCC rule can have a monitoring key.
     #[test]

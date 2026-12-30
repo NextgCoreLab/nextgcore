@@ -20,7 +20,7 @@ get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metada
 rows = [l.split() for l in open(sys.argv[2] + '/docker/rust/certs/nf-identities.txt') if l.strip() and l[0] != '#']
 ids = {r[0]: r[2] for r in rows}
 assert len(set(ids.values())) == len(ids)
-for name, replicas in (('nef', 1), ('af', 1), ('ue-exposure', 0), ('gnb-2', 0), ('udr-2', 0)):
+for name, replicas in (('nef', 1), ('af', 1), ('ees', 1), ('ue-exposure', 0), ('gnb-2', 0), ('udr-2', 0)):
     d = get('Deployment', name)
     pod = d['spec']['template']['spec']
     assert d['metadata']['namespace'] == 'nextg-demo' and d['spec']['replicas'] == replicas, name
@@ -49,8 +49,15 @@ assert f"AF={ids['probe-af']} " in text
 env = {e['name']: e['value'] for e in af['env']}
 assert env == {'NEXTGCORE_NRF_TLS_SERVER_NAME': 'nrf', 'PROBE_AF_ID': ids['probe-af'], 'SBI_RT_AF_ID': ids['sbi-rt-af']}
 open(sys.argv[1] + '/af.env', 'w').writelines(f'export {k}={v}\n' for k, v in env.items())
+ees = get('Deployment', 'ees')['spec']['template']['spec']
+assert ees['initContainers'][0]['command'] == ['sh', '/ees/ees.sh', 'keys', '/keys']
+assert [v['name'] for v in ees['volumes'] if 'emptyDir' in v] == ['keys']
+config = yaml.safe_load(get('ConfigMap', 'verify-exposure-ees-config')['data']['ees.yaml'])['ees']
+assert config['ue_location'] == {'nef_uri': 'http://nef:7777'}
+text = open(sys.argv[2] + '/deploy/eks/overlays/verify-exposure/ees.sh').read()
+assert '"iss":"%s"' % config['eec_tokens']['issuers'][0]['issuer'] in text and '"aud":"%s"' % config['eec_tokens']['audience'] in text
 env = open(sys.argv[2] + '/deploy/eks/profiles/demo/profile.env').read()
-assert 'nef:nextgcore-nefd' in env.split('  verify-exposure)')[1].split(';;')[0]
+assert all(nf in env.split('  verify-exposure)')[1].split(';;')[0] for nf in ('nef:nextgcore-nefd', 'ees:nextgcore-eesd'))
 # What the stub gives scenario.sh is what the cluster has.
 for nf in ('amf', 'udr'):
     open(f'{sys.argv[1]}/{nf}.yaml', 'w').write(get('ConfigMap', 'nextgcore-configs')['data'][f'{nf}.yaml'])
@@ -91,6 +98,33 @@ in_pod token sbi-rt-af >/dev/null
   for row in "probe-af ${PROBE_AF_ID}" "sbi-rt-af ${SBI_RT_AF_ID}"; do
     af="${row% *}"; echo "${c}/${af}/ca.crt ${c}/${af}/${af}.crt ${c}/${af}/${af}.key ${row#* } https://nrf:7777/oauth2/token"
   done)" ]] && ok "each AF has its own certificate and ID" || { nok "each AF has its own certificate and ID"; cat "${T}/pod/calls"; }
+
+# --- the EES -----------------------------------------------------------------------------------
+mkdir "${T}/keys" "${T}/ees"
+cat >"${T}/ees/curl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${TMPDIR}/calls"
+STUB
+chmod +x "${T}/ees/curl"
+in_ees() { PATH="${T}/ees:${PATH}" KEYS="${T}/keys" TMPDIR="${T}/ees" sh "${here}/ees.sh" "$@"; }
+in_ees keys "${T}/keys" && in_ees ask eec POST /x '{"b": 2}' && in_ees ask eas DELETE /y && ! in_ees ask other GET /z \
+  && ! grep -q 'eyJ' "${T}/ees/calls" && [[ "$(wc -l <"${T}/ees/calls" | tr -d ' ')" == 2 ]] \
+  && python3 - "${T}" <<'PY' && ok "ees.sh signs a token for each caller, and keeps it to itself" || nok "ees.sh"
+import base64, json, subprocess, sys
+T = sys.argv[1]
+raw = lambda part: base64.urlsafe_b64decode(part + '=' * (-len(part) % 4))
+number = lambda b: b'\x02' + bytes([len(b) + (b[0] > 127)]) + b'\0' * (b[0] > 127) + b
+for who, key, service in (('eec', 'ecs', 'eees-easdiscovery'), ('eas', 'nrf', 'eees-easregistration')):
+    signed, _, signature = open(f'{T}/ees/{who}.header').read().removeprefix('Authorization: Bearer ').rpartition('.')
+    assert service in json.loads(raw(signed.split('.')[1]))['scope'].split() and len(raw(signature)) == 64
+    der = b''.join(number(n.lstrip(b'\0')) for n in (raw(signature)[:32], raw(signature)[32:]))
+    (jwk,) = json.load(open(f'{T}/keys/{key}.jwks'))['keys']
+    spki = bytes.fromhex('3059301306072a8648ce3d020106082a8648ce3d030107034200') + b'\4' + raw(jwk['x']) + raw(jwk['y'])
+    for name, data in (('pub', spki), ('sig', b'\x30' + bytes([len(der)]) + der), ('text', signed.encode())):
+        open(f'{T}/ees/{name}', 'wb').write(data)
+    subprocess.run(['openssl', 'dgst', '-sha256', '-verify', f'{T}/ees/pub', '-keyform', 'DER', '-signature',
+                    f'{T}/ees/sig', f'{T}/ees/text'], check=True, capture_output=True)
+PY
 
 # --- the scenario ------------------------------------------------------------------------------
 stub_kubectl <<'STUB'
@@ -211,6 +245,32 @@ ask() { # ROW METHOD PATH [BODY]
     *) echo "unexpected request: $*" | tee -a "${FILES}/unexpected" >&2; exit 1 ;;
   esac
 }
+told_eas() { # FQDN [gone]
+  if fault not-told-eas; then return; fi
+  got "{\"subId\":\"8\",\"eventType\":\"EAS_AVAILABILITY_CHANGE\",\"discoveredEas\":[{\"eas\":{\"easId\":\"verify-eas\",\"endPt\":{\"fqdn\":\"$1\"}${2:+,\"statusVal\":\"DISABLED\"}}}]}"
+}
+ees() { # WHO METHOD PATH [BODY]
+  local eas
+  case "$1 $2 $3" in
+    "eec POST /eees-eecregistration/v1/registrations") reply 201 /eees-eecregistration/v1/registrations/1 '{}' ;;
+    "eec POST /eees-easdiscovery/v1/subscriptions") if fault not-subscribed; then reply 401; else reply 201 /eees-easdiscovery/v1/subscriptions/8 '{}'; fi ;;
+    "eec DELETE /eees-easdiscovery/v1/subscriptions/8") reply 204 ;;
+    "eec DELETE /eees-easdiscovery/v1/subscriptions/none") reply 404 ;;
+    "eas POST /eees-easregistration/v1/registrations")
+      eas="${4#*\"fqdn\":\"}"; eas="${eas%%\"*}"
+      if has off && fault waits-for-nef; then reply 000; return; fi
+      if has off; then if fault any-place; then told_eas "${eas}"; fi
+      elif [[ "$4" == *'"tac":"000001"'* ]] || fault any-area; then told_eas "${eas}"; fi
+      reply 201 "/eees-easregistration/v1/registrations/${eas}" "$4" ;;
+    "eas PATCH /eees-easregistration/v1/registrations/first")
+      [[ "$4" == *'"fqdn":"first"'*'"tac":"000002"'* ]] || exit 1
+      fault not-moved-away || told_eas first gone
+      reply 200 '' '{}' ;;
+    "eas DELETE /eees-easregistration/v1/registrations/third") fault third-kept || told_eas third gone; reply 204 ;;
+    "eas DELETE /eees-easregistration/v1/registrations/"*) reply 204 ;;
+    *) echo "unexpected request: $*" | tee -a "${FILES}/unexpected" >&2; exit 1 ;;
+  esac
+}
 mappings() { if has "map-$1-$2"; then echo '[{}]'; else echo '[]'; fi; }
 all="$*"
 case "$*" in
@@ -263,6 +323,9 @@ case "$*" in
   "exec deploy/af -c af -- sh /af/af.sh token sbi-rt-af")
     if fault no-token || { fault no-other-token && [[ "$*" == *sbi-rt-af* ]]; }; then echo 'no token'; else echo token; fi ;;
   "exec deploy/af -c af -- sh /af/af.sh ask "*) shift 8; ask "$@" ;;
+  "exec deploy/ees -c ees -- sh /ees/ees.sh ask "*) shift 8; ees "$@" ;;
+  "exec deploy/nef -c nef -- curl "*" http://127.0.0.1:9090/metrics")
+    fault not-counted || printf 'nef_udr_restoration_mappings_total{result="%s"} %s\n' restored "$(fault no-restoration && echo 0 || echo 2)" given_up 0 ;;
   "exec deploy/udr -c udr -- curl "*"/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-"*) mappings udr "${all##*msisdn-}" ;;
   "exec deploy/udr-2 -c udr-2 -- curl "*"/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-"*) mappings udr-2 "${all##*msisdn-}" ;;
   "exec deploy/udr -c udr -- curl "*"/subscription-data/imsi-999700000000111/authentication-data/authentication-status")
@@ -285,8 +348,12 @@ case "$*" in
   "exec deploy/gnb -c gnb -- /tmp/nr-cli --dump") echo gnb-1 ;;
   "exec deploy/gnb -c gnb -- /tmp/nr-cli gnb-1 --exec ue-list") printf 'ues:\n  - ue_id: 4\n    amf_ngap_id: 2\n' ;;
   "exec deploy/gnb -c gnb -- /tmp/nr-cli gnb-1 --exec ue-release 4") fault stays-connected || set_ idle ;;
-  "get pods -l app.kubernetes.io/name in (af,amf,gnb,nef,smf,udm,udr) -o jsonpath="*)
-    printf 'af=0 amf=0 gnb=0 nef=0 smf=0 udm=0 udr=%s ' "$(fault restarted && echo 1 || echo 0)" ;;
+  "get pods -l app.kubernetes.io/name in ("*") -o jsonpath="*) # of the pods that are there
+    list="${all#*(}"; list="${list%%)*}"
+    for nf in ${list//,/ }; do
+      if has "no-${nf}"; then continue; fi
+      printf '%s=%s ' "${nf}" "$(fault restarted && [[ "${nf}" == udr ]] && echo 1 || echo 0)"
+    done ;;
   *) echo "unexpected: kubectl $*" | tee -a "${FILES}/unexpected" >&2; exit 1 ;;
 esac
 STUB
@@ -295,7 +362,7 @@ restored() { # DIR: the NFs have their configuration back, and no UDM or UDR is 
   cmp -s "${T}/amf.yaml" "$1/stub/amf.yaml" && [[ ! -e "$1/stub/no-udm" && ! -e "$1/stub/no-udr" && ! -e "$1/stub/udr-2" ]] \
     && { [[ ! -e "$1/stub/udr.yaml" ]] || cmp -s "${T}/udr.yaml" "$1/stub/udr.yaml"; }
 }
-passes location events consent refused late loss groups
+passes location events consent refused late loss groups nearby
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
 python3 - "${T}" <<'PY' && ok "what the AMF, the UDR and ue-exposure are given" || nok "what the AMF, the UDR and ue-exposure are given"
 import sys, yaml
@@ -355,7 +422,7 @@ not-tried|late|failed=no delivered=1
 given-up|late|failed=yes delivered=0 reasons=
 late-twice|late|delivered=2 reasons=6 6
 no-loss|late|failed=no delivered=0
-no-restoration|loss|restored: mappings=00 204 none 204 none event= authentication=404
+no-restoration|loss|restored: mappings=00 204 none 204 none counted=0 event= authentication=404
 one-mapping|loss|restored: mappings=10
 too-early|loss|event=before
 no-status|loss|authentication=404
@@ -369,6 +436,15 @@ no-oauth2|loss|the NEF did not start with oauth2.yaml
 at-first|groups|udr=1 udr-2=0
 at-both|groups|udr=1 udr-2=1
 not-read|groups|201 read=503
+not-counted|loss|counted= event=after
+not-subscribed|nearby|EEC: 201 401
+not-told-eas|nearby|EAS: 201 201 200 told=;
+any-area|nearby|told=first second -first;
+not-moved-away|nearby|EAS: 201 201 200 told=first;
+any-place|nearby|told=first -first third -third
+third-kept|nearby|no NEF: 201 204 told=first -first
+waits-for-nef|nearby|no NEF: 000
+stays-on|nearby|the NEF is not off
 no-token|location|the AF has no token
 no-start|location|ue-exposure has not registered
 no-seed|refused|no subscriber
@@ -387,8 +463,8 @@ while IFS='|' read -r fault case text; do
 done <"${T}/faults"
 stops two-areas 'has not the lines to change'
 stops no-cli 'the gNB does not get nr-cli'
-stops no-af 'the AF or the NEF did not start'
+stops no-af 'the AF, the EES or the NEF did not start'
 stops crashes 'and was stopped'
-stops restarted 'containers restarted, or are not there: af=0 amf=0 gnb=0 nef=0 smf=0 udm=0 udr=1'
+stops restarted 'containers restarted, or are not there: af=0 amf=0 ees=0 gnb=0 nef=0 smf=0 udm=0 udr=1'
 [[ ! -e "${T}/unexpected" ]] && ok "no other request" || { nok "other requests"; sort "${T}/unexpected" | uniq -c | head; }
 finish

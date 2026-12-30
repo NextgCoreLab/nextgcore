@@ -441,7 +441,7 @@ pub fn handle_subscription_provisioned(event: &UdrEvent, stream_id: u64) {
     };
 
     let sm_data_json = if process_sm_data {
-        Some(build_sm_data(&subscription_data))
+        Some(crate::sm_data::build_sm_data(&subscription_data))
     } else {
         None
     };
@@ -547,106 +547,6 @@ fn build_smf_selection_data(
     }
 
     serde_json::Value::Object(smf_sel)
-}
-
-/// Build SessionManagementSubscriptionData list JSON from subscription data
-fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
-    let mut sm_data_list = Vec::new();
-
-    for slice in &data.slice {
-        let mut sm_entry = serde_json::Map::new();
-
-        // Single NSSAI
-        let mut snssai = serde_json::Map::new();
-        snssai.insert(
-            "sst".to_string(),
-            serde_json::Value::Number(slice.s_nssai.sst.into()),
-        );
-        if slice.s_nssai.has_sd() {
-            snssai.insert(
-                "sd".to_string(),
-                serde_json::Value::String(format!("{:06x}", slice.s_nssai.sd.v)),
-            );
-        }
-        sm_entry.insert("singleNssai".to_string(), serde_json::Value::Object(snssai));
-
-        // DNN configurations
-        let mut dnn_configs = serde_json::Map::new();
-        for sess in &slice.session {
-            if let Some(dnn) = &sess.name {
-                let mut dnn_config = serde_json::Map::new();
-
-                // PDU session types
-                let pdu_type = match sess.session_type {
-                    1 => "IPV4",
-                    2 => "IPV6",
-                    3 => "IPV4V6",
-                    _ => "IPV4V6",
-                };
-                dnn_config.insert(
-                    "pduSessionTypes".to_string(),
-                    serde_json::json!({
-                        "defaultSessionType": pdu_type,
-                        "allowedSessionTypes": [pdu_type]
-                    }),
-                );
-
-                // SSC modes
-                dnn_config.insert(
-                    "sscModes".to_string(),
-                    serde_json::json!({
-                        "defaultSscMode": "SSC_MODE_1",
-                        "allowedSscModes": ["SSC_MODE_1", "SSC_MODE_2", "SSC_MODE_3"]
-                    }),
-                );
-
-                // 5G QoS profile
-                dnn_config.insert(
-                    "5gQosProfile".to_string(),
-                    serde_json::json!({
-                        "5qi": sess.qos.index,
-                        "arp": {
-                            "priorityLevel": sess.qos.arp.priority_level,
-                            "preemptCap": if sess.qos.arp.pre_emption_capability == 1 {
-                                "MAY_PREEMPT"
-                            } else {
-                                "NOT_PREEMPT"
-                            },
-                            "preemptVuln": if sess.qos.arp.pre_emption_vulnerability == 1 {
-                                "PREEMPTABLE"
-                            } else {
-                                "NOT_PREEMPTABLE"
-                            }
-                        }
-                    }),
-                );
-
-                // Session AMBR
-                if sess.ambr.uplink > 0 || sess.ambr.downlink > 0 {
-                    dnn_config.insert(
-                        "sessionAmbr".to_string(),
-                        serde_json::json!({
-                            "uplink": format_ambr(sess.ambr.uplink),
-                            "downlink": format_ambr(sess.ambr.downlink)
-                        }),
-                    );
-                }
-
-                dnn_configs.insert(dnn.clone(), serde_json::Value::Object(dnn_config));
-            }
-        }
-
-        if !dnn_configs.is_empty() {
-            sm_entry.insert(
-                "dnnConfigurations".to_string(),
-                serde_json::Value::Object(dnn_configs),
-            );
-        }
-
-        sm_data_list.push(serde_json::Value::Object(sm_entry));
-    }
-
-    serde_json::Value::Array(sm_data_list)
 }
 
 /// Handle policy data requests
