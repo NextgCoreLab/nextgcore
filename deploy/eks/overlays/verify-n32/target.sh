@@ -8,7 +8,9 @@
 #   [target] request: <n> bytes sha256=<hash of the body>
 #
 # and before the hash, for a multipart body, parts=<hash of the body without its
-# delimiters>, as a SEPP in PRINS mode writes a new boundary,
+# delimiters>, as a SEPP in PRINS mode writes a new boundary; then, if URIs are in the body,
+#
+#   [target] uris: <scheme, host and port of each>
 #
 # and answers by the text in the body: redirect-307 and redirect-308 with that status and
 # LOCATION, anything else with 204. The headers of the request are not read.
@@ -85,6 +87,8 @@ while :; do
   while kill -0 "${server}" 2>/dev/null; do
     if ((answered == 0)) && [[ -s got ]] && complete; then
       echo "[target] request: $(wc -c <body | tr -d ' ') bytes$(parts) sha256=$(openssl dgst -sha256 -r body | cut -d' ' -f1)"
+      uris="$(grep -aoE 'https?://[^/"]+' body | xargs)"
+      [[ -z "${uris}" ]] || echo "[target] uris: ${uris}"
       answer >&3
       answered=1
     elif ((answered > 0 && ++answered > 20)); then

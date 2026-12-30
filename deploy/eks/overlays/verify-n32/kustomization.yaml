@@ -4,16 +4,18 @@
 #
 #   k8s/demo-check.sh verify-n32                      every case
 #   VERIFY_CASE=redirect k8s/demo-check.sh verify-n32    one of them (cases.txt)
-#   VERIFY_CASE=tls k8s/demo-check.sh verify-n32         every case but prins and recovery
+#   VERIFY_CASE=tls k8s/demo-check.sh verify-n32         every case that needs no other pods
 #   VERIFY_CASE=recovery k8s/demo-check.sh verify-n32    a SEPP that starts late or again
 #
 #   sepp.yaml          the home SEPP (PLMN 999-70) with two home NFs beside it, the
-#                      visited SEPP (001-01), and n32-peer, a pod with curl and the
-#                      certificates that the scenario sends its requests with
+#                      visited SEPP (001-01) with the NRF of its PLMN, and n32-peer, a
+#                      pod with curl and the certificates that the scenario sends its
+#                      requests with, and an HTTP server for the revocation lists
 #   pki.sh             one CA per PLMN and the certificates, made for each run
 #   target.sh          the second home NF, for what a stock NRF does not do: it answers
 #                      307 or 308, and it logs the hash of the body that it got
-#   cases.txt          the requests, and what must be seen
+#   cases.txt          the requests, and what must be seen. The cases token-other-plmn,
+#                      hiding-tls, hiding-prins and crl are in scenario.sh
 #   seen.py            what was seen, in the columns of cases.txt
 #   scenario.sh        the run; see its header
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)

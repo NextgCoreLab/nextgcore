@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The run of verify-n32, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT
-# set. VERIFY_CASE is a case of cases.txt; `tls`, every case but prins and the recovery-*;
-# `recovery`, a run of recovery-tls and one of recovery-prins; or `all`, a run of tls, of
-# recovery-tls, of prins and of recovery-prins. Each run has new pods.
+# set. VERIFY_CASE is a case of cases.txt or one of `checks` below; `tls`, every case that
+# needs no other run; `recovery`, a run of recovery-tls and one of recovery-prins; or `all`,
+# a run of tls and of each case that needs its own. Each run has new pods.
 #
 #   1. makes the certificates (pki.sh, on this host, in a directory that is removed at
 #      the end), one Secret per pod;
@@ -16,7 +16,8 @@
 #      refused request that reached one of them shows. A request that does not give what
 #      it must does not stop the others. In the recovery-* cases the home SEPP is
 #      replaced by a new pod before the second request;
-#   4. checks that no log has a subscriber identifier or a token in it, and that no
+#   4. does the checks that are no single request (`checks` below);
+#   5. checks that no log has a subscriber identifier or a token in it, and that no
 #      container restarted.
 #
 # Everything goes through kubectl inside the namespace: no port-forward, nothing
@@ -34,16 +35,28 @@ VISITED_NET=5gc.mnc001.mcc001.3gppnetwork.org
 OTHER_NET=5gc.mnc002.mcc002.3gppnetwork.org
 PKI=/etc/nextgcore/pki
 SUBSCRIPTIONS=/nnrf-nfm/v1/subscriptions
+# The checks that are no single request, each a function of step 4:
+#   token-other-plmn  an NF of 001-01 asks its own NRF for a token for a UDM of 999-70
+#   hiding-tls        both SEPPs hide the names and addresses of their PLMN
+#   hiding-prins      the same in PRINS mode
+#   crl               the SEPPs fetch the revocation lists (--n32-crl-host, no --n32-crl)
+# The case prins has two more: prins-policy, the warning about the modification policy of the
+# peer, and prins-stop, a SEPP that stops tells its peer.
+checks="token-other-plmn hiding-tls hiding-prins crl"
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 
 rows() { grep -vE '^(#|$)' "${here}/cases.txt"; }
-cases="$(rows | awk '!seen[$2]++ {print $2}' | xargs)"
+cases="$(rows | awk '!seen[$2]++ {print $2}' | xargs) ${checks}"
 [[ " all tls recovery ${cases} " == *" ${CASE} "* ]] || die "no case '${CASE}': all tls recovery ${cases}"
 # The mode, and what is sent after each request: TO and CERT of cases.txt.
 mode=TLS after=(home visited)
 [[ "${CASE}" != *prins ]] || mode=PRINS after=(sepps nf)
-runs() { [[ "${CASE}" == "$1" || "${CASE}" == tls && "$1" != prins && "$1" != recovery-* ]]; } # CASE
+runs() { # CASE
+  [[ "${CASE}" == "$1" ]] && return
+  case "$1" in prins | recovery-* | hiding-* | crl) return 1 ;; esac
+  [[ "${CASE}" == tls ]]
+}
 
 wait_for() { # SECS CMD...: until CMD succeeds
   local end=$(($(date +%s) + $1)); shift
@@ -62,10 +75,19 @@ logged() { log_of "$1" "$2" 2>/dev/null | grep -qF -- "$3"; }
 gone() { [[ -z "$("${K[@]}" get pods -l "app.kubernetes.io/name in ($1)" -o name || echo unknown)" ]]; } # NAME[,NAME]...
 stop() { "${K[@]}" scale "deployment/$1" --replicas=0 >/dev/null || die "cannot stop $1"; }
 
+# The arguments that the SEPPs have in the render, of each a JSON list in $ARGS/<deployment>.
+ARGS="${VERIFY_ARGS:-${S}}"
+if [[ -z "${VERIFY_ARGS:-}" ]]; then
+  mkdir -p "${S}" || die "cannot write ${S}"
+  for d in sepp-home sepp-visited; do
+    "${K[@]}" get "deployment/${d}" -o jsonpath='{.spec.template.spec.containers[0].args}' >"${S}/${d}" \
+      && [[ -s "${S}/${d}" ]] || die "cannot read the arguments of ${d}"
+  done
+fi
+
 if [[ "${CASE}" == all || "${CASE}" == recovery ]]; then
-  # PRINS mode last: it is set in the Deployments, once.
   list=(recovery-tls recovery-prins) failed="" previous=""
-  [[ "${CASE}" == recovery ]] || list=(tls recovery-tls prins recovery-prins)
+  [[ "${CASE}" == recovery ]] || list=(tls recovery-tls hiding-tls crl prins recovery-prins hiding-prins)
   for run in "${list[@]}"; do
     if [[ -n "${previous}" ]]; then
       for d in sepp-home sepp-visited n32-peer; do
@@ -74,7 +96,7 @@ if [[ "${CASE}" == all || "${CASE}" == recovery ]]; then
       done
       wait_for 120 gone sepp-home,sepp-visited,n32-peer || die "the pods of the run before ${run} did not end"
     fi
-    VERIFY_CASE="${run}" VERIFY_PREVIOUS="${previous}" OUT="${OUT}/${run}" "${here}/scenario.sh" || failed+=" ${run}"
+    VERIFY_CASE="${run}" VERIFY_PREVIOUS="${previous}" VERIFY_ARGS="${ARGS}" OUT="${OUT}/${run}" "${here}/scenario.sh" || failed+=" ${run}"
     previous="${run}"
   done
   [[ -z "${failed}" ]] || die "of ${list[*]}:${failed}"
@@ -91,19 +113,52 @@ for d in sepp-home sepp-visited n32-peer; do
   # create, not apply, which would copy the keys into an annotation.
   "${K[@]}" create secret generic "${d}-pki" --from-file="${P}/pki/${d}" >/dev/null || die "cannot create Secret ${d}-pki"
 done
-own="$(cat "${P}/pki/token")" || die "no access token"
-rm -rf "${P}/pki"
+own="$(cat "${P}/pki/token")" && of_udm="$(cat "${P}/pki/token-udm")" || die "no access token"
+mv "${P}/pki/lists" "${P}/lists" && rm -rf "${P}/pki" || die "no revocation lists"
 
 # --- 2. the SEPPs -------------------------------------------------------------------------
-# prins DEPLOYMENT PEER: PRINS, and nothing else, with that peer (--peer-security).
-prins() {
-  local at='{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value":'
-  "${K[@]}" patch "deployment/$1" --type=json -p "[${at} \"--prins\"}, ${at} \"--peer-security\"}, ${at} \"$2=prins\"}]" \
-    >/dev/null || die "cannot set $1 to PRINS mode"
+# set_args DEPLOYMENT ARGUMENT...: those of the render, and these. In the case crl without --n32-crl.
+set_args() {
+  local d="$1" list; shift
+  list="$(python3 - "${CASE}" "${ARGS}/${d}" "$@" <<'PY'
+import json, sys
+case, given, *more = sys.argv[1:]
+args = json.load(open(given))
+if case == 'crl':
+    at = args.index('--n32-crl')
+    del args[at:at + 2]
+print(json.dumps([{'op': 'replace', 'path': '/spec/template/spec/containers/0/args', 'value': args + more}]))
+PY
+)" && "${K[@]}" patch "deployment/${d}" --type=json -p "${list}" >/dev/null || die "cannot set the arguments of ${d}"
 }
-if [[ "${mode}" == PRINS && "${VERIFY_PREVIOUS:-}" != *prins ]]; then
-  prins sepp-home "sepp.${VISITED_NET}"
-  prins sepp-visited "sepp.${HOME_NET}"
+at_home=() at_visited=()
+case "${CASE}" in
+  *prins) # PRINS, and nothing else, with that peer.
+    at_home+=(--prins --peer-security "sepp.${VISITED_NET}=prins")
+    at_visited+=(--prins --peer-security "sepp.${HOME_NET}=prins") ;;
+esac
+case "${CASE}" in
+  prins) at_home+=(--peer-intermediary "sepp.${VISITED_NET}=/etc/nextgcore/intermediary.json") ;;
+  hiding-*) # The home SEPP needs a way to the visited one, for the notification.
+    at_home+=(--hide-domain "${HOME_NET}" --hide-network 192.0.2.0/24 --topology-hiding-key "${PKI}/hiding.key"
+      --peer-sepp "sepp.${VISITED_NET}=https://sepp-visited:7778")
+    at_visited+=(--hide-domain "${VISITED_NET}" --hide-network 198.51.100.0/24 --topology-hiding-key "${PKI}/hiding.key") ;;
+  crl)
+    at_home+=(--n32-crl-host n32-crl:8080)
+    at_visited+=(--n32-crl-host n32-crl:8080) ;;
+esac
+if [[ -n "${VERIFY_PREVIOUS:-}" || "${#at_home[@]}" != 0 ]]; then
+  set_args sepp-home ${at_home[@]+"${at_home[@]}"}
+  set_args sepp-visited ${at_visited[@]+"${at_visited[@]}"}
+fi
+# publish LIST NAME: a list of pki.sh at the distribution point, as NAME.crl.
+publish() {
+  "${K[@]}" exec -i deploy/n32-peer -c crl -- sh -c "cat >/www/$2.new && mv /www/$2.new /www/$2.crl" <"${P}/lists/$1.crl" \
+    || die "cannot publish the revocation list $1"
+}
+if [[ "${CASE}" == crl ]]; then
+  start n32-peer
+  for c in home visited other; do publish "${c}" "${c}"; done
 fi
 home() {
   start sepp-home
@@ -125,7 +180,7 @@ wait_for 90 handshakes 1 || {
   log_of sepp-visited sepp >"${S}/sepp-visited.log" 2>&1
   die "the N32-c handshake did not complete in ${mode} mode (scenario/sepp-visited.log)"
 }
-start n32-peer
+[[ "${CASE}" == crl ]] || start n32-peer
 say "the SEPPs have a context in ${mode} mode"
 
 # --- 3. the requests ------------------------------------------------------------------------
@@ -136,6 +191,7 @@ send() {
   case "${to}" in
     sepps) at=sepp-visited:7777 sepp="sepp.${VISITED_NET}" ca=visited ;;
     home) at=sepp-home:7778 sepp="sepp.${HOME_NET}" ca=home ;;
+    nrf) at=sepp-visited:7443 sepp="nrf.${VISITED_NET}" ca=visited ;;
     *) die "cases.txt: ${name} goes to '${to}'" ;;
   esac
   "${K[@]}" exec -i deploy/n32-peer -c peer -- curl -s -i --http2 --max-time 20 \
@@ -204,6 +260,11 @@ request() { # NAME TO CERT
     post | direct | other-cert | wrong-ca | revoked) subscribe "$@" "${NRF}" ;;
     token-plmn) subscribe "$@" "${NRF}" -H "Authorization: Bearer ${token}" ;;
     telescopic) subscribe "$@" "${label}--p7443.sepp.${VISITED_NET}" ;;
+    enc-block | enc-block-escaped)
+      local index=encBlockIndex
+      [[ "$1" != *-escaped ]] || index='encBlock\u0049ndex'
+      printf '{"verify": {"nested": [{"%s": 0}]}}' "${index}" \
+        | send "$@" "${SUBSCRIPTIONS}" "${TOKEN[@]}" -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" "${JSON[@]}" ;;
     scp-named) to_scp "$@" -H "3gpp-Sbi-Scp-apiRoot: https://${UDM}" ;;
     scp-plmn) to_scp "$@" -H '3gpp-Sbi-Discovery-target-plmn-list: [{"mcc":"999","mnc":"70"}]' ;;
     origin-plmn) subscribe "$@" "${NRF}" -H '3gpp-Sbi-Originating-Network-Id: 002-02' ;;
@@ -295,21 +356,157 @@ while read -r -u 3 name case to cert want; do
   [[ "${got}" == "${want}" ]] || { verdict=FAIL; [[ " ${failed} " == *" ${case} "* ]] || failed+=" ${case}"; }
   printf '%s %s/%s: seen %s, expected %s\n' "${verdict}" "${case}" "${name}" "${got}" "${want}" | tee -a "${S}/results.txt"
 done 3< <(rows)
-((total > 0)) || die "cases.txt has no request"
+
+# --- 4. the checks ----------------------------------------------------------------------------
+# from_home NAME CERT URL [CURL ARGUMENT]...: as send, from an NF in the home pod, URL without
+# its scheme.
+from_home() {
+  local name="$1" cert="$2" url="$3"; shift 3
+  "${K[@]}" exec -i deploy/sepp-home -c sepp -- curl -s -i --http2 --max-time 20 \
+    --cacert "${PKI}/home-ca.crt" --cert "${PKI}/${cert}.crt" --key "${PKI}/${cert}.key" \
+    --connect-to "sepp.${HOME_NET}:7777:127.0.0.1:7777" -w '\n[curl] status=%{http_code} exit=%{exitcode}\n' "$@" \
+    "https://${url}" >"${S}/${name}.txt" 2>"${S}/${name}.err"
+}
+# status_of NAME: the status and the cause, as in cases.txt, and the Via header.
+status_of() { python3 -B "${here}/seen.py" "${S}" "$1"; }
+verdict() { # CASE/NAME SEEN EXPECTED
+  local v=PASS
+  total=$((total + 1))
+  [[ "$2" == "$3" ]] || { v=FAIL; [[ " ${failed} " == *" ${1%%/*} "* ]] || failed+=" ${1%%/*}"; }
+  printf '%s %s: seen %s, expected %s\n' "${v}" "$1" "$2" "$3" | tee -a "${S}/results.txt"
+}
+# register NF-TYPE UUID-END FUNCTION NAME CERT [CURL ARGUMENT]...: an NF at the NRF that FUNCTION
+# sends to.
+register() {
+  local type="$1" nf="5e990000-0032-4000-8000-0000000000$2" to="$3" name="$4" cert="$5" services=""; shift 5
+  [[ "${type}" != UDM ]] || services=', "nfServices": [{"serviceInstanceId": "sdm", "serviceName": "nudm-sdm", "versions": [{"apiVersionInUri": "v2", "apiFullVersion": "2.1.0"}], "scheme": "https", "nfServiceStatus": "REGISTERED"}]'
+  printf '{"nfInstanceId": "%s", "nfType": "%s", "nfStatus": "REGISTERED", "ipv4Addresses": ["192.0.2.1"]%s}' "${nf}" "${type}" "${services}" \
+    | "${to}" "${name}" "${cert}" "/nnrf-nfm/v1/nf-instances/${nf}" -X PUT "${JSON[@]}" "$@"
+}
+at_home_nrf() { from_home "$1" "$2" "nrf.${HOME_NET}:7443$3" "${@:4}"; }
+at_visited_nrf() { send "$1" nrf "$2" "${@:3}"; }
+# token NAME SCOPE: what the visited NRF answers; of a token only the claims are kept.
+token() {
+  at_visited_nrf "$1" nf /oauth2/token --data-urlencode grant_type=client_credentials --data-urlencode nfType=AMF \
+    --data-urlencode nfInstanceId=5e990000-0032-4000-8000-000000000006 --data-urlencode targetNfType=UDM \
+    --data-urlencode "scope=$2" --data-urlencode 'targetPlmn={"mcc":"999","mnc":"70"}' </dev/null
+  python3 - "${S}/$1.txt" <<'PY'
+import base64, json, re, sys
+text = open(sys.argv[1], newline='').read()
+status = re.search(r'\[curl\] status=(\d+)', text)
+found = re.search(r'(?s)\r\n\r\n(\{.*\})\s*\[curl\]', text)
+body = json.loads(found[1]) if found else {}
+claims = {}
+if 'access_token' in body:
+    part = body['access_token'].split('.')[1]
+    claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+open(sys.argv[1], 'w').write(json.dumps({'status': status and status[1], 'claims': claims, 'error': body.get('error')}) + '\n')
+plmn = lambda p: '-'.join([p['mcc'], p['mnc']]) if p else '-'
+seen = [status[1] if status else '-']
+if claims:
+    seen += [f"iss={claims['iss'][-2:]}", f"sub={claims['sub'][-2:]}", f"aud={claims['aud']}", f"scope={claims['scope']}",
+             f"consumer={plmn(claims.get('consumerPlmnId'))}", f"producer={plmn(claims.get('producerPlmnId'))}"]
+print(*seen, *[body['error']] if 'error' in body else [])
+PY
+}
+token-other-plmn() {
+  register UDM 07 at_home_nrf udm udm -H "Authorization: Bearer ${of_udm}"
+  verdict "${CHECK}/udm" "$(status_of udm)" "201 - -"
+  register AMF 06 at_visited_nrf amf nf
+  verdict "${CHECK}/amf" "$(status_of amf)" "201 - -"
+  # The issuer is the home NRF.
+  verdict "${CHECK}/token" "$(token token nudm-sdm)" "200 iss=02 sub=06 aud=UDM scope=nudm-sdm consumer=001-01 producer=999-70"
+  verdict "${CHECK}/scope" "$(token scope nudm-uecm)" "400 invalid_scope"
+}
+# hidden_name HOST NETWORK: `hidden` if HOST is a name that a SEPP of NETWORK made.
+hidden_name() { [[ "$1" =~ ^[a-z2-7.]+\.hidden\.$2$ ]] && echo hidden || echo "$1"; }
+host_of() { local host="${1#*://}"; host="${host%%/*}"; echo "${host%:*}"; }
+hiding() {
+  local uris nrf address location name n="nrf.${VISITED_NET}:7443"
+  # Out: a request with a name and an address of 001-01 in its body, redirected by an NF of 999-70.
+  printf '{"verify":"redirect-307","nrf":"https://%s/verify","amf":"https://198.51.100.7:8080/verify"}' "${n}" \
+    | send out sepps nf "${SUBSCRIPTIONS}" -H "3gpp-Sbi-Target-apiRoot: https://${UDM}" "${JSON[@]}"
+  verdict "${CHECK}/out" "$(status_of out)" "307 - both"
+  read_logs || die "cannot read the logs of the home pod"
+  uris="$(sed -n 's/^\[target\] uris: //p' "${S}/home-target.log" | tail -1)"
+  # A SEPP may write the members in another order: 7443 is the port of the NRF.
+  nrf="$(tr ' ' '\n' <<<"${uris}" | grep ':7443$')" address="$(tr ' ' '\n' <<<"${uris}" | grep ':8080$')"
+  verdict "${CHECK}/name" "$(hidden_name "$(host_of "${nrf}")" "${VISITED_NET}")" hidden
+  verdict "${CHECK}/address" "$(hidden_name "$(host_of "${address}")" "${VISITED_NET}")" hidden
+  location="$(tr -d '\r' <"${S}/out.txt" | sed -n 's/^[Ll]ocation: //p')"
+  verdict "${CHECK}/location" "$(hidden_name "$(host_of "${location}")" "${HOME_NET}") ${location##*3gppnetwork.org}" "hidden :7444${SUBSCRIPTIONS}"
+  # Back: an NF of 999-70 sends to the name that it got, and the NRF of 001-01 answers.
+  from_home back udm "sepp.${HOME_NET}:7777/bootstrapping" -H "3gpp-Sbi-Target-apiRoot: ${nrf}" </dev/null
+  verdict "${CHECK}/back" "$(status_of back)" "200 - back"
+  # That answer has the name of the NRF in its links.
+  uris="$(grep -oE 'https://[^/"]+/bootstrapping' "${S}/back.txt")"
+  verdict "${CHECK}/links" "$(hidden_name "$(host_of "${uris}")" "${VISITED_NET}") $(grep -c "nrf\.${VISITED_NET}" "${S}/back.txt")" "hidden 0"
+  # A name that no SEPP of 001-01 made.
+  name="$(host_of "${nrf}")"
+  from_home forged udm "sepp.${HOME_NET}:7777/bootstrapping" -H "3gpp-Sbi-Target-apiRoot: https://$(tr a-y b-z <<<"${name%%.*}").${name#*.}:7443" </dev/null
+  verdict "${CHECK}/forged" "$(status_of forged | cut -d' ' -f1)" 400
+}
+hiding-tls() { hiding; }
+hiding-prins() { hiding; }
+crl() {
+  local first
+  # A SEPP that dials is refused before its list is there, and tries again.
+  log_of sepp-visited sepp >"${S}/sepp-visited.log" 2>/dev/null
+  first="$(grep -cE "Peer SEPP \[sepp.${HOME_NET}\] handshake failed, trying again" "${S}/sepp-visited.log")"
+  verdict "${CHECK}/first" "$((first > 0))" 1
+  other() { handshake other home other "sepp.${OTHER_NET}" 002 02; [[ "$(status_of other)" == "$1"* ]]; }
+  wait_for 30 other 200
+  verdict "${CHECK}/other" "$(status_of other | cut -d' ' -f1)" 200
+  handshake revoked home revoked "sepp.${OTHER_NET}" 002 02
+  verdict "${CHECK}/revoked" "$(status_of revoked | cut -d' ' -f1)" tls
+  # The list of 002-02 is renewed after half of its time (pki.sh).
+  publish other-next other
+  wait_for 330 other tls
+  verdict "${CHECK}/renewed" "$(status_of other | cut -d' ' -f1)" tls
+  # The home SEPP logs one refusal of a name in a minute.
+  reason() { other tls; read_logs && grep -qF "[\"sepp.${OTHER_NET}\"]: against the CA of that name: invalid peer certificate: Revoked" "${S}/home-sepp.log"; }
+  wait_for 90 reason
+  verdict "${CHECK}/reason" "$(reason && echo Revoked || echo other)" Revoked
+  subscribe served sepps nf "${NRF}"
+  verdict "${CHECK}/served" "$(status_of served)" "201 - both"
+}
+# The home SEPP configures an agreed policy that the visited one does not have.
+prins-policy() {
+  read_logs || die "cannot read the logs of the home pod"
+  verdict "${CHECK}/warnings" "$(grep -cF "[sepp.${VISITED_NET}] the modification policy of the peer SEPP is not the peerModifiable" "${S}/home-sepp.log")" 1
+}
+prins-stop() {
+  ended() { read_logs && grep -q 'N32-f context .* terminated: context and keys deleted' "${S}/home-sepp.log"; }
+  log_of sepp-visited sepp >"${S}/sepp-visited-first.log" 2>/dev/null || die "cannot read the visited SEPP's log"
+  verdict "${CHECK}/before" "$(ended && echo ended || echo open)" open
+  stop sepp-visited
+  wait_for 20 ended
+  verdict "${CHECK}/after" "$(ended && echo ended || echo open)" ended
+  wait_for 120 gone sepp-visited || die "the visited pod did not end"
+  start sepp-visited
+  wait_for 90 handshakes 1 || die "no handshake after the start of the visited SEPP"
+  subscribe again sepps nf "${NRF}"
+  verdict "${CHECK}/again" "$(status_of again)" "201 - both"
+}
+for CHECK in ${checks}; do ! runs "${CHECK}" || "${CHECK}"; done
+if [[ "${CASE}" == prins ]]; then
+  for c in prins-policy prins-stop; do CHECK="prins/${c}"; "${c}"; done
+fi
+((total > 0)) || die "nothing was checked"
 for c in ${cases}; do
   runs "${c}" || continue
   if [[ " ${failed} " == *" ${c} "* ]]; then say "case ${c}: FAIL"; else say "case ${c}: PASS"; fi
 done
 
-# --- 4. the logs -------------------------------------------------------------------------------
+# --- 5. the logs -------------------------------------------------------------------------------
 log_of sepp-visited sepp >"${S}/sepp-visited.log" 2>/dev/null || die "cannot read the visited SEPP's log"
 # Every JWT starts so: base64url of `{"`.
-leaks="$(grep -lE 'imsi-|eyJ[A-Za-z0-9_-]{10,}' "${S}"/home-sepp*.log "${S}/sepp-visited.log" | sed 's/.*\///' | xargs)"
+leaks="$(grep -lE 'imsi-|eyJ[A-Za-z0-9_-]{10,}' "${S}"/home-sepp*.log "${S}"/sepp-visited*.log | sed 's/.*\///' | xargs)"
 [[ -z "${leaks}" ]] || die "a subscriber identifier or a token is in ${leaks}"
 # A restarted container has a new log, and the counts above would be of a part of the run.
 "${K[@]}" get pods -l 'app.kubernetes.io/name in (sepp-home,sepp-visited,n32-peer)' \
   -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' >"${S}/restarts.txt"
 restarts="$(tr ' ' '\n' <"${S}/restarts.txt" | sort | xargs)"
-[[ "${restarts}" == "nrf=0 peer=0 sepp=0 sepp=0 target=0" ]] || die "containers restarted, or are not there: ${restarts}"
+[[ "${restarts}" == "crl=0 nrf=0 nrf=0 peer=0 sepp=0 sepp=0 target=0" ]] || die "containers restarted, or are not there: ${restarts}"
 [[ -z "${failed}" ]] || die "not every request gave what it must:${failed}"
-say "PASS: ${total} requests"
+say "PASS: ${total} checks"
