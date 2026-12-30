@@ -395,7 +395,8 @@ pub(crate) fn marks(supi: &str) -> Marks {
 }
 
 /// `am_data`, as the UDR gave it for `supi`, with the information for the UE protected, or
-/// without it, and with the time of a change of the slices that the UE has not acknowledged. The changes that waited `before` the UDR was asked are then on their way.
+/// without it, and with the time of a change of the slices that the UE has not acknowledged. The
+/// changes that waited `before` the UDR was asked are then on their way.
 ///
 /// Information that changed since then is sent after this answer, also when the AMF has it
 /// already: the older one in the answer has the later counter, and the UE would keep it
@@ -447,7 +448,8 @@ pub(crate) async fn protected_am_data(supi: &str, am_data: String, before: Marks
 static SWEPT: Mutex<Option<String>> = Mutex::new(None);
 
 /// Forget the acknowledged UE parameters of subscribers that are gone, or that have none any
-/// more, and the change of the slices of those that are gone. Those with a leg are left out: a change is told for them. At most
+/// more, and the change of the slices of those that are gone. Those with a leg are left out: a
+/// change is told for them. At most
 /// [`SWEEP_MAX_LOOKUPS`] are looked up, and none after a UDR that does not answer.
 pub(super) async fn sweep_acknowledged() {
     let known = |(supi, told): (&String, &Told)| {
