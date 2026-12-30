@@ -48,6 +48,38 @@ case_amf_set() {
   seen+=" stored=$(stored_at)"
 }
 
+# --- two AMF Sets at one gNB -----------------------------------------------------------------
+selected() { # AMF: the slices of its last registration
+  lines "$1" allowed | tail -1 | sed -nE 's/, ([0-9])/+\1/g; s/.*Allowed NSSAI \[([^]]*)\][^[]*\[([^]]*)\][^[]*\[([^]]*)\].*/allowed=\1 rejected=\2\/\3/p' | grep . || echo allowed=none
+}
+case_amf_of_slices() {
+  # An AMF of the dev profile that asks for tokens takes no registration from another one: the
+  # request has none. With AMF_UNSAFE_ACCEPT_ANY_AMF it takes one from anybody, so this case does not
+  # cover how an AMF of the production profile knows the other one: by its certificate.
+  # No AMF serves SST 3, so the gNB does not choose the AMF by the slices, but by the capacity.
+  without_tokens || return
+  amfs 's/^( *set:) 1$/\1 2/' '' "${SST_2}"'
+s/^( *)amf_name: .*/&\
+\1relative_capacity: 1/' NEXTGCORE_SBI_OAUTH2_REQUIRE=0 AMF_UNSAFE_ACCEPT_ANY_AMF=1 \
+    && both_at_gnb 'nssai: [{sst: 1, sd: null}, {sst: 2, sd: null}]' \
+    && start_ue 'configured_nssai: {slices: [{sst: 1, sd: null}, {sst: 2, sd: null}, {sst: 3, sd: null}]}' || return
+  wait_for 40 answered
+  seen="passed-on=$(count amf passed-on) taken=$(count amf-2 passed-to-it) $(selected amf-2) ping=$(ping_dn) at=$(settled_at second) $(ues 0 1)"
+  # The NRF takes an AMF without a heartbeat out after 8 s or more. The first restart of a container
+  # is without a delay, so the UE registers before that.
+  signal amf-2 nf-binary STOP || { seen+=" and the second AMF does not stop"; return; }
+  kill_ue && await 60 amf left-open && wait_for 120 has_session || { seen+=" and then the UE has no session"; return; }
+  wait_for 40 answered
+  seen+="; no answer: passed-on=$(count amf passed-on) left-open=$(count amf left-open) $(selected amf) ping=$(ping_dn) at=$(settled_at first)"
+  signal amf-2 nf-binary CONT
+  mkdir -p "${S}/amf-of-slices" && log_of amf-2 >"${S}/amf-of-slices/amf-2-first.log" # it ends with the pod
+  stop amf-2 && kill_ue && await_n 90 2 amf allowed && wait_for 120 has_session || { seen+=" and the UE is not back"; return; }
+  wait_for 40 answered
+  seen+="; not there: passed-on=$(count amf passed-on) left-open=$(count amf left-open) selections=$(count amf allowed) $(selected amf)"
+  seen+=" ping=$(ping_dn) at=$(settled_at first) $(ues 1 0)"
+  start amf-2 || seen+=" and the second AMF does not start again"
+}
+
 # --- two AMF Sets, an idle UE ----------------------------------------------------------------
 two_gnbs() { gnb && gnb "$@" && start_gnbs; } # [LINE...] of the second one
 case_mobility_registration() {
