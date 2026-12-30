@@ -9,6 +9,7 @@
 #                       Deployment named after the nwdaf image is
 #   d445e-nwdaf-hfl     the FL server and both clients are waited on
 #   d446c-agent-oauth   nwdaf and the gNB, whose agents run in it, are waited on
+#   every overlay       its core images are in PROFILE_CORE_NFS
 #   a failing rollout   warns, and profile_rollout still returns 0
 #   no render           warns, and only the 5G waits run
 #   a partial render    (OpenShift's p1, #2561) no wait on what it lacks; one
@@ -107,5 +108,24 @@ if [[ ${rc} == 0 ]] && grep -q '^\[warn\] no rendered manifest' "${T}/out" && ! 
   ok "no render: warns, only the 5G waits"
 else nok "no render: rc ${rc}: $(cat "${T}/out")"; fi
 
+# Every core image of an overlay is in its list, so that build-and-push.sh builds it. An overlay
+# with a build-images.sh of its own builds others as well.
+unlisted() { # OVERLAY: the images of its render that PROFILE_CORE_NFS does not have
+  "${REAL_KUBECTL}" kustomize "${EKS}/overlays/$1" >"${T}/images.yaml" || { echo "no render"; return; }
+  comm -13 <(
+    log() { :; }; warn() { :; }
+    # shellcheck source=../../lib/profile.sh
+    source "${EKS}/lib/profile.sh"
+    DEMO_OVERLAY="$1" nextg_load_profile demo >/dev/null 2>&1 && printf '%s\n' "${PROFILE_CORE_NFS[@]%%:*}" | sort -u
+  ) <(sed -nE 's|^ *-? *image: "?nextgcore-rust/([a-z0-9-]+).*|\1|p' "${T}/images.yaml" | sort -u) | xargs
+}
+missing=""
+for d in "${EKS}"/overlays/*/kustomization.yaml; do
+  o="$(basename "$(dirname "${d}")")"
+  [[ ! -e "${EKS}/overlays/${o}/build-images.sh" ]] || continue
+  m="$(unlisted "${o}")"
+  [[ -z "${m}" ]] || missing+=" ${o}: ${m};"
+done
+[[ -z "${missing}" ]] && ok "each overlay's core images are in its list" || nok "not in PROFILE_CORE_NFS:${missing}"
 echo "1..${n}"
 [[ ${bad} == 0 ]]

@@ -194,6 +194,10 @@ pcf-choice before internet=201/EST-ACCEPT at=1/0 ims=201/EST-ACCEPT at_ims=1/0
 pcf-choice before nrf=fails known=201/EST-ACCEPT at=0/0 unknown=201/EST-ACCEPT at_unknown=0/0
 pcf-choice before none=201/EST-ACCEPT at_none=1/0
 pcf-choice before busy=201/EST-ACCEPT at_busy=1/0 broken=201/EST-ACCEPT at_broken=1/0 denied=201/EST-ACCEPT at_denied=1/0
+pcf-busy now busy=504/EST-REJECT-26 wait=22 asked=1 upf=0
+pcf-busy now after=201/EST-ACCEPT
+pcf-busy before busy=504/EST-REJECT-26 wait=600 asked=1 upf=0
+pcf-busy before after=201/EST-ACCEPT
 default-qos now create=9/8/NOT_PREEMPT
 default-qos now notified=204 triggers=DEF_QOS_CH subscribed=8/5/MAY_PREEMPT command=1
 default-qos now again=204 updates=0

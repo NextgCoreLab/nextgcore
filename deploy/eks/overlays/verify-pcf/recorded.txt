@@ -107,3 +107,13 @@ usage-limit before delete=204 saved=none other=none
 usage-limit now first=800000000 second=400000000
 usage-limit now report=200 next=200000000 saved=400000000
 usage-limit now delete=204 saved=0 other=DISABLED
+moved-address before first=update took=200 gave=200 af=500 on=none bindings=1
+moved-address before first=delete took=200 gave=204 af=201 on=second bindings=1
+moved-address now first=update took=200 gave=200 af=201 on=second bindings=1
+moved-address now first=delete took=200 gave=204 af=201 on=second bindings=1
+udr-data-set before search=pcf data=default spare=1 decided=yes warned=0
+udr-data-set before search=pcf udr=gone data=default spare=1 decided=yes warned=0
+udr-data-set before search=scp data=default spare=0 decided=yes warned=0
+udr-data-set now search=pcf data=udr spare=0 decided=yes warned=0
+udr-data-set now search=pcf udr=gone data=default spare=0 decided=yes warned=1
+udr-data-set now search=scp data=udr spare=0 decided=yes warned=0

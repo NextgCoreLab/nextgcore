@@ -133,6 +133,9 @@ pcf-choice internet=201/EST-ACCEPT at=0/1 ims=201/EST-ACCEPT at_ims=1/0
 pcf-choice nrf=fails known=201/EST-ACCEPT at=0/1 unknown=504/EST-REJECT-38 at_unknown=0/0
 pcf-choice none=504/EST-REJECT-38 at_none=0/0
 pcf-choice busy=201/EST-ACCEPT at_busy=0/2 broken=504/EST-REJECT-38 at_broken=0/2 denied=403/EST-REJECT-29 at_denied=0/1
+# pcf-busy (#3535): a PCF that is overloaded for 20 s: the seconds that the UE has to wait, and its next try.
+pcf-busy busy=504/EST-REJECT-26 wait=([234][0-9]|5[0-2]) asked=1 upf=0
+pcf-busy after=201/EST-ACCEPT
 # default-qos (#2723): 5QI, ARP priority level and pre-emption in subsDefQos, first and after a change.
 default-qos create=9/8/NOT_PREEMPT
 default-qos notified=204 triggers=DEF_QOS_CH subscribed=8/5/MAY_PREEMPT command=1
