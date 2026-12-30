@@ -19,12 +19,62 @@ mkdir -p "${T}/bin"
 cat >"${T}/bin/kubectl" <<'STUB'
 #!/bin/sh
 # kubectl of the self-test: `exec` runs the command here. STUB_BREAK=rollout: no start.
+# For switch-type, $STUB_STATE.TIME is there from then on: amf, ue (it has an ID), switched, again
+# (the UE registers with the new list). The faults: no-subscription, no-id, stateless (the
+# UCMF starts empty), kept (the UE keeps its ID), asks (the AMF asks for an ID), id-again.
 [ "$1 $2" = "-n t" ] || exit 64
 shift 2
 case "$1" in
-  rollout) [ "${STUB_BREAK}" != rollout ] ;;
-  logs) ;;
+  rollout)
+    [ "${STUB_BREAK}" != rollout ] || exit 1
+    case "$2 $3" in
+      "restart deployment/ucmf") rm -f "${STUB_STATE}".* ;;
+      "restart deployment/amf") : >"${STUB_STATE}.amf" ;;
+      "restart deployment/ue")
+        [ ! -e "${STUB_STATE}.switched" ] || : >"${STUB_STATE}.again"
+        : >"${STUB_STATE}.ue"
+        ;;
+    esac
+    ;;
+  logs)
+    at() { [ -e "${STUB_STATE}.$1" ]; }
+    but() { [ "${STUB_BREAK}" != "$1" ]; }
+    case "$2" in
+      deploy/amf)
+        at amf && but no-subscription && echo 'INFO Subscribed to UCMF dictionary notifications'
+        at ue && echo 'INFO UCMF assigned UE radio capability ID [21, 00] to UE 1 (TAC 35693803)'
+        ;;
+      deploy/ue)
+        if at again; then
+          but id-again || echo 'INFO Registration Accept assigned UE radio capability ID 1200'
+          exit 0
+        fi
+        at ue && but no-id && echo 'INFO Configuration Update assigned UE radio capability ID 1200'
+        at switched && but kept && echo 'INFO Configuration Update deleted the network-assigned UE radio capability ID'
+        ;;
+      deploy/ucmf)
+        if at switched; then
+          but stateless && echo 'INFO Restored 3 dictionary entries'
+          but asks || echo 'DEBUG UCMF SBI: POST /nucmf-uecm/v1/dic-entries'
+        else
+          echo 'DEBUG UCMF SBI: POST /nucmf-uecm/v1/dic-entries'
+        fi
+        ;;
+    esac
+    exit 0
+    ;;
   exec)
+    case "$*" in
+      "exec deploy/ue -c ue -- ip -4 -o addr show uesimtun0")
+        echo '2: uesimtun0 inet 10.45.0.2/24 scope global uesimtun0'
+        exit
+        ;;
+      "exec deploy/ucmf -c ucmf -- sh -c "*)
+        [ "$8" = "sed 's/tacs: .*/tacs: [\"35999999\", \"35693803\"]/' /etc/ucmf/ucmf.yaml >/var/lib/ucmf/ucmf.yaml && kill 1" ] || exit 64
+        : >"${STUB_STATE}.switched"
+        exit 137
+        ;;
+    esac
     [ "$2 $3 $4 $5 $6" = "-i deploy/ucmf -c ucmf --" ] || exit 64
     shift 6
     exec "$@"
@@ -98,21 +148,28 @@ if method == 'PATCH':
             entry(k)
 answer(200, {'racsConfigs': s['res']})
 STUB
+# Each look at the clock is 10 s later, so that nothing waits.
+cat >"${T}/bin/date" <<'STUB'
+#!/bin/sh
+printf x >>"${STUB_STATE}-clock"
+echo $((1700000000 + 10 * $(wc -c <"${STUB_STATE}-clock")))
+STUB
+printf '#!/bin/sh\n' >"${T}/bin/sleep"
 chmod +x "${T}/bin/"*
 run() { # DIR CASE [BREAK]: scenario.sh with the stubs; its output in $T/DIR/log
   mkdir -p "${T}/$1"
-  PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
+  PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_POLL=0 VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 3 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log" "${T}/good/scenario/"*; }
-for c in list patch switch; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 4 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log" "${T}/good/scenario/"*; }
+for c in list patch switch switch-type; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
 run rollout all rollout && nok "a UCMF that does not start" || ok "a UCMF that does not start fails the run"
 while read -r fault cases; do
   run "bad-${fault}" all "${fault}" && { nok "${fault} fails the run"; continue; }
-  [[ "$(sed -n 's/^FAIL \([a-z]*\):.*/\1/p' "${T}/bad-${fault}/log" | xargs)" == "${cases}" ]] \
+  [[ "$(sed -n 's/^FAIL \([a-z-]*\):.*/\1/p' "${T}/bad-${fault}/log" | xargs)" == "${cases}" ]] \
     && ok "${fault} fails ${cases}" || { nok "${fault} fails ${cases}"; cat "${T}/bad-${fault}/log"; }
 done <<'FAULTS'
 takes-any list patch
@@ -121,6 +178,12 @@ renews-all patch
 drops-failed patch
 keeps-last patch
 assigns-all switch
+no-subscription switch-type
+no-id switch-type
+stateless switch-type
+kept switch-type
+asks switch-type
+id-again switch-type
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
@@ -137,7 +200,10 @@ assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities
 assert [v['secret']['secretName'] for v in pod['volumes'] if 'secret' in v] == ['nf-tls-ucmf']
 config = yaml.safe_load(get('ConfigMap', 'verify-ucmf-config')['data']['ucmf.yaml'])
 assert config['ucmf']['manufacturer_assigned']['tacs'] == ['35999999']
-assert c['args'][:2] == ['--config', '/etc/ucmf/ucmf.yaml']
+assert config['ucmf']['state_file'].startswith('/var/lib/ucmf/')
+assert '/etc/ucmf/ucmf.yaml' in c['command'][2] and '--config "$c" "$@"' in c['command'][2]
+assert c['command'][3:] == ['ucmf'] and c['args'][0] == '--sbi-addr'
+assert [v['name'] for v in pod['volumes'] if 'emptyDir' in v] == ['state']
 labels = d['spec']['template']['metadata']['labels'].items()
 for s in docs:
     selector = s['spec'].get('selector') if s['kind'] == 'Service' else None
