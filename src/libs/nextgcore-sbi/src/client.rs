@@ -1595,11 +1595,13 @@ impl SbiClient {
         let found = match pick(&cached, false) {
             Some(ep) => ep,
             None => {
-                if !known || ctx.may_search_for_evicted(failed) {
+                if ctx.may_search_for_evicted(service, failed) {
                     ctx.rediscover(first.nf_type, service_name).await;
                 }
                 let cached = ctx.find_nf_instances_by_service(service).await;
-                pick(&cached, false).or_else(|| pick(&cached, true))?
+                let found = pick(&cached, false).or_else(|| pick(&cached, true))?;
+                ctx.found_for_evicted(service, failed);
+                found
             }
         };
         Some(ConnectTarget {
@@ -3965,6 +3967,54 @@ mod tests {
         );
 
         ctx.remove_nf_instance("pcf-3896").await;
+        ctx.clear_endpoint_failure("127.0.0.1", old.port());
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+    }
+
+    /// Discovery gives the profile with the service asked for only, in the place of the one
+    /// with another service. Requests for both in turn reach the other UDM each time (#3896).
+    #[tokio::test]
+    async fn each_service_of_an_nf_that_is_down_is_asked_for_at_another_one() {
+        use crate::context::{global_context, NfInstance, NfService};
+        use crate::types::{NfType, SbiServiceType};
+        let _guard = crate::context::GLOBAL_FAILOVER_TEST_LOCK.lock().await;
+        let ctx = global_context();
+        fn udm(id: &str, port: u16, name: &str) -> NfInstance {
+            let service = SbiServiceType::from_name(name).expect("a service");
+            let mut udm = smf_profile(id, port);
+            (udm.nf_type, udm.services) = (NfType::Udm, vec![NfService::new(name, service)]);
+            udm.services[0].port = port;
+            udm
+        }
+        let old = dead_port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let other = serve_fixed(200, vec![], "{}", hits.clone()).await.port();
+        let ttl = Duration::from_secs(3600);
+        let first = vec![udm("udm-3896-old", old.port(), "nudm-uecm")];
+        ctx.replace_nf_instances(NfType::Udm, first, ttl).await;
+        ctx.set_rediscovery_hook(Arc::new(move |_, name| {
+            Box::pin(async move {
+                let found = vec![udm("udm-3896-other", other, &name)];
+                let ctx = global_context();
+                ctx.replace_nf_instances(NfType::Udm, found, ttl).await;
+            })
+        }));
+        let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", old.port()));
+        for (n, path) in [
+            "/nudm-uecm/v1/imsi-1/registrations",
+            "/nudm-sdm/v2/imsi-1/am-data",
+            "/nudm-uecm/v1/imsi-1/registrations",
+            "/nudm-sdm/v2/imsi-1/am-data",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sent = client.send_request(SbiRequest::get(path)).await;
+            assert_eq!(sent.expect("the other UDM").status, 200, "{path}");
+            assert_eq!(hits.load(Ordering::SeqCst), n + 1, "{path}");
+        }
+
+        ctx.remove_nf_instance("udm-3896-other").await;
         ctx.clear_endpoint_failure("127.0.0.1", old.port());
         ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
     }
