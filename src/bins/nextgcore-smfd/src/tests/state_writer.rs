@@ -147,6 +147,8 @@ async fn a_request_is_answered_once_its_change_is_on_disk_3232() {
         .unwrap();
     let on_file = || file_for_test(&path).unwrap();
     let change = |upf_seid: u64| {
+        // Also as a part of a larger change.
+        let _change = (upf_seid % 2 == 0).then(crate::context::state_records::change);
         let ctx = smf_self();
         let ctx = ctx.read().unwrap();
         ctx.pfcp_sessions

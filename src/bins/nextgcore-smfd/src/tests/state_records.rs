@@ -366,6 +366,43 @@ async fn an_inherited_seid_brings_its_records_3232() {
     assert_eq!(last.session_upfs.read().unwrap().len(), 0);
 }
 
+/// A session in EPS has no record of its own in the state written whole. When the log cannot
+/// be compacted, what it has is still known: a record under an inherited SEID that goes later
+/// is taken out.
+#[tokio::test]
+async fn a_failed_compaction_forgets_no_inherited_seid_3232() {
+    let _state = PROCESS_STATE_TEST_LOCK.lock().await;
+    let file = File::new("forgets");
+    let ctx = file.start();
+    let records = ctx.state.clone().unwrap();
+    let peers = |seid: u64| {
+        let _ = ctx
+            .far_peers
+            .write()
+            .unwrap()
+            .insert(seid, peer("127.0.0.9"));
+    };
+    peers(5);
+    peers(6);
+    ctx.cp_n4_seids.write().unwrap().insert("1".to_string(), 5);
+    let of_peers = |line: &Vec<Value>| -> Vec<(String, bool)> {
+        let ops = line.iter().filter(|op| op["t"] == kind::FAR_PEERS);
+        ops.map(|op| (op["k"].as_str().unwrap().to_string(), op.get("v").is_some()))
+            .collect()
+    };
+    let five = |there| vec![("5".to_string(), there)];
+    assert_eq!(write(&records, &ctx, true), Ok(false));
+    assert_eq!(of_peers(&file.lines(0).concat()), five(true));
+    // The session leaves; its record is still there.
+    ctx.cp_n4_seids.write().unwrap().remove("1");
+    let beside = file.0.with_file_name(".state.json.compact.tmp");
+    std::fs::create_dir(&beside).unwrap();
+    write(&records, &ctx, true).unwrap();
+    ctx.far_peers.write().unwrap().remove(&5);
+    ctx.persist();
+    assert_eq!(of_peers(file.lines(0).last().unwrap()), five(false));
+}
+
 /// Records under an inherited SEID come and go while the state is written: none stays in the
 /// file. After each write the whole state is compared with what is in the file.
 #[tokio::test]
@@ -407,7 +444,13 @@ async fn what_other_parts_keep_is_written_as_it_changes_3232() {
     let _state = PROCESS_STATE_TEST_LOCK.lock().await;
     crate::reconcile::clear_for_test();
     let file = File::new("others");
-    let ctx = file.start();
+    let mut ctx = file.start();
+    let subnets = serde_yaml::from_str::<Vec<crate::address_pools::SessionYaml>>(
+        "[{subnet: '2001:db8:7::/61'}]",
+    );
+    let pools = crate::address_pools::parse(&subnets.unwrap(), true).unwrap();
+    ctx.ipv6_pool = Ipv6Pools::new(&pools.1);
+    let ctx = ctx;
     let from = file.lines(0).len();
     let cleanup = |psi| crate::reconcile::Cleanup::UecmDeregister {
         supi: "imsi-001010000003232".to_string(),
@@ -423,6 +466,22 @@ async fn what_other_parts_keep_is_written_as_it_changes_3232() {
     let one = |kind: &str, there| vec![(kind.to_string(), there)];
     let address = ctx.ipv4_pool.allocate().unwrap();
     assert_eq!(last(&ctx), one(kind::IPV4, true));
+    let prefix = ctx.ipv6_pool.allocate_for("internet", None).unwrap();
+    assert!(ctx.ipv6_pool.release(prefix));
+    assert_eq!(last(&ctx), one(kind::RESTING, true));
+    // A session in EPS, which the next SMF deletes at the UPF.
+    let (_, mut sess) = ctx.pdn_connection_add(b"3232", "internet", 6).unwrap();
+    sess.upf_n4_seid = 7;
+    ctx.sess_update(&sess);
+    let upf = "192.0.2.7:8805".to_string();
+    ctx.session_upfs
+        .write()
+        .unwrap()
+        .insert(sess.smf_n4_seid, upf);
+    let of_n4 = |there| (kind::N4_DELETION.to_string(), there);
+    assert!(last(&ctx).contains(&of_n4(true)));
+    ctx.sess_remove(sess.id).unwrap();
+    assert!(last(&ctx).contains(&of_n4(false)));
     crate::reconcile::restore(vec![cleanup(5), cleanup(6)]);
     assert_eq!(last(&ctx).len(), 2);
     let both = crate::reconcile::snapshot();
@@ -493,7 +552,10 @@ async fn the_log_is_compacted_3232() {
     // It cannot be written beside the log.
     let beside = file.0.with_file_name(".state.json.compact.tmp");
     std::fs::create_dir(&beside).unwrap();
-    create(&ctx, 2);
+    ctx.policy_bindings
+        .write()
+        .unwrap()
+        .insert("2".to_string(), binding(2));
     let before = Instant::now();
     write(&records, &ctx, true).unwrap();
     let again = lock(&records).compact_at.expect("it is tried again");
