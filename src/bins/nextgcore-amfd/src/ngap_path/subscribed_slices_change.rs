@@ -237,7 +237,7 @@ impl NgapServer {
         };
         // The slice of such a UE is not one of its subscription.
         if self.is_emergency_registered(id, kind) {
-            let nothing = |s: &mut UeNasContext| s.slice_change = Default::default();
+            let nothing = |s: &mut UeNasContext| *s.slice_change = Default::default();
             self.ue_auth_state.with_mut(id, nothing);
             return Next::Nothing;
         }
