@@ -353,6 +353,7 @@ const View = ({ visible, disableOnClickOutside, profile, onEdit, onDelete, onHid
                             session.type === 1 ? "IPv4" :
                             session.type === 2 ? "IPv6" :
                             session.type === 3 ? "IPv4v6" :
+                            session.type === 5 ? "Ethernet" :
                             "Unknown"
                         }</div>
                         <div className="medium_data">{

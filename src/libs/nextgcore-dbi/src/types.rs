@@ -153,6 +153,8 @@ pub const NEXTGCORE_IPV4_STRING: &str = "ipv4";
 pub const NEXTGCORE_IPV6_STRING: &str = "ipv6";
 pub const NEXTGCORE_IPV4_FRAMED_ROUTES_STRING: &str = "ipv4_framed_routes";
 pub const NEXTGCORE_IPV6_FRAMED_ROUTES_STRING: &str = "ipv6_framed_routes";
+pub const NEXTGCORE_ALLOWED_MAC_ADDRESSES_STRING: &str = "allowed_mac_addresses";
+pub const NEXTGCORE_ALLOWED_VLAN_TAGS_STRING: &str = "allowed_vlan_tags";
 /// The usage monitoring key of a PCC rule.
 pub const NEXTGCORE_MONITORING_KEY_STRING: &str = "monitoring_key";
 pub const NEXTGCORE_PCC_RULE_STRING: &str = "pcc_rule";
@@ -263,10 +265,25 @@ pub struct NextgcoreIp {
     pub addr6: [u8; NEXTGCORE_IPV6_LEN],
 }
 
+/// The values of [`NextgcoreSession::session_type`]: the PDU session type of TS 24.501
+/// §9.11.4.11, which is also what the `type` of a session in a subscriber record has.
+pub mod session_type {
+    /// The record has no `type`.
+    pub const ABSENT: i32 = 0;
+    pub const IPV4: i32 = 1;
+    pub const IPV6: i32 = 2;
+    pub const IPV4V6: i32 = 3;
+    pub const UNSTRUCTURED: i32 = 4;
+    pub const ETHERNET: i32 = 5;
+    /// The `type` is 0 or no whole number.
+    pub const UNREADABLE: i32 = -1;
+}
+
 /// Session data
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NextgcoreSession {
     pub name: Option<String>,
+    /// One of [`session_type`], or another number that the record has.
     pub session_type: i32,
     pub lbo_roaming_allowed: bool,
     /// Whether this DNN is the subscribed DEFAULT for its slice
@@ -289,6 +306,9 @@ pub struct NextgcoreSession {
     pub ue_ip: NextgcoreIp,
     pub ipv4_framed_routes: Vec<String>,
     pub ipv6_framed_routes: Vec<String>,
+    /// #3910: the limits of an Ethernet session, as JSON text; `None` when the record has none.
+    pub allowed_mac_addresses: Option<String>,
+    pub allowed_vlan_tags: Option<String>,
     /// Per-APN 3GPP-Charging-Characteristics as provisioned, verbatim
     /// (nextgcore #56). Falls back to the subscriber-level value when absent.
     pub charging_characteristics: Option<String>,

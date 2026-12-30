@@ -30,6 +30,7 @@ use nextgcore_udrd::data_store::{
     DocChange, DocRef, PolicyResource, SubKind,
 };
 use nextgcore_udrd::patch;
+use nextgcore_udrd::sm_data::{self, build_sm_data, format_ambr, packet_services_bar};
 use nextgcore_udrd::{
     udr_context_final, udr_context_init, udr_sbi_close, udr_sbi_open, SbiServerConfig, UdrSmContext,
 };
@@ -3055,14 +3056,17 @@ async fn handle_provisioned_data(
                 );
             }
             if include("SM") {
+                warn_of_unusable_sessions(&subscription_data);
                 combined.insert("smData".to_string(), build_sm_data(&subscription_data));
             }
             serde_json::Value::Object(combined)
         }
         _ => match provisioned_data_set(&subscription_data, dataset) {
             Some(data) => {
-                if dataset == "am-data" {
-                    warn_of_unusable_info(&subscription_data);
+                match dataset {
+                    "am-data" => warn_of_unusable_info(&subscription_data),
+                    "sm-data" => warn_of_unusable_sessions(&subscription_data),
+                    _ => {}
                 }
                 data
             }
@@ -5362,19 +5366,6 @@ fn handle_application_dataset(
 // Data builders (from nudr_handler.rs, adapted for direct SBI response)
 // ============================================================================
 
-/// The `odbPacketServices` of the subscriber (TS 29.571 §5.7.3.2), if the operator bars
-/// packet services (#2973). The other bars are about calls.
-fn packet_services_bar(
-    data: &nextgcore_dbi::types::NextgcoreSubscriptionData,
-) -> Option<&'static str> {
-    match data.barring_bit()? {
-        0 => Some("ALL_PACKET_SERVICES"),
-        1 => Some("ROAMER_ACCESS_HPLMN_AP"),
-        2 => Some("ROAMER_ACCESS_VPLMN_AP"),
-        _ => None,
-    }
-}
-
 /// The bit "NR in 5GS Not Allowed" of the access restriction data (TS 29.272 §7.3.31).
 const NR_IN_5GS_NOT_ALLOWED: i32 = 1 << 10;
 
@@ -5490,6 +5481,13 @@ fn warn_of_unusable_info(data: &nextgcore_dbi::types::NextgcoreSubscriptionData)
     }
 }
 
+/// The same for the sessions (#3910), at a read of the sm-data.
+fn warn_of_unusable_sessions(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) {
+    for (dnn, why) in sm_data::unusable_sessions(data) {
+        log::warn!("the DNN {dnn:?} of a subscriber record is not served: {why}");
+    }
+}
+
 fn build_smf_selection_data(
     data: &nextgcore_dbi::types::NextgcoreSubscriptionData,
 ) -> serde_json::Value {
@@ -5543,135 +5541,6 @@ fn build_smf_selection_data(
         );
     }
     serde_json::Value::Object(smf_sel)
-}
-
-/// Build the TS 29.571 §5.5.3 `Arp` JSON object.
-///
-/// All three members (`priorityLevel`, `preemptCap`, `preemptVuln`) are
-/// required by the schema; a strict OpenAPI-validating SMF rejects the
-/// DnnConfiguration when either pre-emption field is absent.
-///
-/// Mapping (mirrors the legacy `nudr_handler.rs:636-648`):
-/// - `pre_emption_capability == 1`   → `"MAY_PREEMPT"`, else `"NOT_PREEMPT"`
-/// - `pre_emption_vulnerability == 1` → `"PREEMPTABLE"`, else `"NOT_PREEMPTABLE"`
-fn arp_json(arp: &nextgcore_dbi::types::NextgcoreArp) -> serde_json::Value {
-    let preempt_cap = if arp.pre_emption_capability == 1 {
-        "MAY_PREEMPT"
-    } else {
-        "NOT_PREEMPT"
-    };
-    let preempt_vuln = if arp.pre_emption_vulnerability == 1 {
-        "PREEMPTABLE"
-    } else {
-        "NOT_PREEMPTABLE"
-    };
-    serde_json::json!({
-        "priorityLevel": arp.priority_level,
-        "preemptCap": preempt_cap,
-        "preemptVuln": preempt_vuln,
-    })
-}
-
-/// The framed routes of a session as TS 29.503 `FrameRouteInfo` (§6.1.6.2.54). A route that
-/// is no prefix of the wanted IP version is left out.
-fn frame_routes(member: &str, routes: &[String]) -> Vec<serde_json::Value> {
-    let ipv4 = member == "ipv4Mask";
-    let prefix = |route: &String| {
-        let (address, length) = route.trim().split_once('/')?;
-        let address: std::net::IpAddr = address.parse().ok()?;
-        let length: u8 = length.parse().ok()?;
-        let (fits, longest) = match address {
-            std::net::IpAddr::V4(_) => (ipv4, 32),
-            // `Ipv6Prefix` has no form with a dotted IPv4 part.
-            std::net::IpAddr::V6(a) => (!ipv4 && a.to_ipv4_mapped().is_none(), 128),
-        };
-        (fits && length <= longest)
-            .then(|| serde_json::json!({ member: format!("{address}/{length}") }))
-    };
-    routes.iter().filter_map(prefix).collect()
-}
-
-/// The provisioned addresses of the UE as `staticIpAddress` (TS 29.503 Table 6.1.6.2.9-1,
-/// #2732). An address that is all zeros is none.
-fn static_addresses(ue: &nextgcore_dbi::types::NextgcoreIp) -> Vec<serde_json::Value> {
-    let v4 = std::net::Ipv4Addr::from(ue.addr);
-    let v6 = std::net::Ipv6Addr::from(ue.addr6);
-    let v4 = (ue.ipv4 && !v4.is_unspecified()).then(|| serde_json::json!({ "ipv4Addr": v4 }));
-    let v6 = (ue.ipv6 && !v6.is_unspecified()).then(|| serde_json::json!({ "ipv6Addr": v6 }));
-    v4.into_iter().chain(v6).collect()
-}
-
-fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
-    let mut sm_data_list = Vec::new();
-    for slice in &data.slice {
-        let mut sm_entry = serde_json::Map::new();
-        let mut snssai = serde_json::Map::new();
-        snssai.insert(
-            "sst".to_string(),
-            serde_json::Value::Number(slice.s_nssai.sst.into()),
-        );
-        if slice.s_nssai.has_sd() {
-            snssai.insert(
-                "sd".to_string(),
-                serde_json::Value::String(format!("{:06x}", slice.s_nssai.sd.v)),
-            );
-        }
-        sm_entry.insert("singleNssai".to_string(), serde_json::Value::Object(snssai));
-        // The same as in the am-data (TS 29.503 Table 6.1.6.2.8-1, NOTE 2).
-        if let Some(bar) = packet_services_bar(data) {
-            sm_entry.insert("odbPacketServices".to_string(), bar.into());
-        }
-        if !data.internal_group_ids.is_empty() {
-            let groups = data.internal_group_ids.clone();
-            sm_entry.insert("internalGroupIds".to_string(), groups.into());
-        }
-        let mut dnn_configs = serde_json::Map::new();
-        for sess in &slice.session {
-            if let Some(dnn) = &sess.name {
-                let pdu_type = match sess.session_type {
-                    1 => "IPV4",
-                    2 => "IPV6",
-                    3 => "IPV4V6",
-                    _ => "IPV4V6",
-                };
-                // TS 29.505 §5.4.4 sscModes: NextgcoreSession carries no provisioned
-                // SSC-mode field in the current DB schema.  The legacy
-                // nudr_handler.rs:627 emitted the full set {1,2,3} as the
-                // documented default, which is used here. (udrd-12)
-                let mut config = serde_json::json!({
-                    "pduSessionTypes": { "defaultSessionType": pdu_type, "allowedSessionTypes": [pdu_type] },
-                    "sscModes": {
-                        "defaultSscMode": "SSC_MODE_1",
-                        "allowedSscModes": ["SSC_MODE_1", "SSC_MODE_2", "SSC_MODE_3"]
-                    },
-                    "5gQosProfile": { "5qi": sess.qos.index, "arp": arp_json(&sess.qos.arp) },
-                    "sessionAmbr": { "uplink": format_ambr(sess.ambr.uplink), "downlink": format_ambr(sess.ambr.downlink) }
-                });
-                for (list, member, routes) in [
-                    ("ipv4FrameRouteList", "ipv4Mask", &sess.ipv4_framed_routes),
-                    ("ipv6FrameRouteList", "ipv6Prefix", &sess.ipv6_framed_routes),
-                ] {
-                    let routes = frame_routes(member, routes);
-                    if !routes.is_empty() {
-                        config[list] = routes.into();
-                    }
-                }
-                let addresses = static_addresses(&sess.ue_ip);
-                if !addresses.is_empty() {
-                    config["staticIpAddress"] = addresses.into();
-                }
-                dnn_configs.insert(dnn.clone(), config);
-            }
-        }
-        if !dnn_configs.is_empty() {
-            sm_entry.insert(
-                "dnnConfigurations".to_string(),
-                serde_json::Value::Object(dnn_configs),
-            );
-        }
-        sm_data_list.push(serde_json::Value::Object(sm_entry));
-    }
-    serde_json::Value::Array(sm_data_list)
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -5768,36 +5637,6 @@ fn build_auth_subscription_json(
         }
     }
     out
-}
-
-/// Lossless AMBR formatter (udrd-02).
-///
-/// Chooses the largest SI unit (`Tbps` → `Gbps` → `Mbps` → `Kbps` → `bps`)
-/// that divides `bps` exactly, producing a value that round-trips back to the
-/// original bit-rate.  Truncating integer division is intentionally avoided —
-/// `1_500_000_000 bps` becomes `"1500 Mbps"`, not `"1 Gbps"`.
-///
-/// The output always matches the TS 29.571 `BitRate` pattern
-/// `^\d+(\.\d+)? (bps|Kbps|Mbps|Gbps|Tbps)$`.
-fn format_ambr(bps: u64) -> String {
-    if bps == 0 {
-        return "0 bps".to_string();
-    }
-    const TBPS: u64 = 1_000_000_000_000;
-    const GBPS: u64 = 1_000_000_000;
-    const MBPS: u64 = 1_000_000;
-    const KBPS: u64 = 1_000;
-    if bps.is_multiple_of(TBPS) {
-        format!("{} Tbps", bps / TBPS)
-    } else if bps.is_multiple_of(GBPS) {
-        format!("{} Gbps", bps / GBPS)
-    } else if bps.is_multiple_of(MBPS) {
-        format!("{} Mbps", bps / MBPS)
-    } else if bps.is_multiple_of(KBPS) {
-        format!("{} Kbps", bps / KBPS)
-    } else {
-        format!("{bps} bps")
-    }
 }
 
 // ============================================================================
@@ -9754,6 +9593,46 @@ udr:
         assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
         am_data_watch_pass().await;
         udm.stop().await.expect("stop");
+        udr.stop().await.expect("stop");
+    }
+
+    /// #3910: a record can allow Ethernet sessions, in the sm-data alone and among all data
+    /// sets. A DNN whose type is not known is left out, with a warning that does not name the
+    /// subscriber.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sm_data_has_the_ethernet_sessions_of_the_record_3910() {
+        use nextgcore_dbi::mongodb::bson::{doc, Bson};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        nextgcore_core::test_log::init();
+        let (udr, client, _l, _p, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        let (supi, imsi) = ("imsi-001019900039101", "001019900039101");
+        let path = data_store::provisioned_data_path(supi, "sm-data");
+        let all = path.strip_suffix("/sm-data").expect("the data set");
+        for (dnn, kind, served) in [
+            ("lan-3910", Bson::from(5), Some("ETHERNET")),
+            ("double-3910", Bson::from(5.0), Some("ETHERNET")),
+            ("ip-3910", Bson::from(1), Some("IPV4")),
+            ("unknown-3910", Bson::from(77), None),
+            ("text-3910", Bson::from("5"), None),
+        ] {
+            let mut record = ambr_document(imsi, 1, 2);
+            record.insert(
+                "slice",
+                vec![doc! { "sst": 1, "session": [{ "name": dnn, "type": kind }] }],
+            );
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+            let warned = nextgcore_core::test_log::watch(format!("the DNN {dnn:?}"));
+            let alone = json_of(&client.get(&path).await.expect("GET"));
+            let among = json_of(&client.get(all).await.expect("GET"));
+            assert_eq!(among["smData"], alone);
+            let types = &alone[0]["dnnConfigurations"][dnn]["pduSessionTypes"];
+            assert_eq!(types["defaultSessionType"].as_str(), served, "{dnn}");
+            let lines = warned.records();
+            // One for each read.
+            assert_eq!(lines.len(), if served.is_some() { 0 } else { 2 }, "{dnn}");
+            assert!(!lines.iter().any(|l| l.contains(imsi)), "{lines:?}");
+        }
         udr.stop().await.expect("stop");
     }
 
