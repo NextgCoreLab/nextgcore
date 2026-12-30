@@ -6787,7 +6787,7 @@ pub async fn call_nsacf_ue_admission(
         Err(e) => {
             // Degrade-open: NSACF unreachable -> admit.
             log::warn!("NSACF UE admission unreachable, admitting (degrade-open): {e}");
-            nextgcore_sbi::nsacf_selection::did_not_answer(nsacf_host, nsacf_port);
+            nextgcore_sbi::nsacf_selection::failed(nsacf_host, nsacf_port, &e);
             return Ok(NsacfUeAdmissionResult {
                 admitted: true,
                 counted: false,

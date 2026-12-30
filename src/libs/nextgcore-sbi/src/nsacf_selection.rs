@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use crate::client::SbiClient;
 use crate::context::search_result_validity;
+use crate::error::SbiError;
 use crate::message::SbiRequest;
 use crate::nf_addressing::{service_host, service_port};
 use crate::selection::{order_profiles, Among};
@@ -351,8 +352,15 @@ fn tell(wanted: &Wanted, serves: Option<Serves>) {
     }
 }
 
-/// The NSACF at `host` and `port` did not answer: the NRF is asked again for the next request,
-/// but not more often than every few seconds.
+/// A request to the NSACF at `host` and `port` failed with `error`: the NRF is asked again for
+/// the next one, but not more often than every few seconds. Not when the request was not tried.
+pub fn failed(host: &str, port: u16, error: &SbiError) {
+    if !error.is_untried() {
+        did_not_answer(host, port);
+    }
+}
+
+/// As [`failed`], for an NSACF that has no answer of use.
 pub fn did_not_answer(host: &str, port: u16) {
     for entry in known().values_mut() {
         let at = entry.found.as_ref();
