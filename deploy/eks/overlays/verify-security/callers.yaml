@@ -39,6 +39,7 @@ spec:
                 6b1d7e3c-0000-4000-8000-000000000cf0
                 6b1d7e3c-0000-4000-8000-000000000ef0
                 6b1d7e3c-0000-4000-8000-00000000457e
+                6b1d7e3c-0000-4000-8000-00000000265f
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -56,6 +57,7 @@ spec:
             - {name: pcf, mountPath: /etc/nextgcore/certs/pcf, readOnly: true}
             - {name: nef, mountPath: /etc/nextgcore/certs/nef, readOnly: true}
             - {name: sbi-rt-nef, mountPath: /etc/nextgcore/certs/sbi-rt-nef, readOnly: true}
+            - {name: nswof, mountPath: /etc/nextgcore/certs/nswof, readOnly: true}
             - {name: script, mountPath: /verify, readOnly: true}
       volumes:
         - name: smf-2
@@ -68,5 +70,7 @@ spec:
           secret: {secretName: nf-tls-nef, defaultMode: 0440}
         - name: sbi-rt-nef
           secret: {secretName: nf-tls-sbi-rt-nef, defaultMode: 0440}
+        - name: nswof
+          secret: {secretName: nf-tls-nswof, defaultMode: 0440}
         - name: script
           configMap: {name: verify-security}

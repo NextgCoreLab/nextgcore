@@ -15,7 +15,7 @@ source "${here}/../../lib/verify-test.sh"
 export IDS="${here}/../../../../docker/rust/certs/nf-identities.txt"
 
 render
-python3 - "${T}/render.yaml" "${IDS}" <<'PY' && ok "the render" || nok "the render"
+python3 - "${T}/render.yaml" "${IDS}" "${T}" <<'PY' && ok "the render" || nok "the render"
 import re, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 ids = {l.split()[0]: l.split()[2] for l in open(sys.argv[2]) if l.strip() and l[0] != '#'}
@@ -30,7 +30,7 @@ def env_of(name):
     return env
 nfs = {n for n in deployments if n != 'upf' and any(e.get('name') == 'NEXTGCORE_SBI_PROFILE'
        for e in deployments[n]['spec']['template']['spec']['containers'][0].get('env', []))}
-assert nfs == {'amf', 'ausf', 'bsf', 'mbsmf', 'nrf', 'nssf', 'pcf', 'smf', 'udm', 'udr'}, nfs
+assert nfs == {'amf', 'ausf', 'bsf', 'mbsmf', 'nrf', 'nssf', 'pcf', 'scp', 'smf', 'udm', 'udr'}, nfs
 for n in nfs:
     env, certs = env_of(n), '/etc/nextgcore/certs/'
     assert env['NEXTGCORE_SBI_PROFILE'] == 'production', n
@@ -44,17 +44,26 @@ for n in nfs:
             assert v == k.split('_')[0].lower(), (n, k, v)
 assert env_of('nrf')['NEXTGCORE_NRF_INSTANCE_ID'] == ids['nrf']
 assert env_of('mbsmf')['NEXTGCORE_MB_SMF_INSTANCE_ID'] == ids['mbsmf'] and deployments['mbsmf']['spec']['replicas'] == 0
+scp = deployments['scp']['spec']
+args = scp['template']['spec']['containers'][0]['args']
+assert scp['replicas'] == 0 and args[args.index('--nf-instance-id') + 1] == ids['scp'] and '--tls' in args
+assert [args[i + 1] for i, a in enumerate(args) if a == '--plmn-id'] == ['999:70', '001:01']
 pod = deployments['callers']['spec']['template']['spec']
 (c,) = pod['containers']
 assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
 assert not any('hostPath' in v for v in pod['volumes'])
 mounts = {m['name']: m['mountPath'] for m in c['volumeMounts']}
 secrets = {v['name']: v['secret']['secretName'] for v in pod['volumes'] if 'secret' in v}
-assert secrets == {n: 'nf-tls-' + n for n in ('smf-2', 'amf-2', 'pcf', 'nef', 'sbi-rt-nef')}
+assert secrets == {n: 'nf-tls-' + n for n in ('smf-2', 'amf-2', 'pcf', 'nef', 'sbi-rt-nef', 'nswof')}
 assert all(mounts[n] == '/etc/nextgcore/certs/' + n and n in ids for n in secrets) and mounts['script'] == '/verify'
 env = {e['name']: e['value'] for e in c['env']}
 assert env['CALLER_IDS'].split() == [ids[n] for n in secrets] and env['NEXTGCORE_NRF_TLS_SERVER_NAME'] == 'nrf'
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
+# What the model gives scenario.sh is what the cluster has.
+maps = {d['metadata']['name']: d['data'] for d in docs if d['kind'] == 'ConfigMap'}
+for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue'):
+    with open(f'{sys.argv[3]}/{n}.yaml', 'w') as f:
+        f.write(maps['nextgsim-configs' if n in ('gnb', 'ue') else 'nextgcore-configs'][f'{n}.yaml'])
 PY
 
 # --- caller.sh ---------------------------------------------------------------------------------
@@ -75,7 +84,8 @@ caller() { PATH="${T}/bin:${PATH}" sh "${T}/caller/caller.sh" "$@"; }
 own="${T}/caller/own"
 said="$(TOKEN=eyJh.eyJi.AbC_-9 caller token smf-2 id SMF UDM nudm-uecm; TOKEN=eyJh.eyJi.xbC_-9 caller token amf-2 id AMF UDM nudm-uecm
   caller token nef id NEF PCF x; caller changed smf-2 UDM && cat "${own}/changed"; caller changed amf-2 UDM && cat "${own}/changed"
-  caller ask smf-2 smf-2-UDM udm PUT a/b '{}' | xargs; caller ask - - udm GET a/b >/dev/null; caller ask foreign changed udm GET a/b >/dev/null)"
+  caller ask smf-2 smf-2-UDM udm PUT a/b '{}' | xargs; caller ask - - udm GET a/b >/dev/null; caller ask foreign changed udm GET a/b >/dev/null
+  caller ask smf-2 smf-2-UDM scp/udm GET a/b >/dev/null; caller ask smf-2 0-1:SMF:UDM:nudm-uecm scp GET a/b >/dev/null)"
 want="token
 token
 400 unauthorized_client
@@ -83,34 +93,65 @@ Authorization: Bearer eyJh.eyJi.BbC_-9
 Authorization: Bearer eyJh.eyJi.AbC_-9
 body 200"
 [[ "${said}" == "${want}" ]] && ! grep -q eyJ "${CURLS}" && ok "caller.sh: the tokens" || { nok "caller.sh: the tokens"; echo "${said}"; }
-asks="$(tail -3 "${CURLS}" | sed "s|${T}/caller/||g")"
-[[ "$(sed -n 1p <<<"${asks}")" == *"--cert certs/smf-2/smf-2.crt --key certs/smf-2/smf-2.key"*"-H @own/smf-2-UDM -d {} https://udm:7777/a/b" \
+asks="$(tail -5 "${CURLS}" | sed "s|${T}/caller/||g")"
+[[ "$(sed -n 1p <<<"${asks}")" == *"--cert certs/smf-2/smf-2.crt --key certs/smf-2/smf-2.key"*"-H @own/smf-2-UDM -H X-No-Discovery: -H 3gpp-Sbi-Target-apiRoot: -d {} https://udm:7777/a/b" \
   && "$(sed -n 2p <<<"${asks}")" != *--cert\ * && "$(sed -n 2p <<<"${asks}")" != *"-H @"* \
-  && "$(sed -n 3p <<<"${asks}")" == *"--cert own/foreign.crt"*"-H @own/changed"* ]] \
+  && "$(sed -n 3p <<<"${asks}")" == *"--cert own/foreign.crt"*"-H @own/changed"* \
+  && "$(sed -n 4p <<<"${asks}")" == *"-H @own/smf-2-UDM -H X-No-Discovery: -H 3gpp-Sbi-Target-apiRoot: https://udm:7777 https://scp:7777/a/b" \
+  && "$(sed -n 5p <<<"${asks}")" == *"-H X-No-Token: -H @own/discovery -H 3gpp-Sbi-Target-apiRoot: https://scp:7777/a/b" \
+  && "$(xargs <"${own}/discovery")" == "3gpp-Sbi-Discovery-requester-nf-instance-id: 0-1 3gpp-Sbi-Discovery-requester-nf-type: SMF \
+3gpp-Sbi-Discovery-target-nf-type: UDM 3gpp-Sbi-Discovery-service-names: nudm-uecm" ]] \
   && ok "caller.sh: the requests" || { nok "caller.sh: the requests"; echo "${asks}"; }
 [[ -z "$(caller foreign smf-2 0-1 2>&1)" ]] \
   && [[ "$(openssl verify -CAfile "${own}/foreign-ca.crt" "${own}/foreign.crt" 2>&1)" == *": OK" ]] \
   && openssl x509 -in "${own}/foreign.crt" -noout -text | grep -q 'URI:urn:uuid:0-1, DNS:smf-2' \
   && [[ -z "$(find "${own}" -type f -perm +077 2>/dev/null || find "${own}" -type f -perm /077)" ]] \
   && ok "caller.sh: the certificate of another CA" || nok "caller.sh: the certificate of another CA"
+# The UE of the NSWO case, with a request and an answer that another implementation made from test
+# set 1 of TS 35.208.
+nswo_answers() { perl "${here}/nswo.pl" "$1" 999700000000001 <<<"$(printf '%s\n' "465b5ce8b199b49faa5f0a2ee238a6bc cd63cb71954a9f4e48a5994e37a02baf" "AQcAVDIBAAABBQAAI1U8vpY3qJ0hiuZNrke/NQIFAABV8yi0NXe5uUqf+sNU36+zGAEAARcDAAc1RzpOU1dPAAsFAAAgSy5O4d7XEEx5atTCrogC")" 2>/dev/null; }
+[[ "$(nswo_answers 5G:NSWO | shasum -a 256)" == "d2f0e6b13cd95617ede56d3b9ba78e7bc5ed02c0f9f1bf97cc549d686ea5e4d4"* ]] && ok "nswo.pl: the answer and the MSK" || nok "nswo.pl: the answer and the MSK"
+nswo_answers 5G:NSWA && nok "nswo.pl: a network without the key" || ok "nswo.pl: a network without the key"
 rm "${T}/bin/curl"
 
 # --- scenario.sh ---------------------------------------------------------------------------------
 printf '#!/usr/bin/env bash\nexec python3 -S "%s/cluster.py" "$@"\n' "${here}" >"${T}/bin/kubectl"
 chmod +x "${T}/bin/kubectl"
-passes credentials registrations mbs-owner issuer
-given_back() { python3 - "$1/stub/state.json" <<'PY'
+passes credentials registrations mbs-owner issuer scp nswo plmns
+given_back() { python3 - "$1/stub/state.json" "${T}" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
-sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or not s['pods'].get('udm', 1) or s['profiles'] != [])
+files = {n: open(f'{sys.argv[2]}/{n}.yaml').read() for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue')}
+sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or s['pods']['scp'] != 0 or s['record']
+         or any(v for e in s['relay'].values() for v in e.values()) or s['files'] != files or s['runs'] != files or not s['pods'].get('udm', 1) or s['profiles'] != [] or bool(s['old-key']))
 PY
 }
 given_back "${T}/good" && ok "all is as before" || nok "all is as before"
 [[ -z "$(grep -rl eyJ "${T}/good/scenario")" ]] && ok "no token in the captures" || nok "no token in the captures"
+# The files that it wrote are the ones of the base with these changes, and no other.
+python3 - "${T}" "${T}/good/scenario" <<'PY' && ok "the files of the cases" || nok "the files of the cases"
+import copy, sys, yaml
+base, new = ({n: yaml.safe_load(open(f'{d}/{p}{n}.yaml')) for n in names} for d, p, names in (
+    (sys.argv[1], '', ('nrf', 'amf', 'ausf', 'gnb', 'ue')), (sys.argv[2], 'two-', ('nrf', 'amf', 'ausf', 'gnb', 'ue'))))
+with_scp = yaml.safe_load(open(sys.argv[2] + '/nrf-scp.yaml'))
+want = copy.deepcopy(base)
+second = lambda e: {**e, 'plmn_id': {'mcc': '001', 'mnc': '01'}}
+want['nrf']['nrf']['serving'] += [second(e) for e in want['nrf']['nrf']['serving']]
+for key in ('tai', 'plmn_support'):
+    want['amf']['amf'][key] += [second(e) for e in want['amf']['amf'][key]]
+want['ausf']['ausf']['serving_networks'] = ['999-70', '001-01']
+want['gnb']['plmn'] = want['ue']['hplmn'] = {'mcc': 1, 'mnc': 1, 'long_mnc': False}
+want['ue']['supi']['value'] = '001010000000001'
+assert new == want
+sbi = want['nrf']['nrf']['sbi']
+sbi['oauth2'] = {'trust_forwarded_client_cert': True, 'trusted_xfcc_terminators': ['urn:uuid:6b1d7e3c-0000-4000-8000-000000005c90']}
+sbi['server'][0]['tls']['client_auth'] = 'required'
+assert with_scp == want['nrf'], with_scp
+PY
 # The same for a run that is stopped while the UDM has the other ID.
 mkdir -p "${T}/stopped/stub"
 echo 1000 >"${T}/stopped/stub/clock"
-PATH="${T}/bin:${PATH}" STUB="${T}/stopped/stub" FAULT=waits NAMESPACE=nextg-demo VERIFY_CASE=issuer VERIFY_POLL=0 \
+PATH="${T}/bin:${PATH}" STUB="${T}/stopped/stub" FILES="${T}" FAULT=waits NAMESPACE=nextg-demo VERIFY_CASE=issuer VERIFY_POLL=0 \
   OUT="${T}/stopped" "${here}/scenario.sh" >"${T}/stopped/log" 2>&1 & stopped=$!
 until [[ -e "${T}/stopped/stub/waits" ]] || ! kill -0 "${stopped}" 2>/dev/null; do sleep 0.1; done
 given_back "${T}/stopped" && changed=no || changed=yes
@@ -156,6 +197,25 @@ ends-all mbs-owner end-other=204
 any-issuer issuer nrf-2: 200
 other-claim issuer ACCESS_TOKEN_CLAIM_MISMATCH/aud
 no-reject issuer refused=no
+past-the-scp scp without the SCP: session=yes
+not-by-the-scp scp the SCP found the UDM for: AMF=no SMF=no
+scp-asks-nobody scp no-certificate=200
+scp-takes-any-name scp other-name=200
+nswo-for-all nswo not allowed: EAP_AKA_PRIME
+other-msk nswo msk=other
+kseaf-too nswo kSeaf=yes
+amf-for-a-wlan nswo by-an-AMF: EAP_AKA_PRIME
+nswof-for-the-5gs nswo for-the-5GS: EAP_AKA_PRIME
+kausf-replaced nswo steered=no check-failed=yes
+no-steering nswo steered=no check-failed=no
+no-such-record nswo the record is not changed
+not-seeded plmns no settings for two PLMNs
+first-plmn-only plmns direct: 001-01=no 999-70=yes
+first-plmn-by-the-scp plmns scp: 001-01=no 999-70=yes
+old-registration plmns direct: 001-01=no 999-70=no
+token-of-the-first plmns for 001-01: token 999-70=201 001-01=403
+any-network plmns for 999-70: token 999-70=201 001-01=201
+any-plmn plmns for 001-02: token
 FAULTS
 ahead < <(while read -r fault name _; do echo "fault-${fault}|${name}|${fault}"; done <"${T}/faults")
 while read -r fault name text; do
@@ -164,6 +224,6 @@ while read -r fault name text; do
     && ok "${fault}: ${name} fails" || { nok "${fault}: ${name}"; cat "${T}/${d}/log"; }
 done <"${T}/faults"
 after_fault() { given_back "$1"; }
-fails no-profile 'credentials registrations mbs-owner issuer' 'the NRF answers 403 to the profile of'
+fails no-profile 'credentials registrations mbs-owner issuer scp nswo plmns' 'the NRF answers 403 to the profile of'
 stops restarted "containers restarted"
 finish
