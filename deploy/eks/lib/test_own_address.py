@@ -33,6 +33,7 @@ ASKS_LOOPBACK = {
     "demo-d446c-agent-oauth/scenario.sh": (1, ["nwdaf/nwdaf"]),
     "verify-ausf/scenario.sh": (1, ["ausf-verify/ausf"]),
     "verify-dccf/scenario.sh": (1, ["dccf/dccf"]),
+    "verify-exposure/ees.sh": (1, ["ees/ees"]),
     "verify-lmf/scenario.sh": (1, ["lmf/lmf"]),
     "verify-n2/scenario.sh": (1, ["mbsmf/mbsmf"]),
     "verify-nrf/scenario.sh": (1, ["nrf-verify/nrf"]),
