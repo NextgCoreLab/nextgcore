@@ -4,6 +4,9 @@
 # The UDR holds the AMF registration of the first UE, and policy data that this run stores.
 # VERIFY_CASE is one of these cases, or `all`, in this order:
 #
+#   suci       #3888  The registration of the first UE is there under its SUPI. With its SUCI in
+#                     the path instead, the UDR refuses every resource with 400: a SUCI is for the
+#                     UDM, and the ueId of the UDR is a SUPI or a GPSI.
 #   patch      #2971 #2972  Twelve PATCH requests at the same time, each adding a member to
 #                     one document, are all there afterwards; a member inside another one is
 #                     changed; a PATCH whose last instruction cannot be applied is refused
@@ -27,7 +30,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="patch subs container pod"
+CASES="suci patch subs container pod"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -82,6 +85,15 @@ print("claim" if "persistentVolumeClaim" in v else "emptyDir" if "emptyDir" in v
 
 # --- the cases -------------------------------------------------------------------------------
 # Each case_* sets `seen`, and returns 0 if that is what must be seen, 2 if it cannot be asked.
+case_suci() {
+  local ue=imsi-999700000000001 suci=suci-0-999-70-0000-0-0-0000000001 resource
+  status() { curl_udr -o /dev/null -w '%{http_code}' "${UDR}/subscription-data/$1/$2"; }
+  seen="supi=$(status "${ue}" context-data/amf-3gpp-access) suci="
+  for resource in context-data/amf-3gpp-access provisioned-data/am-data identity-data; do
+    seen+="$(status "${suci}" "${resource}"),"
+  done
+  [[ "${seen}" == "supi=200 suci=400,400,400," ]]
+}
 patch_policy() { # PATCH-ITEMS: prints the status
   curl_udr -o /dev/null -w '%{http_code}' -X PATCH -H 'content-type: application/json-patch+json' -d "$1" "${UDR}/${POLICY}"
 }

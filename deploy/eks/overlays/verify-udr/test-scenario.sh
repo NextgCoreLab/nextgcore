@@ -48,6 +48,9 @@ case "$*" in
   "rollout status deployment/udr --timeout="*) ! fault not-ready ;;
   "${curl} ${udr}/subscription-data/imsi-999700000000001/context-data/amf-3gpp-access")
     cat "${STUB}/amf" 2>/dev/null || echo '{"status":404,"cause":"CONTEXT_NOT_FOUND"}' ;;
+  "${curl} -o /dev/null -w %{http_code} ${udr}/subscription-data/imsi-999700000000001/context-data/amf-3gpp-access") printf 200 ;;
+  "${curl} -o /dev/null -w %{http_code} ${udr}/subscription-data/suci-0-999-70-0000-0-0-0000000001/"*)
+    if fault converts; then printf 404; elif fault identity && [[ "$*" == */identity-data ]]; then printf 404; else printf 400; fi ;;
   "${curl} ${policy}") cat "${STUB}/policy" 2>/dev/null || echo '{}' ;;
   "${curl} -o /dev/null ${policy}") ;;
   "${curl} -o /dev/null -w %{http_code} -X PUT -H content-type: application/json -d "*" ${policy}")
@@ -127,9 +130,10 @@ fails() { # FAULT CASES TEXT: with FAULT, on a claim, CASES fail and no other; T
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/fault-$1/log" | xargs)" == "$2" ]] \
     && grep -qF -- "$3" "${T}/fault-$1/log"; then ok "$1: fails${2:+ $2}"; else nok "$1"; cat "${T}/fault-$1/log"; fi
 }
-passes claim all claim '4 case(s), 0 skipped'
+passes claim all claim '5 case(s), 0 skipped'
 sed 's/^/# /' "${T}/claim/log"
-passes emptydir all emptyDir '3 case(s), 1 skipped'
+passes emptydir all emptyDir '4 case(s), 1 skipped'
+passes suci-alone suci claim '1 case(s), 0 skipped'
 passes patch-alone patch claim '1 case(s), 0 skipped'
 passes subs-alone subs claim '1 case(s), 0 skipped'
 passes container-alone container claim '1 case(s), 0 skipped'
@@ -139,6 +143,8 @@ while IFS='|' read -r f c text; do fails "${f}" "${c}" "${text}"; done <<'FAULTS
 memory|container pod|registration=lost policy=lost
 memory registers-again|container pod|registration=amf-2 policy=lost
 pod-only|pod|registration=lost policy=lost
+converts|suci|supi=200 suci=404,404,404,
+identity|suci|supi=200 suci=400,400,404,
 loses|patch|nested=204 refused=400 lost=7 m1=100 m2=2
 top-level|patch|nested=400 refused=400 lost=none m1=1 m2=2
 silent|patch|refused=204 lost=none m1=100 m2=200
