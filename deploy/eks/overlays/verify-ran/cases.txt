@@ -45,6 +45,10 @@ gtpu-extension-headers #892,#893 ^first=1 second=0 third=1 notifications=1 error
 # upf-loss: the gNB finds the dead N3 path, tells the AMF and releases the DRB. With the UPF back,
 # the next session works.
 upf-loss #888,#889 ^down=1 notify=1 drb-released=1 ping=[1-3]$
+# satellite: a cell on the ground goes to a satellite 600 km above the UE, the UE goes 500 km away,
+# the satellite goes up to 35,786 km, and the cell comes back to the ground. The timing advance is
+# that of the distance, in microseconds, the round trip is longer by it, and no ping is lost.
+satellite #1066 ^ground=none ping=5 delay=right leo=400[0-9] ping=5 delay=right moved=53[0-9][0-9] ping=5 delay=right geo=238[89][0-9][0-9] ping=5 delay=right back=none ping=5 delay=right registered=1 released=0 session=same$
 # amf-pause: the process of the AMF is stopped: the gNB gives the association up within 90 s and
 # releases its UE. When the AMF goes on, both are back.
 amf-pause #914 ^lost-after=([0-9]|[1-8][0-9]|90) released=1 back=yes ping=[1-3]$
