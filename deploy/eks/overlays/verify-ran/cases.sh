@@ -809,6 +809,42 @@ case_ng_removal() {
   await 15 gnb2 page
   seen+=" paged=$(count gnb2 page) at-the-first=$(($(count gnb page) - before))"
 }
+case_rfsp_change() {
+  local tap pings id tun reports
+  nf_with pcf 's/^( *)policy:$/&\
+\1  am_categories: [{category: verify-rfsp, rfsp: 7}]/' && start_gnb \
+    && { wire_bg tap.txt gnb-ran tap 600 38412 || { seen="no capture: $(cat "${S}/tap.txt")"; false; }; } || return
+  tap="${wired}"
+  start_ue 1001 || return
+  tun="$(addresses | awk 'NR == 1 {print $1}')"
+  on ue-ran ping -c 1200 -i 0.5 -I "${tun}" 10.45.0.1 >"${S}/ping.txt" 2>&1 & pings=$!
+  id="$(lines pcf am-created | sed -nE 's/.*\(id=([^,]+),.*/\1/p' | tail -1)"
+  # In a UE CONTEXT MODIFICATION REQUEST: IE 31, two octets, the second one the index less 1.
+  at_gnb() {
+    local last
+    last="$(ngap in initiating/40 "${S}/tap.txt" | sed -nE 's/.*001f400200([0-9a-f]{2}).*/\1/p' | tail -1)"
+    if [[ -n "${last}" ]]; then echo "$((16#${last} + 1))"; else echo none; fi
+  }
+  at_pcf() { own_sbi pcf "npcf-am-policy-control/v1/policies/${id}" --max-time 20 2>/dev/null | from_json 'd.get("rfsp")'; }
+  both() { [[ "$(at_gnb) $(at_pcf)" == "$1 $1" ]]; }
+  indexes() { wait_for "$1" both "$2"; echo "gnb=$(at_gnb) pcf=$(at_pcf)"; } # SECS INDEX
+  seen="3: applied=$(am_data 1001 '{rfspIndex: 3}') $(indexes 20 3)"
+  seen+="; 4: applied=$(am_data 1001 '{rfspIndex: 4}') $(indexes 20 4)"
+  category 1001 verify-rfsp || seen+="; the policy data is not stored"
+  seen+="; category: $(indexes 60 7)"
+  reports="$(count pcf am-updated)"
+  seen+="; 5: applied=$(am_data 1001 '{rfspIndex: 5}')"
+  await_n 20 $((reports + 1)) pcf am-updated && seen+=" reported=yes" || seen+=" reported=no"
+  sleep 5
+  seen+=" $(indexes 5 7)"
+  category 1001 || seen+="; the policy data is not removed"
+  seen+="; without: $(indexes 60 5)"
+  signal ue-ran ping INT || kill "${pings}"
+  wait "${pings}"
+  seen+="; unanswered=$(($(ngap in initiating/40 "${S}/tap.txt" | wc -l) - $(ngap out successful/40 "${S}/tap.txt" | wc -l)))"
+  seen+=" connections=$(count ue rrc-setup) lost=$(awk '/transmitted/ {print $1 - $4}' "${S}/ping.txt")"
+  kill "${tap}" 2>/dev/null
+}
 case_non_allowed_area() {
   local ue applied
   walk 120 2.5 85

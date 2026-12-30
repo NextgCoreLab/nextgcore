@@ -5,7 +5,8 @@
 #
 # Each case starts gnb-ran and ue-ran with the settings that it needs, so their logs are those of
 # the case alone. A case with a handover starts gnb2-ran as well. A case may change the
-# configuration of the AMF or the SMF, which is taken back after it. The first UE of the base is off during the run, so that the AMF has the UEs of the case only.
+# configuration of the AMF, the SMF or the PCF, which is taken back after it. The first UE of the
+# base is off during the run, so that the AMF has the UEs of the case only.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no NF may have restarted by itself.
@@ -265,9 +266,15 @@ am_data_back() { # the records without it, if a case changed one
   [[ "$(mongo 'db.subscribers.updateMany({imsi: /^9997000000010/}, {$unset: {am_data: 1}}); print("unset");')" == unset ]] \
     && rm "${S}/am-data"
 }
+category() { # SUBSCRIBER [NAME]: its subscriber category at the UDR, none without a NAME
+  printf '%s' "$1" >"${S}/category"
+  [[ "$(own_post udr "nudr-dr/v2/policy-data/ues/imsi-99970000000$1/am-data" "{\"subscCats\": [${2:+\"$2\"}]}" -X PUT)" =~ ^20[014]$ ]] || return
+  [[ -n "${2:-}" ]] || rm "${S}/category"
+}
+category_back() { [[ ! -e "${S}/category" ]] || category "$(cat "${S}/category")"; } # if a case left one
 
 # --- set-up ----------------------------------------------------------------------------------
-for f in core:amf core:smf sim:gnb sim:ue; do
+for f in core:amf core:smf core:pcf sim:gnb sim:ue; do
   config "nextg${f%:*}-configs" "${f#*:}.yaml" >"${S}/${f#*:}.yaml" && [[ -s "${S}/${f#*:}.yaml" ]] || die "no ${f#*:}.yaml"
 done
 grep -q '^nci: ' "${S}/gnb.yaml" || die "gnb.yaml has no nci"
@@ -308,6 +315,7 @@ finish() {
   scale upf 1; scale ausf 1; scale ue 1
   signal amf nf-binary CONT
   am_data_back || say "the subscribers keep their am_data"
+  category_back || say "a subscriber keeps its category"
   nfs_back
 }
 trap 'finish || say "an NF has not its configuration back"' EXIT
@@ -316,14 +324,15 @@ for c in ${CASES}; do
   [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
   printf '%s\n' "${c}" >"${S}/case" # where a run is, or was stopped
   seen="" node="" wired=""
-  mark amf udm smf
+  mark amf udm smf pcf
   "case_${c//-/_}"
   must="$(sed -nE "s/^${c} [^ ]+ //p" "${here}/cases.txt")"
   if [[ "${seen}" =~ ${must} ]]; then v=PASS; else v=FAIL failed+=" ${c}"; fi
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
   mkdir -p "${S}/${c}"
-  for who in ue gnb gnb2 amf smf; do log_of "${who}" >"${S}/${c}/${who}.log"; done
+  for who in ue gnb gnb2 amf smf pcf; do log_of "${who}" >"${S}/${c}/${who}.log"; done
   am_data_back || die "after ${c}: the subscribers have not their records back"
+  category_back || die "after ${c}: a subscriber keeps its category"
   nfs_back || die "after ${c}: an NF has not its configuration back"
 done
 r="$(restarts amf smf udm pcf)"

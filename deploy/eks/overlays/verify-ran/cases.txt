@@ -126,6 +126,10 @@ forbidden-area #1022,nextgcore#2683 ^applied=yes told=yes in-setup=yes applied=y
 # forbidden-area-amf: the same with a gNB that takes the flow for one of an emergency call and so
 # asks: the AMF refuses, the SMF and the target hear nothing.
 forbidden-area-amf nextgcore#3521 ^applied=yes refused=[1-9][0-9]* cause=HoTargetNotAllowed prepared=0 requests=0 ping=3 applied=yes notified=1 ping=3$
+# rfsp-change: another subscribed RFSP index is applied for a connected UE: the gNB is told it, and the
+# PCF gets it for its policy. While a subscriber category gives the UE an index of its own, the gNB
+# keeps that one; without the category it gets the subscribed one. The UE keeps its connection.
+rfsp-change nextgcore#3885 ^3: applied=yes gnb=3 pcf=3; 4: applied=yes gnb=4 pcf=4; category: gnb=7 pcf=7; 5: applied=yes reported=yes gnb=7 pcf=7; without: gnb=5 pcf=5; unanswered=0 connections=1 lost=[01]$
 # forwarding: 1000 numbered packets a second to the UE over a handover there and back: all of them
 # arrive, in their order.
 forwarding #901 ^handovers=2 lost=0 reordered=0 forwarded=2 no-end-marker=0$
