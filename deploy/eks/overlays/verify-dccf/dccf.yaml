@@ -1,6 +1,7 @@
 # The DCCF that verify-dccf asks. Its settings are the command line's. The config file is
-# used by the consent case only, which adds it to the command line for its time. scenario.sh
-# runs curl in the pod.
+# used by the cases consent and transfer only, which add one to the command line for their time.
+# scenario.sh runs curl in the pod. The container `nwdaf` has the certificate of an NWDAF and
+# runs no NF: the case transfer sends the requests of the consumer there.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,6 +13,11 @@ data:
     dccf:
       user_consent:
         required: true
+  transfer.yaml: |
+    dccf:
+      sbi:
+        oauth2:
+          require: true
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -100,10 +106,45 @@ spec:
             - name: config
               mountPath: /etc/nextgcore/config
               readOnly: true
+        - name: nwdaf
+          image: nextgcore-rust/dccf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait; done"]
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/nwdaf.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/nwdaf.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            # The urn:uuid of nwdaf.crt (docker/rust/certs/nf-identities.txt).
+            - name: NEXTGCORE_NWDAF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-00000000fdaf"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: nf-tls-nwdaf
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
       volumes:
         - name: nf-tls
           secret:
             secretName: nf-tls-dccf
+            defaultMode: 0440
+        - name: nf-tls-nwdaf
+          secret:
+            secretName: nf-tls-nwdaf
             defaultMode: 0440
         - name: config
           configMap:
