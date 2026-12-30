@@ -8,6 +8,7 @@
 #   gnb-two.yaml       up to three gNBs, the pods of one StatefulSet; not started
 #   ue-two.yaml        one UE or many; not started
 #   mbsmf.yaml         an MB-SMF, for the case broadcast; not started
+#   nsacf.yaml         three NSACFs, for the cases slice-areas...; not started
 #   nrf.yaml           the NRF's configuration, with the AMF Sets of both AMFs
 #   cases.txt          the cases, and what must be seen in each
 #   lines.txt          the log lines that the cases look for, as they are in the sources
@@ -31,6 +32,7 @@ resources:
   - gnb-two.yaml
   - ue-two.yaml
   - mbsmf.yaml
+  - nsacf.yaml
 patches:
   - path: nrf.yaml
   - target:

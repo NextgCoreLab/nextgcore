@@ -19,6 +19,7 @@ FAULT = os.environ.get('FAULT', '')
 SCENARIO = os.path.join(os.environ['OUT'], 'scenario')
 FIRST, SECOND = 'amf', 'amf-2'
 ID = {FIRST: '6b1d7e3c-0000-4000-8000-000000000af0', SECOND: '6b1d7e3c-0000-4000-8000-000000000af2'}
+PRIMARY, NORTH, SOUTH = 'nsacf', 'nsacf-north', 'nsacf-south'
 LINES = {}
 for text in open(HERE + '/lines.txt'):
     if not text.startswith('#') and text.strip():
@@ -95,6 +96,8 @@ class Cluster(dict):
                 if '# off' not in conf.splitlines():
                     for _ in range(1 if fault('one-amf') else conf.count('port: 38412')):
                         self.say(f'gnb-{i}', 'ng-setup')
+        elif name in (PRIMARY, NORTH, SOUTH):
+            self['taken'] = [t for t in self['taken'] if t[0] != name]
         elif name == 'ue-two':
             self['restarts'] = 0
             self['ue'] = {}
@@ -105,9 +108,62 @@ class Cluster(dict):
     def ues(self):
         return int(open(STUB + '/two-ues').read())
 
+    # --- the NSACFs --------------------------------------------------------------------------
+    # `taken` has [NSACF, `ue` or `session`, who]. North and south have a place each.
+    def leave(self, *what):
+        self['taken'] = [t for t in self['taken'] if t[1:] != list(what)]
+
+    def count(self, amf, moves=False):
+        """The UE in at the NSACF of its AMF. False: refused."""
+        if not self['pods'].get(PRIMARY):
+            return True
+        area = NORTH if amf == FIRST else SOUTH
+        if f'nsac_service_area: {area[6:]}' not in self.of(amf):
+            raise SystemExit(f'{amf} has not its area')
+        if not self['pods'][area]:
+            for _ in range(2 if fault('told-twice') else 1):
+                self.say(amf, 'nsacf-of-plmn', '"north"')
+            self['taken'] += [] if fault('no-fallback') else [[PRIMARY, 'ue', 'own']]
+            return True
+        if [t for t in self['taken'] if t[:2] == [area, 'ue']] and not fault('never-full'):
+            if not moves:
+                self.say(amf, 'nsac-refused')
+                return False
+            area = PRIMARY
+        self['taken'].append([area, 'ue', 'own'])
+        return True
+
+    def count_session(self):
+        if not self['pods'].get(PRIMARY):
+            return
+        if 'nsac_service_area: south' not in self.config('smf.yaml'):
+            raise SystemExit('the SMF has not its area')
+        if self['pods'][SOUTH]:
+            self['taken'].append([NORTH if fault('session-with-ue') else SOUTH, 'session', 'own'])
+        elif not self['silent']:
+            self['silent'] = True
+        else:
+            for _ in range(2 if fault('told-twice') else 1):
+                self.say('smf', 'nsacf-of-plmn', '"south"')
+            self['taken'] += [] if fault('no-fallback') else [[PRIMARY, 'session', 'own']]
+
+    def other_ue(self, nsacf, body):
+        info = json.loads(body)['ueACRequestInfo'][0]
+        flag = info['acuOperationList'][0]['updateFlag']
+        self.leave('ue', info['supi'])
+        if flag == 'INCREASE':
+            self['taken'].append([nsacf, 'ue', info['supi']])
+        return '403' if fault('other-refused') else '204'
+
     # --- the UE ------------------------------------------------------------------------------
     def register(self, amf, sessions=1):
         """An initial registration, with a challenge."""
+        self.leave('ue', 'own')
+        self.leave('session', 'own')
+        if not self.count(amf):
+            self['ue'] = {'amf': amf, 'state': 'idle', 'sessions': 0, 'address': 2, 'guti': amf}
+            return
+        self.count_session()
         self['ue'] = {'amf': amf, 'state': 'connected', 'sessions': sessions, 'address': 2, 'guti': amf}
         self['at'][amf] += 1
         self['udm'] = amf
@@ -143,6 +199,10 @@ class Cluster(dict):
 
     def moves(self, to, sessions):
         ue = self['ue']
+        if self['pods'].get(PRIMARY):
+            if not fault('counted-twice'):
+                self.leave('ue', 'own')
+            self.count(to, not fault('as-new-ue'))
         if not fault('still-there'):
             self['at'][ue['amf']] = 0
         ue['amf'], ue['sessions'] = to, sessions
@@ -258,6 +318,13 @@ class Cluster(dict):
 
     def http(self, pod, args):
         url = args[-1]
+        if url == 'http://127.0.0.1:7790/nnsacf-nsac/v1/slice-quotas/quota-1':
+            if not self['pods'][pod]:
+                return ''
+            n = [len([t for t in self['taken'] if t[:2] == [pod, what]]) for what in ('ue', 'session')]
+            return json.dumps({'currentUes': n[0], 'currentPduSessions': n[1], 'maxUes': 1})
+        if url.endswith('/nnsacf-nsac/v1/slices/ues'):
+            return self.other_ue(pod, args[args.index('-d') + 1])
         if url.endswith(':9090/metrics'):
             return f'# HELP x\namf_registered_ue_count {self["at"][pod]}\n'
         if url.endswith('/imsi-999700000001001/context-data/amf-3gpp-access'):
@@ -335,8 +402,13 @@ class Cluster(dict):
             if args[3] == 'ue-release 1' and not fault('not-idle'):
                 self.say('ue', 'rrc-released')
                 ue['state'] = 'idle'
-                if self.case('mobility-registration'):
+                if self.case('mobility-registration') or self.case('slice-areas'):
                     self.moves_idle()
+            return 'ok'
+        if args[-1] == 'deregister normal':
+            if not fault('stays-counted'):
+                self.leave('ue', 'own')
+                self.leave('session', 'own')
             return 'ok'
         if args[0] == 'nr-cli':
             return 'pdu-sessions:' + ''.join(f'\n- {i + 1}' for i in range(ue['sessions'])) + '\nqos-flows:\n- psi: 1'
@@ -376,11 +448,15 @@ class Cluster(dict):
             return ''
         if verb == 'rollout' and rest[0] == 'status':
             return ''
+        if args == ['rollout', 'restart', 'deployment/smf']:
+            self['logs']['smf'] = ''
+            return ''
         raise SystemExit(f'kubectl {joined}')
 
 
-NEW = {'pods': {FIRST: 1, SECOND: 0, 'gnb-two': 0, 'ue-two': 0, 'mbsmf': 0}, 'logs': {}, 'ue': {}, 'restarts': 0, 'env': [],
-       'at': {FIRST: 0, SECOND: 0}, 'plans': [], 'smf-stopped': False, 'gnb-stopped': False}
+NEW = {'pods': {FIRST: 1, SECOND: 0, 'gnb-two': 0, 'ue-two': 0, 'mbsmf': 0, PRIMARY: 0, NORTH: 0, SOUTH: 0}, 'logs': {}, 'ue': {}, 'restarts': 0, 'env': [],
+       'at': {FIRST: 0, SECOND: 0}, 'plans': [], 'taken': [], 'silent': False,
+       'smf-stopped': False, 'gnb-stopped': False}
 
 
 def model(args):

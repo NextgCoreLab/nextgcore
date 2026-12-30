@@ -72,6 +72,8 @@
 #                     step f with their own certificates
 #   probe-af,         deploy/eks/overlays/demo-d443a-edge-budget: the two consumers of
 #   probe-eec         its `callers` arm (callers.yaml), an EAS provider and an EEC
+#   nsacf-north,      deploy/eks/overlays/verify-two-amfs: the NSACFs of two NSAC
+#   nsacf-south       service areas, next to the primary one, nsacf
 #   udr-2, probe-af,  deploy/eks/overlays/verify-exposure: a second UDR, and the two AFs
 #   sbi-rt-af         of its AF pod
 #   hss               deploy/eks/profiles/epc: its Secret hss-sbi-tls, made by hand
@@ -104,6 +106,8 @@ dccf    DCCF    6b1d7e3c-0000-4000-8000-00000000dccf  172.23.0.36
 scp     SCP     6b1d7e3c-0000-4000-8000-000000005c90  172.23.0.37
 sepp    SEPP    6b1d7e3c-0000-4000-8000-00000005e990  172.23.0.38
 amf-2         AMF     6b1d7e3c-0000-4000-8000-000000000af2  -
+nsacf-north   NSACF   6b1d7e3c-0000-4000-8000-00000005acfa  -
+nsacf-south   NSACF   6b1d7e3c-0000-4000-8000-00000005acfb  -
 udm-2         UDM     6b1d7e3c-0000-4000-8000-000000000d12  -
 nef           NEF     6b1d7e3c-0000-4000-8000-000000000ef0  -
 nwdaf-mtlf    NWDAF   d441e000-0468-4000-8000-00000000f001  -

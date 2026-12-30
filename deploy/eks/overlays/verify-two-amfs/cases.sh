@@ -182,6 +182,73 @@ case_other_integrity() {
   seen+=" registered=$(count ue registered) ping=$(ping_dn) challenges=$(challenges) second=$(ues_at amf-2)"
 }
 
+# --- NSAC service areas ----------------------------------------------------------------------
+in_area() { printf '%s' 's/^( *)amf_name: .*/&\
+\1nsac_service_area: '"$1/"; } # AREA: a change of an AMF's settings
+areas() { # the AMFs in north and south, the SMF in south, and the three NSACFs
+  local nf
+  areas_on=1
+  for nf in ${NSACFS}; do start "${nf}" || { seen="${nf} did not start"; return 1; }; done
+  amfs "${OWN_SET}" "$(in_area north)" "$(in_area south)" || return
+  config nextgcore-configs smf.yaml >"${S}/smf.yaml" && cp "${S}/smf.yaml" "${S}/smf-south.yaml" || return
+  sed -E 's/^smf:$/&\
+  nsac_service_area: south/' "${S}/smf.yaml" >"${S}/smf-south.yaml"
+  grep -q nsac_service_area "${S}/smf-south.yaml" || { seen="smf.yaml has not what the case changes"; return 1; }
+  smf_changed=1
+  patch_file nextgcore-configs smf.yaml "${S}/smf-south.yaml" && roll smf || { seen="the SMF did not start"; return 1; }
+  smf_from=0
+}
+quota() { # NSACF: `UES SESSIONS` that it counts itself, or `- -`
+  on "$1" curl -s --http2-prior-knowledge --max-time 5 http://127.0.0.1:7790/nnsacf-nsac/v1/slice-quotas/quota-1 2>/dev/null \
+    | from_json '"%d %d" % (d["currentUes"], d["currentPduSessions"])' | grep . || echo "- -"
+}
+quotas() { # UES/SESSIONS, each at north+south+primary
+  printf '%s %s %s\n' "$(quota nsacf-north)" "$(quota nsacf-south)" "$(quota nsacf)" | awk '{print $1 "+" $3 "+" $5 "/" $2 "+" $4 "+" $6}'
+}
+are_quotas() { [[ "$(quotas)" == "$1" ]]; }
+counted() { wait_for 60 are_quotas "$1"; quotas; } # WANT: the counts, once they are WANT or after a while
+other_ue() { # NSACF INCREASE|DECREASE N: a UE of another AMF
+  local status
+  status="$(sbi 5 "$1" nnsacf-nsac/v1/slices/ues -o /dev/null -w '%{http_code}' -d "{\"nfId\": \"aaaaaaaa-3008-4000-8000-000000000001\",
+    \"ueACRequestInfo\": [{\"supi\": \"imsi-99970000000$3\", \"anType\": \"3GPP_ACCESS\",
+    \"acuOperationList\": [{\"updateFlag\": \"$2\", \"snssai\": {\"sst\": 1}}]}]}")"
+  [[ "${status}" == 204 ]] || { seen+=" and $1 answers ${status} to the other UE"; return 1; }
+}
+leaves() { # the UE and the other one in the south, until nothing is counted
+  cli deregister normal >/dev/null
+  other_ue nsacf-south DECREASE 3012 || return
+  seen+=" left=$(counted 0+0+0/0+0+0)"
+}
+case_slice_areas() {
+  areas && two_gnbs && other_ue nsacf-north INCREASE 3011 && other_ue nsacf-south INCREASE 3012 \
+    && start_ues 1 "$(route 10 80,0)" || return
+  await 90 amf nsac-refused
+  seen="refused=$(count amf nsac-refused)"
+  other_ue nsacf-north DECREASE 3011 || return
+  kill_ue && wait_for 120 has_session || { seen+=" and then the UE has no session"; return; }
+  seen+=" north=$(counted 1+1+0/0+1+0)"
+  sleep 60 # it is at x = 80 now, and still connected to gNB 0
+  release_ue && await_n 90 2 ue registered || { seen+=" and the UE does not register anew"; return; }
+  wait_for 40 answered
+  seen+=" ping=$(ping_dn) at=$(settled_at second) moved=$(counted 0+1+1/0+1+0)"
+  leaves && stop nsacf-north || return
+  sleep 10 # the NRF tells the AMF
+  kill_ue && wait_for 120 has_session || { seen+=" and the UE is not back"; return; }
+  seen+=" without-north=$(counted -+0+1/-+1+0) told=$(count amf nsacf-of-plmn)"
+}
+case_slice_areas_handover() {
+  areas && neighbours && other_ue nsacf-south INCREASE 3012 && start_ue "$(route 5 100,0)" || return
+  seen="north=$(counted 1+1+0/0+1+0)"
+  handed_over 1
+  seen+=" handed-over=$(count ue handed-over)"
+  wait_for 40 answered
+  seen+=" ping=$(ping_dn) at=$(settled_at second) moved=$(counted 0+1+1/0+1+0)"
+  leaves && stop nsacf-south || return
+  # The first session finds that the NSACF does not answer, and is not counted.
+  kill_ue && wait_for 120 has_session && sleep 10 && kill_ue && wait_for 120 has_session || { seen+=" and the UE is not back"; return; }
+  seen+=" without-south=$(counted 1+-+0/0+-+1) told=$(count smf nsacf-of-plmn)"
+}
+
 # --- MBS -------------------------------------------------------------------------------------
 # NG SETUP REQUESTs of gNB 77 with TAC 1 and of gNB 78 with TAC 2, PLMN 999-70, S-NSSAI 1. Then the
 # answers to the BROADCAST SESSION SETUP REQUEST and RELEASE REQUEST of the TMGI 003235.
