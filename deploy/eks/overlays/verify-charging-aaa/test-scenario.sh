@@ -228,6 +228,9 @@ assert offline == dict(base, charging={'chf': 'http://chf:8000', 'volume_limit_b
 server = {'address': '10.0.0.9', 'secret_file': '/dn-aaa/shared'}
 assert read('smf-aaa')['smf'] == dict(base, secondary_authentication=[{'dnn': 'office', 'when': 'always', 'dynamic_authorization': True, 'timeout_ms': 1000,
     'attempts': 2, 'servers': [server]}])
+subscribed = read('smf-aaa')
+subscribed['smf']['secondary_authentication'][0]['when'] = 'subscribed'
+assert read('smf-aaa-subscribed') == subscribed
 assert online == dict(base, charging={'chf': 'http://chf:8000', 'default_rating_group': 9, 'redirect_addresses': ['192.0.2.10'],
     'filter_lists': {'top-up': ['permit out 6 from 192.0.2.10 8080 to assigned']}}), online
 gnb, one, two = (read(n) for n in ('gnb', 'gnb-1', 'gnb-2'))
@@ -296,6 +299,14 @@ asked-for-all aaa-accept ue-1 has no session: server=none smf=none
 asks-twice aaa-accept when asked: server=dropped,identity
 no-eap-result aaa-accept smf=accepted ue=none
 result-not-counted aaa-accept counted=0
+asked-for-all aaa-subscribed not asked for: server=identity,challenge
+not-asked aaa-subscribed asked for: server=none smf=none
+text-is-yes aaa-subscribed ue-1 gets no reject: server=identity
+text-is-no aaa-subscribed ue-1 gets no reject: server=none
+other-refusal aaa-subscribed cause=29
+left-at-upf aaa-subscribed at-upf=1 warned=yes
+no-warning aaa-subscribed warned=no
+names-subscriber aaa-subscribed warned=with-the-subscriber
 any-password aaa-wrong-password ue-1 gets no reject: server=identity,challenge,md5,accept
 no-eap-result aaa-wrong-password smf=rejected ue=none
 other-cause aaa-wrong-password cause=26

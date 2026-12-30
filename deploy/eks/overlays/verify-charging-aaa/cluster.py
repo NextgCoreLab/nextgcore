@@ -34,7 +34,7 @@ except FileNotFoundError:
     state = {'pods': {}, 'smf': open(FILES + '/smf.yaml').read(), 'smf_log': [], 'chf': ['up'], 'plan': {}, 'runs': {},
              's': None, 'sessions': 0, 'rule': '', 'online': False, 'cell': 1, 'restarts': 0, 'apps': {}, 'policies': {},
              'asked': 0, 'window': 0, 'not_charged': 0, 'hosts': 0, 'env': '', 'secret': None, 'aaa': [], 'aaa_plan': {},
-             'ue_log': [], 'counts': {}, 'upf': 0, 'rate': None, 'address': '10.45.0.2', 'behind': False, 'taken': []}
+             'ue_log': [], 'udr_log': ['a line'], 'counts': {}, 'upf': 0, 'rate': None, 'address': '10.45.0.2', 'behind': False, 'taken': []}
     state['smf_log'].append('Charging is off: no CHF is configured (smf.charging.chf), named by the PCF, or')
 
 
@@ -238,7 +238,18 @@ def dn_aaa_session():
     state['upf'], state['rate'], state['address'], plan = 0, None, '10.45.0.2', state['aaa_plan']
     if fault('asks-twice') and 'identity_in_request: false' in session:
         state['aaa'].append('dropped')
-    if (dnn == 'office' or fault('asked-for-all')) and not fault('not-asked'):
+    needed = dnn == 'office'
+    if 'when: subscribed' in state['smf']:
+        found = re.search(r"o\.secondary_auth = ([^;]+);", state['seed'])
+        needed = found is not None and (found[1] == 'true' or fault('text-is-yes'))
+        if found and found[1] != 'true' and not fault('text-is-yes') and not fault('text-is-no'):
+            who = 'imsi-999700000000301: ' if fault('names-subscriber') else ''
+            if not fault('no-warning'):
+                state['udr_log'].append(f'WARN {who}the DNN "office" of a subscriber record is not served: its secondary_auth is neither true nor false')
+            state['ue_log'].append(f"PDU Session Establishment Reject: cause X (#{'29' if fault('other-refusal') else '27'})")
+            state['upf'] = 1 if fault('left-at-upf') else 0
+            return
+    if (needed or fault('asked-for-all')) and not fault('not-asked'):
         if not authentication(own and {'password_file': own[1]}):
             state['ue_log'].append(f"PDU Session Establishment Reject: cause X (#{'26' if fault('other-cause') else '29'})")
             state['upf'] = 1 if fault('left-at-upf') else 0
@@ -495,6 +506,6 @@ if args[0] == 'logs':
     name = args[1].split('/')[1]
     if name == 'chf':
         flush()
-    logs = {'chf': state['chf'], 'smf': state['smf_log'], 'aaa': state['aaa'], 'ue-1': state['ue_log']}
+    logs = {'chf': state['chf'], 'smf': state['smf_log'], 'aaa': state['aaa'], 'ue-1': state['ue_log'], 'udr': state['udr_log']}
     end('\n'.join(logs.get(name, ['a line'])))
 sys.exit(f'not known: {text}')
