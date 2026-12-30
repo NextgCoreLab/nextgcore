@@ -80,6 +80,10 @@
 #                     (docs-book/src/configuration/hss.md)
 #                     and deploy/eks/profiles/interworking, whose Secret is issued as
 #                     the other NFs' are
+#   ausf-2, udr-3,    deploy/eks/overlays/verify-two-nfs: a second NF of a type, or a third
+#   pcf-2, smf-2,     one, and the EASDFs; udm-2, udr-2 and nef are there too
+#   easdf, easdf-2,
+#   easdf-3
 # Outside this repo (docker-compose.sbi-roundtrip.yml fills their volumes):
 #   sbi-rt-af,        nextgsim's interop-e2e nightly: its sbi-roundtrip client
 #   sbi-rt-nef,       registers at the default stack's NRF as an AF, a NEF and
@@ -109,6 +113,13 @@ amf-2         AMF     6b1d7e3c-0000-4000-8000-000000000af2  -
 nsacf-north   NSACF   6b1d7e3c-0000-4000-8000-00000005acfa  -
 nsacf-south   NSACF   6b1d7e3c-0000-4000-8000-00000005acfb  -
 udm-2         UDM     6b1d7e3c-0000-4000-8000-000000000d12  -
+ausf-2        AUSF    6b1d7e3c-0000-4000-8000-00000000a052  -
+udr-3         UDR     6b1d7e3c-0000-4000-8000-000000000d03  -
+pcf-2         PCF     6b1d7e3c-0000-4000-8000-000000000cf2  -
+smf-2         SMF     6b1d7e3c-0000-4000-8000-0000000005f2  -
+easdf         EASDF   6b1d7e3c-0000-4000-8000-00000000ea5d  -
+easdf-2       EASDF   6b1d7e3c-0000-4000-8000-0000000ea5d2  -
+easdf-3       EASDF   6b1d7e3c-0000-4000-8000-0000000ea5d3  -
 nef           NEF     6b1d7e3c-0000-4000-8000-000000000ef0  -
 nwdaf-mtlf    NWDAF   d441e000-0468-4000-8000-00000000f001  -
 nwdaf-anlf    NWDAF   d441e000-0468-4000-8000-00000000a001  -

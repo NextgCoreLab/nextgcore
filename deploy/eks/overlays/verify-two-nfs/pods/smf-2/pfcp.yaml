@@ -1,0 +1,16 @@
+# The UPF takes PFCP from the SMFs whose names it is given (UPF_PFCP_ALLOWED_PEERS), so the
+# second SMF has a name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: smf-2-pfcp
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: pfcp
+      port: 8805
+      targetPort: 8805
+      protocol: UDP

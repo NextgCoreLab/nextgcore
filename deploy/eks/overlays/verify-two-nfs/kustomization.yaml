@@ -1,0 +1,52 @@
+# verify-two-nfs: two or three NFs of one type, checked on running pods. Not a demo, so no mode and
+# no toggles:
+#
+#   k8s/demo-check.sh verify-two-nfs                      every case
+#   VERIFY_CASE=slices k8s/demo-check.sh verify-two-nfs   one of them (cases.sh lists them)
+#
+#   pods/              the further NFs and two UEs, none of them started; pods/nf is what the NFs
+#                      have in common, pods/ue the same for the UEs
+#   scenario.sh        the run and what its cases share
+#   cases.sh           the cases
+#   counts.py          what an NF was asked, from its metrics
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the
+#                      kubectl they use
+#
+# The first NF of each type, the gNB and the UPF are those of the demo base. ClusterIP only, no
+# host path but the UEs' /dev/net/tun and no node change, so EKS, kind and OpenShift run the same
+# render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - config.yaml
+  - pods/ausf-2
+  - pods/easdf
+  - pods/easdf-2
+  - pods/easdf-3
+  - pods/nef
+  - pods/pcf-2
+  - pods/smf-2
+  - pods/udm-2
+  - pods/udr-2
+  - pods/udr-3
+  - pods/ue-1
+  - pods/ue-2
+patches:
+  - target:
+      kind: Deployment
+      name: upf
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: upf
+      spec:
+        template:
+          spec:
+            containers:
+              - name: upf
+                env:
+                  - name: UPF_PFCP_ALLOWED_PEERS
+                    value: smf-pfcp.nextg-system.svc.cluster.local,smf-2-pfcp.nextg-system.svc.cluster.local
