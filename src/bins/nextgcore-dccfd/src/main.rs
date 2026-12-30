@@ -629,12 +629,14 @@ async fn main() -> Result<()> {
 }
 
 /// Every Ndccf service this DCCF serves, with the NF types of its consumers in
-/// TS 23.288 Table 8.1-1 (#2907), and the SCP that forwards for them.
+/// TS 23.288 Table 8.1-1 (#2907), the DCCF that hands over a subscription (TS 29.574
+/// clause 4.2.1.3.2, #3929), and the SCP that forwards for them.
 const DCCF_SERVICES: &[(nextgcore_sbi::types::SbiServiceType, &[&str])] = &[
     (
         nextgcore_sbi::types::SbiServiceType::NdccfDatamanagement,
         &[
-            "NWDAF", "PCF", "NSSF", "AMF", "SMF", "NEF", "AF", "ADRF", "LMF", "UDM", "NRF", "SCP",
+            "NWDAF", "PCF", "NSSF", "AMF", "SMF", "NEF", "AF", "ADRF", "LMF", "UDM", "NRF", "DCCF",
+            "SCP",
         ],
     ),
     (
@@ -1787,7 +1789,8 @@ mod data_management_tests {
             service["allowedNfTypes"].clone()
         };
         let data = serde_json::json!([
-            "NWDAF", "PCF", "NSSF", "AMF", "SMF", "NEF", "AF", "ADRF", "LMF", "UDM", "NRF", "SCP"
+            "NWDAF", "PCF", "NSSF", "AMF", "SMF", "NEF", "AF", "ADRF", "LMF", "UDM", "NRF", "DCCF",
+            "SCP"
         ]);
         assert_eq!(consumers("ndccf-datamanagement"), data);
         assert_eq!(
