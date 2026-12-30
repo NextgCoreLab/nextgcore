@@ -1,0 +1,41 @@
+# The base's nrf.yaml with the second AMF: in the AMF Set of the first one for some cases, and in
+# a set of its own for the others.
+# base-diff: nrf.yaml nrf.nf_set_allowlist
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextgcore-configs
+  namespace: nextg-demo
+data:
+  nrf.yaml: |
+    logger:
+      level: info
+    nrf:
+      serving:
+      - plmn_id:
+          mcc: '999'
+          mnc: '70'
+      sbi:
+        server:
+        - address: 0.0.0.0
+          advertise: nrf.nextg-system.svc.cluster.local
+          port: 7777
+          tls:
+            enabled: true
+            cert: /etc/nextgcore/certs/nrf.crt
+            key: /etc/nextgcore/certs/nrf.key
+            ca: /etc/nextgcore/certs/ca.crt
+            client_auth: optional
+            min_version: '1.2'
+      nf_set_allowlist:
+      - nf_set_id: set001.region02.amfset.5gc.mnc070.mcc999
+        nf_types:
+        - AMF
+        nf_instance_ids:
+        - 6b1d7e3c-0000-4000-8000-000000000af0
+        - 6b1d7e3c-0000-4000-8000-000000000af2
+      - nf_set_id: set002.region02.amfset.5gc.mnc070.mcc999
+        nf_types:
+        - AMF
+        nf_instance_ids:
+        - 6b1d7e3c-0000-4000-8000-000000000af2

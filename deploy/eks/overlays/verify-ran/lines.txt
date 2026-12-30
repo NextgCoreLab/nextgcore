@@ -90,6 +90,7 @@ amf pws-restart        PWS RESTART INDICATION from association
 amf location-control   UE {amf_ue_ngap_id}: Location Reporting Control sent for {what}
 amf ho-not-allowed     UE {ue_id}: its subscription does not allow {target}: refusing the handover with ho-target-not-allowed
 amf transfer-refused   UE {}: N1N2MessageTransfer for PDU session {psi} refused: the UE is in a non-allowed area
+amf sdm-applied        UE {}: Nudm_SDM data change notification applied{}
 amf ng-removed         NG interface of association {association_id} removed by the gNB
 smf ho-preparing       SM Context Update (HANDOVER_REQUIRED) for ref={sm_context_ref}: PREPARING
 smf unreachable        UE of ref={sm_context_ref} unreachable ({}): no paging for downlink data

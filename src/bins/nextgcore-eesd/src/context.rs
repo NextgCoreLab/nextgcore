@@ -27,6 +27,7 @@ use crate::types::{
     EasDiscoveryNotification, EasDiscoverySubscription, EasProfile, EasRegistration,
 };
 use crate::ue_position::UePosition;
+use nextgcore_sbi::log_redact::log_ue;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -1958,11 +1959,12 @@ impl EesContext {
         self.make_acr_room(&mut states, &live, Some(&key), by)?;
         put_s_ees_acr(&mut states, key, state.clone(), &live);
         drop(states);
+        let ue = log_ue(&req.ue_id);
         log::info!(
-            "ACR completed (stub notify): ueId={} tEasId={}",
-            req.ue_id,
+            "ACR completed (stub notify): ueId={ue} tEasId={}",
             req.t_eas_id
         );
+        log::debug!("{ue} is {}", req.ue_id);
         Ok(state)
     }
 
@@ -2105,18 +2107,18 @@ impl EesContext {
                 .collect();
             (st, first, in_use)
         };
+        let ue = log_ue(&info.ue_id);
+        log::debug!("{ue} is {}", info.ue_id);
         if !first {
             log::info!(
-                "ACR status update: ueId={} ACT result {} for an ACR already {:?}: ignored",
-                info.ue_id,
+                "ACR status update: ueId={ue} ACT result {} for an ACR already {:?}: ignored",
                 info.act_result,
                 state.status
             );
             return Some(AcrStatusUpdated { state, first });
         }
         log::info!(
-            "ACR status update: ueId={} status={status:?} (ACT result {})",
-            info.ue_id,
+            "ACR status update: ueId={ue} status={status:?} (ACT result {})",
             info.act_result
         );
         if status == AcrStatus::Failed
@@ -2133,9 +2135,8 @@ impl EesContext {
                     .count();
                 log::info!(
                     "ACR cancelled: removed {removed} of {} transferred EEC context(s) for \
-                     ueId={} (the rest another ACR still relies on)",
-                    ids.len(),
-                    info.ue_id
+                     ueId={ue} (the rest another ACR still relies on)",
+                    ids.len()
                 );
             }
         }

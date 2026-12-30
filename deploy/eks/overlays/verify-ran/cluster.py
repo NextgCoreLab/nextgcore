@@ -213,13 +213,14 @@ class Cluster(dict):
         self.packet(json.dumps({'reportList': [{'type': 'PRESENCE_IN_AOI_REPORT', 'areaList': [
             {'presenceInfo': {'presenceState': presence, 'ncgiList': [{'nrCellId': '000000020'}]}}]}]}), 'notified.txt')
 
-    def am_data(self, changes):
-        for change in changes:
-            areas = change.get('newValue')
-            tacs = [t for a in (areas if isinstance(areas, list) else (areas or {}).get('areas', [])) for t in a['tacs']]
-            self['forbidden' if change['path'] == '/forbiddenAreas' else 'service-area'] = [t[2:] for t in tacs]
-            if change['op'] == 'REMOVE' and fault('stays-forbidden'):
-                self['forbidden'] = ['0002']
+    def am_data(self, given):
+        """The UDR, the UDM and the AMF take the `am_data` of the record."""
+        areas = {key: re.findall(r'"00(\w{4})"', text) for key, text in
+                 (part.split(':', 1) for part in re.findall(r'\w+Areas: \[.*?\]\}\]|\w+Restriction: \{.*?\]\}\]', given))}
+        self['forbidden'], self['service-area'] = areas.get('forbiddenAreas', []), areas.get('serviceAreaRestriction', [])
+        if fault('stays-forbidden') and not areas:
+            self['forbidden'] = ['0002']
+        self.say('amf', 'sdm-applied', 1, '')
         if not fault('gnb-not-told') and not (fault('change-not-told') and '0003' in self['service-area']):
             self.ngap('in', 'initiating/4', self.restrictions())
 
@@ -386,7 +387,17 @@ class Cluster(dict):
         if self.case('periodic-registration') and n > 100:
             for _ in range(3):
                 self.say('ue', 't3512-end' if fault('connected-update') else 't3512-restart')
-        return f'{n} packets transmitted, {n} received, 0% packet loss'
+        trip = 1.2 + (0 if fault('no-delay') or not by_ue else (self.advance() or 0) / 1000)
+        if fault('delay-stays') and self.get('was-in-orbit'):
+            trip = 240
+        return f'{n} packets transmitted, {n} received, 0% packet loss\nrtt min/avg/max/mdev = {trip}/{trip + 1}/{trip + 9}/0.5 ms'
+
+    def advance(self):
+        """The timing advance of the UE of the case satellite, in microseconds."""
+        orbit = self.get('orbit')
+        if fault('stays-near') and orbit:
+            orbit = 'leo'
+        return {None: None, 'leo': 5328.3 if self.get('far') else 4002.8, 'geo': 238895.0}[orbit]
 
     def signal(self, name, which):
         ue = self['ue']
@@ -420,6 +431,11 @@ class Cluster(dict):
             if ue.get('new-flow'):
                 flows.append((2, 1, '' if fault('no-rates') else '  gfbr-uplink: 1000000\n  mfbr-uplink: 1000000\n'))
             return text + 'qos-flows:\n' + ''.join(f'- psi: 1\n  qfi: {q}\n  five-qi: {f}\n{r}' for q, f, r in flows)
+        if words[0] == 'location':
+            if len(words) > 1 and not fault('ue-stays'):
+                self['far'] = True
+            ta = self.advance()
+            return 'latitude_deg: 48.140000\n' + (f'timing_advance_us: {ta}\ndoppler_hz: 0.0\n' if ta else '')
         if words[0] == 'deregister':
             self['registered'] = 0
             ue['sessions'], ue['state'] = [], 'idle'
@@ -484,6 +500,13 @@ class Cluster(dict):
             ncc = 0 if fault('old-ncc') else ue.get('ncc', 0)
             self.say('ue', 'suspended', '0x1', '5', 1, ncc)
             ue['state'], ue['t380'] = 'inactive', int(words[2]) if len(words) > 2 else 0
+        if words[0] == 'satellite':
+            self['orbit'] = words[2] if words[1] == 'on' else None
+            self['was-in-orbit'] = words[1] == 'off'
+            if words[1] == 'off' and fault('new-session'):
+                self.say('ue', 'rrc-released')
+                self.say('ue', 'registered')
+                ue['sessions'] = [2]
         if words[0] == 'amf-list':
             return 'amfs:\n  - id: 2\n    name: amf'
         if words[0] == 'ng-removal' and words[1] == '2':
@@ -512,9 +535,6 @@ class Cluster(dict):
             return '200'
         if url.endswith('registrations/amf-3gpp-access'):
             return json.dumps({'deregCallbackUri': 'http://amf:7777/dereg'})
-        if url.endswith('/context-data/sdm-subscriptions'):
-            return json.dumps([{'callbackReference': 'http://amf:7777/namf-callback/v1/x/sdmsubscription-notify/t'},
-                               {'callbackReference': 'http://smf:7777/other'}])
         if url.endswith('registrations/smf-registrations/1'):
             return json.dumps({} if fault('no-registration') else {'deregCallbackUri': 'http://smf:7777/dereg'})
         if url.endswith('registrations/smf-registrations'):
@@ -524,9 +544,6 @@ class Cluster(dict):
             self.say('amf', 'location-control', 1, 'no more reports')
             return ''
         data = json.loads(args[args.index('--data') + 1])
-        if url.endswith('/sdmsubscription-notify/t'):
-            self.am_data(data['notifyItems'][0]['changes'])
-            return '400' if fault('not-taken') else '204'
         if url.endswith('/provide-loc-info'):
             return json.dumps({'currentLoc': not fault('last-known')})
         if url.endswith('namf-evts/v1/subscriptions'):
@@ -576,6 +593,10 @@ class Cluster(dict):
     def mongo(self, script):
         if 'bulkWrite' in script:
             return 'seeded 12' if fault('not-seeded') else 'seeded 330'
+        if '$unset' in script:
+            return 'MongoServerError' if fault('record-kept') else 'unset'
+        if 'am_data' in script and not fault('not-taken'):
+            self.am_data(script[script.index('am_data: ') + 9:])
         if 'upu_info' in script:
             if self.case('inactive-paging'):
                 self.sends()

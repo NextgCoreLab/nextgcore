@@ -15,12 +15,14 @@ mod store_open;
 use anyhow::{Context, Result};
 use clap::Parser;
 use nextgcore_sbi::callback::CallbackUri;
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::oauth::JwksCache;
 use nextgcore_sbi::server::{
     send_bad_request, send_error, send_method_not_allowed, send_not_found, SbiServer,
     SbiServerConfig as NextgcoreSbiServerConfig,
 };
+use nextgcore_udrd::am_data;
 use nextgcore_udrd::app_data::{self, DataSet, FilterProblem};
 use nextgcore_udrd::data_store::{
     self, change_in_order, notify_application_data_change, notify_exposure_data_change,
@@ -1034,6 +1036,18 @@ async fn udr_sbi_route(request: SbiRequest) -> SbiResponse {
         return handle_group_id_map(&parts, method, &request);
     }
 
+    // #3878: which UE a name in the other lines stands for; at this level only.
+    let ue = match parts[2..] {
+        ["subscription-data", "subs-to-notify", ..] => None,
+        ["subscription-data" | "exposure-data", ue, ..] | ["policy-data", "ues", ue, ..] => {
+            Some(ue)
+        }
+        _ => None,
+    };
+    if let Some(ue) = ue {
+        log::debug!("Request for {name}: {method} {path}", name = log_ue(ue));
+    }
+
     if service != "nudr-dr" {
         log::warn!("Unknown service: {service}");
         return send_not_found(&format!("Unknown service: {service}"), None);
@@ -1284,7 +1298,10 @@ async fn handle_subscription_data(
     };
     // #3888: a SUCI is not a VarUeId. The UDM de-conceals it (TS 33.501 §6.12.5).
     if ue_id.starts_with("suci-") {
-        log::warn!("Refused a SUCI as the ueId of subscription-data");
+        log::warn!(
+            "[{ue}] Refused a SUCI as the ueId of subscription-data",
+            ue = log_ue(ue_id)
+        );
         return send_bad_request(
             "The ueId is a SUPI or a GPSI, not a SUCI",
             Some("MANDATORY_IE_INCORRECT"),
@@ -1314,7 +1331,10 @@ async fn handle_subscription_data(
         // but are not backed by the subscriber DB in this UDR instance.
         // Return 404 NOT_FOUND (not 400) so the caller knows the form is
         // syntactically valid but not provisioned (udrd-06).
-        log::info!("VarUeId form not in subscriber DB, returning 404: {ue_id}");
+        log::info!(
+            "[{ue}] VarUeId form not in subscriber DB, returning 404",
+            ue = log_ue(ue_id)
+        );
         return send_not_found(
             &format!("VarUeId form not in subscriber DB: {ue_id}"),
             Some("NOT_FOUND"),
@@ -1329,7 +1349,7 @@ async fn handle_subscription_data(
             Some("NOT_SUPPORTED"),
         );
     } else {
-        log::warn!("Invalid SUPI type: {ue_id}");
+        log::warn!("[{ue}] Invalid SUPI type", ue = log_ue(ue_id));
         return send_bad_request(&format!("Invalid SUPI type: {ue_id}"), Some("INVALID_SUPI"));
     };
     let supi = supi.as_str();
@@ -1453,7 +1473,7 @@ async fn handle_identity_data(ue_id: &str, method: &str, request: &SbiRequest) -
         return send_method_not_allowed(method, "identity-data");
     }
     let _ = request;
-    log::info!("[{ue_id}] GET identity-data");
+    log::info!("[{ue}] GET identity-data", ue = log_ue(ue_id));
     // GCI/GLI are valid VarUeId forms the subscriber DB does not hold: 404, as on
     // the other subscription-data resources (udrd-06).
     if ue_id.starts_with("gci-") || ue_id.starts_with("gli-") {
@@ -1516,7 +1536,10 @@ fn store_write_failure<'a>(e: &nextgcore_dbi::DbiError, failed: &'a str) -> &'a 
 /// 6.1.7.3-1 `USER_NOT_FOUND`), and a UDM / AUSF would reject the UE rather than
 /// retry.
 fn store_outage(ue_id: &str, what: &str, e: &nextgcore_dbi::DbiError) -> SbiResponse {
-    log::error!("[{ue_id}] {what}: the subscriber store failed: {e}");
+    log::error!(
+        "[{ue}] {what}: the subscriber store failed: {e}",
+        ue = log_ue(ue_id)
+    );
     send_error(
         500,
         "Internal Server Error",
@@ -1759,13 +1782,13 @@ async fn handle_auth_data(
 
     match (resource, method) {
         ("authentication-subscription", "GET") => {
-            log::info!("[{supi}] GET authentication-subscription");
+            log::info!("[{ue}] GET authentication-subscription", ue = log_ue(supi));
 
             match nextgcore_dbi::subscription::nextgcore_dbi_auth_info_async(supi.to_string()).await
             {
                 Ok(auth_info) => {
                     let response_json = build_auth_subscription_json(supi, &auth_info);
-                    log::info!("[{supi}] Returning auth subscription data");
+                    log::info!("[{ue}] Returning auth subscription data", ue = log_ue(supi));
                     SbiResponse::with_status(200)
                         .with_body(response_json.to_string(), "application/json")
                 }
@@ -1775,7 +1798,7 @@ async fn handle_auth_data(
         ("authentication-subscription", "PUT") => {
             // Provisioning path: create/replace the stored
             // AuthenticationSubscription credentials.
-            log::info!("[{supi}] PUT authentication-subscription");
+            log::info!("[{ue}] PUT authentication-subscription", ue = log_ue(supi));
             let body = match parse_json_body(request) {
                 Ok(v) => v,
                 Err(resp) => return *resp,
@@ -1882,7 +1905,7 @@ async fn handle_auth_data(
                     if let Some(resp) = ue_id_rejection(&e) {
                         return resp;
                     }
-                    log::error!("[{supi}] DB provision failed: {e:?}");
+                    log::error!("[{ue}] DB provision failed: {e:?}", ue = log_ue(supi));
                     send_error(
                         500,
                         "Internal Server Error",
@@ -1893,7 +1916,10 @@ async fn handle_auth_data(
             }
         }
         ("authentication-subscription", "PATCH") => {
-            log::info!("[{supi}] PATCH authentication-subscription");
+            log::info!(
+                "[{ue}] PATCH authentication-subscription",
+                ue = log_ue(supi)
+            );
 
             // TS 29.505 (Nudr subscription-data): PATCH applies the
             // PatchItemList and nothing else — the UDR must store exactly
@@ -2023,9 +2049,10 @@ async fn handle_auth_data(
             }
             if !report.is_empty() {
                 log::warn!(
-                    "[{supi}] PATCH authentication-subscription: {} of {} items failed",
+                    "[{ue}] PATCH authentication-subscription: {} of {} items failed",
                     report.len(),
-                    arr.len()
+                    arr.len(),
+                    ue = log_ue(supi)
                 );
                 // A failed `test` refuses the patch also for a consumer that asked
                 // for a report: the others were wanted only if it held.
@@ -2048,7 +2075,7 @@ async fn handle_auth_data(
                         .map(|()| true),
                 };
                 match stored {
-                    Ok(true) => log::info!("[{supi}] PATCH stored the SQN"),
+                    Ok(true) => log::info!("[{ue}] PATCH stored the SQN", ue = log_ue(supi)),
                     Ok(false) => {
                         return SbiResponse::with_status(400).with_body(
                             serde_json::json!({ "report": [{
@@ -2073,7 +2100,7 @@ async fn handle_auth_data(
                         if let Some(resp) = ue_id_rejection(&e) {
                             return resp;
                         }
-                        log::error!("[{supi}] DB update_sqn failed: {e:?}");
+                        log::error!("[{ue}] DB update_sqn failed: {e:?}", ue = log_ue(supi));
                         return send_error(
                             500,
                             "Internal Server Error",
@@ -2103,7 +2130,10 @@ async fn handle_auth_data(
             handle_auth_status(supi, path_snn, method, request)
         }
         _ => {
-            log::warn!("[{supi}] Unknown auth resource: {method} {resource}");
+            log::warn!(
+                "[{ue}] Unknown auth resource: {method} {resource}",
+                ue = log_ue(supi)
+            );
             send_method_not_allowed(
                 method,
                 &format!("/nudr-dr/v2/subscription-data/{supi}/authentication-data/{resource}"),
@@ -2134,7 +2164,7 @@ async fn handle_context_data(
     let resource = parts.get(resource_idx).copied().unwrap_or("");
     let tail = parts.get(resource_idx + 1).copied().unwrap_or("");
 
-    log::info!("[{supi}] {method} context-data/{resource}");
+    log::info!("[{ue}] {method} context-data/{resource}", ue = log_ue(supi));
 
     match resource {
         "amf-3gpp-access" => {
@@ -2157,7 +2187,10 @@ async fn handle_context_data(
             handle_ue_context_collection(supi, resource, tail, method, request)
         }
         _ => {
-            log::warn!("[{supi}] Unknown context-data resource: {resource}");
+            log::warn!(
+                "[{ue}] Unknown context-data resource: {resource}",
+                ue = log_ue(supi)
+            );
             send_not_found(&format!("Unknown context resource: {resource}"), None)
         }
     }
@@ -2778,8 +2811,9 @@ fn handle_auth_status(
 ) -> SbiResponse {
     let ds = nextgcore_udrd::data_store::store();
     log::info!(
-        "[{supi}] {method} authentication-status{}",
-        path_snn.map(|s| format!("/{s}")).unwrap_or_default()
+        "[{ue}] {method} authentication-status{}",
+        path_snn.map(|s| format!("/{s}")).unwrap_or_default(),
+        ue = log_ue(supi)
     );
 
     match method {
@@ -2985,7 +3019,7 @@ async fn handle_provisioned_data(
 
     let dataset = parts.get(dataset_idx).copied().unwrap_or("");
 
-    log::info!("[{supi}] GET provisioned-data/{dataset}");
+    log::info!("[{ue}] GET provisioned-data/{dataset}", ue = log_ue(supi));
 
     let subscription_data =
         match nextgcore_dbi::subscription::nextgcore_dbi_subscription_data_async(supi.to_string())
@@ -3033,7 +3067,7 @@ async fn handle_provisioned_data(
                 data
             }
             None => {
-                log::warn!("[{supi}] Unknown dataset: {dataset}");
+                log::warn!("[{ue}] Unknown dataset: {dataset}", ue = log_ue(supi));
                 return send_not_found(&format!("Unknown dataset: {dataset}"), None);
             }
         },
@@ -4383,26 +4417,36 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
             .await
             {
                 Ok(status) if (200..300).contains(&status) => {
-                    log::info!("[{supi}] provisioned data change notified to {target}: {status}");
+                    log::info!(
+                        "[{ue}] provisioned data change notified to {target}: {status}",
+                        ue = log_ue(&supi)
+                    );
                     WatchOutcome::Advance(now_data, true)
                 }
                 Ok(404) => {
                     log::info!(
-                        "[{supi}] {target} answered 404: subscription {} is gone, removed",
-                        sub.id
+                        "[{ue}] {target} answered 404: subscription {} is gone, removed",
+                        sub.id,
+                        ue = log_ue(&supi)
                     );
                     WatchOutcome::Gone
                 }
                 Ok(status) if (400..500).contains(&status) => {
-                    log::warn!("[{supi}] {target} refused the data change ({status}); not resent");
+                    log::warn!(
+                        "[{ue}] {target} refused the data change ({status}); not resent",
+                        ue = log_ue(&supi)
+                    );
                     WatchOutcome::Advance(now_data, false)
                 }
                 Ok(status) => {
-                    log::warn!("[{supi}] {target} answered {status}; resent after a backoff");
+                    log::warn!(
+                        "[{ue}] {target} answered {status}; resent after a backoff",
+                        ue = log_ue(&supi)
+                    );
                     WatchOutcome::Failed
                 }
                 Err(e) => {
-                    log::warn!("[{supi}] {e}; resent after a backoff");
+                    log::warn!("[{ue}] {e}; resent after a backoff", ue = log_ue(&supi));
                     WatchOutcome::Failed
                 }
             };
@@ -5336,11 +5380,14 @@ const NR_IN_5GS_NOT_ALLOWED: i32 = 1 << 10;
 
 fn build_am_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
     let mut am = serde_json::Map::new();
+    if let Some(provisioned) = &data.am_data {
+        am = am_data::provisioned(provisioned).0;
+    }
     if let Some(bar) = packet_services_bar(data) {
         am.insert("odbPacketServices".to_string(), bar.into());
     }
     if data.access_restriction_data & NR_IN_5GS_NOT_ALLOWED != 0 {
-        am.insert("ratRestrictions".to_string(), serde_json::json!(["NR"]));
+        am_data::restrict_rat(&mut am, "NR");
     }
     let gpsis = subscriber_gpsis(data);
     if !gpsis.is_empty() {
@@ -5453,8 +5500,8 @@ fn info_for_the_ue(member: &str, provisioned: &str) -> Result<serde_json::Value,
     Ok(serde_json::json!({ content: value, ack: ack_ind }))
 }
 
-/// Warn of the information for the UE in a record that this UDR cannot serve (#2790): at a
-/// read of the am-data, so once for a registration.
+/// Warn of the information for the UE (#2790) and of the members of the `am_data` (#3884) in a
+/// record that this UDR cannot serve: at a read of the am-data, so once for a registration.
 fn warn_of_unusable_info(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) {
     for (member, provisioned) in [("sorInfo", &data.sor_info), ("upuInfo", &data.upu_info)] {
         if let Some(Err(why)) = provisioned
@@ -5463,6 +5510,14 @@ fn warn_of_unusable_info(data: &nextgcore_dbi::types::NextgcoreSubscriptionData)
         {
             log::warn!("{member} of a subscriber record is not served: {why}");
         }
+    }
+    let of_record = data.am_data.as_deref().map(am_data::provisioned);
+    let left_out = of_record.map(|(_, left_out)| left_out).unwrap_or_default();
+    if !left_out.is_empty() {
+        log::warn!(
+            "{left_out:?} in the am_data of a subscriber record: a part or all of it does not \
+             have the format of TS 29.503, or the UDR does not take it from there; not served"
+        );
     }
 }
 
@@ -9588,6 +9643,77 @@ udr:
         assert_eq!(am, json!({ "ratRestrictions": ["NR"] }));
     }
 
+    /// #3884: the members of the `am_data` of a record are in the am-data beside those of its
+    /// other fields, and those of the other fields win.
+    #[test]
+    fn the_am_data_has_the_members_of_the_record_3884() {
+        let mut data = nextgcore_dbi::types::NextgcoreSubscriptionData::new();
+        data.internal_group_ids = vec!["0000000a-001-01-0A".to_string()];
+        let area = json!({ "restrictionType": "ALLOWED_AREAS", "areas": [{ "tacs": ["000001"] }] });
+        let provisioned = json!({ "serviceAreaRestriction": area, "ratRestrictions": ["EUTRA"],
+            "internalGroupIds": ["0000000b-001-01-0B"], "rfspIndex": 0 });
+        data.am_data = Some(provisioned.to_string());
+        let mut expected = json!({ "serviceAreaRestriction": area,
+            "ratRestrictions": ["EUTRA"], "internalGroupIds": ["0000000a-001-01-0A"] });
+        assert_eq!(build_am_data(&data), expected);
+        data.access_restriction_data = NR_IN_5GS_NOT_ALLOWED;
+        expected["ratRestrictions"] = json!(["EUTRA", "NR"]);
+        assert_eq!(build_am_data(&data), expected);
+    }
+
+    /// #3884: a change of the area restrictions in the record is told to who watches the
+    /// am-data, and a GET has them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_of_the_area_restrictions_is_told_3884() {
+        use nextgcore_dbi::mongodb::bson::{doc, Document};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, _l, _p, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        let (supi, imsi) = ("imsi-001019900038841", "001019900038841");
+        let provision = |members: Document| {
+            let mut record = ambr_document(imsi, 1, 2);
+            record.extend(members);
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        };
+        provision(doc! {});
+        let (udm, port, mut rx) = status_listener(204).await;
+        let path = data_store::provisioned_data_path(supi, "am-data");
+        let body = json!({
+            "callbackReference": format!("http://127.0.0.1:{port}/am"),
+            "monitoredResourceUris": [&path],
+        });
+        let subscriptions = "/nudr-dr/v2/subscription-data/subs-to-notify";
+        let resp = client.post_json(subscriptions, &body).await.expect("POST");
+        assert_eq!(resp.status, 201);
+        let id = json_of(&resp)["subscriptionId"].clone();
+        let forbidden = json!([{ "tacs": ["000002"] }]);
+        for (members, served, change) in [
+            (
+                doc! { "am_data": { "forbiddenAreas": [{ "tacs": ["000002"] }] } },
+                Some(&forbidden),
+                json!({ "op": "ADD", "path": "/forbiddenAreas", "newValue": forbidden }),
+            ),
+            (
+                doc! { "am_data": {} },
+                None,
+                json!({ "op": "REMOVE", "path": "/forbiddenAreas", "origValue": forbidden }),
+            ),
+        ] {
+            provision(members);
+            am_data_watch_pass().await;
+            let told = drain(&mut rx);
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0]["notifyItems"][0]["changes"], json!([change]));
+            let resp = client.get(&path).await.expect("GET");
+            assert_eq!(json_of(&resp).get("forbiddenAreas"), served);
+        }
+        let path = format!("{subscriptions}/{}", id.as_str().expect("id"));
+        assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
+        am_data_watch_pass().await;
+        udm.stop().await.expect("stop");
+        udr.stop().await.expect("stop");
+    }
+
     /// #2833, #3211: the groups of the record are the `internalGroupIds` of the am-data and of
     /// each entry of the sm-data.
     #[test]
@@ -10655,6 +10781,60 @@ udr:
     /// when asked by SUPI (the direction the NEF's UE ID retrieval reads). The
     /// mirror's `extid` lookup is the Mongo `{extid: <value>}` query.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_log_of_a_request_names_the_ue_at_debug_only_3878() {
+        assert!(
+            nextgcore_core::test_log::init(),
+            "premise: the capture logger"
+        );
+        let (udr, client, _listener, _cb, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        const DIGITS: &str = "001010000387801";
+        let supi = format!("imsi-{DIGITS}");
+        let suci = "suci-0-001-01-0000-0-0-0000387801";
+        nextgcore_dbi::test_store::provision_subscriber_with_external_ids(&supi, &[], &[]);
+        let supis = nextgcore_core::test_log::watch(DIGITS);
+        let sucis = nextgcore_core::test_log::watch(suci);
+        let named = nextgcore_core::test_log::watch(log_ue(&supi));
+        let refused = nextgcore_core::test_log::watch(format!("[{}] Refused a SUCI", log_ue(suci)));
+        let data = "/nudr-dr/v2/subscription-data";
+        for path in [
+            format!("{data}/{supi}/identity-data"),
+            format!("{data}/{supi}/provisioned-data/am-data"),
+            format!("{data}/{supi}/provisioned-data/no-such-data"),
+            format!("{data}/{supi}/context-data/amf-3gpp-access"),
+            format!("{data}/{supi}/authentication-data/authentication-status"),
+            format!("{data}/{supi}/authentication-data/authentication-subscription"),
+            format!("{data}/{suci}/provisioned-data/am-data"),
+        ] {
+            client.get(&path).await.expect("an answer");
+        }
+        udr.stop().await.expect("stop");
+
+        let named = named.records();
+        for part in [
+            "GET identity-data",
+            "GET provisioned-data/am-data",
+            "Unknown dataset",
+            "GET context-data/amf-3gpp-access",
+            "GET authentication-status",
+            "GET authentication-subscription",
+        ] {
+            let info = |l: &&String| !l.starts_with("DEBUG ") && l.contains(part);
+            assert!(named.iter().any(|l| info(&l)), "{part}: {named:#?}");
+        }
+        assert!(!refused.records().is_empty(), "no line on the SUCI");
+        let (supis, sucis) = (supis.records(), sucis.records());
+        assert!(!sucis.is_empty(), "no debug line on the SUCI");
+        for line in supis.iter().chain(&sucis) {
+            assert!(line.starts_with("DEBUG "), "{line}");
+            assert!(!(line.contains(DIGITS) && line.contains(suci)), "{line}");
+        }
+        // At debug level a line says which SUPI a name is.
+        let whose = format!("Request for {}: GET {data}/{supi}/", log_ue(&supi));
+        assert!(supis.iter().any(|l| l.contains(&whose)), "{supis:#?}");
+    }
+
+    #[tokio::test]
     async fn test_http_identity_data_by_external_id() {
         let (udr, client, _listener, _cb, _rx) = start_udr_and_listener().await;
         let _dbi = DbiTestStore::enable().await;

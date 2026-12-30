@@ -324,6 +324,18 @@ pub enum NfType {
 }
 
 impl NfType {
+    /// Whether `service` is one of this type of NF, whose services are named after it:
+    /// `nudm-sdm` of the UDM, `nmbsmf-mbssession` of the MB_SMF.
+    pub(crate) fn has_service(self, service: SbiServiceType) -> bool {
+        let nf = self.to_str().to_ascii_lowercase();
+        let of = |nf: String| {
+            let rest = service.to_name().strip_prefix('n');
+            let rest = rest.and_then(|s| s.strip_prefix(nf.as_str()));
+            rest.is_some_and(|s| s.starts_with('-'))
+        };
+        of(nf.replace('_', "-")) || of(nf.replace('_', ""))
+    }
+
     /// Inverse of [`Self::to_str`] (`"SMF"` -> `Smf`); `None` for an unknown name.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
@@ -694,6 +706,22 @@ mod tests {
     /// reverse map is not a cosmetic problem: `nextgcore-nrfd` used a local
     /// 11-entry table for OAuth2 audience scoping and coerced every unmatched
     /// type to `AMF`, so 30 NF types received tokens for the wrong audience.
+    #[test]
+    fn a_service_is_of_the_nf_that_it_is_named_after() {
+        for (nf, name) in [
+            (NfType::Udm, "nudm-sdm"),
+            (NfType::Pcf, "npcf-am-policy-control"),
+            (NfType::Mbsmf, "nmbsmf-mbssession"),
+            (NfType::FiveGEir, "n5g-eir-eic"),
+        ] {
+            let service = SbiServiceType::from_name(name).expect(name);
+            assert!(nf.has_service(service), "{name}");
+            for other in [NfType::Nrf, NfType::Smf, NfType::Smsf, NfType::Udr] {
+                assert!(!other.has_service(service), "{name} of {other:?}");
+            }
+        }
+    }
+
     #[test]
     fn test_nf_type_str_round_trip_is_total() {
         const ALL: &[NfType] = &[

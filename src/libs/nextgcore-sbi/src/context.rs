@@ -334,6 +334,21 @@ pub fn search_result_validity(search_result: &serde_json::Value) -> Duration {
 /// to the endpoint clears it at once.
 pub const ENDPOINT_HOLD_DOWN: Duration = Duration::from_secs(30);
 
+/// How many endpoints with evicted instances are remembered; the oldest goes first.
+const MAX_EVICTED: usize = 1024;
+
+/// How long the NRF is not asked again for a service at an endpoint that has no instance
+/// any more, after it named no other instance.
+const SEARCH_FOR_EVICTED: Duration = Duration::from_secs(5);
+
+/// The instances that were at an endpoint when they were evicted, when that was, and when
+/// the NRF was last asked in vain for others with a service.
+struct Evicted {
+    at: Instant,
+    instances: Vec<NfInstance>,
+    searched: HashMap<SbiServiceType, Instant>,
+}
+
 /// A transport failure recorded against an endpoint (#664).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EndpointFailure {
@@ -385,6 +400,8 @@ pub struct SbiContext {
     /// Endpoints (`host:port`) whose last transport attempt failed (#664).
     /// A std lock: never held across an await, and read from sync sort keys.
     failed_endpoints: std::sync::RwLock<HashMap<String, EndpointFailure>>,
+    /// Endpoints (`host:port`) whose instances were evicted, and these (#3896).
+    evicted: std::sync::RwLock<HashMap<String, Evicted>>,
     /// NRF re-discovery, registered by the NF (#664).
     rediscovery: std::sync::RwLock<Option<RediscoveryHook>>,
 }
@@ -409,6 +426,7 @@ impl SbiContext {
             subscriptions: RwLock::new(HashMap::new()),
             nrf_uri: RwLock::new(None),
             failed_endpoints: std::sync::RwLock::new(HashMap::new()),
+            evicted: std::sync::RwLock::new(HashMap::new()),
             rediscovery: std::sync::RwLock::new(None),
         }
     }
@@ -713,7 +731,87 @@ impl SbiContext {
                 inst.id
             );
         }
+        if !taken.is_empty() {
+            self.remember_evicted(format!("{host}:{port}"), &taken);
+        }
         taken
+    }
+
+    fn remember_evicted(&self, endpoint: String, instances: &[NfInstance]) {
+        let Ok(mut evicted) = self.evicted.write() else {
+            return;
+        };
+        if evicted.len() >= MAX_EVICTED && !evicted.contains_key(&endpoint) {
+            let oldest = evicted.iter().min_by_key(|(_, e)| e.at);
+            if let Some(oldest) = oldest.map(|(endpoint, _)| endpoint.clone()) {
+                evicted.remove(&oldest);
+            }
+        }
+        let instances = instances.to_vec();
+        // What was asked already still counts.
+        let searched = evicted.remove(&endpoint).map(|e| e.searched);
+        evicted.insert(
+            endpoint,
+            Evicted {
+                at: Instant::now(),
+                instances,
+                searched: searched.unwrap_or_default(),
+            },
+        );
+    }
+
+    /// The instances that served `service` at `host:port` and were evicted last (#3896). A
+    /// consumer that chose one of them earlier still sends its next requests there. An
+    /// address may be another NF's by now, so only an NF of the type that has the service is
+    /// named. Its profile may be without it: discovery gives only the services asked for.
+    pub(crate) fn evicted_from(
+        &self,
+        service: SbiServiceType,
+        (host, port): (&str, u16),
+    ) -> Vec<NfInstance> {
+        let Ok(evicted) = self.evicted.read() else {
+            return Vec::new();
+        };
+        let known = evicted.get(&format!("{host}:{port}"));
+        let known = known.map_or(&[][..], |e| &e.instances);
+        let host = canonical_host(host);
+        let served = known
+            .iter()
+            .filter(|i| i.nf_type.has_service(service) || i.serves_at(service, &host, port));
+        served.cloned().collect()
+    }
+
+    /// Whether the NRF may be asked now for another instance with `service` than those
+    /// evicted from `host:port`. It counts as asked in vain until [`Self::found_for_evicted`].
+    pub(crate) fn may_search_for_evicted(
+        &self,
+        service: SbiServiceType,
+        (host, port): (&str, u16),
+    ) -> bool {
+        let Ok(mut evicted) = self.evicted.write() else {
+            return false;
+        };
+        let Some(known) = evicted.get_mut(&format!("{host}:{port}")) else {
+            return false;
+        };
+        let now = Instant::now();
+        let asked = known.searched.get(&service);
+        let may = asked.is_none_or(|at| now.duration_since(*at) >= SEARCH_FOR_EVICTED);
+        if may {
+            known.searched.insert(service, now);
+        }
+        may
+    }
+
+    /// The NRF named an instance with `service` in the place of those evicted from
+    /// `host:port`. It may be asked again at once: the answer for another service of the NF
+    /// takes the place of this one in the cache.
+    pub(crate) fn found_for_evicted(&self, service: SbiServiceType, (host, port): (&str, u16)) {
+        if let Ok(mut evicted) = self.evicted.write() {
+            if let Some(known) = evicted.get_mut(&format!("{host}:{port}")) {
+                known.searched.remove(&service);
+            }
+        }
     }
 
     /// Drop every entry past its validity deadline, returning how many went.

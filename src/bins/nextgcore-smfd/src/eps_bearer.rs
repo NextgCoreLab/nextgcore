@@ -319,7 +319,7 @@ static NEXT_RESERVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 /// Precedences one procedure holds on a PDN connection; released when dropped, i.e.
 /// once its filters are stored or it gave up.
-struct PrecedenceReservation {
+pub(crate) struct PrecedenceReservation {
     sess_id: u64,
     token: u64,
 }
@@ -344,7 +344,7 @@ impl Drop for PrecedenceReservation {
 /// drops. `ctx` is the context the caller holds the guard of (lock order, #1307 review):
 /// `choose` reads the store through it, so the store and the reservations are seen
 /// together, and never locks the context again.
-fn allocate_precedences<R, E>(
+pub(crate) fn allocate_precedences<R, E>(
     ctx: &context::SmfContext,
     sess_id: u64,
     choose: impl FnOnce(&context::SmfContext, &[u8]) -> Result<(R, Vec<u8>), E>,
@@ -583,6 +583,8 @@ pub(crate) fn parse_create_bearer_response(raw: &[u8]) -> Result<CreateBearerRes
 /// Why a bearer that the SGW-C was asked to create does not exist here.
 pub(crate) struct NotCreated {
     why: String,
+    /// The MME refuses it only for now.
+    pub(crate) is_temporary: bool,
     /// The identity under which the SGW-C has it nevertheless, and why it is not kept.
     there: Option<(u8, &'static str)>,
 }
@@ -630,15 +632,19 @@ pub(crate) async fn delete_there(
 
 /// Send the encoded Create Bearer Request for `bearer`, under the sequence number of a Bearer
 /// Resource Command if there is one. `bearer` gets the identity that the MME assigned and the
-/// SGW's S5/S8-U endpoint; the caller stores them.
+/// SGW's S5/S8-U endpoint; the caller stores them. Whether the UE has taken the 5GS parameters.
 pub(crate) async fn create_there(
     server: &S5S8Server,
     sess: &SmfSess,
     bearer: &mut SmfBearer,
     linked_ebi: u8,
     (peer, request, command): (std::net::SocketAddr, Vec<u8>, Option<u32>),
-) -> Result<(), NotCreated> {
-    let failed = |why| NotCreated { why, there: None };
+) -> Result<bool, NotCreated> {
+    let failed = |why| NotCreated {
+        why,
+        is_temporary: false,
+        there: None,
+    };
     let kind = gtp2_message_type::CREATE_BEARER_REQUEST;
     let raw = (server.request(peer, request, kind, command).await).map_err(failed)?;
 
@@ -659,8 +665,14 @@ pub(crate) async fn create_there(
         .is_some_and(|bc| bc.cause == Gtp2Cause::RequestAccepted)
         && (5..=15).contains(&assigned)
         && assigned != linked_ebi;
+    let causes = [
+        Some(rsp.cause),
+        rsp.bearer_context.as_ref().map(|b| b.cause),
+    ];
+    let is_temporary = causes.into_iter().flatten().any(is_temporary);
     let not_kept = |not_kept: &'static str, why| NotCreated {
         why,
+        is_temporary,
         there: accepted_there.then_some((assigned, not_kept)),
     };
     let ebi_taken = context::smf_self()
@@ -690,10 +702,27 @@ pub(crate) async fn create_there(
         let why = "the SGW's S5/S8-U F-TEID carries no address";
         return Err(not_kept(why, why.into()));
     }
-    if eps_rules::refused_by_ue(&raw, sess.id, assigned) {
+    let is_taken = !eps_rules::refused_by_ue(&raw, sess.id, assigned);
+    if !is_taken {
         bearer.rule_of_ue = None;
     }
-    Ok(())
+    Ok(is_taken)
+}
+
+/// Whether the PGW-C asks again after this cause (TS 23.401 §5.5.1.2.1, TS 29.274 §8.4).
+pub(crate) fn is_temporary(cause: Gtp2Cause) -> bool {
+    use Gtp2Cause as C;
+    let of_now = [
+        C::TemporarilyRejectedDueToHandoverInProgress,
+        C::UeIsTemporarilyNotReachableDueToPowerSaving,
+    ];
+    of_now.contains(&cause)
+}
+
+/// The Delete Bearer Response refuses all that it was asked.
+pub(crate) struct NotDeleted {
+    pub(crate) why: String,
+    pub(crate) is_temporary: bool,
 }
 
 /// The SGW-C that has `sess`, on S5/S8-C.
@@ -1180,7 +1209,7 @@ impl Drop for DeletingBearers {
 
 /// Whether a Delete Bearer Request is in flight for bearer `ebi` of session `sess_id`
 /// (#619 follow-up 3).
-fn being_deleted(sess_id: u64, ebi: u8) -> bool {
+pub(crate) fn being_deleted(sess_id: u64, ebi: u8) -> bool {
     DELETING_BEARERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1200,7 +1229,7 @@ fn being_deleted(sess_id: u64, ebi: u8) -> bool {
 /// An unanswered request still deletes them: this PGW-C, the MME or the UE asked for
 /// it, and the SGW-C has nothing to keep them for. `Err` when the answer refused
 /// them all.
-async fn delete_bearers(
+pub(crate) async fn delete_bearers(
     server: &S5S8Server,
     sess: &SmfSess,
     linked_ebi: u8,
@@ -1208,7 +1237,7 @@ async fn delete_bearers(
     peer: std::net::SocketAddr,
     command: Option<u32>,
     pti: Option<u8>,
-) -> Result<(), String> {
+) -> Result<(), NotDeleted> {
     // #619 follow-up 3: one Delete Bearer Request per bearer at a time.
     let claim = DeletingBearers::claim(sess.id, bearers.iter().map(|b| b.ebi));
     let bearers: Vec<SmfBearer> = bearers
@@ -1246,6 +1275,7 @@ async fn delete_bearers(
             command,
         )
         .await;
+    let mut is_for_now = false;
     // Which bearers the answer refused; the rest go.
     let kept: Vec<u8> = match answer {
         Ok(raw) => {
@@ -1275,6 +1305,8 @@ async fn delete_bearers(
                             .and_then(|(_, c)| *c)
                             .unwrap_or(cause);
                         if !gone(c) || !gone(cause) {
+                            let causes = [c, cause].map(|c| Gtp2Cause::try_from(c).ok());
+                            is_for_now |= causes.into_iter().flatten().any(is_temporary);
                             kept.push(bearer.ebi);
                         }
                     }
@@ -1305,9 +1337,10 @@ async fn delete_bearers(
         log::info!("dedicated bearer EBI {} deleted", bearer.ebi);
     }
     if !bearers.is_empty() && kept.len() == bearers.len() {
-        return Err(format!(
-            "the Delete Bearer Response refused the deletion of EBIs {kept:?}"
-        ));
+        return Err(NotDeleted {
+            why: format!("the Delete Bearer Response refused the deletion of EBIs {kept:?}"),
+            is_temporary: is_for_now,
+        });
     }
     Ok(())
 }
@@ -1315,9 +1348,12 @@ async fn delete_bearers(
 /// The packet filters stored for `bearer`, as [`PacketFilter`]s.
 pub(crate) fn stored_filters(bearer: &SmfBearer) -> Vec<PacketFilter> {
     let handle = context::smf_self();
-    let Ok(ctx) = handle.read() else {
-        return Vec::new();
-    };
+    let ctx = handle.read();
+    ctx.map_or_else(|_| Vec::new(), |ctx| filters_of(&ctx, bearer))
+}
+
+/// [`stored_filters`] for a caller that holds the context.
+pub(crate) fn filters_of(ctx: &context::SmfContext, bearer: &SmfBearer) -> Vec<PacketFilter> {
     bearer
         .pf_ids
         .iter()
@@ -1331,6 +1367,23 @@ pub(crate) fn stored_filters(bearer: &SmfBearer) -> Vec<PacketFilter> {
             })
         })
         .collect()
+}
+
+/// `filters` take the place of those that are stored for `bearer`.
+pub(crate) fn set_filters(ctx: &context::SmfContext, bearer: &SmfBearer, filters: &[PacketFilter]) {
+    // `pf_remove` unlinks each filter from the stored bearer itself.
+    for id in &bearer.pf_ids {
+        ctx.pf_remove(*id);
+    }
+    for f in filters {
+        if let Some(mut pf) = ctx.pf_add(bearer.id) {
+            pf.direction = f.direction;
+            pf.identifier = f.identifier;
+            pf.precedence = f.precedence;
+            pf.flow_description = Some(f.flow_description.clone());
+            ctx.pf_update(&pf);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1968,7 +2021,7 @@ pub async fn modify_on_command(
         )
         .await
         .map(|_| CommandOutcome::Deactivated(ebi))
-        .map_err(Failed);
+        .map_err(|refused| Failed(refused.why));
     }
     let (filters, tft) = match change {
         TftChange::Filters(filters, tft) => (filters, Some(tft)),
@@ -2064,19 +2117,7 @@ pub async fn modify_on_command(
             .bearer_find_by_id(bearer.id)
             .ok_or_else(|| Failed(format!("bearer EBI {ebi} went away meanwhile")))?;
         if tft.is_some() {
-            // `pf_remove` unlinks each filter from the stored bearer itself.
-            for id in &fresh.pf_ids {
-                ctx.pf_remove(*id);
-            }
-            for f in &filters {
-                if let Some(mut pf) = ctx.pf_add(fresh.id) {
-                    pf.direction = f.direction;
-                    pf.identifier = f.identifier;
-                    pf.precedence = f.precedence;
-                    pf.flow_description = Some(f.flow_description.clone());
-                    ctx.pf_update(&pf);
-                }
-            }
+            set_filters(&ctx, &fresh, &filters);
         }
         // #2291: in place; the stored bearer (with the filters linked above) is the answer.
         ctx.bearer_modify(fresh.id, |b| {
