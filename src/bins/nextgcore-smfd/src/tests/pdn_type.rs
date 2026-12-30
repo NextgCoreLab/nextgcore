@@ -61,3 +61,50 @@ fn a_shortage_is_no_reason_to_ask_again_3542() {
     assert!(!v4.may_use_ipv6());
     assert_eq!(v4.choose(false, true), None);
 }
+
+/// A PDU session goes to EPS with all its addresses, or its UE asks for a new connection (#3818).
+#[test]
+fn a_session_goes_with_all_its_addresses_3818() {
+    use crate::context::PduSessionType::{Ethernet, Ipv4, Ipv4v6, Ipv6};
+    use Gtp2Cause::ContextNotFound as C64;
+    let (four, six) = ([10, 45, 0, 2].into(), "2001:db8:45::".parse().unwrap());
+    let sess = |session_type, v4: bool, v6: bool| SmfSess {
+        session_type,
+        ipv4_addr: v4.then_some(four),
+        ipv6_prefix: v6.then_some((64, six)),
+        ..Default::default()
+    };
+    let (v4, v6) = (sess(Ipv4, true, false), sess(Ipv6, false, true));
+    let both = sess(Ipv4v6, true, true);
+    for (sess, pdn_type, dual_address_bearer, either, want) in [
+        (&v4, IPV4, false, true, Ok(C16)),
+        (&v4, IPV4V6, true, false, Ok(C18)),
+        (&v4, IPV4V6, false, true, Ok(C19)),
+        (&v4, IPV6, false, true, Err(C64)),
+        (&v6, IPV6, false, false, Ok(C16)),
+        (&v6, IPV4V6, true, false, Ok(C18)),
+        (&v6, IPV4V6, true, true, Ok(C19)),
+        (&v6, IPV4, false, false, Err(C64)),
+        (&both, IPV4V6, true, true, Ok(C16)),
+        (&both, IPV4V6, false, true, Err(C64)),
+        (&both, IPV4, true, true, Err(C64)),
+        (&both, IPV6, true, true, Err(C64)),
+        // Non-IP, Ethernet, and numbers that are none.
+        (&both, 4, true, true, Err(C83)),
+        (&both, 5, true, true, Err(C83)),
+        (&both, 0, true, true, Err(C83)),
+        // A session without an address, or not with those of its type.
+        (&sess(Ethernet, false, false), IPV4, false, false, Err(C64)),
+        (&sess(Ipv4, false, false), IPV4, false, false, Err(C64)),
+        (&sess(Ipv4v6, true, false), IPV4V6, true, false, Err(C64)),
+    ] {
+        let req = CreateSessionRequest {
+            pdn_type,
+            dual_address_bearer,
+            ..Default::default()
+        };
+        let got = of_session(sess, &req, either);
+        let what = format!("{:?}: {pdn_type} {dual_address_bearer}", sess.session_type);
+        assert_eq!(got, want, "{what}");
+    }
+}

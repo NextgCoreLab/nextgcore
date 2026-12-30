@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# The run of verify-core, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
+#
+# The cases are in cases-*.sh, one file for a part of the core, each with a list of its cases
+# and what they show. VERIFY_CASE is one of them, or `all`. They use ue-core, IMSI
+# 999700000000101, and start it anew with the subscriber and the settings that they need. The
+# first UE is off meanwhile, so that ue-core is the only one in the logs.
+#
+# A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
+# exit 0 only if all pass. At the end no container may have restarted, and the NFs get their
+# configuration back.
+#
+# Everything goes through kubectl inside the namespace: no port-forward, nothing published.
+# Captures under $OUT/scenario/.
+# shellcheck disable=SC2034,SC2154  # shared with cases-*.sh and lib/verify.sh
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CASES=""
+# shellcheck source=cases-amf.sh
+source "${here}/cases-amf.sh"
+# shellcheck source=../../lib/verify.sh
+source "${here}/../../lib/verify.sh"
+UE=999700000000101 UDM=http://udm:7777 UDR=http://udr:7777/nudr-dr/v2
+
+# --- what the cases share --------------------------------------------------------------------
+yes_if() { if "$@"; then printf yes; else printf no; fi; } # CMD...
+ue_log() { "${K[@]}" logs deploy/ue-core -c ue 2>/dev/null; }
+mark() { # from here on is what since_amf, since_ue and since_gnb give
+  AMF_FROM="$(log_of amf | wc -l)" UE_FROM="$(ue_log | wc -l)" GNB_FROM="$(log_of gnb | wc -l)"
+  return 0 # a log that is not there yet has no lines
+}
+since_amf() { log_of amf | tail -n "+$((AMF_FROM + 1))"; }
+since_ue() { ue_log | tail -n "+$((UE_FROM + 1))"; }
+since_gnb() { log_of gnb | tail -n "+$((GNB_FROM + 1))"; }
+said() { "since_$1" | grep -E -- "$2" >/dev/null; } # amf|ue|gnb REGEX; reads all, so no SIGPIPE
+times() { "since_$1" | grep -cE -- "$2"; }          # amf|ue|gnb REGEX
+at_least() { (($(times "$2" "$3") >= $1)); }        # N amf|ue|gnb REGEX
+
+state() { ue_cli "${2:-ue-core}" status | sed -nE "s/^$1: \"?([A-Z-]+)\"?.*/\1/p"; } # rm-state|cm-state [DEPLOYMENT]
+registered() { [[ "$(state rm-state)" == RM-REGISTERED ]]; }
+not_registered() { [[ "$(state rm-state)" == RM-DEREGISTERED ]]; }
+idle() { [[ "$(state cm-state "$@")" == CM-IDLE ]]; } # [DEPLOYMENT]
+start_ue() { # [JAVASCRIPT]: ue-core anew, its settings from stdin, its record changed by JAVASCRIPT
+  ue_file "${UE}" >"${S}/ue-core.yaml" && scale ue-core 0 || return 1
+  ue_gone() { [[ -z "$("${K[@]}" get pods -l app.kubernetes.io/name=ue-core -o name)" ]]; }
+  wait_for 90 ue_gone && subscriber "${UE}" 821000000101 "${1:-}" \
+    && patch_file verify-core-ue ue.yaml "${S}/ue-core.yaml" && mark && UE_FROM=0 && scale ue-core 1
+}
+fresh() { # [JAVASCRIPT]: the same, and it has registered and has its session
+  start_ue "$@" || { seen="ue-core did not start"; return 1; }
+  wait_for 120 registered && wait_for 60 has_address ue-core || { seen="ue-core has not registered or has no session"; return 1; }
+}
+leave() { # KIND of `deregister`
+  ue_cli ue-core "deregister $1" >"${S}/deregister.txt"
+  wait_for 60 not_registered
+}
+again() { # ue-core leaves, and registers anew without a restart, which would forget its SQN
+  enabled() { ue_cli ue-core enable-5gs | grep 'Enabling 5GS' >/dev/null; }
+  leave disable-5g && wait_for 60 enabled && wait_for 90 registered
+}
+release() { # [DEPLOYMENT]: the gNB asks for the end of the connection of each UE that it has
+  local id
+  for id in $(gnb_ues gnb | awk '{print $1}'); do gnb_cli gnb "ue-release ${id}" >"${S}/ue-release.txt"; done
+  wait_for 30 idle "$@"
+}
+ping_ue() { # [DEPLOYMENT]: a packet from the UPF to the UE's session is answered within 20 s
+  local ip
+  ip="$(address "${1:-ue-core}")"
+  "${K[@]}" exec deploy/upf -c upf -- ping -c 10 -i 2 -W 2 "${ip%/*}" 2>&1 | tee "${S}/ping.txt" \
+    | grep -E '[1-9][0-9]* (packets )?received' >/dev/null
+}
+mute() { # what ue-core sends does not reach the gNB any more, until it is started anew
+  # shellcheck disable=SC2016  # expanded in the pod
+  "${K[@]}" exec deploy/ue-core -c ue -- sh -c 'ip route add blackhole "$(getent hosts gnb | awk "NR == 1 {print \$1}")"' >"${S}/mute.txt" 2>&1
+}
+record() { # UPDATE: of ue-core's record, in JavaScript
+  local pod
+  pod="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
+  "${K[@]}" exec "${pod:-none}" -- mongosh --quiet nextgcore --eval "
+    print('changed ' + db.subscribers.updateOne({imsi: '${UE}'}, $1).matchedCount);" >"${S}/record.txt" 2>&1
+  grep -qx 'changed 1' "${S}/record.txt"
+}
+ask() { # NAME URL [CURL ARGS]: from the PCF's pod; the body into $S/NAME.json, the status printed
+  local name="$1" url="$2"; shift 2
+  "${K[@]}" exec deploy/pcf -c pcf -- curl -s --http2-prior-knowledge --max-time 40 -w '\n%{http_code}' \
+    -H 'Content-Type: application/json' "$@" "${url}" </dev/null >"${S}/${name}.txt" 2>/dev/null
+  sed '$d' "${S}/${name}.txt" >"${S}/${name}.json"
+  tail -1 "${S}/${name}.txt"
+}
+get() { # NAME EXPR: EXPR of the answer NAME, as Python with the document in `d`
+  python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    print(eval(sys.argv[2]))
+except (ValueError, KeyError, IndexError, TypeError):
+    print("none")' "${S}/$1.json" "$2"
+}
+amf_is() { # NAME [THRESHOLD]: the AMF runs with $S/NAME.yaml and this congestion threshold
+  [[ "${AMF_NOW}" != "$*" ]] || return 0
+  AMF_NOW="not known"
+  local threshold=AMF_NAS_CONGESTION_THRESHOLD
+  [[ -n "${2:-}" ]] && threshold+="=$2" || threshold+=- # `NAME-` removes it
+  patch_file nextgcore-configs amf.yaml "${S}/$1.yaml" \
+    && "${K[@]}" set env deployment/amf "${threshold}" >/dev/null && roll amf && AMF_NOW="$*"
+}
+
+# --- set-up ----------------------------------------------------------------------------------
+AMF_NOW=amf
+config nextgcore-configs amf.yaml >"${S}/amf.yaml" && config nextgcore-configs pcf.yaml >"${S}/pcf.yaml" \
+  || die "no amf.yaml or pcf.yaml"
+restore() {
+  local rc=0
+  amf_is amf || rc=1
+  patch_file nextgcore-configs pcf.yaml "${S}/pcf.yaml" && roll pcf || rc=1
+  scale ue-core 0 && scale ue 1 || rc=1
+  return "${rc}"
+}
+set_up_amf || die "amf.yaml or pcf.yaml has not the lines to change"
+# The gNB has no nr-cli: it gets the one of the first UE, before that is off.
+gnb_cli gnb ue-list >"${S}/gnb.txt" || die "the gNB does not get nr-cli"
+trap 'restore || say "the NFs have not their configuration back"' EXIT
+patch_file nextgcore-configs pcf.yaml "${S}/pcf-core.yaml" && roll pcf || die "the PCF did not start with the categories"
+scale ue 0 && amf_is amf-core || die "the AMF did not start"
+
+run_cases
+log_of amf >"${S}/amf.log"
+[[ "$(restarts amf gnb pcf smf udm udr | tee "${S}/restarts.txt")" == "amf=0 gnb=0 pcf=0 smf=0 udm=0 udr=0" ]] \
+  || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
+[[ -z "${failed}" ]] || verdict
+trap - EXIT
+restore || die "the NFs have not their configuration back"
+verdict

@@ -485,6 +485,7 @@ impl NgapServer {
             && state.amf_ue.am_data.is_none();
         let purge = self.await_udm_purge(&supi);
         let pei = state.amf_ue.pei.clone();
+        let rat_type = state.amf_ue.rat_type();
         let places = Arc::clone(&self.udm_purge_permits);
         self.sbi_offload.spawn(async move {
             if let Some(purge) = purge {
@@ -503,6 +504,7 @@ impl NgapServer {
                     &uecm_amf_id,
                     None,
                     pei.as_deref(),
+                    rat_type,
                 )
             })
             .await;

@@ -481,10 +481,8 @@ struct TimerValueYaml {
 
 /// The `amf.time` block: 5GMM timers the AMF signals to the UE, in seconds.
 ///
-/// Only the timers the AMF actually emits are read here. `t3512` lands in the
-/// Registration Accept as GPRS Timer 3; `t3502` has a context field that
-/// `build_registration_accept` still sends as `None`, so it is parsed and
-/// stored but not yet signalled — see the timer task in TASKS.md.
+/// Both are IEs of the Registration Accept: `t3512` as GPRS Timer 3, `t3502` as
+/// GPRS Timer 2 and only when it is set (TS 24.501 §8.2.7.18).
 ///
 /// Read from the AMF's own file at the start; no shared library reads it.
 #[derive(Debug, Default, Deserialize)]
@@ -504,6 +502,9 @@ struct PagingYaml {
 #[derive(Debug, Default, Deserialize)]
 struct AmfSection {
     amf_name: Option<String>,
+    /// TS 23.501 §5.19.3, TS 38.413 §9.3.1.32: the weight with which a gNB gives this AMF its
+    /// new UEs. 255 when absent.
+    relative_capacity: Option<u8>,
     network_name: Option<NetworkNameYaml>,
     guami: Option<Vec<GuamiYaml>>,
     tai: Option<Vec<TaiYaml>>,
@@ -1188,6 +1189,9 @@ impl AmfApp {
             log::info!("AMF name: {name}");
             ctx.amf_name = Some(name);
         }
+        ctx.relative_capacity = amf_section
+            .relative_capacity
+            .unwrap_or(context::DEFAULT_RELATIVE_CAPACITY);
 
         // Network name
         if let Some(nn) = amf_section.network_name {
@@ -1351,14 +1355,25 @@ impl AmfApp {
     /// applied rather than rejected: `gmm_build::encode_gprs_timer3_seconds`
     /// maps 0 to the spec's "timer is deactivated" unit (TS 24.008
     /// Table 10.5.163b), so it is a meaningful configuration.
+    ///
+    /// A T3502 that GPRS timer 2 cannot have gives a warning and is not sent. It
+    /// does not stop the start: before #3849 the key had no effect.
     fn apply_timer_conf(ctx: &mut context::AmfContext, timers: &TimeYaml) {
         if let Some(seconds) = timers.t3512.as_ref().and_then(|t| t.value) {
             log::info!("T3512 periodic registration update timer: {seconds}s");
             ctx.t3512_value = seconds;
         }
         if let Some(seconds) = timers.t3502.as_ref().and_then(|t| t.value) {
-            log::info!("T3502 timer: {seconds}s (stored; not yet signalled)");
-            ctx.t3502_value = seconds;
+            ctx.t3502_value = gmm_build::gprs_timer2(seconds);
+            if ctx.t3502_value.is_some() {
+                log::info!("T3502 timer in the Registration Accept: {seconds}s");
+            } else {
+                log::warn!(
+                    "amf.time.t3502: {seconds} s cannot be sent: the timer can have up to 31 \
+                     times 2 s, 1 min or 6 min (TS 24.008 §10.5.7.4). The UEs use their \
+                     default of 12 minutes"
+                );
+            }
         }
     }
 
@@ -2953,7 +2968,8 @@ mod tests {
         };
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai.yaml",
-            "amf:\n  amf_name: amf-2033\n  allow_all_subscribed_nssai: true\n  \
+            "amf:\n  amf_name: amf-2033\n  relative_capacity: 100\n  \
+             allow_all_subscribed_nssai: true\n  \
              inter_amf_handover: false\n  security:\n    \
              horizontal_derivation_at_handover: true\n  emergency:\n    \
              s_nssai: { sst: 1, sd: 8243 }\n  default_dnn:\n    \
@@ -2988,6 +3004,13 @@ mod tests {
                 .allow_all_subscribed_nssai
         };
         assert!(policy());
+        // #3874
+        let capacity = || {
+            let ctx = context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.relative_capacity
+        };
+        assert_eq!(capacity(), 100);
         assert!(!namf_server::inter_amf_handover::is_on());
         assert!(namf_server::handover_to_amf::derives_kamf());
         let default_dnn = || {
@@ -3035,6 +3058,8 @@ mod tests {
         };
         assert_eq!(mico(), (set, set_drx));
         for (setting, wrong) in [
+            ("relative_capacity", "relative_capacity: 256"),
+            ("relative_capacity", "relative_capacity: -1"),
             ("nsac_service_area", "nsac_service_area: ' '"),
             ("nsac_service_area", "nsac_service_area: ENTIRE_PLMN"),
             ("mico", "mico: { max_t3512: 3601 }"),
@@ -3102,6 +3127,7 @@ mod tests {
             .expect("loads");
         remove_fixture(&path);
         assert!(!policy());
+        assert_eq!(capacity(), 255);
         assert!(namf_server::inter_amf_handover::is_on());
         assert!(!namf_server::handover_to_amf::derives_kamf());
         assert_eq!(default_dnn(), vec![]);
@@ -3251,7 +3277,7 @@ amf:
     t3512:
       value: 777
     t3502:
-      value: 888
+      value: 1080
 "#;
         let path = unique_fixture_path("nextgcore-amfd-363-one-context.yaml");
         {
@@ -3324,7 +3350,12 @@ amf:
                 "T3512 must come from the YAML; 540 would be the default AND what every \
                  shipped config says, so it cannot distinguish the two"
             );
-            assert_eq!(c.t3502_value, 888, "T3502 must come from the YAML");
+            let t3502 = c.t3502_value.map(|timer| timer.value);
+            assert_eq!(
+                t3502,
+                Some(0x43),
+                "T3502 must come from the YAML: 3 times 6 min"
+            );
             assert_eq!(c.amf_name.as_deref(), Some("amf-363"));
 
             let guami = c.served_guami.last().expect("a GUAMI was configured");
@@ -3863,7 +3894,37 @@ amf:
         AmfApp::apply_timer_conf(&mut ctx, &timers);
 
         assert_eq!(ctx.t3512_value, 3240, "YAML must win over the default");
-        assert_eq!(ctx.t3502_value, 720, "absent key leaves the default alone");
+        assert_eq!(ctx.t3502_value, None, "absent key: the IE is not sent");
+    }
+
+    /// #3849: T3502 is a GPRS timer 2 (TS 24.008 §10.5.7.4); a value that it cannot have is
+    /// not sent.
+    #[test]
+    fn t3502_is_a_gprs_timer_2_or_is_not_sent() {
+        for (seconds, octet) in [
+            (0, Some(0)),
+            (62, Some(0x1F)),
+            (300, Some(0x25)),
+            (720, Some(0x42)),
+            (11_160, Some(0x5F)),
+            (63, None),
+            (888, None),
+            (11_520, None),
+        ] {
+            let mut ctx = context::AmfContext::new();
+            let timers = TimeYaml {
+                t3502: Some(TimerValueYaml {
+                    value: Some(seconds),
+                }),
+                t3512: None,
+            };
+            AmfApp::apply_timer_conf(&mut ctx, &timers);
+            assert_eq!(
+                ctx.t3502_value.map(|timer| timer.value),
+                octet,
+                "{seconds} s"
+            );
+        }
     }
 
     /// An absent `time` block must not zero the timers: `unwrap_or_default()` at

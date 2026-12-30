@@ -1,0 +1,39 @@
+# verify-ran: what the gNB and the UE of nextgsim do, checked on running pods. Not a demo, so
+# no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-ran                         every case, about 2 hours
+#   VERIFY_CASE=wrong-key k8s/demo-check.sh verify-ran   one of them (cases.txt lists them)
+#
+#   gnb-ran.yaml       gnb-ran, a second gNB; not started
+#   gnb2-ran.yaml      gnb2-ran, a third one, for the handovers; not started
+#   ue-ran.yaml        ue-ran, one UE or many; not started
+#   cases.txt          the cases, and what must be seen in each
+#   lines.txt          the log lines that the cases look for, as they are in the sources
+#   scenario.sh        the run; see its header
+#   cases.sh           the steps of each case
+#   wire.pl            sends, counts and captures packets inside the pods
+#   pws.py             a public warning message
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the
+#                      kubectl they use
+#
+# The AMF and the other NFs are those of the demo base. scenario.sh writes the subscribers and
+# the configurations of the gNBs and of ue-ran, so no key is here. The AMF's pod shares its process
+# namespace, so that scenario.sh can stop the AMF: PID 1 takes no SIGSTOP. ClusterIP only, no
+# host path but the UE's /dev/net/tun and no node change, so EKS, kind and OpenShift run the
+# same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - gnb-ran.yaml
+  - gnb2-ran.yaml
+  - ue-ran.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: amf
+    patch: |-
+      - op: add
+        path: /spec/template/spec/shareProcessNamespace
+        value: true

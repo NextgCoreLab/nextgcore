@@ -57,7 +57,7 @@ In the shipped Docker EPC deployment this file is `docker/rust/configs/epc/freeD
 
 - **`db_uri` opens the subscriber store (#1459).** The top-level `db_uri` (or `--db-uri`, which wins) names the MongoDB that each CCR's policy is read from. It is opened before the Diameter listener; an unreachable server is retried 5 times, 2 s apart, and then **fails startup**, as does a malformed URI. A SIGTERM during that wait exits cleanly. Each attempt waits one server selection, which nextgcore-dbi bounds unless the URI sets `serverSelectionTimeoutMS` itself. Store reads run with `block_in_place`, so a slow read does not hold a Diameter runtime worker. With no `db_uri` configured the PCRF still starts, logs a warning, and answers the built-in default (see Behavior notes). Before #1459 the key was never read.
 - **Log level.** `-e/--log-level` when given, else `logger.level` of this file, else `info`; `RUST_LOG`, when set, overrides all three (#691). Logs go to stderr.
-- **Limits.** The only one is `--max-sess`, and it is stored, not enforced (see Behavior notes).
+- **Limits.** The only one is `--max-sess`.
 - **Metrics.** The PCRF has no metrics listener.
 
 ## Command-line flags
@@ -75,7 +75,7 @@ From the clap `Args` struct in `src/bins/nextgcore-pcrfd/src/main.rs`:
 | `--diameter-id` | string | `pcrf.diameter.identity`, else the freeDiameter Identity, else `pcrf.localdomain` | Diameter Origin-Host identity of this PCRF. Beats the config file. |
 | `--diameter-realm` | string | `pcrf.diameter.realm`, else the freeDiameter Realm, else `localdomain` | Diameter Origin-Realm. Beats the config file. |
 | `--diameter-addr` | socket addr | from `pcrf.diameter.addr`/`port`, else the freeDiameter ListenOn/Port, else `127.0.0.1:3868` (loopback, #1308) | Diameter listen address; Gx and Rx share this one listener. Beats the config file. The resolved address must parse as `host:port`, or startup fails with "Invalid Diameter listen address". |
-| `--max-sess` | usize | `1024` | Maximum number of sessions. Stored in the context and logged at startup, but **no code path enforces it** — `gx_session_add` never checks it. |
+| `--max-sess` | usize | `0` | The most Gx sessions at a time, `0` for no limit (#3849). The CCR-I of a further session is refused: with `DIAMETER_TOO_BUSY` (3004) if it names this PCRF in its Destination-Host, so that the PGW tries another PCRF, else with `DIAMETER_UNABLE_TO_COMPLY` (5012) (RFC 6733 §7.1). Each refusal gives a warning and counts in `OVER_LIMIT=` of the statistics line. Sessions of the state file above the limit stay. |
 | `--db-uri` | string | the YAML `db_uri`, else unset | Subscriber store (MongoDB) URI; beats the YAML (#1459). A configured store that cannot be reached fails startup. |
 | `--db-name` | string | unset | Deprecated, no effect: the database is the one that the URI names. A warning at the start says so. |
 | `--state-file` | path | unset | JSON snapshot file for the Gx/Rx session tables (#57). Falls back to `NEXTGCORE_PCRF_STATE_FILE`; an empty value is treated as unset. With neither set the PCRF is memory-only. |

@@ -7,28 +7,25 @@
 //! has the indication too, once the UE has its bearer. Only then does 5GS lose the session (step
 //! 14). A UE that does not get that far still has its session there.
 //!
-//! Some sessions cannot go (#3818, [`may_leave`]). Their UE is told that there is none, so that it
-//! asks for a new connection, and the session in 5GS ends when it has that one ([`end_replaced`]).
-//! Where a new connection would be refused too, the UE is told to stop asking.
+//! A session goes with all its addresses, and some cannot go (#3818, [`may_leave`],
+//! [`pdn_type::of_session`]). Their UE is told that there is none, so that it asks for a new
+//! connection, and the session in 5GS ends when it has that one ([`end_replaced`]). Where a new
+//! connection would be refused too, the UE is told to stop asking.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use crate::context::{smf_self, PduSessionType, PolicyBinding, SmfBearer, SmfSess, UpCnxState};
+use crate::context::{smf_self, PolicyBinding, SmfBearer, SmfSess, UpCnxState};
 use crate::eps_to_5gs::ended_flows;
 use crate::gtp_build::{FTeid, Gtp2Cause};
 use crate::gtp_handler::{CreateSessionRequest, ModifyBearerRequest};
 use crate::qos_in_eps::AtMme;
 use crate::session_modification::DefaultQos;
-use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, up_security};
+use crate::{eps_iwk, eps_to_5gs, gsm_build, n2_transfer, pdn_type, up_security};
 
 /// How long the UE has between the two requests. No specification gives a value; it is longer than
 /// the MME repeats the ATTACH ACCEPT (T3450, 5 times 6 s, TS 24.301 Table 10.2.2).
 const LIMIT: Duration = Duration::from_secs(60);
-
-/// PDN types of TS 29.274 Table 8.34-1.
-const PDN_TYPE_IPV4: u8 = 1;
-const PDN_TYPE_IPV4V6: u8 = 3;
 
 /// Where the takeover of a session is. Not in the state file: after a restart it counts as never
 /// asked for, and the SGW gets "Context Not Found".
@@ -135,21 +132,18 @@ pub(crate) async fn offer(req: &CreateSessionRequest, sgw: SocketAddr) -> Result
         .and_then(|psi| find(&format!("imsi-{imsi}"), psi))
         .filter(|(_, b, _)| crate::event_exposure::same_dnn(&b.dnn, apn))
         .ok_or(NOT_FOUND)?;
-    let qci = may_leave(&sess, &binding).inspect_err(|(cause, _)| {
+    let may_go = may_leave(&binding).and_then(|qci| {
+        let cause = pdn_type::of_session(&sess, req, binding.either_ip_allowed)
+            .map_err(|cause| (cause, "the connection cannot have the session's addresses"))?;
+        Ok((qci, cause))
+    });
+    let (qci, cause) = may_go.inspect_err(|(cause, _)| {
         if *cause == Gtp2Cause::ContextNotFound {
             if let Ok(ctx) = smf_self().read() {
                 ctx.sess_modify(sess.id, |s| s.takeover = Takeover::Refused);
             }
         }
     })?;
-    let cause = match req.pdn_type {
-        PDN_TYPE_IPV4 => Gtp2Cause::RequestAccepted,
-        PDN_TYPE_IPV4V6 => Gtp2Cause::NewPdnTypeDueToNetworkPreference,
-        _ => {
-            let why = "the UE asks for another PDN type";
-            return Err((Gtp2Cause::PreferredPdnTypeNotSupported, why));
-        }
-    };
     if crate::secondary_auth::refuses_pdn_connection(&imsi, apn).await {
         let why = "the APN needs a secondary authentication, which EPS does not have";
         return Err((Gtp2Cause::UserAuthenticationFailed, why));
@@ -236,16 +230,13 @@ fn find(supi: &str, psi: u8) -> Option<(SmfSess, PolicyBinding, (u32, [u8; 4]))>
 
 /// The QCI of the default bearer, if the session can be a PDN connection (TS 23.501 §5.17.2). With
 /// "Context Not Found" the UE can have a new one instead.
-fn may_leave(sess: &SmfSess, binding: &PolicyBinding) -> Result<u8, Refusal> {
+fn may_leave(binding: &PolicyBinding) -> Result<u8, Refusal> {
     // First: a new connection would be without the protection as well (TS 23.501 §5.10.3).
     if up_security::integrity_required(binding.up_security) {
         let why = "its user plane needs integrity protection";
         return Err((Gtp2Cause::ServiceNotSupported, why));
     }
     let replace = |why| Err((Gtp2Cause::ContextNotFound, why));
-    if sess.session_type != PduSessionType::Ipv4 || sess.ipv4_addr.is_none() {
-        return replace("it is not an IPv4 one");
-    }
     // TS 23.502 §4.11.2.1: the address is kept with SSC mode 1.
     if binding.ssc_mode != 1 {
         return replace("it has not SSC mode 1");

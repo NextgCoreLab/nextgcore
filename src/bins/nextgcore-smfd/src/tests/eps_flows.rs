@@ -31,7 +31,7 @@ const MAPPED: u8 = gsm_build::IEI_MAPPED_EPS_BEARER_CONTEXTS;
 /// An AMF with the EPS bearer identities 5 to 15 of one UE, which assigns the lowest free one.
 pub(super) struct Amf {
     server: nextgcore_sbi::server::SbiServer,
-    port: u16,
+    pub(super) port: u16,
     posts: Posts,
     /// The priority level that each identity in use was assigned for.
     held: Arc<Mutex<BTreeMap<u8, u64>>>,

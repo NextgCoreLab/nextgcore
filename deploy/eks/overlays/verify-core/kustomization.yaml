@@ -1,0 +1,20 @@
+# verify-core: what the core network does for a UE, checked on running pods with one core. Not
+# a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-core                    every case
+#   VERIFY_CASE=dnn k8s/demo-check.sh verify-core    one of them (cases-*.sh list them)
+#
+#   ue-core.yaml       ue-core, the UE that the cases use; not started
+#   scenario.sh        the run and what its cases share
+#   cases-amf.sh       the cases of the AMF
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The NFs, the gNB and the first UE are those of the demo base. scenario.sh writes the
+# subscriber and the configuration of ue-core, so no key is here. ClusterIP only, no host path
+# but the UE's /dev/net/tun and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - ue-core.yaml

@@ -2,7 +2,11 @@
 
 use super::charged_sessions::{limits, Chf};
 use super::ipv6_pdn_connections::{cause, teid_of, Sgw};
-use super::ipv6_sessions::{create, in_use, tunnel_to, Configured, BOTH, EITHER, POOLS};
+use super::ipv6_sessions::{
+    all_of, create, from_gnb, in_use, is_advertisement, tunnel_to, udp, Configured, Gnb, RealUpf,
+    BOTH, EITHER, POOLS,
+};
+use super::iupf_e2e_tests::{bind_2152, has_net, n6_read};
 use super::moves_back_to_5gs::{acknowledge, connection, ends, ids, prepare, REMOVE_PDR};
 use super::moves_to_eps::{
     ends_settled, establish, goes_to, session_of, with_dedicated_bearer, Amf,
@@ -265,9 +269,13 @@ async fn a_session_that_cannot_go_stays_as_it_is_3707() {
         ("another session", 0x10, IPV4, pco(6).to_vec(), NOT_FOUND),
         ("no session ID", 0x10, IPV4, vec![0x80], NOT_FOUND),
         ("no options", 0x10, IPV4, vec![], NOT_FOUND),
-        ("another type", 0x10, IPV6, own(), 83),
+        ("no IP type", 0x10, 5, own(), 83),
+        ("another type", 0x10, IPV6, own(), NOT_FOUND),
     ] {
         assert_eq!(create(ue, pdn_type, options).await, want, "{what}");
+        // Only then the UE asks for a new connection instead.
+        let is_refused = matches!(session_of(&reference).takeover, Takeover::Refused);
+        assert_eq!(is_refused, what == "another type", "{what}");
         is_unchanged(what, &before);
     }
     sgw.handover.set((true, true));
@@ -709,8 +717,9 @@ async fn a_downlink_that_the_upf_has_confirmed_stays_3817() {
     amf.server.stop().await.ok();
 }
 
-/// An IPv6 or IPv4v6 session cannot go, and its UE asks for a new connection instead. With that one
-/// the session ends in 5GS, everywhere, and the new connection does not notice.
+/// A session does not go to a connection that cannot have all its addresses, and its UE asks for a new
+/// one instead. With that one the session ends in 5GS, everywhere, and the new connection does not
+/// notice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_the_ue_replaces_in_eps_ends_3818() {
     rig!(upf, sgw, unused);
@@ -726,10 +735,14 @@ async fn a_session_that_the_ue_replaces_in_eps_ends_3818() {
     let (amf, port, posts) = amf_that_answers((200, "N1_MSG_NOT_TRANSFERRED")).await;
     let _config = Configured::new(POOLS, BOTH);
     let _tunnel = tunnel_to(&upf.client, true).await;
-    for (ue, pdn_type, psi) in [(0x10, IPV4V6, 5), (0x20, IPV6, 6)] {
-        super::ipv6_sessions::types(if pdn_type == IPV6 { EITHER } else { BOTH });
+    for (ue, held, asked, dual, psi) in [
+        (0x10, IPV4V6, IPV6, true, 5),
+        (0x20, IPV6, IPV4, true, 6),
+        (0x40, IPV4V6, IPV4V6, false, 5),
+    ] {
+        super::ipv6_sessions::types(if held == IPV6 { EITHER } else { BOTH });
         let supi = supi(ue);
-        let (reference, _) = establish(&supi, pdn_type, port).await;
+        let (reference, _) = establish(&supi, held, port).await;
         let is_charged = || state(&reference).1.contains("/chargingdata/");
         until("the CHF's answer is stored", is_charged).await;
         let (before, held) = (state(&reference), in_use());
@@ -743,11 +756,11 @@ async fn a_session_that_the_ue_replaces_in_eps_ends_3818() {
 
         sgw.handover.set((true, false));
         let user = (0x600, HERE);
-        let answer = sgw.create(ue, pdn_type, true, user, &pco(5)).await;
+        let answer = sgw.create(ue, asked, dual, user, &pco(5)).await;
         assert_eq!(cause(&answer), NOT_FOUND);
         sgw.handover.set((false, false));
         // Neither another UE, nor a request that is refused.
-        let other = sgw.create(0x30, pdn_type, true, user, &pco(5)).await;
+        let other = sgw.create(0x30, asked, dual, user, &pco(5)).await;
         assert!(cause(&other) < 64);
         assert_eq!(sgw.asked_to_delete(teid_of(&other)).await, 16);
         let refused = sgw.create(ue, 5, false, user, &pco(5)).await;
@@ -758,8 +771,8 @@ async fn a_session_that_the_ue_replaces_in_eps_ends_3818() {
         assert!(posts.lock().unwrap().is_empty());
 
         // The UE may give the new connection the ID of the session, or another one.
-        let answer = sgw.create(ue, pdn_type, true, user, &pco(psi)).await;
-        assert_eq!(cause(&answer), 16);
+        let answer = sgw.create(ue, asked, dual, user, &pco(psi)).await;
+        assert_eq!(cause(&answer), if dual { 16 } else { 19 });
         until("the session has ended", || contexts_of(&supi).is_empty()).await;
         ends_settled().await;
         chf.until("the Termination", |g| g.done()).await;
@@ -777,9 +790,10 @@ async fn a_session_that_the_ue_replaces_in_eps_ends_3818() {
         let paa = Gtp2PaaIe::decode(&paa.value).unwrap();
         let prefix = paa.ipv6_addr.map(|a| Ipv6Addr::from(a).segments());
         let (v4, v6) = in_use();
-        assert_eq!(v4, u32::from(pdn_type == IPV4V6));
-        assert_eq!(v6.len(), 1);
-        assert_eq!(v6[0].segments()[..4], prefix.unwrap()[..4]);
+        assert_eq!(v4, u32::from(asked != IPV6));
+        let given: Vec<_> = prefix.iter().map(|p| p[..4].to_vec()).collect();
+        let held: Vec<_> = v6.iter().map(|p| p.segments()[..4].to_vec()).collect();
+        assert_eq!((given, v6.len()), (held, usize::from(asked == IPV6)));
         let teid = teid_of(&answer);
         assert_eq!(sgw.asked_to_modify(teid, (0x601, HERE)).await, 16);
         assert!(goes_to(
@@ -881,7 +895,7 @@ async fn a_session_that_the_ue_still_has_in_5gs_stays_3818() {
         let user = (0x600, HERE);
         if what != "not asked" {
             sgw.handover.set((true, false));
-            let answer = sgw.create(ue, IPV4V6, true, user, &pco(5)).await;
+            let answer = sgw.create(ue, IPV4, true, user, &pco(5)).await;
             assert_eq!(cause(&answer), NOT_FOUND, "{what}");
         }
         match what {
@@ -982,4 +996,213 @@ async fn an_unanswered_move_leaves_the_rules_of_flows_from_eps_3807() {
     assert!(has_removed() && left().is_empty());
     ends_settled().await;
     amf.server.stop().await.ok();
+}
+
+/// An IPv6 or IPv4v6 session keeps what it has: its addresses, its charging, and its rules at the UPF
+/// but for the downlink. The UE is told its prefix there, once the UPF has moved the downlink. It
+/// comes back to 5GS, goes to EPS again, and its addresses are free when it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_with_a_prefix_goes_to_eps_3818() {
+    rig!(upf, sgw, amf);
+    eps_iwk::set_for_test(false);
+    let chf = Chf::start(charging::Settings {
+        default_rating_group: Some(99),
+        ..limits(0)
+    })
+    .await;
+    let _config = Configured::new(POOLS, BOTH);
+    // Where this test reads what the UPF would get from the SMF.
+    let from_smf = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = from_smf.local_addr().unwrap().port();
+    let any = "127.0.0.1:0".parse().unwrap();
+    let tunnel = cp_tunnel::CpTunnel::bind_toward(any, HERE, port).await;
+    let tunnel = tunnel.unwrap();
+    tunnel.works_for_test(&upf.client, true).await;
+    cp_tunnel::set_global(Some(tunnel.clone()));
+    let mut buf = [0u8; 2048];
+    for (ue, held, types, asked, want) in [
+        (0x10, IPV4V6, BOTH, IPV4V6, 16),
+        (0x20, IPV6, BOTH, IPV6, 16),
+        (0x30, IPV6, "[{allowed: [IPV6]}]", IPV4V6, 18),
+        (0x40, IPV6, EITHER, IPV4V6, 19),
+    ] {
+        super::ipv6_sessions::types(types);
+        let supi = supi(ue);
+        let (reference, _) = establish(&supi, held, amf.port).await;
+        let is_charged = || state(&reference).1.contains("/chargingdata/");
+        until("the CHF's answer is stored", is_charged).await;
+        let binding = lookup_policy_binding(&reference).unwrap();
+        let six = binding.ue_ipv6.unwrap();
+        let router = cp_tunnel::Ends {
+            upf: HERE,
+            ..binding.router.unwrap()
+        };
+        tunnel.restore(router, router_of(six, Default::default()));
+        assert_eq!(gnb_answers(&reference, 0x501).await, 200);
+        let len = tokio::time::timeout(Duration::from_secs(10), from_smf.recv(&mut buf)).await;
+        assert!(is_advertisement(&buf[8..len.unwrap().unwrap()], six));
+        ends_settled().await;
+        let (before, taken) = (state(&reference), in_use());
+        upf.clear_seen();
+
+        sgw.handover.set((true, false));
+        let user = (0x600 + u32::from(ue), HERE);
+        let answer = sgw.create(ue, asked, true, user, &pco(5)).await;
+        assert_eq!(cause(&answer), want);
+        let paa = answer.get_ie(Gtp2IeType::Paa as u8, 0).unwrap();
+        let paa = Gtp2PaaIe::decode(&paa.value).unwrap();
+        let v4 = (held == IPV4V6).then_some(binding.ue_ip);
+        // The interface identifier is the one of the accept.
+        let own = Ipv6Addr::from_bits(six.to_bits() | 2).octets();
+        assert_eq!((paa.pdn_type, paa.ipv4_addr), (held, v4));
+        assert_eq!((paa.ipv6_prefix_len, paa.ipv6_addr), (Some(64), Some(own)));
+        assert_eq!(
+            (state(&reference), in_use()),
+            (before.clone(), taken.clone())
+        );
+        assert!(upf.seen().is_empty());
+
+        // The UPF refuses: nothing has changed, and the UE is told nothing.
+        let teid = teid_of(&answer);
+        upf.reject_modification(1);
+        assert_eq!(sgw.asked_to_modify(teid, user).await, 72);
+        assert_eq!((state(&reference), in_use()), (before, taken.clone()));
+        assert!(from_smf.try_recv(&mut buf).is_err());
+        upf.clear_seen();
+
+        sgw.modify(teid, user).await;
+        let len = tokio::time::timeout(Duration::from_secs(10), from_smf.recv(&mut buf)).await;
+        assert!(is_advertisement(&buf[8..len.unwrap().unwrap()], six));
+        ends_settled().await;
+        let bodies = upf.modification_bodies();
+        assert_eq!(bodies.len(), 1);
+        assert!(goes_to(&bodies[0], user.0, HERE));
+        for rule in [
+            n4_build::pfcp_ie::CREATE_PDR,
+            n4_build::pfcp_ie::UPDATE_PDR,
+            n4_build::pfcp_ie::REMOVE_PDR,
+        ] {
+            assert!(all_of(&bodies[0], rule).is_empty(), "{rule}");
+        }
+        let sess = session_of(&reference);
+        assert!(sess.in_eps());
+        assert_eq!(
+            (sess.address(), in_use()),
+            (binding.ue_address(), taken.clone())
+        );
+
+        // Back, without N26 too.
+        let back = create(&supi, 5, Some(held), "EXISTING_PDU_SESSION");
+        assert_eq!(handle_sm_context_create(&back).await.status, 201);
+        assert_eq!(gnb_answers(&reference, 0x505).await, 200);
+        let len = tokio::time::timeout(Duration::from_secs(10), from_smf.recv(&mut buf)).await;
+        assert!(is_advertisement(&buf[8..len.unwrap().unwrap()], six));
+        assert!(!session_of(&reference).in_eps());
+        assert_eq!(in_use(), taken);
+
+        // And to EPS again.
+        let answer = sgw.create(ue, asked, true, user, &pco(5)).await;
+        assert_eq!(cause(&answer), want);
+        let teid = teid_of(&answer);
+        sgw.modify(teid, user).await;
+        let len = tokio::time::timeout(Duration::from_secs(10), from_smf.recv(&mut buf)).await;
+        assert!(is_advertisement(&buf[8..len.unwrap().unwrap()], six));
+        assert_eq!(chf.got().requests.len(), 1, "one charging session");
+        assert_eq!(sgw.asked_to_delete(teid).await, 16);
+        ends_settled().await;
+        chf.until("the Termination", |g| g.done()).await;
+        assert_eq!(chf.all().requests.len(), 2);
+        assert!(contexts_of(&supi).is_empty());
+        assert_eq!((in_use(), tunnel.open_for_test().1), ((0, vec![]), 0));
+    }
+    amf.server.stop().await.ok();
+    chf.stop().await;
+}
+
+/// With a real UPF: the UE has its prefix at the gNB until the SGW's Modify Bearer Request, then at the
+/// SGW-U, asked and unasked, and its packets go both ways there.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packets_follow_a_session_without_n26_through_a_real_upf_3818() {
+    const TEST: &str = "packets_follow_a_session_without_n26_through_a_real_upf_3818";
+    if ![41, 42, 43].into_iter().all(|net| has_net(net, TEST)) {
+        return;
+    }
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
+    let _seeded = crate::context::SeededState::track();
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    std::env::remove_var("PCF_URI");
+    iupf::set(None);
+    eps_iwk::set_for_test(false);
+    let _config = Configured::new(POOLS, BOTH);
+    let real = RealUpf::start().await;
+    let sgw = Sgw::new().await;
+    sgw.handover.set((true, false));
+    let amf = Amf::new().await;
+    let to = (real.upf.ip, 2152);
+    let solicitation = ndp::packet(
+        "fe80::2".parse().unwrap(),
+        "ff02::2".parse().unwrap(),
+        vec![133, 0, 0, 0, 0, 0, 0, 0],
+    );
+    for (ue, held) in [(0x10, IPV4V6), (0x20, IPV6)] {
+        let supi = supi(ue);
+        let (reference, _) = establish(&supi, held, amf.port).await;
+        let binding = lookup_policy_binding(&reference).unwrap();
+        let six = binding.ue_ipv6.unwrap();
+        let advertised = |p: &[u8]| is_advertisement(p, six);
+        let (socket, ip) = bind_2152(42).await;
+        let gnb = Gnb(socket, ip, 0x700 + u32::from(ue));
+        let endpoint = (gnb.2, gnb.1.octets());
+        let setup = n2_transfer::golden::setup_response_octets(endpoint, &[binding.qfi], &[]);
+        let transfer = json!({
+            "n2SmInfoType": "PDU_RES_SETUP_RSP",
+            "n2SmInfo": { "contentId": "n2SmInfo" },
+        });
+        assert_eq!(updated(&reference, transfer, Some(setup)).await, 200);
+        gnb.gets("the prefix in 5GS", advertised).await;
+
+        let (socket, ip) = bind_2152(42).await;
+        let sgw_u = Gnb(socket, ip, 0x780 + u32::from(ue));
+        let user = (sgw_u.2, sgw_u.1);
+        let answer = sgw.create(ue, held, true, user, &pco(5)).await;
+        assert_eq!(cause(&answer), 16);
+        let (n3, _) = lookup_upf_ul_endpoint(&reference).unwrap();
+        let ask = from_gnb(n3, binding.qfi, &solicitation);
+        gnb.0.send_to(&ask, to).await.unwrap();
+        gnb.gets("the prefix, still in 5GS", advertised).await;
+
+        let teid = teid_of(&answer);
+        sgw.modify(teid, user).await;
+        sgw_u.gets("the prefix in EPS, unasked", advertised).await;
+        let uplink = bearer_of(&answer).fteid(2).unwrap().unwrap().teid;
+        // No PDU Session Container in EPS.
+        let from_sgw = |packet: &[u8]| {
+            nextgcore_upfd::data_plane::build_relay_gpdu(uplink, None, packet).unwrap()
+        };
+        let ask = from_sgw(&solicitation);
+        sgw_u.0.send_to(&ask, to).await.unwrap();
+        sgw_u.gets("the prefix in EPS, asked for", advertised).await;
+
+        let own = Ipv6Addr::from_bits(six.to_bits() | 0x1234_5678_9abc_def0);
+        let server: Ipv6Addr = "2001:db8:99::1".parse().unwrap();
+        let out = udp(own, server);
+        sgw_u.0.send_to(&from_sgw(&out), to).await.unwrap();
+        let n6 = real.upf.n6.1;
+        assert_eq!(n6_read(n6).await, Some(out));
+        let back = udp(server, own);
+        let written = unsafe { libc::write(n6, back.as_ptr().cast(), back.len()) };
+        assert_eq!(written, back.len() as isize);
+        sgw_u.gets("the server's packet", |p| p == back).await;
+
+        sgw.delete(teid).await;
+        ends_settled().await;
+        assert_eq!((in_use(), real.tunnel.open_for_test().1), ((0, vec![]), 0));
+    }
+    amf.server.stop().await.ok();
+    drop(sgw);
+    real.stop().await;
 }

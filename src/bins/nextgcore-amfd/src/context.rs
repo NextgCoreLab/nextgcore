@@ -15,6 +15,9 @@ use std::sync::{Arc, RwLock};
 // Constants
 // ============================================================================
 
+/// The Relative AMF Capacity without a setting: the most there is (TS 38.413 §9.3.1.32).
+pub const DEFAULT_RELATIVE_CAPACITY: u8 = 255;
+
 /// Maximum number of served GUAMI
 pub const NEXTGCORE_MAX_NUM_OF_SERVED_GUAMI: usize = 8;
 /// Maximum number of supported TA
@@ -629,7 +632,7 @@ pub struct AmfContext {
     pub amf_name: Option<String>,
 
     // NGSetupResponse
-    /// Relative capacity
+    /// `amf.relative_capacity`
     pub relative_capacity: u8,
 
     // Generator for unique identification
@@ -672,11 +675,9 @@ pub struct AmfContext {
     pub ngap_port: u16,
 
     // Timers
-    /// T3502 timer value, in **seconds**.
-    ///
-    /// Not currently emitted: `build_registration_accept` sends
-    /// `t3502_value: None`, so this is carried for future use.
-    pub t3502_value: u64,
+    /// The T3502 value of every Registration Accept (IEI 0x16), from `amf.time.t3502`. `None`:
+    /// the IE is not sent, and the UE uses its default of 12 minutes (TS 24.501 §5.3.8).
+    pub t3502_value: Option<nextgcore_nas::common::types::GprsTimer2>,
     /// T3512 periodic registration update timer, in **seconds**.
     ///
     /// Encoded into every Registration Accept as GPRS Timer 3 (IEI 0x5E) by
@@ -1833,7 +1834,7 @@ impl AmfContext {
             short_name: NetworkName::default(),
             full_name: NetworkName::default(),
             amf_name: None,
-            relative_capacity: 255,
+            relative_capacity: DEFAULT_RELATIVE_CAPACITY,
             amf_ue_ngap_id_generator: AtomicU64::new(FIRST_AMF_UE_NGAP_ID),
             gnb_list: RwLock::new(HashMap::new()),
             amf_ue_list: RwLock::new(HashMap::new()),
@@ -1847,7 +1848,7 @@ impl AmfContext {
             gnb_id_hash: RwLock::new(HashMap::new()),
             suci_hash: RwLock::new(HashMap::new()),
             ngap_port: 38412,
-            t3502_value: 720,
+            t3502_value: None,
             // 540 s = 9 minutes, matching both the wire value the AMF has
             // always emitted and `time.t3512.value: 540` in
             // docker/rust/configs/5gc/amf.yaml.
@@ -2638,7 +2639,9 @@ impl AmfContext {
             .unwrap_or_default()
     }
 
-    pub fn amf_ue_count(&self) -> usize {
+    /// The length of the list, which has not the UEs that registered over NGAP.
+    #[cfg(test)]
+    fn amf_ue_count(&self) -> usize {
         self.amf_ue_list.read().map(|l| l.len()).unwrap_or(0)
     }
 
@@ -6039,6 +6042,16 @@ impl AmfUe {
     /// The bit of PDU session `psi` (TS 24.007 §11.2.3.1b: 1 to 15) in a set of sessions.
     pub(crate) fn psi_bit(psi: u8) -> u16 {
         1u16.checked_shl(psi.into()).unwrap_or(0)
+    }
+
+    /// The `RatType` (TS 29.571 §5.4.3.2) that the UE uses, by its cell: E-UTRA at an
+    /// ng-eNB, else NR, which is NR RedCap for a UE that said so (TS 23.501 §5.41).
+    pub fn rat_type(&self) -> &'static str {
+        match (self.nr_cgi.eutra, self.redcap_indication) {
+            (true, _) => "EUTRA",
+            (false, true) => "NR_REDCAP",
+            (false, false) => "NR",
+        }
     }
 
     /// Record that the UE's location (`nr_tai`/`nr_cgi`) was acquired now.
