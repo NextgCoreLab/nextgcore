@@ -1,0 +1,40 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../nf
+  - pfcp.yaml
+labels:
+  - includeSelectors: true
+    pairs:
+      app.kubernetes.io/name: smf-2
+patches:
+  - target:
+      kind: Deployment
+      name: nf
+    patch: |-
+      - {op: replace, path: /metadata/name, value: smf-2}
+      - {op: replace, path: /spec/template/spec/containers/0/name, value: smf-2}
+      - {op: replace, path: /spec/template/spec/containers/0/image, value: "nextgcore-rust/smf:latest"}
+      - {op: replace, path: /spec/template/spec/containers/0/env/1/value, value: /etc/nextgcore/certs/smf-2.crt}
+      - {op: replace, path: /spec/template/spec/containers/0/env/2/value, value: /etc/nextgcore/certs/smf-2.key}
+      - {op: replace, path: /spec/template/spec/containers/0/volumeMounts/0/subPath, value: smf-2.yaml}
+      - {op: add, path: /spec/template/spec/volumes/-, value: {name: nf-tls, secret: {secretName: nf-tls-smf-2, defaultMode: 0440}}}
+      # Pinned to the urn:uuid of smf-2.crt (docker/rust/certs/nf-identities.txt).
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SMF_INSTANCE_ID, value: "6b1d7e3c-0000-4000-8000-0000000005f2"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SMF_PFCP_ADDR, value: "0.0.0.0"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SMF_PFCP_NODE_ID, value: smf-2-pfcp.nextg-system.svc.cluster.local}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SMF_PFCP_ADVERTISE_ADDR, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: UPF_PFCP_ADDR, value: upf.nextg-system.svc.cluster.local}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: UPF_PFCP_PORT, value: "8805"}

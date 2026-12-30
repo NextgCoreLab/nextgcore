@@ -1,0 +1,9 @@
+# The files of the further NFs and of the UEs. scenario.sh writes them from those of the base
+# before it starts a pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: verify-two-nfs
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+data: {}

@@ -1,0 +1,47 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../nf
+labels:
+  - includeSelectors: true
+    pairs:
+      app.kubernetes.io/name: nef
+patches:
+  - target:
+      kind: Deployment
+      name: nf
+    patch: |-
+      - {op: replace, path: /metadata/name, value: nef}
+      - {op: replace, path: /spec/template/spec/containers/0/name, value: nef}
+      - {op: replace, path: /spec/template/spec/containers/0/image, value: "nextgcore-rust/nef:latest"}
+      - {op: replace, path: /spec/template/spec/containers/0/env/1/value, value: /etc/nextgcore/certs/nef.crt}
+      - {op: replace, path: /spec/template/spec/containers/0/env/2/value, value: /etc/nextgcore/certs/nef.key}
+      - {op: replace, path: /spec/template/spec/containers/0/volumeMounts/0/subPath, value: nef.yaml}
+      - {op: add, path: /spec/template/spec/volumes/-, value: {name: nf-tls, secret: {secretName: nf-tls-nef, defaultMode: 0440}}}
+      # Pinned to the urn:uuid of nef.crt (docker/rust/certs/nf-identities.txt).
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_NEF_INSTANCE_ID, value: "6b1d7e3c-0000-4000-8000-000000000ef0"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NF_ARGS, value: "--sbi-addr $(NEXTGCORE_SBI_ADVERTISE) --sbi-port 7777 --state-file /state/nef.json --nrf-uri https://nrf.nextg-system.svc.cluster.local:7777"}
+      # The AF: it takes the notifications of the NEF in the same pod.
+      - op: add
+        path: /spec/template/spec/containers/-
+        value:
+          name: af
+          image: nextgcore-rust/nef:latest
+          imagePullPolicy: IfNotPresent
+          command: ["perl", "/af/af.pl", "7780"]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: 100m, memory: 64Mi}}
+          volumeMounts: [{name: af, mountPath: /af, readOnly: true}]
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: af, configMap: {name: verify-two-nfs-af}}
+configMapGenerator:
+  - name: verify-two-nfs-af
+    files:
+      - af.pl
+generatorOptions:
+  disableNameSuffixHash: true
