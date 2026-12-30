@@ -17,6 +17,8 @@ use crate::sbi_path::AmDataResponse;
 
 const SERVICE_AREA: &str = "servAreaRes";
 const RFSP: &str = "rfsp";
+/// The RFSP index in the Access and Mobility Subscription data (TS 29.503 §6.1.6.2.4).
+pub(crate) const SUBSCRIBED_RFSP: &str = "rfspIndex";
 const UE_AMBR: &str = "ueAmbr";
 const TRIGGERS: &str = "triggers";
 const PRAS: &str = "pras";
@@ -150,7 +152,7 @@ fn ambr(value: &Value) -> Option<Bitrate> {
 /// The RFSP index in use: the PCF's, or the subscribed one (TS 23.501 §5.3.4.3.1).
 pub fn rfsp(ue: &AmfUe) -> Option<u16> {
     let decided = ue.am_policy.as_ref().and_then(|p| p.rfsp);
-    decided.or_else(|| rfsp_index(&ue.am_data.as_ref()?["rfspIndex"]))
+    decided.or_else(|| subscribed_rfsp(ue.am_data.as_ref()?))
 }
 
 /// What the NG-RAN node gets for the UE: the RFSP index and the UE-AMBR in use.
@@ -220,10 +222,7 @@ pub(crate) fn create_request(
             SERVICE_AREA,
             Some(subscribed["serviceAreaRestriction"].clone()).filter(Value::is_object),
         ),
-        (
-            RFSP,
-            rfsp_index(&subscribed["rfspIndex"]).map(|index| json!(index)),
-        ),
+        (RFSP, subscribed_rfsp(subscribed).map(|index| json!(index))),
         (UE_AMBR, subscribed_ue_ambr(subscribed)),
     ];
     for (member, value) in optional {
@@ -234,6 +233,16 @@ pub(crate) fn create_request(
     request
 }
 
+/// The subscribed RFSP index of the Access and Mobility Subscription data, when it is valid.
+fn subscribed_rfsp(am_data: &Value) -> Option<u16> {
+    rfsp_index(&am_data[SUBSCRIBED_RFSP])
+}
+
+/// Whether the AMF can use the subscribed RFSP index of `am_data`, or there is none.
+pub(crate) fn subscribed_rfsp_is_usable(am_data: &Value) -> bool {
+    am_data.get(SUBSCRIBED_RFSP).is_none() || subscribed_rfsp(am_data).is_some()
+}
+
 /// The subscribed UE-AMBR of the Access and Mobility Subscription data, when it is valid.
 fn subscribed_ue_ambr(am_data: &Value) -> Option<Value> {
     let value = &am_data["subscribedUeAmbr"];
@@ -241,7 +250,9 @@ fn subscribed_ue_ambr(am_data: &Value) -> Option<Value> {
 }
 
 /// What to report to the PCF after the subscription of `ue` changed, which had `before`
-/// (TS 29.507 §4.2.3.1 items 3 and 14). A restriction that ended is an empty one (§4.2.2.3.1).
+/// (TS 29.507 §4.2.3.1 items 3, 4 and 14). A restriction that ended is an empty one
+/// (§4.2.2.3.1). An RFSP index that ended is not reported: `RFSP_CH` comes with an index
+/// (Table 5.6.2.4-1), and no value stands for none.
 pub(crate) fn subscription_change(before: &Value, ue: &AmfUe) -> Option<Value> {
     let policy = ue.am_policy.as_ref()?;
     let subscribed = ue.am_data.as_ref()?;
@@ -253,6 +264,11 @@ pub(crate) fn subscription_change(before: &Value, ue: &AmfUe) -> Option<Value> {
         report[SERVICE_AREA] = Some(area.clone())
             .filter(Value::is_object)
             .unwrap_or(json!({}));
+    }
+    let index = subscribed_rfsp(subscribed);
+    if let Some(now) = index.filter(|_| index != subscribed_rfsp(before)) {
+        triggers.push("RFSP_CH");
+        report[RFSP] = json!(now);
     }
     let ambr = subscribed_ue_ambr(subscribed).filter(|_| policy.decides_ue_ambr);
     if let Some(now) = ambr.filter(|now| subscribed_ue_ambr(before).as_ref() != Some(now)) {
@@ -575,6 +591,29 @@ mod tests {
             ue.am_policy = Some(Box::new(AmPolicy::of_answer(&answer, &ue.nr_tai)));
             let change = subscription_change(&ambr(before), &ue);
             assert_eq!(change.is_some(), reported, "{features:?} {before}");
+        }
+    }
+
+    /// TS 29.507 §4.2.3.1 item 4: each new subscribed RFSP index is reported, whatever the
+    /// features of the PCF. The end of one is not: there is no index to report.
+    #[test]
+    fn a_new_subscribed_rfsp_index_is_reported_3885() {
+        let of = |index: Value| json!({ "rfspIndex": index });
+        for (before, now, reported) in [
+            (of(json!(9)), of(json!(3)), Some(3)),
+            (json!({}), of(json!(256)), Some(256)),
+            (of(json!(0)), of(json!(1)), Some(1)),
+            (of(json!(3)), of(json!(3)), None),
+            (of(json!(9)), json!({}), None),
+        ] {
+            let mut ue = ue();
+            ue.am_data = Some(now.clone());
+            let change = subscription_change(&before, &ue);
+            assert_eq!(change, None, "without a policy association");
+            ue.am_policy = Some(Box::default());
+            let change = subscription_change(&before, &ue);
+            let report = reported.map(|i| json!({ "triggers": ["RFSP_CH"], "rfsp": i }));
+            assert_eq!(change, report, "{before} {now}");
         }
     }
 }

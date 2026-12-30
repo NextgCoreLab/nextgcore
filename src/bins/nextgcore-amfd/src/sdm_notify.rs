@@ -54,6 +54,9 @@
 //! UE's NG-RAN node a UE CONTEXT MODIFICATION REQUEST with the UE-AMBR it then
 //! holds (TS 38.413 §8.3.4). The node of a UE
 //! without a session, or CM-IDLE, gets it with the first session.
+//! A changed subscribed RFSP index goes to the node in the same request, unless the PCF
+//! decided on one ([`crate::am_policy`]). No request takes an index back: after a removal the
+//! node has the old one until the UE's next NG connection.
 //! A change of the mobility restrictions goes to both in the same way, with a
 //! CONFIGURATION UPDATE COMMAND, and one that does not allow the UE where it is ends its
 //! registration (TS 23.501 §5.3.4.1.2).
@@ -480,6 +483,12 @@ fn check_applicable(
         }
         None => {}
     }
+    let rfsp = crate::am_policy::SUBSCRIBED_RFSP;
+    if before.get(rfsp) != after.get(rfsp) && !crate::am_policy::subscribed_rfsp_is_usable(after) {
+        return Err(NotApplied::Malformed(format!(
+            "{rfsp} is not an RfspIndex, a number from 1 to 256"
+        )));
+    }
     let groups = crate::event_targets::GROUPS;
     if before.get(groups) != after.get(groups) && !crate::event_targets::groups_are_readable(after)
     {
@@ -647,10 +656,10 @@ mod tests {
     /// does not depend on how the UDM encodes the change.
     ///
     /// REVERT-VERIFIED: with the comparison of the other members in
-    /// `check_applicable` skipped, the changed and dropped `rfspIndex` cases are Ok.
+    /// `check_applicable` skipped, the changed and dropped `ueUsageType` cases are Ok.
     #[test]
     fn a_whole_resource_replacement_refuses_a_change_of_an_unapplied_member_1748() {
-        let current = held(json!({"gpsis": ["msisdn-111111"], "rfspIndex": 7}));
+        let current = held(json!({"gpsis": ["msisdn-111111"], "ueUsageType": 7}));
         let replace = |doc: Value| {
             applied_am_data(
                 SUPI,
@@ -659,7 +668,7 @@ mod tests {
                 &notification(json!([{"op": "REPLACE", "path": "", "newValue": doc}])),
             )
         };
-        let same = json!({"gpsis": ["msisdn-222222"], "mpsPriority": true, "rfspIndex": 7});
+        let same = json!({"gpsis": ["msisdn-222222"], "mpsPriority": true, "ueUsageType": 7});
         assert_eq!(
             replace(same.clone()),
             Ok(same),
@@ -667,12 +676,12 @@ mod tests {
         );
         for (doc, why) in [
             (
-                json!({"gpsis": ["msisdn-222222"], "rfspIndex": 8}),
+                json!({"gpsis": ["msisdn-222222"], "ueUsageType": 8}),
                 "changed",
             ),
             (json!({"gpsis": ["msisdn-222222"]}), "dropped"),
             (
-                json!({"gpsis": ["msisdn-222222"], "rfspIndex": 7, "ueUsageType": 1}),
+                json!({"gpsis": ["msisdn-222222"], "ueUsageType": 7, "nssaiInclusionAllowed": true}),
                 "added",
             ),
         ] {
@@ -688,13 +697,13 @@ mod tests {
                 SUPI,
                 &current,
                 None,
-                &notification(json!([{"op": "REPLACE", "path": "/rfspIndex", "newValue": v}])),
+                &notification(json!([{"op": "REPLACE", "path": "/ueUsageType", "newValue": v}])),
             )
         };
         assert!(matches!(member(json!(8)), Err(NotApplied::NotAllowed(_))));
         assert_eq!(
             member(json!(7)),
-            Ok(json!({"gpsis": ["msisdn-111111"], "rfspIndex": 7}))
+            Ok(json!({"gpsis": ["msisdn-111111"], "ueUsageType": 7}))
         );
     }
 
@@ -724,7 +733,7 @@ mod tests {
     /// replacement with only the acted-on members is applied.
     ///
     /// REVERT-VERIFIED: with the `touched.members` check for a rebuilt am-data
-    /// skipped, the `rfspIndex` replacement and removal are Ok.
+    /// skipped, the `ueUsageType` replacement and removal are Ok.
     #[test]
     fn a_rebuilt_am_data_refuses_a_change_naming_an_unknown_member_1748() {
         let mut ue = AmfUe::new(1, 1);
@@ -733,11 +742,11 @@ mod tests {
         assert!(!current.complete);
         let apply = |changes: Value| applied_am_data(SUPI, &current, None, &notification(changes));
         for changes in [
-            json!([{"op": "REPLACE", "path": "", "newValue": {"gpsis": ["msisdn-1"], "rfspIndex": 7}}]),
-            json!([{"op": "REMOVE", "path": "/rfspIndex"}]),
+            json!([{"op": "REPLACE", "path": "", "newValue": {"gpsis": ["msisdn-1"], "ueUsageType": 7}}]),
+            json!([{"op": "REMOVE", "path": "/ueUsageType"}]),
         ] {
             assert!(
-                matches!(apply(changes.clone()), Err(NotApplied::NotAllowed(ref d)) if d.contains("rfspIndex")),
+                matches!(apply(changes.clone()), Err(NotApplied::NotAllowed(ref d)) if d.contains("ueUsageType")),
                 "{changes}"
             );
         }
@@ -745,6 +754,31 @@ mod tests {
             apply(json!([{"op": "REPLACE", "path": "", "newValue": {"gpsis": ["msisdn-1"]}}])),
             Ok(json!({"gpsis": ["msisdn-1"]}))
         );
+    }
+
+    /// #3885: a subscribed RFSP index is taken, changed and removed. A new value that is not one
+    /// is refused, and one that the AMF has already is no change.
+    #[test]
+    fn a_change_of_the_rfsp_index_is_applied_3885() {
+        let after = |held_now: Value, op: Value| {
+            applied_am_data(SUPI, &held(held_now), None, &notification(json!([op])))
+        };
+        let set = |v: Value| json!({"op": "REPLACE", "path": "/rfspIndex", "newValue": v});
+        for (before, index) in [(json!({"rfspIndex": 7}), 1), (json!({}), 256)] {
+            let doc = after(before, set(json!(index)));
+            assert_eq!(doc, Ok(json!({ "rfspIndex": index })));
+        }
+        let removal = json!({"op": "REMOVE", "path": "/rfspIndex"});
+        assert_eq!(after(json!({"rfspIndex": 7}), removal), Ok(json!({})));
+        for wrong in [json!(0), json!(257), json!("7"), json!(1.5), Value::Null] {
+            let refused = after(json!({"rfspIndex": 7}), set(wrong.clone()));
+            assert!(
+                matches!(refused, Err(NotApplied::Malformed(ref d)) if d.contains("rfspIndex")),
+                "{wrong}: {refused:?}"
+            );
+        }
+        let held_wrong = json!({"rfspIndex": 0});
+        assert_eq!(after(held_wrong.clone(), set(json!(0))), Ok(held_wrong));
     }
 
     /// #1776 (lifts #1748 R11 MAJOR-2): a change of the UE-AMBR is applied; the pure

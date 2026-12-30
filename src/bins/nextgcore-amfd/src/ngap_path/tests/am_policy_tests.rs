@@ -543,6 +543,79 @@ async fn a_policy_update_that_cannot_be_applied_is_refused_2832() {
     server.forget_ue(id);
 }
 
+/// The UDM's notification of the `change` of the am-data of the UE `supi`: the status.
+async fn change_am_data(supi: &str, change: Value) -> u16 {
+    let item = json!({
+        "resourceId": format!("/nudm-sdm/v2/{supi}/am-data"),
+        "changes": [change],
+    });
+    let path = format!("/namf-callback/v1/{supi}/sdmsubscription-notify/sdm-{supi}");
+    let request = SbiRequest::post(path)
+        .with_json_body(&json!({ "notifyItems": [item] }))
+        .expect("json");
+    namf(request).await.status
+}
+
+/// #3885: a changed subscribed RFSP index goes to the PCF, and to the gNB of a connected UE at
+/// once while the PCF decided on none. One that the PCF decided on stays until its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_subscribed_rfsp_index_reaches_the_gnb_and_the_pcf_3885() {
+    let updated = json!({ "resourceUri": RESOURCE, "rfsp": 5 });
+    let (_pcf, port, mut rx) = pcf(json!({}), updated).await;
+    let _locks = locks(port).await;
+    let mut server = capturing_ngap_server().await;
+    let id = 3_885_101u64;
+    let supi = registered_ue(&mut server, id, 85);
+    let index = |v: u16| json!({ "op": "REPLACE", "path": "/rfspIndex", "newValue": v });
+    let in_use = |s: &NgapServer| {
+        let ue = s.ue_auth_state.get(id).expect("the UE");
+        crate::am_policy::rfsp(&ue.amf_ue)
+    };
+    let ambr = Some(SUBSCRIBED);
+
+    // Without an association there is no PCF to tell.
+    let policy = server
+        .ue_auth_state
+        .with_mut(id, |s| s.amf_ue.am_policy.take())
+        .expect("the UE");
+    assert_eq!(change_am_data(&supi, index(3)).await, 204);
+    process(&mut server).await;
+    assert_eq!(sent(&mut server), (vec![], vec![(Some(3), ambr)]));
+    // The same again is no change.
+    assert_eq!(change_am_data(&supi, index(3)).await, 204);
+    process(&mut server).await;
+    assert_eq!(sent(&mut server), (vec![], vec![]));
+    server
+        .ue_auth_state
+        .with_mut(id, |s| s.amf_ue.am_policy = policy);
+
+    // The first request that the PCF gets is the one for index 4, and it decides on 5.
+    assert_eq!(change_am_data(&supi, index(4)).await, 204);
+    let (path, body) = asked(&mut rx).await;
+    assert_eq!(path, format!("{POLICIES}/am-1/update"));
+    assert_eq!(body, json!({ "triggers": ["RFSP_CH"], "rfsp": 4 }));
+    for _ in 0..200 {
+        if in_use(&server) == Some(5) {
+            break;
+        }
+        assert_eq!(in_use(&server), Some(4), "the subscribed one until then");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    process(&mut server).await;
+    let (_, gnb) = sent(&mut server);
+    assert_eq!(gnb.last(), Some(&(Some(5), ambr)));
+
+    // The PCF decided: a removal changes nothing for the gNB, and has no index to report.
+    let removal = json!({ "op": "REMOVE", "path": "/rfspIndex" });
+    assert_eq!(change_am_data(&supi, removal).await, 204);
+    process(&mut server).await;
+    assert_eq!(sent(&mut server), (vec![], vec![]));
+    assert_eq!(in_use(&server), Some(5));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(rx.try_recv().is_err(), "nothing for the PCF");
+    server.forget_ue(id);
+}
+
 /// The PCF gets a changed subscribed UE-AMBR, and decides on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_pcf_decides_on_a_changed_subscribed_ue_ambr_2832() {
@@ -561,15 +634,7 @@ async fn the_pcf_decides_on_a_changed_subscribed_ue_ambr_2832() {
 
     let now = json!({ "downlink": "4 Mbps", "uplink": "3 Mbps" });
     let change = json!({ "op": "REPLACE", "path": "/subscribedUeAmbr", "newValue": now });
-    let item = json!({
-        "resourceId": format!("/nudm-sdm/v2/{supi}/am-data"),
-        "changes": [change],
-    });
-    let path = format!("/namf-callback/v1/{supi}/sdmsubscription-notify/sdm-{supi}");
-    let request = SbiRequest::post(path)
-        .with_json_body(&json!({ "notifyItems": [item] }))
-        .expect("json");
-    assert_eq!(namf(request).await.status, 204);
+    assert_eq!(change_am_data(&supi, change).await, 204);
     let (path, body) = asked(&mut rx).await;
     assert_eq!(path, format!("{POLICIES}/am-1/update"));
     assert_eq!(body, json!({ "triggers": ["UE_AMBR_CH"], "ueAmbr": now }));
