@@ -176,7 +176,7 @@ async fn sm_context_create_reaches_an_smf_restarted_at_a_new_address() {
     ctx.replace_nf_instances(NfType::Smf, vec![], std::time::Duration::from_secs(1))
         .await;
     ctx.clear_endpoint_failure("127.0.0.1", old_port);
-    ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+    ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
     ctx.clear_nrf_uri().await;
     nrf.stop().await.ok();
     smf.stop().await.ok();

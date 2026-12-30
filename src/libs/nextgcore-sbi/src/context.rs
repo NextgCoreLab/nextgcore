@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 
 use crate::client::{canonical_host, SbiClient};
 use crate::client_cache::ClientCache;
@@ -338,15 +338,39 @@ pub const ENDPOINT_HOLD_DOWN: Duration = Duration::from_secs(30);
 const MAX_EVICTED: usize = 1024;
 
 /// How long the NRF is not asked again for a service at an endpoint that has no instance
-/// any more, after it named no other instance.
+/// any more, after it answered.
 const SEARCH_FOR_EVICTED: Duration = Duration::from_secs(5);
 
-/// The instances that were at an endpoint when they were evicted, when that was, and when
-/// the NRF was last asked in vain for others with a service.
+/// How a search for other instances than those evicted from an endpoint ended (#3896).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Searched {
+    /// The NRF named an instance with the service at another endpoint.
+    Named,
+    /// It answered and named none.
+    Nothing,
+    /// It did not answer. That says nothing about the instances, so it may be asked again.
+    Failed,
+}
+
+/// When and how a search ended; `None` while it goes on. Closed with `None`: it was dropped.
+pub(crate) type SearchEnd = Option<(Instant, Searched)>;
+
+/// What a request may do that has no instance to go to.
+pub(crate) enum MaySearch {
+    /// Ask the NRF, and say here how that ended.
+    Now(watch::Sender<SearchEnd>),
+    /// Another request is asking already.
+    Wait(watch::Receiver<SearchEnd>),
+    /// The NRF was asked a moment ago.
+    No,
+}
+
+/// The instances that were at an endpoint when they were evicted, when that was, and the
+/// last search for others with each service.
 struct Evicted {
     at: Instant,
     instances: Vec<NfInstance>,
-    searched: HashMap<SbiServiceType, Instant>,
+    searched: HashMap<SbiServiceType, watch::Receiver<SearchEnd>>,
 }
 
 /// A transport failure recorded against an endpoint (#664).
@@ -360,10 +384,11 @@ pub struct EndpointFailure {
 }
 
 /// Re-runs NRF discovery for `(target NF type, service name)` on behalf of the
-/// SBI client (#664). Each NF registers its own, because the discovery query
-/// (requester type, extra query factors) is NF-specific.
+/// SBI client (#664), and says whether the NRF answered. Each NF registers its
+/// own, because the discovery query (requester type, extra query factors) is
+/// NF-specific.
 pub type RediscoveryHook = Arc<
-    dyn Fn(NfType, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    dyn Fn(NfType, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
         + Send
         + Sync,
 >;
@@ -516,14 +541,11 @@ impl SbiContext {
         }
     }
 
-    /// Run the registered re-discovery, if any. Returns whether one ran.
+    /// Run the registered re-discovery, if any. Returns whether the NRF answered it.
     pub async fn rediscover(&self, nf_type: NfType, service_name: &str) -> bool {
         let hook = self.rediscovery.read().ok().and_then(|h| h.clone());
         match hook {
-            Some(hook) => {
-                hook(nf_type, service_name.to_string()).await;
-                true
-            }
+            Some(hook) => hook(nf_type, service_name.to_string()).await,
             None => false,
         }
     }
@@ -782,36 +804,36 @@ impl SbiContext {
     }
 
     /// Whether the NRF may be asked now for another instance with `service` than those
-    /// evicted from `host:port`. It counts as asked in vain until [`Self::found_for_evicted`].
-    pub(crate) fn may_search_for_evicted(
+    /// evicted from `host:port`. `is_cached`: another one is in the cache, so what the NRF
+    /// named is still there. The answer for another service of the NF takes its place.
+    pub(crate) fn search_for_evicted(
         &self,
         service: SbiServiceType,
         (host, port): (&str, u16),
-    ) -> bool {
+        is_cached: bool,
+    ) -> MaySearch {
         let Ok(mut evicted) = self.evicted.write() else {
-            return false;
+            return MaySearch::No;
         };
         let Some(known) = evicted.get_mut(&format!("{host}:{port}")) else {
-            return false;
+            return MaySearch::No;
         };
-        let now = Instant::now();
-        let asked = known.searched.get(&service);
-        let may = asked.is_none_or(|at| now.duration_since(*at) >= SEARCH_FOR_EVICTED);
-        if may {
-            known.searched.insert(service, now);
-        }
-        may
-    }
-
-    /// The NRF named an instance with `service` in the place of those evicted from
-    /// `host:port`. It may be asked again at once: the answer for another service of the NF
-    /// takes the place of this one in the cache.
-    pub(crate) fn found_for_evicted(&self, service: SbiServiceType, (host, port): (&str, u16)) {
-        if let Ok(mut evicted) = self.evicted.write() {
-            if let Some(known) = evicted.get_mut(&format!("{host}:{port}")) {
-                known.searched.remove(&service);
+        if let Some(last) = known.searched.get(&service) {
+            let end = *last.borrow();
+            match end {
+                // Not closed: whoever asks is still there.
+                None if last.has_changed().is_ok() => return MaySearch::Wait(last.clone()),
+                Some((at, how)) if at.elapsed() < SEARCH_FOR_EVICTED => match how {
+                    Searched::Nothing => return MaySearch::No,
+                    Searched::Named if is_cached => return MaySearch::No,
+                    _ => {}
+                },
+                _ => {}
             }
         }
+        let (asks, end) = watch::channel(None);
+        known.searched.insert(service, end);
+        MaySearch::Now(asks)
     }
 
     /// Drop every entry past its validity deadline, returning how many went.

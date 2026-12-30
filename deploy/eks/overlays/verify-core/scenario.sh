@@ -23,6 +23,8 @@ source "${here}/cases-amf.sh"
 source "${here}/cases-udm.sh"
 # shellcheck source=cases-slice.sh
 source "${here}/cases-slice.sh"
+# shellcheck source=cases-smf.sh
+source "${here}/cases-smf.sh"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
 
@@ -31,7 +33,7 @@ yes_if() { if "$@"; then printf yes; else printf no; fi; } # CMD...
 ue_log() { "${K[@]}" logs deploy/ue-core -c ue 2>/dev/null; }
 mark() { # from here on is what since_<name> gives
   AMF_FROM="$(log_of amf | wc -l)" UE_FROM="$(ue_log | wc -l)" GNB_FROM="$(log_of gnb | wc -l)"
-  UDM_FROM="$(log_of udm | wc -l)" SMF_FROM="$(log_of smf | wc -l)"
+  UDM_FROM="$(log_of udm | wc -l)" SMF_FROM="$(log_of smf | wc -l)" PCF_FROM="$(log_of pcf | wc -l)"
   return 0 # a log that is not there yet has no lines
 }
 since_amf() { log_of amf | tail -n "+$((AMF_FROM + 1))"; }
@@ -39,9 +41,10 @@ since_ue() { ue_log | tail -n "+$((UE_FROM + 1))"; }
 since_gnb() { log_of gnb | tail -n "+$((GNB_FROM + 1))"; }
 since_udm() { log_of udm | tail -n "+$((UDM_FROM + 1))"; }
 since_smf() { log_of smf | tail -n "+$((SMF_FROM + 1))"; }
-said() { "since_$1" | grep -E -- "$2" >/dev/null; } # amf|ue|gnb|udm|smf REGEX; reads all, so no SIGPIPE
-times() { "since_$1" | grep -cE -- "$2"; }          # amf|ue|gnb|udm|smf REGEX
-at_least() { (($(times "$2" "$3") >= $1)); }        # N amf|ue|gnb|udm|smf REGEX
+since_pcf() { log_of pcf | tail -n "+$((PCF_FROM + 1))"; }
+said() { "since_$1" | grep -E -- "$2" >/dev/null; } # amf|ue|gnb|udm|smf|pcf REGEX; reads all, so no SIGPIPE
+times() { "since_$1" | grep -cE -- "$2"; }          # amf|ue|gnb|udm|smf|pcf REGEX
+at_least() { (($(times "$2" "$3") >= $1)); }        # N amf|ue|gnb|udm|smf|pcf REGEX
 
 state() { ue_cli "${2:-ue-core}" status | sed -nE "s/^$1: \"?([A-Z-]+)\"?.*/\1/p"; } # rm-state|cm-state [DEPLOYMENT]
 registered() { [[ "$(state rm-state)" == RM-REGISTERED ]]; }
@@ -72,11 +75,14 @@ release() { # [DEPLOYMENT]: the gNB asks for the end of the connection of each U
   for id in $(gnb_ues gnb | awk '{print $1}'); do gnb_cli gnb "ue-release ${id}" >"${S}/ue-release.txt"; done
   wait_for 30 idle "$@"
 }
-ping_ue() { # [DEPLOYMENT]: a packet from the UPF to the UE's session is answered within 20 s
+ping_to() { # ADDRESS: a packet from the UPF to it is answered within 20 s
+  "${K[@]}" exec deploy/upf -c upf -- ping -c 10 -i 2 -W 2 "$1" 2>&1 | tee "${S}/ping.txt" \
+    | grep -E '[1-9][0-9]* (packets )?received' >/dev/null
+}
+ping_ue() { # [DEPLOYMENT]: the same to the UE's session
   local ip
   ip="$(address "${1:-ue-core}")"
-  "${K[@]}" exec deploy/upf -c upf -- ping -c 10 -i 2 -W 2 "${ip%/*}" 2>&1 | tee "${S}/ping.txt" \
-    | grep -E '[1-9][0-9]* (packets )?received' >/dev/null
+  ping_to "${ip%/*}"
 }
 mute() { # what ue-core sends does not reach the gNB any more, until it is started anew
   # shellcheck disable=SC2016  # expanded in the pod
