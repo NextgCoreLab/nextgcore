@@ -8,15 +8,20 @@
 #                    when there is none.
 #   target    #3027  A source EES gets the other EES that has the EAS, never itself.
 #   expiry    #3029  A registration that is not updated is gone at its expTime.
+#   eec-token #3186  An EEC with a token of its ECS registers at an EES for the UE of the token, and
+#                    for no other. With a token of another key it is refused. The log of the EES
+#                    has no GPSI and no token.
+#   requestor #3727  The requestorId of a discovery is an object with one identifier. A string is
+#                    taken as well, two identifiers are refused.
 #
 # A case that fails does not stop the other. Each prints PASS or FAIL with what was seen;
-# exit 0 only if all pass. in-pod.sh sends the requests in the pod, in the container of the EES.
+# exit 0 only if all pass. in-pod.sh sends the requests in the pod, in the container of an EES.
 # Captures under $OUT/scenario/.
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CASE="${VERIFY_CASE:-all}"
-CASES="register provision target expiry"
+CASES="register provision target expiry eec-token requestor"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 say() { printf '[scenario] %s\n' "$*"; }
@@ -55,13 +60,31 @@ expiry() {
   seen="the registration is gone at its expTime"
 }
 
+eec-token() {
+  want own 201
+  want other-ue 403
+  want other-key 401
+  "${K[@]}" logs deploy/ecs -c ees-eec >"${S}/ees-eec.log" 2>/dev/null
+  grep -q 'EEC registered' "${S}/ees-eec.log" || wrong+="; the log has no registration"
+  # A JWT begins with eyJ, the base64 of {".
+  ! grep -qE '82100000(3186|9999)|eyJ' "${S}/ees-eec.log" || wrong+="; the log has a GPSI or a token"
+  seen="the token is good for its UE only, and one of another key for none"
+}
+requestor() {
+  want object 204
+  want string 204
+  want two 400
+  seen="one identifier, also as a string, but not two"
+}
+
 "${K[@]}" rollout status deployment/ecs --timeout=180s >/dev/null || die "ecs did not become ready"
 : >"${S}/results.txt"
 failed=""
 for c in ${CASES}; do
   [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
   wrong="" seen=""
-  "${K[@]}" exec -i deploy/ecs -c ees -- sh -s "${c}" <"${here}/in-pod.sh" \
+  [[ "${c}" == eec-token || "${c}" == requestor ]] && of=ees-eec || of=ees
+  "${K[@]}" exec -i deploy/ecs -c "${of}" -- sh -s "${c}" <"${here}/in-pod.sh" \
     >"${S}/${c}.txt" 2>"${S}/${c}.err" || wrong="; in-pod.sh failed"
   "${c}"
   if [[ -z "${wrong}" ]]; then v="PASS ${c}: ${seen}"

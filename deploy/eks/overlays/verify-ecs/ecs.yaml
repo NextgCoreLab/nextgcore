@@ -1,6 +1,10 @@
 # The ECS and the EES of verify-ecs, in one pod and on its loopback only. Both follow the
 # production profile: the ECS knows a caller by its client certificate. The EES has the one
 # certificate of nf-identities.txt whose NF type is EES.
+#
+# `ees-eec` is an EES for EECs with the token of an ECS (ees.eec_tokens). The init container
+# `keys` makes the keys of that ECS and of an NRF, with which in-pod.sh signs the tokens. They
+# exist in this pod only.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,6 +16,25 @@ data:
         data_networks:
           - dnn: edge
             snssai: {sst: 1, sd: "000001"}
+  ees-eec.yaml: |
+    ees:
+      eec_tokens:
+        audience: ees.verify
+        issuers:
+          - issuer: ecs.verify
+            jwks_file: /keys/ecs.jwks
+  keys.sh: |
+    # keys.sh DIR: a new P-256 key and its JWK Set in DIR, for `ecs` and for `nrf`
+    set -eu
+    umask 077
+    cd "$1"
+    b64() { openssl base64 -A | tr '+/' '-_' | tr -d =; }
+    for k in ecs nrf; do
+      openssl ecparam -name prime256v1 -genkey -noout -out "$k.key"
+      openssl ec -in "$k.key" -pubout -outform DER 2>/dev/null | tail -c 64 >"$k.xy"
+      printf '{"keys":[{"kty":"EC","crv":"P-256","alg":"ES256","kid":"k","x":"%s","y":"%s"}]}' \
+        "$(head -c 32 "$k.xy" | b64)" "$(tail -c 32 "$k.xy" | b64)" >"$k.jwks"
+    done
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -41,6 +64,28 @@ spec:
       # the image's non-root user.
       securityContext:
         fsGroup: 999
+      initContainers:
+        - name: keys
+          image: nextgcore-rust/ees:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/etc/verify/keys.sh", "/keys"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/verify
+              readOnly: true
+            - name: keys
+              mountPath: /keys
       containers:
         - name: ecs
           image: nextgcore-rust/ees:latest
@@ -149,7 +194,38 @@ spec:
             - name: ees-tls
               mountPath: /etc/nextgcore/certs
               readOnly: true
+        - name: ees-eec
+          image: nextgcore-rust/ees:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/verify/ees-eec.yaml", "--sbi-addr", "127.0.0.1", "--sbi-port", "7834",
+            "--oauth2-jwks-file", "/keys/nrf.jwks"]
+          env:
+            # Cleartext on the loopback. The tokens are checked in this profile as well.
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/verify
+              readOnly: true
+            - name: keys
+              mountPath: /keys
+              readOnly: true
       volumes:
+        - name: keys
+          emptyDir: {}
         - name: config
           configMap:
             name: ecs-verify-config

@@ -304,11 +304,12 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
 }
 
 # --- the BSF -----------------------------------------------------------------------------------
-sub start {
+sub start { # MORE: other lines for `bsf` in its configuration
+    my ($more) = @_;
     stop("something listens on port $SBI") if listening();
     mkdir $arg{dir};
     open my $f, '>', "$arg{dir}/bsf.yaml" or stop("$arg{dir}: $!");
-    print $f "bsf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n    client:\n      nrf:\n        - uri: ", at('nrf'), "\n";
+    print $f "bsf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n    client:\n      nrf:\n        - uri: ", at('nrf'), "\n", $more // '';
     close $f;
     unlink "$arg{dir}/bsf.log";
     $bsf = fork // stop("fork: $!");
@@ -328,6 +329,7 @@ sub listening { my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort 
 # --- the NFs around it ----------------------------------------------------------------------------
 role(nrf => sub { my ($r) = @_; return $r->{method} eq 'PUT' ? [201, $r->{json}] : [204] });
 role(consumer => sub { return [204] });
+role(pcf => sub { return [204] });
 
 my $BSF = '/nbsf-management/v1';
 my $SUPI = 'imsi-001010000003013';
@@ -432,6 +434,44 @@ sub case_consumers {
     start();
     my ($profile) = map { $_->{json} } grep { $_->{method} eq 'PUT' } seen('nrf', qr{/nf-instances/});
     show(allowed => join ',', sort @{ $profile->{nfServices}[0]{allowedNfTypes} });
+}
+
+sub metric { my ($series) = @_; # its value, or none
+    my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$METRICS", Timeout => 3) or return 'none';
+    print $s "GET /metrics HTTP/1.0\r\nHost: nf\r\n\r\n";
+    local $/;
+    return (<$s> // '') =~ /^\Q$series\E (\S+)$/m ? $1 : 'none';
+}
+
+# Two bindings of each kind. The PCF says that the first one of each is not valid any more.
+sub case_stale {
+    start("  stale_registration:\n    check_interval: 60\n");
+    my @clean_up = (suppFeat => \'"100"', cleanUpCallbackUri => at('pcf') . '/stale');
+    my %body = (pcfBindings => sub { return { %SESSION, ipv4Addr => "10.45.32.$_[0]", ipv6Prefix => "2001:db8:32$_[0]\::/64" } },
+        'pcf-ue-bindings' => sub { return { supi => "imsi-00101000000321$_[0]", pcfForUeIpEndPoints => @PCF } },
+        'pcf-mbs-bindings' => sub { return { mbsSessionId => { tmgi => { mbsServiceId => \"\"32100$_[0]\"", plmnId => { mcc => \'"001"', mnc => \'"01"' } } },
+            pcfFqdn => 'pcf.example.com' } });
+    my (@ended, %asked);
+    role(pcf => sub { my ($r) = @_;
+        my @ids = @{ $r->{json}{bindingIds} || [] };
+        $asked{$_}++ for @ids;
+        return [200, { invalidBindingIds => [grep { my $id = $_; grep { $_ eq $id } @ended } @ids] }];
+    });
+    my %at;
+    for my $kind (sort keys %body) {
+        $at{$kind} = [map { posts($kind, { %{ $body{$kind}->($_) }, @clean_up })->{headers}{location} } 1, 2];
+        push @ended, $at{$kind}[0] =~ m{([^/]+)$};
+    }
+    run(120, sub { keys %asked >= 6 });
+    run(2);
+    for my $kind (sort keys %at) {
+        my ($name) = { pcfBindings => 'pdu', 'pcf-ue-bindings' => 'ue', 'pcf-mbs-bindings' => 'mbs' }->{$kind};
+        my ($of) = "{binding=\"$name\"}";
+        # Only the ID that the PCF called invalid is not found any more.
+        my @left = map { ask('DELETE', $_)->{status} } @{ $at{$kind} };
+        show(kind => $name, asked => scalar(grep { $asked{ s{.*/}{}r } } @{ $at{$kind} }), delete => join('/', @left),
+            unanswered => metric("bsf_pcf_bindings_unanswered$of"));
+    }
 }
 
 sub case_self_test {

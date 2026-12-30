@@ -14,3 +14,6 @@ combination subscribed=201 later_event=left_out
 combination known=\+pair:internet
 combination sessions=40 told=\+pair:internet,-pair:internet
 consumers allowed=5G_DDNMF,AF,MBSF,NEF,NWDAF,PCF,SCP,SMF,TSCTSF
+stale kind=mbs asked=2 delete=404/204 unanswered=0
+stale kind=ue asked=2 delete=404/204 unanswered=0
+stale kind=pdu asked=2 delete=404/204 unanswered=0
