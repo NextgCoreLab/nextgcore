@@ -1,11 +1,12 @@
 #!/usr/bin/perl
 # Everything around one BSF, for verify-bsf: the NRF, the BSF, and the AF with its
 # subscribers, on the loopback of one pod. It starts the BSF of the image itself, for each case.
+# The case stop-ees runs in a container with the image of the EES, and starts that.
 # Core Perl only (perl-base), so it runs in the stock BSF image, without a privilege.
 #
 #   peer.pl CASE [KEY=VALUE...]     CASE is the name of a sub case_* below
 #
-#   bsf=PATH        the BSF (/usr/local/bin/nf-binary)
+#   bsf=PATH        the BSF, or the EES (/usr/local/bin/nf-binary)
 #   dir=PATH           for its configuration and log (/tmp/verify-bsf)
 #   sbi=, metrics=PORT of the BSF (7815, 9090)
 #
@@ -167,7 +168,7 @@ sub message { my ($stream, $body, @headers) = @_;
 
 my (%listener, %connection); # by file number
 my %role; # NAME => { port, answer => sub (REQUEST) -> [STATUS, BODY, HEADERS...] or undef, no answer }
-my @seen; # the requests of the BSF: { role, at, method, path, json, part }
+my @seen; # the requests of the BSF: { role, at, method, path, priority, json, part }
 sub seen { my ($role, $path, $since) = @_;
     return grep { $_->{role} eq $role && $_->{at} >= ($since // 0) && $_->{path} =~ $path } @seen;
 }
@@ -213,6 +214,7 @@ sub complete { # a request of the BSF, or the answer to one of ours
         return hang_up($c);
     }
     my $r = { role => $c->{role}{name}, at => now, method => $s->{headers}{':method'},
+        priority => $s->{headers}{'3gpp-sbi-message-priority'},
         path => $s->{headers}{':path'}, json => $json, part => $part, c => $c, stream => $stream };
     push @seen, $r;
     my $answer = $c->{role}{answer}->($r);
@@ -311,15 +313,19 @@ sub start { # MORE: other lines for `bsf` in its configuration
     open my $f, '>', "$arg{dir}/bsf.yaml" or stop("$arg{dir}: $!");
     print $f "bsf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n    client:\n      nrf:\n        - uri: ", at('nrf'), "\n", $more // '';
     close $f;
+    launch('-c', "$arg{dir}/bsf.yaml");
+}
+sub launch { # ARGUMENTS of the program
+    my @arguments = @_;
     unlink "$arg{dir}/bsf.log";
     $bsf = fork // stop("fork: $!");
     if (!$bsf) {
         delete $ENV{$_} for grep { /^(BSF|PCF|NRF|NEXTGCORE|RUST|OTEL)/ } keys %ENV;
         %ENV = (%ENV, NEXTGCORE_SBI_PROFILE => 'dev', RUST_LOG => 'info', OTEL_EXPORTER_OTLP_ENDPOINT => 'http://127.0.0.1:1',
-            BSF_METRICS_PORT => $METRICS, NEXTGCORE_METRICS_BIND => '127.0.0.1');
+            BSF_METRICS_PORT => $METRICS, EES_METRICS_PORT => $METRICS, NEXTGCORE_METRICS_BIND => '127.0.0.1');
         open STDOUT, '>>', "$arg{dir}/bsf.log";
         open STDERR, '>&', \*STDOUT;
-        exec { $arg{bsf} } $arg{bsf}, '-c', "$arg{dir}/bsf.yaml" or POSIX::_exit(127);
+        exec { $arg{bsf} } $arg{bsf}, @arguments or POSIX::_exit(127);
     }
     run(30, sub { waitpid($bsf, POSIX::WNOHANG()) == 0 or stop('the BSF ended'); seen('nrf', qr{/nf-instances/}) && listening() })
         || stop('the BSF did not start');
@@ -472,6 +478,51 @@ sub case_stale {
         show(kind => $name, asked => scalar(grep { $asked{ s{.*/}{}r } } @{ $at{$kind} }), delete => join('/', @left),
             unanswered => metric("bsf_pcf_bindings_unanswered$of"));
     }
+}
+
+sub pauses { # FIRST: an answer to the first request, then 503 with a pause of 10 s. A DELETE is taken.
+    my ($first) = @_;
+    my $n = 0;
+    return sub { my ($r) = @_;
+        return [204] if $r->{method} eq 'DELETE';
+        return $first->($r) unless $n++;
+        $r->{refused} = 1;
+        return [503, { status => 503 }, 'retry-after', 10];
+    };
+}
+# Stops the program while each of ROLES has asked it for a pause, within SECS. A second and a half
+# is longer than the time between two heartbeats, so one of them was held back.
+sub stops_in_a_pause {
+    my ($secs, @roles) = @_;
+    my $paused = sub {
+        my ($last) = sort { $b <=> $a } map { $_->{at} } grep { $_->{refused} } seen($_[0], qr/./);
+        return $last && now - $last > 1.5 && now - $last < 8;
+    };
+    run($secs, sub { @roles == grep { $paused->($_) } @roles }) or stop('no pause of ' . join ' ', grep { !$paused->($_) } @roles);
+    kill TERM => $bsf;
+    my $ended = run(8, sub { waitpid($bsf, POSIX::WNOHANG()) != 0 });
+    undef $bsf if $ended;
+    for my $role (@roles) {
+        my @delete = grep { $_->{method} eq 'DELETE' } seen($role, qr/./);
+        show(at => $role, delete => scalar @delete, priority => @delete ? $delete[0]{priority} : undef);
+    }
+    show(ended => $ended ? 'yes' : 'no');
+}
+my $REGISTERS = sub { my ($r) = @_; return [201, { %{ $r->{json} }, heartBeatTimer => 1 }, 'location', at('nrf') . $r->{path}] };
+
+sub case_stop {
+    role(nrf => pauses($REGISTERS));
+    start();
+    stops_in_a_pause(20, 'nrf');
+}
+# The EES updates its registration at the ECS each minute.
+sub case_stop_ees {
+    role(nrf => pauses($REGISTERS));
+    role(ecs => pauses(sub { my ($r) = @_; return [201, $r->{json}, 'location', at('ecs') . "$r->{path}/1"] }));
+    mkdir $arg{dir};
+    launch('-c', '/nonexistent', '--sbi-addr', '127.0.0.1', '--sbi-port', $SBI, '--ees-id', 'ees-verify',
+        '--nrf-uri', at('nrf'), '--ecs-uri', at('ecs'));
+    stops_in_a_pause(90, 'nrf', 'ecs');
 }
 
 sub case_self_test {

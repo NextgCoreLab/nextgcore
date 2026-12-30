@@ -16,6 +16,9 @@
 #   consumers  #3017  The profile lets every consumer of TS 29.521 use the service.
 #   stale      #3210  The PCF is asked about its bindings of a PDU session, a UE and an MBS session.
 #                     Those that it calls invalid go, the others stay. Takes a minute.
+#   stop       #3415  The NRF asks for a pause (503 with Retry-After) and the BSF is stopped. It still
+#                     deregisters, with a priority that a pause does not hold back.
+#   stop-ees   #3415  The same for an EES, at the NRF and at the ECS. Takes a minute.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -24,7 +27,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="known event same-pcf pairs combination consumers stale"
+CASES="known event same-pcf pairs combination consumers stale stop stop-ees"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,7 +35,7 @@ say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 [[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
 mkdir -p "${S}" || die "cannot write ${S}"
-in_pod() { "${K[@]}" exec deploy/verify-bsf -c bsf -- "$@" </dev/null; }
+in_pod() { "${K[@]}" exec deploy/verify-bsf -c "${of}" -- "$@" </dev/null; } # in the container ${of}
 
 # judge CASE: `wrong` is empty if $S/CASE.txt has the lines of CASE in cases.txt and no others.
 judge() {
@@ -54,6 +57,7 @@ judge() {
 failed=""
 for c in ${CASES}; do
   [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
+  [[ "${c}" == *-ees ]] && of=ees || of=bsf
   in_pod perl /verify/peer.pl "${c}" dir=/tmp/verify-bsf >"${S}/${c}.txt" 2>"${S}/${c}.err"
   rc=$?
   in_pod cat /tmp/verify-bsf/bsf.log >"${S}/${c}.bsf.log" 2>/dev/null
@@ -68,6 +72,6 @@ for c in ${CASES}; do
 done
 restarts="$("${K[@]}" get pods -l app.kubernetes.io/name=verify-bsf \
   -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' | tr ' ' '\n' | sort -u | xargs)"
-[[ "${restarts}" == "bsf=0" ]] || die "containers restarted, or are not there: ${restarts}"
+[[ "${restarts}" == "bsf=0 ees=0" ]] || die "containers restarted, or are not there: ${restarts}"
 [[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
 say "PASS: $(grep -c . "${S}/results.txt") case(s)"
