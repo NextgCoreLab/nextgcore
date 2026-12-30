@@ -7,6 +7,7 @@ use mongodb::bson::{doc, Bson, Document};
 use nextgcore_core::log_ue::log_ue;
 
 use crate::mongoc::{get_subscriber_collection, DbiError, DbiResult};
+use crate::subscription::parse_ambr;
 use crate::types::*;
 
 /// Get session data for a subscriber with specific S-NSSAI and DNN
@@ -226,47 +227,6 @@ fn parse_qos(doc: &Document) -> NextgcoreQos {
     }
 
     qos
-}
-
-/// Parse AMBR from BSON document
-fn parse_ambr(doc: &Document) -> NextgcoreAmbr {
-    let mut ambr = NextgcoreAmbr::default();
-
-    if let Ok(downlink_doc) = doc.get_document(NEXTGCORE_DOWNLINK_STRING) {
-        let mut value = 0u64;
-        let mut unit = 0u8;
-
-        if let Ok(v) = downlink_doc.get_i32(NEXTGCORE_VALUE_STRING) {
-            value = v as u64;
-        }
-        if let Ok(u) = downlink_doc.get_i32(NEXTGCORE_UNIT_STRING) {
-            unit = u as u8;
-        }
-
-        for _ in 0..unit {
-            value *= 1000;
-        }
-        ambr.downlink = value;
-    }
-
-    if let Ok(uplink_doc) = doc.get_document(NEXTGCORE_UPLINK_STRING) {
-        let mut value = 0u64;
-        let mut unit = 0u8;
-
-        if let Ok(v) = uplink_doc.get_i32(NEXTGCORE_VALUE_STRING) {
-            value = v as u64;
-        }
-        if let Ok(u) = uplink_doc.get_i32(NEXTGCORE_UNIT_STRING) {
-            unit = u as u8;
-        }
-
-        for _ in 0..unit {
-            value *= 1000;
-        }
-        ambr.uplink = value;
-    }
-
-    ambr
 }
 
 /// Parse PCC rule from BSON document

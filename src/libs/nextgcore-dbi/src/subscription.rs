@@ -804,45 +804,26 @@ pub(crate) fn parse_external_ids(document: &Document) -> Vec<String> {
         .collect()
 }
 
-/// Parse AMBR from BSON document
-fn parse_ambr(doc: &Document) -> NextgcoreAmbr {
-    let mut ambr = NextgcoreAmbr::default();
-
-    if let Ok(downlink_doc) = doc.get_document(NEXTGCORE_DOWNLINK_STRING) {
-        let mut value = 0u64;
-        let mut unit = 0u8;
-
-        if let Ok(v) = downlink_doc.get_i32(NEXTGCORE_VALUE_STRING) {
-            value = v as u64;
-        }
-        if let Ok(u) = downlink_doc.get_i32(NEXTGCORE_UNIT_STRING) {
-            unit = u as u8;
-        }
-
-        for _ in 0..unit {
-            value *= 1000;
-        }
-        ambr.downlink = value;
+/// Read the bit rates of an AMBR, MBR or GBR, in bit/s.
+pub(crate) fn parse_ambr(doc: &Document) -> NextgcoreAmbr {
+    // The numbers can be 64-bit integers (#3930), or doubles, as the mongo shell writes them.
+    let number = |value: &Bson| match value {
+        Bson::Int32(n) => u64::try_from(*n).ok(),
+        Bson::Int64(n) => u64::try_from(*n).ok(),
+        Bson::Double(n) if n.fract() == 0.0 && *n >= 0.0 => Some(*n as u64),
+        _ => None,
+    };
+    let rate = |direction| {
+        let rate = doc.get_document(direction).ok()?;
+        let value = rate.get(NEXTGCORE_VALUE_STRING).and_then(number)?;
+        let unit = rate.get(NEXTGCORE_UNIT_STRING).and_then(number);
+        let factor = 1000u64.saturating_pow(unit.unwrap_or(0).min(7) as u32);
+        Some(value.saturating_mul(factor))
+    };
+    NextgcoreAmbr {
+        downlink: rate(NEXTGCORE_DOWNLINK_STRING).unwrap_or(0),
+        uplink: rate(NEXTGCORE_UPLINK_STRING).unwrap_or(0),
     }
-
-    if let Ok(uplink_doc) = doc.get_document(NEXTGCORE_UPLINK_STRING) {
-        let mut value = 0u64;
-        let mut unit = 0u8;
-
-        if let Ok(v) = uplink_doc.get_i32(NEXTGCORE_VALUE_STRING) {
-            value = v as u64;
-        }
-        if let Ok(u) = uplink_doc.get_i32(NEXTGCORE_UNIT_STRING) {
-            unit = u as u8;
-        }
-
-        for _ in 0..unit {
-            value *= 1000;
-        }
-        ambr.uplink = value;
-    }
-
-    ambr
 }
 
 /// Parse QoS from BSON document
@@ -1175,6 +1156,25 @@ mod tests {
         let tags = doc! { "allowed_vlan_tags": [{ "vlanTagValue": "0007" }] };
         let tags = parse_session(&tags).allowed_vlan_tags;
         assert_eq!(tags.as_deref(), Some(r#"[{"vlanTagValue":"0007"}]"#));
+    }
+
+    /// #3930: a bit rate that the store has as another kind of number is not 0.
+    #[test]
+    fn a_bit_rate_is_read_from_each_kind_of_number_3930() {
+        let read = |value: Bson, unit: Bson| {
+            let rate = doc! { "value": value, "unit": unit };
+            let read = parse_ambr(&doc! { "downlink": rate.clone(), "uplink": rate });
+            assert_eq!(read.downlink, read.uplink);
+            read.downlink
+        };
+        assert_eq!(read(Bson::Int32(5), Bson::Int32(2)), 5_000_000);
+        assert_eq!(read(Bson::Int64(5), Bson::Int64(2)), 5_000_000);
+        assert_eq!(read(Bson::Double(5.0), Bson::Double(2.0)), 5_000_000);
+        assert_eq!(read(Bson::Int32(5), Bson::Null), 5);
+        assert_eq!(read(Bson::Int32(-5), Bson::Int32(2)), 0);
+        assert_eq!(read(Bson::from("5"), Bson::Int32(2)), 0);
+        assert_eq!(read(Bson::Int32(5), Bson::Int32(77)), u64::MAX);
+        assert_eq!(parse_ambr(&doc! {}).downlink, 0);
     }
 
     /// #3202: the CAG IDs of each PLMN; what is not one, or not a PLMN, allows nothing.
