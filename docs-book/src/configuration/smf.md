@@ -122,7 +122,7 @@ The N4/PFCP endpoints are configured by environment variables; there is no `smf.
 | `REDCAP_SESS_AMBR_DL_BPS` / `_UL_BPS` | `150000000` / `50000000` | Session-AMBR caps for RedCap UEs. |
 | `NEXTGCORE_SBI_OAUTH2_REQUIRE` | unset | `1`/`true`/`yes` forces OAuth2 enforcement, taking precedence over the YAML knob. |
 | `NEXTGCORE_SMF_INSTANCE_ID` | generated at each start | The SMF's nfInstanceId (`NEXTGCORE_NF_INSTANCE_ID` takes precedence; smfd has no flag or YAML key for it). A pinned value must be a UUID version 4 (TS 29.571 §5.3.2): smfd refuses to start on one that is not, and names the variable (#2331). Pin it, unique in the network and the same across restarts: an AMF releases a session its SMF lost only on a 404 whose `3gpp-Sbi-Producer-Id` names the session's SMF instance (#2312). |
-| `NEXTGCORE_SMF_STATE_FILE` | unset | JSON snapshot file for PFCP sessions, policy bindings and IPv4-pool allocations (#191). Read only when `--state-file` is absent — the flag wins; an empty value is treated as unset. With neither set the SMF is memory-only, which is the shipped default. |
+| `NEXTGCORE_SMF_STATE_FILE` | unset | The [state file](#state-file): PFCP sessions, policy bindings, IPv4-pool allocations (#191). Read only when `--state-file` is absent — the flag wins; an empty value is treated as unset. With neither set the SMF is memory-only, which is the shipped default. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none | No effect: no exporter is built in (#2932). |
 
 **Who may talk to the SMF on N4 (#971).** A datagram is handled as a UPF's only when it comes from a configured or associated UPF: from its exact endpoint, or, for a request, from any port of its address or any of its other addresses (TS 29.244 §4.2.2, §5.8.1; the Node ID's address, or what its FQDN or configured hostname resolves to, learnt at each Association Setup). A response is accepted only from the exact endpoint its request went to (§4.2.3). From any other host:
@@ -139,7 +139,12 @@ Every refused datagram increments `smf_pfcp_unauthorized_messages_total`. This i
 
 **Termination grace period.** A graceful shutdown runs against ONE deadline, taken when the signal arrives: 43 s by default. `SMF_SHUTDOWN_BUDGET_SECS` overrides it, clamped to 30-3600 s with a warning; the shipped manifests set it to the grace period less 2 s, and the Helm chart derives it from `smf.terminationGracePeriodSeconds`. NFDeregister gets at most 3 s. Every SGW is told first (Delete Bearer, which does not wait for an answer). Then each UPF association is released: the #39 releases to the UEs get whatever is left after reserving 12 s for the Association Release (T1 x (N1+1)) and 12 s for the S5/S8 retransmissions. The UEs not reached by then are counted in the log, and the UPF deletes their sessions on the release. On the durable path (association kept), the EPC PFCP deletions are bounded by the same deadline. The shipped SMF and PGW-C manifests set `terminationGracePeriodSeconds: 45`, and docker compose sets `stop_grace_period: 45s`.
 
-**Durable state is a one-way upgrade.** The snapshot format is versioned. This release writes version 2 (5G CP SEIDs `1<<48 | ref`; a version-1 session keeps its legacy `ref | 0x1000` SEID). An older binary refuses a newer snapshot rather than misread it, so rolling smfd back across this change with a state file fails to start. Remove the file (the sessions are then released) or roll forward.
+**Durable state is a one-way upgrade.** This release reads the state file of an earlier one, a JSON document of version 1 or 2, and rewrites it as a log at its first start (#3232). An earlier smfd cannot read the log: it does not start with it, and leaves the file as it is. There are two ways back:
+
+- **With the sessions:** copy the state file before the upgrade, while the SMF is stopped, and give that copy to the earlier smfd. It has the sessions of the time of the copy.
+- **Without:** move the file away and start the earlier smfd without one. The sessions are lost.
+
+A session of a version-1 file keeps its `ref | 0x1000` SEID; new ones have `1<<48 | ref`.
 
 > **Clock:** this NF refuses to start when the local clock reads before 2020-01-01, because its PFCP Recovery Time Stamp would be wrong. See [A set clock is required](overview.md#a-set-clock-is-required-pfcp-nfs) for the remedy on RTC-less hosts.
 
@@ -151,23 +156,22 @@ understands and ignores everything else.
 | Flag | Default | Description |
 |---|---|---|
 | `-c` / `--config` | `/etc/nextgcore/smf.yaml` | Config file path. Falls back to `SMF_CONFIG`. |
-| `--state-file` | unset | JSON snapshot file for durable state (#191). Falls back to `NEXTGCORE_SMF_STATE_FILE`; an empty value is treated as unset. |
+| `--state-file` | unset | The [state file](#state-file) for durable state (#191). Falls back to `NEXTGCORE_SMF_STATE_FILE`; an empty value is treated as unset. |
 
 ## Durable state (#191)
 
 Off by default. With `--state-file` (or `NEXTGCORE_SMF_STATE_FILE`) the SMF
-snapshots three things on every mutation and reloads them at boot:
+writes these with every change and reads them again at boot:
 
-| Snapshotted | Why it matters on restart |
+| Written | Why it matters on restart |
 |---|---|
 | PFCP sessions (`sm_context_ref` → UPF SEID) | Without it the UPF holds N4 sessions the SMF can no longer delete or modify. |
 | Policy bindings (PCF association, authorized QoS, the UE's access and last location, GSM FSM state, EASDF DNS context) | Without it a restarted SMF cannot terminate or update policy for a live session. |
 | Unconfirmed N4 session deletions, with the address held for each | Without it the address goes to another UE while the UPF still forwards it for the old session. |
 | IPv4-pool allocations | **The one with a correctness consequence beyond lost state.** The pool is a bitmap; rebuilt empty, the next allocation returns an address a live UE still holds, and nothing logs the collision. |
 
-Uses the shared `nextgcore-core::state_store::StateStore`: atomic +
-fsynced + `0600` writes, and a snapshot that cannot be read is **never
-overwritten**. An unreadable snapshot, or one written by a newer build,
+The file is a log ([State file](#state-file)) that only its owner may read. One that
+cannot be read is **never overwritten**. Such a file, or one written by a newer build,
 **fails startup** rather than coming up with an empty pool.
 
 **The restored PFCP session map is checked, not trusted.** The first
@@ -259,7 +263,7 @@ An empty name and `ENTIRE_PLMN` stop the start.
 A release (or a create's rollback) owes its peers a cleanup: the NSACF DECREASE, the SM Policy Association delete (TS 29.512 §4.2.5), the Nudm_UECM_Deregistration and the Nudm_SDM_Unsubscribe (TS 23.502 §4.3.4.2 steps 14-15), and the delete of the DNS context at the EASDF. One that fails or times out is parked and retried every 30 s until the peer accepts it; a 404 counts as accepted, because the peer does not hold the record. A 4xx the PCF or the EASDF refuses with is not retried (429 is, at the EASDF).
 
 - **Bounded.** At most 4096 parked cleanups. Parking one more evicts the oldest, which is logged at error and counted `abandoned`. One pass sends for at most 30 s.
-- **Durable.** The parked set is written into the state snapshot (`pendingCleanups`) and restored at boot, when the durable state is configured (`--state-file` / `NEXTGCORE_SMF_STATE_FILE`). Without it the set is memory-only, like the sessions.
+- **Durable.** The parked set is written into the state file and restored at boot, when the durable state is configured (`--state-file` / `NEXTGCORE_SMF_STATE_FILE`). Without it the set is memory-only, like the sessions.
 - **Never against a live session.** A DECREASE or deregistration names a (SUPI, PSI). A new session for that pair supersedes it: its INCREASE or registration is the live one, so nothing is sent. A session for the pair still being created defers it to the next pass.
 
 | Metric | Type | Labels | Counts |
@@ -272,16 +276,18 @@ A release (or a create's rollback) owes its peers a cleanup: the NSACF DECREASE,
 
 `--state-file <path>` or `NEXTGCORE_SMF_STATE_FILE` keeps the PDU sessions over a restart (off by default; see [Durable state snapshots](./overview.md#durable-state-snapshots)).
 
-- **One JSON document**, without indentation (use `jq .` to read it): about 22 MB for 10,000 sessions with one PCC rule each, 2.2 MB for 1,000.
-- **Written whole** by one thread. Changes that come during a write share the next one.
+- **A log.** A write appends one line with the records that changed: its checksum, and a JSON array of `{"t": kind, "k": key, "v": value}`, without `v` for a record that is gone. Read it with `cut -c18- FILE | jq -c '.[]'`. A write costs what its change is, however many sessions there are: about 4 KB for a session establishment with one PCC rule.
+- **A change is one line**, also when it is of several records, and a line counts whole or not at all. A crash can cut the last line, which nobody was told of; it is dropped at the next start. Any other damage fails the start and leaves the file as it is.
+- **Written whole** at the start, and when the log has more than twice the size it had then plus 8 MiB. The whole state goes into a new file beside it, `.NAME.compact.tmp`, which replaces the log: 28 MB for 10,000 sessions. So the volume needs room for about three times the state plus 8 MiB. If that write fails, the log goes on and it is tried again after 10 s.
+- **One thread writes.** Changes that come during a write share the next one.
 - **A request is answered once its change is on disk**, and a message to a UPF or another NF that follows from the change is sent only then. Other requests do not wait for the disk.
-- **A failed write is logged and counted**, and the SMF goes on. A restart then loses the changes since the last good write.
+- **A failed write is logged and counted**, and the SMF goes on. The next write, with the next change or after 10 s, has the whole state. A restart before that loses the changes since the last good write.
 
-A PDU session establishment waits for up to four writes. For at most half a second, one write must take under 0.125 s. For 10,000 sessions that needs, as an estimate, a volume with 350 MB/s or more; one with 125 MB/s takes about 0.2 s for a write. Measured on a laptop with a local disk: 0.09 s for 10,000 sessions, 0.02 s for 1,000.
+A PDU session establishment waits for up to four writes. Measured on a laptop with a local disk, 100 establishments at once with 10,000 sessions: 95 % within 0.08 to 0.14 s. The ones that come while the state is written whole, once in some thousand establishments, wait for that: 0.6 s. Releases before 0.2.0 wrote the whole state for each change and took 0.35 to 0.44 s.
 
 | Metric | Type | Counts |
 |---|---|---|
-| `smf_state_write_duration_seconds` | histogram | time of one write, with its snapshot |
+| `smf_state_write_duration_seconds` | histogram | time of one write |
 | `smf_state_write_failures_total` | counter | writes that failed |
 
 ## Unconfirmed session deletions (#2658)
@@ -290,8 +296,8 @@ A released session's UE address goes back to the pool only when the UPF has conf
 
 - **Retried.** An unconfirmed deletion is sent again every 30 s while the UPF is associated, and as soon as the UPF is associated again with its sessions kept.
 - **Ended** when the UPF accepts it, answers that it has no such session (cause 65), or has lost its sessions: it restarted, the association was released, or a new one was set up without session retention.
-- **Durable.** Kept in the state snapshot (`pendingN4Deletions`) when the durable state is configured.
-- **PDN connections (#3542).** Those of S5/S8 are not restored after a restart. The snapshot has the N4 session of each as an unconfirmed deletion, so the next SMF deletes them at the UPF, whatever their type, and does not give their addresses out before that. The SMF logs a warning at its start with the number of sessions that wait and their UPFs, and one each time a UPF that is associated does not answer.
+- **Durable.** Kept in the state file when the durable state is configured.
+- **PDN connections (#3542).** Those of S5/S8 are not restored after a restart. The state file has the N4 session of each as an unconfirmed deletion, so the next SMF deletes them at the UPF, whatever their type, and does not give their addresses out before that. The SMF logs a warning at its start with the number of sessions that wait and their UPFs, and one each time a UPF that is associated does not answer.
 - **An establishment without an answer (#3169)** is kept in the same way, because the UPF may have set the session up. A late answer names the session, and it is deleted. Without one, the SMF sends the establishment again, twice, when the UPF is associated again with its sessions kept, and deletes what comes of it. A UPF that replaces a session by its CP F-SEID, as nextgcore-upfd does, then has nothing left. With a UPF that keeps such sessions side by side nobody can tell, and the address stays held until the UPF answers or loses its sessions. The same goes for the establishment at an I-UPF (`intermediate_upf`, #3229); no address waits for that one, and the PDU session is served by its PSA alone.
 
 ### What to watch

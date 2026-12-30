@@ -215,16 +215,17 @@ impl SmPolicyAssociation {
         };
         let mut found = false;
         if let Ok(mut bindings) = ctx.policy_bindings.write() {
-            for b in bindings.values_mut().filter(|b| {
+            let is_of_this = |_: &String, b: &crate::context::PolicyBinding| {
                 b.sm_policy_id.as_ref() == Some(&self.sm_policy_id)
                     && b.sm_policy_uri == self.sm_policy_uri
-            }) {
+            };
+            bindings.change_each(is_of_this, |_, b| {
                 b.sm_policy_id = Some(id.to_string());
                 b.sm_policy_uri = Some(uri.clone());
                 // One whose own ID the NRF does not give is not the PCF it was, either.
                 b.sm_policy_pcf = pcf.identity();
                 found = true;
-            }
+            });
         }
         if found {
             log::info!("SM policy {} is at the PCF {uri} now", self.sm_policy_id);

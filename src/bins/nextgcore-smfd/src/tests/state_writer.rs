@@ -1,14 +1,24 @@
 use super::*;
+use crate::context::state_records::file_for_test;
 use crate::context::{smf_context_init, smf_self, SeededState, PROCESS_STATE_TEST_LOCK};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// A writer whose writes the test ends, each with its result.
-fn writer() -> (
+type End = mpsc::Sender<Result<bool, String>>;
+
+/// A writer whose writes the test ends, each with its result, and how many began.
+fn writer() -> (&'static Writer, &'static AtomicUsize, End) {
+    let (writer, started, _, end) = compacting_writer();
+    (writer, started, end)
+}
+
+/// The same, with how many compactions there were.
+fn compacting_writer() -> (
     &'static Writer,
     &'static AtomicUsize,
-    mpsc::Sender<Result<(), String>>,
+    &'static AtomicUsize,
+    End,
 ) {
     let writer: &Writer = Box::leak(Box::new(Writer {
         requested: Mutex::new(0),
@@ -16,20 +26,26 @@ fn writer() -> (
         progress: watch::Sender::new(Progress::default()),
     }));
     let started: &AtomicUsize = Box::leak(Box::default());
-    let (end, ends) = mpsc::channel::<Result<(), String>>();
+    let compactions: &AtomicUsize = Box::leak(Box::default());
+    let (end, ends) = mpsc::channel::<Result<bool, String>>();
     std::thread::spawn(move || {
-        writer.run(|| {
-            started.fetch_add(1, Ordering::SeqCst);
-            match ends.recv() {
-                Ok(result) => result,
+        let ended = || {
+            ends.recv().unwrap_or_else(|_| loop {
                 // The test is over.
-                Err(_) => loop {
-                    std::thread::park();
-                },
-            }
-        })
+                std::thread::park();
+            })
+        };
+        let write = || {
+            started.fetch_add(1, Ordering::SeqCst);
+            ended()
+        };
+        let compact = || {
+            compactions.fetch_add(1, Ordering::SeqCst);
+            let _ = ended();
+        };
+        writer.run(write, compact)
     });
-    (writer, started, end)
+    (writer, started, compactions, end)
 }
 
 async fn until(what: &str, mut holds: impl FnMut() -> bool) {
@@ -52,7 +68,7 @@ async fn a_caller_returns_once_a_write_has_its_change_3232() {
     let waiting: Vec<_> = (0..50)
         .map(|_| tokio::spawn(writer.wait(writer.request())))
         .collect();
-    end.send(Ok(())).unwrap();
+    end.send(Ok(false)).unwrap();
     assert_eq!(writer.wait(first).await, Ok(()));
     until("the second write", || started.load(Ordering::SeqCst) == 2).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -72,9 +88,46 @@ async fn a_caller_returns_once_a_write_has_its_change_3232() {
     );
 
     let next = writer.request();
-    end.send(Ok(())).unwrap();
+    end.send(Ok(false)).unwrap();
     assert_eq!(writer.wait(next).await, Ok(()), "and the writer goes on");
     assert_eq!(writer.wait(first + 1).await, Ok(()), "on disk by now");
+}
+
+/// The callers of a write do not wait for the compaction that it is due for.
+#[tokio::test]
+async fn a_caller_does_not_wait_for_the_compaction_3232() {
+    let (writer, started, compactions, end) = compacting_writer();
+    let first = writer.request();
+    end.send(Ok(true)).unwrap();
+    assert_eq!(writer.wait(first).await, Ok(()));
+    until("it compacts", || compactions.load(Ordering::SeqCst) == 1).await;
+    let next = writer.request();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(started.load(Ordering::SeqCst), 1, "it still compacts");
+    end.send(Ok(false)).unwrap();
+    end.send(Ok(false)).unwrap();
+    assert_eq!(writer.wait(next).await, Ok(()));
+    assert_eq!(compactions.load(Ordering::SeqCst), 1);
+}
+
+/// A write that failed is tried again without another change.
+#[tokio::test]
+async fn a_failed_write_is_tried_again_3232() {
+    let (writer, started, end) = writer();
+    let change = writer.request();
+    end.send(Err("disk full".to_string())).unwrap();
+    assert_eq!(writer.wait(change).await, Err("disk full".to_string()));
+    end.send(Ok(false)).unwrap();
+    until("again", || started.load(Ordering::SeqCst) == 2).await;
+    let written = async {
+        while writer.wait(change).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let written = tokio::time::timeout(Duration::from_secs(10), written).await;
+    assert_eq!(written, Ok(()));
+    tokio::time::sleep(RETRY * 3).await;
+    assert_eq!(started.load(Ordering::SeqCst), 2, "and not once more");
 }
 
 /// The answer to a request leaves once its change is in the file, without holding up a
@@ -92,9 +145,12 @@ async fn a_request_is_answered_once_its_change_is_on_disk_3232() {
         .unwrap()
         .set_state_file(path.clone())
         .unwrap();
-    let on_file =
-        || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+    let on_file = || file_for_test(&path).unwrap();
     let change = |upf_seid: u64| {
+        // Also as a part of a larger change.
+        let _change = upf_seid
+            .is_multiple_of(2)
+            .then(crate::context::state_records::change);
         let ctx = smf_self();
         let ctx = ctx.read().unwrap();
         ctx.pfcp_sessions
@@ -154,21 +210,102 @@ async fn a_change_just_before_the_shutdown_is_written_3232() {
         .unwrap()
         .insert("3232".to_string(), 7);
     ctx.persist();
-    let read = || std::fs::read_to_string(&path).unwrap();
+    let read = || file_for_test(&path).unwrap()["pfcpSessions"].clone();
     let before = read();
     ctx.fini();
     let after = read();
     let _ = std::fs::remove_file(&path);
-    assert!(!before.contains("3232"), "only asked for: {before}");
-    assert!(after.contains("\"pfcpSessions\":{\"3232\":7}"), "{after}");
+    assert_eq!(before, serde_json::json!({}), "only asked for");
+    assert_eq!(after, serde_json::json!({ "3232": 7 }));
+}
+
+/// The shutdown comes in the middle of a change that has not read the context yet, alone and
+/// while a write waits for that change too. Nobody waits for another for ever, and the change
+/// is in the file. In a process of its own, which can be ended when it hangs.
+#[test]
+fn the_shutdown_waits_for_a_change_and_not_it_for_the_shutdown_3232() {
+    let dir = std::env::temp_dir().join(format!("smf-3232-shutdown-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ends = Vec::new();
+    for with_write in ["", "with a write"] {
+        let path = dir.join(format!("state{}.json", with_write.len()));
+        let mut smf = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "state_writer::tests::shut_down_3232"])
+            .args(["--ignored", "--nocapture"])
+            .env(SHUT_DOWN_FILE, &path)
+            .env(SHUT_DOWN_WITH_WRITE, with_write)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let end = loop {
+            if let Some(status) = smf.try_wait().unwrap() {
+                break if status.success() { "ended" } else { "failed" };
+            }
+            if start.elapsed() > Duration::from_secs(60) {
+                smf.kill().unwrap();
+                smf.wait().unwrap();
+                break "hung";
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let sessions = file_for_test(&path).map(|state| state["pfcpSessions"].clone());
+        ends.push((with_write, end, sessions));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let there = Some(serde_json::json!({ "3232": 7 }));
+    let good = ["", "with a write"].map(|w| (w, "ended", there.clone()));
+    assert_eq!(ends, good);
+}
+
+/// How [`shut_down_3232`] is told of its file, and whether a write runs as well.
+const SHUT_DOWN_FILE: &str = "SMF_TEST_3232_SHUT_DOWN_FILE";
+const SHUT_DOWN_WITH_WRITE: &str = "SMF_TEST_3232_SHUT_DOWN_WITH_WRITE";
+
+#[test]
+#[ignore = "the_shutdown_waits_for_a_change_and_not_it_for_the_shutdown_3232 runs it"]
+fn shut_down_3232() {
+    // By hand, with the other ignored tests, it has nothing to do.
+    let Some(path) = std::env::var_os(SHUT_DOWN_FILE) else {
+        return;
+    };
+    let with_write = std::env::var_os(SHUT_DOWN_WITH_WRITE).is_some_and(|w| !w.is_empty());
+    let _state = PROCESS_STATE_TEST_LOCK.blocking_lock();
+    let _seeded = SeededState::track();
+    smf_context_init(64, 256, 512);
+    let handle = smf_self();
+    let set = handle.write().unwrap().set_state_file(path.into());
+    set.unwrap();
+    // Long enough for a thread to come to where it waits.
+    let let_it_wait = || std::thread::sleep(Duration::from_millis(300));
+    std::thread::scope(|scope| {
+        let change = crate::context::state_records::change();
+        if with_write {
+            scope.spawn(|| write_global_state().unwrap());
+            let_it_wait();
+        }
+        let shutdown = scope.spawn(crate::context::smf_context_final);
+        let_it_wait();
+        assert!(!shutdown.is_finished(), "it does not wait for the change");
+        {
+            let ctx = handle.read().unwrap();
+            let mut sessions = ctx.pfcp_sessions.write().unwrap();
+            sessions.insert("3232".to_string(), 7);
+        }
+        // Nobody asks for a write: the ones that wait have the change.
+        drop(change);
+    });
+    handle.write().unwrap().clear_state_file_for_test();
 }
 
 /// How the process that [`a_kill_during_a_write_loses_no_answered_change_3232`] kills is
 /// told of its file.
 const KILLED_FILE: &str = "SMF_TEST_3232_STATE_FILE";
 
-/// The SMF is killed while it writes. The file is whole then, and has each change of the
-/// session that was answered; the one after it may be there too.
+/// The SMF is killed while it appends to its log, or while it compacts it. The file can be read
+/// then, and has each change of the session that was answered; the one after it may be there
+/// too.
 #[test]
 fn a_kill_during_a_write_loses_no_answered_change_3232() {
     use std::io::BufRead;
@@ -184,7 +321,7 @@ fn a_kill_during_a_write_loses_no_answered_change_3232() {
         })
     };
     let mut wrong = Vec::new();
-    for round in 0..5 {
+    for round in 0..8 {
         let mut smf = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "state_writer::tests::killed_3232"])
             .args(["--ignored", "--nocapture"])
@@ -213,9 +350,14 @@ fn a_kill_during_a_write_loses_no_answered_change_3232() {
             }
         }
         let start = std::time::Instant::now();
-        let mut writing = writes();
-        while !writing && start.elapsed() < Duration::from_secs(30) {
+        let compacting = round % 2 == 0;
+        let mut writing = !compacting;
+        while !writing && start.elapsed() < Duration::from_secs(60) {
             writing = writes();
+        }
+        if !compacting {
+            // Somewhere in an append: nothing else happens then.
+            std::thread::sleep(Duration::from_micros(1700 * round));
         }
         smf.kill().unwrap();
         smf.wait().unwrap();
@@ -226,7 +368,12 @@ fn a_kill_during_a_write_loses_no_answered_change_3232() {
         again.init(64, 256, 512);
         let read = again.set_state_file(path.clone()).map(|_| {
             let sessions = again.pfcp_sessions.read().unwrap();
-            sessions.get("3232").copied()
+            let of_other = again.upf_ul_endpoints.read().unwrap();
+            let n = sessions.get("3232").copied();
+            // One line has both.
+            let other = of_other.get("3232").map(|(teid, _)| u64::from(*teid));
+            assert_eq!(n, other, "round {round}: half a change");
+            n
         });
         let whole = matches!(&read, Ok(Some(n)) if *n == last || *n == last + 1);
         if !writing || !whole {
@@ -256,9 +403,6 @@ async fn killed_3232() {
     {
         let mut ctx = handle.write().unwrap();
         ctx.set_state_file(path.into()).unwrap();
-        // So that a write takes a while.
-        let mut sessions = ctx.pfcp_sessions.write().unwrap();
-        sessions.extend((0..20_000).map(|n| (format!("other-{n}"), n)));
     }
     let start = std::time::Instant::now();
     let mut n = 0;
@@ -268,9 +412,17 @@ async fn killed_3232() {
         on_disk(async {
             let ctx = smf_self();
             let ctx = ctx.read().unwrap();
+            let _change = ctx.change();
             let mut sessions = ctx.pfcp_sessions.write().unwrap();
             sessions.insert("3232".to_string(), n);
             drop(sessions);
+            // So that the log is due for a compaction now and then.
+            let mut failed = ctx.failed_up_paths.write().unwrap();
+            failed.insert("x".repeat(400_000), n);
+            drop(failed);
+            let mut uplinks = ctx.upf_ul_endpoints.write().unwrap();
+            uplinks.insert("3232".to_string(), (n as u32, [127, 0, 0, 1]));
+            drop(uplinks);
             ctx.persist();
         })
         .await;

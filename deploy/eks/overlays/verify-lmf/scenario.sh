@@ -20,6 +20,7 @@
 # pod of the AMF. The notifications of the LMF go to a port that nobody serves.
 # Captures under $OUT/scenario/.
 set -uo pipefail
+set +B # bash 3.2 expands the braces of a JSON body inside "$(...)"
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
 CASES="cell periodic transfer refused event"
@@ -27,6 +28,8 @@ POLL="${VERIFY_POLL:-3}"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 CALLBACK=http://127.0.0.1:9/gmlc
+# shellcheck source=deploy/eks/lib/own-sbi.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../lib/own-sbi.sh"
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 [[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
@@ -97,9 +100,8 @@ wait_for() { # SECS CMD...: until CMD succeeds
 }
 # namf OPERATION BODY: the answer of Namf_Location for the first UE, and its status.
 namf() {
-  "${K[@]}" exec deploy/amf -c amf -- curl -sS --max-time 40 --http2-prior-knowledge \
-    -w ' %{http_code}' -X POST -H 'content-type: application/json' --data-raw "$2" \
-    "http://127.0.0.1:7777/namf-loc/v1/imsi-999700000000001/$1" </dev/null 2>>"${S}/curl.err" \
+  own_sbi amf "namf-loc/v1/imsi-999700000000001/$1" -S --max-time 40 -w ' %{http_code}' \
+    -X POST -H 'content-type: application/json' --data-raw "$2" </dev/null 2>>"${S}/curl.err" \
     | tee -a "${S}/answers.txt"
 }
 is_idle() { # the AMF knows the cell of an idle UE only as the last one, without the access
