@@ -84,6 +84,7 @@ pub mod producer_claims; // the issuer and the producer that a token names (#291
 #[cfg(feature = "6g-extensions")]
 pub mod pubsub;
 mod redirect; // redirects to a known producer are followed (#2925)
+mod resource_holder;
 pub mod resource_scope; // resource/operation-level OAuth2 scopes, both ends (#1811)
 pub mod restoration_run; // the UEs' data is given to a UDM again, paced (#3567)
 pub mod revocation; // certificate revocation lists for TLS peers (#2928)

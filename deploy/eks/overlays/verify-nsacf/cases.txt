@@ -27,3 +27,14 @@ roaming ues=100/none pdus=none/200 both=100/200
 roaming few=5/none no_plmn=QUOTA_NOT_FOUND
 roaming limit_of_an_sd=204 roaming=100/200
 roaming restarted=100/200
+shares north=5 south=1 sessions_north=5 sessions_south=1
+shares alone=ALL_SLICE_FAILED in_time=yes stays=ok
+shares again=ALL_SLICE_FAILED north_leaves=ok
+shares then=ok and=ALL_SLICE_FAILED
+area-change north=3 south=1
+area-change moves=ok old_leaves=ok new=ALL_SLICE_FAILED
+area-change leaves=ok
+area-change then=ok,ok,ok,ALL_SLICE_FAILED
+shares-back north=1 south=5 more=0
+shares-back north=2 more=0
+shares-back lowered=north,south
