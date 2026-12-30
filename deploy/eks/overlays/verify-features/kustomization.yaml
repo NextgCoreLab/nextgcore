@@ -1,0 +1,21 @@
+# verify-features: SNPN (TS 23.501 section 5.30), RedCap (section 5.41) and disaster roaming
+# (section 5.40), checked on running pods. The scenarios snpn-accept, snpn-reject, redcap and mint of
+# docker/rust/feature-e2e-test.sh for a cluster. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-features                    every case
+#   VERIFY_CASE=snpn k8s/demo-check.sh verify-features   one of them (scenario.sh lists them)
+#
+#   sim.yaml           gnb-features and ue-features, the gNB and the UE of the cases; not started
+#   n2.py              what the messages on N2 say of these features
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is their sim
+#
+# The NFs are those of the demo base. scenario.sh writes the subscribers and the configurations
+# of gnb-features and ue-features, so no key is here. ClusterIP only, no host path but the UE's
+# /dev/net/tun and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - sim.yaml
