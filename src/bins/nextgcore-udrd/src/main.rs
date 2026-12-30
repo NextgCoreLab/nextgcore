@@ -22,6 +22,7 @@ use nextgcore_sbi::server::{
     send_bad_request, send_error, send_method_not_allowed, send_not_found, SbiServer,
     SbiServerConfig as NextgcoreSbiServerConfig,
 };
+use nextgcore_udrd::am_data;
 use nextgcore_udrd::app_data::{self, DataSet, FilterProblem};
 use nextgcore_udrd::data_store::{
     self, change_in_order, notify_application_data_change, notify_exposure_data_change,
@@ -5395,11 +5396,14 @@ const NR_IN_5GS_NOT_ALLOWED: i32 = 1 << 10;
 
 fn build_am_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
     let mut am = serde_json::Map::new();
+    if let Some(provisioned) = &data.am_data {
+        am = am_data::provisioned(provisioned).0;
+    }
     if let Some(bar) = packet_services_bar(data) {
         am.insert("odbPacketServices".to_string(), bar.into());
     }
     if data.access_restriction_data & NR_IN_5GS_NOT_ALLOWED != 0 {
-        am.insert("ratRestrictions".to_string(), serde_json::json!(["NR"]));
+        am_data::restrict_rat(&mut am, "NR");
     }
     let gpsis = subscriber_gpsis(data);
     if !gpsis.is_empty() {
@@ -5512,8 +5516,8 @@ fn info_for_the_ue(member: &str, provisioned: &str) -> Result<serde_json::Value,
     Ok(serde_json::json!({ content: value, ack: ack_ind }))
 }
 
-/// Warn of the information for the UE in a record that this UDR cannot serve (#2790): at a
-/// read of the am-data, so once for a registration.
+/// Warn of the information for the UE (#2790) and of the members of the `am_data` (#3884) in a
+/// record that this UDR cannot serve: at a read of the am-data, so once for a registration.
 fn warn_of_unusable_info(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) {
     for (member, provisioned) in [("sorInfo", &data.sor_info), ("upuInfo", &data.upu_info)] {
         if let Some(Err(why)) = provisioned
@@ -5522,6 +5526,14 @@ fn warn_of_unusable_info(data: &nextgcore_dbi::types::NextgcoreSubscriptionData)
         {
             log::warn!("{member} of a subscriber record is not served: {why}");
         }
+    }
+    let of_record = data.am_data.as_deref().map(am_data::provisioned);
+    let left_out = of_record.map(|(_, left_out)| left_out).unwrap_or_default();
+    if !left_out.is_empty() {
+        log::warn!(
+            "{left_out:?} in the am_data of a subscriber record: a part or all of it does not \
+             have the format of TS 29.503, or the UDR does not take it from there; not served"
+        );
     }
 }
 
@@ -9618,6 +9630,77 @@ udr:
         }
         let (am, _) = served(0, 0, 1 << 10 | 32);
         assert_eq!(am, json!({ "ratRestrictions": ["NR"] }));
+    }
+
+    /// #3884: the members of the `am_data` of a record are in the am-data beside those of its
+    /// other fields, and those of the other fields win.
+    #[test]
+    fn the_am_data_has_the_members_of_the_record_3884() {
+        let mut data = nextgcore_dbi::types::NextgcoreSubscriptionData::new();
+        data.internal_group_ids = vec!["0000000a-001-01-0A".to_string()];
+        let area = json!({ "restrictionType": "ALLOWED_AREAS", "areas": [{ "tacs": ["000001"] }] });
+        let provisioned = json!({ "serviceAreaRestriction": area, "ratRestrictions": ["EUTRA"],
+            "internalGroupIds": ["0000000b-001-01-0B"], "rfspIndex": 0 });
+        data.am_data = Some(provisioned.to_string());
+        let mut expected = json!({ "serviceAreaRestriction": area,
+            "ratRestrictions": ["EUTRA"], "internalGroupIds": ["0000000a-001-01-0A"] });
+        assert_eq!(build_am_data(&data), expected);
+        data.access_restriction_data = NR_IN_5GS_NOT_ALLOWED;
+        expected["ratRestrictions"] = json!(["EUTRA", "NR"]);
+        assert_eq!(build_am_data(&data), expected);
+    }
+
+    /// #3884: a change of the area restrictions in the record is told to who watches the
+    /// am-data, and a GET has them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_of_the_area_restrictions_is_told_3884() {
+        use nextgcore_dbi::mongodb::bson::{doc, Document};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, _l, _p, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        let (supi, imsi) = ("imsi-001019900038841", "001019900038841");
+        let provision = |members: Document| {
+            let mut record = ambr_document(imsi, 1, 2);
+            record.extend(members);
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        };
+        provision(doc! {});
+        let (udm, port, mut rx) = status_listener(204).await;
+        let path = data_store::provisioned_data_path(supi, "am-data");
+        let body = json!({
+            "callbackReference": format!("http://127.0.0.1:{port}/am"),
+            "monitoredResourceUris": [&path],
+        });
+        let subscriptions = "/nudr-dr/v2/subscription-data/subs-to-notify";
+        let resp = client.post_json(subscriptions, &body).await.expect("POST");
+        assert_eq!(resp.status, 201);
+        let id = json_of(&resp)["subscriptionId"].clone();
+        let forbidden = json!([{ "tacs": ["000002"] }]);
+        for (members, served, change) in [
+            (
+                doc! { "am_data": { "forbiddenAreas": [{ "tacs": ["000002"] }] } },
+                Some(&forbidden),
+                json!({ "op": "ADD", "path": "/forbiddenAreas", "newValue": forbidden }),
+            ),
+            (
+                doc! { "am_data": {} },
+                None,
+                json!({ "op": "REMOVE", "path": "/forbiddenAreas", "origValue": forbidden }),
+            ),
+        ] {
+            provision(members);
+            am_data_watch_pass().await;
+            let told = drain(&mut rx);
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0]["notifyItems"][0]["changes"], json!([change]));
+            let resp = client.get(&path).await.expect("GET");
+            assert_eq!(json_of(&resp).get("forbiddenAreas"), served);
+        }
+        let path = format!("{subscriptions}/{}", id.as_str().expect("id"));
+        assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
+        am_data_watch_pass().await;
+        udm.stop().await.expect("stop");
+        udr.stop().await.expect("stop");
     }
 
     /// #2833, #3211: the groups of the record are the `internalGroupIds` of the am-data and of

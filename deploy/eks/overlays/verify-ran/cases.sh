@@ -737,14 +737,11 @@ two_areas() { # the AMF serves the tracking areas 1 and 2
 \1- plmn_id: {mcc: "999", mnc: "70"}\
 \1  tac: 2/'
 }
-FORBIDDEN='{"op": "ADD", "path": "/forbiddenAreas", "newValue": [{"tacs": ["000002"]}]}'
+FORBIDDEN='forbiddenAreas: [{tacs: ["000002"]}]'
 service_area() { # TYPE TAC...
   local type="$1"; shift
-  printf '{"op": "ADD", "path": "/serviceAreaRestriction", "newValue": {"restrictionType": "%s", "areas": [{"tacs": [%s]}]}}' \
-    "${type}" "$(printf '"%s"\n' "$@" | paste -sd, -)"
+  printf 'serviceAreaRestriction: {restrictionType: "%s", areas: [{tacs: [%s]}]}' "${type}" "$(printf '"%s"\n' "$@" | paste -sd, -)"
 }
-ALLOWED='{"op": "REMOVE", "path": "/forbiddenAreas"}'
-ANYWHERE='{"op": "REMOVE", "path": "/serviceAreaRestriction"}'
 case_forbidden_area() {
   local taps
   walk 90 2 85 35 85
@@ -755,19 +752,19 @@ case_forbidden_area() {
     ngap in "$1" "${S}/tap.txt" | grep -E "${RESTRICTIONS}" | tail -1 | has "${RESTRICTIONS}$2"
   }
   is_told() { [[ "$(told "$@")" == yes ]]; }
-  seen="status=$(notify_am_data 1001 "${FORBIDDEN}" "$(service_area ALLOWED_AREAS 000001)")"
+  seen="applied=$(am_data 1001 "{${FORBIDDEN}, $(service_area ALLOWED_AREAS 000001)}")"
   wait_for 20 is_told initiating/4 "${first}"
   seen+=" told=$(told initiating/4 "${first}")"
   release_ue || { seen+=" and the UE is not idle"; return; }
   ping_dn >"${S}/ping.txt"
   seen+=" in-setup=$(told initiating/14 "${first}")"
-  seen+=" status=$(notify_am_data 1001 "$(service_area ALLOWED_AREAS 000001 000003)")"
+  seen+=" applied=$(am_data 1001 "{${FORBIDDEN}, $(service_area ALLOWED_AREAS 000001 000003)}")"
   wait_for 20 is_told initiating/4 "${second}"
   seen+=" told=$(told initiating/4 "${second}")"
   await 120 gnb ho-forbidden '[0-9]+' 48
   sleep 5
   seen+=" forbidden=$(count gnb ho-forbidden '[0-9]+' 48) required=$(count gnb ho-required)"
-  seen+=" status=$(notify_am_data 1001 "${ALLOWED}" "${ANYWHERE}")"
+  seen+=" applied=$(am_data 1001 "{}")"
   await 150 gnb2 ho-notify
   seen+=" notified=$(count gnb2 ho-notify) ping=$(ping_dn)"
   end_taps
@@ -776,12 +773,12 @@ case_forbidden_area_amf() {
   walk 75 2 85 35 85
   # 8 is the priority level of the subscribers' default flow.
   two_areas && start_gnbs 2 'emergency_arp_priority_level: 8' && start_ue 1001 "${walk[@]}" || return
-  seen="status=$(notify_am_data 1001 "${FORBIDDEN}")"
+  seen="applied=$(am_data 1001 "{${FORBIDDEN}}")"
   await 120 gnb ho-failure
   sleep 5
   seen+=" refused=$(count amf ho-not-allowed) cause=$(lines gnb ho-failure | sed -nE 's/.*(HoTargetNotAllowed).*/\1/p' | tail -1)"
   seen+=" prepared=$(count smf ho-preparing) requests=$(count gnb2 ho-request) ping=$(ping_dn)"
-  seen+=" status=$(notify_am_data 1001 "${ALLOWED}")"
+  seen+=" applied=$(am_data 1001 "{}")"
   await 150 gnb2 ho-notify
   seen+=" notified=$(count gnb2 ho-notify) ping=$(ping_dn)"
 }
@@ -814,11 +811,11 @@ case_ng_removal() {
   seen+=" paged=$(count gnb2 page) at-the-first=$(($(count gnb page) - before))"
 }
 case_non_allowed_area() {
-  local ue status
+  local ue applied
   walk 120 2.5 85
   two_areas && start_gnbs 2 && start_ue 1001 "${walk[@]}" || return
   ue="$(ue_address)"
-  status="$(notify_am_data 1001 "$(service_area NOT_ALLOWED_AREAS 000001)")"
+  applied="$(am_data 1001 "{$(service_area NOT_ALLOWED_AREAS 000001)}")"
   sleep 5
   release_ue || { seen="the UE is not idle"; return; }
   wire_bg tap-ue.txt ue-ran tap 200 6001 || { seen="no capture in the UE"; return; }
@@ -826,7 +823,7 @@ case_non_allowed_area() {
   arrived() { grep -cE "^in [^ ]+ ${ue}:6001 " "${S}/tap-ue.txt"; }
   has_arrived() { (($(arrived) >= 1)); }
   for _ in 1 2 3; do data; sleep 5; done
-  seen="status=${status} refused=$(count amf transfer-refused) unreachable=$(count smf unreachable)"
+  seen="applied=${applied} refused=$(count amf transfer-refused) unreachable=$(count smf unreachable)"
   seen+=" pages=$(($(count gnb page) + $(count gnb2 page))) before=$(arrived)"
   await 150 smf paging-again && wait_for 30 has_arrived
   seen+=" again=$(count smf paging-again) arrived=$(arrived)"

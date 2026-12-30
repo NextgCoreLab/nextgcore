@@ -213,13 +213,14 @@ class Cluster(dict):
         self.packet(json.dumps({'reportList': [{'type': 'PRESENCE_IN_AOI_REPORT', 'areaList': [
             {'presenceInfo': {'presenceState': presence, 'ncgiList': [{'nrCellId': '000000020'}]}}]}]}), 'notified.txt')
 
-    def am_data(self, changes):
-        for change in changes:
-            areas = change.get('newValue')
-            tacs = [t for a in (areas if isinstance(areas, list) else (areas or {}).get('areas', [])) for t in a['tacs']]
-            self['forbidden' if change['path'] == '/forbiddenAreas' else 'service-area'] = [t[2:] for t in tacs]
-            if change['op'] == 'REMOVE' and fault('stays-forbidden'):
-                self['forbidden'] = ['0002']
+    def am_data(self, given):
+        """The UDR, the UDM and the AMF take the `am_data` of the record."""
+        areas = {key: re.findall(r'"00(\w{4})"', text) for key, text in
+                 (part.split(':', 1) for part in re.findall(r'\w+Areas: \[.*?\]\}\]|\w+Restriction: \{.*?\]\}\]', given))}
+        self['forbidden'], self['service-area'] = areas.get('forbiddenAreas', []), areas.get('serviceAreaRestriction', [])
+        if fault('stays-forbidden') and not areas:
+            self['forbidden'] = ['0002']
+        self.say('amf', 'sdm-applied', 1, '')
         if not fault('gnb-not-told') and not (fault('change-not-told') and '0003' in self['service-area']):
             self.ngap('in', 'initiating/4', self.restrictions())
 
@@ -534,9 +535,6 @@ class Cluster(dict):
             return '200'
         if url.endswith('registrations/amf-3gpp-access'):
             return json.dumps({'deregCallbackUri': 'http://amf:7777/dereg'})
-        if url.endswith('/context-data/sdm-subscriptions'):
-            return json.dumps([{'callbackReference': 'http://amf:7777/namf-callback/v1/x/sdmsubscription-notify/t'},
-                               {'callbackReference': 'http://smf:7777/other'}])
         if url.endswith('registrations/smf-registrations/1'):
             return json.dumps({} if fault('no-registration') else {'deregCallbackUri': 'http://smf:7777/dereg'})
         if url.endswith('registrations/smf-registrations'):
@@ -546,9 +544,6 @@ class Cluster(dict):
             self.say('amf', 'location-control', 1, 'no more reports')
             return ''
         data = json.loads(args[args.index('--data') + 1])
-        if url.endswith('/sdmsubscription-notify/t'):
-            self.am_data(data['notifyItems'][0]['changes'])
-            return '400' if fault('not-taken') else '204'
         if url.endswith('/provide-loc-info'):
             return json.dumps({'currentLoc': not fault('last-known')})
         if url.endswith('namf-evts/v1/subscriptions'):
@@ -598,6 +593,10 @@ class Cluster(dict):
     def mongo(self, script):
         if 'bulkWrite' in script:
             return 'seeded 12' if fault('not-seeded') else 'seeded 330'
+        if '$unset' in script:
+            return 'MongoServerError' if fault('record-kept') else 'unset'
+        if 'am_data' in script and not fault('not-taken'):
+            self.am_data(script[script.index('am_data: ') + 9:])
         if 'upu_info' in script:
             if self.case('inactive-paging'):
                 self.sends()

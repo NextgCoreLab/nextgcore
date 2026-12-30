@@ -676,6 +676,7 @@ pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubsc
     subscription_data.ranging_sl_privacy = json_text(document, NEXTGCORE_RANGING_SL_PRIVACY_STRING);
     subscription_data.sor_info = json_text(document, NEXTGCORE_SOR_INFO_STRING);
     subscription_data.upu_info = json_text(document, NEXTGCORE_UPU_INFO_STRING);
+    subscription_data.am_data = json_text(document, NEXTGCORE_AM_DATA_STRING);
 
     // #3355: what is not clearly a consent is none.
     if let Ok(consent) = document.get_document(NEXTGCORE_USER_CONSENT_STRING) {
@@ -1202,6 +1203,17 @@ mod tests {
         );
         assert_eq!(read(doc! {}), (None, None));
         assert_eq!(read(doc! { "sor_info": 1, "upu_info": " " }), (None, None));
+    }
+
+    /// #3884: the other members of the am-data are read as a document and as JSON text.
+    #[test]
+    fn the_am_data_of_a_record_is_read_3884() {
+        let read = |document| parse_subscription_document(&document).am_data;
+        let text = r#"{"rfspIndex":3,"forbiddenAreas":[{"tacs":["000002"]}]}"#;
+        let document = doc! { "rfspIndex": 3, "forbiddenAreas": [{ "tacs": ["000002"] }] };
+        assert_eq!(read(doc! { "am_data": document }).as_deref(), Some(text));
+        assert_eq!(read(doc! { "am_data": text }).as_deref(), Some(text));
+        assert_eq!(read(doc! {}), None);
     }
 
     /// Every subscriber lookup and provisioning entry point resolves its

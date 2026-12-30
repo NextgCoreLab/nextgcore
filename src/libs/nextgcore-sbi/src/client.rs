@@ -1444,7 +1444,9 @@ impl SbiClient {
                 if let Some(request) = failover_copy {
                     if err.may_go_elsewhere(&request.header.method) {
                         let failed = (target_host.as_str(), target_port);
-                        if let Some(alt) = self.failover_target(&request, failed, &evicted).await {
+                        // On the heap: the callers' futures are large already.
+                        let other = Box::pin(self.failover_target(&request, failed, &evicted));
+                        if let Some(alt) = other.await {
                             log::warn!(
                                 "SBI peer {target_host}:{target_port} is unreachable ({err}); \
                                  resending once to {}:{} (re-discovered)",
@@ -1522,13 +1524,18 @@ impl SbiClient {
     /// #3704: a held-down endpoint is the last choice, after the re-discovery, as in
     /// every lookup ([`crate::context::ENDPOINT_HOLD_DOWN`]): its NF may be back. The
     /// endpoint that `failed` just now is none.
+    ///
+    /// #3896: without a binding, a request for a resource that its producer holds
+    /// ([`crate::resource_holder`]) goes only to the same instance at another address, or
+    /// to one of its NF set (TS 23.527 §6.5.3). And the instances that `failed` had are
+    /// also known when an earlier request `evicted` them; the NRF is asked now and then for
+    /// others, not for each request.
     async fn failover_target(
         &self,
         request: &SbiRequest,
         failed: (&str, u16),
         evicted: &[crate::context::NfInstance],
     ) -> Option<ConnectTarget> {
-        let first = evicted.first()?;
         let path = request
             .header
             .uri
@@ -1538,12 +1545,26 @@ impl SbiClient {
         let service_name = path.split(['/', '?']).next().unwrap_or("");
         let service = crate::types::SbiServiceType::from_name(service_name)?;
         let ctx = crate::context::global_context();
+        let (known, before) = (evicted.is_empty(), ctx.evicted_from(service, failed));
+        let evicted = if known { &before } else { evicted };
+        let first = evicted.first()?;
         let bound = request
             .http
             .routing_binding()
             .and_then(|b| crate::binding::parse_routing_binding(b));
+        let held = bound.is_none() && crate::resource_holder::is_held(path);
+        let has_it = |i: &crate::context::NfInstance| {
+            let same = |e: &crate::context::NfInstance| {
+                crate::owner_binding::same_nf_instance_id(&e.id, &i.id)
+                    || i.in_any_set(&e.nf_set_ids)
+            };
+            !held || evicted.iter().any(same)
+        };
         let pick = |instances: &[crate::context::NfInstance], held_down: bool| {
             let usable = |i: &crate::context::NfInstance| {
+                if !has_it(i) {
+                    return None;
+                }
                 if self
                     .failover_among
                     .as_ref()
@@ -1574,9 +1595,13 @@ impl SbiClient {
         let found = match pick(&cached, false) {
             Some(ep) => ep,
             None => {
-                ctx.rediscover(first.nf_type, service_name).await;
+                if ctx.may_search_for_evicted(service, failed) {
+                    ctx.rediscover(first.nf_type, service_name).await;
+                }
                 let cached = ctx.find_nf_instances_by_service(service).await;
-                pick(&cached, false).or_else(|| pick(&cached, true))?
+                let found = pick(&cached, false).or_else(|| pick(&cached, true))?;
+                ctx.found_for_evicted(service, failed);
+                found
             }
         };
         Some(ConnectTarget {
@@ -3786,9 +3811,9 @@ mod tests {
     }
 
     /// #2385 condition 3: without a usable `3gpp-Sbi-Routing-Binding` the #664 resend
-    /// is exactly as before #2385: to the first cached instance of the service that
-    /// is not held down, with no binding filter. A binding that does not parse
-    /// restricts nothing either.
+    /// is exactly as before #2385: a request that creates a resource goes to the first
+    /// cached instance of the service that is not held down. A binding that does not
+    /// parse restricts nothing either.
     #[tokio::test]
     async fn without_a_routing_binding_the_resend_is_unrestricted_2385() {
         use crate::context::global_context;
@@ -3814,7 +3839,7 @@ mod tests {
                 SbiClientConfig::new("127.0.0.1", old.port())
                     .with_connect_timeout(Duration::from_millis(500)),
             );
-            let mut request = SbiRequest::post("/nsmf-pdusession/v1/sm-contexts/r1/modify")
+            let mut request = SbiRequest::post("/nsmf-pdusession/v1/sm-contexts")
                 .with_body("{}".to_string(), "application/json");
             if let Some(binding) = binding {
                 request.http.set_routing_binding(binding);
@@ -3835,6 +3860,162 @@ mod tests {
         }
 
         ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+    }
+
+    /// #3896: a request for an SM context goes to no SMF that cannot have it: not to
+    /// another one, but to the same one at a new address and to one of its set
+    /// (TS 23.527 §6.5.3). Another SMF would say 404, as if the context were gone.
+    #[tokio::test]
+    async fn a_request_for_a_held_resource_goes_only_to_who_can_have_it() {
+        use crate::context::global_context;
+        use crate::types::NfType;
+        let _guard = crate::context::GLOBAL_FAILOVER_TEST_LOCK.lock().await;
+        let ctx = global_context();
+        let ttl = Duration::from_secs(3600);
+        let set = |name: &str| vec![format!("{name}.smfset.5gc.mnc001.mcc001")];
+        let hits = Arc::new(AtomicUsize::new(0));
+        let other = serve_fixed(200, vec![], "{}", hits.clone()).await;
+
+        let held = "/nsmf-pdusession/v1/sm-contexts/r1/modify";
+        for (path, id, sets, goes) in [
+            (held, "smf-held-other", vec![], false),
+            (held, "smf-held-other", set("set2"), false),
+            (held, "smf-held-other", set("SET1"), true),
+            (held, "SMF-held-old", vec![], true),
+            (
+                "/nsmf-pdusession/v1/sm-contexts",
+                "smf-held-other",
+                vec![],
+                true,
+            ),
+        ] {
+            let old = dead_port();
+            let mut had = smf_profile("smf-held-old", old.port());
+            had.nf_set_ids = set("set1");
+            let mut candidate = smf_profile(id, other.port());
+            candidate.nf_set_ids = sets.clone();
+            ctx.replace_nf_instances(NfType::Smf, vec![had], ttl).await;
+            let listed = candidate.clone();
+            ctx.set_rediscovery_hook(Arc::new(move |_, _| {
+                let listed = vec![listed.clone()];
+                Box::pin(async move {
+                    global_context()
+                        .replace_nf_instances(NfType::Smf, listed, ttl)
+                        .await;
+                })
+            }));
+            let config = SbiClientConfig::new("127.0.0.1", old.port());
+            let client = SbiClient::new(config);
+            // The second request comes when the profile is evicted already.
+            for _ in 0..2 {
+                let before = hits.load(Ordering::SeqCst);
+                let request =
+                    SbiRequest::post(path).with_body("{}".to_string(), "application/json");
+                let answer = client.send_request(request).await;
+                let what = format!("{path} {id} {sets:?}");
+                assert_eq!(answer.is_ok(), goes, "{what}: {answer:?}");
+                let sent = hits.load(Ordering::SeqCst) - before;
+                assert_eq!(sent, usize::from(goes), "{what}");
+            }
+            ctx.clear_endpoint_failure("127.0.0.1", old.port());
+        }
+
+        ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+    }
+
+    /// #3896: while nobody else serves the requests to a dead address, the NRF is asked for
+    /// the first one and not for each, and not for a service that nobody had there.
+    #[tokio::test]
+    async fn the_nrf_is_not_asked_for_each_request_to_a_dead_address() {
+        use crate::context::{global_context, NfService};
+        use crate::types::{NfType, SbiServiceType};
+        let _guard = crate::context::GLOBAL_FAILOVER_TEST_LOCK.lock().await;
+        let ctx = global_context();
+        let old = dead_port();
+        let smf = smf_profile("smf-3896-old", old.port());
+        let pcf_hits = Arc::new(AtomicUsize::new(0));
+        let pcf_peer = serve_fixed(200, vec![], "{}", pcf_hits.clone()).await;
+        let mut pcf = smf_profile("pcf-3896", pcf_peer.port());
+        let service = SbiServiceType::NpcfSmpolicycontrol;
+        (pcf.nf_type, pcf.services) = (NfType::Pcf, vec![NfService::new("npcf", service)]);
+        pcf.services[0].port = pcf_peer.port();
+        ctx.add_nf_instance(pcf).await;
+        ctx.replace_nf_instances(NfType::Smf, vec![smf], Duration::from_secs(3600))
+            .await;
+        let searches = Arc::new(AtomicUsize::new(0));
+        let seen = searches.clone();
+        ctx.set_rediscovery_hook(Arc::new(move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        }));
+        let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", old.port()));
+        for path in [
+            "/nsmf-pdusession/v1/sm-contexts",
+            "/nsmf-pdusession/v1/sm-contexts",
+            "/npcf-smpolicycontrol/v1/sm-policies",
+        ] {
+            let sent = client.send_request(SbiRequest::get(path)).await;
+            assert!(sent.is_err(), "{path}");
+            assert_eq!(searches.load(Ordering::SeqCst), 1, "{path}");
+        }
+        assert_eq!(
+            pcf_hits.load(Ordering::SeqCst),
+            0,
+            "no PCF was at the address"
+        );
+
+        ctx.remove_nf_instance("pcf-3896").await;
+        ctx.clear_endpoint_failure("127.0.0.1", old.port());
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+    }
+
+    /// Discovery gives the profile with the service asked for only, in the place of the one
+    /// with another service. Requests for both in turn reach the other UDM each time (#3896).
+    #[tokio::test]
+    async fn each_service_of_an_nf_that_is_down_is_asked_for_at_another_one() {
+        use crate::context::{global_context, NfInstance, NfService};
+        use crate::types::{NfType, SbiServiceType};
+        let _guard = crate::context::GLOBAL_FAILOVER_TEST_LOCK.lock().await;
+        let ctx = global_context();
+        fn udm(id: &str, port: u16, name: &str) -> NfInstance {
+            let service = SbiServiceType::from_name(name).expect("a service");
+            let mut udm = smf_profile(id, port);
+            (udm.nf_type, udm.services) = (NfType::Udm, vec![NfService::new(name, service)]);
+            udm.services[0].port = port;
+            udm
+        }
+        let old = dead_port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let other = serve_fixed(200, vec![], "{}", hits.clone()).await.port();
+        let ttl = Duration::from_secs(3600);
+        let first = vec![udm("udm-3896-old", old.port(), "nudm-uecm")];
+        ctx.replace_nf_instances(NfType::Udm, first, ttl).await;
+        ctx.set_rediscovery_hook(Arc::new(move |_, name| {
+            Box::pin(async move {
+                let found = vec![udm("udm-3896-other", other, &name)];
+                let ctx = global_context();
+                ctx.replace_nf_instances(NfType::Udm, found, ttl).await;
+            })
+        }));
+        let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", old.port()));
+        for (n, path) in [
+            "/nudm-uecm/v1/imsi-1/registrations",
+            "/nudm-sdm/v2/imsi-1/am-data",
+            "/nudm-uecm/v1/imsi-1/registrations",
+            "/nudm-sdm/v2/imsi-1/am-data",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sent = client.send_request(SbiRequest::get(path)).await;
+            assert_eq!(sent.expect("the other UDM").status, 200, "{path}");
+            assert_eq!(hits.load(Ordering::SeqCst), n + 1, "{path}");
+        }
+
+        ctx.remove_nf_instance("udm-3896-other").await;
+        ctx.clear_endpoint_failure("127.0.0.1", old.port());
         ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
     }
 

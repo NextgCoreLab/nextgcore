@@ -110,6 +110,9 @@ pub const NEXTGCORE_SOR_INFO_STRING: &str = "sor_info";
 /// #2790: the UE parameters update for the subscriber: the `upuDataList` and the
 /// `upuAckInd` of a TS 29.503 `UpuInfo`, a document or its JSON text.
 pub const NEXTGCORE_UPU_INFO_STRING: &str = "upu_info";
+/// #3884: more members of the Access and Mobility Subscription data of the subscriber, by
+/// their names in TS 29.503 `AccessAndMobilitySubscriptionData`, a document or its JSON text.
+pub const NEXTGCORE_AM_DATA_STRING: &str = "am_data";
 /// Dynamically allocated PDN-GW identity, per APN (nextgcore #56).
 pub const NEXTGCORE_PGW_ID_STRING: &str = "pgw_id";
 pub const NEXTGCORE_DOWNLINK_STRING: &str = "downlink";
@@ -392,6 +395,9 @@ pub struct NextgcoreSubscriptionData {
     /// #2790: the UE parameters update ([`NEXTGCORE_UPU_INFO_STRING`]) as provisioned, as
     /// JSON text. `None` when none is provisioned.
     pub upu_info: Option<String>,
+    /// #3884: more members of the am-data ([`NEXTGCORE_AM_DATA_STRING`]) as provisioned, as
+    /// JSON text. `None` when none is provisioned.
+    pub am_data: Option<String>,
 }
 
 /// The Closed Access Groups of a subscriber in one PLMN (TS 29.503 `CagInfo`).
