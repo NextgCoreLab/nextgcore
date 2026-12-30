@@ -5,7 +5,7 @@ OpenShift project under the restricted-v2 SCC (specs/openshift-profile.md).
     openshift_postrender.py <render> --namespace NS --phase p1|p1b|p2
         [--observability] [--images REGISTRY/PREFIX [--mirror] [--image-tag NAME=TAG ...]]
         [--quota-cpu CORES] [--quota-memory QUANTITY] [--no-dataplane-node]
-        [--e2e-tools IMAGE]
+        [--e2e-tools IMAGE] [--present FILE]
 
 The result goes to stdout, a summary to stderr. deploy-eks.sh calls it through
 platforms/openshift's platform_postrender, after its own rewrites (advertise
@@ -61,6 +61,9 @@ every container the apply will create. It is fail-closed: a render it cannot mak
    e2e-internet.sh runs its tools in it. A tenant may not add the ephemeral
    container that the script uses elsewhere. Both pods are privileged already;
    a render where one is missing or is not is refused.
+9. Not ours: --present FILE names what the project holds, a "Kind/name" a line.
+   A render with one of these objects, or a deploy whose Secrets have the name of
+   one, is refused: it would overwrite it, and the teardown would delete it.
 """
 
 import argparse
@@ -92,6 +95,8 @@ DEFAULT_LIMITS = {"busybox": {"cpu": "100m", "memory": "64Mi"},
                   None: {"cpu": "500m", "memory": "512Mi"}}
 MIRRORED = ("busybox", "mongo")
 E2E_TOOLS_IN = ("ue", "upf")
+# deploy-eks.sh makes these beside the render; teardown.sh deletes them by name
+DEPLOY_SECRETS = ("udm-hnet-keys", "grafana-admin", "mongodb-exporter")
 
 
 class Refused(Exception):
@@ -386,6 +391,7 @@ def main(argv=None):
     ap.add_argument("--quota-memory", default="56Gi")
     ap.add_argument("--no-dataplane-node", action="store_true")
     ap.add_argument("--e2e-tools", default="")
+    ap.add_argument("--present", default="")
     a = ap.parse_args(argv)
     # An EKS profile's namespace is refused by finalize's leftover check.
     if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", a.namespace):
@@ -400,10 +406,16 @@ def main(argv=None):
         tags[m.group(1)] = m.group(2)
     try:
         docs = list(yaml.safe_load_all(open(a.render)))
-        _, text, rep = finalize(docs, a.namespace, a.phase, a.observability, a.images or None,
+        out, text, rep = finalize(docs, a.namespace, a.phase, a.observability, a.images or None,
                                 a.mirror, tags, a.quota_cpu, a.quota_memory,
                                 not a.no_dataplane_node, a.e2e_tools or None)
-    except (Refused, KeyError, ValueError) as e:
+        if a.present:
+            ours = {f"{d['kind']}/{d['metadata']['name']}" for d in out} | {f"Secret/{s}" for s in DEPLOY_SECRETS}
+            with open(a.present) as f:
+                there = sorted(ours & set(f.read().split()))
+            if there:
+                raise Refused(f"{a.namespace} holds {', '.join(there)} already, not of this deploy")
+    except (Refused, OSError, KeyError, ValueError) as e:
         print(f"openshift: refused: {e}", file=sys.stderr)
         return 1
     sys.stdout.write(text)

@@ -289,6 +289,12 @@ is "p1 apply: it is never created, labelled or applied as a Namespace" \
   '! called "create namespace" && ! called "label namespace" && ! grep -q "^kind: Namespace" "${T}/applied.yaml"'
 is "p1 apply: the render is saved for teardown before the apply" \
   '[[ -s ${T}/applied.yaml ]] && ! called "^apply -f /" && grep -q "namespace: ${PROJ}" "${T}/applied.yaml"'
+echo ConfigMap/nextgcore-configs >"${T}/present"
+rm -f "${T}/applied.yaml"
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 OPENSHIFT_PRESENT="${T}/present"
+is "p1 apply: OPENSHIFT_PRESENT names an object of the render: refused, nothing saved or created" \
+  '[[ ${rc} != 0 && ! -e ${T}/applied.yaml ]] && grep -q "holds ConfigMap/nextgcore-configs already" "${T}/out" && ! called "^create" && ! called "^apply"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1
 is "p1 apply: it went on to the Secrets (the stub stops it there)" \
   '[[ ${rc} != 0 ]] && called "^create secret generic udm-hnet-keys"'
 # #2688: DTLS on N2 is kept on a run without N2_DTLS, and never lost because a read failed.

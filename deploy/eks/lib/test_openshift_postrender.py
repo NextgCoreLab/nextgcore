@@ -424,6 +424,19 @@ class Cli(unittest.TestCase):
                 self.assertEqual(r.stdout, "")
                 self.assertIn("openshift:", r.stderr)
 
+    def test_an_object_that_the_project_holds_is_refused(self):
+        for held, rc in (("ConfigMap/amf-config", 1), ("Secret/udm-hnet-keys", 1),
+                         ("Deployment/grafana", 0),  # dropped from the render
+                         ("Deployment/amf-config", 0), ("ConfigMap/kube-root-ca.crt", 0)):
+            with self.subTest(held=held), tempfile.NamedTemporaryFile("w") as f:
+                f.write(f"Deployment/nextg-builder\n{held}\n")
+                f.flush()
+                r = self.cli("--namespace", NS, "--phase", "p1", "--present", f.name)
+                self.assertEqual(r.returncode, rc, r.stderr)
+                self.assertEqual(rc == 1, f"holds {held} already" in r.stderr, r.stderr)
+        r = self.cli("--namespace", NS, "--phase", "p1", "--present", "/no/such/file")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+
     def test_main_returns_0(self):
         devnull = open(os.devnull, "w")
         old = sys.stdout, sys.stderr

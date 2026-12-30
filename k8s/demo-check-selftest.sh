@@ -155,6 +155,7 @@ fi
 if [[ "${FAKE_API_DOWN:-}" == teardown ]]; then touch "${FAKE_NS}.down"; fi
 if [[ "${PLATFORM:-}" == openshift ]]; then
   echo "deploy project=${OPENSHIFT_PROJECT} phase=${OPENSHIFT_PHASE} mirror=${OPENSHIFT_IMAGE_MIRROR} tools=${OPENSHIFT_E2E_TOOLS}"
+  if grep -qxF "${FAKE_TAKEN:-none}" "${OPENSHIFT_PRESENT}"; then echo "refused: ${FAKE_TAKEN}"; exit 1; fi
   echo "kind: Deployment" >"${OPENSHIFT_APPLIED}"
   printf 'Deployment amf <none>\nPod amf-1 ReplicaSet\n' >>"${FAKE_PROJECT}"
   if [[ -n "${FAKE_LEFT:-}" ]]; then echo "${FAKE_LEFT}" >>"${FAKE_PROJECT}"; fi
@@ -823,6 +824,9 @@ check "openshift: what was there before is there still" '[[ "$(cat "${T}/project
 os HELD=1 FAKE=1
 check "openshift: a core is there already: exit 2 naming it, no deploy, no teardown" \
   '[[ ${rc} == 2 && $(torn) == 0 && ! -e "${L}/deploy.log" ]] && grep -q "project proj-a holds a core already (deployment.apps/amf" "${T}/os.log"'
+os FAKE_TAKEN=PersistentVolumeClaim/cache
+check "openshift: the render has an object of the project: exit 2, nothing applied or torn down" \
+  '[[ ${rc} == 2 && $(torn) == 0 && $(renders) == 0 ]] && grep -q "refused before anything was applied to project proj-a" "${T}/os.log" && grep -q "^PersistentVolumeClaim cache " "${T}/project"'
 os FAKE_API_DOWN=always
 check "openshift: a project that cannot be listed: exit 2, no deploy" '[[ ${rc} == 2 && $(torn) == 0 && ! -e "${L}/deploy.log" ]]'
 os OPENSHIFT_PROJECT=

@@ -117,7 +117,9 @@
 #     not add ephemeral containers. The OPENSHIFT_* knobs of
 #     deploy/eks/platforms/openshift/platform.env pass through.
 #   - The run is refused (exit 2) when the project holds anything of a core
-#     already: objects labelled part-of nextg, nextgcore, nextgsim or nextg-epc.
+#     already: objects labelled part-of nextg, nextgcore, nextgsim or nextg-epc;
+#     and, before anything is applied, when the render has an object that the
+#     project holds.
 #   - The waits, the pod list, the logs and the scrapes are of those objects only.
 #   - The teardown is platforms/openshift/teardown.sh with the render that this
 #     run applied, tried twice. Then the project's objects are compared with
@@ -382,14 +384,16 @@ ns_probe() {
     NS_STATE=absent
   fi
 }
-# project_objects <file>: kind/name of what the project holds and no other object
-# owns (a pod of a Deployment and a ConfigMap of a build have an owner).
+# project_objects <file>: Kind/name of what the project holds and no other object
+# owns (a pod of a Deployment and a ConfigMap of a build have an owner), and in
+# <file>.all of everything.
 project_objects() {
   "${K[@]}" get deployments,statefulsets,daemonsets,jobs,cronjobs,services,configmaps,secrets,persistentvolumeclaims,networkpolicies,serviceaccounts,roles,rolebindings,pods \
     --no-headers -o custom-columns='K:.kind,N:.metadata.name,O:.metadata.ownerReferences[0].kind' \
-    >"$1.all" 2>>"${OUT}/run.log" || { rm -f "$1.all"; return 1; }
-  awk '$3 == "<none>" { print $1 "/" $2 }' "$1.all" | LC_ALL=C sort >"$1"
-  rm -f "$1.all"
+    >"$1.list" 2>>"${OUT}/run.log" || { rm -f "$1.list"; return 1; }
+  awk '$3 == "<none>" { print $1 "/" $2 }' "$1.list" | LC_ALL=C sort >"$1"
+  awk '{ print $1 "/" $2 }' "$1.list" >"$1.all"
+  rm -f "$1.list"
 }
 # OpenShift: what this run applied, and only that; then nothing new may be left.
 teardown_project() {
@@ -416,7 +420,7 @@ teardown_project() {
       log "teardown: new in project ${NS} since the start of the run: ${new}"
     fi
   fi
-  rm -f "${APPLIED}.after"
+  rm -f "${APPLIED}.after" "${APPLIED}.after.all" "${APPLIED}.before.all"
   if [[ "${TEARDOWN}" == ok ]]; then
     rm -f "${APPLIED}" "${APPLIED}.before"
     log "teardown: project ${NS} holds nothing of this run"
@@ -503,7 +507,7 @@ if [[ "${SKIP_INET}" == true ]]; then
 fi
 if [[ "${YES:-false}" != true ]]; then
   read -r -p "Deploy ${OVERLAY} into ${CLUSTER}/${NS}? [y/N] " reply
-  [[ "${reply}" =~ ^[Yy]$ ]] || { TORN_DOWN=true; rm -f "${APPLIED}.before"; log "aborted"; exit 2; }
+  [[ "${reply}" =~ ^[Yy]$ ]] || { TORN_DOWN=true; rm -f "${APPLIED}.before" "${APPLIED}.before.all"; log "aborted"; exit 2; }
 fi
 
 # --- 1. deploy ---------------------------------------------------------------
@@ -512,7 +516,8 @@ ASLEEP0="$(asleep_s)"   # and host sleep from here on voids the run (#2336)
 PLATFORM_ENV=() E2E_ENV=()
 if [[ "${OPENSHIFT}" == yes ]]; then
   PLATFORM_ENV=(PLATFORM=openshift OPENSHIFT_PROJECT="${NS}" OPENSHIFT_PHASE=p2 OPENSHIFT_APPLIED="${APPLIED}"
-    OPENSHIFT_IMAGE_MIRROR="${OPENSHIFT_IMAGE_MIRROR:-true}" OPENSHIFT_E2E_TOOLS=true)
+    OPENSHIFT_IMAGE_MIRROR="${OPENSHIFT_IMAGE_MIRROR:-true}" OPENSHIFT_E2E_TOOLS=true
+    OPENSHIFT_PRESENT="${APPLIED}.before.all")
   E2E_ENV=(NAMESPACE="${NS}" E2E_TOOLS_CONTAINER=e2e-tools)
 fi
 log "deploying (deploy-eks.sh PROFILE=demo, log: deploy.log)"
@@ -521,6 +526,8 @@ if ! echo y | env PROFILE=demo DEMO_OVERLAY="${OVERLAY}" DEMO_KEY="${DEMO_KEY}" 
     ${PLATFORM_ENV[@]+"${PLATFORM_ENV[@]}"} "${EKS_DIR}/deploy-eks.sh" >"${OUT}/deploy.log" 2>&1; then
   DEPLOY_OK=false
   log "deploy-eks.sh FAILED (tail of deploy.log follows)"; tail -20 "${OUT}/deploy.log" | tee -a "${OUT}/run.log"
+  # No saved render: deploy-eks.sh stopped before it made anything.
+  [[ "${OPENSHIFT}" == no || -e "${APPLIED}" ]] || fail_env "refused before anything was applied to project ${NS}"
 else
   DEPLOY_OK=true
 fi
