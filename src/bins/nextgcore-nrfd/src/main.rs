@@ -3840,9 +3840,7 @@ fn rearm_restored_timers() {
 
     let mut nf_count = 0usize;
     for profile in manager.list() {
-        let hb = profile.heartbeat_timer.unwrap_or(10) as u64;
-        arm_heartbeat_timer(&profile.nf_instance_id, Duration::from_secs(hb * 2));
-        nf_count += 1;
+        nf_count += usize::from(rearm_restored_heartbeat(&profile.nf_instance_id));
     }
 
     let mut sub_count = 0usize;
@@ -3859,6 +3857,15 @@ fn rearm_restored_timers() {
              {sub_count} restored subscription(s)"
         );
     }
+}
+
+/// Arm the no-heartbeat timer of a restored NF, as one step with the registry: one that is
+/// gone by now gets none. Returns whether it is there.
+fn rearm_restored_heartbeat(nf_instance_id: &str) -> bool {
+    let kept = change_registry(nf_instance_id, HeartbeatTimer::SignOfLife, |stored| {
+        Ok::<_, std::convert::Infallible>(stored.cloned())
+    });
+    matches!(kept, Ok((_, Some(_))))
 }
 
 // #235-adjacent (the RFC 3339 migration): nrfd's private `epoch_to_rfc3339` and
