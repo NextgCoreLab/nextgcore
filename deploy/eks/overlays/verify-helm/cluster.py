@@ -18,6 +18,13 @@ tool, args = sys.argv[1], sys.argv[2:]
 line = ' '.join(args)
 
 
+# Without the state: a pipe runs several of these at once, beside a call that writes it.
+if tool == 'helm' and args[0] == 'template':
+    os.execv(os.environ['REAL_HELM'], ['helm'] + args)
+if tool == 'kubectl' and ('--dry-run=client' in args or '--local' in args):
+    os.execv(os.environ['REAL_KUBECTL'], ['kubectl'] + args)
+
+
 def fault(name):
     return FAULT == name
 
@@ -76,9 +83,6 @@ def opens(name, var):
 
 # --- helm ------------------------------------------------------------------------------------
 if tool == 'helm':
-    if args[0] == 'template':
-        json.dump(state, open(STATE, 'w'))
-        os.execv(os.environ['REAL_HELM'], ['helm'] + args)
     if args[0] == 'status':
         end(code=0 if state['release'] else 1)
     if args[0] == 'install':
@@ -113,9 +117,6 @@ if tool == 'helm':
 if args[:2] != ['-n', 'nextg-demo']:
     if args[:2] == ['get', 'secrets']:
         end(json.dumps({'items': [s for v in state['tls'].values() for s in v]}))
-    if '--dry-run=client' in args or '--local' in args:
-        json.dump(state, open(STATE, 'w'))
-        os.execv(os.environ['REAL_KUBECTL'], ['kubectl'] + args)
     if args[:3] == ['create', '-f', '-']:
         import yaml
         s = json.loads(json.dumps(yaml.safe_load(sys.stdin), default=str))
