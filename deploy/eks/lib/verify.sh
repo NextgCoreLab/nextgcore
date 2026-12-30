@@ -17,6 +17,8 @@ K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
 FIRST_UE=999700000000001 # the subscriber of the base's UE
+# shellcheck source=deploy/eks/lib/own-sbi.sh
+source "$(dirname "${BASH_SOURCE[0]}")/own-sbi.sh"
 
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
@@ -44,8 +46,7 @@ log_of() { "${K[@]}" logs "deploy/$1" -c "$1" 2>/dev/null; }                    
 in_log() { log_of "$1" | grep -qE -- "$2"; }                                                 # NF REGEX
 sbi() { # SECS NF PATH [CURL ARGS]: the body of the answer of the NF, asked in its own pod
   local secs="$1" nf="$2" path="$3"; shift 3
-  "${K[@]}" exec "deploy/${nf}" -c "${nf}" -- curl -s --http2-prior-knowledge --max-time "${secs}" \
-    -H 'Content-Type: application/json' "$@" "http://127.0.0.1:7777/${path}" 2>/dev/null
+  own_sbi "${nf}" "${path}" --max-time "${secs}" -H 'Content-Type: application/json' "$@" 2>/dev/null
 }
 
 # --- subscribers and UEs ---------------------------------------------------------------------

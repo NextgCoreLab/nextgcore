@@ -31,12 +31,7 @@ RANGING="s.ranging_sl_privacy = {rangingSlUnrelatedClass: {rangingSlExternalUnre
 mapping() { # MSISDN
   printf '{"rsUeIdMappingInfo":{"appLayerId":"verify-%s","gpsi":"msisdn-%s"}}' "$1" "$1"
 }
-at() { # udr|udr-2 PATH [CURL ARGS]: the answer of that UDR. udr listens on its pod's address
-  # only, so it is asked by its Service; udr-2 has none and listens on every address.
-  local pod=af url=http://udr:7777/nudr-dr/v2
-  [[ "$1" == udr ]] || { pod="$1"; url=http://127.0.0.1:7777/nudr-dr/v2; }
-  "${K[@]}" exec "deploy/${pod}" -c "${pod}" -- curl -s --http2-prior-knowledge --max-time 10 "${@:3}" "${url}/$2" 2>/dev/null
-}
+at() { sbi 10 "$1" "nudr-dr/v2/$2" "${@:3}"; } # udr|udr-2 PATH [CURL ARGS]: the answer of that UDR
 mappings_at() { at "$1" "application-data/ueid-mappings?gpsis=msisdn-$2" | evaluate 'len(d)'; } # UDR MSISDN
 leg_up() { said udm 'EE subscription .* forwarded to AMF'; } # the AMF reports to the NEF itself
 lost() { got "' '.join(str(r['lossOfConnectReason']) for r in ${REPORTS})"; }
@@ -59,7 +54,7 @@ case_events() {
   local path=/nnef-eventexposure/v1/subscriptions one="\"imsi-${UE}\"" id
   local both="\"imsi-${UE}\",\"imsi-${FIRST_UE}\""
   nef_is nef && fresh || return 1
-  token sbi-rt-af "${OTHER_AF}" || { seen="the other AF has no token"; return 1; }
+  token sbi-rt-af || { seen="the other AF has no token"; return 1; }
   mark
   seen="not served: $(ask unknown probe-af POST "${path}" "$(events UE_MOBILITY "${both}" ',{"event":"UE_COMM"}')")"
   seen+=" $(get unknown 'd["invalidParams"][0]["param"]') made=$(times udm 'EE Subscribe: ')"

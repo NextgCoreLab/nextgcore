@@ -44,7 +44,11 @@ udr = yaml.safe_load(get('ConfigMap', 'verify-exposure-udr-2')['data']['udr.yaml
 assert udr['udr']['served_subscribers']['any_ue'] is True
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 text = open(sys.argv[2] + '/deploy/eks/overlays/verify-exposure/scenario.sh').read()
-assert f"AF={ids['probe-af']} " in text and f"OTHER_AF={ids['sbi-rt-af']} " in text
+assert f"AF={ids['probe-af']} " in text
+(af,) = get('Deployment', 'af')['spec']['template']['spec']['containers']
+env = {e['name']: e['value'] for e in af['env']}
+assert env == {'NEXTGCORE_NRF_TLS_SERVER_NAME': 'nrf', 'PROBE_AF_ID': ids['probe-af'], 'SBI_RT_AF_ID': ids['sbi-rt-af']}
+open(sys.argv[1] + '/af.env', 'w').writelines(f'export {k}={v}\n' for k, v in env.items())
 env = open(sys.argv[2] + '/deploy/eks/profiles/demo/profile.env').read()
 assert 'nef:nextgcore-nefd' in env.split('  verify-exposure)')[1].split(';;')[0]
 # What the stub gives scenario.sh is what the cluster has.
@@ -75,12 +79,18 @@ printf '%s\n' "$*" >>"${AF_DIR}/calls"
 case "$*" in *oauth2/token*) printf '{"access_token":"abc.def-_","token_type":"Bearer"}' ;; esac
 STUB
 chmod +x "${T}/pod/curl"
-in_pod() { PATH="${T}/pod:${PATH}" AF_DIR="${T}/pod" sh "${here}/af.sh" "$@"; }
-[[ "$(in_pod token probe-af 1-2)" == token && "$(cat "${T}/pod/probe-af.header")" == "Authorization: Bearer abc.def-_" ]] \
+in_pod() { (source "${T}/af.env"; PATH="${T}/pod:${PATH}" AF_DIR="${T}/pod" sh "${here}/af.sh" "$@"); }
+[[ "$(in_pod token probe-af)" == token && "$(cat "${T}/pod/probe-af.header")" == "Authorization: Bearer abc.def-_" ]] \
   && [[ -z "$(find "${T}/pod/probe-af.header" -perm +077 2>/dev/null || find "${T}/pod/probe-af.header" -perm /077)" ]] \
   && in_pod ask probe-af POST /x '{"b": 2}' && ! grep -q 'abc.def' "${T}/pod/calls" \
   && grep -qF -- '-X POST -H Content-Type: application/json -H @'"${T}"'/pod/probe-af.header -d {"b": 2} http://nef:7777/x' "${T}/pod/calls" \
   && ok "af.sh keeps the token to itself" || { nok "af.sh"; cat "${T}/pod/calls"; }
+in_pod token sbi-rt-af >/dev/null
+[[ "$(sed -nE 's/.*--cacert ([^ ]+) --cert ([^ ]+) --key ([^ ]+) .*nfInstanceId=([^ ]+) .* (http[^ ]+)$/\1 \2 \3 \4 \5/p' "${T}/pod/calls")" == "$(
+  source "${T}/af.env"; c=/etc/nextgcore/certs
+  for row in "probe-af ${PROBE_AF_ID}" "sbi-rt-af ${SBI_RT_AF_ID}"; do
+    af="${row% *}"; echo "${c}/${af}/ca.crt ${c}/${af}/${af}.crt ${c}/${af}/${af}.key ${row#* } https://nrf:7777/oauth2/token"
+  done)" ]] && ok "each AF has its own certificate and ID" || { nok "each AF has its own certificate and ID"; cat "${T}/pod/calls"; }
 
 # --- the scenario ------------------------------------------------------------------------------
 stub_kubectl <<'STUB'
@@ -249,13 +259,13 @@ case "$*" in
       if fault given-up; then exit; fi
       deliver_loss; if fault late-twice; then deliver_loss; fi
     fi ;;
-  "exec deploy/af -c af -- sh /af/af.sh token probe-af 6b1d7e3c-0000-4000-8000-0000000480af" | \
-  "exec deploy/af -c af -- sh /af/af.sh token sbi-rt-af 6b1d7e3c-0000-4000-8000-00000000457a")
+  "exec deploy/af -c af -- sh /af/af.sh token probe-af" | \
+  "exec deploy/af -c af -- sh /af/af.sh token sbi-rt-af")
     if fault no-token || { fault no-other-token && [[ "$*" == *sbi-rt-af* ]]; }; then echo 'no token'; else echo token; fi ;;
   "exec deploy/af -c af -- sh /af/af.sh ask "*) shift 8; ask "$@" ;;
-  "exec deploy/af -c af -- curl "*"http://udr:7777/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-"*) mappings udr "${all##*msisdn-}" ;;
-  "exec deploy/udr-2 -c udr-2 -- curl "*"http://127.0.0.1:7777/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-"*) mappings udr-2 "${all##*msisdn-}" ;;
-  "exec deploy/af -c af -- curl "*"/subscription-data/imsi-999700000000111/authentication-data/authentication-status")
+  "exec deploy/udr -c udr -- curl "*"/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-"*) mappings udr "${all##*msisdn-}" ;;
+  "exec deploy/udr-2 -c udr-2 -- curl "*"/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-"*) mappings udr-2 "${all##*msisdn-}" ;;
+  "exec deploy/udr -c udr -- curl "*"/subscription-data/imsi-999700000000111/authentication-data/authentication-status")
     if has status; then printf 200; else printf 404; fi ;;
   "exec deploy/udr -c udr -- sh -c rm -f /var/lib/nextgcore/udr-state.json*") set_ empty ;;
   "exec deploy/ue-exposure -c ue -- nr-cli --dump") echo ue-111 ;;
