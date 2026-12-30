@@ -363,6 +363,8 @@ async fn a_ue_without_a_slice_registers_again_3912() {
             "no Allowed NSSAI: {command:02x?}"
         );
         assert_eq!(rig.allowed(id), []);
+        let ending = if emergency { vec![2] } else { vec![1, 2] };
+        assert_eq!(rig.server.sessions_without_slice(id), ending);
         assert!(!got.released);
         let got = rig.complete(id, 0).await;
         assert_eq!(got.released, !emergency);
@@ -385,6 +387,10 @@ async fn the_last_change_counts_3912() {
     subscribe(&supi, only_third()).await;
     rig.server.process_slice_changes().await;
     subscribe(&supi, only_first()).await;
+    // The answer for the earlier one is not taken.
+    rig.server.sbi_offload.settle().await;
+    rig.server.process_sbi_outcomes().await;
+    assert_eq!(rig.allowed(id), [S1, S2]);
     assert_eq!(rig.run().await.nas, [without_second()]);
     // Another one while the command waits for its COMPLETE, which is not for that one.
     subscribe(&supi, both()).await;
@@ -440,6 +446,14 @@ async fn a_registration_and_an_emergency_come_first_3912() {
     subscribe(&supi, only_first()).await;
     assert_eq!(rig.run().await, Got::default());
     assert_eq!(rig.allowed(id), [S1, S2]);
+    rig.change(id, |s| s.procedure.step = None);
+    // It registers when its slices are selected, before the command goes.
+    rig.server.process_slice_changes().await;
+    rig.server.sbi_offload.settle().await;
+    rig.server.process_sbi_outcomes().await;
+    assert_eq!(rig.allowed(id), [S1]);
+    rig.change(id, |s| s.procedure.step = Some(1));
+    assert_eq!(rig.run().await, Got::default());
     rig.change(id, |s| s.procedure.step = None);
     assert_eq!(rig.run().await.nas, [without_second()]);
     rig.server.forget_ue(id);
@@ -520,6 +534,8 @@ async fn a_ue_without_a_slice_that_registers_3912() {
         if comes_back {
             assert_eq!(nas[0][2], message_type::REGISTRATION_ACCEPT);
             assert_eq!(rig.allowed(id), [S1, S2]);
+            let has_none = |s: &UeNasContext| s.amf_ue.no_slice_left;
+            assert_eq!(rig.server.ue_auth_state.with(id, has_none), Some(false));
         } else {
             assert_eq!(nas[0][2..4], [message_type::REGISTRATION_REJECT, 62]);
         }
