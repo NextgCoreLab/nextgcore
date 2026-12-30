@@ -148,8 +148,6 @@ data:
       nea1: true
       nea2: true
       nea3: true
-    pqc:
-      enabled: false
     gnb_search_list:
     - gnb.nextg-system.svc.cluster.local
     - gnb-2.nextg-system.svc.cluster.local
