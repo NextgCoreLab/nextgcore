@@ -1656,6 +1656,22 @@ sub case_pcf_choice {
     show(busy => $busy, at_busy => $at_busy, broken => $broken, at_broken => $at_broken, denied => $denied, at_denied => $at_denied);
 }
 
+sub case_pcf_busy {
+    my @answers;
+    role(pcf => sub { my ($r) = @_; return ($r->{path} =~ m{/sm-policies$} ? shift @answers : undef) // pcf($r) });
+    start();
+    @answers = map { [503, { status => 503, cause => 'NF_CONGESTION' }, 'retry-after', 20] } 1 .. 4;
+    my $made = answer(create(1, 5));
+    # The back-off timer (TS 24.008 table 10.5.163a): 3 is a unit of 2 s, 4 of 30 s, 5 of 1 min.
+    my ($timer) = ($made->{part}{n1SmMsg} // '') =~ /\x37\x01(.)/s;
+    my $secs = defined $timer ? { 3 => 2, 4 => 30, 5 => 60 }->{ ord($timer) >> 5 } // 600 : 0;
+    $secs *= ord($timer) & 31 if $secs;
+    show(busy => outcome($made), wait => $secs, asked => scalar(() = seen('pcf', qr{/sm-policies$})), upf => at_upf());
+    @answers = ();
+    run(20);
+    show(after => outcome(answer(create(1, 5))));
+}
+
 sub case_default_qos {
     my $sm = { internet => dnn('IPV4', 30, 60) };
     role(udm => udm(\$sm));

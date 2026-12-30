@@ -59,6 +59,11 @@ def sent(row):  # the arguments that the row of cases.txt must become
     if way == 'abroad-pinned':
         out += ['-H', '3gpp-Sbi-Target-apiRoot: http://127.0.0.1:7801',
                 '-H', '3gpp-Sbi-Discovery-target-plmn-list: [{"mcc":"002","mnc":"02"}]']
+    if way.startswith('area-'):
+        out += ['-H', '3gpp-Sbi-Discovery-target-nf-type: SMF',
+                '-H', f'3gpp-Sbi-Discovery-requester-nf-type: {nf}',
+                '-H', '3gpp-Sbi-Discovery-service-names: nnrf-nfm',
+                '-H', '3gpp-Sbi-Discovery-tai: {"plmnId":{"mcc":"999","mnc":"70"},"tac":"%s"}' % way[5:]]
     if way.startswith('notify-'):
         out += ['-H', '3gpp-Sbi-Callback: Namf_Communication_N1MessageNotify',
                 '-H', '3gpp-Sbi-Discovery-target-nf-type: AMF',
@@ -116,10 +121,10 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" STUB_STATE="${T}/$1/state" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 9 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 10 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(sed 's/:.*//' "${T}/good/scenario/seen.txt")" == "$(awk '!/^(#|$)/ {print $1}' "${here}/cases.txt")" ]] \
   && ok "every request is sent" || nok "every request is sent"
-for c in query address share location token binding next plmn notify; do
+for c in query address share location token binding next plmn area notify; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -150,6 +155,10 @@ down binding forwarded
 next next unavailable
 abroad plmn unreachable
 abroad-no-sepp plmn forwarded
+area-1 area producer
+area-2 area producer
+area-1-again area producer
+area-none area forwarded
 notify-5gmm notify missing
 notify-lpp notify missing
 notify-none notify missing

@@ -168,3 +168,34 @@ content-type: application/problem+json
 content-length: 167
 
 {"type":"about:blank","title":"Bad Request","status":400,"detail":"No NF has a default notification subscription for this notification","cause":"NF_DISCOVERY_FAILURE"}
+== area-1
+HTTP/2 200
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000351401; nfservinst=nnrf-nfm
+3gpp-sbi-target-apiroot: http://127.0.0.1:7801
+content-type: application/3gppHal+json
+content-length: 85
+
+{"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== area-2
+HTTP/2 200
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000351402; nfservinst=nnrf-nfm
+content-type: application/3gppHal+json
+3gpp-sbi-target-apiroot: http://127.0.0.1:7802
+content-length: 85
+
+{"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== area-1-again
+HTTP/2 200
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000351401; nfservinst=nnrf-nfm
+content-type: application/3gppHal+json
+3gpp-sbi-target-apiroot: http://127.0.0.1:7801
+content-length: 85
+
+{"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== area-none
+HTTP/2 400
+content-type: application/problem+json
+server: SCP-scp.5gc.local
+content-length: 144
+
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"NRF discovery returned no usable NF instance","cause":"NF_DISCOVERY_FAILURE"}
