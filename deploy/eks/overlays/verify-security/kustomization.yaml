@@ -1,0 +1,78 @@
+# verify-security: the demo base with the `production` SBI profile at every NF, and requests that
+# must be refused, checked on running pods. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-security                      every case
+#   VERIFY_CASE=issuer k8s/demo-check.sh verify-security   one of them (scenario.sh)
+#
+#   production.yaml    the profile, and addresses that the certificates name
+#   callers.yaml       a pod with the certificates of NFs that do not run here
+#   caller.sh          its requests
+#   mbsmf.yaml         an MB-SMF, started by its case
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the
+#                      kubectl they use
+#
+# So the NFs talk over mutual TLS and with access tokens in the base e2e too, which runs before the
+# cases. The certificates are the Secrets nf-tls-<NF> that the base mounts for the NRF already.
+# verify-tls has the certificates that change while an NF runs, and verify-n32 the SEPP. ClusterIP
+# only, no privilege, no host path and no node change, so EKS, kind and OpenShift run the same
+# render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - callers.yaml
+  - mbsmf.yaml
+configMapGenerator:
+  - name: verify-security
+    files:
+      - caller.sh
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  - path: production.yaml
+  # The base has the files of an NF in these variables. Kubernetes puts their values in.
+  - target:
+      kind: Deployment
+      name: ^(amf|ausf|bsf|nssf|pcf|smf|udm|udr)$
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CA, value: $(NEXTGCORE_NRF_TLS_CA)}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CERT, value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_KEY, value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CLIENT_CERT, value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CLIENT_KEY, value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)}
+      # Only the tokens of the NRF of the base (NEXTGCORE_NRF_INSTANCE_ID in nrf.yaml).
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TOKEN_ISSUERS, value: 6b1d7e3c-0000-4000-8000-0000000000f0}
+  # Its listener has TLS from nrf.yaml. These are for what it sends.
+  - target:
+      kind: Deployment
+      name: ^nrf$
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CA, value: /etc/nextgcore/certs/ca.crt}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CERT, value: /etc/nextgcore/certs/nrf.crt}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_KEY, value: /etc/nextgcore/certs/nrf.key}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CLIENT_CERT, value: /etc/nextgcore/certs/nrf.crt}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SBI_TLS_CLIENT_KEY, value: /etc/nextgcore/certs/nrf.key}

@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Self-tests of verify-security, no cluster (CI runs every overlay's):
+#   1. the render: every NF has the production profile, its own files, an address that its
+#      certificate names, and the ID of the NRF of the base;
+#   2. caller.sh prints no token, and its other certificate and its changed token are what they
+#      are meant to be;
+#   3. scenario.sh against cluster.py: every case passes, and each deviation fails its case with
+#      what was seen. After each run, also one that is stopped, all is as before.
+# Needs kubectl (kustomize only), openssl, and python3 with PyYAML.
+# shellcheck disable=SC2015  # ok and nok never fail
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../lib/verify-test.sh
+source "${here}/../../lib/verify-test.sh"
+export IDS="${here}/../../../../docker/rust/certs/nf-identities.txt"
+
+render
+python3 - "${T}/render.yaml" "${IDS}" <<'PY' && ok "the render" || nok "the render"
+import re, sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+ids = {l.split()[0]: l.split()[2] for l in open(sys.argv[2]) if l.strip() and l[0] != '#'}
+deployments = {d['metadata']['name']: d for d in docs if d['kind'] == 'Deployment'}
+services = {d['metadata']['name'] for d in docs if d['kind'] == 'Service'}
+def env_of(name):
+    env = {}
+    for e in deployments[name]['spec']['template']['spec']['containers'][0]['env']:
+        assert e['name'] not in env, f'{name}: {e["name"]} twice'
+        # As Kubernetes does it: only what stands before.
+        env[e['name']] = re.sub(r'\$\((\w+)\)', lambda m: str(env.get(m[1], m[0])), e['value']) if 'value' in e else None
+    return env
+nfs = {n for n in deployments if n != 'upf' and any(e.get('name') == 'NEXTGCORE_SBI_PROFILE'
+       for e in deployments[n]['spec']['template']['spec']['containers'][0].get('env', []))}
+assert nfs == {'amf', 'ausf', 'bsf', 'mbsmf', 'nrf', 'nssf', 'pcf', 'smf', 'udm', 'udr'}, nfs
+for n in nfs:
+    env, certs = env_of(n), '/etc/nextgcore/certs/'
+    assert env['NEXTGCORE_SBI_PROFILE'] == 'production', n
+    got = [env['NEXTGCORE_SBI_TLS_' + k] for k in ('CA', 'CERT', 'KEY', 'CLIENT_CERT', 'CLIENT_KEY')]
+    assert got == [certs + f for f in ('ca.crt', n + '.crt', n + '.key', n + '.crt', n + '.key')], (n, got)
+    assert n in services, n
+    if n != 'nrf':
+        assert env['NEXTGCORE_SBI_ADVERTISE'] == n and env['NEXTGCORE_SBI_TOKEN_ISSUERS'] == ids['nrf'], n
+    for k, v in env.items(): # a name of another NF is one that its certificate has
+        if re.fullmatch('(AMF|AUSF|SMF|UDM|UDR)_SBI_ADDR', k) and v is not None:
+            assert v == k.split('_')[0].lower(), (n, k, v)
+assert env_of('nrf')['NEXTGCORE_NRF_INSTANCE_ID'] == ids['nrf']
+assert env_of('mbsmf')['NEXTGCORE_MB_SMF_INSTANCE_ID'] == ids['mbsmf'] and deployments['mbsmf']['spec']['replicas'] == 0
+pod = deployments['callers']['spec']['template']['spec']
+(c,) = pod['containers']
+assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
+assert not any('hostPath' in v for v in pod['volumes'])
+mounts = {m['name']: m['mountPath'] for m in c['volumeMounts']}
+secrets = {v['name']: v['secret']['secretName'] for v in pod['volumes'] if 'secret' in v}
+assert secrets == {n: 'nf-tls-' + n for n in ('smf-2', 'amf-2', 'pcf', 'nef', 'sbi-rt-nef')}
+assert all(mounts[n] == '/etc/nextgcore/certs/' + n and n in ids for n in secrets) and mounts['script'] == '/verify'
+env = {e['name']: e['value'] for e in c['env']}
+assert env['CALLER_IDS'].split() == [ids[n] for n in secrets] and env['NEXTGCORE_NRF_TLS_SERVER_NAME'] == 'nrf'
+assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
+PY
+
+# --- caller.sh ---------------------------------------------------------------------------------
+mkdir -p "${T}/caller"
+sed "s|/tmp/callers|${T}/caller/own|; s|/etc/nextgcore/certs|${T}/caller/certs|" "${here}/caller.sh" >"${T}/caller/caller.sh"
+cat >"${T}/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${CURLS}"
+case "$*" in
+  *targetNfType=PCF*) printf '{"error":"unauthorized_client"}\n400' ;;
+  *oauth2/token*) printf '{"access_token":"%s","token_type":"Bearer"}\n200' "${TOKEN}" ;;
+  *) printf 'body\n\n200\n' ;;
+esac
+STUB
+chmod +x "${T}/bin/curl"
+export CURLS="${T}/caller/curls"
+caller() { PATH="${T}/bin:${PATH}" sh "${T}/caller/caller.sh" "$@"; }
+own="${T}/caller/own"
+said="$(TOKEN=eyJh.eyJi.AbC_-9 caller token smf-2 id SMF UDM nudm-uecm; TOKEN=eyJh.eyJi.xbC_-9 caller token amf-2 id AMF UDM nudm-uecm
+  caller token nef id NEF PCF x; caller changed smf-2 UDM && cat "${own}/changed"; caller changed amf-2 UDM && cat "${own}/changed"
+  caller ask smf-2 smf-2-UDM udm PUT a/b '{}' | xargs; caller ask - - udm GET a/b >/dev/null; caller ask foreign changed udm GET a/b >/dev/null)"
+want="token
+token
+400 unauthorized_client
+Authorization: Bearer eyJh.eyJi.BbC_-9
+Authorization: Bearer eyJh.eyJi.AbC_-9
+body 200"
+[[ "${said}" == "${want}" ]] && ! grep -q eyJ "${CURLS}" && ok "caller.sh: the tokens" || { nok "caller.sh: the tokens"; echo "${said}"; }
+asks="$(tail -3 "${CURLS}" | sed "s|${T}/caller/||g")"
+[[ "$(sed -n 1p <<<"${asks}")" == *"--cert certs/smf-2/smf-2.crt --key certs/smf-2/smf-2.key"*"-H @own/smf-2-UDM -d {} https://udm:7777/a/b" \
+  && "$(sed -n 2p <<<"${asks}")" != *--cert\ * && "$(sed -n 2p <<<"${asks}")" != *"-H @"* \
+  && "$(sed -n 3p <<<"${asks}")" == *"--cert own/foreign.crt"*"-H @own/changed"* ]] \
+  && ok "caller.sh: the requests" || { nok "caller.sh: the requests"; echo "${asks}"; }
+[[ -z "$(caller foreign smf-2 0-1 2>&1)" ]] \
+  && [[ "$(openssl verify -CAfile "${own}/foreign-ca.crt" "${own}/foreign.crt" 2>&1)" == *": OK" ]] \
+  && openssl x509 -in "${own}/foreign.crt" -noout -text | grep -q 'URI:urn:uuid:0-1, DNS:smf-2' \
+  && [[ -z "$(find "${own}" -type f -perm +077 2>/dev/null || find "${own}" -type f -perm /077)" ]] \
+  && ok "caller.sh: the certificate of another CA" || nok "caller.sh: the certificate of another CA"
+rm "${T}/bin/curl"
+
+# --- scenario.sh ---------------------------------------------------------------------------------
+printf '#!/usr/bin/env bash\nexec python3 -S "%s/cluster.py" "$@"\n' "${here}" >"${T}/bin/kubectl"
+chmod +x "${T}/bin/kubectl"
+passes credentials registrations mbs-owner issuer
+given_back() { python3 - "$1/stub/state.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or not s['pods'].get('udm', 1) or s['profiles'] != [])
+PY
+}
+given_back "${T}/good" && ok "all is as before" || nok "all is as before"
+[[ -z "$(grep -rl eyJ "${T}/good/scenario")" ]] && ok "no token in the captures" || nok "no token in the captures"
+# The same for a run that is stopped while the UDM has the other ID.
+mkdir -p "${T}/stopped/stub"
+echo 1000 >"${T}/stopped/stub/clock"
+PATH="${T}/bin:${PATH}" STUB="${T}/stopped/stub" FAULT=waits NAMESPACE=nextg-demo VERIFY_CASE=issuer VERIFY_POLL=0 \
+  OUT="${T}/stopped" "${here}/scenario.sh" >"${T}/stopped/log" 2>&1 & stopped=$!
+until [[ -e "${T}/stopped/stub/waits" ]] || ! kill -0 "${stopped}" 2>/dev/null; do sleep 0.1; done
+given_back "${T}/stopped" && changed=no || changed=yes
+kill -TERM "${stopped}"
+: >"${T}/stopped/stub/go"
+wait "${stopped}"
+[[ "${changed}" == yes ]] && given_back "${T}/stopped" && ok "a run that is stopped" || { nok "a run that is stopped"; cat "${T}/stopped/log"; }
+
+# <deviation> <case> <text>: with it that case fails, with this text.
+cat >"${T}/faults" <<'FAULTS'
+no-client-check credentials right=200 no-certificate=200
+any-ca credentials other-CA=200
+clear-too credentials no-TLS=200
+no-token-check credentials no-token=200
+no-signature-check credentials changed=200
+any-holder credentials of-another=200
+any-audience credentials for-the-AUSF=200/unreadable
+any-service credentials other-service=200
+any-type credentials PCF=token
+any-name credentials other-name=token
+nobody-gets-one credentials no-certificate=token
+logs-a-token credentials tokens in the logs=1
+no-openssl credentials no other certificate or token was made
+no-registration registrations AMF=404 no
+other-amf registrations AMF=200 no
+other-smf registrations SMF=200 no
+amf-by-amf registrations by-an-AMF=200
+amf-by-smf registrations AMF by-an-AMF=403 end=403 by-an-SMF=200
+smf-by-smf registrations SMF by-an-SMF=200
+amf-ends registrations by-an-AMF=403 end=204
+smf-ends registrations SMF by-an-SMF=403 end=204
+query-counts registrations as-the-SMF=204
+amf-changes registrations same=no/yes
+smf-changes registrations same=yes/no
+smf-stays registrations released: SMF=200
+amf-goes registrations released: SMF=404 AMF=404
+amf-stays registrations left: AMF=200
+never-registers mbs-owner the MB-SMF is not registered
+lists-all mbs-owner nef: list=200/no
+lists-none mbs-owner nef: list=200/no
+reads-all mbs-owner other=200
+ends-all mbs-owner end-other=204
+any-issuer issuer nrf-2: 200
+other-claim issuer ACCESS_TOKEN_CLAIM_MISMATCH/aud
+no-reject issuer refused=no
+FAULTS
+# Some at a time: JOBS, or 4.
+running=0
+while read -r fault name _; do
+  run "fault-${fault}" "${name}" "${fault}" &
+  running=$((running + 1))
+  ((running % ${JOBS:-4})) || wait
+done <"${T}/faults"
+wait
+while read -r fault name text; do
+  d="fault-${fault}"
+  grep "^FAIL ${name}: " "${T}/${d}/log" | grep -qF -- "${text}" && given_back "${T}/${d}" \
+    && ok "${fault}: ${name} fails" || { nok "${fault}: ${name}"; cat "${T}/${d}/log"; }
+done <"${T}/faults"
+after_fault() { given_back "$1"; }
+fails no-profile 'credentials registrations mbs-owner issuer' 'the NRF answers 403 to the profile of'
+stops restarted "containers restarted"
+finish
