@@ -47,6 +47,13 @@ spec:
           ports:
             - containerPort: 7780
               name: notify
+          env: # of af.sh; the instance IDs are the urn:uuid of the certificates (nf-identities.txt)
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            - name: PROBE_AF_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000480af"
+            - name: SBI_RT_AF_ID
+              value: "6b1d7e3c-0000-4000-8000-00000000457a"
           readinessProbe:
             tcpSocket:
               port: 7780
@@ -66,10 +73,10 @@ spec:
               mountPath: /af
               readOnly: true
             - name: probe-af
-              mountPath: /certs/probe-af
+              mountPath: /etc/nextgcore/certs/probe-af
               readOnly: true
             - name: sbi-rt-af
-              mountPath: /certs/sbi-rt-af
+              mountPath: /etc/nextgcore/certs/sbi-rt-af
               readOnly: true
       volumes:
         - name: af

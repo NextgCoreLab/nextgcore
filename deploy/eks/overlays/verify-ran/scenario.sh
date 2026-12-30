@@ -235,6 +235,9 @@ post() { # NF URL JSON [CURL-ARGUMENT...]: the status of the answer
   on "$1" curl -s -o /dev/null -w '%{http_code}' --http2-prior-knowledge --max-time 20 \
     -H 'Content-Type: application/json' --data "$3" "${@:4}" "$2" 2>/dev/null
 }
+own_post() { # NF PATH JSON [CURL-ARGUMENT...]: the same, at the SBI of that NF itself
+  own_sbi "$1" "$2" -o /dev/null -w '%{http_code}' --max-time 20 -H 'Content-Type: application/json' --data "$3" "${@:4}" 2>/dev/null
+}
 from_json() { python3 -c 'import json, sys
 try: print(eval(sys.argv[1], {"d": json.load(sys.stdin)}))
 except Exception: print("")' "$1"; } # EXPRESSION over d
