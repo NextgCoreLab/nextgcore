@@ -1,0 +1,26 @@
+# The cases of verify-pdu-types, in the order of a full run: CASE, the issues, and the extended
+# regular expression that what was seen must match. The steps are in scenario.sh.
+#
+# ethernet: two UEs with Ethernet sessions, and a host in the data network. The interface has the
+# MTU that the SMF gives. UE 1 reaches the host, UE 2, and the host in a VLAN; UE 2 sees no frame
+# for UE 1 alone. The longest frame arrives and a longer one does not. The interface goes with
+# the session.
+ethernet nextgsim#1024,#3509 ^mtu=1378 host=3 ue-2=3 vlan=3 others=0 longest=3 longer=0 released=yes$
+# ethernet-flow: an AF asks for a flow with one Ethertype, by a description for each direction:
+# its frames have a QFI of their own both ways, and others the default one. The same with an IP
+# session and `permit out` and `permit in`. Both kinds of descriptions in one media subcomponent
+# are refused, and change nothing.
+ethernet-flow #3545,#3614 ^ethernet: created=201 up=new down=new other=default/default mixed=400/INVALID_SERVICE_INFORMATION flows=2; ip: created=201 up=new down=new other=default/default mixed=400/INVALID_SERVICE_INFORMATION flows=2$
+# ipv6-session: a UE with an IPv6 session and one with an IPv4v6 one make their addresses and reach
+# the host, though nobody added a route at the UPF. After the release no rule is left at the UE.
+ipv6-session nextgsim#866,#3539 ^route=ogstun; ipv6: link-local=1 global=1 ipv4=0 host=3; ipv4v6: link-local=1 global=1 ipv4=1 host=3 host-ipv4=3; rules=0/0$
+# arp-proxy: the host asks for the MAC address of the idle UE 1. With arp_proxy the UPF answers and
+# the UE stays idle; without it the UE is paged and answers itself.
+arp-proxy #3554 ^on: answer=ue-1 state=CM-IDLE by-upf=1; off: answer=ue-1 state=CM-CONNECTED by-upf=0$
+# nd-proxy: the same with nd_proxy and a Neighbour Solicitation. Then UE 2 takes the address of
+# UE 1: that is no question for the UPF, so UE 1 is paged, objects, and UE 2 does not use it.
+nd-proxy #3554 ^host=3 ue=3 answer=ue-1 state=CM-IDLE by-upf=1; same address: refused=yes state=CM-CONNECTED by-upf=0$
+# ipv6-flow: an AF asks for a flow for UDP from port 5004 of an IPv6 server, for an IPv4v6 session
+# and for an IPv6 one: only its packets have the new QFI, both ways, so the UE has the rule too.
+# While the AF disables the flow, only its packets stop.
+ipv6-flow #3783 ^ipv4v6: created=201 up=new down=new other=default/default disabled=200 down=none other=default enabled=200 down=new; ipv6: created=201 up=new down=new other=default/default$

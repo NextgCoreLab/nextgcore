@@ -1,0 +1,71 @@
+# verify-pdu-types: PDU sessions of the types Ethernet, IPv6 and IPv4v6, checked on running pods.
+# Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-pdu-types                         every case
+#   VERIFY_CASE=ethernet k8s/demo-check.sh verify-pdu-types    one of them (cases.txt lists them)
+#
+#   ues.yaml           ue-1 and ue-2; not started
+#   start.sh           what the UPF's pod runs before the wrapper.sh of the base: the data networks,
+#                      and IPv6 on
+#   frames.pl          sends and captures packets and frames inside the pods
+#   cases.txt          the cases, and what must be seen in each
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the
+#                      kubectl they use
+#
+# The data networks are in the UPF's own pod, so no second network is attached and no node is
+# changed: a bridge with the TAP device of the UPF is the Ethernet one, and an address of the pod
+# the IPv6 one. The UPF has the rights that it has in the base, and no more. ClusterIP only, no
+# host path but /dev/net/tun, so EKS, kind and OpenShift run the same render. The nodes need a
+# kernel with IPv6, bridges and VLAN interfaces.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - ues.yaml
+configMapGenerator:
+  - name: verify-pdu-types
+    files:
+      - start.sh
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  - target:
+      kind: Deployment
+      name: upf
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: upf
+      spec:
+        template:
+          spec:
+            containers:
+              - name: upf
+                env:
+                  - name: UPF_ETHERNET_TAP
+                    value: factory=tap0
+                  - name: UPF_UE_IPV6_SUBNETS
+                    value: 2001:db8:cafe::/48
+                volumeMounts:
+                  - name: verify
+                    mountPath: /verify
+                    readOnly: true
+            volumes:
+              - name: verify
+                configMap:
+                  name: verify-pdu-types
+replacements:
+  # With ENABLE_DATAPLANE=true deploy-eks.sh lets the UPF run the wrapper.sh of upf-wrapper. That is
+  # start.sh here, and it goes on with the one of the base, /verify/base.sh.
+  - source: {kind: ConfigMap, name: upf-wrapper, fieldPath: 'data.wrapper\.sh'}
+    targets:
+      - select: {kind: ConfigMap, name: verify-pdu-types}
+        fieldPaths: ['data.base\.sh']
+        options: {create: true}
+  - source: {kind: ConfigMap, name: verify-pdu-types, fieldPath: 'data.start\.sh'}
+    targets:
+      - select: {kind: ConfigMap, name: upf-wrapper}
+        fieldPaths: ['data.wrapper\.sh']
