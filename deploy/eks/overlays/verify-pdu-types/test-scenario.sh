@@ -203,20 +203,15 @@ other-refusal subscription type 9: refused=28
 no-warning subscription warnings=0
 named subscription named=2
 FAULTS
-# Some at a time: JOBS, or 4.
-running=0
-while read -r fault name _; do
-  run "fault-${fault}-${name}" "${name}" "${fault}" &
-  running=$((running + 1))
-  ((running % ${JOBS:-4})) || wait
-done <"${T}/faults"
-wait
+ahead < <(while read -r fault name _; do echo "fault-${fault}-${name}|${name}|${fault}"; done <"${T}/faults")
 while read -r fault name text; do
   d="fault-${fault}-${name}"
   grep "^FAIL ${name}: " "${T}/${d}/log" | grep -qF -- "${text}" && given_back "${T}/${d}" \
     && ok "${fault}: ${name} fails" || { nok "${fault}: ${name}"; cat "${T}/${d}/log"; }
 done <"${T}/faults"
-stops no-tap "the UPF has no TAP device"
-stops no-nr-cli "the gNB does not get nr-cli"
-stops restarted "containers restarted"
+stops_all <<'STOPS'
+no-tap|the UPF has no TAP device
+no-nr-cli|the gNB does not get nr-cli
+restarted|containers restarted
+STOPS
 finish
