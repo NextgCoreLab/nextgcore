@@ -62,6 +62,10 @@ access-claimed   access         disc      target-nf-type=BSF&requester-nf-type=N
 cut-first        cut            disc      target-nf-type=UDR&requester-nf-type=UDM&snssais=[{"sst":27}]&limit=2  kept-1 slices=27 + kept-2 slices=27 of 3
 cut-rest         cut            rest:cut-first -  kept-1 slices=27 + kept-2 slices=27 + kept-3 slices=27
 cut-not          cut            disc      target-nf-type=UDR&requester-nf-type=UDM&snssais=[{"sst":27}]  kept-1 slices=27 + kept-2 slices=27 + kept-3 slices=27
+nsac-north       nsac-areas     disc      target-nf-type=NSACF&requester-nf-type=AMF&snssais=[{"sst":1}]&nsac-sai=north  nsacf-north slices=1
+nsac-south       nsac-areas     disc      target-nf-type=NSACF&requester-nf-type=AMF&snssais=[{"sst":1}]&nsac-sai=south  nsacf-south slices=1
+nsac-west        nsac-areas     disc      target-nf-type=NSACF&requester-nf-type=AMF&snssais=[{"sst":1}]&nsac-sai=west  -
+nsac-entire      nsac-areas     disc      target-nf-type=NSACF&requester-nf-type=AMF&snssais=[{"sst":1}]&nsac-sai=ENTIRE_PLMN  nsacf-primary slices=1
 token-some       token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-27&scope=ngmlc-loc  token for any-slice
 token-all        token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-28&scope=ngmlc-loc  token for all GMLC
 token-none       token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-27&scope=ngmlc-other  refused unauthorized_client
