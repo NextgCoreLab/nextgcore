@@ -36,9 +36,9 @@ compose files in step:
      it is so named, and it must itself be a table row's ID. The other is a
      POLICY ENTRY of an EES (rows ees and ees-standin): the consumer that an
      entry of `ees.eas_policy` or `ees.eec_policy` names in `nf_instance_id`,
-     and of a NEF (row nef): the AF that an entry of `nef.af_policy` names in
-     `af`. Only that value is exempt, and it must be a row's ID; every other
-     UUID of the EES's or NEF's config is still its own;
+     and of a NEF (row nef): the AF that an entry of `nef.af_policy` or
+     `nef.af_qos` names in `af`. Only that value is exempt, and it must be a
+     row's ID; every other UUID of the EES's or NEF's config is still its own;
    - an NRF client other than the NRF names its pair and the trust anchor
      with NEXTGCORE_NRF_TLS_CLIENT_CERT / _KEY / NEXTGCORE_NRF_TLS_CA.
    And every volume sbi-tls itself fills, in any compose file, is mounted
@@ -376,6 +376,7 @@ POLICY_LISTS = (
     (('ees', 'ees-standin'), 'ees', 'eas_policy', 'nf_instance_id'),
     (('ees', 'ees-standin'), 'ees', 'eec_policy', 'nf_instance_id'),
     (('nef',), 'nef', 'af_policy', 'af'),
+    (('nef',), 'nef', 'af_qos', 'af'),
 )
 # A template's placeholder (mode: @MODE@), which no YAML scalar may start with.
 PLACEHOLDER = re.compile(r'@([A-Z][A-Z0-9_]*)@')
@@ -1415,6 +1416,9 @@ def self_test():
     for name, row, text, needle in (
             ('a listed AF', 'nef', af_policy % (listed, 'a'), None),
             ('an unknown AF', 'nef', af_policy % (unknown, 'a'), 'nef.af_policy names %s, which no row' % unknown),
+            ('a listed AF in af_qos', 'nef', af_policy.replace('af_policy', 'af_qos') % (listed, 'a'), None),
+            ('an unknown AF in af_qos', 'nef', af_policy.replace('af_policy', 'af_qos') % (unknown, 'a'),
+             'nef.af_qos names %s, which no row' % unknown),
             ('a listed AF at another key of the entry', 'nef', af_policy % ('"%s"' % table3['amf'][1], listed),
              not_own % listed),
             ('the EES\'s key in the NEF\'s list', 'nef', 'nef: {af_policy: [{nf_instance_id: %s}]}\n' % listed,
