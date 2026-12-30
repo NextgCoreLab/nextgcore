@@ -118,10 +118,10 @@ srb2 #937 ^srb2=[1-9] re-established=yes session=yes notified=1 session=yes re-e
 # forbidden-area: the UE may not go to tracking area 2: the gNB is told so in a DOWNLINK NAS TRANSPORT
 # and in the next setup, and asks for no handover. It is told of a change, and once the area is
 # allowed the handover completes.
-forbidden-area #1022,nextgcore#2683 ^status=204 told=yes in-setup=yes status=204 told=yes forbidden=[1-9][0-9]* required=0 status=204 notified=1 ping=3$
+forbidden-area #1022,nextgcore#2683 ^applied=yes told=yes in-setup=yes applied=yes told=yes forbidden=[1-9][0-9]* required=0 applied=yes notified=1 ping=3$
 # forbidden-area-amf: the same with a gNB that takes the flow for one of an emergency call and so
 # asks: the AMF refuses, the SMF and the target hear nothing.
-forbidden-area-amf nextgcore#3521 ^status=204 refused=[1-9][0-9]* cause=HoTargetNotAllowed prepared=0 requests=0 ping=3 status=204 notified=1 ping=3$
+forbidden-area-amf nextgcore#3521 ^applied=yes refused=[1-9][0-9]* cause=HoTargetNotAllowed prepared=0 requests=0 ping=3 applied=yes notified=1 ping=3$
 # forwarding: 1000 numbered packets a second to the UE over a handover there and back: all of them
 # arrive, in their order.
 forwarding #901 ^handovers=2 lost=0 reordered=0 forwarded=2 no-end-marker=0$
@@ -132,4 +132,4 @@ no-forwarding #901 ^handovers=2 lost=([0-9]|[1-9][0-9]|[1-4][0-9][0-9]) reordere
 ng-removal nextgcore#2691 ^agreed=1 removed=1 idle=yes paged=[1-9][0-9]* at-the-first=0$
 # non-allowed-area: downlink data three times for an idle UE in a non-allowed area: one transfer is
 # refused, and nobody pages. In another tracking area the UE gets the data that waits.
-non-allowed-area nextgcore#3543 ^status=204 refused=1 unreachable=1 pages=0 before=0 again=1 arrived=[1-9][0-9]*$
+non-allowed-area nextgcore#3543 ^applied=yes refused=1 unreachable=1 pages=0 before=0 again=1 arrived=[1-9][0-9]*$

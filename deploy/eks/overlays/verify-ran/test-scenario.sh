@@ -219,10 +219,10 @@ amf.location-control=2=other location asked=0+0
 -gnb.srb2 srb2 srb2=0
 no-handover srb2 notified=0
 tries-without-session srb2 re-establishing=1
-not-taken forbidden-area status=400
+not-taken forbidden-area applied=no
 gnb-not-told forbidden-area told=no
 setup-without forbidden-area in-setup=no
-change-not-told forbidden-area status=204 told=no
+change-not-told forbidden-area applied=yes told=no
 asks-anyway forbidden-area required=3
 stays-forbidden forbidden-area notified=0
 goes-anyway forbidden-area-amf refused=0
@@ -242,6 +242,7 @@ asks-each-time non-allowed-area refused=3
 paged-there non-allowed-area pages=3
 -smf.paging-again non-allowed-area again=0
 data-lost non-allowed-area arrived=0
+record-kept non-allowed-area have not their records back
 not-seeded config-checks the subscribers: seeded 12
 FAULTS
 fault_runs() { # each in a directory of its own, a few at a time

@@ -246,18 +246,21 @@ deregister() { # SUBSCRIBER REASON: by the network, as the UDM asks for it; the 
   uri="$(dereg_uri "$1" amf-3gpp-access)"
   post udm "${uri:-http://127.0.0.1:1/}" "{\"deregReason\": \"$2\", \"accessType\": \"3GPP_ACCESS\"}"
 }
-# As the UDM tells the AMF of changed Access and Mobility Subscription data. The UDR has no forbidden
-# areas and no service area restriction to change.
-notify_am_data() { # SUBSCRIBER CHANGE...: the status of the AMF
-  local supi="imsi-99970000000$1" uri changes; shift
-  uri="$(sbi 20 udr "nudr-dr/v2/subscription-data/${supi}/context-data/sdm-subscriptions" \
-    | from_json '[s["callbackReference"] for s in d if "sdmsubscription-notify" in s["callbackReference"]][-1]')"
-  changes="$(printf ', %s' "$@")"
-  post udm "${uri:-http://127.0.0.1:1/}" \
-    "{\"notifyItems\": [{\"resourceId\": \"/nudm-sdm/v2/${supi}/am-data\", \"changes\": [${changes#, }]}]}"
-}
 mongo() { # JAVASCRIPT: its last line
   "${K[@]}" exec "${MONGO_POD}" -- mongosh --quiet nextgcore --eval "$1" 2>&1 | tail -1
+}
+# The UDR sees a change of the record within 5 s, and tells the UDM, which tells the AMF.
+am_data() { # SUBSCRIBER JSON: the `am_data` of the record, and whether the AMF applied the change
+  local n; n="$(count amf sdm-applied)"
+  : >"${S}/am-data"
+  mongo "db.subscribers.updateOne({imsi: \"99970000000$1\"}, {\$set: {am_data: $2}}); print('set');" >"${S}/am-data.txt"
+  await_n 30 $((n + 1)) amf sdm-applied && echo yes || echo no
+}
+am_data_back() { # the records without it, if a case changed one
+  [[ -e "${S}/am-data" ]] || return 0
+  # shellcheck disable=SC2016  # `$unset` is mongosh's operator
+  [[ "$(mongo 'db.subscribers.updateMany({imsi: /^9997000000010/}, {$unset: {am_data: 1}}); print("unset");')" == unset ]] \
+    && rm "${S}/am-data"
 }
 
 # --- set-up ----------------------------------------------------------------------------------
@@ -301,6 +304,7 @@ finish() {
   stop ue-ran; stop gnb-ran; stop gnb2-ran
   scale upf 1; scale ausf 1; scale ue 1
   signal amf nf-binary CONT
+  am_data_back || say "the subscribers keep their am_data"
   nfs_back
 }
 trap 'finish || say "an NF has not its configuration back"' EXIT
@@ -316,6 +320,7 @@ for c in ${CASES}; do
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
   mkdir -p "${S}/${c}"
   for who in ue gnb gnb2 amf smf; do log_of "${who}" >"${S}/${c}/${who}.log"; done
+  am_data_back || die "after ${c}: the subscribers have not their records back"
   nfs_back || die "after ${c}: an NF has not its configuration back"
 done
 r="$(restarts amf smf udm pcf)"
