@@ -181,6 +181,16 @@ impl SbiError {
         matches!(self, Self::ConnectionError(_) | Self::ScpUnreachable(_))
     }
 
+    /// True when this NF did not try to reach the producer: it got no access token for it, held
+    /// the request back as the producer is overloaded, or reached no SCP. That says nothing of
+    /// the producer or its address, so what a discovery found stays (#3967).
+    pub fn is_untried(&self) -> bool {
+        matches!(
+            self,
+            Self::AuthenticationFailed(_) | Self::OverloadShed(_) | Self::ScpUnreachable(_)
+        )
+    }
+
     /// Whether a request with this HTTP method may now be sent to another producer (TS
     /// 29.500 §5.2.8): it was not delivered, or an SCP reported the producer as not
     /// reachable and the method is idempotent.

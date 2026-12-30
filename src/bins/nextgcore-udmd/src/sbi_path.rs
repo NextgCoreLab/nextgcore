@@ -643,11 +643,7 @@ pub async fn udm_sbi_send_request(
     match client.send_request(request).await {
         Ok(response) => Ok(response),
         Err(e) => {
-            // #235: a TRANSPORT failure is evidence the cached profile is wrong,
-            // so drop it and let the next call re-discover. Deliberately not done
-            // for an error STATUS: a 4xx/5xx means the peer answered, i.e. the
-            // endpoint is live and the profile is fine.
-            sbi_ctx.evict_nf_instance_on_failure(nf_instance_id).await;
+            drop_unreached(nf_instance_id, &e).await;
             unanswered(&format!("SBI request to {nf_instance_id}"), e)
         }
     }
@@ -738,6 +734,15 @@ pub async fn udm_sbi_discover_and_send_nudr_dr(
     Box::pin(sent).await
 }
 
+/// Take the instance `id` out of the cache after a request to it that failed with `e`, so that
+/// the next one asks the NRF where it is (#235). Not for a request that was not tried: an NRF
+/// that has just started may not list the instance yet (#3967).
+async fn drop_unreached(id: &str, e: &SbiError) {
+    if !e.is_untried() {
+        global_context().evict_nf_instance_on_failure(id).await;
+    }
+}
+
 /// What a request without an answer is for the caller. One that was held back is one that the
 /// producer refuses with 503: it did so with those before (TS 29.500 §6.4.2.1).
 fn unanswered(what: &str, e: SbiError) -> Result<SbiResponse, String> {
@@ -758,7 +763,6 @@ pub(crate) async fn send_nudr_dr_for(
     stream_id: u64,
     request: SbiRequest,
 ) -> Result<SbiResponse, String> {
-    let sbi_ctx = global_context();
     // The UDM reads and writes no other data (#3599).
     let subscriber = Subscriber {
         data_set: Some(SUBSCRIPTION_DATA),
@@ -779,10 +783,8 @@ pub(crate) async fn send_nudr_dr_for(
     match client.send_request(request).await {
         Ok(response) => Ok(response),
         Err(e) => {
-            // #235: transport failure only — an error status means the UDR
-            // answered, so its cached profile is still correct.
             if let Some(id) = selected_instance_id {
-                sbi_ctx.evict_nf_instance_on_failure(&id).await;
+                drop_unreached(&id, &e).await;
             }
             unanswered("NUDR-DR request to UDR", e)
         }
@@ -1387,7 +1389,8 @@ mod tests {
         *crate::app::OAUTH2_CLIENT_TEST_OVERRIDE
             .write()
             .expect("override") = None;
-        sbi_ctx.remove_nf_instance("amf-1659-notoken").await;
+        let kept = sbi_ctx.remove_nf_instance("amf-1659-notoken").await;
+        assert!(kept.is_some(), "it says nothing of the AMF (#3967)");
         let err = outcome.expect_err("no token: the request must not be sent");
         assert!(
             err.contains("access token"),
@@ -1685,6 +1688,57 @@ mod tests {
             sbi_ctx.get_nf_instance(instance_id).await.is_none(),
             "a transport failure must evict the UDR profile that was selected"
         );
+    }
+
+    /// Without a token nothing is sent, and the UDR stays known: the first request after the
+    /// NRF gives tokens again gets there, with no discovery (#3967).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn a_udr_stays_known_while_there_is_no_token_for_it_3967() {
+        use nextgcore_sbi::test_support::oauth2 as stand_in;
+        let _udr_env = UDR_ENV_TEST_LOCK.lock().await;
+        std::env::remove_var("UDR_SBI_ADDR");
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let sbi_ctx = global_context();
+        for inst in sbi_ctx.find_nf_instances_by_type(NfType::Udr).await {
+            sbi_ctx.remove_nf_instance(&inst.id).await;
+        }
+        let sk = nextgcore_sbi::oauth::generate_es256_key();
+        let (_udr, port, seen) =
+            stand_in::oauth2_producer(&sk, NfType::Udr, |_| SbiResponse::with_status(200)).await;
+        let mut instance = NfInstance::new("udr-3967", NfType::Udr);
+        instance.ipv4_addresses.push("127.0.0.1".to_string());
+        let mut service = NfService::new("nudr-dr", SbiServiceType::NudrDr);
+        service.port = port;
+        instance.add_service(service);
+        let hour = std::time::Duration::from_secs(3600);
+        sbi_ctx.add_nf_instance_with_validity(instance, hour).await;
+
+        let nrf = |port| {
+            *crate::app::OAUTH2_CLIENT_TEST_OVERRIDE
+                .write()
+                .expect("override") = Some(stand_in::oauth2_client_for(port, NfType::Udm));
+        };
+        let read = || {
+            let path = "/nudr-dr/v2/subscription-data/imsi-001010000003967/context-data";
+            udm_sbi_discover_and_send_nudr_dr(1, 1, SbiRequest::get(path))
+        };
+        nrf(1); // Nothing listens there.
+        let without = read().await;
+        let (_nrf, nrf_port) = stand_in::token_nrf(sk).await;
+        nrf(nrf_port);
+        let with = read().await;
+        *crate::app::OAUTH2_CLIENT_TEST_OVERRIDE
+            .write()
+            .expect("override") = None;
+        sbi_ctx.remove_nf_instance("udr-3967").await;
+
+        assert!(without.is_err_and(|e| e.contains("access token")));
+        assert_eq!(with.expect("sent").status, 200);
+        assert_eq!(seen.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
     }
 
     /// A stand-in NRF whose NFDiscover answers from `peers` (`instance ID`, NF type,

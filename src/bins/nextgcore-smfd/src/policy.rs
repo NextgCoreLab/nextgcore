@@ -1434,7 +1434,9 @@ pub async fn nsac_pdu_session_admit(
             client.close().await;
             // #1150 review M1: a discovered NSACF that does not answer is
             // discovered again next time, not reused for its whole validity.
-            forget_cached_nsacf(nsacf);
+            if !e.is_untried() {
+                forget_cached_nsacf(nsacf);
+            }
             return admission_unanswered(&e);
         }
     };
@@ -1542,7 +1544,11 @@ async fn nsac_decrease(
     client.close().await;
     // #1150 review M1: an NSACF that does not answer, or answers 5xx, is not
     // reused from the discovery cache.
-    if result.as_ref().map_or(true, |resp| resp.status >= 500) {
+    let of_no_use = match &result {
+        Ok(resp) => resp.status >= 500,
+        Err(e) => !e.is_untried(),
+    };
+    if of_no_use {
         forget_cached_nsacf(nsacf);
     }
     let failure = match result {
@@ -3009,6 +3015,36 @@ pub fn build_release_command(psi: u8, pti: u8, cause_5gsm: u8) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An NSACF stays discovered while there is no token for it (#3967), and not when it does
+    /// not answer.
+    #[tokio::test]
+    async fn an_nsacf_that_was_not_asked_stays_known_3967() {
+        use nextgcore_sbi::test_support::oauth2::oauth2_client_for;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        // Nothing listens at the ports 1 and 2: no NRF, and no NSACF. Other tests forget the NSACF at
+        // port 1 (`closed_port`).
+        let nsacf = NsacfEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 2,
+        };
+        let increase = || nsac_pdu_session_admit(&nsacf, "smf", "imsi-001010000003967", 5, 1, None);
+        let decrease = || nsac_decrease(&nsacf, "smf", "imsi-001010000003967", 5, 1, None, false);
+        cache_nsacf("3967", &nsacf, Duration::from_secs(3600));
+
+        let no_token = oauth2_client_for(1, nextgcore_sbi::types::NfType::Smf);
+        crate::TEST_OAUTH2_CLIENT
+            .scope(no_token, async {
+                increase().await;
+                assert!(cached_nsacf("3967").is_some(), "no INCREASE was sent");
+                assert!(!decrease().await);
+                assert!(cached_nsacf("3967").is_some(), "no DECREASE was sent");
+            })
+            .await;
+
+        increase().await;
+        assert!(cached_nsacf("3967").is_none(), "it did not answer");
+    }
 
     /// Only a request that was not sent counts as "not counted at the NSACF".
     #[test]

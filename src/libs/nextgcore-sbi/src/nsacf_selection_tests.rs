@@ -237,6 +237,27 @@ async fn the_nrf_is_asked_again_when_the_nsacf_is_gone_3008() {
     assert_eq!(nrf.asked().len(), 1);
 }
 
+/// A request that was not tried says nothing of the NSACF.
+#[tokio::test]
+async fn an_nsacf_that_was_not_asked_stays_3967() {
+    // What is known is one for all tests: this port is of this one only.
+    let nrf = Nrf::with(vec![nsacf(15, of(json!(["north"])), json!({}))]).await;
+    assert_eq!(nrf.nsacf_for("north").await, Some(15));
+    // The NRF has started again, and the NSACF is not back.
+    nrf.nsacfs.lock().unwrap().clear();
+    tokio::time::sleep(PAUSE).await;
+    for untried in [
+        SbiError::AuthenticationFailed(String::new()),
+        SbiError::OverloadShed(String::new()),
+        SbiError::ScpUnreachable(String::new()),
+    ] {
+        failed("192.0.2.1", 15, &untried);
+        assert_eq!(nrf.nsacf_for("north").await, Some(15), "{untried:?}");
+    }
+    failed("192.0.2.1", 15, &SbiError::Timeout);
+    assert_eq!(nrf.nsacf_for("north").await, None);
+}
+
 #[tokio::test]
 async fn what_the_nrf_said_stays_while_it_does_not_answer_3008() {
     let nrf = Nrf::with(vec![nsacf(21, of(json!(["north"])), json!({}))]).await;
