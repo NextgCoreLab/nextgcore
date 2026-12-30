@@ -14,26 +14,21 @@
 #   event     #3098, #3386   The AMF is asked for the area event of an idle UE: 204 at once. The
 #             nextgsim#974   UE is paged and takes the request, and the LMF gets its reports. After
 #                            a cancellation at the AMF the UE stops.
+#   lpp       #3089,         The UE registers with RACS, then without. The AMF is asked for its
+#             nextgsim#960   location each time: the UE gets an LPP request and answers it. That
+#                            has no distance to the gNB, so the position is the serving cell.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
-# exit 0 only if all pass. The requests are sent in the pod of the LMF, those of `event` in the
-# pod of the AMF. The notifications of the LMF go to a port that nobody serves.
+# exit 0 only if all pass. The requests are sent in the pod of the LMF, those of `event`
+# and `lpp` in the pod of the AMF. The notifications of the LMF go to a port that nobody serves.
 # Captures under $OUT/scenario/.
 set -uo pipefail
 set +B # bash 3.2 expands the braces of a JSON body inside "$(...)"
 : "${NAMESPACE:?}" "${OUT:?}"
-CASE="${VERIFY_CASE:-all}"
-CASES="cell periodic transfer refused event"
-POLL="${VERIFY_POLL:-3}"
-K=(kubectl -n "${NAMESPACE}")
-S="${OUT}/scenario"
+CASES="cell periodic transfer refused event lpp"
 CALLBACK=http://127.0.0.1:9/gmlc
-# shellcheck source=deploy/eks/lib/own-sbi.sh
-source "$(dirname "${BASH_SOURCE[0]}")/../../lib/own-sbi.sh"
-say() { printf '[scenario] %s\n' "$*"; }
-die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
-[[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
-mkdir -p "${S}" || die "cannot write ${S}"
+# shellcheck source=../../lib/verify.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../lib/verify.sh"
 
 # ask OPERATION BODY [SERVICE]: "<status> <cause, or method and uncertainty of the position>".
 ask() {
@@ -91,13 +86,6 @@ refused() {
   seen="user plane connection, its status and data exposure 501"
 }
 
-wait_for() { # SECS CMD...: until CMD succeeds
-  local end=$(($(date +%s) + $1)); shift
-  until "$@"; do
-    (($(date +%s) < end)) || return 1
-    sleep "${POLL}"
-  done
-}
 # namf OPERATION BODY: the answer of Namf_Location for the first UE, and its status.
 namf() {
   own_sbi amf "namf-loc/v1/imsi-999700000000001/$1" -S --max-time 40 -w ' %{http_code}' \
@@ -110,16 +98,10 @@ is_idle() { # the AMF knows the cell of an idle UE only as the last one, without
   [[ "${last}" == *currentLoc* && "${last}" != *ratType* ]]
 }
 release_ue() { # at the gNB, which has one UE
-  local id node
-  gnb_cli() { "${K[@]}" exec deploy/gnb -c gnb -- /tmp/nr-cli "$@" 2>&1; }
-  # shellcheck disable=SC2016  # expanded in the pod
-  "${K[@]}" exec deploy/ue -c ue -- sh -c 'cat "$(command -v nr-cli)"' 2>/dev/null \
-    | "${K[@]}" exec -i deploy/gnb -c gnb -- sh -c 'cat >/tmp/nr-cli && chmod +x /tmp/nr-cli' || return 1
-  node="$(gnb_cli --dump | head -1 | tr -d '\r')"
-  gnb_cli "${node:-none}" --exec ue-list >"${S}/ue-list.txt"
-  id="$(awk '$1 == "-" {sub(/^ *- */, "")} $1 == "ue_id:" {print $2; exit}' "${S}/ue-list.txt")"
+  local id
+  id="$(gnb_ues gnb | awk '{print $1; exit}')"
   [[ "${id}" =~ ^[0-9]+$ ]] || return 1
-  gnb_cli "${node}" --exec "ue-release ${id}" >"${S}/ue-release.txt"
+  gnb_cli gnb "ue-release ${id}" >"${S}/ue-release.txt"
   wait_for 30 is_idle
 }
 
@@ -146,9 +128,31 @@ event() {
   seen="the idle UE took the request, sent ${sent} reports and stopped when it was cancelled"
 }
 
+ue_log() { "${K[@]}" logs deploy/ue -c ue 2>/dev/null; }
+lpp() {
+  local racs file registered="the UE did not register"
+  registers() { # FILE: the UE starts anew with it
+    patch_file nextgsim-configs ue.yaml "$1" && roll ue && wait_for 120 is_registered
+  }
+  is_registered() { [[ "$(ue_cli ue status)" == *RM-REGISTERED* ]]; }
+  config nextgsim-configs ue.yaml >"${S}/ue.yaml"
+  grep -q "${FIRST_UE}" "${S}/ue.yaml" || { wrong="; no ue.yaml"; return; }
+  for racs in true false; do
+    file="${S}/ue-racs-${racs}.yaml"
+    { grep -v '^racs_store_assigned_id:' "${S}/ue.yaml"; echo "racs_store_assigned_id: ${racs}"; } >"${file}"
+    registers "${file}" || { wrong+="; ${registered} with RACS ${racs}"; continue; }
+    # Without LPP the answer would be the same, but the UE would not be asked.
+    want "$(namf provide-pos-info '{"lcsClientType":"VALUE_ADDED_SERVICES","lcsLocation":"CURRENT_LOCATION"}' \
+      | sed -nE 's/.*"method": ?"([^"]*)".* ([0-9]+)$/\1 \2/p')" "CELLID 200" "the position with RACS ${racs}"
+    want "$(ue_log | grep -c 'LPP RequestLocationInformation NR E-CID .*; *reporting PCI')" 1 "the UE's answers with RACS ${racs}"
+    ue_log >"${S}/ue-racs-${racs}.log"
+  done
+  registers "${S}/ue.yaml" || wrong+="; ${registered} with its own configuration"
+  seen="the UE is asked with LPP and answers, with RACS and without"
+}
+
 "${K[@]}" rollout status deployment/lmf --timeout=180s >/dev/null || die "lmf did not become ready"
 : >"${S}/results.txt"
-failed=""
 for c in ${CASES}; do
   [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
   wrong="" seen=""

@@ -1,5 +1,5 @@
-# The LMF that verify-lmf asks. The one configured cell has a place and a radius that are
-# made up: only the answers for it are checked. scenario.sh runs curl in the pod.
+# The LMF that verify-lmf asks. The configured cells have places and radii that are
+# made up: only the answers for them are checked. scenario.sh runs curl in the pod.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -14,6 +14,11 @@ data:
             lon: 126.9780
             nrCgi: 999-70-000003085
             coverageRadius: 800
+          - id: gnb # of the demo base
+            lat: 37.5700
+            lon: 126.9800
+            nrCgi: 999-70-000000010
+            coverageRadius: 500
 ---
 apiVersion: apps/v1
 kind: Deployment
