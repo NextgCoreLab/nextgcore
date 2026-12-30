@@ -2045,14 +2045,16 @@ impl OAuth2Client {
             }
         };
         // TS 29.510 §5.4.2.2.1: the NRF may send the request to another NRF instance (#3360).
+        let mut other_nrf = None;
         for _ in 0..crate::other_nrfs::MAX_REDIRECTS {
-            let Some(uri) = answer.redirected_to() else {
+            let Some(uri) = answer.redirected_to().map(String::from) else {
                 break;
             };
             let what = "OAuth2 HTTP/2 connection error";
             let nrf = Some(self.nrf_uri.as_str());
-            sender = Box::pin(http2_connect(uri, self.tls.as_ref(), nrf, what)).await?;
-            answer = self.post_form(&mut sender, uri, &body, cert).await?;
+            sender = Box::pin(http2_connect(&uri, self.tls.as_ref(), nrf, what)).await?;
+            answer = self.post_form(&mut sender, &uri, &body, cert).await?;
+            other_nrf = Some(uri);
         }
         let (status, body_bytes) = (answer.status, answer.body);
 
@@ -2076,6 +2078,9 @@ impl OAuth2Client {
             })?;
 
         validate_token_response(&token_response)?;
+        if let Some(uri) = other_nrf {
+            crate::other_nrfs::learn_id(&uri, &token_response.access_token);
+        }
         Ok(token_response)
     }
 

@@ -55,6 +55,17 @@ pub(crate) struct Producer {
     id: String,
 }
 
+impl Producer {
+    /// The NRF at `target`, one that the operator lists. Its ID is that of the NRF which gave
+    /// a token there last (#3950). Without one only a token for the type NRF is for it.
+    fn nrf_at(target: &ConnectTarget) -> Self {
+        Self {
+            nf_type: NfType::Nrf,
+            id: crate::other_nrfs::id_at(target).unwrap_or_default(),
+        }
+    }
+}
+
 /// Whether the access token of `request`, if any, is for `producer`: its audience is
 /// the NF type or names the instance (TS 33.501 §13.4.1.1). A token that cannot be
 /// read is not.
@@ -100,13 +111,10 @@ pub(crate) async fn admit(
         if !crate::other_nrfs::is_one(target) {
             return Err("no NRF instance is configured there");
         }
-        let nrf = Producer {
-            nf_type: NfType::Nrf,
-            id: String::new(),
-        };
+        let nrf = Producer::nrf_at(target);
         return match token_is_for(request, &nrf) {
             true => Ok(nrf),
-            false => Err("the access token is not for any NRF"),
+            false => Err("the access token is not for the NRF there"),
         };
     }
     let named = redirect
@@ -206,6 +214,10 @@ impl MovedResources {
         let (moved, used) = entries
             .by_resource
             .get_mut(&(root.to_string(), resource.to_string()))?;
+        if moved.producer.nf_type == NfType::Nrf {
+            // Another NRF can be at the address by now.
+            moved.producer = Producer::nrf_at(&moved.target);
+        }
         if !token_is_for(request, &moved.producer) {
             return None;
         }
