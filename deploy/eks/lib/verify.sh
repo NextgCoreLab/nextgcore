@@ -81,11 +81,12 @@ ue_cli() { # DEPLOYMENT COMMAND: of nr-cli, to the UE of that pod
   node="$("${K[@]}" exec "deploy/$1" -c ue -- nr-cli --dump 2>/dev/null | head -1 | tr -d '\r')"
   "${K[@]}" exec "deploy/$1" -c ue -- nr-cli "${node:-none}" --exec "$2" 2>&1
 }
+NR_CLI_OF=ue # the UE whose pod runs, for the next one
 gnb_cli() { # DEPLOYMENT COMMAND: of nr-cli, to that gNB, whose image has none: the UE's is copied there
   local node
   # shellcheck disable=SC2016  # expanded in the pod
   "${K[@]}" exec "deploy/$1" -c gnb -- test -x /tmp/nr-cli 2>/dev/null \
-    || "${K[@]}" exec deploy/ue -c ue -- sh -c 'cat "$(command -v nr-cli)"' 2>/dev/null \
+    || "${K[@]}" exec "deploy/${NR_CLI_OF}" -c ue -- sh -c 'cat "$(command -v nr-cli)"' 2>/dev/null \
     | "${K[@]}" exec -i "deploy/$1" -c gnb -- sh -c 'cat >/tmp/nr-cli && chmod +x /tmp/nr-cli' || return 1
   node="$("${K[@]}" exec "deploy/$1" -c gnb -- /tmp/nr-cli --dump 2>&1 | head -1 | tr -d '\r')"
   "${K[@]}" exec "deploy/$1" -c gnb -- /tmp/nr-cli "${node:-none}" --exec "$2" 2>&1

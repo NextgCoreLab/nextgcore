@@ -1,0 +1,68 @@
+# The CHF of verify-charging-aaa: the stock NRF image, which has Perl and curl, without its NRF.
+apiVersion: v1
+kind: Service
+metadata:
+  name: chf
+  labels:
+    app.kubernetes.io/name: chf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: chf
+  ports:
+    - name: sbi
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chf
+  labels:
+    app.kubernetes.io/name: chf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: chf
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: chf
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        # No probe: scenario.sh closes the port to see what the SMF does without a CHF.
+        - name: chf
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["perl", "/verify/chf.pl"]
+          ports:
+            - containerPort: 8000
+              name: sbi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: script
+              mountPath: /verify
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: verify-charging-aaa
+            items:
+              - key: chf.pl
+                path: chf.pl

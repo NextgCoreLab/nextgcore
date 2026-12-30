@@ -1,0 +1,58 @@
+# verify-charging-aaa: the SMF with a CHF, on running pods with real traffic: what the UPF counts
+# and stops is what the CHF charges and grants. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-charging-aaa                        every case
+#   VERIFY_CASE=online k8s/demo-check.sh verify-charging-aaa     one of them (cases.txt lists them)
+#
+#   chf.yaml, chf.pl   the CHF, a pod that grants what scenario.sh says and writes down what it gets
+#   sim.yaml           ue-1, and gnb-2 for a change of the cell; not started
+#   net.pl             the servers of the data network, and what the UE sends to them
+#   cases.txt          the cases, and what must be seen in each
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the
+#                      kubectl they use
+#
+# verify-smf checks the SMF alone against a CHF, with an UPF that is a script. Here the UPF, the
+# PCF, the UDR and the UE are real.
+#
+# The data network is in the UPF's own pod: three addresses of its loopback interface, which
+# scenario.sh adds and takes away. ENABLE_DATAPLANE=true is needed. The UE has the rights of the
+# base's UE, the CHF has none. ClusterIP only, no host path but /dev/net/tun and no node change, so
+# EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - chf.yaml
+  - sim.yaml
+configMapGenerator:
+  - name: verify-charging-aaa
+    files:
+      - chf.pl
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  # The SMF keeps its sessions when its container starts again, and not in another pod.
+  - target:
+      kind: Deployment
+      name: smf
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: smf
+      spec:
+        template:
+          spec:
+            containers:
+              - name: smf
+                env:
+                  - name: NEXTGCORE_SMF_STATE_FILE
+                    value: /state/smf.state
+                volumeMounts:
+                  - name: state
+                    mountPath: /state
+            volumes:
+              - name: state
+                emptyDir: {}
