@@ -283,7 +283,7 @@ A release (or a create's rollback) owes its peers a cleanup: the NSACF DECREASE,
 - **A request is answered once its change is on disk**, and a message to a UPF or another NF that follows from the change is sent only then. Other requests do not wait for the disk.
 - **A failed write is logged and counted**, and the SMF goes on. The next write, with the next change or after 10 s, has the whole state. A restart before that loses the changes since the last good write.
 
-A PDU session establishment waits for up to four writes. Measured on a laptop with a local disk, 100 establishments at once: 95 % within 0.09 s, with 10,000 sessions as with 1,000. Releases before 0.2.0 wrote the whole state for each change and took 0.35 to 0.44 s with 10,000.
+A PDU session establishment waits for up to four writes. Measured on a laptop with a local disk, 100 establishments at once with 10,000 sessions: 95 % within 0.08 to 0.14 s. The ones that come while the state is written whole, once in some thousand establishments, wait for that: 0.6 s. Releases before 0.2.0 wrote the whole state for each change and took 0.35 to 0.44 s.
 
 | Metric | Type | Counts |
 |---|---|---|
