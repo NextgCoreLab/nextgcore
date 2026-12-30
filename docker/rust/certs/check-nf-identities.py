@@ -36,9 +36,9 @@ compose files in step:
      it is so named, and it must itself be a table row's ID. The other is a
      POLICY ENTRY of an EES (rows ees and ees-standin): the consumer that an
      entry of `ees.eas_policy` or `ees.eec_policy` names in `nf_instance_id`,
-     and of a NEF (row nef): the AF that an entry of `nef.af_policy` names in
-     `af`. Only that value is exempt, and it must be a row's ID; every other
-     UUID of the EES's or NEF's config is still its own;
+     and of a NEF (row nef): the AF that an entry of `nef.af_policy` or
+     `nef.af_qos` names in `af`. Only that value is exempt, and it must be a
+     row's ID; every other UUID of the EES's or NEF's config is still its own;
    - an NRF client other than the NRF names its pair and the trust anchor
      with NEXTGCORE_NRF_TLS_CLIENT_CERT / _KEY / NEXTGCORE_NRF_TLS_CA.
    And every volume sbi-tls itself fills, in any compose file, is mounted
@@ -68,7 +68,9 @@ compose files in step:
      EAS sidecar), each mounted row's ID is in what it configures. Two keys name
      an ID that is not the container's own (nextgsim#485), exempt at that key only:
      an NWDAF's nwdaf.demo_d446c.granted_instances, checked to be rows, and the
-     one agent of agent_oauth.agents that has no identity (NO_IDENTITY_AGENT);
+     one agent of agent_oauth.agents that has no identity (NO_IDENTITY_AGENT).
+     The variable NEXTGCORE_SBI_TOKEN_ISSUERS (#2913) names the NRFs whose tokens the
+     NF takes: its value is exempt, and each ID in it must be a row of type NRF;
    - a client other than the NRF names its pair and the CA with
      NEXTGCORE_NRF_TLS_CLIENT_CERT / _KEY / _CA (files <name>.crt, <name>.key,
      ca.crt) and sets NEXTGCORE_NRF_TLS_SERVER_NAME=nrf: the URIs dial the
@@ -170,6 +172,7 @@ K8S_URI = re.compile(r'(https?)://([^\s"\'/]*nrf[^\s"\'/]*)', re.I)
 # nextgsim#485: D446C's agent C (id, nf_instance_id) sends a token it made itself. It
 # has no certificate and no row, because the demo shows that such a caller is refused.
 NO_IDENTITY_AGENT = ('agent-c', 'd446c000-0485-4000-8000-00000000000c')
+TOKEN_ISSUERS = 'NEXTGCORE_SBI_TOKEN_ISSUERS'
 POD_KINDS = ('Deployment', 'StatefulSet', 'DaemonSet', 'Job')
 INTERP = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*(?::?-([^}]*))?\}')
 
@@ -376,6 +379,7 @@ POLICY_LISTS = (
     (('ees', 'ees-standin'), 'ees', 'eas_policy', 'nf_instance_id'),
     (('ees', 'ees-standin'), 'ees', 'eec_policy', 'nf_instance_id'),
     (('nef',), 'nef', 'af_policy', 'af'),
+    (('nef',), 'nef', 'af_qos', 'af'),
 )
 # A template's placeholder (mode: @MODE@), which no YAML scalar may start with.
 PLACEHOLDER = re.compile(r'@([A-Z][A-Z0-9_]*)@')
@@ -607,7 +611,7 @@ def k8s_texts(container, pod, configmaps):
     for ref in env_from(container):
         parts += [str(x) for x in (configmaps.get(ref.get('name')) or {}).values()]
     for e in container.get('env') or []:
-        if 'value' in e:
+        if 'value' in e and e.get('name') != TOKEN_ISSUERS:
             parts.append(str(e['value']))
         ref = ((e.get('valueFrom') or {}).get('configMapKeyRef') or {})
         if ref:
@@ -652,6 +656,14 @@ def k8s_text(container, pod, configmaps):
 def k8s_env(container):
     return {e.get('name'): str(e.get('value', '')) for e in container.get('env') or []
             if 'value' in e}
+
+
+def check_token_issuers(where, table, env):
+    """Each ID in NEXTGCORE_SBI_TOKEN_ISSUERS is that of an NRF."""
+    nrfs = {nf_id.lower() for nf_type, nf_id in table.values() if nf_type == 'NRF'}
+    issuers = [i.strip() for i in env.get(TOKEN_ISSUERS, '').split(',')]
+    return ['%s: %s names %s, which no NRF row of certs/nf-identities.txt has'
+            % (where, TOKEN_ISSUERS, i) for i in issuers if i and i.lower() not in nrfs]
 
 
 def check_cca(where, env, mounted, cca, fs_group):
@@ -804,6 +816,7 @@ def check_k8s(table, fname, docs, prefix=''):
                                   'certificate, or nf-tls-ca to discover only)' % where)
                 continue
             env = k8s_env(c)
+            errors += check_token_issuers(where, table, env)
             cca = [x for x in mounted if x[0][0].endswith('-cca')]
             mounted = [x for x in mounted if x not in cca]
             errors += check_cca(where, env, mounted, cca, fs_group)
@@ -1415,6 +1428,9 @@ def self_test():
     for name, row, text, needle in (
             ('a listed AF', 'nef', af_policy % (listed, 'a'), None),
             ('an unknown AF', 'nef', af_policy % (unknown, 'a'), 'nef.af_policy names %s, which no row' % unknown),
+            ('a listed AF in af_qos', 'nef', af_policy.replace('af_policy', 'af_qos') % (listed, 'a'), None),
+            ('an unknown AF in af_qos', 'nef', af_policy.replace('af_policy', 'af_qos') % (unknown, 'a'),
+             'nef.af_qos names %s, which no row' % unknown),
             ('a listed AF at another key of the entry', 'nef', af_policy % ('"%s"' % table3['amf'][1], listed),
              not_own % listed),
             ('the EES\'s key in the NEF\'s list', 'nef', 'nef: {af_policy: [{nf_instance_id: %s}]}\n' % listed,
@@ -1600,6 +1616,20 @@ def self_test():
     for edit, needle in cases6:
         errs = broken6(edit)
         assert any(needle in e for e in errs), (needle, errs)
+
+    # The issuers of the tokens that an NF takes are NRFs, and only there is an NRF's ID exempt.
+    def amf_env_add(var, value):
+        return lambda d: d[1]['spec']['template']['spec']['containers'][0]['env'].append(
+            {'name': var, 'value': value})
+    for value in (t6['nrf'][1], ' %s, ' % t6['nrf'][1].upper()):
+        assert broken6(amf_env_add(TOKEN_ISSUERS, value)) == [], value
+    for var, value, needle in (
+            (TOKEN_ISSUERS, t6['nrf'][1] + ',' + t6['eas-a'][1], '%s names %s' % (TOKEN_ISSUERS, t6['eas-a'][1])),
+            (TOKEN_ISSUERS, t6['amf'][1], '%s names %s' % (TOKEN_ISSUERS, t6['amf'][1])),
+            (TOKEN_ISSUERS, 'nrf', TOKEN_ISSUERS + ' names nrf'),
+            ('OTHER', t6['nrf'][1], 'configures ' + t6['nrf'][1])):
+        errs = broken6(amf_env_add(var, value))
+        assert len(errs) == 1 and needle in errs[0], (needle, errs)
 
     # A second NRF has its own names, and an NF that has only that NRF expects them.
     t2 = dict(t6, **{'nrf-2': ('NRF', '6b1d7e3c-0000-4000-8000-0000000000f2')})

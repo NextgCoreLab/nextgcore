@@ -37,11 +37,7 @@ fn slice_of(snssai: &Value) -> Option<Slice> {
 
 /// The slice of a key in the `additionalSnssaiData`, `1` or `1-00000a` (TS 29.571 §5.4.4.2).
 fn slice_of_key(key: &str) -> Option<Slice> {
-    let (sst, sd) = match key.split_once('-') {
-        Some((sst, sd)) => (sst, sd_of(sd)?),
-        None => (key, None),
-    };
-    Some((sst.parse().ok()?, sd))
+    nextgcore_sbi::snssai_key::parse(key)
 }
 
 /// The groups of `slice` in the `nssai`.

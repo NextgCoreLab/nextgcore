@@ -46,6 +46,12 @@ for name in seconds + ['ue-1', 'ue-2']:
     assert {'name': 'nf-tls', 'secret': {'secretName': f'nf-tls-{name}', 'defaultMode': 0o440}} in pod['volumes'], name
     assert c['name'] == name and c['image'] == f"nextgcore-rust/{re.sub('-[0-9]$', '', name)}:latest", name
     assert c['volumeMounts'][0]['subPath'] == f'{name}.yaml', name
+template = open(sys.argv[2] + '/deploy/eks/overlays/verify-two-nfs/pods/nf/nf.yaml').read()
+placeholder = re.search(r'- name: nf\n +image: (\S+)', template)[1]
+for d in docs:
+    pod = d.get('spec', {}).get('template', {}).get('spec', {})
+    for c in pod.get('containers', []) + pod.get('initContainers', []):
+        assert c['image'] != placeholder, f"{d['metadata']['name']} has no image of its own"
 peers = {e['name']: e.get('value') for e in get('Deployment', 'upf')['spec']['template']['spec']['containers'][0]['env']}
 node = {e['name']: e.get('value') for e in get('Deployment', 'smf-2')['spec']['template']['spec']['containers'][0]['env']}
 assert node['SMF_PFCP_NODE_ID'] in peers['UPF_PFCP_ALLOWED_PEERS'].split(',')

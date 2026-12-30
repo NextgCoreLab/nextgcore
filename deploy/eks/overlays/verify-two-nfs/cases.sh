@@ -193,7 +193,7 @@ case_policy_data() {
 SUBSCRIBE='^nudr-dr POST policy-data/subs-to-notify 201$'
 services() { # UDR IMSI: a change of the SM policy data at that UDR
   sbi 10 "$1" "nudr-dr/v2/policy-data/ues/imsi-$2/sm-data" -o /dev/null -X PATCH -H 'Content-Type: application/merge-patch+json' \
-    -d '{"smPolicySnssaiData":{"01":{"snssai":{"sst":1},"smPolicyDnnData":{"internet":{"dnn":"internet","allowedServices":["verify"]}}}}}'
+    -d '{"smPolicySnssaiData":{"1":{"snssai":{"sst":1},"smPolicyDnnData":{"internet":{"dnn":"internet","allowedServices":["verify"]}}}}}'
 }
 
 udms_of() { # SUPI: which UDMs the NRF gives for it, as the AMF asks, then the seconds that it took
