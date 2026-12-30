@@ -13,8 +13,18 @@ n=0 bad=0
 ok() { n=$((n + 1)); echo "ok ${n} - $*"; }
 nok() { n=$((n + 1)); bad=$((bad + 1)); echo "not ok ${n} - $*"; }
 render() { # into $T/render.yaml
+  names
   # shellcheck disable=SC2154  # set by test-scenario.sh
   "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
+}
+names() { # A function that a case defines for itself would replace one of the run for the cases after it
+  local own shared twice
+  functions() { cat "$@" | sed -nE 's/^( *[a-z_0-9]+)\(\).*/\1/p'; }
+  own="$(functions "${here}"/[!t]*.sh)"
+  shared="$(functions "${here}/../../lib/verify.sh")"
+  twice="$({ grep '^[a-z]' <<<"${own}" | sort | uniq -d
+    grep '^ ' <<<"${own}" | tr -d ' ' | grep -xFf <(printf '%s\n' "${own}" "${shared}" | grep '^[a-z]'); } | sort -u | xargs)"
+  [[ -z "${twice}" ]] && ok "no function of a case replaces another one" || nok "defined twice: ${twice}"
 }
 
 mkdir "${T}/bin"

@@ -94,7 +94,7 @@ not_reported() { nssf_has nssf_nssai_availability_nfs 0; }
 groups() { # what ue-core was told of its slice groups, all since `mark`
   since_ue | sed -nE 's/.*Slice groups \(NSAG\): \[(.*)\].*/\1/p' | sed -E 's/ with priority 255 for 1/ on 1/g; s/^$/none/' | paste -sd, -
 }
-told() { [[ "$(groups)" == "$1" ]]; }
+told_groups() { [[ "$(groups)" == "$1" ]]; }
 
 BOTH='configured_nssai: {slices: [{sst: 1, sd: null}, {sst: 2, sd: null}]}'
 allowed() { since_amf | sed -nE 's/.*UE [0-9]+: Allowed NSSAI \[([^]]*)\], rejected for the PLMN \[([^]]*)\], for the registration area \[([^]]*)\].*/allowed \1, rejected \2\/\3/p' | tail -1; }
@@ -171,12 +171,12 @@ case_nsag() {
   wait_for 60 nssf_has nssf_subscriptions 1
   seen="subscriptions=$(metric nssf nssf_subscriptions); connected:"
   mark
-  status="$(report 5)"; wait_for 60 told '5 on 1'
+  status="$(report 5)"; wait_for 60 told_groups '5 on 1'
   seen+=" ${status} $(groups)"
   mark
   report 5 >/dev/null; wait_for 20 at_least 1 ue 'Slice groups'
   seen+=", again $(times ue 'Slice groups')"
-  report >/dev/null; wait_for 60 told none
+  report >/dev/null; wait_for 60 told_groups none
   seen+=", gone $(groups) with $(times ue 'The network configured 1 S-NSSAI') Configured NSSAI"
   mark
   release || { seen+="; ue-core is not idle"; return 1; }
@@ -184,7 +184,7 @@ case_nsag() {
   report 6 >/dev/null; wait_for 20 at_least 1 amf 'Paging sent'
   pages="$(times amf 'Paging sent')"
   seen+="; idle: pages=${pages} told=$(times ue 'Slice groups')"
-  ping_ue; wait_for 60 told '6 on 1'
+  ping_ue; wait_for 60 told_groups '6 on 1'
   seen+=", then $(groups)"
   "${K[@]}" exec deploy/pcf -c pcf -- curl -s --http2-prior-knowledge --max-time 20 -X DELETE "${AVAILABILITY}" >/dev/null 2>&1 </dev/null
   AMF_NOW="not known"
@@ -196,7 +196,7 @@ case_nsag() {
 case_report() {
   AMF_NOW="not known"
   udm_is udm && nssf_is nssf && amf_is amf-reports && gnb_is gnb-7 && wait_for 60 reported || { seen="the AMF has not reported"; return 1; }
-  fresh <<<'slice_groups: true' && wait_for 60 told '7 on 1'
+  fresh <<<'slice_groups: true' && wait_for 60 told_groups '7 on 1'
   seen="group $(groups)"
   gnb_is gnb-8 || { seen+="; the gNB did not start again"; return 1; }
   seen+="; gNB anew: reported=$(yes_if reported)"

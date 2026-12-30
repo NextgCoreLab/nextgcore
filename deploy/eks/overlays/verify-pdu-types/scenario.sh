@@ -4,7 +4,8 @@
 # cases.txt lists the cases and what must be seen in each. VERIFY_CASE is one of them, or `all`.
 # They use ue-1 and ue-2, IMSI 999700000000201 and 999700000000202, and start them anew with the
 # sessions that they need. The first UE is off meanwhile. The SMF gets the session types that it
-# may give: IPv4, IPv6 and IPv4v6 for the DNN `internet`, Ethernet for the DNN `factory`.
+# may give: IPv4, IPv6 and IPv4v6 for the DNN `internet`, Ethernet for the DNN `factory`. Only in
+# the case `subscription` it reads the subscription too.
 # The steps of a case put what they see into `seen`, which cases.txt has an expression for.
 #
 # The hosts in the data networks are addresses of the UPF's pod (start.sh). An idle UE is asked for
@@ -63,13 +64,32 @@ stop() { # DEPLOYMENT...: until they have no pod
   for d in "$@"; do scale "${d}" 0 || return 1; done
   for d in "$@"; do wait_for 90 no_pod "${d}" || return 1; done
 }
+reads_subscription() { # yes|no: whether the SMF does
+  [[ "${SMF_READS}" != "$1" ]] || return 0
+  local setting=SMF_UDM-
+  [[ "$1" == no ]] || setting="SMF_UDM=1"
+  SMF_READS="not known"
+  "${K[@]}" set env deployment/smf "${setting}" >/dev/null && rolled smf || return 1
+  SMF_READS="$1"
+}
 smf_is() { # NAME: the SMF runs with $S/NAME.yaml, and has its UPF for IPv6
   [[ "${SMF_NOW}" != "$1" ]] || return 0
   SMF_NOW="not known"
   ipv6_works() { [[ "$(metric smf smf_upf_cp_tunnel_works)" == 1 ]]; }
-  stop ue-1 ue-2 && patch_file nextgcore-configs smf.yaml "${S}/$1.yaml" && roll smf || return 1
+  stop ue-1 ue-2 && patch_file nextgcore-configs smf.yaml "${S}/$1.yaml" \
+    && reads_subscription "$([[ "$1" == smf-udm ]] && echo yes || echo no)" && roll smf || return 1
   [[ "$1" == smf ]] || wait_for 120 ipv6_works || return 1
   SMF_NOW="$1"
+}
+record() { # N [MEMBERS]: the subscriber of ue-N; MEMBERS are those of its DNN `factory`
+  subscriber "99970000000020$1" "82100000020$1" "
+    const one = s.slice[0].session[0];
+    s.slice[0].session = [{...one, name: 'internet', default_dnn_indicator: true},
+                          {...one, name: 'factory', default_dnn_indicator: false${2:+, $2}}];"
+}
+start_ue() { # N TYPE DNN: ue-N asks for this session
+  ue_file "99970000000020$1" >"${S}/ue-$1.yaml" <<<"sessions: [{type: $2, s_nssai: {sst: 1}, apn: $3, is_emergency: false}]" \
+    && patch_file verify-pdu-types-ues "ue-$1.yaml" "${S}/ue-$1.yaml" && scale "ue-$1" 1 || { seen+="ue-$1 did not start"; return 1; }
 }
 ues() { # SMF TYPE [TYPE]: ue-1 and ue-2 anew with a session of this type, until they have it
   local n=0 type d
@@ -78,12 +98,7 @@ ues() { # SMF TYPE [TYPE]: ue-1 and ue-2 anew with a session of this type, until
   shift
   for type in "$@"; do
     n=$((n + 1))
-    ue_file "99970000000020${n}" >"${S}/ue-${n}.yaml" <<<"sessions: [{type: ${type}, s_nssai: {sst: 1}, apn: $([[ "${type}" == Ethernet ]] && echo factory || echo internet), is_emergency: false}]" \
-      && subscriber "99970000000020${n}" "82100000020${n}" "
-        const one = s.slice[0].session[0];
-        s.slice[0].session = [{...one, name: 'internet', default_dnn_indicator: true},
-                              {...one, name: 'factory', default_dnn_indicator: false}];" \
-      && patch_file verify-pdu-types-ues "ue-${n}.yaml" "${S}/ue-${n}.yaml" && scale "ue-${n}" 1 || { seen+="ue-${n} did not start"; return 1; }
+    record "${n}" && start_ue "${n}" "${type}" "$([[ "${type}" == Ethernet ]] && echo factory || echo internet)" || return 1
   done
   for ((d = 1; d <= n; d++)); do wait_for 120 has_iface "ue-${d}" || { seen+="ue-${d} has no session"; return 1; }; done
 }
@@ -293,12 +308,93 @@ steps_ipv6-flow() {
     seen+=" enabled=${status:-none} down=$(qfi "${d}" out 'udp 5004 6000')"
   done
 }
+limits() { # ADDRESS: the members of an Ethernet session with it and the VLAN tag 7
+  printf "type: 5, allowed_mac_addresses: ['%s'], allowed_vlan_tags: [{vlanTagValue: '0007', vid: '007'}]" "$1"
+}
+sm_data() { sbi 20 udm "nudm-sdm/v2/imsi-99970000000020$1/sm-data"; } # N
+has_limits() { # ADDRESS: what the UDM has for ue-1
+  sm_data 1 | python3 -c 'import json, sys
+c = json.load(sys.stdin)[0]["dnnConfigurations"]["factory"]
+print(",".join(c["pduSessionTypes"]["allowedSessionTypes"]),
+      "address=" + ("yes" if c.get("allowedMacAddresses") == [sys.argv[1].replace(":", "-")] else "no"),
+      "tag=" + ",".join(t["vlanTagValue"] for t in c.get("vlanTagAllowed", [])))' "$1" 2>/dev/null || echo unreadable
+}
+now_allowed() { [[ "$(has_limits "$1")" == *" address=yes "* ]]; } # ADDRESS
+told() { in_pod smf true && (($(log_of smf | grep -c 'Nudm_SDM_Notification for ref=') > $1)); } # N
+through() { # [NAME SOURCE VLAN]...: three frames of each kind from ue-1, whether they are on N3 / at the host
+  local n3 up type i=0 host all=("$@")
+  host="$(mac upf tap0)"
+  watch n3.txt upf n3 25 || return
+  n3="${watched}"
+  watch up.txt upf frames tap0 22 || return
+  up="${watched}"
+  : >"${S}/sent.txt"
+  while (($#)); do
+    wire ue-1 send "${IFACE}" "${host}" "88d$((i++))" 3 "$3" "$2" >>"${S}/sent.txt"
+    shift 3
+  done
+  wait "${n3}" "${up}"
+  for ((i = 0; i < ${#all[@]} / 3; i++)); do
+    type="88d${i}"
+    [[ "${all[3 * i + 2]}" == none ]] && host="eth ${type}" || host="vlan ${all[3 * i + 2]} ${type}"
+    seen+=" ${all[3 * i]}=$(sort -u "${S}/n3.txt" | grep -c "^in .* ${host}\$")/$(grep -c " ${type}\$" "${S}/up.txt")"
+  done
+  return 0 # a count of 0 is no failure
+}
+gsm_cause() { "${K[@]}" logs "deploy/$1" -c ue 2>/dev/null | sed -nE 's/.*PDU Session Establishment Reject: cause .*\(#([0-9]+)\).*/\1/p' | sort -u | xargs; } # DEPLOYMENT
+is_refused() { [[ -n "$(gsm_cause "$1")" ]] && no_iface "$1"; }
+warnings() { log_of udr | grep 'DNN "factory" of a subscriber record is not served'; }
+steps_subscription() {
+  local old=02:00:5e:00:03:01 new=02:00:5e:00:03:02 n n3
+  smf_is smf-udm && stop ue-1 ue-2 || { seen="the SMF is not ready"; return 1; }
+  record 1 "$(limits "${old}")" && start_ue 1 Ethernet factory || return
+  wait_for 120 has_iface ue-1 || { seen="ue-1 has no session"; return 1; }
+  seen="sm-data: $(has_limits "${old}"); first:"
+  through right "${old}" 7 other-tag "${old}" 8 no-tag "${old}" none other-address "$(mac ue-1 "${IFACE}")" 7 || return
+  # The UPF has seen the allowed address, and sends frames for it to the UE.
+  watch n3.txt upf n3 12 || return
+  n3="${watched}"
+  watch down.txt ue-1 frames "${IFACE}" 10 || return
+  wire upf send tap0 "${old}" 88d8 3 7 >"${S}/sent.txt"
+  wire upf send tap0 "${old}" 88d9 3 8 >>"${S}/sent.txt"
+  wait "${n3}" "${watched}"
+  seen+=" down=$(sort -u "${S}/n3.txt" | grep -c '^out .* vlan 7 88d8$')/$(grep -c ' 88d8$' "${S}/down.txt")"
+  seen+=" down-other-tag=$(sort -u "${S}/n3.txt" | grep -c '^out .* 88d9$')/$(grep -c ' 88d9$' "${S}/down.txt")"
+
+  n="$(log_of smf | grep -c 'Nudm_SDM_Notification for ref=')"
+  record 1 "$(limits "${new}")" || return
+  seen+="; changed: sm-data=$(wait_for 20 now_allowed "${new}" && echo yes || echo no) told=$(wait_for 60 told "${n}" && echo yes || echo no)"
+  sleep 5
+  through old "${old}" 7 new "${new}" 7 || return
+  ue_cli ue-1 ps-release-all >"${S}/ps-release.txt"
+  wait_for 60 no_iface ue-1 || { seen+="; ue-1 keeps its interface"; return 1; }
+  ue_cli ue-1 'ps-establish --type Ethernet --apn factory --sst 1' >"${S}/ps-establish.txt"
+  wait_for 60 has_iface ue-1 || { seen+="; ue-1 has no new session"; return 1; }
+  seen+="; again:"
+  through old "${old}" 7 new "${new}" 7 || return
+
+  stop ue-1 && start_ue 1 Ipv4 factory && record 2 'type: 3' && start_ue 2 Ethernet factory || return
+  wait_for 90 is_refused ue-1
+  wait_for 90 is_refused ue-2
+  seen+="; ipv4=$(gsm_cause ue-1) ethernet=$(gsm_cause ue-2)"
+
+  stop ue-1 ue-2 && record 1 'type: 9' && start_ue 1 Ethernet factory || return
+  wait_for 90 is_refused ue-1
+  seen+="; type 9: refused=$(gsm_cause ue-1)"
+  # Nobody else reads while the UE is off.
+  stop ue-1 || return
+  sleep 15
+  n="$(warnings | grep -c .)"
+  sm_data 1 >"${S}/sm-data.json"
+  sleep 2
+  seen+=" warnings=$(($(warnings | grep -c .) - n)) named=$(warnings | grep -cE '9997000000002|8210000002')"
+}
 # --- the run ---------------------------------------------------------------------------------
 wanted() { awk -v c="$1" '$1 == c {sub(/^[^ ]+ [^ ]+ /, ""); print; exit}' "${here}/cases.txt"; } # CASE
 for c in ${CASES}; do
   eval "case_${c}() { steps_${c}; [[ \"\${seen}\" =~ \$(wanted ${c}) ]]; }"
 done
-SMF_NOW=smf
+SMF_NOW=smf SMF_READS=no
 config nextgcore-configs smf.yaml >"${S}/smf.yaml" || die "no smf.yaml"
 [[ "$(grep -c '^smf:$' "${S}/smf.yaml")" == 1 ]] && grep -q "subnet: ${UES6}:/48" "${S}/smf.yaml" \
   || die "smf.yaml has not the lines that are needed"
@@ -313,6 +409,8 @@ types() { # [SETTING...]: smf.yaml with the session types, and settings for Ethe
 }
 types >"${S}/smf-types.yaml"
 types 'arp_proxy: true' 'nd_proxy: true' >"${S}/smf-proxies.yaml"
+# The subscription alone says what `factory` has.
+sed 's/allowed: \[ETHERNET\]/allowed: [IPV4V6, ETHERNET]/' "${S}/smf-types.yaml" >"${S}/smf-udm.yaml"
 restore() { smf_is smf && stop ue-1 ue-2 && scale ue 1; }
 # The gNB has no nr-cli: it gets the one of the first UE, before that is off.
 gnb_cli gnb ue-list >"${S}/gnb.txt" || die "the gNB does not get nr-cli"

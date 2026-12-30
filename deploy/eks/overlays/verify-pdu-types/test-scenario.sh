@@ -98,21 +98,32 @@ printf '#!/usr/bin/env bash\n[[ "$1" != *.* ]] || exec /bin/sleep "$1"\n' >"${T}
 chmod +x "${T}/bin/kubectl" "${T}/bin/sleep"
 read -ra cases <<<"$(awk '!/^#/ && NF {print $1}' "${here}/cases.txt" | xargs)"
 passes "${cases[@]}"
-# After every run, good or bad, the SMF has its configuration, and the first UE is there again.
+# After every run, good or bad, the SMF has its configuration and reads no subscription, and the first UE is there again.
 given_back() { cmp -s "$1/stub/smf.yaml" "${T}/smf.yaml" && python3 -c 'import json, sys
 pods = json.load(open(sys.argv[1] + "/stub/state.json"))["pods"]
-sys.exit([pods[n] for n in ("ue", "ue-1", "ue-2")] != [1, 0, 0])' "$1"; }
+sys.exit([pods[n] for n in ("ue", "ue-1", "ue-2")] != [1, 0, 0] or json.load(open(sys.argv[1] + "/stub/state.json"))["udm"])' "$1"; }
 given_back "${T}/good" && ok "all is as before" || nok "all is as before"
+# The same for a run that is stopped while the SMF reads the subscription.
+mkdir -p "${T}/stopped/stub"
+PATH="${T}/bin:${PATH}" STUB="${T}/stopped/stub" FILES="${T}" FAULT=waits NAMESPACE=nextg-demo VERIFY_CASE=subscription \
+  VERIFY_POLL=0 OUT="${T}/stopped" "${here}/scenario.sh" >"${T}/stopped/log" 2>&1 & stopped=$!
+until [[ -e "${T}/stopped/stub/waits" ]] || ! kill -0 "${stopped}" 2>/dev/null; do /bin/sleep 0.1; done
+grep -q '"udm": true' "${T}/stopped/stub/state.json" && was_on=yes || was_on=no
+kill -TERM "${stopped}"
+: >"${T}/stopped/stub/go"
+wait "${stopped}"
+[[ "${was_on}" == yes ]] && given_back "${T}/stopped" && ok "a run that is stopped" || { nok "a run that is stopped"; cat "${T}/stopped/log"; }
 python3 - "${T}/good/scenario" <<'PY' && ok "the settings of the SMF and the UEs" || nok "the settings of the SMF and the UEs"
 import sys, yaml
 read = lambda name: yaml.safe_load(open(f'{sys.argv[1]}/{name}'))
-base, types, proxies = (read(n + '.yaml')['smf'] for n in ('smf', 'smf-types', 'smf-proxies'))
+base, types, proxies, udm = (read(n + '.yaml')['smf'] for n in ('smf', 'smf-types', 'smf-proxies', 'smf-udm'))
 want = [{'dnn': 'internet', 'allowed': ['IPV4V6']}, {'dnn': 'factory', 'allowed': ['ETHERNET']}]
 assert types == dict(base, pdu_session_types=want), types
 assert proxies == dict(types, ethernet=[{'dnn': 'factory', 'arp_proxy': True, 'nd_proxy': True}]), proxies
+assert udm == dict(base, pdu_session_types=[want[0], {'dnn': 'factory', 'allowed': ['IPV4V6', 'ETHERNET']}]), udm
 ue = read('ue-2.yaml')
 assert '999700000000202' in str(ue['supi']) and ue['sessions'] == [
-    {'type': 'Ipv6', 's_nssai': {'sst': 1}, 'apn': 'internet', 'is_emergency': False}], ue['sessions']
+    {'type': 'Ethernet', 's_nssai': {'sst': 1}, 'apn': 'factory', 'is_emergency': False}], ue['sessions']
 PY
 
 # FAULT CASE TEXT: with FAULT (see cluster.py), CASE fails, and TEXT is what was seen.
@@ -172,6 +183,25 @@ no-change ipv6-flow disabled=404
 gate-open ipv6-flow disabled=200 down=new
 all-stopped ipv6-flow disabled=200 down=none other=none
 stays-off ipv6-flow enabled=200 down=none
+no-set-env subscription the SMF is not ready
+sm-data-type subscription sm-data: IPV4V6
+sm-data-limits subscription address=no tag=;
+no-limits subscription other-tag=1/3
+nothing-up subscription right=1/0
+any-tag subscription other-tag=1/3
+no-tag-passes subscription no-tag=1/3
+any-address subscription other-address=1/3
+nothing-down subscription down=0/0
+any-tag-down subscription down-other-tag=1/3
+not-told subscription told=no
+changes-at-once subscription told=yes old=1/0 new=1/3
+interface-stays subscription ue-1 keeps its interface
+old-limits subscription again: old=1/3 new=1/0
+any-type-Ipv4 subscription ipv4= ethernet=28
+any-type-Ethernet subscription ipv4=28 ethernet=;
+other-refusal subscription type 9: refused=28
+no-warning subscription warnings=0
+named subscription named=2
 FAULTS
 # Some at a time: JOBS, or 4.
 running=0
