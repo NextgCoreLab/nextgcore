@@ -14,6 +14,7 @@ pub mod helm_render; // the Helm chart's rendered NF configs, for config parse t
 pub mod list; // Doubly-linked list (nextgcore-list.h)
 pub mod lockfree; // Lock-free data structures (B2.4 - 6G advanced research)
 pub mod log; // Logging (nextgcore-log.h)
+pub mod log_ue; // the name of a UE in a log line (#2656)
 pub mod memory; // Memory management (nextgcore-memory.h)
 pub mod no_effect; // settings that are accepted and have no effect (#3849)
 pub mod otel_log; // OTel structured logging (B2.1 - 6G observability)

@@ -5854,7 +5854,10 @@ async fn route_policy_authorization(
             handle_events_subscription_delete(parts[3], request).await
         }
         _ => {
-            log::warn!("Unknown policy-authorization request: {method} {uri}");
+            log::warn!(
+                "Unknown policy-authorization request: {method} {uri}",
+                uri = nextgcore_sbi::log_redact::redact_uri(uri)
+            );
             send_method_not_allowed(method, uri)
         }
     }
@@ -6486,8 +6489,13 @@ fn bind_one_visible_session(
         Err(why) => return Err(why),
     };
     let asked = format!(
-        "address={:?} ipDomain={:?} sliceInfo={:?} supi={:?} dnn={:?}",
-        keys.address, keys.ip_domain, keys.slice, keys.supi, keys.dnn
+        "address={:?} ipDomain={:?} sliceInfo={:?} supi={} dnn={:?}",
+        keys.address,
+        keys.ip_domain,
+        keys.slice,
+        // #3878: this text goes to the log, too.
+        if keys.supi.is_some() { "given" } else { "none" },
+        keys.dnn
     );
     match candidates.len() {
         1 => Ok(candidates.remove(0)),
@@ -17521,6 +17529,7 @@ mod tests {
                 .content
                 .as_deref()
                 .is_some_and(|c| c.contains("2 PDU sessions match")
+                    && c.contains("supi=none")
                     && c.contains("PDU_SESSION_NOT_AVAILABLE")),
             "{:?}",
             resp.http.content

@@ -5,6 +5,7 @@
 //! and session management subscription data queries.
 
 use crate::event::{UdrEvent, UdrEventId};
+use nextgcore_sbi::log_redact::log_ue;
 
 /// UDR Session state type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +165,7 @@ impl UdrSessSmContext {
             _ => {
                 log::error!(
                     "[{}:{}] UDR Sess SM: Unexpected event in exception: {}",
-                    self.supi,
+                    log_ue(&self.supi),
                     self.psi,
                     event.name()
                 );

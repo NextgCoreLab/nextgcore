@@ -13,6 +13,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use nextgcore_sbi::callback::CallbackUri;
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::oauth::{JwksCache, OAuth2Client};
 use nextgcore_sbi::security::SbiProfile;
@@ -1767,12 +1768,15 @@ async fn handle_pcf_binding_discovery(request: &SbiRequest) -> SbiResponse {
         snssai,
     };
 
+    let ue = filter.supi.as_deref().map(log_ue);
+    if let (Some(ue), Some(supi)) = (&ue, &filter.supi) {
+        log::debug!("{ue} is {supi}");
+    }
     log::info!(
-        "PCF Binding Discovery: ipv4={:?}, ipv6={:?}, mac={:?}, supi={:?}, dnn={:?}",
+        "PCF Binding Discovery: ipv4={:?}, ipv6={:?}, mac={:?}, supi={ue:?}, dnn={:?}",
         filter.ipv4addr,
         filter.ipv6prefix,
         filter.mac_addr48,
-        filter.supi,
         filter.dnn
     );
 

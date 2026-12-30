@@ -7,6 +7,7 @@
 //! - Request deduplication
 
 use crate::event::{UdrEvent, UdrEventId};
+use nextgcore_sbi::log_redact::log_ue;
 
 /// UDR UE state type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +131,7 @@ impl UdrUeSmContext {
             _ => {
                 log::error!(
                     "[{}] UDR UE SM: Unexpected event in exception: {}",
-                    self.supi,
+                    log_ue(&self.supi),
                     event.name()
                 );
             }

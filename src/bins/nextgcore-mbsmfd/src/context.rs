@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use nextgcore_pfcp::mbs::MulticastTransport;
+use nextgcore_sbi::log_redact::log_ue;
 
 use crate::n4mb::{EstablishOutcome, MediaSource};
 use crate::n4mb_rules::{Rules, Tunnel};
@@ -553,7 +554,9 @@ impl MbsSession {
     pub fn member_join(&mut self, supi: &str) -> bool {
         if self.group_members.insert(supi.to_string()) {
             self.joined_ue_count = self.group_members.len() as u32;
-            log::info!("UE {supi} joined MBS session {}", self.id);
+            let ue = log_ue(supi);
+            log::info!("{ue} joined MBS session {}", self.id);
+            log::debug!("{ue} is {supi}");
             true
         } else {
             false
@@ -564,7 +567,7 @@ impl MbsSession {
     pub fn member_leave(&mut self, supi: &str) -> bool {
         if self.group_members.remove(supi) {
             self.joined_ue_count = self.group_members.len() as u32;
-            log::info!("UE {supi} left MBS session {}", self.id);
+            log::info!("{} left MBS session {}", log_ue(supi), self.id);
             true
         } else {
             false
