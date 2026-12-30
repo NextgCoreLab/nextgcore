@@ -641,6 +641,11 @@ async fn main() -> Result<()> {
     // when the profile asks for OAuth2 (#1665, #1667), as every other NF's do.
     nextgcore_sbi::nrf_tls::set_nrf_oauth2_client(easdf_nrf_oauth2_client(sbi_profile, &nrf_uri));
 
+    // #3054: read before the registration, which says that it is there, and before
+    // any port is open (#3876).
+    #[cfg(feature = "dns-udp")]
+    let dns_tls = dns_over_tls(section.and_then(|s| s.dns.as_ref()))?;
+
     // #1791: the NFProfile advertises the scheme this listener serves.
     let sbi_scheme = sbi_server_config.scheme;
     let sbi_server = SbiServer::new(sbi_server_config);
@@ -659,9 +664,6 @@ async fn main() -> Result<()> {
     )
     .await;
 
-    // #3054: read before the registration, which says that it is there.
-    #[cfg(feature = "dns-udp")]
-    let dns_tls = dns_over_tls(section.and_then(|s| s.dns.as_ref()))?;
     #[cfg(feature = "dns-udp")]
     let dns_listeners = dns_listeners(
         section.and_then(|s| s.dns.as_ref()),

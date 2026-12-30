@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
 
-use crate::context::{amf_self, AmfContext, AmfUe, Bitrate, RatType, Tai5gs, UecmGuami};
+use crate::context::{amf_self, AmfContext, AmfUe, Bitrate, Tai5gs, UecmGuami};
 use crate::mobility_restrictions::{service_area_is_enforceable, Restrictions};
 use crate::namf_server::{tai_json, user_location_json};
 use crate::ngap_path::parse_bitrate_bps;
@@ -190,17 +190,11 @@ pub(crate) fn create_request(
     notification_uri: &str,
 ) -> Value {
     let is_3gpp = matches!(ue.access_type, 0 | 1);
-    let rat = match crate::sbi_path::serving_rat_type(ue) {
-        RatType::Nr => "NR",
-        RatType::Eutra => "EUTRA",
-        RatType::Wlan => "WLAN",
-        RatType::Virtual => "VIRTUAL",
-    };
     let mut request = json!({
         "notificationUri": notification_uri,
         "supi": supi,
         "accessType": if is_3gpp { "3GPP_ACCESS" } else { "NON_3GPP_ACCESS" },
-        "ratType": rat,
+        "ratType": ue.rat_type(),
         "servingPlmn": { "mcc": serving_plmn.0, "mnc": serving_plmn.1 },
         "guami": {
             "plmnId": { "mcc": guami.mcc, "mnc": guami.mnc },

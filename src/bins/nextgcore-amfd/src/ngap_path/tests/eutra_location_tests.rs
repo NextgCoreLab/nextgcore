@@ -183,6 +183,40 @@ async fn a_ue_moves_between_nr_and_e_utra_cells_2690() {
     server.forget_ue(ue);
 }
 
+/// A LOCATION REPORT for `ue` (its AMF and RAN UE NGAP IDs) from an E-UTRA cell.
+fn eutra_report(ue: (u64, u32), cell: u32, time_stamp: Option<u32>) -> Vec<u8> {
+    let of_nr = super::location_reporting_tests::report(ue, 0, (1, 1), None, &[]);
+    let mut pdu = nextgcore_ngap_gen::decode(&of_nr).expect("decodes");
+    let g::NGAP_PDU::InitiatingMessage(m) = &mut pdu else {
+        panic!("a report");
+    };
+    let g::InitiatingMessageValue::Id_LocationReport(m) = &mut m.value else {
+        panic!("a report");
+    };
+    for ie in &mut m.protocol_i_es.0 {
+        use g::LocationReportProtocolIEs_EntryValue as Ie;
+        let Ie::Id_UserLocationInformation(location) = &mut ie.value else {
+            continue;
+        };
+        let g::UserLocationInformation::UserLocationInformationNR(nr) = location else {
+            panic!("of NR");
+        };
+        let id = (0..28).rev().map(|bit| cell >> bit & 1 == 1).collect();
+        let eutra = g::UserLocationInformationEUTRA {
+            eutra_cgi: g::EUTRA_CGI {
+                plmn_identity: nr.nr_cgi.plmn_identity.clone(),
+                eutra_cell_identity: g::EUTRACellIdentity(id),
+                ie_extensions: None,
+            },
+            tai: nr.tai.clone(),
+            time_stamp: time_stamp.map(|t| g::TimeStamp(t.to_be_bytes().to_vec())),
+            ie_extensions: None,
+        };
+        *location = g::UserLocationInformation::UserLocationInformationEUTRA(eutra);
+    }
+    nextgcore_ngap_gen::encode(&pdu).expect("encodes")
+}
+
 /// A LOCATION REPORT of an ng-eNB. One that is older than what the AMF knows changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ng_enb_reports_the_location_2690() {
@@ -190,38 +224,7 @@ async fn an_ng_enb_reports_the_location_2690() {
     let mut server = capturing_ngap_server().await;
     let (ue, ran) = (26_900_004, 54);
     connected(&mut server, ue, ran, "imsi-001010026900004");
-    let report = |cell: u32, time_stamp: Option<u32>| {
-        let of_nr = super::location_reporting_tests::report((ue, ran), 0, (1, 1), None, &[]);
-        let mut pdu = nextgcore_ngap_gen::decode(&of_nr).expect("decodes");
-        let g::NGAP_PDU::InitiatingMessage(m) = &mut pdu else {
-            panic!("a report");
-        };
-        let g::InitiatingMessageValue::Id_LocationReport(m) = &mut m.value else {
-            panic!("a report");
-        };
-        for ie in &mut m.protocol_i_es.0 {
-            use g::LocationReportProtocolIEs_EntryValue as Ie;
-            let Ie::Id_UserLocationInformation(location) = &mut ie.value else {
-                continue;
-            };
-            let g::UserLocationInformation::UserLocationInformationNR(nr) = location else {
-                panic!("of NR");
-            };
-            let id = (0..28).rev().map(|bit| cell >> bit & 1 == 1).collect();
-            let eutra = g::UserLocationInformationEUTRA {
-                eutra_cgi: g::EUTRA_CGI {
-                    plmn_identity: nr.nr_cgi.plmn_identity.clone(),
-                    eutra_cell_identity: g::EUTRACellIdentity(id),
-                    ie_extensions: None,
-                },
-                tai: nr.tai.clone(),
-                time_stamp: time_stamp.map(|t| g::TimeStamp(t.to_be_bytes().to_vec())),
-                ie_extensions: None,
-            };
-            *location = g::UserLocationInformation::UserLocationInformationEUTRA(eutra);
-        }
-        nextgcore_ngap_gen::encode(&pdu).expect("encodes")
-    };
+    let report = |cell, time_stamp| eutra_report((ue, ran), cell, time_stamp);
     receive(&mut server, 1, &report(CELL, None)).await;
     assert_eq!(place(&server, ue), (1, eutra(CELL)));
     // One second after the start of 1970.
@@ -253,6 +256,10 @@ async fn the_other_nfs_get_an_e_utra_location_2690() {
     let sm = build_sm_context_identity(Some(&state), None);
     let sm = sm.ue_location.expect("known")["eutraLocation"].take();
     assert_eq!((&sm["ecgi"], &sm["tai"]["tac"]), (&cell, &json!("000002")));
+    let sm = build_sm_context_identity(Some(&state), None);
+    let create = crate::sbi_path::build_create_sm_context_request_for_test(&sm);
+    let create: Value = serde_json::from_str(create.http.content.as_deref().unwrap()).unwrap();
+    assert_eq!(create["ratType"], "EUTRA");
 
     let lmf = crate::sbi_path::determine_location_input(&state.amf_ue, supi, &json!({}));
     assert_eq!(lmf["ecgi"], cell);
@@ -378,4 +385,55 @@ fn a_stored_cell_keeps_its_rat_2690() {
     older.as_object_mut().expect("an object").remove("eutra");
     let read: NgranCgi = serde_json::from_value(older).expect("reads");
     assert!(!read.eutra);
+}
+
+/// #3860: when the UE changes between NR and E-UTRA, the SMF of each of its sessions is told
+/// so once, with the new cell. Another cell of the same RAT is no reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_smfs_are_told_of_another_rat_type_3860() {
+    let _locks = locks().await;
+    let mut server = capturing_ngap_server().await;
+    let (_smf, port, seen) = super::handler_tests::activating_smf().await;
+    let (ue, ran) = (38_600_001, 55);
+    connected(&mut server, ue, ran, "imsi-001010038600001");
+    for (psi, sm_ref) in [(1, "a-3860"), (5, "b-3860")] {
+        server.sm_context_refs.insert((ue, psi), sm_ref.to_string());
+        let at = ("127.0.0.1".to_string(), port);
+        server.sm_context_smfs.insert((ue, psi), at.into());
+    }
+    // Where it registered.
+    server.report_location_change(ue);
+    for cell in [CELL, 7] {
+        receive(&mut server, 1, &eutra_report((ue, ran), cell, None)).await;
+    }
+    let of_nr = super::location_reporting_tests::report((ue, ran), 0, (1, 1), None, &[]);
+    receive(&mut server, 1, &of_nr).await;
+
+    settle_offloaded_sbi(&mut server).await;
+    let calls = seen.lock().unwrap().clone();
+    for sm_ref in ["a-3860", "b-3860"] {
+        let path = format!("/sm-contexts/{sm_ref}/modify");
+        let to_this = calls.iter().filter(|(uri, _)| uri.ends_with(&path));
+        let told: Vec<_> = to_this.map(|(_, body)| body).collect();
+        assert_eq!(told.len(), 2, "{calls:?}");
+        assert_eq!(told[0]["ratType"], "EUTRA");
+        assert_eq!(
+            told[0]["ueLocation"]["eutraLocation"]["ecgi"],
+            ecgi("ABCDEF1")
+        );
+        assert_eq!(told[1]["ratType"], "NR");
+        assert!(told[1]["ueLocation"]["nrLocation"].is_object());
+    }
+    server.forget_ue(ue);
+}
+
+/// #3860: a UE that gave an NR RedCap indication uses NR RedCap (TS 23.501 §5.41).
+#[test]
+fn the_rat_type_is_by_the_cell_and_the_redcap_indication_3860() {
+    let mut ue = AmfUe::new(1, 1);
+    assert_eq!(ue.rat_type(), "NR");
+    ue.redcap_indication = true;
+    assert_eq!(ue.rat_type(), "NR_REDCAP");
+    ue.nr_cgi = eutra(CELL);
+    assert_eq!(ue.rat_type(), "EUTRA");
 }

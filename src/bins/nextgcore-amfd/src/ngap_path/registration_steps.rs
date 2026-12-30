@@ -1621,7 +1621,8 @@ impl NgapServer {
                 let token = held.unwrap_or_else(crate::sbi_path::new_dereg_callback_token);
                 self.ue_auth_state
                     .with_mut(id, |s| s.amf_ue.uecm_dereg_token = Some(token.clone()));
-                self.spawn_udm_restore(supi, registered_uecm_guami(&s.amf_ue), token);
+                let guami = registered_uecm_guami(&s.amf_ue);
+                self.spawn_udm_restore(supi, guami, token, s.amf_ue.rat_type());
             }
             (UecmRegistration::No, _) => {}
         }

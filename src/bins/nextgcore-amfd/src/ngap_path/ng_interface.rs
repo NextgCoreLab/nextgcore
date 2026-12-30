@@ -208,12 +208,7 @@ impl NgapServer {
     /// Keep what each gNB was told about overload in step with the NAS congestion posture
     /// (TS 38.413 §8.7.7, §8.7.8).
     pub(super) async fn sync_ngap_overload(&mut self) {
-        let registered = crate::context::amf_self()
-            .read()
-            .map(|ctx| ctx.amf_ue_count())
-            .unwrap_or(0);
-        self.tell_overload(crate::congestion::is_active(registered))
-            .await;
+        self.tell_overload(self.is_nas_congested()).await;
     }
 
     /// Send OVERLOAD START, or STOP, to every gNB that is set up and was told otherwise
