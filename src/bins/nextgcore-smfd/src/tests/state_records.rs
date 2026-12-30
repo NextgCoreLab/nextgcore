@@ -494,13 +494,19 @@ async fn the_log_is_compacted_3232() {
     let beside = file.0.with_file_name(".state.json.compact.tmp");
     std::fs::create_dir(&beside).unwrap();
     create(&ctx, 2);
-    assert_eq!(write(&records, &ctx, true), Ok(false), "not at once again");
+    let before = Instant::now();
+    write(&records, &ctx, true).unwrap();
+    let again = lock(&records).compact_at.expect("it is tried again");
+    assert!(again >= before + RETRY, "not at once");
     assert!(file.text().len() >= grown);
+    let much_later = Instant::now() + Duration::from_secs(3600);
+    lock(&records).compact_at = Some(much_later);
     assert!(!grow(50));
     assert_eq!(
         file_for_test(&file.0).unwrap()["policyBindings"]["2"]["psi"],
         0
     );
+    lock(&records).compact_at = Some(again);
     std::thread::sleep(RETRY);
     assert!(grow(51), "now it is due again");
     std::fs::remove_dir(&beside).unwrap();

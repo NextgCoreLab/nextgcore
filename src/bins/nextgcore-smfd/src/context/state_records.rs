@@ -476,6 +476,7 @@ impl Records {
                 false => Some(self.changes(batch)?),
             };
             let (started, before) = (Instant::now(), self.log.len());
+            let inherited = self.inherited.clone();
             let ops = self.everything(batch)?;
             let compacted = self.log.compact(&ops);
             self.compact_at = None;
@@ -496,6 +497,7 @@ impl Records {
                 (Err(e), None) => return Err(e),
                 (Err(e), Some(changes)) => {
                     log::warn!("SMF state: the log is not compacted, it goes on growing: {e}");
+                    self.inherited.extend(inherited);
                     self.append(&changes)?;
                     self.compact_at = Some(Instant::now() + RETRY);
                     return Ok(());
