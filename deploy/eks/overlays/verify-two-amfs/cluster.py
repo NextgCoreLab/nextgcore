@@ -20,6 +20,9 @@ SCENARIO = os.path.join(os.environ['OUT'], 'scenario')
 FIRST, SECOND = 'amf', 'amf-2'
 ID = {FIRST: '6b1d7e3c-0000-4000-8000-000000000af0', SECOND: '6b1d7e3c-0000-4000-8000-000000000af2'}
 PRIMARY, NORTH, SOUTH = 'nsacf', 'nsacf-north', 'nsacf-south'
+# The environments of the Deployments, as test-scenario.sh has them from the render.
+ENVIRONMENTS = json.load(open(os.environ['FILES'] + '/environments.json'))
+NFS = ('nrf', 'udr', 'udm', 'ausf', 'nssf', 'pcf', 'bsf', 'smf', FIRST, SECOND)
 LINES = {}
 for text in open(HERE + '/lines.txt'):
     if not text.startswith('#') and text.strip():
@@ -76,6 +79,28 @@ class Cluster(dict):
 
     def of(self, amf):
         return self.config('amf.yaml' if amf == FIRST else 'two-amf.yaml')
+
+    def environment(self, nf):
+        return {e['name']: e.get('value') for e in self['environments'].get(nf, ENVIRONMENTS[nf])}
+
+    def in_production(self):
+        """Whether each NF has the profile, its own certificate and an address that this names."""
+        profiles = {self.environment(nf)['NEXTGCORE_SBI_PROFILE'] for nf in NFS}
+        if profiles == {'dev'}:
+            return False
+        for nf in NFS:
+            env, certs = self.environment(nf), '/etc/nextgcore/certs/'
+            files = [env['NEXTGCORE_SBI_TLS_' + n] for n in ('CA', 'CERT', 'KEY', 'CLIENT_CERT', 'CLIENT_KEY')]
+            if files != [certs + f for f in ('ca.crt', f'{nf}.crt', f'{nf}.key', f'{nf}.crt', f'{nf}.key')] or len(profiles) > 1:
+                raise SystemExit(f'{nf} has not the files of the profile')
+            wanted = FIRST if nf == SECOND and self.case('production-other-amf') else nf
+            if nf != 'nrf' and (env['NEXTGCORE_SBI_ADVERTISE'] != wanted
+                                or env['NEXTGCORE_SBI_TOKEN_ISSUERS'] != '6b1d7e3c-0000-4000-8000-0000000000f0'):
+                raise SystemExit(f'{nf} has not the names of the profile')
+            for name, host in env.items():
+                if re.fullmatch('(AUSF|SMF|UDM|UDR)_SBI_ADDR', name) and host != name.split('_')[0].lower():
+                    raise SystemExit(f'{nf}: {name} is {host}')
+        return True
 
     def ue_has(self, text):
         return text in self.config('two-ue.yaml')
@@ -177,8 +202,10 @@ class Cluster(dict):
 
     def with_slices(self):
         """The UE registers with SST 1, 2 and 3, in amf-of-slices."""
-        if self['tokens'] != '0' or 'amf_set_id: "999-70-02-002"' not in self.config('nssf.yaml') \
-                or sorted(self['env']) != ['AMF_UNSAFE_ACCEPT_ANY_AMF=1', 'NEXTGCORE_SBI_OAUTH2_REQUIRE=0'] \
+        settings = ('0', ['AMF_UNSAFE_ACCEPT_ANY_AMF=1', 'NEXTGCORE_SBI_OAUTH2_REQUIRE=0'])
+        if self.case('production-slices'):
+            settings = ('1', [])
+        if (self['tokens'], sorted(self['env'])) != settings or 'amf_set_id: "999-70-02-002"' not in self['nssf'] \
                 or '- sst: 2' in self.of(FIRST) or '- sst: 2' not in self.of(SECOND) or 'sst: 3' not in self.config('two-ue.yaml'):
             raise SystemExit('the settings are not those of amf-of-slices')
         to = FIRST
@@ -206,7 +233,11 @@ class Cluster(dict):
         if self['tokens'] != '1' and not self.case('amf-of-slices') \
                 or off and not (self.case('amf-of-slices') or self.case('broadcast')):
             raise SystemExit('a case runs without tokens')
-        if self.case('amf-of-slices'):
+        if self.in_production() != self['case'].startswith('production-'):
+            raise SystemExit('the profile is not that of the case')
+        if fault('interrupted-in-production') and self.in_production():
+            os.kill(int(open(STUB + '/pid').read()), 15)
+        if self.case('amf-of-slices') or self.case('production-slices'):
             self.with_slices()
             return
         if n > 1:
@@ -245,6 +276,11 @@ class Cluster(dict):
     def handover(self, to):
         ue, config = self['ue'], self.of(to)
         if 'inter_amf_handover: false' in config and not fault('taken-anyway'):
+            self.say('gnb-0', 'preparation-failed')
+            return
+        if self.environment(SECOND)['NEXTGCORE_SBI_ADVERTISE'] == FIRST and not fault('any-server'):
+            why = 'it names another one' if not fault('other-reason') else 'x'
+            self.say(FIRST, 'handover-failed', 1, f'AMF {ID[SECOND]} was not given the UE: {why}' if why != 'x' else why)
             self.say('gnb-0', 'preparation-failed')
             return
         lost = ue['sessions'] > 1 and '- sst: 2' not in config and not fault('slice-kept')
@@ -367,7 +403,8 @@ class Cluster(dict):
         if url.endswith('/nnsacf-nsac/v1/slices/ues'):
             return self.other_ue(pod, args[args.index('-d') + 1])
         if url.endswith(':9090/metrics'):
-            return f'# HELP x\namf_registered_ue_count {self["at"][pod]}\n'
+            return f'# HELP x\namf_registered_ue_count {self["at"].get(pod, 0)}\n' \
+                   f'nextgcore_nrf_registered {0 if fault("not-registered") and self.environment(pod)["NEXTGCORE_SBI_PROFILE"] != "dev" else 1}\n'
         if url.endswith('/imsi-999700000001001/context-data/amf-3gpp-access'):
             return json.dumps({'amfInstanceId': ID.get(self.get('udm'), '')})
         if url.endswith('/mbs-sessions/mbs-sess-1'):
@@ -460,6 +497,9 @@ class Cluster(dict):
     def get_(self, args, joined):
         if args[0] == 'configmap':
             return self.config(re.search(r'\{\.data\.(\w+)\\\.yaml\}', joined)[1] + '.yaml')
+        if args[0] == 'deployment':
+            env = self['environments'].get(args[1], ENVIRONMENTS[args[1]])
+            return json.dumps({'spec': {'template': {'spec': {'containers': [{'env': env}]}}}})
         app = re.search(r'app\.kubernetes\.io/name=([\w-]+)', joined)
         if app and app[1] == 'mongodb':
             return 'mongodb-0'
@@ -483,6 +523,15 @@ class Cluster(dict):
             return self.get_(rest, joined)
         if verb == 'scale':
             return self.scale(rest[0].split('/')[1], int(rest[1].split('=')[1]))
+        if verb == 'patch' and rest[0] == 'deployment':
+            (change,) = json.loads(args[-1])
+            if (change['op'], change['path']) != ('replace', '/spec/template/spec/containers/0/env'):
+                raise SystemExit(f'patch: {change}')
+            self['environments'][rest[1]] = change['value']
+            if change['value'] == ENVIRONMENTS[rest[1]]:
+                del self['environments'][rest[1]]
+            self['nssf'] = self.config('nssf.yaml')
+            return ''
         if verb == 'patch':
             prefix = 'two-' if rest[1] == 'verify-two-amfs' else ''
             for key, text in json.loads(args[-1])['data'].items():
@@ -494,6 +543,7 @@ class Cluster(dict):
                 if len(names) != 5:
                     raise SystemExit(f'not all have the tokens off: {names}')
                 self['tokens'] = rest[-1].split('=')[1]
+                self['nssf'] = self.config('nssf.yaml')
                 return ''
             self['env'] = [e for e in rest[3:] if not e.endswith('-') and e != 'NEXTGCORE_SBI_OAUTH2_REQUIRE=1']
             return ''
@@ -502,12 +552,15 @@ class Cluster(dict):
         if args == ['rollout', 'restart', 'deployment/smf']:
             self['logs']['smf'] = ''
             return ''
+        if args == ['rollout', 'restart', 'deployment/nssf']:
+            self['nssf'] = self.config('nssf.yaml')
+            return ''
         raise SystemExit(f'kubectl {joined}')
 
 
 NEW = {'pods': {FIRST: 1, SECOND: 0, 'gnb-two': 0, 'ue-two': 0, 'mbsmf': 0, PRIMARY: 0, NORTH: 0, SOUTH: 0}, 'logs': {}, 'ue': {}, 'restarts': 0, 'env': [],
        'at': {FIRST: 0, SECOND: 0}, 'plans': [], 'taken': [], 'silent': False,
-       'smf-stopped': False, 'gnb-stopped': False, 'amf-2-stopped': False, 'tokens': '1'}
+       'smf-stopped': False, 'gnb-stopped': False, 'amf-2-stopped': False, 'tokens': '1', 'environments': {}, 'nssf': ''}
 
 
 def model(args):
@@ -518,7 +571,8 @@ def model(args):
         case = open(SCENARIO + '/case').read().strip() if os.path.exists(SCENARIO + '/case') else ''
         if case != cluster.get('case'):  # each begins anew, but for the log of the SMF
             smf = cluster['logs'].get('smf', 'an old line\n')
-            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={'smf': smf}, pods=cluster['pods'], tokens=cluster['tokens'])
+            stays = {k: cluster[k] for k in ('pods', 'tokens', 'environments', 'nssf')}
+            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={'smf': smf}, **stays)
         cluster.due()
         answer = cluster.call(args)
         json.dump(cluster, open(path, 'w'))
