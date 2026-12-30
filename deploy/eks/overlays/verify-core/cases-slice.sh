@@ -5,6 +5,10 @@
 #   configured  #3274  A UE has two slices and asks for both, and the AMF serves one. The NSSF is
 #               #3285  asked, and the UE gets the Configured NSSAI that it gives. When the AMF
 #                      serves both, the UE has both and is told no Configured NSSAI.
+#   slice-groups       The two slices have no group in common (NSSRG): the UE has one of them, none
+#               #3285  is rejected, and it is told a Configured NSSAI with that one. With a group in
+#               #3909  common it has both. The NSSF, asked for a slice that is not served, leaves
+#                      out the one without the common group too.
 #   instances   #3619  The NSSF names a network slice instance: the session is at the SMF that
 #               #3724  lists it, also one with a comma in its name. Without that SMF it is at one
 #                      that lists none, and then at one of another instance. The profiles at the
@@ -19,7 +23,7 @@
 #                      told the other one after the gNB has changed it. The report is there again
 #                      after a restart of the NSSF. It is gone a while after the gNB, and at once
 #                      when the AMF stops.
-CASES+=" configured instances other-nrf nsag report"
+CASES+=" configured slice-groups instances other-nrf nsag report"
 
 AVAILABILITY=http://nssf:7777/nnssf-nssaiavailability/v1/nssai-availability/7c0f3a52-0000-4000-8000-000000000002
 OTHER_NRF=https://nrf-2:7777
@@ -92,16 +96,33 @@ groups() { # what ue-core was told of its slice groups, all since `mark`
 }
 told() { [[ "$(groups)" == "$1" ]]; }
 
+BOTH='configured_nssai: {slices: [{sst: 1, sd: null}, {sst: 2, sd: null}]}'
+allowed() { since_amf | sed -nE 's/.*UE [0-9]+: Allowed NSSAI \[([^]]*)\], rejected for the PLMN \[([^]]*)\], for the registration area \[([^]]*)\].*/allowed \1, rejected \2\/\3/p' | tail -1; }
+given() { since_ue | sed -nE 's/.*The network configured ([0-9]+) S-NSSAI.*/\1/p' | xargs; }
+
 case_configured() {
-  local both='configured_nssai: {slices: [{sst: 1, sd: null}, {sst: 2, sd: null}]}'
   local add='s.slice.push({...s.slice[0], sst: 2, default_indicator: false});'
-  allowed() { since_amf | sed -nE 's/.*UE [0-9]+: Allowed NSSAI \[([^]]*)\], rejected for the PLMN \[([^]]*)\], for the registration area \[([^]]*)\].*/allowed \1, rejected \2\/\3/p' | tail -1; }
-  given() { since_ue | sed -nE 's/.*The network configured ([0-9]+) S-NSSAI.*/\1/p' | xargs; }
-  udm_is udm && nssf_is nssf && amf_is amf-core && fresh "${add}" <<<"${both}" || return 1
+  udm_is udm && nssf_is nssf && amf_is amf-core && fresh "${add}" <<<"${BOTH}" || return 1
   seen="one is served: $(allowed), configured $(given)"
-  amf_is amf-two && fresh "${add}" <<<"${both}" || { seen="one is served; then: ${seen}"; return 1; }
+  amf_is amf-two && fresh "${add}" <<<"${BOTH}" || { seen="one is served; then: ${seen}"; return 1; }
   seen+="; both: $(allowed), configured $(given)"
   [[ "${seen}" == "one is served: allowed 1, rejected /2, configured 2; both: allowed 1, 2, rejected /, configured " ]]
+}
+case_slice-groups() {
+  local data="${UDM}/nudm-sdm/v2/imsi-${UE}/am-data?supported-features=400"
+  with() { # GROUPS of SST 2, in JavaScript; those of SST 1 are ['1']
+    fresh "s.slice[0].nssrg = ['1']; s.slice.push({...s.slice[0], sst: 2, default_indicator: false, nssrg: $1});" <<<"${BOTH}"
+  }
+  in_data() { # what the AMF is told of them
+    echo "$(ask am "${data}") $(get am '" ".join("%s:%s" % (k, "+".join(v["subscribedNsSrgList"])) for k, v in sorted(d["nssai"]["additionalSnssaiData"].items()))')"
+  }
+  udm_is udm && nssf_is nssf && amf_is amf-two && with "['2']" || return 1
+  seen="none in common: $(in_data), $(allowed), configured $(given)"
+  with "['1', '2']" || { seen+="; one in common: not registered"; return 1; }
+  seen+="; one in common: $(in_data), $(allowed), configured $(given)"
+  amf_is amf-core && with "['2']" || { seen+="; one is served: not registered"; return 1; }
+  seen+="; one is served: $(allowed), configured $(given)"
+  [[ "${seen}" == "none in common: 200 1:1 2:2, allowed 1, rejected /, configured 1; one in common: 200 1:1 2:1+2, allowed 1, 2, rejected /, configured ; one is served: allowed 1, rejected /2, configured 1" ]]
 }
 case_instances() {
   local fits='PDU session on 1: the SMF is one of network slice instance' none='PDU session on 1: the SMF lists no network slice instance'

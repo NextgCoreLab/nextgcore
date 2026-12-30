@@ -116,13 +116,18 @@ choose_smf() { # for a session on SST 1: into $STUB/smf, and what the AMF says
 slices() { # what the UE gets when it registers
   local wants=1
   if grep -q 'sst: 2' "${STUB}/ue.yaml"; then wants=2; fi
+  if [[ "${wants}" == 2 ]] && has groups-2 && grep -q '^        - sst: 2$' <(conf amf) && ! fault groups-ignored; then
+    amf "UE 1: Allowed NSSAI [1], rejected for the PLMN [$(fault groups-reject && echo 2)], for the registration area []"
+    fault not-configured || ue 'The network configured 1 S-NSSAI(s): they replace the configured NSSAI'
+    return
+  fi
   if [[ "${wants}" == 1 ]] || grep -q '^        - sst: 2$' <(conf amf); then
     amf "UE 1: Allowed NSSAI [$([[ "${wants}" == 1 ]] && echo 1 || { fault one-of-two && echo 1 || echo '1, 2'; })], rejected for the PLMN [], for the registration area []"
     if fault always-configured; then ue 'The network configured 2 S-NSSAI(s): they replace the configured NSSAI'; fi
     return
   fi
   amf "UE 1: Allowed NSSAI [1], rejected for the PLMN [$(fault rejected-in-plmn && echo 2)], for the registration area [$(fault rejected-in-plmn || echo 2)]"
-  fault not-configured || ue 'The network configured 2 S-NSSAI(s): they replace the configured NSSAI'
+  fault not-configured || ue "The network configured $(has groups-2 && ! fault groups-unknown && echo 1 || echo 2) S-NSSAI(s): they replace the configured NSSAI"
 }
 reports() { grep -q '^  report_slices: true$' <(conf amf) && on amf && ! fault no-report; }
 gnb_group() { conf gnb | sed -nE 's/^slice_groups: \[\{id: ([0-9]+),.*/\1/p'; }
@@ -364,7 +369,9 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "patch configmap "*) patched "$@" ;;
   "get pod -l app.kubernetes.io/name=mongodb -o jsonpath="*) echo mongodb-0 ;;
   "exec mongodb-0 -- mongosh "*"db.subscribers.replaceOne"*)
-    clear_ no-slice barred flipped wrong-key slow sqn-zero parameters framed
+    clear_ no-slice barred flipped wrong-key slow sqn-zero parameters framed groups-2 groups-12
+    [[ "$*" != *"s.slice[0].nssrg = ['1'];"*"nssrg: ['2']});"* ]] || set_ groups-2
+    [[ "$*" != *"s.slice[0].nssrg = ['1'];"*"nssrg: ['1', '2']});"* ]] || set_ groups-12
     if [[ "$*" == *'.ipv4_framed_routes = ["192.0.2.0/24"];'*'.lbo_roaming_allowed = true;'* ]]; then set_ framed; fi
     [[ "$*" != *'s.slice[0].sst = 2;'* ]] || set_ no-slice
     if fault no-seed; then echo MongoServerError; else echo 'seeded 999700000000101'; fi ;;
@@ -496,6 +503,10 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     if has result; then answer 200 '{"success": true}'
     elif fault removal-noted; then answer 200 '{"success": true, "authRemovalInd": true}'
     else answer 404 '{}'; fi ;;
+  "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/am-data?supported-features=400")
+    if fault no-groups; then echo '{"nssai":{"defaultSingleNssais":[{"sst":1}]}}'
+    else echo '{"nssai":{"additionalSnssaiData":{"1":{"subscribedNsSrgList":["1"]},"2":{"subscribedNsSrgList":['"$(has groups-12 && echo '"1","2"' || echo '"2"')"']}}}}'; fi
+    echo 200 ;;
   "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/ue-context-in-smf-data")
     answer 200 "$(fault no-smf-data && echo '{}' || echo '{"pduSessions": {"1": {"dnn": "internet", "smfInstanceId": "6b1d7e3c-0000-4000-8000-000000000001", "plmnId": {"mcc": "999", "mnc": "70"}, "singleNssai": {"sst": 1}}}}')" ;;
   "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/ue-context-in-amf-data")
@@ -536,7 +547,7 @@ restored() { # DIR: the NFs have their configuration back, and the first UE is o
   [[ ! -e "$1/stub/udm.yaml" ]] || { cmp -s "${T}/udm.yaml" "$1/stub/udm.yaml" && [[ "$(cat "$1/stub/level")" == info ]]; }
 }
 passes plmns resync guti paged dnn slice sos policy ambr area barred withdrawn silent create congestion \
-  steering update result purge outage emergency loss takeover framed nested quiet configured instances other-nrf nsag report
+  steering update result purge outage emergency loss takeover framed nested quiet configured slice-groups instances other-nrf nsag report
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
 python3 - "${T}" <<'PY' && ok "what the NFs and ue-core are given" || nok "what the NFs and ue-core are given"
 import sys, yaml
@@ -711,6 +722,12 @@ not-configured|configured|one is served: allowed 1, rejected /2, configured ;
 rejected-in-plmn|configured|rejected 2/
 one-of-two|configured|both: allowed 1, rejected
 always-configured|configured|rejected /, configured 2
+no-groups|slice-groups|none in common: 200 none,
+groups-ignored|slice-groups|none in common: 200 1:1 2:2, allowed 1, 2, rejected /, configured ;
+groups-reject|slice-groups|rejected 2/
+not-configured|slice-groups|allowed 1, rejected /, configured ;
+one-of-two|slice-groups|one in common: 200 1:1 2:1+2, allowed 1, rejected
+groups-unknown|slice-groups|one is served: allowed 1, rejected /2, configured 2
 no-smfs|instances|the SMFs did not start
 no-lists|instances|at the NRF: 200 None
 any-smf|instances|nsi-1: smf no
