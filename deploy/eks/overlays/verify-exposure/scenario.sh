@@ -169,7 +169,7 @@ rolled af && rolled ees && rolled nef && wait_for 60 in_log nef 'NextGCore NEF r
 
 run_cases
 for nf in amf nef udm; do log_of "${nf}" >"${S}/${nf}.log"; done
-[[ "$(restarts af amf ees gnb nef smf udm udr | tee "${S}/restarts.txt")" == "af=0 amf=0 ees=0 gnb=0 nef=0 smf=0 udm=0 udr=0" ]] \
+[[ "$(restarts af amf bsf ees gnb nef pcf smf udm udr upf | tee "${S}/restarts.txt")" == "af=0 amf=0 bsf=0 ees=0 gnb=0 nef=0 pcf=0 smf=0 udm=0 udr=0 upf=0" ]] \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
 [[ "$(nef_ends)" == "${NEF_STOPS}" ]] || die "the NEF has ended $(nef_ends) times, and was stopped ${NEF_STOPS} times"
 [[ -z "${failed}" ]] || verdict

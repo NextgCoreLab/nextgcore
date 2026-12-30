@@ -37,7 +37,9 @@ ours = {d['metadata']['name']: d['spec'] for d in docs if d['kind'] == 'Service'
 assert len(ours) == 3 and all(s.get('type', 'ClusterIP') == 'ClusterIP' for s in ours.values())
 nef = {k: yaml.safe_load(v)['nef'] for k, v in get('ConfigMap', 'verify-exposure-nef')['data'].items()}
 assert nef == {'nef.yaml': {}, 'consent.yaml': {'user_consent': {'required': True}},
-               'oauth2.yaml': {'sbi': {'oauth2': {'require': True}}}}
+               'oauth2.yaml': {'sbi': {'oauth2': {'require': True}}},
+               'qos.yaml': {'af_qos': [{'af': ids['probe-af'], 'scs_as_ids': ['verify'],
+                                        'qos_references': {'verify': {'pcf_reference': '7'}}}]}}
 gnb = yaml.safe_load(get('ConfigMap', 'gnb-2-config')['data']['gnb-2.yaml'])
 assert gnb['tac'] == 2 and gnb['nci'] == 0x20
 udr = yaml.safe_load(get('ConfigMap', 'verify-exposure-udr-2')['data']['udr.yaml'])
@@ -226,6 +228,7 @@ ask() { # ROW METHOD PATH [BODY]
         if fault any-event; then reply 201 /x/9 '{}'
         else reply 400 '' "{\"status\":400,\"invalidParams\":[{\"param\":\"$(fault other-entry && echo eventsSubs || echo /eventsSubs/1/event)\"}]}"; fi
       else subscribed; subscribed; reply 201 /nnef-eventexposure/v1/subscriptions/5 "$4"; fi ;;
+    "POST /3gpp-as-session-with-qos/v1/verify/subscriptions") qos "$4" ;;
     "GET /nnef-eventexposure/v1/subscriptions/5")
       if [[ "$1" == probe-af ]] || fault for-anyone; then reply 200 '' '{}'; else reply 404 '' '{}'; fi ;;
     "PUT /nnef-eventexposure/v1/subscriptions/5")
@@ -271,6 +274,21 @@ ees() { # WHO METHOD PATH [BODY]
     *) echo "unexpected request: $*" | tee -a "${FILES}/unexpected" >&2; exit 1 ;;
   esac
 }
+qos() { # BODY: of an AF session with QoS
+  local host="${1#*\"ueIpv4Addr\":\"}"; host="${host%%\"*}"
+  [[ "$(config)" == qos && "$1" == *'"qosReference":"verify"'*"\"permit out 17 from 10.45.0.1 7480 to ${host}\""* ]] || exit 1
+  if [[ "${host}" != "$(cat "${STUB}/net").9" ]] || fault not-bound; then problem 500 'no PDU session' PDU_SESSION_NOT_AVAILABLE; return; fi
+  if ! fault no-resources; then got '{"transaction":"/x/6","eventReports":[{"event":"SUCCESSFUL_RESOURCES_ALLOCATION"}]}'; fi
+  set_ qos
+  reply 201 /3gpp-as-session-with-qos/v1/x/subscriptions/6 '{}'
+}
+routes() { # the subscriber has another network behind the UE
+  if fault route-stays; then return; fi
+  echo "[2026-12-29T16:21:08.366Z INFO  nextgsim_ue::nas::sm::orchestrator] PDU Session Release Command: PSI=1, cause $(fault other-cause && echo 'RegularDeactivation (#36)' || echo 'ReactivationRequested (#39)')" >>"${STUB}/ue.log"
+  if has qos && ! fault not-ended-qos; then got '{"transaction":"/x/6","eventReports":[{"event":"SESSION_TERMINATION"}]}'; fi
+  clear_ host
+  if fault not-back; then echo none >"${STUB}/net"; else echo "$1" >"${STUB}/net"; fi
+}
 mappings() { if has "map-$1-$2"; then echo '[{}]'; else echo '[]'; fi; }
 all="$*"
 case "$*" in
@@ -299,10 +317,13 @@ case "$*" in
   "exec mongodb-0 -- mongosh "*"db.subscribers.replaceOne"*)
     [[ "$*" != *'delete s.user_consent;'* ]] || clear_ consent
     imsi="${all#*s.imsi = \'}"; imsi="${imsi%%\'*}"
+    clear_ net host qos ue.log
+    [[ "$*" != *"s.slice[0].session[0].ipv4_framed_routes = ['203.0.113.0/24'];"* ]] || echo 203.0.113 >"${STUB}/net"
     if fault no-seed; then echo MongoServerError; else echo "seeded ${imsi}"; fi ;;
   "exec mongodb-0 -- mongosh "*"db.subscribers.updateOne({imsi: '999700000000111'}, "*)
     if fault no-record; then echo 'changed 0'; exit; fi
     echo 'changed 1'
+    if [[ "$*" == *"{\$set: {'slice.0.session.0.ipv4_framed_routes': ['198.51.100.0/24']}}"* ]]; then routes 198.51.100; exit; fi
     if [[ "$*" == *"'user_consent.EDGEAPP_UE_LOCATION': 'CONSENT_GIVEN'"* ]]; then set_ consent; else clear_ consent; revoke; fi ;;
   "exec deploy/nef -c nef -- sh -c touch /tmp/off; "*)
     set_ off
@@ -331,6 +352,21 @@ case "$*" in
   "exec deploy/udr -c udr -- curl "*"/subscription-data/imsi-999700000000111/authentication-data/authentication-status")
     if has status; then printf 200; else printf 404; fi ;;
   "exec deploy/udr -c udr -- sh -c rm -f /var/lib/nextgcore/udr-state.json*") set_ empty ;;
+  "exec deploy/bsf -c bsf -- curl "*"/nbsf-management/v1/pcfBindings?ipv4Addr="*)
+    net="${all##*=}"; net="${net%.9}"
+    if [[ "$(cat "${STUB}/net")" != "${net}" ]] && ! fault both-bound; then exit; fi
+    printf '{"supi":"imsi-%s"%s}' "$(fault other-session && echo 999700000000001 || echo 999700000000111)" \
+      "$(fault no-list || echo ",\"ipv4FrameRouteList\":[\"${net}.0/24\"]")" ;;
+  "exec deploy/ue-exposure -c ue -- ip -4 -o addr show uesimtun0") if fault no-session; then exit; fi; echo '3: uesimtun0 inet 10.45.0.7/32 scope global uesimtun0' ;;
+  "exec deploy/ue-exposure -c ue -- sh -c ip addr replace "*"/32 dev lo && ip route replace 10.45.0.1/32 dev uesimtun0")
+    if fault no-host; then exit 1; fi; net="${all#*replace }"; echo "${net%%/*}" >"${STUB}/host" ;;
+  "exec deploy/upf -c upf -- ping -c 5 -W 2 "*)
+    if [[ "${all##* }" == "$(cat "${STUB}/host")" ]] && ! fault no-downlink; then echo '5 packets transmitted, 5 received, 0% packet loss'
+    else echo '5 packets transmitted, 0 received, 100% packet loss'; exit 1; fi ;;
+  "exec deploy/ue-exposure -c ue -- ping -c 5 -W 2 -I "*" 10.45.0.1")
+    if [[ "$*" == *"-I $(cat "${STUB}/host") "* ]] && ! fault spoofed; then echo '5 packets transmitted, 4 received, 20% packet loss'
+    else echo '5 packets transmitted, 0 received, 100% packet loss'; exit 1; fi ;;
+  "logs deploy/ue-exposure -c ue") cat "${STUB}/ue.log" 2>/dev/null ;;
   "exec deploy/ue-exposure -c ue -- nr-cli --dump") echo ue-111 ;;
   "exec deploy/ue-exposure -c ue -- nr-cli ue-111 --exec status")
     has registered && echo 'rm-state: RM-REGISTERED' || echo 'rm-state: RM-DEREGISTERED'
@@ -362,7 +398,7 @@ restored() { # DIR: the NFs have their configuration back, and no UDM or UDR is 
   cmp -s "${T}/amf.yaml" "$1/stub/amf.yaml" && [[ ! -e "$1/stub/no-udm" && ! -e "$1/stub/no-udr" && ! -e "$1/stub/udr-2" ]] \
     && { [[ ! -e "$1/stub/udr.yaml" ]] || cmp -s "${T}/udr.yaml" "$1/stub/udr.yaml"; }
 }
-passes location events consent refused late loss groups nearby
+passes location events consent refused late loss groups framed nearby
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
 python3 - "${T}" <<'PY' && ok "what the AMF, the UDR and ue-exposure are given" || nok "what the AMF, the UDR and ue-exposure are given"
 import sys, yaml
@@ -437,6 +473,21 @@ at-first|groups|udr=1 udr-2=0
 at-both|groups|udr=1 udr-2=1
 not-read|groups|201 read=503
 not-counted|loss|counted= event=after
+no-qos|framed|the NEF did not start with qos.yaml
+no-list|framed|binding=none
+other-session|framed|binding=imsi-999700000000001 203.0.113.0/24
+no-session|framed|203.0.113.0/24 no host; AF: 201
+no-host|framed|203.0.113.0/24 no host; AF: 201
+no-downlink|framed|to the host=no from it=yes; AF
+spoofed|framed|to the host=yes from it=no; AF
+not-bound|framed|AF: 500 told= released=0
+no-resources|framed|AF: 201 told= released=0
+no-record|framed|the record is not changed
+route-stays|framed|changed: released=0 told=SUCCESSFUL_RESOURCES_ALLOCATION old=imsi-
+other-cause|framed|changed: released=0 told=SUCCESSFUL_RESOURCES_ALLOCATION SESSION_TERMINATION old=none
+not-ended-qos|framed|changed: released=1 told=SUCCESSFUL_RESOURCES_ALLOCATION old=none
+both-bound|framed|SESSION_TERMINATION old=imsi-
+not-back|framed|old=none binding=none
 not-subscribed|nearby|EEC: 201 401
 not-told-eas|nearby|EAS: 201 201 200 told=;
 any-area|nearby|told=first second -first;
@@ -465,6 +516,6 @@ stops two-areas 'has not the lines to change'
 stops no-cli 'the gNB does not get nr-cli'
 stops no-af 'the AF, the EES or the NEF did not start'
 stops crashes 'and was stopped'
-stops restarted 'containers restarted, or are not there: af=0 amf=0 ees=0 gnb=0 nef=0 smf=0 udm=0 udr=1'
+stops restarted 'containers restarted, or are not there: af=0 amf=0 bsf=0 ees=0 gnb=0 nef=0 pcf=0 smf=0 udm=0 udr=1 upf=0'
 [[ ! -e "${T}/unexpected" ]] && ok "no other request" || { nok "other requests"; sort "${T}/unexpected" | uniq -c | head; }
 finish
