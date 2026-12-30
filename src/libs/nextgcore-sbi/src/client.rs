@@ -3927,12 +3927,19 @@ mod tests {
     /// the first one and not for each, and not for a service that nobody had there.
     #[tokio::test]
     async fn the_nrf_is_not_asked_for_each_request_to_a_dead_address() {
-        use crate::context::global_context;
-        use crate::types::NfType;
+        use crate::context::{global_context, NfService};
+        use crate::types::{NfType, SbiServiceType};
         let _guard = crate::context::GLOBAL_FAILOVER_TEST_LOCK.lock().await;
         let ctx = global_context();
         let old = dead_port();
         let smf = smf_profile("smf-3896-old", old.port());
+        let pcf_hits = Arc::new(AtomicUsize::new(0));
+        let pcf_peer = serve_fixed(200, vec![], "{}", pcf_hits.clone()).await;
+        let mut pcf = smf_profile("pcf-3896", pcf_peer.port());
+        let service = SbiServiceType::NpcfSmpolicycontrol;
+        (pcf.nf_type, pcf.services) = (NfType::Pcf, vec![NfService::new("npcf", service)]);
+        pcf.services[0].port = pcf_peer.port();
+        ctx.add_nf_instance(pcf).await;
         ctx.replace_nf_instances(NfType::Smf, vec![smf], Duration::from_secs(3600))
             .await;
         let searches = Arc::new(AtomicUsize::new(0));
@@ -3951,7 +3958,13 @@ mod tests {
             assert!(sent.is_err(), "{path}");
             assert_eq!(searches.load(Ordering::SeqCst), 1, "{path}");
         }
+        assert_eq!(
+            pcf_hits.load(Ordering::SeqCst),
+            0,
+            "no PCF was at the address"
+        );
 
+        ctx.remove_nf_instance("pcf-3896").await;
         ctx.clear_endpoint_failure("127.0.0.1", old.port());
         ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
     }
