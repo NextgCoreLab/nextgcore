@@ -379,6 +379,8 @@ class Cluster(dict):
             return ID.get(self.get('stored'), 'undefined')
         pod, args = args[0].split('/')[-1].replace('gnb-two-', 'gnb-'), args[args.index('--') + 1:]
         ue = self['ue']
+        if args[0] == 'sh' and args[3:4] == ['own-sbi']:  # lib/own-sbi.sh
+            args = ['curl', *args[5:], f'http://10.0.0.9:7777/{args[4]}']
         if args[0] == 'curl':
             return self.http(pod, args)
         if args[0] == 'ping':

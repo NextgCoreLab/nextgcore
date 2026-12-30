@@ -243,12 +243,13 @@ PLMN='"plmnId": {"mcc": "999", "mnc": "70"}'
 SESSION='"mbsSessionId": {"tmgi": {"mbsServiceId": "003235", '"${PLMN}"'}}'
 n2_info() { printf '"n2MbsSmInfo": {"ngapIeType": "%s", "ngapData": {"contentId": "n2"}}' "$1"; }
 # mbs_sbi PATH JSON [HEX]: POSTs JSON, and HEX as its N2 container. The answer, then its status.
+# The AMF listens on the address of its pod only (lib/own-sbi.sh); perl makes the body there.
 mbs_sbi() {
   "${K[@]}" exec deploy/amf -c amf -- sh -c 'perl -e '\''
       $h = "\r\nContent-Type: application/";
       print "--b${h}json\r\n\r\n$ARGV[0]\r\n--b${h}vnd.3gpp.ngap\r\nContent-Id: n2\r\n\r\n", pack("H*", $ARGV[1]), "\r\n--b--\r\n"
     '\'' "$2" "$3" | curl -s --http2-prior-knowledge --max-time 5 -w " %{http_code}" \
-      -H "Content-Type: multipart/related; boundary=b" --data-binary @- "http://127.0.0.1:7777/$1"' \
+      -H "Content-Type: multipart/related; boundary=b" --data-binary @- "http://$(hostname -i | cut -d" " -f1):7777/$1"' \
     mbs-sbi "$1" "$2" "${3:-}" 2>/dev/null
 }
 # ngap NAME: the messages that peer.pl got, each as its type and procedure code.

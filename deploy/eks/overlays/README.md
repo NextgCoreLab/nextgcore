@@ -213,3 +213,9 @@ It then drops the toggles ConfigMap. So one overlay serves every mode.
 What the scripts share is in `deploy/eks/lib/verify.sh` (for `scenario.sh`) and
 `deploy/eks/lib/verify-test.sh` (for `test-scenario.sh`); `verify-amf` uses both. A new overlay
 should use them, and an older one can be moved onto them when it is changed anyway.
+
+The AMF, AUSF, BSF, NSSF, PCF, SMF, UDM and UDR of `k8s/` listen on the address of their pod only:
+`curl http://127.0.0.1:7777` is refused there. `sbi` (in `verify.sh`) and `own_sbi`
+(`deploy/eks/lib/own-sbi.sh`) ask an NF in its pod at the right address.
+`deploy/eks/lib/test_own_address.py` lists the scripts that ask 127.0.0.1 and fails when the NF
+does not listen there.

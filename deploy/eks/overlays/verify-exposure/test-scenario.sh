@@ -253,9 +253,9 @@ case "$*" in
   "exec deploy/af -c af -- sh /af/af.sh token sbi-rt-af 6b1d7e3c-0000-4000-8000-00000000457a")
     if fault no-token || { fault no-other-token && [[ "$*" == *sbi-rt-af* ]]; }; then echo 'no token'; else echo token; fi ;;
   "exec deploy/af -c af -- sh /af/af.sh ask "*) shift 8; ask "$@" ;;
-  "exec deploy/af -c af -- curl "*"http://udr:7777/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-"*) mappings udr "${all##*msisdn-}" ;;
-  "exec deploy/udr-2 -c udr-2 -- curl "*"http://127.0.0.1:7777/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-"*) mappings udr-2 "${all##*msisdn-}" ;;
-  "exec deploy/af -c af -- curl "*"/subscription-data/imsi-999700000000111/authentication-data/authentication-status")
+  "exec deploy/udr -c udr -- curl "*"/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-"*) mappings udr "${all##*msisdn-}" ;;
+  "exec deploy/udr-2 -c udr-2 -- curl "*"/nudr-dr/v2/application-data/ueid-mappings?gpsis=msisdn-"*) mappings udr-2 "${all##*msisdn-}" ;;
+  "exec deploy/udr -c udr -- curl "*"/subscription-data/imsi-999700000000111/authentication-data/authentication-status")
     if has status; then printf 200; else printf 404; fi ;;
   "exec deploy/udr -c udr -- sh -c rm -f /var/lib/nextgcore/udr-state.json*") set_ empty ;;
   "exec deploy/ue-exposure -c ue -- nr-cli --dump") echo ue-111 ;;

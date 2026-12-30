@@ -179,7 +179,7 @@ case_ue_ambr() {
   seen+=" dscp=$(sed -nE 's/^out .* dscp=([0-9]+) type=255 .* to=5001$/\1/p' "${S}/tap.txt" | sort -u | xargs)"
 }
 gbr_flow() { # UE-ADDRESS: an AF asks for a flow for UDP with port 5001 of the server; the status of the PCF
-  post pcf http://127.0.0.1:7777/npcf-policyauthorization/v1/app-sessions "{\"ascReqData\": {
+  own_post pcf npcf-policyauthorization/v1/app-sessions "{\"ascReqData\": {
     \"notifUri\": \"http://127.0.0.1:1/af\", \"suppFeat\": \"0\", \"ueIpv4\": \"$1\", \"dnn\": \"internet\",
     \"medComponents\": {\"1\": {\"medCompN\": 1, \"medType\": \"AUDIO\", \"fStatus\": \"ENABLED\", \"marBwUl\": \"1 Mbps\", \"marBwDl\": \"1 Mbps\",
       \"medSubComps\": {\"1\": {\"fNum\": 1, \"fDescs\": [\"permit out 17 from 10.45.0.1 5001 to $1\"]}}}}}}"
@@ -329,9 +329,8 @@ case_warnings() {
   # The base gNB would answer as well.
   stop gnb || { seen="the gNB of the base does not stop"; return; }
   warn() { # as a CBCF: the status of the AMF
-    python3 "${here}/pws.py" "$@" | "${K[@]}" exec -i deployment/amf -c amf -- curl -s -o /dev/null -w '%{http_code}' \
-      --http2-prior-knowledge --max-time 20 -H 'Content-Type: multipart/related; boundary=ran' --data-binary @- \
-      http://127.0.0.1:7777/namf-comm/v1/non-ue-n2-messages/transfer 2>/dev/null
+    python3 "${here}/pws.py" "$@" | own_sbi amf namf-comm/v1/non-ue-n2-messages/transfer -o /dev/null -w '%{http_code}' \
+      --max-time 20 -H 'Content-Type: multipart/related; boundary=ran' --data-binary @- 2>/dev/null
   }
   shown() { cli ue0 warnings >"${S}/warnings.txt"; grep -c 'message-identifier:' "${S}/warnings.txt"; }
   is_shown() { (($(shown) >= 1)); }
@@ -522,7 +521,7 @@ case_ursp() {
        "timeWindow": {"startTime": "2026-01-01T00:00:00Z", "stopTime": "2036-01-01T00:00:00Z"},
        "locationCriteria": {"tais": [{"plmnId": {"mcc": "999", "mnc": "70"}, "tac": "000001"}]}}]},
     {"precedence": 255, "trafficDescriptor": {"matchAll": true}, "routeSelectionDescriptors": [{"precedence": 1, "dnn": "internet", "snssai": {"sst": 1}}]}]'
-  status="$(post udr http://127.0.0.1:7777/nudr-dr/v1/policy-data/ues/imsi-999700000001008/ue-policy-set \
+  status="$(own_post udr nudr-dr/v1/policy-data/ues/imsi-999700000001008/ue-policy-set \
     "{\"subscPolicySections\": {}, \"urspRules\": ${rules}}" -X PUT)"
   start_gnb || return
   wire_bg tap.txt gnb-ran tap 90 38412 || { seen="no capture: $(cat "${S}/tap.txt")"; return; }
