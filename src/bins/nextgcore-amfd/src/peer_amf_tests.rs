@@ -153,7 +153,7 @@ fn ue_context() -> Value {
 /// #2839: the context is in use as it was given, with the NAS keys of its K_AMF.
 #[test]
 fn a_received_security_context_is_in_use_2839() {
-    let Ok(read) = ReceivedSecurity::read(&ue_context(), &[2, 1], &[0, 1]) else {
+    let Ok(read) = ReceivedSecurity::read(&ue_context(), &[2, 1], &[1, 0]) else {
         panic!("a good context");
     };
     let mut ue = AmfUe::new(1, 1);
@@ -202,7 +202,7 @@ fn an_unusable_security_context_is_refused_2839() {
         let mut context = ue_context();
         let (parent, name) = member.rsplit_once('/').expect("a pointer");
         context.pointer_mut(parent).expect("there")[name] = value.clone();
-        let read = ReceivedSecurity::read(&context, &[2, 1], &[0, 1]);
+        let read = ReceivedSecurity::read(&context, &[2, 1], &[1, 0]);
         assert!(read.is_err(), "{member} = {value}");
     }
 }
@@ -424,7 +424,7 @@ fn a_context_without_a_next_hop_is_for_a_registration_3274() {
     let seaf = context["seafData"].as_object_mut().expect("an object");
     seaf.remove("nh");
     seaf.remove("ncc");
-    assert!(ReceivedSecurity::read(&context, &[2, 1], &[0, 1]).is_err());
+    assert!(ReceivedSecurity::read(&context, &[2, 1], &[1, 0]).is_err());
     let read = ReceivedSecurity::read_without_next_hop(&context, &[2, 1], &[0, 1]);
     let Ok(read) = read else {
         panic!("a good context");
@@ -469,7 +469,7 @@ fn a_derived_kamf_comes_with_a_nas_container_3578() {
         "keyAmfHDerivationInd": true,
     });
     context["mmContextList"][1]["nasDownlinkCount"] = json!(0x23_4567);
-    let Ok(read) = ReceivedSecurity::read(&context, &[2, 1], &[0, 1]) else {
+    let Ok(read) = ReceivedSecurity::read(&context, &[2, 1], &[1, 0]) else {
         panic!("a good context");
     };
     let mut ue = AmfUe::new(1, 1);
@@ -491,18 +491,23 @@ fn a_derived_kamf_comes_with_a_nas_container_3578() {
     assert_eq!((k, g), (octets(kamf), octets(kgnb)));
 }
 
-/// #3578: algorithms that are not allowed here are replaced by those that the UE has too.
+/// #3578, #3985: the UE gets the first algorithms of this AMF that it has, and is told when they
+/// are others than before.
 #[test]
 fn other_nas_algorithms_are_selected_3578() {
     // The capability of the UE has NEA0 to NEA2 and NIA0 to NIA2.
-    let cases: [(&str, &[u8], &[u8], Option<(u8, u8)>); 7] = [
-        ("both allowed", &[1, 2], &[0, 1], Some((2, 1))),
-        ("another NIA", &[1], &[0, 1], Some((1, 1))),
-        ("another NEA", &[1, 2], &[0, 2], Some((2, 2))),
-        ("both", &[1, 3], &[0, 3], Some((1, 0))),
-        ("no NIA", &[3], &[0, 1], None),
-        ("only the null integrity", &[0], &[0, 1], None),
-        ("no NEA", &[1, 2], &[3], None),
+    let cases: [(&str, &[u8], &[u8], Option<(u8, u8)>); 11] = [
+        ("those of the UE", &[2, 1], &[1, 0], Some((2, 1))),
+        ("another NIA", &[1], &[1, 0], Some((1, 1))),
+        ("another NEA", &[2, 1], &[2, 0], Some((2, 2))),
+        ("both", &[1, 3], &[3, 0], Some((1, 0))),
+        ("another NIA first", &[1, 2], &[1, 0], Some((1, 1))),
+        ("another NEA first", &[3, 2, 1], &[3, 2, 1], Some((2, 2))),
+        ("null ones first", &[0, 1], &[0, 1], Some((1, 1))),
+        ("no ciphering", &[2, 1], &[0], Some((2, 0))),
+        ("no NIA", &[3], &[1, 0], None),
+        ("only the null integrity", &[0], &[1, 0], None),
+        ("no NEA", &[2, 1], &[3], None),
     ];
     for (what, integrity, ciphering, selected) in cases {
         let read = ReceivedSecurity::read(&ue_context(), integrity, ciphering);

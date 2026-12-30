@@ -1312,21 +1312,20 @@ impl N26Server {
         };
 
         // Step 3: the mapped 5G security context, with the AMF's configured algorithm
-        // preference -- the same masks the Security Mode Command path selects from.
-        let (nia_mask, nea_mask, served_guami) = {
+        // preference -- the same one the Security Mode Command path selects by.
+        let ((integrity, ciphering), served_guami) = {
             let ctx = amf_self();
             let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
             (
-                crate::ngap_path::algorithm_order_to_mask(&guard.integrity_order, 0x0E),
-                crate::ngap_path::algorithm_order_to_mask(&guard.ciphering_order, 0x0F),
+                crate::ngap_path::allowed_nas_algorithms(&guard),
                 guard.served_guami.first().cloned(),
             )
         };
         let mapped = match eps::map_eps_security_context(
             &request.security,
             None,
-            nia_mask,
-            nea_mask,
+            &integrity,
+            &ciphering,
             |alg, key, count, message| {
                 crate::nas_security::nas_mac_calculate(alg, key, count, 1, 1, message)
             },
