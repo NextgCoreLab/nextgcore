@@ -363,6 +363,41 @@ async fn an_inherited_seid_brings_its_records_3232() {
     next.persist();
     let last = file.start();
     assert_eq!(last.far_peers.read().unwrap().len(), 0);
+    assert_eq!(last.session_upfs.read().unwrap().len(), 0);
+}
+
+/// Records under an inherited SEID come and go while the state is written: none stays in the
+/// file. After each write the whole state is compared with what is in the file.
+#[tokio::test]
+async fn records_that_go_during_a_write_do_not_stay_3232() {
+    let _state = PROCESS_STATE_TEST_LOCK.lock().await;
+    let file = File::new("races");
+    let ctx = file.start();
+    let over = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for n in 0..3000u64 {
+                let (seid, sm_ref) = (5 + n % 3, (n % 3).to_string());
+                let peer = peer("127.0.0.9");
+                ctx.far_peers.write().unwrap().insert(seid, peer);
+                let upf = "upf".to_string();
+                ctx.session_upfs.write().unwrap().insert(seid, upf);
+                let seids = &ctx.cp_n4_seids;
+                seids.write().unwrap().insert(sm_ref.clone(), seid);
+                ctx.session_upfs.write().unwrap().remove(&seid);
+                seids.write().unwrap().remove(&sm_ref);
+                ctx.far_peers.write().unwrap().remove(&seid);
+            }
+            over.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        while !over.load(std::sync::atomic::Ordering::SeqCst) {
+            ctx.persist();
+        }
+    });
+    ctx.persist();
+    let next = file.start();
+    assert_eq!(next.far_peers.read().unwrap().len(), 0);
+    assert_eq!(next.session_upfs.read().unwrap().len(), 0);
 }
 
 /// The records that are in no map of the context: addresses, resting prefixes, cleanups and

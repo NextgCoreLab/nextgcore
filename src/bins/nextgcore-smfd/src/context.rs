@@ -3016,7 +3016,7 @@ impl SmfContext {
                     None
                 }
             })
-            // One that ended while the snapshot was taken is in both.
+            // One that ended while the records were taken is in both.
             .filter(|k: &crate::usage_mon::Kept| {
                 let binding = policy_bindings.get(&k.reference);
                 binding.is_none_or(|b| b.usage.charging.is_none())
@@ -3103,7 +3103,7 @@ impl SmfContext {
             })
             .collect();
         let restored_refs: Vec<String> = pfcp_sessions.keys().cloned().collect();
-        // One lock at a time, as in `snapshot`.
+        // One lock at a time, as when the records are taken for a write.
         if let Ok(mut map) = self.pfcp_sessions.write() {
             map.extend(pfcp_sessions);
         }
@@ -3419,11 +3419,10 @@ impl SmfContext {
         }
     }
 
-    /// Write the snapshot after a mutation. A no-op with no state file, and
-    /// refused (loudly) when the previous load failed.
+    /// Have what changed written, after a mutation. A no-op with no state file.
     ///
     /// **Every caller must have dropped its write guards first.** `persist` ->
-    /// `snapshot` takes read locks on the same maps and `std::sync::RwLock` is not
+    /// `take_batch` locks the same maps and `std::sync::RwLock` is not
     /// reentrant, so calling this while still holding `pfcp_sessions.write()` or
     /// `policy_bindings.write()` deadlocks the calling thread. Every call site
     /// closes its `if let Ok(mut …) = ….write()` block first.

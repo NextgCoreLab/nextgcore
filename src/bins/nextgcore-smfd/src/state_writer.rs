@@ -1,10 +1,9 @@
 //! Writing the durable state of the SMF off the request path (#3232).
 //!
-//! The state is one document, so one write covers every change made before its snapshot
-//! was taken. One thread writes: a change asks for a write ([`request`]), and changes that
-//! come while one is running share the next. The snapshot is taken under the context's
-//! read lock and written after it is released, so nobody waits for the disk but the
-//! callers whose change it is.
+//! One thread writes: a change asks for a write ([`request`]), and changes that come while one
+//! is running share the next. What changed is taken under the context's read lock and written
+//! after it is released ([`crate::context::state_records`]), so nobody waits for the disk but
+//! the callers whose change it is.
 //!
 //! Those wait in [`written`]: before the answer to the request that made the change
 //! ([`on_disk`]), and before a message to another NF or a UPF that follows from it. A
@@ -81,7 +80,7 @@ pub(crate) fn observe(elapsed: Duration, failed: bool) {
 /// The writes, for `/metrics`.
 pub(crate) fn render(out: &mut String) {
     let name = "smf_state_write_duration_seconds";
-    let help = "Time of one write of the state file, with its snapshot";
+    let help = "Time of one write of the state file";
     nextgcore_metrics::nf::write_header(out, name, "histogram", help);
     let mut count = 0;
     for (i, writes) in WRITES.iter().enumerate() {

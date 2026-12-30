@@ -156,17 +156,15 @@ impl<K: Clone + Eq + Hash, V: Clone + Sync> Noted<K, V> {
     /// The records of the noted keys, with `None` for one that is gone, and all records when
     /// `whole`. The notes are cleared.
     fn take(&mut self, whole: bool) -> Taken<K, V> {
-        let changed = std::mem::take(&mut self.changed);
-        let changed = changed.into_iter().map(|key| {
+        let changed = std::mem::take(&mut self.changed).into_iter();
+        let changed = changed.map(|key| {
             let value = self.map.get(&key).cloned();
             (key, value)
         });
         let changed = changed.collect();
-        let all = self.map.iter().map(|(k, v)| (k.clone(), v.clone()));
-        Taken {
-            changed,
-            whole: whole.then(|| all.collect()).unwrap_or_default(),
-        }
+        let all = self.map.iter().filter(|_| whole);
+        let whole = all.map(|(k, v)| (k.clone(), v.clone())).collect();
+        Taken { changed, whole }
     }
 }
 
@@ -280,10 +278,22 @@ fn some<K, V>(records: Vec<(K, V)>) -> impl Iterator<Item = (K, Option<V>)> {
     records.into_iter().map(|(key, value)| (key, Some(value)))
 }
 
+/// The hash of the JSON of `value`, without a copy of it.
 fn hash(value: &Value) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    value.to_string().hash(&mut hasher);
-    hasher.finish()
+    struct Text(std::collections::hash_map::DefaultHasher);
+    impl std::io::Write for Text {
+        fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+            self.0.write(text);
+            Ok(text.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut text = Text(std::collections::hash_map::DefaultHasher::new());
+    // It cannot fail: a value is JSON, and the hasher takes all.
+    let _ = serde_json::to_writer(&mut text, value);
+    text.0.finish()
 }
 
 /// The state file, and what it has.
@@ -465,11 +475,17 @@ impl Records {
                 true => None,
                 false => Some(self.changes(batch)?),
             };
+            let (started, before) = (Instant::now(), self.log.len());
             let ops = self.everything(batch)?;
             let compacted = self.log.compact(&ops);
             self.compact_at = None;
             match (compacted, changes) {
                 (Ok(()), _) => {
+                    log::info!(
+                        "SMF state: written whole in {} ms, {} bytes ({before} before)",
+                        started.elapsed().as_millis(),
+                        self.log.len()
+                    );
                     #[cfg(test)]
                     {
                         self.written.clear();
@@ -518,10 +534,20 @@ impl Records {
         let all = read(self.everything(batch).expect("all of it"));
         (self.bindings, self.inherited) = kept;
         let written = read(self.written.values().cloned().collect());
-        if written != all {
-            eprintln!("The state file has not all changes:\n{written:#}\n---\n{all:#}");
-            std::process::abort();
+        if written == all {
+            return;
         }
+        for (what, there) in all.as_object().expect("an object") {
+            if written[what] != *there {
+                // Not `eprintln`, which a test captures.
+                let in_file = &written[what];
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!("{what} is\n{there}\nand the state file has\n{in_file}\n"),
+                );
+            }
+        }
+        std::process::abort();
     }
 
     fn append(&mut self, ops: &[Value]) -> Result<(), String> {
@@ -644,7 +670,8 @@ fn document(ops: Vec<Value>) -> Result<Value, String> {
         .map(|(prefix, (_, since))| (prefix, since))
         .collect();
     let allocations: Vec<String> = take(kind::IPV4).into_keys().collect();
-    Ok(serde_json::json!({
+    let kept = list(take(kind::KEPT_CHARGING));
+    let mut doc = serde_json::json!({
         "version": version,
         "pfcpSessions": object(sessions),
         "policyBindings": object(take(kind::BINDING)),
@@ -659,8 +686,11 @@ fn document(ops: Vec<Value>) -> Result<Value, String> {
         "bootEpoch": boot_epoch,
         "pendingCleanups": cleanups,
         "pendingN4Deletions": list(take(kind::N4_DELETION)),
-        "keptCharging": list(take(kind::KEPT_CHARGING)),
-    }))
+    });
+    if kept.as_array().is_some_and(|k| !k.is_empty()) {
+        doc["keptCharging"] = kept;
+    }
+    Ok(doc)
 }
 
 /// Held shared by a change of several records ([`change`]), and exclusively while the records
@@ -749,8 +779,8 @@ impl SmfContext {
         set(&self.failed_up_paths, noting);
     }
 
-    /// Take the records to write. The guard of each map is held for its own copy only, so no
-    /// order between them matters.
+    /// Take the records to write. The guard of each map is held for its own records only, so
+    /// no order between them matters.
     fn take_batch(&self, whole: bool) -> Batch {
         fn take<K: Clone + Eq + Hash, V: Clone + Sync>(
             map: &RwLock<Noted<K, V>>,
@@ -760,67 +790,59 @@ impl SmfContext {
             map.take(whole || cfg!(test))
         }
         let _none_runs = RUNNING.write().unwrap_or_else(PoisonError::into_inner);
-        let mut batch = Batch {
-            sessions: take(&self.pfcp_sessions, whole),
-            bindings: take(&self.policy_bindings, whole),
-            cp_n4_seids: take(&self.cp_n4_seids, whole),
-            far_peers: take(&self.far_peers, whole),
-            session_upfs: take(&self.session_upfs, whole),
-            iupf_legs: take(&self.iupf_legs, whole),
-            uplinks: take(&self.upf_ul_endpoints, whole),
-            failed_paths: take(&self.failed_up_paths, whole),
-            others: Others::default(),
-            boot_epoch: self.boot_epoch.load(Ordering::SeqCst),
-            whole,
+        let (cp_n4_seids, inherited) = {
+            let map = &self.cp_n4_seids;
+            let mut map = map.write().unwrap_or_else(PoisonError::into_inner);
+            let inherited: HashSet<u64> = map.values().copied().collect();
+            (map.take(whole || cfg!(test)), inherited)
         };
-        // After the bindings: a charging session that ends meanwhile is then in both, not in
-        // none.
-        batch.others = self.others();
-        self.only_of_5gs(&mut batch);
-        batch
-    }
-
-    /// Of what is under the SEID of a session, leave the 5G sessions. When an SM context
-    /// inherits a SEID, or its session goes, the records under the SEID come or go with it.
-    fn only_of_5gs(&self, batch: &mut Batch) {
-        let inherited: HashSet<u64> = read_through(&self.cp_n4_seids, "cp_n4_seids")
-            .values()
-            .copied()
-            .collect();
-        let came = batch.cp_n4_seids.changed.iter();
+        // Of what is under the SEID of a session the file has the 5G sessions only. When an SM
+        // context inherits a SEID, what is there already comes with it.
+        let came = cp_n4_seids.changed.iter();
         let came: Vec<u64> = came.filter_map(|(_, seid)| *seid).collect();
-        fn add<V: Clone + Sync>(
+        let of_5gs = |seid: u64| {
+            (seid >= FIVE_G_CP_SEID_BASE && !crate::iupf::is_leg_seid(seid))
+                || inherited.contains(&seid)
+        };
+        fn take_by_seid<V: Clone + Sync>(
             map: &RwLock<Noted<u64, V>>,
-            taken: &mut Taken<u64, V>,
+            whole: bool,
             came: &[u64],
-            inherited: &HashSet<u64>,
-        ) {
-            let map = read_through(map, "SEID");
-            for seid in came {
-                if !taken.changed.iter().any(|(s, _)| s == seid) {
-                    let value = map.get(seid).cloned();
-                    taken.changed.extend(value.map(|v| (*seid, Some(v))));
+            of_5gs: impl Fn(u64) -> bool,
+        ) -> Taken<u64, V> {
+            {
+                let mut map = map.write().unwrap_or_else(PoisonError::into_inner);
+                for seid in came {
+                    if map.contains_key(seid) {
+                        map.note(seid);
+                    }
                 }
             }
-            let is_5g = |seid: u64| {
-                (seid >= FIVE_G_CP_SEID_BASE && !crate::iupf::is_leg_seid(seid))
-                    || inherited.contains(&seid)
-            };
+            let mut taken = take(map, whole);
             for (seid, value) in &mut taken.changed {
-                if !is_5g(*seid) {
+                if !of_5gs(*seid) {
                     *value = None;
                 }
             }
-            taken.whole.retain(|(seid, _)| is_5g(*seid));
+            taken.whole.retain(|(seid, _)| of_5gs(*seid));
+            taken
         }
-        add(&self.far_peers, &mut batch.far_peers, &came, &inherited);
-        add(
-            &self.session_upfs,
-            &mut batch.session_upfs,
-            &came,
-            &inherited,
-        );
-        add(&self.iupf_legs, &mut batch.iupf_legs, &came, &inherited);
+        let bindings = take(&self.policy_bindings, whole);
+        Batch {
+            sessions: take(&self.pfcp_sessions, whole),
+            cp_n4_seids,
+            far_peers: take_by_seid(&self.far_peers, whole, &came, of_5gs),
+            session_upfs: take_by_seid(&self.session_upfs, whole, &came, of_5gs),
+            iupf_legs: take_by_seid(&self.iupf_legs, whole, &came, of_5gs),
+            uplinks: take(&self.upf_ul_endpoints, whole),
+            failed_paths: take(&self.failed_up_paths, whole),
+            bindings,
+            // After the bindings: a charging session that ends meanwhile is then in both, not
+            // in none.
+            others: self.others(),
+            boot_epoch: self.boot_epoch.load(Ordering::SeqCst),
+            whole,
+        }
     }
 
     fn others(&self) -> Others {
