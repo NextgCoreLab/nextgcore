@@ -5,8 +5,12 @@
 //! instance (TS 29.510 §5.2.2.2.2 and the like). Discovery does not find an NRF, so
 //! nothing says that the address in such a redirect is one. The operator lists the
 //! instances in [`OTHER_NRFS_ENV`], and only a redirect to one of them is followed.
+//!
+//! The list has no NF instance IDs. That of an instance is known from a token that it gave
+//! (`learn_id`), and with it which tokens are for that instance (#3950).
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::client::{parse_connect_target, ConnectTarget};
 use crate::types::UriScheme;
@@ -69,6 +73,36 @@ pub(crate) fn redirected_to(status: u16, location: Option<&str>) -> Option<&str>
     None
 }
 
+/// The NF instance ID of the NRF at each address where a token request was redirected to,
+/// by the base URI of that address.
+fn ids() -> MutexGuard<'static, HashMap<String, String>> {
+    static IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let ids = IDS.get_or_init(Default::default);
+    ids.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The NRF at `uri`, one of the other instances, gave `token`: its `iss` is the ID of that
+/// NRF (TS 29.510 Table 6.3.5.2.4-1). Without an `iss` its ID is not known any more.
+pub(crate) fn learn_id(uri: &str, token: &str) {
+    let Some(nrf) = parse_connect_target(uri).ok().filter(is_one) else {
+        return;
+    };
+    let issuer = crate::oauth::decode_jwt_parts(token)
+        .ok()
+        .and_then(|(_, claims, _)| serde_json::from_slice::<serde_json::Value>(&claims).ok())
+        .and_then(|claims| claims["iss"].as_str().map(String::from))
+        .filter(|iss| !iss.is_empty());
+    match issuer {
+        Some(iss) => ids().insert(nrf.base_uri(), iss),
+        None => ids().remove(&nrf.base_uri()),
+    };
+}
+
+/// The NF instance ID of the NRF at `target`, when it gave a token there.
+pub(crate) fn id_at(target: &ConnectTarget) -> Option<String> {
+    ids().get(&target.base_uri()).cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +131,15 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Of an address that is not in the list nothing is kept. The list of this process is empty,
+    /// so the other half is in `tests/nrf_redirect_token_3950.rs`.
+    #[test]
+    fn no_id_is_learned_of_an_unlisted_nrf_3950() {
+        let token = "e30.eyJpc3MiOiJucmYtMiJ9.c2ln"; // {"iss":"nrf-2"}
+        learn_id("https://nrf2.example/oauth2/token", token);
+        let target = parse_connect_target("https://nrf2.example/").expect("a URI");
+        assert_eq!(id_at(&target), None);
     }
 }
