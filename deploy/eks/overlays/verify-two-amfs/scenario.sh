@@ -126,8 +126,8 @@ env_back() { # what `amfs` set for the case; the token switch has a value of its
   for v in ${changed_env}; do
     if [[ "${v}" == NEXTGCORE_SBI_OAUTH2_REQUIRE ]]; then names+=("${v}=1"); else names+=("${v}-"); fi
   done
+  ((${#names[@]} == 0)) || "${K[@]}" set env deployment/amf deployment/amf-2 "${names[@]}" >/dev/null || return
   changed_env=""
-  ((${#names[@]} == 0)) || "${K[@]}" set env deployment/amf deployment/amf-2 "${names[@]}" >/dev/null
 }
 ues_at() { # AMF: how many UEs are registered there
   on "$1" curl -sf --max-time 5 http://127.0.0.1:9090/metrics 2>/dev/null \

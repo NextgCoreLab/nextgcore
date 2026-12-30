@@ -54,7 +54,8 @@ selected() { # AMF: the slices of its last registration
 }
 case_amf_of_slices() {
   # An AMF of the dev profile that asks for tokens takes no registration from another one: the
-  # request has none. No AMF serves SST 3, so the gNB does not choose the AMF by the slices, but by
+  # request has none. With AMF_UNSAFE_ACCEPT_ANY_AMF it takes one from anybody, so this case does not
+  # cover how an AMF of the production profile knows the other one: by its certificate. No AMF serves SST 3, so the gNB does not choose the AMF by the slices, but by
   # the capacity.
   without_tokens || return
   amfs 's/^( *set:) 1$/\1 2/' '' "${SST_2}"'

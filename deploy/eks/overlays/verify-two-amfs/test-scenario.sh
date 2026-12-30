@@ -221,6 +221,24 @@ fault_runs() { # each in a directory of its own, a few at a time
   wait
 }
 fault_runs
+# The settings come back after a case that fails, and when the scenario is stopped in the middle.
+given_back() { # RUN
+  cmp "${T}/$1/stub/nssf.yaml" "${T}/nssf.yaml" && cmp "${T}/$1/stub/amf.yaml" "${T}/amf.yaml" && python3 - "${T}/$1/stub/state.json" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+got = {k: state[k] for k in ('tokens', 'env', 'amf-2-stopped')}
+assert got == {'tokens': '1', 'env': [], 'amf-2-stopped': False}, got
+PY
+}
+row="$(grep -n '^refused amf-of-slices ' "${T}/faults" | cut -d: -f1)"
+given_back "fault-${row}" && ok "a case that fails gives its settings back" || nok "a case that fails gives its settings back"
+mkdir -p "${T}/cut/stub"
+echo 1000 >"${T}/cut/stub/clock"
+PATH="${T}/bin:${PATH}" STUB="${T}/cut/stub" FILES="${T}" FAULT=interrupted NAMESPACE=nextg-demo VERIFY_CASE=amf-of-slices \
+  VERIFY_POLL=0 OUT="${T}/cut" bash -c 'echo $$ >"${STUB}/pid"; exec "$0"' "${here}/scenario.sh" >"${T}/cut/log" 2>&1
+[[ $? == 143 ]] && ! grep -q '^\(PASS\|FAIL\) ' "${T}/cut/log" && given_back cut \
+  && ok "a scenario that is stopped gives its settings back" || { nok "a scenario that is stopped gives its settings back"; cat "${T}/cut/log"; }
+
 i=0
 while read -r fault case text; do
   i=$((i + 1)) log="${T}/fault-${i}/log"

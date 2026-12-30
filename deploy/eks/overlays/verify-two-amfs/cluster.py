@@ -201,6 +201,11 @@ class Cluster(dict):
 
     def started(self):
         n = self.ues()
+        # Only these two cases run without tokens: the first in all NFs, the other in the AMFs.
+        off = 'NEXTGCORE_SBI_OAUTH2_REQUIRE=0' in self['env']
+        if self['tokens'] != '1' and not self.case('amf-of-slices') \
+                or off and not (self.case('amf-of-slices') or self.case('broadcast')):
+            raise SystemExit('a case runs without tokens')
         if self.case('amf-of-slices'):
             self.with_slices()
             return
@@ -335,6 +340,8 @@ class Cluster(dict):
             self.killed()
         elif pod == SECOND:
             self['amf-2-stopped'] = which == 'STOP'
+            if fault('interrupted') and which == 'STOP':
+                os.kill(int(open(STUB + '/pid').read()), 15)
             if fault('no-stop'):
                 return ''
         elif pod == 'gnb-0':
