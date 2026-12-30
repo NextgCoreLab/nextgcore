@@ -20,6 +20,10 @@
 #                         same, begin and end the same, and the other NFs get the same 403 there.
 #                         Then the SCP also finds the producers and asks for the tokens. It takes
 #                         no request without a certificate, nor one in the name of another NF.
+#   nswo           #2657  An NSWOF authenticates the UE of the base for a WLAN: 403 unless its record
+#                         allows that, then it gets the MSK that the UE has, and no KSEAF. An AMF
+#                         gets 403 for it, and the NSWOF for the 5GS. The UE still accepts a
+#                         steering of roaming, so the KAUSF of its registration has stayed.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen; exit 0
 # only if all pass and no container has restarted. At the end, also of a run that is stopped, the
@@ -27,7 +31,7 @@
 # inside the namespace: no port-forward, nothing published. Captures, which have no token, under
 # $OUT/scenario/.
 set -uo pipefail
-CASES="credentials registrations mbs-owner issuer scp"
+CASES="credentials registrations mbs-owner issuer scp nswo"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
@@ -121,6 +125,19 @@ directly() { # the NFs of the base as they were
 passed_on() { # METHOD RESOURCE: by the SCP, a request for the UDM about the UE of the base
   yes_if in_log scp "SCP: $1 /${REGISTRATIONS}/$2[ ?]"
 }
+RECORD="" # while the record of the UE of the base has more than before
+record() { # JAVASCRIPT: an update of that record
+  local pod
+  pod="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
+  "${K[@]}" exec "${pod:-none}" -- mongosh --quiet nextgcore --eval \
+    "print('matched ' + db.subscribers.updateOne({imsi: '${FIRST_UE}'}, $1).matchedCount)" 2>&1 | grep -qx 'matched 1'
+}
+ue_keys() { # `K OPc` of the UE of the base, in hex
+  config nextgsim-configs ue.yaml | sed -nE 's/^(key|op): \[(.*)\].*/\2/p' | sed 's/0x//g; s/[, ]//g' | tr A-F a-f | xargs
+}
+nswo() { # NF NETWORK-NAME: caller.sh nswo for the UE of the base
+  ue_keys | "${K[@]}" exec -i deploy/callers -c callers -- sh /verify/caller.sh nswo "$@" "${FIRST_UE}" 2>/dev/null
+}
 ue_ready() { # the UE of the base has its session, anew unless it has one
   has_address ue || { roll ue && wait_for 180 has_address ue; } || { seen+="the UE has no session"; return 1; }
 }
@@ -129,8 +146,9 @@ restore() {
   local nf rc=0
   [[ -z "${ISSUER}" ]] || issuer "$(id_of nrf)" || rc=1
   [[ -z "${RELAYED}" ]] || directly || rc=1
+  [[ -z "${RECORD}" ]] || record "{\$unset: {'security.nswoAllowed': '', sor_info: ''}}" && RECORD="" || rc=1
   scale mbsmf 0 || rc=1
-  for nf in smf-2 amf-2 nef sbi-rt-nef; do call leave "${nf}" "$(id_of "${nf}")" >/dev/null; done
+  for nf in smf-2 amf-2 nef sbi-rt-nef nswof; do call leave "${nf}" "$(id_of "${nf}")" >/dev/null; done
   return "${rc}"
 }
 
@@ -234,6 +252,22 @@ case_scp() {
   directly || return 1
   [[ "${seen}" == "own: ${REGISTERED}; the SCP passed on: AMF=yes SMF=yes end=yes; no-certificate=000 | \
 scp: ${REGISTERED}; the SCP passed on: AMF=yes SMF=yes end=yes; no-certificate=000 found=200 other-name=403 ACCESS_TOKEN_DENIED" ]]
+}
+case_nswo() {
+  local steered
+  ue_ready && enter nswof AUSF nausf-auth && enter amf-2 AUSF nausf-auth || return 1
+  seen="not allowed: $(nswo nswof 5G:NSWO)"
+  RECORD=yes
+  record "{\$set: {'security.nswoAllowed': true}}" || { seen+="; the record is not changed"; return 1; }
+  allowed() { [[ "$(nswo nswof 5G:NSWO)" != 403* ]]; }
+  wait_for 30 allowed
+  seen+="; allowed: $(nswo nswof 5G:NSWO) by-an-AMF: $(nswo amf-2 5G:NSWO) for-the-5GS: $(nswo nswof 5G:mnc070.mcc999.3gppnetwork.org)"
+  record "{\$set: {sor_info: {steeringContainer: [{plmnId: {mcc: '001', mnc: '01'}, accessTechList: ['NR']}, {plmnId: {mcc: '001', mnc: '02'}, accessTechList: ['NR']}], ackInd: true}}}" \
+    || { seen+="; the record is not changed"; return 1; }
+  steered=$(yes_if wait_for 60 in_log ue 'Steering of roaming: 2 preferred PLMN')
+  seen+="; the UE: steered=${steered} check-failed=$(yes_if in_log ue 'fails the security check') session=$(yes_if has_address ue)"
+  [[ "${seen}" == "not allowed: 403 AUTHENTICATION_REJECTED; allowed: EAP_AKA_PRIME AUTHENTICATION_SUCCESS msk=same kSeaf=no \
+by-an-AMF: 403 for-the-5GS: 403 SERVING_NETWORK_NOT_AUTHORIZED; the UE: steered=yes check-failed=no session=yes" ]]
 }
 
 for nf in callers "${BASE[@]}"; do rolled "${nf}" || die "${nf} did not become ready"; done

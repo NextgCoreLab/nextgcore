@@ -53,7 +53,7 @@ assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities
 assert not any('hostPath' in v for v in pod['volumes'])
 mounts = {m['name']: m['mountPath'] for m in c['volumeMounts']}
 secrets = {v['name']: v['secret']['secretName'] for v in pod['volumes'] if 'secret' in v}
-assert secrets == {n: 'nf-tls-' + n for n in ('smf-2', 'amf-2', 'pcf', 'nef', 'sbi-rt-nef')}
+assert secrets == {n: 'nf-tls-' + n for n in ('smf-2', 'amf-2', 'pcf', 'nef', 'sbi-rt-nef', 'nswof')}
 assert all(mounts[n] == '/etc/nextgcore/certs/' + n and n in ids for n in secrets) and mounts['script'] == '/verify'
 env = {e['name']: e['value'] for e in c['env']}
 assert env['CALLER_IDS'].split() == [ids[n] for n in secrets] and env['NEXTGCORE_NRF_TLS_SERVER_NAME'] == 'nrf'
@@ -101,16 +101,21 @@ asks="$(tail -5 "${CURLS}" | sed "s|${T}/caller/||g")"
   && openssl x509 -in "${own}/foreign.crt" -noout -text | grep -q 'URI:urn:uuid:0-1, DNS:smf-2' \
   && [[ -z "$(find "${own}" -type f -perm +077 2>/dev/null || find "${own}" -type f -perm /077)" ]] \
   && ok "caller.sh: the certificate of another CA" || nok "caller.sh: the certificate of another CA"
+# The UE of the NSWO case, with a request and an answer that another implementation made from test
+# set 1 of TS 35.208.
+nswo_answers() { perl "${here}/nswo.pl" "$1" 999700000000001 <<<"$(printf '%s\n' "465b5ce8b199b49faa5f0a2ee238a6bc cd63cb71954a9f4e48a5994e37a02baf" "AQcAVDIBAAABBQAAI1U8vpY3qJ0hiuZNrke/NQIFAABV8yi0NXe5uUqf+sNU36+zGAEAARcDAAc1RzpOU1dPAAsFAAAgSy5O4d7XEEx5atTCrogC")" 2>/dev/null; }
+[[ "$(nswo_answers 5G:NSWO | shasum -a 256)" == "d2f0e6b13cd95617ede56d3b9ba78e7bc5ed02c0f9f1bf97cc549d686ea5e4d4"* ]] && ok "nswo.pl: the answer and the MSK" || nok "nswo.pl: the answer and the MSK"
+nswo_answers 5G:NSWA && nok "nswo.pl: a network without the key" || ok "nswo.pl: a network without the key"
 rm "${T}/bin/curl"
 
 # --- scenario.sh ---------------------------------------------------------------------------------
 printf '#!/usr/bin/env bash\nexec python3 -S "%s/cluster.py" "$@"\n' "${here}" >"${T}/bin/kubectl"
 chmod +x "${T}/bin/kubectl"
-passes credentials registrations mbs-owner issuer scp
+passes credentials registrations mbs-owner issuer scp nswo
 given_back() { python3 - "$1/stub/state.json" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
-sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or s['pods']['scp'] != 0
+sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or s['pods']['scp'] != 0 or s['record']
          or any(v for e in s['relay'].values() for v in e.values()) or 'terminators' in s['nrf'] + s['running'] or not s['pods'].get('udm', 1) or s['profiles'] != [])
 PY
 }
@@ -168,6 +173,14 @@ no-reject issuer refused=no
 past-the-scp scp the SCP passed on: AMF=no SMF=no end=no
 scp-asks-nobody scp no-certificate=200
 scp-takes-any-name scp other-name=200
+nswo-for-all nswo not allowed: EAP_AKA_PRIME
+other-msk nswo msk=other
+kseaf-too nswo kSeaf=yes
+amf-for-a-wlan nswo by-an-AMF: EAP_AKA_PRIME
+nswof-for-the-5gs nswo for-the-5GS: EAP_AKA_PRIME
+kausf-replaced nswo steered=no check-failed=yes
+no-steering nswo steered=no check-failed=no
+no-such-record nswo the record is not changed
 FAULTS
 # Some at a time: JOBS, or 4.
 running=0
@@ -183,6 +196,6 @@ while read -r fault name text; do
     && ok "${fault}: ${name} fails" || { nok "${fault}: ${name}"; cat "${T}/${d}/log"; }
 done <"${T}/faults"
 after_fault() { given_back "$1"; }
-fails no-profile 'credentials registrations mbs-owner issuer scp' 'the NRF answers 403 to the profile of'
+fails no-profile 'credentials registrations mbs-owner issuer scp nswo' 'the NRF answers 403 to the profile of'
 stops restarted "containers restarted"
 finish

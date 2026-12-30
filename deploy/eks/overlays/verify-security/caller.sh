@@ -17,6 +17,11 @@
 #                                            an NF, or scp/NF for one behind the SCP.
 #                                            ID:TYPE:PEER:SERVICE for a token leaves it and the
 #                                            discovery to the SCP, for the NF with that ID
+#   caller.sh nswo NF NETWORK-NAME IMSI      an EAP-AKA' authentication at the AUSF as an NSWOF
+#                                            does it, with the token of NF for the AUSF. `K OPc` of
+#                                            the UE is on stdin. Out come the status and the cause
+#                                            of the AUSF, or the result, whether the MSK is that of
+#                                            the UE, and whether there is a KSEAF
 #   caller.sh plain HOST PATH                the status over HTTP/2 without TLS
 #
 # Tokens and keys stay in this pod. Neither is ever printed.
@@ -73,6 +78,26 @@ case "$1" in
     curl_as "$2" -w '\n%header{location}\n%{http_code}\n' -X "$5" -H 'Content-Type: application/json' -H "${token}" \
       -H "${found_by}" -H "3gpp-Sbi-Target-apiRoot:${behind}" \
       ${7:+-d "$7"} "https://${4%%/*}:${port}/$6" ;;
+  nswo)
+    read -r keys
+    told() { printf '%s\n' "${answer}" | sed -nE "s/.*\"$1\": ?\"([^\"]*)\".*/\1/p"; }
+    post() { curl_as "${nf}" -H "@${own}/${nf}-AUSF" -H 'Content-Type: application/json' -w '\n%header{location}\n%{http_code}' -d "@${own}/eap.json" "https://ausf:${port}/$1"; }
+    nf="$2"
+    printf '{"supiOrSuci":"imsi-%s","servingNetworkName":"%s","nswoInd":true}' "$4" "$3" >"${own}/eap.json"
+    answer="$(post nausf-auth/v1/ue-authentications)"
+    status="$(printf '%s\n' "${answer}" | tail -1)"
+    [ "${status}" = 201 ] || { echo "${status} $(told cause)" | xargs; exit; }
+    context="$(printf '%s\n' "${answer}" | tail -2 | head -1)"
+    printf '%s\n%s\n' "${keys}" "$(told 5gAuthData)" | perl /verify/nswo.pl "$3" "$4" >"${own}/eap" || { echo '201 the UE refuses the network'; exit; }
+    printf '{"eapPayload":"%s"}' "$(head -1 "${own}/eap")" >"${own}/eap.json"
+    kind="$(told authType)"
+    answer="$(post "nausf-auth/${context#*/nausf-auth/}/eap-session")"
+    msk=other
+    [ "$(told msk | tr A-F a-f)" != "$(tail -1 "${own}/eap")" ] || msk=same
+    [ -n "$(told msk)" ] || msk=none
+    kseaf=no
+    [ -z "$(told kSeaf)" ] || kseaf=yes
+    echo "${kind} $(told authResult) msk=${msk} kSeaf=${kseaf}" ;;
   plain)
     curl -s --http2-prior-knowledge --max-time 10 -o /dev/null -w '%{http_code}\n' "http://$2:${port}/$3" ;;
   *) echo "usage: see the head of this file" >&2; exit 2 ;;

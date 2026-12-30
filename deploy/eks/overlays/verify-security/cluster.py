@@ -22,7 +22,7 @@ for line in open(os.environ['IDS']):
 SMF = '6b1d7e3c-de00-4000-8000-0000000005f0'  # nextg-demo has an ID of its own for it
 BASE = ['amf', 'ausf', 'bsf', 'nrf', 'nssf', 'pcf', 'smf', 'udm', 'udr']
 # Which NF types get a token for a service (allowedNfTypes).
-USERS = {'nudm-uecm': ['AMF', 'SMF'], 'nudm-sdm': ['AMF', 'SMF'], 'nausf-auth': ['AMF'], 'nmbsmf-mbssession': ['NEF']}
+USERS = {'nudm-uecm': ['AMF', 'SMF'], 'nudm-sdm': ['AMF', 'SMF'], 'nausf-auth': ['AMF', 'NSWOF'], 'nmbsmf-mbssession': ['NEF']}
 GUAMI = {'plmnId': {'mcc': '999', 'mnc': '70'}, 'amfId': '020040'}
 
 NRF = '''nrf:
@@ -76,7 +76,7 @@ def relayed(nf, method, resource):
 try:
     state = json.load(open(STATE))
 except FileNotFoundError:
-    state = {'pods': {'mbsmf': 0, 'scp': 0}, 'scp': [], 'relay': {}, 'nrf': NRF, 'running': NRF, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False}
+    state = {'pods': {'mbsmf': 0, 'scp': 0}, 'scp': [], 'relay': {}, 'record': {}, 'nrf': NRF, 'running': NRF, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False}
     start_ue()
 
 
@@ -178,6 +178,21 @@ def mbsmf(cert, method, path, body):
     answer(204)
 
 
+def nswo(name, network, imsi):
+    """The AUSF and the UDM: who asks, for which network, and what the record allows."""
+    assert sys.stdin.read() == '00aa 00bb\n' and imsi == '999700000000001'
+    assert state['tokens'][f'{name}-AUSF']['service'] == 'nausf-auth'
+    if network != '5G:NSWO' and not fault('nswof-for-the-5gs'):
+        end('403 SERVING_NETWORK_NOT_AUTHORIZED')
+    if IDS[name][1] != 'NSWOF' and not fault('amf-for-a-wlan'):
+        end('403')
+    if not state['record'].get('security.nswoAllowed') and not fault('nswo-for-all'):
+        end('403 AUTHENTICATION_REJECTED')
+    state['kausf-of-the-wlan'] = fault('kausf-replaced')
+    end(f'EAP_AKA_PRIME AUTHENTICATION_SUCCESS msk={"other" if fault("other-msk") else "same"} '
+        f'kSeaf={"yes" if fault("kseaf-too") else "no"}')
+
+
 def caller(what, *more):
     if what == 'register':
         name, uuid, kind = more
@@ -209,6 +224,23 @@ args = sys.argv[1:]
 assert args[:2] == ['-n', 'nextg-demo'], args
 args = args[2:]
 text = ' '.join(args)
+if args[:3] == ['exec', '-i', 'deploy/callers']:
+    assert args[3:9] == ['-c', 'callers', '--', 'sh', '/verify/caller.sh', 'nswo'], args
+    nswo(*args[9:])
+if 'name=mongodb' in text:
+    end('mongodb-0')
+if args[:2] == ['exec', 'mongodb-0']:
+    assert "updateOne({imsi: '999700000000001'}" in args[-1], args
+    if fault('no-such-record'):
+        end('matched 0')
+    if '$unset' in args[-1]:
+        state['record'] = {}
+    for name in ('security.nswoAllowed', 'sor_info'):
+        if '$set' in args[-1] and name in args[-1]:
+            state['record'][name] = True
+    end('matched 1')
+if args[:3] == ['get', 'configmap', 'nextgsim-configs']:
+    end('imsi: 1\nkey: [0x00, 0xAA]\nop: [0x00, 0xBB]\nop_type: Opc')
 if args[:2] == ['exec', 'deploy/callers']:
     assert args[2:7] == ['-c', 'callers', '--', 'sh', '/verify/caller.sh'], args
     caller(*args[7:])
@@ -235,6 +267,9 @@ if args[0] == 'logs':
     name = args[1].split('/')[1]
     if name == 'scp':
         end('\n'.join(state['scp']))
+    if name == 'ue' and state['record'].get('sor_info') and not fault('no-steering'):
+        end('SOR transparent container fails the security check: discarded' if state.get('kausf-of-the-wlan')
+            else 'Steering of roaming: 2 preferred PLMN(s)')
     if name == 'ue' and state['ue']['rejected']:
         end('Registration Reject: cause ProtocolError (#111)')
     end('Bearer eyJhbGciOiJFUzI1NiIsImtp' if fault('logs-a-token') and name == 'udr' else 'a line')
