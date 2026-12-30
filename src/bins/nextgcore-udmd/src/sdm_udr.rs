@@ -183,7 +183,7 @@ struct Queued {
     /// is to be repeated. One that answered is never told again.
     #[serde(default)]
     pending: Option<BTreeSet<String>>,
-    /// #3959: the time for the subscribed slices in it, if they change.
+    /// #3959: the mark for the subscribed slices in it, if they change and the UDR has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     slices_changed: Option<String>,
 }
@@ -249,28 +249,22 @@ struct Told {
     /// #2790: the UE parameters that the UE acknowledged last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acknowledged: Option<information::UeParameters>,
-    /// #3959: when the subscribed slices changed, until the UE has acknowledged it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    slices_changed: Option<String>,
 }
 
 impl Told {
-    /// What stays when the SUPI has no leg any more: what its UE acknowledged, and the change
-    /// of its slices that it has not.
+    /// What stays when the SUPI has no leg any more: what its UE acknowledged.
     fn without_leg(&self) -> Option<Told> {
-        let left = Told {
-            acknowledged: self.acknowledged.clone(),
-            slices_changed: self.slices_changed.clone(),
+        let acknowledged = Some(self.acknowledged.clone()?);
+        Some(Told {
+            acknowledged,
             ..Told::default()
-        };
-        Some(left).filter(|left| *left != Told::default())
+        })
     }
 }
 
 /// SUPI -> its [`Told`]. Exists while the SUPI has a leg or one is being made, so bounded
-/// like [`LEGS`]. After that only [`Told::without_leg`] is kept, if anything: one small entry
-/// for a subscriber with UE parameters, or with a change of its slices that its UE has not
-/// acknowledged (`information::sweep_acknowledged`).
+/// like [`LEGS`]. After that only what its UE acknowledged is kept, if anything: one small
+/// entry for a subscriber with UE parameters (`information::sweep_acknowledged`).
 ///
 /// Test lock: `crate::test_support::CONTEXT_GUARD`.
 static TOLD: Mutex<Option<HashMap<String, Told>>> = Mutex::new(None);
@@ -1318,9 +1312,10 @@ async fn resync(supi: &str, generation: u64) {
         let Some(before) = told(supi) else {
             return;
         };
-        let Some(fresh) = read_data_sets(supi).await else {
+        let Some(mut fresh) = read_data_sets(supi).await else {
             return;
         };
+        let time = slice_change::of_docs(&mut fresh);
         let held = STATE_LOCK.lock().await;
         if GENERATION.load(Ordering::SeqCst) != generation {
             return;
@@ -1348,7 +1343,6 @@ async fn resync(supi: &str, generation: u64) {
                 changes.values().map(Vec::len).sum::<usize>(),
                 ue = log_ue(supi)
             );
-            let time = slice_change::note(&mut now, &changes);
             enqueue_locked(supi, changes, time, true).unwrap_or(false)
         };
         now.docs = fresh;
@@ -2040,13 +2034,14 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
             )
         }
     };
-    let changes = match provisioned_data_changes(supi, &notify) {
+    let mut changes = match provisioned_data_changes(supi, &notify) {
         Ok(c) => c,
         Err(e) => return nextgcore_sbi::server::send_bad_request(&e, Some("INVALID_MSG_FORMAT")),
     };
     if changes.is_empty() {
         return SbiResponse::with_status(204);
     }
+    let time = slice_change::of_changes(&mut changes);
     let unavailable =
         |why: &str| nextgcore_sbi::server::send_error(503, "Service Unavailable", why, None);
     let held = STATE_LOCK.lock().await;
@@ -2065,7 +2060,6 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
     let enqueued = if passed_on.is_empty() {
         Ok(false)
     } else {
-        let time = slice_change::note(&mut t, &passed_on);
         enqueue_locked(supi, passed_on, time, false)
     };
     let started = match enqueued {

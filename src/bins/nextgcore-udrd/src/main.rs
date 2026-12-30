@@ -30,6 +30,7 @@ use nextgcore_udrd::data_store::{
     DocChange, DocRef, PolicyResource, SubKind,
 };
 use nextgcore_udrd::patch;
+use nextgcore_udrd::slice_change;
 use nextgcore_udrd::sm_data::{self, build_sm_data, format_ambr, packet_services_bar};
 use nextgcore_udrd::{
     udr_context_final, udr_context_init, udr_sbi_close, udr_sbi_open, SbiServerConfig, UdrSmContext,
@@ -1363,6 +1364,9 @@ async fn handle_subscription_data(
         "authentication-data" => handle_auth_data(supi, parts, method, request).await,
         "provisioned-data" => handle_provisioned_data(supi, parts, 5, method, request).await,
         "context-data" => handle_context_data(supi, parts, method, request).await,
+        "ue-update-confirmation-data" if parts.len() == 6 && parts[5] == "subscribed-snssais" => {
+            handle_slices_ack(supi, method, request)
+        }
         // #87: the Parameter Provision documents the UDM's Nudm_PP producer
         // reads and writes (TS 29.505 §5.2.13).
         "pp-data" => handle_pp_data(supi, method, request),
@@ -1391,6 +1395,44 @@ async fn handle_subscription_data(
                 send_not_found("Unknown sub-resource", None)
             }
         }
+    }
+}
+
+/// `/subscription-data/{ueId}/ue-update-confirmation-data/subscribed-snssais` (TS 29.505
+/// §5.2.25B, #3971): whether the UE has acknowledged the last change of its slices.
+fn handle_slices_ack(supi: &str, method: &str, request: &SbiRequest) -> SbiResponse {
+    let ds = data_store::store();
+    let unknown = |cause| send_not_found("No acknowledgement of the slices", Some(cause));
+    match method {
+        "GET" => match slice_change::acknowledgement(ds, supi) {
+            Some(ack) => {
+                SbiResponse::with_status(200).with_body(ack.to_string(), "application/json")
+            }
+            None => unknown("DATA_NOT_FOUND"),
+        },
+        "PUT" => {
+            let ack = match parse_json_body(request) {
+                Ok(ack) => ack,
+                Err(resp) => return *resp,
+            };
+            if let Some((member, is_there)) = slice_change::wrong_member(&ack) {
+                let (what, cause) = match is_there {
+                    true => ("cannot be read", "MANDATORY_IE_INCORRECT"),
+                    false => ("is mandatory", "MANDATORY_IE_MISSING"),
+                };
+                return send_bad_request(&format!("{member} {what}"), Some(cause));
+            }
+            let path = format!(
+                "/nudr-dr/v2/subscription-data/{supi}/ue-update-confirmation-data/subscribed-snssais"
+            );
+            let _in_order = change_in_order();
+            if !slice_change::acknowledge(ds, supi, ack.clone()) {
+                return unknown("USER_NOT_FOUND");
+            }
+            notify_subscription_data_change(supi, &path, Some(&ack));
+            SbiResponse::with_status(204)
+        }
+        _ => send_method_not_allowed(method, "ue-update-confirmation-data/subscribed-snssais"),
     }
 }
 
@@ -3027,8 +3069,14 @@ async fn handle_provisioned_data(
             .await
         {
             Ok(data) => data,
-            Err(e) => return store_read_failure(supi, "provisioned-data", &e),
+            Err(e) => {
+                if matches!(e, nextgcore_dbi::DbiError::SubscriberNotFound(_)) {
+                    slice_change::forget(data_store::store(), supi);
+                }
+                return store_read_failure(supi, "provisioned-data", &e);
+            }
         };
+    let marked = |am_data| slice_change::marked(data_store::store(), supi, am_data);
 
     let response = match dataset {
         "" => {
@@ -3047,7 +3095,8 @@ async fn handle_provisioned_data(
             let mut combined = serde_json::Map::new();
             if include("AM") {
                 warn_of_unusable_info(&subscription_data);
-                combined.insert("amData".to_string(), build_am_data(&subscription_data));
+                let am_data = marked(build_am_data(&subscription_data));
+                combined.insert("amData".to_string(), am_data);
             }
             if include("SMF_SEL") {
                 combined.insert(
@@ -3062,14 +3111,17 @@ async fn handle_provisioned_data(
             serde_json::Value::Object(combined)
         }
         _ => match provisioned_data_set(&subscription_data, dataset) {
-            Some(data) => {
-                match dataset {
-                    "am-data" => warn_of_unusable_info(&subscription_data),
-                    "sm-data" => warn_of_unusable_sessions(&subscription_data),
-                    _ => {}
+            Some(data) => match dataset {
+                "am-data" => {
+                    warn_of_unusable_info(&subscription_data);
+                    marked(data)
                 }
-                data
-            }
+                "sm-data" => {
+                    warn_of_unusable_sessions(&subscription_data);
+                    data
+                }
+                _ => data,
+            },
             None => {
                 log::warn!("[{ue}] Unknown dataset: {dataset}", ue = log_ue(supi));
                 return send_not_found(&format!("Unknown dataset: {dataset}"), None);
@@ -4221,6 +4273,9 @@ async fn am_data_watch_baseline(sub_id: &str) {
     };
     for set in data_store::watched_data_sets(&sub, &supi) {
         if let Some(now) = provisioned_data_set(&data, set) {
+            if set == "am-data" {
+                slice_change::mark(data_store::store(), &supi, now.get("nssai"));
+            }
             let key = data_store::notified_key(sub_id, set);
             data_store::store().doc_put(data_store::DATA_NOTIFIED_COLLECTION, &key, now);
         }
@@ -4386,6 +4441,10 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
             let Some(now) = provisioned_data_set(data, set) else {
                 continue;
             };
+            // #3971: not in what the subscriber was told, or its end would be a change.
+            let mark = (set == "am-data")
+                .then(|| slice_change::mark(ds, &supi, now.get("nssai")))
+                .flatten();
             let key = data_store::notified_key(&sub.id, set);
             match ds.doc_get(NOTIFIED, &key) {
                 None => {
@@ -4393,10 +4452,11 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
                 }
                 Some(told) if told == now => {}
                 Some(told) => {
-                    changed.push((
-                        data_store::provisioned_data_path(&supi, set),
-                        data_store::provisioned_data_changes(&told, &now),
-                    ));
+                    let mut changes = data_store::provisioned_data_changes(&told, &now);
+                    if let Some(time) = &mark {
+                        slice_change::put_into(&mut changes, time);
+                    }
+                    changed.push((data_store::provisioned_data_path(&supi, set), changes));
                     now_data.push((key, now));
                 }
             }
@@ -5948,6 +6008,7 @@ fn parse_nrf_host_port(uri: &str) -> Option<(String, u16)> {
 mod tests {
     mod conditional_requests;
     mod policy_data_notify;
+    mod slice_change_tests;
     mod usage_mon;
 
     use super::*;
@@ -9620,14 +9681,20 @@ udr:
             am_data_watch_pass().await;
             let told = drain(&mut rx);
             assert_eq!(told.len(), 1);
+            let changes = &told[0]["notifyItems"][0]["changes"];
+            // #3971: the mark of the change.
+            let mark = &changes[0]["newValue"]["provisioningTime"];
+            assert!(mark.is_string());
+            let mut marked = served.clone();
+            marked["provisioningTime"] = mark.clone();
             let change = json!({ "op": "REPLACE", "path": "/nssai", "origValue": before,
-                "newValue": served });
-            assert_eq!(told[0]["notifyItems"][0]["changes"], json!([change]));
+                "newValue": marked });
+            assert_eq!(*changes, json!([change]));
             let resp = client.get(&path).await.expect("GET");
-            assert_eq!(json_of(&resp)["nssai"], *served);
+            assert_eq!(json_of(&resp)["nssai"], marked);
             let all = path.strip_suffix("/am-data").expect("the data set");
             let resp = client.get(all).await.expect("GET");
-            assert_eq!(json_of(&resp)["amData"]["nssai"], *served);
+            assert_eq!(json_of(&resp)["amData"]["nssai"], marked);
             before = served.clone();
         }
         let path = format!("{subscriptions}/{}", id.as_str().expect("id"));

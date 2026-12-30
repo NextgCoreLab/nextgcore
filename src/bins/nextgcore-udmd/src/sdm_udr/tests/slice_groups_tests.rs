@@ -94,13 +94,7 @@ async fn a_change_has_the_groups_only_for_who_knows_them_3913() {
             assert_eq!(post(&callback, &notify).await, 204);
             wait_idle().await;
             let told = requests(&seen, "POST").into_iter();
-            let change = |body: Value| {
-                let mut change = body["notifyItems"][0]["changes"][0].clone();
-                let new = change["newValue"].as_object_mut().expect("slices");
-                // #3959: when it changed.
-                assert!(new.remove("provisioningTime").is_some());
-                change
-            };
+            let change = |body: Value| body["notifyItems"][0]["changes"][0].clone();
             told.map(|(path, body)| (path, change(body)))
                 .collect::<BTreeMap<_, _>>()
         }
