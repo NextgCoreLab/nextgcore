@@ -28,15 +28,31 @@
 #   notify    #3070  A notification gets to the default subscription for its class of N1
 #                    messages, at the callback URI of that. Without one it is refused.
 #
-# cases.txt has the requests of each case and the answers. A case that fails does not stop
-# the others. Each prints PASS or FAIL with what was seen; exit 0 only if all pass.
+#   errors    #3067  When the discovery fails, the SCP says why, in its own name: no such producer,
+#                    an NRF that cannot be reached, one that refuses, and one that fails.
+#   retry     #3071  With no-retries one producer is tried, without it each. The answer names those
+#                    that were tried.
+#             #3073  The SCP goes to the NRF that the consumer names, if it is one of its own.
+#   hops      #3078  Max-Forward-Hops 0 stops a request on its way to another SCP, not to a producer.
+#             #3079  The assertion of the consumer goes to a producer that is in its audience, and
+#                    to no other.
+#   overload  #2931  A producer that answers 503 with Retry-After gets no request in that time.
+#                    Another one serves, and without one the SCP answers 503 with Retry-After.
+#   requester #2931  Under the production profile a consumer is the NF instance, of the type and the
+#                    PLMN, of its certificate. For another one the NRF is not asked. A SEPP speaks
+#                    for the PLMN that it names.
 #
-# The requests are sent in the pod of scp-verify, whose NFs listen on loopback only.
+# cases.txt has the requests of each case and the answers, except of the last five, which relay.sh
+# runs in the pod of scp-relay. A case that fails does not stop the others. Each prints PASS or
+# FAIL with what was seen; exit 0 only if all pass.
+#
+# The requests are sent in those pods, whose NFs listen on loopback only.
 # Captures under $OUT/scenario/.
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="query address share location token binding next plmn area notify"
+RELAY="errors retry hops overload requester"
+CASES="query address share location token binding next plmn area notify ${RELAY}"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 SCP=http://127.0.0.1:7790
@@ -103,7 +119,38 @@ ask() {
   [[ "$6" != POST ]] || created="$(sed -n 's/.*"subscriptionId":"\([^"]*\)".*/\1/p' "${S}/$1.txt")"
 }
 
-"${K[@]}" rollout status deployment/scp-verify --timeout=180s >/dev/null || die "scp-verify did not become ready"
+# What relay.sh must print.
+RELAYED="errors none=400:NF_DISCOVERY_FAILURE:SCP-scp-7811 down=504:NRF_NOT_REACHABLE:SCP-scp-7811 refused=403:VERIFY_REFUSED:SCP-scp-7811 failed=502:NF_DISCOVERY_ERROR:SCP-scp-7811
+retry all=504:TARGET_NF_NOT_REACHABLE:SCP-scp-7811 again=yes tried=gone-1,gone-2
+retry no-retries=504:TARGET_NF_NOT_REACHABLE:SCP-scp-7811 again=0 producer=one
+retry token=403:ACCESS_TOKEN_DENIED:SCP-scp-7811 asked=1
+retry unlisted=400 asked=0
+hops 0-to-producer=200:-:- 1-to-scp=200:-:- 0-to-scp=502:MAX_SCP_HOPS_REACHED:SCP-scp-7812
+hops assertion-for=NRF 200:-:- arrived=no
+hops assertion-for=NRF,UDM 200:-:- arrived=yes
+overload busy=503:NF_CONGESTION:-
+overload with-another=10x200:-:- busy-got=1
+overload alone=503:-:SCP-scp-7811 retry-after=yes busy-got=1
+requester right=200:-:- producer=07 asked-for=AMF
+requester other-instance=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none
+requester other-type=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none
+requester other-plmn=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none
+requester no-token=403:ACCESS_TOKEN_DENIED:SCP-scp-7821 producer=none asked-for=none
+requester sepp=200:-:- producer=08 asked-for=AMF
+requester sepp-without=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none"
+relay() { # CASE
+  local line seen
+  "${K[@]}" exec deploy/scp-relay -c relay -- bash /verify/relay.sh "$1" >"${S}/$1.txt" 2>"${S}/$1.err" </dev/null
+  while read -r line; do
+    sent=$((sent + 1))
+    seen="$(sed -n "${sent}p" "${S}/$1.txt")"
+    [[ "${seen}" == "${line}" ]] || wrong+="; relay.sh gave '${seen:-nothing}', want '${line}'"
+  done < <(grep "^$1 " <<<"${RELAYED}")
+}
+
+for d in scp-verify scp-relay; do
+  "${K[@]}" rollout status "deployment/${d}" --timeout=180s >/dev/null || die "${d} did not become ready"
+done
 : >"${S}/results.txt"
 failed=""
 for c in ${CASES}; do
@@ -117,6 +164,7 @@ for c in ${CASES}; do
     printf '%s: %s\n' "${name}" "${seen}" >>"${S}/seen.txt"
     [[ "${seen}" == "${answer}" ]] || wrong+="; ${name} gave '${seen}', want '${answer}'"
   done < <(grep -vE '^(#|$)' "${here}/cases.txt")
+  [[ " ${RELAY} " != *" ${c} "* ]] || relay "${c}"
   [[ "${sent}" -gt 0 ]] || wrong="; no request in cases.txt"
   if [[ -z "${wrong}" ]]; then v="PASS ${c}: ${sent} answers"
   else v="FAIL ${c}: ${wrong#; }" failed+=" ${c}"; fi

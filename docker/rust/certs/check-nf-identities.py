@@ -93,6 +93,10 @@ compose files in step:
    including scripts that curl the NRF (http://nrf..., any http://
    .../nnrf-... path). A recorded.* file of a verify-* overlay is not read: it
    holds the answers its self-test replays, and configures nothing.
+   Under deploy/eks/overlays/verify-<name>/, and nowhere else, a line may name
+   http://127.0.0.1:<port>: no other pod or host can be reached there, and a
+   stand-in for an NRF in Perl has no TLS. Any other plaintext address on the
+   line is refused as everywhere, localhost included.
 
 7. Helm (deploy/helm/nextgcore; --helm): the chart derives each NF's
    nfInstanceId and lists it in the rendered <release>-nf-identities
@@ -144,6 +148,11 @@ NRF_PATH = re.compile(r'http://(?:nrf[.:]|[^\s"\'`]*/nnrf-)', re.I)
 REPO_DIR = os.path.dirname(os.path.dirname(COMPOSE_DIR))
 # Recorded answers of an overlay's self-test, which configure nothing.
 RECORDED = re.compile(r'/overlays/verify-[a-z0-9-]+/recorded\.(txt|tsv)$')
+# Rule 5's one exception: the pod's own loopback, in a verify overlay.
+VERIFY_OVERLAY = re.compile(r'deploy/eks/overlays/verify-[a-z0-9-]+/')
+PLAINTEXT = re.compile(r'http://', re.I)
+OWN_LOOPBACK = re.compile(
+    r'http://127\.0\.0\.1:(?:[0-9]+|\$[A-Za-z0-9_]+|\$\{[A-Za-z0-9_]+\})(?=[/"\'\s]|\Z)')
 K8S_DIRS = ('k8s', os.path.join('deploy', 'eks'))
 HELM_DIR = os.path.join('deploy', 'helm')
 HELM_CHART = os.path.join(REPO_DIR, HELM_DIR, 'nextgcore')
@@ -513,6 +522,9 @@ def plaintext_nrf_uris(fname, text):
             continue
         if (block is not None and 'http://' in code) or NRF_SETTING.search(code) \
                 or NRF_PATH.search(code):
+            if VERIFY_OVERLAY.match(fname) \
+                    and len(OWN_LOOPBACK.findall(code)) == len(PLAINTEXT.findall(code)):
+                continue
             errors.append('%s:%d: NRF URI over plaintext http:// (every shipped NRF serves '
                           'TLS, #1617): %s' % (fname, num, code.strip()))
     return errors
@@ -1481,6 +1493,28 @@ def self_test():
     ]
     for text in good:
         assert plaintext_nrf_uris('f', text) == [], (text, plaintext_nrf_uris('f', text))
+    # The pod's own loopback, in a verify overlay only.
+    overlays = 'deploy/eks/overlays/'
+    overlay = overlays + 'verify-x/run.sh'
+    own = ['nrf:\n  - uri: http://127.0.0.1:7810\n', 'x --nrf-uri http://127.0.0.1:${port}\n',
+           'NRF_URI="http://127.0.0.1:$port"\n', "nrf_uri='http://127.0.0.1:7810'\n",
+           'curl http://127.0.0.1:7810/nnrf-disc/v1 "http://127.0.0.1:9/nnrf-nfm/v1"\n']
+    for text in own:
+        assert plaintext_nrf_uris(overlay, text) == [], text
+        for fname in (overlays + 'demo-x/run.sh', overlays + 'verify-x.sh',
+                      'deploy/eks/lib/verify-x/run.sh', 'k8s/overlays/verify-x/run.sh',
+                      'k8s/nrf.yaml', 'deploy/helm/nextgcore/values.yaml', 'docker-compose.yml',
+                      'docker/' + overlay, 'configs/amf.yaml'):
+            assert len(plaintext_nrf_uris(fname, text)) == 1, (fname, text)
+    for uri in ('http://localhost:7810', 'http://127.0.0.1.example:7810', 'http://127.0.0.1:80@nrf',
+                'http://127.0.0.1@nrf:7810', 'http://127.0.0.2:7810', 'http://127.0.0.10:7810',
+                'http://127.0.0.1', 'http://127.0.0.1/', 'http://127.0.0.1:', 'http://127.0.0.1:78x',
+                'http://127.0.0.1:${port}@nrf', 'http://127.0.0.1:${a}${b}', 'http://127.0.0.1:${a:-1@nrf}',
+                'http://127.0.0.1:$(port)', 'http://127.0.0.1:7810,http://127.0.0.1:9',
+                'http://127.0.0.1:7810 http://10.0.0.1:7777', '"http://127.0.0.1:9" "http://nrf:7777"',
+                '"http://127.0.0.1:9" "HTTP://nrf:7777"', 'http://nrf:7777 http://127.0.0.1:9'):
+        for text in ('nrf-uri ' + uri, 'nrf:\n  - uri: ' + uri):
+            assert len(plaintext_nrf_uris(overlay, text + '\n')) == 1, text
     assert RECORDED.search('/r/deploy/eks/overlays/verify-scp/recorded.txt')
     for path in ('verify-scp/scenario.sh', 'verify-scp/recorded.yaml', 'demo-x/recorded.txt'):
         assert not RECORDED.search('/r/deploy/eks/overlays/' + path), path

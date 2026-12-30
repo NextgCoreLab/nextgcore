@@ -3,7 +3,7 @@
 #   1. scenario.sh against a stub kubectl that gives the recorded answers of recorded.txt, each
 #      only to the request that it was recorded for. It passes, each case can be run alone, and
 #      each request, alone, fails its case with an answer that an SCP without the fix gives;
-#   2. the render: the pod has no Service, no port and no privilege.
+#   2. the render: the pods have no Service, no port and no privilege.
 # Needs kubectl (kustomize only) and python3 with PyYAML.
 # shellcheck disable=SC2015  # ok and nok never fail
 set -uo pipefail
@@ -18,7 +18,7 @@ nok() { n=$((n + 1)); bad=$((bad + 1)); echo "not ok ${n} - $*"; }
 mkdir -p "${T}/bin"
 cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env python3
-"""kubectl of the self-test. STUB_BREAK: rollout, or <request>:<fault> with the fault
+"""kubectl of the self-test. STUB_BREAK: rollout, relay|<from>|<to> (of relay.txt), or <request>:<fault> with the fault
 producer (another one answers), one (always the same one), relative (Location), silent (no
 3gpp-Sbi-Target-apiRoot), refused (403), forwarded (200), missing (404), unavailable (503),
 unreachable (504) or gone (curl fails)."""
@@ -27,8 +27,18 @@ HERE, BREAK, STATE = os.environ['STUB_HERE'], os.environ['STUB_BREAK'], os.envir
 assert sys.argv[1:3] == ['-n', 't'], sys.argv
 args = sys.argv[3:]
 if args[0] == 'rollout':
-    sys.exit(BREAK == 'rollout')
+    sys.exit(BREAK == 'rollout' and args[2] == 'deployment/' + os.environ['STUB_DOWN'])
 if args[0] == 'logs':
+    sys.exit(0)
+if args[:-1] == 'exec deploy/scp-relay -c relay -- bash /verify/relay.sh'.split():
+    told = ''.join(l for l in open(os.environ['STUB_RELAY']) if l.startswith(args[-1] + ' '))
+    if BREAK == 'relay':
+        told = 'error=nrf does not start\n'
+    elif BREAK.startswith('relay|'):
+        _, was, now = BREAK.split('|')
+        assert told.count(was) == 1, was
+        told = told.replace(was, now)
+    print(told, end='')
     sys.exit(0)
 head = 'exec deploy/scp-verify -c scp -- curl -sS -i --http2-prior-knowledge --max-time 15'.split()
 assert args[:len(head)] == head, args
@@ -116,19 +126,43 @@ elif fault == 'silent':
 print(answer.replace('\n', '\r\n'), end='')
 STUB
 chmod +x "${T}/bin/kubectl"
+# What relay.sh printed with a real SCP and NRF.
+cat >"${T}/relay.txt" <<'RELAY'
+errors none=400:NF_DISCOVERY_FAILURE:SCP-scp-7811 down=504:NRF_NOT_REACHABLE:SCP-scp-7811 refused=403:VERIFY_REFUSED:SCP-scp-7811 failed=502:NF_DISCOVERY_ERROR:SCP-scp-7811
+retry all=504:TARGET_NF_NOT_REACHABLE:SCP-scp-7811 again=yes tried=gone-1,gone-2
+retry no-retries=504:TARGET_NF_NOT_REACHABLE:SCP-scp-7811 again=0 producer=one
+retry token=403:ACCESS_TOKEN_DENIED:SCP-scp-7811 asked=1
+retry unlisted=400 asked=0
+hops 0-to-producer=200:-:- 1-to-scp=200:-:- 0-to-scp=502:MAX_SCP_HOPS_REACHED:SCP-scp-7812
+hops assertion-for=NRF 200:-:- arrived=no
+hops assertion-for=NRF,UDM 200:-:- arrived=yes
+overload busy=503:NF_CONGESTION:-
+overload with-another=10x200:-:- busy-got=1
+overload alone=503:-:SCP-scp-7811 retry-after=yes busy-got=1
+requester right=200:-:- producer=07 asked-for=AMF
+requester other-instance=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none
+requester other-type=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none
+requester other-plmn=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none
+requester no-token=403:ACCESS_TOKEN_DENIED:SCP-scp-7821 producer=none asked-for=none
+requester sepp=200:-:- producer=08 asked-for=AMF
+requester sepp-without=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none
+RELAY
 run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   mkdir -p "${T}/$1"
-  PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" STUB_STATE="${T}/$1/state" NAMESPACE=t VERIFY_CASE="$2" \
+  PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" STUB_DOWN="${4:-}" STUB_RELAY="${T}/relay.txt" STUB_STATE="${T}/$1/state" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 10 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 15 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(sed 's/:.*//' "${T}/good/scenario/seen.txt")" == "$(awk '!/^(#|$)/ {print $1}' "${here}/cases.txt")" ]] \
   && ok "every request is sent" || nok "every request is sent"
-for c in query address share location token binding next plmn area notify; do
+for c in query address share location token binding next plmn area notify errors retry hops overload requester; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
-run rollout share rollout && nok "an SCP that does not start" || ok "an SCP that does not start fails the run"
+for d in scp-verify scp-relay; do
+  run "rollout-${d}" share rollout "${d}" && nok "no ${d}" || ok "a ${d} that does not start fails the run"
+done
+run no-relay errors relay && nok "a relay.sh that cannot run" || { grep -q "gave 'error=nrf" "${T}/no-relay/log" && ok "a relay.sh that cannot run fails the case"; }
 
 while read -r name c fault; do # the case fails for that request and no other
   run "${name}-${fault}" "${c}" "${name}:${fault}" && { nok "${name} with the fault ${fault}"; continue; }
@@ -162,6 +196,39 @@ area-none area forwarded
 notify-5gmm notify missing
 notify-lpp notify missing
 notify-none notify missing
+FAULTS
+while IFS='|' read -r c was now; do
+  run relay "${c}" "relay|${was}|${now}" && { nok "${c}: ${now}"; continue; }
+  [[ "$(grep "^FAIL ${c}: " "${T}/relay/log" | grep -o 'relay.sh gave' | grep -c .)" == 1 ]] && ok "${c} fails: ${now}" \
+    || { nok "${c}: ${now}"; cat "${T}/relay/log"; }
+done <<'FAULTS'
+errors|none=400:NF_DISCOVERY_FAILURE|none=404:-
+errors|down=504:NRF_NOT_REACHABLE|down=504:TARGET_NF_NOT_REACHABLE
+errors|refused=403:VERIFY_REFUSED|refused=502:NF_DISCOVERY_ERROR
+errors|failed=502:NF_DISCOVERY_ERROR:SCP-scp-7811|failed=502:NF_DISCOVERY_ERROR:-
+retry|again=yes|again=no
+retry|tried=gone-1,gone-2|tried=gone-1
+retry|again=0|again=1
+retry|producer=one|producer=none
+retry|SCP-scp-7811 asked=1|SCP-scp-7811 asked=0
+retry|unlisted=400 asked=0|unlisted=200 asked=1
+hops|0-to-producer=200:-:-|0-to-producer=502:MAX_SCP_HOPS_REACHED:SCP-scp-7811
+hops|1-to-scp=200:-:-|1-to-scp=502:MAX_SCP_HOPS_REACHED:SCP-scp-7812
+hops|0-to-scp=502:MAX_SCP_HOPS_REACHED:SCP-scp-7812|0-to-scp=200:-:-
+hops|arrived=no|arrived=yes
+hops|arrived=yes|arrived=no
+overload|busy=503:NF_CONGESTION:-|busy=none:-:-
+overload|10x200:-:- busy-got=1|10x200:-:- busy-got=6
+overload|10x200:-:-|5x200:-:- 5x503:NF_CONGESTION:-
+overload|retry-after=yes|retry-after=none
+overload|retry-after=yes busy-got=1|retry-after=yes busy-got=2
+requester|right=200:-:- producer=07|right=400:INVALID_CLIENT:SCP-scp-7821 producer=none
+requester|other-instance=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none|other-instance=200:-:- producer=07 asked-for=AMF
+requester|other-type=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none|other-type=400:NF_DISCOVERY_FAILURE:SCP-scp-7821 producer=none asked-for=SMF
+requester|other-plmn=400:INVALID_CLIENT:SCP-scp-7821 producer=none|other-plmn=200:-:- producer=08
+requester|no-token=403:ACCESS_TOKEN_DENIED|no-token=400:INVALID_CLIENT
+requester|sepp=200:-:- producer=08|sepp=200:-:- producer=07
+requester|sepp-without=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none|sepp-without=200:-:- producer=07 asked-for=AMF
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
@@ -202,10 +269,18 @@ for p in json.loads(text)['profiles']:
         assert port == 9
         continue
     assert str(port) in containers[f'producer-{port}']['args'], p['nfInstanceName']
-labels = d['spec']['template']['metadata']['labels'].items()
-for s in docs:
-    selector = s['spec'].get('selector') if s['kind'] == 'Service' else None
-    assert not selector or not selector.items() <= labels, s['metadata']['name']
+relay = get('Deployment', 'scp-relay')
+pod = relay['spec']['template']['spec']
+assert set(get('ConfigMap', 'verify-scp-relay')['data']) == {'relay.sh', 'relay.json', 'upstream.pl'}
+assert not pod.get('hostNetwork') and 'securityContext' not in pod and not any('hostPath' in v for v in pod['volumes'])
+(program,), (runs,) = pod['initContainers'], pod['containers']
+assert (program['image'], runs['image']) == (containers['scp']['image'], nrf_image)
+assert all('ports' not in c and c['securityContext'] == containers['scp']['securityContext'] for c in (program, runs))
+for of in (d, relay):
+    labels = of['spec']['template']['metadata']['labels'].items()
+    for s in docs:
+        selector = s['spec'].get('selector') if s['kind'] == 'Service' else None
+        assert not selector or not selector.items() <= labels, s['metadata']['name']
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 PY
 
