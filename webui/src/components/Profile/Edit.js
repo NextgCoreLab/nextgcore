@@ -202,6 +202,10 @@ const schema = {
                   "type": "boolean",
                   "title": "Default DNN/APN for this slice",
                 },
+                "secondary_auth": {
+                  "type": "boolean",
+                  "title": "Secondary authentication by a DN-AAA server",
+                },
                 "qos": {
                   "type": "object",
                   "title": "",
@@ -556,6 +560,9 @@ const uiSchema = {
             classNames: "col-xs-12",
           },
           "default_dnn_indicator": {
+            classNames: "col-xs-12",
+          },
+          "secondary_auth": {
             classNames: "col-xs-12",
           },
           "qos": {

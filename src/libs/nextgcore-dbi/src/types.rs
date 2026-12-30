@@ -155,6 +155,7 @@ pub const NEXTGCORE_IPV4_FRAMED_ROUTES_STRING: &str = "ipv4_framed_routes";
 pub const NEXTGCORE_IPV6_FRAMED_ROUTES_STRING: &str = "ipv6_framed_routes";
 pub const NEXTGCORE_ALLOWED_MAC_ADDRESSES_STRING: &str = "allowed_mac_addresses";
 pub const NEXTGCORE_ALLOWED_VLAN_TAGS_STRING: &str = "allowed_vlan_tags";
+pub const NEXTGCORE_SECONDARY_AUTH_STRING: &str = "secondary_auth";
 /// The usage monitoring key of a PCC rule.
 pub const NEXTGCORE_MONITORING_KEY_STRING: &str = "monitoring_key";
 pub const NEXTGCORE_PCC_RULE_STRING: &str = "pcc_rule";
@@ -279,6 +280,17 @@ pub mod session_type {
     pub const UNREADABLE: i32 = -1;
 }
 
+/// Whether a DN-AAA server authenticates the UE for the sessions of a DNN (#3947).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NextgcoreSecondaryAuth {
+    /// The record says no, or nothing.
+    #[default]
+    NotNeeded,
+    Needed,
+    /// The record has something other than true and false.
+    Unreadable,
+}
+
 /// Session data
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NextgcoreSession {
@@ -309,6 +321,7 @@ pub struct NextgcoreSession {
     /// #3910: the limits of an Ethernet session, as JSON text; `None` when the record has none.
     pub allowed_mac_addresses: Option<String>,
     pub allowed_vlan_tags: Option<String>,
+    pub secondary_auth: NextgcoreSecondaryAuth,
     /// Per-APN 3GPP-Charging-Characteristics as provisioned, verbatim
     /// (nextgcore #56). Falls back to the subscriber-level value when absent.
     pub charging_characteristics: Option<String>,
