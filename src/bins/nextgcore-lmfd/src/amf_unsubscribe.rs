@@ -159,7 +159,7 @@ pub fn park(amf: &DiscoveredAmf, path: &str) {
     for old in nextgcore_core::backoff::evict_oldest(&mut set, MAX_PENDING, |p| p.since) {
         log::error!(
             "A2: unsubscribe {} at {} abandoned: {MAX_PENDING} are already pending",
-            old.path,
+            crate::log_ue::path_without_ue(&old.path),
             peer_of(&old.amf)
         );
     }
@@ -234,7 +234,7 @@ pub(crate) async fn reconcile_within(max_pass: Duration) -> usize {
         if p.since.elapsed() > MAX_AGE {
             log::error!(
                 "A2: unsubscribe {} at {} expired after {MAX_AGE:?}",
-                p.path,
+                crate::log_ue::path_without_ue(&p.path),
                 peer_of(&p.amf)
             );
             ended += 1;
@@ -326,7 +326,7 @@ pub(crate) async fn reconcile_within(max_pass: Duration) -> usize {
     for old in nextgcore_core::backoff::evict_oldest(&mut set, MAX_PENDING, |p| p.since) {
         log::error!(
             "A2: unsubscribe {} at {} abandoned: {MAX_PENDING} are already pending",
-            old.path,
+            crate::log_ue::path_without_ue(&old.path),
             peer_of(&old.amf)
         );
     }

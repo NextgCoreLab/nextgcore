@@ -1,13 +1,13 @@
 #!/usr/bin/perl
-# Everything around one NSACF, for verify-nsacf: NRF, AMFs, SMF and NWDAF, on the loopback of
-# one pod. It starts the NSACF of the image itself, for each case. Core Perl only (perl-base), so it
-# runs in the stock NSACF image, without a privilege.
+# Everything around the NSACF, for verify-nsacf: NRF, AMFs, SMF and NWDAF, on the loopback of
+# one pod. It starts the NSACF of the image itself, for each case; three of them for a slice that
+# they share. Core Perl only (perl-base), so it runs in the stock NSACF image, without a privilege.
 #
 #   peer.pl CASE [KEY=VALUE...]     CASE is the name of a sub case_* below
 #
 #   nsacf=PATH         the NSACF (/usr/local/bin/nf-binary)
 #   dir=PATH           for its configuration, state and log (/tmp/verify-nsacf)
-#   sbi=PORT           of the NSACF (7813)
+#   sbi=PORT           of the NSACF (7813); those that share a slice have the next three
 #
 # It tells what it saw, `key=value` pairs on lines that are printed at once, and judges nothing:
 # scenario.sh does. Exit 1 if the NSACF does not start.
@@ -35,10 +35,10 @@ sub now() { # seconds, as a fraction
     return $secs + $nanos / 1e9;
 }
 
-my $nsacf; # its process ID
+my %nsacf; # the process ID of each that runs
 sub show { my @f; while (my ($k, $v) = splice @_, 0, 2) { push @f, "$k=" . ($v // 'none') } print "@f\n" }
 sub stop { print "error=", join('_', split ' ', $_[0]), "\n"; exit 1 }
-END { my $rc = $?; if ($nsacf) { kill KILL => $nsacf; waitpid $nsacf, 0 } $? = $rc }
+END { my $rc = $?; for (values %nsacf) { kill KILL => $_; waitpid $_, 0 } $? = $rc }
 
 # --- JSON (RFC 8259), what the NSACF sends ----------------------------------------------------------
 sub json {
@@ -260,7 +260,7 @@ sub on_tcp {
     }
 }
 
-my $SBI = $arg{sbi};
+our $SBI = $arg{sbi}; # where calls go
 sub call { # METHOD PATH BODY PARTS -> the call; `answer` waits for it
     my ($method, $path, $body, %part) = @_;
     $path = $1 if $path =~ m{^http://[^/]+(/.*)};
@@ -304,32 +304,65 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
 }
 
 # --- the NSACF ------------------------------------------------------------------------------------
+# The three that share a slice (#3008), in place of the one: the primary, and one for each area.
+my %NODE = (
+    primary => { port => $arg{sbi} + 1, id => 'aaaaaaaa-3008-4000-8000-0000000000f0' },
+    north => { port => $arg{sbi} + 2, id => 'aaaaaaaa-3008-4000-8000-00000000000a', areas => '[north]' },
+    south => { port => $arg{sbi} + 3, id => 'aaaaaaaa-3008-4000-8000-00000000000b', areas => '[south]' },
+);
+our $NODE = ''; # the one that is meant
+sub at_node { my ($name, $do) = @_; local ($NODE, $SBI) = ($name, $NODE{$name}{port}); return $do->() }
 sub start { # the YAML of nsacf.slice_quotas, one quota a line
     my (@quotas) = @_;
     stop("something listens on port $SBI") if listening();
     mkdir $arg{dir};
-    open my $f, '>', "$arg{dir}/nsacf.yaml" or stop("$arg{dir}: $!");
+    my ($id, $areas) = @{ $NODE{$NODE} || {} }{qw(id areas)};
+    my $files = $arg{dir} . ($NODE && "/$NODE");
+    mkdir $files;
+    open my $f, '>', "$files/nsacf.yaml" or stop("$files: $!");
     print $f "nsacf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n  nrf:\n    uri: ", at('nrf'),
-        "\n  slice_quotas:\n", map { "    - {$_}\n" } @quotas;
+        "\n", $areas ? "  nsac_service_areas: $areas\n" : '', "  slice_quotas:\n", map { "    - {$_}\n" } @quotas;
     close $f;
-    $nsacf = fork // stop("fork: $!");
-    if (!$nsacf) {
+    my $pid = $nsacf{$NODE} = fork // stop("fork: $!");
+    if (!$pid) {
+        %nsacf = ();
         delete $ENV{$_} for grep { /^(NSACF|NRF|NEXTGCORE|RUST|OTEL)/ } keys %ENV;
-        %ENV = (%ENV, NEXTGCORE_SBI_PROFILE => 'dev', RUST_LOG => 'info', OTEL_EXPORTER_OTLP_ENDPOINT => 'http://127.0.0.1:1');
+        %ENV = (%ENV, NEXTGCORE_SBI_PROFILE => 'dev', RUST_LOG => 'info', OTEL_EXPORTER_OTLP_ENDPOINT => 'http://127.0.0.1:1',
+            $id ? (NEXTGCORE_NSACF_INSTANCE_ID => $id) : ());
         open STDOUT, '>>', "$arg{dir}/nsacf.log";
         open STDERR, '>&', \*STDOUT;
-        exec { $arg{nsacf} } $arg{nsacf}, '-c', "$arg{dir}/nsacf.yaml", '--state-file', "$arg{dir}/state.json" or POSIX::_exit(127);
+        exec { $arg{nsacf} } $arg{nsacf}, '-c', "$files/nsacf.yaml", '--state-file', "$files/state.json" or POSIX::_exit(127);
     }
     my $since = now;
-    run(30, sub { waitpid($nsacf, POSIX::WNOHANG()) == 0 or stop('the NSACF ended'); seen('nrf', qr{/nf-instances/}, $since) && listening() })
+    run(30, sub { waitpid($pid, POSIX::WNOHANG()) == 0 or stop('the NSACF ended'); seen('nrf', qr{/nf-instances/}, $since) && listening() })
         || stop('the NSACF did not start');
 }
 sub listening { my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $SBI) or return 0; return 1 }
-sub begin { mkdir $arg{dir}; unlink "$arg{dir}/$_" for qw(state.json nsacf.log); start(@_) }
-sub again { run(1); kill TERM => $nsacf; waitpid $nsacf, 0; start(@_) } # with the state file
+sub forget { mkdir $arg{dir}; unlink "$arg{dir}/$_" for 'nsacf.log', map { $_ . 'state.json' } '', map { "$_/" } keys %NODE }
+sub begin { forget(); start(@_) }
+sub halt { my $pid = delete $nsacf{$NODE}; kill TERM => $pid; waitpid $pid, 0 }
+sub again { run(1); halt(); start(@_) } # with the state file
+sub begin_shared { # the quota of the primary NSACF
+    my ($quota) = @_;
+    forget();
+    at_node(primary => sub { start("sst: 1, role: primary, $quota") });
+    for my $area (qw(north south)) { at_node($area => sub { start('sst: 1, role: distributed') }) }
+}
 
 # --- the NFs around it ----------------------------------------------------------------------------
-role(nrf => sub { my ($r) = @_; return $r->{method} eq 'PUT' ? [201, $r->{json}] : [204] });
+my %profile; # by NF instance ID, as registered
+role(nrf => sub { my ($r) = @_;
+    my ($id) = $r->{path} =~ m{/nf-instances/([^/?]+)};
+    if ($r->{method} eq 'PUT') { $profile{$id} = $r->{json}; return [201, $r->{json}] }
+    if ($r->{method} ne 'GET') { delete $profile{$id} if $r->{method} eq 'DELETE'; return [204] }
+    my %q = map { split /=/, $_, 2 } split /&/, $r->{path} =~ s/.*\?//r;
+    my @found = grep {
+        my $p = $_;
+        (!$q{'target-nf-instance-id'} || $p->{nfInstanceId} eq $q{'target-nf-instance-id'})
+            && (!$q{'nsac-sai'} || grep { $_ eq $q{'nsac-sai'} } @{ $p->{nsacfInfo}{nsacSaiList} || [] })
+    } values %profile;
+    return [200, { validityPeriod => 60, nfInstances => \@found }];
+});
 role($_ => sub { [204] }) for qw(amf nwdaf);
 my %ACCESS = (g => '3GPP_ACCESS', n => 'NON_3GPP_ACCESS');
 my %FLAG = ('+' => 'INCREASE', '-' => 'DECREASE', '=' => 'UPDATE');
@@ -339,7 +372,10 @@ sub says { my ($r, $who) = @_; # ok, or the reason
 }
 sub accesses { my ($first, $second) = map { $ACCESS{$_} } split //, $_[0]; return (anType => $first, $second ? (additionalAnType => $second) : ()) }
 # An operation is FLAG and access types, `+g`, `-gn` or `=n`, for one S-NSSAI, {sst => 1} without SLICE.
-sub operation { my ($op, $slice) = @_; return (accesses(substr $op, 1), acuOperationList => [{ updateFlag => $FLAG{ substr $op, 0, 1 }, snssai => $slice // { sst => 1 } }]) }
+# `+g!` is for a UE that had the slice in another area.
+sub operation { my ($op, $slice) = @_;
+    my $moves = $op =~ s/!$//;
+    return (accesses(substr $op, 1), acuOperationList => [{ updateFlag => $FLAG{ substr $op, 0, 1 }, snssai => $slice // { sst => 1 }, $moves ? (ueRegInd => \'true') : () }]) }
 sub ue { my ($amf, $ue, $op, $slice) = @_; my $supi = "imsi-00101000000$ue";
     return says(ask('POST', '/nnsacf-nsac/v1/slices/ues', { nfId => $amf, eacNotificationUri => at('amf') . "/eac/$amf",
         ueACRequestInfo => [{ supi => $supi, operation($op, $slice) }] }), $supi) }
@@ -476,6 +512,53 @@ sub case_roaming {
     show(limit_of_an_sd => limit(snssai => { sst => 1, @sd }, maxUesNumber => 50), roaming => roaming('"01"', 'BOTH', @sd));
     again($quota);
     show(restarted => roaming('"01"', 'BOTH', @sd));
+}
+
+# The UEs, or with `pdu` the sessions, of an area: how many of these numbers are taken in.
+sub taken { my ($area, $what, @numbers) = @_;
+    return at_node($area => sub { scalar grep { ($what eq 'ue' ? ue('a', $_, '+g') : pdu($_, '+g')) eq 'ok' } @numbers });
+}
+sub in { my ($area, @ue) = @_; return at_node($area => sub { ue(@ue) }) }
+
+sub case_shares {
+    my $quota = 'max_ues: 6, max_pdu_sessions: 6, grant_step: 2, reserved_ues: 0';
+    begin_shared($quota);
+    show(north => taken('north', ue => 3001 .. 3005), south => taken('south', ue => 3011 .. 3013),
+        sessions_north => taken('north', pdu => 1 .. 5), sessions_south => taken('south', pdu => 11 .. 13));
+    run(1);
+    at_node(primary => \&halt);
+    my $since = now;
+    my $new = in('south', 'a', 3014, '+g');
+    show(alone => $new, in_time => now - $since < 2 ? 'yes' : 'no', stays => in('north', 'a', 3001, '+g'));
+    at_node(primary => sub { start("sst: 1, role: primary, $quota") });
+    run(6); # when nothing came back, it is asked for again after five seconds
+    show(again => in('south', 'a', 3014, '+g'), north_leaves => in('north', 'a', 3001, '-g'));
+    run(6);
+    show(then => in('south', 'a', 3014, '+g'), and => in('south', 'a', 3015, '+g'));
+}
+
+sub case_area_change {
+    my $quota = 'max_ues: 6, grant_step: 2, reserved_ues: 2';
+    begin_shared($quota);
+    show(north => taken('north', ue => 3001 .. 3003), south => taken('south', ue => 3011 .. 3013));
+    show(moves => in('south', 'b', 3001, '+g!'), old_leaves => in('north', 'a', 3001, '-g'), new => in('south', 'b', 3014, '+g'));
+    run(1);
+    at_node(primary => \&halt);
+    show(leaves => in('south', 'b', 3001, '-g'));
+    at_node(primary => sub { start("sst: 1, role: primary, $quota") });
+    run(10);
+    show(then => join ',', map { in('south', 'b', $_, '+g!') } 3021 .. 3024);
+}
+
+sub case_shares_back {
+    begin_shared('max_ues: 6, grant_step: 6, reserved_ues: 0');
+    show(north => taken('north', ue => 3001), south => taken('south', ue => 3011 .. 3015), more => taken('south', ue => 3016));
+    in('south', 'a', $_, '-g') for 3011, 3012;
+    run(6);
+    show(north => taken('north', ue => 3002, 3003), more => taken('north', ue => 3004));
+    open my $f, '<', "$arg{dir}/nsacf.log" or stop("no log: $!");
+    my %lowered = map { /NSACF aaaaaaaa-3008-4000-8000-00000000000([ab]) has \d+ of .* it did not use all of/ ? ($1 => 1) : () } <$f>;
+    show(lowered => join ',', map { { a => 'north', b => 'south' }->{$_} } sort keys %lowered);
 }
 
 sub case_self_test {

@@ -4,6 +4,7 @@
 //! UDR provides data repository services for subscriber data, policy data,
 //! and application data to other network functions like UDM and PCF.
 
+pub mod am_data;
 pub mod app_data;
 pub mod context;
 pub mod data_restoration;

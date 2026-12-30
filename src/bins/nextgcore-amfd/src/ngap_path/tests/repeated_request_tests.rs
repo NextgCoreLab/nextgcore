@@ -233,6 +233,38 @@ async fn a_policy_delete_goes_again_after_the_retry_after_3415() {
     }
 }
 
+/// The delete of a policy association whose PCF is down goes to no other PCF, whose 404
+/// would end the tries: it fails, so that it is sent again (#3896).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_delete_goes_to_no_other_pcf_3896() {
+    use nextgcore_sbi::context::{global_context, NfInstance, NfService};
+    use nextgcore_sbi::types::NfType;
+    let other = Peer::that_answers(|_, _| status(404)).await;
+    let _env = SmfEnvGuard::acquire(other.port).await;
+    let down = nextgcore_sbi::test_support::down_port();
+    for (id, port) in [("pcf-3896-holder", down.port()), ("pcf-3896", other.port)] {
+        let mut pcf = NfInstance::new(id, NfType::Pcf);
+        pcf.ipv4_addresses = vec!["127.0.0.1".to_string()];
+        for name in ["npcf-am-policy-control", "npcf-ue-policy-control"] {
+            let service = nextgcore_sbi::types::SbiServiceType::from_name(name);
+            let mut service = NfService::new(name, service.expect(name));
+            service.port = port;
+            pcf.add_service(service);
+        }
+        global_context().add_nf_instance(pcf).await;
+    }
+    for kind in [PolicyKind::Am, PolicyKind::Ue] {
+        let holder = Some(("127.0.0.1".to_string(), down.port()));
+        let deleted = crate::policy_end::delete(kind, "p-3896", holder).await;
+        assert!(deleted.is_err(), "{kind:?}: {deleted:?}");
+    }
+    for id in ["pcf-3896-holder", "pcf-3896"] {
+        global_context().remove_nf_instance(id).await;
+    }
+    global_context().clear_endpoint_failure("127.0.0.1", down.port());
+    assert!(other.seen().is_empty(), "{:?}", other.seen());
+}
+
 /// The end of an SDM subscription of subscriber `n`.
 fn unsubscription_of(n: u32, id: &str) -> String {
     format!("DELETE /nudm-sdm/v2/{}/sdm-subscriptions/{id}", supi(n))

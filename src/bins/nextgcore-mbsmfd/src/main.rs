@@ -12,6 +12,7 @@ use clap::Parser;
 use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_sbi::constants::content_type::APPLICATION_NGAP;
 use nextgcore_sbi::context::global_context;
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
 use nextgcore_sbi::owner_binding;
 use nextgcore_sbi::server::{
@@ -3204,7 +3205,7 @@ async fn handle_member_list(session_id: &str) -> SbiResponse {
 
 /// Handle member leave
 async fn handle_member_leave(session_id: &str, supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("MBS Member Leave: {session_id} / {supi}");
+    log::info!("MBS Member Leave: {session_id} / {}", log_ue(supi));
 
     let pool_id = match parse_session_id(session_id) {
         Some(id) => id,

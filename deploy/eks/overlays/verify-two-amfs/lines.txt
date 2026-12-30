@@ -1,0 +1,29 @@
+# The log lines that cases.sh looks for: WHO NAME TEXT. TEXT is a part of the line as it is in the
+# source, `{...}` with whatever the program puts there. cases.sh gives the values that count, in
+# order, as regular expressions; without one, anything may be there. test-scenario.sh looks each
+# TEXT up in the source, so that a changed log line is found there and not in a run on a cluster.
+# WHO is ue or gnb (nextgsim), or an NF of this repository. The lines of amf are those of both AMFs.
+ue registered          Received Registration Accept: UE is now
+ue registering         Sending Registration Request ({:?}), len={}, cleartext_only={}, initial_protected={}
+ue session-active      PDU Session {psi} is now ACTIVE
+ue rrc-released        RRC connection released
+ue handed-over         Handover successful: {} -> {}
+ue t304-end            T304 expired: could not synchronise with the target cell
+ue old-keys            T304 expired: reverted to the source PCell's KgNB and NCC {}
+ue container           The NAS container of the handover: NEA{}/NIA{}, new K_AMF: {}
+gnb ng-setup           Received NG Setup Response from AMF
+gnb preparation-failed Handover Preparation Failure: amf_ue_ngap_id={}, ran_ue_ngap_id={}, cause={:?}
+gnb cancel             Sent Handover Cancel: ue_id={ue_id}, ran_ue_ngap_id={ran_ue_ngap_id}, cause={cause:?}
+gnb returned           UE[{ue_id}] returned to the source by RRC re-establishment
+amf transfer           UEContextTransfer: reason={reason}, accessType={access_type}, {} sessions
+amf transfer-status    RegistrationStatusUpdate: {transfer_status}
+amf dereg-notify       Deregistration notify: reason={:?}, access={:?}
+amf paged              Paging sent to {sent}/{} gNB(s) {scope}:
+amf challenged         Authentication Request sent to UE {amf_ue_ngap_id}
+amf service-accept     Service Accept sent to UE {amf_ue_ngap_id}
+amf not-taken          UE {id}: AMF {} hands it over; PDU sessions not taken: {not_taken:?}
+amf arrival-ended      UE {id}: the handover from another AMF has ended: {:?}
+amf taken-over         taken over from AMF instance it was stored by, as UE {id}
+amf mbs-set-up         Broadcast MBS session {}: NG-RAN node {:#x} {}
+smf serving            SM Context Update for ref={sm_context_ref}: serving AMF is now {serving_nf_id}
+smf release            SM Context Release request for ref={sm_context_ref}

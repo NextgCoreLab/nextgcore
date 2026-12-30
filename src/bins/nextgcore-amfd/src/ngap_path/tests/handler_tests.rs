@@ -7573,10 +7573,17 @@ const OLD_SMF_POD: (&str, u16) = ("192.0.2.1", 7777);
 
 /// Cache `id` as an SMF whose Nsmf_PDUSession service is at 127.0.0.1:`port`.
 async fn cache_smf_instance(id: &str, port: u16) {
+    cache_smf_instance_in(id, port, &[]).await;
+}
+
+/// [`cache_smf_instance`] in the NF sets `sets`. The SBI client sends a request for an SM
+/// context only to an SMF of the same set when its own is down (#3896).
+async fn cache_smf_instance_in(id: &str, port: u16, sets: &[&str]) {
     use nextgcore_sbi::context::{NfInstance, NfService};
     use nextgcore_sbi::types::{NfType, SbiServiceType as S};
     let mut smf = NfInstance::new(id, NfType::Smf);
     smf.ipv4_addresses = vec!["127.0.0.1".to_string()];
+    smf.nf_set_ids = sets.iter().map(|s| s.to_string()).collect();
     let mut svc = NfService::new("nsmf-pdusession", S::NsmfPdusession);
     svc.port = port;
     smf.add_service(svc);
@@ -7901,7 +7908,7 @@ async fn a_notified_release_its_smf_lost_releases_the_session_2309() {
 
 /// **#2309**, only the session's own SMF. PSI 1's SMF instance is cached at a dead
 /// endpoint. The ACTIVATING fails there undelivered, so the SBI client resends it
-/// once to another SMF instance of the service (#664). That SMF holds no such
+/// once to another SMF instance of its set (#664, #3896). That SMF holds no such
 /// context and answers 404 CONTEXT_NOT_FOUND. Its answer says nothing about the
 /// session, which may still live at its own SMF: the AMF keeps PSI 1, and the
 /// Accept only reports the re-activation failed.
@@ -7923,8 +7930,13 @@ async fn a_404_from_another_smf_after_a_failover_releases_nothing_2309() {
         ids: &["smf-2309-own", "smf-2309-another"],
         held_down: ("127.0.0.1", dead),
     };
-    cache_smf_instance("smf-2309-own", dead).await;
-    cache_smf_instance("smf-2309-another", port).await;
+    cache_smf_instance_in("smf-2309-own", dead, &["set2309.smfset.5gc.mnc001.mcc001"]).await;
+    cache_smf_instance_in(
+        "smf-2309-another",
+        port,
+        &["set2309.smfset.5gc.mnc001.mcc001"],
+    )
+    .await;
     let mut server = capturing_ngap_server().await;
     let (ue, ran) = (7_230_961u64, 114);
     secured_registered_ue(&mut server, ue, ran);
@@ -8389,8 +8401,8 @@ async fn an_instance_less_session_where_several_smfs_are_now_releases_nothing_23
 /// **#2312 (R1's m2), the #664 guard.** PSI 1 has no recorded SMF instance and sits
 /// at the configured `SMF_SBI_ADDR` target, where one SMF is cached, so its
 /// endpoint is verified at dial time. That SMF is down: the ACTIVATING fails
-/// undelivered, and the SBI client resends it to another cached SMF of the service
-/// (#664), which answers 404 CONTEXT_NOT_FOUND. The answer is from an SMF that
+/// undelivered, and the SBI client resends it to another cached SMF of its set
+/// (#664, #3896), which answers 404 CONTEXT_NOT_FOUND. The answer is from an SMF that
 /// never held the context: only the #664 guard (a resend's 404 is not the
 /// session's SMF's) keeps PSI 1, as nothing else applies to an instance-less
 /// session at the target.
@@ -8408,8 +8420,18 @@ async fn a_404_after_a_resend_releases_no_instance_less_session_2312() {
         ids: &["smf-2312-resend-a", "smf-2312-resend-b"],
         held_down: ("127.0.0.1", dead),
     };
-    cache_smf_instance("smf-2312-resend-a", dead).await;
-    cache_smf_instance("smf-2312-resend-b", port).await;
+    cache_smf_instance_in(
+        "smf-2312-resend-a",
+        dead,
+        &["set2312.smfset.5gc.mnc001.mcc001"],
+    )
+    .await;
+    cache_smf_instance_in(
+        "smf-2312-resend-b",
+        port,
+        &["set2312.smfset.5gc.mnc001.mcc001"],
+    )
+    .await;
     let mut server = capturing_ngap_server().await;
     let (ue, ran) = (7_231_206u64, 126);
     let smf = SessionSmf {

@@ -925,3 +925,20 @@ async fn amfd_discovers_this_nwdaf_and_gets_a_ue_mobility_prediction() {
         s.stop().await.expect("stop");
     }
 }
+
+/// #3878: only a run of the demo has the SUPI in this line.
+#[test]
+fn the_ingest_line_does_not_name_the_subscriber_3878() {
+    let supi = "imsi-001010000003878";
+    assert_eq!(
+        ingest_line(false, supi, "00101-1 tac=0001"),
+        format!(
+            "ue-mobility ingest supi={} cell=00101-1 tac=0001",
+            nextgcore_sbi::log_redact::log_ue(supi)
+        )
+    );
+    assert_eq!(
+        ingest_line(true, supi, "00101-1 tac=0001"),
+        "ue-mobility ingest supi=imsi-001010000003878 cell=00101-1 tac=0001"
+    );
+}

@@ -1,0 +1,34 @@
+# verify-exposure: what the core network gives to an application function (AF), checked on
+# running pods. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-exposure                     every case
+#   VERIFY_CASE=late k8s/demo-check.sh verify-exposure    one of them (cases-*.sh list them)
+#
+#   nef.yaml           the NEF, which scenario.sh can stop and start in its pod
+#   af.yaml            the AF: a pod with curl and a receiver of notifications
+#   af.pl, af.sh       that receiver, and the requests of the AF
+#   ran.yaml           ue-exposure, the UE that the cases use, and gnb-2 in tracking area 2
+#   udr-2.yaml         a UDR for other subscribers; gnb-2, udr-2 and the UE are not started
+#   scenario.sh        the run and what its cases share
+#   cases-nef.sh       the cases of the NEF
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The other NFs, the gNB and the first UE are those of the demo base. ClusterIP only, no host
+# path but the UE's /dev/net/tun and no node change, so EKS, kind and OpenShift run the same
+# render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - nef.yaml
+  - af.yaml
+  - ran.yaml
+  - udr-2.yaml
+configMapGenerator:
+  - name: verify-exposure-af
+    files:
+      - af.pl
+      - af.sh
+generatorOptions:
+  disableNameSuffixHash: true
