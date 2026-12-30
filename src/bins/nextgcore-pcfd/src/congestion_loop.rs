@@ -633,8 +633,8 @@ pub fn spawn(settings: Settings, mode: &'static str) {
         info,
         DEMO_KEY,
         "congestion-loop: on (mode={mode}; asking USER_DATA_CONGESTION {} for {} cell(s); \
-         throttle at congLevel>={} to {} kbps (floor {} kbps), restore below {}; protected={:?} \
-         best_effort={:?} max_sessions={}{})",
+         throttle at congLevel>={} to {} kbps (floor {} kbps), restore below {}; {} protected and \
+         {} best-effort UE(s), max_sessions={}{})",
         if mode == "prediction" {
             "predictions"
         } else {
@@ -645,10 +645,17 @@ pub fn spawn(settings: Settings, mode: &'static str) {
         settings.throttle_kbps.max(settings.floor_kbps),
         settings.floor_kbps,
         settings.restore_below,
-        settings.protected_supis,
-        settings.best_effort_supis,
+        settings.protected_supis.len(),
+        settings.best_effort_supis.len(),
         settings.max_sessions,
         if settings.dry_run { "; dry-run" } else { "" }
+    );
+    nextgcore_demo::demo_log!(
+        debug,
+        DEMO_KEY,
+        "congestion-loop: protected={:?} best_effort={:?}",
+        settings.protected_supis,
+        settings.best_effort_supis
     );
     tokio::spawn(run(settings, mode == "prediction"));
 }

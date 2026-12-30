@@ -53,12 +53,6 @@ const NOT_AN_IDENTITY: [(&str, &str); 2] = [
 /// Not done yet: 4G functions (#3881).
 const NOT_YET: [&str; 3] = ["nextgcore-hssd", "nextgcore-mmed", "nextgcore-sgwcd"];
 
-/// Lines of a demo that its scripts read (#3882).
-const DEMOS: [&str; 2] = [
-    "nextgcore-nefd/ueid.rs",
-    "nextgcore-pcfd/congestion_loop.rs",
-];
-
 /// The text from the opening parenthesis at the start of `text` to the closing one.
 fn arguments(text: &str) -> &str {
     let (mut depth, mut quoted, mut escaped) = (0, false, false);
@@ -204,8 +198,7 @@ fn no_line_at_info_or_above_has_an_identity_3878() {
                     if names.is_empty() {
                         continue;
                     }
-                    let excused = NOT_YET.iter().chain(&DEMOS);
-                    match excused.copied().find(|e| *e == of || *e == file) {
+                    match NOT_YET.into_iter().find(|e| *e == of) {
                         Some(excused) => not_yet.push(excused),
                         None => found.push(format!("{file}, fn {function}: {names:?} in {call}")),
                     }
@@ -219,7 +212,7 @@ fn no_line_at_info_or_above_has_an_identity_3878() {
         "name the UE with log_ue, and show a path through log_redact:\n{}",
         found.join("\n")
     );
-    for name in NOT_YET.iter().chain(&DEMOS) {
+    for name in &NOT_YET {
         assert!(
             not_yet.contains(name),
             "{name} is clean: take it off the list"
