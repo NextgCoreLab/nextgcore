@@ -2991,6 +2991,55 @@ pub(super) fn sent_to(server: &mut NgapServer, ue: u64) -> Vec<Sent> {
         .collect()
 }
 
+/// The AMF UE NGAP ID of an NGAP message, if it is about one UE.
+fn ue_of(pdu: &[u8]) -> Option<u64> {
+    if let Some((id, ..)) = decoded_release_command(pdu) {
+        return Some(id);
+    }
+    // The length, then the number.
+    let id = crate::ngap_asn1::find_protocol_ie_value(pdu, g::ID_AMF_UE_NGAP_ID)?;
+    let number = id.get(1..)?;
+    Some(number.iter().fold(0, |id, b| (id << 8) | u64::from(*b)))
+}
+
+/// Drop what was captured for other UEs than `id`. After a pass of the NAS timers there can be
+/// some: the pass is over the UE store that all tests of the process share.
+pub(super) fn keep_sent_to(server: &mut NgapServer, id: u64) {
+    let sent = server.sent_ngap.as_mut().expect("capture enabled");
+    sent.retain(|(_, _, pdu)| ue_of(pdu).is_none_or(|ue| ue == id));
+}
+
+/// The NAS timer of UE `id` runs out for the last time. The same pass sends an AUTHENTICATION
+/// REQUEST again to another UE, and releases a third one: as with UEs of other tests.
+pub(super) async fn last_expiry_beside_others(server: &mut NgapServer, id: u64) {
+    server.ue_auth_state.with_mut(id, |s| {
+        let retx = s.retx.as_mut().expect("a timer");
+        retx.retries = u32::MAX / 2;
+        retx.deadline = Instant::now();
+    });
+    let others = [(id + 50, 0), (id + 51, u32::MAX / 2)];
+    for (other, retries) in others {
+        let nas = [0x7E, 0, message_type::AUTHENTICATION_REQUEST, 0, 2, 0, 0];
+        let mut ue = UeNasContext::new(other, 7, ASSOC, false);
+        ue.retx = Some(NasRetx {
+            timer: NasProcTimer::T3560,
+            deadline: Instant::now(),
+            retries,
+            ngap_pdu: ngap_asn1::build_downlink_nas_transport_asn1(other, 7, &nas)
+                .expect("a message"),
+            nas: RetxNas::Plain,
+        });
+        server.ue_auth_state.insert(other, ue);
+    }
+    server.process_nas_timers().await.expect("timers");
+    let sent = server.sent_ngap.as_ref().expect("capture enabled");
+    let told: Vec<_> = sent.iter().filter_map(|(_, _, pdu)| ue_of(pdu)).collect();
+    for (other, _) in others {
+        assert!(told.contains(&other), "{other} is not in {told:?}");
+        server.forget_ue(other);
+    }
+}
+
 pub(super) const MOD_CMD: [u8; 5] = [0x2E, 0x02, 0x01, 0xCB, 0x59]; // PDU SESSION MODIFICATION COMMAND
 pub(super) const MOD_TRANSFER: [u8; 4] = [0x00, 0x00, 0x01, 0x7E];
 

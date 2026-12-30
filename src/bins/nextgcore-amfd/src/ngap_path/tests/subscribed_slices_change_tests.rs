@@ -3,8 +3,8 @@
 
 use super::am_policy_tests::{locks, registered_ue};
 use super::handler_tests::{
-    decode_ics, decode_sent, hold_session, registration_accept_of, settle_establishments,
-    ue_protect, uplink_nas_transport, Sent, ASSOC,
+    decode_ics, decode_sent, hold_session, keep_sent_to, last_expiry_beside_others,
+    registration_accept_of, settle_establishments, ue_protect, uplink_nas_transport, Sent, ASSOC,
 };
 use super::operator_barring_tests::{modify, released, smf, Updates};
 use super::slice_selection_tests::{
@@ -92,17 +92,19 @@ impl Rig {
         supi
     }
 
-    /// Do what the NGAP task does.
-    async fn run(&mut self) -> Got {
+    /// Do what the NGAP task does: what UE `id` got.
+    async fn run(&mut self, id: u64) -> Got {
         for _ in 0..4 {
             self.server.process_slice_changes().await;
             self.server.sbi_offload.settle().await;
             self.server.process_sbi_outcomes().await;
         }
-        self.got()
+        self.got(id)
     }
 
-    fn got(&mut self) -> Got {
+    /// What was sent to UE `id`, and not to the UEs of other tests.
+    fn got(&mut self, id: u64) -> Got {
+        keep_sent_to(&mut self.server, id);
         let mut got = Got::default();
         for (_, pdu) in take_sent_ngap(&mut self.server) {
             match decode_sent(&pdu) {
@@ -122,7 +124,7 @@ impl Rig {
         let pdu = uplink_nas_transport(id, ran_of(id), &ue_protect(&plain, count));
         let handled = self.server.handle_uplink_nas_transport(ASSOC, &pdu).await;
         handled.expect("handled");
-        self.run().await
+        self.run(id).await
     }
 
     /// A mobility registration update of the UE for both slices, with both sessions: the plain
@@ -136,7 +138,7 @@ impl Rig {
         let handled = self.server.handle_uplink_nas_transport(ASSOC, &pdu).await;
         handled.expect("handled");
         self.server.settle_steps().await;
-        self.got().nas
+        self.got(id).nas
     }
 
     /// The UE asks for PSI 5 on [`S2`]: how many sessions the SMF was asked for.
@@ -223,11 +225,11 @@ async fn a_connected_ue_loses_a_slice_and_its_session_3912() {
     let mut same = both();
     same["provisioningTime"] = json!("2026-12-30T08:00:00Z");
     subscribe(&supi, same).await;
-    assert_eq!(rig.run().await, Got::default());
+    assert_eq!(rig.run(id).await, Got::default());
 
     subscribe(&supi, only_first()).await;
     assert_eq!(rig.asks_for_session(id, 0).await, 0, "not subscribed");
-    let got = rig.run().await;
+    let got = rig.run(id).await;
     assert_eq!(got.nas, [without_second()]);
     assert!(got.for_gnb && !got.released);
     assert_eq!(rig.allowed(id), [S1]);
@@ -235,13 +237,13 @@ async fn a_connected_ue_loses_a_slice_and_its_session_3912() {
     assert_eq!(rig.complete(id, 1).await, Got::default());
     assert_eq!(released(&rig.seen, 1).await, [modify(2)]);
     assert_eq!(rig.asks_for_session(id, 2).await, 0);
-    assert_eq!(rig.run().await, Got::default());
+    assert_eq!(rig.run(id).await, Got::default());
     assert_eq!(released(&rig.seen, 0).await, NOTHING, "once");
     assert!(!rig.is_owed(id) && rig.server.slice_changes.open.is_empty());
 
     // It comes back: the indication deletes the rejected one, and a session on it works.
     subscribe(&supi, both()).await;
-    let got = rig.run().await;
+    let got = rig.run(id).await;
     let all = [4, 2, 0, 0, 0xA];
     let start = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMMAND, 0xD1];
     let wanted = [
@@ -268,21 +270,16 @@ async fn a_session_ends_without_the_complete_3912() {
     for (id, by_timer) in [(3_912_101, true), (3_912_102, false)] {
         let supi = rig.ue(id);
         subscribe(&supi, only_first()).await;
-        assert_eq!(rig.run().await.nas, [without_second()]);
+        assert_eq!(rig.run(id).await.nas, [without_second()]);
         if by_timer {
-            rig.change(id, |s| {
-                let retx = s.retx.as_mut().expect("T3555");
-                retx.retries = u32::MAX / 2;
-                retx.deadline = Instant::now();
-            });
-            rig.server.process_nas_timers().await.expect("timers");
+            last_expiry_beside_others(&mut rig.server, id).await;
         } else {
             rig.change(id, |s| {
                 abort_on_ng_release(id, s);
                 s.cm_idle = true;
             });
         }
-        assert_eq!(rig.run().await, Got::default(), "by_timer={by_timer}");
+        assert_eq!(rig.run(id).await, Got::default(), "by_timer={by_timer}");
         assert_eq!(released(&rig.seen, 1).await, [modify(2)]);
         assert!(rig.is_owed(id), "by_timer={by_timer}");
 
@@ -291,7 +288,7 @@ async fn a_session_ends_without_the_complete_3912() {
         let server = &mut rig.server;
         let command = server.reallocate_guti_via_configuration_update(ASSOC, id, ran);
         command.await.expect("sent");
-        assert_eq!(rig.got().nas, [without_second()]);
+        assert_eq!(rig.got(id).nas, [without_second()]);
         rig.complete(id, 0).await;
         assert_eq!(released(&rig.seen, 0).await, NOTHING);
         assert!(!rig.is_owed(id) && rig.server.slice_changes.open.is_empty());
@@ -309,7 +306,7 @@ async fn an_idle_ue_is_told_when_it_comes_back_3912() {
     let supi = rig.ue(id);
     rig.change(id, |s| s.cm_idle = true);
     subscribe(&supi, only_first()).await;
-    assert_eq!(rig.run().await, Got::default());
+    assert_eq!(rig.run(id).await, Got::default());
     assert_eq!(released(&rig.seen, 1).await, [modify(2)]);
     assert!(rig.is_owed(id));
 
@@ -321,6 +318,7 @@ async fn an_idle_ue_is_told_when_it_comes_back_3912() {
     });
     let accept = rig.server.send_registration_accept(ASSOC, id, ran_of(id));
     accept.await.expect("sent");
+    keep_sent_to(&mut rig.server, id);
     let sent = take_sent_ngap(&mut rig.server);
     let ics: Vec<_> = sent.iter().filter_map(|(_, pdu)| decode_ics(pdu)).collect();
     assert_eq!(ics.len(), 1);
@@ -354,7 +352,7 @@ async fn a_ue_without_a_slice_registers_again_3912() {
             change_session(id, 1, |session| session.dnn = Some(dnn));
         }
         subscribe(&supi, only_third()).await;
-        let got = rig.run().await;
+        let got = rig.run(id).await;
         assert_eq!(got.nas.len(), 1);
         let command = &got.nas[0];
         assert_eq!(
@@ -393,10 +391,10 @@ async fn the_last_change_counts_3912() {
     rig.server.sbi_offload.settle().await;
     rig.server.process_sbi_outcomes().await;
     assert_eq!(rig.allowed(id), [S1, S2]);
-    assert_eq!(rig.run().await.nas, [without_second()]);
+    assert_eq!(rig.run(id).await.nas, [without_second()]);
     // Another one while the command waits for its COMPLETE, which is not for that one.
     subscribe(&supi, both()).await;
-    assert_eq!(rig.run().await, Got::default());
+    assert_eq!(rig.run(id).await, Got::default());
     let got = rig.complete(id, 0).await;
     assert_eq!(got.nas.len(), 1);
     assert_eq!(rig.allowed(id), [S1, S2]);
@@ -430,7 +428,7 @@ async fn a_rejected_slice_is_not_configured_3912() {
     });
     let nssai = json!({ "defaultSingleNssais": [{ "sst": 1 }], "singleNssais": [{ "sst": 3 }] });
     subscribe(&supi, nssai).await;
-    let got = rig.run().await;
+    let got = rig.run(id).await;
     let start = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMMAND, 0xD1];
     let slices = [0x15, 2, 1, 1, 0x91, 0x31, 2, 1, 1, 0x11, 2, 0x10, 3];
     assert_eq!(got.nas, [[&start[..], &slices].concat()]);
@@ -446,7 +444,7 @@ async fn a_registration_and_an_emergency_come_first_3912() {
     let supi = rig.ue(id);
     rig.change(id, |s| s.procedure.step = Some(1));
     subscribe(&supi, only_first()).await;
-    assert_eq!(rig.run().await, Got::default());
+    assert_eq!(rig.run(id).await, Got::default());
     assert_eq!(rig.allowed(id), [S1, S2]);
     rig.change(id, |s| s.procedure.step = None);
     // It registers when its slices are selected, before the command goes.
@@ -455,9 +453,9 @@ async fn a_registration_and_an_emergency_come_first_3912() {
     rig.server.process_sbi_outcomes().await;
     assert_eq!(rig.allowed(id), [S1]);
     rig.change(id, |s| s.procedure.step = Some(1));
-    assert_eq!(rig.run().await, Got::default());
+    assert_eq!(rig.run(id).await, Got::default());
     rig.change(id, |s| s.procedure.step = None);
-    assert_eq!(rig.run().await.nas, [without_second()]);
+    assert_eq!(rig.run(id).await.nas, [without_second()]);
     rig.server.forget_ue(id);
 
     let id = 3_912_602;
@@ -465,7 +463,7 @@ async fn a_registration_and_an_emergency_come_first_3912() {
     let emergency = crate::gmm_build::registration_type::EMERGENCY;
     rig.change(id, |s| s.amf_ue.registration_type = emergency);
     subscribe(&supi, only_first()).await;
-    assert_eq!(rig.run().await, Got::default());
+    assert_eq!(rig.run(id).await, Got::default());
     assert_eq!(rig.allowed(id), [S1, S2]);
     assert!(rig.server.slice_changes.open.is_empty());
     rig.server.forget_ue(id);
@@ -488,7 +486,7 @@ async fn unreadable_slices_are_refused_3912() {
     ] {
         assert_eq!(notify_change(&supi, change.clone()).await, 400, "{change}");
     }
-    assert_eq!(rig.run().await, Got::default());
+    assert_eq!(rig.run(id).await, Got::default());
     assert_eq!(rig.allowed(id), [S1, S2]);
     rig.server.forget_ue(id);
 }
@@ -501,7 +499,7 @@ async fn an_update_instead_of_the_complete_3912() {
     let id = 3_912_801;
     let supi = rig.ue(id);
     subscribe(&supi, only_first()).await;
-    assert_eq!(rig.run().await.nas, [without_second()]);
+    assert_eq!(rig.run(id).await.nas, [without_second()]);
     let nas = rig.updates(id, 0).await;
     assert_eq!(nas.len(), 1, "{nas:02x?}");
     let accept = super::handler_tests::registration_accept_of_plain(&nas[0]);
@@ -509,7 +507,7 @@ async fn an_update_instead_of_the_complete_3912() {
     assert_eq!(accept.allowed_nssai.expect("allowed").s_nssai_list.len(), 1);
     assert_eq!(accept.rejected_nssai, Some(vec![0x40, 2, 0, 0, 0xA]));
     assert_eq!(accept.pdu_session_status.expect("status").psi, 0b10);
-    rig.run().await;
+    rig.run(id).await;
     let psi_2 = super::handler_tests::holds_session(&rig.server, id, 2);
     assert!(!psi_2 && super::handler_tests::holds_session(&rig.server, id, 1));
     rig.server.forget_ue(id);
@@ -523,7 +521,7 @@ async fn a_ue_without_a_slice_that_registers_3912() {
     for (id, comes_back) in [(3_912_901, true), (3_912_902, false)] {
         let supi = rig.ue(id);
         subscribe(&supi, only_third()).await;
-        rig.run().await;
+        rig.run(id).await;
         rig.complete(id, 0).await;
         if comes_back {
             rig.change(id, |s| {
@@ -586,7 +584,7 @@ async fn all_ies_of_a_command_are_in_sequence_3912() {
         let information = crate::slice_information::SliceInformation::of(&s.amf_ue, infos, &[S1]);
         s.amf_ue.slice_information = Some(information);
     });
-    let got = rig.run().await;
+    let got = rig.run(id).await;
     assert_eq!(got.nas.len(), 1);
     let wanted = [0xD0, 0x77, 0x54, 0x15, 0x27, 0x90, 0x31, 0x11, 0x70, 0x73];
     assert_eq!(iei_of(&got.nas[0]), wanted);
