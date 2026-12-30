@@ -7,6 +7,7 @@
 #   ue-core.yaml       ue-core, the UE that the cases use; not started
 #   scenario.sh        the run and what its cases share
 #   cases-amf.sh       the cases of the AMF
+#   cases-udm.sh       the cases of the UDM, the UDR and the AUSF
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
 # The NFs, the gNB and the first UE are those of the demo base. scenario.sh writes the
