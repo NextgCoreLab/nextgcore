@@ -45,6 +45,7 @@ spec:
         - name: amf
           image: {{ include "nextgcore.image" (dict "global" .Values.global "nf" .Values.amf) }}
           imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+          {{- include "nextgcore.nfResources" (dict "root" . "nf" "amf") | nindent 10 }}
           # --ngap-addr overrides amf.ngap.server (#1311; loopback with neither,
           # #1308): every pod
           # interface, on the port the Service targets.

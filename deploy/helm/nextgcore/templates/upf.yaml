@@ -149,6 +149,7 @@ spec:
         - name: upf
           image: {{ include "nextgcore.image" (dict "global" .Values.global "nf" .Values.upf) }}
           imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+          {{- include "nextgcore.nfResources" (dict "root" . "nf" "upf") | nindent 10 }}
           command: ["/bin/sh", "/scripts/wrapper.sh"]
           ports:
             - name: pfcp

@@ -93,6 +93,10 @@ spec:
       containers:
         - name: init
           image: {{ .Values.mongodb.image.repository }}:{{ .Values.mongodb.image.tag }}
+          {{- with .Values.mongodb.init.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           command:
             - mongosh
             {{- if .Values.mongodb.uriSecret.name }}
