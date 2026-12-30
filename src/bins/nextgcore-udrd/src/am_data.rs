@@ -67,7 +67,7 @@ pub fn provisioned(text: &str) -> (Map<String, Value>, Vec<String>) {
 /// The slices of the subscriber, a TS 29.503 `Nssai` (§6.1.6.2.2), `None` without any. With
 /// them the groups that are provisioned (#3909, NSSRG, TS 23.501 §5.15.12).
 pub fn nssai(data: &NextgcoreSubscriptionData) -> Option<Value> {
-    if data.slice.is_empty() {
+    if data.num_of_slice == 0 {
         return None;
     }
     let mut nssai = Map::new();
@@ -316,8 +316,7 @@ mod tests {
         data.slice.remove(0);
         let only = json!({ "singleNssais": [{ "sst": 128, "sd": "00000a" }] });
         assert_eq!(nssai(&data), Some(only));
-        data.slice.clear();
-        assert_eq!(nssai(&data), None);
+        assert_eq!(nssai(&NextgcoreSubscriptionData::default()), None);
     }
 
     /// TS 29.503 §6.1.6.2.2, NOTE 2 and NOTE 3.
