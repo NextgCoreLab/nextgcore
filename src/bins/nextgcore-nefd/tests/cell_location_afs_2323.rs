@@ -20,6 +20,7 @@ fn run(tag: &str, text: &str) -> Option<(bool, String)> {
         .args(["--nrf-uri", ""])
         .env("NEXTGCORE_SBI_PROFILE", "dev")
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+        .env("NEF_METRICS_PORT", "0")
         .env_remove("NEXTGCORE_SBI_ADVERTISE")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

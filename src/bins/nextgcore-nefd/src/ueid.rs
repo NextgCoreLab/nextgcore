@@ -1189,11 +1189,12 @@ mod tests {
         );
     }
 
-    /// The `/metrics` body names the outcomes; `nextg_demo_enabled` is
-    /// render_common's, present only once a demo is installed.
+    /// The outcomes are named; `nextg_demo_enabled` is render_common's, present only
+    /// once a demo is installed.
     #[test]
     fn metrics_render_the_outcomes() {
-        let out = crate::render_prometheus();
+        let mut out = String::new();
+        render_metrics(&mut out);
         for o in ["answered", "unauthorized", "forbidden", "not_found"] {
             assert!(
                 out.contains(&format!("nef_ueid_requests_total{{outcome=\"{o}\"}}")),

@@ -42,6 +42,7 @@ async fn nefd_verifies_a_presented_token_with_its_nrfs_keys_2637() {
                     .args(["--nrf-uri", &format!("http://{nrf}")])
                     .env("NEXTGCORE_SBI_PROFILE", "dev")
                     .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+                    .env("NEF_METRICS_PORT", "0")
                     .env_remove("NEXTGCORE_SBI_OAUTH2_REQUIRE")
                     .env_remove("NEXTGCORE_SBI_ADVERTISE");
             })

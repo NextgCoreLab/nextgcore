@@ -72,6 +72,7 @@ impl Nef {
                 std::fs::write(&config, "nef: {}\n").unwrap();
                 cmd.env("NEXTGCORE_SBI_PROFILE", "dev")
                     .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+                    .env("NEF_METRICS_PORT", "0")
                     .env("RUST_LOG", "info")
                     .env("NEF_RECONCILE_INTERVAL_SECS", "1")
                     .env_remove("NEXTGCORE_SBI_OAUTH2_REQUIRE")

@@ -25,14 +25,8 @@ pub fn assert_tls_option_is_kept(program: &str, args: impl Fn(u16) -> Vec<String
             .env(SBI_PROFILE_ENV, "dev")
             .env("NEXTGCORE_NRF_SERVER_TLS_CA", pki.file("ca.crt"))
             .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
-            .env("UCMF_METRICS_ADDR", "127.0.0.1:0")
             .env_remove("NEXTGCORE_SBI_ADVERTISE");
-        for nf in ["AUSF", "BSF", "EASDF", "EES", "MBSMF", "NEF", "NRF", "NSSF"] {
-            cmd.env(format!("{nf}_METRICS_PORT"), "0");
-        }
-        for nf in ["NWDAF", "PCF", "SENF", "SEPP", "TSCTSF", "UDM", "UDR"] {
-            cmd.env(format!("{nf}_METRICS_PORT"), "0");
-        }
+        any_metrics_port(cmd);
     };
 
     let nf = NfSpawn::new(program, "tls-option")
@@ -68,6 +62,18 @@ pub fn assert_tls_option_is_kept(program: &str, args: impl Fn(u16) -> Vec<String
     let _ = child.wait();
     let wanted = "exited, success: false";
     assert_eq!(outcome, wanted, "--tls without a certificate and a key");
+}
+
+/// `/metrics` of the NF on a free port. Under `production` it does not start when another
+/// program holds 9090, the default.
+pub(super) fn any_metrics_port(cmd: &mut Command) {
+    cmd.env("UCMF_METRICS_ADDR", "127.0.0.1:0");
+    for nf in ["AUSF", "BSF", "EASDF", "EES", "MBSMF", "NEF", "NRF", "NSSF"] {
+        cmd.env(format!("{nf}_METRICS_PORT"), "0");
+    }
+    for nf in ["NWDAF", "PCF", "SENF", "SEPP", "TSCTSF", "UDM", "UDR"] {
+        cmd.env(format!("{nf}_METRICS_PORT"), "0");
+    }
 }
 
 /// A TLS handshake with 127.0.0.1:`port`, whose certificate has to be of `nf` and from `ca`.

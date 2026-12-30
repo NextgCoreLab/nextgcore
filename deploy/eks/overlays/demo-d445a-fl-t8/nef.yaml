@@ -128,7 +128,7 @@ spec:
               value: "dev"
             - name: RUST_LOG
               value: info
-            # /metrics (only while the demo is on) on the pod IP for the in-pod
+            # /metrics on the pod IP for the in-pod
             # scrape; reached through the ClusterIP Service only.
             - name: NEF_METRICS_PORT
               value: "9090"

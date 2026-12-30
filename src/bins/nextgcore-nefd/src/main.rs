@@ -813,20 +813,14 @@ async fn main() -> Result<()> {
         );
     }
 
-    // nextgsim#480: this NEF's /metrics (nextg_demo_enabled and the UE ID
-    // outcomes), only while the demo is active. NEXTGCORE_METRICS_BIND, loopback
-    // by default.
-    #[cfg(feature = "demo-d445a-fl-t8")]
-    let _metrics = if ueid::serving() {
-        nextgcore_metrics::nf::serve_nf_metrics(
-            "NEF",
-            "NEF_METRICS_PORT",
-            Arc::new(render_prometheus),
-        )
-        .await
-    } else {
-        None
-    };
+    // #3889: the Prometheus endpoint, on NEXTGCORE_METRICS_BIND (loopback by default,
+    // #837) and NEF_METRICS_PORT (9090).
+    let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
+        "NEF",
+        "NEF_METRICS_PORT",
+        Arc::new(render_prometheus),
+    )
+    .await;
 
     // #1791: the NFProfile advertises the scheme this listener serves.
     let sbi_scheme = sbi_server_config.scheme;
@@ -3778,10 +3772,8 @@ pub(crate) async fn try_southbound_unsubscribe(southbound: &SouthboundRef) -> bo
 /// `not_reachable`: an AMF reachability report whose state is not REACHABLE
 /// (UNREACHABLE, REGULATORY_ONLY or absent), which is no UE_REACHABILITY event
 /// (issue #1443). `no_location`: a location report for a UE_MOBILITY event that does not say
-/// where the UE is (#3019). nefd
-/// serves `/metrics` only in a `demo-d445a-fl-t8` build with that demo on
-/// (nextgsim#480); otherwise this is read in-process (tests). Every drop is also
-/// logged.
+/// where the UE is (#3019). Every
+/// drop is also logged.
 pub static DROPPED_PRODUCER_REPORTS: nextgcore_metrics::nf::CounterFamily =
     nextgcore_metrics::nf::CounterFamily::new(
         "nef_producer_reports_dropped_total",
@@ -4141,10 +4133,9 @@ fn demo_registry() -> nextgcore_demo::DemoRegistry {
     nextgcore_demo::DemoRegistry::new(&specs)
 }
 
-/// The `/metrics` body of a build with a demo: the families every NF shares
-/// (including `nextg_demo_enabled` while a demo is active), the dropped
-/// producer reports, and the UE ID outcomes.
-#[cfg(feature = "demo-d445a-fl-t8")]
+/// The `/metrics` body: the families every NF shares (including
+/// `nextg_demo_enabled` while a demo is active), those of the NEF, and while the
+/// demo D445A is active the UE ID outcomes.
 fn render_prometheus() -> String {
     let mut out = nextgcore_metrics::nf::render_common(&nextgcore_metrics::nf::NfIdentity {
         nf: "nef",
@@ -4156,7 +4147,10 @@ fn render_prometheus() -> String {
     southbound_reconcile::render(&mut out);
     udm_restoration::render(&mut out);
     mapping_restoration::render(&mut out);
-    ueid::render_metrics(&mut out);
+    #[cfg(feature = "demo-d445a-fl-t8")]
+    if ueid::serving() {
+        ueid::render_metrics(&mut out);
+    }
     out
 }
 
