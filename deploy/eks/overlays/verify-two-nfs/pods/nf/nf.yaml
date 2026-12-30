@@ -32,7 +32,8 @@ spec:
           command: ['sh', '-c', 'until nc -z -w 2 nrf.nextg-system.svc.cluster.local 7777; do echo waiting for nrf; sleep 2; done']
       containers:
         - name: nf
-          image: nextgcore-rust/nf:latest
+          # The directories beside this one put their own here.
+          image: nextgcore-rust/nrf:latest
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:

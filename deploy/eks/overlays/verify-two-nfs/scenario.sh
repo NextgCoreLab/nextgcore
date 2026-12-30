@@ -58,10 +58,7 @@ env_back() {
   done
   env_set=()
 }
-registered() { # NF. The NEF has no metrics
-  if [[ "$1" == nef ]]; then in_log nef 'NEF registered with NRF successfully'
-  else [[ "$(metric "$1" nextgcore_nrf_registered)" == 1 ]]; fi
-}
+registered() { [[ "$(metric "$1" nextgcore_nrf_registered)" == 1 ]]; } # NF
 start() { # NF...: further ones, with the files that the case has for them
   local d
   for d; do
