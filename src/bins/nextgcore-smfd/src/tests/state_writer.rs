@@ -241,7 +241,7 @@ fn the_shutdown_waits_for_a_change_and_not_it_for_the_shutdown_3232() {
         let start = std::time::Instant::now();
         let end = loop {
             if let Some(status) = smf.try_wait().unwrap() {
-                break status.success().then_some("ended").unwrap_or("failed");
+                break if status.success() { "ended" } else { "failed" };
             }
             if start.elapsed() > Duration::from_secs(60) {
                 smf.kill().unwrap();
