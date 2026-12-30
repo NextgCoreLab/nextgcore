@@ -72,10 +72,14 @@ compose files in step:
    - a client other than the NRF names its pair and the CA with
      NEXTGCORE_NRF_TLS_CLIENT_CERT / _KEY / _CA (files <name>.crt, <name>.key,
      ca.crt) and sets NEXTGCORE_NRF_TLS_SERVER_NAME=nrf: the URIs dial the
-     cluster FQDN or a ClusterIP, nrf.crt names DNS:nrf;
+     cluster FQDN or a ClusterIP, nrf.crt names DNS:nrf. An NF that dials another
+     NRF (nrf-2) sets that one's name instead. The NRF that a client dials is a row
+     of type NRF, and a client dials one NRF only. Two allowances: a host that is
+     a shell variable ($...) is not compared, and in a Helm render the release name
+     before the name of the Service is left out;
    - the key is mode 0400 or 0440, and a nextgcore image (non-root) reading it
      gets it through the pod's fsGroup with 0440;
-   - the NRF's nrf.yaml serves TLS from its Secret with client_auth optional;
+   - an NRF's nrf.yaml serves TLS from its own Secret with client_auth optional;
    - a container that names an NRF URI outside a comment mounts an nf-tls
      Secret, or its own (next), and no NRF URI is http://;
    - an NF whose NRF is in another deployment (the hss of the EPC profile,
@@ -722,8 +726,25 @@ def missing_own_sbi(renders):
     return errors
 
 
-def check_k8s(table, fname, docs):
-    """Rule 6 for one rendered kustomization (a list of documents)."""
+def check_nrf_server_name(where, table, uris, name, prefix):
+    """The client expects the name of the NRF that its URIs dial (nrf without a URI), and that
+    NRF is a row of type NRF. There is one name, so there can be one NRF. `prefix` is what the
+    Services have before the row. A host that a script has in a variable is not known here."""
+    dialled = sorted({re.split(r'[.:]', host)[0].removeprefix(prefix) for _, host in uris
+                      if not host.startswith('$')}) or ['nrf']
+    errors = ['%s dials the NRF %s, which is no row of type NRF in certs/nf-identities.txt'
+              % (where, d) for d in dialled if table.get(d, ('',))[0] != 'NRF']
+    if len(dialled) > 1:
+        errors.append('%s dials %s with one NEXTGCORE_NRF_TLS_SERVER_NAME'
+                      % (where, ' and '.join(dialled)))
+    elif name != dialled[0]:
+        errors.append('%s: NEXTGCORE_NRF_TLS_SERVER_NAME is %r, not %s' % (where, name, dialled[0]))
+    return errors
+
+
+def check_k8s(table, fname, docs, prefix=''):
+    """Rule 6 for one rendered kustomization (a list of documents), or for one release of the
+    chart, whose Services are <release>-<row>."""
     errors = []
     configmaps = {}
     for d in docs:
@@ -855,16 +876,15 @@ def check_k8s(table, fname, docs):
                     errors.append('%s configures %s, but its certificate names urn:uuid:%s'
                                   % (w, u, want))
                 if nf_type == 'NRF':
-                    errors += check_k8s_nrf(w, k8s_texts(c, pod, configmaps))
+                    errors += check_k8s_nrf(w, row, k8s_texts(c, pod, configmaps))
                     continue
                 want_files.update({'NEXTGCORE_NRF_TLS_CLIENT_CERT': row + '.crt',
                                    'NEXTGCORE_NRF_TLS_CLIENT_KEY': row + '.key'})
             for var, base in sorted(want_files.items()):
                 if os.path.basename(env.get(var, '')) != base:
                     errors.append('%s: %s is %r, not <dir>/%s' % (w, var, env.get(var), base))
-            if env.get('NEXTGCORE_NRF_TLS_SERVER_NAME') != 'nrf':
-                errors.append('%s: NEXTGCORE_NRF_TLS_SERVER_NAME is %r, not nrf'
-                              % (w, env.get('NEXTGCORE_NRF_TLS_SERVER_NAME')))
+            errors += check_nrf_server_name(w, table, uris,
+                                            env.get('NEXTGCORE_NRF_TLS_SERVER_NAME'), prefix)
     return errors
 
 
@@ -984,10 +1004,10 @@ def check_nrf_allowlist(where, table, allowlist):
     return errors
 
 
-def check_k8s_nrf(where, texts):
-    """The NRF container's nrf.yaml serves TLS from its Secret, client auth optional."""
-    want = {'enabled': True, 'cert': CERT_DIR + '/nrf.crt', 'key': CERT_DIR + '/nrf.key',
-            'ca': CERT_DIR + '/ca.crt', 'client_auth': 'optional'}
+def check_k8s_nrf(where, row, texts):
+    """An NRF container's nrf.yaml serves TLS from its Secret, client auth optional."""
+    want = {'enabled': True, 'cert': '%s/%s.crt' % (CERT_DIR, row),
+            'key': '%s/%s.key' % (CERT_DIR, row), 'ca': CERT_DIR + '/ca.crt', 'client_auth': 'optional'}
     for chunk in texts:
         try:
             doc = yaml.safe_load(chunk)
@@ -1081,7 +1101,7 @@ def check_helm(release, docs, version=None, types=None, derived=None):
             errors.append('%s: Deployment %s-%s must run one pod, strategy Recreate (one '
                           'nfInstanceId, one certificate)' % (where, release, row))
     if version is None:
-        return errors + check_k8s(table, where, docs)
+        return errors + check_k8s(table, where, docs, release + '-')
     for name, d in sorted(deps.items()):
         row = name[len(release) + 1:]
         for v in ((d.get('spec') or {}).get('template') or {}).get('spec', {}).get('volumes') or []:
@@ -1546,6 +1566,45 @@ def self_test():
     for edit, needle in cases6:
         errs = broken6(edit)
         assert any(needle in e for e in errs), (needle, errs)
+
+    # A second NRF has its own names, and an NF that has only that NRF expects them.
+    t2 = dict(t6, **{'nrf-2': ('NRF', '6b1d7e3c-0000-4000-8000-0000000000f2')})
+
+    def second_nrf(edit=None):
+        docs = copy.deepcopy(good6[:3])
+        docs[0]['data'] = {k: v.replace('nrf.ns', 'nrf-2.ns').replace('/nrf.', '/nrf-2.')
+                           for k, v in docs[0]['data'].items()}
+        spec = docs[2]['spec']['template']['spec']
+        spec['volumes'][0]['secret']['secretName'] = 'nf-tls-nrf-2'
+        spec['containers'][0]['env'][0]['value'] = t2['nrf-2'][1]
+        amf_env_set('NEXTGCORE_NRF_TLS_SERVER_NAME', 'nrf-2')(docs)
+        if edit:
+            edit(docs)
+        return check_k8s(t2, 'r', docs)
+    assert second_nrf() == [], second_nrf()
+    # The release of the chart is before the row, and is no part of the name.
+    for host, prefix, count in (('ci-nrf', 'ci-', 0), ('ci-nrf', '', 2), ('${nrf}', '', 0)):
+        docs = copy.deepcopy(good6)
+        docs[0]['data']['amf.yaml'] = docs[0]['data']['amf.yaml'].replace('//nrf.', '//%s.' % host)
+        errs = check_k8s(t6, 'r', docs, prefix)
+        assert len(errs) == count, (host, prefix, errs)
+    for edit, needle in (
+            (amf_env_set('NEXTGCORE_NRF_TLS_SERVER_NAME', 'nrf'), "SERVER_NAME is 'nrf', not nrf-2"),
+            (lambda d: d[0]['data'].update({'amf.yaml': good6[0]['data']['amf.yaml']}),
+             "SERVER_NAME is 'nrf-2', not nrf"),
+            # One name cannot fit two NRFs.
+            (lambda d: d[0]['data'].update({'amf.yaml': d[0]['data']['amf.yaml']
+                                            + good6[0]['data']['amf.yaml'].replace('amf:', 'more:')}),
+             'dials nrf and nrf-2 with one NEXTGCORE_NRF_TLS_SERVER_NAME'),
+            (lambda d: d[0]['data'].update({'amf.yaml': d[0]['data']['amf.yaml'].replace(
+                'nrf-2', 'nrf-3')}) or amf_env_set('NEXTGCORE_NRF_TLS_SERVER_NAME', 'nrf-3')(d),
+             'dials the NRF nrf-3, which is no row of type NRF'),
+            (lambda d: d[0]['data'].update({'nrf.yaml': d[0]['data']['nrf.yaml'].replace(
+                'optional', 'none')}), 'client_auth'),
+            (lambda d: d[0]['data'].update({'nrf.yaml': d[0]['data']['nrf.yaml'].replace(
+                'nrf-2.key', 'nrf.key')}), "tls.key is '/etc/nextgcore/certs/nrf.key'")):
+        errs = second_nrf(edit)
+        assert len(errs) == 1 and needle in errs[0], (needle, errs)
 
     # A ConfigMap that several NFs share: each has the keys of its `items` only, and an example
     # in a comment configures nothing. The EPC profile, whose hss has an NRF only from
