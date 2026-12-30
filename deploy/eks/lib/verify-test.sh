@@ -24,6 +24,7 @@ cat >"${T}/bin/date" <<'STUB'
 t=$(($(cat "${STUB}/clock") + 10)); echo "${t}" | tee "${STUB}/clock"
 STUB
 chmod +x "${T}/bin/date"
+# A request of own_sbi comes to the answers as `-- curl ... http://10.0.0.9:7777/PATH`.
 stub_kubectl() { # the answers, a `case "$*"`, from stdin
   {
     cat <<'STUB'
@@ -35,6 +36,12 @@ patched() { # the arguments of a `patch configmap`: its files into $STUB
   python3 -c 'import json, sys
 for k, v in json.loads(sys.argv[2])["data"].items(): open(sys.argv[1] + "/" + k, "w").write(v)' "${STUB}" "${*: -1}"
 }
+if [[ "$*" == *" -- sh -c "*" own-sbi "* ]]; then
+  pod=()
+  while [[ "$1" != -- ]]; do pod+=("$1"); shift; done
+  shift 5; path="$1"; shift
+  set -- "${pod[@]}" -- curl -s --http2-prior-knowledge "$@" "http://10.0.0.9:7777/${path}"
+fi
 STUB
     cat
   } >"${T}/bin/kubectl"

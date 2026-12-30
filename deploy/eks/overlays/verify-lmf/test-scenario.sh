@@ -62,8 +62,8 @@ if args[1:6] == ['deploy/gnb', '-c', 'gnb', '--', '/tmp/nr-cli']:
         if BREAK != 'stays-connected':
             note('idle')
     sys.exit()
-if args[1:6] == ['deploy/amf', '-c', 'amf', '--', 'curl']:
-    operation = args[-1].removeprefix('http://127.0.0.1:7777/namf-loc/v1/imsi-999700000000001/')
+if args[1:7] == ['deploy/amf', '-c', 'amf', '--', 'sh', '-c'] and args[8] == 'own-sbi':
+    operation = args[9].removeprefix('namf-loc/v1/imsi-999700000000001/')
     b = json.loads(args[args.index('--data-raw') + 1])
     if operation == 'provide-loc-info':
         print('{"currentLoc":false} 200' if there('idle') else '{"currentLoc":true,"ratType":"NR"} 200', end='')

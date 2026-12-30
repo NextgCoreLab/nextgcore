@@ -20,8 +20,7 @@ source "${here}/cases-nef.sh"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
 UE=999700000000111 MSISDN=821000000111
-AF=6b1d7e3c-0000-4000-8000-0000000480af       # of probe-af.crt
-OTHER_AF=6b1d7e3c-0000-4000-8000-00000000457a # of sbi-rt-af.crt
+AF=6b1d7e3c-0000-4000-8000-0000000480af # of probe-af.crt
 
 # --- what the cases share --------------------------------------------------------------------
 yes_if() { if "$@"; then printf yes; else printf no; fi; } # CMD...
@@ -72,8 +71,8 @@ t8() { # MONITORING_TYPE [MEMBERS]: a T8 subscription of the AF for ue-exposure
     "${MSISDN}" "$1" "${2:-}"
 }
 T8="/3gpp-monitoring-event/v1/${AF}/subscriptions"
-token() { # [ROW ID]: the access token of an AF, probe-af without arguments
-  [[ "$("${K[@]}" exec deploy/af -c af -- sh /af/af.sh token "${1:-probe-af}" "${2:-${AF}}" </dev/null 2>/dev/null)" == token ]]
+token() { # [ROW]: the access token of an AF, probe-af without an argument
+  [[ "$("${K[@]}" exec deploy/af -c af -- sh /af/af.sh token "${1:-probe-af}" </dev/null 2>/dev/null)" == token ]]
 }
 
 nef_ends() { log_of nef | grep -c '^the NEF has ended$'; }

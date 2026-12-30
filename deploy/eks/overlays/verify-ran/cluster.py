@@ -706,6 +706,8 @@ class Cluster(dict):
         pod, args = args[0].split('/')[1], args[args.index('--') + 1:]
         if args[0] == 'perl':
             return self.perl(pod, args[2:])
+        if args[0] == 'sh' and args[3:4] == ['own-sbi']:  # lib/own-sbi.sh
+            args = ['curl', *args[5:], f'http://10.0.0.9:7777/{args[4]}']
         if args[0] == 'curl':
             return self.http(pod, args, body)
         if args[0] == 'ping':
