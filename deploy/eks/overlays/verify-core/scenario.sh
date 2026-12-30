@@ -25,6 +25,8 @@ source "${here}/cases-udm.sh"
 source "${here}/cases-slice.sh"
 # shellcheck source=cases-smf.sh
 source "${here}/cases-smf.sh"
+# shellcheck source=cases-power.sh
+source "${here}/cases-power.sh"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
 
