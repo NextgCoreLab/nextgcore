@@ -639,6 +639,46 @@ async fn the_udm_gets_the_acknowledgement_of_the_ue_3959() {
     rig.server.forget_ue(id);
 }
 
+/// Only an answer of the UE is acknowledged: not when it does not answer the last command, or
+/// loses its connection before, nor one that comes after that. It is told again, and then it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_ue_did_not_answer_is_not_acknowledged_3959() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    rig!(rig, None);
+    for (id, by_timer) in [(3_959_501, true), (3_959_502, false)] {
+        let supi = rig.ue(id);
+        subscribe(&supi, at(only_first(), 1)).await;
+        assert_eq!(rig.run(id).await.nas, [without_second()]);
+        let again = if by_timer {
+            last_expiry_beside_others(&mut rig.server, id).await;
+            assert_eq!(rig.run(id).await, Got::default());
+            assert_eq!(rig.acknowledged(id, 0).await, NOTHING, "no answer");
+            // The late answer is to no command, so the UE gets it again.
+            rig.complete(id, 0).await
+        } else {
+            rig.change(id, |s| {
+                abort_on_ng_release(id, s);
+                s.cm_idle = true;
+            });
+            assert_eq!(rig.run(id).await, Got::default());
+            assert!(rig.is_owed(id));
+            rig.change(id, |s| s.cm_idle = false);
+            let ran = ran_of(id);
+            let server = &mut rig.server;
+            let command = server.reallocate_guti_via_configuration_update(ASSOC, id, ran);
+            command.await.expect("sent");
+            rig.got(id)
+        };
+        assert_eq!(again.nas, [without_second()], "by_timer={by_timer}");
+        let told = rig.acknowledged(id, 0).await;
+        assert_eq!(told, NOTHING, "by_timer={by_timer}");
+        assert_eq!(rig.time(id), time(1), "by_timer={by_timer}");
+        rig.complete(id, u8::from(by_timer)).await;
+        assert_eq!(rig.acknowledged(id, 1).await, [time(1)]);
+        rig.server.forget_ue(id);
+    }
+}
+
 /// An older UDM answers 404. It is not asked again, and nothing changes for the UE.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_udm_without_the_resource_changes_nothing_3959() {
