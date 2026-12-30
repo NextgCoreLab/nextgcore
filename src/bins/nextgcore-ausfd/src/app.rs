@@ -2702,12 +2702,14 @@ fn register_rediscovery_hook() {
     nextgcore_sbi::context::global_context().set_rediscovery_hook(std::sync::Arc::new(
         |nf_type, service| {
             Box::pin(async move {
-                if let Err(e) = discover_nf_from_nrf(nf_type.to_str(), &service).await {
+                let found = discover_nf_from_nrf(nf_type.to_str(), &service).await;
+                if let Err(e) = &found {
                     log::warn!(
                         "Re-discovery of {} ({service}) failed: {e}",
                         nf_type.to_str()
                     );
                 }
+                found.is_ok()
             })
         },
     ));

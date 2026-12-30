@@ -700,12 +700,6 @@ impl fmt::Display for SbiAppError {
 mod tests {
     use super::*;
 
-    /// Every `NfType` variant round-trips through `to_str` -> `from_nf_type_str`.
-    ///
-    /// This is the guard that keeps the two mappings from drifting. A partial
-    /// reverse map is not a cosmetic problem: `nextgcore-nrfd` used a local
-    /// 11-entry table for OAuth2 audience scoping and coerced every unmatched
-    /// type to `AMF`, so 30 NF types received tokens for the wrong audience.
     #[test]
     fn a_service_is_of_the_nf_that_it_is_named_after() {
         for (nf, name) in [
@@ -722,6 +716,12 @@ mod tests {
         }
     }
 
+    /// Every `NfType` variant round-trips through `to_str` -> `from_nf_type_str`.
+    ///
+    /// This is the guard that keeps the two mappings from drifting. A partial
+    /// reverse map is not a cosmetic problem: `nextgcore-nrfd` used a local
+    /// 11-entry table for OAuth2 audience scoping and coerced every unmatched
+    /// type to `AMF`, so 30 NF types received tokens for the wrong audience.
     #[test]
     fn test_nf_type_str_round_trip_is_total() {
         const ALL: &[NfType] = &[

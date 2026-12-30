@@ -696,7 +696,7 @@ async fn the_producers_are_discovered_again_3567() {
     let sink = Arc::clone(&asked);
     nextgcore_sbi::context::global_context().set_rediscovery_hook(Arc::new(move |nf, _| {
         sink.lock().unwrap().push(nf.to_str());
-        Box::pin(async {})
+        Box::pin(async { true })
     }));
     let rig = rig(|_, _| None).await;
     rig.add(ue(1));

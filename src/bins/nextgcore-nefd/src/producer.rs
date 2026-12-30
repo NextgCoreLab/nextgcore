@@ -335,13 +335,14 @@ pub(crate) fn search_again_after_failures() {
     global_context().set_rediscovery_hook(Arc::new(|nf, _service| Box::pin(search(nf))));
 }
 
-/// Ask the NRF for the UDMs or the UDRs. No subscriber is named.
-pub(crate) async fn search(nf: NfType) {
+/// Ask the NRF for the UDMs or the UDRs. No subscriber is named. Whether it answered.
+pub(crate) async fn search(nf: NfType) -> bool {
     match tokio::time::timeout(SEARCH_TIMEOUT, discover(nf)).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => return true,
         Ok(Err(why)) => log::warn!("{} discovery: {why}", nf.to_str()),
         Err(_) => log::warn!("{} discovery: no answer in {SEARCH_TIMEOUT:?}", nf.to_str()),
     }
+    false
 }
 
 async fn discover(nf: NfType) -> Result<(), String> {

@@ -1595,13 +1595,11 @@ impl SbiClient {
         let found = match pick(&cached, false) {
             Some(ep) => ep,
             None => {
-                if ctx.may_search_for_evicted(service, failed) {
-                    ctx.rediscover(first.nf_type, service_name).await;
-                }
-                let cached = ctx.find_nf_instances_by_service(service).await;
-                let found = pick(&cached, false).or_else(|| pick(&cached, true))?;
-                ctx.found_for_evicted(service, failed);
-                found
+                let until = self.request_deadline();
+                let nf_type = first.nf_type;
+                let suits = |i: &[crate::context::NfInstance]| pick(i, false).is_some();
+                let cached = Self::search_others(service, nf_type, failed, until, suits).await;
+                pick(&cached, false).or_else(|| pick(&cached, true))?
             }
         };
         Some(ConnectTarget {
@@ -1609,6 +1607,81 @@ impl SbiClient {
             host: found.0,
             port: found.1,
         })
+    }
+
+    /// The instances with `service`, once one of them `suits` or the NRF was asked for
+    /// others than those evicted from `failed` (#3896).
+    ///
+    /// Requests that need the same share one question. A request waits for the answer to
+    /// another's until its own deadline, and asks itself when that one was dropped.
+    async fn search_others(
+        service: crate::types::SbiServiceType,
+        nf_type: crate::types::NfType,
+        failed: (&str, u16),
+        until: tokio::time::Instant,
+        suits: impl Fn(&[crate::context::NfInstance]) -> bool,
+    ) -> Vec<crate::context::NfInstance> {
+        use crate::context::{MaySearch, Searched};
+        /// An answer for another service can take the place of this one's in the cache.
+        const SEARCHES: usize = 2;
+        let ctx = crate::context::global_context();
+        let has_other = |i: &crate::context::NfInstance| {
+            let at = i.endpoint_for(service);
+            at.is_some_and(|(host, port)| (host.as_str(), port) != failed)
+        };
+        // One that failed a moment ago is no reason not to ask, unless that was just done.
+        let is_down = |i: &crate::context::NfInstance| {
+            let at = i.endpoint_for(service);
+            at.is_some_and(|(host, port)| ctx.endpoint_held_down(&host, port))
+        };
+        let mut waited = false;
+        for left in (0..SEARCHES).rev() {
+            // Until it is this request's turn to ask.
+            let asks = loop {
+                let cached = ctx.find_nf_instances_by_service(service).await;
+                if suits(&cached) {
+                    return cached;
+                }
+                let is_cached = cached
+                    .iter()
+                    .any(|i| has_other(i) && (waited || !is_down(i)));
+                match ctx.search_for_evicted(service, failed, is_cached) {
+                    MaySearch::Now(asks) => break asks,
+                    MaySearch::No => return cached,
+                    // The question to the NRF cannot wait for itself.
+                    MaySearch::Wait(_) if nf_type == crate::types::NfType::Nrf => return cached,
+                    MaySearch::Wait(mut end) => {
+                        let end =
+                            async { end.wait_for(Option::is_some).await.ok().and_then(|e| *e) };
+                        match tokio::time::timeout_at(until, end).await {
+                            Err(_) | Ok(Some((_, Searched::Nothing | Searched::Failed))) => {
+                                return ctx.find_nf_instances_by_service(service).await;
+                            }
+                            // Named, or dropped before it ended.
+                            Ok(_) => waited = true,
+                        }
+                    }
+                }
+            };
+            let answered = ctx.rediscover(nf_type, service.to_name()).await;
+            let cached = ctx.find_nf_instances_by_service(service).await;
+            let how = if cached.iter().any(has_other) {
+                Searched::Named
+            } else if !answered {
+                Searched::Failed
+            } else if left > 0
+                && cached.is_empty()
+                && !ctx.find_nf_instances_by_type(nf_type).await.is_empty()
+            {
+                // Only profiles without the service: another answer has replaced this one.
+                continue;
+            } else {
+                Searched::Nothing
+            };
+            asks.send_replace(Some((std::time::Instant::now(), how)));
+            return cached;
+        }
+        ctx.find_nf_instances_by_service(service).await
     }
 
     /// Send via the retry/redirect stack, optionally against a reselected target.
@@ -3450,6 +3523,9 @@ mod tests {
 
     use super::*;
 
+    /// Requests that need the same search at the NRF (#3896).
+    mod search;
+
     /// #435, through the real send path: a request to a dead endpoint evicts the
     /// cached profile naming it from the GLOBAL discovery cache (the one every
     /// daemon's resolver reads), so the next lookup re-discovers. A request that
@@ -3594,6 +3670,7 @@ mod tests {
                         Duration::from_secs(3600),
                     )
                     .await;
+                true
             })
         }));
 
@@ -3639,7 +3716,7 @@ mod tests {
 
         ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
         ctx.clear_endpoint_failure("127.0.0.1", old_port);
-        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
     }
 
     /// #2385: an undelivered request that carries a `3gpp-Sbi-Routing-Binding` is
@@ -3706,7 +3783,7 @@ mod tests {
         assert_eq!(other_hits.load(Ordering::SeqCst), 0);
 
         ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
-        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
     }
 
     /// #3704: an instance that failed a moment ago is the last choice for the resend: not
@@ -3759,6 +3836,7 @@ mod tests {
                             .add_nf_instance_with_validity(found, ttl)
                             .await;
                     }
+                    true
                 })
             }));
             let client = SbiClient::new(
@@ -3793,6 +3871,7 @@ mod tests {
                 global_context()
                     .add_nf_instance_with_validity(listed, ttl)
                     .await;
+                true
             })
         }));
         let client = SbiClient::with_host_port("127.0.0.1", port);
@@ -3807,7 +3886,7 @@ mod tests {
         ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
         ctx.clear_endpoint_failure("127.0.0.1", back.port());
         ctx.clear_endpoint_failure("127.0.0.1", port);
-        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
     }
 
     /// #2385 condition 3: without a usable `3gpp-Sbi-Routing-Binding` the #664 resend
@@ -3860,7 +3939,7 @@ mod tests {
         }
 
         ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
-        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
     }
 
     /// #3896: a request for an SM context goes to no SMF that cannot have it: not to
@@ -3903,6 +3982,7 @@ mod tests {
                     global_context()
                         .replace_nf_instances(NfType::Smf, listed, ttl)
                         .await;
+                    true
                 })
             }));
             let config = SbiClientConfig::new("127.0.0.1", old.port());
@@ -3922,7 +4002,7 @@ mod tests {
         }
 
         ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
-        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
     }
 
     /// #3896: while nobody else serves the requests to a dead address, the NRF is asked for
@@ -3948,7 +4028,7 @@ mod tests {
         let seen = searches.clone();
         ctx.set_rediscovery_hook(Arc::new(move |_, _| {
             seen.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {})
+            Box::pin(async { true })
         }));
         let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", old.port()));
         for path in [
@@ -3968,7 +4048,7 @@ mod tests {
 
         ctx.remove_nf_instance("pcf-3896").await;
         ctx.clear_endpoint_failure("127.0.0.1", old.port());
-        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
     }
 
     /// Discovery gives the profile with the service asked for only, in the place of the one
@@ -3997,6 +4077,7 @@ mod tests {
                 let found = vec![udm("udm-3896-other", other, &name)];
                 let ctx = global_context();
                 ctx.replace_nf_instances(NfType::Udm, found, ttl).await;
+                true
             })
         }));
         let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", old.port()));
@@ -4016,7 +4097,7 @@ mod tests {
 
         ctx.remove_nf_instance("udm-3896-other").await;
         ctx.clear_endpoint_failure("127.0.0.1", old.port());
-        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
     }
 
     /// #2385 F1: a request the peer received and then reset (a failure after

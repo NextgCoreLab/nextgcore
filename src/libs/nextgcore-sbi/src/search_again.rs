@@ -36,7 +36,7 @@ impl SearchAgain {
     /// The `known` producers, after a `search` if none of them `serves` the subscriber and the
     /// last search is not too recent. When none is known at all, each call searches. The search is
     /// on the heap: most calls need none, and it would make the future of every caller larger.
-    pub async fn unless_served<K: Future<Output = Vec<NfInstance>>, S: Future<Output = ()>>(
+    pub async fn unless_served<K: Future<Output = Vec<NfInstance>>, S: Future>(
         &self,
         known: impl Fn() -> K,
         serves: impl Fn(&NfInstance) -> bool,
