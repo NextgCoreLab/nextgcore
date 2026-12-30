@@ -15883,7 +15883,7 @@ mod tests {
     /// and one for another resource 404. The UE is unchanged.
     ///
     /// REVERT-VERIFIED: with the other-member comparison in `check_applicable`
-    /// skipped, the `rfspIndex` cases answer 204 and the UE-AMBR changes; with
+    /// skipped, the `ueUsageType` cases answer 204 and the UE-AMBR changes; with
     /// `check_applicable` skipped, the S-NSSAI and removal cases answer 204; with
     /// `NotAllowed` answered 501 again, the first case's status assertion fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15921,14 +15921,14 @@ mod tests {
         const MALFORMED: (u16, &str) = (400, "INVALID_MSG_FORMAT");
         let cases = [
             (
-                json!([ambr, {"op": "REPLACE", "path": "/rfspIndex", "newValue": 3}]),
+                json!([ambr, {"op": "REPLACE", "path": "/ueUsageType", "newValue": 3}]),
                 NOT_ALLOWED,
             ),
             (
                 json!([{"op": "REPLACE", "path": "", "newValue": {
                     "subscribedUeAmbr": {"uplink": "9 Mbps", "downlink": "9 Mbps"},
                     "nssai": {"defaultSingleNssais": [{"sst": 1}]},
-                    "rfspIndex": 3,
+                    "ueUsageType": 3,
                 }}]),
                 NOT_ALLOWED,
             ),
@@ -15952,6 +15952,10 @@ mod tests {
             (
                 json!([ambr, {"op": "REPLACE", "path": "/subscribedUeAmbr/uplink",
                               "newValue": "fast"}]),
+                MALFORMED,
+            ),
+            (
+                json!([ambr, {"op": "ADD", "path": "/rfspIndex", "newValue": 257}]),
                 MALFORMED,
             ),
         ];
