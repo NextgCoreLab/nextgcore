@@ -18,7 +18,7 @@ use nextgcore_sbi::message::{SbiPart, SbiRequest};
 use serde_json::json;
 
 use crate::context::{amf_self, AmfSess, AssignedEbi, EbiArp, EBI_ASSIGNABLE};
-use crate::emergency::EMERGENCY_DNN;
+use crate::emergency::is_emergency_dnn;
 use crate::n26_moved::EpsMove;
 use crate::namf_server::EbiRequest;
 use crate::ngap_path::named_smf;
@@ -139,9 +139,9 @@ fn plan(
 }
 
 /// Whether the SMF of `sess` can be asked, and the session can do without EPS bearers.
-fn may_lose_ebis(sess: &AmfSess) -> bool {
+pub(crate) fn may_lose_ebis(sess: &AmfSess) -> bool {
     sess.eps_move == EpsMove::No
-        && sess.dnn.as_deref() != Some(EMERGENCY_DNN)
+        && !is_emergency_dnn(sess.dnn.as_deref())
         && named_smf(sess).is_some()
 }
 

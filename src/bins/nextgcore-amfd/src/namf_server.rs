@@ -5919,7 +5919,7 @@ fn transfer_is_restricted(
         (Some(n2), _) => n2.ngap_ie_type == NgapIeType::PduResRelCmd,
         (None, n1) => n1.as_ref().and_then(|n1| n1.get(3)) == Some(&PDU_SESSION_RELEASE_COMMAND),
     };
-    let is_for_emergency = sess.dnn.as_deref() == Some(crate::emergency::EMERGENCY_DNN);
+    let is_for_emergency = crate::emergency::is_emergency_dnn(sess.dnn.as_deref());
     !releases && !is_for_emergency && mobility_restrictions::service_is_restricted(ue)
 }
 

@@ -250,7 +250,7 @@ pub(super) fn hold_session(
     sm_ref: &str,
     smf_port: u16,
 ) {
-    record_amf_session(amf_ue_ngap_id, psi, sm_ref, SLICE.0, SLICE.1);
+    record_amf_session(amf_ue_ngap_id, psi, sm_ref, SLICE.0, SLICE.1, None);
     server
         .sm_context_refs
         .insert((amf_ue_ngap_id, psi), sm_ref.to_string());
@@ -269,7 +269,7 @@ pub(super) fn record_session(
     sm_ref: &str,
     smf_port: Option<u16>,
 ) {
-    record_amf_session(ue, psi, sm_ref, SLICE.0, SLICE.1);
+    record_amf_session(ue, psi, sm_ref, SLICE.0, SLICE.1, None);
     server.sm_context_refs.insert((ue, psi), sm_ref.to_string());
     let authority = smf_port.map(|port| format!("127.0.0.1:{port}"));
     server.record_session_smf((ue, psi), authority.as_deref(), SessionSmf::default());
@@ -7269,7 +7269,7 @@ fn the_ngap_allowed_nssai_falls_back_to_the_emergency_slice_2033() {
 /// A protected UL NAS TRANSPORT carrying `sm` for PSI `sm[1]`, with Request type
 /// `request_type` and, when given, the S-NSSAI (IEI 0x22) and DNN (IEI 0x25) IEs
 /// (TS 24.501 §8.2.10).
-fn ul_nas_transport_2041(
+pub(super) fn ul_nas_transport_2041(
     sm: &[u8],
     request_type: u8,
     s_nssai_sst: Option<u8>,
@@ -7292,7 +7292,7 @@ fn ul_nas_transport_2041(
 }
 
 /// A stand-in SMF that records each CreateSMContext body, and answers it.
-async fn create_body_recording_smf_2041() -> (
+pub(super) async fn create_body_recording_smf_2041() -> (
     nextgcore_sbi::server::SbiServer,
     u16,
     Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
@@ -7717,7 +7717,7 @@ async fn a_service_request_after_the_smf_lost_its_state_releases_the_session_230
     let stored = idle_ue_for_update(old_id, tmsi);
     let ue_keys = stored.amf_ue.clone();
     server.ue_auth_state.insert(old_id, stored);
-    record_amf_session(old_id, 5, "gone-2309-idle-5", SLICE.0, SLICE.1);
+    record_amf_session(old_id, 5, "gone-2309-idle-5", SLICE.0, SLICE.1, None);
     server
         .sm_context_refs
         .insert((old_id, 5), "gone-2309-idle-5".to_string());
