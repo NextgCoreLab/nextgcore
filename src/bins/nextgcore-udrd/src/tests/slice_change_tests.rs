@@ -30,7 +30,7 @@ fn ack(time: &Value) -> Value {
 }
 
 /// The mark in each answer with the slices: it is the same in all.
-async fn read(client: &SbiClient, supi: &str) -> Value {
+async fn mark_in_answers(client: &SbiClient, supi: &str) -> Value {
     let all = format!("/nudr-dr/v2/subscription-data/{supi}/provisioned-data");
     let in_plmn = format!("/nudr-dr/v2/subscription-data/{supi}/00101/provisioned-data/am-data");
     let mut marks = Vec::new();
@@ -62,35 +62,55 @@ async fn a_change_that_nobody_was_told_of_is_marked_3971() {
     let now = json!("2026-12-30T08:00:00Z");
     assert_eq!(put(ack(&now)).await.status, 404, "not known yet");
     provision(supi, slices(&[1]));
-    assert_eq!(read(&client, supi).await, Value::Null, "a new one");
+    assert_eq!(
+        mark_in_answers(&client, supi).await,
+        Value::Null,
+        "a new one"
+    );
     let resp = client.get(&ack_path(supi)).await.unwrap();
     assert_eq!(resp.status, 404, "no acknowledgement");
     let mut other = slices(&[1]);
     other.insert("msisdn", vec!["4917751"]);
     provision(supi, other);
-    assert_eq!(read(&client, supi).await, Value::Null, "another member");
+    assert_eq!(
+        mark_in_answers(&client, supi).await,
+        Value::Null,
+        "another member"
+    );
 
     provision(supi, slices(&[1, 2]));
-    let first = read(&client, supi).await;
+    let first = mark_in_answers(&client, supi).await;
     assert!(first.is_string());
-    assert_eq!(read(&client, supi).await, first, "until it is acknowledged");
+    assert_eq!(
+        mark_in_answers(&client, supi).await,
+        first,
+        "until it is acknowledged"
+    );
     provision(supi, slices(&[2, 1]));
-    assert_eq!(read(&client, supi).await, first, "the order is no change");
+    assert_eq!(
+        mark_in_answers(&client, supi).await,
+        first,
+        "the order is no change"
+    );
     provision(supi, slices(&[1, 3]));
-    let second = read(&client, supi).await;
+    let second = mark_in_answers(&client, supi).await;
     let epoch = |time: &Value| nextgcore_sbi::datetime::rfc3339_to_epoch(time.as_str().unwrap());
     assert!(epoch(&first) < epoch(&second), "{first} {second}");
 
     assert_eq!(put(ack(&first)).await.status, 204);
-    assert_eq!(read(&client, supi).await, second, "of the change before");
+    assert_eq!(
+        mark_in_answers(&client, supi).await,
+        second,
+        "of the change before"
+    );
     let not_yet = json!({ TIME: second, "ueUpdateStatus": "WAITING_FOR_ACK" });
     assert_eq!(put(not_yet.clone()).await.status, 204);
-    assert_eq!(read(&client, supi).await, second);
+    assert_eq!(mark_in_answers(&client, supi).await, second);
     let resp = client.get(&ack_path(supi)).await.unwrap();
     assert_eq!((resp.status, json_of(&resp)), (200, not_yet));
     for _ in 0..2 {
         assert_eq!(put(ack(&second)).await.status, 204);
-        assert_eq!(read(&client, supi).await, Value::Null);
+        assert_eq!(mark_in_answers(&client, supi).await, Value::Null);
     }
     let resp = client.get(&ack_path(supi)).await.unwrap();
     assert_eq!(json_of(&resp), ack(&second));
@@ -125,7 +145,7 @@ async fn a_change_that_nobody_was_told_of_is_marked_3971() {
     assert_eq!(client.get(&path).await.unwrap().status, 404);
     assert!(data_store::store().doc_get(COLLECTION, supi).is_none());
     provision(supi, slices(&[7]));
-    assert_eq!(read(&client, supi).await, Value::Null);
+    assert_eq!(mark_in_answers(&client, supi).await, Value::Null);
     udr.stop().await.expect("stop");
     listener.stop().await.expect("stop");
 }
@@ -150,7 +170,7 @@ async fn a_notification_has_the_mark_3971() {
     let time = told[0]["newValue"][TIME].clone();
     assert!(time.is_string(), "{told}");
     assert_eq!(told[0]["origValue"].get(TIME), None);
-    assert_eq!(read(&client, supi).await, time);
+    assert_eq!(mark_in_answers(&client, supi).await, time);
 
     let mut other = slices(&[1, 2]);
     other.insert("msisdn", vec!["4917752"]);
