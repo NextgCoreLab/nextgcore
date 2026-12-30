@@ -1,4 +1,4 @@
-"""The kubectl of test-scenario.sh: a small model of the UE, of the UDM, the MB-SMF and the NRF in
+"""The kubectl of test-scenario.sh: a small model of the UE, of the UDM, the MB-SMF, the SCP and the NRF in
 the production profile, and of the pod `callers`.
 
 It knows the calls that scenario.sh makes. A request of a caller is answered by the certificate, by
@@ -24,6 +24,14 @@ BASE = ['amf', 'ausf', 'bsf', 'nrf', 'nssf', 'pcf', 'smf', 'udm', 'udr']
 # Which NF types get a token for a service (allowedNfTypes).
 USERS = {'nudm-uecm': ['AMF', 'SMF'], 'nudm-sdm': ['AMF', 'SMF'], 'nausf-auth': ['AMF'], 'nmbsmf-mbssession': ['NEF']}
 GUAMI = {'plmnId': {'mcc': '999', 'mnc': '70'}, 'amfId': '020040'}
+
+NRF = '''nrf:
+      sbi:
+        server:
+          - tls:
+              client_auth: optional
+'''
+CORE = ['amf', 'ausf', 'pcf', 'smf', 'udm']
 
 
 def fault(name):
@@ -55,12 +63,20 @@ def start_ue():
     state['amf'] = None if fault('no-registration') else \
         {'amfInstanceId': IDS['amf-2' if fault('other-amf') else 'amf'][0], 'guami': GUAMI}
     state['smf'] = {'smfInstanceId': IDS['smf-2'][0] if fault('other-smf') else SMF, 'pduSessionId': 1}
+    relayed('amf', 'PUT', 'amf-3gpp-access')
+    relayed('smf', 'PUT', 'smf-registrations/1')
+
+
+def relayed(nf, method, resource):
+    """The SCP has a line for a request of an NF that has it."""
+    if state['relay'].get(nf, {}).get('NEXTGCORE_SBI_SCP') and not fault('past-the-scp'):
+        state['scp'].append(f'SCP: {method} /nudm-uecm/v1/imsi-999700000000001/registrations/{resource} -> https://udm:7777')
 
 
 try:
     state = json.load(open(STATE))
 except FileNotFoundError:
-    state = {'pods': {'mbsmf': 0}, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False}
+    state = {'pods': {'mbsmf': 0, 'scp': 0}, 'scp': [], 'relay': {}, 'nrf': NRF, 'running': NRF, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False}
     start_ue()
 
 
@@ -82,6 +98,20 @@ def token(cert, nf_id, kind, peer, service):
 
 def ask(cert, name, host, method, path, body=None):
     """The listener of the production profile, and then the UDM or the MB-SMF."""
+    if host.startswith('scp'):
+        assert state['pods']['scp'], 'no SCP'
+        if cert == '-' and not fault('scp-asks-nobody'):
+            answer('000')
+        cert = 'smf-2' if cert == '-' else cert
+        if ':' in name:
+            # The SCP asks for the token with the certificate of the consumer, if the NRF takes it.
+            assert host == 'scp' and 'trusted_xfcc_terminators' in state['running'], 'the SCP gets no token'
+            uuid, kind, peer, service = name.split(':')
+            if IDS[cert] != (uuid, kind) and not fault('scp-takes-any-name'):
+                refuse(403, cause='ACCESS_TOKEN_DENIED')
+            assert peer == 'UDM' and kind in USERS[service], name
+            udm(cert, method, path, body)
+        host = host.split('/')[1]
     if host == 'udm' and not state['pods'].get('udm', 1) or host == 'mbsmf' and not state['pods']['mbsmf']:
         answer('000')
     if (cert == '-' and not fault('no-client-check')) or (cert == 'foreign' and not fault('any-ca')):
@@ -194,6 +224,7 @@ if args[:2] == ['exec', 'deploy/ue']:
     if args[8] == 'ps-release-all':
         state['ue']['up'] = False
         state['smf'] = state['smf'] if fault('smf-stays') else None
+        relayed('smf', 'DELETE', 'smf-registrations/1?smf-instance-id=x')
         state['amf'] = None if fault('amf-goes') else state['amf']
     else:
         assert args[8] == 'deregister normal', args
@@ -202,6 +233,8 @@ if args[:2] == ['exec', 'deploy/ue']:
     end('done')
 if args[0] == 'logs':
     name = args[1].split('/')[1]
+    if name == 'scp':
+        end('\n'.join(state['scp']))
     if name == 'ue' and state['ue']['rejected']:
         end('Registration Reject: cause ProtocolError (#111)')
     end('Bearer eyJhbGciOiJFUzI1NiIsImtp' if fault('logs-a-token') and name == 'udr' else 'a line')
@@ -214,6 +247,22 @@ if args[:2] == ['get', 'pods']:
     asked = re.search(r'in \((.*?)\)', text)[1].split(',')
     assert sorted(asked) == sorted(['callers', *BASE]), asked
     end(' '.join(f'{c}={1 if c == "udm" and fault("restarted") else 0}' for c in asked if state['pods'].get(c, 1)))
+if args[:2] == ['set', 'env'] and args[2] == 'deployment/amf':
+    assert args[2:7] == ['deployment/' + n for n in CORE], args
+    for nf in CORE:
+        for name, _, value in (a.partition('=') for a in args[7:]):
+            state['relay'].setdefault(nf, {})[name.rstrip('-')] = value
+    if state['relay']['amf'].get('NEXTGCORE_SBI_SCP_DISCOVERY') and 'client_auth: required' not in state['running']:
+        sys.exit('the NRF does not take the certificates of the SCP')
+    end()
+if args[:3] == ['get', 'configmap', 'nextgcore-configs']:
+    end(state['nrf'])
+if args[:3] == ['patch', 'configmap', 'nextgcore-configs']:
+    state['nrf'] = json.loads(args[-1])['data']['nrf.yaml']
+    end()
+if args[:3] == ['rollout', 'restart', 'deployment/nrf']:
+    state['running'] = state['nrf']
+    end()
 if args[:2] == ['set', 'env']:
     assert args[2] == 'deployment/udm' and not state['pods']['udm'], args
     if fault('waits') and not os.path.exists(STUB + '/waits'):
@@ -227,6 +276,8 @@ if args[:2] == ['set', 'env']:
     end()
 if args[0] == 'scale':
     state['pods'][args[1].split('/')[1]] = int(args[2].split('=')[1])
+    if args[1] == 'deployment/scp':
+        state['scp'] = []
     end()
 if args[:2] == ['rollout', 'restart']:
     assert args[2] == 'deployment/ue', args

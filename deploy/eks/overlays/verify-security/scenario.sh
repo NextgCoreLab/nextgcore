@@ -16,16 +16,18 @@
 #   issuer         #2913  Every NF takes the tokens of the NRF of the base only. The UDM is told
 #                         the ID of another NRF: it refuses them for their `iss`, and the UE does
 #                         not register until the UDM has the first ID again.
-#
-# Not here: the same through an SCP.
+#   scp            #2775  The core sends its requests through an SCP. The registrations are the
+#                         same, begin and end the same, and the other NFs get the same 403 there.
+#                         Then the SCP also finds the producers and asks for the tokens. It takes
+#                         no request without a certificate, nor one in the name of another NF.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen; exit 0
 # only if all pass and no container has restarted. At the end, also of a run that is stopped, the
-# UDM has its setting back and the callers have left the NRF. Everything goes through kubectl
+# NFs have their settings back and the callers have left the NRF. Everything goes through kubectl
 # inside the namespace: no port-forward, nothing published. Captures, which have no token, under
 # $OUT/scenario/.
 set -uo pipefail
-CASES="credentials registrations mbs-owner issuer"
+CASES="credentials registrations mbs-owner issuer scp"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
@@ -79,6 +81,46 @@ issuer() { # ID: the UDM takes the tokens of this NRF
     && wait_for 60 registered udm || { seen+="the UDM does not start with the issuer $1"; return 1; }
   [[ "$1" != "$(id_of nrf)" ]] || ISSUER=""
 }
+RELAYED="" # while the core sends its requests through the SCP
+CORE=(amf ausf pcf smf udm)
+core_env() { # NAME=VALUE...: at each NF of the core, which then is at the NRF again
+  local nf
+  "${K[@]}" set env "${CORE[@]/#/deployment/}" "$@" >/dev/null || return
+  for nf in "${CORE[@]}"; do rolled "${nf}" && wait_for 60 registered "${nf}" || { seen+="${nf} does not start with $*"; return 1; }; done
+}
+nrf_is() { # FILE: the NRF runs with $S/FILE
+  patch_file nextgcore-configs nrf.yaml "${S}/$1" && roll nrf
+}
+through_scp() { # own|scp: the NFs find the producers themselves, or the SCP does
+  RELAYED=yes
+  stop scp && scale scp 1 || { seen+="the SCP does not start"; return 1; }
+  if [[ "$1" == scp ]]; then
+    # The NRF takes the certificate of a consumer from this SCP, and requests over TLS with a
+    # certificate only, as it must for that under the production profile.
+    config nextgcore-configs nrf.yaml >"${S}/nrf.yaml"
+    sed -e 's/client_auth: optional/client_auth: required/' -e "s/^      sbi:\$/&\\
+        oauth2:\\
+          trust_forwarded_client_cert: true\\
+          trusted_xfcc_terminators: [\"urn:uuid:$(id_of scp)\"]/" "${S}/nrf.yaml" >"${S}/nrf-scp.yaml"
+    [[ "$(grep -cE 'client_auth: required|trusted_xfcc_terminators' "${S}/nrf-scp.yaml")" == 2 ]] && nrf_is nrf-scp.yaml \
+      || { seen+="the NRF does not start with the SCP as a terminator"; return 1; }
+    core_env NEXTGCORE_SBI_SCP=https://scp:7777 NEXTGCORE_SBI_SCP_DISCOVERY=scp || return 1
+  else
+    core_env NEXTGCORE_SBI_SCP=https://scp:7777 || return 1
+  fi
+  roll ue # it registers at the new AMF
+}
+directly() { # the NFs of the base as they were
+  local rc=0
+  [[ ! -s "${S}/nrf-scp.yaml" ]] || nrf_is nrf.yaml || rc=1
+  core_env NEXTGCORE_SBI_SCP- NEXTGCORE_SBI_SCP_DISCOVERY- && roll ue || rc=1
+  scale scp 0 || rc=1
+  ((rc)) || RELAYED=""
+  return "${rc}"
+}
+passed_on() { # METHOD RESOURCE: by the SCP, a request for the UDM about the UE of the base
+  yes_if in_log scp "SCP: $1 /${REGISTRATIONS}/$2[ ?]"
+}
 ue_ready() { # the UE of the base has its session, anew unless it has one
   has_address ue || { roll ue && wait_for 180 has_address ue; } || { seen+="the UE has no session"; return 1; }
 }
@@ -86,6 +128,7 @@ yes_if() { if "$@"; then echo yes; else echo no; fi; }
 restore() {
   local nf rc=0
   [[ -z "${ISSUER}" ]] || issuer "$(id_of nrf)" || rc=1
+  [[ -z "${RELAYED}" ]] || directly || rc=1
   scale mbsmf 0 || rc=1
   for nf in smf-2 amf-2 nef sbi-rt-nef; do call leave "${nf}" "$(id_of "${nf}")" >/dev/null; done
   return "${rc}"
@@ -110,18 +153,18 @@ case_credentials() {
 for-the-AUSF=403/aud other-service=403 again=200; NRF: PCF=400 unauthorized_client other-name=400 invalid_client \
 no-certificate=400 invalid_client; tokens in the logs=0" ]]
 }
-case_registrations() {
+registrations() { # HOST: of the UE of the base, and what others may do to them at udm or scp/udm
   local amf="${REGISTRATIONS}/amf-3gpp-access" smf="${REGISTRATIONS}/smf-registrations/1" smf_id status
   local reader=(smf-2 smf-2-UDM udm GET)
   smf_id="$("${K[@]}" get deployment smf -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="NEXTGCORE_SMF_INSTANCE_ID")].value}')"
   ue_ready && enter smf-2 UDM nudm-uecm && enter amf-2 UDM nudm-uecm || return 1
-  seen="AMF=$(ask amf "${reader[@]}" "${amf}") $(yes_if [ "$(get amf 'd["amfInstanceId"]')" = "$(id_of amf)" ])"
+  seen+="AMF=$(ask amf "${reader[@]}" "${amf}") $(yes_if [ "$(get amf 'd["amfInstanceId"]')" = "$(id_of amf)" ])"
   seen+=" SMF=$(ask smf "${reader[@]}" "${smf}") $(yes_if [ "$(get smf 'd["smfInstanceId"]')" = "${smf_id}" ])"
-  seen+="; refused: AMF by-an-AMF=$(ask r1 amf-2 amf-2-UDM udm PUT "${amf}" "$(cat "${S}/amf.json")")"
-  seen+=" end=$(ask r2 amf-2 amf-2-UDM udm PATCH "${amf}" "{\"guami\":$(get amf 'json.dumps(d["guami"])'),\"purgeFlag\":true}")"
-  seen+=" by-an-SMF=$(ask r3 smf-2 smf-2-UDM udm PUT "${amf}" "$(cat "${S}/amf.json")")"
-  seen+=" SMF by-an-SMF=$(ask r4 smf-2 smf-2-UDM udm PUT "${smf}" "$(cat "${S}/smf.json")")"
-  seen+=" end=$(ask r5 smf-2 smf-2-UDM udm DELETE "${smf}") as-the-SMF=$(ask r6 smf-2 smf-2-UDM udm DELETE "${smf}?smf-instance-id=${smf_id}")"
+  seen+="; refused: AMF by-an-AMF=$(ask r1 amf-2 amf-2-UDM "$1" PUT "${amf}" "$(cat "${S}/amf.json")")"
+  seen+=" end=$(ask r2 amf-2 amf-2-UDM "$1" PATCH "${amf}" "{\"guami\":$(get amf 'json.dumps(d["guami"])'),\"purgeFlag\":true}")"
+  seen+=" by-an-SMF=$(ask r3 smf-2 smf-2-UDM "$1" PUT "${amf}" "$(cat "${S}/amf.json")")"
+  seen+=" SMF by-an-SMF=$(ask r4 smf-2 smf-2-UDM "$1" PUT "${smf}" "$(cat "${S}/smf.json")")"
+  seen+=" end=$(ask r5 smf-2 smf-2-UDM "$1" DELETE "${smf}") as-the-SMF=$(ask r6 smf-2 smf-2-UDM "$1" DELETE "${smf}?smf-instance-id=${smf_id}")"
   ask amf-after "${reader[@]}" "${amf}" >/dev/null
   ask smf-after "${reader[@]}" "${smf}" >/dev/null
   seen+=" same=$(yes_if cmp -s "${S}/amf.json" "${S}/amf-after.json")/$(yes_if cmp -s "${S}/smf.json" "${S}/smf-after.json")"
@@ -133,8 +176,11 @@ case_registrations() {
   wait_for 60 answers left "${reader[@]}" "${amf}"
   seen+="; left: AMF=$(ask left "${reader[@]}" "${amf}")"
   roll ue && ue_ready || return 1
-  [[ "${seen}" == "AMF=200 yes SMF=200 yes; refused: AMF by-an-AMF=403 end=403 by-an-SMF=403 SMF by-an-SMF=403 end=403 \
-as-the-SMF=403 same=yes/yes; released: SMF=404 AMF=200; left: AMF=404" ]]
+}
+REGISTERED="AMF=200 yes SMF=200 yes; refused: AMF by-an-AMF=403 end=403 by-an-SMF=403 SMF by-an-SMF=403 end=403 \
+as-the-SMF=403 same=yes/yes; released: SMF=404 AMF=200; left: AMF=404"
+case_registrations() {
+  registrations udm && [[ "${seen}" == "${REGISTERED}" ]]
 }
 case_mbs-owner() {
   local nf n=0 own other session=()
@@ -172,13 +218,31 @@ case_issuer() {
   [[ "${seen}" == "nrf-2: 403 ACCESS_TOKEN_CLAIM_MISMATCH/iss UE: refused=yes session=no; nrf: 200 UE: session=yes" ]]
 }
 
+case_scp() {
+  local way at="${REGISTRATIONS}/amf-3gpp-access" mine all=""
+  mine="$(id_of smf-2):SMF:UDM:nudm-uecm"
+  for way in own scp; do
+    seen=""
+    through_scp "${way}" || return 1
+    registrations scp/udm || return 1
+    seen+="; the SCP passed on: AMF=$(passed_on PUT amf-3gpp-access) SMF=$(passed_on PUT smf-registrations/1) end=$(passed_on DELETE smf-registrations/1)"
+    seen+="; no-certificate=$(ask scp-1 - smf-2-UDM scp/udm GET "${at}")"
+    [[ "${way}" == own ]] || seen+=" found=$(ask scp-2 smf-2 "${mine}" scp GET "${at}") other-name=$(ask scp-3 amf-2 "${mine}" scp GET "${at}") $(get scp-3 'd["cause"]')"
+    all+="${all:+ | }${way}: ${seen}"
+  done
+  seen="${all}"
+  directly || return 1
+  [[ "${seen}" == "own: ${REGISTERED}; the SCP passed on: AMF=yes SMF=yes end=yes; no-certificate=000 | \
+scp: ${REGISTERED}; the SCP passed on: AMF=yes SMF=yes end=yes; no-certificate=000 found=200 other-name=403 ACCESS_TOKEN_DENIED" ]]
+}
+
 for nf in callers "${BASE[@]}"; do rolled "${nf}" || die "${nf} did not become ready"; done
-trap 'restore || say "the UDM has not its setting back"' EXIT
+trap 'restore || say "the NFs have not their settings back"' EXIT
 trap 'exit 1' INT TERM
 run_cases
 for nf in "${BASE[@]}"; do log_of "${nf}" >"${S}/${nf}.log"; done
 trap - EXIT
-restore || die "the UDM has not its setting back"
+restore || die "the NFs have not their settings back"
 [[ "$(restarts callers "${BASE[@]}" | tee "${S}/restarts.txt")" == "amf=0 ausf=0 bsf=0 callers=0 nrf=0 nssf=0 pcf=0 smf=0 udm=0 udr=0" ]] \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
 verdict

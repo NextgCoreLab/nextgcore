@@ -13,7 +13,10 @@
 #   caller.sh ask CERTIFICATE TOKEN HOST METHOD PATH [BODY]
 #                                            the body of the answer, then its Location and its
 #                                            status, a line each; `-` is no certificate or no
-#                                            token, a token is NF-PEER, 000 is no answer
+#                                            token, a token is NF-PEER, 000 is no answer. HOST is
+#                                            an NF, or scp/NF for one behind the SCP.
+#                                            ID:TYPE:PEER:SERVICE for a token leaves it and the
+#                                            discovery to the SCP, for the NF with that ID
 #   caller.sh plain HOST PATH                the status over HTTP/2 without TLS
 #
 # Tokens and keys stay in this pod. Neither is ever printed.
@@ -55,9 +58,21 @@ case "$1" in
     openssl req -new -sha256 -subj "/CN=$2" -key foreign.key \
       | openssl x509 -req -sha256 -days 2 -CA foreign-ca.crt -CAkey foreign-ca.key -set_serial 1 -extfile foreign.ext -out foreign.crt 2>/dev/null ;;
   ask)
-    if [ "$3" = - ]; then token=X-No-Token: ; else token="@${own}/$3"; fi
+    found_by=X-No-Discovery:
+    case "$3" in
+      -) token=X-No-Token: ;;
+      *:*)
+        token=X-No-Token:
+        found_by="@${own}/discovery"
+        printf '3gpp-Sbi-Discovery-%s\n' "requester-nf-instance-id: ${3%%:*}" "requester-nf-type: $(echo "$3" | cut -d: -f2)" \
+          "target-nf-type: $(echo "$3" | cut -d: -f3)" "service-names: ${3##*:}" >"${own}/discovery" ;;
+      *) token="@${own}/$3" ;;
+    esac
+    behind=
+    case "$4" in */*) behind=" https://${4#*/}:${port}" ;; esac
     curl_as "$2" -w '\n%header{location}\n%{http_code}\n' -X "$5" -H 'Content-Type: application/json' -H "${token}" \
-      ${7:+-d "$7"} "https://$4:${port}/$6" ;;
+      -H "${found_by}" -H "3gpp-Sbi-Target-apiRoot:${behind}" \
+      ${7:+-d "$7"} "https://${4%%/*}:${port}/$6" ;;
   plain)
     curl -s --http2-prior-knowledge --max-time 10 -o /dev/null -w '%{http_code}\n' "http://$2:${port}/$3" ;;
   *) echo "usage: see the head of this file" >&2; exit 2 ;;

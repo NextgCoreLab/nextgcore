@@ -1,0 +1,98 @@
+# The SCP of the case scp, which starts it and sends the requests of the AMF and of the SMF through
+# it. Its log names each request that it passes on.
+apiVersion: v1
+kind: Service
+metadata:
+  name: scp
+  labels:
+    app.kubernetes.io/name: scp
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: scp
+  ports:
+    - {name: sbi, port: 7777, targetPort: 7777}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scp
+  labels:
+    app.kubernetes.io/name: scp
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: scp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: scp
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # The files of nf-tls are group fsGroup, mode 0440, and the image has a non-root user.
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: scp
+          image: nextgcore-rust/scp:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--sbi-addr"
+            - "0.0.0.0"
+            - "--sbi-port"
+            - "7777"
+            - "--nrf-uri"
+            - "https://nrf.nextg-system.svc.cluster.local:7777"
+            - "--plmn-id"
+            - "999:70"
+            - "--scp-fqdn"
+            - "scp"
+            # The urn:uuid of scp.crt (docker/rust/certs/nf-identities.txt).
+            - "--nf-instance-id"
+            - "6b1d7e3c-0000-4000-8000-000000005c90"
+            - "--tls"
+            - "--tls-cert"
+            - "/etc/nextgcore/certs/scp.crt"
+            - "--tls-key"
+            - "/etc/nextgcore/certs/scp.key"
+          ports:
+            - {containerPort: 7777, name: sbi}
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            - {name: NEXTGCORE_SBI_ADVERTISE, value: scp}
+            - {name: NEXTGCORE_SBI_TOKEN_ISSUERS, value: 6b1d7e3c-0000-4000-8000-0000000000f0}
+            - {name: NEXTGCORE_NRF_TLS_CA, value: /etc/nextgcore/certs/ca.crt}
+            - {name: NEXTGCORE_NRF_TLS_CLIENT_CERT, value: /etc/nextgcore/certs/scp.crt}
+            - {name: NEXTGCORE_NRF_TLS_CLIENT_KEY, value: /etc/nextgcore/certs/scp.key}
+            - {name: NEXTGCORE_NRF_TLS_SERVER_NAME, value: nrf}
+            - {name: NEXTGCORE_SBI_TLS_CA, value: /etc/nextgcore/certs/ca.crt}
+            - {name: NEXTGCORE_SBI_TLS_CERT, value: /etc/nextgcore/certs/scp.crt}
+            - {name: NEXTGCORE_SBI_TLS_KEY, value: /etc/nextgcore/certs/scp.key}
+            - {name: NEXTGCORE_SBI_TLS_CLIENT_CERT, value: /etc/nextgcore/certs/scp.crt}
+            - {name: NEXTGCORE_SBI_TLS_CLIENT_KEY, value: /etc/nextgcore/certs/scp.key}
+            - {name: RUST_LOG, value: "info,nextgcore_scpd::proxy=debug"}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - {name: nf-tls, mountPath: /etc/nextgcore/certs, readOnly: true}
+      volumes:
+        - name: nf-tls
+          secret: {secretName: nf-tls-scp, defaultMode: 0440}

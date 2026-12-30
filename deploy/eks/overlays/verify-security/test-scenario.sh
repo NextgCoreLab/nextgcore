@@ -30,7 +30,7 @@ def env_of(name):
     return env
 nfs = {n for n in deployments if n != 'upf' and any(e.get('name') == 'NEXTGCORE_SBI_PROFILE'
        for e in deployments[n]['spec']['template']['spec']['containers'][0].get('env', []))}
-assert nfs == {'amf', 'ausf', 'bsf', 'mbsmf', 'nrf', 'nssf', 'pcf', 'smf', 'udm', 'udr'}, nfs
+assert nfs == {'amf', 'ausf', 'bsf', 'mbsmf', 'nrf', 'nssf', 'pcf', 'scp', 'smf', 'udm', 'udr'}, nfs
 for n in nfs:
     env, certs = env_of(n), '/etc/nextgcore/certs/'
     assert env['NEXTGCORE_SBI_PROFILE'] == 'production', n
@@ -44,6 +44,9 @@ for n in nfs:
             assert v == k.split('_')[0].lower(), (n, k, v)
 assert env_of('nrf')['NEXTGCORE_NRF_INSTANCE_ID'] == ids['nrf']
 assert env_of('mbsmf')['NEXTGCORE_MB_SMF_INSTANCE_ID'] == ids['mbsmf'] and deployments['mbsmf']['spec']['replicas'] == 0
+scp = deployments['scp']['spec']
+args = scp['template']['spec']['containers'][0]['args']
+assert scp['replicas'] == 0 and args[args.index('--nf-instance-id') + 1] == ids['scp'] and '--tls' in args
 pod = deployments['callers']['spec']['template']['spec']
 (c,) = pod['containers']
 assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
@@ -75,7 +78,8 @@ caller() { PATH="${T}/bin:${PATH}" sh "${T}/caller/caller.sh" "$@"; }
 own="${T}/caller/own"
 said="$(TOKEN=eyJh.eyJi.AbC_-9 caller token smf-2 id SMF UDM nudm-uecm; TOKEN=eyJh.eyJi.xbC_-9 caller token amf-2 id AMF UDM nudm-uecm
   caller token nef id NEF PCF x; caller changed smf-2 UDM && cat "${own}/changed"; caller changed amf-2 UDM && cat "${own}/changed"
-  caller ask smf-2 smf-2-UDM udm PUT a/b '{}' | xargs; caller ask - - udm GET a/b >/dev/null; caller ask foreign changed udm GET a/b >/dev/null)"
+  caller ask smf-2 smf-2-UDM udm PUT a/b '{}' | xargs; caller ask - - udm GET a/b >/dev/null; caller ask foreign changed udm GET a/b >/dev/null
+  caller ask smf-2 smf-2-UDM scp/udm GET a/b >/dev/null; caller ask smf-2 0-1:SMF:UDM:nudm-uecm scp GET a/b >/dev/null)"
 want="token
 token
 400 unauthorized_client
@@ -83,10 +87,14 @@ Authorization: Bearer eyJh.eyJi.BbC_-9
 Authorization: Bearer eyJh.eyJi.AbC_-9
 body 200"
 [[ "${said}" == "${want}" ]] && ! grep -q eyJ "${CURLS}" && ok "caller.sh: the tokens" || { nok "caller.sh: the tokens"; echo "${said}"; }
-asks="$(tail -3 "${CURLS}" | sed "s|${T}/caller/||g")"
-[[ "$(sed -n 1p <<<"${asks}")" == *"--cert certs/smf-2/smf-2.crt --key certs/smf-2/smf-2.key"*"-H @own/smf-2-UDM -d {} https://udm:7777/a/b" \
+asks="$(tail -5 "${CURLS}" | sed "s|${T}/caller/||g")"
+[[ "$(sed -n 1p <<<"${asks}")" == *"--cert certs/smf-2/smf-2.crt --key certs/smf-2/smf-2.key"*"-H @own/smf-2-UDM -H X-No-Discovery: -H 3gpp-Sbi-Target-apiRoot: -d {} https://udm:7777/a/b" \
   && "$(sed -n 2p <<<"${asks}")" != *--cert\ * && "$(sed -n 2p <<<"${asks}")" != *"-H @"* \
-  && "$(sed -n 3p <<<"${asks}")" == *"--cert own/foreign.crt"*"-H @own/changed"* ]] \
+  && "$(sed -n 3p <<<"${asks}")" == *"--cert own/foreign.crt"*"-H @own/changed"* \
+  && "$(sed -n 4p <<<"${asks}")" == *"-H @own/smf-2-UDM -H X-No-Discovery: -H 3gpp-Sbi-Target-apiRoot: https://udm:7777 https://scp:7777/a/b" \
+  && "$(sed -n 5p <<<"${asks}")" == *"-H X-No-Token: -H @own/discovery -H 3gpp-Sbi-Target-apiRoot: https://scp:7777/a/b" \
+  && "$(xargs <"${own}/discovery")" == "3gpp-Sbi-Discovery-requester-nf-instance-id: 0-1 3gpp-Sbi-Discovery-requester-nf-type: SMF \
+3gpp-Sbi-Discovery-target-nf-type: UDM 3gpp-Sbi-Discovery-service-names: nudm-uecm" ]] \
   && ok "caller.sh: the requests" || { nok "caller.sh: the requests"; echo "${asks}"; }
 [[ -z "$(caller foreign smf-2 0-1 2>&1)" ]] \
   && [[ "$(openssl verify -CAfile "${own}/foreign-ca.crt" "${own}/foreign.crt" 2>&1)" == *": OK" ]] \
@@ -98,11 +106,12 @@ rm "${T}/bin/curl"
 # --- scenario.sh ---------------------------------------------------------------------------------
 printf '#!/usr/bin/env bash\nexec python3 -S "%s/cluster.py" "$@"\n' "${here}" >"${T}/bin/kubectl"
 chmod +x "${T}/bin/kubectl"
-passes credentials registrations mbs-owner issuer
+passes credentials registrations mbs-owner issuer scp
 given_back() { python3 - "$1/stub/state.json" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
-sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or not s['pods'].get('udm', 1) or s['profiles'] != [])
+sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbsmf'] != 0 or s['pods']['scp'] != 0
+         or any(v for e in s['relay'].values() for v in e.values()) or 'terminators' in s['nrf'] + s['running'] or not s['pods'].get('udm', 1) or s['profiles'] != [])
 PY
 }
 given_back "${T}/good" && ok "all is as before" || nok "all is as before"
@@ -156,6 +165,9 @@ ends-all mbs-owner end-other=204
 any-issuer issuer nrf-2: 200
 other-claim issuer ACCESS_TOKEN_CLAIM_MISMATCH/aud
 no-reject issuer refused=no
+past-the-scp scp the SCP passed on: AMF=no SMF=no end=no
+scp-asks-nobody scp no-certificate=200
+scp-takes-any-name scp other-name=200
 FAULTS
 # Some at a time: JOBS, or 4.
 running=0
@@ -171,6 +183,6 @@ while read -r fault name text; do
     && ok "${fault}: ${name} fails" || { nok "${fault}: ${name}"; cat "${T}/${d}/log"; }
 done <"${T}/faults"
 after_fault() { given_back "$1"; }
-fails no-profile 'credentials registrations mbs-owner issuer' 'the NRF answers 403 to the profile of'
+fails no-profile 'credentials registrations mbs-owner issuer scp' 'the NRF answers 403 to the profile of'
 stops restarted "containers restarted"
 finish
