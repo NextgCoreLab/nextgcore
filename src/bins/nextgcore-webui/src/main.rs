@@ -14,16 +14,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{Path, State},
+    extract::{rejection::JsonRejection, Path, State},
     http::StatusCode,
     response::{Html, IntoResponse, Response},
     routing::get,
     Json, Router,
 };
 use clap::Parser;
+use mongodb::bson::{doc, Bson, Document};
 use nextgcore_dbi::types::NEXTGCORE_DEFAULT_DB_NAME;
 use nextgcore_dbi::{Collection, DbiError, Store};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tower_http::cors::CorsLayer;
 
 /// Default MongoDB database, taken from nextgcore-dbi so the WebUI and the UDR
@@ -189,28 +190,30 @@ fn secret_eq(a: &str, b: &str) -> bool {
 // Data models (mirrors Open5GS subscriber schema)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A subscriber, from a request ([`requested_subscriber`]) or from the store
+/// ([`stored_subscriber`]).
+#[derive(Debug, Clone, Serialize)]
 pub struct Subscriber {
     pub imsi: String,
-    #[serde(default)]
     pub msisdn: Vec<String>,
     pub security: SecurityContext,
-    #[serde(default)]
-    pub ambr: Ambr,
-    #[serde(default)]
-    pub slice: Vec<SliceConfig>,
-    #[serde(default)]
-    pub status: i32,
+    /// The AMBR of the UE. An update without it leaves the stored one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ambr: Option<Document>,
+    /// The slices as the record has them (#3930), so that a client that sends back what it
+    /// read keeps the members that neither it nor this program knows. [`check_slice`] says
+    /// what is checked.
+    pub slice: Vec<Document>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize)]
 pub struct SecurityContext {
     pub k: String,
-    #[serde(default)]
+    /// Not stored when it is empty, like `op`: nextgcore-dbi takes an OPc that is there.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub opc: String,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub op: String,
-    #[serde(default = "default_amf")]
     pub amf: String,
     /// AKA sequence number, a 48-bit counter (TS 33.102 6.3).
     ///
@@ -223,10 +226,13 @@ pub struct SecurityContext {
     /// AUTS re-sync failed repeatedly, and attach could block. The Node model
     /// (webui/server/models/subscriber.js) always used Schema.Types.Long.
     ///
-    /// Deserialisation accepts a String too, so documents written by the older
+    /// [`read_sqn`] accepts a String too, so documents written by the older
     /// build still load instead of failing the whole read.
-    #[serde(default, deserialize_with = "deserialize_sqn")]
-    pub sqn: i64,
+    ///
+    /// `None` (absent, null or empty): 0 in a new record, and an update leaves the stored
+    /// one, which counts on while somebody edits the subscriber (#3930).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sqn: Option<i64>,
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -244,182 +250,157 @@ impl std::fmt::Debug for SecurityContext {
     }
 }
 
-/// Accept Int64, Int32 or String for `sqn`.
+/// Accept each kind of number, or a String, for `sqn`; `Ok(None)` when there is none.
 ///
-/// Existing deployments already hold String values written by the previous
-/// build; rejecting them would turn a legacy record into a failed read rather
-/// than the recoverable one it is. A non-numeric string is the one case with
-/// no sensible reading, so it is an error.
-fn deserialize_sqn<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::{Error as DeError, Unexpected, Visitor};
-    use std::fmt;
+/// Existing deployments already hold String values written by the previous build. A
+/// non-numeric string has no sensible reading, so it is an error, as is a fraction: that is
+/// a client bug, not something to round silently.
+fn read_sqn(security: &Document) -> Result<Option<i64>, String> {
+    let sqn = match security.get("sqn") {
+        None | Some(Bson::Null) => return Ok(None),
+        Some(Bson::String(text)) if text.trim().is_empty() => return Ok(None),
+        Some(Bson::String(text)) => text.trim().parse().ok(),
+        Some(Bson::Int32(n)) => Some(i64::from(*n)),
+        Some(Bson::Int64(n)) => Some(*n),
+        // Every whole number up to 2^53 is exact.
+        Some(Bson::Double(n)) if n.fract() == 0.0 && n.abs() < 9e15 => Some(*n as i64),
+        Some(_) => None,
+    };
+    sqn.map(Some)
+        .ok_or_else(|| "security.sqn must be an integer".to_string())
+}
 
-    // A hand-written Visitor rather than an intermediate Value: this runs under
-    // BOTH bson::from_document (the Mongo read path) and serde_json (the HTTP
-    // request path), and an intermediate serde_json::Value cannot represent a
-    // BSON Int64, which is exactly the type this field now stores.
-    struct SqnVisitor;
+const DEFAULT_AMF: &str = "8000";
 
-    impl<'de> Visitor<'de> for SqnVisitor {
-        type Value = i64;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("an integer sqn, or a numeric string from a legacy document")
-        }
-
-        fn visit_i64<E: DeError>(self, v: i64) -> Result<i64, E> {
-            Ok(v)
-        }
-
-        fn visit_i32<E: DeError>(self, v: i32) -> Result<i64, E> {
-            Ok(i64::from(v))
-        }
-
-        fn visit_u64<E: DeError>(self, v: u64) -> Result<i64, E> {
-            i64::try_from(v).map_err(|_| E::custom(format!("sqn {v} exceeds i64")))
-        }
-
-        fn visit_u32<E: DeError>(self, v: u32) -> Result<i64, E> {
-            Ok(i64::from(v))
-        }
-
-        fn visit_f64<E: DeError>(self, v: f64) -> Result<i64, E> {
-            // JSON numbers may arrive as f64. Accept only exact integers: a
-            // fractional SQN is a client bug, not something to round silently.
-            if v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64 {
-                Ok(v as i64)
+/// The subscriber of a request, for [`validate_subscriber`]. The errors have the name of the
+/// member and not its value.
+fn requested_subscriber(mut body: Document) -> Result<Subscriber, String> {
+    clean_document(&mut body);
+    let text = |of: &Document, member: &str, name: &str| match of.get(member) {
+        None => Ok(String::new()),
+        Some(Bson::String(text)) => Ok(text.trim().to_string()),
+        Some(_) => Err(format!("{name} must be a string")),
+    };
+    let array = |member: &str| match body.get(member) {
+        None => Ok(Vec::new()),
+        Some(Bson::Array(values)) => Ok(values.clone()),
+        Some(_) => Err(format!("{member} must be an array")),
+    };
+    let document = |member: &str| match body.get(member) {
+        None => Ok(None),
+        Some(Bson::Document(document)) => Ok(Some(document.clone())),
+        Some(_) => Err(format!("{member} must be an object")),
+    };
+    let msisdn = array("msisdn")?.into_iter().map(|value| match value {
+        Bson::String(msisdn) => Ok(msisdn),
+        _ => Err("msisdn must be an array of strings".to_string()),
+    });
+    let slice = array("slice")?.into_iter().map(|value| match value {
+        Bson::Document(slice) => Ok(slice),
+        _ => Err("slice must be an array of objects".to_string()),
+    });
+    let security = document("security")?.unwrap_or_default();
+    let amf = text(&security, "amf", "security.amf")?;
+    Ok(Subscriber {
+        imsi: text(&body, "imsi", "imsi")?,
+        msisdn: msisdn.collect::<Result<_, _>>()?,
+        security: SecurityContext {
+            k: text(&security, "k", "security.k")?,
+            opc: text(&security, "opc", "security.opc")?,
+            op: text(&security, "op", "security.op")?,
+            amf: if amf.is_empty() {
+                DEFAULT_AMF.to_string()
             } else {
-                Err(E::custom(format!("sqn {v} is not an integer")))
+                amf
+            },
+            sqn: read_sqn(&security)?,
+        },
+        ambr: document("ambr")?,
+        slice: slice.collect::<Result<_, _>>()?,
+    })
+}
+
+/// The subscriber of a record. A member that has another form than it should does not hide
+/// the record, which can still be seen, put right and deleted. `None` without an IMSI.
+fn stored_subscriber(record: &Document) -> Option<Subscriber> {
+    let none = Document::new();
+    let security = record.get_document("security").unwrap_or(&none);
+    let text = |member| security.get_str(member).unwrap_or_default().to_string();
+    let msisdn = match record.get("msisdn") {
+        Some(Bson::Array(values)) => values.iter().filter_map(Bson::as_str).collect(),
+        Some(Bson::String(msisdn)) => vec![msisdn.as_str()],
+        _ => vec![],
+    };
+    let slice = record.get_array("slice").into_iter().flatten();
+    Some(Subscriber {
+        imsi: record.get_str("imsi").ok()?.to_string(),
+        msisdn: msisdn.into_iter().map(String::from).collect(),
+        security: SecurityContext {
+            k: text("k"),
+            opc: text("opc"),
+            op: text("op"),
+            amf: security.get_str("amf").unwrap_or(DEFAULT_AMF).to_string(),
+            sqn: read_sqn(security).ok().flatten(),
+        },
+        ambr: record.get_document("ambr").ok().cloned(),
+        slice: slice.filter_map(Bson::as_document).cloned().collect(),
+    })
+}
+
+/// Give a new subscriber what its record needs and the request does not have.
+fn add_defaults(sub: &mut Subscriber) {
+    fn default(of: &mut Document, member: &str, value: impl Into<Bson>) {
+        if !of.contains_key(member) {
+            of.insert(member, value);
+        }
+    }
+    let ambr = || {
+        let gbps = doc! { "value": 1, "unit": 3 };
+        doc! { "downlink": gbps.clone(), "uplink": gbps }
+    };
+    sub.security.sqn.get_or_insert(0);
+    sub.ambr.get_or_insert_with(ambr);
+    for slice in &mut sub.slice {
+        default(slice, "default_indicator", true);
+        let sessions = slice.get_array_mut("session").into_iter().flatten();
+        for session in sessions.filter_map(Bson::as_document_mut) {
+            default(session, "ambr", ambr());
+            default(session, "qos", doc! {});
+            if let Ok(qos) = session.get_document_mut("qos") {
+                default(qos, "index", 9);
+                default(qos, "arp", doc! {});
+                if let Ok(arp) = qos.get_document_mut("arp") {
+                    default(arp, "priority_level", 8);
+                    default(arp, "pre_emption_capability", 1);
+                    default(arp, "pre_emption_vulnerability", 1);
+                }
             }
         }
-
-        fn visit_str<E: DeError>(self, v: &str) -> Result<i64, E> {
-            let t = v.trim();
-            if t.is_empty() {
-                return Ok(0);
-            }
-            t.parse::<i64>()
-                .map_err(|_| E::invalid_value(Unexpected::Str(v), &self))
-        }
-
-        fn visit_unit<E: DeError>(self) -> Result<i64, E> {
-            Ok(0)
-        }
-
-        fn visit_none<E: DeError>(self) -> Result<i64, E> {
-            Ok(0)
-        }
-
-        fn visit_some<D2>(self, d: D2) -> Result<i64, D2::Error>
-        where
-            D2: serde::Deserializer<'de>,
-        {
-            d.deserialize_any(self)
-        }
-    }
-
-    deserializer.deserialize_any(SqnVisitor)
-}
-
-fn default_amf() -> String {
-    "8000".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct Ambr {
-    #[serde(default)]
-    pub downlink: BitrateValue,
-    #[serde(default)]
-    pub uplink: BitrateValue,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BitrateValue {
-    #[serde(default = "default_bitrate")]
-    pub value: u64,
-    #[serde(default = "default_unit")]
-    pub unit: u8,
-}
-
-impl Default for BitrateValue {
-    fn default() -> Self {
-        Self {
-            value: 1,
-            unit: 3, // Gbps
-        }
     }
 }
 
-fn default_bitrate() -> u64 {
-    1
-}
-fn default_unit() -> u8 {
-    3
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SliceConfig {
-    pub sst: u8,
-    #[serde(default)]
-    pub sd: Option<String>,
-    #[serde(default = "default_slice_name")]
-    pub default_indicator: bool,
-    #[serde(default)]
-    pub session: Vec<SessionConfig>,
-}
-
-fn default_slice_name() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionConfig {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub session_type: u8,
-    #[serde(default)]
-    pub ambr: Ambr,
-    #[serde(default)]
-    pub qos: QosConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct QosConfig {
-    #[serde(default = "default_qci")]
-    pub index: u8,
-    #[serde(default)]
-    pub arp: ArpConfig,
-}
-
-fn default_qci() -> u8 {
-    9
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArpConfig {
-    #[serde(default = "default_priority")]
-    pub priority_level: u8,
-    #[serde(default)]
-    pub pre_emption_capability: u8,
-    #[serde(default)]
-    pub pre_emption_vulnerability: u8,
-}
-
-impl Default for ArpConfig {
-    fn default() -> Self {
-        Self {
-            priority_level: 8,
-            pre_emption_capability: 1,
-            pre_emption_vulnerability: 1,
+/// Take out what a client sends for "none": null members, and an empty `sd`, which
+/// nextgcore-dbi would warn of at each read.
+fn clean_document(document: &mut Document) {
+    fn clean(value: &mut Bson) {
+        match value {
+            Bson::Document(document) => clean_document(document),
+            Bson::Array(values) => values.iter_mut().for_each(clean),
+            _ => {}
         }
     }
-}
-
-fn default_priority() -> u8 {
-    8
+    let is_none = |(member, value): &(&String, &Bson)| {
+        **value == Bson::Null || (*member == "sd" && value.as_str() == Some(""))
+    };
+    let none: Vec<String> = document
+        .iter()
+        .filter(is_none)
+        .map(|(member, _)| member.clone())
+        .collect();
+    for member in none {
+        document.remove(member);
+    }
+    document.iter_mut().for_each(|(_, value)| clean(value));
 }
 
 // ---------------------------------------------------------------------------
@@ -451,9 +432,9 @@ pub struct SubscriberView {
     pub imsi: String,
     pub msisdn: Vec<String>,
     pub security: SecurityView,
-    pub ambr: Ambr,
-    pub slice: Vec<SliceConfig>,
-    pub status: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ambr: Option<Document>,
+    pub slice: Vec<Document>,
 }
 
 /// The non-secret part of a subscriber's security context.
@@ -464,7 +445,9 @@ pub struct SubscriberView {
 #[derive(Clone, Serialize)]
 pub struct SecurityView {
     pub amf: String,
-    pub sqn: i64,
+    /// Absent when the record, or the update that this answers, has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sqn: Option<i64>,
     /// Whether key material is provisioned for this subscriber.
     ///
     /// An operator still needs to distinguish "provisioned" from "not
@@ -498,7 +481,6 @@ impl From<&Subscriber> for SubscriberView {
             },
             ambr: sub.ambr.clone(),
             slice: sub.slice.clone(),
-            status: sub.status,
         }
     }
 }
@@ -517,21 +499,10 @@ impl From<&Subscriber> for SubscriberView {
 ///
 /// Lengths follow TS 23.003 2.2 for the IMSI and the fixed widths the crypto
 /// layer expects: K/OPc/OP are 16 bytes, AMF 2, SD 3.
+///
+/// The errors name the member, and do not have its value (#3930).
 fn validate_subscriber(sub: &Subscriber) -> Result<(), String> {
-    fn is_hex(s: &str, want: usize, field: &str) -> Result<(), String> {
-        if s.len() != want {
-            return Err(format!(
-                "{field} must be {want} hex characters, got {}",
-                s.len()
-            ));
-        }
-        if !s.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(format!("{field} must be hexadecimal"));
-        }
-        Ok(())
-    }
-
-    let imsi = sub.imsi.trim();
+    let imsi = &sub.imsi;
     if !(5..=15).contains(&imsi.len()) {
         return Err(format!(
             "imsi must be 5-15 digits (TS 23.003 2.2), got {}",
@@ -556,21 +527,149 @@ fn validate_subscriber(sub: &Subscriber) -> Result<(), String> {
     }
     is_hex(&sub.security.amf, 4, "security.amf")?;
 
-    if sub.security.sqn < 0 {
+    let sqn = sub.security.sqn.unwrap_or(0);
+    if sqn < 0 {
         return Err("security.sqn must not be negative".to_string());
     }
-    if sub.security.sqn as u64 > nextgcore_dbi::types::NEXTGCORE_MAX_SQN {
+    if sqn as u64 > nextgcore_dbi::types::NEXTGCORE_MAX_SQN {
         return Err("security.sqn exceeds the 48-bit range (TS 33.102 6.3)".to_string());
     }
 
-    for slice in &sub.slice {
-        if let Some(sd) = slice.sd.as_deref() {
-            if !sd.is_empty() {
-                is_hex(sd, 6, "slice.sd")?;
+    let is_msisdn =
+        |m: &String| (1..=15).contains(&m.len()) && m.bytes().all(|b| b.is_ascii_digit());
+    if !sub.msisdn.iter().all(is_msisdn) {
+        return Err("msisdn must be 1-15 digits (TS 23.003 3.3)".to_string());
+    }
+
+    if let Some(ambr) = &sub.ambr {
+        check_ambr(ambr, "ambr")?;
+    }
+    for (i, slice) in sub.slice.iter().enumerate() {
+        check_slice(slice, &format!("slice[{i}]"))?;
+    }
+    Ok(())
+}
+
+fn is_hex(s: &str, want: usize, field: &str) -> Result<(), String> {
+    if s.len() != want {
+        return Err(format!(
+            "{field} must be {want} hex characters, got {}",
+            s.len()
+        ));
+    }
+    if !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{field} must be hexadecimal"));
+    }
+    Ok(())
+}
+
+/// A DNN of TS 23.003 §9.1: labels of letters, digits and hyphens, at most 100 octets with
+/// the length of each label. `*` is the wildcard DNN of TS 23.003 §9.2.1.
+fn is_dnn(name: &str) -> bool {
+    let is_label = |label: &str| {
+        let known = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+        (1..=63).contains(&label.len())
+            && label.bytes().all(known)
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    name == "*" || (name.len() < 100 && name.split('.').all(is_label))
+}
+
+/// The integer `member`, which may be absent. nextgcore-dbi reads 32-bit integers.
+fn check_integer(
+    of: &Document,
+    member: &str,
+    allowed: std::ops::RangeInclusive<i32>,
+    name: &str,
+) -> Result<(), String> {
+    match of.get(member) {
+        None => Ok(()),
+        Some(Bson::Int32(n)) if allowed.contains(n) => Ok(()),
+        Some(_) => Err(format!(
+            "{name}.{member} must be an integer from {} to {}",
+            allowed.start(),
+            allowed.end()
+        )),
+    }
+}
+
+/// The object `member`, which may be absent.
+fn object<'a>(of: &'a Document, member: &str, name: &str) -> Result<Option<&'a Document>, String> {
+    match of.get(member) {
+        None => Ok(None),
+        Some(Bson::Document(object)) => Ok(Some(object)),
+        Some(_) => Err(format!("{name}.{member} must be an object")),
+    }
+}
+
+fn required(of: &Document, member: &str, name: &str) -> Result<(), String> {
+    match of.contains_key(member) {
+        true => Ok(()),
+        false => Err(format!("{name}.{member} is missing")),
+    }
+}
+
+/// The largest unit of a bit rate: bit/s, kbit/s, Mbit/s, Gbit/s, Tbit/s.
+const MAX_BITRATE_UNIT: i32 = 4;
+
+fn check_ambr(ambr: &Document, name: &str) -> Result<(), String> {
+    for direction in ["downlink", "uplink"] {
+        if let Some(rate) = object(ambr, direction, name)? {
+            let name = format!("{name}.{direction}");
+            required(rate, "value", &name)?;
+            required(rate, "unit", &name)?;
+            check_integer(rate, "value", 0..=i32::MAX, &name)?;
+            check_integer(rate, "unit", 0..=MAX_BITRATE_UNIT, &name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check the members of a slice that this program knows. Others go through (#3930).
+fn check_slice(slice: &Document, name: &str) -> Result<(), String> {
+    required(slice, "sst", name)?;
+    check_integer(slice, "sst", 0..=255, name)?;
+    if let Some(sd) = slice.get("sd") {
+        is_hex(sd.as_str().unwrap_or_default(), 6, &format!("{name}.sd"))?;
+    }
+    if matches!(slice.get("default_indicator"), Some(value) if value.as_bool().is_none()) {
+        return Err(format!("{name}.default_indicator must be true or false"));
+    }
+    let sessions = match slice.get("session") {
+        None => return Ok(()),
+        Some(Bson::Array(sessions)) => sessions,
+        Some(_) => return Err(format!("{name}.session must be an array")),
+    };
+    for (i, session) in sessions.iter().enumerate() {
+        let name = format!("{name}.session[{i}]");
+        let Some(session) = session.as_document() else {
+            return Err(format!("{name} must be an object"));
+        };
+        if !session.get_str("name").is_ok_and(is_dnn) {
+            return Err(format!("{name}.name must be a DNN (TS 23.003 9.1)"));
+        }
+        // The PDU session type of TS 24.501 9.11.4.11: IPv4, IPv6, IPv4v6, Unstructured,
+        // Ethernet. IPv4v6 without it.
+        check_integer(session, "type", 1..=5, &name)?;
+        if let Some(ambr) = object(session, "ambr", &name)? {
+            check_ambr(ambr, &format!("{name}.ambr"))?;
+        }
+        if let Some(qos) = object(session, "qos", &name)? {
+            let name = format!("{name}.qos");
+            check_integer(qos, "index", 0..=255, &name)?;
+            if let Some(arp) = object(qos, "arp", &name)? {
+                let name = format!("{name}.arp");
+                for member in [
+                    "priority_level",
+                    "pre_emption_capability",
+                    "pre_emption_vulnerability",
+                ] {
+                    check_integer(arp, member, 0..=255, &name)?;
+                }
             }
         }
     }
-
     Ok(())
 }
 
@@ -760,11 +859,31 @@ async fn get_subscriber(State(state): State<SharedState>, Path(imsi): Path<Strin
     }
 }
 
+/// The subscriber of a request, or the answer to one that has none. The texts of `axum` and
+/// `serde` would have values of the body.
+fn requested(
+    body: Result<Json<Document>, JsonRejection>,
+) -> Result<Subscriber, (StatusCode, String)> {
+    let Json(body) = body.map_err(|e| match e.status() {
+        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::BAD_REQUEST => {
+            let text = "the body must be a JSON object";
+            (StatusCode::BAD_REQUEST, text.to_string())
+        }
+        status => (status, "the body cannot be read".to_string()),
+    })?;
+    requested_subscriber(body).map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 async fn create_subscriber(
     State(state): State<SharedState>,
-    Json(sub): Json<Subscriber>,
+    body: Result<Json<Document>, JsonRejection>,
 ) -> Response {
-    if let Err(e) = validate_subscriber(&sub) {
+    let mut sub = match requested(body) {
+        Ok(sub) => sub,
+        Err(refused) => return refused.into_response(),
+    };
+    add_defaults(&mut sub);
+    if let Err(e) = validate_subscriber(&sub).and_then(|()| every_session_has_a_type(&sub)) {
         return (StatusCode::BAD_REQUEST, e).into_response();
     }
     let new = sub.clone();
@@ -780,8 +899,16 @@ async fn create_subscriber(
 async fn update_subscriber(
     State(state): State<SharedState>,
     Path(imsi): Path<String>,
-    Json(mut sub): Json<Subscriber>,
+    body: Result<Json<Document>, JsonRejection>,
 ) -> Response {
+    let mut sub = match requested(body) {
+        Ok(sub) => sub,
+        Err(refused) => return refused.into_response(),
+    };
+    if sub.imsi != imsi {
+        let error = "the imsi must be the one of the path";
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
     // Issue #118, key-PRESERVING update. Once reads stopped echoing `k`/`opc`, no
     // client can round-trip them — including this daemon's own dashboard, which
     // used to prefill the edit form from the GET response. An update that omits
@@ -841,17 +968,34 @@ async fn subscriber_count(State(state): State<SharedState>) -> Response {
     }
 }
 
+/// The records of a store can have sessions without a `type`, which are IPv4v6, and an update
+/// takes them. A new subscriber has to say it, so that a misspelt member is seen.
+fn every_session_has_a_type(sub: &Subscriber) -> Result<(), String> {
+    let sessions = |slice: &Document| slice.get_array("session").cloned().unwrap_or_default();
+    let mut sessions = sub.slice.iter().flat_map(sessions);
+    let typed = |s: Bson| s.as_document().is_some_and(|s| s.contains_key("type"));
+    match sessions.all(typed) {
+        true => Ok(()),
+        false => Err("a session of a new subscriber must have a type".to_string()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Database operations (using nextgcore-dbi patterns via direct MongoDB)
 // ---------------------------------------------------------------------------
 
 fn db_list_subscribers(coll: &Collection) -> Result<Vec<Subscriber>> {
     let mut subs = Vec::new();
+    let mut unreadable = 0;
     for doc in coll.find(mongodb::bson::doc! {}).context("find failed")? {
         let doc = doc.context("cursor error")?;
-        if let Ok(sub) = mongodb::bson::from_document::<Subscriber>(doc) {
-            subs.push(sub);
+        match stored_subscriber(&doc) {
+            Some(sub) => subs.push(sub),
+            None => unreadable += 1,
         }
+    }
+    if unreadable > 0 {
+        log::warn!("{unreadable} subscriber records have no IMSI and are not in the list");
     }
     Ok(subs)
 }
@@ -859,10 +1003,7 @@ fn db_list_subscribers(coll: &Collection) -> Result<Vec<Subscriber>> {
 fn db_get_subscriber(coll: &Collection, imsi: &str) -> Result<Option<Subscriber>> {
     let filter = mongodb::bson::doc! { "imsi": imsi };
     let found = coll.find_one(filter, None).context("find_one failed")?;
-    found
-        .map(mongodb::bson::from_document::<Subscriber>)
-        .transpose()
-        .context("deserialize subscriber")
+    Ok(found.as_ref().and_then(stored_subscriber))
 }
 
 /// `false`: there is a subscriber with this IMSI, which stays as it is. So a create that
@@ -895,8 +1036,23 @@ fn db_update_subscriber(coll: &Collection, imsi: &str, sub: &Subscriber) -> Resu
             doc.insert(format!("security.{member}"), value);
         }
     }
+    let mut change = doc! { "$set": doc };
+    // The key material of the update is all there is: with an OPc from before, nextgcore-dbi
+    // would not use a new OP.
+    let security = &sub.security;
+    let none = [
+        ("security.opc", &security.opc),
+        ("security.op", &security.op),
+    ];
+    let none = none.into_iter().filter(|(_, value)| value.is_empty());
+    let none: Document = none
+        .map(|(member, _)| (member.to_string(), "".into()))
+        .collect();
+    if !none.is_empty() {
+        change.insert("$unset", none);
+    }
     let result = coll
-        .update_one(filter, mongodb::bson::doc! { "$set": doc }, None)
+        .update_one(filter, change, None)
         .context("update_one failed")?;
     Ok(result.matched_count > 0)
 }
@@ -990,9 +1146,10 @@ tbody tr:hover{background:#334155}
     </div>
     <div class="form-row">
       <div class="form-group"><label>AMF</label><input id="fAMF" class="mono" value="8000" maxlength="4"></div>
-      <div class="form-group"><label>SQN</label><input id="fSQN" class="mono" value="" placeholder="auto"></div>
+      <div class="form-group"><label>SQN</label><input id="fSQN" class="mono" value="" placeholder="0 for a new subscriber"></div>
     </div>
-    <h3 style="margin:1rem 0 0.5rem;color:#818cf8;font-size:0.95rem">Default Slice (SST/SD)</h3>
+    <h3 style="margin:1rem 0 0.5rem;color:#818cf8;font-size:0.95rem">Slice and Session</h3>
+    <div class="label" id="fMore" style="color:#94a3b8;font-size:0.8rem;margin-bottom:0.5rem"></div>
     <div class="form-row">
       <div class="form-group"><label>SST</label><input id="fSST" type="number" value="1" min="0" max="255"></div>
       <div class="form-group"><label>SD (hex, optional)</label><input id="fSD" class="mono" placeholder="000001"></div>
@@ -1000,12 +1157,16 @@ tbody tr:hover{background:#334155}
     <div class="form-row">
       <div class="form-group"><label>APN / DNN</label><input id="fDNN" value="internet"></div>
       <div class="form-group"><label>Session Type</label>
-        <select id="fSessType"><option value="1">IPv4</option><option value="2">IPv6</option><option value="3">IPv4v6</option></select>
+        <select id="fSessType"><option value="1">IPv4</option><option value="2">IPv6</option><option value="3">IPv4v6</option><option value="5">Ethernet</option></select>
       </div>
     </div>
     <div class="form-row">
-      <div class="form-group"><label>DL AMBR (Gbps)</label><input id="fDL" type="number" value="1" min="0"></div>
-      <div class="form-group"><label>UL AMBR (Gbps)</label><input id="fUL" type="number" value="1" min="0"></div>
+      <div class="form-group"><label>Session DL AMBR</label><input id="fDL" type="number" min="0"></div>
+      <div class="form-group"><label>Unit</label><select id="fDLUnit"><option value="0">bit/s</option><option value="1">kbit/s</option><option value="2">Mbit/s</option><option value="3">Gbit/s</option><option value="4">Tbit/s</option></select></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>Session UL AMBR</label><input id="fUL" type="number" min="0"></div>
+      <div class="form-group"><label>Unit</label><select id="fULUnit"><option value="0">bit/s</option><option value="1">kbit/s</option><option value="2">Mbit/s</option><option value="3">Gbit/s</option><option value="4">Tbit/s</option></select></div>
     </div>
     <div class="modal-actions">
       <button class="btn" style="background:#334155;color:#e2e8f0" onclick="closeModal()">Cancel</button>
@@ -1017,6 +1178,20 @@ tbody tr:hover{background:#334155}
 <script>
 const API='/api/subscribers';
 let allSubs=[];
+// The subscriber in the form as it was read, and what each field showed of it.
+let formSub={};
+let shown={};
+const SESSION_TYPES={1:'IPv4',2:'IPv6',3:'IPv4v6',4:'Unstructured',5:'Ethernet'};
+const el=id=>document.getElementById(id);
+const field=id=>el(id).value.trim();
+const changed=(...ids)=>ids.some(id=>field(id)!==shown[id]);
+// A field without a number becomes null, which the API refuses with the name of the member.
+const number=id=>field(id)===''?null:Number(field(id));
+// The values of a record are shown as text.
+const node=(tag,text='',cls='')=>{const n=document.createElement(tag);n.textContent=text;n.className=cls;return n};
+// A record can have been written by something else, in another form.
+const obj=v=>v&&typeof v==='object'?v:{};
+const list=v=>Array.isArray(v)?v.map(obj):[];
 
 // Issue #118: /api requires a bearer token. Held in sessionStorage so it is gone
 // when the tab closes and never written to localStorage or the URL.
@@ -1031,6 +1206,7 @@ async function api(path,opts){
   o.headers=Object.assign({},o.headers||{},{'Authorization':'Bearer '+apiToken()});
   const r=await fetch(path,o);
   if(r.status===401){clearToken();throw new Error('Unauthorized - check the API token')}
+  if(!r.ok)throw new Error((await r.text())||'HTTP '+r.status);
   return r;
 }
 
@@ -1052,18 +1228,26 @@ async function load(){
 function renderTable(subs){
   const tb=document.getElementById('subTable');
   const em=document.getElementById('emptyMsg');
-  if(!subs.length){tb.innerHTML='';em.style.display='block';return}
-  em.style.display='none';
-  tb.innerHTML=subs.map(s=>`<tr>
-    <td class="mono">${s.imsi}</td>
-    <td>${(s.msisdn||[]).join(', ')}</td>
-    <td class="mono">${s.security.key_provisioned?'provisioned':'MISSING'}</td>
-    <td class="mono">${s.security.sqn===undefined?'-':s.security.sqn}</td>
-    <td class="mono">${s.security.amf||'8000'}</td>
-    <td>${(s.slice||[]).map(sl=>'SST:'+sl.sst+(sl.sd?'/SD:'+sl.sd:'')).join(', ')||'-'}</td>
-    <td><button class="btn btn-primary btn-sm" onclick='openEdit("${s.imsi}")'>Edit</button>
-    <button class="btn btn-danger btn-sm" onclick='deleteSub("${s.imsi}")'>Delete</button></td>
-  </tr>`).join('');
+  em.style.display=subs.length?'none':'block';
+  tb.replaceChildren(...subs.map(row));
+}
+
+function row(s){
+  const button=(text,cls,act)=>{const b=node('button',text,'btn btn-sm '+cls);b.onclick=()=>act(s.imsi);return b};
+  const slices=node('td'),actions=node('td'),tr=node('tr');
+  slices.append(...list(s.slice).map(sl=>node('div',sliceText(sl))));
+  actions.append(button('Edit','btn-primary',openEdit),' ',button('Delete','btn-danger',deleteSub));
+  const sqn=s.security.sqn;
+  tr.append(node('td',s.imsi,'mono'),node('td',s.msisdn.join(', ')),
+    node('td',s.security.key_provisioned?'provisioned':'MISSING','mono'),
+    node('td',sqn===undefined?'-':sqn,'mono'),node('td',s.security.amf,'mono'),slices,actions);
+  return tr;
+}
+
+function sliceText(sl){
+  const type=t=>SESSION_TYPES[t===undefined?3:t]||'type '+t;
+  const sessions=list(sl.session).map(x=>(x.name??'-')+' ('+type(x.type)+')');
+  return 'SST:'+(sl.sst??'-')+(sl.sd?'/SD:'+sl.sd:'')+(sessions.length?' '+sessions.join(', '):'');
 }
 
 function filterTable(){
@@ -1071,70 +1255,77 @@ function filterTable(){
   renderTable(allSubs.filter(s=>s.imsi.toLowerCase().includes(q)));
 }
 
+function openForm(mode,sub){
+  formSub=sub;
+  const slices=list(sub.slice),sl=obj(slices[0]);
+  const sessions=list(sl.session),sess=obj(sessions[0]);
+  const dl=obj(obj(sess.ambr).downlink),ul=obj(obj(sess.ambr).uplink);
+  // Issue #118: the API no longer returns k/opc, so these start EMPTY and an
+  // empty submission leaves the stored keys untouched (key-preserving update).
+  const values={fImsi:sub.imsi,fMsisdn:(sub.msisdn||[]).join(','),fK:'',fOPc:'',
+    fAMF:sub.security.amf,fSQN:sub.security.sqn,fSST:sl.sst,fSD:sl.sd,fDNN:sess.name,fSessType:sess.type,
+    fDL:dl.value,fDLUnit:dl.unit,fUL:ul.value,fULUnit:ul.unit};
+  shown={};
+  for(const id in values){
+    el(id).value=values[id]===undefined?'':String(values[id]);
+    // Read back: a select shows nothing for a value that it does not have.
+    shown[id]=field(id);
+  }
+  el('editMode').value=mode;
+  el('modalTitle').textContent=mode==='add'?'Add Subscriber':'Edit Subscriber';
+  el('fImsi').disabled=mode!=='add';
+  el('fMore').textContent=slices.length>1||sessions.length>1
+    ?`This is slice 1 of ${slices.length}, session 1 of ${sessions.length}. The others stay as they are.`:'';
+  el('modal').classList.add('active');
+}
+
 function openAdd(){
-  document.getElementById('editMode').value='add';
-  document.getElementById('modalTitle').textContent='Add Subscriber';
-  document.getElementById('fImsi').value='';document.getElementById('fImsi').disabled=false;
-  document.getElementById('fMsisdn').value='';
-  document.getElementById('fK').value='';document.getElementById('fOPc').value='';
-  document.getElementById('fAMF').value='8000';document.getElementById('fSQN').value='';
-  document.getElementById('fSST').value='1';document.getElementById('fSD').value='';
-  document.getElementById('fDNN').value='internet';document.getElementById('fSessType').value='1';
-  document.getElementById('fDL').value='1';document.getElementById('fUL').value='1';
-  document.getElementById('modal').classList.add('active');
+  const gbps={value:1,unit:3};
+  openForm('add',{imsi:'',msisdn:[],security:{amf:'8000'},
+    slice:[{sst:1,session:[{name:'internet',type:1,ambr:{downlink:gbps,uplink:gbps}}]}]});
 }
 
 function openEdit(imsi){
-  const s=allSubs.find(x=>x.imsi===imsi);if(!s)return;
-  document.getElementById('editMode').value='edit';
-  document.getElementById('modalTitle').textContent='Edit Subscriber';
-  document.getElementById('fImsi').value=s.imsi;document.getElementById('fImsi').disabled=true;
-  document.getElementById('fMsisdn').value=(s.msisdn||[]).join(',');
-  // Issue #118: the API no longer returns k/opc, so these start EMPTY and an
-  // empty submission leaves the stored keys untouched (key-preserving update).
-  document.getElementById('fK').value='';document.getElementById('fOPc').value='';
-  document.getElementById('fAMF').value=s.security.amf||'8000';document.getElementById('fSQN').value=s.security.sqn||'';
-  const sl=(s.slice||[])[0]||{};
-  document.getElementById('fSST').value=sl.sst||1;document.getElementById('fSD').value=sl.sd||'';
-  const sess=(sl.session||[])[0]||{};
-  document.getElementById('fDNN').value=sess.name||'internet';document.getElementById('fSessType').value=sess.session_type||1;
-  const ambr=sess.ambr||{};
-  document.getElementById('fDL').value=(ambr.downlink||{}).value||1;document.getElementById('fUL').value=(ambr.uplink||{}).value||1;
-  document.getElementById('modal').classList.add('active');
+  const s=allSubs.find(x=>x.imsi===imsi);
+  if(s)openForm('edit',s);
 }
 
 function closeModal(){document.getElementById('modal').classList.remove('active')}
 
 async function saveSub(){
-  const mode=document.getElementById('editMode').value;
-  const sub={
-    imsi:document.getElementById('fImsi').value.trim(),
-    msisdn:document.getElementById('fMsisdn').value.split(',').map(s=>s.trim()).filter(Boolean),
-    security:{k:document.getElementById('fK').value.trim(),opc:document.getElementById('fOPc').value.trim(),
-      amf:document.getElementById('fAMF').value.trim(),sqn:document.getElementById('fSQN').value.trim()},
-    ambr:{downlink:{value:1,unit:3},uplink:{value:1,unit:3}},status:0,
-    slice:[{sst:parseInt(document.getElementById('fSST').value)||1,
-      sd:document.getElementById('fSD').value.trim()||undefined,default_indicator:true,
-      session:[{name:document.getElementById('fDNN').value.trim()||'internet',
-        session_type:parseInt(document.getElementById('fSessType').value)||1,
-        ambr:{downlink:{value:parseInt(document.getElementById('fDL').value)||1,unit:3},
-              uplink:{value:parseInt(document.getElementById('fUL').value)||1,unit:3}},
-        qos:{index:9,arp:{priority_level:8,pre_emption_capability:1,pre_emption_vulnerability:1}}}]}]
-  };
+  const mode=field('editMode');
+  // What was read, with what was changed in the form: the rest of the record stays.
+  const sub=JSON.parse(JSON.stringify(formSub));
+  sub.imsi=field('fImsi');
+  if(changed('fMsisdn'))sub.msisdn=field('fMsisdn').split(',').map(s=>s.trim()).filter(Boolean);
+  sub.security={k:field('fK'),opc:field('fOPc'),amf:field('fAMF')};
+  // The core counts the SQN on while the form is open.
+  if(changed('fSQN'))sub.security.sqn=field('fSQN');
+  const first=(of,member)=>{const all=of[member]||(of[member]=[]);return all[0]||(all[0]={})};
+  if(changed('fSST'))first(sub,'slice').sst=number('fSST');
+  if(changed('fSD'))first(sub,'slice').sd=field('fSD');
+  const session=()=>first(first(sub,'slice'),'session');
+  if(changed('fDNN'))session().name=field('fDNN');
+  if(changed('fSessType'))session().type=number('fSessType');
+  for(const [member,id] of [['downlink','fDL'],['uplink','fUL']]){
+    if(!changed(id,id+'Unit'))continue;
+    const sess=session();
+    sess.ambr=Object.assign({},obj(sess.ambr),{[member]:{value:number(id),unit:number(id+'Unit')}});
+  }
   if(!sub.imsi){alert('IMSI is required');return}
   // On add, K is mandatory. On edit, leaving K blank preserves the stored key.
   if(mode==='add'&&!sub.security.k){alert('K is required for a new subscriber');return}
   try{
     const h={'Content-Type':'application/json'};
     if(mode==='add'){await api(API,{method:'POST',headers:h,body:JSON.stringify(sub)})}
-    else{await api(API+'/'+sub.imsi,{method:'PUT',headers:h,body:JSON.stringify(sub)})}
+    else{await api(API+'/'+encodeURIComponent(sub.imsi),{method:'PUT',headers:h,body:JSON.stringify(sub)})}
     closeModal();load();
   }catch(e){alert('Error: '+e.message)}
 }
 
 async function deleteSub(imsi){
   if(!confirm('Delete subscriber '+imsi+'?'))return;
-  try{await api(API+'/'+imsi,{method:'DELETE'});load()}catch(e){alert('Error: '+e.message)}
+  try{await api(API+'/'+encodeURIComponent(imsi),{method:'DELETE'});load()}catch(e){alert('Error: '+e.message)}
 }
 
 load();
@@ -1207,7 +1398,7 @@ fn build_router(state: SharedState) -> Router {
         )
         .route("/api/subscribers/count", get(subscriber_count))
         .route(
-            "/api/subscribers/{imsi}",
+            "/api/subscribers/:imsi",
             get(get_subscriber)
                 .put(update_subscriber)
                 .delete(delete_subscriber),
@@ -1323,9 +1514,11 @@ async fn serve_tls(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod dashboard_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use mongodb::bson::{doc, Bson};
 
     /// #3878: the IMSI is the last segment, without the `imsi-` that marks it elsewhere.
     #[test]
@@ -1346,6 +1539,10 @@ mod tests {
         }
     }
 
+    fn body(sub: &Subscriber) -> Result<Json<Document>, JsonRejection> {
+        Ok(Json(mongodb::bson::to_document(sub).unwrap()))
+    }
+
     fn good_subscriber() -> Subscriber {
         Subscriber {
             imsi: "999700000000001".to_string(),
@@ -1355,11 +1552,10 @@ mod tests {
                 opc: "E8ED289DEBA952E4283B54E88E6D834D".to_string(),
                 op: String::new(),
                 amf: "8000".to_string(),
-                sqn: 0,
+                sqn: Some(0),
             },
-            ambr: Ambr::default(),
+            ambr: None,
             slice: vec![],
-            status: 0,
         }
     }
 
@@ -1369,7 +1565,7 @@ mod tests {
     #[test]
     fn sqn_serialises_as_bson_int64() {
         let mut sub = good_subscriber();
-        sub.security.sqn = 42;
+        sub.security.sqn = Some(42);
         let doc = mongodb::bson::to_document(&sub).expect("serialize");
         let security = doc.get_document("security").expect("security subdoc");
         match security.get("sqn") {
@@ -1383,7 +1579,7 @@ mod tests {
     #[test]
     fn stored_sqn_is_readable_via_get_i64() {
         let mut sub = good_subscriber();
-        sub.security.sqn = 1_234_567;
+        sub.security.sqn = Some(1_234_567);
         let doc = mongodb::bson::to_document(&sub).expect("serialize");
         let security = doc.get_document("security").expect("security subdoc");
         assert_eq!(security.get_i64("sqn").expect("get_i64"), 1_234_567);
@@ -1402,8 +1598,8 @@ mod tests {
                 "sqn": "42",
             },
         };
-        let sub: Subscriber = mongodb::bson::from_document(legacy).expect("legacy doc must load");
-        assert_eq!(sub.security.sqn, 42);
+        let sub = stored_subscriber(&legacy).expect("legacy doc must load");
+        assert_eq!(sub.security.sqn, Some(42));
     }
 
     #[test]
@@ -1417,8 +1613,8 @@ mod tests {
                 "sqn": 99_i64,
             },
         };
-        let sub: Subscriber = mongodb::bson::from_document(with_i64).expect("int64 doc");
-        assert_eq!(sub.security.sqn, 99);
+        let sub = stored_subscriber(&with_i64).expect("int64 doc");
+        assert_eq!(sub.security.sqn, Some(99));
 
         let absent = doc! {
             "imsi": "999700000000001",
@@ -1428,13 +1624,13 @@ mod tests {
                 "amf": "8000",
             },
         };
-        let sub: Subscriber = mongodb::bson::from_document(absent).expect("absent sqn defaults");
-        assert_eq!(sub.security.sqn, 0);
+        let sub = stored_subscriber(&absent).expect("absent sqn defaults");
+        assert_eq!(sub.security.sqn, None);
     }
 
     /// An empty legacy string is "unset", not an error.
     #[test]
-    fn empty_string_sqn_is_zero() {
+    fn empty_string_sqn_is_none() {
         let d = doc! {
             "imsi": "999700000000001",
             "security": {
@@ -1444,8 +1640,8 @@ mod tests {
                 "sqn": "",
             },
         };
-        let sub: Subscriber = mongodb::bson::from_document(d).expect("empty string sqn");
-        assert_eq!(sub.security.sqn, 0);
+        let sub = stored_subscriber(&d).expect("empty string sqn");
+        assert_eq!(sub.security.sqn, None);
     }
 
     /// A non-numeric string has no sensible reading, so it must not be
@@ -1461,8 +1657,10 @@ mod tests {
                 "sqn": "not-a-number",
             },
         };
-        let r: Result<Subscriber, _> = mongodb::bson::from_document(d);
-        assert!(r.is_err(), "a non-numeric sqn string must be an error");
+        let read = requested_subscriber(d.clone());
+        assert_eq!(read.unwrap_err(), "security.sqn must be an integer");
+        // A record that has one is still shown, without an SQN.
+        assert_eq!(stored_subscriber(&d).unwrap().security.sqn, None);
     }
 
     /// The WebUI and the UDR must agree on which database holds subscribers.
@@ -1530,25 +1728,20 @@ mod tests {
     #[test]
     fn validation_bounds_sqn_to_48_bits() {
         let mut sub = good_subscriber();
-        sub.security.sqn = nextgcore_dbi::types::NEXTGCORE_MAX_SQN as i64;
+        sub.security.sqn = Some(nextgcore_dbi::types::NEXTGCORE_MAX_SQN as i64);
         assert!(validate_subscriber(&sub).is_ok(), "max 48-bit sqn is valid");
 
-        sub.security.sqn = nextgcore_dbi::types::NEXTGCORE_MAX_SQN as i64 + 1;
+        sub.security.sqn = Some(nextgcore_dbi::types::NEXTGCORE_MAX_SQN as i64 + 1);
         assert!(validate_subscriber(&sub).is_err(), "sqn beyond 48 bits");
 
-        sub.security.sqn = -1;
+        sub.security.sqn = Some(-1);
         assert!(validate_subscriber(&sub).is_err(), "negative sqn");
     }
 
     #[test]
     fn validation_rejects_malformed_slice_sd() {
         let mut sub = good_subscriber();
-        sub.slice = vec![SliceConfig {
-            sst: 1,
-            sd: Some("ZZZZZZ".to_string()),
-            default_indicator: true,
-            session: vec![],
-        }];
+        sub.slice = vec![doc! { "sst": 1, "sd": "ZZZZZZ" }];
         assert!(validate_subscriber(&sub).is_err(), "non-hex sd");
     }
 
@@ -1824,7 +2017,7 @@ mod tests {
             "nextgcore-test".to_string(),
             None,
         ));
-        let create = || create_subscriber(State(state.clone()), Json(good_subscriber()));
+        let create = || create_subscriber(State(state.clone()), body(&good_subscriber()));
         let delay = std::time::Duration::from_millis;
         store.answer_after(delay(250));
         let started = std::time::Instant::now();
@@ -1833,7 +2026,7 @@ mod tests {
         store.answer_after(delay(0));
         assert_eq!(create().await.status(), StatusCode::CONFLICT);
         let imsi = good_subscriber().imsi;
-        let update = update_subscriber(State(state.clone()), Path(imsi), Json(good_subscriber()));
+        let update = update_subscriber(State(state.clone()), Path(imsi), body(&good_subscriber()));
         assert_eq!(update.await.status(), StatusCode::OK);
         let writes = store.commands();
         let of_db = |c: &&mongodb::bson::Document| c.get_str("$db") == Ok("nextgcore-test");
@@ -1848,7 +2041,12 @@ mod tests {
         // #2657: the update leaves what it does not know, in `security` too.
         let update = writes[2].get_array("updates").unwrap()[0].as_document();
         let change = update.unwrap().get_document("u").unwrap();
-        assert_eq!(change.keys().collect::<Vec<_>>(), ["$set"]);
+        assert_eq!(change.keys().collect::<Vec<_>>(), ["$set", "$unset"]);
+        // An OP from before does not stay beside the OPc of the update.
+        assert_eq!(
+            change.get_document("$unset"),
+            Ok(&doc! { "security.op": "" })
+        );
         let set = change.get_document("$set").unwrap();
         assert!(!set.contains_key("security"), "{set:?}");
         assert!(set.contains_key("security.k") && set.contains_key("security.sqn"));
@@ -1889,7 +2087,7 @@ mod tests {
             None,
         ));
         let started = std::time::Instant::now();
-        let answer = create_subscriber(State(state), Json(good_subscriber())).await;
+        let answer = create_subscriber(State(state), body(&good_subscriber())).await;
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
         assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = axum::body::to_bytes(answer.into_body(), 4096)
@@ -1970,7 +2168,7 @@ mod tests {
             // An update without a key reads the stored one first.
             let mut sub = good_subscriber();
             sub.security.k.clear();
-            let update = update_subscriber(State(state), Path(sub.imsi.clone()), Json(sub));
+            let update = update_subscriber(State(state), Path(sub.imsi.clone()), body(&sub));
             assert_eq!(update.await.status(), expected);
         }
     }
