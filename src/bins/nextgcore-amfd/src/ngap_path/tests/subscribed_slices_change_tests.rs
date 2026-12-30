@@ -761,7 +761,6 @@ fn when_the_accept_has_the_news_of_the_udm_3959() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_initial_registration_tells_the_change_of_the_udm_3959() {
     use crate::gmm_build::registration_type::INITIAL;
-    let _serves = Serves::set(&[S1, S2]);
     for (id, nssai, wanted) in [
         (3_959_301, both(), None),
         (3_959_302, at(both(), 1), Some(1)),
