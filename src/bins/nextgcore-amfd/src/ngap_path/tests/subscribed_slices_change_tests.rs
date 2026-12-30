@@ -544,3 +544,51 @@ async fn a_ue_without_a_slice_that_registers_3912() {
         rig.server.forget_ue(id);
     }
 }
+
+/// The identifiers of the IEs of a plain message behind its header, a half-octet one as `x0`.
+fn iei_of(command: &[u8]) -> Vec<u8> {
+    let (mut found, mut rest) = (Vec::new(), &command[3..]);
+    while let Some(first) = rest.first() {
+        let length = match first {
+            0x80.. => 1,
+            0x70..=0x7F => 3 + usize::from(u16::from_be_bytes([rest[1], rest[2]])),
+            _ => 2 + usize::from(rest[1]),
+        };
+        found.push(if *first >= 0x80 { first & 0xF0 } else { *first });
+        rest = &rest[length..];
+    }
+    found
+}
+
+/// A command with every IE that this AMF puts into one has them in the order of TS 24.501
+/// Table 8.2.19.1.1: the UE ignores an IE that is out of sequence (§7.6.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_ies_of_a_command_are_in_sequence_3912() {
+    rig!(rig, None);
+    let id = 3_912_951;
+    let supi = rig.ue(id);
+    rig.change(id, |s| {
+        s.amf_ue.gmm_capability.nssrg = true;
+        s.amf_ue.gmm_capability.nsag = true;
+        s.guti_reallocation_owed = true;
+        s.service_area_owed = true;
+        s.from_amf = peer_handover::FromAmf::Arrived;
+    });
+    let mut nssai = only_first();
+    nssai["additionalSnssaiData"] = json!({ "1": { "subscribedNsSrgList": ["1"] } });
+    subscribe(&supi, nssai).await;
+    rig.server.process_slice_changes().await;
+    rig.server.sbi_offload.settle().await;
+    rig.server.process_sbi_outcomes().await;
+    rig.change(id, |s| {
+        let infos = json!([{ "nsagIds": [7], "snssaiList": [{ "sst": 1 }] }]);
+        let infos = infos.as_array().expect("a list");
+        let information = crate::slice_information::SliceInformation::of(&s.amf_ue, infos, &[S1]);
+        s.amf_ue.slice_information = Some(information);
+    });
+    let got = rig.run().await;
+    assert_eq!(got.nas.len(), 1);
+    let wanted = [0xD0, 0x77, 0x54, 0x15, 0x27, 0x90, 0x31, 0x11, 0x70, 0x73];
+    assert_eq!(iei_of(&got.nas[0]), wanted);
+    rig.server.forget_ue(id);
+}

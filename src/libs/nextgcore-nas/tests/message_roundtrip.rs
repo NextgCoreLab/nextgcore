@@ -927,7 +927,12 @@ fn the_ies_of_a_configuration_update_command_are_in_sequence_3912() {
         configuration_update_indication: Some(0x01),
         allowed_nssai: Some(test_nssai()),
         service_area_list: Some(vec![0x00]),
+        full_name_for_network: Some(vec![0x90]),
+        short_name_for_network: Some(vec![0x91]),
+        local_time_zone: Some(0x40),
+        universal_time_and_local_time_zone: Some([1, 2, 3, 4, 5, 6, 7]),
         network_daylight_saving_time: Some(0x01),
+        ladn_information: Some(vec![0x05]),
         network_slicing_indication: Some(0x01),
         configured_nssai: Some(test_nssai()),
         rejected_nssai: Some(vec![0x10, 0x02]),
@@ -938,7 +943,9 @@ fn the_ies_of_a_configuration_update_command_are_in_sequence_3912() {
     let wanted = [
         &[0x7E, 0x00, 0x54, 0xD1, 0x15][..],
         &nssai,
-        &[0x27, 1, 0x00, 0x49, 1, 0x01, 0x91, 0x31],
+        &[0x27, 1, 0x00, 0x43, 1, 0x90, 0x45, 1, 0x91, 0x46, 0x40],
+        &[0x47, 1, 2, 3, 4, 5, 6, 7, 0x49, 1, 0x01, 0x79, 0, 1, 0x05],
+        &[0x91, 0x31],
         &nssai,
         &[0x11, 2, 0x10, 0x02],
     ]
