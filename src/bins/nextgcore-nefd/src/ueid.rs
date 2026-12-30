@@ -512,17 +512,17 @@ async fn udm_external_id(udm_uri: Option<String>, supi: &str) -> Lookup {
         Ok(r) if r.status == 200 => {
             let body = r.http.content.as_deref().unwrap_or("null");
             let result: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-            let gpsi = result["gpsi"].as_str();
-            match gpsi.map(external_id_of_gpsi) {
+            // #3883: `supi` is mandatory in an IdTranslationResult.
+            if !result["supi"].is_string() {
+                return Lookup::Unavailable("UDM id-translation-result carried no supi".into());
+            }
+            let gpsi = result["gpsi"].as_str().map(str::to_string);
+            match gpsi.as_deref().map(external_id_of_gpsi) {
                 Some(Some(e)) => Lookup::Found(e.to_string()),
                 Some(None) => Lookup::NotFound(format!(
                     "the UDM's gpsi {gpsi:?} is not an extid-username@realm"
                 )),
-                None if result["supi"].is_string() => {
-                    Lookup::NotFound("the UDM returned no EXT_ID gpsi".into())
-                }
-                // #3883: `supi` is mandatory in an IdTranslationResult.
-                None => Lookup::Unavailable("UDM id-translation-result carried no supi".into()),
+                None => Lookup::NotFound("the UDM returned no EXT_ID gpsi".into()),
             }
         }
         Ok(r) if r.status == 404 => Lookup::NotFound("the UDM answered 404".into()),
@@ -563,7 +563,9 @@ mod tests {
         .await;
         let (_udm, udm_port, udm_seen) = stand_in::oauth2_producer(&sk, NfType::Udm, |_| {
             SbiResponse::with_status(200)
-                .with_json_body(&serde_json::json!({ "gpsi": "extid-af1661@example.com" }))
+                .with_json_body(&serde_json::json!({
+                    "supi": "imsi-001010000001661", "gpsi": "extid-af1661@example.com"
+                }))
                 .expect("json")
         })
         .await;
