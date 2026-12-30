@@ -91,6 +91,7 @@ async fn runs_out(rig: &mut Rig, id: u64, last: bool) {
         retx.deadline = Instant::now() - Duration::from_secs(1);
     });
     rig.server.process_nas_timers().await.expect("timers");
+    super::handler_tests::keep_sent_to(&mut rig.server, id);
 }
 
 fn is_paged(x: &Subscriber) {
