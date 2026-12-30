@@ -43,7 +43,7 @@ rolled() { "${K[@]}" rollout status "deployment/$1" --timeout=300s >/dev/null; }
 roll() { "${K[@]}" rollout restart "deployment/$1" >/dev/null && rolled "$1"; }              # DEPLOYMENT
 scale() { "${K[@]}" scale "deployment/$1" "--replicas=$2" >/dev/null && { [[ "$2" == 0 ]] || rolled "$1"; }; } # DEPLOYMENT N
 log_of() { "${K[@]}" logs "deploy/$1" -c "$1" 2>/dev/null; }                                 # NF
-in_log() { log_of "$1" | grep -qE -- "$2"; }                                                 # NF REGEX
+in_log() { log_of "$1" | grep -E -- "$2" >/dev/null; } # NF REGEX. Not `-q`: that leaves at the first match, and kubectl fails
 sbi() { # SECS NF PATH [CURL ARGS]: the body of the answer of the NF, asked in its own pod
   local secs="$1" nf="$2" path="$3"; shift 3
   own_sbi "${nf}" "${path}" --max-time "${secs}" -H 'Content-Type: application/json' "$@" 2>/dev/null

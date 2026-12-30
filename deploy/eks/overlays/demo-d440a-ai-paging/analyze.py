@@ -67,6 +67,10 @@ def load(d, name):
         return None
 
 
+# What no line of amfd at info or above has (TS 33.501 §6.12: log names are `ue-xxxxxxxx`).
+IDENTIFIER = re.compile(r"\b(imsi|suci|msisdn|imei|imeisv)-\d|(?<!\d)99970\d{10}(?!\d)")
+
+
 class Report:
     def __init__(self):
         self.fails = []
@@ -143,6 +147,8 @@ def analyze(d, mode, variant):
         scope = r"Paging sent to 6/6 gNB\(s\) serving the registration area: .*attempt 1"
     answered_base = r"Service Request from CM-IDLE: .*\(page answered, T3513 stopped\)"
     chain(r, "amf", amf, [scope, answered_base])
+    named = [l for l in amf or [] if IDENTIFIER.search(l)]
+    r.check("identity", amf and not named, f"{len(named)} line(s) of amf.log with an identifier of a subscriber")
     if revert:
         chain(r, "amf-revert", amf, [
             r"Paging sent to 6/6 gNB\(s\) serving the registration area: .*attempt 1",
