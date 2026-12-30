@@ -54,7 +54,7 @@ case_events() {
   local path=/nnef-eventexposure/v1/subscriptions one="\"imsi-${UE}\"" id
   local both="\"imsi-${UE}\",\"imsi-${FIRST_UE}\""
   nef_is nef && fresh || return 1
-  token sbi-rt-af "${OTHER_AF}" || { seen="the other AF has no token"; return 1; }
+  token sbi-rt-af || { seen="the other AF has no token"; return 1; }
   mark
   seen="not served: $(ask unknown probe-af POST "${path}" "$(events UE_MOBILITY "${both}" ',{"event":"UE_COMM"}')")"
   seen+=" $(get unknown 'd["invalidParams"][0]["param"]') made=$(times udm 'EE Subscribe: ')"
