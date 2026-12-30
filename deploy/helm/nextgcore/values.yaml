@@ -17,6 +17,17 @@ global:
   image:
     registry: ""
     pullPolicy: IfNotPresent
+  # The containers that run before an NF. The image needs sh, sed, grep and nc. It is
+  # not under image.registry: write the whole name of a copy in your own registry.
+  initContainers:
+    image: busybox:1.36
+    resources: {}
+  # The requests and limits of the container of every NF. An NF with `resources` of its
+  # own (udr.resources) has only those. Empty: none, so the defaults of the namespace.
+  resources: {}
+  # The group that may read the certificates and write the state files. Empty: the
+  # cluster chooses it, as OpenShift does from the range of the project.
+  fsGroup: 999
   sbi:
     # No `scheme`: the NRF serves TLS and every NF dials it over https (#1617).
     # Setting global.sbi.scheme to anything but https fails the render.
@@ -127,6 +138,7 @@ mongodb:
   # Seeds subscribers + indexes. Registration cannot succeed without it.
   init:
     enabled: true
+    resources: {}
   # #1369: the MongoDB exporter (mongodb_up, for the MongoDbDown rule). ClusterIP
   # only. Its URI is read from a Secret, never from values: by default the
   # chart's own Secret with the in-chart URI (this MongoDB has no credentials).

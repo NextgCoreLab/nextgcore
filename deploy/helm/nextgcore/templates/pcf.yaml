@@ -32,13 +32,14 @@ spec:
     spec:
       {{- include "nextgcore.nrfTlsPodSecurity" . | nindent 6 }}
       initContainers:
-        {{- include "nextgcore.advertiseInit" (dict "nf" "pcf") | nindent 8 }}
+        {{- include "nextgcore.advertiseInit" (dict "root" . "nf" "pcf") | nindent 8 }}
         {{- include "nextgcore.waitForNrf" . | nindent 8 }}
         {{- include "nextgcore.waitForMongo" . | nindent 8 }}
       containers:
         - name: pcf
           image: {{ include "nextgcore.image" (dict "global" .Values.global "nf" .Values.pcf) }}
           imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+          {{- include "nextgcore.nfResources" (dict "root" . "nf" "pcf") | nindent 10 }}
           args: ["-c", "/etc/nextgcore/pcf.yaml"]
           ports:
             - name: sbi

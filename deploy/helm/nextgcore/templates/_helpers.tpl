@@ -117,6 +117,26 @@ mongodb://{{ .Release.Name }}-mongodb.{{ .Release.Namespace }}.svc.cluster.local
 {{- end -}}
 {{- end }}
 
+{{/* The image and the resources of an initContainer. */}}
+{{- define "nextgcore.initPod" -}}
+image: {{ .Values.global.initContainers.image }}
+{{- with .Values.global.initContainers.resources }}
+resources:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{/*
+The resources of the container of an NF: its own, or those for all NFs. Call with
+(dict "root" . "nf" "udr").
+*/}}
+{{- define "nextgcore.nfResources" -}}
+{{- with (index .root.Values .nf).resources | default .root.Values.global.resources -}}
+resources:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
+
 {{/*
 initContainer that rewrites the NF's advertised SBI address from 0.0.0.0 to the
 pod IP.
@@ -128,13 +148,13 @@ bind address must stay 0.0.0.0 inside a pod, but an NFProfile advertising
 and the call fails. A ConfigMap mount is read-only and the pod IP is unknown
 until scheduling, so the rewritten copy lands in an emptyDir.
 
-Call with a dict: {{ include "nextgcore.advertiseInit" (dict "nf" "ausf") }}
+Call with a dict: {{ include "nextgcore.advertiseInit" (dict "root" . "nf" "ausf") }}
 The AMF does not use this: AMF_SBI_ADDR (the pod IP) overrides its
 amf.sbi.server[0].address (#1311), so the env var is set instead.
 */}}
 {{- define "nextgcore.advertiseInit" -}}
 - name: rewrite-advertise-addr
-  image: busybox:1.36
+  {{- include "nextgcore.initPod" .root | nindent 2 }}
   env:
     - name: POD_IP
       valueFrom:
@@ -174,7 +194,7 @@ registers with the NRF at startup. A failed registration is retried with backoff
 */}}
 {{- define "nextgcore.waitForNrf" -}}
 - name: wait-nrf
-  image: busybox:1.36
+  {{- include "nextgcore.initPod" . | nindent 2 }}
   command:
     - sh
     - -c
@@ -191,7 +211,7 @@ initContainer that blocks until MongoDB accepts a connection.
 {{- define "nextgcore.waitForMongo" -}}
 {{- if eq (include "nextgcore.inChartMongo" .) "true" -}}
 - name: wait-mongodb
-  image: busybox:1.36
+  {{- include "nextgcore.initPod" . | nindent 2 }}
   command:
     - sh
     - -c
@@ -339,10 +359,13 @@ nf-tls-{{ .nf }}
 Pod securityContext for an NF that mounts its nf-tls Secret: the files are
 mode 0440 to group fsGroup, and every container of the pod runs with fsGroup
 as a supplementary group, so the image's non-root nextgcore user reads its key.
+With an empty global.fsGroup the cluster gives the pod one (OpenShift does).
 */}}
 {{- define "nextgcore.nrfTlsPodSecurity" -}}
+{{- with .Values.global.fsGroup -}}
 securityContext:
-  fsGroup: 999
+  fsGroup: {{ int64 . }}
+{{- end -}}
 {{- end -}}
 
 {{/*
