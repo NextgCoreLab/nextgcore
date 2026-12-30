@@ -351,7 +351,7 @@ pub fn handle_sar(
 
             // Build APN configurations from subscription data
             let mut apn_configurations = Vec::new();
-            if let Some(slice) = subscription_data.slice.first() {
+            if let Some(slice) = subscription_data.all_slices().next() {
                 if let Some(session) = slice.session.first() {
                     apn_configurations.push(ApnConfiguration {
                         context_identifier: 1,

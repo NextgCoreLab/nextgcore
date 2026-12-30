@@ -849,71 +849,107 @@ fn parse_qos(doc: &Document) -> NextgcoreQos {
     qos
 }
 
-/// Parse a subscriber document's `slice` array into `data.slice` (at most
-/// `NEXTGCORE_MAX_NUM_OF_SLICE`; entries without an `sst` are skipped). Shared by
-/// the MongoDB reads and the test store's mirror, so both parse one shape.
+/// Parse a subscriber document's `slice` array into `data` (at most
+/// `NEXTGCORE_MAX_NUM_OF_SLICE`). Shared by the MongoDB reads and the test store's mirror, so
+/// both parse one shape.
 pub(crate) fn parse_subscribed_slices(document: &Document, data: &mut NextgcoreSubscriptionData) {
-    if let Ok(slice_array) = document.get_array(NEXTGCORE_SLICE_STRING) {
-        for slice_val in slice_array {
-            if data.num_of_slice >= NEXTGCORE_MAX_NUM_OF_SLICE {
-                break;
+    let slices = match document.get(NEXTGCORE_SLICE_STRING) {
+        None | Some(Bson::Null) => return,
+        Some(Bson::Array(slices)) => slices,
+        Some(_) => {
+            data.slice_remarks
+                .push("they are not a list; none is served".to_string());
+            return;
+        }
+    };
+    for slice in slices {
+        if data.all_slices().count() >= NEXTGCORE_MAX_NUM_OF_SLICE {
+            break;
+        }
+        let Some(slice_doc) = slice.as_document() else {
+            data.slice_remarks
+                .push("a slice that is not a document is not served".to_string());
+            continue;
+        };
+        let Some(sst) = parse_slice_sst(slice_doc) else {
+            data.slice_remarks
+                .push("a slice without an sst from 0 to 255 is not served".to_string());
+            continue;
+        };
+        let (sd, remark) = parse_slice_sd(slice_doc);
+        if let Some(remark) = remark {
+            data.slice_remarks
+                .push(format!("slice with sst {sst}: {remark}"));
+        }
+        match sd {
+            Some(sd) => {
+                let s_nssai = NextgcoreSNssai { sst, sd };
+                data.slice.push(parse_slice_data(slice_doc, s_nssai));
+                data.num_of_slice += 1;
             }
-            if let Bson::Document(slice_doc) = slice_val {
-                if let Some(slice_data) = parse_slice_data(slice_doc) {
-                    data.slice.push(slice_data);
-                    data.num_of_slice += 1;
-                }
+            None => {
+                let s_nssai = NextgcoreSNssai::new(sst, None);
+                data.slices_with_wrong_sd
+                    .push(parse_slice_data(slice_doc, s_nssai));
             }
         }
     }
 }
 
-/// The SD of a subscriber `slice` document (#1514).
+/// The SST of a subscriber `slice` document. `None`: it has none.
+pub(crate) fn parse_slice_sst(slice_doc: &Document) -> Option<u8> {
+    u8::try_from(whole_number(slice_doc.get(NEXTGCORE_SST_STRING)?)?).ok()
+}
+
+/// The SD of a subscriber `slice` document (#1514, #3974), and what is wrong with it.
 ///
-/// `sd` is optional (TS 29.571 Table 5.4.4.2-1); an absent one means no SD is
-/// associated with the SST, which this crate carries as the reserved value FFFFFF
-/// (TS 23.003 clause 28.4.2, `NEXTGCORE_S_NSSAI_NO_SD_VALUE`). An `sd` that is not a
-/// SD string (exactly 6 hex digits, TS 29.571 pattern `^[A-Fa-f0-9]{6}$`, #1547)
-/// reads the same way. The subscription read and the session-data read
-/// both go through here, so they agree on the same stored slice.
+/// An `sd` that is absent, null or empty means no SD, which this crate carries as the reserved
+/// value FFFFFF (TS 23.003 clause 28.4.2, `NEXTGCORE_S_NSSAI_NO_SD_VALUE`). TS 29.571 Table
+/// 5.4.4.2-1 has six hex digits for one. Fewer digits are read with leading zeros, as release
+/// 0.1.0 did, since they can mean nothing else. Any other value is no SD that can be read,
+/// `None`: the slice is then not served, because without its SD it would be another slice.
 ///
-/// A present `sd` that does not parse is logged at WARN, once per read of the
-/// slice: the slice then lists as SST-only, which is a different S-NSSAI from the
-/// one the operator meant. The SUPI is not logged.
-pub(crate) fn parse_slice_sd(slice_doc: &Document) -> NextgcoreUint24 {
-    let no_sd = NextgcoreUint24::new(NEXTGCORE_S_NSSAI_NO_SD_VALUE);
-    match slice_doc.get(NEXTGCORE_SD_STRING) {
-        None => no_sd,
-        Some(Bson::String(sd)) => NextgcoreUint24::from_hex_string(sd).unwrap_or_else(|| {
-            log::warn!(
-                "subscriber slice (sst {:?}): sd {sd:?} is not 6 hex digits (TS 29.571 \
-                 Snssai.sd); read as no SD",
-                slice_doc.get_i32(NEXTGCORE_SST_STRING).ok()
-            );
-            no_sd
-        }),
+/// The subscription read and the session-data read both go through here, so they agree on the
+/// same stored slice.
+pub(crate) fn parse_slice_sd(slice_doc: &Document) -> (Option<NextgcoreUint24>, Option<String>) {
+    let text = match slice_doc.get(NEXTGCORE_SD_STRING) {
+        None | Some(Bson::Null) => "",
+        Some(Bson::String(sd)) => sd.as_str(),
         Some(other) => {
-            log::warn!(
-                "subscriber slice (sst {:?}): sd is a {:?}, not a string; read as no SD",
-                slice_doc.get_i32(NEXTGCORE_SST_STRING).ok(),
-                other.element_type()
+            let kind = other.element_type();
+            let remark = format!("its sd is a {kind:?} and not a text; the slice is not served");
+            return (None, Some(remark));
+        }
+    };
+    if text.is_empty() {
+        let no_sd = NextgcoreUint24::new(NEXTGCORE_S_NSSAI_NO_SD_VALUE);
+        return (Some(no_sd), None);
+    }
+    if let Some(sd) = NextgcoreUint24::from_hex_string(text) {
+        return (Some(sd), None);
+    }
+    match NextgcoreUint24::from_hex_string(&format!("{text:0>6}")) {
+        Some(sd) => {
+            let remark = format!(
+                "its sd {text:?} has not six hex digits; read as {:06x}",
+                sd.v
             );
-            no_sd
+            (Some(sd), Some(remark))
+        }
+        None => {
+            let start: String = text.chars().take(16).collect();
+            let remark = format!("its sd {start:?} is not six hex digits; the slice is not served");
+            (None, Some(remark))
         }
     }
 }
 
-/// Parse slice data from BSON document
-fn parse_slice_data(doc: &Document) -> Option<NextgcoreSliceData> {
-    let mut slice_data = NextgcoreSliceData::default();
-
-    // SST is required
-    let sst = doc.get_i32(NEXTGCORE_SST_STRING).ok()?;
-    slice_data.s_nssai.sst = sst as u8;
-
-    // SD is optional (#1514). `NextgcoreSliceData::default()` leaves the SD at 0, which
-    // `has_sd()` reads as a real SD of 000000, so the slice has to be told it has none.
-    slice_data.s_nssai.sd = parse_slice_sd(doc);
+/// Parse the slice data of a BSON document whose S-NSSAI is `s_nssai`.
+fn parse_slice_data(doc: &Document, s_nssai: NextgcoreSNssai) -> NextgcoreSliceData {
+    let mut slice_data = NextgcoreSliceData {
+        s_nssai,
+        ..Default::default()
+    };
 
     // Default indicator
     if let Ok(di) = doc.get_bool(NEXTGCORE_DEFAULT_INDICATOR_STRING) {
@@ -942,7 +978,17 @@ fn parse_slice_data(doc: &Document) -> Option<NextgcoreSliceData> {
         }
     }
 
-    Some(slice_data)
+    slice_data
+}
+
+fn whole_number(value: &Bson) -> Option<i32> {
+    match value {
+        Bson::Int32(n) => Some(*n),
+        Bson::Int64(n) => i32::try_from(*n).ok(),
+        // The mongo shell writes every number as a double.
+        Bson::Double(n) if n.fract() == 0.0 && n.abs() < f64::from(i32::MAX) => Some(*n as i32),
+        _ => None,
+    }
 }
 
 /// Read the type of a session, the limits of an Ethernet session (#3910), and whether it needs a
@@ -950,15 +996,10 @@ fn parse_slice_data(doc: &Document) -> Option<NextgcoreSliceData> {
 pub(crate) fn parse_session_type(doc: &Document, session: &mut NextgcoreSession) {
     use crate::types::session_type::{ABSENT, UNREADABLE};
     let member = |name: &str| doc.get(name).filter(|v| **v != Bson::Null);
-    let number = |value: &Bson| match value {
-        Bson::Int32(n) => Some(*n),
-        Bson::Int64(n) => i32::try_from(*n).ok(),
-        // The mongo shell writes every number as a double.
-        Bson::Double(n) if n.fract() == 0.0 && n.abs() < f64::from(i32::MAX) => Some(*n as i32),
-        _ => None,
-    };
     session.session_type = member(NEXTGCORE_TYPE_STRING).map_or(ABSENT, |value| {
-        number(value).filter(|n| *n != ABSENT).unwrap_or(UNREADABLE)
+        whole_number(value)
+            .filter(|n| *n != ABSENT)
+            .unwrap_or(UNREADABLE)
     });
     let json = |name| member(name).map(|v| v.clone().into_relaxed_extjson().to_string());
     session.allowed_mac_addresses = json(NEXTGCORE_ALLOWED_MAC_ADDRESSES_STRING);
@@ -1516,47 +1557,112 @@ mod tests {
         );
     }
 
-    /// **#1514**: a subscriber slice stored without an `sd` reads back as "no SD"
-    /// (FFFFFF, TS 23.003 clause 28.4.2), not as SD 000000, so consumers render
-    /// `{sst: 1}` and not `{sst: 1, sd: "000000"}`. A stored SD of 000000 is a real SD
-    /// and keeps it; an unparseable `sd` reads as "no SD", as the session-data read does.
+    fn slices(slice: Document) -> NextgcoreSubscriptionData {
+        let mut data = NextgcoreSubscriptionData::new();
+        parse_subscribed_slices(&doc! { NEXTGCORE_SLICE_STRING: [slice] }, &mut data);
+        assert_eq!(data.num_of_slice, data.slice.len());
+        data
+    }
+
+    /// **#1514**: a subscriber slice stored without an `sd` reads back as "no SD" (FFFFFF, TS
+    /// 23.003 clause 28.4.2), not as SD 000000, so consumers render `{sst: 1}` and not
+    /// `{sst: 1, sd: "000000"}`. A stored SD of 000000 is a real SD and keeps it.
     #[test]
     fn a_slice_stored_without_an_sd_reads_back_as_no_sd() {
-        let no_sd = parse_slice_data(&doc! { NEXTGCORE_SST_STRING: 1 }).expect("sst is set");
-        assert_eq!(no_sd.s_nssai.sst, 1);
-        assert_eq!(no_sd.s_nssai.sd.v, NEXTGCORE_S_NSSAI_NO_SD_VALUE);
-        assert!(!no_sd.s_nssai.has_sd());
-        assert_eq!(no_sd.s_nssai, NextgcoreSNssai::new(1, None));
-
-        let zero_sd =
-            parse_slice_data(&doc! { NEXTGCORE_SST_STRING: 1, NEXTGCORE_SD_STRING: "000000" })
-                .expect("sst is set");
-        assert!(zero_sd.s_nssai.has_sd());
-        assert_eq!(zero_sd.s_nssai, NextgcoreSNssai::new(1, Some(0)));
-
-        let with_sd =
-            parse_slice_data(&doc! { NEXTGCORE_SST_STRING: 2, NEXTGCORE_SD_STRING: "0A0b0C" })
-                .expect("sst is set");
-        assert_eq!(with_sd.s_nssai, NextgcoreSNssai::new(2, Some(0x0a0b0c)));
-
-        // #1547: not exactly 6 hex digits, so not an SD, even where u32 parsing
-        // would take it ("0100001" would have been SD 100001, a different slice).
-        for bad in [
-            "", "zz", "not-hex", "1", "+1", "+00001", "00001", "0100001", " 00001", "00001 ",
+        for (slice, sd) in [
+            (doc! { "sst": 1 }, None),
+            (doc! { "sst": 1, "sd": Bson::Null }, None),
+            (doc! { "sst": 1, "sd": "" }, None),
+            (doc! { "sst": 1, "sd": "000000" }, Some(0)),
+            (doc! { "sst": 1, "sd": "0A0b0C" }, Some(0x0a0b0c)),
         ] {
-            let bad_sd =
-                parse_slice_data(&doc! { NEXTGCORE_SST_STRING: 1, NEXTGCORE_SD_STRING: bad })
-                    .expect("sst is set");
-            assert_eq!(
-                bad_sd.s_nssai,
-                NextgcoreSNssai::new(1, None),
-                "an unparseable sd {bad:?} must read as no SD"
-            );
+            let data = slices(slice);
+            assert_eq!(data.slice[0].s_nssai, NextgcoreSNssai::new(1, sd));
+            assert_eq!(data.slice[0].s_nssai.has_sd(), sd.is_some());
+            assert!(data.slice_remarks.is_empty() && data.slices_with_wrong_sd.is_empty());
         }
-        // A non-string `sd` is not an SD either.
-        let typed = parse_slice_data(&doc! { NEXTGCORE_SST_STRING: 1, NEXTGCORE_SD_STRING: 7 })
-            .expect("sst is set");
-        assert_eq!(typed.s_nssai, NextgcoreSNssai::new(1, None));
+    }
+
+    /// #3974: fewer than six digits have leading zeros, as in release 0.1.0, and a remark says
+    /// what was read. A slice with any other `sd` is no slice of 5GS, and never the one without
+    /// an SD ("0100001" was SD 100001 in 0.1.0, another slice).
+    #[test]
+    fn an_sd_that_is_not_six_hex_digits_makes_no_other_slice_3974() {
+        for (sd, read) in [
+            ("A", 0xa),
+            ("1", 1),
+            ("00001", 1),
+            ("0", 0),
+            ("fFfF", 0xffff),
+        ] {
+            let data = slices(doc! { "sst": 1, "sd": sd });
+            assert_eq!(data.slice[0].s_nssai, NextgcoreSNssai::new(1, Some(read)));
+            assert!(data.slices_with_wrong_sd.is_empty());
+            let want = format!(
+                "slice with sst 1: its sd {sd:?} has not six hex digits; read as {read:06x}"
+            );
+            assert_eq!(data.slice_remarks, [want]);
+        }
+        let session = vec![doc! { "name": "internet" }];
+        for bad in [
+            "zz", "not-hex", "+1", "+00001", "0100001", " 00001", "00001 ", " ", "0x1",
+        ] {
+            let data = slices(doc! { "sst": 1, "sd": bad, "session": session.clone() });
+            assert_eq!(data.num_of_slice, 0, "{bad:?}");
+            assert_eq!(data.all_slices().count(), 1);
+            let apn = &data.all_slices().next().unwrap().session[0];
+            assert_eq!(apn.name.as_deref(), Some("internet"));
+            let want = format!(
+                "slice with sst 1: its sd {bad:?} is not six hex digits; the slice is not served"
+            );
+            assert_eq!(data.slice_remarks, [want]);
+        }
+        // Decimal or hexadecimal: nobody can tell.
+        let number = slices(doc! { "sst": 1, "sd": 10 });
+        assert_eq!((number.num_of_slice, number.slice_remarks.len()), (0, 1));
+        // A long text is not logged whole.
+        let long = slices(doc! { "sst": 1, "sd": "é".repeat(500) });
+        assert!(long.slice_remarks[0].len() < 120);
+    }
+
+    #[test]
+    fn a_slice_without_a_right_sst_is_left_out_with_a_remark_3974() {
+        for slice in [
+            doc! { "sd": "000001" },
+            doc! { "sst": "1" },
+            doc! { "sst": 257 },
+            doc! { "sst": -1 },
+            doc! { "sst": 1.5 },
+        ] {
+            let data = slices(slice);
+            assert_eq!(data.all_slices().count(), 0);
+            let want = "a slice without an sst from 0 to 255 is not served";
+            assert_eq!(data.slice_remarks, [want]);
+        }
+        // The mongo shell writes them so.
+        for sst in [Bson::Double(2.0), Bson::Int64(2)] {
+            let data = slices(doc! { "sst": sst });
+            assert_eq!(data.slice[0].s_nssai, NextgcoreSNssai::new(2, None));
+            assert!(data.slice_remarks.is_empty());
+        }
+    }
+
+    /// #3974: a record without slices has no remark, and one whose slices are no such list has.
+    #[test]
+    fn slices_that_are_no_list_of_documents_have_a_remark_3974() {
+        for (record, remarks) in [
+            (doc! {}, 0),
+            (doc! { "slice": Bson::Null }, 0),
+            (doc! { "slice": [] }, 0),
+            (doc! { "slice": { "sst": 1 } }, 1),
+            (doc! { "slice": "1" }, 1),
+            (doc! { "slice": [1, "2"] }, 2),
+        ] {
+            let mut data = NextgcoreSubscriptionData::new();
+            parse_subscribed_slices(&record, &mut data);
+            assert_eq!(data.all_slices().count(), 0);
+            assert_eq!(data.slice_remarks.len(), remarks, "{record:?}");
+        }
     }
 
     /// The session-data read and the subscription read agree on the SD of every stored
@@ -1578,7 +1684,7 @@ mod tests {
             doc! { NEXTGCORE_SST_STRING: 1, NEXTGCORE_SD_STRING: 7 },
         ];
         for shape in shapes {
-            let subscribed = parse_slice_data(&shape).expect("sst is set").s_nssai;
+            let subscribed = slices(shape.clone()).slice.first().map(|s| s.s_nssai);
             let mut slice = shape.clone();
             slice.insert(
                 NEXTGCORE_SESSION_STRING,
@@ -1594,12 +1700,11 @@ mod tests {
                     "internet",
                 )
                 .is_ok();
-                let predicted = !subscribed.has_sd() || subscribed.sd.v == requested_sd;
+                let predicted = subscribed.is_some_and(|s| !s.has_sd() || s.sd.v == requested_sd);
                 assert_eq!(
                     session_matches, predicted,
                     "stored {shape:?}, requested SD {requested_sd:06x}: the subscription read \
-                     says SD {:06x}",
-                    subscribed.sd.v
+                     says {subscribed:?}"
                 );
             }
         }

@@ -66,9 +66,13 @@ pub fn provisioned(text: &str) -> (Map<String, Value>, Vec<String>) {
 
 /// The slices of the subscriber, a TS 29.503 `Nssai` (§6.1.6.2.2), `None` without any. With
 /// them the groups that are provisioned (#3909, NSSRG, TS 23.501 §5.15.12).
+///
+/// When the record has slices and none can be read (#3974), it is one with no default slice:
+/// without the `nssai` the AMF gives the UE the slices of the PLMN.
 pub fn nssai(data: &NextgcoreSubscriptionData) -> Option<Value> {
     if data.num_of_slice == 0 {
-        return None;
+        let has_some = !data.slice_remarks.is_empty();
+        return has_some.then(|| json!({ "defaultSingleNssais": [] }));
     }
     let mut nssai = Map::new();
     let of_kind = |default: bool| -> Vec<Value> {

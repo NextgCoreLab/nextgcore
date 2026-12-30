@@ -139,7 +139,7 @@ pub fn fingerprint_subscription(db: &nextgcore_dbi::NextgcoreSubscriptionData) -
     for m in &db.msisdn {
         m.buf[..m.len.min(m.buf.len())].hash(&mut h);
     }
-    for slice in &db.slice {
+    for slice in db.all_slices() {
         for session in &slice.session {
             session.name.hash(&mut h);
             session.session_type.hash(&mut h);

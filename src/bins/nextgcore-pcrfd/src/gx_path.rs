@@ -1921,7 +1921,7 @@ fn lookup_subscriber_policy(imsi: &str, apn: &str) -> Result<SubscriberLookup, S
     };
 
     // Find the session matching the APN
-    for slice in &subscription_data.slice {
+    for slice in subscription_data.all_slices() {
         for session in &slice.session {
             if session.name.as_deref().unwrap_or("") == apn {
                 let ambr = if session.ambr.downlink > 0 || session.ambr.uplink > 0 {

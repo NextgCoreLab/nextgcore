@@ -978,7 +978,7 @@ pub fn subscription_data_from_db(
     }
 
     let mut context_id = 1u32;
-    for slice in &db.slice {
+    for slice in db.all_slices() {
         for session in &slice.session {
             // #3947: the UDR does not serve it either, so nothing would say that it may need a
             // secondary authentication.
@@ -2476,6 +2476,30 @@ mod tests {
         });
         let apns = sub.apn_configs.iter().map(|a| a.service_selection.as_str());
         assert_eq!(Vec::from_iter(apns), ["office", "internet"]);
+    }
+
+    /// #3974: EPS has no slices, so the APNs of one whose `sd` cannot be read stay, and a change
+    /// of them is seen.
+    #[test]
+    fn a_slice_with_a_wrong_sd_keeps_its_apns_3974() {
+        use nextgcore_dbi::types::{NextgcoreSession, NextgcoreSliceData};
+        let slice = |apn: &str| NextgcoreSliceData {
+            session: vec![NextgcoreSession {
+                name: Some(apn.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let record = |other: &str| nextgcore_dbi::NextgcoreSubscriptionData {
+            slice: vec![slice("internet")],
+            slices_with_wrong_sd: vec![slice(other)],
+            ..Default::default()
+        };
+        let sub = subscription_data_from_db(&record("office"));
+        let apns = sub.apn_configs.iter().map(|a| a.service_selection.as_str());
+        assert_eq!(Vec::from_iter(apns), ["internet", "office"]);
+        let seen = |other| crate::subscriber_watch::fingerprint_subscription(&record(other));
+        assert_ne!(seen("office"), seen("ims"));
     }
 
     /// #3910: a session that is not of an IP type is no APN, and the others keep theirs, the
