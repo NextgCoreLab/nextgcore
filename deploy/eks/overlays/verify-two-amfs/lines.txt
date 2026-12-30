@@ -24,6 +24,10 @@ amf service-accept     Service Accept sent to UE {amf_ue_ngap_id}
 amf not-taken          UE {id}: AMF {} hands it over; PDU sessions not taken: {not_taken:?}
 amf arrival-ended      UE {id}: the handover from another AMF has ended: {:?}
 amf taken-over         taken over from AMF instance it was stored by, as UE {id}
+amf allowed            UE {amf_ue_ngap_id}: Allowed NSSAI [{}], rejected for the PLMN [{}], for the registration area [{}]
+amf passed-on          UE {amf_ue_ngap_id}: AMF {} serves its slices [{}]: its registration goes on there
+amf passed-to-it       UE {id}: its registration goes on here
+amf left-open          AMF {amf} leaves open what became of a registration ({why}): it gets no other one for {} s
 amf nsac-refused       NSACF admitted no S-NSSAI of the Allowed NSSAI; rejecting the registration with 5GMM #62
 amf nsacf-of-plmn      the NRF knows no NSACF for NSAC service area {area:?} and {slice}: the one for the entire PLMN is taken
 amf mbs-set-up         Broadcast MBS session {}: NG-RAN node {:#x} {}

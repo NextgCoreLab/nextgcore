@@ -37,7 +37,7 @@ for name in ('nsacf', 'nsacf-north', 'nsacf-south'):
     conf = yaml.safe_load(data('verify-two-amfs-nsacf')[name + '.yaml'])['nsacf']
     slices[name] = (conf.get('nsac_service_areas'), conf['slice_quotas'][0]['role'])
 assert slices == {'nsacf': (None, 'primary'), 'nsacf-north': (['north'], 'distributed'), 'nsacf-south': (['south'], 'distributed')}, slices
-assert pod('gnb-two', 'StatefulSet')['shareProcessNamespace'] and pod('ue-two')['shareProcessNamespace'] and pod('smf')['shareProcessNamespace']
+assert pod('gnb-two', 'StatefulSet')['shareProcessNamespace'] and pod('ue-two')['shareProcessNamespace'] and pod('smf')['shareProcessNamespace'] and pod('amf-2')['shareProcessNamespace']
 # The two AMFs differ in who they are only.
 first, second = env('amf'), env('amf-2')
 own = {'NEXTGCORE_AMF_INSTANCE_ID', 'NEXTGCORE_NRF_TLS_CLIENT_CERT', 'NEXTGCORE_NRF_TLS_CLIENT_KEY'}
@@ -57,7 +57,7 @@ assert get('Service', 'gnb-two')['spec']['publishNotReadyAddresses'] and get('St
 assert data('verify-two-amfs') == {'amf.yaml': '', 'gnb-0.yaml': '', 'gnb-1.yaml': '', 'gnb-2.yaml': '', 'ue.yaml': '', 'ues': '1'}
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 # cluster.py gives scenario.sh what the cluster has.
-for file, cm in ('amf.yaml', 'nextgcore-configs'), ('smf.yaml', 'nextgcore-configs'), ('gnb.yaml', 'nextgsim-configs'), ('ue.yaml', 'nextgsim-configs'):
+for file, cm in ('amf.yaml', 'nextgcore-configs'), ('nssf.yaml', 'nextgcore-configs'), ('smf.yaml', 'nextgcore-configs'), ('gnb.yaml', 'nextgsim-configs'), ('ue.yaml', 'nextgsim-configs'):
     open(f'{T}/{file}', 'w').write(data(cm)[file])
 PY
 
@@ -103,6 +103,8 @@ run nothing nothing && nok "an unknown case passed" \
   || { grep -qF "no case 'nothing'" "${T}/nothing/log" && ok "an unknown case" || nok "an unknown case"; }
 cmp "${T}/good/stub/amf.yaml" "${T}/amf.yaml" && ok "the AMF has its configuration back" || nok "the AMF has its configuration back"
 cmp "${T}/good/stub/smf.yaml" "${T}/smf.yaml" && ok "the SMF has its configuration back" || nok "the SMF has its configuration back"
+cmp "${T}/good/stub/nssf.yaml" "${T}/nssf.yaml" && grep -q '"tokens": "1"' "${T}/good/stub/state.json" \
+  && ok "the NSSF and the tokens are as before" || nok "the NSSF and the tokens are as before"
 # What the programs read is YAML, and says what the case is about.
 python3 - "${T}/good" <<'PY' && ok "the settings of the last cases" || nok "the settings of the last cases"
 import sys, yaml
@@ -133,6 +135,14 @@ no-takeover amf-set taken-over=0 accepted=0 ping=0
 -amf-2.service-accept amf-set accepted=0
 second-keeps amf-set second=1
 store-late amf-set stored=second first=1 second=0 stored=second
+not-moved amf-of-slices passed-on=0 taken=0 allowed=none
+refused amf-of-slices passed-on=1 taken=0
+-amf-2.passed-to-it amf-of-slices taken=0
+one-slice amf-of-slices taken=1 allowed=1 rejected
+no-ping amf-of-slices ping=0
+-amf.left-open amf-of-slices the UE has no session
+no-new-try amf-of-slices the UE has no session
+no-stop amf-of-slices the second AMF does not stop
 amf.transfer=1=INIT_REG mobility-registration context=INIT_REG
 amf.transfer-status=1=NOT_TRANSFERRED mobility-registration told=NOT_TRANSFERRED
 -amf.dereg-notify mobility-registration notified=none
@@ -211,6 +221,24 @@ fault_runs() { # each in a directory of its own, a few at a time
   wait
 }
 fault_runs
+# The settings come back after a case that fails, and when the scenario is stopped in the middle.
+given_back() { # RUN
+  cmp "${T}/$1/stub/nssf.yaml" "${T}/nssf.yaml" && cmp "${T}/$1/stub/amf.yaml" "${T}/amf.yaml" && python3 - "${T}/$1/stub/state.json" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+got = {k: state[k] for k in ('tokens', 'env', 'amf-2-stopped')}
+assert got == {'tokens': '1', 'env': [], 'amf-2-stopped': False}, got
+PY
+}
+row="$(grep -n '^refused amf-of-slices ' "${T}/faults" | cut -d: -f1)"
+given_back "fault-${row}" && ok "a case that fails gives its settings back" || nok "a case that fails gives its settings back"
+mkdir -p "${T}/cut/stub"
+echo 1000 >"${T}/cut/stub/clock"
+PATH="${T}/bin:${PATH}" STUB="${T}/cut/stub" FILES="${T}" FAULT=interrupted NAMESPACE=nextg-demo VERIFY_CASE=amf-of-slices \
+  VERIFY_POLL=0 OUT="${T}/cut" bash -c 'echo $$ >"${STUB}/pid"; exec "$0"' "${here}/scenario.sh" >"${T}/cut/log" 2>&1
+[[ $? == 143 ]] && ! grep -q '^\(PASS\|FAIL\) ' "${T}/cut/log" && given_back cut \
+  && ok "a scenario that is stopped gives its settings back" || { nok "a scenario that is stopped gives its settings back"; cat "${T}/cut/log"; }
+
 i=0
 while read -r fault case text; do
   i=$((i + 1)) log="${T}/fault-${i}/log"

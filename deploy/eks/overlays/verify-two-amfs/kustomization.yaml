@@ -20,8 +20,8 @@
 #
 # The first AMF and the other NFs are those of the demo base, but for one thing: the NFs ask for
 # access tokens. An AMF gives and takes a UE only to and from an AMF that it can verify, which
-# the token names. The pod of the SMF shares its process namespace, so that
-# scenario.sh can stop the SMF for a moment: PID 1 takes no SIGSTOP. ClusterIP only, no host path
+# the token names. The case amf-of-slices is without tokens. The pods of the SMF and of the second AMF
+# share their process namespace, so that scenario.sh can stop the program for a moment: PID 1 takes no SIGSTOP. ClusterIP only, no host path
 # but the UE's /dev/net/tun and no node change, so EKS, kind and OpenShift run the same render.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization

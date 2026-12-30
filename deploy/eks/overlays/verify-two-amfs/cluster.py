@@ -175,8 +175,40 @@ class Cluster(dict):
         if 'AMF_UE_CONTEXT_DB_URI' in ' '.join(self['env']):
             self['stored'] = amf
 
+    def with_slices(self):
+        """The UE registers with SST 1, 2 and 3, in amf-of-slices."""
+        if self['tokens'] != '0' or 'amf_set_id: "999-70-02-002"' not in self.config('nssf.yaml') \
+                or sorted(self['env']) != ['AMF_UNSAFE_ACCEPT_ANY_AMF=1', 'NEXTGCORE_SBI_OAUTH2_REQUIRE=0'] \
+                or '- sst: 2' in self.of(FIRST) or '- sst: 2' not in self.of(SECOND) or 'sst: 3' not in self.config('two-ue.yaml'):
+            raise SystemExit('the settings are not those of amf-of-slices')
+        to = FIRST
+        if self['pods'][SECOND] and not fault('not-moved'):
+            self.say(FIRST, 'passed-on', 1, ID[SECOND], '1, 2')
+            if self['amf-2-stopped']:
+                self.say(FIRST, 'left-open', ID[SECOND], 'it does not answer', 60)
+                if fault('no-new-try'):
+                    self['ue'] = {'amf': FIRST, 'state': 'idle', 'sessions': 0}
+                    return
+            elif not fault('refused'):
+                to = SECOND
+                self.say(SECOND, 'passed-to-it')
+        self['at'] = {FIRST: 0, SECOND: 0}
+        self.register(to)
+        if to == SECOND:
+            self.say(SECOND, 'allowed', 1, '1' if fault('one-slice') else '1, 2', '3', '')
+        else:
+            self.say(FIRST, 'allowed', 1, '1', '3', '2')
+
     def started(self):
         n = self.ues()
+        # Only these two cases run without tokens: the first in all NFs, the other in the AMFs.
+        off = 'NEXTGCORE_SBI_OAUTH2_REQUIRE=0' in self['env']
+        if self['tokens'] != '1' and not self.case('amf-of-slices') \
+                or off and not (self.case('amf-of-slices') or self.case('broadcast')):
+            raise SystemExit('a case runs without tokens')
+        if self.case('amf-of-slices'):
+            self.with_slices()
+            return
         if n > 1:
             two = {'even-share': 15, 'all-at-first': 0}.get(FAULT, 10)
             self['at'] = {FIRST: n - two, SECOND: two}
@@ -262,6 +294,9 @@ class Cluster(dict):
         self['restarts'] += 1
         self['logs']['ue'] = ''
         was = self['ue']['amf']
+        if self.case('amf-of-slices'):
+            self.with_slices()
+            return
         if self['gnb-stopped']:
             self.say(FIRST, 'transfer', 'INIT_REG')
             self.say(FIRST, 'dereg-notify', 'UeInitialRegistration', 'ThreeGppAccess')
@@ -303,6 +338,12 @@ class Cluster(dict):
     def signal(self, pod, process, which):
         if pod == 'ue-two' and which == 'KILL':
             self.killed()
+        elif pod == SECOND:
+            self['amf-2-stopped'] = which == 'STOP'
+            if fault('interrupted') and which == 'STOP':
+                os.kill(int(open(STUB + '/pid').read()), 15)
+            if fault('no-stop'):
+                return ''
         elif pod == 'gnb-0':
             self['gnb-stopped'] = which == 'STOP'
         elif pod == 'smf':
@@ -426,7 +467,9 @@ class Cluster(dict):
             return f'pod/{app[1]}-0' if self['pods'].get(app[1], 1) else ''
         if app:
             return str(self['restarts'])
-        return ' '.join(f'{nf}={1 if fault("restart") and nf == "smf" else 0}' for nf in (FIRST, SECOND, 'smf', 'udm', 'pcf')) + ' '
+        # Of `restarts`: an app without a pod is not in the answer.
+        apps = re.search(r'app\.kubernetes\.io/name in \(([^)]*)\)', joined)[1].split(',')
+        return ''.join(f'{nf}={1 if fault("restart") and nf == "smf" else 0} ' for nf in apps if self['pods'].get(nf, 1))
 
     def call(self, args):
         joined = ' '.join(args)
@@ -446,6 +489,12 @@ class Cluster(dict):
                 open(f'{STUB}/{prefix}{key}', 'w').write(text)
             return ''
         if verb == 'set':
+            names = [r for r in rest[1:] if r.startswith('deployment/')]
+            if 'deployment/udm' in names:
+                if len(names) != 5:
+                    raise SystemExit(f'not all have the tokens off: {names}')
+                self['tokens'] = rest[-1].split('=')[1]
+                return ''
             self['env'] = [e for e in rest[3:] if not e.endswith('-') and e != 'NEXTGCORE_SBI_OAUTH2_REQUIRE=1']
             return ''
         if verb == 'rollout' and rest[0] == 'status':
@@ -458,7 +507,7 @@ class Cluster(dict):
 
 NEW = {'pods': {FIRST: 1, SECOND: 0, 'gnb-two': 0, 'ue-two': 0, 'mbsmf': 0, PRIMARY: 0, NORTH: 0, SOUTH: 0}, 'logs': {}, 'ue': {}, 'restarts': 0, 'env': [],
        'at': {FIRST: 0, SECOND: 0}, 'plans': [], 'taken': [], 'silent': False,
-       'smf-stopped': False, 'gnb-stopped': False}
+       'smf-stopped': False, 'gnb-stopped': False, 'amf-2-stopped': False, 'tokens': '1'}
 
 
 def model(args):
@@ -469,7 +518,7 @@ def model(args):
         case = open(SCENARIO + '/case').read().strip() if os.path.exists(SCENARIO + '/case') else ''
         if case != cluster.get('case'):  # each begins anew, but for the log of the SMF
             smf = cluster['logs'].get('smf', 'an old line\n')
-            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={'smf': smf}, pods=cluster['pods'])
+            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={'smf': smf}, pods=cluster['pods'], tokens=cluster['tokens'])
         cluster.due()
         answer = cluster.call(args)
         json.dump(cluster, open(path, 'w'))
