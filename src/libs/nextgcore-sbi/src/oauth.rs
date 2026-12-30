@@ -2151,6 +2151,12 @@ fn dial_target(uri: &str) -> SbiResult<ConnectTarget> {
     })
 }
 
+/// Whether `target` is the host and the port of `nrf_uri`.
+fn is_at(nrf_uri: Option<&str>, target: &ConnectTarget) -> bool {
+    let nrf = nrf_uri.and_then(|uri| dial_target(uri).ok());
+    nrf.is_some_and(|nrf| nrf.port == target.port && nrf.host.eq_ignore_ascii_case(&target.host))
+}
+
 /// Open an HTTP/2 connection to the authority in `uri` and return its request
 /// sender.
 ///
@@ -2187,10 +2193,8 @@ async fn http2_connect(
             Some(c) => (c.clone(), None),
             None => {
                 let nrf = crate::nrf_tls::nrf_client_tls();
-                let is_nrf = nrf_uri
-                    .and_then(|nrf| dial_target(nrf).ok())
-                    .is_some_and(|nrf| (nrf.host, nrf.port) == (target.host.clone(), target.port));
-                (nrf.connector()?, nrf.server_name.filter(|_| is_nrf))
+                let name = nrf.server_name.clone();
+                (nrf.connector()?, name.filter(|_| is_at(nrf_uri, &target)))
             }
         })
     } else {
@@ -2398,8 +2402,9 @@ impl JwksCache {
     /// Environment variable with that maximum age in seconds; less than
     /// [`JwksCache::DEFAULT_TTL`] means the document is never used past its TTL.
     pub const MAX_AGE_ENV: &'static str = "NEXTGCORE_SBI_KEY_MAX_AGE_SECS";
-    /// The least time between two fetches for an unknown `kid` (#2915).
-    pub const UNKNOWN_KID_INTERVAL: Duration = Duration::from_secs(10);
+    /// The least time between two fetches for an unknown `kid` (#2915). A new key of the NRF
+    /// waits that long at most, also behind a `kid` that somebody made up (#3963).
+    pub const UNKNOWN_KID_INTERVAL: Duration = Duration::from_secs(2);
     /// The JWK Set (RFC 7517) with the keys of nextgcore's NRF. TS 29.510 has no
     /// such resource: its `/oauth2/retrieve-key` takes the header of one token and
     /// returns that token's key.

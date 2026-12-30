@@ -354,3 +354,20 @@ async fn a_redirect_is_followed_to_the_expected_peer_only_2839() {
         }
     }
 }
+
+/// The configured server name is for the configured port of the host. Another server there is
+/// verified as itself, so a listed NRF on the host of this NF's own one can be used (#3955).
+#[tokio::test]
+async fn the_server_name_is_for_the_configured_port_only_3955() {
+    let ca = Ca::new();
+    for (names, good) in [("127.0.0.1", true), ("nrf", false)] {
+        let to = Peer::start(Some(ca.tls_at(names, &[], &[]))).await;
+        let there = format!("https://{}/namf-comm/v1/ue-contexts/x", to.addr);
+        let from = Peer::answering(Some(ca.tls_at("nrf", &[], &[])), 307, there).await;
+        let config = from.config(&ca).with_tls_server_name("nrf");
+        let client = SbiClient::new(config).with_target_policy(Arc::new(|_| Ok(())));
+        let sent = send(&client).await;
+        assert_eq!((from.got(), to.got()), (1, usize::from(good)), "{names}");
+        assert_eq!(sent.is_ok_and(|status| status == 200), good, "{names}");
+    }
+}

@@ -143,7 +143,7 @@ async fn the_standard_uri_refuses_what_the_old_one_refuses() {
 #[tokio::test]
 async fn retrieve_key_names_what_it_cannot_find() {
     let issuer = nrf_instance_id();
-    let kid = json!({ "kid": NRF_KID });
+    let kid = json!({ "kid": nrf_kid() });
     for (what, body, status, cause) in [
         (
             "another issuer",
@@ -165,7 +165,7 @@ async fn retrieve_key_names_what_it_cannot_find() {
         ),
         (
             "another algorithm",
-            json!({"issuer": issuer, "headerParameters": {"kid": NRF_KID, "alg": "none"}}),
+            json!({"issuer": issuer, "headerParameters": {"kid": nrf_kid(), "alg": "none"}}),
             400,
             "KEY_IDENTIFICATION_FAIL",
         ),
