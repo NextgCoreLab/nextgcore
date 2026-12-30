@@ -8,7 +8,7 @@
 //! The SMSF is told as well. Its registration is taken with `udrRestartInd` as that of an AMF
 //! or SMF is.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -19,6 +19,8 @@ use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_bad_request, send_error, send_not_found};
 use nextgcore_sbi::types::NfType;
 use serde_json::{Map, Value};
+
+use crate::sdm_udr::Refreshed;
 
 pub(crate) mod event_exposure;
 
@@ -46,7 +48,8 @@ const FORWARDED: [&str; 8] = [
 /// The most notifications that wait: one for each UDR that lost data at the same time.
 const MAX_WAITING: usize = 16;
 
-/// How often a consumer that does not answer is told, and the time between.
+/// How often a consumer that does not answer is told, and a subscription at the UDR without an
+/// answer checked, and the time between.
 const TRIES: usize = 3;
 const AGAIN_AFTER: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
 
@@ -132,8 +135,7 @@ async fn restore(lost: &Value) {
         return;
     }
     log::warn!("A UDR may have lost data: the subscriptions at the UDR are checked now");
-    let legs = crate::sdm_udr::refresh_legs().await;
-    log::info!("{} subscriptions at the UDR checked", legs.len());
+    check_subscriptions().await;
     let Some(nrf_uri) = nextgcore_sbi::context::global_context().get_nrf_uri().await else {
         return;
     };
@@ -156,6 +158,33 @@ async fn restore(lost: &Value) {
             tell(&nrf_uri, CONSUMERS, body.clone(), TRIES).await;
             tell(&nrf_uri, EVENT_EXPOSURE, body, TRIES).await;
         }
+    }
+}
+
+/// Refresh the subscriptions at the UDR. Those without an answer are tried again soon (#3984):
+/// the first call can go to the address that the UDR had before, and all can fail so.
+async fn check_subscriptions() {
+    let mut legs = crate::sdm_udr::refresh_legs().await;
+    log::info!("{} subscriptions at the UDR checked", legs.len());
+    for attempt in 1..=TRIES {
+        let failed: BTreeSet<String> = legs
+            .into_iter()
+            .filter(|(_, outcome)| *outcome == Refreshed::Failed)
+            .map(|(supi, _)| supi)
+            .collect();
+        if failed.is_empty() {
+            return;
+        }
+        if attempt == TRIES {
+            let n = failed.len();
+            log::warn!("{n} subscriptions at the UDR not checked: tried again at the next refresh");
+            return;
+        }
+        // The first time at once: the connection to the old address is closed now.
+        if attempt > 1 {
+            tokio::time::sleep(AGAIN_AFTER).await;
+        }
+        legs = crate::sdm_udr::refresh_each(|supi| failed.contains(supi)).await;
     }
 }
 
