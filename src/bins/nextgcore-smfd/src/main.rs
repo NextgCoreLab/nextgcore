@@ -9552,9 +9552,14 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
     }?;
     if let Ok(ctx) = smf_self().read() {
         if let Ok(mut m) = ctx.upf_ul_endpoints.write() {
+            // #3899: the session can have ended meanwhile.
+            let sessions = ctx.pfcp_sessions.read().ok()?;
+            if !sessions.contains_key(sm_context_ref) {
+                return None;
+            }
             m.insert(sm_context_ref.to_string(), endpoint);
         }
-        // After the write guard drops: `persist` reads the same map.
+        // After the guards drop: `persist` reads the same maps.
         ctx.persist();
     }
     log::info!(
@@ -11422,16 +11427,13 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
         ue_reachability::forget(record);
     }
     // #994, #1031: the GTP-U peers of its FARs and its UPF binding, under the SEID
-    // the next line forgets.
+    // that is forgotten with them.
     let smf_seid = ctx
         .cp_n4_seids
         .read()
         .ok()
         .and_then(|m| m.get(sm_context_ref).copied())
         .unwrap_or_else(|| context::derive_cp_n4_seid(sm_context_ref));
-    if let Ok(mut m) = ctx.far_peers.write() {
-        m.remove(&smf_seid);
-    }
     if let Ok(mut m) = ctx.session_upfs.write() {
         m.remove(&smf_seid);
     }
@@ -11439,6 +11441,10 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
         if let Ok(mut m) = map.write() {
             m.remove(sm_context_ref);
         }
+    }
+    // #3899: after those, without which no late answer of the UPF brings them back.
+    if let Ok(mut m) = ctx.far_peers.write() {
+        m.remove(&smf_seid);
     }
     if let Ok(mut m) = ctx.upf_ul_endpoints.write() {
         m.remove(sm_context_ref);
@@ -38178,6 +38184,27 @@ mod tests {
             "the ACTIVATING answer names the recorded F-TEID {:#x}",
             recovered.0
         );
+    }
+
+    /// #3899: the context ends while the UPF is asked for its endpoint. None is recorded.
+    #[tokio::test]
+    async fn an_endpoint_is_not_recorded_for_an_ended_context_3899() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let upf = pfcp_path::stand_in::associated_upf().await;
+        const REF: &str = "91241";
+        restore_without_endpoint(REF, "imsi-001010000091241", upf.upf_seid, 1);
+        upf.clear_seen();
+        upf.delay_modifications(150);
+        let ends = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            take_sm_context(REF)
+        };
+        let (recovered, ended) = tokio::join!(recover_upf_ul_endpoint(REF), ends);
+        upf.delay_modifications(0);
+        assert!(ended.is_some());
+        assert_recovery_mods(&upf.modification_bodies());
+        assert_eq!((recovered, lookup_upf_ul_endpoint(REF)), (None, None));
     }
 
     /// #1230 review 2: a handover preparation of a context without its endpoint
