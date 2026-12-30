@@ -1,0 +1,78 @@
+# A MongoDB with access control, as an operator has one already. Its Secret, verify-helm-db, is made
+# by scenario.sh for each run.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb-auth
+  labels:
+    app.kubernetes.io/name: mongodb-auth
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: mongodb-auth
+  ports:
+    - port: 27017
+      targetPort: 27017
+      protocol: TCP
+  clusterIP: None
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongodb-auth
+  labels:
+    app.kubernetes.io/name: mongodb-auth
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mongodb-auth
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mongodb-auth
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      containers:
+        - name: mongodb-auth
+          image: mongo:6.0
+          ports:
+            - containerPort: 27017
+          env:
+            # With a root user the image starts mongod with --auth.
+            - name: MONGO_INITDB_ROOT_USERNAME
+              value: root
+            - name: MONGO_INITDB_ROOT_PASSWORD
+              valueFrom: {secretKeyRef: {name: verify-helm-db, key: root}}
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: verify-helm-db, key: password}}
+            # For scenario.sh, which looks into the database as the NFs do.
+            - name: DB_URI
+              valueFrom: {secretKeyRef: {name: verify-helm-db, key: uri}}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data/db
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+          # On the address of the pod: while the user is made, mongod listens on 127.0.0.1 only.
+          readinessProbe:
+            tcpSocket:
+              port: 27017
+            periodSeconds: 5
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: init
+          configMap:
+            name: verify-helm
