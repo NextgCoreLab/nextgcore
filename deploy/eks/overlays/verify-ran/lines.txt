@@ -15,6 +15,7 @@ ue suspended           Suspended to RRC_INACTIVE: I-RNTI={:#x}, t380={:?} min, R
 ue resumed             RRC resume complete on cell {}
 ue resume-fallback     RRCSetup received during resume
 ue re-established      RRC re-establishment complete on cell {}
+ue re-establishing     Re-establishment initiated (cause={}, c_rnti={:#06x}, source pci={}); T311 running, selecting a cell
 ue as-refused          Sending AS SecurityModeFailure
 ue as-discarded        integrity check failed at COUNT
 ue service-accept      Service Accept received
@@ -64,10 +65,34 @@ gnb rna-missed         UE[{ue_id}] in RRC_INACTIVE has missed its RNA update
 gnb initial-message    Sending Initial UE Message: ue_id={}
 gnb path-switched      Path Switch Request Acknowledge: amf_ue_ngap_id={}, ran_ue_ngap_id={}, ncc={}, {} switched sessions
 gnb bind-failed        cannot bind the GTP-U socket to {}: {e}
+gnb srb2               UE[{ue_id}]: SRB2 is set up with the first DRB
+gnb flows-remapped     Sent RRCReconfiguration remapping PDU session {psi}'s QoS flows: {}{}
+gnb session-released   PDU Session {} release cause: {:?}
+gnb ho-required        Sent Handover Required: amf_ue_ngap_id={}, ran_ue_ngap_id={}
+gnb ho-request         Handover Request received (target gNB): amf_ue_ngap_id={}
+gnb ho-arrival         UE[{admitted}]: handover arrival verified with KgNB*
+gnb ho-notify          Sent Handover Notify: amf_ue_ngap_id={}, ran_ue_ngap_id={}
+gnb ho-failure         Handover Preparation Failure: amf_ue_ngap_id={}, ran_ue_ngap_id={}, cause={:?}
+gnb ho-interrupted     UE[{ue_id}]: PDU session procedure during a handover preparation; the handover is cancelled
+gnb ho-cancel          Sent Handover Cancel: ue_id={ue_id}, ran_ue_ngap_id={ran_ue_ngap_id}, cause={cause:?}
+gnb ho-cancelled       UE[{ue_id}]: HANDOVER CANCEL ACKNOWLEDGE received
+gnb ho-forbidden       UE[{ue_id}] may not go to PCI {pci} (Mobility Restriction List)
+gnb forwarded          UE[{ue_id}] PDU session {psi}: downlink of QFIs {qfis:?} forwarded to {} TEID {:#x}
+gnb no-end-marker      UE[{ue_id}] PDU session {psi}: no End Marker on the forwarding tunnel
+gnb location-report    UE[{ue_id}]: sent Location Report for {:?}
+gnb ng-removed         The NG interface to AMF[{amf_id}] is removed
+gnb page               PCCH Paging for 5G-S-TMSI {:02x?} ({} served TAI(s) matched)
 gnb unknown-key        gNB configuration: {warning}
 amf congested          NAS congestion: rejecting registration from UE {amf_ue_ngap_id} with
 amf pws-relayed        PWS relay: NGAP procedure {procedure_code} ({} B) forwarded to {delivered} NG-RAN node(s)
 amf pws-answer         PWS response (procedure {procedure_code:?}) from association
 amf pws-restart        PWS RESTART INDICATION from association
+amf location-control   UE {amf_ue_ngap_id}: Location Reporting Control sent for {what}
+amf ho-not-allowed     UE {ue_id}: its subscription does not allow {target}: refusing the handover with ho-target-not-allowed
+amf transfer-refused   UE {}: N1N2MessageTransfer for PDU session {psi} refused: the UE is in a non-allowed area
+amf ng-removed         NG interface of association {association_id} removed by the gNB
+smf ho-preparing       SM Context Update (HANDOVER_REQUIRED) for ref={sm_context_ref}: PREPARING
+smf unreachable        UE of ref={sm_context_ref} unreachable ({}): no paging for downlink data
+smf paging-again       ref={sm_context_ref}: the UE is reachable again, paging it for the waiting data
 udm ack-verified       {kind}-MAC-I_UE verified — ack recorded
 udm ack-refused        {kind}-MAC-I_UE mismatch — ack rejected

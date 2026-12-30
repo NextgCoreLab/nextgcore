@@ -44,7 +44,7 @@ class Cluster(dict):
 
     def say(self, who, name, *values, later=0):
         """The line NAME of WHO, with VALUES for its {...}; 1 where none is given."""
-        source = 'ue' if who == 'second' else who
+        source = {'second': 'ue', 'gnb2': 'gnb'}.get(who, who)
         text, values = LINES[source, name], list(values)
         if FAULT == f'-{who}.{name}':
             return
@@ -78,10 +78,10 @@ class Cluster(dict):
         was, self['pods'][name] = self['pods'].get(name, 1), n
         if n == was:
             return
-        if name in ('gnb-ran', 'ue-ran'):
+        if name in ('gnb-ran', 'gnb2-ran', 'ue-ran'):
             self['restarts'][name] = 0
         if name == 'ue-ran':
-            self['ue'] = {}
+            self['ue'], self['due'] = {}, []
             self['registered'] = 0
         if n:
             self.started(name)
@@ -107,8 +107,12 @@ class Cluster(dict):
             self.say('gnb', 'ng-setup')
             if self['pods'].get('ue-ran'):
                 self.register()
+        elif name == 'gnb2-ran':
+            self['logs']['gnb2'] = ''
+            self.say('gnb2', 'ng-setup')
         elif name == 'ue-ran':
             self['logs']['ue'] = ''
+            self.route()
             if not self.setting('hplmn') == '{mcc: 1, mnc: 1, long_mnc: false}':
                 self.register()
             elif not fault('supi-taken'):
@@ -117,6 +121,107 @@ class Cluster(dict):
                 self.say('gnb', 'initial-message')
         elif name == 'upf':
             self['upf-new'] = True
+
+    # --- handovers ---------------------------------------------------------------------------
+    def route(self):
+        """When the UE passes into the other cell, and which one that is, for `due`."""
+        found = re.search(r'speed_mps: ([\d.]+), start_after_secs: (\d+), waypoints: \[(.*)\]', self.setting('sim_route') or '')
+        x = re.search(r'x: (\d+)', self.setting('sim_position') or 'x: 0')
+        if not found or not self['pods'].get('gnb2-ran'):
+            return
+        at, x = self.now() + int(found[2]), int(x[1])
+        far = x > 60
+        for to in map(int, re.findall(r'x: (\d+)', found[3])):
+            if to <= 58 if far else to >= 62:
+                far = not far
+                self['due'].append([int(at + abs((62 if far else 58) - x) / float(found[1]) + 1), 'gnb2' if far else 'gnb'])
+            at, x = at + abs(to - x) / float(found[1]), to
+
+    def catch_up(self):
+        while self['due'] and self['due'][0][0] <= self.now():
+            self.crosses(self['due'].pop(0)[1])
+
+    def ngap(self, way, message, octets='', file='tap.txt'):
+        self.packet(f'{way} 10.0.0.1:38412 10.0.0.2:38412 dscp=0 ngap={message} hex=00{octets}', file)
+
+    def restrictions(self):
+        """The octets of the Mobility Restriction List, as the codec writes them."""
+        forbidden, area = self.get('forbidden', []), self.get('service-area', [])
+        octets = '99f907'
+        if forbidden:
+            octets += '0099f9070000' + '0000' + '0000'.join(t[-2:] for t in forbidden)
+        if area:
+            octets += f'0499f907{len(area) - 1}0' + '0000' + '0000'.join(t[-2:] for t in area)
+        return f'002440{len(octets) // 2 + 1:02x}{bool(forbidden) * 16 + bool(area) * 8:02x}{octets}'
+
+    def crosses(self, there):
+        ue = self['ue']
+        here = ue.get('at', 'gnb')
+        if self.case('cancel-for-release'):
+            if there == 'gnb':
+                self.say('gnb', 'ho-required')
+            return
+        if not ue or here == there or fault('no-handover'):
+            return
+        if ue['state'] == 'idle':
+            ue['at'] = there
+            if self.case('non-allowed-area'):
+                self.connect()
+                self.say('ue', 'registered')
+                self.say('smf', 'paging-again')
+                if not fault('data-lost'):
+                    self.packet('in 10.45.0.1:4000 10.45.0.2:6001 dscp=0 hex=00', 'tap-ue.txt')
+            return
+        if here == 'gnb' and self.get('forbidden') and not fault('goes-anyway'):
+            for _ in range(3):
+                if not self.setting('emergency_arp_priority_level', 'gnb.yaml'):
+                    self.say('gnb', 'ho-forbidden', 1, 48)
+                    if fault('asks-anyway'):
+                        self.say('gnb', 'ho-required')
+                    continue
+                self.say('gnb', 'ho-required')
+                self.say('amf', 'ho-not-allowed')
+                self.say('gnb', 'ho-failure', 1, 1, 'RadioNetwork(HoTargetNotAllowed)')
+                if fault('smf-asked'):
+                    self.say('smf', 'ho-preparing')
+                if fault('target-asked'):
+                    self.say('gnb2', 'ho-request')
+            return
+        self.say(here, 'ho-required')
+        self.say('smf', 'ho-preparing')
+        self.say(there, 'ho-request')
+        self.ngap('in', 'initiating/13', '' if fault('no-list') else self.restrictions(), 'tap2.txt')
+        self.say(there, 'ho-arrival')
+        self.say(there, 'ho-notify')
+        if fault('ho-discards'):
+            self.say('gnb2', 'as-discarded')
+        if fault('n2-error'):
+            self.ngap('out', 'initiating/9', file='tap2.txt')
+        if self.case('forwarding') or self.case('no-forwarding'):
+            if not [e for e in self.get('env', []) if e.startswith('SMF_N2_INDIRECT_FORWARDING=')] or fault('forwards-anyway'):
+                self.say(here, 'forwarded')
+            if fault('no-end-marker'):
+                self.say(there, 'no-end-marker')
+        ue['at'] = there
+        if self.case('location') and self.get('subscribed'):
+            for what in ('each change of the serving cell', 'the presence in 1 area(s)')[:1 if fault('target-half-asked') else 2]:
+                self.say('amf', 'location-control', 1, what)
+            self.notified('OUT_OF_AREA' if not fault('still-in') else 'IN_AREA', '000000030' if not fault('old-cell') else '000000020')
+
+    def notified(self, presence, cell):
+        self.packet(json.dumps({'reportList': [{'type': 'LOCATION_REPORT', 'location': {'nrLocation': {'ncgi': {'nrCellId': cell}}}}]}), 'notified.txt')
+        self.packet(json.dumps({'reportList': [{'type': 'PRESENCE_IN_AOI_REPORT', 'areaList': [
+            {'presenceInfo': {'presenceState': presence, 'ncgiList': [{'nrCellId': '000000020'}]}}]}]}), 'notified.txt')
+
+    def am_data(self, changes):
+        for change in changes:
+            areas = change.get('newValue')
+            tacs = [t for a in (areas if isinstance(areas, list) else (areas or {}).get('areas', [])) for t in a['tacs']]
+            self['forbidden' if change['path'] == '/forbiddenAreas' else 'service-area'] = [t[2:] for t in tacs]
+            if change['op'] == 'REMOVE' and fault('stays-forbidden'):
+                self['forbidden'] = ['0002']
+        if not fault('gnb-not-told') and not (fault('change-not-told') and '0003' in self['service-area']):
+            self.ngap('in', 'initiating/4', self.restrictions())
 
     def count(self):
         return int(open(STUB + '/ues').read()) if os.path.exists(STUB + '/ues') else 1
@@ -129,6 +234,9 @@ class Cluster(dict):
         self.say('ue', 'rrc-setup', later=later)
         self.say('gnb', 'initial-message', later=later)
         self.say('gnb', 'as-answer', 1, 1, 'ACTIVE: NIA2, NEA2', later=later)
+        if os.path.exists(SCENARIO + '/tap.txt') and self['pods'].get('gnb2-ran'):
+            listed = self.get('forbidden') and not fault('setup-without') or fault('list-in-setup')
+            self.ngap('in', 'initiating/14', self.restrictions() if listed else '')
 
     def drb(self):
         ue = self['ue']
@@ -170,7 +278,12 @@ class Cluster(dict):
         self.connect(later=later)
         self.say('ue', 'registered', later=later)
         self['registered'] = n - (1 if fault('one-less') else 0)
-        ue['sessions'], ue['next'] = [1], 2
+        asked = 0 if self.setting('sessions') == '[]' else 2 if self.case('cancel-for-release') else 1
+        ue['sessions'], ue['next'] = list(range(1, asked + 1)), asked + 1
+        if not asked:
+            return
+        if self.case('srb2'):
+            self.say('gnb', 'srb2')
         for _ in range(n):
             self.say('ue', 'session-request', 1)
             self.say('ue', 'session-active')
@@ -253,6 +366,10 @@ class Cluster(dict):
     def ping(self, args, by_ue):
         n = int(args[args.index('-c') + 1])
         ue = self['ue']
+        if self.case('ng-removal') and not by_ue:
+            for who in ('gnb2',) + (('gnb',) if fault('paged-at-both') else ()):
+                self.say(who, 'page')
+            return f'{n} packets transmitted, 0 received, 100% packet loss'
         if by_ue and args[args.index('-I') + 1] == 'second':
             if self.case('access-barring') and fault('identity-1'):
                 self.say('second', 'barred', 7, 50, 3000)
@@ -264,6 +381,8 @@ class Cluster(dict):
         if not ue.get('sessions') or fault('no-ping'):
             return f'{n} packets transmitted, 0 received, 100% packet loss'
         self.sends()
+        if self.case('qos-flows'):
+            self.packet(f'out 10.0.0.2:2152 10.0.0.3:2152 dscp=0 type=255 qfi={2 if fault("ping-on-new") else 1} to=none')
         if self.case('periodic-registration') and n > 100:
             for _ in range(3):
                 self.say('ue', 't3512-end' if fault('connected-update') else 't3512-restart')
@@ -273,6 +392,8 @@ class Cluster(dict):
         ue = self['ue']
         if which == 'KILL':
             self.restart(name)
+        elif name == 'gnb2-ran':
+            pass
         elif name == 'ue-ran':
             if which == 'STOP':
                 ue['before'], ue['state'] = ue['state'], 'stopped'
@@ -363,6 +484,13 @@ class Cluster(dict):
             ncc = 0 if fault('old-ncc') else ue.get('ncc', 0)
             self.say('ue', 'suspended', '0x1', '5', 1, ncc)
             ue['state'], ue['t380'] = 'inactive', int(words[2]) if len(words) > 2 else 0
+        if words[0] == 'amf-list':
+            return 'amfs:\n  - id: 2\n    name: amf'
+        if words[0] == 'ng-removal' and words[1] == '2':
+            self.say('amf', 'ng-removed')
+            self.say('gnb', 'ng-removed', 2)
+            self.say('ue', 'rrc-released')
+            ue['state'] = 'idle'
         if words[0] == 'xn-path-switch':
             ue['ncc'] = 2
             self.say('gnb', 'path-switched', 1, 1, 2, 1)
@@ -384,12 +512,38 @@ class Cluster(dict):
             return '200'
         if url.endswith('registrations/amf-3gpp-access'):
             return json.dumps({'deregCallbackUri': 'http://amf:7777/dereg'})
+        if url.endswith('/context-data/sdm-subscriptions'):
+            return json.dumps([{'callbackReference': 'http://amf:7777/namf-callback/v1/x/sdmsubscription-notify/t'},
+                               {'callbackReference': 'http://smf:7777/other'}])
         if url.endswith('registrations/smf-registrations/1'):
             return json.dumps({} if fault('no-registration') else {'deregCallbackUri': 'http://smf:7777/dereg'})
         if url.endswith('registrations/smf-registrations'):
             sessions = self['ue'].get('sessions', []) + ([9] if fault('registration-stays') else [])
             return json.dumps({'smfRegistrationList': [{'pduSessionId': s} for s in sessions]})
+        if url.endswith('namf-evts/v1/subscriptions/sub-1') and 'DELETE' in args:
+            self.say('amf', 'location-control', 1, 'no more reports')
+            return ''
         data = json.loads(args[args.index('--data') + 1])
+        if url.endswith('/sdmsubscription-notify/t'):
+            self.am_data(data['notifyItems'][0]['changes'])
+            return '400' if fault('not-taken') else '204'
+        if url.endswith('/provide-loc-info'):
+            return json.dumps({'currentLoc': not fault('last-known')})
+        if url.endswith('namf-evts/v1/subscriptions'):
+            sub = data['subscription']
+            if sub['eventNotifyUri'] != 'http://10.0.0.9:8080/verify-ran':
+                raise SystemExit(f'consumer: {sub}')
+            self['subscribed'] = True
+            self.say('amf', 'location-control', 1, 'each change of the serving cell')
+            self.say('amf', 'location-control', 1, 'the presence in 1 area(s)')
+            self.notified('IN_AREA', '000000020')
+            return json.dumps({'subscriptionId': 'sub-1'})
+        if url == 'http://smf:7777/dereg' and self.case('cancel-for-release'):
+            for name in ('ho-interrupted', 'ho-cancel', 'ho-cancelled', 'session-released')[::-1 if fault('released-first') else 1]:
+                self.say('gnb', name, 1)
+            self['ue']['sessions'] = [] if fault('both-released') else [2]
+            self.say('ue', 'session-released', 1)
+            return '204'
         if url == 'http://smf:7777/dereg':
             self['ue']['sessions'] = []
             self.say('ue', 'session-released', 1)
@@ -399,6 +553,7 @@ class Cluster(dict):
             return '204'
         if 'app-sessions' in url:
             self['ue']['new-flow'] = not fault('one-flow')
+            self.say('gnb', 'flows-remapped', 1, 'DRB 1 <- QFIs [1, 2]' if fault('no-new-drb') else 'new DRB 2 <- QFIs [2]', '')
             return '201'
         if 'ue-policy-set' in url:
             rules = data['urspRules']
@@ -446,6 +601,30 @@ class Cluster(dict):
         if mode == 'sink':
             wrong = 'up-unlimited' if pod == 'upf' else 'down-unlimited'
             return f'listening\nmbits={"19.8" if fault(wrong) else "9.8"}'
+        if mode == 'notified':
+            return 'cannot listen on 8080: Address in use' if fault('no-consumer') else 'listening'
+        if mode == 'numbers':
+            # The packets come while it listens; here its answer is there first.
+            lost = 0 if self.case('forwarding') else 40
+            lost = {'gap': 3, 'long-gap': 900}.get(FAULT, lost)
+            return f'listening\nreceived=90000 lost={lost} reordered={7 if fault("out-of-order") else 0}'
+        if mode == 'send' and self.case('qos-flows'):
+            port = int(args[-1])
+            qfi = 2 if port == 6001 and not fault('switch-loses-flow') else 1
+            self.packet(f'in 10.0.0.3:2152 10.0.0.2:2152 dscp=0 type=255 qfi={qfi} to={port}')
+            if (port == 6001) != args[3].endswith(':5001'):
+                raise SystemExit(f'send: {args}')
+        if mode == 'send' and self.case('non-allowed-area'):
+            if not self['ue'].get('refused') or fault('asks-each-time'):
+                self['ue']['refused'] = True
+                self.say('amf', 'transfer-refused')
+                self.say('smf', 'unreachable')
+            if fault('paged-there'):
+                self.say('gnb', 'page')
+        if mode == 'send' and (self.case('forwarding') or self.case('no-forwarding')):
+            for _ in range(int(args[1])):
+                open(STUB + '/clock', 'r+').write(str(self.now() + 1))
+                self.catch_up()
         if mode == 'send' and self.case('qos-rules'):
             for port, qfi in ((5001, 1 if fault('one-qfi') else 2), (5002, 2 if fault('all-to-new') else 1)):
                 self.packet(f'out 10.0.0.2:2152 10.0.0.3:2152 dscp=0 type=255 qfi={qfi} to={port}')
@@ -463,6 +642,18 @@ class Cluster(dict):
     def shell(self, pod, args, body):
         """sh -c SCRIPT ARGUMENT..."""
         script, rest = args[2], args[3:]
+        if 'sleep "$0"' in script:
+            ue = self['ue']
+            if not ue['sessions']:
+                self.say('ue', 'registered')
+                if fault('tries-without-session'):
+                    self.say('ue', 're-establishing')
+            else:
+                ue['lost'] = ue.get('lost', 0) + 1
+                # The first try is too short, as it can be.
+                if ue['lost'] > 1:
+                    self.say('ue', 're-established')
+            return ''
         if '/comm' in script:
             return self.signal(pod, rest[1])
         if 'nr-ue -c /tmp/second.yaml' in script:
@@ -543,6 +734,8 @@ class Cluster(dict):
         app = re.search(r'app\.kubernetes\.io/name=([\w-]+)', joined)
         if app and app[1] == 'mongodb':
             return 'mongodb-0'
+        if app and 'podIP' in joined:
+            return '10.0.0.9'
         if app and joined.endswith('-o name'):
             return f'pod/{app[1]}-0' if self['pods'].get(app[1], 1) else ''
         if app and 'exitCode' in joined:
@@ -574,13 +767,13 @@ class Cluster(dict):
             return self.rolled('amf')
         if verb == 'set':
             self['env'] = [e for e in rest[2:] if not e.endswith('-')]
-            return self.rolled('amf')
+            return self.rolled(rest[1].split('/')[1])
         if verb == 'rollout':
             return self.rolled(rest[1].split('/')[1]) if rest[0] == 'restart' else ''
         raise SystemExit(f'kubectl {joined}')
 
 
-NEW = {'pods': {'gnb-ran': 0, 'ue-ran': 0}, 'logs': {}, 'ue': {}, 'restarts': {}, 'registered': 0, 'warnings': [],
+NEW = {'pods': {'gnb-ran': 0, 'gnb2-ran': 0, 'ue-ran': 0}, 'due': [], 'logs': {}, 'ue': {}, 'restarts': {}, 'registered': 0, 'warnings': [],
        'ausf': 'there', 'state-file': {'guti': True, 'keys': True, 'sqn': 1}}
 
 
@@ -596,8 +789,9 @@ def main():
         case = open(SCENARIO + '/case').read().strip() if os.path.exists(SCENARIO + '/case') else ''
         if case != cluster.get('case'):  # each begins anew
             logs = cluster['logs']
-            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={'amf': logs.get('amf', ''), 'udm': logs.get('udm', '')},
+            cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={nf: logs.get(nf, '') for nf in ('amf', 'smf', 'udm')},
                               pods=cluster['pods'])
+        cluster.catch_up()
         answer = cluster.call(args)
         json.dump(cluster, open(path, 'w'))
     if answer:

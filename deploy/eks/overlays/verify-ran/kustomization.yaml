@@ -1,10 +1,11 @@
 # verify-ran: what the gNB and the UE of nextgsim do, checked on running pods. Not a demo, so
 # no mode and no toggles:
 #
-#   k8s/demo-check.sh verify-ran                         every case, about 90 minutes
+#   k8s/demo-check.sh verify-ran                         every case, about 2 hours
 #   VERIFY_CASE=wrong-key k8s/demo-check.sh verify-ran   one of them (cases.txt lists them)
 #
 #   gnb-ran.yaml       gnb-ran, a second gNB; not started
+#   gnb2-ran.yaml      gnb2-ran, a third one, for the handovers; not started
 #   ue-ran.yaml        ue-ran, one UE or many; not started
 #   cases.txt          the cases, and what must be seen in each
 #   lines.txt          the log lines that the cases look for, as they are in the sources
@@ -16,7 +17,7 @@
 #                      kubectl they use
 #
 # The AMF and the other NFs are those of the demo base. scenario.sh writes the subscribers and
-# the configurations of gnb-ran and ue-ran, so no key is here. The AMF's pod shares its process
+# the configurations of the gNBs and of ue-ran, so no key is here. The AMF's pod shares its process
 # namespace, so that scenario.sh can stop the AMF: PID 1 takes no SIGSTOP. ClusterIP only, no
 # host path but the UE's /dev/net/tun and no node change, so EKS, kind and OpenShift run the
 # same render.
@@ -26,6 +27,7 @@ namespace: nextg-demo
 resources:
   - ../demo
   - gnb-ran.yaml
+  - gnb2-ran.yaml
   - ue-ran.yaml
 patches:
   - target:
