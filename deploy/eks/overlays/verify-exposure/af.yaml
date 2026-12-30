@@ -1,0 +1,85 @@
+# The AF of verify-exposure: the stock NEF image, which has curl and Perl, without its NEF.
+# af.pl takes the notifications on port 7780 and logs them; af.sh sends the requests. It has
+# the certificates of two AFs, so that one can ask for what belongs to the other.
+apiVersion: v1
+kind: Service
+metadata:
+  name: af
+  labels:
+    app.kubernetes.io/name: af
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: af
+  ports:
+    - name: notify
+      port: 7780
+      targetPort: 7780
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: af
+  labels:
+    app.kubernetes.io/name: af
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: af
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: af
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: af
+          image: nextgcore-rust/nef:latest
+          imagePullPolicy: IfNotPresent
+          command: ["perl", "/af/af.pl"]
+          ports:
+            - containerPort: 7780
+              name: notify
+          readinessProbe:
+            tcpSocket:
+              port: 7780
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: af
+              mountPath: /af
+              readOnly: true
+            - name: probe-af
+              mountPath: /certs/probe-af
+              readOnly: true
+            - name: sbi-rt-af
+              mountPath: /certs/sbi-rt-af
+              readOnly: true
+      volumes:
+        - name: af
+          configMap:
+            name: verify-exposure-af
+        - name: probe-af
+          secret:
+            secretName: nf-tls-probe-af
+            defaultMode: 0440
+        - name: sbi-rt-af
+          secret:
+            secretName: nf-tls-sbi-rt-af
+            defaultMode: 0440

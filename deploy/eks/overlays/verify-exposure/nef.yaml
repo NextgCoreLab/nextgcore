@@ -1,0 +1,137 @@
+# The NEF of verify-exposure, with no address of a UDM or UDR: it finds them at the NRF.
+#
+# The shell is the first process of the container and the NEF its child. So scenario.sh can stop
+# it (/tmp/off), and start it with another file of verify-exposure-nef (/tmp/config), and the
+# pod keeps its address, which is in the callback URIs, and the state of the NEF. For the same
+# reason there is no probe, and the Service has the pod also while the NEF is off.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: verify-exposure-nef
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+data:
+  nef.yaml: |
+    logger: {level: info}
+    nef: {}
+  # A location goes to an AF only with the consent of the user (TS 29.522 §4.4.2).
+  consent.yaml: |
+    logger: {level: info}
+    nef:
+      user_consent: {required: true}
+  # Every request needs an access token. The mappings of UE IDs can be provisioned only so.
+  oauth2.yaml: |
+    logger: {level: info}
+    nef:
+      sbi: {oauth2: {require: true}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nef
+  labels:
+    app.kubernetes.io/name: nef
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: nef
+  ports:
+    - name: sbi
+      port: 7777
+      targetPort: 7777
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nef
+  labels:
+    app.kubernetes.io/name: nef
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nef
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nef
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        fsGroup: 999
+      initContainers:
+        - name: wait-nrf
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z -w 2 nrf.nextg-system.svc.cluster.local 7777; do echo waiting for nrf; sleep 2; done']
+      containers:
+        - name: nef
+          image: nextgcore-rust/nef:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              while :; do
+                if [ ! -e /tmp/off ]; then
+                  nf-binary -c "/config/$(cat /tmp/config 2>/dev/null || echo nef).yaml" \
+                    --sbi-addr 0.0.0.0 --sbi-port 7777 --state-file /tmp/nef-state.json \
+                    --nrf-uri https://nrf.nextg-system.svc.cluster.local:7777 &
+                  echo $! >/tmp/nf.pid
+                  wait $!
+                  echo "the NEF has ended"
+                fi
+                sleep 1
+              done
+          ports:
+            - containerPort: 7777
+              name: sbi
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/nef.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/nef.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            # Pinned to the urn:uuid of nef.crt (docker/rust/certs/nf-identities.txt).
+            - name: NEXTGCORE_NEF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-000000000ef0"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: NEXTGCORE_SBI_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 128Mi
+          volumeMounts:
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+            - name: config
+              mountPath: /config
+              readOnly: true
+      volumes:
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-nef
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: verify-exposure-nef

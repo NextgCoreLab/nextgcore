@@ -72,6 +72,8 @@
 #                     step f with their own certificates
 #   probe-af,         deploy/eks/overlays/demo-d443a-edge-budget: the two consumers of
 #   probe-eec         its `callers` arm (callers.yaml), an EAS provider and an EEC
+#   udr-2, probe-af,  deploy/eks/overlays/verify-exposure: a second UDR, and the two AFs
+#   sbi-rt-af         of its AF pod
 #   hss               deploy/eks/profiles/epc: its Secret hss-sbi-tls, made by hand
 #                     (docs-book/src/configuration/hss.md)
 #                     and deploy/eks/profiles/interworking, whose Secret is issued as
@@ -129,6 +131,7 @@ gnb-exporter  AF      6b1d7e3c-0000-4000-8000-00000000465a  -
 probe-af      AF      6b1d7e3c-0000-4000-8000-0000000480af  -
 probe-nwdaf   NWDAF   6b1d7e3c-0000-4000-8000-0000000480bb  -
 probe-eec     AF      6b1d7e3c-0000-4000-8000-0000000471ed  -
+udr-2         UDR     6b1d7e3c-0000-4000-8000-000000000d02  -
 hss           HSS     6b1d7e3c-0000-4000-8000-000000000550  -
 sbi-rt-af     AF      6b1d7e3c-0000-4000-8000-00000000457a  -
 sbi-rt-nef    NEF     6b1d7e3c-0000-4000-8000-00000000457e  -
