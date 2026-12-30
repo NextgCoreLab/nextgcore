@@ -213,6 +213,9 @@ case "$*" in
   "set "*" deployment/verify-upf -c upf "*) echo "$2 ${!#}" >>"${STUB}/set" ;;
   "exec deploy/"*" -c peer -- perl /verify/peer.pl fteid verify-upf") echo fteid=10.0.0.5 ;;
   *"peer.pl address verify-upf") tell n3-address "fteid=10.0.0.5 upf=10.0.0.5 ping=yes" ;;
+  "exec deploy/verify-upf -c upf -- sh -c "*"--tun-ifname verifytun --tun-ip 10.47.3.1 --tun-prefix 24"*" 40")
+    tell nat-rule "POSTROUTING -s 10.47.3.0/24 ! -o verifytun -j MASQUERADE" ;;
+  *"peer.pl address verify-upf pfcp=18805 gtpu=12152 ue=10.47.3.7") tell nat "fteid=10.0.0.5 upf=10.0.0.5 ping=yes" ;;
   "exec deploy/verify-upf -c upf -- sh -c "*"peer.pl fteid 127.0.0.11 me=127.0.0.13"*) tell n3-two "fteid=127.0.0.12" ;;
   "exec deploy/verify-upf -c upf -- sh -c "*"--gtpu-addr 0.0.0.0 2>&1"*)
     tell n3-none 'Error: --gtpu-addr 0.0.0.0 binds every interface, and is no address a GTP-U peer can send to: give the N3 address with --gtpu-advertise-addr, or bind it with --gtpu-addr'
@@ -291,7 +294,7 @@ run() { # NAME CASE [FAULT]
   PATH="${T}/bin:${PATH}" STUB="${T}/$1/stub" FAULT="${3:-}" NAMESPACE=nextg-demo VERIFY_CASE="$2" VERIFY_POLL=0 \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
+CASES="n3-address nat idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
 CASES+=" smf-tunnel"
 CASES+=" framed-routes"
 CASES+=" tsc"
@@ -323,6 +326,9 @@ n3-address n3-two|127.0.0.12|127.0.0.11
 n3-address n3-none|exit=1|exit=124
 n3-address n3-none|exit=1|exit=0
 n3-address n3-none|--gtpu-advertise-addr|an address
+nat nat|ping=yes|ping=no
+nat nat-rule|10.47.3.0/24|10.47.0.0/24
+nat nat-rule|-s 10.47.3.0/24|
 idle-wake idle-wake|reports=1|reports=0
 idle-wake idle-wake|idle=0|idle=1
 idle-wake idle-wake|woken=yes teid=101|woken=no teid=none
