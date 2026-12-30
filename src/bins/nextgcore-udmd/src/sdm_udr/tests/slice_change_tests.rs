@@ -247,6 +247,12 @@ fn the_slices_in_a_whole_change_3959() {
     assert_eq!(am_data[0]["newValue"]["nssai"][TIME], json!(time));
     assert_eq!(am_data[0]["origValue"], slices(&[1]));
 
+    // In the same second: each change has a time of its own, a later one.
+    let read = |time: &String| nextgcore_sbi::datetime::rfc3339_to_epoch(time);
+    let next = slice_change::note(&mut told, &changes).expect("a change");
+    let last = slice_change::note(&mut told, &changes).expect("a change");
+    assert!(read(&time) < read(&next) && read(&next) < read(&last));
+
     let gone = whole(slices(&[2]), json!({}));
     assert_eq!(slice_change::note(&mut told, &gone), None);
     assert_eq!(told, Told::default());

@@ -629,6 +629,13 @@ async fn the_udm_gets_the_acknowledgement_of_the_ue_3959() {
     assert_eq!(rig.run(id).await.nas, [without_second()]);
     rig.complete(id, 4).await;
     assert_eq!(rig.acknowledged(id, 0).await, NOTHING, "no time");
+
+    // The time goes, as another AMF has told the UE: no change.
+    rig.change(id, |s| {
+        s.amf_ue.am_data.as_mut().expect("held")["nssai"] = at(only_first(), 4);
+    });
+    subscribe(&supi, only_first()).await;
+    assert_eq!(rig.run(id).await, Got::default());
     rig.server.forget_ue(id);
 }
 
@@ -685,6 +692,29 @@ async fn a_registration_tells_the_change_of_the_udm_3959() {
     let nas = rig.updates(id, 5).await;
     assert_eq!(accept(&nas).network_slicing_indication, None);
     rig.server.forget_ue(id);
+}
+
+/// The time makes news of the slices, but not when they are still to be selected, which tells the
+/// UE then, and not for a UE that is registered for emergency services.
+#[test]
+fn when_the_accept_has_the_news_of_the_udm_3959() {
+    use crate::gmm_build::registration_type::{EMERGENCY, INITIAL, MOBILITY_UPDATING};
+    for (kind, is_due, is_told) in [
+        (INITIAL, false, true),
+        (MOBILITY_UPDATING, false, true),
+        (MOBILITY_UPDATING, true, false),
+        (EMERGENCY, false, false),
+    ] {
+        let mut state = UeNasContext::new(3_959_401, 1, ASSOC, false);
+        state.amf_ue.registration_type = kind;
+        state.amf_ue.am_data = Some(json!({ "nssai": at(both(), 1) }));
+        state.slice_change.due = is_due;
+        state.accept_has_the_slice_news();
+        let is_in_it = state.amf_ue.slicing_subscription_changed;
+        assert_eq!(is_in_it, is_told, "{kind} {is_due}");
+        let time = is_told.then(|| time(1));
+        assert_eq!(state.slice_news_arrived(), time, "{kind} {is_due}");
+    }
 }
 
 /// The same for an initial registration, with the am-data that the UDM gives for it.
