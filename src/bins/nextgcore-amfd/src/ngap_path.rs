@@ -46,6 +46,7 @@ use eap_authentication::EapExchange;
 use nextgcore_ngap_gen::generated as ngap_gen;
 use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::message_priority::with_priority;
+use nextgcore_sbi::moved_consumer::Consumer;
 
 use crate::policy_end::{spawn_policy_end, PolicyKind};
 use registration_steps::{
@@ -15218,6 +15219,7 @@ impl NgapServer {
             );
             crate::namf_server::send_n1_message_notify(
                 callback_uri,
+                Consumer::verified(sub.owner.as_deref()),
                 Some(sub.subscription_id),
                 class.to_string(),
                 lcs_correlation_id,
@@ -15254,6 +15256,7 @@ impl NgapServer {
                 {
                     Some(callback_uri) => crate::namf_server::send_n1_message_notify(
                         callback_uri,
+                        None,
                         Some(IMPLICIT_SUBSCRIPTION_ID.to_string()),
                         class.to_string(),
                         lcs_correlation_id,
@@ -15377,6 +15380,7 @@ impl NgapServer {
             );
             crate::namf_server::send_n1_message_notify(
                 callback_uri,
+                Consumer::verified(sub.owner.as_deref()),
                 Some(sub.subscription_id),
                 "UPDP".to_string(),
                 None, // no LCS correlation for UE-policy
@@ -18618,6 +18622,7 @@ impl NgapServer {
         );
         crate::namf_server::send_non_ue_n2_info_notify(
             sub.n2_notify_callback_uri,
+            Consumer::verified(sub.owner.as_deref()),
             sub.subscription_id,
             sub.n2_information_class,
             message_identifier,
@@ -18746,6 +18751,7 @@ impl NgapServer {
             );
             crate::namf_server::send_non_ue_n2_info_notify(
                 sub.n2_notify_callback_uri,
+                Consumer::verified(sub.owner.as_deref()),
                 sub.subscription_id,
                 sub.n2_information_class,
                 0,
@@ -19111,6 +19117,7 @@ impl NgapServer {
                     {
                         Some(callback_uri) => crate::namf_server::send_n2_info_notify(
                             callback_uri,
+                            None,
                             IMPLICIT_SUBSCRIPTION_ID.to_string(),
                             lmf_corr,
                             Some(lmf),
@@ -19156,6 +19163,7 @@ impl NgapServer {
         );
         crate::namf_server::send_n2_info_notify(
             callback_uri,
+            Consumer::verified(sub.owner.as_deref()),
             sub.subscription_id,
             lcs_correlation_id,
             nf_id,
@@ -19242,6 +19250,7 @@ impl NgapServer {
             );
             crate::namf_server::send_non_ue_nrppa_info_notify(
                 sub.n2_notify_callback_uri,
+                Consumer::verified(sub.owner.as_deref()),
                 sub.subscription_id,
                 nf_id,
                 ran_node_id,
@@ -19277,6 +19286,7 @@ impl NgapServer {
         );
         crate::namf_server::send_n2_info_notify(
             callback_uri,
+            Consumer::verified(sub.owner.as_deref()),
             sub.subscription_id,
             sub.lcs_correlation_id,
             nf_id,
@@ -30206,6 +30216,8 @@ mod tests {
     mod mico_tests;
     pub(super) mod mobility_restriction_tests;
     mod move_to_eps_tests;
+    // #4016: the notifications of what a UE or an NG-RAN node sends.
+    mod moved_consumers_tests;
     mod n2_dtls_tests;
     // #2809, #2812: which registrations NAS congestion control refuses, and for how long.
     mod nas_congestion_tests;
@@ -38722,6 +38734,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_uplink_non_ue_associated_nrppa_relays_to_registered_lmf() {
+        // Its subscription is found for a node of any UE, and so is another test's.
+        let _ctx_guard = crate::test_support::CONTEXT_GUARD.lock().await;
         // This test drives production code against a loopback PLAINTEXT peer, i.e.
         // it describes a dev-profile deployment (issue #63). Declared explicitly
         // rather than inherited from the environment.

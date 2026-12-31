@@ -3,6 +3,7 @@
 
 use nextgcore_sbi::callback::{Callback, CallbackUri};
 use nextgcore_sbi::log_redact::{redact_callback_uri, SendFailure};
+use nextgcore_sbi::moved_consumer::{notify_consumer, Consumer};
 use nextgcore_sbi::ordered_delivery::{Attempt, Limits, OrderedDelivery};
 use serde_json::Value;
 use std::sync::Arc;
@@ -33,12 +34,12 @@ static DELIVERY: OrderedDelivery = OrderedDelivery::new("event consumer", LIMITS
 /// Send `body` to the consumer of `sub` after what already waits for it. Needs a runtime.
 pub(crate) fn send(sub: &EventSubscription, body: Value) {
     let id = sub.subscription_id.clone();
-    let notification = Arc::new((id, sub.notify_uri.clone(), body));
+    let notification = Arc::new((id, sub.notify_uri.clone(), sub.consumer(), body));
     let task = DELIVERY.queue(&sub.subscription_id, move || {
         let notification = Arc::clone(&notification);
         async move {
-            let (id, uri, body) = &*notification;
-            post(id, uri, body).await
+            let (id, uri, consumer, body) = &*notification;
+            post(id, uri, consumer.as_ref(), body).await
         }
     });
     if let Some(task) = task {
@@ -73,7 +74,7 @@ pub(crate) fn forget(subscription_id: &str) {
 /// One POST, with bounded timeouts, to the URI that the subscription has now, or had (`uri`)
 /// when its last report has ended it since. That one ended before its expiry, and is owed
 /// what it has not got yet.
-async fn post(id: &str, uri: &str, body: &Value) -> Attempt {
+async fn post(id: &str, uri: &str, consumer: Option<&Consumer>, body: &Value) -> Attempt {
     let stored = crate::context::amf_self()
         .read()
         .ok()
@@ -95,10 +96,14 @@ async fn post(id: &str, uri: &str, body: &Value) -> Attempt {
             return Attempt::Refused;
         }
     };
-    let client = crate::namf_server::notify_client(&callback);
-    let answer = client
-        .notify_json(Callback::NAMF_EVENT_EXPOSURE, callback.path(), body)
-        .await;
+    let answer = notify_consumer(
+        &callback,
+        consumer,
+        Callback::NAMF_EVENT_EXPOSURE,
+        body,
+        crate::namf_server::notify_client,
+    )
+    .await;
     match answer {
         Ok(response) if response.is_success() => {
             // INFO, like N1MessageNotify's delivery line: the operator's record

@@ -121,7 +121,7 @@ async fn a_notification_follows_its_consumer_4016() {
     // An ID that only the body stated has to be of the right type.
     for (id, nf_type, taken) in [("smf-b", "SMF", true), ("amf-b", "AMF", false)] {
         register(id, nf_type, &smf);
-        let stated = Consumer::stated(Some(id), NfType::Smf);
+        let stated = Consumer::stated(Some(id), &[NfType::Smf]);
         let sent = notify(old.port(), stated.as_ref()).await;
         assert_eq!(sent.is_ok(), taken, "{id}");
         assert_eq!(smf.got().len(), usize::from(taken), "{id}");

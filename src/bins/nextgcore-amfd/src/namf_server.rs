@@ -17,6 +17,7 @@ use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{ProblemDetails, SbiPart, SbiRequest, SbiResponse};
+use nextgcore_sbi::moved_consumer::{notify_consumer, send_to_consumer, Consumer};
 use nextgcore_sbi::server::{send_error, send_method_not_allowed, send_not_found};
 use serde_json::{json, Value};
 
@@ -5524,12 +5525,10 @@ async fn deliver_subscription_id_change(
         None => body["notifyCorrelationId"] = json!(sub.notify_correlation_id),
     }
 
-    let response = notify_client(&callback)
-        .notify_json(
-            nextgcore_sbi::callback::Callback::NAMF_EVENT_EXPOSURE_SUBSCRIPTION_ID_CHANGE,
-            callback.path(),
-            &body,
-        )
+    // Its URI is that of the creator, also when the reports go to another NF.
+    let consumer = Consumer::verified(sub.owner.as_deref());
+    let kind = nextgcore_sbi::callback::Callback::NAMF_EVENT_EXPOSURE_SUBSCRIPTION_ID_CHANGE;
+    let response = notify_consumer(&callback, consumer.as_ref(), kind, &body, notify_client)
         .await
         .map_err(|e| format!("subsChange POST to {logged} failed: {e}"))?;
     if response.is_success() {
@@ -6095,6 +6094,7 @@ pub fn build_non_ue_nrppa_info_notify_request(
 /// [`send_n2_info_notify`].
 pub fn send_non_ue_nrppa_info_notify(
     callback_uri: String,
+    consumer: Option<Consumer>,
     n2_notify_subscription_id: String,
     nf_id: Option<String>,
     ran_node_id: Option<Value>,
@@ -6128,7 +6128,7 @@ pub fn send_non_ue_nrppa_info_notify(
                 return;
             }
         };
-        match notify_client(&callback).send_request(request).await {
+        match send_to_consumer(&callback, consumer.as_ref(), request, notify_client).await {
             Ok(resp) if resp.is_success() => log::info!(
                 "NonUeN2InfoNotify (NRPPa) delivered to {callback_uri} \
                  (sub={n2_notify_subscription_id})",
@@ -6154,6 +6154,7 @@ pub fn send_non_ue_nrppa_info_notify(
 /// never surfaced toward the gNB.
 pub fn send_n2_info_notify(
     callback_uri: String,
+    consumer: Option<Consumer>,
     n2_notify_subscription_id: String,
     lcs_correlation_id: Option<String>,
     nf_id: Option<String>,
@@ -6187,8 +6188,7 @@ pub fn send_n2_info_notify(
                 return;
             }
         };
-        let client = notify_client(&callback);
-        match client.send_request(request).await {
+        match send_to_consumer(&callback, consumer.as_ref(), request, notify_client).await {
             Ok(resp) if resp.is_success() => {
                 log::info!(
                     "N2InfoNotify delivered to {callback_uri} \
@@ -6314,6 +6314,7 @@ pub(crate) fn build_non_ue_n2_info_notify_request(
 #[allow(clippy::too_many_arguments)]
 pub fn send_non_ue_n2_info_notify(
     callback_uri: String,
+    consumer: Option<Consumer>,
     n2_notify_subscription_id: String,
     n2_information_class: String,
     message_identifier: u16,
@@ -6357,8 +6358,7 @@ pub fn send_non_ue_n2_info_notify(
                 return;
             }
         };
-        let client = notify_client(&callback);
-        match client.send_request(request).await {
+        match send_to_consumer(&callback, consumer.as_ref(), request, notify_client).await {
             Ok(resp) if resp.is_success() => {
                 log::info!(
                     "NonUeN2InfoNotify ({n2_information_class}) delivered to {callback_uri} \
@@ -6489,6 +6489,7 @@ pub fn build_n1_message_notify_request(
 /// never surfaced toward the UE.
 pub fn send_n1_message_notify(
     callback_uri: String,
+    consumer: Option<Consumer>,
     n1_notify_subscription_id: Option<String>,
     n1_message_class: String,
     lcs_correlation_id: Option<String>,
@@ -6524,8 +6525,7 @@ pub fn send_n1_message_notify(
                 return;
             }
         };
-        let client = notify_client(&callback);
-        match client.send_request(request).await {
+        match send_to_consumer(&callback, consumer.as_ref(), request, notify_client).await {
             Ok(resp) if resp.is_success() => {
                 log::info!(
                     "N1MessageNotify delivered to {callback_uri}",

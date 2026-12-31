@@ -6753,6 +6753,7 @@ mod tests {
         let refused = crate::sbi_path::udm_sbi_send_callback_notification(
             nextgcore_sbi::callback::Callback::NUDM_UECM_DEREGISTRATION,
             &forged,
+            None,
             &notification,
         )
         .await
@@ -6769,6 +6770,7 @@ mod tests {
         let applied = crate::sbi_path::udm_sbi_send_callback_notification(
             nextgcore_sbi::callback::Callback::NUDM_UECM_DEREGISTRATION,
             &stored_cb,
+            None,
             &notification,
         )
         .await

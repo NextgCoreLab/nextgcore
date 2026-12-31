@@ -12,7 +12,8 @@ async fn the_scheme_of_the_callback_uri_decides_on_tls_3265() {
         let consumer = FirstOctet::listen().await;
         let kind = nextgcore_sbi::callback::Callback::NUDM_SDM;
         let to = consumer.uri(scheme);
-        let sent = crate::sbi_path::udm_sbi_send_callback_notification(kind, &to, &json!({})).await;
+        let sent =
+            crate::sbi_path::udm_sbi_send_callback_notification(kind, &to, None, &json!({})).await;
         assert!(sent.is_err(), "the consumer hangs up");
         assert_eq!(consumer.was_tls().await, tls, "{scheme}");
     }
