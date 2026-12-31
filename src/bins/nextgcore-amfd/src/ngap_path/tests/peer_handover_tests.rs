@@ -1439,3 +1439,235 @@ async fn the_nsacf_learns_that_the_ue_had_the_slice_3008() {
     }
     rig.end(id);
 }
+
+/// The CONFIGURATION UPDATE COMMAND in `nas`.
+fn command_of(nas: &[u8]) -> nextgcore_nas::fiveg::message::ConfigurationUpdateCommand {
+    use nextgcore_nas::fiveg::message::{parse_5gmm_message, FiveGmmMessage};
+    match parse_5gmm_message(&mut bytes::Bytes::copy_from_slice(&nas[7..])) {
+        Ok(FiveGmmMessage::ConfigurationUpdateCommand(command)) => command,
+        other => panic!("a CONFIGURATION UPDATE COMMAND: {other:?}"),
+    }
+}
+
+const BOTH: [SNssai; 2] = [SNssai { sst: 1, sd: None }, SNssai { sst: 2, sd: None }];
+
+impl Rig {
+    /// UE `n` has arrived with both slices and a session on each, and its subscription is read.
+    async fn arrives_with_both_slices(&mut self, n: u64) -> u64 {
+        self.arrives_with_both_slices_as(n, supi(n)).await
+    }
+
+    async fn arrives_with_both_slices_as(&mut self, n: u64, supi: String) -> u64 {
+        assert!(supi.contains(super::context_transfer_tests::CHANGED_AT_UDM));
+        let mut body = self.body(n, &["keep-1", "keep-2"]);
+        let context = &mut body["ueContext"];
+        context["supi"] = supi.into();
+        context["mmContextList"][0]["allowedNssai"] = json!([{ "sst": 1 }, { "sst": 2 }]);
+        context["sessionContextList"][1]["sNssai"] = json!({ "sst": 2 });
+        let asked = self.ask(SOURCE_AMF, &body).await;
+        let id = asked.request.as_ref().expect("a HANDOVER REQUEST").ue;
+        let admitted = [(1, vec![0xAA]), (2, vec![0xAB])];
+        self.gnb_admits(id, &admitted).await;
+        assert_eq!(asked.answer().await.status, 201);
+        self.arrives(id).await;
+        let is_read = |rig: &Rig| ue_of(rig, id).am_data.is_some();
+        self.turns_until("the subscription data", is_read).await;
+        self.go_on(id).await;
+        id
+    }
+
+    /// What UE `id` gets for the change of its slices.
+    async fn go_on(&mut self, id: u64) -> Vec<Vec<u8>> {
+        for _ in 0..4 {
+            self.server.process_slice_changes().await;
+            self.turn().await;
+        }
+        nas_for(&mut self.server, id)
+    }
+
+    async fn sends(&mut self, id: u64, nas: &[u8], count: u8) -> Vec<Vec<u8>> {
+        let uplink = uplink_nas_transport(id, RAN, &protected(nas, count));
+        let handled = self.server.handle_uplink_nas_transport(TARGET, &uplink);
+        handled.await.expect("handled");
+        self.server.settle_steps().await;
+        self.turn().await;
+        nas_for(&mut self.server, id)
+    }
+
+    fn acknowledgements(&self, n: u64) -> Vec<Value> {
+        bodies(
+            &self.calls,
+            &format!("/{}/am-data/subscribed-snssais-ack", supi(n)),
+        )
+    }
+}
+
+fn sessions_of(id: u64) -> Vec<u8> {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let mut sessions: Vec<u8> = ctx.sess_list_for_ue(id).iter().map(|s| s.psi).collect();
+    sessions.sort_unstable();
+    sessions
+}
+
+/// #3960: a UE that does not register is told of a change that the UDM still marks, in the
+/// command with its 5G-GUTI. It keeps the slices that it had at the other AMF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arrived_ue_is_told_of_the_change_of_its_slices_3960() {
+    let mut rig = rig().await;
+    let _both = Serves::set(&BOTH);
+    let n = 28_390_600;
+    let id = rig.arrives_with_both_slices(n).await;
+    assert!(nas_for(&mut rig.server, id).is_empty(), "it has its time");
+    rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));
+    let nas = rig.go_on(id).await;
+    assert_eq!(nas.len(), 1, "one command: {nas:02x?}");
+    let command = command_of(&nas[0]);
+    assert!(command.guti.is_some() && command.tai_list.is_some());
+    assert_eq!(command.network_slicing_indication, Some(1));
+    let configured = command.configured_nssai.expect("configured");
+    assert_eq!(configured.s_nssai_list.len(), 2);
+    assert_eq!(command.rejected_nssai, None);
+    assert_eq!(ue_of(&rig, id).allowed_nssai, BOTH);
+    assert!(rig.acknowledgements(n).is_empty(), "not answered yet");
+
+    let complete = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMPLETE];
+    assert!(rig.sends(id, &complete, 5).await.is_empty());
+    let is_acknowledged = |rig: &Rig| !rig.acknowledgements(n).is_empty();
+    rig.turns_until("the acknowledgement", is_acknowledged)
+        .await;
+    let time = json!({ "provisioningTime": "2026-12-30T08:00:01Z" });
+    assert_eq!(rig.acknowledgements(n), [time]);
+    assert!(rig.go_on(id).await.is_empty(), "once");
+    assert_eq!(sessions_of(id), [1, 2]);
+    rig.end(id);
+}
+
+/// Without a mark, a slice that the UE has and that is not subscribed is a change. The UE loses
+/// it, and its session on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arrived_ue_loses_a_slice_that_is_gone_3960() {
+    let mut rig = rig().await;
+    let _both = Serves::set(&BOTH);
+    let n = 28_390_601;
+    let id = rig.arrives_with_both_slices(n).await;
+    rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));
+    let nas = rig.go_on(id).await;
+    assert_eq!(nas.len(), 1, "one command: {nas:02x?}");
+    let command = command_of(&nas[0]);
+    assert_eq!(command.network_slicing_indication, Some(1));
+    assert_eq!(command.rejected_nssai, Some(vec![0x10, 2]));
+    assert_eq!(ue_of(&rig, id).allowed_nssai, BOTH[..1]);
+    let released = |rig: &Rig| {
+        let mut steps = rig.steps("");
+        steps.retain(|(_, cause)| cause == "REL_DUE_TO_SUBSCRIPTION_CHANGE");
+        steps
+    };
+    assert_eq!(released(&rig), [], "until it has answered");
+    let complete = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMPLETE];
+    rig.sends(id, &complete, 5).await;
+    rig.go_on(id).await;
+    let of_gone = ("keep-2".into(), "REL_DUE_TO_SUBSCRIPTION_CHANGE".into());
+    assert_eq!(released(&rig), [of_gone]);
+    assert!(rig.acknowledgements(n).is_empty(), "the UDM has no mark");
+    rig.end(id);
+}
+
+/// A UE of another PLMN keeps a slice that its subscription does not name: it is allowed the
+/// slices of this PLMN, which the NSSF can have mapped to those of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arrived_roamer_keeps_its_mapped_slices_3960() {
+    let mut rig = rig().await;
+    let _both = Serves::set(&BOTH);
+    let n = 28_390_601;
+    let roamer = format!("imsi-99970{n:010}");
+    let id = rig.arrives_with_both_slices_as(n, roamer).await;
+    rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));
+    let nas = rig.go_on(id).await;
+    assert_eq!(nas.len(), 1, "only its 5G-GUTI: {nas:02x?}");
+    let command = command_of(&nas[0]);
+    assert_eq!(command.network_slicing_indication, None);
+    assert_eq!(command.rejected_nssai, None);
+    let complete = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMPLETE];
+    rig.sends(id, &complete, 5).await;
+    rig.go_on(id).await;
+    assert_eq!(ue_of(&rig, id).allowed_nssai, BOTH);
+    assert_eq!(sessions_of(id), [1, 2]);
+    rig.end(id);
+}
+
+/// A UE that registers in its time gets no command before that, and is told once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arrived_ue_that_registers_is_told_once_3960() {
+    let mut rig = rig().await;
+    let _both = Serves::set(&BOTH);
+    let n = 28_390_602;
+    let id = rig.arrives_with_both_slices(n).await;
+    let update = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+    let update = update_registration_request(update, None, None);
+    let mut nas = rig.sends(id, &update, 5).await;
+    assert_eq!(nas.len(), 1, "the Accept");
+    let accept = registration_accept_of(&nas.remove(0));
+    let complete = [0x7E, 0, message_type::REGISTRATION_COMPLETE];
+    nas.extend(rig.sends(id, &complete, 6).await);
+    rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));
+    nas.extend(rig.go_on(id).await);
+    let told = nas.iter().map(|nas| command_of(nas));
+    let told = told.map(|command| command.network_slicing_indication);
+    let mut told: Vec<_> = told.collect();
+    told.push(accept.network_slicing_indication);
+    told.retain(Option::is_some);
+    assert_eq!(told, [Some(1)]);
+    rig.end(id);
+}
+
+/// What is a change at the arrival, and that nothing else is.
+#[test]
+fn when_an_arrived_ue_has_a_slice_change_3960() {
+    let time = "2026-12-30T08:00:01Z";
+    let subscribed = json!([{ "sst": 1 }, { "sst": 2 }]);
+    let one = &BOTH[..1];
+    let (own, other) = ("imsi-001010000000001", "imsi-999700000000001");
+    let only_one = json!({ "defaultSingleNssais": [{ "sst": 1 }] });
+    for (supi, nssai, allowed, is_change) in [
+        (
+            own,
+            json!({ "defaultSingleNssais": subscribed }),
+            &BOTH[..],
+            false,
+        ),
+        // Of another PLMN: its slices can be mapped ones.
+        (other, only_one.clone(), &BOTH, false),
+        (
+            other,
+            json!({ "defaultSingleNssais": [{ "sst": 1 }], "provisioningTime": time }),
+            &BOTH,
+            true,
+        ),
+        // The NSSF, the area or the NSACF took one.
+        (
+            own,
+            json!({ "defaultSingleNssais": subscribed }),
+            one,
+            false,
+        ),
+        (
+            own,
+            json!({ "defaultSingleNssais": subscribed, "provisioningTime": time }),
+            one,
+            true,
+        ),
+        (own, only_one, &BOTH, true),
+        (own, Value::Null, &BOTH, false),
+    ] {
+        let mut state = UeNasContext::new(3_960_001, 1, TARGET, false);
+        state.amf_ue.am_data = Some(json!({ "nssai": nssai }));
+        state.amf_ue.allowed_nssai = allowed.to_vec();
+        state.amf_ue.supi = Some(supi.to_string());
+        state.amf_ue.nr_tai.plmn_id = PlmnId::new("001", "01");
+        assert_eq!(state.arrived_with_a_slice_change(), is_change, "{nssai}");
+        assert_eq!(state.slice_change.due, is_change, "{nssai}");
+        let requested = if is_change { allowed } else { &[] };
+        assert_eq!(state.amf_ue.requested_nssai, requested, "{nssai}");
+    }
+}

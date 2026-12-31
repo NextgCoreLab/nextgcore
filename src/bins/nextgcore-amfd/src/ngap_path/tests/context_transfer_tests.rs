@@ -90,6 +90,14 @@ pub(super) async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u1
                     {
                         return SResp::with_status(503);
                     }
+                    if uri.contains(CHANGED_AT_UDM) {
+                        let mut nssai = json!({ "defaultSingleNssais": [{ "sst": 1 }] });
+                        if !uri.contains(GONE_AT_UDM) {
+                            nssai["singleNssais"] = json!([{ "sst": 2 }]);
+                            nssai["provisioningTime"] = json!("2026-12-30T08:00:01Z");
+                        }
+                        return ok(json!({ "nssai": nssai }));
+                    }
                     return ok(json!({ "nssai": {
                         "defaultSingleNssais": [{ "sst": 1 }],
                         "singleNssais": [{ "sst": 2 }],
@@ -120,6 +128,12 @@ pub(super) async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u1
 
 /// The UDM refuses the first read of the data of this UE with a 503.
 pub(super) const FLAKY_AT_UDM: &str = "28390012";
+
+/// The UDM marks a change of the slices of the UEs whose SUPI has this.
+pub(super) const CHANGED_AT_UDM: &str = "2839060";
+
+/// It has no mark for this one of them, which has lost SST 2.
+const GONE_AT_UDM: &str = "28390601";
 
 /// The UDM takes its time for the data of this UE.
 const SLOW_AT_UDM: &str = "33010004";

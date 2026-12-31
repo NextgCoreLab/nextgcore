@@ -3121,7 +3121,8 @@ async fn a_provisional_context_ends_with_its_connection_and_is_never_unauthentic
     }
 }
 
-/// T3560 on `id` has run out of retransmissions; the next timer pass aborts.
+/// T3560 on `id` has run out of retransmissions; the next timer pass aborts. What it sent to
+/// UEs of other tests is dropped.
 async fn exhaust_t3560(server: &mut NgapServer, id: u64) {
     server.ue_auth_state.with_mut(id, |s| {
         let retx = s.retx.as_mut().expect("a NAS timer runs");
@@ -3130,6 +3131,7 @@ async fn exhaust_t3560(server: &mut NgapServer, id: u64) {
         retx.deadline = Instant::now() - Duration::from_secs(1);
     });
     server.process_nas_timers().await.expect("timers");
+    super::handler_tests::keep_sent_to(server, id);
 }
 
 /// The genuine UE's initial message from 5GMM-IDLE, failing its integrity check: a
