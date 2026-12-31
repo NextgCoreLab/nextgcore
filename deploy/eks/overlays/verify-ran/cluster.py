@@ -291,10 +291,9 @@ class Cluster(dict):
         if self.setting('misspelt_key'):
             self.say('ue', 'unknown-key', 'unknown key `misspelt_key` is ignored: check its spelling')
         if case == 'wrong-key':
-            for _ in range(3):
+            for _ in range(2):
                 self.say('ue', 'auth-failure', 20)
-            self.say('ue', 'auth-failures')
-            self.say('ue', 'bar', 'true')
+            self.say('ue', 'auth-rejected', 1)
             if fault('secret'):
                 self.log('ue', 'the MAC 0x1234567890abcdef is wrong')
             return
@@ -500,8 +499,13 @@ class Cluster(dict):
                 self.say('ue', 'type-overridden', 'Ipv6', 'Ipv4')
                 kind = 'Ipv4'
             if self.case('session-type') and sst == '2' and fault('other-slice'):
+                self.say('ue', 'type-overridden', 'Ipv6', 'Ipv4')
                 kind = 'Ipv4'
             self.say('ue', 'session-request', psi)
+            if self.case('session-type') and kind == 'Ipv6':
+                ue['sessions'].remove(psi)
+                self.say('ue', 'session-refused', 'PduSessionTypeIpv4OnlyAllowed', 50)
+                return 'ok'
             self.say('ue', 'session-accept', psi, kind)
             self.say('ue', 'session-active', psi)
             self.drb()

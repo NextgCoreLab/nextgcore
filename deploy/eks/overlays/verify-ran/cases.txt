@@ -2,9 +2,9 @@
 # nextgcore#N), and the extended regular expression that what was seen must match. The steps are
 # in cases.sh. `all` runs every case.
 #
-# wrong-key: a UE with a wrong K refuses three challenges and bars the cell; its log has no part
-# of a MAC or an SQN.
-wrong-key #850,#862 ^failures=3 barred=1 secrets=0 registered=0$
+# wrong-key: a UE with a wrong K refuses the challenge and the second one, and the AMF then rejects
+# it. The UE keeps its USIM and leaves the tracking area alone; its log has no part of a MAC or an SQN.
+wrong-key #850,#862 ^failures=2 rejected=1 secrets=0 registered=0$
 # overload: OVERLOAD START; a new UE is sent away with a wait time of 10 s, keeps to it, and
 # registers after OVERLOAD STOP.
 overload #874,#875 ^overloaded=[1-9][0-9]* refused=[1-9][0-9]* wait-time=10 waited=(1[0-9]|2[0-9]) stopped=[1-9][0-9]* registered=1$
@@ -79,9 +79,9 @@ rereg-backoff #1038 ^refused=26 status=204 requests=2 within=([0-9]|1[0-5])$
 # sor-upu: steering of roaming and a new default configured NSSAI, each acknowledged with a MAC the
 # UDM verifies, also after a restart of the UE. The next registration asks for the new NSSAI.
 sor-upu #867 ^steering=1 nssai=1 verified=2 slices=2 steering=2 verified=3 refused=0$
-# session-type: a DNN for IPv4 only: IPv4v6 becomes IPv4, a request for IPv6 there as well, and on
-# another slice IPv6 is asked for and given.
-session-type #1023 ^first=Ipv4 second=Ipv4 overridden=1 third=Ipv6$
+# session-type: a DNN for IPv4 only: IPv4v6 becomes IPv4, and the UE asks for IPv4 instead of IPv6
+# from then on. It does not know that of another slice: it asks for IPv6 there, and the SMF refuses.
+session-type #1023,#1099 ^first=Ipv4 second=Ipv4 third=refused overridden=1$
 # unknown-dnn-backoff: the SMF does not know a DNN and says so with a back-off time of 10 minutes:
 # the next request comes after it. The other session works.
 unknown-dnn-backoff #864 ^cause=27 requests=1 next-after=(59[5-9]|60[0-9]|61[0-5]) ping=3$

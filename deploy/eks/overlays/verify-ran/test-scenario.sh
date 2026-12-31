@@ -117,8 +117,8 @@ fi
 
 # FAULT CASE TEXT: with FAULT (see cluster.py), CASE fails, and TEXT is what was seen.
 cat >"${T}/faults" <<'FAULTS'
-+ue.auth-failure wrong-key failures=6
--ue.bar wrong-key barred=0
++ue.auth-failure wrong-key failures=4
+-ue.auth-rejected wrong-key rejected=0
 secret wrong-key secrets=1
 -gnb.overloaded overload overloaded=0
 second.wait-time=1=1 overload wait-time=1 waited
@@ -200,7 +200,8 @@ nssai-lost sor-upu slices=1
 ack-refused sor-upu refused=2
 type-kept session-type first=Ipv4v6
 -ue.type-overridden session-type overridden=0
-other-slice session-type third=Ipv4
+other-slice session-type third=Ipv4 overridden=2
+ue.session-refused=2=38 session-type third=Ipv4 overridden=1
 asks-early unknown-dnn-backoff requests=2
 ue.session-failed=3=31 unknown-dnn-backoff cause=31
 smf-refuses release-collision status=404

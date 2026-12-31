@@ -6,9 +6,9 @@
 # --- NAS security and rejects ----------------------------------------------------------------
 case_wrong_key() {
   start_gnb && start_ues 1 1001 'key: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]' || return
-  await 90 ue auth-failures && await 30 ue bar true
+  await 90 ue auth-rejected
   sleep 10
-  seen="failures=$(count ue auth-failure 20) barred=$(count ue bar true)"
+  seen="failures=$(count ue auth-failure 20) rejected=$(count ue auth-rejected)"
   seen+=" secrets=$(log_of ue | grep -aciE '\b(x?mac|sqn|autn|rand|ak)[a-z_-]*[ =:"]+\[?(0x)?[0-9a-f]{6}')"
   seen+=" registered=$(count ue registered)"
 }
@@ -471,10 +471,10 @@ case_session_type() {
   seen="first=$(accepted_type)"
   cli ue0 ps-establish --type IPv6 --apn internet --sst 1 >/dev/null
   await_n 30 2 ue session-accept
-  seen+=" second=$(accepted_type) overridden=$(count ue type-overridden Ipv6 Ipv4)"
+  seen+=" second=$(accepted_type)"
   cli ue0 ps-establish --type IPv6 --apn internet --sst 2 >/dev/null
-  await_n 30 3 ue session-accept
-  seen+=" third=$(accepted_type)"
+  await 30 ue session-refused '[A-Za-z0-9]+' 50 && seen+=" third=refused" || seen+=" third=$(accepted_type)"
+  seen+=" overridden=$(count ue type-overridden Ipv6 Ipv4)"
 }
 case_unknown_dnn_backoff() {
   local s='s_nssai: {sst: 1, sd: null}, is_emergency: false' line psi
