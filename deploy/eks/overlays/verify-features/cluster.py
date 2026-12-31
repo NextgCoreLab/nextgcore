@@ -83,8 +83,8 @@ def register(nid, ue, second=False):
     """One subscription registers at the cell with `nid`."""
     foreign = str(ue['hplmn']['mcc']) == '1'
     kind = 4 if foreign else 7 if second and not fault('type-1') else 1
-    if ue.get('snpn_config') and (ue['as_security_enabled'] or cell()[0].get('si_broadcast_period_ms') != 0):
-        kind = 4  # nextgsim#1079
+    if ue.get('snpn_config') and fault('no-nid-in-sib1'):
+        kind = 4  # the UE finds no cell of its SNPN
     redcap = (ue.get('redcap') and not fault('no-indication')) or fault('all-redcap')
     ies = [b'\x2e\x02\xf0\xf0']
     if second and not fault('no-plmn'):
@@ -116,8 +116,8 @@ def register(nid, ue, second=False):
     normal = (second and not fault('no-bit')) or (fault('all-bits') and not foreign)
     # Messages of the AMF have keys. They must not be in what is kept.
     send('in', 14, ie(94, b'\x5e' * 32), nas(protected(b'\x7e\0\x42\x01' + (b'\x41' if normal else b'\x01'))))
-    if kind == 4:
-        return  # nextgsim#1080
+    if kind == 4 and fault('no-null-algorithms'):
+        return  # the gNB refuses the context
     log('ue', 'INFO orchestrator: Received Registration Accept: UE is now MM-REGISTERED')
     if second:
         log('amf', '[INFO nextgcore_amfd::ngap_path] MINT disaster-roaming indication present (amf_ue_ngap_id=2), '
