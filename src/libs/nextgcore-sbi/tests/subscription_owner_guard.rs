@@ -92,20 +92,20 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "nextgcore-udrd",
         r#"Some("authentication-subscription")"#,
-        "subscriber authentication data, not an event subscription; served to the UDM \
-         only by its resource scope (#1811)",
+        "subscriber authentication data, not an event subscription; the UDM's only, by its \
+         resource scope (#1811) and the NF type, checked before the routing (`scope_owner`)",
     ),
     (
         "nextgcore-udrd",
         r#"("authentication-subscription", "PUT")"#,
-        "subscriber authentication data, not an event subscription; served to the UDM \
-         only by its resource scope (#1811)",
+        "subscriber authentication data, not an event subscription; the UDM's only, by its \
+         resource scope (#1811) and the NF type, checked before the routing (`scope_owner`)",
     ),
     (
         "nextgcore-udrd",
         r#"("authentication-subscription", "PATCH")"#,
-        "subscriber authentication data, not an event subscription; served to the UDM \
-         only by its resource scope (#1811)",
+        "subscriber authentication data, not an event subscription; the UDM's only, by its \
+         resource scope (#1811) and the NF type, checked before the routing (`scope_owner`)",
     ),
 ];
 
