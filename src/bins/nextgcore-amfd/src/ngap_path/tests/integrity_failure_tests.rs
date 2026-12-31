@@ -3359,7 +3359,12 @@ async fn the_default_configured_nssai_counts_when_protected_4033() {
     let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
-    for (n, in_clear, is_protected) in [(0, true, false), (1, false, true)] {
+    for (n, in_clear, is_protected) in [
+        (0, true, Some(false)),
+        (1, false, Some(true)),
+        // The SECURITY MODE COMPLETE has no request.
+        (2, true, None),
+    ] {
         let mut server = capturing_ngap_server().await;
         let (old_id, new_id) = (40_330_101 + n, 40_330_201 + n);
         let (old_ran, new_ran) = (4_033_101 + n as u32, 4_033_201 + n as u32);
@@ -3379,14 +3384,24 @@ async fn the_default_configured_nssai_counts_when_protected_4033() {
             .ue_auth_state
             .with_mut(new_id, |s| s.amf_ue.nssai_from_default = in_clear);
         let secured = server.ue_auth_state.get(new_id).expect("copy").amf_ue;
-        rr.extend_from_slice(&[0x2F, 2, 1, 1, if is_protected { 0x92 } else { 0x90 }]);
-        let complete = security_mode_complete_with(&secured, &rr);
+        let complete = match is_protected {
+            Some(is_set) => {
+                rr.extend_from_slice(&[0x2F, 2, 1, 1, if is_set { 0x92 } else { 0x90 }]);
+                security_mode_complete_with(&secured, &rr)
+            }
+            None => super::plain_5gmm_gate_tests::security_mode_complete(&secured),
+        };
         // The registration waits at its first step.
         server.steps_run_free = true;
         uplink(&mut server, new_id, new_ran, &complete).await;
         let ue = server.ue_auth_state.get(new_id).expect("UE").amf_ue;
-        assert_eq!(ue.requested_nssai.len(), 1, "case {n}");
-        assert_eq!(ue.nssai_from_default, is_protected, "case {n}");
+        let requested = usize::from(is_protected.is_some());
+        assert_eq!(ue.requested_nssai.len(), requested, "case {n}");
+        assert_eq!(
+            ue.nssai_from_default,
+            is_protected == Some(true),
+            "case {n}"
+        );
         server.forget_ue(new_id);
         server.forget_ue(old_id);
     }

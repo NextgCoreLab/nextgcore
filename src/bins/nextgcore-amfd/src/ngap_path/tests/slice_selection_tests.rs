@@ -1464,9 +1464,11 @@ async fn the_configured_nssai_of_the_nssf_goes_to_the_ue() {
     let subscription = crate::slice_selection::Subscription::from_json(&subscription());
     ue.configured_nssai =
         crate::configured_nssai::ConfiguredNssai::of_subscription(&subscription, true);
+    ue.nssai_from_default = true;
     let first = registration_accept_once(&mut ue, None, None, 0).expect("built");
     let second = registration_accept_once(&mut ue, None, None, 0).expect("built");
     assert!(has(&first, &[0x31, 9]) && !has(&second, &[0x31, 9]));
+    assert!(!ue.nssai_from_default);
 }
 
 /// **#4003, TS 23.501 §5.15.5.2.1 (B).** A UE of another PLMN requests slices of this one. The
@@ -1689,6 +1691,17 @@ async fn a_ue_with_the_default_configured_nssai_is_configured_4033() {
         let accept = registration_accept_of_plain(&sent);
         assert_eq!(accept.configured_nssai.is_some(), wanted.is_some(), "{n}");
         assert!(wanted.is_none_or(|ie| has(&sent, ie)), "{n}: {sent:02x?}");
+    }
+
+    // With `amf.ask_nssf: always` the NSSF is asked though the AMF serves the slice.
+    for (n, is_default) in [(31, true), (32, false)] {
+        let setup = |ue: &mut crate::context::AmfUe| ue.nssai_from_default = is_default;
+        let id = 40_330_300 + n;
+        let done = first_registration(id, &[s(1)], subscription(), Some(one.clone()), setup);
+        let (_, sent, selections) = ALWAYS_ASKED.scope((None, None), done).await;
+        assert_eq!(selections.len(), 1, "case {n}");
+        assert!(!has(&sent, &ALL_SUBSCRIBED), "case {n}");
+        assert_eq!(has(&sent, &of_the_nssf), is_default, "{n}: {sent:02x?}");
     }
 
     // Not for an emergency registration.

@@ -231,9 +231,10 @@ At `info` and above the log names no subscriber (#2656): a UE is written as `ue-
 
 The subscription can put S-NSSAIs into groups (NSSRG, `subscribedNsSrgList` of the `additionalSnssaiData` in the am-data). Then the S-NSSAIs of the Allowed NSSAI have at least one group in common (TS 23.501 §5.15.12.1). The order in the UE's request decides which ones. One that does not fit is in no rejected list, since the UE can have it without the others.
 
-The Registration Accept has a new Configured NSSAI in three cases:
+The Registration Accept has a new Configured NSSAI in four cases:
 
 - the NSSF was asked, because the UE requested a subscribed S-NSSAI that this AMF does not serve, and it answered with a `configuredNssai`;
+- the UE says that it has none for this PLMN, see [What the NSSF says about the slices](#what-the-nssf-says-about-the-slices-3393);
 - the UE had [slice groups for cell reselection](#what-the-nssf-says-about-the-slices-3393) and has none now;
 - the requested S-NSSAIs have no group in common. The AMF then makes it from the subscription. It does not when the UE does not support the groups and the UDM sends `suppressNssrgInd`: this UE has every S-NSSAI on purpose.
 
