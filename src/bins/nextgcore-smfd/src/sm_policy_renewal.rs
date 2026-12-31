@@ -186,7 +186,7 @@ async fn create(
         // The create of the AMF is not what this comes from.
         origination_timestamp: None,
         gpsi: held.gpsi.as_deref(),
-        pei: None,
+        pei: held.pei.as_deref(),
         access: Some(&held.access),
     };
     policy::sm_policy_create_at_one_of(&pcfs, &request).await

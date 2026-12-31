@@ -4,6 +4,7 @@ use super::pcc_rules::{rule, VIDEO};
 use super::session_release::{contexts_of, create, until};
 use super::*;
 use crate::context::SessionCallback;
+use gsm_build::message_type as mt;
 use nextgcore_sbi::server::SbiServer;
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -154,7 +155,11 @@ impl Net {
         smf_context_init(64, 256, 512);
         crate::sm_policy_renewal::forget_tries_for_test();
         let pcf = Pcf::new(first()).await;
-        let request = create(supi, 5, 1, 1, "status", "INITIAL_REQUEST");
+        let mut request = create(supi, 5, 1, 1, "status", "INITIAL_REQUEST");
+        let body = request.http.content.as_deref().unwrap();
+        let mut body: Value = serde_json::from_str(body).unwrap();
+        body["pei"] = "imeisv-0010010000402701".into();
+        request.http.content = Some(body.to_string());
         assert_eq!(handle_sm_context_create(&request).await.status, 201);
         side_effects_settled().await;
         let reference = contexts_of(supi).pop().expect("the session").0;
@@ -178,11 +183,36 @@ impl Net {
         lookup_policy_binding(&self.reference).expect("the session")
     }
 
+    /// The PCF notifies `decision`, and it is taken.
+    async fn is_notified(&self, decision: Value) {
+        let token = self.binding().sm_policy_notify_token.unwrap();
+        let (r, token) = (&self.reference, token.as_str());
+        let uri = format!("/nsmf-callback/v1/{r}/sm-policy-notify/{token}/update");
+        let body = json!({ "smPolicyDecision": decision }).to_string();
+        let request = SbiRequest::post(uri).with_body(body, "application/json");
+        assert_eq!(smf_sbi_request_handler(request).await.status, 204);
+    }
+
     async fn amf_sends(&self, body: Value) {
         let request = SbiRequest::post("/x/modify").with_body(body.to_string(), "application/json");
         let answer = handle_sm_context_update(&self.reference, &request).await;
         assert!(answer.status < 300, "{}", answer.status);
     }
+}
+
+/// [`first`] with `rules` that are monitored, each by a decision `m-` and its ID.
+fn monitored(rules: &[&str]) -> Value {
+    let mut all = first();
+    for id in rules {
+        let mut more = rule(id, 100, VIDEO, "DOWNLINK", "ENABLED");
+        more["pccRules"][id]["refQosMon"] = json!([format!("m-{id}")]);
+        let id = format!("m-{id}");
+        more["qosMonDecs"] = json!({ &id: {
+            "qmId": id, "reqQosMonParams": ["DOWNLINK"], "repFreqs": ["PERIODIC"], "repPeriod": 5,
+        }});
+        policy::merge_patch(&mut all, &more);
+    }
+    all
 }
 
 fn update() -> Value {
@@ -220,6 +250,7 @@ async fn a_lost_association_is_replaced_4027() {
     let again = again.remove(0);
     for name in [
         "supi",
+        "pei",
         "pduSessionId",
         "pduSessionType",
         "dnn",
@@ -393,6 +424,9 @@ async fn a_policy_that_the_upf_refuses_is_not_kept_4027() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let net = Net::new("imsi-001010000040275").await;
+    let _on = pcc_qos_mon::PccForTest::on();
+    net.is_notified(monitored(&["old"])).await;
+    side_effects_settled().await;
     let before = net.binding();
     net.pcf.restarts(second());
     net.upf.reject_modification(1);
@@ -404,12 +438,81 @@ async fn a_policy_that_the_upf_refuses_is_not_kept_4027() {
     assert_eq!(now.sm_policy(), before.sm_policy());
     assert_eq!(now.ambr_ul_bps, before.ambr_ul_bps);
     assert_eq!(now.pcc_decisions, before.pcc_decisions);
+    let r = &net.reference;
+    assert_eq!(pcc_qos_mon::rules_of(r, "m-old"), ["old"]);
+    assert!(pcc_qos_mon::policy(r, "m-old").is_some());
     let created = net.pcf.has().bodies(POLICIES).remove(0);
     let uri = created["notificationUri"].as_str().unwrap();
     let token = uri.rsplit('/').next();
     assert!(!now.admits_callback(SessionCallback::SmPolicyNotify, token));
     assert!(net.pcf.has().associations.is_empty());
     assert_eq!(net.pcf.has().bodies("/pol-2/delete").len(), 1);
+    net.pcf.server.stop().await.ok();
+}
+
+/// Each decision of the PCF of which the UPF refuses the Session-AMBR: the QoS monitoring stays
+/// as it was, too. It changes with a decision that the UPF takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_decision_leaves_the_qos_monitoring_4027() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let net = Net::new("imsi-001010000040280").await;
+    let _on = pcc_qos_mon::PccForTest::on();
+    let (udm, _, subscription, _) = super::subscription::udm_answering().await;
+    let r = &net.reference;
+    let is_monitored = || pcc_qos_mon::policy(r, "m-old").is_some();
+    let without = |ambr: &str| {
+        let mut all = sess_rule((ambr, ambr), 9);
+        all["pccRules"] = json!({ "old": { "refQosMon": null } });
+        all["qosMonDecs"] = json!({ "m-old": null });
+        all
+    };
+    // By a request of the UE, a notification and a changed subscription.
+    let decides = |by: &'static str, ambr: &'static str| {
+        let (net, subscription) = (&net, &subscription);
+        async move {
+            net.pcf.has().answer = without(ambr);
+            let body = match by {
+                "notification" => json!({ "smPolicyDecision": without(ambr) }),
+                _ => json!({ "notifyItems": [] }),
+            };
+            let request = SbiRequest::post("/").with_body(body.to_string(), "application/json");
+            match by {
+                "notification" => handle_sm_policy_notify(r, &request).await.status,
+                "subscription" => {
+                    let config = json!({ "sessionAmbr": { "uplink": ambr, "downlink": ambr } });
+                    *subscription.lock().unwrap() =
+                        super::subscription::configured("internet", config);
+                    handle_sdm_notification(r, &request).await.status
+                }
+                _ => {
+                    let asked = n1(5, 5, mt::PDU_SESSION_MODIFICATION_REQUEST, &[]);
+                    handle_n1_sm_message(r, &asked).await.status
+                }
+            }
+        }
+    };
+    for (by, refused, taken) in [
+        // First, as the UE has to answer the commands that follow from the others.
+        ("UE", "15 Mbps", "16 Mbps"),
+        ("notification", "11 Mbps", "12 Mbps"),
+        ("subscription", "13 Mbps", "14 Mbps"),
+    ] {
+        net.is_notified(monitored(&["old"])).await;
+        side_effects_settled().await;
+        assert!(is_monitored(), "{by}");
+        let before = net.binding().ambr_ul_bps;
+        net.upf.reject_modification(1);
+        assert_eq!(decides(by, refused).await, 504, "{by}");
+        assert_eq!(net.binding().ambr_ul_bps, before, "{by}");
+        assert!(is_monitored(), "{by}");
+        let status = decides(by, taken).await;
+        assert!((200..300).contains(&status), "{by}: {status}");
+        assert!(!is_monitored(), "{by}");
+        side_effects_settled().await;
+    }
+    cancel_gsm_timer_for_test(r);
+    udm.stop().await.ok();
     net.pcf.server.stop().await.ok();
 }
 
@@ -487,32 +590,7 @@ async fn the_qos_monitoring_is_replaced_too_4027() {
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let net = Net::new("imsi-001010000040277").await;
     let _on = pcc_qos_mon::PccForTest::on();
-    let monitored = |rules: &[&str]| {
-        let mut all = first();
-        for id in rules {
-            let mut more = rule(id, 100, VIDEO, "DOWNLINK", "ENABLED");
-            more["pccRules"][id]["refQosMon"] = json!([format!("m-{id}")]);
-            let id = format!("m-{id}");
-            more["qosMonDecs"] = json!({ &id: {
-                "qmId": id, "reqQosMonParams": ["DOWNLINK"], "repFreqs": ["PERIODIC"], "repPeriod": 5,
-            }});
-            policy::merge_patch(&mut all, &more);
-        }
-        all
-    };
-    let notified = smf_sbi_request_handler(
-        SbiRequest::post(format!(
-            "/nsmf-callback/v1/{}/sm-policy-notify/{}/update",
-            net.reference,
-            net.binding().sm_policy_notify_token.unwrap().as_str()
-        ))
-        .with_body(
-            json!({ "smPolicyDecision": monitored(&["old", "gone"]) }).to_string(),
-            "application/json",
-        ),
-    )
-    .await;
-    assert_eq!(notified.status, 204);
+    net.is_notified(monitored(&["old", "gone"])).await;
     assert_eq!(pcc_qos_mon::requesters(&net.reference).len(), 2);
 
     // It has the rule "old" as before, but without monitoring.
