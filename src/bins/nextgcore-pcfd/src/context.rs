@@ -4,6 +4,8 @@
 
 use nextgcore_sbi::datetime::now_epoch_secs as now_secs;
 use nextgcore_sbi::log_redact::log_ue;
+use nextgcore_sbi::moved_consumer::Consumer;
+use nextgcore_sbi::types::NfType;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -502,6 +504,8 @@ pub struct UnrestorableAssociation {
     pub sm_policy_id: Option<String>,
     /// The SMF's callback, if salvageable.
     pub notification_uri: Option<String>,
+    /// The SMF, if salvageable.
+    pub consumer: Option<Consumer>,
     /// What went wrong, for the operator log and the termination cause.
     pub reason: String,
 }
@@ -771,6 +775,10 @@ pub struct PcfSess {
     /// which the production profile freezes.
     #[serde(default)]
     pub owner: Option<String>,
+    /// The `smfId` of the create (TS 29.512 §5.6.2.3): the SMF of an association without an
+    /// `owner` (#4016).
+    #[serde(default)]
+    pub smf_id: Option<String>,
     /// #1992 (R32 on #1988): for a record restored ownerless (written before
     /// #1937), the Unix time it lapses; set at restore under production, where
     /// an ownerless record is frozen and could otherwise never be removed.
@@ -812,7 +820,18 @@ pub fn next_demo_cap_generation() -> u64 {
     next(prev)
 }
 
+/// The SMF that an SM policy association is of: the one that proved to be `owner`, else the one
+/// that the create named as `smf_id` (#4016).
+fn smf_of(owner: Option<&str>, smf_id: Option<&str>) -> Option<Consumer> {
+    Consumer::verified(owner).or_else(|| Consumer::stated(smf_id, NfType::Smf))
+}
+
 impl PcfSess {
+    /// The SMF, which the notifications go to.
+    pub(crate) fn consumer(&self) -> Option<Consumer> {
+        smf_of(self.owner.as_deref(), self.smf_id.as_deref())
+    }
+
     pub(crate) fn is_ethernet(&self) -> bool {
         self.pdu_session_type == PduSessionType::Ethernet
     }
@@ -820,6 +839,7 @@ impl PcfSess {
     pub fn new(id: u64, pcf_ue_sm_id: u64, psi: u8) -> Self {
         Self {
             owner: None,
+            smf_id: None,
             ownerless_until: None,
             id,
             sm_policy_id: Uuid::new_v4().to_string(),
@@ -2297,6 +2317,7 @@ impl PcfContext {
         write_through_poison(&self.unrestorable_associations).push(UnrestorableAssociation {
             sm_policy_id,
             notification_uri,
+            consumer: None,
             reason,
         });
     }
@@ -2369,6 +2390,7 @@ impl PcfContext {
                                     .get("notification_uri")
                                     .and_then(|u| u.as_str())
                                     .map(str::to_string),
+                                consumer: smf_of(v["owner"].as_str(), v["smf_id"].as_str()),
                                 reason: format!("policy association could not be restored: {e}"),
                             });
                             None

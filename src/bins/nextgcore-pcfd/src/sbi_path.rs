@@ -11,6 +11,7 @@ use nextgcore_sbi::delegated::{Factor, Producer, Wanted};
 use nextgcore_sbi::error::{SbiError, SbiResult};
 use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::moved_consumer::{notify_consumer, Consumer};
 use nextgcore_sbi::subscriber::{Subscriber, UE_POLICY_DATA};
 use nextgcore_sbi::types::{NfType, SbiServiceType, UriScheme};
 
@@ -408,6 +409,7 @@ pub async fn send_notification_post(
     send_notification_post_answer(
         callback,
         notification_uri,
+        None,
         suffix,
         body,
         NOTIFY_ANSWER_TIMEOUT,
@@ -578,10 +580,12 @@ pub(crate) fn record_notify_answer(sm_policy_id: &str, answer: Option<&str>, wha
 /// How long the receiver of a notification has to answer.
 const NOTIFY_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// [`send_notification_post`], with the answer's body, waiting `timeout` for it.
+/// [`send_notification_post`], with the answer's body, waiting `timeout` for it. When nobody
+/// is at the address, it goes to where `consumer` is now (#4016).
 pub(crate) async fn send_notification_post_answer(
     callback: nextgcore_sbi::callback::Callback,
     notification_uri: &str,
+    consumer: Option<&Consumer>,
     suffix: &str,
     body: &serde_json::Value,
     timeout: std::time::Duration,
@@ -593,13 +597,14 @@ pub(crate) async fn send_notification_post_answer(
         let shown = nextgcore_sbi::log_redact::redact_callback_uri(notification_uri);
         format!("no notification to {shown}: {why}")
     })?;
-    let client = SbiClient::new(
-        to.client_config()
-            .with_connect_timeout(Duration::from_secs(2))
-            .with_request_timeout(timeout),
-    );
-    let resp = client
-        .notify_json(callback, to.path(), body)
+    let client = |to: &CallbackUri| {
+        SbiClient::new(
+            to.client_config()
+                .with_connect_timeout(Duration::from_secs(2))
+                .with_request_timeout(timeout),
+        )
+    };
+    let resp = notify_consumer(&to, consumer, callback, body, client)
         .await
         .map_err(|e| {
             // #2575: `path` is the consumer's callback path, token included
@@ -646,32 +651,37 @@ pub(crate) async fn deliver_notification(
     what: &str,
 ) -> bool {
     let known = crate::policy_create::PolicyCreate::default();
-    deliver_after_create(
-        callback,
-        notification_uri,
+    let to = NotifyTarget {
+        uri: notification_uri,
         alternates,
-        suffix,
-        body,
-        what,
-        &known,
-    )
-    .await
+        consumer: None,
+    };
+    deliver_after_create(callback, to, suffix, body, what, &known).await
+}
+
+/// Where the notifications of an association go.
+struct NotifyTarget<'a> {
+    uri: &'a str,
+    /// Tried in turn after `uri`.
+    alternates: &'a [String],
+    /// The NF that `uri` leads to.
+    consumer: Option<&'a Consumer>,
 }
 
 /// [`deliver_notification`] of an association that `create` made: a 404 is tried again while
 /// the answer to the create can be on its way (#3921).
 async fn deliver_after_create(
     callback: nextgcore_sbi::callback::Callback,
-    notification_uri: &str,
-    alternates: &[String],
+    to: NotifyTarget<'_>,
     suffix: &str,
     body: &serde_json::Value,
     what: &str,
     create: &crate::policy_create::PolicyCreate,
 ) -> bool {
     let mut early_wait = crate::policy_create::FIRST_EARLY_WAIT;
-    for (endpoint_idx, notify_uri) in std::iter::once(notification_uri)
-        .chain(alternates.iter().map(String::as_str))
+    let alternates = to.alternates.iter().map(|uri| (uri.as_str(), None));
+    for (endpoint_idx, (notify_uri, consumer)) in std::iter::once((to.uri, to.consumer))
+        .chain(alternates)
         .enumerate()
     {
         for attempt in 0..NOTIFY_ATTEMPTS_PER_ENDPOINT {
@@ -683,6 +693,7 @@ async fn deliver_after_create(
                 send_notification_post_answer(
                     callback,
                     notify_uri,
+                    consumer,
                     suffix,
                     body,
                     NOTIFY_ANSWER_TIMEOUT,
@@ -727,39 +738,29 @@ async fn deliver_after_create(
     false
 }
 
-/// Spawn an async notification POST (fire-and-forget for sync call sites).
+/// Spawn an async notification POST that is tried again (fire-and-forget for sync call sites).
 fn spawn_notification(
     callback: nextgcore_sbi::callback::Callback,
     uri: String,
+    consumer: Option<Consumer>,
     suffix: &'static str,
     body: serde_json::Value,
     what: &'static str,
 ) -> bool {
-    spawn_notification_with_alternates(callback, uri, Vec::new(), suffix, body, what)
-}
-
-/// Spawn an async notification POST that retries and falls back to the
-/// consumer's alternate notification endpoints (TS 29.500 §6.10).
-fn spawn_notification_with_alternates(
-    callback: nextgcore_sbi::callback::Callback,
-    uri: String,
-    alternates: Vec<String>,
-    suffix: &'static str,
-    body: serde_json::Value,
-    what: &'static str,
-) -> bool {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            handle.spawn(async move {
-                deliver_notification(callback, &uri, &alternates, suffix, &body, what).await;
-            });
-            true
-        }
-        Err(_) => {
-            log::warn!("{what} notification skipped: no async runtime");
-            false
-        }
-    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        log::warn!("{what} notification skipped: no async runtime");
+        return false;
+    };
+    runtime.spawn(async move {
+        let to = NotifyTarget {
+            uri: &uri,
+            alternates: &[],
+            consumer: consumer.as_ref(),
+        };
+        let known = crate::policy_create::PolicyCreate::default();
+        deliver_after_create(callback, to, suffix, &body, what, &known).await;
+    });
+    true
 }
 
 /// Await a notification delivery instead of spawning it, so a caller that needs
@@ -807,16 +808,13 @@ pub fn pcf_sbi_send_am_policy_control_notify(
     runtime.spawn(async move {
         let _turn = ue_am.notify_order.lock().await;
         let callback = nextgcore_sbi::callback::Callback::NPCF_AM_POLICY_UPDATE;
-        deliver_after_create(
-            callback,
-            &uri,
-            &ue_am.alt_notif_uris,
-            "/update",
-            &body,
-            "AM policy",
-            &ue_am.create,
-        )
-        .await;
+        let consumer = Consumer::verified(ue_am.owner.as_deref());
+        let to = NotifyTarget {
+            uri: &uri,
+            alternates: &ue_am.alt_notif_uris,
+            consumer: consumer.as_ref(),
+        };
+        deliver_after_create(callback, to, "/update", &body, "AM policy", &ue_am.create).await;
     });
     true
 }
@@ -865,6 +863,7 @@ pub fn build_am_policy_update(
 pub fn pcf_send_ue_policy_terminate_notify(
     pol_asso_id: &str,
     notification_uri: &str,
+    consumer: Option<Consumer>,
     cause: &str,
 ) -> bool {
     if notification_uri.is_empty() {
@@ -880,6 +879,7 @@ pub fn pcf_send_ue_policy_terminate_notify(
     spawn_notification(
         nextgcore_sbi::callback::Callback::NPCF_UE_POLICY,
         notification_uri.to_string(),
+        consumer,
         "/terminate",
         body,
         "UE policy terminate",
@@ -1312,6 +1312,7 @@ pub(crate) async fn post_current_decision(
     let answer = send_notification_post_answer(
         nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_UPDATE,
         uri,
+        sess.consumer().as_ref(),
         "/update",
         &prepared.body,
         sm_notify::ANSWER_TIMEOUT,
@@ -1558,6 +1559,7 @@ fn notify_unrestorable_associations(
                 if spawn_notification(
                     nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_TERMINATION,
                     notification_uri.to_string(),
+                    entry.consumer.clone(),
                     "/terminate",
                     body,
                     "SM policy terminate",
@@ -1629,6 +1631,7 @@ pub fn pcf_sbi_send_policyauthorization_terminate_notify_for(app: &crate::contex
     spawn_notification(
         nextgcore_sbi::callback::Callback::NPCF_POLICY_AUTHORIZATION_TERMINATION,
         uri,
+        Consumer::verified(app.owner.as_deref()),
         "/terminate",
         body,
         "AF terminate",
@@ -1667,10 +1670,17 @@ fn record_terminate_for_test(app: &crate::context::PcfApp) {
 /// #2221: send an AF `EventsNotification` already built (`body`, TS 29.514
 /// §4.2.5) to `uri` + `/notify`, as [`crate::af_events`]
 /// sends the ones that carry only events.
-pub fn pcf_sbi_send_af_events_notification(uri: String, body: serde_json::Value) -> bool {
+///
+/// `app` is the app session, or one of those of the same AF, that the report is for.
+pub fn pcf_sbi_send_af_events_notification(
+    uri: String,
+    app: &crate::context::PcfApp,
+    body: serde_json::Value,
+) -> bool {
     spawn_notification(
         nextgcore_sbi::callback::Callback::NPCF_POLICY_AUTHORIZATION_EVENT,
         uri,
+        Consumer::verified(app.owner.as_deref()),
         "/notify",
         body,
         "AF QoS monitoring",
@@ -4102,6 +4112,7 @@ mod tests {
             notify_unrestorable_associations(vec![crate::context::UnrestorableAssociation {
                 sm_policy_id: Some("pol-193-wire".to_string()),
                 notification_uri: Some(notif_uri.clone()),
+                consumer: None,
                 reason: "policy association could not be restored: test".to_string(),
             }]);
         assert_eq!((notified, unnotifiable), (1, 0));
@@ -4139,6 +4150,7 @@ mod tests {
             notify_unrestorable_associations(vec![crate::context::UnrestorableAssociation {
                 sm_policy_id: Some("pol-193-mute".to_string()),
                 notification_uri: None,
+                consumer: None,
                 reason: "policy association could not be restored: test".to_string(),
             }]);
         assert_eq!((notified, unnotifiable), (0, 1));
@@ -4158,11 +4170,13 @@ mod tests {
             crate::context::UnrestorableAssociation {
                 sm_policy_id: Some("pol-368-a".to_string()),
                 notification_uri: Some("http://127.0.0.1:1/nsmf-callback/v1/x".to_string()),
+                consumer: None,
                 reason: "policy association could not be restored: test".to_string(),
             },
             crate::context::UnrestorableAssociation {
                 sm_policy_id: Some("pol-368-b".to_string()),
                 notification_uri: None,
+                consumer: None,
                 reason: "policy association could not be restored: test".to_string(),
             },
         ]);
@@ -4420,6 +4434,7 @@ mod tests {
         let (status, answer) = send_notification_post_answer(
             nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_UPDATE,
             &uri,
+            None,
             "/update",
             &body,
             NOTIFY_ANSWER_TIMEOUT,
@@ -4530,12 +4545,14 @@ mod tests {
         assert!(pcf_send_ue_policy_terminate_notify(
             "ue-3445",
             &nf.uri(),
+            None,
             "UNSPECIFIED"
         ));
         assert_eq!(nf.next().await, "Npcf_UEPolicyControl_UpdateNotify");
         let lost = crate::context::UnrestorableAssociation {
             sm_policy_id: Some("sm-3445".to_string()),
             notification_uri: Some(nf.uri()),
+            consumer: None,
             reason: "test".to_string(),
         };
         assert_eq!(notify_unrestorable_associations(vec![lost]), (1, 0));

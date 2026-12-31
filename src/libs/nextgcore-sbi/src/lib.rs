@@ -66,6 +66,9 @@ pub mod json_patch; // RFC 6902 JSON Patch engine (shared from nssfd, issue #96)
 pub mod log_redact; // callback tokens never reach a log line (#940)
 pub mod message;
 pub mod message_priority; // SBI Message Priority: inherited by caused requests, first in overload (#2923)
+pub mod moved_consumer; // a notification to a consumer that came back at another address (#4016)
+#[cfg(test)]
+mod moved_consumer_tests;
 pub mod multipart;
 pub mod nes; // NES idle/sleep state machine (issue #22, non-normative)
 pub mod nf_addressing; // the NF host in ipv4Addresses / ipv6Addresses / fqdn by type (#1324)
