@@ -56,7 +56,7 @@ pub(crate) fn tell_the_udm(sm_context_ref: &str) {
 async fn register_and_subscribe(of: &str, b: PolicyBinding) {
     // Another session can have its reference, or its PDU session ID, by the time of an answer.
     let is_it = |now: &PolicyBinding| is_same(&now.dereg_notify_token, &b.dereg_notify_token);
-    let slice = (b.sst, b.sd.as_deref());
+    let slice = b.subscribed_slice();
     // It moved over N26, and may move back.
     let interworking = EpsInterworkingInd::WithN26;
     let uri = b.dereg_notify_token.as_ref();

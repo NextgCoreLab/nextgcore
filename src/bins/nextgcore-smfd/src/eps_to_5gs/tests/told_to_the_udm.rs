@@ -209,11 +209,22 @@ async fn a_move_does_not_need_the_udm_3584() {
         })
     })
     .await;
+    // As the UDM knows the slice of a roamer (#4011).
+    let home = crate::home_slice::HomeSlice { sst: 7, sd: None };
+    let has_it = crate::udm_restoration::change_session(
+        &moved.reference,
+        |_| true,
+        |b| b.home_slice = Some(home),
+    );
+    assert!(has_it);
     assert_eq!(handle_completed(&moved.reference, None).await.status, 200);
     answers.send(()).unwrap();
     settled().await;
     let told = moved.told();
     assert_eq!(told.len(), 2, "{told:?}");
+    for (_, _, body) in &told {
+        assert_eq!(body["singleNssai"], json!({ "sst": 7 }));
+    }
     assert_eq!(told[1].2.get("implicitUnsubscribe"), None);
     let b = moved.session();
     assert_eq!(b.udm_registration, None);
