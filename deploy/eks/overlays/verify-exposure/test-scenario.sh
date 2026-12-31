@@ -53,6 +53,11 @@ assert f"AF={ids['probe-af']} " in text
 env = {e['name']: e['value'] for e in af['env']}
 assert env == {'NEXTGCORE_NRF_TLS_SERVER_NAME': 'nrf', 'PROBE_AF_ID': ids['probe-af'], 'SBI_RT_AF_ID': ids['sbi-rt-af']}
 open(sys.argv[1] + '/af.env', 'w').writelines(f'export {k}={v}\n' for k, v in env.items())
+udm = get('Deployment', 'udm')['spec']
+assert udm['strategy'] == {'type': 'Recreate'} # one writer of the state file
+pod, (c,) = udm['template']['spec'], udm['template']['spec']['containers']
+assert c['args'][-2:] == ['--state-file', '/var/lib/nextgcore/udm-state.json'] and {'name': 'state', 'mountPath': '/var/lib/nextgcore'} in c['volumeMounts']
+assert {'name': 'state', 'persistentVolumeClaim': {'claimName': get('PersistentVolumeClaim', 'verify-exposure-udm')['metadata']['name']}} in pod['volumes']
 ees = get('Deployment', 'ees')['spec']['template']['spec']
 assert ees['initContainers'][0]['command'] == ['sh', '/ees/ees.sh', 'keys', '/keys']
 assert [v['name'] for v in ees['volumes'] if 'emptyDir' in v] == ['keys']
@@ -149,13 +154,23 @@ deliver_loss() {
 }
 left() { # ue-exposure has deregistered
   clear_ registered
-  has loss || return
+  has leg || return
   if fault other-reason; then report '{"monitoringType":"LOSS_OF_CONNECTIVITY","lossOfConnectReason":7}'; return; fi
   if fault no-loss; then return; fi
   if has off; then
     fault not-tried || log amf 'Event notification delivery failed (sub=1): notify POST to http://10.0.0.9:7777/... failed: connection'
     set_ pending
   else deliver_loss; if fault loss-twice; then deliver_loss; fi; fi
+}
+leg() { # the UDM asks the AMF for the loss of connectivity
+  set_ leg
+  fault no-leg || log udm 'EE subscription 7 (["LOSS_OF_CONNECTIVITY"]) forwarded to AMF a: http://amf/namf-evts/v1/subscriptions/1'
+}
+new_udm() { # another pod, with the state file
+  : >"${STUB}/udm.log"
+  if fault ee-lost; then set_ forgotten; fi
+  log udm "UDM state restored: 1 SDM subscriptions, $(has loss && ! has forgotten && echo 1 || echo 0) EE subscriptions, 1 UDR legs"
+  if fault asked-again && has leg; then leg; fi
 }
 location() {
   if fault no-report; then return; fi
@@ -199,8 +214,8 @@ provision() { # BODY
 }
 t8() { # BODY
   if [[ "$1" == *LOSS_OF_CONNECTIVITY* ]]; then
-    subscribed; set_ loss
-    fault no-leg || log udm 'EE subscription 7 (["LOSS_OF_CONNECTIVITY"]) forwarded to AMF a: http://amf/namf-evts/v1/subscriptions/1'
+    subscribed; set_ loss; clear_ forgotten
+    if has registered; then leg; fi
     reply 201 /3gpp-monitoring-event/v1/x/subscriptions/7 '{}'; return
   fi
   if has no-udm; then
@@ -226,7 +241,9 @@ ask() { # ROW METHOD PATH [BODY]
     "POST /3gpp-monitoring-event/v1/6b1d7e3c-0000-4000-8000-0000000480af/subscriptions") t8 "$4" ;;
     "GET /3gpp-monitoring-event/"*/7) if fault own-gone; then reply 404; else reply 200 '' '{}'; fi ;;
     "DELETE /3gpp-monitoring-event/"*/3) if fault own-ended; then reply 404; else reply 204; fi ;;
-    "DELETE /3gpp-monitoring-event/"*/7) clear_ loss; reply 204 ;;
+    "DELETE /3gpp-monitoring-event/"*/7)
+      if has leg && ! has forgotten && ! fault leg-stays; then log udm 'Namf_EventExposure_Unsubscribe http://amf/namf-evts/v1/subscriptions/1: status=204'; fi
+      clear_ loss leg; reply 204 ;;
     "POST /nnef-eventexposure/v1/subscriptions")
       if [[ "$4" == *UE_COMM* ]]; then
         if fault half-made; then subscribed; fi
@@ -302,7 +319,11 @@ case "$*" in
   "rollout restart deployment/amf") : >"${STUB}/amf.log" ;;
   "rollout restart deployment/udr") if has empty; then clear_ empty; lost_data; fi ;;
   "scale deployment/ue-exposure --replicas=0" | "scale deployment/gnb-2 --replicas=0") ;;
-  "scale deployment/ue-exposure --replicas=1") fault no-start || set_ registered ;;
+  "rollout restart deployment/udm") new_udm ;;
+  "scale deployment/ue-exposure --replicas=1")
+    if fault no-start; then exit; fi
+    set_ registered
+    if has loss && ! has leg && ! has forgotten && ! fault not-asked; then leg; fi ;;
   "scale deployment/gnb-2 --replicas=1") set_ gnb-2 ;;
   "scale deployment/udr-2 --replicas=0") clear_ udr-2 ;;
   "scale deployment/udr-2 --replicas=1") set_ udr-2 ;;
@@ -404,7 +425,7 @@ restored() { # DIR: the NFs have their configuration back, and no UDM or UDR is 
   cmp -s "${T}/amf.yaml" "$1/stub/amf.yaml" && [[ ! -e "$1/stub/no-udm" && ! -e "$1/stub/no-udr" && ! -e "$1/stub/udr-2" ]] \
     && { [[ ! -e "$1/stub/udr.yaml" ]] || cmp -s "${T}/udr.yaml" "$1/stub/udr.yaml"; }
 }
-passes location events consent refused late loss groups framed nearby
+passes location events consent refused late loss groups framed nearby udm-restart
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
 python3 - "${T}" <<'PY' && ok "what the AMF, the UDR and ue-exposure are given" || nok "what the AMF, the UDR and ue-exposure are given"
 import sys, yaml
@@ -503,6 +524,13 @@ any-place|nearby|told=first -first third -third
 third-kept|nearby|no NEF: 201 204 told=first -first
 waits-for-nef|nearby|no NEF: 000
 stays-on|nearby|the NEF is not off
+ee-lost|udm-restart|first: 201 restored=no reasons=6 again=0 DELETE=204 ended=0; second: 201 restored=no asked=no reasons= DELETE=204 ended=0
+asked-again|udm-restart|restored=yes reasons=6 again=1
+leg-stays|udm-restart|DELETE=204 ended=0
+not-asked|udm-restart|restored=yes asked=no reasons=
+loss-twice|udm-restart|reasons=6 6
+no-leg|udm-restart|the AMF has no subscription
+stays|udm-restart|ue-exposure is still registered
 no-token|location|the AF has no token
 no-start|location|ue-exposure has not registered
 no-seed|refused|no subscriber

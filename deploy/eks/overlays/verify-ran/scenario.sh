@@ -309,10 +309,12 @@ stop ue || die "the UE of the base does not stop"
 # Each case_* sets `seen`. cases.txt says what it must be.
 # shellcheck source=cases.sh
 source "${here}/cases.sh"
+# shellcheck source=cases-pcf-restart.sh
+source "${here}/cases-pcf-restart.sh"
 
 finish() {
   stop ue-ran; stop gnb-ran; stop gnb2-ran
-  scale upf 1; scale ausf 1; scale ue 1
+  scale upf 1; scale ausf 1; scale pcf 1; scale ue 1
   signal amf nf-binary CONT
   am_data_back || say "the subscribers keep their am_data"
   category_back || say "a subscriber keeps its category"

@@ -19,6 +19,8 @@ CASES=""
 source "${here}/cases-nef.sh"
 # shellcheck source=cases-ees.sh
 source "${here}/cases-ees.sh"
+# shellcheck source=cases-udm-restart.sh
+source "${here}/cases-udm-restart.sh"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
 UE=999700000000111 MSISDN=821000000111
