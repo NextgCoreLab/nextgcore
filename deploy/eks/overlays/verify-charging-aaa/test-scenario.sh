@@ -56,12 +56,14 @@ PY
 
 # chf.pl: what it answers, that it writes no subscriber and no token, and its own request, for
 # which a second chf.pl is the SMF: it answers 404, as the path is none of a CHF.
+# Kubernetes sets <SERVICE>_PORT in every pod: neither script may take its port from there.
+export CHF_PORT=tcp://10.0.0.1:8000 AAA_PORT=tcp://10.0.0.1:1812 AAA_SMF_PORT=tcp://10.0.0.1:3799
 port=$((20000 + RANDOM % 9000))
 until ! (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null && ! (exec 3<>"/dev/tcp/127.0.0.1/$((port + 1))") 2>/dev/null; do port=$((port + 2)); done
 echo '{"grants": [{"grantedUnit": {"totalVolume": 1000000}, "volumeQuotaThreshold": 200000}]}' >"${T}/plan"
-CHF_PORT="${port}" CHF_PLAN="${T}/plan" perl "${here}/chf.pl" >"${T}/chf.log" 2>&1 &
+VERIFY_CHF_PORT="${port}" CHF_PLAN="${T}/plan" perl "${here}/chf.pl" >"${T}/chf.log" 2>&1 &
 chf=$!
-CHF_PORT="$((port + 1))" CHF_PLAN="${T}/none" perl "${here}/chf.pl" >"${T}/smf.log" 2>&1 &
+VERIFY_CHF_PORT="$((port + 1))" CHF_PLAN="${T}/none" perl "${here}/chf.pl" >"${T}/smf.log" 2>&1 &
 smf=$!
 trap 'kill "${chf}" "${smf}" 2>/dev/null; rm -rf "${T}"' EXIT
 said() { local _; for _ in {1..100}; do grep -qE -- "$1" "${T}/chf.log" && return; sleep 0.1; done; return 1; }
@@ -110,7 +112,7 @@ kill "${chf}" "${smf}"
 mkdir "${T}/secret"
 printf 'a-shared-secret' >"${T}/secret/shared"; printf 'someone@office' >"${T}/secret/identity"; printf 'a-password' >"${T}/secret/password"
 echo 'ambr=10,20 address=10.45.7.7 route=192.0.2.64/28' >"${T}/aaa.plan"
-AAA_SECRETS="${T}/secret" AAA_PLAN="${T}/aaa.plan" AAA_PORT="${port}" AAA_SMF_PORT="$((port + 1))" perl "${here}/aaa.pl" >"${T}/aaa.log" 2>&1 &
+AAA_SECRETS="${T}/secret" AAA_PLAN="${T}/aaa.plan" VERIFY_AAA_PORT="${port}" VERIFY_AAA_SMF_PORT="$((port + 1))" perl "${here}/aaa.pl" >"${T}/aaa.log" 2>&1 &
 aaa=$!
 trap 'kill "${aaa}" 2>/dev/null; rm -rf "${T}"' EXIT
 for _ in {1..50}; do grep -q ready "${T}/aaa.log" && break; sleep 0.1; done

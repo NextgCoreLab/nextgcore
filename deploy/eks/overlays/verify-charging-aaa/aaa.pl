@@ -133,7 +133,7 @@ sub ask { # SOCKET SMF: what the plan asks of the session
     my $secret = $plan{forged} ? "$shared-" : $shared;
     my $id = ord random(1);
     my $packet = signed($code, $id, "\0" x 16, $secret, attribute(44, $session // '-'), attribute(55, pack 'N', time), $plan{coa} ? ambr($plan{coa}) : ());
-    send $socket, $packet, 0, pack_sockaddr_in($ENV{AAA_SMF_PORT} // 3799, $smf);
+    send $socket, $packet, 0, pack_sockaddr_in($ENV{VERIFY_AAA_SMF_PORT} // 3799, $smf);
     my ($said, $end) = ('none', time + 4);
     while ((my $left = $end - time) > 0) {
         vec(my $r = '', fileno $socket, 1) = 1;
@@ -151,7 +151,7 @@ sub ask { # SOCKET SMF: what the plan asks of the session
 sub run {
     $| = 1;
     ($shared, $identity, $password) = map { file($_) } qw(shared identity password);
-    my $socket = IO::Socket::INET->new(Proto => 'udp', LocalPort => $ENV{AAA_PORT} // 1812) or die "no port: $!\n";
+    my $socket = IO::Socket::INET->new(Proto => 'udp', LocalPort => $ENV{VERIFY_AAA_PORT} // 1812) or die "no port: $!\n";
     show('ready');
     my ($known, $smf) = ('', undef);
     while (1) {
