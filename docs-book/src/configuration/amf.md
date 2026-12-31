@@ -340,7 +340,7 @@ amf:
 ```
 
 - **Default.** The list is empty: a UE counts for the S-NSSAI of this PLMN only. So does a UE whose home PLMN is not in the list. An entry for the serving PLMN has no effect.
-- **NSACF.** Give the NSACF the maximum of the home PLMN first, see [Roamers](nsacf.md#roamers-4020). The SMF has the same setting for the PDU sessions, `smf.nsac_home_plmns`.
+- **NSACF.** Give the NSACF the maximum of the home PLMN first, see [Roamers](nsacf.md#roamers-4020). The SMF has [the same setting](smf.md#roamers-the-s-nssai-of-the-home-plmn-4020) for the PDU sessions.
 - **Home S-NSSAI.** The one that the NSSF gives for the slice, else the one that the UE names and is subscribed to. A slice without a mapping that is itself in the subscription stands for itself.
 - **One of the two is refused.** The UE does not get the slice, and what the other one got is given back.
 - **The NSACF has no maximum for the S-NSSAI of the home PLMN** (`SLICE_NOT_FOUND`). The UE is not limited by it, and it is not named in the DECREASE.
