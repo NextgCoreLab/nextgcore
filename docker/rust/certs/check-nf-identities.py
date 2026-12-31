@@ -101,6 +101,9 @@ compose files in step:
    http://127.0.0.1:<port>: no other pod or host can be reached there, and a
    stand-in for an NRF in Perl has no TLS. Any other plaintext address on the
    line is refused as everywhere, localhost included.
+   The other exception is deploy/eks/overlays/verify-update/0.1.0/*.yaml: the
+   files of release 0.1.0, whose NRF has no TLS. verify-update runs that release
+   to update it. There, and nowhere else, a line may name http://nrf:7777.
 
 7. Helm (deploy/helm/nextgcore; --helm): the chart derives each NF's
    nfInstanceId and lists it in the rendered <release>-nf-identities
@@ -152,11 +155,14 @@ NRF_PATH = re.compile(r'http://(?:nrf[.:]|[^\s"\'`]*/nnrf-)', re.I)
 REPO_DIR = os.path.dirname(os.path.dirname(COMPOSE_DIR))
 # Recorded answers of an overlay's self-test, which configure nothing.
 RECORDED = re.compile(r'/overlays/verify-[a-z0-9-]+/recorded\.(txt|tsv)$')
-# Rule 5's one exception: the pod's own loopback, in a verify overlay.
+# Rule 5's first exception: the pod's own loopback, in a verify overlay.
 VERIFY_OVERLAY = re.compile(r'deploy/eks/overlays/verify-[a-z0-9-]+/')
 PLAINTEXT = re.compile(r'http://', re.I)
 OWN_LOOPBACK = re.compile(
     r'http://127\.0\.0\.1:(?:[0-9]+|\$[A-Za-z0-9_]+|\$\{[A-Za-z0-9_]+\})(?=[/"\'\s]|\Z)')
+# The second: the NRF of release 0.1.0, in the files that verify-update starts that release with.
+FILES_OF_0_1_0 = re.compile(r'deploy/eks/overlays/verify-update/0\.1\.0/[a-z]+\.yaml\Z')
+NRF_OF_0_1_0 = re.compile(r'http://nrf:7777(?=["\'\s]|\Z)')
 K8S_DIRS = ('k8s', os.path.join('deploy', 'eks'))
 HELM_DIR = os.path.join('deploy', 'helm')
 HELM_CHART = os.path.join(REPO_DIR, HELM_DIR, 'nextgcore')
@@ -531,6 +537,9 @@ def plaintext_nrf_uris(fname, text):
                 or NRF_PATH.search(code):
             if VERIFY_OVERLAY.match(fname) \
                     and len(OWN_LOOPBACK.findall(code)) == len(PLAINTEXT.findall(code)):
+                continue
+            if FILES_OF_0_1_0.match(fname) \
+                    and len(NRF_OF_0_1_0.findall(code)) == len(PLAINTEXT.findall(code)):
                 continue
             errors.append('%s:%d: NRF URI over plaintext http:// (every shipped NRF serves '
                           'TLS, #1617): %s' % (fname, num, code.strip()))
@@ -1535,6 +1544,17 @@ def self_test():
                 '"http://127.0.0.1:9" "HTTP://nrf:7777"', 'http://nrf:7777 http://127.0.0.1:9'):
         for text in ('nrf-uri ' + uri, 'nrf:\n  - uri: ' + uri):
             assert len(plaintext_nrf_uris(overlay, text + '\n')) == 1, text
+    # The NRF of release 0.1.0, in the files of that release only.
+    old = 'nrf:\n  - uri: http://nrf:7777\n'
+    assert plaintext_nrf_uris(overlays + 'verify-update/0.1.0/amf.yaml', old) == []
+    for fname in (overlays + 'verify-update/amf.yaml', overlays + 'verify-update/0.1.0/start.sh',
+                  overlays + 'verify-update/0.1.0/x/amf.yaml', overlays + 'verify-update/0x1.0/amf.yaml',
+                  overlays + 'verify-x/0.1.0/amf.yaml', overlays + 'demo/0.1.0/amf.yaml',
+                  'k8s/' + overlays + 'verify-update/0.1.0/amf.yaml', 'k8s/nrf.yaml', 'configs/amf.yaml'):
+        assert len(plaintext_nrf_uris(fname, old)) == 1, fname
+    for uri in ('http://nrf:7778', 'http://nrf:77770', 'http://nrf', 'http://nrf:7777@other', 'http://nrf.example:7777',
+                'http://10.0.0.1:7777', 'http://nrf:7777 http://10.0.0.1:7777'):
+        assert len(plaintext_nrf_uris(overlays + 'verify-update/0.1.0/amf.yaml', 'nrf:\n  - uri: %s\n' % uri)) == 1, uri
     assert RECORDED.search('/r/deploy/eks/overlays/verify-scp/recorded.txt')
     for path in ('verify-scp/scenario.sh', 'verify-scp/recorded.yaml', 'demo-x/recorded.txt'):
         assert not RECORDED.search('/r/deploy/eks/overlays/' + path), path
