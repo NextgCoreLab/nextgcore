@@ -904,14 +904,17 @@ async fn select_slices(
                 || !slices.rejected_in_plmn.is_empty()
                 || slices.allowed.is_empty()
                 || crate::slice_mapping::requests_another(ue)));
-    // `amf.ask_nssf`: for the rest that it says.
-    let is_asked = always_ask
-        && !subscription.has_none
-        && match ue.registration_type {
-            gmm_build::registration_type::EMERGENCY => false,
-            gmm_build::registration_type::INITIAL => true,
-            _ => crate::slice_information::is_in_a_new_area(ue),
-        };
+    // `amf.ask_nssf`: for the rest that it says. #4041: and which slice at home each one of a
+    // roamer stands for, as the same value can be another slice there. An answer that another
+    // AMF passed on has said it.
+    let is_asked = (is_mapped && known.is_none())
+        || (always_ask
+            && !subscription.has_none
+            && match ue.registration_type {
+                gmm_build::registration_type::EMERGENCY => false,
+                gmm_build::registration_type::INITIAL => true,
+                _ => crate::slice_information::is_in_a_new_area(ue),
+            });
     if is_needed || is_asked {
         let until = until.min(tokio::time::Instant::now() + NSSF_WAIT);
         let answer = within(until, async {
@@ -940,12 +943,15 @@ async fn select_slices(
             Ok(answer) => {
                 use crate::slice_selection::{apply_nssf, apply_nssf_to_roamer, needs_configured};
                 let mut own = std::mem::take(slices);
+                // Those of `amf.allow_all_subscribed_nssai`: the question does not name them.
+                let mut added = own.allowed.clone();
+                added.retain(|s| add_subscribed && !crate::slice_selection::holds(requested, s));
                 let mut mapping = answer.mapping();
                 if mapping.is_empty() {
                     mapping = std::mem::take(&mut own.mapping);
                 }
                 *slices = match is_mapped {
-                    true => apply_nssf_to_roamer(own, &answer, subscription, &supported),
+                    true => apply_nssf_to_roamer(own, &answer, subscription, &supported, &added),
                     false => apply_nssf(own, &answer),
                 };
                 slices.mapping = mapping;

@@ -596,11 +596,15 @@ pub fn apply_nssf(mut own: Selection, answer: &NssfAnswer) -> Selection {
 /// `supported` here, and whose S-NSSAI of the home PLMN is subscribed where the answer says it.
 /// What the answer does not name stays as in `own`, and so does the Allowed NSSAI when none of
 /// the answer's can be taken.
+///
+/// `added` are the ones of `own` that the NSSF was not asked about. They stay, unless the
+/// answer is against it.
 pub fn apply_nssf_to_roamer(
     own: Selection,
     answer: &NssfAnswer,
     subscription: &Subscription,
     supported: &[SNssai],
+    added: &[SNssai],
 ) -> Selection {
     let is_subscribed = |home: &SNssai| {
         let mut all = subscription.slices.iter();
@@ -613,10 +617,29 @@ pub fn apply_nssf_to_roamer(
             allowed.push(s);
         }
     }
-    allowed.truncate(MAX_ALLOWED);
     if allowed.is_empty() {
         allowed.clone_from(&own.allowed);
     }
+    let at_home = |s: &SNssai| answer.home_of(s).map_or_else(|| normal(s), normal);
+    let mut common = CommonGroup::of(&subscription.slices);
+    for s in &allowed {
+        common.take(&at_home(s));
+    }
+    let configured: Vec<SNssai> = answer
+        .configured
+        .iter()
+        .map(|c| c.s_nssai.clone())
+        .collect();
+    for s in added {
+        let is_of_the_ue = (configured.is_empty() || holds(&configured, s))
+            && !holds(&answer.rejected_in_plmn, s)
+            && !holds(&answer.rejected_in_ta, s)
+            && is_subscribed(&at_home(s));
+        if is_of_the_ue && !holds(&allowed, s) && common.take(&at_home(s)) {
+            allowed.push(s.clone());
+        }
+    }
+    allowed.truncate(MAX_ALLOWED);
     let mut out = Selection {
         no_common_group: own.no_common_group,
         ..Selection::default()
@@ -1072,10 +1095,46 @@ mod tests {
             let own = subscription.select(&all(requested), &supported, false);
             assert_eq!(own.allowed, [s(1)]);
             let got = NssfAnswer::from_json(&answer);
-            let got = apply_nssf_to_roamer(own, &got, &subscription, &supported);
+            let got = apply_nssf_to_roamer(own, &got, &subscription, &supported, &[]);
             let got = [got.allowed, got.rejected_in_plmn, got.rejected_in_area];
             assert_eq!(got, wanted.map(all), "{requested:?} {answer}");
         }
+        // `amf.allow_all_subscribed_nssai`: the NSSF was not asked about SST 2 by its name.
+        let two = serde_json::json!([{ "configuredSnssai": { "sst": 2 } }]);
+        let other = serde_json::json!([{ "configuredSnssai": { "sst": 2 },
+            "mappedHomeSnssai": { "sst": 3 } }]);
+        let one = [(1, None)];
+        for (answer, wanted) in [
+            (allowed(&one), &[1, 2][..]),
+            (with(&one, "configuredNssai", two), &[1, 2]),
+            // It is another slice here, or not of this UE.
+            (with(&one, "configuredNssai", other), &[1]),
+            (
+                with(
+                    &one,
+                    "configuredNssai",
+                    serde_json::json!([{ "configuredSnssai": { "sst": 1 } }]),
+                ),
+                &[1],
+            ),
+            (with(&one, "rejectedNssaiInPlmn", sst(2)), &[1]),
+            (with(&one, "rejectedNssaiInTa", sst(2)), &[1]),
+        ] {
+            let own = subscription.select(&[s(1)], &[], true);
+            assert_eq!(own.allowed, [s(1), s(2)]);
+            let got = NssfAnswer::from_json(&answer);
+            let got = apply_nssf_to_roamer(own, &got, &subscription, &[], &[s(2)]);
+            assert_eq!(got.allowed, all(wanted), "{answer}");
+        }
+        // Without a group in common it is not added.
+        let grouped = Subscription {
+            slices: in_groups(&[(1, &["a"], true), (2, &["b"], false)]),
+            ..Subscription::default()
+        };
+        let got = NssfAnswer::from_json(&allowed(&one));
+        let got = apply_nssf_to_roamer(Selection::default(), &got, &grouped, &[], &[s(2)]);
+        assert_eq!(got.allowed, [s(1)]);
+
         // Another AMF gets the mapping too.
         let mut container = serde_json::json!({});
         let answer = NssfAnswer::from_json(&allowed(&both));
