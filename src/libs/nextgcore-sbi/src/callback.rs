@@ -206,6 +206,33 @@ impl CallbackUri {
         format!("{}://{authority}", self.scheme)
     }
 
+    pub(crate) fn scheme(&self) -> UriScheme {
+        self.scheme
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The same path at another address of the consumer (TS 29.500 §6.5.3.2).
+    pub(crate) fn moved(&self, scheme: UriScheme, host: String, port: u16) -> Self {
+        Self {
+            scheme,
+            host,
+            port,
+            path: self.path.clone(),
+        }
+    }
+
+    pub(crate) fn without_path(mut self) -> Self {
+        self.path = "/".to_string();
+        self
+    }
+
     /// The configuration of a client for it: `https` with the certificates of this NF,
     /// `http` in clear. The requests go through the SCP, if there is one.
     pub fn client_config(&self) -> SbiClientConfig {

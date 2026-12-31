@@ -1779,6 +1779,8 @@ async fn create_at(
         "pduSessionType": pdu_session_type_name(ctx.pdu_session_type),
         "dnn": ctx.dnn,
         "notificationUri": ctx.notification_uri,
+        // #4016: whom the PCF looks for when nobody is at the address of the URI any more.
+        "smfId": nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Smf),
         "sliceInfo": slice_info,
         "suppFeat": sm_policy_supported_features(),
     });
@@ -4039,6 +4041,10 @@ mod tests {
             // PCF can ask it to restore a P-CSCF (TS 29.512 §4.2.3.18).
             // #2208 review M1: byte for byte what it was before, by default.
             assert_eq!(body["suppFeat"], "4000110", "body was {body}");
+            // #4016
+            let smf =
+                nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Smf);
+            assert_eq!(body["smfId"], smf, "body was {body}");
 
             // Only one direction stated: nothing is reported, because `Ambr` cannot
             // express half a pair and a defaulted zero would bound the subscriber to
