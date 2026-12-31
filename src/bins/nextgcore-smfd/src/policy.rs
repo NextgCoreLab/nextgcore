@@ -1779,6 +1779,8 @@ async fn create_at(
         "pduSessionType": pdu_session_type_name(ctx.pdu_session_type),
         "dnn": ctx.dnn,
         "notificationUri": ctx.notification_uri,
+        // #4016: whom the PCF looks for when nobody is at the address of the URI any more.
+        "smfId": nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Smf),
         "sliceInfo": slice_info,
         "suppFeat": sm_policy_supported_features(),
     });
@@ -2376,6 +2378,7 @@ pub fn build_establishment_accept(
         ipv6_iid,
         sst,
         sd,
+        None,
         dnn,
         cause_5gsm,
         dns_servers,
@@ -2405,6 +2408,8 @@ pub fn build_establishment_accept_with(
     ipv6_iid: [u8; 8],
     sst: u8,
     sd: Option<u32>,
+    // #4011: of the home PLMN of a roamer.
+    home: Option<&crate::home_slice::HomeSlice>,
     dnn: &str,
     cause_5gsm: Option<u8>,
     // `dns_servers`: DNS servers for the ePCO IE (TS 24.501 §6.6.1); empty omits
@@ -2519,13 +2524,7 @@ pub fn build_establishment_accept_with(
 
     // S-NSSAI (IEI 0x22, TLV) — included whenever the AMF supplied an S-NSSAI,
     // i.e. the normal 5G SA case (TS 24.501 §8.3.2.5). smfd-04.
-    let mut snssai = Vec::with_capacity(4);
-    snssai.push(sst);
-    if let Some(sd) = sd {
-        snssai.push(((sd >> 16) & 0xff) as u8);
-        snssai.push(((sd >> 8) & 0xff) as u8);
-        snssai.push((sd & 0xff) as u8);
-    }
+    let snssai = crate::home_slice::nas_value(sst, sd, home);
     msg.push(0x22);
     msg.push(snssai.len() as u8);
     msg.extend_from_slice(&snssai);
@@ -4042,6 +4041,10 @@ mod tests {
             // PCF can ask it to restore a P-CSCF (TS 29.512 §4.2.3.18).
             // #2208 review M1: byte for byte what it was before, by default.
             assert_eq!(body["suppFeat"], "4000110", "body was {body}");
+            // #4016
+            let smf =
+                nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Smf);
+            assert_eq!(body["smfId"], smf, "body was {body}");
 
             // Only one direction stated: nothing is reported, because `Ambr` cannot
             // express half a pair and a defaulted zero would bound the subscriber to

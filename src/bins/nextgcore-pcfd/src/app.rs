@@ -11,6 +11,7 @@ use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::moved_consumer::Consumer;
 use nextgcore_sbi::server::{
     send_bad_request, send_method_not_allowed, send_not_found, SbiServer,
     SbiServerConfig as NextgcoreSbiServerConfig,
@@ -3339,6 +3340,7 @@ pub async fn handle_ue_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
         sbi_path::pcf_send_ue_policy_terminate_notify(
             pol_asso_id,
             &assoc.notification_uri,
+            Consumer::verified(assoc.owner.as_deref()),
             "UE_SUBSCRIPTION",
         );
     }
@@ -3804,6 +3806,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
 
             // #1937: bound to the SMF that created it.
             sess.owner = owner.clone();
+            sess.smf_id = policy_data["smfId"].as_str().map(str::to_string);
             // Persist context data needed for outbound notifications
             sess.notification_uri = Some(notification_uri.to_string());
             sess.dnn = Some(dnn.to_string());
@@ -6310,7 +6313,7 @@ fn forward_qos_mon_reports(sess: &PcfSess, reports: &[serde_json::Value]) -> usi
             continue;
         };
         let body = crate::qos_mon::af_notification(&app.app_session_id, &af);
-        if sbi_path::pcf_sbi_send_af_events_notification(uri, body) {
+        if sbi_path::pcf_sbi_send_af_events_notification(uri, &app, body) {
             sent += 1;
         }
     }

@@ -1516,6 +1516,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         first_ue_modification_pending: true,
                         sst: sess.s_nssai.sst,
                         sd: sd_hex.clone(),
+                        home_slice: None,
                         sdm_subscription_id: None,
                         sdm_subscription_udm: None,
                         sdm_subscription_expiry: None,

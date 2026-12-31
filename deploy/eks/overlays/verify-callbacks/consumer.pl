@@ -8,7 +8,8 @@
 # Each request is answered with 204, and is a line of the log: `got PORT BODY`. The headers are
 # not read, so there is no HPACK here. Perl is that of the NF images (perl-base), which has no
 # TLS: `openssl s_server` does it, one process for each port and connection. It writes the
-# subject of the client's certificate to the log.
+# subject of the client's certificate in pieces, so its lines come to the log through this one:
+# two processes would mix theirs.
 use strict;
 use warnings;
 use IO::Socket::INET;
@@ -65,16 +66,26 @@ sub taken { # PORT SOCKET [PID]
 sub with_tls { # PORT: a process that takes one connection there; what is in it is on our socket
     my ($port) = @_;
     socketpair(my $ours, my $its, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or die "no socket: $!\n";
+    pipe(my $said, my $says) or die "no pipe: $!\n";
     my $pid = fork // die "no process: $!\n";
     if (!$pid) {
         $SIG{TERM} = 'DEFAULT';
-        open(STDIN, '<&', $its) && open(STDOUT, '>&', $its) or die "no socket: $!\n";
+        open(STDIN, '<&', $its) && open(STDOUT, '>&', $its) && open(STDERR, '>&', $says) or die "no socket: $!\n";
         exec 'openssl', 's_server', '-accept', $port, '-naccept', 1, '-quiet', '-alpn', 'h2',
             '-cert', $cert, '-key', $key, '-CAfile', $ca, '-Verify', 3, '-verify_return_error';
         die "no openssl: $!\n";
     }
     close $its;
+    close $says;
     taken($port, $ours, $pid);
+    $connection{ fileno $said } = { said => $said, in => '' };
+}
+sub relay { # CONNECTION: the whole lines that openssl has written; false when it is over
+    my ($c) = @_;
+    my $more = sysread $c->{said}, $c->{in}, 65536, length $c->{in};
+    $c->{in} .= "\n" if !$more && length $c->{in};
+    print $1 while $c->{in} =~ s/\A(.*\n)//;
+    return $more;
 }
 
 $SIG{TERM} = sub { kill 'TERM', grep { $_ } map { $_->{pid} } values %connection; exit };
@@ -92,6 +103,10 @@ while (1) {
     next if select($ready, undef, undef, undef) < 1;
     for my $n (grep { vec $ready, $_, 1 } keys %connection) {
         my $c = $connection{$n};
+        if ($c->{said}) {
+            relay($c) or delete $connection{$n};
+            next;
+        }
         next if serve($c);
         delete $connection{$n};
         close $c->{socket};
