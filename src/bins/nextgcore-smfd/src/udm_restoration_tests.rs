@@ -195,13 +195,19 @@ async fn the_affected_sessions_are_restored_3567() {
     change(&of[0], |b| {
         let registration = b.udm_registration.as_mut().unwrap();
         registration.eps_interworking = EpsInterworkingInd::WithN26;
+        // The UDM knows a roamer's slice by that of the home PLMN (#4011).
+        let sd = std::mem::take(&mut b.sd);
+        b.home_slice = Some(crate::home_slice::HomeSlice { sst: 1, sd });
+        b.sst = 5;
     });
     // The UDM took no registration, and has no subscription.
     change(&of[1], |b| {
         (b.udm_registration, b.sdm_subscription_id) = (None, None);
     });
     // On another slice.
-    change(&of[3], |b| b.sst = 2);
+    change(&of[3], |b| {
+        b.home_slice = Some(crate::home_slice::HomeSlice { sst: 2, sd: None });
+    });
     let slices = json!([{ "sst": 1, "sd": "010203" }]);
     let before = now();
     rig.notify(json!({ "sNssaiList": slices, "dnnList": ["internet"] }))

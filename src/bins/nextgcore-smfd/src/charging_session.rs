@@ -999,11 +999,15 @@ pub(crate) fn information(b: &PolicyBinding, charging_id: u32, started: i64) -> 
     if let Some(sd) = &b.sd {
         snssai["sd"] = sd.as_str().into();
     }
+    let mut slicing = json!({ "sNSSAI": snssai });
+    if let Some(home) = &b.home_slice {
+        slicing["hPlmnSNSSAI"] = home.to_json();
+    }
     let ambr = |ul, dl| json!({ "uplink": format_bitrate(ul), "downlink": format_bitrate(dl) });
     let mut session = json!({
         "pduSessionID": b.psi,
         "dnnId": b.dnn,
-        "networkSlicingInfo": { "sNSSAI": snssai },
+        "networkSlicingInfo": slicing,
         "pduType": pdu_session_type_name(b.pdu_session_type),
         "authorizedQoSInformation": { "5qi": b.five_qi },
         "authorizedSessionAMBR": ambr(b.ambr_ul_bps, b.ambr_dl_bps),

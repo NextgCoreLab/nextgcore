@@ -62,3 +62,8 @@ moved-address first=delete took=200 gave=204 af=201 on=second bindings=1
 udr-data-set search=pcf data=udr spare=0 decided=yes warned=0
 udr-data-set search=pcf udr=gone data=default spare=0 decided=yes warned=1
 udr-data-set search=scp data=udr spare=0 decided=yes warned=0
+# lost-subscription (#4002): the UDR loses the subscription twice. The first time the data stays, and the PCF reads it and
+# tells nobody. The second time the category and the charging change, and the AMF and the SMF are each told once.
+lost-subscription am=201 subscriptions=1
+lost-subscription data=same again=1 read=yes amf=0 rfsp=none smf=0 online=none
+lost-subscription data=changed again=1 read=yes amf=1 rfsp=7 smf=1 online=1

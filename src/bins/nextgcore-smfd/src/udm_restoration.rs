@@ -172,9 +172,10 @@ fn who_has(supi: &str, psi: u8) -> Now {
 
 /// Whether what the UDM has for the session may be lost.
 fn is_affected(loss: &DataLoss, session: &PolicyBinding) -> bool {
-    let mut slice = json!({ "sst": session.sst });
-    if let Some(sd) = &session.sd {
-        slice["sd"] = sd.as_str().into();
+    let (sst, sd) = session.subscribed_slice();
+    let mut slice = json!({ "sst": sst });
+    if let Some(sd) = sd {
+        slice["sd"] = sd.into();
     }
     loss.affects(&Affected {
         supi: &session.supi,
@@ -400,7 +401,7 @@ impl UdmRestoration {
         let mut body = crate::udm::registration_body(
             b.psi,
             &b.dnn,
-            (b.sst, b.sd.as_deref()),
+            b.subscribed_slice(),
             (mcc, mnc),
             registration.eps_interworking,
             uri.as_deref(),
@@ -487,7 +488,7 @@ impl UdmRestoration {
             &b.supi,
             &crate::sdm_notify_uri(of, &token),
             &b.dnn,
-            (b.sst, b.sd.as_deref()),
+            b.subscribed_slice(),
             registration.is_some(),
         );
         let since = registration.filter(|_| !owed.active && !has_user_plane(of));

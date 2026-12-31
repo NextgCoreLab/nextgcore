@@ -132,7 +132,8 @@ async fn renew(of: &str, b: &PolicyBinding, now: i64) -> Option<bool> {
 async fn subscribe_again(of: &str, b: &PolicyBinding) -> Option<SdmSubscription> {
     let uri = crate::sdm_notify_uri(of, b.sdm_notify_token.as_ref()?);
     let registered = b.udm_registration.is_some();
-    udm::subscribe_sm_data(&b.supi, &uri, &b.dnn, b.sst, b.sd.as_deref(), registered).await
+    let (sst, sd) = b.subscribed_slice();
+    udm::subscribe_sm_data(&b.supi, &uri, &b.dnn, sst, sd, registered).await
 }
 
 /// The session has the subscription `made` now, and follows the data. One that is not there

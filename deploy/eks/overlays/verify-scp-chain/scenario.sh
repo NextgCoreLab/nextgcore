@@ -46,10 +46,10 @@ ue_state() { # SECS: what the UE reaches in that time, after it was started agai
   wait_for "$1" registered || { printf 'not registered'; return; }
   wait_for "${SHORT}" session && printf 'registered with a session' || printf 'registered without a session'
 }
-udm_2_listed() { # by the NRF, as a UDM that can be used
-  "${K[@]}" exec deploy/pcf -c pcf -- curl -s --http2 --max-time 10 --cacert /etc/nextgcore/certs/ca.crt \
-    --cert /etc/nextgcore/certs/pcf.crt --key /etc/nextgcore/certs/pcf.key \
-    'https://nrf:7777/nnrf-disc/v1/nf-instances?target-nf-type=UDM&requester-nf-type=PCF' \
+udm_2_listed() { # by the NRF, for an AMF: the UDM is there for its consumers only (allowedNfTypes)
+  "${K[@]}" exec deploy/amf -c amf -- curl -s --http2 --max-time 10 --cacert /etc/nextgcore/certs/ca.crt \
+    --cert /etc/nextgcore/certs/amf.crt --key /etc/nextgcore/certs/amf.key \
+    'https://nrf:7777/nnrf-disc/v1/nf-instances?target-nf-type=UDM&requester-nf-type=AMF' \
     </dev/null 2>/dev/null >"${S}/udms.json"
   grep -q "${UDM_2}" "${S}/udms.json"
 }

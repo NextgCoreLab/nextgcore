@@ -1,0 +1,17 @@
+db_uri: mongodb://mongodb:27017/nextgcore
+logger:
+  file:
+    path: /var/log/nextgcore/udr.log
+  level: info
+global:
+  max:
+    ue: 1024
+    peer: 64
+udr:
+  sbi:
+    server:
+      - address: 0.0.0.0
+        port: 7777
+    client:
+      nrf:
+        - uri: http://nrf:7777
