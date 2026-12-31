@@ -13,6 +13,42 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **From 0.1.0: the NFs do not start with the old deployment files** (#3991). Stop the core, back up
+  MongoDB and the state files, take the deployment files of this release and put your own values into
+  them. What the files of 0.1.0 lack:
+  - `NEXTGCORE_SBI_PROFILE`. Without it the profile is `production`, and an NF without certificates
+    refuses to start. For a lab set `dev` for every NF (cleartext h2c, no token verification). For
+    production give each NF its certificate, key and CA; the message at the start names the
+    variables.
+  - TLS at the NRF, under `dev` too: `nrf.sbi.server[0].tls`, `https` NRF URIs, and for each NF
+    `NEXTGCORE_NRF_TLS_CA`, `NEXTGCORE_NRF_TLS_CLIENT_CERT`, `NEXTGCORE_NRF_TLS_CLIENT_KEY` and
+    `NEXTGCORE_<NF>_INSTANCE_ID`, the ID that its certificate names. Without them the NRF refuses the
+    registration with 400 `INVALID_CLIENT`.
+  - Quotes around every `mcc` and `mnc`. The AMF, the MME and the NRF (`nrf.serving`, #3992) do not
+    start with a number, because its leading zeros are lost.
+  - `nssf.sbi.oauth2.require: false` for a lab. The NSSF asks for access tokens under `dev` too, and
+    answers an AMF without one with 401.
+  - The peers of the UPF: `UPF_PFCP_ALLOWED_PEERS` or `--pfcp-allowed-peers`. Without it the UPF
+    refuses every PFCP association. For the SGW-U it is `SGWU_PFCP_ALLOWED_PEERS`.
+  - An address to advertise where an NF listens on 0.0.0.0: `NEXTGCORE_SBI_ADVERTISE` or
+    `<nf>.sbi.server[0].advertise`. The AMF and the SMF refuse to start without it, the others do not
+    register.
+
+  A session then has its subscribed Session-AMBR, where 0.1.0 with its compose files gave the built-in
+  100 Mbit/s. Update the gNB and UE simulators with the core.
+
+  Docker Compose: use the `docker-compose.yml` of this release, whose service `sbi-tls` issues
+  development certificates. Kubernetes manifests: `k8s/deploy.sh`, or `k8s/nf-tls-secrets.sh` for the
+  Secrets and then the manifests. Helm: uninstall the old release and install the new chart with
+  `global.siteId` and `global.nrfTls.secretVersion` (`deploy/helm/nextgcore/README.md`); a
+  `helm upgrade` cannot make a Service headless. **The MongoDB of the new chart starts empty.** Keep
+  the volume claim of your database, and set `mongodb.enabled=false` and `mongodb.uriSecret.name` for
+  a database of your own, or restore the backup.
+- **Helm: values that only the 0.1.0 chart had fail the render** (#3995): `amf.config.plmn`,
+  `amf.config.guami`, `smf.config.subnet`, `smf.config.dnn`, `upf.config.tunIp`,
+  `upf.config.tunPrefix` and `mongodb.auth`. The message names the new keys. `mongodb.enabled=false`
+  now needs `mongodb.uriSecret.name` or `mongodb.externalUri`.
+- **scpd has no `--max-assoc` any more**, and an unknown option stops the start: remove it.
 - **scpd checks who the consumer of a Model D request is before it requests an access token** (TS
   33.501 §13.4.1.3.2). The instance ID and NF type in `3gpp-Sbi-Discovery-requester-nf-instance-id`
   and `-requester-nf-type` must be shown by the client certificate of the connection or by the

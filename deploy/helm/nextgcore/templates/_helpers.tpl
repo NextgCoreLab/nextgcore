@@ -57,6 +57,31 @@ https://{{ include "nextgcore.nrfHost" . }}:{{ .Values.global.sbi.port }}
 {{- end }}
 
 {{/*
+#3995: values of the 0.1.0 chart that this one does not read. Left without a word, the
+core would run with the default pool and PLMN in place of the ones in the file.
+*/}}
+{{- define "nextgcore.refuseOldValues" -}}
+{{- $old := list }}
+{{- range list
+    (list "amf" "plmn" "global.plmn")
+    (list "amf" "guami" "amf.config.amfId")
+    (list "smf" "subnet" "global.session[].subnet")
+    (list "smf" "dnn" "in the subscriber records, subscriber.dnn for the seeded one")
+    (list "upf" "tunIp" "global.session[].gateway")
+    (list "upf" "tunPrefix" "global.session[].subnet") }}
+{{- if hasKey ((index $.Values (index . 0)).config | default dict) (index . 1) }}
+{{- $old = append $old (printf "%s.config.%s (now %s)" (index . 0) (index . 1) (index . 2)) }}
+{{- end }}
+{{- end }}
+{{- if hasKey .Values.mongodb "auth" }}
+{{- $old = append $old "mongodb.auth (the MongoDB of this chart is another one than the Bitnami subchart of 0.1.0: it starts empty and has no access control. For the database with your subscribers set mongodb.enabled=false and mongodb.uriSecret.name)" }}
+{{- end }}
+{{- if $old }}
+{{- fail (printf "the chart no longer reads these values: %s. Move them and remove the old keys; start from the values.yaml of this chart, not from the one of 0.1.0" (join ", " $old)) }}
+{{- end }}
+{{- end }}
+
+{{/*
 Refuses a MongoDB URI from the values that carries a user or a password: values end
 up in a ConfigMap or a pod spec, which more people may read than Secrets (#3159).
 Call with (dict "uri" <the URI> "value" <its name in the values> "secret" <the value
@@ -78,6 +103,9 @@ render includes.
 {{- include "nextgcore.refuseDbCredentials" (dict "uri" ($db.externalUri | default "") "value" "mongodb.externalUri" "secret" "mongodb.uriSecret" "name" "mongodb-uri") }}
 {{- if and $db.externalUri $db.uriSecret.name }}
 {{- fail "mongodb.externalUri and mongodb.uriSecret.name are both set: set only the one that holds the URI of your MongoDB" }}
+{{- end }}
+{{- if not (or $db.enabled $db.externalUri $db.uriSecret.name) }}
+{{- fail "mongodb.enabled=false without mongodb.uriSecret.name or mongodb.externalUri: set the one that holds the URI of your MongoDB" }}
 {{- end }}
 {{- $store := .Values.amf.ueContextStore }}
 {{- include "nextgcore.refuseDbCredentials" (dict "uri" ($store.dbUri | default "") "value" "amf.ueContextStore.dbUri" "secret" "amf.ueContextStore.uriSecret" "name" "amf-mongodb-uri") }}

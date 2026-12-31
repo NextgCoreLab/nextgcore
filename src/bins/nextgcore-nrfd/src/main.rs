@@ -274,9 +274,8 @@ fn check_listener_profile(
         anyhow::bail!(
             "the SBI profile is production but the NRF has no TLS configured, and it does not \
              serve cleartext under production (TS 33.501 §13.1.0). Enable TLS \
-             (nrf.sbi.server[0].tls.enabled, {NRF_SERVER_TLS_ENV}=true or --tls), or select \
-             {}=dev explicitly",
-            nextgcore_sbi::security::SBI_PROFILE_ENV
+             (nrf.sbi.server[0].tls.enabled, {NRF_SERVER_TLS_ENV}=true or --tls). {}",
+            nextgcore_sbi::security::LAB_PROFILE_HINT
         );
     }
     Ok(())
@@ -483,17 +482,15 @@ impl NrfServerTls {
     }
 }
 
-/// The PLMNs of `nrf.serving`. An entry that cannot be read is left out with a warning:
-/// the NRF never needed the value before, so it does not refuse to start for it, and an
-/// unknown PLMN only makes the access rule stricter.
-fn serving_plmns(serving: &serde_yaml::Value) -> access::Networks {
-    let entries = serving.as_sequence().into_iter().flatten().enumerate();
+/// The PLMNs of `nrf.serving`. A value that cannot be read fails the start (#3992): the
+/// rules for consumers of this and of other PLMNs need it, and a number has lost its
+/// leading zeros.
+fn serving_plmns(serving: &serde_yaml::Value) -> Result<access::Networks, String> {
+    let entries = serving.as_sequence().ok_or("nrf.serving is not a list")?;
     let read = |(n, entry): (usize, &serde_yaml::Value)| {
-        let plmn = configured_plmn(&format!("nrf.serving[{n}]"), entry.get("plmn_id"));
-        plmn.map_err(|why| log::warn!("{why}; the NRF goes on without this PLMN"))
-            .ok()
+        configured_plmn(&format!("nrf.serving[{n}]"), entry.get("plmn_id"))
     };
-    entries.filter_map(read).collect()
+    entries.iter().enumerate().map(read).collect()
 }
 
 /// The `plmn_id` of the entry `at`, as [`access::Networks`] has it.
@@ -1891,25 +1888,27 @@ fn change_registry<E>(
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+
+    // Before the configuration is read, which logs (#3992).
+    init_logging(&args)?;
     // #1311: the config file's SBI listen address, unless the command line names one.
     // Read and parsed once (#1313 review); a file that is there but cannot be read
     // or parsed fails startup rather than falling back to loopback.
     let config_yaml = load_config(&args.config)?;
     let nrf_section = config_yaml.as_ref().and_then(|y| y.nrf.as_ref());
-    if let Some(serving) = nrf_section.and_then(|nrf| nrf.serving.as_ref()) {
-        access::set_nrf_plmns(serving_plmns(serving));
-    }
     let listen = resolve_sbi_listen(
         args.sbi_addr.as_deref(),
         args.sbi_port,
         config_yaml.as_ref(),
     );
 
-    // Initialize logging
-    init_logging(&args)?;
     nextgcore_metrics::otel::log_otel_state();
 
     log::info!("NextGCore NRF v{} starting...", env!("CARGO_PKG_VERSION"));
+
+    if let Some(serving) = nrf_section.and_then(|nrf| nrf.serving.as_ref()) {
+        access::set_nrf_plmns(serving_plmns(serving).map_err(anyhow::Error::msg)?);
+    }
 
     // Issue: `--kill` was advertised as "Kill running instance" and did
     // NOTHING -- it logged an intention and returned success, so the process

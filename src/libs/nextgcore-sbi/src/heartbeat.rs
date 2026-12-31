@@ -734,6 +734,19 @@ fn is_rejection(error: &str) -> bool {
         .any(|code| (300..500).contains(&code) && code != 408 && code != 429)
 }
 
+/// What the operator looks at after a rejection. A 400 is also what an NRF answers to an NF
+/// that shows no client certificate (TS 33.501 §13.1.0), so this names the settings (#3991).
+fn what_to_check(error: &str) -> &'static str {
+    if error.contains("status 400") {
+        "check the NFProfile and the log of the NRF. A cause INVALID_CLIENT there means that \
+         this NF shows no client certificate of its own: the NRF URI has to be https, and \
+         NEXTGCORE_NRF_TLS_CA, NEXTGCORE_NRF_TLS_CLIENT_CERT and NEXTGCORE_NRF_TLS_CLIENT_KEY \
+         name the files."
+    } else {
+        "check the NFProfile and the NRF."
+    }
+}
+
 /// What [`register_or_retry`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Registration {
@@ -926,8 +939,9 @@ where
                             rejected = true;
                             log::error!(
                                 "{nf}: the NRF rejected NFRegister (attempt {attempt}): {e}. \
-                                 Retrying the same profile will not fix this; check the \
-                                 NFProfile and the NRF. Retrying every {delay:?}"
+                                 Retrying the same profile will not fix this; {} \
+                                 Retrying every {delay:?}",
+                                what_to_check(&e)
                             );
                             continue;
                         }
@@ -1945,6 +1959,14 @@ mod tests {
         assert!(!is_rejection("NRF registration returned status 429"));
         assert!(!is_rejection("NRF registration returned status 408"));
         assert!(!is_rejection("NRF registration failed: connection refused"));
+    }
+
+    /// #3991: only a 400 can mean that the NF shows no client certificate.
+    #[test]
+    fn a_400_of_the_nrf_names_the_client_certificate_3991() {
+        let of = |status: u16| what_to_check(&format!("NRF registration returned status {status}"));
+        assert!(of(400).contains("NEXTGCORE_NRF_TLS_CLIENT_CERT"));
+        assert!(!of(403).contains("NEXTGCORE_NRF_TLS_CLIENT_CERT"));
     }
 
     /// #1574 review m4: the NRF rejecting the profile (a 400) is retried only at
