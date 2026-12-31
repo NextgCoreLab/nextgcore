@@ -1,3 +1,4 @@
+{{- include "nextgcore.refuseOldValues" . -}}
 {{- include "nextgcore.checkDb" . -}}
 {{/*
 Per-NF configuration, mirroring k8s/manifests/configmap.yaml.

@@ -310,6 +310,12 @@ impl SbiProfile {
     }
 }
 
+/// The end of a message with which an NF refuses to start under the production profile.
+pub const LAB_PROFILE_HINT: &str =
+    "The profile is production when NEXTGCORE_SBI_PROFILE is not set. For a lab without \
+     certificates set NEXTGCORE_SBI_PROFILE=dev for every NF (cleartext h2c, no token \
+     verification)";
+
 /// Apply the resolved [`SbiProfile`] to an NF's SBI **server** configuration
 /// (issue #63 criteria 1-4, 7).
 ///
@@ -401,29 +407,33 @@ pub fn apply_sbi_security_policy(
     // from this check is how "the listener came up fine" turns into every
     // outbound call failing.
     let paths = &policy.tls_paths;
-    let mut required: Vec<(&str, &str)> = vec![
-        ("certificate", paths.cert.as_str()),
-        ("private key", paths.key.as_str()),
+    let mut required: Vec<(&str, &str, &str)> = vec![
+        ("certificate", TlsPaths::CERT_ENV, paths.cert.as_str()),
+        ("private key", TlsPaths::KEY_ENV, paths.key.as_str()),
     ];
     // The CA is what client certificates are verified against, so only a
     // policy that verifies them needs it (#1848: `server_tls_only` does not).
     if policy.mtls_required {
-        required.push(("client CA certificate", paths.ca_cert.as_str()));
+        let ca = paths.ca_cert.as_str();
+        required.push(("client CA certificate", TlsPaths::CA_ENV, ca));
     }
     if let Some(cc) = paths.client_cert.as_deref() {
-        required.push(("client certificate (for outbound peer calls)", cc));
+        required.push(("client certificate", TlsPaths::CLIENT_CERT_ENV, cc));
     }
     if let Some(ck) = paths.client_key.as_deref() {
-        required.push(("client private key (for outbound peer calls)", ck));
+        required.push(("client private key", TlsPaths::CLIENT_KEY_ENV, ck));
     }
-    for (label, path) in required {
-        if !std::path::Path::new(path).is_file() {
-            return Err(SbiError::TlsError(format!(
-                "SBI production profile requires a TLS {label} at {path}, which does not \
-                 exist. Provision it, or select the dev profile explicitly with \
-                 {SBI_PROFILE_ENV}=dev (cleartext h2c, no token verification)."
-            )));
-        }
+    let missing: Vec<String> = required
+        .iter()
+        .filter(|(_, _, path)| !std::path::Path::new(path).is_file())
+        .map(|(label, env, path)| format!("the {label} {path} ({env})"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(SbiError::TlsError(format!(
+            "the SBI profile is production, which needs TLS files that do not exist: {}. Put \
+             them there, or name others with the variables. {LAB_PROFILE_HINT}.",
+            missing.join(", ")
+        )));
     }
 
     let mut config = config.with_tls(&paths.key, &paths.cert);
@@ -867,12 +877,17 @@ mod profile_tests {
         )
         .expect_err("missing certificates must fail startup, not degrade");
         let msg = err.to_string();
+        // #3991: all of them at once, each with the variable that names another file.
+        for (path, env) in [
+            ("server.crt", TlsPaths::CERT_ENV),
+            ("server.key", TlsPaths::KEY_ENV),
+            ("ca.crt", TlsPaths::CA_ENV),
+        ] {
+            let file = format!("/nonexistent/nextgcore-test/{path} ({env})");
+            assert!(msg.contains(&file), "the error must name {file}: {msg}");
+        }
         assert!(
-            msg.contains("/nonexistent/nextgcore-test/server.crt"),
-            "the error must name the missing path: {msg}"
-        );
-        assert!(
-            msg.contains(SBI_PROFILE_ENV),
+            msg.contains(&format!("{SBI_PROFILE_ENV}=dev")),
             "and say how to opt out deliberately: {msg}"
         );
     }
