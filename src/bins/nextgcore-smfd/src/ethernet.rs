@@ -375,6 +375,13 @@ impl Session {
         flag(self.arp_proxy, proxying::ARP) | flag(self.nd_proxy, proxying::INS)
     }
 
+    /// Another PCF, which knows none of the addresses yet, is told of all of them.
+    pub fn is_told_of_none(&mut self) {
+        if let Some(reports) = &mut self.reports {
+            reports.told.clear();
+        }
+    }
+
     /// For the log: how much limits it.
     pub fn summary(&self) -> String {
         format!(

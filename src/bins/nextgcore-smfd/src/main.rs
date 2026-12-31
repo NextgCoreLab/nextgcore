@@ -122,6 +122,7 @@ mod session_modification;
 mod session_types; // #2668: the PDU session types of a DNN
 pub mod slicing; // Rel-17: per-slice QoS profiles
 mod sm_policy_association; // #2724: an SM policy association and the PCF it is at
+mod sm_policy_renewal; // #4027: a new one for one that the PCF lost
 mod smf_sm;
 mod state_writer; // #3232: the durable state is written off the request path
 mod static_address; // #2732: the address of the subscription
@@ -16170,8 +16171,29 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
     // #1387: a delta over what the session ENFORCES (TS 29.512 §4.2.6.1), not a
     // replacement built from the config default -- see `merge_sm_policy_decision`.
     let dec = decision_after(sm_context_ref, &binding, decision_json);
+    match apply_decision(sm_context_ref, &binding, &dec).await {
+        Err(UpfFailed) => SbiResponse::with_status(504),
+        Ok(reports) if reports.is_empty() => SbiResponse::with_status(204),
+        Ok(reports) => SbiResponse::with_status(200)
+            .with_json_body(&partial_success_reports(reports))
+            .unwrap_or_else(|_| SbiResponse::with_status(200)),
+    }
+}
+
+/// The UPF did not take the Session-AMBR or the default QoS of a decision, so nothing of it is in
+/// force.
+struct UpfFailed;
+
+/// Put `dec`, a decision of the PCF, in force for the session `binding`, and tell the gNB and
+/// the UE: the `ruleReports` of the PCC rules that failed. The caller has the session's policy
+/// lock ([`policy_apply_locks`]).
+async fn apply_decision(
+    sm_context_ref: &str,
+    binding: &context::PolicyBinding,
+    dec: &policy::PolicyDecision,
+) -> Result<Vec<serde_json::Value>, UpfFailed> {
     // #2208: the decision's QoS monitoring delta, applied to the PSA's SRRs.
-    apply_qos_monitoring_policy(sm_context_ref, &dec);
+    apply_qos_monitoring_policy(sm_context_ref, dec);
 
     log::info!(
         "Applying PCF-updated policy to ref={sm_context_ref}: AMBR UL/DL={}/{} bps, 5QI={}",
@@ -16188,19 +16210,19 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
             smf_n4_seid_for(sm_context_ref),
             seid,
             binding.qfi,
-            Some(&binding),
-            &dec,
+            Some(binding),
+            dec,
         )
         .await
         {
             log::error!("Failed to apply PCF-updated QoS: {e}");
-            return SbiResponse::with_status(504);
+            return Err(UpfFailed);
         }
 
         // #2315: its own Session Modification, after the Session-AMBR's. Not a 504
         // when it fails, as for the TSC one below: the Session-AMBR half was applied;
         // instead TS 29.512 §4.2.3.2 returns 200 OK with PartialSuccessReport.
-        pcc_sdf = apply_pcc_sdf(sm_context_ref, &binding, &dec, seid).await;
+        pcc_sdf = apply_pcc_sdf(sm_context_ref, binding, dec, seid).await;
 
         // #321: the TSC leg of the same decision. Sent as its OWN Session
         // Modification rather than folded into the QER update above, because the two
@@ -16235,11 +16257,11 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
     // And `SmfSess.session_ambr`, which the Retrieve and the EPS/GTP-C encoders read,
     // as the SDM arm already does: left stale, an EPS move carried the AMBR from
     // establishment.
-    session_modification::store_decision(sm_context_ref, &dec, &mut pcc_sdf, &binding);
+    session_modification::store_decision(sm_context_ref, dec, &mut pcc_sdf, binding);
     usage_mon::apply(sm_context_ref).await;
 
     // #1385: the UE and the NG-RAN learn the change too (TS 23.502 §4.3.3.2 step 3b).
-    signal_policy_change(sm_context_ref, &binding);
+    signal_policy_change(sm_context_ref, binding);
 
     // #3155: the failures go in this answer, the allocated rules in an Update.
     if let Some(association) = binding.sm_policy() {
@@ -16251,13 +16273,7 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
         );
     }
 
-    if !pcc_sdf.rule_reports.is_empty() {
-        return SbiResponse::with_status(200)
-            .with_json_body(&partial_success_reports(pcc_sdf.rule_reports))
-            .unwrap_or_else(|_| SbiResponse::with_status(200));
-    }
-
-    SbiResponse::with_status(204)
+    Ok(pcc_sdf.rule_reports)
 }
 
 /// #2315: the `200 OK` body of an SmPolicyNotification answer when PCC rules failed:
@@ -17411,6 +17427,7 @@ mod tests {
     mod serving_smf_change;
     mod session_modification;
     mod session_release;
+    mod sm_policy_renewal;
     mod static_address;
     pub(crate) mod subscription;
     mod traffic_influence;

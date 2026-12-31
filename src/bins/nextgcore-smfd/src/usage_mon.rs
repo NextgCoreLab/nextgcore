@@ -198,7 +198,8 @@ const NO_TIME: u32 = u32::MAX;
 #[serde(rename_all = "camelCase")]
 pub struct Urr {
     pub id: u32,
-    /// Empty for one of a charging session.
+    /// Empty for one of a charging session, and for one of a limit that is no longer in use
+    /// ([`UsageMonitoring::starts_anew`]).
     pub um_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charged: Option<Charged>,
@@ -306,6 +307,13 @@ pub struct UsageMonitoring {
     pub ended: bool,
 }
 
+/// The monitoring for a PCF: its limits by URR ID, and what it has not taken.
+pub(crate) struct Monitored {
+    limits: BTreeMap<u32, String>,
+    pending: UsageByLimit,
+    unanswered: Option<Unanswered>,
+}
+
 /// An update that the PCF may have processed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -403,7 +411,7 @@ impl UsageMonitoring {
             if let (Charged::Traffic(key), Some(session)) = (charged, &mut self.charging) {
                 session.count(key, report);
             }
-        } else if !report.usage.is_zero() {
+        } else if !report.usage.is_zero() && !urr.um_id.is_empty() {
             let pending = self.pending.entry(urr.um_id.clone()).or_default();
             *pending = pending.with(&report.usage, u64::saturating_add);
         }
@@ -411,6 +419,31 @@ impl UsageMonitoring {
 
     fn count_all(&mut self, reports: &[UsageReport]) {
         reports.iter().for_each(|r| self.count(r));
+    }
+
+    /// The PCF that gave the limits has lost them (#4027): what was used until now counts for
+    /// none, and the next [`apply`] counts from nothing for the limits that another PCF gives.
+    /// The charging session goes on. What there was, for [`Self::goes_on`].
+    pub(crate) fn starts_anew(&mut self) -> Monitored {
+        let limits = self.urrs.iter_mut().filter(|u| !u.um_id.is_empty());
+        Monitored {
+            limits: limits
+                .map(|u| (u.id, std::mem::take(&mut u.um_id)))
+                .collect(),
+            pending: std::mem::take(&mut self.pending),
+            unanswered: self.unanswered.take(),
+        }
+    }
+
+    /// Undo [`Self::starts_anew`].
+    pub(crate) fn goes_on(&mut self, was: Monitored) {
+        for urr in &mut self.urrs {
+            if let Some(um_id) = was.limits.get(&urr.id) {
+                urr.um_id.clone_from(um_id);
+            }
+        }
+        self.pending = was.pending;
+        self.unanswered = was.unanswered;
     }
 
     /// The PCF has `sent`, or will not take it.
@@ -422,6 +455,15 @@ impl UsageMonitoring {
         }
         self.pending.retain(|_, u| !u.is_zero());
         self.unanswered = None;
+    }
+
+    /// The PCF will not take `sent`, the report with `idempotency_key`. That is nothing when the
+    /// monitoring started anew in the meantime.
+    fn refused(&mut self, idempotency_key: &str, sent: &UsageByLimit) {
+        let is_it = |u: &Unanswered| u.idempotency_key == idempotency_key;
+        if self.unanswered.as_ref().is_some_and(is_it) {
+            self.settled(sent);
+        }
     }
 
     /// The UPF has done `plan`.
@@ -1373,7 +1415,7 @@ async fn report(smf_seid: u64) {
             Err(policy::PolicyError::Rejected { status, detail })
                 if status < 500 && status != 429 =>
             {
-                with_usage(smf_seid, |u| u.settled(&next.usage));
+                with_usage(smf_seid, |u| u.refused(&next.idempotency_key, &next.usage));
                 set_posting(smf_seid, false);
                 log::warn!(
                     "ref={r}: the PCF refused the usage of {limits:?}, which is dropped \
@@ -1567,6 +1609,50 @@ mod tests {
         assert_eq!(params.measurement_method, (true, false, false));
         assert_eq!(params.reporting_triggers, reporting_trigger::TIMTH);
         assert_eq!(params.inactivity_detection_time, Some(5));
+    }
+
+    /// What was used for a PCF that lost the limits, also what the UPF reports of it later, or a
+    /// late refusal of it, is nothing of what is counted anew. It is all back after an undo.
+    #[test]
+    fn the_monitoring_starts_anew_4027() {
+        let held = decisions(json!({ "umId": "m", "volumeThreshold": 10 }));
+        let mut now = UsageMonitoring::default();
+        let first = plan(&now, &held, &[], &BTreeMap::new());
+        now.last_urr_id = 0x101;
+        now.done(&first);
+        let used = |total| Usage {
+            total,
+            ..Default::default()
+        };
+        let report = |urr_id, seqn, total| UsageReport {
+            urr_id,
+            seqn: Some(seqn),
+            usage: used(total),
+            ..Default::default()
+        };
+        now.count(&report(0x101, 1, 10));
+        let sent = Unanswered {
+            idempotency_key: "k".into(),
+            usage: now.pending.clone(),
+        };
+        now.unanswered = Some(sent.clone());
+
+        let mut undone = now.clone();
+        let was = undone.starts_anew();
+        undone.goes_on(was);
+        assert_eq!(undone, now);
+        undone.refused("k", &sent.usage);
+        assert!(undone.pending.is_empty());
+
+        now.starts_anew();
+        let next = plan(&now, &held, &[], &BTreeMap::new());
+        assert_eq!(urrs(&next), (vec![0x102], vec![], vec![0x101], vec![1, 2]));
+        now.done(&next);
+        now.count(&report(0x101, 2, 3));
+        assert!(now.pending.is_empty());
+        now.count(&report(0x102, 1, 7));
+        now.refused("k", &sent.usage);
+        assert_eq!(now.pending, UsageByLimit::from([("m".into(), used(7))]));
     }
 
     /// A PDR that is created names the URR of its limit at once.

@@ -16,8 +16,9 @@ pub(super) const OTHER: [u8; 4] = [192, 0, 2, 9];
 #[derive(Default)]
 pub(super) struct Pcf {
     created: Value,
+    pub(super) creates: usize,
     /// The answers to the next updates; `{}` when there is none left.
-    answers: Vec<(u16, Value)>,
+    pub(super) answers: Vec<(u16, Value)>,
     /// The updates answered with 200, the others, and the deletes.
     taken: Vec<Value>,
     refused: usize,
@@ -35,8 +36,13 @@ impl Pcf {
         let uri = req.header.uri.as_str();
         if uri.ends_with("/sm-policies") {
             assert_eq!(body["suppFeat"], "4000110", "UMC is offered");
+            self.creates += 1;
+            let id = format!("pol-3157-{}", self.creates);
             return SbiResponse::with_status(201)
-                .with_header("Location", "/npcf-smpolicycontrol/v1/sm-policies/pol-3157")
+                .with_header(
+                    "Location",
+                    format!("/npcf-smpolicycontrol/v1/sm-policies/{id}"),
+                )
                 .with_body(self.created.to_string(), "application/json");
         }
         if uri.ends_with("/delete") {
@@ -330,7 +336,7 @@ impl Net {
 }
 
 /// The limit `month` of the session, with `octets` until the next report.
-fn session_limit(octets: u64) -> Value {
+pub(super) fn session_limit(octets: u64) -> Value {
     json!({
         "sessRules": { "s": { "sessRuleId": "s", "refUmData": "month" } },
         "umDecs": { "month": { "umId": "month", "volumeThreshold": octets } },
