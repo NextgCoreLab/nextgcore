@@ -59,6 +59,25 @@ static IDENTITIES: Mutex<Option<HashMap<String, Identities>>> = Mutex::new(None)
 /// for the reason [`IDENTITIES`] is: enabling one must not change what the others see.
 static DOCUMENTS: Mutex<Option<HashMap<String, mongodb::bson::Document>>> = Mutex::new(None);
 
+/// Mirror of the collection of [`crate::given_slices`].
+static GIVEN_SLICES: Mutex<Option<HashMap<String, crate::given_slices::GivenSlices>>> =
+    Mutex::new(None);
+
+/// How many times [`crate::given_slices`] was written here.
+pub static GIVEN_SLICES_WRITES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// `None` when the subscribers are not in this store.
+pub(crate) fn given_slices<T>(
+    run: impl FnOnce(&mut HashMap<String, crate::given_slices::GivenSlices>) -> T,
+) -> Option<T> {
+    if !identities_active() && !documents_active() {
+        return None;
+    }
+    let mut all = GIVEN_SLICES.lock().unwrap();
+    Some(run(all.get_or_insert_with(HashMap::new)))
+}
+
 /// Enable the in-memory store. Idempotent: an already-enabled store keeps its
 /// contents so parallel tests (using distinct SUPIs) do not clobber each other.
 pub fn enable() {
@@ -73,6 +92,7 @@ pub fn disable() {
     *STORE.lock().unwrap() = None;
     *IDENTITIES.lock().unwrap() = None;
     *DOCUMENTS.lock().unwrap() = None;
+    *GIVEN_SLICES.lock().unwrap() = None;
 }
 
 /// Provision a subscriber's MongoDB document (the `subscribers` collection shape:
@@ -85,6 +105,13 @@ pub fn provision_subscriber_document(supi: &str, document: mongodb::bson::Docume
         .unwrap()
         .get_or_insert_with(HashMap::new)
         .insert(supi.to_string(), document);
+}
+
+/// Remove what [`provision_subscriber_document`] put there. The store stays in use.
+pub fn remove_subscriber_document(supi: &str) {
+    if let Some(all) = DOCUMENTS.lock().unwrap().as_mut() {
+        all.remove(supi);
+    }
 }
 
 /// Provision a subscriber's Subscribed S-NSSAIs (#1501): `(sst, sd)` with `sd`

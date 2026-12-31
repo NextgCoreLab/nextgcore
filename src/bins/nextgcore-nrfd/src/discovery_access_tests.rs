@@ -345,10 +345,10 @@ fn a_token_request_says_where_its_consumer_is() {
 fn the_nrf_reads_its_plmns() {
     let yaml = |text: &str| serde_yaml::from_str::<serde_yaml::Value>(text).expect("YAML");
     let quoted = "- plmn_id: {mcc: '999', mnc: '070'}\n- plmn_id: {mcc: '001', mnc: '01'}";
-    let plmns: Vec<String> = serving_plmns(&yaml(quoted)).into_iter().collect();
+    let plmns: Vec<String> = serving_plmns(&yaml(quoted)).unwrap().into_iter().collect();
     assert_eq!(plmns, ["001-01", "999-070"]);
     for unreadable in ["- plmn_id: {mcc: 999, mnc: 70}", "- 5", "x"] {
-        assert!(serving_plmns(&yaml(unreadable)).is_empty(), "{unreadable}");
+        assert!(serving_plmns(&yaml(unreadable)).is_err(), "{unreadable}");
     }
 }
 

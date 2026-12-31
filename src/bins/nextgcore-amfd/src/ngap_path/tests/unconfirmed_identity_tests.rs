@@ -706,6 +706,7 @@ async fn an_unanswered_authentication_ends_only_the_claimant() {
         retx.deadline = Instant::now() - Duration::from_secs(1);
     });
     rig.server.process_nas_timers().await.expect("timers");
+    super::handler_tests::keep_sent_to(&mut rig.server, id);
     rig.assert_claimant_gone(id, true);
     rig.assert_untouched(&mut owner).await;
     rig.finish(&owner, &[]);

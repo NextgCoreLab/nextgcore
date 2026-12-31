@@ -6,6 +6,10 @@ script with such a URL is in ASKS_LOOPBACK, with how many it has and whom it ask
 of its overlay has to show that this NF listens on 127.0.0.1 or on every address. lib/own-sbi.sh
 asks an NF at the address of its pod, which is always right.
 
+And a script reads a log to its end: `kubectl logs ... | grep -q` ends grep at the first match, kubectl
+fails with a broken pipe when the log is longer than the pipe holds, and with pipefail the line counts
+as missing. A stub with a short log does not show that either.
+
     cd deploy/eks/lib && python3 -m unittest -v test_own_address
 
 CI runs it with test_overlay_netns.
@@ -24,6 +28,9 @@ import yaml
 EKS = pathlib.Path(__file__).resolve().parent.parent
 OVERLAYS = EKS / "overlays"
 LOOPBACK_SBI = re.compile(r"(?:127\.0\.0\.1|localhost):7777\b")
+# A log into `grep -q`, but not in an `sh -c "..."`, which has no pipefail.
+LEAVES_LOG = re.compile(r"^(?!\s*#)(?!.*\bsh -c [\"'][^|\n]*\|).*\b(?:log_of|logs|logs_of|\w+_log|since_\w+)\b"
+                        r"[^|\n]*\|\s*grep\s+-\w*q", re.M)
 # script: (lines with such a URL, the deployment/container of each NF that they ask)
 ASKS_LOOPBACK = {
     "demo-d440c-nwdaf-paging/scenario.sh": (1, ["nwdaf/nwdaf"]),
@@ -122,6 +129,18 @@ class OwnAddress(unittest.TestCase):
                 with self.subTest(script=script, nf=nf):
                     self.assertIn(listens(render(script.split("/")[0]), nf), ("0.0.0.0", "127.0.0.1"),
                                   f"{nf} does not listen on 127.0.0.1: use own_sbi (lib/own-sbi.sh)")
+
+    def test_a_log_is_read_to_its_end(self):
+        self.assertTrue(LEAVES_LOG.search('  log_of smf | grep -qE -- "$2"'))
+        self.assertFalse(LEAVES_LOG.search('# never `logs | grep -q`\nlog_of smf | grep x >/dev/null\n'
+                                           'wait_for 9 sh -c "kubectl logs deploy/smf | grep -q x"'))
+        for p in [*EKS.rglob("*.sh"), *(EKS.parent.parent / "k8s").rglob("*.sh")]:
+            if not p.name.startswith("test"):
+                self.assertEqual(LEAVES_LOG.findall(p.read_text()), [], f"{p}: use `grep ... >/dev/null`")
+        line = next(x for x in (EKS / "lib/verify.sh").read_text().splitlines() if x.startswith("in_log()"))
+        long = "set -o pipefail\nlog_of() { echo found; seq 200000; }\n" + line + "\n"
+        self.assertEqual(subprocess.run(["bash", "-c", long + "in_log smf found"]).returncode, 0)
+        self.assertEqual(subprocess.run(["bash", "-c", long + "in_log smf missing"]).returncode, 1)
 
     def test_metrics(self):
         """The scripts read /metrics at 127.0.0.1:9090, the default address of every NF."""

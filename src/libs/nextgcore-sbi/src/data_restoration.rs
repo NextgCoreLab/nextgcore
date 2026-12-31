@@ -49,6 +49,8 @@ pub struct Tell {
     pub body: Value,
     /// The instance IDs of the consumers that answered.
     answered: HashSet<String>,
+    /// The NF types without a consumer, once logged.
+    missing: HashSet<&'static str>,
 }
 
 impl Tell {
@@ -64,6 +66,7 @@ impl Tell {
             callback,
             body,
             answered: HashSet::new(),
+            missing: HashSet::new(),
         }
     }
 
@@ -73,7 +76,11 @@ impl Tell {
     pub async fn round(&mut self, nrf_uri: &str) -> Result<usize, String> {
         let mut found = Vec::new();
         for nf_type in self.consumers {
-            found.extend(self.consumers_at(nrf_uri, *nf_type).await?);
+            let consumers = self.consumers_at(nrf_uri, *nf_type).await?;
+            if let Some(line) = self.nobody(*nf_type, consumers.len()) {
+                log::info!("{line}");
+            }
+            found.extend(consumers);
         }
         let mut open = 0;
         for (id, nf_type, uri) in found {
@@ -97,6 +104,16 @@ impl Tell {
             }
         }
         Ok(open)
+    }
+
+    /// What to log when the NRF names none of `nf_type`: once, as each round looks again. That
+    /// can be so on purpose, or because the profile does not admit the sender (#3999).
+    fn nobody(&mut self, nf_type: NfType, found: usize) -> Option<String> {
+        let nf_type = nf_type.to_str();
+        (found == 0 && self.missing.insert(nf_type)).then(|| {
+            let sender = self.sender.to_str();
+            format!("The NRF names no {nf_type} to this {sender} that wants to know of a data loss")
+        })
     }
 
     /// The instance ID, type and callback URI of each `nf_type` that has the subscription.
@@ -194,6 +211,17 @@ mod tests {
         assert_eq!(tell.round(&peers.uri).await, Ok(0));
         let all = ["nef-1", "nef-1", "nef-2", "udm-1", "udm-3"];
         assert_eq!(peers.who(), all, "again only the one that failed");
+    }
+
+    #[test]
+    fn a_type_without_a_consumer_is_logged_once_3999() {
+        let callback = Callback::NUDR_DATA_RESTORATION;
+        let mut tell = Tell::new(NfType::Udr, TYPES, callback, json!({}));
+        assert_eq!(tell.nobody(NfType::Udm, 1), None);
+        let line = "The NRF names no NEF to this UDR that wants to know of a data loss";
+        assert_eq!(tell.nobody(NfType::Nef, 0).as_deref(), Some(line));
+        assert_eq!(tell.nobody(NfType::Nef, 0), None);
+        assert!(tell.nobody(NfType::Udm, 0).is_some());
     }
 
     #[tokio::test]

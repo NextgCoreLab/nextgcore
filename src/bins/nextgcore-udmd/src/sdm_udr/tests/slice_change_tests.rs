@@ -1,5 +1,5 @@
-//! #3959: the time of a change of the subscribed slices, from the change until the UE has
-//! acknowledged it.
+//! #3959, #3971: the mark of a change of the subscribed slices goes from the UDR to the consumers,
+//! and the acknowledgement of it to the UDR.
 
 use super::*;
 
@@ -11,6 +11,16 @@ fn slices(ssts: &[u8]) -> Value {
     let list: Vec<Value> = ssts.iter().map(|sst| json!({ "sst": sst })).collect();
     json!({ "gpsis": ["msisdn-1"], "nssai": { "defaultSingleNssais": list } })
 }
+
+/// The slices as the UDR has them with a mark.
+fn marked(ssts: &[u8], time: &str) -> Value {
+    let mut am_data = slices(ssts);
+    am_data["nssai"][TIME] = time.into();
+    am_data
+}
+
+const FIRST: &str = "2026-12-30T08:00:01Z";
+const SECOND: &str = "2026-12-30T08:00:02Z";
 
 struct Rig {
     udr: Arc<Mutex<KeepingUdr>>,
@@ -93,6 +103,15 @@ impl Rig {
         times.remove(0)
     }
 
+    /// The acknowledgement that the UDR has.
+    fn acknowledged(&self) -> Option<Value> {
+        let path = udr_data_path(SUPI, "am-data").replace(
+            "provisioned-data/am-data",
+            "ue-update-confirmation-data/subscribed-snssais",
+        );
+        self.udr.lock().unwrap().docs.remove(&path)
+    }
+
     async fn acknowledge(&self, body: Value) -> (u16, Value) {
         let path = format!("/nudm-sdm/v2/{SUPI}/am-data/subscribed-snssais-ack");
         let (status, body) = on_udm(&self.udm, "PUT", &path, body).await;
@@ -100,80 +119,98 @@ impl Rig {
     }
 }
 
-/// The time is in the notification and in each answer until the UE has acknowledged that
-/// change, also after a restart and with no subscription left. The next change has another one.
+/// The mark of the UDR is in the notification, in the new slices only, and in each answer. The
+/// UDM keeps none: when the UDR has none any more, that is no change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
-async fn a_change_has_a_time_until_it_is_acknowledged_3959() {
+async fn the_mark_of_the_udr_goes_to_the_consumers_3959() {
     let udr = keeping_udr().await;
     let _locks = setup(&udr.1).await;
     let file = temp_state_path("3959");
     init_state(Some(file.clone())).await.expect("state file");
     let rig = Rig::new(udr).await;
-    let subscriptions = [rig.subscribe("am-data").await, rig.subscribe("nssai").await];
+    rig.subscribe("am-data").await;
+    rig.subscribe("nssai").await;
     assert_eq!(rig.time().await, Value::Null, "no change yet");
 
-    // Another member has none.
-    let mut other = slices(&[1]);
-    other["gpsis"] = json!(["msisdn-2"]);
-    let told = rig.change(other.clone()).await;
-    assert_eq!(told["/am-data"]["newValue"], json!(["msisdn-2"]));
-    assert_eq!(rig.time().await, Value::Null);
-    rig.change(slices(&[1])).await;
-
-    let told = rig.change(slices(&[1, 2])).await;
-    let first = told["/am-data"]["newValue"][TIME].clone();
-    assert!(first.is_string(), "{told:?}");
-    assert_eq!(told["/nssai"]["newValue"][TIME], first);
+    let told = rig.change(marked(&[1, 2], FIRST)).await;
+    assert_eq!(told["/am-data"]["newValue"][TIME], FIRST, "{told:?}");
+    assert_eq!(told["/nssai"]["newValue"][TIME], FIRST, "{told:?}");
     let old = &told["/am-data"]["origValue"];
     assert_eq!(*old, slices(&[1])["nssai"], "the old ones have none");
-    assert_eq!(rig.time().await, first);
+    assert_eq!(rig.time().await, FIRST);
+    let docs = super::told(SUPI).expect("told").docs;
+    assert_eq!(docs["am-data"], slices(&[1, 2]));
 
-    let told = rig.change(slices(&[1, 2, 3])).await;
-    let second = told["/am-data"]["newValue"][TIME].clone();
-    assert!(second.is_string() && second != first, "{first} {second}");
-    let ack = |time: &Value| json!({ TIME: time });
-    assert_eq!(rig.acknowledge(ack(&first)).await.0, 204);
-    assert_eq!(rig.time().await, second, "not for this one");
-    let not_reached = json!({ TIME: second, "ueNotReachable": true });
-    assert_eq!(rig.acknowledge(not_reached).await.0, 204);
-    assert_eq!(rig.time().await, second);
-
-    crash().await;
-    init_state(Some(file.clone())).await.expect("state file");
-    wait_idle().await;
-    assert_eq!(rig.time().await, second, "after a restart");
-    subscriptions.iter().for_each(|id| lapse(id));
-    let client = crate::uecm::UdrClient::Live;
-    sweep(crate::context::now_unix_secs(), &client).await;
-    wait_idle().await;
-    assert!(leg_token(SUPI).is_none());
-    assert_eq!(rig.time().await, second, "without a subscription");
-
-    assert_eq!(rig.acknowledge(ack(&second)).await.0, 204);
-    assert_eq!(rig.time().await, Value::Null);
-    assert_eq!(told_of(SUPI), None, "nothing is kept");
-    assert_eq!(rig.acknowledge(ack(&second)).await.0, 204, "repeated");
+    // The acknowledgement ends the mark at the UDR. The UDM reads the data after a restart, or
+    // when its subscription at the UDR is made again, and finds no change.
+    rig.provision(slices(&[1, 2]));
     crash().await;
     init_state(Some(file)).await.expect("state file");
+    set_leg(SUPI, None);
+    rig.seen.lock().unwrap().clear();
+    reconcile(SUPI, GENERATION.load(Ordering::SeqCst)).await;
+    wait_idle().await;
+    assert_eq!(rig.told(), BTreeMap::new());
     assert_eq!(rig.time().await, Value::Null);
+
+    // A change that it finds that way has the mark, too.
+    rig.provision(marked(&[3], SECOND));
+    set_leg(SUPI, None);
+    reconcile(SUPI, GENERATION.load(Ordering::SeqCst)).await;
+    wait_idle().await;
+    let told = rig.told();
+    assert_eq!(told["/am-data"]["newValue"], marked(&[3], SECOND)["nssai"]);
+    assert_eq!(told["/nssai"]["newValue"][TIME], SECOND);
+    let docs = super::told(SUPI).expect("told").docs;
+    assert_eq!(docs["am-data"], slices(&[3]));
 }
 
-fn told_of(supi: &str) -> Option<Told> {
-    super::told(supi)
+/// A UDR of an older version marks nothing and does not have the resource: the change is told as
+/// before, and the AMF that acknowledges one all the same does not have to repeat it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+async fn a_udr_of_an_older_version_marks_nothing_3971() {
+    let udr = keeping_udr().await;
+    let _locks = setup(&udr.1).await;
+    let rig = Rig::new(udr).await;
+    rig.subscribe("am-data").await;
+    let told = rig.change(slices(&[4])).await;
+    assert_eq!(told["/am-data"]["newValue"], slices(&[4])["nssai"]);
+    assert_eq!(rig.time().await, Value::Null);
+    let (_old, base, _) = stub(404).await;
+    let port = base.rsplit(':').next().expect("port");
+    std::env::set_var("UDR_SBI_PORT", port);
+    assert_eq!(rig.acknowledge(json!({ TIME: FIRST })).await.0, 204);
 }
 
-/// What is no `AcknowledgeInfo` is refused and ends nothing, and only PUT is allowed.
+/// The acknowledgement goes to the UDR with the time that the AMF gave. The AMF is told when the
+/// UDR did not take it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+async fn the_acknowledgement_goes_to_the_udr_3971() {
+    let udr = keeping_udr().await;
+    let _locks = setup(&udr.1).await;
+    let rig = Rig::new(udr).await;
+    let not_reached = json!({ TIME: FIRST, "ueNotReachable": true });
+    assert_eq!(rig.acknowledge(not_reached).await.0, 204);
+    assert_eq!(rig.acknowledged(), None);
+    assert_eq!(rig.acknowledge(json!({ TIME: FIRST })).await.0, 204);
+    let ack = json!({ TIME: FIRST, "ueUpdateStatus": "ACK_RECEIVED" });
+    assert_eq!(rig.acknowledged(), Some(ack));
+
+    rig.udr.lock().unwrap().down = true;
+    let failed = (502, json!("INBOUND_SERVER_ERROR"));
+    assert_eq!(rig.acknowledge(json!({ TIME: FIRST })).await, failed);
+}
+
+/// What is no `AcknowledgeInfo` is refused and does not reach the UDR, and only PUT is allowed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
 async fn a_wrong_acknowledgement_is_refused_3959() {
     let udr = keeping_udr().await;
     let _locks = setup(&udr.1).await;
     let rig = Rig::new(udr).await;
-    rig.subscribe("am-data").await;
-    rig.change(slices(&[2])).await;
-    let time = rig.time().await;
-    assert!(time.is_string());
     for (body, cause) in [
         (json!({}), "MANDATORY_IE_MISSING"),
         (json!([]), "MANDATORY_IE_MISSING"),
@@ -188,72 +225,26 @@ async fn a_wrong_acknowledgement_is_refused_3959() {
         let (status, _) = on_udm(&rig.udm, method, &path, Value::Null).await;
         assert_eq!(status, 405, "{method}");
     }
-    assert_eq!(rig.time().await, time);
+    assert_eq!(rig.acknowledged(), None);
 }
 
-/// A change that the UDM finds itself, because the UDR subscription was gone, has a time too.
-/// Slices that are removed have none, and what is kept of a subscriber that is gone goes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
-async fn a_missed_change_and_a_gone_subscriber_3959() {
-    let udr = keeping_udr().await;
-    let _locks = setup(&udr.1).await;
-    let rig = Rig::new(udr).await;
-    let id = rig.subscribe("am-data").await;
-    set_leg(SUPI, None);
-    rig.provision(slices(&[1, 2]));
-    rig.seen.lock().unwrap().clear();
-    reconcile(SUPI, GENERATION.load(Ordering::SeqCst)).await;
-    wait_idle().await;
-    let time = rig.time().await;
-    assert!(time.is_string());
-    assert_eq!(rig.told()["/am-data"]["newValue"][TIME], time);
-
-    let mut none = slices(&[]);
-    none.as_object_mut().expect("am-data").remove("nssai");
-    rig.change(none).await;
-    assert_eq!(slice_change::time_of(SUPI), None);
-    rig.change(slices(&[4])).await;
-    assert!(slice_change::time_of(SUPI).is_some());
-
-    let path = format!("/nudm-sdm/v2/{SUPI}/sdm-subscriptions/{id}");
-    assert_eq!(on_udm(&rig.udm, "DELETE", &path, Value::Null).await.0, 204);
-    wait_idle().await;
-    information::sweep_acknowledged().await;
-    assert!(slice_change::time_of(SUPI).is_some(), "still a subscriber");
-    rig.provision(Value::Null);
-    information::sweep_acknowledged().await;
-    assert_eq!(told_of(SUPI), None);
-}
-
-/// A change of the whole am-data changes the slices only if they differ in it.
+/// A change of the whole am-data has the mark in its slices.
 #[test]
-fn the_slices_in_a_whole_change_3959() {
-    let whole = |old: Value, new: Value| {
-        am_data(json!({"op": "REPLACE", "path": "", "origValue": old, "newValue": new}))
+fn the_mark_in_a_whole_change_3959() {
+    let whole = |new: Value| {
+        am_data(json!({"op": "REPLACE", "path": "", "origValue": slices(&[1]), "newValue": new}))
     };
-    let mut other = slices(&[1]);
-    other["gpsis"] = json!([]);
-    let mut told = Told::default();
-    let same = whole(slices(&[1]), other);
-    assert_eq!(slice_change::note(&mut told, &same), None);
-    assert_eq!(told, Told::default());
-
-    let mut changes = whole(slices(&[1]), slices(&[2]));
-    let time = slice_change::note(&mut told, &changes).expect("a change");
-    assert_eq!(told.slices_changed.as_ref(), Some(&time));
-    let am_data = changes.get_mut("am-data").expect("am-data");
-    slice_change::put_into(am_data, "am-data", &time);
-    assert_eq!(am_data[0]["newValue"]["nssai"][TIME], json!(time));
-    assert_eq!(am_data[0]["origValue"], slices(&[1]));
-
-    // In the same second: each change has a time of its own, a later one.
-    let read = |time: &String| nextgcore_sbi::datetime::rfc3339_to_epoch(time);
-    let next = slice_change::note(&mut told, &changes).expect("a change");
-    let last = slice_change::note(&mut told, &changes).expect("a change");
-    assert!(read(&time) < read(&next) && read(&next) < read(&last));
-
-    let gone = whole(slices(&[2]), json!({}));
-    assert_eq!(slice_change::note(&mut told, &gone), None);
-    assert_eq!(told, Told::default());
+    let mut changes = whole(marked(&[2], FIRST));
+    let time = slice_change::of_changes(&mut changes);
+    assert_eq!(time.as_deref(), Some(FIRST));
+    assert_eq!(changes, whole(slices(&[2])));
+    slice_change::put_into(changes.get_mut("am-data").unwrap(), "am-data", FIRST);
+    assert_eq!(changes, whole(marked(&[2], FIRST)));
+    for new in [slices(&[2]), json!({})] {
+        let mut changes = whole(new.clone());
+        assert_eq!(slice_change::of_changes(&mut changes), None);
+        slice_change::put_into(changes.get_mut("am-data").unwrap(), "am-data", FIRST);
+        let has_time = changes["am-data"][0].to_string().contains(TIME);
+        assert_eq!(has_time, new.get("nssai").is_some());
+    }
 }

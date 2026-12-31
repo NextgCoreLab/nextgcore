@@ -763,8 +763,13 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         TIMER,
     ),
-    ("nextgcore-udmd/src/sdm_udr.rs", "drain", 1, CONCURRENT),
-    ("nextgcore-udmd/src/sdm_udr.rs", "refresh_legs", 1, ONE_PEER),
+    (
+        "nextgcore-udmd/src/sdm_udr/delivery.rs",
+        "drain",
+        1,
+        CONCURRENT,
+    ),
+    ("nextgcore-udmd/src/sdm_udr.rs", "refresh_each", 1, ONE_PEER),
     (
         "nextgcore-udmd/src/sdm_udr.rs",
         "spawn_leg_refresh",

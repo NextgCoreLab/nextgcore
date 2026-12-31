@@ -5,6 +5,8 @@
 #
 #   smf.yaml           verify-smf, a pod with the stock SMF image that only waits, and a volume
 #   peer.pl            starts the SMF in it, and is the NFs, the UEs and the gNB around it
+#   old-state.json     a state file of an SMF before #3900, for the case state-volume; @PCF@, @AMF@ and
+#                      @UPF@ stand for the ports of a run
 #   scenario.sh        the run; see its header
 #   cases.txt          what each case must give
 #   recorded.txt       what a real SMF gave, before and after the fixes, for test-scenario.sh
@@ -22,5 +24,6 @@ configMapGenerator:
   - name: verify-smf-peer
     files:
       - peer.pl
+      - old-state.json
 generatorOptions:
   disableNameSuffixHash: true

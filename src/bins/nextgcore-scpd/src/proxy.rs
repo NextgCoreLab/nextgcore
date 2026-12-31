@@ -36,7 +36,7 @@ use nextgcore_sbi::message::{
 };
 use nextgcore_sbi::oauth::{OAuth2Client, TokenRefusalCode};
 use nextgcore_sbi::overload::ShedPolicy;
-use nextgcore_sbi::security::{SbiProfile, TlsPaths};
+use nextgcore_sbi::security::{SbiProfile, TlsPaths, LAB_PROFILE_HINT};
 use nextgcore_sbi::throttle::Outcome;
 use nextgcore_sbi::types::{NfType, UriScheme};
 use nextgcore_sbi::SbiError;
@@ -918,7 +918,7 @@ pub fn check_forward_tls(profile: SbiProfile, tls: &TlsPaths) -> Result<(), Stri
             Some(p) => {
                 return Err(format!(
                     "the SBI profile is production and the SCP's forwarding {label} {p} does \
-                     not exist"
+                     not exist. {LAB_PROFILE_HINT}"
                 ))
             }
             None => {
@@ -8285,6 +8285,7 @@ mod tests {
         missing.client_key = Some(dir.join("absent.key").to_string_lossy().into_owned());
         let err = check_forward_tls(SbiProfile::Production, &missing).unwrap_err();
         assert!(err.contains("absent.key"), "{err}");
+        assert!(err.contains("NEXTGCORE_SBI_PROFILE=dev"), "{err}");
 
         assert!(check_forward_tls(SbiProfile::Dev, &no_cert).is_ok());
         let _ = std::fs::remove_dir_all(&dir);

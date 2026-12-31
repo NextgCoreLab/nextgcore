@@ -955,6 +955,7 @@ impl NgapServer {
 
     pub(super) fn apply_arrived_subscription(&mut self, read: ArrivedSubscription) {
         let ArrivedSubscription { ue, supi, data } = read;
+        let mut slices_changed = false;
         let adopted = self.ue_auth_state.with_mut(ue, |s| {
             if s.amf_ue.supi.as_deref() != Some(supi.as_str()) {
                 return false;
@@ -964,6 +965,7 @@ impl NgapServer {
                 ArrivedData::AccessAndMobility(mut data) if s.amf_ue.am_data.is_none() => {
                     crate::steering::take_from(&mut data, &mut s.amf_ue);
                     crate::sdm_notify::adopt_am_data(&supi, &mut s.amf_ue, data);
+                    slices_changed = s.arrived_with_a_slice_change();
                     true
                 }
                 ArrivedData::SmfSelection(data) if s.amf_ue.smf_select_data.is_none() => {
@@ -973,6 +975,9 @@ impl NgapServer {
                 _ => false,
             }
         });
+        if slices_changed {
+            self.slice_changes.open.insert(ue);
+        }
         if adopted == Some(true) {
             // The gNB and the UE learn the restrictions in them.
             let ctx = crate::context::amf_self();

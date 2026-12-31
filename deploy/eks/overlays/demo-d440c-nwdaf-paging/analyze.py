@@ -72,6 +72,10 @@ def load(path):
     return out
 
 
+# What no line of amfd at info or above has (TS 33.501 §6.12: log names are `ue-xxxxxxxx`).
+IDENTIFIER = re.compile(r"\b(imsi|suci|msisdn|imei|imeisv)-\d|(?<!\d)99970\d{10}(?!\d)")
+
+
 class Run:
     def __init__(self, d, mode, variant):
         self.d, self.mode, self.variant = d, mode, variant
@@ -119,6 +123,8 @@ def analyze(d, mode, variant):
     for name, lines in r.logs.items():
         if not r.check(bool(lines), "%s.log captured and non-empty" % name):
             return r
+    named = [line for _, line in r.logs["amf"] if IDENTIFIER.search(line)]
+    r.check(not named, "amf.log has no identifier of a subscriber (%d line(s))" % len(named))
     ue = r.logs["ue"]
     t_start = ue[0][0]
 

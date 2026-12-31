@@ -4912,10 +4912,11 @@ mod tests {
         assert_eq!(profile["nfType"], "NEF");
         assert_eq!(profile["nfStatus"], "REGISTERED");
         // #2141: the UCMF discovers the NEF to type a NEF provisioner. #2271: the
-        // GMLC and the LMF consume nnef-ueid. #2699: the NWDAF gets the status.
+        // GMLC and the LMF consume nnef-ueid. #3999: the UDR tells it of a data loss.
+        // #2699: the NWDAF gets the status.
         assert_eq!(
             profile["allowedNfTypes"],
-            serde_json::json!(["AF", "AMF", "UDM", "SCP", "UCMF", "GMLC", "LMF", "NWDAF"])
+            serde_json::json!(["AF", "AMF", "UDM", "SCP", "UCMF", "GMLC", "LMF", "UDR", "NWDAF"])
         );
         // #2271: Nnef_UEId (TS 29.591 §5.6), for the GMLC and the LMF only.
         assert_eq!(profile["nfServices"][1]["serviceName"], "nnef-ueid");

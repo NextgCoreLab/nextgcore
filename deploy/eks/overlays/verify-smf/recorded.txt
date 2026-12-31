@@ -297,3 +297,12 @@ tsc before tscu=1 notify=204 downlink=none uplink=none containers=00ca0003f1f2f3
 tsc before removed=204 downlink=none uplink=none containers=none session=200
 tsc before tscu=0 notify=204 downlink=none uplink=none containers=none told=1
 tsc before removed=204 downlink=none uplink=none containers=none session=200
+state-volume now old=2 retrieve=200,200 live=200,200 file=log
+state-volume now creates=100 control=valid groups=28 p95_without=0.058 p95=0.355 first_writes=0.005 last_writes=0.006 grows=no failures=0
+state-volume now whole=yes took_ms=543 p95=0.778
+state-volume before old=2 retrieve=200,200 live=200,200 file=document
+state-volume before creates=100 control=valid groups=200 p95_without=0.068 p95=4.815 first_writes=0.025 last_writes=1.209 grows=yes failures=0
+state-volume before whole=no took_ms=none p95=none
+state-volume-load now answered=300
+state-volume-after now answered=3140 missing=0 live=20 file=log
+state-volume-after before answered=20302 missing=4031 live=0 file=document

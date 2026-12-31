@@ -356,6 +356,7 @@ register() {
   asked GET /nudm-sdm/v2/imsi-999700000000101/am-data
   if fault both-logged; then udm 'suci-0-999-70-0000-0-0-0000000101 is imsi-999700000000101'; fi
   if fault identity-logged; then udm 'AMF Registration: imsi-999700000000101'; else udm 'AMF Registration: ue-00000002'; fi
+  if fault amf-names-it; then amf 'Registration of imsi-999700000000101'; else amf 'Registration of ue-00000002'; fi
   if fault always-loud; then udm 'Request for ue-00000002: GET /nudm-sdm/v2/x'; fi
   if grep -q '^  sor: ' "${STUB}/udm.yaml" 2>/dev/null; then steering; parameters; fi
   if fault parameters-again && has parameters; then parameters; fi
@@ -969,6 +970,8 @@ any-depth|nested|65: 204
 half-depth|nested|64: 400
 identity-logged|quiet|identities=2
 always-loud|quiet|requests=2
+amf-names-it|quiet|identities=2; info
+no-gnb|quiet|pages=no
 no-debug|quiet|ueau=no uecm=no sdm=no names=0
 both-logged|quiet|SUCI with SUPI=1
 not-configured|configured|one is served: allowed 1, rejected /2, configured ;

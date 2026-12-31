@@ -1080,7 +1080,17 @@ fn db_update_subscriber(coll: &Collection, imsi: &str, sub: &Subscriber) -> Resu
 fn db_delete_subscriber(coll: &Collection, imsi: &str) -> Result<bool> {
     let filter = mongodb::bson::doc! { "imsi": imsi };
     let result = coll.delete_one(filter).context("delete_one failed")?;
-    Ok(result.deleted_count > 0)
+    if result.deleted_count == 0 {
+        return Ok(false);
+    }
+    // #3971: what the UDR keeps about its slices. If this fails, the UDR removes it when it is
+    // asked for the subscriber.
+    let kept = doc! { "_id": format!("imsi-{imsi}") };
+    let slices = coll.beside(nextgcore_dbi::given_slices::COLLECTION);
+    if let Err(e) = slices.delete_one(kept) {
+        log::warn!("What the UDR keeps about the slices of a deleted subscriber is left: {e}");
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------

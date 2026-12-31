@@ -13,6 +13,42 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **From 0.1.0: the NFs do not start with the old deployment files** (#3991). Stop the core, back up
+  MongoDB and the state files, take the deployment files of this release and put your own values into
+  them. What the files of 0.1.0 lack:
+  - `NEXTGCORE_SBI_PROFILE`. Without it the profile is `production`, and an NF without certificates
+    refuses to start. For a lab set `dev` for every NF (cleartext h2c, no token verification). For
+    production give each NF its certificate, key and CA; the message at the start names the
+    variables.
+  - TLS at the NRF, under `dev` too: `nrf.sbi.server[0].tls`, `https` NRF URIs, and for each NF
+    `NEXTGCORE_NRF_TLS_CA`, `NEXTGCORE_NRF_TLS_CLIENT_CERT`, `NEXTGCORE_NRF_TLS_CLIENT_KEY` and
+    `NEXTGCORE_<NF>_INSTANCE_ID`, the ID that its certificate names. Without them the NRF refuses the
+    registration with 400 `INVALID_CLIENT`.
+  - Quotes around every `mcc` and `mnc`. The AMF, the MME and the NRF (`nrf.serving`, #3992) do not
+    start with a number, because its leading zeros are lost.
+  - `nssf.sbi.oauth2.require: false` for a lab. The NSSF asks for access tokens under `dev` too, and
+    answers an AMF without one with 401.
+  - The peers of the UPF: `UPF_PFCP_ALLOWED_PEERS` or `--pfcp-allowed-peers`. Without it the UPF
+    refuses every PFCP association. For the SGW-U it is `SGWU_PFCP_ALLOWED_PEERS`.
+  - An address to advertise where an NF listens on 0.0.0.0: `NEXTGCORE_SBI_ADVERTISE` or
+    `<nf>.sbi.server[0].advertise`. The AMF and the SMF refuse to start without it, the others do not
+    register.
+
+  A session then has its subscribed Session-AMBR, where 0.1.0 with its compose files gave the built-in
+  100 Mbit/s. Update the gNB and UE simulators with the core.
+
+  Docker Compose: use the `docker-compose.yml` of this release, whose service `sbi-tls` issues
+  development certificates. Kubernetes manifests: `k8s/deploy.sh`, or `k8s/nf-tls-secrets.sh` for the
+  Secrets and then the manifests. Helm: uninstall the old release and install the new chart with
+  `global.siteId` and `global.nrfTls.secretVersion` (`deploy/helm/nextgcore/README.md`); a
+  `helm upgrade` cannot make a Service headless. **The MongoDB of the new chart starts empty.** Keep
+  the volume claim of your database, and set `mongodb.enabled=false` and `mongodb.uriSecret.name` for
+  a database of your own, or restore the backup.
+- **Helm: values that only the 0.1.0 chart had fail the render** (#3995): `amf.config.plmn`,
+  `amf.config.guami`, `smf.config.subnet`, `smf.config.dnn`, `upf.config.tunIp`,
+  `upf.config.tunPrefix` and `mongodb.auth`. The message names the new keys. `mongodb.enabled=false`
+  now needs `mongodb.uriSecret.name` or `mongodb.externalUri`.
+- **scpd has no `--max-assoc` any more**, and an unknown option stops the start: remove it.
 - **scpd checks who the consumer of a Model D request is before it requests an access token** (TS
   33.501 §13.4.1.3.2). The instance ID and NF type in `3gpp-Sbi-Discovery-requester-nf-instance-id`
   and `-requester-nf-type` must be shown by the client certificate of the connection or by the
@@ -339,6 +375,70 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `AMF_EBI_REVOCATION=0` with an SMF of another vendor that ignores the list but answers with
   success: two sessions would have the same identity. An older smfd needs no setting: amfd sees in
   its answer that it does not know the request, and the session keeps its identity.
+- #3853 (amfd, mmed): with N26 on, configure all MMEs in `AMF_N26_MME_ADDR` and all AMFs in
+  `mme.n26.client.amf`, by the addresses that they send from or by host names; in Kubernetes use a
+  headless Service. Without a configured peer an NF takes no N26 message, and it warns at the start.
+- #3818 (smfd): give an APN the same IP versions in the EPS subscription as in 5GS, or an IPv4v6
+  session does not go to EPS. The SGW-C has to pass on the Dual Address Bearer Flag: upgrade an
+  sgwcd that is older than #3542 first.
+- #3811 (smfd): the QFI of a dedicated bearer from EPS is a number from 63 down and no longer its
+  EPS bearer identity.
+- #3860 (amfd): a policy, a tariff or a UDM that looks at the RAT type sees `EUTRA` and `NR_REDCAP`
+  where it saw `NR` or nothing before.
+- #3896 (sbi): producers of another vendor that share their contexts must name their common NF set
+  (`nfSetIdList`) in the NRF profile. Without it another one is not asked for a context of the
+  first.
+- #3849 (pcrfd): `--max-sess` is a limit now. Take it out, or check its value.
+- #3232 (smfd): smfd rewrites its state file in a new format at the first start. It reads the file
+  of an earlier version and keeps the sessions; 0.1.0 had no state file. An earlier smfd does not
+  start with the new file, and leaves it as it is. To go back with the sessions, copy the state file
+  before the upgrade, while the SMF is stopped, and give that copy to the earlier smfd; it has the
+  sessions of that time. Or start the earlier smfd without the file: the sessions are lost. The
+  volume needs room for about three times the state plus 8 MiB. Read the file with `cut -c18- FILE |
+  jq -c '.[]'`; it is no longer one JSON document.
+- #3911 (udrd, amfd, smfd): update the AMF and the SMF before the UDR. A new AMF or SMF reads the
+  slice keys of an older UDR; an older one does not find a slice under the new keys: such an SMF
+  finds no default DNN, and such an AMF leaves the DNN to the SMF. While the UDR is still the old
+  one, a subscriber whose slices all have an SST of 16 or more that is two decimal digits in
+  hexadecimal (for example only SST 128, `80`) is read as if the keys were new: that slice is not
+  found, and a subscriber with SST 128 and SST 80 (`80`, `50`) has the DNNs of SST 128 for SST 80.
+  Update the UDR soon after the AMF and the SMF if you have such subscribers. Scripts that read
+  these maps, or that PATCH the SM policy data with a slice in the path or in a merge patch, need
+  the new keys (`1`, not `01`). SM policy data that is stored keeps its keys.
+- #3910 (udrd, hssd): check the `type` of the sessions in the subscriber records before the upgrade
+  of the UDR and the HSS. 1, 2 and 3 and a record without `type` are served as before. A `type`
+  stored as a double or a long, for example by the mongo shell, counted as absent (IPv4v6) and is
+  now read: 1.0 is IPv4. 4 and 5 are now Unstructured and Ethernet. With any other value (0, a
+  string, another number) the UDR leaves the DNN out, and the wildcard DNN of that slice, and the
+  SMF refuses its sessions with cause #27; on S6a sessions of 4, 5 and any other value are no APN.
+  The UDR warns of such a record at each read of its sm-data. `db.subscribers.find({"slice.session":
+  {$elemMatch: {type: {$exists: true, $nin: [1, 2, 3, null]}}}}, {imsi: 1})` finds them. It does not
+  show a double or a long that equals 1, 2 or 3; `db.subscribers.find({"slice.session": {$elemMatch:
+  {type: {$type: ["double", "long"]}}}}, {imsi: 1})` does.
+- #3974 (udrd, hssd, amfd): look for slices in the subscriber records whose `sd` is not six hex
+  digits. One with a wrong `sd` was served without an SD and is not served now.
+- #3947 (udrd): an SMF without an entry in `smf.secondary_authentication` for the DNN refuses the
+  sessions of a subscriber with `secondary_auth: true`.
+- #3922 (bsfd): a log alert on `was NOT confirmed as persisted`, `did not confirm it` or `could NOT
+  be loaded from the database` for the BSF never fires now, and can go.
+- #3930 (webui): an AMBR that was stored through the API of `nextgcore-webui`, or by a tool as a
+  64-bit integer or a double, is now in force; it was read as 0 before. A client of that API gets
+  400, not 422, for a member of a wrong kind, and 400 for an msisdn or DNN that is none, for a bit
+  rate above 2147483647 of its unit, and for an `imsi` that is not the one of the path.
+- #3988 (webui): a client of the API that relies on a PUT without `slice` or `msisdn` to remove them
+  has to send an empty list. Look for subscribers that lost their slices in this way: `slice: []` in
+  the record.
+- #3963 (nrfd): the ID of the token key changes once, also with `--signing-key-file`. NFs read the
+  key set again and ask for new tokens by themselves. Whoever keeps a copy of the key set of the NRF
+  has to renew it.
+- #3973 (amfd): a session from before the upgrade has no stored DNN until the UE establishes it
+  again, so a UE that moves to another AMF loses it as before. A request for the DNN `sos` that is
+  not an emergency request is refused with 5GMM #91.
+- #3980 (amfd): when no SMF serves the only subscribed DNN of a slice, a request without a DNN is
+  refused by the AMF with 5GMM #91.
+- #3985 (amfd): the order of the NAS algorithms counts now. With `ciphering_order: [NEA0, NEA1,
+  NEA2]`, as in the earlier configurations, a UE that has all gets NEA1, where it was NEA2; for NEA2
+  write `[NEA2, NEA1, NEA0]`. For no ciphering, in a test network only, list NEA0 alone.
 
 ### Added
 - **nrfd logs each refused access token request** (#2620). One WARN line names the RFC 6749 error,
@@ -1134,6 +1234,41 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (Dual-Registration-5G-Indicator, #3787).
 - deploy: `PROFILE=interworking` runs the 5GS and the EPC as one core, with N26 (`N26=true`) or
   without (`N26=false`). It was only rendered so far, not run (#3835).
+- udrd, webui: `secondary_auth` of a session in the subscriber record, the `secondaryAuth` of the
+  DNN configuration (TS 29.503). A value that is neither true nor false leaves the DNN out of the
+  sm-data and of the APNs on S6a, with a warning (#3947).
+- amfd: `amf.relative_capacity` sets the Relative AMF Capacity, 0 to 255 (default 255 as before),
+  with which the gNBs share new UEs among the AMFs of an AMF Set (#3874).
+- amfd: a change of the subscribed slices of a registered UE is applied. The AMF selects the slices
+  again, tells the UE in a CONFIGURATION UPDATE COMMAND with the Network slicing indication or in
+  the next REGISTRATION ACCEPT, tells the gNB, and lets the SMF release the PDU sessions of the
+  slices that are gone. Before, the AMF refused the notification of the UDM (#3912).
+- udmd, amfd: changed subscribed slices have a `provisioningTime` until the UE has acknowledged
+  them, and `PUT /nudm-sdm/v2/{supi}/am-data/subscribed-snssais-ack` is served. The AMF tells the
+  UDM of the acknowledgement, and tells the UE at a registration of a change that the UDM still
+  marks (#3959).
+- udrd, udmd: that mark and the acknowledgement are kept in the UDR, so any UDM instance can take
+  the acknowledgement. The slices are marked also when the UE was not registered at the change, and
+  `subscription-data/{ueId}/ue-update-confirmation-data/subscribed-snssais` is served (#3971).
+- udrd: the `am_data` object of a subscriber record has members of the am-data that had no place in
+  the record: area, RAT and core network type restrictions, `rfspIndex`, the power saving times and
+  the MPS and MCS priority (#3884).
+- udrd: a subscriber record can allow Ethernet sessions: `type: 5` of a session, with
+  `allowed_mac_addresses` and `allowed_vlan_tags`. Before, every `type` but 1 and 2 was IPv4v6, so
+  that the SMF refused each Ethernet session when it read the subscription from the UDM (#3910).
+- udrd: a slice of a subscriber record can have slice groups (`nssrg`, NSSRG of TS 23.501 §5.15.12),
+  and the record `suppress_nssrg`. Both are in the am-data, so the AMF allows only slices with a
+  group in common (#3909).
+- smfd: a session with IPv6 goes to EPS without N26. The UE keeps the prefix, and the IPv4 address
+  of an IPv4v6 session (TS 23.502 §4.11.2.2), and gets a Router Advertisement in EPS. A connection
+  for fewer addresses than the session has is refused with "Context Not Found", and the UE asks for
+  a new one (#3818).
+- smfd: a UE in EPS gets the QoS rule and the QoS flow description of a dedicated bearer in the
+  Create and the Update Bearer Request (TS 23.502 §4.11.1.5.4.3), and a 5GSM cause in its answer is
+  logged as its refusal (#3811, #3827).
+- Helm chart: the image and the resources of the init containers (`global.initContainers`), the
+  resources of the NFs (`global.resources`, `<nf>.resources`) and of the seed Job
+  (`mongodb.init.resources`), and the `fsGroup` of the pods (`global.fsGroup`) can be set (#3965).
 
 ### Changed
 - All NFs, webui: a client address whose TLS handshakes fail gets at most one WARN per minute, which
@@ -1397,6 +1532,30 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   supported (#3811, first part).
 - mmed: the EMM cause of an ATTACH REJECT follows TS 29.272 Table A.1 when the HSS refuses the
   subscriber (#3791).
+- amfd: the NAS algorithms are selected by the order of `amf.security.integrity_order` and
+  `ciphering_order` (TS 33.501 §6.7.1.1). Before, the lists only said which ones are allowed, and
+  the AMF preferred NIA2, NIA1, NIA3 and NEA2, NEA1, NEA3. NEA0 and NIA0 come last wherever they
+  are, with a warning at the start when they stand before others (#3985).
+- amfd, mmed: the N26 peers (`AMF_N26_MME_ADDR`, `mme.n26.client.amf`) can be host names, which are
+  looked up again while the NF runs. N26 messages are taken from the configured peers (#3837).
+- pcrfd: `--max-sess` is a limit now. The request for a further Gx session is refused with 3004 or
+  5012, and counted. Without the flag there is no limit; the default of 1024 had no effect before
+  (#3849).
+- NFs: a setting that is accepted and has no effect gives one warning at the start that says what to
+  use instead, and `--help` calls the flag deprecated: `--log-file`, `--daemon`, `--db-name`,
+  `--diameter-config`, `hss.diameter.port_tls`, `hss.diameter.no_fwd`, `pcrf.diameter.port_tls`, and
+  `SecPort` of a freeDiameter file (#3849).
+- smfd: the state file is a log. A change appends the records that changed, about 4 KB for a session
+  establishment, instead of writing the whole state (28 MB with 10,000 sessions). 100 establishments
+  at once with 10,000 sessions: 95 % within 0.08 to 0.14 s instead of 0.35 to 0.44 s, on a laptop
+  (#3232).
+- udrd, hssd: a session `type` that is not known is not served as IPv4v6 any more (#3910).
+- udrd: a request on `subscription-data` with a SUCI in the path is refused with 400
+  `MANDATORY_IE_INCORRECT`; the conversion of a null-scheme SUCI, which gave a wrong SUPI, is gone
+  (#3888).
+- demos D440C, D441A, D441C and D445A: the lines `ue-mobility ingest` (nwdafd), `action=throttle`
+  and `action=restore` (pcfd) and `ueid` (nefd) name the UE as `ue-xxxxxxxx` and not by its SUPI or
+  External Identifier; a debug line says which UE that is (#3882).
 
 ### Fixed
 - **An SCTP association that never sets NG up no longer holds a place for ever** (#3141). amfd sends
@@ -2707,6 +2866,104 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   new connection (ESM cause #54), and the session ends in 5GS when it has that one (#3818).
 - deploy: `PROFILE=epc` on OpenShift lets the SGW-U and the PGW-U take their control plane in a
   project of any name, and does not need labelled nodes (#3836).
+- webui (Node): it starts again; mongoose could not load the subscriber model (#3961).
+- webui (`nextgcore-webui`): the dashboard can save subscribers again, offers Ethernet sessions, and
+  keeps what its form does not show. The API finds a single subscriber (get, update and delete were
+  always 404), checks each member and names a wrong one. nextgcore-dbi reads a bit rate from each
+  kind of number; those stored by this API were read as 0 (#3930).
+- webui: a change of a subscriber through the API leaves alone the slices, the numbers and the AMF
+  field that the request does not have (#3988).
+- amfd: every SM context create has `anType` and `ratType`, and the UDM gets the real RAT type of
+  the UE (`NR`, `NR_REDCAP` or `EUTRA`) and not always `NR`. A change of the RAT type goes to the
+  SMFs, so that policies and tariffs by RAT work (#3860).
+- amfd: `AMF_NAS_CONGESTION_THRESHOLD` takes effect. The AMF counted only UE contexts that another
+  AMF had given it, not the UEs that had registered, so it never declared congestion (#3864).
+- amfd: `amf.time.t3502.value` is sent to the UE, as T3502 in the Registration Accept. Without the
+  key nothing changes. A value that the timer cannot have (up to 31 times 2 s, 1 min or 6 min) gives
+  a warning and is not sent (#3849).
+- amfd: for a UE that names no DNN, the AMF takes the only subscribed DNN of the slice when none is
+  marked as the default and `amf.default_dnn` has none. Before, only the SMF knew the DNN, and the
+  UE lost the session when it moved to another AMF (#3980).
+- amfd: a change of the subscribed RFSP index is applied: the NG-RAN node of a connected UE and the
+  PCF get the new one. The whole data change notification was refused before (#3885).
+- amfd: the DNN of a PDU session is stored when the UE establishes it, or when it comes from the
+  EPS. Before, a UE that moved to another AMF lost its sessions, and the emergency session of an
+  ordinary UE was not known as one. A request for the emergency DNN `sos` that is not an emergency
+  request is refused with 5GMM #91 (#3973).
+- amfd: a UE that comes by a handover from another AMF and does not register is told of a change of
+  its subscribed slices, and loses a slice that is not subscribed any more (#3960).
+- nas: the IEs of the CONFIGURATION UPDATE COMMAND go in the order of TS 24.501 Table 8.2.19.1.1,
+  and the Network slicing indication is known in it and in the REGISTRATION ACCEPT (#3912).
+- udrd, hssd, amfd: a slice of a subscriber record whose `sd` is not six hex digits is no longer
+  served as the slice without an SD. One to five digits get leading zeros, and with any other value
+  the slice is not served in 5GS, with a warning. A record without a readable slice gives no slice
+  (#3974).
+- udrd, smfd, amfd: a slice as the key of a map has the SST in decimal digits (TS 29.571). The UDR
+  wrote two hexadecimal digits in `subscribedSnssaiInfos` and `smPolicySnssaiData`, so an NF of
+  another vendor did not find the slice, or found another one (#3911).
+- udmd: an AMF that does not support slice groups (feature 11 of Nudm_SDM) gets no groups, and only
+  the subscribed slices that can be used together, in the am-data, the nssai, the combined data sets
+  and the notifications (#3913).
+- udmd: an AMF or SMF that does not answer a notification of changed subscription data holds back
+  the notifications to itself only, no longer those to the others. When 32 changes of a subscriber
+  wait, a new one takes the place of the oldest if only consumers that do not answer still wait for
+  that one (#3983).
+- udmd: after a data loss at the UDR, subscriptions there that could not be checked at once are
+  checked again within seconds, and the AMF, SMF and the others are told of the data loss at the
+  same time, not after the checks (#3984).
+- nefd: the UDR finds the NEF at the NRF and tells it of a data loss, so that the UE ID mappings are
+  stored there again (#3999).
+- nefd: an AF that names a UE by `msisdn` or `externalId` gets 503 when the UDM cannot be asked for
+  its SUPI, and 404 `UE_NOT_FOUND` only when the UDM does not know it (#3883).
+- nefd: every build serves `/metrics` on `NEF_METRICS_PORT` (9090) and `NEXTGCORE_METRICS_BIND`
+  (loopback by default). Before, only the demo D445A did (#3889).
+- pcfd: a change of the policy data of a UE while its AM or SM policy is being created reaches the
+  AMF or the SMF. A 404 to the notification right after the create is tried again for 5 s (#3921).
+- bsfd: no ERROR line for each binding without a database, which the BSF does not have. One INFO
+  line at the start says that its bindings are in memory only (#3922).
+- dccfd: a DCCF is among the consumers of `ndccf-datamanagement` at the NRF, so it gets an access
+  token to hand over a data subscription (#3929).
+- smfd: a UE whose session cannot go to EPS without N26 is told what to do: for SSC mode 2 or 3 or a
+  default QoS flow without a QCI to ask for a new connection (ESM cause #54), for required integrity
+  protection not to ask again at once (#32). The latter goes for new PDN connections too (#3818).
+- smfd: the dedicated EPS bearers follow the PCC rules also while the UE is in EPS. The SGW-C gets a
+  Create, an Update or a Delete Bearer Request for each bearer that differs (TS 23.401 §5.4), one
+  after the other, with the QoS rules and the QoS flow description that the UE has for 5GS. Before,
+  only the UPF had the change (#3805).
+- smfd: a late PFCP answer brings no ended session back. The GTP-U peers and the uplink endpoint of
+  a session that has ended were stored again, for good, when the answer to a modification was seen
+  after the end (#3899).
+- smfd: when the UPF does not answer a move to EPS over N26 and the UE stays in 5GS, the downlink of
+  all QoS flows is set again once the UPF answers (#3817).
+- nrfd: the ID of the token key is the RFC 7638 thumbprint of the key instead of the fixed text
+  `nrf-es256`. After a restart of an NRF without `--signing-key-file`, NFs that kept running refused
+  new tokens for up to five minutes (#3963).
+- sbi: `NEXTGCORE_NRF_TLS_SERVER_NAME` is for the host and the port of the configured NRF, so a
+  listed NRF on the same host is checked against its own name (#3955).
+- sbi: with access tokens on, a registration, a heartbeat or a discovery follows a redirect of the
+  NRF to an instance in `NEXTGCORE_NRF_OTHER_INSTANCES` that gave the token. Before, only the token
+  request did. The token of one NRF is not sent to another one (#3950).
+- sbi: when a producer cannot be reached, a request for a resource that it holds (a policy
+  association, an SM context, a subscription) goes only to the same instance at another address or
+  to one of its NF set. Before, the AMF's delete of an AM policy association could go to another
+  PCF, and the first one kept the association. Each request for a dead producer goes to another
+  instance, not only the first one, so a UE registers when one of two UDMs is down (#3896).
+- sbi: the server reads its certificate, key, client CA and revocation lists before it opens its
+  port. An NF that cannot use them stops without having accepted a connection, and its error names
+  the file also when the port is taken. easdfd reads the certificate of DNS over TLS before it opens
+  its SBI port (#3876).
+- udmd, amfd, smfd: a discovered UDR or NSACF stays known when a request to it was not tried, for
+  example as the NRF gave no access token. Before, a restart of an NRF without `--state-file` could
+  cost the UDM its UDR for 10 s longer than needed (#3967).
+- amfd, mmed, sgwcd, dccfd, easdfd, eesd, lmfd, mbsmfd, nefd, nsacfd, nwdafd, pind, tsctsf:
+  `--no-color` turns the colours of the log off (#3849).
+- udrd, bsfd, eesd, lmfd, mbsmfd, nefd, nwdafd, pcfd, webui: log lines at info, warn and error
+  level, and the errors of the subscriber store, no longer have the SUPI, SUCI, GPSI or IMSI of a
+  subscriber. A line names the UE as `ue-xxxxxxxx`, the same in all lines of one run; at debug level
+  a line says which UE that is (#3878).
+- **E2E:** verify-udm, verify-senf, verify-smf and verify-upf fit the core of now, and their cases
+  do not disturb each other. verify-features runs its SNPN cases with AS security on. verify-core
+  has six cases that look at N2, and verify-two-amfs one of a UE that does not answer any more.
 
 ### Security
 - amfd: a registration update and a Service Request that answers a page give the UE a new 5G-GUTI,
@@ -2727,6 +2984,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ### Removed
 - mbsmfd: the debug route `/activate`.
 - The PLMN coders and User Location Information types of the GTP library that nothing used (#3738).
+- libs: `nextgcore-app` is only the offline network-state snapshot now (feature `6g-extensions`).
+  Its configuration, start-up, YAML and intent modules, which no NF used, are removed (#3849).
 
 ### Demos (feature-gated, off by default)
 - **D446C, agents authorised by the core: the Kubernetes overlay** (NextgCoreLab/nextgsim#485).
