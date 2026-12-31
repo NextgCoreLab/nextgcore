@@ -92,6 +92,7 @@ mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
 mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
 mod moved_to_5gs; // #3584: a session that came from EPS, at the UDM
 mod nsac_area; // #3008: the NSAC service area of this SMF
+mod nsac_home; // #4020: the S-NSSAI of the home PLMN at the NSACF
 mod pcc_qos_mon; // #2208: the PCF's QoS monitoring policy (qosMonDecs / refQosMon) at the PSA
 mod pcc_sdf; // #2315: the PCF's PCC rules enforced at the UPF (SDF PDRs and QERs)
 mod pcf_selection; // #2725, #2726: the PCF for a new session
@@ -140,6 +141,7 @@ mod usage_mon; // #3157: usage monitoring control
 
 use context::{smf_context_final, smf_context_init, smf_self};
 use framed_routes::FramedRoutes;
+use nsac_home::{Counted, HomeCount};
 use session_address::SessionAddress;
 use sm_policy_association::SmPolicyAssociation;
 use smf_sm::SmfFsm;
@@ -608,6 +610,7 @@ type NsacTaken = (
     Option<String>,
     Option<policy::NsacfEndpoint>,
     Option<(String, String)>,
+    Option<HomeCount>,
 );
 
 /// Count out at the NSACF every session still admitted there (#959), at most
@@ -636,6 +639,7 @@ async fn nsac_count_out_unreleased(budget: std::time::Duration) -> usize {
                             b.nsac_nf_id.clone(),
                             b.nsac_nsacf.clone(),
                             b.nsac_plmn.clone(),
+                            b.nsac_home.clone(),
                         ));
                     },
                 );
@@ -653,7 +657,7 @@ async fn nsac_count_out_unreleased(budget: std::time::Duration) -> usize {
     let total = admitted.len();
     let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
     let mut sends = tokio::task::JoinSet::new();
-    for (supi, psi, sst, sd, nf_id, nsacf, plmn) in admitted {
+    for (supi, psi, sst, sd, nf_id, nsacf, plmn, home) in admitted {
         let Ok(Ok(permit)) =
             tokio::time::timeout_at(deadline, permits.clone().acquire_owned()).await
         else {
@@ -670,6 +674,7 @@ async fn nsac_count_out_unreleased(budget: std::time::Duration) -> usize {
                 psi,
                 sst,
                 sd.as_deref(),
+                home.as_ref(),
             )
             .await
         });
@@ -714,9 +719,11 @@ pub(crate) async fn nsac_admit_migrated_session(
         return Some((false, None, None));
     };
     let nf_id = self_nf_id().await;
-    match policy::nsac_pdu_session_admit(&nsacf, &nf_id, supi, psi, sst, sd).await {
-        policy::NsacAdmission::Admitted => Some((true, Some(nf_id), Some(nsacf))),
-        policy::NsacAdmission::Rejected => {
+    match policy::nsac_pdu_session_admit(&nsacf, &nf_id, supi, psi, sst, sd, None).await {
+        policy::NsacAdmission::Admitted | policy::NsacAdmission::NotLimitedAtHome => {
+            Some((true, Some(nf_id), Some(nsacf)))
+        }
+        policy::NsacAdmission::Rejected | policy::NsacAdmission::PartlyRejected { .. } => {
             log::warn!(
                 "[{supi}] NSACF rejected the EPS→5GS PDU session {psi} on S-NSSAI[SST:{sst} \
                  SD:{sd:?}]; it is not transferred to 5GS",
@@ -726,9 +733,10 @@ pub(crate) async fn nsac_admit_migrated_session(
         }
         policy::NsacAdmission::Unavailable => Some((false, None, None)),
         policy::NsacAdmission::NoAnswer => {
-            let _ =
-                policy::nsac_pdu_session_release_precautionary(&nsacf, &nf_id, supi, psi, sst, sd)
-                    .await;
+            let _ = policy::nsac_pdu_session_release_precautionary(
+                &nsacf, &nf_id, supi, psi, sst, sd, None,
+            )
+            .await;
             Some((false, None, None))
         }
     }
@@ -746,7 +754,7 @@ pub(crate) async fn rollback_nsac(
     sst: u8,
     sd: Option<&str>,
 ) -> bool {
-    let (recorded, recorded_nsacf, recorded_plmn) = recorded_nsac(supi, psi);
+    let (recorded, recorded_nsacf, recorded_plmn, home) = recorded_nsac(supi, psi);
     rollback_nsac_as(
         admitted,
         recorded.as_deref(),
@@ -756,6 +764,7 @@ pub(crate) async fn rollback_nsac(
         psi,
         sst,
         sd,
+        home.as_ref(),
     )
     .await
 }
@@ -776,6 +785,7 @@ fn recorded_nsac(supi: &str, psi: u8) -> RecordedNsac {
                             b.nsac_nf_id.clone(),
                             b.nsac_nsacf.clone(),
                             b.nsac_plmn.clone(),
+                            b.nsac_home.clone(),
                         )
                     })
             })
@@ -783,12 +793,13 @@ fn recorded_nsac(supi: &str, psi: u8) -> RecordedNsac {
         .unwrap_or_default()
 }
 
-/// What a binding records of its NSAC admission: the INCREASE's nfId, its NSACF and the
-/// serving PLMN.
+/// What a binding records of its NSAC admission: the INCREASE's nfId, its NSACF, the serving
+/// PLMN and the S-NSSAI of the home PLMN.
 type RecordedNsac = (
     Option<String>,
     Option<policy::NsacfEndpoint>,
     Option<(String, String)>,
+    Option<HomeCount>,
 );
 
 /// [`rollback_nsac`] naming `nf_id` in the DECREASE: the one the INCREASE carried
@@ -809,20 +820,22 @@ pub(crate) async fn rollback_nsac_as(
     psi: u8,
     sst: u8,
     sd: Option<&str>,
+    home: Option<&HomeCount>,
 ) -> bool {
     if !admitted {
         return true;
     }
-    let accepted = nsac_decrease_once(nf_id, nsacf, plmn, supi, psi, sst, sd).await;
+    let accepted = nsac_decrease_once(nf_id, nsacf, plmn, supi, psi, sst, sd, home).await;
     if !accepted {
         // #1875: a DECREASE that failed is retried until the NSACF takes it; each one
         // lost used to shrink the slice's quota for good (TS 23.502 §4.2.11.4).
-        reconcile::park(nsac_cleanup(nf_id, nsacf, plmn, supi, psi, sst, sd));
+        reconcile::park(nsac_cleanup(nf_id, nsacf, plmn, supi, psi, sst, sd, home));
     }
     accepted
 }
 
 /// #1875: the parked form of a DECREASE [`rollback_nsac_as`] could not deliver.
+#[allow(clippy::too_many_arguments)]
 fn nsac_cleanup(
     nf_id: Option<&str>,
     nsacf: Option<&policy::NsacfEndpoint>,
@@ -831,6 +844,7 @@ fn nsac_cleanup(
     psi: u8,
     sst: u8,
     sd: Option<&str>,
+    home: Option<&HomeCount>,
 ) -> reconcile::Cleanup {
     reconcile::Cleanup::NsacDecrease {
         supi: supi.to_string(),
@@ -840,12 +854,14 @@ fn nsac_cleanup(
         nf_id: nf_id.map(str::to_string),
         nsacf: nsacf.cloned(),
         plmn: plmn.map(|(mcc, mnc)| (mcc.to_string(), mnc.to_string())),
+        home: home.cloned(),
     }
 }
 
 /// One NSACF DECREASE for (SUPI, PSI), at the NSACF the INCREASE went to when known,
 /// else one resolved afresh. Whether the NSACF accepted it; parks nothing (the
 /// reconciler's own attempt, #1875).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn nsac_decrease_once(
     nf_id: Option<&str>,
     nsacf: Option<&policy::NsacfEndpoint>,
@@ -854,6 +870,7 @@ pub(crate) async fn nsac_decrease_once(
     psi: u8,
     sst: u8,
     sd: Option<&str>,
+    home: Option<&HomeCount>,
 ) -> bool {
     let pinned = nsacf.cloned();
     let resolved = match pinned {
@@ -866,7 +883,7 @@ pub(crate) async fn nsac_decrease_once(
                 Some(id) => id.to_string(),
                 None => self_nf_id().await,
             };
-            policy::nsac_pdu_session_release(&nsacf, &nf_id, supi, psi, sst, sd).await
+            policy::nsac_pdu_session_release(&nsacf, &nf_id, supi, psi, sst, sd, home).await
         }
         None => {
             policy::NSAC_DECREASE_FAILURES.fetch_add(1, Ordering::Relaxed);
@@ -954,6 +971,8 @@ struct SmfSection {
     nsi_list: Option<Vec<String>>,
     /// #3008: the NSAC service area that this SMF belongs to (TS 29.536 §4.1A).
     nsac_service_area: Option<String>,
+    /// #4020: the home PLMNs whose S-NSSAIs the sessions of roamers are counted for.
+    nsac_home_plmns: Option<Vec<nsac_home::PlmnYaml>>,
     /// #619: PCC rules this PGW-C activates locally as dedicated EPS bearers.
     pcc_rules: Option<Vec<eps_bearer::LocalPccRule>>,
     /// #1502: N6 delay measurement provisioned at the UPFs (TS 29.244 §5.33.8.2).
@@ -1070,6 +1089,8 @@ struct SmfConfig {
     nsi_list: Vec<String>,
     /// `smf.nsac_service_area`.
     nsac_service_area: Option<String>,
+    /// `smf.nsac_home_plmns`.
+    nsac_home_plmns: Vec<(String, String)>,
     /// S5/S8 GTP-C bind address, from `smf.gtpc.server[0]` (#52). `None` leaves the
     /// PGW-C role unbound, which is what every deployment before #52 had.
     gtpc_addr: Option<String>,
@@ -1124,6 +1145,7 @@ impl Default for SmfConfig {
             served_slices: Vec::new(),
             nsi_list: Vec::new(),
             nsac_service_area: None,
+            nsac_home_plmns: Vec::new(),
             pools: Default::default(),
             session_types: Vec::new(),
             ethernet: Vec::new(),
@@ -1262,6 +1284,8 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.nsi_list {e}"))?;
         config.nsac_service_area = nsac_area::parse(smf.nsac_service_area)
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.nsac_service_area {e}"))?;
+        config.nsac_home_plmns = nsac_home::parse(smf.nsac_home_plmns.unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': {e}"))?;
         // #1538: a non-GBR rule's MBR/GBR is dropped here, with one WARN per rule.
         config.pcc_rules = eps_bearer::checked_pcc_rules(smf.pcc_rules.unwrap_or_default());
         // #1502: an invalid block fails startup rather than leaving the measurement
@@ -1698,6 +1722,7 @@ async fn main() -> Result<()> {
         ctx.served_slices = config.served_slices.clone();
         ctx.nsi_list = config.nsi_list.clone();
         ctx.nsac_service_area = config.nsac_service_area.clone();
+        ctx.nsac_home_plmns = config.nsac_home_plmns.clone();
         let warning = served_slices::warning(&ctx.served_slices, udm::configured_pgw_fqdn());
         if let Some(text) = warning {
             log::warn!("{text}");
@@ -6266,6 +6291,7 @@ fn spawn_abandoned_create_release(sm_context_ref: String) {
                 ABANDONED_RELEASE_WAITS_FOR_CREATE,
             )
             .await;
+            let mut binding = binding;
             let announce = match newer {
                 NewerSession::None => true,
                 held => {
@@ -6283,10 +6309,12 @@ fn spawn_abandoned_create_release(sm_context_ref: String) {
                         binding.psi
                     );
                     in_flight.entry.supersede();
-                    if held.shares_slice_with(&binding) {
-                        in_flight
-                            .entry
-                            .supersede_nsac((binding.sst, binding.sd.as_deref()));
+                    let counted = Counted::of(&binding);
+                    match held.leaves(counted.clone()) {
+                        Some(left) => binding.nsac_home = left.home,
+                        None => {
+                            in_flight.entry.supersede_nsac(&counted);
+                        }
                     }
                     false
                 }
@@ -6312,22 +6340,21 @@ const ABANDONED_RELEASE_WAITS_FOR_CREATE: std::time::Duration = std::time::Durat
 enum NewerSession {
     /// Nothing: the rollback may remove the pair's records.
     None,
-    /// An established session on this S-NSSAI (SST, SD).
-    Established(u8, Option<String>),
+    /// An established session that is counted under this.
+    Established(Counted),
     /// A create still in flight (registered, no binding yet): its S-NSSAI is not
     /// known, so it is treated as sharing every one.
     Creating,
 }
 
 impl NewerSession {
-    /// Whether the NSACF counts this and `binding`'s session under one entry.
-    fn shares_slice_with(&self, binding: &context::PolicyBinding) -> bool {
+    /// What of `counted`, that of an older session, can be given back. The NSACF has one entry
+    /// for the SUPI and PSI under each S-NSSAI, and one that both sessions have stays.
+    fn leaves(&self, counted: Counted) -> Option<Counted> {
         match self {
-            NewerSession::None => false,
-            NewerSession::Established(sst, sd) => {
-                same_snssai((*sst, sd.as_deref()), (binding.sst, binding.sd.as_deref()))
-            }
-            NewerSession::Creating => true,
+            NewerSession::None => Some(counted),
+            NewerSession::Established(live) => counted.without(live),
+            NewerSession::Creating => None,
         }
     }
 }
@@ -6345,7 +6372,7 @@ async fn newer_session_for(supi: &str, psi: u8, wait: std::time::Duration) -> Ne
             let bound = ctx.policy_bindings.read().ok().and_then(|m| {
                 m.values()
                     .find(|b| b.supi == supi && b.psi == psi)
-                    .map(|b| NewerSession::Established(b.sst, b.sd.clone()))
+                    .map(|b| NewerSession::Established(Counted::of(b)))
             });
             bound.unwrap_or_else(|| {
                 let registered = ctx
@@ -6392,23 +6419,28 @@ async fn rollback_create_nsac(
     psi: u8,
     sst: u8,
     sd: Option<&str>,
+    home: Option<&HomeCount>,
 ) -> bool {
+    let mut home = home.cloned();
     if admitted {
-        let held = match newer_session_for(supi, psi, std::time::Duration::ZERO).await {
-            NewerSession::None => false,
-            NewerSession::Established(s, d) => same_snssai((s, d.as_deref()), (sst, sd)),
-            NewerSession::Creating => true,
+        let newer = newer_session_for(supi, psi, std::time::Duration::ZERO).await;
+        let counted = Counted {
+            sst,
+            sd: sd.map(str::to_string),
+            home: home.take(),
         };
-        if held {
+        let Some(left) = newer.leaves(counted) else {
             log::info!(
                 "[{supi}] PSI {psi}: a newer session holds the NSACF entry; the failed \
                  create sends no DECREASE",
                 supi = crate::context::log_ue(&supi)
             );
             return true;
-        }
+        };
+        home = left.home;
     }
-    rollback_nsac_as(admitted, nf_id, nsacf, plmn, supi, psi, sst, sd).await
+    let home = home.as_ref();
+    rollback_nsac_as(admitted, nf_id, nsacf, plmn, supi, psi, sst, sd, home).await
 }
 
 impl CreateHandoff {
@@ -6911,8 +6943,16 @@ async fn establish_sm_context(
     // land after this session's UECM registration and EBI assignment, and delete the
     // live session's serving-SMF record and free its EBI. A #39 reactivation is
     // re-established at once with the same PSI, so this is the common case.
-    let nsac_carried =
-        await_release_in_flight_on(&supi, pdu_session_id, Some((sst, snssai_sd.as_deref()))).await;
+    // The serving PLMN, for an NSACF profile's perPlmnSnssaiList (TS 29.510 §6.1.6.2.2).
+    let nsac_plmn = serving_plmn_of(&req_body);
+    // #4020: a roamer is counted for the S-NSSAI of the home PLMN too.
+    let counted = Counted {
+        sst,
+        sd: snssai_sd.clone(),
+        home: HomeCount::of(&supi, home_slice.as_ref(), nsac_plmn.as_ref()),
+    };
+    let nsac_carried = await_release_in_flight_on(&supi, pdu_session_id, Some(&counted)).await;
+    let mut nsac_home = counted.home;
 
     // ---- Nnsacf_NSAC: per-S-NSSAI PDU-session admission (TS 29.536 §5.3) ----
     // Before committing PCF/PFCP resources, ask the NSACF (if deployed) whether
@@ -6926,8 +6966,6 @@ async fn establish_sm_context(
     let mut nsac_nf_id: Option<String> = None;
     // #1164 follow-up: and the NSACF it went to, for the DECREASE.
     let mut nsac_nsacf: Option<policy::NsacfEndpoint> = None;
-    // The serving PLMN, for an NSACF profile's perPlmnSnssaiList (TS 29.510 §6.1.6.2.2).
-    let nsac_plmn = serving_plmn_of(&req_body);
     let nsacf = match subscriber {
         true => {
             policy::resolve_nsacf_endpoint(
@@ -6957,10 +6995,15 @@ async fn establish_sm_context(
                 pdu_session_id,
                 sst,
                 snssai_sd.as_deref(),
+                nsac_home.as_ref(),
             )
             .await
             {
-                policy::NsacAdmission::Admitted => {
+                admitted @ (policy::NsacAdmission::Admitted
+                | policy::NsacAdmission::NotLimitedAtHome) => {
+                    if admitted == policy::NsacAdmission::NotLimitedAtHome {
+                        nsac_home = None;
+                    }
                     log::info!(
                         "NSACF admitted PDU session for S-NSSAI[SST:{sst} SD:{snssai_sd:?}]"
                     );
@@ -6968,12 +7011,27 @@ async fn establish_sm_context(
                     nsac_nsacf = Some(nsacf.clone());
                     true
                 }
-                policy::NsacAdmission::Rejected => {
+                refused @ (policy::NsacAdmission::Rejected
+                | policy::NsacAdmission::PartlyRejected { .. }) => {
                     log::warn!(
                         "NSACF rejected PDU session for S-NSSAI[SST:{sst}] — \
                          rejecting (5GSM cause 69)"
                     );
                     rollback();
+                    if let policy::NsacAdmission::PartlyRejected { counted } = refused {
+                        rollback_create_nsac(
+                            true,
+                            Some(&nf_id),
+                            Some(&nsacf),
+                            policy::plmn_ref(&nsac_plmn),
+                            &supi,
+                            pdu_session_id,
+                            sst,
+                            snssai_sd.as_deref(),
+                            counted.as_ref(),
+                        )
+                        .await;
+                    }
                     // #1144 round 3: TS 29.502 Table 6.1.3.2.3.1-3 answers an NSAC
                     // rejection of a new session 500 INSUFFICIENT_RESOURCES_SLICE (5GSM
                     // #69 in the N1); S_NSSAI_UNAVAILABLE_DUE_TO_NSAC is for a move.
@@ -6999,6 +7057,7 @@ async fn establish_sm_context(
                          reconciling with a precautionary DECREASE"
                     );
                     let (supi, sd) = (supi.clone(), snssai_sd.clone());
+                    let home = nsac_home.clone();
                     tokio::spawn(async move {
                         policy::nsac_pdu_session_release_precautionary(
                             &nsacf,
@@ -7007,6 +7066,7 @@ async fn establish_sm_context(
                             pdu_session_id,
                             sst,
                             sd.as_deref(),
+                            home.as_ref(),
                         )
                         .await;
                     });
@@ -7296,6 +7356,7 @@ async fn establish_sm_context(
                     pdu_session_id,
                     sst,
                     snssai_sd.as_deref(),
+                    nsac_home.as_ref(),
                 )
                 .await;
                 return subscription_refusal(why, pdu_session_id, pti, reject_to);
@@ -7469,6 +7530,7 @@ async fn establish_sm_context(
                         pdu_session_id,
                         sst,
                         snssai_sd.as_deref(),
+                        nsac_home.as_ref(),
                     )
                     .await;
                     let (status, cause, gsm) = e.of_create();
@@ -7749,6 +7811,7 @@ async fn establish_sm_context(
                 pdu_session_id,
                 sst,
                 snssai_sd.as_deref(),
+                nsac_home.as_ref(),
             )
             .await;
             // #3509: the UPF does not forward frames of this DNN. That can change.
@@ -8037,6 +8100,7 @@ async fn establish_sm_context(
                     nsac_nf_id: nsac_nf_id.clone(),
                     nsac_nsacf: nsac_nsacf.clone(),
                     nsac_plmn: nsac_plmn.clone(),
+                    nsac_home: nsac_home.clone(),
                     callback_tokens: true,
                     sm_policy_notify_token: Some(sm_policy_notify_token.clone()),
                     sdm_notify_token: Some(sdm_notify_token.clone()),
@@ -11560,22 +11624,12 @@ struct ReleaseState {
 enum NsacRelease {
     /// Nothing to send, or sent and answered.
     Done,
-    /// Not sent yet (waiting for a permit): for this S-NSSAI (SST, SD).
-    Queued(u8, Option<String>),
-    /// Sent, not answered yet: for this S-NSSAI.
-    OnWire(u8, Option<String>),
+    /// Not sent yet (waiting for a permit): for this.
+    Queued(Counted),
+    /// Sent, not answered yet: for this.
+    OnWire(Counted),
     /// A same-S-NSSAI re-establishment took the admission over; never sent.
     Superseded,
-}
-
-/// The same S-NSSAI, the SD compared without regard to case.
-fn same_snssai(a: (u8, Option<&str>), b: (u8, Option<&str>)) -> bool {
-    a.0 == b.0
-        && match (a.1, b.1) {
-            (None, None) => true,
-            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
-            _ => false,
-        }
 }
 
 /// One release's UECM deregistration, shared by the release task and any SM Context
@@ -11587,13 +11641,13 @@ struct ReleaseEntry {
 }
 
 impl ReleaseEntry {
-    fn new(nsac: Option<(u8, Option<String>)>) -> Self {
+    fn new(nsac: Option<Counted>) -> Self {
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(ReleaseState {
                 stage: UdmReleaseStage::Pending,
                 superseded: false,
                 nsac: match nsac {
-                    Some((sst, sd)) => NsacRelease::Queued(sst, sd),
+                    Some(counted) => NsacRelease::Queued(counted),
                     None => NsacRelease::Done,
                 },
             })),
@@ -11640,14 +11694,12 @@ impl ReleaseEntry {
         self.changed.notify_waiters();
     }
 
-    /// Whether this release's DECREASE for `snssai` is still to be answered: queued or
-    /// on the wire. A DECREASE for another S-NSSAI cannot touch the new session's
-    /// entry, so it is never waited for.
-    fn nsac_pending_for(&self, snssai: (u8, Option<&str>)) -> bool {
+    /// Whether this release's DECREASE for an S-NSSAI of `new` is still to be answered:
+    /// queued or on the wire. A DECREASE for another S-NSSAI cannot touch the new
+    /// session's entry, so it is never waited for.
+    fn nsac_pending_for(&self, new: &Counted) -> bool {
         match &self.lock().nsac {
-            NsacRelease::Queued(sst, sd) | NsacRelease::OnWire(sst, sd) => {
-                same_snssai((*sst, sd.as_deref()), snssai)
-            }
+            NsacRelease::Queued(old) | NsacRelease::OnWire(old) => old.shares_with(new),
             NsacRelease::Done | NsacRelease::Superseded => false,
         }
     }
@@ -11658,10 +11710,10 @@ impl ReleaseEntry {
     /// INCREASE goes out. Returns whether the admission was taken over. A compare-and-
     /// set under the entry's mutex, the one [`ReleaseEntry::begin_nsac_decrease`]
     /// takes.
-    fn supersede_nsac(&self, snssai: (u8, Option<&str>)) -> bool {
+    fn supersede_nsac(&self, new: &Counted) -> bool {
         let mut st = self.lock();
         match &st.nsac {
-            NsacRelease::Queued(sst, sd) if same_snssai((*sst, sd.as_deref()), snssai) => {
+            NsacRelease::Queued(old) if old.is_same(new) => {
                 st.nsac = NsacRelease::Superseded;
                 drop(st);
                 self.changed.notify_waiters();
@@ -11676,8 +11728,8 @@ impl ReleaseEntry {
     fn begin_nsac_decrease(&self) -> bool {
         let mut st = self.lock();
         match std::mem::replace(&mut st.nsac, NsacRelease::Done) {
-            NsacRelease::Queued(sst, sd) => {
-                st.nsac = NsacRelease::OnWire(sst, sd);
+            NsacRelease::Queued(counted) => {
+                st.nsac = NsacRelease::OnWire(counted);
                 true
             }
             other => {
@@ -11713,9 +11765,9 @@ impl ReleaseInFlight {
         Self::begin_with(supi, psi, None)
     }
 
-    /// [`Self::begin`], with the session's NSACF DECREASE on `nsac`, the S-NSSAI it
-    /// was counted in on, still to come (#1072 review M1, m6).
-    fn begin_with(supi: &str, psi: u8, nsac: Option<(u8, Option<String>)>) -> Self {
+    /// [`Self::begin`], with the session's NSACF DECREASE for `nsac`, what it is
+    /// counted under, still to come (#1072 review M1, m6).
+    fn begin_with(supi: &str, psi: u8, nsac: Option<Counted>) -> Self {
         let key = (supi.to_string(), psi);
         let entry = ReleaseEntry::new(nsac);
         releases_in_flight()
@@ -11765,16 +11817,12 @@ async fn await_release_in_flight(supi: &str, psi: u8) {
     await_release_in_flight_on(supi, psi, None).await;
 }
 
-/// [`await_release_in_flight`] for a create that counts in on `snssai` at the NSACF
+/// [`await_release_in_flight`] for a create that counts in under `new` at the NSACF
 /// (#1072 review M1, m6): a previous release's DECREASE for that S-NSSAI that has not
 /// been sent is superseded, and one on the wire is waited for. Returns whether an
 /// admission was taken over, i.e. the session is counted already and must send no
 /// INCREASE.
-async fn await_release_in_flight_on(
-    supi: &str,
-    psi: u8,
-    snssai: Option<(u8, Option<&str>)>,
-) -> bool {
+async fn await_release_in_flight_on(supi: &str, psi: u8, new: Option<&Counted>) -> bool {
     let entries = releases_in_flight()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -11785,9 +11833,9 @@ async fn await_release_in_flight_on(
         return false;
     }
     let mut carried = false;
-    if let Some(snssai) = snssai {
+    if let Some(new) = new {
         for entry in &entries {
-            if entry.supersede_nsac(snssai) {
+            if entry.supersede_nsac(new) {
                 log::info!(
                     "[{supi}] PSI {psi}: a previous release's NSACF DECREASE had not been \
                      sent; this session takes its admission over",
@@ -11830,7 +11878,7 @@ async fn await_release_in_flight_on(
             let notified = entry.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let nsac = snssai.is_some_and(|sn| entry.nsac_pending_for(sn));
+            let nsac = new.is_some_and(|new| entry.nsac_pending_for(new));
             if (!uecm || entry.stage() == UdmReleaseStage::Done) && !nsac {
                 break;
             }
@@ -11847,12 +11895,9 @@ async fn await_release_in_flight_on(
     carried
 }
 
-/// The S-NSSAI a released session's DECREASE is for; `None` when it was not counted
-/// in.
-fn nsac_release_of(binding: &context::PolicyBinding) -> Option<(u8, Option<String>)> {
-    binding
-        .nsac_admitted
-        .then(|| (binding.sst, binding.sd.clone()))
+/// What a released session's DECREASE is for; `None` when it was not counted in.
+fn nsac_release_of(binding: &context::PolicyBinding) -> Option<Counted> {
+    binding.nsac_admitted.then(|| Counted::of(binding))
 }
 
 /// Release side-effect tasks still running (#912 review m5).
@@ -11982,6 +12027,7 @@ async fn release_nsac_admission(binding: &context::PolicyBinding, entry: Option<
                 binding.psi,
                 binding.sst,
                 binding.sd.as_deref(),
+                binding.nsac_home.as_ref(),
             ),
         )
         .await
@@ -17397,6 +17443,7 @@ mod tests {
     mod moves_without_n26;
     mod network_release_in_eps;
     mod non_allowed_area;
+    mod nsac_home;
     mod online_charging;
     mod pcc_rules;
     mod pcf_selection_tests;
@@ -23166,6 +23213,7 @@ mod tests {
                         nsac_nf_id: None,
                         nsac_nsacf: None,
                         nsac_plmn: None,
+                        nsac_home: None,
                         // #1518: a session made since, holding the tokens of
                         // `sm_policy_notify_path` and `sdm_notify_path`.
                         callback_tokens: true,
@@ -26540,9 +26588,16 @@ mod tests {
             .expect("discovered");
         let _ = policy::resolve_nsacf_endpoint(1, None, None).await;
         let cached = discoveries.load(std::sync::atomic::Ordering::SeqCst);
-        let admission =
-            policy::nsac_pdu_session_admit(&nsacf, "smf-1150", "imsi-001010000011500", 5, 1, None)
-                .await;
+        let admission = policy::nsac_pdu_session_admit(
+            &nsacf,
+            "smf-1150",
+            "imsi-001010000011500",
+            5,
+            1,
+            None,
+            None,
+        )
+        .await;
         let _ = policy::resolve_nsacf_endpoint(1, None, None).await;
         let after = discoveries.load(std::sync::atomic::Ordering::SeqCst);
         global_context().clear_nrf_uri().await;
@@ -26646,9 +26701,16 @@ mod tests {
             .await
             .expect("discovered");
         let first = count();
-        let admission =
-            policy::nsac_pdu_session_admit(&found, "smf-1150", "imsi-001010000011501", 5, 1, None)
-                .await;
+        let admission = policy::nsac_pdu_session_admit(
+            &found,
+            "smf-1150",
+            "imsi-001010000011501",
+            5,
+            1,
+            None,
+            None,
+        )
+        .await;
         let found = policy::resolve_nsacf_endpoint(1, None, None)
             .await
             .expect("discovered again");
@@ -26659,6 +26721,7 @@ mod tests {
             "imsi-001010000011501",
             5,
             1,
+            None,
             None,
         )
         .await;
@@ -28570,6 +28633,7 @@ mod tests {
                 nf_id: Some("smf-1875".to_string()),
                 nsacf: None,
                 plmn: None,
+                home: None,
             });
         }
         let reference = seed_established_session(live, 7, std::net::Ipv4Addr::new(10, 45, 18, 75));
@@ -28657,6 +28721,7 @@ mod tests {
             nf_id: Some("smf-1900".to_string()),
             nsacf: None,
             plmn: None,
+            home: None,
         });
         let delivered = || reconcile::RECONCILED.get(&["nsac_decrease", "delivered"]);
         let before = delivered();
@@ -28711,6 +28776,7 @@ mod tests {
             nf_id: Some("smf-1900".to_string()),
             nsacf: None,
             plmn: None,
+            home: None,
         });
 
         let pass = tokio::spawn(reconcile::reconcile_once());

@@ -7,6 +7,7 @@ use std::time::Duration;
 use nextgcore_sbi::nsacf_selection::{nsacf_for, Wanted, ENTIRE_PLMN};
 use serde_json::{json, Value};
 
+use crate::nsac_home::HomeCount;
 use crate::policy::NsacfEndpoint;
 
 /// How long a session waits for the NRF, less than for one answer of an NF. Two searches can be
@@ -57,7 +58,8 @@ pub(crate) async fn nsacf_of(
 }
 
 /// The `PduACRequestData` (TS 29.536 §6.1.6.2.7) that counts a PDU session in or out, as
-/// `update_flag` says.
+/// `update_flag` says, for the S-NSSAI of the serving PLMN and that of `home`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request(
     update_flag: &str,
     nf_id: &str,
@@ -65,18 +67,24 @@ pub(crate) fn request(
     psi: u8,
     sst: u8,
     sd: Option<&str>,
+    home: Option<&HomeCount>,
 ) -> Value {
     let mut snssai = json!({ "sst": sst });
     if let Some(sd) = sd {
         snssai["sd"] = sd.into();
     }
+    let operation = json!({ "updateFlag": update_flag, "snssai": snssai });
+    let operations = match home {
+        Some(home) => home.operations(operation),
+        None => vec![operation],
+    };
     let mut body = json!({
         "nfId": nf_id,
         "pduACRequestInfo": [{
             "supi": supi,
             "anType": "3GPP_ACCESS",
             "pduSessionId": psi,
-            "acuOperationList": [{ "updateFlag": update_flag, "snssai": snssai }],
+            "acuOperationList": operations,
         }],
     });
     if let Some(area) = own() {

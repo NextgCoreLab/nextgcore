@@ -234,7 +234,7 @@ Metrics:
 
 With an NSACF configured (`NSACF_URI`) or discoverable, every PDU session is counted in and out of its S-NSSAI's PDU-session quota with Nnsacf_NSAC_NumOfPDUsUpdate (TS 23.502 §4.2.11.4, TS 29.536). The NSACF keeps one entry per UE ID and PDU session ID on each S-NSSAI.
 
-- **Count-in.** SM Context Create sends an INCREASE before it commits PCF and PFCP resources. A rejection fails the create with 5GSM cause #67. An NSACF that is absent or refuses with another status fails open: the session is not counted. If an INCREASE gets no answer at all (a timeout, a broken stream), the NSACF may have applied it, so the session fails open and a precautionary DECREASE follows. That DECREASE is a no-op at the NSACF when the INCREASE was never applied.
+- **Count-in.** SM Context Create sends an INCREASE before it commits PCF and PFCP resources. A rejection fails the create with 5GSM cause #69. An NSACF that is absent or refuses with another status fails open: the session is not counted. If an INCREASE gets no answer at all (a timeout, a broken stream), the NSACF may have applied it, so the session fails open and a precautionary DECREASE follows. That DECREASE is a no-op at the NSACF when the INCREASE was never applied.
 - **EPC to 5GC.** This SMF+PGW-C does no EPS counting, so a PDN connection is counted in when it moves to 5GS (TS 23.501 §5.15.11.5). One the NSACF does not admit is not transferred: the EPS→5GS SM Context Create fails with `INSUFFICIENT_RESOURCES_SLICE`, and the PDN connection stays on EPS. A cancelled move counts the session out again.
 - **Count-out.** Every release sends the DECREASE, alongside the UDM cleanup. A same-PSI re-establishment on the same S-NSSAI waits for the old session's DECREASE if it is already sent, and takes the admission over if it is not (then neither a DECREASE nor a new INCREASE is sent). A re-establishment on another S-NSSAI waits for neither.
 - **Shutdown and boot.** A shutdown that releases the association counts out every session still admitted, alongside the #39 fan-out and the Association Release, within the shutdown deadline. A durable shutdown counts nothing out: the sessions continue. At boot, a snapshot session that cannot be restored is counted out.
@@ -257,6 +257,24 @@ smf:
 An empty name and `ENTIRE_PLMN` stop the start.
 
 **In a network with several areas set this at every SMF**, and [`amf.nsac_service_area`](amf.md#nsac-service-area-3008) at every AMF. An SMF without the setting takes the first NSACF that serves the slice, and it can be one of any area.
+
+### Roamers: the S-NSSAI of the home PLMN (#4020)
+
+A session of a roamer counts for the S-NSSAI of this PLMN and for the mapped one of the home PLMN (TS 23.502 §4.2.11.5.1). The AMF gives the second one in `hplmnSnssai`. The create does not say which PLMN is the home PLMN, and a SUPI does not say how long its MNC is, so the SMF needs the home PLMNs that have a maximum here:
+
+```yaml
+smf:
+  nsac_home_plmns:
+    - { mcc: "262", mnc: "01" }
+```
+
+- **Default.** The list is empty: the session counts for the S-NSSAI of this PLMN only. So does the session of a home PLMN that is not in the list, and one that comes from EPS.
+- **NSACF.** Give the NSACF the maximum of the home PLMN first, see [Roamers](nsacf.md#roamers-4020).
+- **One of the two is refused.** The session is refused with 5GSM cause #69, and what the other one got is given back.
+- **The NSACF has no maximum for the S-NSSAI of the home PLMN** (`SLICE_NOT_FOUND`). The session is not limited by it and goes on.
+- **Release.** What was admitted is given back, also after a restart.
+
+Write the digits in quotes. A number, such as `mnc: 70`, stops the start.
 
 ## Release-cleanup reconciler (#1875)
 
