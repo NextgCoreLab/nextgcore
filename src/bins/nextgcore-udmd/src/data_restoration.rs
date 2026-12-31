@@ -7,6 +7,9 @@
 //!
 //! The SMSF is told as well. Its registration is taken with `udrRestartInd` as that of an AMF
 //! or SMF is.
+//!
+//! A UDM that starts without the state it had has lost the subscriptions of its consumers itself
+//! ([`state_is_lost`]).
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -18,7 +21,8 @@ use nextgcore_sbi::data_restoration::{default_subscription, Tell};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_bad_request, send_error, send_not_found};
 use nextgcore_sbi::types::NfType;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use tokio::sync::Notify;
 
 use crate::sdm_udr::Refreshed;
 
@@ -48,10 +52,33 @@ const FORWARDED: [&str; 8] = [
 /// The most notifications that wait: one for each UDR that lost data at the same time.
 const MAX_WAITING: usize = 16;
 
-/// How often a consumer that does not answer is told, and a subscription at the UDR without an
-/// answer checked, and the time between.
+/// The consumers of the subscriptions that are only at the UDM.
+const SUBSCRIBERS: &[NfType] = &[NfType::Amf, NfType::Smf, NfType::Smsf, NfType::Nef];
+
+/// How often a consumer that does not answer is told of a loss at a UDR. Others wait meanwhile.
 const TRIES: usize = 3;
-const AGAIN_AFTER: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
+
+/// How often a consumer is told of the loss of this UDM's own state: for about five minutes.
+const TRIES_OF_ITS_OWN: usize = 7;
+
+/// How often the subscriptions at the UDR without an answer are checked, the second time at
+/// once: for about five minutes, and then with the next refresh.
+const CHECKS: usize = 8;
+
+/// The first pause between two tries, and the longest one.
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
+const LONGEST_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 160_000 });
+
+/// The pause after the try `n`, from 1: twice the one before, and up to a quarter more, so that
+/// several UDMs do not ask at the same time.
+fn pause(n: usize) -> Duration {
+    let doubled = u32::try_from(n.saturating_sub(1)).unwrap_or(u32::MAX);
+    let pause = PAUSE.saturating_mul(2u32.saturating_pow(doubled));
+    let pause = pause.min(LONGEST_PAUSE);
+    let quarter = u128::from(u64::try_from(pause.as_millis() / 4).unwrap_or(0));
+    let more = uuid::Uuid::new_v4().as_u128() % (quarter + 1);
+    pause + Duration::from_millis(u64::try_from(more).unwrap_or(0))
+}
 
 /// The token of the callback URI, for the life of the process: the profile is registered
 /// anew at each start.
@@ -60,10 +87,45 @@ static TOKEN: LazyLock<CallbackToken> = LazyLock::new(CallbackToken::mint);
 /// The notifications that are worked off, the first one now. Empty when no task runs.
 static WAITING: Mutex<VecDeque<Value>> = Mutex::new(VecDeque::new());
 
+/// Since when this UDM has its state, if it started without the one it had. For the life of the
+/// process.
+static LOST: Mutex<Option<String>> = Mutex::new(None);
+
+/// This UDM started without a state: what its consumers had here is lost, if it ran before. A
+/// first start cannot be told from that. Then nobody has a subscription, and the notification
+/// changes nothing.
+pub(crate) fn state_is_lost(at: u64) {
+    let at = nextgcore_sbi::datetime::epoch_to_rfc3339(at);
+    *LOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+}
+
+fn lost_at() -> Option<String> {
+    LOST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Tell the consumers that their subscriptions at this UDM are lost, if they are. Called once,
+/// when the NRF has the profile. The standard has the `recoveryTime` of the profile for this
+/// (TS 23.527 §6.2.3), which [`subscribed`] adds; the notification reaches a consumer at once
+/// that does not follow the profile.
+pub(crate) async fn tell_of_the_lost_state() {
+    let Some(at) = lost_at() else {
+        return;
+    };
+    let Some(nrf_uri) = nextgcore_sbi::context::global_context().get_nrf_uri().await else {
+        return;
+    };
+    log::info!("This UDM started without a state: its consumers are told");
+    let body = json!({
+        "dataToResync": ["UDM_SDM_SUBSCRIBE", "UDM_EE_SUBSCRIBE"],
+        "recoveryTime": at,
+    });
+    tell(&nrf_uri, SUBSCRIBERS, body, TRIES_OF_ITS_OWN).await;
+}
+
 /// Tests: until every notification is worked off.
 #[cfg(test)]
 pub(crate) async fn settled() {
-    while !waiting().is_empty() || event_exposure::is_held() {
+    while !waiting().is_empty() || event_exposure::is_held() || is_checking() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -76,9 +138,12 @@ pub(crate) fn token_matches(token: &str) -> bool {
     TOKEN.matches(token)
 }
 
-/// `profile` with the default subscription. Unchanged when this UDM has no address that a
-/// UDR can reach.
+/// `profile` with the default subscription, unless this UDM has no address that a UDR can reach,
+/// and with the time of the start if the state from before is lost.
 pub(crate) fn subscribed(mut profile: Value) -> Value {
+    if let Some(at) = lost_at() {
+        profile["recoveryTime"] = at.into();
+    }
     if let Some(base) = crate::ee_amf::notify_base() {
         let uri = format!("{base}/nudm-callback/v1/{SEGMENT}/{}", TOKEN.as_str());
         profile["defaultNotificationSubscriptions"] = vec![default_subscription(&uri)].into();
@@ -136,7 +201,8 @@ async fn restore(lost: &Value) {
     }
     log::warn!("A UDR may have lost data: the subscriptions at the UDR are checked now");
     // The consumers do not wait for the checks, which take long when a UDR is gone.
-    tokio::join!(check_subscriptions(), tell_consumers(lost));
+    check_subscriptions();
+    tell_consumers(lost).await;
 }
 
 /// Tell the consumers of the UDM of the data loss `lost`.
@@ -166,9 +232,76 @@ async fn tell_consumers(lost: &Value) {
     }
 }
 
+/// The check of the subscriptions at the UDR.
+struct Check {
+    /// A task does it, or waits for its next try.
+    running: bool,
+    /// All are to be checked, from the first try on.
+    due: bool,
+}
+
+static CHECK: Mutex<Check> = Mutex::new(Check {
+    running: false,
+    due: false,
+});
+static CHECK_IS_DUE: Notify = Notify::const_new();
+
+fn check() -> MutexGuard<'static, Check> {
+    CHECK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the subscriptions at the UDR are being checked: the regular refresh leaves them to
+/// this check then.
+pub(crate) fn is_checking() -> bool {
+    check().running
+}
+
+/// Check the subscriptions at the UDR. When a check runs already, it starts anew: there is one
+/// for all the data losses.
+fn check_subscriptions() {
+    let mut check = check();
+    check.due = true;
+    CHECK_IS_DUE.notify_one();
+    if !std::mem::replace(&mut check.running, true) {
+        tokio::spawn(run_checks());
+    }
+}
+
+async fn run_checks() {
+    /// Also when a check panics: the regular refresh goes on.
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            check().running = false;
+        }
+    }
+    let running = Running;
+    loop {
+        check().due = false;
+        check_all().await;
+        let mut check = check();
+        if !check.due {
+            check.running = false;
+            std::mem::forget(running);
+            return;
+        }
+    }
+}
+
+/// Wait for `pause`, or less if all are to be checked again. Whether they are.
+async fn is_due_within(pause: Duration) -> bool {
+    let due = async {
+        while !check().due {
+            CHECK_IS_DUE.notified().await;
+        }
+    };
+    tokio::time::timeout(pause, due).await.is_ok()
+}
+
 /// Refresh the subscriptions at the UDR. Those without an answer are tried again soon (#3984):
-/// the first call can go to the address that the UDR had before, and all can fail so.
-async fn check_subscriptions() {
+/// the first call can go to the address that the UDR had before, and all can fail so. The
+/// pauses grow, and one try ends early when the UDR is gone ([`crate::sdm_udr::refresh_each`]).
+async fn check_all() {
     let mut legs = crate::sdm_udr::refresh_legs().await;
     let answered = legs.iter().filter(|(_, of)| *of != Refreshed::Failed);
     log::info!(
@@ -176,7 +309,7 @@ async fn check_subscriptions() {
         answered.count(),
         legs.len()
     );
-    for attempt in 1..=TRIES {
+    for attempt in 1..=CHECKS {
         let failed: BTreeSet<String> = legs
             .into_iter()
             .filter(|(_, outcome)| *outcome == Refreshed::Failed)
@@ -185,14 +318,14 @@ async fn check_subscriptions() {
         if failed.is_empty() {
             return;
         }
-        if attempt == TRIES {
+        if attempt == CHECKS {
             let n = failed.len();
             log::warn!("{n} subscriptions at the UDR not checked: tried again at the next refresh");
             return;
         }
         // The first time at once: the connection to the old address is closed now.
-        if attempt > 1 {
-            tokio::time::sleep(AGAIN_AFTER).await;
+        if attempt > 1 && is_due_within(pause(attempt - 1)).await {
+            return;
         }
         legs = crate::sdm_udr::refresh_each(|supi| failed.contains(supi)).await;
     }
@@ -209,15 +342,18 @@ async fn tell(nrf_uri: &str, consumers: &'static [NfType], body: Value, tries: u
             Err(e) => log::warn!("The consumers of the UDM are not told of the data loss: {e}"),
         }
         if attempt < tries {
-            tokio::time::sleep(AGAIN_AFTER).await;
+            tokio::time::sleep(pause(attempt)).await;
         }
     }
 }
 
 #[cfg(test)]
+#[path = "data_restoration/lost_state_tests.rs"]
+mod lost_state_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// #3999: the NRF shows the profiles that the NFs register to a UDR and a UDM that look for
     /// whom to tell of a data loss. SMF and AUSF have the UDM in their lists too, which tests
