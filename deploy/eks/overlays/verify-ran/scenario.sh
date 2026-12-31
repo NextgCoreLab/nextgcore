@@ -312,6 +312,8 @@ stop ue || die "the UE of the base does not stop"
 source "${here}/cases.sh"
 # shellcheck source=cases-pcf-restart.sh
 source "${here}/cases-pcf-restart.sh"
+# shellcheck source=cases-old-connection.sh
+source "${here}/cases-old-connection.sh"
 
 finish() {
   stop ue-ran; stop gnb-ran; stop gnb2-ran

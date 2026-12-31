@@ -18,6 +18,11 @@ as-security #923,#852,#922,#934 ^active=1 ping=3 active=2 ping=3 rekeyed=1 ping=
 # ID; (2) after the gNB released it, the resume ends in an RRCSetup; (3) with t380 of 5 minutes and
 # the UE away, the gNB asks for its release after 6 minutes.
 inactive-resume #927,#928,#930,#948 ^same-id=yes ping=[1-3] fallback=1 back=yes ping=[1-3] released-after=(3[5-9][0-9])$
+# old-connection: (1) a UE with two sessions loses its gNB, which says nothing to the AMF, and comes
+# back at gnb2-ran: the AMF deactivates both sessions and releases the old connection, both sessions
+# work again, and gnb-ran has no UE any more; (2) it loses the radio again, and the network
+# de-registers it meanwhile: it is told so on its new connection, and its update is not served.
+old-connection nextgcore#4034 ^released=1 deactivated=2 ping=[1-3]\+[1-3] listed=no status=204 goes-on=1 told=1 registered=0$
 # inactive-paging: (1) a ping from the data network wakes the UE; (2) so does a NAS message of the
 # AMF; (3) with the UE away, the gNB asks for its release after 5 s, counted from before the ping.
 inactive-paging #929 ^ping=[1-3] resumed=1 update=1 resumed=2 released-after=[4-8]$

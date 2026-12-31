@@ -21,7 +21,7 @@ use IO::Socket::INET;
 
 $| = 1;
 $SIG{PIPE} = 'IGNORE';
-my ($PORT, $PLAN, $API) = ($ENV{CHF_PORT} // 8000, $ENV{CHF_PLAN} // '/tmp/plan', '/nchf-convergedcharging/v3/chargingdata');
+my ($PORT, $PLAN, $API) = ($ENV{VERIFY_CHF_PORT} // 8000, $ENV{CHF_PLAN} // '/tmp/plan', '/nchf-convergedcharging/v3/chargingdata');
 sub show { print join(' ', @_), "\n" }
 
 # --- JSON (RFC 8259), what the SMF sends ----------------------------------------------------------

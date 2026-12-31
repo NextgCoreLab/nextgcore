@@ -16737,6 +16737,18 @@ impl NgapServer {
             return;
         }
         let (association_id, ran_ue_ngap_id) = (state.association_id, state.ran_ue_ngap_id);
+        // #4066: the gNB takes nothing on a connection that it was told to release. The
+        // transfer waits for the Release Complete, or its guard, and the UE is paged then.
+        let release = self
+            .outstanding_releases
+            .get(&(association_id, amf_ue_ngap_id));
+        if release.is_some_and(|r| r.ran_ue_ngap_id == ran_ue_ngap_id) {
+            log::debug!("UE {amf_ue_ngap_id}: N1N2 transfer for PSI {psi} waits for the release");
+            let ctx = crate::context::amf_self();
+            let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+            guard.connected_downlink_add(item);
+            return;
+        }
         let result = match &item.n2 {
             ConnectedN2::None | ConnectedN2::Release => {
                 self.deliver_n1_n2(
