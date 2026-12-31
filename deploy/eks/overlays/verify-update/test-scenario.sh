@@ -110,7 +110,7 @@ else:
     os.execv('/usr/bin/sed', ['sed'] + a)
 STUB
 chmod +x "${T}/oldbin"/*
-/usr/bin/sed -e "s#/etc/0.1.0/#${here}/0.1.0/#" -e "s#/tmp/#${T}/old/#" "${here}/0.1.0/start.sh" >"${T}/start.sh"
+/usr/bin/sed -e "s#/tmp/#${T}/old/#" -e "s#/etc/0.1.0/#${here}/0.1.0/#" "${here}/0.1.0/start.sh" >"${T}/start.sh"
 for name in nrf amf smf upf ausf udm udr pcf nssf bsf gnb ue; do
   PATH="${T}/oldbin:${PATH}" POD_IP=10.0.0.99 sh "${T}/start.sh" "${name}" >"${T}/old/${name}.out" 2>&1 || nok "start.sh ${name}"
 done
