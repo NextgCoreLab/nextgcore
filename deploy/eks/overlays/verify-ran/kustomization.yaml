@@ -10,7 +10,7 @@
 #   cases.txt          the cases, and what must be seen in each
 #   lines.txt          the log lines that the cases look for, as they are in the sources
 #   scenario.sh        the run; see its header
-#   cases.sh           the steps of each case
+#   cases.sh           the steps of each case; cases-pcf-restart.sh those of pcf-restart
 #   wire.pl            sends, counts and captures packets inside the pods
 #   pws.py             a public warning message
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the

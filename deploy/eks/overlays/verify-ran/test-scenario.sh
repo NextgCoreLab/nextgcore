@@ -280,6 +280,17 @@ asks-each-time non-allowed-area refused=3
 paged-there non-allowed-area pages=3
 -smf.paging-again non-allowed-area again=0
 data-lost non-allowed-area arrived=0
+keeps-associations pcf-restart lost=200
+am-not-renewed pcf-restart applied=yes new=0 gnb=none
++amf.am-renewed pcf-restart new=2 gnb=3
+index-not-told pcf-restart new=1 gnb=none pcf=3
+sm-not-renewed pcf-restart session: new=0 ambr= ue=no pcf=404
+smf.sm-renewed=4=1000000000 pcf-restart ambr=1000000000/20000000
+-ue.ambr-changed pcf-restart ue=no pcf=200
+category-ignored pcf-restart category: gnb=3 pcf=3
+one-flow pcf-restart created=201 flows=1
++ue.rrc-setup pcf-restart connections=2
+association-stays pcf-restart left: 404 200
 record-kept non-allowed-area have not their records back
 not-seeded config-checks the subscribers: seeded 12
 FAULTS

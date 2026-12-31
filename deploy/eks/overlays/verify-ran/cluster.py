@@ -122,6 +122,10 @@ class Cluster(dict):
                 self.say('gnb', 'initial-message')
         elif name == 'upf':
             self['upf-new'] = True
+        elif name == 'pcf':  # without what it had
+            self['logs']['pcf'] = ''
+            if not fault('keeps-associations'):
+                self['policies'] = []
 
     # --- handovers ---------------------------------------------------------------------------
     def route(self):
@@ -225,7 +229,12 @@ class Cluster(dict):
         if fault('stays-forbidden') and not areas:
             self['forbidden'] = ['0002']
         self.say('amf', 'sdm-applied', 1, '')
-        if self.case('rfsp-change'):
+        if self.case('pcf-restart'):
+            if fault('am-not-renewed'):
+                return
+            self['policies'].append('am-2')
+            self.say('amf', 'am-renewed', 1, 'am-2', 'am-1')
+        if self.case('rfsp-change') or self.case('pcf-restart'):
             if fault('waits') and 'rfspIndex: 5' in given:  # the run is stopped here
                 open(STUB + '/waits', 'w').close()
                 while not os.path.exists(STUB + '/go'):
@@ -309,8 +318,9 @@ class Cluster(dict):
         ue['sessions'], ue['next'] = list(range(1, asked + 1)), asked + 1
         if not asked:
             return
-        if self.case('rfsp-change'):
+        if self.case('rfsp-change') or self.case('pcf-restart'):
             self.say('pcf', 'am-created', 'ue-1', 'am-1')
+            self['policies'] = ['am-1', 'sm-1']
         if self.case('srb2'):
             self.say('gnb', 'srb2')
         for _ in range(n):
@@ -469,6 +479,7 @@ class Cluster(dict):
         if words[0] == 'deregister':
             self['registered'] = 0
             ue['sessions'], ue['state'] = [], 'idle'
+            self['policies'] = ['sm-2'] if fault('association-stays') else []
             if self.case('overload') and node == 'ue3':
                 self.say('gnb', 'not-overloaded')
                 self.say('second', 'registered')
@@ -573,10 +584,13 @@ class Cluster(dict):
         if url.endswith('namf-evts/v1/subscriptions/sub-1') and 'DELETE' in args:
             self.say('amf', 'location-control', 1, 'no more reports')
             return ''
-        if url.endswith('/npcf-am-policy-control/v1/policies/am-1'):
+        held = re.search(r'/npcf-(?:am-policy-control/v1/|smpolicycontrol/v1/sm-)policies/([\w-]+)$', url)
+        if held and '%{http_code}' in args:
+            return '200' if held[1] in self.get('policies', []) else '404'
+        if held and held[1] in ('am-1', 'am-2'):
             return json.dumps({'supi': 'imsi-1', **({'rfsp': 7 if self.get('category') else self['rfsp-pcf']} if 'rfsp-pcf' in self else {})})
         data = json.loads(args[args.index('--data') + 1])
-        if url.endswith('/policy-data/ues/imsi-999700000001001/am-data') and args[-2:-1] == ['PUT']:
+        if re.search(r'/policy-data/ues/imsi-9997000000010(01|30)/am-data$', url) and args[-2:-1] == ['PUT']:
             if fault('no-udr'):
                 return '500'
             if data['subscCats'] and 'am_categories: [{category: verify-rfsp, rfsp: 7}]' not in self.config('pcf.yaml'):
@@ -641,6 +655,10 @@ class Cluster(dict):
             return 'MongoServerError' if fault('record-kept') else 'unset'
         if 'am_data' in script and not fault('not-taken'):
             self.am_data(script[script.index('am_data: ') + 9:])
+        if 'slice.0.session.0.ambr' in script and not fault('sm-not-renewed'):
+            self['policies'].append('sm-2')
+            self.say('smf', 'sm-renewed', 'r', 'sm-2', 'sm-1', 20000000, 20000000, 9, 0)
+            self.say('ue', 'ambr-changed')
         if 'upu_info' in script:
             if self.case('inactive-paging'):
                 self.sends()

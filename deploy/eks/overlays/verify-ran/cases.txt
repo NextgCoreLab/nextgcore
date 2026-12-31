@@ -141,3 +141,8 @@ ng-removal nextgcore#2691 ^agreed=1 removed=1 idle=yes paged=[1-9][0-9]* at-the-
 # non-allowed-area: downlink data three times for an idle UE in a non-allowed area: one transfer is
 # refused, and nobody pages. In another tracking area the UE gets the data that waits.
 non-allowed-area nextgcore#3543 ^applied=yes refused=1 unreachable=1 pages=0 before=0 again=1 arrived=[1-9][0-9]*$
+# pcf-restart: the PCF starts again without what it had. A change of the subscription shows the AMF and
+# the SMF that their associations are lost, and each makes one new one: the gNB gets the new RFSP
+# index, the UE the new Session-AMBR. By the new associations a subscriber category and the flow of an
+# application arrive. The UE keeps its connection, and none is left after it has deregistered.
+pcf-restart nextgcore#4027 ^lost=404; UE: applied=yes new=1 gnb=3 pcf=3; session: new=1 ambr=20000000/20000000 ue=yes pcf=200; category: gnb=7 pcf=7; flow: created=201 flows=2 ping=3 connections=1; left: 404 404$
