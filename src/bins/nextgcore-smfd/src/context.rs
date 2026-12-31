@@ -1863,6 +1863,9 @@ pub struct PolicyBinding {
     /// re-formatting of it.
     pub sst: u8,
     pub sd: Option<String>,
+    /// #4011: the S-NSSAI of the home PLMN for `sst` and `sd`, of a roamer.
+    /// [`PolicyBinding::subscribed_slice`] is the one that the UDM knows.
+    pub home_slice: Option<crate::home_slice::HomeSlice>,
     /// The `Nudm_SDM_Subscribe` subscription id for this session (#293), or `None`
     /// when the UDM leg is off, no UDM was discoverable, or the subscribe failed.
     ///
@@ -2226,6 +2229,7 @@ impl PolicyBinding {
             easdf_reported_eas: Vec::new(),
             sst: 0,
             sd: None,
+            home_slice: None,
             sdm_subscription_id: None,
             sdm_subscription_udm: None,
             sdm_subscription_expiry: None,
