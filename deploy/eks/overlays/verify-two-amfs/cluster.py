@@ -381,7 +381,7 @@ class Cluster(dict):
                 ue['amf'] = SECOND
                 self['at'][SECOND] = 1
                 self['stored'] = SECOND
-            self.say(ue['amf'], 'service-accept')
+            self.say(ue['amf'], 'accept-in-setup')
             ue['state'] = 'connected'
         return answer.format(3)
 
@@ -462,7 +462,7 @@ class Cluster(dict):
                 n = {FIRST: 15, SECOND: 15}
             for amf in ID:
                 for _ in range(n[amf]):
-                    self.say(amf, 'service-accept')
+                    self.say(amf, 'accept-in-setup')
             if fault('registers-again'):
                 self.say('ue', 'registering')
             return 'good\n' * (29 if fault('one-silent') else 30)

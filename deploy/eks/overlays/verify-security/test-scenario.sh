@@ -38,6 +38,7 @@ for n in nfs:
     got = [env['NEXTGCORE_SBI_TLS_' + k] for k in ('CA', 'CERT', 'KEY', 'CLIENT_CERT', 'CLIENT_KEY')]
     assert got == [certs + f for f in ('ca.crt', n + '.crt', n + '.key', n + '.crt', n + '.key')], (n, got)
     assert n in services, n
+    assert env.get('SMF_UDM') == ('1' if n == 'smf' else None), n # or it registers no session at the UDM
     if n not in ('nrf', 'nrf-2'):
         assert env['NEXTGCORE_SBI_ADVERTISE'] == n and env['NEXTGCORE_SBI_TOKEN_ISSUERS'] == ids['nrf'], n
     for k, v in env.items(): # a name of another NF is one that its certificate has

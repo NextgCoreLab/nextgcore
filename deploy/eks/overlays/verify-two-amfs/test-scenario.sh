@@ -138,7 +138,7 @@ one-silent amf-choice ping=29
 one-amf amf-choice the gNB has not both AMFs
 no-takeover amf-set taken-over=0 accepted=0 ping=0
 -amf-2.taken-over amf-set taken-over=0
--amf-2.service-accept amf-set accepted=0
+-amf-2.accept-in-setup amf-set accepted=0
 second-keeps amf-set second=1
 store-late amf-set stored=second first=1 second=0 stored=second
 not-moved amf-of-slices passed-on=0 taken=0 allowed=none

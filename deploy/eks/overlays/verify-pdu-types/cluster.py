@@ -33,7 +33,7 @@ def end(text='', code=0):
 try:
     state = json.load(open(STATE))
 except FileNotFoundError:
-    state = {'pods': {}, 'ues': {}, 'smf': '', 'answers': {'arp': 0, 'nd': 0}, 'apps': {}, 'knows': [],
+    state = {'pods': {}, 'ues': {}, 'smf': '', 'answers': {'arp': 0, 'nd': 0}, 'apps': {}, 'knows': [], 'host-has': [],
              'udm': False, 'records': {}, 'warnings': 0, 'told': 0, 'seen': []}
 
 
@@ -68,6 +68,8 @@ def read_by_smf(ue):
 
 
 def start_ue(name):
+    if name == 'ue-1':
+        state['knows'] = []  # the UPF forgets with the session, the host does not
     kind = re.search(r'\{type: (\w+)', file_of(name + '.yaml'))[1]
     dnn = re.search(r'apn: (\w+)', file_of(name + '.yaml'))[1]
     allowed = re.search(rf'dnn: {dnn}, allowed: \[([\w, ]+)\]', state['smf'])
@@ -108,8 +110,10 @@ def ping(pod, args):
     if pod == 'upf':
         good = to in have and (size + 28 <= 1378 or fault('long-passes')) and not (fault('long-lost') and size > 1000)
         reach('ue-1')
-        if good and to not in state['knows'] and not fault('nothing-learned'):
+        # A request for the address, unless the host has it, and the answer teach the UPF.
+        if good and to not in state['knows'] + state['host-has'] and not fault('nothing-learned'):
             state['knows'].append(to)
+        state['host-has'] += [to] if good and to not in state['host-has'] else []
     else:
         other = state['ues'].get('ue-2', {})
         good = {
@@ -122,7 +126,8 @@ def ping(pod, args):
         reach(pod)
         if to == '192.0.2.1' and good:
             for one in ('192.0.2.11',):
-                state['knows'] += [] if one in state['knows'] or fault('nothing-learned') else [one]
+                state['knows'] += [] if one in state['knows'] + state['host-has'] or fault('nothing-learned') else [one]
+                state['host-has'] += [] if one in state['host-has'] else [one]
             state['mac-known'] = True
             if os.path.exists(SCENARIO + '/frames.txt'):
                 capture(f'{MAC["ue-1"]} ff:ff:ff:ff:ff:ff 0806', 'frames.txt')
@@ -331,8 +336,12 @@ def run(pod, command):
         end('node') if command[1] == '--dump' else nr_cli(pod, command[3])
     if text == 'test -x /tmp/nr-cli':
         end(code=1 if fault('no-nr-cli') else 0)
+    if text == 'ip neigh flush dev tap0':
+        state['host-has'] = []
     if text == 'true' or text.startswith('ip neigh flush dev '):
         end()
+    if text == 'ip neigh show dev tap0':
+        end('\n'.join(f'{a} lladdr {MAC["ue-1"]} REACHABLE' for a in state['host-has']))
     if text == 'ip link show uesimtun0':
         end(code=0 if ue['up'] else 1)
     if text == 'ip link show tap0':
