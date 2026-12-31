@@ -572,7 +572,7 @@ case_gnb_bind_failure() {
   ended() { code="$("${K[@]}" get pods -l app.kubernetes.io/name=gnb-ran \
     -o jsonpath='{.items[0].status.containerStatuses[0].lastState.terminated.exitCode}' 2>/dev/null)"; [[ -n "${code}" ]]; }
   wait_for 90 ended
-  "${K[@]}" logs deployment/gnb-ran -c gnb --previous 2>/dev/null | tail -5 >"${S}/bind.txt"
+  "${K[@]}" logs deployment/gnb-ran -c gnb --previous 2>/dev/null >"${S}/bind.txt"
   grep -qE -- "$(re gnb bind-failed '192\.0\.2\.1:2152')" "${S}/bind.txt" && named=yes
   seen="exit=${code:-none} named=${named}"
   start_gnb && start_ue 1001 && seen="exit=${code:-none} named=${named} registered=yes"

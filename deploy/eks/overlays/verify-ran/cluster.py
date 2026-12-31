@@ -806,7 +806,7 @@ class Cluster(dict):
     def logs(self, args):
         who = args[args.index('-c') + 1]
         if '--previous' in args:
-            return self.get('previous', '')
+            return self.get('previous', '') + '\nINFO a task has stopped' * 9  # after the error
         # What is to come is in the log already, with its time.
         now = self.now()
         lines = sorted(self['logs'].get(who, '').splitlines(True), key=lambda line: line[:20])
