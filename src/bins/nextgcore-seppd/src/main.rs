@@ -404,7 +404,9 @@ fn n32_peer_client_tls(
             Some(p) if std::path::Path::new(p).is_file() => {}
             Some(p) => {
                 return Err(format!(
-                    "the SBI profile is production and the N32 {label} {p} does not exist"
+                    "the SBI profile is production and the N32 {label} {p} does not exist. \
+                     {}",
+                    nextgcore_sbi::security::LAB_PROFILE_HINT
                 ))
             }
             None => {
@@ -1183,6 +1185,11 @@ mod lab_flag_tests_1848 {
         given.revocation = lists_at(&dir.join("absent.crl"));
         let err = tls(&peer, &given, SbiProfile::Production).expect_err("no such file");
         assert!(err.contains("absent.crl do not exist"), "{err}");
+        // #3991: a missing file is named, and how to run a lab.
+        given.client_cert = Some(dir.join("absent.crt").display().to_string());
+        let err = tls(&peer, &given, SbiProfile::Production).expect_err("no such file");
+        assert!(err.contains("absent.crt does not exist"), "{err}");
+        assert!(err.contains("NEXTGCORE_SBI_PROFILE=dev"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

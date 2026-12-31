@@ -330,6 +330,67 @@ async fn a_store_that_hangs_answers_in_time_and_blocks_nothing_else_2930() {
     assert_eq!(get_auth(&sbi, supi).await, (200, K.to_string()));
 }
 
+/// #3971: the am-data does not depend on what the UDR keeps about the slices. When that cannot
+/// be read, as with a database user that may not, the am-data goes without a mark; the
+/// acknowledgement is not taken for stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_am_data_goes_without_the_kept_slices_3971() {
+    let store = nextgcore_dbi::fake_mongo::FakeMongo::start(|command| {
+        if command.get_str("find") == Ok("given_slices") {
+            return Some(doc! { "ok": 0, "code": 13, "errmsg": "not authorized" });
+        }
+        let slice = doc! { "sst": 1, "default_indicator": true };
+        let subscriber = doc! { "imsi": "001010000003971", "slice": [slice] };
+        command.contains_key("find").then(|| {
+            doc! { "ok": 1, "cursor": {
+            "id": 0_i64, "ns": "nextgcore.subscribers", "firstBatch": [subscriber] } }
+        })
+    });
+    let db_uri = store.uri("");
+    let udrd = NfSpawn::new(env!("CARGO_BIN_EXE_nextgcore-udrd"), "udrd-3971")
+        .ready_when_logged("SBI HTTP/2 server listening on")
+        .within(Duration::from_secs(60))
+        .spawn_async(|cmd, port, dir| {
+            let config = dir.join("udr.yaml");
+            std::fs::write(
+                &config,
+                format!(
+                    "db_uri: {db_uri}\nudr:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: {port}\n"
+                ),
+            )
+            .unwrap();
+            cmd.arg("-c")
+                .arg(&config)
+                .env("NEXTGCORE_SBI_PROFILE", "dev")
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+                .env_remove("NEXTGCORE_SBI_ADVERTISE")
+                .env_remove("DB_URI")
+                .env("UDR_METRICS_PORT", "0");
+        })
+        .await;
+    let config = SbiClientConfig::new("127.0.0.1", udrd.port());
+    let sbi = SbiClient::new(config).without_overload_shedding();
+    let of_ue = "/nudr-dr/v2/subscription-data/imsi-001010000003971";
+    let am_data = format!("{of_ue}/00101/provisioned-data/am-data");
+    let answer = sbi.get(&am_data).await.unwrap();
+    assert_eq!(answer.status, 200);
+    let body = answer.http.content.unwrap_or_default();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let slices = serde_json::json!({ "defaultSingleNssais": [{ "sst": 1 }] });
+    assert_eq!(body["nssai"], slices);
+    let ack = serde_json::json!({
+        "provisioningTime": "2026-12-30T10:00:00Z", "ueUpdateStatus": "ACK_RECEIVED"
+    });
+    let path = format!("{of_ue}/ue-update-confirmation-data/subscribed-snssais");
+    assert_eq!(sbi.put_json(&path, &ack).await.unwrap().status, 500);
+
+    store.be_silent(true);
+    let started = Instant::now();
+    assert_eq!(sbi.get(&am_data).await.unwrap().status, 500);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "answered in {took:?}");
+}
+
 /// #2964: a store that is down when udrd starts and comes up later is used without a
 /// restart, and only then does udrd register with the NRF.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -25,6 +25,8 @@ source "${here}/cases-udm.sh"
 source "${here}/cases-slice.sh"
 # shellcheck source=cases-smf.sh
 source "${here}/cases-smf.sh"
+# shellcheck source=cases-n2.sh
+source "${here}/cases-n2.sh"
 # shellcheck source=cases-power.sh
 source "${here}/cases-power.sh"
 # shellcheck source=../../lib/verify.sh
@@ -36,6 +38,7 @@ ue_log() { "${K[@]}" logs deploy/ue-core -c ue 2>/dev/null; }
 mark() { # from here on is what since_<name> gives
   AMF_FROM="$(log_of amf | wc -l)" UE_FROM="$(ue_log | wc -l)" GNB_FROM="$(log_of gnb | wc -l)"
   UDM_FROM="$(log_of udm | wc -l)" SMF_FROM="$(log_of smf | wc -l)" PCF_FROM="$(log_of pcf | wc -l)"
+  N2_FROM="$(wc -l <"${N2}")"
   return 0 # a log that is not there yet has no lines
 }
 since_amf() { log_of amf | tail -n "+$((AMF_FROM + 1))"; }
@@ -44,7 +47,7 @@ since_gnb() { log_of gnb | tail -n "+$((GNB_FROM + 1))"; }
 since_udm() { log_of udm | tail -n "+$((UDM_FROM + 1))"; }
 since_smf() { log_of smf | tail -n "+$((SMF_FROM + 1))"; }
 since_pcf() { log_of pcf | tail -n "+$((PCF_FROM + 1))"; }
-said() { "since_$1" | grep -E -- "$2" >/dev/null; } # amf|ue|gnb|udm|smf|pcf REGEX; reads all, so no SIGPIPE
+said() { "since_$1" | grep -E -- "$2" >/dev/null; } # amf|ue|gnb|udm|smf|pcf|n2 REGEX; reads all, so no SIGPIPE
 times() { "since_$1" | grep -cE -- "$2"; }          # amf|ue|gnb|udm|smf|pcf REGEX
 at_least() { (($(times "$2" "$3") >= $1)); }        # N amf|ue|gnb|udm|smf|pcf REGEX
 
@@ -127,6 +130,7 @@ AMF_NOW=amf UDM_NOW=udm NSSF_NOW=nssf GNB_NOW=gnb OTHERS_NOW=""
 for nf in amf nssf pcf udm; do config nextgcore-configs "${nf}.yaml" >"${S}/${nf}.yaml" || die "no ${nf}.yaml"; done
 restore() {
   local rc=0
+  end_capture
   scale udr 1 && scale udm 1 && udm_is udm || rc=1
   restore_slices || rc=1
   amf_is amf || rc=1
@@ -144,6 +148,7 @@ patch_file nextgcore-configs pcf.yaml "${S}/pcf-core.yaml" && roll pcf || die "t
 scale ue 0 && amf_is amf-core || die "the AMF did not start"
 
 run_cases
+end_capture
 log_of amf >"${S}/amf.log"
 [[ "$(restarts amf ausf gnb nssf pcf smf udm udr | tee "${S}/restarts.txt")" == "amf=0 ausf=0 gnb=0 nssf=0 pcf=0 smf=0 udm=0 udr=0" ]] \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"

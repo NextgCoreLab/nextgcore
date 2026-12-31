@@ -349,6 +349,20 @@ class Cluster(dict):
             if fault('store-late'):
                 self['stored'] = stored
 
+    def not_there(self):
+        """The UE has not answered, and is deregistered. In no-answer."""
+        if not fault('stays-counted'):
+            self.leave('ue', 'own')
+            self.leave('session', 'own')
+        if not fault('still-there'):
+            self['at'][FIRST] = 0
+        for line in ('purged', 'unsubscribed', 'policy-ended'):
+            self.say(FIRST, line)
+
+    def runs_out(self):
+        self.say(FIRST, 'implicit')
+        self.not_there()
+
     # --- the calls ---------------------------------------------------------------------------
     def ping(self, by_ue):
         ue = self['ue']
@@ -374,6 +388,11 @@ class Cluster(dict):
     def signal(self, pod, process, which):
         if pod == 'ue-two' and which == 'KILL':
             self.killed()
+        elif pod == 'ue-two' and self.case('no-answer'):
+            if self['ue']['state'] == 'idle' and not fault('never-expires'):
+                if sorted(self['env']) != ['AMF_IMPLICIT_DEREG_SECS=20', 'AMF_MOBILE_REACHABLE_SECS=20']:
+                    raise SystemExit('the timers are not those of no-answer')
+                self.plan(40, 'runs_out')
         elif pod == SECOND:
             self['amf-2-stopped'] = which == 'STOP'
             if fault('interrupted') and which == 'STOP':

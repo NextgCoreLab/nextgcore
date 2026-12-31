@@ -374,9 +374,11 @@ fn sbi_listener_config(
         let ca = policy.tls_paths.ca_cert.clone();
         if !std::path::Path::new(&ca).is_file() {
             return Err(nextgcore_sbi::SbiError::TlsError(format!(
-                "SBI production profile requires a TLS client CA certificate at {ca}, which \
-                 does not exist: the EES verifies the client certificate an EES presents to \
-                 its ECS role (#2050)"
+                "the SBI profile is production, which needs the client CA certificate {ca} \
+                 ({}), and it does not exist: the EES verifies the client certificate an EES \
+                 presents to its ECS role (#2050). {}.",
+                nextgcore_sbi::security::TlsPaths::CA_ENV,
+                nextgcore_sbi::security::LAB_PROFILE_HINT
             )));
         }
         config.verify_client = true;

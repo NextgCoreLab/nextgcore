@@ -127,7 +127,8 @@ pub const NNSACF_NSAC_LOCAL_CONFIGS_UPDATE: &str = "nnsacf-nsac:local-configs-up
 /// `context-data` needs [`NUDR_DR_REGISTRATIONS_WRITE`]; one on
 /// `authentication-data/authentication-status[/{servingNetworkName}]` or on
 /// the `sdm-subscriptions` / `ee-subscriptions` collections needs
-/// [`NUDR_DR_SUBSCRIPTION_DATA`]. A token satisfies them per [`token_grants`].
+/// [`NUDR_DR_SUBSCRIPTION_DATA`], as does one on
+/// `ue-update-confirmation-data` (#3971). A token satisfies them per [`token_grants`].
 ///
 /// `nnsacf-nsac` `slices/local-configs/update` (TS 29.536 `LocalNumberUpdate`,
 /// POST) needs [`NNSACF_NSAC_LOCAL_CONFIGS_UPDATE`] for every method, so a
@@ -179,6 +180,10 @@ pub fn required_resource_scope(method: &str, uri: &str) -> Option<&'static str> 
         return None;
     }
     if auth_data && parts.get(5) == Some(&"authentication-status") {
+        return Some(NUDR_DR_SUBSCRIPTION_DATA);
+    }
+    // #3971: what the UE acknowledged, which the UDM stores (TS 29.505 §5.2.25 to §5.2.25C).
+    if parts.get(4) == Some(&"ue-update-confirmation-data") {
         return Some(NUDR_DR_SUBSCRIPTION_DATA);
     }
     // udrd's router serves context-data at parts[4] and, after a servingPlmnId
@@ -405,6 +410,7 @@ mod tests {
         for uri in [
             "/nudr-dr/v2/subscription-data/imsi-001010000000001/provisioned-data/am-data",
             "/nudr-dr/v2/subscription-data/imsi-001010000000001/authentication-data/authentication-status",
+            "/nudr-dr/v2/subscription-data/imsi-001010000000001/ue-update-confirmation-data/subscribed-snssais",
             "/nudr-dr/v2/policy-data/ues/imsi-001010000000001/am-data",
             "/nudm-ueau/v1/imsi-001010000000001/security-information/generate-auth-data",
         ] {
@@ -464,6 +470,10 @@ mod tests {
         }
         for uri in [
             format!("{ue}/authentication-data/authentication-status"),
+            format!("{ue}/ue-update-confirmation-data/subscribed-snssais"),
+            format!("{ue}/ue-update-confirmation-data/sor-data"),
+            format!("{ue}/ue-update-confirmation-data/upu-data"),
+            format!("{ue}/ue-update-confirmation-data/subscribed-cag"),
             format!("{ue}/authentication-data/authentication-status/5G%3Amnc001.mcc001"),
         ] {
             for m in ["PUT", "DELETE"] {

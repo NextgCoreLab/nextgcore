@@ -2004,7 +2004,9 @@ fn check_tls_files(what: &str, files: &[(&str, Option<&String>)]) -> Result<(), 
             Some(p) if std::path::Path::new(p.as_str()).is_file() => {}
             Some(p) => {
                 return Err(format!(
-                    "the SBI profile is production and the {what} {label} {p} does not exist"
+                    "the SBI profile is production and the {what} {label} {p} does not exist. \
+                     {}",
+                    nextgcore_sbi::security::LAB_PROFILE_HINT
                 ))
             }
             None => {
@@ -3331,9 +3333,9 @@ pub fn check_n32_transport(
     if profile.is_production() && !has_tls {
         return Err(
             "the SBI profile is production and N32 has no TLS: N32-c is TLS between the SEPPs \
-             (TS 33.501 §13.2.1). Start with --tls, --tls-cert and --tls-key, or select \
-             NEXTGCORE_SBI_PROFILE=dev explicitly"
-                .to_string(),
+             (TS 33.501 §13.2.1). Start with --tls, --tls-cert and --tls-key. "
+                .to_string()
+                + nextgcore_sbi::security::LAB_PROFILE_HINT,
         );
     }
     Ok(())

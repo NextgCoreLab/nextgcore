@@ -23,9 +23,10 @@ pub const NEF_UEID_CONSUMERS: &[&str] = &["GMLC", "LMF"];
 /// The NEF profile's `allowedNfTypes`: the service consumers, plus the UCMF,
 /// which discovers the NEF to verify a NEF provisioner's type (#2141) and is
 /// granted no NEF service ([`NEF_EVENT_EXPOSURE_CONSUMERS`],
-/// [`NEF_UEID_CONSUMERS`]).
+/// [`NEF_UEID_CONSUMERS`]). The UDR discovers it too, to tell it of a data loss
+/// ([`crate::data_restoration`], #3999), and uses no service.
 pub const NEF_PROFILE_ALLOWED_NF_TYPES: &[&str] =
-    &["AF", "AMF", "UDM", "SCP", "UCMF", "GMLC", "LMF"];
+    &["AF", "AMF", "UDM", "SCP", "UCMF", "GMLC", "LMF", "UDR"];
 
 /// The NEF's NFProfile (TS 29.510 §6.1.6.2.2) as nefd registers it, without
 /// its demo-only grants: nfType NEF advertising `nnef-eventexposure` and (#2271)

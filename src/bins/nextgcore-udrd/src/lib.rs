@@ -25,6 +25,7 @@ pub mod patch;
 pub use nextgcore_sbi::owner_binding; // #1861, on the shared #1865 helper
 pub mod sbi_path;
 pub mod sess_sm;
+pub mod slice_change;
 pub mod sm_data;
 mod state_writer;
 pub mod udr_sm;

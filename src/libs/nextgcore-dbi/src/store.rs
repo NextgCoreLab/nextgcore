@@ -230,6 +230,14 @@ impl Collection {
         self.link.wait(number, self.link.limit, call(inner))
     }
 
+    /// Another collection of the same database.
+    pub fn beside(&self, name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            ..self.clone()
+        }
+    }
+
     pub fn find_one(
         &self,
         filter: Document,

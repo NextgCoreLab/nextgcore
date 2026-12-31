@@ -63,7 +63,7 @@ env_back() {
 }
 registered() { # NF
   case "$1" in
-    nef | dccf | lmf) in_log "$1" ' registered with NRF successfully' ;; # they have no metrics
+    dccf | lmf) in_log "$1" ' registered with NRF successfully' ;; # they have no metrics
     *) [[ "$(metric "$1" nextgcore_nrf_registered)" == 1 ]] ;;
   esac
 }

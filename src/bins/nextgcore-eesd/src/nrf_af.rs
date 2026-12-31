@@ -133,7 +133,7 @@ async fn register_once(
             nextgcore_sbi::heartbeat::set_registered_profile(&profile);
             Ok(())
         }
-        status => Err(format!("NFRegister answered {status}")),
+        status => Err(format!("NRF registration returned status {status}")),
     }
 }
 

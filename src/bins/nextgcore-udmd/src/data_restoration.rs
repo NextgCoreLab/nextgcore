@@ -8,7 +8,7 @@
 //! The SMSF is told as well. Its registration is taken with `udrRestartInd` as that of an AMF
 //! or SMF is.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -19,6 +19,8 @@ use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_bad_request, send_error, send_not_found};
 use nextgcore_sbi::types::NfType;
 use serde_json::{Map, Value};
+
+use crate::sdm_udr::Refreshed;
 
 pub(crate) mod event_exposure;
 
@@ -46,7 +48,8 @@ const FORWARDED: [&str; 8] = [
 /// The most notifications that wait: one for each UDR that lost data at the same time.
 const MAX_WAITING: usize = 16;
 
-/// How often a consumer that does not answer is told, and the time between.
+/// How often a consumer that does not answer is told, and a subscription at the UDR without an
+/// answer checked, and the time between.
 const TRIES: usize = 3;
 const AGAIN_AFTER: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
 
@@ -132,8 +135,12 @@ async fn restore(lost: &Value) {
         return;
     }
     log::warn!("A UDR may have lost data: the subscriptions at the UDR are checked now");
-    let legs = crate::sdm_udr::refresh_legs().await;
-    log::info!("{} subscriptions at the UDR checked", legs.len());
+    // The consumers do not wait for the checks, which take long when a UDR is gone.
+    tokio::join!(check_subscriptions(), tell_consumers(lost));
+}
+
+/// Tell the consumers of the UDM of the data loss `lost`.
+async fn tell_consumers(lost: &Value) {
     let Some(nrf_uri) = nextgcore_sbi::context::global_context().get_nrf_uri().await else {
         return;
     };
@@ -159,6 +166,38 @@ async fn restore(lost: &Value) {
     }
 }
 
+/// Refresh the subscriptions at the UDR. Those without an answer are tried again soon (#3984):
+/// the first call can go to the address that the UDR had before, and all can fail so.
+async fn check_subscriptions() {
+    let mut legs = crate::sdm_udr::refresh_legs().await;
+    let answered = legs.iter().filter(|(_, of)| *of != Refreshed::Failed);
+    log::info!(
+        "{} of {} subscriptions at the UDR checked",
+        answered.count(),
+        legs.len()
+    );
+    for attempt in 1..=TRIES {
+        let failed: BTreeSet<String> = legs
+            .into_iter()
+            .filter(|(_, outcome)| *outcome == Refreshed::Failed)
+            .map(|(supi, _)| supi)
+            .collect();
+        if failed.is_empty() {
+            return;
+        }
+        if attempt == TRIES {
+            let n = failed.len();
+            log::warn!("{n} subscriptions at the UDR not checked: tried again at the next refresh");
+            return;
+        }
+        // The first time at once: the connection to the old address is closed now.
+        if attempt > 1 {
+            tokio::time::sleep(AGAIN_AFTER).await;
+        }
+        legs = crate::sdm_udr::refresh_each(|supi| failed.contains(supi)).await;
+    }
+}
+
 /// Send `body` to each of the `consumers` that asks for it, again to those that do not answer.
 async fn tell(nrf_uri: &str, consumers: &'static [NfType], body: Value, tries: usize) {
     let callback = Callback::NUDM_DATA_RESTORATION;
@@ -179,6 +218,49 @@ async fn tell(nrf_uri: &str, consumers: &'static [NfType], body: Value, tries: u
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// #3999: the NRF shows the profiles that the NFs register to a UDR and a UDM that look for
+    /// whom to tell of a data loss. SMF and AUSF have the UDM in their lists too, which tests
+    /// of their own see to.
+    #[test]
+    fn the_nrf_names_the_consumers_to_the_sender_of_a_data_loss_3999() {
+        use nextgcore_nrfd::{nf_manager, DiscoveryQuery, NfProfile};
+        let http = nextgcore_sbi::types::UriScheme::Http;
+        let nef = nextgcore_sbi::nf_profiles::nef(
+            "39990000-0000-4000-8000-0000000000e1",
+            "10.0.0.9",
+            7777,
+            http,
+        );
+        let config = crate::context::NfProfileConfig::default();
+        let udm_id = "39990000-0000-4000-8000-0000000000d1";
+        let udm = crate::sbi_path::build_udm_nf_profile(udm_id, "10.0.0.8", 7777, http, &config);
+        let amf_id = "39990000-0000-4000-8000-0000000000a1";
+        let amf = nextgcore_amfd::sbi_path::amf_nf_profile_json(amf_id, "10.0.0.7", 7777);
+        for (profile, senders) in [(nef, &["UDR", "UDM"][..]), (udm, &["UDR"]), (amf, &["UDM"])] {
+            let mut profile = nextgcore_sbi::nf_profiles::visible_to_nwdaf(profile);
+            let subscription = json!([default_subscription("http://10.0.0.9:7777/cb")]);
+            profile["defaultNotificationSubscriptions"] = subscription.clone();
+            let id = profile["nfInstanceId"].clone();
+            let nf_type = profile["nfType"].as_str().expect("nfType").to_string();
+            let stored = NfProfile::from_json(&profile).expect("a valid profile");
+            nf_manager().register(stored).expect("registered");
+            for sender in senders {
+                let found = nextgcore_nrfd::discover_profiles(&DiscoveryQuery {
+                    target_nf_type: nf_type.clone(),
+                    requester_nf_type: sender.to_string(),
+                    ..Default::default()
+                });
+                let found = found.iter().find(|p| p["nfInstanceId"] == id);
+                let found = found.unwrap_or_else(|| panic!("the {nf_type} for a {sender}"));
+                assert_eq!(found["defaultNotificationSubscriptions"], subscription);
+                if *sender == "UDR" {
+                    let services = found["nfServices"].as_array();
+                    assert!(services.is_none_or(Vec::is_empty), "no service: {found}");
+                }
+            }
+        }
+    }
 
     /// The same notification waits once behind the one that is worked on, and no more than
     /// [`MAX_WAITING`] wait at all.
