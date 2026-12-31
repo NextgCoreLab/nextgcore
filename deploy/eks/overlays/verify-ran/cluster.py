@@ -598,7 +598,7 @@ class Cluster(dict):
             return json.dumps({'subscriptionId': 'sub-1'})
         if url == 'http://smf:7777/dereg' and self.case('cancel-for-release'):
             # The AMF has given up the association of a gNB that is silent for long: no preparation is open.
-            lost = self.now() - self['gnb2-silent'] > 40
+            lost = self.now() - self['gnb2-silent'] > 20
             told = ['session-released'] if lost else ['ho-interrupted', 'ho-cancel', 'ho-cancelled', 'session-released']
             for name in told[::-1] if fault('released-first') else told:
                 self.say('gnb', name, 1)
