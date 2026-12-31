@@ -225,6 +225,7 @@ ho-discards n2-handover failures=1
 list-in-setup n2-handover in-setup=yes
 no-list n2-handover in-request=no
 n2-error n2-handover errors=1
+-ue.moves cancel-for-release gnb2-ran is not stopped
 -gnb.ho-required cancel-for-release no handover was asked for
 -gnb.ho-interrupted cancel-for-release interrupted=0
 -gnb.ho-cancelled cancel-for-release order=no

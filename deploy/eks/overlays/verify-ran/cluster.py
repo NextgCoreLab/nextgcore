@@ -132,6 +132,7 @@ class Cluster(dict):
             return
         at, x = self.now() + int(found[2]), int(x[1])
         far = x > 60
+        self['due'].append([at, 'moves'])
         for to in map(int, re.findall(r'x: (\d+)', found[3])):
             if to <= 58 if far else to >= 62:
                 far = not far
@@ -158,6 +159,8 @@ class Cluster(dict):
     def crosses(self, there):
         ue = self['ue']
         here = ue.get('at', 'gnb')
+        if there == 'moves':
+            return self.say('ue', 'moves', 'sim_route')
         if self.case('cancel-for-release'):
             if there == 'gnb':
                 self.say('gnb', 'ho-required')
@@ -302,7 +305,7 @@ class Cluster(dict):
         self['registered'] = n - (1 if fault('one-less') else 0)
         # Without entries the UE asks for a session of its own, unless it is told not to.
         none = self.setting('sessions') == '[]' and self.setting('no_default_session') == 'true'
-        asked = 0 if none else 2 if self.case('cancel-for-release') else 1
+        asked = 0 if none else 1
         ue['sessions'], ue['next'] = list(range(1, asked + 1)), asked + 1
         if not asked:
             return
@@ -431,7 +434,7 @@ class Cluster(dict):
         if which == 'KILL':
             self.restart(name)
         elif name == 'gnb2-ran':
-            pass
+            self['gnb2-silent'] = self.now()
         elif name == 'ue-ran':
             if which == 'STOP':
                 ue['before'], ue['state'] = ue['state'], 'stopped'
@@ -594,7 +597,10 @@ class Cluster(dict):
             self.notified('IN_AREA', '000000020')
             return json.dumps({'subscriptionId': 'sub-1'})
         if url == 'http://smf:7777/dereg' and self.case('cancel-for-release'):
-            for name in ('ho-interrupted', 'ho-cancel', 'ho-cancelled', 'session-released')[::-1 if fault('released-first') else 1]:
+            # The AMF has given up the association of a gNB that is silent for long: no preparation is open.
+            lost = self.now() - self['gnb2-silent'] > 40
+            told = ['session-released'] if lost else ['ho-interrupted', 'ho-cancel', 'ho-cancelled', 'session-released']
+            for name in told[::-1] if fault('released-first') else told:
                 self.say('gnb', name, 1)
             self['ue']['sessions'] = [] if fault('both-released') else [2]
             self.say('ue', 'session-released', 1)

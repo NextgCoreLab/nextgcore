@@ -35,6 +35,7 @@ ue session-failed      PDU session {psi} establishment failed: {:?} (#{})
 ue session-released    PDU session {psi} released
 ue type-overridden     PDU session type {asked:?} overridden to {only:?}
 ue network-dereg       Network-initiated de-registration: sending Deregistration Accept
+ue moves               Simulated motion started: {kind} from
 ue steering            Steering of roaming: {} preferred PLMN(s)
 ue default-nssai       The home network sent a new default configured NSSAI
 ue slices-asked        Signalling {} configured S-NSSAI(s) in RRCSetupComplete
