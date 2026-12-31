@@ -24,8 +24,10 @@ fn the_algorithms_are_selected_from_the_eps_capability_3717() {
     let mut other_5gs = ue(0b0100_0000, 0b0001_0000);
     other_5gs.selected_int_algorithm = 2;
     other_5gs.selected_enc_algorithm = 2;
-    assert_eq!(select(&other_5gs, &[], &[]), Some(eps(3, 1)));
-    assert_eq!(select(&ue(0xF0, 0xF0), &[], &[]), Some(eps(2, 2)));
+    assert_eq!(
+        select(&other_5gs, &[2, 1, 3], &[2, 1, 3, 0]),
+        Some(eps(3, 1))
+    );
     assert_eq!(select(&ue(0xF0, 0xF0), &[1], &[3]), Some(eps(1, 3)));
     assert_eq!(select(&ue(0xF0, 0xF0), &[1], &[0]), Some(eps(1, 0)));
     assert_eq!(select(&ue(0xF0, 0b0100_0000), &[2], &[2]), None);
@@ -34,6 +36,17 @@ fn the_algorithms_are_selected_from_the_eps_capability_3717() {
     let mut emergency = ue(0xF0, 0xF0);
     emergency.unauthenticated_emergency = true;
     assert_eq!(select(&emergency, &[2], &[2]), Some(eps(0, 0)));
+}
+
+/// #3985: by the order of the AMF.
+#[test]
+fn the_order_decides_the_eps_algorithms_3985() {
+    let ue = ue(0xF0, 0xF0);
+    assert_eq!(select(&ue, &[2, 1], &[2, 1, 0]), Some(eps(2, 2)));
+    assert_eq!(select(&ue, &[1, 2], &[3, 2]), Some(eps(1, 3)));
+    // The null algorithms come last.
+    assert_eq!(select(&ue, &[0, 3, 2], &[0, 2]), Some(eps(3, 2)));
+    assert_eq!(select(&ue, &[2], &[0]), Some(eps(2, 0)));
 }
 
 /// The UE is told once, and again only when it does not support any more what it has.

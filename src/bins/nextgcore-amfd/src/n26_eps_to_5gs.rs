@@ -790,9 +790,9 @@ pub const STORED_NCC_AFTER_HANDOVER_REQUEST: u8 = 1;
 
 /// Map an EPS security context to a 5G one (TS 33.501 §8.4.2 step 3, §8.6.2).
 ///
-/// `amf_nia_mask` / `amf_nea_mask` are the AMF's configured algorithm masks (bit *n* =
-/// algorithm *n*), the same masks the Security Mode Command path selects from, so a UE
-/// arriving by handover gets the same algorithm policy as one that registered natively.
+/// `integrity` / `ciphering` are the algorithms of the AMF in the order of their priority, the
+/// same lists the Security Mode Command path selects from, so a UE arriving by handover gets
+/// the same algorithm policy as one that registered natively.
 ///
 /// Refuses when the MME sent no NH — Annex A.15.2 has nothing to derive from — and when no
 /// NAS integrity algorithm is common to the UE and the AMF: TS 33.501 §5.5.2 makes NAS
@@ -801,8 +801,8 @@ pub const STORED_NCC_AFTER_HANDOVER_REQUEST: u8 = 1;
 pub fn map_eps_security_context(
     ctx: &EpsSecurityContext,
     ue_5g_caps: Option<(u8, u8)>,
-    amf_nia_mask: u8,
-    amf_nea_mask: u8,
+    integrity: &[u8],
+    ciphering: &[u8],
     mac: impl Fn(u8, &[u8; 16], u32, &[u8]) -> [u8; 4],
 ) -> Result<MappedSecurity, String> {
     let nh = ctx.nh.ok_or_else(|| {
@@ -816,16 +816,16 @@ pub fn map_eps_security_context(
     let (ea_octet, ia_octet) = ue_5g_caps.unwrap_or((DEFAULT_5G_EA_OCTET, DEFAULT_5G_IA_OCTET));
     let ue_nia_mask = crate::ngap_path::wire_caps_to_mask(ia_octet);
     let ue_nea_mask = crate::ngap_path::wire_caps_to_mask(ea_octet);
-    let nia = crate::nas_security::select_integrity_algorithm(ue_nia_mask, amf_nia_mask)
+    let nia = crate::nas_security::select_integrity_algorithm(ue_nia_mask, integrity)
         .filter(|&a| a != 0)
         .ok_or_else(|| {
             format!(
                 "no non-null 5G NAS integrity algorithm is common to the UE ({ia_octet:#04x}) \
-                 and this AMF (mask {amf_nia_mask:#04x}): TS 33.501 §5.5.2 makes NAS integrity \
+                 and this AMF (order {integrity:?}): TS 33.501 §5.5.2 makes NAS integrity \
                  mandatory outside an unauthenticated emergency session"
             )
         })?;
-    let nea = crate::nas_security::select_encryption_algorithm(ue_nea_mask, amf_nea_mask);
+    let nea = crate::nas_security::select_encryption_algorithm(ue_nea_mask, ciphering);
 
     let knas_int = nextgcore_crypt::kdf::nextgcore_kdf_nas_5gs(0x02, nia, &kamf);
     let knas_enc = nextgcore_crypt::kdf::nextgcore_kdf_nas_5gs(0x01, nea, &kamf);
@@ -1198,9 +1198,15 @@ mod tests {
     #[test]
     fn the_mapped_security_context_follows_ts33501_8_4_2() {
         let ctx = parse_eps_security_context(&mm_context_bytes(false, false, false)).unwrap();
-        let mapped = map_eps_security_context(&ctx, None, 0x0E, 0x0F, |alg, key, count, msg| {
-            crate::nas_security::nas_mac_calculate(alg, key, count, 1, 1, msg)
-        })
+        let mapped = map_eps_security_context(
+            &ctx,
+            None,
+            &[2, 1, 3],
+            &[2, 1, 3, 0],
+            |alg, key, count, msg| {
+                crate::nas_security::nas_mac_calculate(alg, key, count, 1, 1, msg)
+            },
+        )
         .expect("mapped");
 
         assert_eq!(
@@ -1211,8 +1217,8 @@ mod tests {
             ),
             "K_AMF' = KDF(K_ASME, FC 0x76, NH) (§8.6.2, Annex A.15.2)"
         );
-        // The default set (§8.4.2 step 3) has NIA1|NIA2 and NEA0|NEA1|NEA2; the AMF masks
-        // allow NIA1-3 and NEA0-3, and the selector's priority is NIA2/NEA2.
+        // The default set (§8.4.2 step 3) has NIA1|NIA2 and NEA0|NEA1|NEA2; the AMF has
+        // NIA2 and NEA2 first.
         assert_eq!(
             mapped.ue_5g_caps,
             (DEFAULT_5G_EA_OCTET, DEFAULT_5G_IA_OCTET)
@@ -1256,15 +1262,33 @@ mod tests {
         );
     }
 
+    /// #3985: the algorithms are selected by the order of the AMF (TS 33.501 §6.7.1.1).
+    #[test]
+    fn a_mapped_context_has_the_first_algorithms_of_the_amf_3985() {
+        let ctx = parse_eps_security_context(&mm_context_bytes(false, false, false)).unwrap();
+        // The default set has NIA1, NIA2 and NEA0 to NEA2.
+        for (integrity, ciphering, wanted) in [
+            (&[1, 2][..], &[1, 2, 0][..], (1, 1)),
+            (&[2, 1], &[3, 0, 1], (2, 1)),
+            (&[2, 1], &[0], (2, 0)),
+        ] {
+            let mapped =
+                map_eps_security_context(&ctx, None, integrity, ciphering, |_, _, _, _| [0; 4]);
+            let mapped = mapped.expect("mapped");
+            assert_eq!((mapped.nia, mapped.nea), wanted);
+            assert_eq!(mapped.nas_container[4], wanted.1 << 4 | wanted.0);
+        }
+    }
+
     /// No NH, or no common integrity algorithm, refuses the mapping.
     #[test]
     fn a_context_without_nh_or_a_common_nia_cannot_be_mapped() {
         let mut ctx = parse_eps_security_context(&mm_context_bytes(false, false, false)).unwrap();
         let mac = |_: u8, _: &[u8; 16], _: u32, _: &[u8]| [0u8; 4];
         // The AMF allows only NIA3; the default UE set has NIA1|NIA2.
-        assert!(map_eps_security_context(&ctx, None, 1 << 3, 0x0F, mac).is_err());
+        assert!(map_eps_security_context(&ctx, None, &[3], &[2, 1, 3, 0], mac).is_err());
         ctx.nh = None;
-        assert!(map_eps_security_context(&ctx, None, 0x0E, 0x0F, mac).is_err());
+        assert!(map_eps_security_context(&ctx, None, &[2, 1, 3], &[2, 1, 3, 0], mac).is_err());
     }
 
     /// The accepting response carries Table 7.3.2-1's EPS→5GS IEs, the container with its

@@ -209,10 +209,10 @@ UE            gNB           AMF(amfd)        AUSF(ausfd)      UDM(udmd)     UDR(
    `handle_authentication_response_nas`, the AMF takes the SUPI and KSEAF from
    the confirmation and derives:
    - `Kamf = nextgcore_crypt::kdf::nextgcore_kdf_kamf(supi, abba, kseaf)`;
-   - NAS algorithm selection from the intersection of the UE's replayed
-     capabilities and the AMF's **configured** order
-     (`algorithm_order_to_mask` over `integrity_order`/`ciphering_order` from the
-     AMF context) via `nas_security::select_integrity_algorithm` /
+   - NAS algorithm selection: the first algorithm of the AMF's **configured**
+     order (`integrity_order`/`ciphering_order`, `allowed_nas_algorithms`) that the
+     UE's replayed capabilities have, with the null algorithms last (TS 33.501 §6.7.1.1),
+     via `nas_security::select_integrity_algorithm` /
      `select_encryption_algorithm`. Integrity selection is **fail-closed**: an
      empty NIA intersection returns `None`, and the AMF **rejects the
      registration** rather than fabricating NIA2 the UE never advertised (per

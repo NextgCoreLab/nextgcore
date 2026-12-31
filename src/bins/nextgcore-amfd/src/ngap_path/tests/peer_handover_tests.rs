@@ -4,10 +4,10 @@
 
 use super::context_transfer_tests::{bodies, peers, session, Calls, FLAKY_AT_UDM};
 use super::handler_tests::{
-    decode_sent, forget_amf_sessions, registration_accept_of, update_registration_request,
-    uplink_nas_transport, Sent,
+    decode_sent, forget_amf_sessions, registration_accept_of, registration_accept_of_plain,
+    update_registration_request, uplink_nas_transport, Sent,
 };
-use super::integrity_failure_tests::PcfEnv;
+use super::integrity_failure_tests::{protect_uplink, PcfEnv};
 use super::nsac_area_tests::AreaNsacf;
 use super::slice_selection_tests::{update_request, Serves};
 use super::*;
@@ -176,7 +176,8 @@ impl Rig {
                         { "integrityAlgorithm": "NIA2", "cipheringAlgorithm": "NEA0" },
                     "nasDownlinkCount": 7,
                     "nasUplinkCount": 4,
-                    "ueSecurityCapability": "LgTg4BAg",
+                    // NEA0 alone, so that the test can read the NAS messages.
+                    "ueSecurityCapability": "LgSA4BAg",
                     "allowedNssai": [{ "sst": 1 }, { "sst": 9 }],
                 }],
                 "sessionContextList": contexts,
@@ -1282,6 +1283,92 @@ async fn a_ue_comes_with_another_nas_security_context_3578() {
         let count = u32::from(down_count);
         let mac = nas_security::nas_mac_calculate(2, &key, count, 1, down, &nas[0][6..]);
         assert_eq!(nas[0][2..6], mac, "{what}");
+        rig.end(id);
+    }
+}
+
+/// #3985, TS 33.501 §6.7.1.2, §6.9.2.3.3: a UE that comes with NIA1 and NEA1 gets the first
+/// algorithms of this AMF. The NAS container names them, and the first message after the handover
+/// is under their keys. The gNB gets its keys as they came: they do not depend on NAS algorithms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_algorithms_change_with_the_handover_3985() {
+    let mut rig = rig().await;
+    let (up_count, down_count) = (5u32, 8u32);
+    // The capability of the UE, and what it uses after the handover.
+    for (n, capability, nea) in [
+        (28_390_085u64, "LgTg4BAg", 2u8),
+        // It has NEA0 alone, which it used before.
+        (28_390_086, "LgSA4BAg", 0),
+    ] {
+        let mut body = rig.body(n, &["keep-1"]);
+        let mm = &mut body["ueContext"]["mmContextList"][0];
+        let before = if nea == 0 { "NEA0" } else { "NEA1" };
+        mm["nasSecurityMode"] =
+            json!({ "integrityAlgorithm": "NIA1", "cipheringAlgorithm": before });
+        mm["ueSecurityCapability"] = json!(capability);
+        let asked = rig.ask(SOURCE_AMF, &body).await;
+        let request = asked.request.as_ref().expect("a HANDOVER REQUEST");
+        let id = request.ue;
+        assert!(!request.is_new);
+        assert_eq!((request.ncc, &request.nh[..]), (5, &NH[..]));
+
+        // The UE has its own K_AMF, and learns the algorithms from the container.
+        let container = request.nas_container.as_deref().expect("a NAS container");
+        let mut ue = AmfUe::new(1, 1);
+        ue.access_type = ACCESS_TYPE_3GPP;
+        ue.selected_enc_algorithm = container[4] >> 4;
+        ue.selected_int_algorithm = container[4] & 0x0F;
+        assert_eq!(
+            (ue.selected_int_algorithm, ue.selected_enc_algorithm),
+            (2, nea)
+        );
+        let key =
+            |kind, algorithm| nextgcore_crypt::kdf::nextgcore_kdf_nas_5gs(kind, algorithm, &KAMF);
+        ue.knas_int = key(2, 2);
+        ue.knas_enc = key(1, nea);
+        let down = nas_security::direction::DOWNLINK;
+        let mac = |count, data: &[u8]| {
+            nas_security::nas_mac_calculate(2, &key(2, 2), count, ACCESS_TYPE_3GPP, down, data)
+        };
+        assert_eq!(container[..4], mac(u32::MAX, &container[4..]));
+
+        rig.gnb_admits(id, &[(1, vec![0xAA])]).await;
+        assert_eq!(asked.answer().await.status, 201);
+        rig.arrives(id).await;
+        take_sent_ngap(&mut rig.server);
+
+        let update = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+        let update = update_registration_request(update, None, None);
+        let ciphered = security_header::INTEGRITY_PROTECTED_AND_CIPHERED;
+        // A message under the algorithms from before is not taken.
+        let mut old = ue.clone();
+        old.selected_int_algorithm = 1;
+        old.knas_int = key(2, 1);
+        let status = vec![0x7E, 0x00, message_type::GMM_STATUS, 0x6F];
+        for (sender, message, is_taken) in [(&old, status, false), (&ue, update, true)] {
+            let nas = protect_uplink(sender, &message, ciphered, up_count);
+            let uplink = uplink_nas_transport(id, RAN, &nas);
+            let handled = rig.server.handle_uplink_nas_transport(TARGET, &uplink);
+            handled.await.expect("handled");
+            rig.server.settle_steps().await;
+            drive_sbi(&mut rig.server).await;
+            let count = ue_of(&rig, id).ul_count;
+            assert_eq!(count == up_count, is_taken, "uplink NAS COUNT {count}");
+        }
+        let nas = nas_for(&mut rig.server, id);
+        let accept = nas.last().expect("an answer");
+        assert_eq!(accept[1], ciphered);
+        assert_eq!(accept[2..6], mac(down_count, &accept[6..]));
+        let mut plain = accept[7..].to_vec();
+        nas_security::nas_encrypt(
+            nea,
+            &ue.knas_enc,
+            down_count,
+            ACCESS_TYPE_3GPP,
+            down,
+            &mut plain,
+        );
+        assert!(registration_accept_of_plain(&plain).guti.is_some());
         rig.end(id);
     }
 }

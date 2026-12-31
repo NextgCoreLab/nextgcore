@@ -613,6 +613,22 @@ struct AmfYaml {
     amf: Option<AmfSection>,
 }
 
+/// What to say at the start about the null algorithm in a list of `amf.security` (#3985). `kind`
+/// is "integrity" or "ciphering".
+fn null_algorithm_warning(kind: &str, order: &[u8]) -> Option<String> {
+    let null = if kind == "integrity" { "NIA0" } else { "NEA0" };
+    let at = order.iter().position(|n| *n == 0)?;
+    if order[at..].iter().any(|n| *n != 0) {
+        return Some(format!(
+            "amf.security.{kind}_order has {null} before other algorithms. It is taken as the \
+             last one: a UE gets it only when it has none of the others"
+        ));
+    }
+    (kind == "ciphering" && at == 0).then(|| {
+        "amf.security.ciphering_order has NEA0 alone: NAS messages are not ciphered".to_string()
+    })
+}
+
 /// The lists `AmfApp::resolve_lists` resolved from a configuration, ready to apply.
 /// `None` for a list the file leaves out.
 struct ResolvedLists {
@@ -1300,10 +1316,16 @@ impl AmfApp {
 
         // Security algorithms, resolved (and refused if unknown, #2402) with the lists.
         if let Some(order) = lists.integrity_order {
+            if let Some(warning) = null_algorithm_warning("integrity", &order) {
+                log::warn!("{warning}");
+            }
             ctx.num_of_integrity_order = order.len();
             ctx.integrity_order = order;
         }
         if let Some(order) = lists.ciphering_order {
+            if let Some(warning) = null_algorithm_warning("ciphering", &order) {
+                log::warn!("{warning}");
+            }
             ctx.num_of_ciphering_order = order.len();
             ctx.ciphering_order = order;
         }
@@ -2856,6 +2878,24 @@ mod tests {
         }
     }
 
+    /// #3985: a null algorithm before others, and no ciphering at all, are said at the start.
+    #[test]
+    fn a_null_algorithm_before_others_is_said_3985() {
+        let said = |kind, order: &[u8]| null_algorithm_warning(kind, order).unwrap_or_default();
+        for order in [&[0u8, 1, 2][..], &[2, 0, 1], &[0, 0, 3]] {
+            for (kind, null) in [("integrity", "NIA0"), ("ciphering", "NEA0")] {
+                let start = format!("amf.security.{kind}_order has {null} before other algorithms");
+                assert!(said(kind, order).starts_with(&start), "{kind} {order:?}");
+            }
+        }
+        assert!(said("ciphering", &[0]).ends_with("NAS messages are not ciphered"));
+        for order in [&[2u8, 1, 0][..], &[2, 1], &[]] {
+            for kind in ["integrity", "ciphering"] {
+                assert_eq!(said(kind, order), "", "{kind} {order:?}");
+            }
+        }
+    }
+
     /// #2402: an unknown name in `integrity_order` or `ciphering_order` stops the load
     /// with an error naming the key and the value, and nothing of the configuration is
     /// applied (it is refused with the lists, before the first write). Before, the name
@@ -3336,13 +3376,12 @@ amf:
                 [3u8, 1u8],
                 "ciphering_order must reach the global context IN ORDER"
             );
-            // Asserted through the registration path's OWN reader rather than by
-            // recomputing the mask here: NIA3|NIA1 is 0b1010 within the 0x0E window.
+            // Asserted through the registration path's OWN reader.
             assert_eq!(
-                ngap_path::algorithm_order_to_mask(&c.integrity_order, 0x0E),
-                (1 << 3) | (1 << 1),
-                "the NAS integrity mask the registration path computes must come from \
-                 the configured order, not the default"
+                ngap_path::allowed_nas_algorithms(&c),
+                (vec![3, 1], vec![3, 1]),
+                "the NAS algorithms the registration path selects from must be the \
+                 configured ones in their order, not the default"
             );
 
             assert_eq!(

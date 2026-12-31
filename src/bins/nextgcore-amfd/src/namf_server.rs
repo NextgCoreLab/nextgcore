@@ -22450,6 +22450,8 @@ mod tests_transfer_smf_2385 {
         let mut ue = AmfUe::new(1, NEXTGCORE_INVALID_POOL_ID);
         ue.selected_int_algorithm = 2;
         ue.selected_enc_algorithm = 2;
+        ue.ue_security_capability.ea = 0xE0;
+        ue.ue_security_capability.ia = 0xE0;
         let nothing = (None, UeNetworkCapability::default());
         assert_eq!(moved(&ue, &|_| {}), nothing);
         assert!(build_ue_context_json(&ue, &[])["mmContextList"][0]
