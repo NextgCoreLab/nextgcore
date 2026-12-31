@@ -599,6 +599,46 @@ async fn a_subscription_that_no_session_has_is_ended_3567() {
     rig.udm.stop().await.expect("stop");
 }
 
+/// With several UDMs the old subscription can be at another one than the one that lost its
+/// state: it is ended there, and the session has one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_at_another_udm_is_replaced_4048() {
+    let held = PROCESS_STATE_TEST_LOCK.lock().await;
+    let ambient = AmbientRestore::new(&held);
+    let rig = rig(&ambient, |_| None).await;
+    for (n, status) in [(1, 204), (2, 404), (3, 500)] {
+        let ended = Seen::default();
+        let sink = Arc::clone(&ended);
+        let (other, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |r: SbiRequest| {
+                let what = format!("{} {}", r.header.method, r.header.uri);
+                lock(&sink).push((what, Value::Null));
+                async move { SbiResponse::with_status(status) }
+            })
+            .await;
+        let of = add(n);
+        change(&of, |b| {
+            b.sdm_subscription_udm = Some(("127.0.0.1".to_string(), addr.port()));
+        });
+        rig.notify(json!({ "dataToResync": ["UDM_SDM_SUBSCRIBE"] }))
+            .await;
+        // It ends on a task of its own.
+        let is_ended = || async { (!lock(&ended).is_empty()).then_some(()) };
+        let (longest, each) = (Duration::from_secs(10), Duration::from_millis(5));
+        nextgcore_sbi::test_support::poll_until(longest, each, is_ended).await;
+        let old = format!("DELETE /nudm-sdm/v2/{}/sdm-subscriptions/old-{n}", supi(n));
+        assert_eq!(*lock(&ended), [(old, Value::Null)], "{status}");
+        assert_eq!(rig.sent().len(), 1, "{status}: only the new one here");
+        let now = session(&of).unwrap().sdm_subscription().unwrap();
+        assert_eq!(now.id, "new");
+        assert_eq!(now.udm.unwrap().1, rig.udm.config().addr.port());
+        assert!(crate::reconcile::parked_for_test().is_empty(), "{status}");
+        end(&of);
+        other.stop().await.expect("stop");
+    }
+    rig.udm.stop().await.expect("stop");
+}
+
 /// The session gets another subscription while its old one is given again: it keeps that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscription_of_its_own_is_kept_3567() {

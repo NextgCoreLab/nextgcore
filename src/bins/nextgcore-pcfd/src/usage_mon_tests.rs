@@ -359,6 +359,42 @@ async fn two_sessions_share_an_allowance_2873() {
     net.stop().await;
 }
 
+/// #4054: the SMF gives the address of a session to another UE before its delete with the last
+/// report arrives. That still counts, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_report_of_a_session_without_its_address_counts_4054() {
+    let limits = json!({ "day": { "limitId": "day", "usageLimit": volume(8 * GB) } });
+    let net = Net::new(11, limits).await;
+    let at_the_smf = |supi: &str, supp_feat: &str| {
+        json!({
+            "supi": supi, "pduSessionId": 1, "pduSessionType": "IPV4", "dnn": "internet",
+            "sliceInfo": { "sst": 1 }, "suppFeat": supp_feat, "smfId": "smf-of-both",
+            "servingNetwork": { "mcc": "001", "mnc": "01" }, "ipv4Address": "10.40.53.9",
+            "notificationUri": format!("http://127.0.0.1:{}/smf/1", net.port),
+        })
+    };
+    let (status, old) = net.post(POLICIES, at_the_smf(&net.supi, UMC)).await;
+    assert_eq!((status, threshold(&old, "day")), (201, Some(8 * GB)));
+    let (status, new) = net
+        .post(POLICIES, at_the_smf("imsi-001010000040539", "0"))
+        .await;
+    assert_eq!(status, 201, "{new}");
+    let id = old["smPolicyId"].as_str().unwrap();
+    assert!(pcf_self()
+        .read()
+        .unwrap()
+        .sess_find_by_sm_policy_id(id)
+        .is_none());
+
+    let rest = json!({ "accuUsageReports": [{ "refUmIds": "day", "volUsageUplink": GB, "volUsageDownlink": 2 * GB }] });
+    net.delete(&old, rest.clone()).await;
+    net.until_left("day", 5 * GB).await;
+    let path = format!("{POLICIES}/{id}/delete");
+    assert_eq!(net.post(&path, rest).await.0, 404, "deleted by now");
+    net.delete(&new, json!({})).await;
+    net.stop().await;
+}
+
 /// Usage that the UDR does not take is kept and saved later, once. That of a PUT whose answer
 /// failed is not taken off again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

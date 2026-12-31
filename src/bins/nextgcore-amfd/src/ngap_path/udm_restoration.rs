@@ -705,6 +705,21 @@ impl Udm {
     }
 }
 
+/// End the subscription `old`, which a new one took the place of (#4048). Tried once, and not
+/// for long: after a restart of the only UDM nobody is at its address, for any UE.
+async fn end_the_replaced(udm: Producer, supi: String, old: String) {
+    static PLACES: Semaphore = Semaphore::const_new(16);
+    let end = async {
+        let _place = PLACES.acquire().await;
+        crate::sbi_path::call_udm_sdm_unsubscribe(&udm, &supi, &old).await
+    };
+    match tokio::time::timeout(Duration::from_secs(30), end).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::debug!("The replaced SDM subscription {old} was not ended: {e}"),
+        Err(_) => log::debug!("The replaced SDM subscription {old} was not ended in time"),
+    }
+}
+
 /// The subscription to the changes of the UE's data, with the token that it has, so that the
 /// UDM puts it in the place of the old one.
 async fn restore_subscription(store: &UeStore, udm: &Udm, supi: &str, owed: &Owed) -> Outcome {
@@ -735,25 +750,29 @@ async fn restore_subscription(store: &UeStore, udm: &Udm, supi: &str, owed: &Owe
             return outcome_of(&e);
         }
     };
+    let place_of_the_old = Mutex::new(None);
     let has_the_old = |now: &UeNasContext| {
         now.amf_ue.supi.as_deref() == Some(supi) && now.sdm_subscription_id.as_ref() == Some(old)
     };
     let is_of_the_ue = change_record(store, ue.record, has_the_old, |now| {
         now.sdm_subscription_id = Some(id.clone());
-        now.sdm_subscription_udm = at.clone();
+        let before = std::mem::replace(&mut now.sdm_subscription_udm, at.clone());
+        *lock(&place_of_the_old) = before;
         now.amf_ue.sdm_notify_token = Some(token.clone());
     });
-    if !is_of_the_ue.await {
+    let is_of_the_ue = is_of_the_ue.await;
+    let place_of_the_old = lock(&place_of_the_old).take();
+    if !is_of_the_ue {
         // The UE left, or has another subscription meanwhile.
         let udm = at.map_or(udm, |(host, port)| Producer::At(host, port));
         let places = Arc::clone(&PLACES);
-        drop(spawn_sdm_unsubscribe(
-            places,
-            None,
-            Some(udm),
-            supi.to_string(),
-            id,
-        ));
+        let supi = supi.to_string();
+        drop(spawn_sdm_unsubscribe(places, None, Some(udm), supi, id));
+    } else if id != *old {
+        // It may not be lost: with several UDMs, another one can have it. Not known where: at
+        // the one that has the new one now.
+        let udm = place_of_the_old.map_or(udm, |(host, port)| Producer::At(host, port));
+        tokio::spawn(end_the_replaced(udm, supi.to_string(), old.clone()));
     }
     Outcome::Done
 }

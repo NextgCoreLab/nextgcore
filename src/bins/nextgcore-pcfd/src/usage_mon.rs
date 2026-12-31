@@ -766,10 +766,15 @@ async fn take(supi: &str, sess: &PcfSess, reports: Vec<(String, Used)>) -> Arc<U
 /// The SMF deletes the policy of `sess`, with the rest that was used in `body`
 /// (`SmPolicyDeleteData`, §4.2.5.3). Before the session is removed; [`ended`] is for after.
 pub async fn last_report(sess: &PcfSess, body: Option<&str>) -> Option<Ended> {
+    let supi = sbi_path::session_supi(sess)?;
+    last_report_of(&supi, sess, body).await
+}
+
+/// [`last_report`] of a session of `supi` that the context may not have any more (#4054).
+pub async fn last_report_of(supi: &str, sess: &PcfSess, body: Option<&str>) -> Option<Ended> {
     if sess.usage.is_empty() {
         return None;
     }
-    let supi = sbi_path::session_supi(sess)?;
     let body: Value = body
         .and_then(|b| serde_json::from_str(b).ok())
         .unwrap_or_default();
@@ -781,7 +786,8 @@ pub async fn last_report(sess: &PcfSess, body: Option<&str>) -> Option<Ended> {
         );
         Vec::new()
     });
-    let ue = take(&supi, sess, reports).await;
+    let ue = take(supi, sess, reports).await;
+    let supi = supi.to_string();
     Some(Ended { supi, ue })
 }
 

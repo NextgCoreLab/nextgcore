@@ -362,6 +362,18 @@ pub fn request(sess_id: u64) {
     }
 }
 
+/// An address of `sess` is with another session now (#4054). The binding says so when this
+/// returns, or else [`request`] goes on with it.
+pub(crate) async fn address_left(sess: PcfSess) {
+    if let (Some(info), Some(id)) = (pcf_self_info(), &sess.binding.id) {
+        let patch = build_pcf_binding_patch(info, &UeAddresses::of(&sess));
+        if pcf_update_bsf_binding(id, &patch).await.is_ok() {
+            return;
+        }
+    }
+    request(sess.id);
+}
+
 /// Bring one session's binding up to date, again for as long as the session changes
 /// meanwhile. The session is `Running` when this is called.
 async fn run(policy: &str) -> Result<(), BsfError> {
