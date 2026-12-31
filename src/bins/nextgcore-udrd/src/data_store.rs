@@ -236,27 +236,9 @@ pub struct UdrDataStore {
     /// Issue #66: the state file that could not be read. It is never written, so that it is
     /// not replaced by the empty state that failing to read it produced.
     unreadable: Option<PathBuf>,
-    /// The store started without the data that it may have had (#2979).
-    lost: Option<Loss>,
-}
-
-/// Data may have been lost at the start of the UDR: there is no state file, it was not
-/// there, or it could not be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Loss {
-    /// When the data was last known to be good, in seconds since 1970: the last write of a
-    /// state file that cannot be read.
-    pub last_good: Option<u64>,
-}
-
-impl Loss {
-    fn of_file(path: &Path) -> Self {
-        let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        let since = written.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
-        Self {
-            last_good: since.map(|since| since.as_secs()),
-        }
-    }
+    /// The store started without the data that it may have had (#2979): there is no state
+    /// file, it was not there, or it could not be read.
+    lost: bool,
 }
 
 impl std::ops::Deref for UdrDataStore {
@@ -467,7 +449,7 @@ impl UdrDataStore {
                 trees,
                 writer: Some(writer),
                 unreadable: None,
-                lost: missing.then(|| Loss::of_file(&path)),
+                lost: missing,
             },
             Err(e) => {
                 log::error!(
@@ -475,7 +457,7 @@ impl UdrDataStore {
                      file: {e}"
                 );
                 Self {
-                    lost: Some(Loss::of_file(&path)),
+                    lost: true,
                     unreadable: Some(path),
                     ..Default::default()
                 }
@@ -483,8 +465,8 @@ impl UdrDataStore {
         }
     }
 
-    /// What this store may have lost at its start.
-    pub fn lost(&self) -> Option<Loss> {
+    /// Whether this store may have lost data at its start.
+    pub fn lost(&self) -> bool {
         self.lost
     }
 
@@ -1110,7 +1092,7 @@ pub fn init_store(state_path: Option<PathBuf>) -> bool {
     let store = match state_path {
         Some(p) => UdrDataStore::with_state_path(p),
         None => UdrDataStore {
-            lost: Some(Loss { last_good: None }),
+            lost: true,
             ..Default::default()
         },
     };
@@ -2293,18 +2275,13 @@ mod tests {
     fn a_start_without_the_earlier_state_is_a_loss_2979() {
         let path = temp_state_path("lost");
         let missing = UdrDataStore::with_state_path(&path);
-        assert_eq!(missing.lost(), Some(Loss { last_good: None }));
+        assert!(missing.lost());
         drop(missing);
-        assert_eq!(UdrDataStore::with_state_path(&path).lost(), None);
+        assert!(!UdrDataStore::with_state_path(&path).lost());
 
         std::fs::write(&path, "{not json").expect("a damaged file");
-        let written = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let file = std::fs::File::options().write(true).open(&path);
-        file.and_then(|f| f.set_modified(written)).expect("its age");
         for _ in 0..2 {
-            let last_good = Some(1_700_000_000);
-            let store = UdrDataStore::with_state_path(&path);
-            assert_eq!(store.lost(), Some(Loss { last_good }));
+            assert!(UdrDataStore::with_state_path(&path).lost());
         }
         let _ = std::fs::remove_file(&path);
     }
