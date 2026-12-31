@@ -213,6 +213,7 @@ case "$*" in
   "set "*" deployment/verify-upf -c upf "*) echo "$2 ${!#}" >>"${STUB}/set" ;;
   "exec deploy/"*" -c peer -- perl /verify/peer.pl fteid verify-upf") echo fteid=10.0.0.5 ;;
   *"peer.pl address verify-upf") tell n3-address "fteid=10.0.0.5 upf=10.0.0.5 ping=yes" ;;
+  "exec deploy/verify-upf -c upf -- sh -c nproc") tell nproc 16 ;;
   "exec deploy/verify-upf -c upf -- sh -c "*"--tun-ifname verifytun --tun-ip 10.47.3.1 --tun-prefix 24"*" 40")
     tell nat-rule "POSTROUTING -s 10.47.3.0/24 ! -o verifytun -j MASQUERADE" ;;
   *"peer.pl address verify-upf pfcp=18805 gtpu=12152 ue=10.47.3.7") tell nat "fteid=10.0.0.5 upf=10.0.0.5 ping=yes" ;;
@@ -224,8 +225,13 @@ case "$*" in
   *"peer.pl error-indication verify-upf") tell error-indication "foreign=0 unmatched=1 own=1 session=a" ;;
   *"peer.pl flood verify-upf") tell flood "sent=1000 dropped=1000"; touch "${STUB}/flood" ;;
   "logs deploy/verify-upf -c upf")
-    n="$(sed -n 's/^env UPF_WORKERS=//p' "${STUB}/set")"
-    tell workers "2026-12-24T10:00:00Z  INFO nextgcore_upfd::workers: Forwarding with ${n:-1} worker(s)"
+    n="$(sed -n 's/^env UPF_WORKERS=*//p' "${STUB}/set" | tail -1)" why=UPF_WORKERS
+    if [[ "${n}" == - ]]; then
+      cpus="$(sed -n 's/^resources --limits=cpu=//p' "${STUB}/set" | tail -1)"
+      ((cpus <= $(tell nproc 16))) || cpus="$(tell nproc 16)"
+      n=$((cpus < 4 ? cpus : 4)) why="the default with ${cpus} CPU(s)"
+    fi
+    tell workers "2026-12-24T10:00:00Z  INFO nextgcore_upfd::workers: Forwarding with ${n} worker(s): ${why}"
     seq 40
     [[ ! -e "${STUB}/flood" ]] || seq "$(tell flood-log 1)" ;;
   *"peer.pl end-marker verify-upf") tell end-marker "gnb=GGGE psa=GE unknown=0" ;;
@@ -294,7 +300,7 @@ run() { # NAME CASE [FAULT]
   PATH="${T}/bin:${PATH}" STUB="${T}/$1/stub" FAULT="${3:-}" NAMESPACE=nextg-demo VERIFY_CASE="$2" VERIFY_POLL=0 \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-CASES="n3-address nat idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
+CASES="default-workers n3-address nat idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
 CASES+=" smf-tunnel"
 CASES+=" framed-routes"
 CASES+=" tsc"
@@ -320,6 +326,9 @@ for c in ${CASES} throughput; do
 done
 # The case that must fail, and the fault. An empty line of peer.pl is one that did not come.
 while IFS=' ' read -r c fault; do fails "${c}" "${fault}"; done <<'FAULTS'
+default-workers workers|with 2|with 1
+default-workers workers|with 2|with 4
+default-workers workers|the default with 2 CPU(s)|UPF_WORKERS
 n3-address n3-address|fteid=10.0.0.5|fteid=0.0.0.0
 n3-address n3-address|ping=yes|ping=no
 n3-address n3-two|127.0.0.12|127.0.0.11
@@ -433,11 +442,34 @@ run restarted n4mb 'restarts|upf=0|upf=1' && nok "a restarted container: the run
   grep -qF 'containers restarted, or are not there: peer=0 upf=1' "${T}/restarted/log" && ok "a restarted container fails the run" || nok "a restarted container"
 }
 sets() { xargs <"${T}/$1/stub/set"; }
-[[ "$(sets good)" == "env UPF_WORKERS- resources --limits=cpu=1" ]] && ok "the UPF's own number of workers" || nok "the settings: $(sets good)"
-VERIFY_WORKERS=4 VERIFY_CPU=4 run four all && [[ "$(sets four)" == "env UPF_WORKERS=4 resources --limits=cpu=4" ]] \
+own="env UPF_WORKERS- resources --limits=cpu"
+[[ "$(sets good)" == "${own}=1 ${own}=2 ${own}=1" ]] && ok "the UPF's own number of workers" || nok "the settings: $(sets good)"
+four="env UPF_WORKERS=4 resources --limits=cpu=4"
+VERIFY_WORKERS=4 VERIFY_CPU=4 run four all && [[ "$(sets four)" == "${four} ${own}=2 ${four}" ]] \
   && grep -qxF "[scenario] PASS: ${all} case(s), 4 worker(s), CPU limit 4" "${T}/four/log" && ok "every case with four workers" || { nok "every case with four workers"; cat "${T}/four/log"; }
 VERIFY_WORKERS=4 run ignored n4mb 'workers|with 4|with 1' && nok "a UPF that ignores the setting passed" || {
   grep -qF 'the UPF has 1 worker(s), not 4' "${T}/ignored/log" && ok "a UPF that ignores the setting fails the run" || nok "a UPF that ignores the setting"
+}
+# CPU limit, CPUs of the node, the workers it must have by itself.
+while read -r cpu node must; do
+  VERIFY_CPU="${cpu}" run "own-${cpu}-${node}" n4mb "nproc|16|${node}" \
+    && grep -qxF "[scenario] PASS: 1 case(s), ${must} worker(s), CPU limit ${cpu}" "${T}/own-${cpu}-${node}/log" \
+    && ok "limit ${cpu}, node ${node}: ${must} worker(s)" || { nok "limit ${cpu}, node ${node}"; cat "${T}/own-${cpu}-${node}/log"; }
+done <<'OWN'
+1 16 1
+2 16 2
+4 16 4
+8 16 4
+8 3 3
+OWN
+VERIFY_CPU=8 run own-old n4mb 'workers|with 4|with 1' && nok "a UPF with 1 worker for 8 CPUs passed" || {
+  grep -qF 'the UPF has 1 worker(s), not 4' "${T}/own-old/log" && ok "a UPF with 1 worker for 8 CPUs fails the run" || nok "a UPF with 1 worker for 8 CPUs"
+}
+run own-limit n4mb 'workers|with 1|with 4' && nok "a UPF that ignores its CPU limit passed" || {
+  grep -qF 'the UPF has 4 worker(s), not 1' "${T}/own-limit/log" && ok "a UPF that ignores its CPU limit fails the run" || nok "a UPF that ignores its CPU limit"
+}
+run own-node default-workers 'nproc|16|1' && nok "a node with 1 CPU passed" || {
+  grep -qF 'the node has only 1 CPU(s) for it' "${T}/own-node/log" && ok "a node with 1 CPU cannot show the default" || nok "a node with 1 CPU"
 }
 for w in 0 65 four; do
   VERIFY_WORKERS="${w}" run "workers-${w}" n4mb && nok "VERIFY_WORKERS=${w} passed" || { grep -qF 'is not 1 to 64' "${T}/workers-${w}/log" && ok "VERIFY_WORKERS=${w} is refused" || nok "VERIFY_WORKERS=${w}"; }

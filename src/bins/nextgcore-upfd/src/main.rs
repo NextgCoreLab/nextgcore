@@ -145,9 +145,9 @@ struct Args {
     #[arg(long)]
     max_sessions: Option<usize>,
 
-    /// How many tasks forward packets (#2766) [default: 1]. The packets of one tunnel, and
-    /// the downlink packets of one UE, stay on one of them. `UPF_WORKERS` is read when the
-    /// flag is not given.
+    /// How many tasks forward packets (#2766) [default: the CPUs the process may use, at most
+    /// 4]. The packets of one tunnel, and the downlink packets of one UE, stay on one of them.
+    /// `UPF_WORKERS` is read when the flag is not given.
     #[arg(long)]
     workers: Option<usize>,
 
@@ -433,21 +433,39 @@ fn max_sessions_setting(
     }
 }
 
-/// The number of forwarding workers (#2766): `--workers`, else `UPF_WORKERS` (a wrapper
-/// that execs a fixed command line can set it), else 1. A value
-/// outside 1 to 64 is an error.
-fn workers_setting(flag: Option<usize>, env: Option<String>) -> Result<usize, String> {
-    let value = match (flag, env.as_deref().map(str::trim)) {
-        (Some(n), _) => n.to_string(),
-        (None, None | Some("")) => return Ok(1),
-        (None, Some(v)) => v.to_string(),
+/// The most forwarding workers without a setting. With 4, a UPF on a cluster forwarded about
+/// twice as many packets of 64 UEs as with 1, and took no more CPU time when idle (#2766).
+const MAX_DEFAULT_WORKERS: usize = 4;
+
+/// The number of forwarding workers (#2766), and where it comes from: `--workers`, else
+/// `UPF_WORKERS` (a wrapper that execs a fixed command line can set it), else one for each
+/// of the `cpus` that the process may use, up to [`MAX_DEFAULT_WORKERS`]. A value outside 1
+/// to 64 is an error.
+fn workers_setting(
+    flag: Option<usize>,
+    env: Option<String>,
+    cpus: usize,
+) -> Result<(usize, String), String> {
+    let (value, from) = match (flag, env.as_deref().map(str::trim)) {
+        (Some(n), _) => (n.to_string(), "--workers"),
+        (None, None | Some("")) => {
+            let n = cpus.clamp(1, MAX_DEFAULT_WORKERS);
+            return Ok((n, format!("the default with {cpus} CPU(s)")));
+        }
+        (None, Some(v)) => (v.to_string(), "UPF_WORKERS"),
     };
     match value.parse() {
-        Ok(n @ 1..=64) => Ok(n),
+        Ok(n @ 1..=64) => Ok((n, from.to_string())),
         _ => Err(format!(
             "--workers / UPF_WORKERS {value:?}: a number from 1 to 64 is needed"
         )),
     }
+}
+
+/// The CPUs that the process may use: those of its affinity mask, and on Linux at most its CPU
+/// limit (cgroup v1 or v2) in whole CPUs, rounded down, but 1 for a limit below that.
+fn usable_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
 }
 
 /// Global shutdown flag
@@ -718,8 +736,12 @@ async fn main() -> Result<()> {
     data_plane.error_indication_holdoff =
         std::time::Duration::from_secs(args.error_indication_holdoff_secs);
     data_plane.default_dscp = args.default_dscp;
-    data_plane.workers = workers_setting(args.workers, std::env::var("UPF_WORKERS").ok())
-        .map_err(|e| anyhow::anyhow!(e))?;
+    (data_plane.workers, data_plane.workers_from) = workers_setting(
+        args.workers,
+        std::env::var("UPF_WORKERS").ok(),
+        usable_cpus(),
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
     data_plane.dl_buffers.set_limits(dl_buffer::Limits {
         max_bytes: usize::try_from(args.dl_buffer_max_bytes).unwrap_or(usize::MAX),
         max_age: std::time::Duration::from_secs(args.dl_buffer_max_age_secs),
@@ -1354,15 +1376,56 @@ mod tests {
     #[test]
     fn the_workers_come_from_the_flag_then_the_environment_2766() {
         let env = |v: &str| Some(v.to_string());
-        assert_eq!(workers_setting(Some(2), env("7")), Ok(2));
-        assert_eq!(workers_setting(None, env(" 7 ")), Ok(7));
-        for unset in [None, env("")] {
-            assert_eq!(workers_setting(None, unset), Ok(1));
+        let set = |n, from: &str| Ok((n, from.to_string()));
+        for cpus in [1, 16] {
+            assert_eq!(
+                workers_setting(Some(2), env("7"), cpus),
+                set(2, "--workers")
+            );
+            assert_eq!(
+                workers_setting(None, env(" 7 "), cpus),
+                set(7, "UPF_WORKERS")
+            );
         }
-        assert!(workers_setting(Some(0), None).is_err());
+        assert!(workers_setting(Some(0), None, 4).is_err());
         for bad in ["0", "65", "-1", "four"] {
-            assert!(workers_setting(None, env(bad)).is_err(), "{bad}");
+            assert!(workers_setting(None, env(bad), 4).is_err(), "{bad}");
         }
+    }
+
+    /// **#2766**: without a setting there is a worker for each CPU, up to 4.
+    #[test]
+    fn the_default_workers_fit_the_cpus_2766() {
+        for (cpus, workers) in [(1, 1), (2, 2), (4, 4), (16, 4)] {
+            for unset in [None, Some(String::new())] {
+                let from = format!("the default with {cpus} CPU(s)");
+                assert_eq!(workers_setting(None, unset, cpus), Ok((workers, from)));
+            }
+        }
+    }
+
+    /// **#2766**: the affinity mask counts, not the CPUs of the machine. The mask is that of
+    /// one thread, so no other test sees it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_bound_to_one_cpu_has_one_2766() {
+        std::thread::spawn(|| {
+            // SAFETY: both calls get a mask of the size given, of the calling thread.
+            let one = unsafe {
+                let mut mask: libc::cpu_set_t = std::mem::zeroed();
+                let size = std::mem::size_of_val(&mask);
+                assert_eq!(libc::sched_getaffinity(0, size, &mut mask), 0);
+                let of_mask = |cpu: &usize| libc::CPU_ISSET(*cpu, &mask);
+                let first = (0..libc::CPU_SETSIZE as usize).find(of_mask).unwrap();
+                libc::CPU_ZERO(&mut mask);
+                libc::CPU_SET(first, &mut mask);
+                libc::sched_setaffinity(0, size, &mask)
+            };
+            assert_eq!(one, 0);
+            assert_eq!(usable_cpus(), 1);
+        })
+        .join()
+        .unwrap();
     }
 
     /// nextgsim#476: the ceiling comes from `--max-sessions`, else `UPF_MAX_SESSIONS`,

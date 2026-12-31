@@ -4748,6 +4748,8 @@ pub struct DataPlane {
     pub dl_buffers: DlBuffers,
     /// `--workers`: how many tasks forward packets (#2766).
     pub workers: usize,
+    /// Where that number comes from, for the log.
+    pub workers_from: String,
     /// How long a PFCP message waits for the packets the workers have.
     pub(crate) settle_limit: std::time::Duration,
     /// The running workers. For the lock order see [`crate::workers`].
@@ -5266,6 +5268,7 @@ impl DataPlane {
             default_dscp: 0,
             dl_buffers: DlBuffers::default(),
             workers: 1,
+            workers_from: "not set".to_string(),
             settle_limit: crate::workers::SETTLE_LIMIT,
             running: RwLock::default(),
             switches: Vec::new(),
