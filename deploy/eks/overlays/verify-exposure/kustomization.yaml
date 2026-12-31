@@ -13,6 +13,7 @@
 #   scenario.sh        the run and what its cases share
 #   cases-nef.sh       the cases of the NEF
 #   cases-ees.sh       those of the EES
+#   cases-udm-restart.sh  a UDM that restarts; udm-state.yaml has the volume of its state file
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
 # The other NFs, the gNB and the first UE are those of the demo base. ClusterIP only, no host
@@ -28,6 +29,7 @@ resources:
   - ees.yaml
   - ran.yaml
   - udr-2.yaml
+  - udm-state.yaml
 configMapGenerator:
   - name: verify-exposure-af
     files:
@@ -39,6 +41,26 @@ configMapGenerator:
 generatorOptions:
   disableNameSuffixHash: true
 patches:
+  # Without the variable of the component udm-durable-state, or deploy-eks.sh would add that too.
+  - target:
+      kind: Deployment
+      name: udm
+    patch: |-
+      - op: add
+        path: /spec/strategy
+        value: {type: Recreate}
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --state-file
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: /var/lib/nextgcore/udm-state.json
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: state, mountPath: /var/lib/nextgcore}
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: state, persistentVolumeClaim: {claimName: verify-exposure-udm}}
   # The SMF reads the framed routes in the subscription (case framed).
   - target:
       kind: Deployment

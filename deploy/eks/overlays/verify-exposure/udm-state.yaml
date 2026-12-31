@@ -1,0 +1,13 @@
+# The state file of the UDM, for the case udm-restart. The new pod gets it from the old one.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: verify-exposure-udm
+  labels:
+    app.kubernetes.io/name: udm
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
