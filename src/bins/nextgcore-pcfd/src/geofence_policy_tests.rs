@@ -676,6 +676,8 @@ async fn an_association_the_smf_does_not_know_drops_the_cap_798() {
     let _on = Installed::mode(RESTRICT);
     let peer = Peer::start().await;
     let d = Drone::new(11, &peer).await;
+    // The SMF had the association. A 404 right after the create is tried again (#3921).
+    session(d.sess_id).expect("the session").create.settle();
     peer.answers([Answer::Status(404)]);
     d.enter(json!(NO_FLY), &peer).await;
     peer.wait_for(1).await;
