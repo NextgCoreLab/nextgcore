@@ -3,6 +3,8 @@ configurations that scenario.sh wrote, as log lines and as N2 messages. The stat
 
   cluster.py setup    the gNB sets NG up at a new AMF
   cluster.py ue       ue-features starts
+  cluster.py emergency
+                      ue-features is asked to register for emergency services
   cluster.py wait     until n2.py has read what the capture has
 
 $FAULT is one deviation, by its name below."""
@@ -79,10 +81,10 @@ def setup():
     send('out', 21, ie(27, bytes.fromhex('0099f90700000020')), ie(102, bytes.fromhex('000000010099f907') + support))
 
 
-def register(nid, ue, second=False):
+def register(nid, ue, second=False, emergency=False):
     """One subscription registers at the cell with `nid`."""
     foreign = str(ue['hplmn']['mcc']) == '1'
-    kind = 4 if foreign else 7 if second and not fault('type-1') else 1
+    kind = 4 if emergency or (foreign and fault('emergency-at-once')) else 7 if second and not fault('type-1') else 1
     if ue.get('snpn_config') and fault('no-nid-in-sib1'):
         kind = 4  # the UE finds no cell of its SNPN
     redcap = (ue.get('redcap') and not fault('no-indication')) or fault('all-redcap')
@@ -140,6 +142,10 @@ def ue_starts():
         register(nid, ue, second=True)
 
 
+def ue_is_asked():
+    register(cell()[1], yaml.safe_load(read('ue.yaml')), emergency=True)
+
+
 def wait():
     """The facts of n2.py so far, which it writes beside the case."""
     lines = read('capture').splitlines(True)[int(read('read', '0')):]
@@ -152,5 +158,5 @@ def wait():
     open(STUB + '/read', 'w').write(str(len(read('capture').splitlines())))
 
 
-{'setup': setup, 'ue': ue_starts, 'wait': lambda: None}[sys.argv[1]]()
+{'setup': setup, 'ue': ue_starts, 'emergency': ue_is_asked, 'wait': lambda: None}[sys.argv[1]]()
 wait()

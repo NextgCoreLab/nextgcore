@@ -10,8 +10,10 @@
 #                           A6, A7 or A9, and no NID IE: it has no 5G-GUTI of another SNPN.
 #   snpn-refused  #2937     The same with the NID 00000000000: 5GMM cause #75, no authentication.
 #   plmn-cell     #2937     The AMF serves SNPN, and the cell has no NID: cause #15, no
-#                           authentication. A UE of another PLMN registers for emergency services
-#                           from the same cell, with null algorithms.
+#                           authentication. A UE of another PLMN tries this one too, as its own is
+#                 sim#1107  not there, and is refused in the same way. Then it is asked to register
+#                           for emergency services, and does from the same cell, with null
+#                           algorithms.
 #   redcap        sim#943   A RedCap UE: INITIAL UE MESSAGE has the RedCap Indication, and the SMF
 #                 #2936     lowers the Session-AMBR. Neither for another UE at the same gNB. The
 #                           RAT type is in verify-core / rat.
@@ -122,9 +124,9 @@ supi: {supi_type: Imsi, value: "001010000000111"}
 hplmn: {mcc: 1, mnc: 1, long_mnc: false}
 sessions: []
 YAML
-  wait_for 90 registered
-  seen+="; emergency: initial=$(of initial nid) type=$(of initial type) accepted=$(yes_if has n2 accept) registered=$(yes_if registered)"
-  [[ "${seen}" == "initial=none type=1 cause=15 names= registered=no; emergency: initial=none type=4 accepted=yes registered=yes" ]]
+  wait_for 120 rejected && ue_cli ue-features emergency-register >"${S}/emergency.txt" && wait_for 90 registered
+  seen+="; visitor: initial=$(of initial nid) types=$(of initial type) cause=$(of reject cause) accepted=$(yes_if has n2 accept) registered=$(yes_if registered)"
+  [[ "${seen}" == "initial=none type=1 cause=15 names= registered=no; visitor: initial=none types=1 4 cause=15 accepted=yes registered=yes" ]]
 }
 case_redcap() {
   local setting all=""
