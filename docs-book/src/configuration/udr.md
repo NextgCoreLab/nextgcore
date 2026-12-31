@@ -170,8 +170,9 @@ sends a `DataRestorationNotification` (TS 29.504 §5.2.2.9) to each UDM, PCF and
 NRF profile has a default notification subscription of the type
 `DATA_RESTORATION_NOTIFICATION`, once. It looks for them at the NRF 20 times, every 30 s,
 so that one that starts later, or gives no answer at first, is told too. The notification
-has the ranges and the group of `udr.served_subscribers`, `anyUeInd`, the time of the
-recovery, and for a file that cannot be read the time of its last write. The UDR writes a
+has the ranges and the group of `udr.served_subscribers`, `anyUeInd` and the time of
+the recovery. It has no `lastReplicationTime`: the store starts empty, so the consumers give
+the data of all their UEs again, also after a file that cannot be read. The UDR writes a
 missing file at its start, so the next start is a normal one and tells nobody.
 
 - **Environment variables**: `DB_URI` (MongoDB URI; read only when the YAML has no `db_uri` line), `NEXTGCORE_UDR_STATE_FILE` (state-file path; read only when `--state-file` is absent — the flag wins), `UDR_AM_DATA_WATCH_MS` (the am-data watch period in ms, default `5000`, `0` = off; #1775), `UDR_AM_DATA_WATCH_MAX_PER_PASS` (the most am-data subscriptions one pass serves, default `512`; #1775), and `OTEL_EXPORTER_OTLP_ENDPOINT` (no effect: no exporter is built in).

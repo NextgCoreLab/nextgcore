@@ -2364,16 +2364,18 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
         // policy it has. #2860: it is read again, a bounded number of times, since
         // nothing else starts this delivery again.
         let mut delays = ue_policy::retry_delays(ue_policy::t3501_duration()).into_iter();
-        let udr_doc = loop {
+        let (udr_doc, turn) = loop {
+            let turn = reevaluation_turn(&supi).await;
             let read = sbi_path::pcf_udr_ue_policy_set(&supi).await;
             // A newer delivery reads the UDR itself.
             if !ue_policy::ue_policy_delivery_is_current(&id, started) {
                 return;
             }
             let error = match read {
-                Ok(doc) => break doc,
+                Ok(doc) => break (doc, turn),
                 Err(e) => e,
             };
+            drop(turn);
             let Some(delay) = delays.next() else {
                 log::warn!(
                     "[{ue}] UE policy delivery for {id}: the UDR read failed ({error}) for \
@@ -2409,6 +2411,7 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
         ) else {
             return;
         };
+        drop(turn);
 
         deliver_ue_policy_rules(DeliveryJob {
             id,
@@ -4390,9 +4393,48 @@ pub async fn handle_policy_data_change_notify(request: &SbiRequest) -> SbiRespon
         }
     };
 
-    // Some at a time, so that a UDR that does not answer holds up the answer for a few
-    // reads and not for those of every UE.
-    let mut affected = affected.into_iter();
+    reevaluate_all_of(&udrs, affected.into_iter()).await;
+    SbiResponse::with_status(204)
+}
+
+/// Read the policy data of every UE with a policy association again, and tell of what is new,
+/// as after a notification (#4002). `false` when the UDRs are not known now, so that nothing
+/// was read.
+///
+/// The UEs are those of now: what is created later reads its data itself.
+pub(crate) async fn reevaluate_every_ue() -> bool {
+    let ues = ues_with_policies();
+    if ues.is_empty() {
+        return true;
+    }
+    let udrs = match sbi_path::pcf_udrs().await {
+        Ok(udrs) if !udrs.is_none() => udrs,
+        _ => return false,
+    };
+    log::info!(
+        "The UDR may have changed policy data unnoticed: reading that of {} UE(s) again",
+        ues.len()
+    );
+    reevaluate_all_of(&udrs, ues.into_iter().filter_map(PoliciesOfUe::find)).await;
+    true
+}
+
+/// The UEs that have a policy association, or whose AM policy is being created.
+fn ues_with_policies() -> std::collections::BTreeSet<String> {
+    let mut ues = crate::policy_create::am_policies_in_create();
+    ues.extend(ue_policy::ue_policy_supis());
+    if let Ok(ctx) = pcf_self().read() {
+        ues.extend(ctx.supis_with_policies());
+    }
+    ues
+}
+
+/// Some at a time, so that a UDR that does not answer holds up the caller for a few reads
+/// and not for those of every UE.
+async fn reevaluate_all_of(
+    udrs: &sbi_path::Udrs,
+    mut affected: impl Iterator<Item = PoliciesOfUe>,
+) {
     let mut running = tokio::task::JoinSet::new();
     loop {
         while running.len() < REEVALUATED_AT_ONCE {
@@ -4401,17 +4443,28 @@ pub async fn handle_policy_data_change_notify(request: &SbiRequest) -> SbiRespon
             let Ok(Some(udr)) = udrs.of(&ue.ue_id) else {
                 continue;
             };
-            running.spawn(async move { ue.reevaluate(&udr).await });
+            running.spawn(async move { PoliciesOfUe::reevaluate(ue.ue_id, &udr).await });
         }
         if running.join_next().await.is_none() {
             break;
         }
     }
-    SbiResponse::with_status(204)
 }
 
-/// How many UEs of one notification are re-evaluated at the same time.
+/// How many UEs are re-evaluated at the same time.
 const REEVALUATED_AT_ONCE: usize = 16;
+
+/// Held while policies of `supi` are evaluated, from the read of its data to the decision
+/// (#4019). Two at a time would compare what they read with the same old policy and tell of the
+/// change twice, and the one with the older data could end last.
+async fn reevaluation_turn(supi: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    // Some UEs share one, and wait for each other without need.
+    static TURNS: [tokio::sync::Mutex<()>; 256] =
+        [const { tokio::sync::Mutex::const_new(()) }; 256];
+    let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(supi);
+    TURNS[hash as usize % TURNS.len()].lock().await
+}
 
 /// The live policy associations of a UE whose policy data changed.
 struct PoliciesOfUe {
@@ -4458,20 +4511,31 @@ impl PoliciesOfUe {
         })
     }
 
-    async fn reevaluate(self, udr: &Producer) {
-        let sm = reauthorise_sm_sessions(udr, &self.ue_id, self.sessions).await;
-        let am = match self.ue_am {
+    async fn reevaluate(ue_id: String, udr: &Producer) {
+        let _turn = reevaluation_turn(&ue_id).await;
+        // As they are after the wait.
+        let Some(ue) = Self::find(ue_id) else {
+            return;
+        };
+        let sm = reauthorise_sm_sessions(udr, &ue.ue_id, ue.sessions).await;
+        let am = match ue.ue_am {
             Some(ue_am) => reevaluate_am_policy(udr, ue_am).await,
             None => false,
         };
         let mut ue_pushed = 0usize;
-        for assoc in self.ue_policies {
+        for assoc in ue.ue_policies {
             if reevaluate_ue_policy(udr, assoc).await {
                 ue_pushed += 1;
             }
         }
-        log::debug!("Policy-data change is that of {}", self.ue_id);
-        log::info!(
+        log::debug!("Policy-data change is that of {}", ue.ue_id);
+        // All UEs are read after a new subscription, and most have nothing new.
+        let level = match sm > 0 || am || ue_pushed > 0 {
+            true => log::Level::Info,
+            false => log::Level::Debug,
+        };
+        log::log!(
+            level,
             "Policy-data change of a UE: re-authorised {sm} SM policy association(s); AM policy \
              notified: {am}; UE policy re-delivered to {ue_pushed} association(s)"
         );
@@ -4507,6 +4571,7 @@ pub(crate) async fn sm_policy_data_changed_in_create(supi: String, sess_id: u64)
     let Some(udr) = udr_after_create(&supi).await else {
         return;
     };
+    let _turn = reevaluation_turn(&supi).await;
     let find = || pcf_self().read().ok()?.sess_find_by_id(sess_id);
     let Some(sess) = find() else {
         return;
@@ -4524,6 +4589,7 @@ pub(crate) async fn am_policy_data_changed_in_create(supi: String) {
     let Some(udr) = udr_after_create(&supi).await else {
         return;
     };
+    let _turn = reevaluation_turn(&supi).await;
     let find = || pcf_self().read().ok()?.ue_am_find_by_supi(&supi);
     let Some(ue_am) = find() else {
         return;
@@ -9237,6 +9303,42 @@ mod tests {
         peers.smf.stop().await.ok();
     }
 
+    /// #4002: without a notification, after a new subscription, every UE with a policy
+    /// association is read: one with an SM session is told of the change, once. One that has a UE
+    /// policy only, or whose AM policy is being created, is among them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global NRF URI / PCF context
+    async fn every_ue_is_read_again_after_a_new_subscription_4002() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let supi = "imsi-001010000004002";
+        let answers = [("\"sst\":1", true)]
+            .map(|(asked, on)| (asked.to_string(), sm_policy_body(1, "internet", on, false)));
+        let peers = start_policy_data_peers(answers.into()).await;
+        let held = serde_json::json!({ "dnn": "internet", "online": false, "offline": false });
+        seed_sm_policy_session(supi, 5, 1, "internet", peers.smf_port, Some(held));
+
+        let created = "imsi-001010000014002";
+        let open = crate::policy_create::OpenAm::begin(created);
+        let ues = ues_with_policies();
+        assert!(ues.contains(supi) && ues.contains(created), "{ues:?}");
+        drop(open);
+        assert!(!ues_with_policies().contains(created));
+
+        for _ in 0..2 {
+            assert!(reevaluate_every_ue().await);
+            await_notifications(&peers, 1).await;
+        }
+        let got = drain_notifications(&peers, 2).await;
+        let paths: Vec<_> = got.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["/nsmf-callback/v1/sm-policy-notify/5/update"]);
+
+        peers.udr.stop().await.ok();
+        peers.smf.stop().await.ok();
+    }
+
     /// #2966 (TS 29.519 §5.3.2): the body is an array, and every UE in it is served, also one
     /// whose document was deleted and that is named in `delResources` alone. A body with an
     /// entry that cannot be read is refused whole.
@@ -9636,6 +9738,8 @@ mod tests {
         ))
         .await;
         assert_eq!(resp.status, 204);
+        // #4002: nor does the reading after a new subscription, and it is still to be done.
+        assert!(!reevaluate_every_ue().await);
 
         let got = drain_notifications(&peers, 1).await;
         assert!(

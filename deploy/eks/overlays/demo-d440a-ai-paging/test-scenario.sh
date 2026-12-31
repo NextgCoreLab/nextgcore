@@ -81,6 +81,7 @@ expect ct no-paged ue
 expect ct empty-ue ue
 expect ct no-base-scope amf
 expect ct no-strategy amf-demo
+expect ct identity-logged identity
 expect ct no-demo-sent amf-demo
 expect ct no-demo-answer amf-demo
 expect ct no-recommendation serving

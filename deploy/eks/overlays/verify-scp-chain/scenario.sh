@@ -40,7 +40,7 @@ registered() {
   node="$("${K[@]}" exec deploy/ue -c ue -- nr-cli --dump 2>/dev/null | head -1 | tr -d '\r')"
   "${K[@]}" exec deploy/ue -c ue -- nr-cli "${node:-none}" --exec status 2>/dev/null | grep -qE '^rm-state: "?RM-REGISTERED"?'
 }
-session() { "${K[@]}" logs deploy/ue -c ue 2>/dev/null | grep -qE 'is now ACTIVE \(IPv4: Some'; }
+session() { "${K[@]}" logs deploy/ue -c ue 2>/dev/null | grep -E 'is now ACTIVE \(IPv4: Some' >/dev/null; }
 ue_state() { # SECS: what the UE reaches in that time, after it was started again
   restart_ue || { printf 'the UE does not start'; return; }
   wait_for "$1" registered || { printf 'not registered'; return; }
