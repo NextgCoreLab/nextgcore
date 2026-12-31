@@ -17,7 +17,33 @@ const RAN_UE: u32 = 7;
 const GNB: u64 = 4_016;
 const PLMN: [u8; 3] = [0x00, 0xF1, 0x10];
 
+/// Where the callbacks of this test are. The NRF is that of the process, so tasks of other tests
+/// ask it too.
+const CALLBACKS: &str = "/cb-4016";
+
+/// The notifications, by their path after [`CALLBACKS`].
 type Got = Arc<Mutex<Vec<String>>>;
+
+/// The subscriptions of the test, which end with it also when it fails: one for a message of no
+/// UE is found by other tests.
+#[derive(Default)]
+struct Subscribed {
+    of_the_ue: Vec<String>,
+    of_nodes: Vec<String>,
+}
+
+impl Drop for Subscribed {
+    fn drop(&mut self) {
+        let shared = crate::context::amf_self();
+        let context = shared.read().unwrap_or_else(|e| e.into_inner());
+        for id in &self.of_the_ue {
+            context.n1n2_subscription_remove(SUPI, id);
+        }
+        for id in &self.of_nodes {
+            context.non_ue_n2_subscription_remove(id);
+        }
+    }
+}
 
 /// The NRF and, at the same port, the NF after its restart. What the NF gets is in `Got`.
 async fn nrf_and_nf() -> (nextgcore_sbi::server::SbiServer, u16, Got) {
@@ -30,9 +56,11 @@ async fn nrf_and_nf() -> (nextgcore_sbi::server::SbiServer, u16, Got) {
                 { "ipv4Address": "127.0.0.1", "port": *at.lock().unwrap() }] });
             let profile = json!({ "nfInstanceId": NF, "nfType": "LMF", "nfServices": [service] });
             SbiResponse::ok().with_json_body(&profile).expect("json")
-        } else {
-            kept.lock().unwrap().push(path.to_string());
+        } else if let Some(callback) = path.strip_prefix(CALLBACKS) {
+            kept.lock().unwrap().push(callback.to_string());
             SbiResponse::with_status(204)
+        } else {
+            SbiResponse::with_status(404)
         };
         async move { answer }
     })
@@ -84,7 +112,7 @@ async fn uplink_messages_reach_a_consumer_that_came_back_elsewhere_4016() {
         .await;
     crate::context::amf_context_init(64, 1024, 4096);
     let gone = down_port();
-    let old = |path: &str| format!("http://127.0.0.1:{}{path}", gone.port());
+    let old = |path: &str| format!("http://127.0.0.1:{}{CALLBACKS}{path}", gone.port());
 
     let mut ngap = test_ngap_server().await;
     let mut ue = UeNasContext::new(UE, RAN_UE, GNB, false);
@@ -99,8 +127,11 @@ async fn uplink_messages_reach_a_consumer_that_came_back_elsewhere_4016() {
         // The last by its ID: a message of no UE goes to that one.
         for_ue("zzzzz-4016-nrppa", None, Some(old("/ue-nrppa"))),
     ];
-    let ids = of_ue.clone().map(|s| s.subscription_id);
+    let mut subscribed = Subscribed::default();
     for subscription in of_ue {
+        subscribed
+            .of_the_ue
+            .push(subscription.subscription_id.clone());
         let guard = shared.read().expect("context");
         assert!(guard.n1n2_subscription_add(SUPI, subscription));
     }
@@ -124,8 +155,10 @@ async fn uplink_messages_reach_a_consumer_that_came_back_elsewhere_4016() {
         assert_eq!(next(&got).await.as_deref(), Some("/ue-nrppa"));
     }
     let of_nodes = ["NRPPa", "PWS-BCAL", "PWS-RF"].map(|c| of_nodes(c, old(&format!("/{c}"))));
-    let node_ids = of_nodes.clone().map(|s| s.subscription_id);
     for subscription in of_nodes {
+        subscribed
+            .of_nodes
+            .push(subscription.subscription_id.clone());
         let guard = shared.read().expect("context");
         assert!(guard.non_ue_n2_subscription_add(subscription));
     }
@@ -178,12 +211,4 @@ async fn uplink_messages_reach_a_consumer_that_came_back_elsewhere_4016() {
         .await
         .expect("indication");
     assert_eq!(next(&got).await.as_deref(), Some("/PWS-RF"));
-
-    let guard = shared.read().expect("context");
-    for id in &ids {
-        guard.n1n2_subscription_remove(SUPI, id);
-    }
-    for id in &node_ids {
-        guard.non_ue_n2_subscription_remove(id);
-    }
 }

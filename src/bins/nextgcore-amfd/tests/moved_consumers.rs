@@ -20,7 +20,11 @@ const NEF: &str = "6b1d7e3c-0000-4000-8000-0000000040d1";
 const UDM: &str = "6b1d7e3c-0000-4000-8000-0000000040d2";
 const SUPI: &str = "imsi-001010000040162";
 
-/// The NRF and, at the same port, the NFs after their restarts.
+/// Where the callbacks are: other requests than notifications arrive here as well.
+const CALLBACKS: &str = "/cb-4016";
+
+/// The NRF and, at the same port, the NFs after their restarts. `got` has the notifications, by
+/// their path after [`CALLBACKS`].
 async fn serve(request: SbiRequest, port: u16, got: Arc<Mutex<Vec<String>>>) -> SbiResponse {
     let path = request.header.uri.split('?').next().unwrap_or_default();
     if let Some(id) = path.strip_prefix("/nnrf-nfm/v1/nf-instances/") {
@@ -29,7 +33,10 @@ async fn serve(request: SbiRequest, port: u16, got: Arc<Mutex<Vec<String>>>) -> 
             "scheme": "http", "ipEndPoints": [{ "ipv4Address": "127.0.0.1", "port": port }] }] });
         return SbiResponse::ok().with_json_body(&profile).unwrap();
     }
-    got.lock().unwrap().push(path.to_string());
+    let Some(callback) = path.strip_prefix(CALLBACKS) else {
+        return SbiResponse::with_status(404);
+    };
+    got.lock().unwrap().push(callback.to_string());
     SbiResponse::with_status(204)
 }
 
@@ -62,7 +69,7 @@ async fn the_amf_reaches_consumers_that_came_back_elsewhere_4016() {
     let nrf = format!("http://127.0.0.1:{}", addr.port());
     global_context().set_nrf_uri(nrf).await;
     let gone = down_port();
-    let old = |path: &str| format!("http://127.0.0.1:{}{path}", gone.port());
+    let old = |path: &str| format!("http://127.0.0.1:{}{CALLBACKS}{path}", gone.port());
     let all = |number: usize| {
         let got = got.clone();
         async move {
