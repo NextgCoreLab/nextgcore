@@ -14,7 +14,7 @@
 //!   is nested in, has a string literal naming `subscription` (any spelling:
 //!   `subscriptions`, `sdm-subscriptions`, `events-subscription`);
 //! - such an arm must reach an owner check: its own body, or a function it calls
-//!   (transitively, within the crate), names `owner_binding::refuse_non_owner`,
+//!   (transitively, within the crate, found by its module), names `owner_binding::refuse_non_owner`,
 //!   `owner_binding::non_owner_refusal` or a crate's own named check
 //!   ([`OWN_CHECKS`]);
 //! - otherwise it must be on [`ALLOWED`] with its reason, and an allowlist entry
@@ -24,11 +24,16 @@
 //! whatever resource it names.
 //!
 //! Test code is removed by brace matching (every `#[cfg(test)]` item, wherever
-//! it sits in the file), so a route placed after a test module is still judged.
+//! it sits in the file), so a route placed after a test module is still judged. A
+//! file that only a `#[cfg(test)]` module names is test code too.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[path = "subscription_owner_guard/calls.rs"]
+mod calls;
+use calls::{has_call, Crate};
 
 /// Owner checks that are not `owner_binding`, per crate, with why.
 /// Crates where EVERY PATCH/PUT/DELETE route arm must reach an owner check,
@@ -87,8 +92,20 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "nextgcore-udrd",
         r#"Some("authentication-subscription")"#,
-        "subscriber authentication data, not an event subscription; served to the UDM \
-         only by its resource scope (#1811)",
+        "subscriber authentication data, not an event subscription; the UDM's only, by its \
+         resource scope (#1811) and the NF type, checked before the routing (`scope_owner`)",
+    ),
+    (
+        "nextgcore-udrd",
+        r#"("authentication-subscription", "PUT")"#,
+        "subscriber authentication data, not an event subscription; the UDM's only, by its \
+         resource scope (#1811) and the NF type, checked before the routing (`scope_owner`)",
+    ),
+    (
+        "nextgcore-udrd",
+        r#"("authentication-subscription", "PATCH")"#,
+        "subscriber authentication data, not an event subscription; the UDM's only, by its \
+         resource scope (#1811) and the NF type, checked before the routing (`scope_owner`)",
     ),
 ];
 
@@ -233,55 +250,6 @@ fn production(text: &str) -> (String, String) {
     (pick(text), pick(&code))
 }
 
-/// Every `fn name` in `code` with its body (from `text`), for call tracing.
-fn functions(text: &str, code: &str) -> Vec<(String, String, String)> {
-    let cb = code.as_bytes();
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(n) = code[from..].find("fn ") {
-        let at = from + n;
-        from = at + 3;
-        if at > 0 && (cb[at - 1].is_ascii_alphanumeric() || cb[at - 1] == b'_') {
-            continue;
-        }
-        let name: String = code[at + 3..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if name.is_empty() {
-            continue;
-        }
-        let Some(open) = code[at..].find(['{', ';']).map(|k| at + k) else {
-            continue;
-        };
-        if cb[open] == b';' {
-            continue;
-        }
-        let end = matching_brace(cb, open);
-        out.push((
-            name,
-            text[open..end].to_string(),
-            code[open..end].to_string(),
-        ));
-    }
-    out
-}
-
-/// Whether `body_code` calls `name(...)` (or `path::name(...)`).
-fn calls(body_code: &str, name: &str) -> bool {
-    let mut from = 0;
-    while let Some(n) = body_code[from..].find(name) {
-        let at = from + n;
-        from = at + name.len();
-        let before = body_code[..at].chars().next_back();
-        let after = body_code[at + name.len()..].trim_start().chars().next();
-        if !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && after == Some('(') {
-            return true;
-        }
-    }
-    false
-}
-
 /// The owner checks, matched with their call parenthesis (#1992) so a
 /// differently named function such as `refuse_non_owner_off(` is not mistaken
 /// for one.
@@ -292,32 +260,13 @@ const CHECKS: &[&str] = &[
     "owner_binding::non_owner_refusal_with(",
 ];
 
-/// The names of the functions in a crate that reach an owner check.
-fn checking_functions(fns: &[(String, String, String)], own: &[&str]) -> HashSet<String> {
-    let direct = |body: &str| CHECKS.iter().chain(own).any(|m| body.contains(m));
-    let mut set: HashSet<String> = fns
-        .iter()
-        .filter(|(_, b, _)| direct(b))
-        .map(|(n, _, _)| n.clone())
-        .collect();
-    loop {
-        let before = set.len();
-        for (name, _, body_code) in fns {
-            if !set.contains(name) && set.iter().any(|c| calls(body_code, c)) {
-                set.insert(name.clone());
-            }
-        }
-        if set.len() == before {
-            return set;
-        }
-    }
-}
-
 /// A subscription route arm: its line, its pattern with the enclosing arm's,
 /// and its body.
 #[derive(Debug)]
 struct Arm {
     line: usize,
+    /// Where its body begins.
+    at: usize,
     context: String,
     body: String,
     body_code: String,
@@ -419,6 +368,7 @@ fn manage_arms(text: &str, code: &str, full: bool) -> Vec<Arm> {
         };
         out.push(Arm {
             line: i + 1,
+            at: k,
             context,
             body: text[k..end].to_string(),
             body_code: code[k..end].to_string(),
@@ -434,21 +384,15 @@ fn unchecked(files: &[(String, String)], own: &[&str]) -> Vec<(String, String)> 
 
 /// [`unchecked`], judging every manage arm when `full`.
 fn unchecked_in(files: &[(String, String)], own: &[&str], full: bool) -> Vec<(String, String)> {
-    let prod: Vec<(String, String, String)> = files
-        .iter()
-        .map(|(name, text)| {
-            let (t, c) = production(text);
-            (name.clone(), t, c)
-        })
-        .collect();
-    let fns: Vec<(String, String, String)> =
-        prod.iter().flat_map(|(_, t, c)| functions(t, c)).collect();
-    let checking = checking_functions(&fns, own);
+    let krate = Crate::new(files);
+    let marks = [CHECKS, own].concat();
+    let checking = krate.reaching(&marks);
     let mut out = Vec::new();
-    for (name, text, code) in &prod {
-        for arm in manage_arms(text, code, full) {
-            let ok = CHECKS.iter().chain(own).any(|m| arm.body.contains(m))
-                || checking.iter().any(|f| calls(&arm.body_code, f));
+    for (k, file) in krate.files.iter().enumerate() {
+        let name = &file.name;
+        for arm in manage_arms(&file.text, &file.code, full) {
+            let ok = marks.iter().any(|m| has_call(&arm.body_code, m))
+                || krate.reaches(k, arm.at, &arm.body_code, &checking);
             if !ok {
                 out.push((
                     format!("{name}:{}", arm.line),
@@ -477,7 +421,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn one(src: &str) -> Vec<(String, String)> {
-    unchecked(&[("x.rs".to_string(), src.to_string())], &[])
+    unchecked(&[("x/src/main.rs".to_string(), src.to_string())], &[])
 }
 
 /// REVERT-VERIFIED (R32 on #1936 M2): each of R32's evasions of the old
@@ -570,12 +514,134 @@ fn a_full_coverage_crate_judges_every_manage_route_1992() {
         }
         fn del() -> S { owner_binding::refuse_non_owner(o, r, "x").unwrap_or_else(ok) }
     "#;
-    let files = [("x.rs".to_string(), src.to_string())];
+    let files = [("x/src/main.rs".to_string(), src.to_string())];
     assert_eq!(unchecked_in(&files, &[], true).len(), 1, "listed crate");
     assert!(
         unchecked_in(&files, &[], false).is_empty(),
         "unlisted crate"
     );
+}
+
+/// The unchecked arms of a crate of these files of its `src`.
+fn of_files(files: &[(&str, &str)]) -> Vec<String> {
+    let files: Vec<(String, String)> = files
+        .iter()
+        .map(|(name, text)| (format!("x/src/{name}"), text.to_string()))
+        .collect();
+    unchecked(&files, &[])
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect()
+}
+
+const CHECKING: &str =
+    r#"pub fn read(r: &R) -> S { owner_binding::refuse_non_owner(o, r, "x").unwrap_or_else(ok) }"#;
+
+/// A function of the same name in another module, or a method of another type, is not the
+/// check that the route has.
+#[test]
+fn a_call_is_found_by_its_module_and_not_by_its_name() {
+    let arm = |uses: &str, call: &str| {
+        format!(
+            r#"{uses} fn r(m: &str) -> S {{ match (res, m) {{ ("subscriptions", "DELETE") => {call}, _ => nf() }} }}"#
+        )
+    };
+    let checked = |uses: &str, call: &str| {
+        let main = arm(&format!("mod good; mod bad; {uses}"), call);
+        let bad = "pub fn read(r: &R) -> S { ok() } pub fn drop_it() -> S { ok() }";
+        of_files(&[("main.rs", &main), ("good.rs", CHECKING), ("bad.rs", bad)]).is_empty()
+    };
+    for (uses, call, is_checked) in [
+        ("", "good::read(r)", true),
+        ("", "bad::read(r)", false),
+        ("", "crate::good::read(r)", true),
+        ("", "crate::bad::read(r)", false),
+        ("", "good::read::<Vec<u8>>(r)", true),
+        ("", "read(r)", false),
+        ("", "lock.read()", false),
+        ("", "std::fs::read(r)", false),
+        ("use good::read;", "read(r)", true),
+        ("use bad::read;", "read(r)", false),
+        ("use good::*;", "read(r)", true),
+        ("use {bad::drop_it, good::{self as g, read as del}};", "del(r)", true),
+        ("use {bad::drop_it, good::{self as g}};", "g::read(r)", true),
+        ("use {bad::drop_it, good::{self as g}};", "drop_it()", false),
+        ("fn read(r: &R) -> S { ok() }", "read(r)", false),
+        ("fn go(r: &R) -> S { good::read(r) }", "go(r)", true),
+        ("fn go(r: &R) -> S { bad::read(r) }", "go(r)", false),
+        ("struct A; impl A { fn go(r: &R) -> S { good::read(r) } }", "A::go(r)", true),
+        ("struct A; impl A { fn go(r: &R) -> S { good::read(r) } }", "B::go(r)", false),
+        ("struct A; impl A { fn go(r: &R) -> S { good::read(r) } }", "go(r)", false),
+        // A definition is no call.
+        ("use good::read;", "{ impl A { fn read(r: &R) {} } ok() }", false),
+        // Two builds of one function: both have to check.
+        (
+            "#[cfg(a)] fn go(r: &R) -> S { good::read(r) } #[cfg(not(a))] fn go(r: &R) -> S { ok() }",
+            "go(r)",
+            false,
+        ),
+        // The name of a check in a literal or a longer name is no check.
+        ("", r#"{ log("owner_binding::refuse_non_owner("); ok() }"#, false),
+        ("", "not_owner_binding::refuse_non_owner(o, r, x)", false),
+    ] {
+        assert_eq!(checked(uses, call), is_checked, "{uses} {call}");
+    }
+
+    // A route in a method of a type.
+    for (call, is_checked) in [
+        ("self.go(r)", true),
+        ("Self::go(r)", true),
+        ("self.other.go(r)", false),
+        ("myself.go(r)", false),
+        ("self.stay(r)", false),
+    ] {
+        let route = arm("", call);
+        let main = format!(
+            "mod good; impl<T: Into<S>> fmt::Display for A<T> where T: X {{ fn go(&self, r: &R) -> S \
+             {{ good::read(r) }} {route} }} impl B {{ fn stay(&self, r: &R) -> S {{ good::read(r) }} }}"
+        );
+        let found = of_files(&[("main.rs", &main), ("good.rs", CHECKING)]);
+        assert_eq!(found.is_empty(), is_checked, "{call}: {found:?}");
+    }
+}
+
+/// What only tests build neither has routes nor gives a check, in any place of the tree.
+#[test]
+fn a_file_of_tests_is_not_judged() {
+    let route = r#"fn r(m: &str) -> S { match (res, m) { ("subscriptions", "DELETE") => del(r), _ => nf() } }"#;
+    // The file of a test module, by its place and by its path, and one below it.
+    let main = r#"mod a; #[cfg(test)] mod tests; #[cfg(test)] #[path = "of_a.rs"] mod others; #[cfg(test)] mod t { mod u; #[path = "w.rs"] mod v; }"#;
+    let files = [
+        ("main.rs", main),
+        ("a.rs", "mod b;"),
+        ("a/b.rs", ""),
+        ("tests.rs", "mod more;"),
+        ("tests/more.rs", route),
+        ("of_a.rs", route),
+        ("t/u.rs", route),
+        ("t/w.rs", route),
+    ];
+    assert_eq!(of_files(&files), [""; 0]);
+    let at = |name: &str| format!("x/src/{name}:1");
+    let as_built = [&files[..2], &[("a/b.rs", route)], &files[3..]].concat();
+    assert_eq!(of_files(&as_built), [at("a/b.rs")]);
+    let built_tests = main.replace("#[cfg(test)]", "");
+    let as_built = [&[("main.rs", built_tests.as_str())], &files[1..]].concat();
+    let tests = ["tests/more.rs", "of_a.rs", "t/u.rs", "t/w.rs"];
+    assert_eq!(of_files(&as_built), tests.map(at));
+
+    // A check that only a test has.
+    let routed = format!("#[cfg(test)] mod tests; use tests::del; {route}");
+    let check = CHECKING.replace("read", "del");
+    let files = [("main.rs", routed.as_str()), ("tests.rs", check.as_str())];
+    assert_eq!(of_files(&files), [at("main.rs")]);
+
+    // A file that no module names is reported, not passed over.
+    let files = [("main.rs", "mod a;"), ("a.rs", ""), ("b.rs", route)];
+    let files = files.map(|(name, text)| (format!("x/src/{name}"), text.to_string()));
+    let read = Crate::new(&files);
+    assert_eq!(read.unknown_files, ["x/src/b.rs"]);
+    assert_eq!(read.test_files, [""; 0]);
 }
 
 #[test]
@@ -605,11 +671,13 @@ fn every_subscription_route_checks_its_caller() {
                 )
             })
             .collect();
-        if files.iter().any(|(_, t)| {
-            let (pt, pc) = production(t);
-            !subscription_arms(&pt, &pc).is_empty()
-        }) {
+        let read = Crate::new(&files);
+        let has_arm = |s: &calls::Source| !subscription_arms(&s.text, &s.code).is_empty();
+        if read.files.iter().any(has_arm) {
             judged.insert(name.clone());
+        }
+        for file in &read.unknown_files {
+            problems.push(format!("{file}: no module names it, so it is not judged"));
         }
         let own: Vec<&str> = OWN_CHECKS
             .iter()
