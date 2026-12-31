@@ -587,8 +587,8 @@ async fn a_member_that_the_core_cannot_read_is_refused_3930() {
     assert!(page.record.lock().unwrap().is_none());
 }
 
-/// An update is for the subscriber of the path, leaves the SQN and the AMBR that it does not
-/// have, and takes the OPc of a subscriber that gets an OP.
+/// An update is for the subscriber of the path, leaves what it does not have (#3988), and takes
+/// the OPc of a subscriber that gets an OP.
 #[tokio::test]
 async fn an_update_leaves_what_it_does_not_have_3930() {
     let page = Dashboard::new(Some(full_record())).await;
@@ -605,7 +605,34 @@ async fn an_update_leaves_what_it_does_not_have_3930() {
     assert!(!body.contains("sqn"), "{body}");
     let security = expected.get_document_mut("security").unwrap();
     security.remove("opc");
-    security.extend(doc! { "k": NEW_K, "op": OPC, "amf": "8000" });
+    security.extend(doc! { "k": NEW_K, "op": OPC });
+    assert_eq!(page.record(), expected);
+
+    // What it has is taken, an empty list too.
+    let update = json!({ "imsi": IMSI, "security": { "amf": "" }, "msisdn": [], "slice": [] });
+    let (status, body) = page.send("PUT", &one, update).await;
+    assert_eq!(status, 200, "{body}");
+    let security = expected.get_document_mut("security").unwrap();
+    security.insert("amf", "8000");
     expected.extend(doc! { "msisdn": [], "slice": [] });
     assert_eq!(page.record(), expected);
+}
+
+/// #3988: a new subscriber has no `slice` and no `msisdn` when the request has none.
+#[tokio::test]
+async fn a_new_subscriber_has_no_empty_lists_3988() {
+    let page = Dashboard::new(None).await;
+    let new = json!({ "imsi": IMSI, "security": { "k": NEW_K, "opc": OPC } });
+    let (status, body) = page.send("POST", "/api/subscribers", new).await;
+    assert_eq!(status, 201, "{body}");
+    let record = page.record();
+    assert!(!record.contains_key("slice") && !record.contains_key("msisdn"));
+    let security = record.get_document("security").unwrap();
+    assert_eq!(security.get_str("amf"), Ok("8000"));
+    assert!(record.contains_key("ambr"));
+    let read = page
+        .send("GET", &format!("/api/subscribers/{IMSI}"), json!(null))
+        .await;
+    let read: serde_json::Value = serde_json::from_str(&read.1).unwrap();
+    assert_eq!((&read["slice"], &read["msisdn"]), (&json!([]), &json!([])));
 }
