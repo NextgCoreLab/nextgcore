@@ -3263,6 +3263,88 @@ async fn a_transfer_queued_before_the_ue_went_idle_pages_it_instead_of_sending()
     assert_eq!(paged.pending_n1.as_deref(), Some(&MOD_CMD[..]));
 }
 
+/// #4066: a transfer that comes between the UE CONTEXT RELEASE COMMAND and the Complete
+/// is not sent on the connection that ends. The UE is paged for it after the Complete, or
+/// after the guard for a gNB that sends none; on a new connection it gets it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transfer_during_the_release_of_the_connection_waits_for_its_end() {
+    let _q = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
+    let _paging_map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let (_smf, port, _calls) = activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    for (ue, ran, end) in [
+        (4_066_001u64, 81, "complete"),
+        (4_066_002, 82, "guard"),
+        (4_066_003, 83, "new connection"),
+    ] {
+        let supi = format!("imsi-00101000{ue}");
+        secured_registered_ue(&mut server, ue, ran);
+        with_supi(&mut server, ue, &supi);
+        hold_session(&mut server, ue, 1, &format!("n1n2-{ue}"), port);
+        let association = server.ue_auth_state.get(ue).expect("the UE").association_id;
+        server
+            .release_connection(association, ue, ran)
+            .await
+            .expect("released");
+        sent_to(&mut server, ue);
+
+        let modify = Some(("PDU_RES_MOD_REQ", Some(&MOD_TRANSFER[..])));
+        let resp = n1n2_transfer(&supi, 1, modify, Some(&MOD_CMD)).await;
+        assert_eq!(resp.status, 200, "{end}");
+        for _ in 0..2 {
+            server.process_connected_downlinks().await;
+        }
+        let paged = || {
+            let ctx = crate::context::amf_self();
+            let guard = ctx.read().unwrap();
+            guard.paging_find(ue)
+        };
+        let sent = sent_to(&mut server, ue);
+        assert!(sent.is_empty(), "{end}: not on this connection: {sent:?}");
+        assert!(paged().is_none(), "{end}: no page before the end");
+
+        match end {
+            "complete" => server
+                .handle_ue_context_release_complete(
+                    association,
+                    &release_complete_pdu(ue, Some(ran)),
+                )
+                .await
+                .expect("handled"),
+            "guard" => {
+                for r in server.outstanding_releases.values_mut() {
+                    r.deadline = Instant::now();
+                }
+                server.process_release_guards().await;
+            }
+            _ => {
+                server
+                    .ue_auth_state
+                    .with_mut(ue, |s| s.ran_ue_ngap_id = ran + 100);
+            }
+        }
+        server.process_connected_downlinks().await;
+        let sent = sent_to(&mut server, ue);
+        if end == "new connection" {
+            let modified = |s: &Sent| matches!(s, Sent::ModifyRequest { amf_ue_ngap_id, .. } if *amf_ue_ngap_id == ue);
+            assert!(sent.iter().any(modified), "{end}: {sent:?}");
+            assert!(paged().is_none(), "{end}");
+        } else {
+            assert!(sent.is_empty(), "{end}: {sent:?}");
+            let paged = paged().expect("the UE is paged");
+            assert_eq!(
+                paged.pending_n2.as_deref(),
+                Some(&MOD_TRANSFER[..]),
+                "{end}"
+            );
+            assert_eq!(paged.pending_n1.as_deref(), Some(&MOD_CMD[..]), "{end}");
+        }
+        crate::context::amf_self().read().unwrap().paging_remove(ue);
+        server.forget_ue(ue);
+    }
+}
+
 /// #749: the same drain-time race while the UE is ALREADY being paged for
 /// another transfer. The queued one does not overwrite that paging context
 /// (that would lose the other transfer); it stays queued, and once the UE
