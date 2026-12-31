@@ -58,7 +58,7 @@ amf-pause #914 ^lost-after=([0-9]|[1-8][0-9]|90) released=1 back=yes ping=[1-3]$
 # is right.
 storm #894,#904 ^registered=200 timers=0 listed=200$
 # gnb-task-queues: 300 UEs, and the AMF's pod is deleted while they send and are released: the gNB
-# goes on, and all UEs are back.
+# goes on, and all UEs are back. The run says how often gnb-ran and ue-ran had to wait for the CPU.
 gnb-task-queues #902 ^registered=300 gnb-restarts=0 ngap-up=true registered=300$
 # warnings: a public warning is shown once, one for another tracking area not at all, a cancelled
 # one is not broadcast any more, and a gNB that starts anew says so.
@@ -113,9 +113,10 @@ n2-handover #878,#879,#880,#881,#882,#883,#884,#887,#923,#852,#922,#934,nextgcor
 # cancel-for-release: the network releases a session while a target that does not answer is asked:
 # HANDOVER CANCEL, its acknowledge, then the release. The other session goes on.
 cancel-for-release #881,#882,#883 ^status=204 interrupted=[1-9] order=yes released=[1-9] ping=3$
-# qos-flows: a GBR flow of an application gets a DRB of its own, and other uplink packets keep the
-# QFI of the default flow. After a path switch the downlink has both flows.
-qos-flows #869,#870,#952,#953 ^created=201 new-drb=1 uplink=default switched=1 downlink=new\+default ping=3$
+# qos-flows: a GBR flow of an application comes to the DRB of the session, as the images are without
+# SDAP (feature sdap-dataplane), and other uplink packets keep the QFI of the default flow. After a
+# path switch the downlink has both flows.
+qos-flows #869,#870,#952,#953 ^created=201 remapped=1 new-drb=0 uplink=default switched=1 downlink=new\+default ping=3$
 # location: a consumer gets the location and the presence in the area of one cell, IN there and OUT
 # after the handover; the target is asked as well, and nobody after the end of the subscription.
 location nextgcore#2684,#899 ^asked=1\+1 presence=IN_AREA current=true asked=1\+1 presence=OUT_OF_AREA cell=000000030 ended=yes$

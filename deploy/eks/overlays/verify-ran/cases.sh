@@ -180,10 +180,12 @@ case_ue_ambr() {
   seen+=" dscp=$(sed -nE 's/^out .* dscp=([0-9]+) type=255 .* to=5001$/\1/p' "${S}/tap.txt" | sort -u | xargs)"
 }
 gbr_flow() { # UE-ADDRESS: an AF asks for a flow for UDP with port 5001 of the server; the status of the PCF
+  # A description is for one direction only (TS 29.214 §5.3.8).
   own_post pcf npcf-policyauthorization/v1/app-sessions "{\"ascReqData\": {
     \"notifUri\": \"http://127.0.0.1:1/af\", \"suppFeat\": \"0\", \"ueIpv4\": \"$1\", \"dnn\": \"internet\",
     \"medComponents\": {\"1\": {\"medCompN\": 1, \"medType\": \"AUDIO\", \"fStatus\": \"ENABLED\", \"marBwUl\": \"1 Mbps\", \"marBwDl\": \"1 Mbps\",
-      \"medSubComps\": {\"1\": {\"fNum\": 1, \"fDescs\": [\"permit out 17 from 10.45.0.1 5001 to $1\"]}}}}}}"
+      \"medSubComps\": {\"1\": {\"fNum\": 1, \"fDescs\": [\"permit out 17 from 10.45.0.1 5001 to $1\",
+        \"permit in 17 from $1 to 10.45.0.1 5001\"]}}}}}}"
 }
 two_flows() { cli ue0 ps-list >"${S}/ps-list.txt"; (($(grep -c 'qfi:' "${S}/ps-list.txt") == 2)); }
 default_qfi() { awk '/qfi:/ {q = $NF} /five-qi: 9$/ {print q; exit}' "${S}/ps-list.txt"; }
@@ -303,12 +305,29 @@ case_storm() {
     NF {bad = 1}
     END {print bad ? "invalid" : n + 0}' "${S}/ue-list.txt")"
 }
+load_of() { # DEPLOYMENT: what its container has missed so far, for want of CPU time or of a buffer
+  # Its own cgroup: a privileged container may see that of the node at /sys/fs/cgroup.
+  # shellcheck disable=SC2016  # expanded in the pod
+  on "$1" sh -c 'cat "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/cpu.stat"; grep ^Udp: /proc/net/snmp' 2>/dev/null | awk '
+    BEGIN {t = p = e = "?"}
+    $1 == "nr_periods" {p = $2}
+    $1 == "nr_throttled" {t = $2}
+    $1 == "Udp:" && !n {for (n = NF; n > 1 && $n != "RcvbufErrors"; n--); next}
+    $1 == "Udp:" {e = $n}
+    END {printf "throttled in %s of %s periods, %s receive buffer errors\n", t, p, e}'
+}
+loads() { # WHEN
+  local d
+  for d in gnb-ran ue-ran; do say "gnb-task-queues, $1: ${d} $(load_of "${d}")"; done | tee -a "${S}/loads.txt"
+}
 case_gnb_task_queues() {
   local traffic id
   roll amf || { seen="the AMF does not start"; return; }
+  : >"${S}/loads.txt"
   start_gnb && start_ues 300 2001 || return
   wait_for 300 are_registered 300
   seen="registered=$(registered_ues)"
+  loads before
   send_all() { # each UE sends a packet
     # shellcheck disable=SC2016  # expanded in the pod
     on ue-ran sh -c 'for t in $(ls /sys/class/net | grep uesimtun); do
@@ -323,6 +342,7 @@ case_gnb_task_queues() {
   wait_for 120 ngap_up
   all_back() { are_registered 300 || { send_all; are_registered 300; }; }
   wait_for 420 all_back
+  loads after
   seen+=" gnb-restarts=$(restarts_of gnb-ran) ngap-up=$(sed -nE 's/^is-ngap-up: *//p' "${S}/gnb-status.txt") registered=$(registered_ues)"
 }
 case_warnings() {
@@ -651,9 +671,9 @@ case_qos_flows() {
   start_gnb && start_ue 1001 || return
   ue="$(ue_address)"
   status="$(gbr_flow "${ue}")"
-  wait_for 30 two_flows && await 20 gnb flows-remapped '[0-9]+' '.*new DRB.*' ''
+  wait_for 30 two_flows && await 20 gnb flows-remapped
   old="$(default_qfi)" new="$(awk '/qfi:/ {print $NF}' "${S}/ps-list.txt" | grep -vx "${old:-none}" | head -1)"
-  seen="created=${status} new-drb=$(count gnb flows-remapped '[0-9]+' '.*new DRB.*' '')"
+  seen="created=${status} remapped=$(count gnb flows-remapped) new-drb=$(count gnb flows-remapped '[0-9]+' '.*new DRB.*' '')"
   wire_bg tap.txt gnb-ran tap 45 2152 || { seen="no capture: $(cat "${S}/tap.txt")"; return; }
   tap="${wired}"
   ping_dn >"${S}/ping.txt"

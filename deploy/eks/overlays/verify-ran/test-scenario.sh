@@ -92,6 +92,8 @@ all="$(awk '!/^#/ && NF {print $1}' "${here}/cases.txt" | xargs)"
 run good all && [[ "$(sed -nE 's/^PASS ([a-z0-9-]+): .*/\1/p' "${T}/good/log" | xargs)" == "${all}" ]] \
   && ok "every case passes" || nok "every case passes"
 sed 's/^/# /' "${T}/good/log"
+grep -qxF '[scenario] gnb-task-queues, after: ue-ran throttled in 7 of 80 periods, 3 receive buffer errors' "${T}/good/log" \
+  && ok "the waits for the CPU" || nok "the waits for the CPU"
 run nothing nothing && nok "an unknown case passed" \
   || { grep -qF "no case 'nothing'" "${T}/nothing/log" && ok "an unknown case" || nok "an unknown case"; }
 cmp "${T}/good/stub/amf.yaml" "${T}/amf.yaml" && cmp "${T}/good/stub/smf.yaml" "${T}/smf.yaml" \
@@ -232,7 +234,8 @@ n2-error n2-handover errors=1
 -gnb.ho-cancelled cancel-for-release order=no
 released-first cancel-for-release order=no
 both-released cancel-for-release ping=0
-no-new-drb qos-flows new-drb=0
+a-new-drb qos-flows new-drb=1
+-gnb.flows-remapped qos-flows remapped=0
 ping-on-new qos-flows uplink=2
 -gnb.path-switched qos-flows switched=0
 switch-loses-flow qos-flows downlink=default+default

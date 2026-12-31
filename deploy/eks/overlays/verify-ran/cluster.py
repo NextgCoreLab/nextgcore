@@ -639,8 +639,10 @@ class Cluster(dict):
             self.deregister(data['deregReason'])
             return '204'
         if 'app-sessions' in url:
+            described = data['ascReqData']['medComponents']['1']['medSubComps']['1']['fDescs']
             self['ue']['new-flow'] = not fault('one-flow')
-            self.say('gnb', 'flows-remapped', 1, 'DRB 1 <- QFIs [1, 2]' if fault('no-new-drb') else 'new DRB 2 <- QFIs [2]', '')
+            self['ue']['uplink-filter'] = 'permit in 17 from 10.45.0.2 to 10.45.0.1 5001' in described
+            self.say('gnb', 'flows-remapped', 1, 'new DRB 2 <- QFIs [2]' if fault('a-new-drb') else 'DRB 1 <- QFIs [1, 2]', '')
             return '201'
         if 'ue-policy-set' in url:
             rules = data['urspRules']
@@ -722,7 +724,7 @@ class Cluster(dict):
                 open(STUB + '/clock', 'r+').write(str(self.now() + 1))
                 self.catch_up()
         if mode == 'send' and self.case('qos-rules'):
-            for port, qfi in ((5001, 1 if fault('one-qfi') else 2), (5002, 2 if fault('all-to-new') else 1)):
+            for port, qfi in ((5001, 1 if fault('one-qfi') or not ue.get('uplink-filter') else 2), (5002, 2 if fault('all-to-new') else 1)):
                 self.packet(f'out 10.0.0.2:2152 10.0.0.3:2152 dscp=0 type=255 qfi={qfi} to={port}')
         if mode == 'gtp':
             if args[1:] != ['gnb-ran', '0x2a', '10.45.0.1', '10.45.0.2']:
@@ -765,6 +767,9 @@ class Cluster(dict):
             return None
         if 'curve25519' in script:  # the file has the key in hex, which openssl does not read
             return ' '.join(str(i) for i in range(32)) if '-inform DER' in script else ''
+        if 'cpu.stat' in script:
+            return ('usage_usec 9\nnr_periods 80\nnr_throttled 7\nUdp: InDatagrams NoPorts InErrors RcvbufErrors SndbufErrors\n'
+                    'Udp: 5000 1 2 3 4')
         if 'ping -c 1' in script:
             if self.case('access-barring'):
                 for _ in range(9):
