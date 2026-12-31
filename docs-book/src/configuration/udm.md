@@ -154,7 +154,7 @@ From the clap `Args` struct in `src/bins/nextgcore-udmd/src/app.rs` (the binary'
 - **The UDR decides who served the UE before.** An AMF registration that finds the UDR unable to answer gets 502 or 504
   and changes nothing, so the old AMF is always told of a change.
 
-## Durable state (#1836, #1885, #4044)
+## Durable state (#1836, #1885, #4044, #4048)
 
 With `--state-file` or `NEXTGCORE_UDM_STATE_FILE`, udmd writes its SDM and
 event exposure subscriptions, its am-data subscriptions at the UDR and the queued am-data
@@ -166,6 +166,12 @@ An event exposure subscription (`Nudm_EE`, for example of the NEF) is kept with 
 expiry and the subscription that udmd holds for it at the serving AMF. One that lapsed while udmd
 was down is reported nothing, and its subscription at the AMF is ended. A subscribe, a change or an
 unsubscribe that cannot be written gets 500 and changes nothing.
+
+A udmd that starts without a state (no file configured, no file there, or an empty one) may have lost
+the subscriptions of its consumers. Its NF profile then has `recoveryTime` (TS 23.527 §6.2.3), and it
+sends the data restoration notification to the AMFs, SMFs, SMSFs and NEFs that have a callback for
+it, once for each start. They subscribe again. At a first start nothing is lost and nothing happens.
+A file that is there and cannot be read stops the start instead, and stays as it is.
 
 Every shipped deployment except compose leaves it off:
 

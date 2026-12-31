@@ -266,6 +266,46 @@ async fn the_affected_ues_are_restored_3567() {
     rig.udm.stop().await.expect("stop");
 }
 
+/// With several UDMs the old subscription can be at another one than the one that lost its
+/// state: it is ended there, and the UE has one. Nothing waits for that end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_at_another_udm_is_replaced_4048() {
+    let rig = rig(|_, _| None).await;
+    for (n, status) in [(1, 204), (2, 404)] {
+        let ended = Seen::default();
+        let sink = Arc::clone(&ended);
+        let (other, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |r: SbiRequest| {
+                let what = format!("{} {}", r.header.method, r.header.uri);
+                sink.lock().unwrap().push((what, Value::Null));
+                async move { SbiResponse::with_status(status) }
+            })
+            .await;
+        let mut ue = ue(n);
+        ue.sdm_subscription_udm = Some(("127.0.0.1".to_string(), addr.port()));
+        rig.add(ue);
+        rig.notify(json!({ "dataToResync": ["UDM_SDM_SUBSCRIBE"] }))
+            .await;
+        // It ends on a task of its own.
+        let is_ended = || async { (!ended.lock().unwrap().is_empty()).then_some(()) };
+        let (longest, each) = (Duration::from_secs(10), Duration::from_millis(5));
+        nextgcore_sbi::test_support::poll_until(longest, each, is_ended).await;
+        let old = format!("DELETE /nudm-sdm/v2/{}/sdm-subscriptions/old-{n}", supi(n));
+        assert_eq!(
+            *ended.lock().unwrap(),
+            [(old, Value::Null)],
+            "{status}: once"
+        );
+        assert_eq!(rig.sent().len(), 1, "{status}: only the new one here");
+        let now = rig.ue(n);
+        assert_eq!(now.sdm_subscription_id.as_deref(), Some("new"));
+        assert_eq!(now.sdm_subscription_udm, rig.at);
+        rig.store.remove(n);
+        other.stop().await.expect("stop");
+    }
+    rig.udm.stop().await.expect("stop");
+}
+
 /// What the AMF knows of the UE is compared.
 #[test]
 fn what_is_known_of_the_ue_is_compared_3567() {

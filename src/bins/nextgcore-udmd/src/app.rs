@@ -696,6 +696,9 @@ pub async fn run() -> Result<()> {
     crate::sdm_udr::init_state(state_file.map(std::path::PathBuf::from))
         .await
         .map_err(|e| anyhow::anyhow!("UDM state file: {e}"))?;
+    if crate::sdm_udr::started_anew() {
+        crate::data_restoration::state_is_lost(crate::context::now_unix_secs());
+    }
     let sbi_config = SbiServerConfig {
         addr: sbi.host.clone(),
         port: sbi.port,
@@ -768,6 +771,7 @@ pub async fn run() -> Result<()> {
                     }
                 },
                 move |nf_instance_id| {
+                    tokio::spawn(crate::data_restoration::tell_of_the_lost_state());
                     // Issue #22 NES (off by default): idle->drain->suspend runtime.
                     #[cfg(feature = "nes")]
                     crate::nes_driver::spawn_if_enabled(

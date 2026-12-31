@@ -687,6 +687,14 @@ pub(crate) async fn persist_locked(
     Ok(())
 }
 
+/// The last [`init_state`] found no state: no file, or nothing in it.
+static STARTED_ANEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this UDM started without a state.
+pub(crate) fn started_anew() -> bool {
+    STARTED_ANEW.load(Ordering::SeqCst)
+}
+
 /// Open the state log `path` (`None`: memory-only) and restore what it holds:
 /// the SDM and EE subscriptions, the legs, the queues and the `Told` am-data. Each
 /// restored queue's worker is started. A damaged log is an error and nothing is
@@ -697,6 +705,7 @@ pub(crate) async fn persist_locked(
 /// `udm_context_init`.
 pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, String> {
     let _held = STATE_LOCK.lock().await;
+    let mut is_new = path.is_none();
     let (log, snap, compact) = match path {
         None => (None, Snapshot::default(), false),
         Some(path) => {
@@ -714,6 +723,7 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
                 }
                 nextgcore_core::state_log::Opened::Log { ops, .. } => {
                     let count = ops.len();
+                    is_new = count == 0;
                     let snap = replay(ops)?;
                     let live = snap.sdm_subscriptions.len()
                         + snap.legs.len()
@@ -767,6 +777,7 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
         .collect();
     let workers: Vec<String> = queues.keys().cloned().collect();
     *lock(&QUEUES) = Some(queues);
+    STARTED_ANEW.store(is_new, Ordering::SeqCst);
     let enabled = log.is_some();
     if let Some(mut log) = log {
         if compact {
@@ -1529,6 +1540,9 @@ async fn refresh_leg(supi: &str, held_leg: UdrLeg) -> Refreshed {
 /// the UDR is taken as gone.
 const REFRESHED_AT_ONCE: usize = 32;
 
+/// One round of refreshes at a time: a regular one can run when a data loss is notified.
+static REFRESHES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// One refresh of every leg (#1836), at most `REFRESHED_AT_ONCE`: `refresh_leg` each, and
 /// the due `resync`s. A SUPI whose leg is wanted but missing (its reconciles gave
 /// up) is reconciled again. Returns each SUPI's outcome.
@@ -1557,6 +1571,7 @@ pub async fn refresh_legs() -> Vec<(String, Refreshed)> {
 /// [`refresh_legs`] for the SUPIs that `of` names, and nothing else. Without a UDR it ends
 /// after the first [`REFRESHED_AT_ONCE`], as each call can last [`UDR_TIMEOUT`].
 pub(crate) async fn refresh_each(of: impl Fn(&str) -> bool) -> Vec<(String, Refreshed)> {
+    let _alone = REFRESHES.lock().await;
     // A new map has an order of its own: the ones left out are not the same each time.
     let legs: HashMap<String, UdrLeg> = lock(&LEGS)
         .iter()
@@ -1608,6 +1623,13 @@ async fn refresh_one(supi: String, leg: UdrLeg) -> (String, Refreshed) {
     (supi, outcome)
 }
 
+/// [`refresh_legs`], unless they are being checked after a data loss.
+async fn regular_refresh() {
+    if !crate::data_restoration::is_checking() {
+        refresh_legs().await;
+    }
+}
+
 /// Refresh the legs now, then every [`LEG_REFRESH_ENV`] seconds (default 300).
 pub fn spawn_leg_refresh() {
     let period = refresh_period();
@@ -1618,7 +1640,7 @@ pub fn spawn_leg_refresh() {
         loop {
             // The first tick is at once: a restart audits its restored legs.
             tick.tick().await;
-            refresh_legs().await;
+            regular_refresh().await;
         }
     });
 }
@@ -5927,6 +5949,81 @@ mod tests {
         assert_eq!(patches(&udr), 1);
 
         sbi.clear_nrf_uri().await;
+        set_notify_base(None);
+        clear_legs();
+    }
+
+    /// A UDR that is down after its data loss is asked for longer, a few at a time, by one
+    /// check: neither the regular refresh nor another notification adds one. When it is back,
+    /// all are checked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn one_check_at_a_udr_that_is_down_4048() {
+        let (_udr, udr_base, udr) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm_base) = udm_server().await;
+        set_notify_base(Some(udm_base));
+        sdm_subscribe("imsi-001010000040461", "http://127.0.0.1:1/cb").await;
+        sdm_subscribe("imsi-001010000040462", "http://127.0.0.1:1/cb").await;
+        wait_idle().await;
+        let http = nextgcore_sbi::types::UriScheme::Http;
+        let profile = crate::app::build_udm_nf_profile("id", "10.0.0.1", 7777, http);
+        let uri = &profile["defaultNotificationSubscriptions"][0]["callbackUri"];
+        let uri = uri.as_str().expect("callbackUri");
+        let before = patches(&udr);
+        udr.lock().expect("udr").refused = 7;
+        assert_eq!(post(uri, &json!({})).await, 204);
+        assert!(crate::data_restoration::is_checking());
+        regular_refresh().await;
+        // Again when three rounds were refused: the fourth one is for both.
+        while udr.lock().expect("udr").refused > 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(post(uri, &json!({ "resetIds": ["1"] })).await, 204);
+        crate::data_restoration::settled().await;
+        let asked = patches(&udr) - before - 7;
+        assert!((2..=5).contains(&asked), "{asked} after the 7 refused");
+        assert_eq!(udr.lock().expect("udr").refused, 0);
+        regular_refresh().await;
+        assert_eq!(
+            patches(&udr) - before,
+            7 + asked + 2,
+            "the regular one again"
+        );
+        set_notify_base(None);
+        clear_legs();
+    }
+
+    /// Notifications that come together make one check, and the regular refresh does not wait
+    /// for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn many_notifications_are_one_check_4048() {
+        let (_udr, udr_base, udr) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm_base) = udm_server().await;
+        set_notify_base(Some(udm_base));
+        sdm_subscribe("imsi-001010000040463", "http://127.0.0.1:1/cb").await;
+        wait_idle().await;
+        let http = nextgcore_sbi::types::UriScheme::Http;
+        let profile = crate::app::build_udm_nf_profile("id", "10.0.0.1", 7777, http);
+        let uri = &profile["defaultNotificationSubscriptions"][0]["callbackUri"];
+        let uri = uri.as_str().expect("callbackUri");
+        let before = patches(&udr);
+        udr.lock().expect("udr").refused = usize::MAX;
+        // No check gets on while the test has this.
+        let held = REFRESHES.lock().await;
+        for _ in 0..5 {
+            assert_eq!(post(uri, &json!({})).await, 204);
+        }
+        assert!(crate::data_restoration::is_checking());
+        let regular = tokio::time::timeout(Duration::from_secs(2), regular_refresh()).await;
+        assert!(regular.is_ok(), "it waits for the check");
+        drop(held);
+        crate::data_restoration::settled().await;
+        // One check asks 8 times, and starts anew at most once here.
+        let asked = patches(&udr) - before;
+        assert!((8..=16).contains(&asked), "{asked}");
         set_notify_base(None);
         clear_legs();
     }

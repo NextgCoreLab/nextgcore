@@ -501,10 +501,20 @@ impl UdmRestoration {
             // One without an id cannot be ended, and another one would not help.
             return outcome;
         };
+        let mut replaced = None;
         let is_of_the_session = change_session(of, has_the_old, |b| {
+            replaced = b.sdm_subscription().filter(|old| old.id != made.id);
             b.has_sdm_subscription(Some(made.clone()));
             b.sdm_notify_token = Some(token);
         });
+        if let Some(old) = replaced {
+            // It may not be lost: with several UDMs, another one can have it. On a task of its
+            // own: nothing waits for it.
+            let (supi, new) = (b.supi.clone(), made.clone());
+            tokio::spawn(async move {
+                crate::udm::end_replaced_subscription(&supi, &old, &new).await;
+            });
+        }
         if !is_of_the_session {
             park(Cleanup::SdmUnsubscribe {
                 supi: b.supi,

@@ -1265,6 +1265,31 @@ pub async fn unsubscribe_sm_data(supi: &str, subscription: &SdmSubscription) -> 
     unsubscribed(supi, subscription_id, answer)
 }
 
+/// End `old`, which `new` took the place of (#4048): once, at the UDM that made it, or at the
+/// one of `new` if that is not known. Another one is not looked for: after a restart of a UDM
+/// that would be a search at the NRF for each session, and the subscription is lost there.
+pub(crate) async fn end_replaced_subscription(
+    supi: &str,
+    old: &SdmSubscription,
+    new: &SdmSubscription,
+) {
+    let Some((host, port)) = old.udm.as_ref().or(new.udm.as_ref()) else {
+        return;
+    };
+    let udm = Producer::At(host.clone(), *port);
+    let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{}", old.id);
+    let request = nextgcore_sbi::message::SbiRequest::delete(path);
+    let what = match udm_client(&udm).await.send_request(request).await {
+        Ok(answer) => format!("status {}", answer.status),
+        Err(e) => e.to_string(),
+    };
+    log::debug!(
+        "[{supi}] the end of the replaced SDM subscription {}: {what}",
+        old.id,
+        supi = crate::context::log_ue(&supi)
+    );
+}
+
 /// Whether `answer` to a `Nudm_SDM_Unsubscribe` says that the subscription is gone.
 fn unsubscribed(
     supi: &str,
