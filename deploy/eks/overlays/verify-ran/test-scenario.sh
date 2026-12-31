@@ -157,7 +157,7 @@ no-dscp ue-ambr dscp=0
 no-capture ue-ambr no capture
 one-flow qos-rules flows=1
 no-rates qos-rules rates=no
-one-qfi qos-rules port-5001=1
+a-new-qfi qos-rules port-5001=2
 all-to-new qos-rules port-5002=2
 second-passes gtpu-extension-headers second=1
 third-dropped gtpu-extension-headers third=0

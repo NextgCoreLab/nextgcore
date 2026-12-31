@@ -203,7 +203,7 @@ case_qos_rules() {
   default="$(default_qfi)"
   qfi="$(qfi_to 5001)"
   seen="created=${status} flows=${flows} rates=$(grep -q 'fbr-uplink:' "${S}/ps-list.txt" && echo yes || echo no)"
-  seen+=" port-5001=$([[ "${qfi}" =~ ^[0-9]+$ && "${qfi}" != "${default}" ]] && echo new || echo "${qfi:-none}")"
+  seen+=" port-5001=$([[ -n "${qfi}" && "${qfi}" == "${default}" ]] && echo default || echo "${qfi:-none}")"
   qfi="$(qfi_to 5002)"
   seen+=" port-5002=$([[ -n "${qfi}" && "${qfi}" == "${default}" ]] && echo default || echo "${qfi:-none}")"
 }

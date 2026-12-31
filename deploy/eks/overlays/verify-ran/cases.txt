@@ -38,9 +38,10 @@ path-switch-key #897,#898 ^ncc=[1-7] ping=3 ue-ncc=same rekeyed=1 ping=3 failure
 # ue-ambr: a UE-AMBR of 10 Mbit/s holds in both directions, and uplink packets on N3 have the
 # DSCP of the 5QI.
 ue-ambr #890,#891 ^up=(9|10)\.[0-9] down=(9|10)\.[0-9] dscp=10$
-# qos-rules: the rule of a new QoS flow for one port of the server: only that traffic has its QFI,
-# and nr-cli shows both flows with the bit rates.
-qos-rules #865,#954 ^created=201 flows=2 rates=yes port-5001=new port-5002=default$
+# qos-rules: nr-cli shows the default flow and a GBR flow for one port of the server, with the bit
+# rates. All uplink packets have the default QFI: the images are without SDAP (feature sdap-dataplane),
+# so the UE does not tell the gNB which flow a packet is of, and #865 is not shown here.
+qos-rules #954 ^created=201 flows=2 rates=yes port-5001=default port-5002=default$
 # gtpu-extension-headers: an unknown extension header that may be skipped is, one that may not is
 # answered once, and the octet of the type counts only with the E flag.
 gtpu-extension-headers #892,#893 ^first=1 second=0 third=1 notifications=1 errors=1$

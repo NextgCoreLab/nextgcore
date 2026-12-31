@@ -641,9 +641,8 @@ class Cluster(dict):
         if 'app-sessions' in url:
             described = data['ascReqData']['medComponents']['1']['medSubComps']['1']['fDescs']
             self['ue']['new-flow'] = not fault('one-flow')
-            self['ue']['uplink-filter'] = 'permit in 17 from 10.45.0.2 to 10.45.0.1 5001' in described
             self.say('gnb', 'flows-remapped', 1, 'new DRB 2 <- QFIs [2]' if fault('a-new-drb') else 'DRB 1 <- QFIs [1, 2]', '')
-            return '201'
+            return '201' if 'permit in 17 from 10.45.0.2 to 10.45.0.1 5001' in described else '400'
         if 'ue-policy-set' in url:
             rules = data['urspRules']
             return '204' if {'startTime', 'stopTime'} == set(rules[0]['routeSelectionDescriptors'][0]['timeWindow']) else '400'
@@ -724,7 +723,7 @@ class Cluster(dict):
                 open(STUB + '/clock', 'r+').write(str(self.now() + 1))
                 self.catch_up()
         if mode == 'send' and self.case('qos-rules'):
-            for port, qfi in ((5001, 1 if fault('one-qfi') or not ue.get('uplink-filter') else 2), (5002, 2 if fault('all-to-new') else 1)):
+            for port, qfi in ((5001, 2 if fault('a-new-qfi') else 1), (5002, 2 if fault('all-to-new') else 1)):
                 self.packet(f'out 10.0.0.2:2152 10.0.0.3:2152 dscp=0 type=255 qfi={qfi} to={port}')
         if mode == 'gtp':
             if args[1:] != ['gnb-ran', '0x2a', '10.45.0.1', '10.45.0.2']:
