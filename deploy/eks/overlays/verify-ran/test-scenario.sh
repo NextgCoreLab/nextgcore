@@ -196,7 +196,7 @@ keys-stay network-rereg keys=yes
 ue.session-failed=3=31 rereg-backoff refused=31
 still-backs-off rereg-backoff requests=1
 -ue.steering sor-upu steering=0
-nssai-lost sor-upu slices=1
+nssai-lost sor-upu new-slice=0
 ack-refused sor-upu refused=2
 type-kept session-type first=Ipv4v6
 -ue.type-overridden session-type overridden=0

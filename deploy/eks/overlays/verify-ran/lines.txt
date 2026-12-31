@@ -39,7 +39,7 @@ ue network-dereg       Network-initiated de-registration: sending Deregistration
 ue moves               Simulated motion started: {kind} from
 ue steering            Steering of roaming: {} preferred PLMN(s)
 ue default-nssai       The home network sent a new default configured NSSAI
-ue slices-asked        Signalling {} configured S-NSSAI(s) in RRCSetupComplete
+ue slices-rejected     rejected NSSAI now holds {} S-NSSAI(s); they are excluded from the next requested NSSAI
 ue policy-rules        UE policy: UPSC {} has {} URSP rule(s) that this UE can use
 ue policy-reply        Sending UE policy delivery reply
 ue unknown-key         UE configuration: {warning}

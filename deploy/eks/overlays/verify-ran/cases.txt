@@ -78,8 +78,9 @@ network-rereg #1036 ^status=204 back-after=([0-9]|10) protected=yes ping=[1-3] s
 # asks for both sessions at once.
 rereg-backoff #1038 ^refused=26 status=204 requests=2 within=([0-9]|1[0-5])$
 # sor-upu: steering of roaming and a new default configured NSSAI, each acknowledged with a MAC the
-# UDM verifies, also after a restart of the UE. The next registration asks for the new NSSAI.
-sor-upu #867 ^steering=1 nssai=1 verified=2 slices=2 steering=2 verified=3 refused=0$
+# UDM verifies. After a restart the UE asks for the new NSSAI, and has the steering twice more: in
+# the registration, and when it changes.
+sor-upu #867 ^steering=1 nssai=1 verified=2 new-slice=1 steering=2 verified=4 refused=0$
 # session-type: a DNN for IPv4 only: IPv4v6 becomes IPv4, and the UE asks for IPv4 instead of IPv6
 # from then on. It does not know that of another slice: it asks for IPv6 there, and the SMF refuses.
 session-type #1023,#1099 ^first=Ipv4 second=Ipv4 third=refused overridden=1$

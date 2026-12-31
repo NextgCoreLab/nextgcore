@@ -374,7 +374,9 @@ suci_outputs() { # the ephemeral public keys of the SUCIs of profile A that went
 }
 case_fresh_suci() {
   local key
-  key="$(on udm sh -c 'openssl pkey -in /etc/nextgcore/hnet/curve25519-1.key -pubout -outform DER | tail -c 32 | od -An -v -tu1' | xargs | tr ' ' ',')"
+  # The file has the 32 octets of the private key in hex; openssl wants them in their DER form.
+  key="$(on udm bash -c 'printf "$({ printf 302e020100300506032b656e04220420; cat /etc/nextgcore/hnet/curve25519-1.key; } | tr -d "[:space:]" | sed "s/../\\\\x&/g")" \
+    | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | od -An -v -tu1' | xargs | tr ' ' ',')"
   [[ "${key}" =~ ^([0-9]+,){31}[0-9]+$ ]] || { seen="no public key of the UDM"; return; }
   start_gnb || return
   wire_bg tap.txt gnb-ran tap 300 38412 || { seen="no capture: $(cat "${S}/tap.txt")"; return; }
@@ -432,9 +434,10 @@ case_network_rereg() {
   seen+=" registered=$(seen_times 1 ue registered && echo yes || echo no)"
 }
 case_rereg_backoff() {
-  local two='{type: Ipv4, s_nssai: {sst: 1, sd: null}, apn: "internet", is_emergency: false}' n status at
-  # The subscriber's address is with the first session, so the second one is refused.
-  start_gnb && start_ue 1004 "sessions: [${two}, ${two}]" || return
+  local rest='s_nssai: {sst: 1, sd: null}, apn: "internet", is_emergency: false' n status at
+  # The subscriber's address is with the first session, so the second one is refused. The UE takes
+  # two entries that are the same for one session.
+  start_gnb && start_ue 1004 "sessions: [{type: Ipv4, ${rest}}, {type: Ipv4v6, ${rest}}]" || return
   await 30 ue session-failed
   seen="refused=$(lines ue session-failed | sed -nE 's/.*\(#([0-9]+)\).*/\1/p' | tail -1)"
   n="$(count ue session-request)"
@@ -444,7 +447,6 @@ case_rereg_backoff() {
   seen+=" status=${status} requests=$(($(count ue session-request) - n)) within=$(since "${at}" "$(when ue session-request)")"
 }
 case_sor_upu() {
-  local slices
   start_gnb && start_ue 1006 'state_file: /state/ue.json' || return
   steer() { # PLMN-LIST
     mongo "db.subscribers.updateOne({imsi: \"999700000001006\"}, {\$set: {sor_info: {steeringContainer: [$1], ackInd: true}}}); print('set');" >>"${S}/sor.txt"
@@ -458,10 +460,10 @@ case_sor_upu() {
   await 60 ue default-nssai && await_n 20 1 udm ack-verified UPU
   seen="steering=$(count ue steering 1) nssai=$(count ue default-nssai) verified=$(count udm ack-verified '(SoR|UPU)')"
   kill_ue && wait_for 120 has_session || { seen+=" and the UE is not back"; return; }
-  slices="$(lines ue slices-asked | sed -nE 's/.*Signalling ([0-9]+) .*/\1/p' | tail -1)"
+  seen+=" new-slice=$(count ue slices-rejected 1)" # asked for, and the AMF does not serve it
   steer "${one}, ${two}"
   await 60 ue steering 2 && await_n 20 2 udm ack-verified SoR
-  seen+=" slices=${slices:-none} steering=$(lines ue steering | sed -nE 's/.*roaming: ([0-9]+) .*/\1/p' | tail -1)"
+  seen+=" steering=$(lines ue steering | sed -nE 's/.*roaming: ([0-9]+) .*/\1/p' | tail -1)"
   seen+=" verified=$(count udm ack-verified '(SoR|UPU)') refused=$(count udm ack-refused)"
 }
 

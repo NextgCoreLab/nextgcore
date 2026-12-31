@@ -337,14 +337,19 @@ class Cluster(dict):
                         'tap.txt' if 't3502:' in self.config('amf.yaml') else 'tap-without.txt')
         if case == 'overload' and n > 3:
             self.say('gnb', 'overloaded')
-        if case == 'rereg-backoff' or case == 'unknown-dnn-backoff':
+        # Two entries that are the same are one session.
+        two = len(set(re.findall(r'\{type:.*?\}, .*?\}', self.setting('sessions') or ''))) == 2
+        if two and case in ('rereg-backoff', 'unknown-dnn-backoff'):
             cause = 26 if case == 'rereg-backoff' else 27
             self.say('ue', 'session-request', 2)
             self.say('ue', 'session-failed', 2, 'Unknown', cause)
             if case == 'unknown-dnn-backoff':
                 self.say('ue', 'session-request', 2, later=300 if fault('asks-early') else 600)
         if case == 'sor-upu' and self['restarts'].get('ue-ran'):
-            self.say('ue', 'slices-asked', 1 if fault('nssai-lost') else 2)
+            if not fault('nssai-lost'):
+                self.say('ue', 'slices-rejected', 1)
+            self.say('ue', 'steering', 1)
+            self.say('udm', 'ack-verified', 'SoR')
         if case == 'fresh-suci':
             key = ('ab' if fault('same-suci') else f'{self["restarts"].get("ue-ran", 0):02x}') * 32
             for way in ('in', 'out'):
@@ -755,8 +760,8 @@ class Cluster(dict):
                 self['second'] = True
                 self.say('second', 'rrc-released', later=12)
             return None
-        if 'curve25519' in script:
-            return ' '.join(str(i) for i in range(32))
+        if 'curve25519' in script:  # the file has the key in hex, which openssl does not read
+            return ' '.join(str(i) for i in range(32)) if '-inform DER' in script else ''
         if 'ping -c 1' in script:
             if self.case('access-barring'):
                 for _ in range(9):
@@ -779,7 +784,7 @@ class Cluster(dict):
             return self.http(pod, args, body)
         if args[0] == 'ping':
             return self.ping(args, pod == 'ue-ran')
-        if args[0] == 'sh':
+        if args[0] in ('sh', 'bash'):
             return self.shell(pod, args, body)
         if args[0] == 'date':
             t = self.now()
