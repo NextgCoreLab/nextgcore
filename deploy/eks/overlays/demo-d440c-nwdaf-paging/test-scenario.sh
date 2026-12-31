@@ -255,6 +255,8 @@ case_ fail nwdaf-mobility nwdaf-mobility none "exactly one PAGING round, attempt
 case_ fail nwdaf-mobility nwdaf-mobility none "UE sent a mobile-terminated Service Request" "Sending Service Request"
 case_ fail nwdaf-mobility nwdaf-mobility none "UE: Service Accept received" "Service Accept received"
 case_ fail nwdaf-mobility nwdaf-mobility none "amf.log captured and non-empty" "."
+case_ fail nwdaf-mobility nwdaf-mobility none "amf.log has no identifier of a subscriber (2 line(s))" "" \
+  "Decoded Initial UE Message: ran_ue_ngap_id=1," "Decoded Initial UE Message of imsi-999700000000001: ran_ue_ngap_id=1,"
 
 [[ ${bad} == 0 ]] && echo "d440c test-scenario ok (${n} analyze cases)"
 exit "${bad}"
