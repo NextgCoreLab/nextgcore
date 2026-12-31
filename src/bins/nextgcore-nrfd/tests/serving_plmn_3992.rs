@@ -21,6 +21,7 @@ fn an_unquoted_plmn_of_the_nrf_stops_the_start_3992() {
     let _ = std::fs::remove_dir_all(&dir);
     let log = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{log}");
+    assert!(log.contains("Loading configuration from"), "{log}");
     assert!(
         log.contains("nrf.serving[0].plmn_id.mcc=999 reached the configuration as a number"),
         "{log}"
