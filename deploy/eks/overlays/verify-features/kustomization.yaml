@@ -8,6 +8,8 @@
 #   sim.yaml           gnb-features and ue-features, the gNB and the UE of the cases; not started
 #   n2.py              what the messages on N2 say of these features
 #   scenario.sh        the run; see its header
+#   cases-redcap-change.sh  the case of another Session-AMBR for a RedCap UE; smf-state.yaml has the
+#                      volume of the state file of the SMF
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is their sim
 #
 # The NFs are those of the demo base. scenario.sh writes the subscribers and the configurations
@@ -19,3 +21,25 @@ namespace: nextg-demo
 resources:
   - ../demo
   - sim.yaml
+  - smf-state.yaml
+patches:
+  # The SMF reads the subscription, and keeps its sessions when it starts again (redcap-change).
+  - target:
+      kind: Deployment
+      name: smf
+    patch: |-
+      - op: add
+        path: /spec/strategy
+        value: {type: Recreate}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SMF_UDM, value: "1"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: NEXTGCORE_SMF_STATE_FILE, value: /var/lib/nextgcore-smf/state.json}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: smf-state, mountPath: /var/lib/nextgcore-smf}
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: smf-state, persistentVolumeClaim: {claimName: verify-features-smf}}

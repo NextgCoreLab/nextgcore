@@ -14,6 +14,8 @@
 #   cases-nef.sh       the cases of the NEF
 #   cases-ees.sh       those of the EES
 #   cases-udm-restart.sh  a UDM that restarts; udm-state.yaml has the volume of its state file
+#   cases-udm-lost.sh  a UDM that loses its state
+#   cases-address-again.sh  an address that the SMF gives out again after it was killed
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
 # The other NFs, the gNB and the first UE are those of the demo base. ClusterIP only, no host
@@ -69,3 +71,21 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value: {name: SMF_UDM, value: "1"}
+      # The shell is the first process, so that a case can kill the SMF in its pod (address-again).
+      # It hands the end of the pod on to the SMF.
+      - op: add
+        path: /spec/template/spec/containers/0/command
+        value: ["sh", "-c"]
+      - op: replace
+        path: /spec/template/spec/containers/0/args
+        value:
+          - |
+            trap 'kill "${nf}"; wait "${nf}"; exit' TERM
+            while :; do
+              nf-binary -c /etc/nextgcore/smf.yaml &
+              nf=$!
+              echo "${nf}" >/tmp/nf.pid
+              wait "${nf}"
+              echo "the SMF has ended"
+              sleep 1
+            done

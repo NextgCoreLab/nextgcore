@@ -3,11 +3,12 @@
 #
 # The cases are in cases-*.sh, each file with a list of its cases and what they show. VERIFY_CASE
 # is one of them, or `all`. They use ue-exposure, IMSI 999700000000111, and start it anew with
-# the subscriber that they need. The first UE of the base stays on and is not changed.
+# the subscriber that they need. The first UE of the base stays on and is not changed, but for
+# address-again, the last case, which needs a new session for it.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
-# exit 0 only if all pass. At the end no container may have restarted and the NEF may have ended
-# only when a case stopped it, and the NFs get their configuration back.
+# exit 0 only if all pass. At the end no container may have restarted and the NEF and the SMF may
+# have ended only when a case stopped them, and the NFs get their configuration back.
 #
 # Everything goes through kubectl inside the namespace: no port-forward, nothing published.
 # Captures under $OUT/scenario/. No access token is among them.
@@ -21,6 +22,10 @@ source "${here}/cases-nef.sh"
 source "${here}/cases-ees.sh"
 # shellcheck source=cases-udm-restart.sh
 source "${here}/cases-udm-restart.sh"
+# shellcheck source=cases-udm-lost.sh
+source "${here}/cases-udm-lost.sh"
+# shellcheck source=cases-address-again.sh
+source "${here}/cases-address-again.sh"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
 UE=999700000000111 MSISDN=821000000111
@@ -161,6 +166,7 @@ restore() {
   patch_file nextgcore-configs amf.yaml "${S}/amf.yaml" && roll amf || rc=1
   scale udm 1 && scale udr 1 && udr_is udr || rc=1
   scale ue-exposure 0 && scale gnb-2 0 && scale udr-2 0 || rc=1
+  base_ue || rc=1
   return "${rc}"
 }
 # The gNB has no nr-cli: it gets the one of the first UE.
@@ -174,6 +180,7 @@ for nf in amf nef udm; do log_of "${nf}" >"${S}/${nf}.log"; done
 [[ "$(restarts af amf bsf ees gnb nef pcf smf udm udr upf | tee "${S}/restarts.txt")" == "af=0 amf=0 bsf=0 ees=0 gnb=0 nef=0 pcf=0 smf=0 udm=0 udr=0 upf=0" ]] \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
 [[ "$(nef_ends)" == "${NEF_STOPS}" ]] || die "the NEF has ended $(nef_ends) times, and was stopped ${NEF_STOPS} times"
+[[ "$(smf_ends)" == "${SMF_STOPS}" ]] || die "the SMF has ended $(smf_ends) times, and was stopped ${SMF_STOPS} times"
 [[ -z "${failed}" ]] || verdict
 trap - EXIT
 restore || die "the NFs have not their configuration back"
