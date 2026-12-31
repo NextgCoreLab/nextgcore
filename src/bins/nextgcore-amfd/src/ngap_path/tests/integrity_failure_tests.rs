@@ -3349,6 +3349,67 @@ async fn a_connected_ues_old_connection_is_released_when_its_context_moves() {
         .retain(|(_, ue), _| *ue != old_id);
 }
 
+/// **#4033, TS 24.501 §4.4.6.** That the UE uses the default configured NSSAI counts from the
+/// request in the SECURITY MODE COMPLETE, and not from the one that nothing protected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_configured_nssai_counts_when_protected_4033() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_ausf, ausf_port) = authenticating_ausf().await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    for (n, in_clear, is_protected) in [
+        (0, true, Some(false)),
+        (1, false, Some(true)),
+        // The SECURITY MODE COMPLETE has no request.
+        (2, true, None),
+    ] {
+        let mut server = capturing_ngap_server().await;
+        let (old_id, new_id) = (40_330_101 + n, 40_330_201 + n);
+        let (old_ran, new_ran) = (4_033_101 + n as u32, 4_033_201 + n as u32);
+        let tmsi = 0x4033_0101 + n as u32;
+        seed_secured_ue(&mut server, old_id, old_ran, tmsi, 180, false, true);
+        let ue = server.ue_auth_state.get(old_id).expect("UE").amf_ue;
+        let (nas, mut rr) = mac_failed_initial(&ue, tmsi, false);
+        server.forced_amf_ue_ngap_id = Some(new_id);
+        server
+            .handle_initial_ue_message(ASSOC, &initial_ue_message(new_ran, nas))
+            .await
+            .expect("INITIAL UE MESSAGE handled");
+        server.forced_amf_ue_ngap_id = None;
+        let _ = sent(&mut server);
+        authenticate_to_rinmr_smc(&mut server, new_id, new_ran, "default NSSAI").await;
+        // On the copy of this connection, and on the record that it goes to.
+        for id in [old_id, new_id] {
+            server
+                .ue_auth_state
+                .with_mut(id, |s| s.amf_ue.nssai_from_default = in_clear);
+        }
+        let secured = server.ue_auth_state.get(new_id).expect("copy").amf_ue;
+        let complete = match is_protected {
+            Some(is_set) => {
+                rr.extend_from_slice(&[0x2F, 2, 1, 1, if is_set { 0x92 } else { 0x90 }]);
+                security_mode_complete_with(&secured, &rr)
+            }
+            None => super::plain_5gmm_gate_tests::security_mode_complete(&secured),
+        };
+        // The registration waits at its first step.
+        server.steps_run_free = true;
+        uplink(&mut server, new_id, new_ran, &complete).await;
+        let ue = server.ue_auth_state.get(new_id).expect("UE").amf_ue;
+        let requested = usize::from(is_protected.is_some());
+        assert_eq!(ue.requested_nssai.len(), requested, "case {n}");
+        assert_eq!(
+            ue.nssai_from_default,
+            is_protected == Some(true),
+            "case {n}"
+        );
+        server.forget_ue(new_id);
+        server.forget_ue(old_id);
+    }
+}
+
 /// **#2370 review R2 B1, two connections name one 5G-GUTI.** Each request gets its own
 /// provisional copy, and neither touches the stored context. An attacker's copy on one
 /// connection fails while the genuine UE's on the other completes; the context moves

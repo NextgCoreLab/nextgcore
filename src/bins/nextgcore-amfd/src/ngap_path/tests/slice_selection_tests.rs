@@ -23,7 +23,7 @@ pub(super) struct Asked {
     pub(super) session_slices: Vec<serde_json::Value>,
     pub(super) session_dnns: Vec<Option<String>>,
     /// Their `hplmnSnssai`.
-    session_homes: Vec<Option<serde_json::Value>>,
+    pub(super) session_homes: Vec<Option<serde_json::Value>>,
     pub(super) subscriptions: Vec<serde_json::Value>,
     pub(super) am_data_features: Vec<Option<String>>,
     pub(super) released: Vec<(String, String)>,
@@ -1018,15 +1018,21 @@ async fn an_update_adds_a_slice_and_reactivates_a_session() {
 
 /// What the UE asks a PDU session with.
 #[derive(Default, Clone, Copy)]
-struct Asks {
-    dnn: Option<&'static str>,
-    slice: Option<&'static [u8]>,
-    emergency: bool,
+pub(super) struct Asks {
+    pub(super) dnn: Option<&'static str>,
+    pub(super) slice: Option<&'static [u8]>,
+    pub(super) emergency: bool,
 }
 
 /// Send the UE's request for the PDU session `psi`, its message number `count`, and apply what
 /// the SMF answers.
-async fn establish(server: &mut NgapServer, (ue, ran): (u64, u32), psi: u8, asks: Asks, count: u8) {
+pub(super) async fn establish(
+    server: &mut NgapServer,
+    (ue, ran): (u64, u32),
+    psi: u8,
+    asks: Asks,
+    count: u8,
+) {
     let sm = [0x2E, psi, 0x01, 0xC1, 0xFF, 0xFF];
     let mut inner = vec![0x7E, 0x00, 0x67, 0x01, 0, sm.len() as u8];
     inner.extend_from_slice(&sm);
@@ -1464,9 +1470,11 @@ async fn the_configured_nssai_of_the_nssf_goes_to_the_ue() {
     let subscription = crate::slice_selection::Subscription::from_json(&subscription());
     ue.configured_nssai =
         crate::configured_nssai::ConfiguredNssai::of_subscription(&subscription, true);
+    ue.nssai_from_default = true;
     let first = registration_accept_once(&mut ue, None, None, 0).expect("built");
     let second = registration_accept_once(&mut ue, None, None, 0).expect("built");
     assert!(has(&first, &[0x31, 9]) && !has(&second, &[0x31, 9]));
+    assert!(!ue.nssai_from_default);
 }
 
 /// **#4003, TS 23.501 §5.15.5.2.1 (B).** A UE of another PLMN requests slices of this one. The
@@ -1581,6 +1589,295 @@ async fn the_mapping_of_a_roamer_goes_to_the_nssf_and_back_4011() {
     }
 }
 
+/// **#4041, TS 23.501 §5.15.4.1.** A roamer's slice that nobody maps, and that it is subscribed
+/// to, stands for itself: the Allowed NSSAI says so. At home it has no mapping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slice_with_the_same_value_at_home_is_mapped_4041() {
+    let nssai = serde_json::json!({ "defaultSingleNssais": [{ "sst": 1 }] });
+    for (n, home, told) in [
+        (0, PlmnId::new("999", "70"), &[0x15, 3, 2, 1, 1][..]),
+        (1, PlmnId::new("001", "01"), &[0x15, 2, 1, 1]),
+    ] {
+        let (allowed, sent, asked) =
+            first_registration(40_410_101 + n, &[s(1)], nssai.clone(), None, |ue| {
+                ue.home_plmn_id = home.clone();
+            })
+            .await;
+        assert_eq!(allowed, Some(vec![s(1)]), "case {n}");
+        assert_eq!(asked.len(), usize::from(n == 0), "case {n}");
+        assert!(has(&sent, told), "case {n}: {sent:02x?}");
+    }
+}
+
+/// What nssfd says without `nssf.nssai_mapping` of a UE that requests SST 1 and is subscribed
+/// as [`subscription`] says.
+fn of_nssfd_without_a_mapping() -> serde_json::Value {
+    serde_json::json!({
+        "supportedFeatures": "1",
+        "allowedNssaiList": [{
+            "allowedSnssaiList": [{
+                "allowedSnssai": { "sst": 1 },
+                "nsiInformationList": [{ "nrfId": "https://127.0.0.1:1", "nsiId": "1" }],
+            }],
+            "accessType": "3GPP_ACCESS",
+        }],
+        "configuredNssai": [
+            { "configuredSnssai": { "sst": 1 } },
+            { "configuredSnssai": { "sst": 2, "sd": "00000a" } },
+            { "configuredSnssai": { "sst": 3 } },
+        ],
+    })
+}
+
+/// **#4041.** An NSSF without a mapping takes no slice away from a roamer: the subscribed ones
+/// that this AMF serves stay, also the ones of `amf.allow_all_subscribed_nssai`. None is
+/// rejected, and there is no Configured NSSAI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_nssf_without_a_mapping_takes_no_slice_away_4041() {
+    struct AllowsAll;
+    impl AllowsAll {
+        fn put(allows: bool) {
+            let ctx = crate::context::amf_self();
+            let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+            ctx.allow_all_subscribed_nssai = allows;
+        }
+    }
+    impl Drop for AllowsAll {
+        fn drop(&mut self) {
+            Self::put(false);
+        }
+    }
+    let away = PlmnId::new("999", "70");
+    for (n, requested, allows_all, wanted) in [
+        (0, &[s(1)][..], false, vec![s(1)]),
+        (1, &[], false, vec![s(1)]),
+        (2, &[s(1)], true, vec![s(1), S2A]),
+        (3, &[], true, vec![s(1), S2A]),
+    ] {
+        let _allows = AllowsAll;
+        let answer = Some(of_nssfd_without_a_mapping());
+        let id = 40_410_201 + n;
+        let (allowed, sent, asked) =
+            first_registration(id, requested, subscription(), answer, |ue| {
+                ue.home_plmn_id = away.clone();
+                AllowsAll::put(allows_all);
+            })
+            .await;
+        assert_eq!((allowed, asked.len()), (Some(wanted), 1), "case {n}");
+        let accept = registration_accept_of_plain(&sent);
+        assert_eq!(accept.configured_nssai, None, "case {n}");
+        assert_eq!(accept.rejected_nssai, None, "case {n}");
+    }
+}
+
+/// **#4041.** An update of a roamer that keeps its slices asks nobody. One that requests others
+/// asks about them, also in the same tracking area.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_of_a_roamer_asks_about_other_slices_only_4041() {
+    let before = Before {
+        roams: true,
+        ..Default::default()
+    };
+    let periodic = crate::gmm_build::registration_type::PERIODIC_UPDATING;
+    for (n, kind, requested, asked) in [
+        (0, MOBILITY, None, 0),
+        (1, MOBILITY, Some(&[s(1)][..]), 0),
+        (2, periodic, None, 0),
+        (3, MOBILITY, Some(&[s(1), S2A]), 1),
+    ] {
+        let request = update_request(kind, requested, None, None);
+        let got = update(7_404_101 + n, request, subscription(), before).await;
+        assert_eq!(got.selections, asked, "case {n}");
+        assert_eq!(got.allowed.len(), 1 + asked, "case {n}");
+        assert_eq!(got.sessions, [1], "case {n}");
+    }
+}
+
+/// The answer of an NSSF that allows SST 1 and has the Configured NSSAI `configured`.
+fn configures(configured: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "allowedNssaiList": [{
+            "allowedSnssaiList": [{ "allowedSnssai": { "sst": 1 } }],
+            "accessType": "3GPP_ACCESS",
+        }],
+        "configuredNssai": configured,
+    })
+}
+
+/// The Configured NSSAI IE with every slice of [`subscription`].
+const ALL_SUBSCRIBED: [u8; 11] = [0x31, 9, 1, 1, 4, 2, 0, 0, 0xA, 1, 3];
+
+/// **#4033, TS 24.501 §5.5.1.2.4 d).** A UE that uses the default configured NSSAI gets a
+/// Configured NSSAI: that of the NSSF when it is asked, else its subscribed slices. For a UE of
+/// another PLMN the NSSF is asked, and without its answer there is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_with_the_default_configured_nssai_is_configured_4033() {
+    let own = PlmnId::new("001", "01");
+    let away = PlmnId::new("999", "70");
+    let one = configures(serde_json::json!([{ "configuredSnssai": { "sst": 1 } }]));
+    let none = configures(serde_json::json!([]));
+    let of_the_nssf = [0x31, 2, 1, 1];
+    for (n, is_default, home, requested, answer, asked, wanted) in [
+        (
+            0,
+            true,
+            &own,
+            &[s(1)][..],
+            None,
+            0,
+            Some(&ALL_SUBSCRIBED[..]),
+        ),
+        (1, false, &own, &[s(1)], None, 0, None),
+        // SST 3 is not served here.
+        (
+            2,
+            true,
+            &own,
+            &[s(1), s(3)],
+            Some(&one),
+            1,
+            Some(&of_the_nssf),
+        ),
+        (
+            3,
+            true,
+            &own,
+            &[s(1), s(3)],
+            Some(&none),
+            1,
+            Some(&ALL_SUBSCRIBED),
+        ),
+        (4, true, &own, &[s(1), s(3)], None, 1, Some(&ALL_SUBSCRIBED)),
+        (5, false, &own, &[s(1), s(3)], None, 1, None),
+        (
+            6,
+            true,
+            &away,
+            &[s(1)],
+            Some(&one),
+            1,
+            Some(&[0x31, 3, 2, 1, 1]),
+        ),
+        (7, true, &away, &[s(1)], None, 1, None),
+        (8, false, &away, &[s(1)], Some(&one), 1, None),
+    ] {
+        let (allowed, sent, selections) = first_registration(
+            40_330_301 + n,
+            requested,
+            subscription(),
+            answer.cloned(),
+            |ue| {
+                ue.nssai_from_default = is_default;
+                ue.home_plmn_id = home.clone();
+            },
+        )
+        .await;
+        assert_eq!(allowed, Some(vec![s(1)]), "case {n}");
+        assert_eq!(selections.len(), asked, "case {n}");
+        for query in &selections {
+            let info = &query["slice-info-request-for-registration"];
+            let is_told = info.get("defaultConfiguredSnssaiInd") == Some(&true.into());
+            assert_eq!(is_told, is_default, "case {n}");
+        }
+        let accept = registration_accept_of_plain(&sent);
+        assert_eq!(accept.configured_nssai.is_some(), wanted.is_some(), "{n}");
+        assert!(wanted.is_none_or(|ie| has(&sent, ie)), "{n}: {sent:02x?}");
+    }
+
+    // With `amf.ask_nssf: always` the NSSF is asked though the AMF serves the slice.
+    for (n, is_default) in [(31, true), (32, false)] {
+        let setup = |ue: &mut crate::context::AmfUe| ue.nssai_from_default = is_default;
+        let id = 40_330_300 + n;
+        let requested = [s(1)];
+        let done = first_registration(id, &requested, subscription(), Some(one.clone()), setup);
+        let (_, sent, selections) = ALWAYS_ASKED.scope((None, None), done).await;
+        assert_eq!(selections.len(), 1, "case {n}");
+        assert!(!has(&sent, &ALL_SUBSCRIBED), "case {n}");
+        assert_eq!(has(&sent, &of_the_nssf), is_default, "{n}: {sent:02x?}");
+    }
+
+    // Not for an emergency registration.
+    let kind = crate::gmm_build::registration_type::EMERGENCY;
+    let (_, sent, _) = messages_to_the_ue(
+        true,
+        kind,
+        40_330_321,
+        &[s(1)],
+        subscription(),
+        None,
+        |ue| ue.nssai_from_default = true,
+    )
+    .await;
+    assert!(!sent.is_empty() && !has(&sent.concat(), &ALL_SUBSCRIBED));
+}
+
+/// **#4033, TS 24.501 §5.5.1.3.4 d).** The same for a registration update, also when it requests
+/// the slices that the UE has. Its session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_with_the_default_configured_nssai_is_answered_with_one_4033() {
+    for (n, requested, indication, wanted) in [
+        (0, Some(&[s(1)][..]), 0x92, true),
+        (1, Some(&[s(1)]), 0x91, false),
+        // It says how the Requested NSSAI was made, and there is none.
+        (2, None, 0x92, false),
+    ] {
+        let mut request = update_request(MOBILITY, requested, None, None);
+        request.push(indication);
+        let id = 7_403_301 + n;
+        let got = update(id, request, subscription(), Before::default()).await;
+        assert_eq!(has(got.accept(), &ALL_SUBSCRIBED), wanted, "case {n}");
+        assert_eq!((got.allowed.clone(), got.selections), (vec![s(1)], 0));
+        assert_eq!(got.sessions, [1], "case {n}");
+    }
+}
+
+/// **TS 29.531 Table 6.1.6.2.10-1.** `requestedNssai` has at least one S-NSSAI. For a UE that
+/// requests none the member is left out, and the UE gets the default slices of the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_that_requests_no_slice_is_asked_about_4032() {
+    let answer = serde_json::json!({
+        "allowedNssaiList": [{
+            "allowedSnssaiList": [
+                { "allowedSnssai": { "sst": 5 }, "mappedHomeSnssai": { "sst": 1 } },
+            ],
+            "accessType": "3GPP_ACCESS",
+        }],
+    });
+    let nssai = serde_json::json!({ "defaultSingleNssais": [{ "sst": 1 }] });
+    for (n, requested) in [(0, &[][..]), (1, &[s(5)])] {
+        let (allowed, sent, asked) = first_registration(
+            40_320_101 + n,
+            requested,
+            nssai.clone(),
+            Some(answer.clone()),
+            |ue| {
+                ue.home_plmn_id = PlmnId::new("999", "70");
+                let ctx = crate::context::amf_self();
+                let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+                ctx.plmn_support[0].s_nssai = vec![s(5)];
+            },
+        )
+        .await;
+        assert_eq!(allowed, Some(vec![s(5)]), "case {n}");
+        assert!(has(&sent, &[0x15, 3, 2, 5, 1]), "case {n}: {sent:02x?}");
+        let info = &asked[0]["slice-info-request-for-registration"];
+        let member = (n == 1).then(|| serde_json::json!([{ "sst": 5 }]));
+        assert_eq!(info.get("requestedNssai"), member.as_ref(), "case {n}");
+        assert!(info["subscribedNssai"].is_array(), "case {n}");
+    }
+
+    // At home, with `amf.ask_nssf: always`.
+    let two = serde_json::json!({
+        "defaultSingleNssais": [{ "sst": 1 }, { "sst": 2, "sd": "00000A" }],
+    });
+    let of_one = Some(configures(serde_json::json!([])));
+    let done = first_registration(40_320_111, &[], two, of_one, |_| {});
+    let (allowed, _, asked) = ALWAYS_ASKED.scope((None, None), done).await;
+    assert_eq!(allowed, Some(vec![s(1)]), "what the NSSF allows");
+    let info = &asked[0]["slice-info-request-for-registration"];
+    assert_eq!(info.get("requestedNssai"), None);
+}
+
 /// **#4011, TS 29.518 Table 6.1.6.2.34-1.** A roamer comes with a mobility registration that
 /// names no home S-NSSAI. The one of the old AMF goes to the NSSF, and stays when the answer
 /// has none.
@@ -1646,12 +1943,16 @@ async fn the_mapping_of_the_old_amf_counts_4011() {
 }
 
 /// **#4011.** A slice that has the value of a subscribed one, and stands for another one at
-/// home, is the NSSF's to decide.
+/// home, is the NSSF's to decide. #4041: each of a roamer is asked about. It gets a new
+/// Configured NSSAI only when the UE has another slice in mind than its value says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slice_that_stands_for_another_one_is_asked_about_4011() {
     let nssai = serde_json::json!({ "defaultSingleNssais": [{ "sst": 1 }] });
-    for (n, home, is_asked) in [(0, 2, true), (1, 1, false)] {
-        let (_, _, asked) = first_registration(7_401_201 + n, &[s(1)], nssai.clone(), None, |ue| {
+    let answer = configures(serde_json::json!([{ "configuredSnssai": { "sst": 1 } }]));
+    for (n, home, is_configured) in [(0, 2, true), (1, 1, false)] {
+        let answer = Some(answer.clone());
+        let id = 7_401_201 + n;
+        let (_, sent, asked) = first_registration(id, &[s(1)], nssai.clone(), answer, |ue| {
             ue.home_plmn_id = PlmnId::new("999", "70");
             let named = crate::slice_mapping::MappedSlice {
                 s_nssai: s(1),
@@ -1660,7 +1961,9 @@ async fn a_slice_that_stands_for_another_one_is_asked_about_4011() {
             crate::slice_mapping::request_names(ue, vec![named]);
         })
         .await;
-        assert_eq!(asked.len(), usize::from(is_asked), "home SST {home}");
+        assert_eq!(asked.len(), 1, "home SST {home}");
+        let configured = registration_accept_of_plain(&sent).configured_nssai;
+        assert_eq!(configured.is_some(), is_configured, "home SST {home}");
     }
 }
 
@@ -1784,6 +2087,9 @@ async fn the_smf_gets_the_home_slice_of_a_session_4011() {
             (6, Some(3), Some("b")),
         ),
         (4, &away, vec![], on(&[6, 2]), (6, Some(2), Some("xr"))),
+        // #4041: subscribed as it is.
+        (9, &away, vec![], on(&[2]), (2, Some(2), Some("xr"))),
+        (10, &own, vec![], on(&[2]), (2, None, Some("xr"))),
         // Not subscribed: it is not taken.
         (5, &away, vec![], on(&[6, 9]), (6, None, None)),
         (6, &own, both.clone(), on(&[5, 1]), (5, None, Some("wrong"))),
@@ -1802,7 +2108,7 @@ async fn the_smf_gets_the_home_slice_of_a_session_4011() {
             let ue = &mut state.amf_ue;
             ue.home_plmn_id = home.clone();
             ue.nr_tai.plmn_id = own.clone();
-            ue.allowed_nssai = vec![s(6), s(5)];
+            ue.allowed_nssai = vec![s(6), s(5), s(2)];
             ue.am_data = Some(serde_json::json!({ "nssai": nssai }));
             ue.smf_select_data = Some(Box::new(select.clone()));
             crate::slice_mapping::put(ue, given);
