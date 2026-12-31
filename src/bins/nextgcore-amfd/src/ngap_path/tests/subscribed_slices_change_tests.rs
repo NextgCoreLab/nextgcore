@@ -530,7 +530,7 @@ async fn a_roamer_loses_the_slice_that_is_gone_at_home_4003() {
     subscribe(&supi, only_first()).await;
     let got = rig.run(id).await;
     let start = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMMAND, 0xD1];
-    let slices = [0x15, 2, 1, 5, 0x91, 0x31, 3, 2, 5, 1, 0x11, 2, 0x10, 6];
+    let slices = [0x15, 3, 2, 5, 1, 0x91, 0x31, 3, 2, 5, 1, 0x11, 2, 0x10, 6];
     assert_eq!(got.nas, [[&start[..], &slices].concat()]);
     rig.complete(id, 0).await;
     assert_eq!(
@@ -544,6 +544,10 @@ async fn a_roamer_loses_the_slice_that_is_gone_at_home_4003() {
         selections[0]["home-plmn-id"],
         json!({ "mcc": "999", "mnc": "70" })
     );
+    // #4011: the NSSF is to give a Configured NSSAI.
+    let info = &selections[0]["slice-info-request-for-registration"];
+    assert_eq!(info["defaultConfiguredSnssaiInd"], true);
+    assert_eq!(info.get("mappingOfNssai"), None, "nothing was known");
     rig.server.forget_ue(id);
 }
 
@@ -567,11 +571,66 @@ async fn a_roamer_keeps_its_mapped_slices_4003() {
     subscribe(&supi, more).await;
     let got = rig.run(id).await;
     let start = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMMAND, 0xD1];
-    let allowed = [0x15, 4, 1, 5, 1, 6, 0x91];
+    let allowed = [
+        0x15, 12, 2, 5, 1, 8, 6, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0xA, 0x91,
+    ];
     let configured = [0x31, 12, 2, 5, 1, 8, 6, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0xA];
     assert_eq!(got.nas, [[&start[..], &allowed, &configured].concat()]);
     rig.complete(id, 0).await;
     assert_eq!(released(&rig.seen, 0).await, NOTHING);
+
+    // #4011: the next question has the mapping of the answer before.
+    rig.asked.lock().expect("asked").selections.clear();
+    subscribe(&supi, both()).await;
+    rig.run(id).await;
+    let selections = std::mem::take(&mut rig.asked.lock().expect("asked").selections);
+    assert_eq!(selections.len(), 1);
+    assert_eq!(
+        selections[0]["slice-info-request-for-registration"]["mappingOfNssai"],
+        json!([
+            { "servingSnssai": { "sst": 5 }, "homeSnssai": { "sst": 1 } },
+            { "servingSnssai": { "sst": 6 }, "homeSnssai": { "sst": 2, "sd": "00000a" } },
+        ])
+    );
+    rig.server.forget_ue(id);
+}
+
+/// #4011, TS 29.531 Table 6.1.6.2.10-1: with `amf.ask_nssf: always` the NSSF is told of the
+/// change for a UE at home too, and the Configured NSSAI is the one that it gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_nssf_configures_the_ue_after_a_change_4011() {
+    let one = json!([{ "configuredSnssai": { "sst": 1 } }]);
+    let allowed = json!([{ "allowedSnssai": { "sst": 1 } }]);
+    let answer = json!({
+        "allowedNssaiList": [{ "allowedSnssaiList": allowed, "accessType": "3GPP_ACCESS" }],
+        "configuredNssai": one,
+    });
+    rig!(rig, Some(answer));
+    let id = 4_011_101;
+    let supi = rig.ue(id);
+    let _served = Serves::set(&[S1, S2]);
+    {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+        ctx.always_ask_nssf = true;
+    }
+    rig.change(id, |s| {
+        s.amf_ue.registration_type = crate::gmm_build::registration_type::INITIAL;
+        s.amf_ue.requested_nssai = vec![S1];
+        s.amf_ue.allowed_nssai = vec![S1];
+    });
+    let mut more = both();
+    more["singleNssais"] = json!([{ "sst": 3 }]);
+    subscribe(&supi, more).await;
+    let got = rig.run(id).await;
+    let selections = std::mem::take(&mut rig.asked.lock().expect("asked").selections);
+    assert_eq!(selections.len(), 1);
+    let info = &selections[0]["slice-info-request-for-registration"];
+    assert_eq!(info["defaultConfiguredSnssaiInd"], true);
+    assert_eq!(info.get("mappingOfNssai"), None);
+    let start = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMMAND, 0xD1];
+    let slices = [0x15, 2, 1, 1, 0x91, 0x31, 2, 1, 1];
+    assert_eq!(got.nas, [[&start[..], &slices].concat()]);
     rig.server.forget_ue(id);
 }
 
@@ -898,6 +957,74 @@ async fn an_initial_registration_tells_the_change_of_the_udm_3959() {
         let accept = registration_accept_of(accepts[0].nas_pdu.as_ref().expect("the accept"));
         assert_eq!(accept.network_slicing_indication, wanted);
     }
+}
+
+/// #4025: an initial registration has the UE's answer with its REGISTRATION COMPLETE, and not
+/// with the one of the gNB. Until then T3550 sends the REGISTRATION ACCEPT again, after the
+/// answer of the gNB without the Initial Context Setup Request. The COMPLETE acknowledges the
+/// slices, and the UE has the radio capability ID that the Accept had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_initial_registration_ends_with_the_answer_of_the_ue_4025() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    rig!(rig, None);
+    let id = 4_025_001;
+    let ran = ran_of(id);
+    rig.ue(id);
+    rig.change(id, |s| {
+        s.registered = false;
+        s.amf_ue.registration_type = crate::gmm_build::registration_type::INITIAL;
+        s.amf_ue.am_data.as_mut().expect("held")["nssai"] = at(both(), 1);
+        s.amf_ue.racs_supported = true;
+        s.amf_ue.ue_radio_capability_id = Some(vec![0x12, 0x34, 0x56]);
+        s.amf_ue.ue_radio_capability_id_known_to_ue = false;
+    });
+    let accept = rig.server.send_registration_accept(ASSOC, id, ran);
+    accept.await.expect("sent");
+    // The Accepts with an Initial Context Setup Request, and those without.
+    let sent = |rig: &mut Rig| {
+        keep_sent_to(&mut rig.server, id);
+        let pdus = take_sent_ngap(&mut rig.server);
+        let setups = pdus.iter().filter_map(|(_, pdu)| decode_ics(pdu));
+        let alone = pdus.iter().filter_map(|(_, pdu)| match decode_sent(pdu) {
+            Sent::DownlinkNas { nas_pdu, .. } => Some(nas_pdu),
+            _ => None,
+        });
+        let setups: Vec<_> = setups.filter_map(|ics| ics.nas_pdu).collect();
+        (setups, alone.collect::<Vec<_>>())
+    };
+    let (setups, alone) = sent(&mut rig);
+    assert_eq!((setups.len(), alone.len()), (1, 0));
+    let accept = registration_accept_of(&setups[0]);
+    assert_eq!(accept.network_slicing_indication, Some(1));
+
+    for has_answer in [false, true] {
+        if has_answer {
+            let answer = crate::ngap_asn1::tests::ics_response_pdu(id, ran);
+            let handled = rig.server.process_ngap_message(ASSOC, &answer).await;
+            handled.expect("handled");
+            sent(&mut rig);
+        }
+        rig.change(id, |s| {
+            s.retx.as_mut().expect("T3550 runs").deadline = Instant::now();
+        });
+        rig.server.process_nas_timers().await.expect("the timers");
+        let (setups, alone) = sent(&mut rig);
+        let wanted = if has_answer { (0, 1) } else { (1, 0) };
+        assert_eq!((setups.len(), alone.len()), wanted, "{has_answer}");
+        let again = registration_accept_of(setups.iter().chain(&alone).next().expect("one"));
+        assert_eq!(again, accept, "{has_answer}");
+    }
+    assert_eq!(rig.acknowledged(id, 0).await, NOTHING, "not by the gNB");
+    let knows = |s: &UeNasContext| s.amf_ue.ue_radio_capability_id_known_to_ue;
+    assert_eq!(rig.server.ue_auth_state.with(id, knows), Some(false));
+
+    rig.registers(id, 0).await;
+    assert_eq!(rig.acknowledged(id, 1).await, [time(1)]);
+    assert_eq!(rig.time(id), Value::Null);
+    let ends = |s: &UeNasContext| (s.registered, s.retx.is_none(), knows(s));
+    let ended = rig.server.ue_auth_state.with(id, ends);
+    assert_eq!(ended, Some((true, true, true)));
+    rig.server.forget_ue(id);
 }
 
 /// The identifiers of the IEs of a plain message behind its header, a half-octet one as `x0`.

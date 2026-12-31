@@ -318,7 +318,19 @@ nsacf:
 Each entry maps to an S-NSSAI `{sst, sd?}`; NSACF admits UEs / PDU sessions up to
 `max_ues` / `max_pdu_sessions` (TS 29.536). An absent limit means that count is
 uncapped for the slice; an S-NSSAI with no matching quota entry is treated as
-not-NSAC-subject (`SLICE_NOT_FOUND`). The other advanced NFs (`nwdaf.yaml`,
+not-NSAC-subject (`SLICE_NOT_FOUND`).
+
+The session of a roamer counts for the S-NSSAI of this PLMN and for the mapped one of its home
+PLMN (TS 23.502 §4.2.11.5.1). An entry with `plmn` is the maximum for the second one:
+
+```yaml
+    - sst: 1
+      plmn: { mcc: "262", mnc: "01" }   # SST 1 of the home PLMN 262-01, for its roamers here
+      max_ues: 100
+      max_pdu_sessions: 200
+```
+
+The other advanced NFs (`nwdaf.yaml`,
 `lmf.yaml`, `mbsmf.yaml`, `ees.yaml`, `pin.yaml`, `dccf.yaml`, `ucmf.yaml`) also
 live under `configs/5gc/`.
 

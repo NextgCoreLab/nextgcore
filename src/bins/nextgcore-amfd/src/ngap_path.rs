@@ -1484,6 +1484,23 @@ struct NasRetx {
     nas: RetxNas,
 }
 
+impl NasRetx {
+    /// The gNB has set up the context: a Registration Accept is sent again in a Downlink NAS
+    /// Transport, and not with the Initial Context Setup Request that had it first (#4025).
+    /// [`reprotected_retransmission`] puts the protected message in.
+    fn leaves_the_context_setup(&mut self, amf_ue_ngap_id: u64, ran_ue_ngap_id: u32) {
+        let (NasProcTimer::T3550, RetxNas::Protected { plain, .. }) = (self.timer, &self.nas)
+        else {
+            return;
+        };
+        let transport = crate::ngap_asn1::build_downlink_nas_transport_asn1;
+        match transport(amf_ue_ngap_id, ran_ue_ngap_id, plain) {
+            Some(pdu) => self.ngap_pdu = pdu,
+            None => log::error!("Failed to build the Registration Accept's T3550 PDU"),
+        }
+    }
+}
+
 /// The downlink NAS message a [`NasRetx`] retransmits (#2405).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RetxNas {
@@ -7535,6 +7552,10 @@ impl NgapServer {
                 } else {
                     state.reauth_rollback.or(kept)
                 };
+                if accept_under_current_context && !req.requested_nssai.is_empty() {
+                    let named = req.requested_mapping.clone();
+                    crate::slice_mapping::request_names(&mut state.amf_ue, named);
+                }
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
                 if accept_under_current_context {
                     let requested = req.requested_nssai;
@@ -9375,6 +9396,7 @@ impl NgapServer {
             // The Requested NSSAI comes from the integrity-protected replay only (TS 24.501
             // §4.4.6). Without one the subscription and the PLMN decide.
             state.amf_ue.requested_nssai.clear();
+            crate::slice_mapping::request_names(&mut state.amf_ue, Vec::new());
             state.amf_ue.power_saving_asked = Default::default();
             state.procedure.placement = placement;
             // The UE is authenticated, so it has the 5G-GUTI its request named.
@@ -9392,6 +9414,7 @@ impl NgapServer {
                 state.eps_algorithms.proved = true;
                 request.store_ies(state);
                 state.amf_ue.requested_nssai = request.requested_nssai;
+                crate::slice_mapping::request_names(&mut state.amf_ue, request.requested_mapping);
                 if session_ies.is_some() {
                     state.registration_session_ies = session_ies;
                 }
@@ -14787,6 +14810,8 @@ impl NgapServer {
         let mut request_type: Option<u8> = None;
         // #2793: the S-NSSAI (IEI 0x22, TLV, TS 24.501 §9.11.2.8) of the PDU session.
         let mut s_nssai: Option<SNssai> = None;
+        // #4011: the one of the home PLMN that it is mapped to.
+        let mut home_s_nssai: Option<SNssai> = None;
         // #2256: Additional information (IEI 0x24, TLV, TS 24.501 §8.2.10.7): the
         // routing information of an LPP/SLPP container (§5.4.5.2.5 cases c/c1).
         let mut additional_information: Option<Vec<u8>> = None;
@@ -14801,7 +14826,11 @@ impl NgapServer {
                 0x22 if pos + 1 < nas.len() => {
                     let l = nas[pos + 1] as usize;
                     if let Some(value) = nas.get(pos + 2..pos + 2 + l) {
-                        s_nssai = crate::slice_selection::parse_snssai_value(value);
+                        (s_nssai, home_s_nssai) =
+                            match crate::slice_selection::parse_snssai_value(value) {
+                                Some((s_nssai, home)) => (Some(s_nssai), home),
+                                None => (None, None),
+                            };
                     }
                     pos += 2 + l;
                 }
@@ -14901,6 +14930,15 @@ impl NgapServer {
                     self.ul_request_types.insert(key, request_type);
                 }
                 if let (Some(key), Some(s_nssai)) = (key, s_nssai) {
+                    if let Some(home) = home_s_nssai {
+                        let one = crate::slice_mapping::MappedSlice {
+                            s_nssai: s_nssai.clone(),
+                            home,
+                        };
+                        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+                            crate::slice_mapping::session_names(&mut s.amf_ue, one)
+                        });
+                    }
                     self.ul_named_slices.insert(key, s_nssai);
                 }
                 if let (Some(key), Some(&0xC1)) = (key, container.get(3)) {
@@ -17294,6 +17332,7 @@ impl NgapServer {
             .map(|d| crate::slice_selection::subscribed_from_json(&d["nssai"]))
             .unwrap_or_default();
         let mut allowed = state.amf_ue.allowed_nssai.clone();
+        let subscribed = crate::slice_mapping::subscribed_of(&state.amf_ue, &allowed, &subscribed);
         // #3912: none on a slice that is no longer subscribed, or without a slice.
         if state.slice_change.due {
             let slices: Vec<SNssai> = subscribed.iter().map(|s| s.s_nssai.clone()).collect();
@@ -17325,17 +17364,32 @@ impl NgapServer {
         if is_emergency_request_type(request_type) {
             return Ok(Some(self.emergency.emergency_dnn().to_string()));
         }
-        let held = |s: &mut UeNasContext| s.amf_ue.smf_select_data.clone();
-        let data = self.ue_auth_state.with_mut(amf_ue_ngap_id, held).flatten();
-        let configured = crate::context::amf_self()
+        // The subscription has the S-NSSAIs of the home PLMN (#4011).
+        let held = |s: &mut UeNasContext| {
+            let slice = crate::slice_mapping::as_subscribed(&s.amf_ue, slice);
+            (s.amf_ue.smf_select_data.clone(), slice)
+        };
+        let held = self.ue_auth_state.with_mut(amf_ue_ngap_id, held);
+        let (data, subscribed) = held.unwrap_or_else(|| (None, slice.clone()));
+        let mut configured = crate::context::amf_self()
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .default_dnn
             .clone();
+        // The configured DNNs are for the slices of this PLMN.
+        configured.retain(|c| {
+            crate::slice_selection::same_slices(
+                std::slice::from_ref(&c.s_nssai),
+                std::slice::from_ref(slice),
+            )
+        });
+        for one in &mut configured {
+            one.s_nssai = subscribed.clone();
+        }
         let refused = |why| (GmmCause::DnnNotSupportedOrNotSubscribedInTheSlice, why);
-        let dnn =
-            crate::smf_selection::determine_dnn(data.as_deref(), slice, requested, &configured)
-                .map_err(|_| refused(": its DNN is not subscribed for the S-NSSAI"))?;
+        let (data, slice) = (data.as_deref(), &subscribed);
+        let dnn = crate::smf_selection::determine_dnn(data, slice, requested, &configured)
+            .map_err(|_| refused(": its DNN is not subscribed for the S-NSSAI"))?;
         if is_emergency_dnn(dnn.as_deref()) {
             return Err(refused(
                 ": the emergency DNN is for emergency requests only",
@@ -17365,6 +17419,9 @@ impl NgapServer {
                 origination_timestamp: Some(p.origination_timestamp.clone()),
                 sm_context_status_key: status_key,
                 sm_context_status_nonce: Some(p.status_nonce.clone()),
+                home_s_nssai: (!is_emergency_request_type(p.request_type))
+                    .then(|| crate::slice_mapping::home_slice(&state.amf_ue, &p.s_nssai))
+                    .flatten(),
                 request_type: p
                     .request_type
                     .and_then(crate::sbi_path::request_type_for_smf),
@@ -25229,8 +25286,8 @@ impl NgapServer {
     /// The gNB has set up AS-layer security and delivered the piggybacked
     /// Registration Accept to the UE. The AMF marks the UE context as
     /// established and transitions the GMM FSM out of InitialContextSetup; the
-    /// NAS-layer Registration Complete then drives the move to Registered. The
-    /// ICS-based retransmission timer is cleared since the gNB has the NAS PDU.
+    /// NAS-layer Registration Complete then drives the move to Registered. T3550
+    /// goes on until it comes, and sends the Accept again without the request.
     ///
     /// Decoded with the generated codec (#417 stage 7), which applies the §10.3.4.2
     /// rules for a RESPONSE: a not-comprehended "ignore IE and notify sender" IE is
@@ -25345,13 +25402,12 @@ impl NgapServer {
         let updated = self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
             state.initial_context_setup_response_received = true;
             state.ics_requested_psis.clear();
-            // The gNB has the Registration Accept; stop retransmitting the ICS request of an
-            // initial registration. What else waits for the UE's answer goes on: the
-            // Accept of an update is sent again on its own (T3550, TS 24.501 §5.5.1.3.8 c)).
-            let registered = state.registered;
-            state
-                .retx
-                .take_if(|r| !registered && r.timer == NasProcTimer::T3550);
+            // The gNB has the Registration Accept, the UE maybe not: T3550 goes on until its
+            // COMPLETE (TS 24.501 §5.5.1.2.4), with the Accept on its own from here on.
+            let ran_ue_ngap_id = state.ran_ue_ngap_id;
+            if let Some(retx) = &mut state.retx {
+                retx.leaves_the_context_setup(amf_ue_ngap_id, ran_ue_ngap_id);
+            }
             // Leave InitialContextSetup; Registration Complete moves the FSM to
             // Registered (TS 24.501 §5.5.1.2.4).
             state.gmm_fsm.transition_to_registered();
@@ -27722,6 +27778,8 @@ struct ParsedRegistrationRequest {
     plmn: Option<PlmnId>,
     sec_cap: Option<UeSecurityCapability>,
     requested_nssai: Vec<SNssai>,
+    /// The home S-NSSAIs that the Requested NSSAI names.
+    requested_mapping: Vec<crate::slice_mapping::MappedSlice>,
     /// The NID of the SNPN that assigned the 5G-GUTI, when it is another one than the SNPN
     /// the UE registers with (IEI 0x32, §8.2.6.36). Not the one that serves the UE.
     guti_nid: Option<String>,
@@ -28018,6 +28076,8 @@ fn build_sm_context_identity(
         request_type: None,
         // #1222: TS 23.502 §4.3.2.2.1 step 3.
         message_priority: state.and_then(|s| crate::sbi_path::priority_message_priority(&s.amf_ue)),
+        // Set by the establishment, which knows the slice (#4011).
+        home_s_nssai: None,
     }
 }
 
@@ -28755,7 +28815,8 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                 }
                 let len = nas[pos + 1] as usize;
                 if pos + 2 + len <= nas.len() {
-                    req.requested_nssai = parse_nssai_value(&nas[pos + 2..pos + 2 + len]);
+                    (req.requested_nssai, req.requested_mapping) =
+                        parse_nssai_value(&nas[pos + 2..pos + 2 + len]);
                     // Requested NSSAI is a NON-cleartext IE (TS 24.501 §4.4.6).
                     req.presencemask |= reg_present::REQUESTED_NSSAI;
                 }
@@ -28976,29 +29037,29 @@ fn parse_uav_tracking_report(
     })
 }
 
-/// Parse an NSSAI IE value into S-NSSAIs (TS 24.501 Section 9.11.3.37)
-fn parse_nssai_value(data: &[u8]) -> Vec<SNssai> {
-    let mut out = Vec::new();
+/// Parse an NSSAI IE value into S-NSSAIs (TS 24.501 Section 9.11.3.37), and those of the home
+/// PLMN that some of them are mapped to. One of a length that there is not is left out.
+fn parse_nssai_value(data: &[u8]) -> (Vec<SNssai>, Vec<crate::slice_mapping::MappedSlice>) {
+    let (mut out, mut mapped) = (Vec::new(), Vec::new());
     let mut pos = 0;
     while pos < data.len() {
         let len = data[pos] as usize;
         if len == 0 || pos + 1 + len > data.len() {
             break;
         }
-        let sst = data[pos + 1];
-        let sd = if len >= 4 {
-            Some(
-                ((data[pos + 2] as u32) << 16)
-                    | ((data[pos + 3] as u32) << 8)
-                    | data[pos + 4] as u32,
-            )
-        } else {
-            None
-        };
-        out.push(SNssai { sst, sd });
+        let value = &data[pos + 1..pos + 1 + len];
+        if let Some((s_nssai, home)) = crate::slice_selection::parse_snssai_value(value) {
+            if let Some(home) = home {
+                mapped.push(crate::slice_mapping::MappedSlice {
+                    s_nssai: s_nssai.clone(),
+                    home,
+                });
+            }
+            out.push(s_nssai);
+        }
         pos += 1 + len;
     }
-    out
+    (out, mapped)
 }
 
 /// Parse a SUCI mobile identity content (TS 24.501 Section 9.11.3.4)
@@ -31665,7 +31726,8 @@ mod tests {
         // [1, sst1] + [4, sst2, sd...]
         assert_eq!(nssai, vec![1, 1, 4, 2, 0x01, 0x02, 0x03]);
         // Round-trip through the registration-request NSSAI parser
-        let parsed = parse_nssai_value(&nssai);
+        let (parsed, mapped) = parse_nssai_value(&nssai);
+        assert_eq!(mapped, []);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].sst, 1);
         assert_eq!(parsed[1].sd, Some(0x010203));
@@ -51076,8 +51138,12 @@ mod tests {
         });
         ngap.ue_auth_state.insert(amf_ue_ngap_id, ue_ctx);
 
-        // The replayed request ends with a UE STATE INDICATION in a UE policy container.
+        // The replayed request ends with a UE STATE INDICATION in a UE policy container. #4011:
+        // SST 1 of its Requested NSSAI stands for SST 7 at home.
         let mut smc = smc_with_replayed_caps(0xF0, 0xF0);
+        let at = smc.windows(4).position(|w| w == [0x2F, 2, 1, 1]);
+        let at = at.expect("a Requested NSSAI");
+        smc.splice(at..at + 4, [0x2F, 3, 2, 1, 7]);
         smc.extend_from_slice(&[0x85, 0x7B, 0x00, 0x03, 0x01, 0x04, 0xAB]);
         let len = (smc.len() - 6) as u16;
         smc[4..6].copy_from_slice(&len.to_be_bytes());
@@ -51102,6 +51168,11 @@ mod tests {
             vec![1],
             "the Requested NSSAI from the protected replay"
         );
+        let mut roamer = state.amf_ue.clone();
+        roamer.home_plmn_id = PlmnId::new("999", "70");
+        let mapped = crate::slice_mapping::of_requested(&roamer);
+        let mapped = mapped.iter().map(|m| (m.s_nssai.sst, m.home.sst));
+        assert_eq!(mapped.collect::<Vec<_>>(), [(1, 7)]);
         assert!(
             state.pei_requested,
             "the Identity Request for the PEI is recorded"
@@ -54984,12 +55055,18 @@ mod tests {
         ngap.arm_retx(
             amf_ue_ngap_id,
             NasProcTimer::T3550,
-            vec![0x00, 0x0e],
-            RetxNas::Plain,
+            THE_REQUEST.to_vec(),
+            RetxNas::Protected {
+                plain: vec![0x7e, 0, 0x42],
+                sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            },
         );
     }
 
-    /// `(response received, FSM state, T3550 armed)` for the UE.
+    /// Stands for the Initial Context Setup Request.
+    const THE_REQUEST: [u8; 2] = [0x00, 0x0e];
+
+    /// `(response received, FSM state, T3550 sends the request again)` for the UE.
     fn ics_progress(
         ngap: &NgapServer,
         amf_ue_ngap_id: u64,
@@ -54998,17 +55075,18 @@ mod tests {
         (
             state.initial_context_setup_response_received,
             state.gmm_fsm.state,
-            state.retx.is_some(),
+            state.retx.expect("T3550 runs").ngap_pdu == THE_REQUEST,
         )
     }
 
     /// **#417 stage 7.** An ICS Response entering at `process_ngap_message` --
     /// procedure 14, SuccessfulOutcome -- establishes the context: the response is
-    /// recorded, the FSM leaves InitialContextSetup and T3550 stops. It does so with a
+    /// recorded, the FSM leaves InitialContextSetup and T3550 goes on without the request
+    /// (#4025). It does so with a
     /// not-comprehended IE marked ignore or notify, and with no RAN UE NGAP ID (which
     /// is criticality ignore), all of which the hand-written parser refused or
     /// reported nothing for; one marked reject terminates the procedure locally and
-    /// leaves the UE waiting, T3550 still armed to retransmit.
+    /// leaves the UE waiting, and T3550 sends the request again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ics_response_through_dispatch_applies_section_10_3_4() {
         use crate::gmm_sm::GmmState::{InitialContextSetup, Registered};

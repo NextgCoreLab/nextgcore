@@ -524,7 +524,7 @@ mod tests {
     use crate::context::SNssai;
 
     fn quota(sst: u8, sd: Option<u32>, max_ues: u64, admitted: usize) -> SliceQuota {
-        let mut quota = SliceQuota::new(1, SNssai { sst, sd }, max_ues, 100);
+        let mut quota = SliceQuota::new(1, SNssai::new(sst, sd), max_ues, 100);
         for i in 0..admitted {
             let all = crate::context::AccessSet::all();
             let supi = format!("imsi-00101000000{i:04}");

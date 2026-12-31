@@ -5657,6 +5657,8 @@ pub struct AmfUe {
     pub last_visited_plmn_id: PlmnId,
     /// Requested NSSAI
     pub requested_nssai: Vec<SNssai>,
+    /// The home S-NSSAIs of its slices, for a UE of another PLMN.
+    pub slice_mapping: crate::slice_mapping::SliceMapping,
     /// Allowed NSSAI
     pub allowed_nssai: Vec<SNssai>,
     /// Rejected NSSAI: not available in the current registration area
@@ -5955,6 +5957,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("ue_location_timestamp", &self.ue_location_timestamp);
         d.field("last_visited_plmn_id", &self.last_visited_plmn_id);
         d.field("requested_nssai", &self.requested_nssai);
+        d.field("slice_mapping", &self.slice_mapping);
         d.field("allowed_nssai", &self.allowed_nssai);
         d.field("rejected_nssai", &self.rejected_nssai);
         d.field("rejected_nssai_in_plmn", &self.rejected_nssai_in_plmn);
@@ -6525,6 +6528,7 @@ impl AmfUe {
             ue_location_timestamp: 0,
             last_visited_plmn_id: PlmnId::default(),
             requested_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
+            slice_mapping: Default::default(),
             allowed_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai_in_plmn: Vec::new(),

@@ -817,6 +817,7 @@ async fn complete_with_subscription(
     // The UE policy association is created after the Registration Accept
     // ([`NgapServer::create_ue_policy_association`], #91).
 
+    context_transfer::take_over_slice_mapping(ue);
     let known = ue.procedure.placement.as_ref();
     let known = known.and_then(|placement| placement.nssf.as_ref());
     let admitted = select_slices(
@@ -887,6 +888,7 @@ async fn select_slices(
     let nf_id = amf_instance_id();
     let requested = &ue.requested_nssai;
     *slices = subscription.select(requested, &supported, add_subscribed);
+    slices.mapping = crate::slice_mapping::given(ue);
     let knows_groups = ue.gmm_capability.nssrg;
     // #2815, TS 23.501 §5.15.5.2.1 (B): a requested and subscribed slice this AMF does not
     // serve is the NSSF's to decide.
@@ -897,7 +899,10 @@ async fn select_slices(
         && crate::operator_barring::is_roaming(ue);
     let is_needed = known.is_some()
         || !slices.rejected_in_area.is_empty()
-        || (is_mapped && (!slices.rejected_in_plmn.is_empty() || slices.allowed.is_empty()));
+        || (is_mapped
+            && (!slices.rejected_in_plmn.is_empty()
+                || slices.allowed.is_empty()
+                || crate::slice_mapping::requests_another(ue)));
     // `amf.ask_nssf`: for the rest that it says.
     let is_asked = always_ask
         && !subscription.has_none
@@ -933,20 +938,28 @@ async fn select_slices(
         match answer {
             Ok(answer) => {
                 use crate::slice_selection::{apply_nssf, apply_nssf_to_roamer};
-                let own = std::mem::take(slices);
+                let mut own = std::mem::take(slices);
+                let mut mapping = answer.mapping();
+                if mapping.is_empty() {
+                    mapping = std::mem::take(&mut own.mapping);
+                }
                 *slices = match is_mapped {
                     true => apply_nssf_to_roamer(own, &answer, subscription, &supported),
                     false => apply_nssf(own, &answer),
                 };
+                slices.mapping = mapping;
                 slices.information = answer.information(ue, subscription);
                 let information = slices.information.as_deref();
                 let without_groups = answer.without_groups(ue, subscription, information);
                 // §5.15.5.2.1: the AMF provides the UE with the Configured NSSAI that the
                 // NSSF returns. Not at each registration when it is asked at each: only when
-                // the UE has groups to delete.
-                slices.configured = if is_needed {
+                // the UE has groups to delete, or its subscribed slices changed.
+                slices.configured = if is_needed || ue.slicing_subscription_changed {
                     let configured = match is_mapped {
-                        true => answer.configured_for_roamer(&slices.allowed),
+                        true => {
+                            let known = crate::slice_mapping::subscribed_only(ue, subscription);
+                            answer.configured_for_roamer(&slices.allowed, &known)
+                        }
                         false => answer.configured,
                     };
                     ConfiguredNssai::for_ue(configured, subscription, knows_groups)
@@ -1245,6 +1258,7 @@ impl NgapServer {
         ue.rejected_nssai_in_plmn = slices.rejected_in_plmn;
         ue.configured_nssai = slices.configured;
         crate::slice_information::put(ue, slices.information);
+        crate::slice_mapping::put(ue, slices.mapping);
         let reject = match outcome {
             Ok(admitted) => {
                 ue.slice_admission_granted = admitted.granted;
@@ -1489,6 +1503,7 @@ impl NgapServer {
         state.amf_ue.rejected_nssai_in_plmn = slices.rejected_in_plmn;
         state.amf_ue.configured_nssai = slices.configured;
         crate::slice_information::put(&mut state.amf_ue, slices.information);
+        crate::slice_mapping::put(&mut state.amf_ue, slices.mapping);
         state.amf_ue.slice_admission_granted = admitted.granted;
         // #1942, TS 23.502 §4.2.11.2 / TS 24.501 §5.5.1.2.4: an S-NSSAI whose
         // maximum number of UEs is reached is rejected, and the registration goes

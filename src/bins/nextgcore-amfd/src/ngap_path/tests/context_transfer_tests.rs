@@ -293,6 +293,47 @@ async fn move_in(id: u64, how: Move, sessions: impl FnOnce(u16) -> Value) -> Mov
     }
 }
 
+/// #4011: a registration takes what the old AMF says of the slices of a roamer, when that AMF
+/// is of the same PLMN and the context is that of the UE.
+#[test]
+fn a_registration_takes_the_slice_mapping_over_4011() {
+    let serving = PlmnId::new("001", "01");
+    let supi = "imsi-999700000004011";
+    for (of_amf, of_ue, access, is_taken) in [
+        (serving.clone(), supi, "3GPP_ACCESS", true),
+        (PlmnId::new("001", "02"), supi, "3GPP_ACCESS", false),
+        (
+            serving.clone(),
+            "imsi-999700000004012",
+            "3GPP_ACCESS",
+            false,
+        ),
+        (serving.clone(), supi, "NON_3GPP_ACCESS", false),
+    ] {
+        let mut state = UeNasContext::new(4_011_001, 1, ASSOC, false);
+        state.amf_ue.supi = Some(supi.to_string());
+        state.amf_ue.nr_tai.plmn_id = serving.clone();
+        let mut presented = foreign_guti_1731(1);
+        presented.plmn_id = of_amf;
+        let mapping = json!([{ "mappedSnssai": { "sst": 5 }, "hSnssai": { "sst": 1 } }]);
+        state.pending_context_transfer = Some(Box::new(PendingContextTransfer {
+            peer_host: "127.0.0.1".to_string(),
+            peer_port: 1,
+            presented,
+            supi: of_ue.to_string(),
+            ue_context: json!({
+                "mmContextList": [{ "accessType": access, "nssaiMappingList": mapping }],
+            }),
+            to_release: Vec::new(),
+            own_updates: Arc::default(),
+        }));
+        context_transfer::take_over_slice_mapping(&mut state);
+        let five = SNssai { sst: 5, sd: None };
+        let home = crate::slice_mapping::home_slice(&state.amf_ue, &five);
+        assert_eq!(home.map(|h| h.sst), is_taken.then_some(1));
+    }
+}
+
 /// #2821: a session goes on at the SMF that has it, which is told of this AMF. The ones that
 /// cannot are named to the old AMF and to the UE: on a slice that is not allowed, refused by
 /// the SMF, or without what an AMF needs.

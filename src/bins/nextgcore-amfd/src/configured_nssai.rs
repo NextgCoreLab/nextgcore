@@ -27,7 +27,7 @@ impl ConfiguredSlice {
     }
 
     /// As the UE gets it (TS 24.501 §9.11.2.8).
-    fn to_nas(&self) -> nextgcore_nas::common::types::SNssai {
+    pub(crate) fn to_nas(&self) -> nextgcore_nas::common::types::SNssai {
         let sd = |s: &SNssai| s.sd.map(|sd| [(sd >> 16) as u8, (sd >> 8) as u8, sd as u8]);
         let own = normal(&self.s_nssai);
         let home = self.home.as_ref().map(normal);

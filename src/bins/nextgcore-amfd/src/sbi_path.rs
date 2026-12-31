@@ -2033,6 +2033,9 @@ pub struct SmContextIdentity {
     /// #1518: the establishment's `sm_context_status_nonce` (one per new PDU
     /// session). The token is sent only with both the key and the nonce.
     pub sm_context_status_nonce: Option<String>,
+    /// `hplmnSnssai`: the S-NSSAI of the home PLMN that the session's one stands for, for a UE
+    /// of another PLMN (#4011). `None` omits it.
+    pub home_s_nssai: Option<crate::context::SNssai>,
 }
 
 /// #1222: the `RequestType` of SmContextCreateData (TS 29.502 §6.1.6.3.5) for the
@@ -2173,6 +2176,11 @@ fn build_create_sm_context_request(
     // absent (TS 23.501 §5.6.1), which is the NF that owns that decision.
     if let Some(dnn) = dnn {
         obj.insert("dnn".to_string(), serde_json::json!(dnn));
+    }
+
+    if let Some(home) = &identity.home_s_nssai {
+        let home = crate::slice_selection::snssai_to_json(home);
+        obj.insert("hplmnSnssai".to_string(), home);
     }
 
     // Issue #73: the serving PLMN comes from the GUAMI/TAI, not a literal. When
@@ -8954,6 +8962,7 @@ mod tests {
             origination_timestamp: Some("Fri, 23 Oct 2026 10:00:00.980 GMT".to_string()),
             request_type: None,
             message_priority: None,
+            home_s_nssai: None,
         }
     }
 

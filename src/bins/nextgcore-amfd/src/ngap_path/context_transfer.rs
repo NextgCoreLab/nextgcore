@@ -222,6 +222,20 @@ fn transferred_session(psi: u8, context: &serde_json::Value) -> Option<Transferr
     })
 }
 
+/// Take the home S-NSSAIs of the slices from the context that the old AMF transferred for `ue`.
+/// They are for the PLMN of that AMF (TS 29.518 Table 6.1.6.2.34-1).
+pub(super) fn take_over_slice_mapping(ue: &mut UeNasContext) {
+    let serving = &ue.amf_ue.nr_tai.plmn_id;
+    let pending = ue.pending_context_transfer.as_ref().filter(|pending| {
+        ue.amf_ue.supi.as_ref() == Some(&pending.supi) && pending.presented.plmn_id == *serving
+    });
+    let contexts = pending.and_then(|pending| pending.ue_context["mmContextList"].as_array());
+    let of_3gpp = |c: &&serde_json::Value| c["accessType"] == "3GPP_ACCESS";
+    if let Some(context) = contexts.and_then(|list| list.iter().find(of_3gpp)) {
+        crate::slice_mapping::take_over(&mut ue.amf_ue, context);
+    }
+}
+
 /// Tell the SMFs of the sessions in the context the old AMF transferred for `ue` that this
 /// AMF serves the UE now (TS 23.502 §4.2.2.2.2 step 17, TS 29.502 §5.2.2.3.1). `allowed` is
 /// the Allowed NSSAI of the registration.

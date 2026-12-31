@@ -210,6 +210,9 @@ pub struct StoredUeContext {
     pub access_type: u8,
     pub registration_type: u8,
     pub requested_nssai: Vec<SNssai>,
+    /// Absent in a record written before it was kept (#4011).
+    #[serde(default)]
+    pub slice_mapping: crate::slice_mapping::SliceMapping,
     pub allowed_nssai: Vec<SNssai>,
     pub rejected_nssai: Vec<SNssai>,
     pub ue_ambr: Bitrate,
@@ -997,6 +1000,7 @@ impl NgapServer {
             access_type: ue.access_type,
             registration_type: ue.registration_type,
             requested_nssai: ue.requested_nssai.clone(),
+            slice_mapping: ue.slice_mapping.clone(),
             allowed_nssai: ue.allowed_nssai.clone(),
             rejected_nssai: ue.rejected_nssai.clone(),
             slices_changed: state.slice_change.is_open() || ue.no_slice_left,
@@ -1432,6 +1436,7 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.access_type = rec.access_type;
     ue.registration_type = rec.registration_type;
     ue.requested_nssai = rec.requested_nssai.clone();
+    ue.slice_mapping = rec.slice_mapping.clone();
     ue.allowed_nssai = rec.allowed_nssai.clone();
     ue.rejected_nssai = rec.rejected_nssai.clone();
     ue.ue_ambr = rec.ue_ambr.clone();

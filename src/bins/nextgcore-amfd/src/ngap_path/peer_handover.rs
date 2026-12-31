@@ -163,13 +163,13 @@ impl NgapServer {
 
         let mut state = UeNasContext::new(id, 0, 0, crate::context::nas_security_canary());
         let ue = &mut state.amf_ue;
+        ue.nr_tai = arrival.tai;
         crate::namf_server::apply_ue_context_json(ue, &arrival.ue_context);
         ue.supi = Some(arrival.supi.clone());
         let for_target = arrival.security.apply(ue);
         let new_as_key = for_target.new_as_key;
         let new_as_key = new_as_key.map(|kgnb| super::as_rekeying::SentAsKey::given(ue, kgnb));
         ue.security_context_available = true;
-        ue.nr_tai = arrival.tai;
         ue.allowed_nssai = allowed;
         ue.ue_radio_capability = arrival.radio_capability.unwrap_or_default();
         ue.ue_radio_capability_for_paging = arrival.radio_capability_for_paging.unwrap_or_default();

@@ -7,6 +7,7 @@
 use crate::configured_nssai::{ConfiguredNssai, ConfiguredSlice};
 use crate::context::{AmfUe, PlmnId, SNssai};
 use crate::sbi_path::{SbiError, SbiResult};
+use crate::slice_mapping::MappedSlice;
 
 /// The most S-NSSAIs an Allowed NSSAI, and a Requested NSSAI, has (TS 24.501 §9.11.3.37).
 pub const MAX_ALLOWED: usize = 8;
@@ -48,15 +49,23 @@ pub fn shown(list: &[SNssai]) -> String {
     list.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
-/// The value part of an S-NSSAI IE (TS 24.501 §9.11.2.8). The mapped HPLMN S-NSSAI is not
-/// kept. `None` for a length the table does not have.
-pub fn parse_snssai_value(value: &[u8]) -> Option<SNssai> {
-    let sd = match value.len() {
-        1 | 2 => None,
-        4 | 5 | 8 => Some(u32::from_be_bytes([0, value[1], value[2], value[3]])),
-        _ => return None,
+/// The value part of an S-NSSAI IE (TS 24.501 §9.11.2.8): the S-NSSAI, and the mapped HPLMN
+/// S-NSSAI when it has one. `None` for a length the table does not have.
+pub fn parse_snssai_value(value: &[u8]) -> Option<(SNssai, Option<SNssai>)> {
+    let one = |sst: u8, sd: Option<&[u8]>| {
+        let sd = sd.map(|sd| sd.iter().fold(0, |all, octet| all << 8 | u32::from(*octet)));
+        normal(&SNssai { sst, sd })
     };
-    Some(normal(&SNssai { sst: value[0], sd }))
+    Some(match *value {
+        [sst] => (one(sst, None), None),
+        [sst, home] => (one(sst, None), Some(one(home, None))),
+        [sst, ref sd @ ..] if sd.len() == 3 => (one(sst, Some(sd)), None),
+        [sst, ref sd @ .., home] if sd.len() == 3 => (one(sst, Some(sd)), Some(one(home, None))),
+        [sst, a, b, c, home, ref home_sd @ ..] if home_sd.len() == 3 => {
+            (one(sst, Some(&[a, b, c])), Some(one(home, Some(home_sd))))
+        }
+        _ => return None,
+    })
 }
 
 /// A Subscribed S-NSSAI (TS 23.501 §5.15.3).
@@ -255,6 +264,9 @@ pub struct Selection {
     pub no_common_group: Vec<SNssai>,
     /// The new Configured NSSAI for the UE, when it gets one.
     pub configured: Option<Box<ConfiguredNssai>>,
+    /// The home S-NSSAIs of the slices of a UE of another PLMN, as the NSSF says it, or as it
+    /// was known before.
+    pub mapping: Vec<MappedSlice>,
     /// What else the NSSF said, when it was asked and answered.
     pub information: Option<Box<crate::slice_information::SliceInformation>>,
 }
@@ -468,17 +480,42 @@ impl NssfAnswer {
         all.find_map(|m| m.home.as_ref().filter(|_| normal(&m.s_nssai) == normal(s)))
     }
 
+    /// The home S-NSSAIs that it names, those of the allowed slices first.
+    pub(crate) fn mapping(&self) -> Vec<MappedSlice> {
+        let all = self.mapped.iter().chain(&self.configured);
+        let mapped = all.filter_map(|m| {
+            Some(MappedSlice {
+                s_nssai: m.s_nssai.clone(),
+                home: m.home.clone()?,
+            })
+        });
+        mapped.collect()
+    }
+
     /// The Configured NSSAI for a UE of another PLMN: what it says, else the slices of
-    /// `allowed` with their mapping. The subscription has none of this PLMN.
-    pub(crate) fn configured_for_roamer(&self, allowed: &[SNssai]) -> Vec<ConfiguredSlice> {
-        if !self.configured.is_empty() {
-            return self.configured.clone();
-        }
+    /// `allowed` with their mapping. The subscription has none of this PLMN. `known` is the
+    /// mapping of the slices that the answer has without one.
+    pub(crate) fn configured_for_roamer(
+        &self,
+        allowed: &[SNssai],
+        known: &[MappedSlice],
+    ) -> Vec<ConfiguredSlice> {
         let of_allowed = allowed.iter().map(|s| ConfiguredSlice {
             s_nssai: s.clone(),
-            home: self.home_of(s).cloned(),
+            home: None,
         });
-        of_allowed.collect()
+        let mut configured = match self.configured.is_empty() {
+            true => of_allowed.collect(),
+            false => self.configured.clone(),
+        };
+        for one in configured.iter_mut().filter(|one| one.home.is_none()) {
+            let known = known
+                .iter()
+                .find(|m| normal(&m.s_nssai) == normal(&one.s_nssai));
+            let home = self.home_of(&one.s_nssai);
+            one.home = home.or(known.map(|m| &m.home)).cloned();
+        }
+        configured
     }
 
     /// What it says about the slices of `ue` beside which are allowed. `None` when it says
@@ -644,6 +681,22 @@ fn nssf_target(nf_id: &str, ue: &AmfUe, subscription: &Subscription) -> String {
     }
     if crate::slice_information::knows_groups(ue) {
         info["nsagSupported"] = true.into();
+    }
+    // For a UE of another PLMN, as the subscribed ones are of its own (#4011).
+    let mapped = crate::slice_mapping::of_requested(ue);
+    let mapped = mapped.iter().take(MAX_ALLOWED).map(|m| {
+        serde_json::json!({
+            "servingSnssai": snssai_to_json(&m.s_nssai),
+            "homeSnssai": snssai_to_json(&m.home),
+        })
+    });
+    let mapped: Vec<_> = mapped.collect();
+    if !mapped.is_empty() {
+        info["mappingOfNssai"] = mapped.into();
+    }
+    // "When the AMF receives the network slice subscription change indication".
+    if ue.slicing_subscription_changed {
+        info["defaultConfiguredSnssaiInd"] = true.into();
     }
     let tai = crate::namf_server::tai_json(tai);
     let encode = |v: &serde_json::Value| {
@@ -863,11 +916,34 @@ mod tests {
             select(&[sd(1, NO_SD)], &sub, &[sd(1, NO_SD)], false).allowed,
             vec![s(1)]
         );
-        assert_eq!(parse_snssai_value(&[1, 0xFF, 0xFF, 0xFF]), Some(s(1)));
-        assert_eq!(parse_snssai_value(&[1, 0, 0, 5]), Some(sd(1, 5)));
-        assert_eq!(parse_snssai_value(&[1, 7]), Some(s(1)));
-        assert_eq!(parse_snssai_value(&[1, 0, 0]), None);
-        assert_eq!(parse_snssai_value(&[]), None);
+        let none = 0xFF;
+        for (value, wanted) in [
+            (&[1][..], Some((s(1), None))),
+            (&[1, none, none, none], Some((s(1), None))),
+            (&[1, 0, 0, 5], Some((sd(1, 5), None))),
+            // #4011: with the S-NSSAI of the home PLMN.
+            (&[1, 7], Some((s(1), Some(s(7))))),
+            (&[1, 0, 0, 5, 7], Some((sd(1, 5), Some(s(7))))),
+            (
+                &[1, 0, 0, 5, 7, 1, 2, 3],
+                Some((sd(1, 5), Some(sd(7, 0x010203)))),
+            ),
+            (
+                &[1, none, none, none, 7, 0, 0, 9],
+                Some((s(1), Some(sd(7, 9)))),
+            ),
+            (
+                &[1, 0, 0, 5, 7, none, none, none],
+                Some((sd(1, 5), Some(s(7)))),
+            ),
+            (&[], None),
+            (&[1, 0, 0], None),
+            (&[1, 0, 0, 5, 7, 1], None),
+            (&[1, 0, 0, 5, 7, 1, 2], None),
+            (&[1, 0, 0, 5, 7, 1, 2, 3, 4], None),
+        ] {
+            assert_eq!(parse_snssai_value(value), wanted, "{value:?}");
+        }
     }
 
     /// #2794: both subscribed lists are read, and the default mark is kept.
