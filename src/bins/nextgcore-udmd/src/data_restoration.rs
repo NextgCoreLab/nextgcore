@@ -219,6 +219,49 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// #3999: the NRF shows the profiles that the NFs register to a UDR and a UDM that look for
+    /// whom to tell of a data loss. SMF and AUSF have the UDM in their lists too, which tests
+    /// of their own see to.
+    #[test]
+    fn the_nrf_names_the_consumers_to_the_sender_of_a_data_loss_3999() {
+        use nextgcore_nrfd::{nf_manager, DiscoveryQuery, NfProfile};
+        let http = nextgcore_sbi::types::UriScheme::Http;
+        let nef = nextgcore_sbi::nf_profiles::nef(
+            "39990000-0000-4000-8000-0000000000e1",
+            "10.0.0.9",
+            7777,
+            http,
+        );
+        let config = crate::context::NfProfileConfig::default();
+        let udm_id = "39990000-0000-4000-8000-0000000000d1";
+        let udm = crate::sbi_path::build_udm_nf_profile(udm_id, "10.0.0.8", 7777, http, &config);
+        let amf_id = "39990000-0000-4000-8000-0000000000a1";
+        let amf = nextgcore_amfd::sbi_path::amf_nf_profile_json(amf_id, "10.0.0.7", 7777);
+        for (profile, senders) in [(nef, &["UDR", "UDM"][..]), (udm, &["UDR"]), (amf, &["UDM"])] {
+            let mut profile = nextgcore_sbi::nf_profiles::visible_to_nwdaf(profile);
+            let subscription = json!([default_subscription("http://10.0.0.9:7777/cb")]);
+            profile["defaultNotificationSubscriptions"] = subscription.clone();
+            let id = profile["nfInstanceId"].clone();
+            let nf_type = profile["nfType"].as_str().expect("nfType").to_string();
+            let stored = NfProfile::from_json(&profile).expect("a valid profile");
+            nf_manager().register(stored).expect("registered");
+            for sender in senders {
+                let found = nextgcore_nrfd::discover_profiles(&DiscoveryQuery {
+                    target_nf_type: nf_type.clone(),
+                    requester_nf_type: sender.to_string(),
+                    ..Default::default()
+                });
+                let found = found.iter().find(|p| p["nfInstanceId"] == id);
+                let found = found.unwrap_or_else(|| panic!("the {nf_type} for a {sender}"));
+                assert_eq!(found["defaultNotificationSubscriptions"], subscription);
+                if *sender == "UDR" {
+                    let services = found["nfServices"].as_array();
+                    assert!(services.is_none_or(Vec::is_empty), "no service: {found}");
+                }
+            }
+        }
+    }
+
     /// The same notification waits once behind the one that is worked on, and no more than
     /// [`MAX_WAITING`] wait at all.
     #[tokio::test]
