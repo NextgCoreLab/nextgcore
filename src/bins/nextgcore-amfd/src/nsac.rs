@@ -998,6 +998,20 @@ pub fn clear_for_test() {
     ops.admitting.clear();
 }
 
+/// Wait until no operation runs, and forget what is left.
+#[cfg(test)]
+pub(crate) async fn end_for_test() {
+    use nextgcore_sbi::test_support::poll_until;
+    let is_idle = || async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ops = lock(ops());
+        (ops.in_flight.is_empty() && ops.admitting.is_empty()).then_some(())
+    };
+    let is_idle = poll_until(Duration::from_secs(20), Duration::from_millis(10), is_idle).await;
+    assert!(is_idle.is_some(), "an operation still runs");
+    clear_for_test();
+}
+
 #[cfg(test)]
 pub(crate) mod home_tests;
 

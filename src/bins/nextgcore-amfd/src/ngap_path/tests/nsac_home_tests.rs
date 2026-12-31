@@ -119,7 +119,7 @@ async fn a_roamer_counts_for_its_slices_at_home_4020() {
         let (_nf, port, _) = stand_in(subscribed(), Some(answer(of_the_nssf))).await;
         let _env = super::SmfEnvGuard::acquire(port).await;
         let _homes = Homes::set(homes);
-        let nsacf = Nsacf::with(&[(at_home(1), 9), (at_home(2), 9)]).await;
+        let nsacf = Nsacf::with(&[(at_home(1), 9), (at_home(2), 9), (at_home(9), 9)]).await;
         let id = 40_200_100 + n;
         let mut server = register(id, port, &nsacf, |ue| {
             let named = named.map(|sst| crate::slice_mapping::MappedSlice {

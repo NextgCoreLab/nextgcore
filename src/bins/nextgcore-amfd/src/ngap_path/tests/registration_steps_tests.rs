@@ -318,10 +318,8 @@ async fn a_repeated_registration_request_starts_nothing() {
 /// So does a UDM, PCF or NSACF.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_udm_pcf_or_nsacf_holds_up_no_other_ue() {
-    // What the silent NSACF leaves to give back is not for the tests of `nsac`.
-    let _nsac = crate::nsac::NSAC_TEST_LOCK.lock().await;
     let mut rig = free_rig().await;
-    let (_held, silent) = hanging_smf();
+    let (held, silent) = hanging_smf();
     let (nf, port, _seen) = peers(&mut rig, "").await;
     for (n, peer) in (2u32..).zip(["UDM", "PCF", "NSACF"]) {
         let at = |name: &str, usual: u16| if peer == name { silent } else { usual };
@@ -336,6 +334,11 @@ async fn a_silent_udm_pcf_or_nsacf_holds_up_no_other_ue() {
         serves_another_ue(&mut rig, n, peer).await;
         assert!(rig.server.step_runs(id), "{peer}: it still waits");
     }
+    // The steps end before the lock of the rig: what they park at the NSACF is not for the
+    // tests of `nsac`.
+    drop(held);
+    apply_until(&mut rig.server, SOON, no_step).await;
+    crate::nsac::end_for_test().await;
     nf.stop().await.expect("stop");
 }
 
