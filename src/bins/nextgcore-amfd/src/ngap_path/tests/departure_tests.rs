@@ -4,7 +4,8 @@
 
 use super::handler_tests::{
     decode_sent, dl_nas_message_type, forget_amf_sessions, hold_session, secured_registered_ue,
-    ue_protect, uplink_nas_transport, Sent, ASSOC, SLICE,
+    settle_establishments, transfer_for, ue_protect, ul_nas_transport_2041, uplink_nas_transport,
+    Sent, ASSOC, SLICE,
 };
 use super::integrity_failure_tests::{
     initial_ue_message, local_guti_registration_request, service_request_for,
@@ -94,6 +95,21 @@ fn amf(id: &str, port: u16) -> Value {
     })
 }
 
+/// The answer of the SMF to a CreateSMContext, with the messages for the UE and the gNB.
+fn created_at_smf(create: &Value) -> SbiResponse {
+    use base64::Engine as _;
+    let psi = create["pduSessionId"].as_u64().expect("a PSI") as u8;
+    let sm_ref = format!("own-{psi}");
+    let base64 = |octets: &[u8]| base64::engine::general_purpose::STANDARD.encode(octets);
+    let body = json!({
+        "smContextRef": sm_ref,
+        "n1SmMsg": base64(&[0x2E, psi, 0x01, 0xC2]),
+        "n2SmInfo": base64(&transfer_for(&sm_ref)),
+    });
+    let created = SbiResponse::with_status(201);
+    created.with_json_body(&body).expect("json")
+}
+
 async fn answer(peers: Shared, request: SbiRequest) -> SbiResponse {
     let path = request
         .header
@@ -103,6 +119,11 @@ async fn answer(peers: Shared, request: SbiRequest) -> SbiResponse {
         .unwrap_or("")
         .to_string();
     let method = request.header.method.clone();
+    if method == "POST" && path.ends_with("/nsmf-pdusession/v1/sm-contexts") {
+        let created = created_at_smf(&body_of(&request));
+        peers.lock().expect("peers").got.push(request);
+        return created;
+    }
     let (nrf, amf, may_answer) = {
         let mut peers = peers.lock().expect("peers");
         peers.got.push(request);
@@ -651,6 +672,79 @@ async fn a_ue_goes_to_another_amf_2839() {
     let release = decoded_release_command(&sent[0]).expect("a release");
     let cause = CauseRadioNetwork::SuccessfulHandover as u8;
     assert_eq!(release, (ue, Some(RAN_UE), Some(cause)));
+    rig.end(ue);
+}
+
+/// #3973, #3980: the PDU sessions that the UE has set up itself go along, one with the DNN that
+/// it named and one with the only DNN that it is subscribed to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_goes_with_the_sessions_that_it_has_set_up_3973() {
+    let mut rig = rig().await;
+    let ue = 28_391_002;
+    rig.ue(ue, &[]);
+    rig.server.ue_auth_state.with_mut(ue, |s| {
+        s.initial_context_setup_response_received = true;
+        s.amf_ue.allowed_nssai = vec![SNssai { sst: 1, sd: None }];
+        let infos = json!([{ "dnn": "internet" }]);
+        let data = json!({ "subscribedSnssaiInfos": { "1": { "dnnInfos": infos } } });
+        s.amf_ue.smf_select_data = Some(Box::new(data));
+    });
+    for (count, psi, dnn) in [(7, 1, Some("internet")), (8, 2, None)] {
+        let request = [0x2E, psi, 0x01, 0xC1, 0xFF, 0xFF];
+        let nas = ul_nas_transport_2041(&request, 1, Some(1), dnn, count);
+        let nas = uplink_nas_transport(ue, RAN_UE, &nas);
+        let handled = rig.server.handle_uplink_nas_transport(ASSOC, &nas).await;
+        handled.expect("handled");
+        settle_establishments(&mut rig.server).await;
+        let sent = rig.at_gnb();
+        let is_setup = |pdu: &&Vec<u8>| matches!(decode_sent(pdu), Sent::SetupRequest { .. });
+        let setups = sent.iter().filter(is_setup).count();
+        assert_eq!(setups, 1, "PSI {psi}: the setup at the gNB: {sent:02x?}");
+        let item = crate::ngap_types::PduSessionResourceSetupResponseItem {
+            pdu_session_id: psi,
+            transfer: vec![0xA1, psi],
+        };
+        let set_up = crate::ngap_types::PduSessionResourceSetupResponse {
+            amf_ue_ngap_id: ue,
+            ran_ue_ngap_id: RAN_UE,
+            setup_list: vec![item],
+            failed_list: Vec::new(),
+        };
+        let set_up = crate::gnb_pdus::pdu_session_resource_setup_response(&set_up);
+        let server = &mut rig.server;
+        let handled = server.handle_pdu_session_resource_setup_response(ASSOC, &set_up);
+        handled.await.expect("handled");
+        rig.turn().await;
+        assert_eq!(rig.got("POST", &format!("/own-{psi}/modify")).len(), 1);
+    }
+
+    rig.set(Does::Takes(vec![1, 2], Vec::new()));
+    let sent = rig.asks(&required(ue, &[1, 2])).await;
+    assert_eq!(sent.len(), 1);
+    let (handed, released) = decoded_handover_command_lists(&sent[0]).expect("HANDOVER COMMAND");
+    assert_eq!(handed, [(1, vec![0x50, 1]), (2, vec![0x50, 2])]);
+    assert!(released.is_empty());
+    let created = rig.created(ue);
+    let body = body_of(&created[0]);
+    let mut sessions: Vec<(u64, &str, &str)> = body["ueContext"]["sessionContextList"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .map(|s| {
+            let sm_ref = s["smContextRef"].as_str().expect("a reference");
+            let sm_ref = sm_ref.rsplit('/').next().expect("a name");
+            (
+                s["pduSessionId"].as_u64().expect("a PSI"),
+                s["dnn"].as_str().expect("a DNN"),
+                sm_ref,
+            )
+        })
+        .collect();
+    sessions.sort_unstable();
+    assert_eq!(
+        sessions,
+        [(1, "internet", "own-1"), (2, "internet", "own-2")]
+    );
     rig.end(ue);
 }
 
