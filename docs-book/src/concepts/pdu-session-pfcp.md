@@ -58,7 +58,7 @@ SMF ──201 multipart {SmContext, n1SmMsg, n2SmInfo}──▶ AMF ──▶ gN
 
    The PCF gives the bit rates of a GBR default 5QI with it (TS 29.512 §4.2.6.3.3); without them the session is refused, because neither the NG-RAN nor the UE can be told of the flow.
 
-   The decision is then post-processed: for a `redcapIndication` UE, a Session-AMBR cap (default 150/50 Mbps DL/UL, env-overridable) applied once so it flows to the N1 accept, the PFCP QER, and the stored binding.
+   The decision is then post-processed: for a `redcapIndication` UE, a Session-AMBR cap (default 150/50 Mbps DL/UL, env-overridable) applied before anything uses it, so it flows to the N1 accept, the PFCP QER, and the stored binding. The session keeps that its UE is a RedCap one, and the cap holds for each later decision too (#4045).
 
 6. **PFCP Session Establishment toward the UPF.** `pfcp_session_establish` (`main.rs`) builds and sends the N4 request. See [The PFCP session, as built](#the-pfcp-session-as-built) for the exact PDR/FAR/QER layout. On success it returns the UPF's `UP F-SEID`, the UPF N3 GTP-U TEID, and the UPF N3 address, and stores the `upf_seid` in `SmfContext.pfcp_sessions` keyed by `smContextRef`.
 

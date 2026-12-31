@@ -9,32 +9,32 @@ use nextgcore_sbi::server::SbiServer;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
-const POLICIES: &str = "/npcf-smpolicycontrol/v1/sm-policies";
+pub(super) const POLICIES: &str = "/npcf-smpolicycontrol/v1/sm-policies";
 
 /// What a [`Pcf`] has and got.
 #[derive(Default)]
-struct Has {
+pub(super) struct Has {
     /// The associations by ID, and how many it ever made.
-    associations: Vec<String>,
+    pub(super) associations: Vec<String>,
     made: usize,
     /// It loses each association as soon as it has made it.
     forgets: bool,
     /// Its decision for the next create, and its answer to updates.
-    decision: Value,
-    answer: Value,
+    pub(super) decision: Value,
+    pub(super) answer: Value,
     seen: Vec<(String, Value)>,
 }
 
 impl Has {
-    fn bodies(&self, end: &str) -> Vec<Value> {
+    pub(super) fn bodies(&self, end: &str) -> Vec<Value> {
         let all = self.seen.iter().filter(|(path, _)| path.ends_with(end));
         all.map(|(_, body)| body.clone()).collect()
     }
 }
 
 /// A PCF that answers 404 for an association that it does not have.
-struct Pcf {
-    server: SbiServer,
+pub(super) struct Pcf {
+    pub(super) server: SbiServer,
     has: Arc<Mutex<Has>>,
     /// A create waits for it.
     may_create: Arc<tokio::sync::Semaphore>,
@@ -42,7 +42,7 @@ struct Pcf {
 
 impl Pcf {
     /// The SMF uses it from now on.
-    async fn new(decision: Value) -> Self {
+    pub(super) async fn new(decision: Value) -> Self {
         let has = Arc::new(Mutex::new(Has {
             decision,
             answer: json!({}),
@@ -98,12 +98,12 @@ impl Pcf {
         }
     }
 
-    fn has(&self) -> std::sync::MutexGuard<'_, Has> {
+    pub(super) fn has(&self) -> std::sync::MutexGuard<'_, Has> {
         self.has.lock().unwrap()
     }
 
     /// It starts again without its state, and decides `decision` from now on.
-    fn restarts(&self, decision: Value) {
+    pub(super) fn restarts(&self, decision: Value) {
         let mut has = self.has();
         has.associations.clear();
         has.seen.clear();
@@ -119,7 +119,7 @@ struct Net {
     _seeded: crate::context::SeededState,
 }
 
-fn sess_rule(ambr: (&str, &str), five_qi: u8) -> Value {
+pub(super) fn sess_rule(ambr: (&str, &str), five_qi: u8) -> Value {
     json!({ "sessRules": { "s": {
         "sessRuleId": "s",
         "authSessAmbr": { "uplink": ambr.0, "downlink": ambr.1 },

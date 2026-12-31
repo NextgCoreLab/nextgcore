@@ -130,7 +130,8 @@ async fn renew(r: &str, lost: &str) -> Option<SmPolicyAssociation> {
         crate::delete_unused_sm_policy(new).await;
         return None;
     };
-    let decision = in_place_of(decision, &now.pcc_decisions);
+    let mut decision = in_place_of(decision, &now.pcc_decisions);
+    crate::redcap::cap_for(&now, &mut decision);
     let Ok(failures) = crate::apply_decision(r, &now, &decision).await else {
         // As before, so that the next update tries it again.
         let old = held.sm_policy()?;
