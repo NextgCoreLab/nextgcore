@@ -6731,6 +6731,7 @@ impl NgapServer {
                     &inner,
                     integrity_verified,
                 );
+                let mut has_slices = None;
                 self.ue_auth_state.with_mut(ul_nas.amf_ue_ngap_id, |state| {
                     if matches!(
                         state.retx,
@@ -6740,7 +6741,7 @@ impl NgapServer {
                         })
                     ) {
                         state.retx = None;
-                        state.slice_news_arrived();
+                        has_slices = state.slice_news_arrived();
                         // #889: the UE radio capability ID (or its deletion) the
                         // Accept carried is valid now (TS 24.501 §5.5.1.2.4).
                         crate::racs::commit_in_flight(&mut state.amf_ue);
@@ -6759,6 +6760,7 @@ impl NgapServer {
                         state.amf_ue.current_guti.tmsi
                     );
                 });
+                self.acknowledge_slices(ul_nas.amf_ue_ngap_id, has_slices);
                 // A new 5G-GUTI or service area that waited for this procedure first.
                 if self
                     .ue_auth_state
@@ -6793,6 +6795,7 @@ impl NgapServer {
                 // finished. Before this the type had no arm at all, so a conformant
                 // UE's acknowledgement was logged as "Unhandled 5GMM message type
                 // 0x55" and the AMF retransmitted the command four more times.
+                let mut has_slices = None;
                 self.ue_auth_state.with_mut(ul_nas.amf_ue_ngap_id, |state| {
                     let was_pending = matches!(
                         state.retx,
@@ -6804,7 +6807,7 @@ impl NgapServer {
                     if was_pending {
                         state.retx = None;
                         state.groups_update_arrived();
-                        state.slice_news_arrived();
+                        has_slices = state.slice_news_arrived();
                         // #889: what the command carried is delivered (§5.4.4.3).
                         crate::racs::commit_in_flight(&mut state.amf_ue);
                         // #570: a command that only carried a UE radio capability ID
@@ -6838,6 +6841,7 @@ impl NgapServer {
                         );
                     }
                 });
+                self.acknowledge_slices(ul_nas.amf_ue_ngap_id, has_slices);
                 // A new 5G-GUTI or service area that waited for this procedure first.
                 if self
                     .ue_auth_state

@@ -288,6 +288,7 @@ async fn t3560_runs_out(rig: &mut Rig, ue: &Ue, last: bool) {
         retx.deadline = Instant::now() - Duration::from_secs(1);
     });
     rig.server.process_nas_timers().await.expect("timers");
+    super::handler_tests::keep_sent_to(&mut rig.server, ue.id);
 }
 
 const REJECT: [u8; 4] = [0x7E, 0x00, message_type::SECURITY_MODE_REJECT, 24];

@@ -920,6 +920,7 @@ async fn a_late_answer_finds_no_exchange() {
                     retx.deadline = Instant::now() - Duration::from_secs(1);
                 });
                 rig.server.process_nas_timers().await.expect("timers");
+                super::handler_tests::keep_sent_to(&mut rig.server, id);
                 uplink(&mut rig.server, id, ran, &eap_answer(&eap(2, 7, &DATA))).await;
                 assert!(ausf.asked().is_empty(), "{how}");
             }

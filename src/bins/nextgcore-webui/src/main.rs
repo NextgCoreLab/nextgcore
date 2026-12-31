@@ -195,15 +195,19 @@ fn secret_eq(a: &str, b: &str) -> bool {
 #[derive(Debug, Clone, Serialize)]
 pub struct Subscriber {
     pub imsi: String,
-    pub msisdn: Vec<String>,
+    /// `None`, here and in the other members: the request does not have it. An update leaves
+    /// the stored one (#3988), and a new record is without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msisdn: Option<Vec<String>>,
     pub security: SecurityContext,
-    /// The AMBR of the UE. An update without it leaves the stored one.
+    /// The AMBR of the UE. A new record gets the default one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambr: Option<Document>,
     /// The slices as the record has them (#3930), so that a client that sends back what it
     /// read keeps the members that neither it nor this program knows. [`check_slice`] says
     /// what is checked.
-    pub slice: Vec<Document>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice: Option<Vec<Document>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -214,7 +218,9 @@ pub struct SecurityContext {
     pub opc: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub op: String,
-    pub amf: String,
+    /// `None`: [`DEFAULT_AMF`] in a new record, and an update leaves the stored one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amf: Option<String>,
     /// AKA sequence number, a 48-bit counter (TS 33.102 6.3).
     ///
     /// i64, NOT String: this serialises to a BSON Int64, which is what the
@@ -282,8 +288,8 @@ fn requested_subscriber(mut body: Document) -> Result<Subscriber, String> {
         Some(_) => Err(format!("{name} must be a string")),
     };
     let array = |member: &str| match body.get(member) {
-        None => Ok(Vec::new()),
-        Some(Bson::Array(values)) => Ok(values.clone()),
+        None => Ok(None),
+        Some(Bson::Array(values)) => Ok(Some(values.clone())),
         Some(_) => Err(format!("{member} must be an array")),
     };
     let document = |member: &str| match body.get(member) {
@@ -291,32 +297,34 @@ fn requested_subscriber(mut body: Document) -> Result<Subscriber, String> {
         Some(Bson::Document(document)) => Ok(Some(document.clone())),
         Some(_) => Err(format!("{member} must be an object")),
     };
-    let msisdn = array("msisdn")?.into_iter().map(|value| match value {
+    let msisdn = |value| match value {
         Bson::String(msisdn) => Ok(msisdn),
         _ => Err("msisdn must be an array of strings".to_string()),
-    });
-    let slice = array("slice")?.into_iter().map(|value| match value {
+    };
+    let msisdn = array("msisdn")?.map(|all| all.into_iter().map(msisdn).collect());
+    let slice = |value| match value {
         Bson::Document(slice) => Ok(slice),
         _ => Err("slice must be an array of objects".to_string()),
-    });
+    };
+    let slice = array("slice")?.map(|all| all.into_iter().map(slice).collect());
     let security = document("security")?.unwrap_or_default();
     let amf = text(&security, "amf", "security.amf")?;
     Ok(Subscriber {
         imsi: text(&body, "imsi", "imsi")?,
-        msisdn: msisdn.collect::<Result<_, _>>()?,
+        msisdn: msisdn.transpose()?,
         security: SecurityContext {
             k: text(&security, "k", "security.k")?,
             opc: text(&security, "opc", "security.opc")?,
             op: text(&security, "op", "security.op")?,
-            amf: if amf.is_empty() {
-                DEFAULT_AMF.to_string()
-            } else {
-                amf
-            },
+            // Empty is the default one.
+            amf: security.contains_key("amf").then(|| match amf.is_empty() {
+                true => DEFAULT_AMF.to_string(),
+                false => amf,
+            }),
             sqn: read_sqn(&security)?,
         },
         ambr: document("ambr")?,
-        slice: slice.collect::<Result<_, _>>()?,
+        slice: slice.transpose()?,
     })
 }
 
@@ -334,16 +342,16 @@ fn stored_subscriber(record: &Document) -> Option<Subscriber> {
     let slice = record.get_array("slice").into_iter().flatten();
     Some(Subscriber {
         imsi: record.get_str("imsi").ok()?.to_string(),
-        msisdn: msisdn.into_iter().map(String::from).collect(),
+        msisdn: Some(msisdn.into_iter().map(String::from).collect()),
         security: SecurityContext {
             k: text("k"),
             opc: text("opc"),
             op: text("op"),
-            amf: security.get_str("amf").unwrap_or(DEFAULT_AMF).to_string(),
+            amf: Some(security.get_str("amf").unwrap_or(DEFAULT_AMF).to_string()),
             sqn: read_sqn(security).ok().flatten(),
         },
         ambr: record.get_document("ambr").ok().cloned(),
-        slice: slice.filter_map(Bson::as_document).cloned().collect(),
+        slice: Some(slice.filter_map(Bson::as_document).cloned().collect()),
     })
 }
 
@@ -359,8 +367,10 @@ fn add_defaults(sub: &mut Subscriber) {
         doc! { "downlink": gbps.clone(), "uplink": gbps }
     };
     sub.security.sqn.get_or_insert(0);
+    let amf = &mut sub.security.amf;
+    amf.get_or_insert_with(|| DEFAULT_AMF.to_string());
     sub.ambr.get_or_insert_with(ambr);
-    for slice in &mut sub.slice {
+    for slice in sub.slice.iter_mut().flatten() {
         default(slice, "default_indicator", true);
         let sessions = slice.get_array_mut("session").into_iter().flatten();
         for session in sessions.filter_map(Bson::as_document_mut) {
@@ -430,11 +440,14 @@ fn clean_document(document: &mut Document) {
 #[derive(Debug, Clone, Serialize)]
 pub struct SubscriberView {
     pub imsi: String,
-    pub msisdn: Vec<String>,
+    /// Absent, here and in the other members, when the request that this answers has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msisdn: Option<Vec<String>>,
     pub security: SecurityView,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambr: Option<Document>,
-    pub slice: Vec<Document>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice: Option<Vec<Document>>,
 }
 
 /// The non-secret part of a subscriber's security context.
@@ -444,7 +457,8 @@ pub struct SubscriberView {
 /// `opc` have no member here at all — see [`SubscriberView`].
 #[derive(Clone, Serialize)]
 pub struct SecurityView {
-    pub amf: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amf: Option<String>,
     /// Absent when the record, or the update that this answers, has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sqn: Option<i64>,
@@ -525,7 +539,9 @@ fn validate_subscriber(sub: &Subscriber) -> Result<(), String> {
     if sub.security.opc.is_empty() && sub.security.op.is_empty() {
         return Err("one of security.opc or security.op is required".to_string());
     }
-    is_hex(&sub.security.amf, 4, "security.amf")?;
+    if let Some(amf) = &sub.security.amf {
+        is_hex(amf, 4, "security.amf")?;
+    }
 
     let sqn = sub.security.sqn.unwrap_or(0);
     if sqn < 0 {
@@ -537,14 +553,14 @@ fn validate_subscriber(sub: &Subscriber) -> Result<(), String> {
 
     let is_msisdn =
         |m: &String| (1..=15).contains(&m.len()) && m.bytes().all(|b| b.is_ascii_digit());
-    if !sub.msisdn.iter().all(is_msisdn) {
+    if !sub.msisdn.iter().flatten().all(is_msisdn) {
         return Err("msisdn must be 1-15 digits (TS 23.003 3.3)".to_string());
     }
 
     if let Some(ambr) = &sub.ambr {
         check_ambr(ambr, "ambr")?;
     }
-    for (i, slice) in sub.slice.iter().enumerate() {
+    for (i, slice) in sub.slice.iter().flatten().enumerate() {
         check_slice(slice, &format!("slice[{i}]"))?;
     }
     Ok(())
@@ -976,7 +992,7 @@ async fn subscriber_count(State(state): State<SharedState>) -> Response {
 /// takes them. A new subscriber has to say it, so that a misspelt member is seen.
 fn every_session_has_a_type(sub: &Subscriber) -> Result<(), String> {
     let sessions = |slice: &Document| slice.get_array("session").cloned().unwrap_or_default();
-    let mut sessions = sub.slice.iter().flat_map(sessions);
+    let mut sessions = sub.slice.iter().flatten().flat_map(sessions);
     let typed = |s: Bson| s.as_document().is_some_and(|s| s.contains_key("type"));
     match sessions.all(typed) {
         true => Ok(()),
@@ -1551,16 +1567,16 @@ mod tests {
     fn good_subscriber() -> Subscriber {
         Subscriber {
             imsi: "999700000000001".to_string(),
-            msisdn: vec![],
+            msisdn: None,
             security: SecurityContext {
                 k: "465B5CE8B199B49FAA5F0A2EE238A6BC".to_string(),
                 opc: "E8ED289DEBA952E4283B54E88E6D834D".to_string(),
                 op: String::new(),
-                amf: "8000".to_string(),
+                amf: Some("8000".to_string()),
                 sqn: Some(0),
             },
             ambr: None,
-            slice: vec![],
+            slice: Some(vec![]),
         }
     }
 
@@ -1718,7 +1734,7 @@ mod tests {
     #[test]
     fn validation_rejects_malformed_amf_and_requires_a_key_material() {
         let mut sub = good_subscriber();
-        sub.security.amf = "800".to_string();
+        sub.security.amf = Some("800".to_string());
         assert!(validate_subscriber(&sub).is_err(), "3-char amf");
 
         let mut sub = good_subscriber();
@@ -1746,7 +1762,7 @@ mod tests {
     #[test]
     fn validation_rejects_malformed_slice_sd() {
         let mut sub = good_subscriber();
-        sub.slice = vec![doc! { "sst": 1, "sd": "ZZZZZZ" }];
+        sub.slice = Some(vec![doc! { "sst": 1, "sd": "ZZZZZZ" }]);
         assert!(validate_subscriber(&sub).is_err(), "non-hex sd");
     }
 

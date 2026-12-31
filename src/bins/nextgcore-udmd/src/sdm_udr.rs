@@ -112,6 +112,7 @@ use std::time::Duration;
 
 mod delivery;
 pub(crate) mod information;
+pub(crate) mod slice_change;
 
 /// The path segment of the UDR data-change callback; the leg's token follows it,
 /// so the shared log redaction hides it.
@@ -187,6 +188,9 @@ struct Queued {
     /// answered is never told again.
     #[serde(default)]
     pending: Option<BTreeSet<String>>,
+    /// #3959: the time for the subscribed slices in it, if they change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slices_changed: Option<String>,
 }
 
 /// The `changes` of a [`Queued`]; those of a state file from before #2783 are to am-data.
@@ -250,22 +254,28 @@ struct Told {
     /// #2790: the UE parameters that the UE acknowledged last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acknowledged: Option<information::UeParameters>,
+    /// #3959: when the subscribed slices changed, until the UE has acknowledged it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slices_changed: Option<String>,
 }
 
 impl Told {
-    /// What stays when the SUPI has no leg any more: what its UE acknowledged.
+    /// What stays when the SUPI has no leg any more: what its UE acknowledged, and the change
+    /// of its slices that it has not.
     fn without_leg(&self) -> Option<Told> {
-        let acknowledged = Some(self.acknowledged.clone()?);
-        Some(Told {
-            acknowledged,
+        let left = Told {
+            acknowledged: self.acknowledged.clone(),
+            slices_changed: self.slices_changed.clone(),
             ..Told::default()
-        })
+        };
+        Some(left).filter(|left| *left != Told::default())
     }
 }
 
 /// SUPI -> its [`Told`]. Exists while the SUPI has a leg or one is being made, so bounded
-/// like [`LEGS`]. After that only what its UE acknowledged is kept, if anything: one small
-/// entry for a subscriber with UE parameters (`information::sweep_acknowledged`).
+/// like [`LEGS`]. After that only [`Told::without_leg`] is kept, if anything: one small entry
+/// for a subscriber with UE parameters, or with a change of its slices that its UE has not
+/// acknowledged (`information::sweep_acknowledged`).
 ///
 /// Test lock: `crate::test_support::CONTEXT_GUARD`.
 static TOLD: Mutex<Option<HashMap<String, Told>>> = Mutex::new(None);
@@ -1343,7 +1353,8 @@ async fn resync(supi: &str, generation: u64) {
                 changes.values().map(Vec::len).sum::<usize>(),
                 ue = log_ue(supi)
             );
-            enqueue_locked(supi, changes, true).unwrap_or(false)
+            let time = slice_change::note(&mut now, &changes);
+            enqueue_locked(supi, changes, time, true).unwrap_or(false)
         };
         now.docs = fresh;
         now.resync = false;
@@ -1664,7 +1675,8 @@ fn uc_data_changes(uc_data: &[Value], query: &str) -> Vec<Value> {
 }
 
 /// The `NotifyItem`s (TS 29.571) that tell `sub` of what `changes` in the data it monitors.
-fn notify_items(sub: &UdmSdmSubscription, changes: &BySet<Vec<Value>>) -> Vec<Value> {
+fn notify_items(sub: &UdmSdmSubscription, queued: &Queued) -> Vec<Value> {
+    let changes = &queued.changes;
     let supi = &sub.supi;
     let of = |set: &str| changes.get(set).map(Vec::as_slice).unwrap_or_default();
     let mut items = Vec::new();
@@ -1676,13 +1688,16 @@ fn notify_items(sub: &UdmSdmSubscription, changes: &BySet<Vec<Value>>) -> Vec<Va
             true => of("am-data").to_vec(),
             false => crate::slice_groups::changes_without_groups(of("am-data").to_vec()),
         };
-        let changes = match data_set {
+        let mut changes = match data_set {
             "am-data" => am_data(),
             "nssai" => nssai_changes(&am_data()),
             "sm-data" => sm_data_changes(of("sm-data"), query, &sub.filter),
             "uc-data" => uc_data_changes(of("uc-data"), query),
             _ => of(data_set).to_vec(),
         };
+        if let Some(time) = &queued.slices_changed {
+            slice_change::put_into(&mut changes, data_set, time);
+        }
         let item = json!({
             "resourceId": format!("/nudm-sdm/v2/{supi}/{data_set}"),
             "changes": changes,
@@ -1905,9 +1920,9 @@ enum Delivery {
     Retry,
 }
 
-/// Tell `sub` of `changes`, if they are in the data it monitors.
-async fn deliver(supi: &str, sub: &UdmSdmSubscription, changes: &BySet<Vec<Value>>) -> Delivery {
-    let items = notify_items(sub, changes);
+/// Tell `sub` of the changes in `queued`, if they are in the data it monitors.
+async fn deliver(supi: &str, sub: &UdmSdmSubscription, queued: &Queued) -> Delivery {
+    let items = notify_items(sub, queued);
     if items.is_empty() {
         return Delivery::Done;
     }
@@ -2058,10 +2073,12 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
     let saved_told = told(supi);
     let mut passed_on = changes.clone();
     let for_the_ue = information::take_out(&mut passed_on);
+    let mut t = saved_told.clone().unwrap_or_default();
     let enqueued = if passed_on.is_empty() {
         Ok(false)
     } else {
-        enqueue_locked(supi, passed_on, false)
+        let time = slice_change::note(&mut t, &passed_on);
+        enqueue_locked(supi, passed_on, time, false)
     };
     let started = match enqueued {
         Ok(started) => started,
@@ -2074,7 +2091,6 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
             return unavailable("too many data changes waiting for delivery");
         }
     };
-    let mut t = saved_told.clone().unwrap_or_default();
     t.seq += 1;
     for (set, changes) in &changes {
         let followed = t.docs.get(set).and_then(|doc| apply_changes(doc, changes));
@@ -2121,12 +2137,18 @@ fn restore_queue(supi: &str, saved: Option<VecDeque<Queued>>) {
 /// worker ([`delivery::start_or_wake`]) once the change is written. `Err` when the queue is
 /// full ([`MAX_QUEUED_PER_SUPI`]); `over_cap` lets one re-derived change in past
 /// the bound ([`resync`]). The caller holds [`STATE_LOCK`].
-fn enqueue_locked(supi: &str, changes: BySet<Vec<Value>>, over_cap: bool) -> Result<bool, ()> {
+fn enqueue_locked(
+    supi: &str,
+    changes: BySet<Vec<Value>>,
+    slices_changed: Option<String>,
+    over_cap: bool,
+) -> Result<bool, ()> {
     let mut map = lock(&QUEUES);
     let map = map.get_or_insert_with(HashMap::new);
     let entry = Queued {
         changes,
         pending: None,
+        slices_changed,
     };
     if let Some(queue) = map.get_mut(supi) {
         // A worker runs for the SUPI and takes this one after the others.
@@ -2194,6 +2216,7 @@ mod tests {
 
     mod information_tests;
     mod restored_tests;
+    mod slice_change_tests;
     mod slice_groups_tests;
     mod upstream_tests;
 
@@ -3943,6 +3966,7 @@ mod tests {
                     changes: am_data(json!({"op": "REPLACE", "path": "/gpsis",
                                             "newValue": ["msisdn-2"]})),
                     pending: None,
+                    slices_changed: None,
                 }]),
             )]),
             told: HashMap::from([(supi.to_string(), Told::default())]),
@@ -4060,6 +4084,7 @@ mod tests {
                     changes: am_data(json!({"op": "REPLACE", "path": "/gpsis",
                                             "newValue": ["msisdn-2"]})),
                     pending: None,
+                    slices_changed: None,
                 }]),
             )]),
             told: HashMap::new(),
@@ -4178,6 +4203,7 @@ mod tests {
                     changes: am_data(json!({"op": "REPLACE", "path": "/gpsis",
                                             "newValue": ["msisdn-2"]})),
                     pending: None,
+                    slices_changed: None,
                 }]),
             )]),
             told: HashMap::from([(supi.to_string(), Told::default())]),

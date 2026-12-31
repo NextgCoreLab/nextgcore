@@ -286,10 +286,11 @@ When the UDM notifies other subscribed slices (`nssai` of the am-data), the AMF 
 - **PDU sessions** on a slice that is gone are released by the SMF: when the UE has answered, when it has not answered the last repetition of the command, or when its connection is lost. A new session on such a slice is refused at once.
 - **An idle UE** is not paged for the command. It is told on its next connection, or in the REGISTRATION ACCEPT. The release of a session is asked for at once, and the SMF's message for the UE can page it.
 - **Without any slice left** the command asks the UE to register, and has no Allowed NSSAI. After the answer the AMF releases the connection. It does not do so while the UE has an emergency session, which is never released for this.
+- **The acknowledgement (#3959).** The UDM gives changed slices a `provisioningTime` until the UE has acknowledged them. After the CONFIGURATION UPDATE COMPLETE or REGISTRATION COMPLETE the AMF gives it that time back (`subscribed-snssais-ack`, TS 23.502 §4.2.4.2 step 2b). Slices with such a time are news for the UE at each registration too, also at another AMF or after a restart. When the UDM does not take the acknowledgement, nothing changes for the UE now. It is told once more at a later registration that reads the subscription again.
 
 A change that the UE was not told yet is kept with the UE context, and the slices are selected again after a restart of the AMF. The AMF refuses a notification that removes `nssai` or that has no readable default S-NSSAI (400).
 
-Not done: the acknowledgement to the UDM (`subscribed-snssais-ack`), and the replacement of a slice by another one.
+Not done: the replacement of a slice by another one.
 
 ## Network Slice Admission Control (#1876)
 

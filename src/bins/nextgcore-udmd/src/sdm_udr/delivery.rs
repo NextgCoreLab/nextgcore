@@ -60,7 +60,7 @@ pub(super) fn spawn_worker(supi: String) {
 /// What is left of a queue.
 struct Left {
     /// The oldest change that each consumer still has to be told.
-    due: Vec<(UdmSdmSubscription, BySet<Vec<Value>>)>,
+    due: Vec<(UdmSdmSubscription, Queued)>,
     /// The queue is not what the state file has.
     changed: bool,
 }
@@ -98,7 +98,7 @@ fn advance(supi: &str, consumers: &[UdmSdmSubscription], done: &[String]) -> Opt
     changed |= queue.len() != before;
     let due = consumers
         .iter()
-        .filter_map(|c| Some((c.clone(), queue[oldest(queue, &c.id)?].changes.clone())))
+        .filter_map(|c| Some((c.clone(), queue[oldest(queue, &c.id)?].clone())))
         .collect();
     if queue.is_empty() {
         map.remove(supi);
@@ -149,7 +149,7 @@ async fn drain(supi: &str, generation: u64, wake: &Notify) {
         }
         unanswered.retain(|id, _| due.iter().any(|(consumer, _)| consumer.id == *id));
         let now = Instant::now();
-        for (consumer, changes) in due {
+        for (consumer, change) in due {
             let waits = unanswered.get(&consumer.id).is_some_and(|u| u.next > now);
             if waits || told_by.values().any(|id| *id == consumer.id) {
                 continue;
@@ -160,7 +160,7 @@ async fn drain(supi: &str, generation: u64, wake: &Notify) {
                 if PANIC_DELIVERY.load(Ordering::SeqCst) {
                     panic!("delivery task panicked (test)");
                 }
-                deliver(&supi, &consumer, &changes).await
+                deliver(&supi, &consumer, &change).await
             });
             told_by.insert(task.id(), id);
         }

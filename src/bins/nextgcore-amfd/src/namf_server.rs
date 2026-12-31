@@ -1531,7 +1531,10 @@ fn handle_sdm_notify_callback(
                 let groups = crate::event_targets::GROUPS;
                 groups_changed = current.doc.get(groups) != doc.get(groups);
                 let slices = |doc: &serde_json::Value| Subscription::from_json(&doc["nssai"]);
-                slices_changed = !slices(&current.doc).is_same_as(&slices(&doc));
+                // #3959: a new time says that they changed.
+                let time = |doc: &serde_json::Value| doc["nssai"]["provisioningTime"].clone();
+                slices_changed = !slices(&current.doc).is_same_as(&slices(&doc))
+                    || (time(&doc).is_string() && time(&doc) != time(&current.doc));
                 crate::sdm_notify::adopt_am_data(supi, ue, doc);
                 report = crate::am_policy::subscription_change(&current.doc, ue)
                     .map(|change| (ue.clone(), change));
