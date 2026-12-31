@@ -9,8 +9,6 @@ use nextgcore_sbi::datetime::epoch_to_rfc3339;
 use nextgcore_sbi::types::NfType;
 use serde_json::{Map, Value};
 
-use crate::data_store::Loss;
-
 /// TS 23.527 §6.7.1: the consumers of the UDR that restore their data.
 const CONSUMERS: &[NfType] = &[NfType::Udm, NfType::Pcf, NfType::Nef];
 
@@ -19,10 +17,13 @@ const CONSUMERS: &[NfType] = &[NfType::Udm, NfType::Pcf, NfType::Nef];
 const EVERY: Duration = Duration::from_secs(30);
 const ROUNDS: usize = 20;
 
-/// The `DataRestorationNotification` (TS 29.504 §6.1.5a.2.2) for `loss`, noticed at
+/// The `DataRestorationNotification` (TS 29.504 §6.1.5a.2.2) for a loss noticed at
 /// `recovery` (seconds since 1970). `udr_info` has the subscribers that this UDR serves:
 /// without ranges it is all of them.
-fn notification(loss: Loss, udr_info: Option<&Value>, recovery: u64) -> Value {
+///
+/// It has no `lastReplicationTime`: the store starts empty, so it has no data from before any
+/// time, and a consumer would not give again what is older (#4009).
+fn notification(udr_info: Option<&Value>, recovery: u64) -> Value {
     let mut body = Map::new();
     for (name, of_the_info) in [
         ("supiRanges", "supiRanges"),
@@ -35,21 +36,18 @@ fn notification(loss: Loss, udr_info: Option<&Value>, recovery: u64) -> Value {
     }
     // The store also has data of any UE, as the traffic influence of an AF.
     body.insert("anyUeInd".to_string(), true.into());
-    if let Some(good) = loss.last_good {
-        body.insert("lastReplicationTime".into(), epoch_to_rfc3339(good).into());
-    }
     body.insert("recoveryTime".into(), epoch_to_rfc3339(recovery).into());
     Value::Object(body)
 }
 
-/// Tell every consumer that asks for it in its NRF profile of `loss`, each once.
-pub async fn tell_consumers(loss: Loss, udr_info: Option<&Value>) {
+/// Tell every consumer that asks for it in its NRF profile of the loss, each once.
+pub async fn tell_consumers(udr_info: Option<&Value>) {
     let Some(nrf_uri) = nextgcore_sbi::context::global_context().get_nrf_uri().await else {
         log::warn!("UDR data was lost, and without an NRF no consumer can be told");
         return;
     };
     let recovery = nextgcore_sbi::datetime::now_epoch_secs();
-    let body = notification(loss, udr_info, recovery);
+    let body = notification(udr_info, recovery);
     tell(&nrf_uri, body, EVERY, ROUNDS).await;
 }
 
