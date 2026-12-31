@@ -25,7 +25,7 @@ mkdir -p "${S}" || die "cannot write ${S}"
 "${K[@]}" scale deployment/tls-verify --replicas=1 >/dev/null || die "cannot start tls-verify"
 "${K[@]}" rollout status deployment/tls-verify --timeout=180s >/dev/null || die "tls-verify did not become ready"
 for _ in $(seq 30); do
-  "${K[@]}" logs deploy/tls-verify -c nrf 2>/dev/null | grep -qF 'SBI HTTP/2 HTTPS server listening' && break
+  "${K[@]}" logs deploy/tls-verify -c nrf 2>/dev/null | grep -F 'SBI HTTP/2 HTTPS server listening' >/dev/null && break
   sleep "${VERIFY_POLL:-2}"
 done
 "${K[@]}" exec deploy/tls-verify -c peer -- bash /verify/tls.sh run >"${S}/seen.txt" 2>"${S}/seen.err" \

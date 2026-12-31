@@ -1,13 +1,13 @@
 use super::*;
+use nextgcore_sbi::data_loss::{Affected, DataLoss};
 use nextgcore_sbi::test_support::restoration_peers::{RestorationPeers, Subscribes};
 use serde_json::json;
 
 #[test]
-fn the_notification_says_whose_data_and_since_when_2979() {
+fn the_notification_says_whose_data_and_when_2979() {
     let recovery = 1_700_000_060;
-    let nothing_known = Loss { last_good: None };
     assert_eq!(
-        notification(nothing_known, None, recovery),
+        notification(None, recovery),
         json!({"anyUeInd": true, "recoveryTime": "2023-11-14T22:14:20Z"})
     );
     let info = json!({
@@ -15,18 +15,31 @@ fn the_notification_says_whose_data_and_since_when_2979() {
         "gpsiRanges": [{"pattern": "msisdn-49[0-9]+"}],
         "groupId": "group-1",
     });
-    let last_good = Some(1_700_000_000);
     assert_eq!(
-        notification(Loss { last_good }, Some(&info), recovery),
+        notification(Some(&info), recovery),
         json!({
             "supiRanges": [{"start": "001010000000000", "end": "001010000000999"}],
             "gpsiRanges": [{"pattern": "msisdn-49[0-9]+"}],
             "udrGroupId": "group-1",
             "anyUeInd": true,
-            "lastReplicationTime": "2023-11-14T22:13:20Z",
             "recoveryTime": "2023-11-14T22:14:20Z",
         })
     );
+}
+
+/// The store starts empty after a loss, so the data of each UE is to be given again, however
+/// long before the start the consumer gave it.
+#[test]
+fn the_data_of_every_ue_is_given_again_4009() {
+    let recovery = 1_700_000_060;
+    let loss = DataLoss::of(notification(None, recovery)).expect("a valid notification");
+    for synchronized in [1, 1_700_000_059] {
+        assert!(loss.affects(&Affected {
+            supi: "imsi-001010000000001",
+            synchronized: Some(synchronized),
+            ..Default::default()
+        }));
+    }
 }
 
 /// A consumer that comes to the NRF after the UDR is told too, and an NRF that does not

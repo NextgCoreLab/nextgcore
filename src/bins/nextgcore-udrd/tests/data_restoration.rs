@@ -70,7 +70,8 @@ async fn a_start_that_lost_data_is_told_to_the_consumers_2979() {
     assert_eq!(who(&told), ["nef-1", "udm-1"], "each once");
     for one in &told {
         assert_eq!(one.body["supiRanges"][0]["start"], "001010000000000");
-        assert!(one.body["lastReplicationTime"].is_string(), "{one:?}");
+        // #4009: nothing of the store is left, however old it was.
+        assert!(one.body["lastReplicationTime"].is_null(), "{one:?}");
         assert!(one.body["recoveryTime"].is_string(), "{one:?}");
     }
 

@@ -1,0 +1,25 @@
+# verify-update: the update from 0.1.0 to the images of this deploy, on running pods. Not a demo, so
+# no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-update                    every case
+#   VERIFY_CASE=kept k8s/demo-check.sh verify-update   one of them (scenario.sh lists them)
+#
+#   mongodb.yaml       mongodb-update, the database of both releases on a volume, not started
+#   0.1.0/             the configuration of the release 0.1.0 (its k8s/manifests, and the k8s/ of
+#                      nextgsim), its first subscribers, and start.sh, which starts a program with it
+#   old.py             the Deployments of 0.1.0, from the pods of the demo base
+#   records.js         lists every value of every subscriber; records.py compares two such lists
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the
+#                      kubectl they use
+#
+# Needs the images of 0.1.0, of the ten NFs, the gNB and the UE, beside those of the base: the same
+# names with the tag FROM_TAG, `0.1.0` by default. They are built from the tag 0.1.0 of both
+# repositories. The volume is of the default StorageClass. Nothing else is asked of the platform: no
+# node change, no right that the pods of the base do not have, so EKS, kind and OpenShift run the same.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - mongodb.yaml

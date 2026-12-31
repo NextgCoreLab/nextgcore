@@ -324,7 +324,7 @@ aaa() { # a new secret and user, the server, and an SMF configuration with it
   printf 'u%s@office.example' "$(random)" >"${P}/identity"
   "${K[@]}" delete secret verify-dn-aaa --ignore-not-found >/dev/null \
     && "${K[@]}" create secret generic verify-dn-aaa --from-file="${P}" >/dev/null || { seen="no Secret for the DN-AAA server"; return 1; }
-  is_ready() { log_of aaa | grep -qx ready; }
+  is_ready() { log_of aaa | grep -x ready >/dev/null; }
   scale aaa 1 && wait_for 60 is_ready || { seen="the DN-AAA server does not start"; return 1; }
   AAA="$("${K[@]}" get pods -l app.kubernetes.io/name=aaa -o jsonpath='{.items[0].status.podIP}')"
   settings '  secondary_authentication:' '    - dnn: office' '      when: always' '      dynamic_authorization: true' '      timeout_ms: 1000' \
