@@ -9632,7 +9632,13 @@ udr:
                 async move { json_of(&client.get(&path).await.expect("GET")) }
             };
             let data = |name| get(data_store::provisioned_data_path(supi, name));
-            assert_eq!(data("am-data").await.get("nssai"), nssai);
+            let mut am_data = data("am-data").await;
+            // #3971: the slices of the subscriber change here, once from `one` to `none`.
+            let mark = am_data["nssai"]
+                .as_object_mut()
+                .and_then(|nssai| nssai.remove("provisioningTime"));
+            assert_eq!(am_data.get("nssai").filter(|n| !n.is_null()), nssai);
+            assert_eq!(mark.is_some(), nssai == Some(&none));
             let of = |value: &serde_json::Value| value.as_object().map_or(0, |all| all.len());
             let selection = data("smf-selection-subscription-data").await;
             assert_eq!(of(&selection["subscribedSnssaiInfos"]), count);
