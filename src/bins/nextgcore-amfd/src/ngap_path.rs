@@ -1111,6 +1111,52 @@ enum IdleRegistrationCheck {
     IntegrityFailed,
     /// Nothing to check it under, or no REGISTRATION REQUEST in its container.
     Unverified,
+    /// Its MAC checked, and the UE is being de-registered: the request is not served (TS 24.501
+    /// §5.5.2.3.5 e)).
+    Ignored,
+}
+
+/// What a UE asks for in the initial NAS message of a new NG connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialAsks {
+    /// With the 5GS registration type ([`crate::gmm_build::registration_type`]).
+    Registration(u8),
+    Service,
+}
+
+/// The de-registration by the network that ran on the old NG connection of a UE.
+enum OldDeregistration {
+    None,
+    /// What the UE asks for goes on in its place.
+    Aborted,
+    /// It goes on on the new connection.
+    GoesOn(NasRetx),
+}
+
+/// Whether a 5GS registration type is that of an initial or an emergency registration.
+fn is_initial(registration_type: u8) -> bool {
+    use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
+    [INITIAL, EMERGENCY].contains(&registration_type)
+}
+
+/// Whether the de-registration by the network that `retx` repeats goes on when the UE asks for
+/// something else, and that is not served (TS 24.501 §5.5.2.3.5):
+/// - d) an initial or emergency registration ends the de-registration;
+/// - e) a mobility or periodic registration update does so for some 5GMM causes only;
+/// - f) a SERVICE REQUEST does not.
+fn deregistration_goes_on(retx: &NasRetx, asks: InitialAsks) -> bool {
+    /// The causes of e): the UE can try elsewhere, or has other subscription data there.
+    const FOR_THIS_PLACE: [u8; 8] = [11, 12, 13, 15, 62, 74, 75, 78];
+    match (asks, &retx.nas) {
+        (InitialAsks::Service, _) => true,
+        (InitialAsks::Registration(which), _) if is_initial(which) => false,
+        // The 5GMM cause IE follows the de-registration type (§8.2.14.1).
+        (InitialAsks::Registration(_), RetxNas::Protected { plain, .. }) => match plain.get(4..6) {
+            Some([0x58, cause]) => !FOR_THIS_PLACE.contains(cause),
+            _ => true,
+        },
+        (InitialAsks::Registration(_), RetxNas::Plain) => true,
+    }
 }
 
 /// What TS 24.501 §4.4.4.3 says to do with a message whose integrity check failed.
@@ -6081,15 +6127,19 @@ impl NgapServer {
         // integrity protected too (TS 24.501 §4.4.6), with the full request in a
         // ciphered NAS message container. Opened here, before the plain dispatch,
         // which would read a MAC octet as the message type (#609).
-        let idle_registration = initial_protected_registration_request(&nas).map(|cleartext| {
-            self.open_idle_registration_request(
-                association_id,
-                amf_ue_ngap_id,
-                &initial_ue,
-                &nas,
-                cleartext,
-            )
-        });
+        let idle_registration = match initial_protected_registration_request(&nas) {
+            Some(cleartext) => Some(
+                Box::pin(self.open_idle_registration_request(
+                    association_id,
+                    amf_ue_ngap_id,
+                    &initial_ue,
+                    &nas,
+                    cleartext,
+                ))
+                .await?,
+            ),
+            None => None,
+        };
         let msg_type = if idle_registration.is_some() {
             message_type::REGISTRATION_REQUEST
         } else {
@@ -6101,6 +6151,9 @@ impl NgapServer {
                 let as_sent = idle_registration.is_some().then(|| nas.to_vec());
                 let (registration_request, check) = idle_registration
                     .unwrap_or_else(|| (nas.clone(), IdleRegistrationCheck::Unverified));
+                if check == IdleRegistrationCheck::Ignored {
+                    return Ok(());
+                }
                 if check == IdleRegistrationCheck::IntegrityFailed {
                     // #2370: TS 24.501 §4.4.4.3, on the provisional copy of the UE's
                     // context `open_idle_registration_request` put on this id (R2 B1).
@@ -11154,6 +11207,12 @@ impl NgapServer {
             "Deregistration Request from CM-IDLE: UE {old_id} resumes as {amf_ue_ngap_id} to \
              deregister (integrity verified, TS 24.501 §5.5.2.2.1)"
         );
+        // #4034: its sessions are released below, so nothing is deactivated before.
+        if let Some(old) = self.cancel_handover_of_old_connection(old_id).await {
+            let new = (association_id, initial_ue.ran_ue_ngap_id);
+            self.release_old_connection(old_id, old, amf_ue_ngap_id, new)
+                .await;
+        }
         // The UE's record moves to this connection, as `open_idle_registration_request`
         // moves it, so the release and the Accept go out on it.
         self.ue_auth_state.remove(old_id);
@@ -11209,7 +11268,8 @@ impl NgapServer {
     /// Returns the message to process and what the check found:
     /// - `(full request, Verified)`: the MAC checked. The stored context has been moved
     ///   to `amf_ue_ngap_id`, with this N2 connection's identifiers and location, and
-    ///   leaves CM-IDLE.
+    ///   leaves CM-IDLE. If the UE still had another connection, that one is released
+    ///   ([`Self::leave_old_connection`]).
     /// - `(cleartext request without the container, IntegrityFailed)` (#2370): the
     ///   context holding the 5G-GUTI was found but the MAC failed. TS 24.501 §4.4.4.3
     ///   has the AMF process the request and authenticate the UE, on that context, so it
@@ -11221,14 +11281,16 @@ impl NgapServer {
     ///   treats the message as if it carried no NAS message container, so it is
     ///   processed as an unprotected initial request, which identifies or authenticates
     ///   the UE (§5.5.1.3.4).
-    fn open_idle_registration_request(
+    /// - `(full request, Ignored)`: the MAC checked, and a de-registration by the network goes
+    ///   on on this connection.
+    async fn open_idle_registration_request(
         &mut self,
         association_id: u64,
         amf_ue_ngap_id: u64,
         initial_ue: &crate::ngap_asn1::InitialUeMessageData,
         nas: &[u8],
         cleartext: &[u8],
-    ) -> (Vec<u8>, IdleRegistrationCheck) {
+    ) -> Result<(Vec<u8>, IdleRegistrationCheck)> {
         let container = registration_request_container(cleartext);
         let unverified = || {
             let stripped = match &container {
@@ -11260,7 +11322,7 @@ impl NgapServer {
                  security context that can verify it holds its 5G-GUTI; processed as unprotected \
                  (TS 24.501 §4.4.6)"
             );
-            return unverified();
+            return Ok(unverified());
         };
 
         let decoded = nas_security::nas_5gs_security_decode(&mut state.amf_ue, nas[1], nas);
@@ -11280,7 +11342,7 @@ impl NgapServer {
                 initial_ue,
             );
             let (stripped, _) = unverified();
-            return (stripped, IdleRegistrationCheck::IntegrityFailed);
+            return Ok((stripped, IdleRegistrationCheck::IntegrityFailed));
         }
 
         let full = match &container {
@@ -11300,16 +11362,38 @@ impl NgapServer {
             }
             None => cleartext.to_vec(),
         };
-        if full.get(2) != Some(&message_type::REGISTRATION_REQUEST)
-            || parse_registration_request_pdu(&full).is_none()
-        {
+        let request = parse_registration_request_pdu(&full);
+        let registration_type = request
+            .filter(|_| full.get(2) == Some(&message_type::REGISTRATION_REQUEST))
+            .map(|request| request.registration_type);
+        let Some(registration_type) = registration_type else {
             log::warn!(
                 "Registration Request from CM-IDLE (UE {old_id}): the NAS message container \
                  is not a REGISTRATION REQUEST; processed as unprotected"
             );
-            return unverified();
-        }
+            return Ok(unverified());
+        };
 
+        // #4034
+        let new = (association_id, initial_ue.ran_ue_ngap_id);
+        let asks = InitialAsks::Registration(registration_type);
+        let left = self
+            .leave_old_connection(old_id, state, new, amf_ue_ngap_id, asks)
+            .await;
+        let Some((mut state, deregistration)) = left else {
+            log::info!(
+                "Registration Request (initial UE {amf_ue_ngap_id}): UE {old_id} has no context \
+                 any more that verifies it; processed as unprotected"
+            );
+            return Ok(unverified());
+        };
+        if let OldDeregistration::GoesOn(deregistration) = deregistration {
+            state.secure_exchange = true;
+            self.move_idle_context(old_id, state, association_id, amf_ue_ngap_id, initial_ue);
+            self.go_on_with_deregistration(new, amf_ue_ngap_id, deregistration)
+                .await?;
+            return Ok((full, IdleRegistrationCheck::Ignored));
+        }
         log::info!(
             "Registration Request from CM-IDLE: UE {old_id} resumes as {amf_ue_ngap_id} \
              (integrity verified, TS 24.501 §4.4.6)"
@@ -11346,12 +11430,18 @@ impl NgapServer {
             );
         }
         self.move_idle_context(old_id, state, association_id, amf_ue_ngap_id, initial_ue);
+        // TS 24.501 §5.5.2.3.5 d): "the registration procedure shall be progressed after the PDU
+        // sessions [...] have been deleted". Its new sessions wait for these releases.
+        if matches!(deregistration, OldDeregistration::Aborted) && is_initial(registration_type) {
+            self.offload_superseded_releases(amf_ue_ngap_id, amf_ue_ngap_id);
+            self.forget_ue_sessions(amf_ue_ngap_id);
+        }
         // #686 PR 2: a taken-over UE's peers learn of this AMF before the update goes on.
         self.complete_takeover(
             amf_ue_ngap_id,
             ue_context_takeover::TakeoverVia::Registration,
         );
-        (full, IdleRegistrationCheck::Verified)
+        Ok((full, IdleRegistrationCheck::Verified))
     }
 
     /// Move the context of a UE back from 5GMM-IDLE, held as `old_id`, onto the new N2
@@ -11477,6 +11567,7 @@ impl NgapServer {
         // the procedure established come from the copy (`take_connection_and_security`).
         let mut live = old.clone();
         take_connection_and_security(&mut live, copy);
+        let connection = (live.association_id, live.ran_ue_ngap_id);
         self.ue_auth_state.remove(old_id);
         self.ue_auth_state.insert(amf_ue_ngap_id, live);
         self.rekey_ue_sessions(old_id, amf_ue_ngap_id);
@@ -11490,6 +11581,7 @@ impl NgapServer {
                 old_id,
                 (old.association_id, old.ran_ue_ngap_id),
                 amf_ue_ngap_id,
+                connection,
             )
             .await;
         }
@@ -11497,13 +11589,17 @@ impl NgapServer {
     }
 
     /// Release the NG connection `old` (association, RAN UE NGAP ID) of a UE that was
-    /// `old_id` and is `amf_ue_ngap_id` on a new one (TS 38.413 §8.3.3.1). Not when the gNB
-    /// uses the RAN UE NGAP ID for the new connection already: the old one is gone there.
-    async fn release_old_connection(&mut self, old_id: u64, old: (u64, u32), amf_ue_ngap_id: u64) {
-        let new = self
-            .ue_auth_state
-            .with_mut(amf_ue_ngap_id, |s| (s.association_id, s.ran_ue_ngap_id));
-        if new == Some(old) {
+    /// `old_id` and is `amf_ue_ngap_id` on the connection `new` (TS 38.413 §8.3.3.1). Not when
+    /// the gNB uses the RAN UE NGAP ID for the new connection already: the old one is gone
+    /// there.
+    async fn release_old_connection(
+        &mut self,
+        old_id: u64,
+        old: (u64, u32),
+        amf_ue_ngap_id: u64,
+        new: (u64, u32),
+    ) {
+        if new == old {
             return;
         }
         let (association_id, ran_ue_ngap_id) = old;
@@ -11545,24 +11641,8 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         mut new: UeNasContext,
     ) -> bool {
-        let old_connection = self
-            .ue_auth_state
-            .with_mut(held_id, |s| {
-                (!s.cm_idle).then_some((s.association_id, s.ran_ue_ngap_id))
-            })
-            .flatten();
-        if let Some((association_id, ran_ue_ngap_id)) = old_connection {
-            self.release_cancelled_handover_target(held_id, "HO_CANCEL")
-                .await;
-            self.cancel_fivegs_to_eps_relocation(held_id).await;
-            self.forget_handover_preparation(held_id);
-            if let Err(e) = self
-                .apply_release_complete(association_id, Some(held_id), Some(ran_ue_ngap_id), None)
-                .await
-            {
-                log::warn!("UE {held_id}: the end of its old connection failed: {e}");
-            }
-        }
+        let connection = (new.association_id, new.ran_ue_ngap_id);
+        let old_connection = self.end_old_connection(held_id).await;
         let emergency = self.emergency.emergency_context(held_id).cloned();
         let mut guti = None;
         let moved = self.ue_auth_state.move_to(held_id, amf_ue_ngap_id, |held| {
@@ -11590,20 +11670,7 @@ impl NgapServer {
                 answer_page(held_id, amf_ue_ngap_id, &guti);
             }
             self.rekey_ue_sessions(held_id, amf_ue_ngap_id);
-            // What still waits for an SMF belonged to the old connection. An answer finds the
-            // UE under its new id, and its handler sees that the connection is another one.
-            for join in self.smf_joins.values_mut() {
-                if join.amf_ue_ngap_id == held_id {
-                    join.amf_ue_ngap_id = amf_ue_ngap_id;
-                }
-            }
-            // An establishment cannot be answered there any more: its SM context is released
-            // when it comes.
-            self.pending_establishments
-                .retain(|(ue, _), _| *ue != held_id);
-            self.ul_request_types.retain(|(ue, _), _| *ue != held_id);
-            self.ul_named_slices.retain(|(ue, _), _| *ue != held_id);
-            self.ul_transports.retain(|(ue, _), _| *ue != held_id);
+            self.leave_open_requests(held_id, amf_ue_ngap_id);
             log::info!(
                 "UE {held_id} is UE {amf_ue_ngap_id} now: a message on its new connection \
                  passed the integrity check (TS 24.501 §4.4.4.3)"
@@ -11614,10 +11681,156 @@ impl NgapServer {
             );
         }
         if let Some(old) = old_connection {
-            self.release_old_connection(held_id, old, amf_ue_ngap_id)
+            self.release_old_connection(held_id, old, amf_ue_ngap_id, connection)
                 .await;
         }
         moved
+    }
+
+    /// End the NG connection of UE `held_id`, which was verified on another one, as if it was
+    /// released: a handover in preparation is cancelled at the target and the SMFs, the user
+    /// planes are deactivated, a procedure on it is aborted. But the UE stays CM-CONNECTED for
+    /// those that subscribed to its state (#1593), and no mobile reachable timer starts. The
+    /// association and the RAN UE NGAP ID that it had, for the release at the gNB; `None` when
+    /// the UE is CM-IDLE.
+    async fn end_old_connection(&mut self, held_id: u64) -> Option<(u64, u32)> {
+        let old = self.cancel_handover_of_old_connection(held_id).await?;
+        self.outstanding_releases.remove(&(old.0, held_id));
+        self.contextless_ue_ids
+            .retain(|c| !(c.association_id == old.0 && c.amf_ue_ngap_id == held_id));
+        self.restore_reauth_rollback(held_id);
+        let ended = |s: &mut UeNasContext| end_ng_connection(held_id, s, Vec::new());
+        if let Some(end) = self.ue_auth_state.with_mut(held_id, ended) {
+            self.after_connection_end(held_id, end).await;
+        }
+        Some(old)
+    }
+
+    /// The first part of [`Self::end_old_connection`], for a UE whose record ends too.
+    async fn cancel_handover_of_old_connection(&mut self, held_id: u64) -> Option<(u64, u32)> {
+        let old = self
+            .ue_auth_state
+            .with_mut(held_id, |s| {
+                (!s.cm_idle).then_some((s.association_id, s.ran_ue_ngap_id))
+            })
+            .flatten()?;
+        self.release_cancelled_handover_target(held_id, "HO_CANCEL")
+            .await;
+        self.cancel_fivegs_to_eps_relocation(held_id).await;
+        self.forget_handover_preparation(held_id);
+        Some(old)
+    }
+
+    /// What still waits for an SMF belonged to the old connection of UE `held_id`, which is
+    /// `amf_ue_ngap_id` now. An answer finds the UE under its new id, and its handler sees that
+    /// the connection is another one.
+    fn leave_open_requests(&mut self, held_id: u64, amf_ue_ngap_id: u64) {
+        for join in self.smf_joins.values_mut() {
+            if join.amf_ue_ngap_id == held_id {
+                join.amf_ue_ngap_id = amf_ue_ngap_id;
+            }
+        }
+        // An establishment cannot be answered there any more: its SM context is released
+        // when it comes.
+        self.pending_establishments
+            .retain(|(ue, _), _| *ue != held_id);
+        self.ul_request_types.retain(|(ue, _), _| *ue != held_id);
+        self.ul_named_slices.retain(|(ue, _), _| *ue != held_id);
+        self.ul_transports.retain(|(ue, _), _| *ue != held_id);
+    }
+
+    /// The initial NAS message of a new NG connection passed the integrity check under the
+    /// context of UE `old_id`, which `verified` is a copy of. If the AMF still has the UE as
+    /// CM-CONNECTED, "the AMF shall release the old established NAS signalling connection by
+    /// triggering AN Release Procedure" (TS 23.501 §5.3.3.3.2, TS 23.502 §4.2.3.2 step 4):
+    /// - The old connection ends here ([`Self::end_old_connection`]). A session that the UE
+    ///   does not ask to re-activate stays deactivated.
+    /// - The gNB gets a UE CONTEXT RELEASE COMMAND with the old IDs. Its answer names the old
+    ///   AMF UE NGAP ID, which no record has then.
+    ///
+    /// A de-registration by the network that ran on the old connection does not end with it, as
+    /// at a lower layer failure: what the UE asks for says whether it goes on (§5.5.2.3.5 c) to
+    /// f), [`deregistration_goes_on`]).
+    ///
+    /// The context to move to the new connection, `amf_ue_ngap_id`, and that de-registration.
+    /// `None` when the UE has no context any more that its message was verified with.
+    async fn leave_old_connection(
+        &mut self,
+        old_id: u64,
+        mut verified: UeNasContext,
+        new: (u64, u32),
+        amf_ue_ngap_id: u64,
+        asks: InitialAsks,
+    ) -> Option<(UeNasContext, OldDeregistration)> {
+        if verified.cm_idle {
+            return Some((verified, OldDeregistration::None));
+        }
+        let deregistration = verified
+            .retx
+            .take_if(|retx| retx.timer == NasProcTimer::T3522);
+        let deregistration = match deregistration {
+            None => OldDeregistration::None,
+            Some(retx) if deregistration_goes_on(&retx, asks) => OldDeregistration::GoesOn(retx),
+            Some(_) => {
+                log::info!(
+                    "UE {old_id}: its de-registration by the network is aborted by its {asks:?} \
+                     (TS 24.501 §5.5.2.3.5)"
+                );
+                OldDeregistration::Aborted
+            }
+        };
+        let kamf = verified.amf_ue.kamf;
+        self.ue_auth_state.insert(old_id, verified);
+        let old = self.end_old_connection(old_id).await?;
+        self.leave_open_requests(old_id, amf_ue_ngap_id);
+        self.release_old_connection(old_id, old, amf_ue_ngap_id, new)
+            .await;
+        // An authentication that had succeeded on the old connection, without a SECURITY MODE
+        // COMPLETE yet, is undone with it (§4.4.4.3): the keys of before are back.
+        let held = self.ue_auth_state.get(old_id);
+        let Some(mut state) = held.filter(|s| s.amf_ue.kamf == kamf) else {
+            // It has no connection now, if it is still here.
+            self.start_reachability_supervision(old_id).await;
+            return None;
+        };
+        // The UE had a connection all the time (#1593).
+        state.cm_idle = false;
+        Some((state, deregistration))
+    }
+
+    /// The de-registration by the network that ran on the old connection of a UE goes on, on
+    /// its new one as `amf_ue_ngap_id`: what the UE sent there is not served (TS 24.501
+    /// §5.5.2.3.5 e), f)). The DEREGISTRATION REQUEST is sent anew, as at an expiry of T3522.
+    async fn go_on_with_deregistration(
+        &mut self,
+        (association_id, ran_ue_ngap_id): (u64, u32),
+        amf_ue_ngap_id: u64,
+        deregistration: NasRetx,
+    ) -> Result<()> {
+        let RetxNas::Protected { plain, sht } = deregistration.nas else {
+            return Ok(());
+        };
+        log::info!(
+            "UE {amf_ue_ngap_id}: it is being de-registered by the network, which goes on on its \
+             new connection (TS 24.501 §5.5.2.3.5)"
+        );
+        let Some(protected) = self.protect_nas(amf_ue_ngap_id, &plain) else {
+            return Ok(());
+        };
+        let ngap_pdu = self
+            .send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
+            .await?;
+        let nas = RetxNas::Protected { plain, sht };
+        self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3522, ngap_pdu, nas);
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            s.network_deregistration_pending = true;
+            // A UE that comes back again and again does not put its end off.
+            if let Some(retx) = &mut s.retx {
+                retx.retries = deregistration.retries;
+                retx.deadline = deregistration.deadline;
+            }
+        });
+        Ok(())
     }
 
     /// UE `old` is `new` now. Remembered as long as work started for `old` can come back.
@@ -11891,6 +12104,29 @@ impl NgapServer {
                 );
             }
         });
+
+        // #4034
+        let new = (association_id, ran_ue_ngap_id);
+        let left = self
+            .leave_old_connection(old_id, state, new, amf_ue_ngap_id, InitialAsks::Service)
+            .await;
+        let Some((mut state, deregistration)) = left else {
+            return self
+                .reject_idle_service_request(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    "the UE has no context any more that verifies it",
+                )
+                .await;
+        };
+        if let OldDeregistration::GoesOn(deregistration) = deregistration {
+            state.secure_exchange = true;
+            self.move_idle_context(old_id, state, association_id, amf_ue_ngap_id, initial_ue);
+            return self
+                .go_on_with_deregistration(new, amf_ue_ngap_id, deregistration)
+                .await;
+        }
 
         if area_restrictions::service_request_is_restricted(plain) {
             let mut here = state.amf_ue.clone();
@@ -19694,21 +19930,7 @@ impl NgapServer {
                 }
                 Ok(end_ng_connection(id, s, recommended_paging))
             });
-            // TS 24.501 §5.5.2.3.5 b): a network-initiated de-registration aborted by a
-            // lower layer failure enters 5GMM-DEREGISTERED. The connection is already
-            // released, so the UE's sessions and policy associations are released and
-            // it is forgotten.
-            if let Some(Ok(ConnectionEnd::Deregistered)) = leg {
-                log::info!(
-                    "UE {id}: de-registration aborted by the release of its NG connection; \
-                     the UE is de-registered (TS 24.501 §5.5.2.3.5 b))"
-                );
-                self.offload_release_held_sessions(id);
-                self.end_registration(id);
-                self.forget_ue(id);
-                return Ok(());
-            }
-            let went_idle = match leg {
+            match leg {
                 Some(Err((serving_assoc, serving_ran))) => {
                     log::info!(
                         "UE Context Release Complete for UE {id} from association \
@@ -19719,29 +19941,12 @@ impl NgapServer {
                     );
                     return Ok(());
                 }
-                Some(Ok(ConnectionEnd::AlreadyIdle)) => {
-                    log::debug!(
-                        "Duplicate UE Context Release Complete for UE {id}: already CM-IDLE"
-                    );
-                    return Ok(());
+                Some(Ok(end)) => {
+                    if !self.after_connection_end(id, end).await {
+                        return Ok(());
+                    }
                 }
-                Some(Ok(ConnectionEnd::Unregistered)) => {
-                    log::info!(
-                        "UE {id}: its NG connection ended before it registered; its record is \
-                         dropped"
-                    );
-                    self.forget_unregistered_ue(id);
-                    return Ok(());
-                }
-                Some(Ok(end)) => end == ConnectionEnd::Idle,
-                None => false,
-            };
-            // #540 / TS 23.502 §4.2.6 step 5: the AN release ends the user plane of
-            // every PDU session the UE keeps, so the SMF has the UPF buffer
-            // downlink data (and report it, which is what pages the UE) instead
-            // of forwarding it to the released gNB F-TEID.
-            if went_idle {
-                self.deactivate_up_connections(id).await;
+                None => {}
             }
         }
         // TS 24.501 §5.3.7: for a UE that is still REGISTERED this is the moment the
@@ -19759,6 +19964,46 @@ impl NgapServer {
             ),
         }
         Ok(())
+    }
+
+    /// What follows for UE `id` when [`end_ng_connection`] has ended its connection. Whether it
+    /// was CM-CONNECTED and is still registered.
+    async fn after_connection_end(&mut self, id: u64, end: ConnectionEnd) -> bool {
+        match end {
+            // TS 24.501 §5.5.2.3.5 b): a network-initiated de-registration aborted by a
+            // lower layer failure enters 5GMM-DEREGISTERED. The connection is already
+            // released, so the UE's sessions and policy associations are released and
+            // it is forgotten.
+            ConnectionEnd::Deregistered => {
+                log::info!(
+                    "UE {id}: de-registration aborted by the release of its NG connection; \
+                     the UE is de-registered (TS 24.501 §5.5.2.3.5 b))"
+                );
+                self.offload_release_held_sessions(id);
+                self.end_registration(id);
+                self.forget_ue(id);
+                false
+            }
+            ConnectionEnd::AlreadyIdle => {
+                log::debug!("Duplicate UE Context Release Complete for UE {id}: already CM-IDLE");
+                false
+            }
+            ConnectionEnd::Unregistered => {
+                log::info!(
+                    "UE {id}: its NG connection ended before it registered; its record is dropped"
+                );
+                self.forget_unregistered_ue(id);
+                false
+            }
+            // #540 / TS 23.502 §4.2.6 step 5: the AN release ends the user plane of
+            // every PDU session the UE keeps, so the SMF has the UPF buffer
+            // downlink data (and report it, which is what pages the UE) instead
+            // of forwarding it to the released gNB F-TEID.
+            ConnectionEnd::Idle => {
+                self.deactivate_up_connections(id).await;
+                true
+            }
+        }
     }
 
     /// Nsmf_PDUSession_UpdateSMContext with `upCnxState: DEACTIVATED` for every
@@ -30233,6 +30478,8 @@ mod tests {
     /// #4020: the counts of a roamer for the slices at home.
     mod nsac_home_tests;
     mod off_task_smf_tests;
+    /// #4034: a UE that comes back on a new NG connection, and what becomes of its old one.
+    mod old_connection_tests;
     mod operator_barring_tests;
     mod peer_handover_tests;
     /// #2373: a plain 5GMM message on an existing NAS signalling connection.
