@@ -240,6 +240,8 @@ pub(crate) struct NssfSubscription {
     held: Option<Held>,
     told: Shared,
     attempts: Attempts,
+    /// This AMF ends: nothing is made any more.
+    is_over: bool,
 }
 
 impl NssfSubscription {
@@ -433,6 +435,9 @@ async fn pass<F: Future<Output = SbiResult<Producer>>>(
     now: Instant,
     find: impl Fn() -> F,
 ) -> Vec<Tai5gs> {
+    if ours.is_over {
+        return Vec::new();
+    }
     if nssf_has_changed {
         ours.make_again(now);
     }
@@ -476,11 +481,19 @@ pub fn spawn_maintainer() {
     });
 }
 
+/// End both. The maintainer goes on until the process is gone, and makes them no more.
+async fn end_for_good(ours: &mut NssfSubscription, report: &mut nssf_availability::Report) {
+    ours.is_over = true;
+    ours.end().await;
+    report.end().await;
+}
+
 /// End the subscription and the report when this AMF ends.
 pub async fn shutdown() {
     let end = async {
-        of_this_amf().lock().await.end().await;
-        nssf_availability::of_this_amf().lock().await.end().await;
+        let mut ours = of_this_amf().lock().await;
+        let mut report = nssf_availability::of_this_amf().lock().await;
+        end_for_good(&mut ours, &mut report).await;
     };
     if tokio::time::timeout(REQUEST_TIMEOUT, end).await.is_err() {
         log::warn!("The NSSF was not told that this AMF ends");
