@@ -135,6 +135,11 @@ pub(crate) fn defer_am(supi: &str) -> bool {
     creates.filter(|create| create.defer()).count() > 0
 }
 
+/// The SUPIs of the AM policy creates that are open.
+pub(crate) fn am_policies_in_create() -> std::collections::BTreeSet<String> {
+    open_am().keys().cloned().collect()
+}
+
 /// Held by the create of an AM policy until it has its answer.
 pub(crate) struct OpenAm {
     pub(crate) create: Arc<PolicyCreate>,
