@@ -41,6 +41,9 @@ mod nnrf_handler;
 mod nnssf_build;
 mod nnssf_handler;
 mod nsacf;
+mod nssai_mapping;
+#[cfg(test)]
+mod nssai_mapping_tests;
 mod nssf_sm;
 mod replacement;
 #[cfg(test)]
@@ -300,14 +303,10 @@ struct NssfSection {
     /// PUT/PATCH reporting an S-NSSAI outside this set is rejected with 403
     /// SNSSAI_NOT_SUPPORTED.
     supported_snssai_list: Option<Vec<SnssaiYaml>>,
-    /// VPLMN-to-HPLMN S-NSSAI mapping served on the `pdn-connection` scenario
-    /// (TS 29.531 §5.2.2.2.5, `mappingOfNssai`, feature RSIPCE).
-    ///
-    /// Operator-provisioned because nothing in this core derives it: the
-    /// registration path only echoes a mapping the CONSUMER supplied, and the
-    /// home store is keyed by (home PLMN, home S-NSSAI) rather than holding a
-    /// serving-to-home pair. With no entries the scenario answers the spec's own
-    /// 403 SNSSAI_NOT_SUPPORTED rather than a fabricated mapping.
+    /// VPLMN-to-HPLMN S-NSSAI mapping, for the registration of a UE of another PLMN (#4032)
+    /// and the `pdn-connection` scenario (TS 29.531 §5.2.2.2.5, `mappingOfNssai`, feature
+    /// RSIPCE). Without an entry the latter answers the spec's own 403 SNSSAI_NOT_SUPPORTED
+    /// rather than a fabricated mapping.
     nssai_mapping: Option<Vec<NssaiMappingYaml>>,
     /// Per-home-PLMN S-NSSAI restrictions emitted as `restrictedSnssaiList`
     /// (TS 29.531 §6.2.6.2.5). Absent => no restrictions (default-allow).
@@ -376,6 +375,22 @@ struct PlmnYaml {
     mnc: serde_yaml::Value,
 }
 
+/// Resolve `nssf.nssai_mapping`. A `home_plmn` that is none fails the load, as below.
+fn nssai_mapping_from_yaml(list: &[NssaiMappingYaml]) -> Result<Vec<nssai_mapping::Entry>, String> {
+    let of_one = |(i, m): (usize, &NssaiMappingYaml)| {
+        let field = format!("nssf.nssai_mapping[{i}]");
+        let home_plmn = m.home_plmn.as_ref();
+        Ok(nssai_mapping::Entry {
+            home_plmn: home_plmn
+                .map(|p| home_plmn_from_yaml(&field, p))
+                .transpose()?,
+            serving: snssai_from_yaml(&m.serving),
+            home: snssai_from_yaml(&m.home),
+        })
+    };
+    list.iter().enumerate().map(of_one).collect()
+}
+
 /// Resolve `nssf.snssai_restrictions` (#2115): every entry's `home_plmn` must
 /// be a 3-digit MCC and a 2-3 digit MNC, written as strings
 /// ([`nextgcore_core::plmn`]). One that is not fails the load, naming the
@@ -400,6 +415,8 @@ fn snssai_restrictions_from_yaml(
 /// One VPLMN-to-HPLMN S-NSSAI mapping: `nssf.nssai_mapping[]`.
 #[derive(Debug, Default, Deserialize)]
 struct NssaiMappingYaml {
+    /// The home PLMN of the UEs that it is for. Absent: of any.
+    home_plmn: Option<PlmnYaml>,
     serving: SnssaiYaml,
     home: SnssaiYaml,
 }
@@ -578,15 +595,13 @@ async fn main() -> Result<()> {
                         // #93: VPLMN->HPLMN S-NSSAI mapping for the
                         // pdn-connection scenario (TS 29.531 §5.2.2.2.5).
                         if let Some(list) = nssf.nssai_mapping {
-                            let pairs: Vec<(context::SNssai, context::SNssai)> = list
-                                .iter()
-                                .map(|m| (snssai_from_yaml(&m.serving), snssai_from_yaml(&m.home)))
-                                .collect();
+                            let entries =
+                                nssai_mapping_from_yaml(&list).map_err(|e| anyhow::anyhow!(e))?;
                             log::info!(
                                 "VPLMN->HPLMN S-NSSAI mapping configured: {} entries",
-                                pairs.len()
+                                entries.len()
                             );
-                            set_nssai_mapping(pairs);
+                            nssai_mapping::set(entries);
                         }
                         if let Some(sbi) = nssf.sbi {
                             // Override the advertised/bind SBI address with the
@@ -1191,7 +1206,7 @@ async fn handle_ns_selection(request: &SbiRequest) -> SbiResponse {
     // conformant consumer it had omitted a mandatory query parameter it had in
     // fact supplied.
     if let Some(raw) = get_param("slice-info-request-for-pdn-connection") {
-        return handle_ns_selection_pdn_connection(&nf_id, &raw);
+        return handle_ns_selection_pdn_connection(&nf_id, &raw, home_plmn_id.as_ref());
     }
     if let Some(raw) = get_param("slice-info-request-for-other-purpose") {
         return handle_ns_selection_other_purpose(&nf_id, &raw);
@@ -1539,7 +1554,7 @@ fn select_for_registration(
             );
         }
         None if mapping_requested && scenario == NsSelectionScenario::Registration => {
-            return handle_ns_selection_mapping_retrieval(nf_id, info_json, info);
+            return handle_ns_selection_mapping_retrieval(nf_id, info_json, info, home_plmn_id);
         }
         None => {
             return refused(
@@ -1619,6 +1634,9 @@ fn select_for_registration(
             per_nf_support: context.per_nf_supported_snssais(),
             plmn_snssai_restriction,
             restricted_for_home: restricted_for_ue(&context, home_plmn_id, tai),
+            roamer_mapping: home_plmn_id
+                .filter(|home| tai.is_none_or(|t| t.plmn_id != **home))
+                .map(|home| nssai_mapping::SliceMapping::configured_for(Some(home))),
             nsi_info: context
                 .nsi_get_all()
                 .iter()
@@ -1796,7 +1814,9 @@ fn handle_ns_selection_mapping_retrieval(
     nf_id: &str,
     info_json: &serde_json::Value,
     info: &nnssf_handler::RegistrationSliceInfo,
+    home_plmn_id: Option<&context::PlmnId>,
 ) -> SbiResponse {
+    let mapping = nssai_mapping::SliceMapping::configured_for(home_plmn_id);
     let wanted: Vec<context::SNssai> = info_json
         .get("sNssaiForMapping")
         .and_then(|v| v.as_array())
@@ -1816,9 +1836,9 @@ fn handle_ns_selection_mapping_retrieval(
     let mapped: Vec<serde_json::Value> = wanted
         .iter()
         .filter_map(|home| {
-            nssai_mapping_serving_for(home).map(|serving| {
+            mapping.serving_of(home).first().map(|serving| {
                 serde_json::json!({
-                    "allowedSnssai": context::snssai_to_json(&serving),
+                    "allowedSnssai": context::snssai_to_json(serving),
                     "mappedHomeSnssai": context::snssai_to_json(home),
                 })
             })
@@ -1971,40 +1991,15 @@ fn snssai_from_yaml(y: &SnssaiYaml) -> context::SNssai {
     context::SNssai::new(y.sst, sd)
 }
 
-/// Configured VPLMN-to-HPLMN S-NSSAI mapping (TS 29.531 §5.2.2.2.5).
-///
-/// Process-global and written once at startup, before the SBI server accepts a
-/// request, mirroring how `set_plmn_supported_snssais` is handled. A `Mutex`
-/// rather than `OnceLock` so tests can install a mapping.
-static NSSAI_MAPPING: std::sync::Mutex<Vec<(context::SNssai, context::SNssai)>> =
-    std::sync::Mutex::new(Vec::new());
-
+/// A mapping for the UEs of any home PLMN.
+#[cfg(test)]
 fn set_nssai_mapping(pairs: Vec<(context::SNssai, context::SNssai)>) {
-    if let Ok(mut m) = NSSAI_MAPPING.lock() {
-        *m = pairs;
-    }
-}
-
-/// The home S-NSSAI configured for `serving`, if any.
-fn nssai_mapping_home_for(serving: &context::SNssai) -> Option<context::SNssai> {
-    NSSAI_MAPPING
-        .lock()
-        .ok()?
-        .iter()
-        .find(|(s, _)| s == serving)
-        .map(|(_, h)| h.clone())
-}
-
-/// The serving S-NSSAI configured for `home`, if any — the reverse of
-/// [`nssai_mapping_home_for`], used by the mapping-retrieval variant, whose
-/// input is the HPLMN side.
-fn nssai_mapping_serving_for(home: &context::SNssai) -> Option<context::SNssai> {
-    NSSAI_MAPPING
-        .lock()
-        .ok()?
-        .iter()
-        .find(|(_, h)| h == home)
-        .map(|(s, _)| s.clone())
+    let entry = |(serving, home)| nssai_mapping::Entry {
+        home_plmn: None,
+        serving,
+        home,
+    };
+    nssai_mapping::set(pairs.into_iter().map(entry).collect());
 }
 
 /// Parse an `array(Snssai)` query parameter (the shape both the
@@ -2042,7 +2037,12 @@ fn parse_snssai_array(raw: &str) -> Result<Vec<context::SNssai>, String> {
 /// SNSSAI_NOT_SUPPORTED** — not the 400 MANDATORY_QUERY_PARAM_MISSING this
 /// scenario used to fall through to, which told the consumer it had omitted a
 /// query parameter it had in fact sent.
-fn handle_ns_selection_pdn_connection(nf_id: &str, raw: &str) -> SbiResponse {
+fn handle_ns_selection_pdn_connection(
+    nf_id: &str,
+    raw: &str,
+    home_plmn_id: Option<&context::PlmnId>,
+) -> SbiResponse {
+    let configured = nssai_mapping::SliceMapping::configured_for(home_plmn_id);
     let requested = match parse_snssai_array(raw) {
         Ok(v) => v,
         Err(e) => {
@@ -2058,10 +2058,10 @@ fn handle_ns_selection_pdn_connection(nf_id: &str, raw: &str) -> SbiResponse {
     let mapping: Vec<serde_json::Value> = requested
         .iter()
         .filter_map(|serving| {
-            nssai_mapping_home_for(serving).map(|home| {
+            configured.home_of(serving).map(|home| {
                 serde_json::json!({
                     "servingSnssai": context::snssai_to_json(serving),
-                    "homeSnssai": context::snssai_to_json(&home),
+                    "homeSnssai": context::snssai_to_json(home),
                 })
             })
         })
@@ -5447,7 +5447,7 @@ nssf:
         // step 2b. The old behaviour was 400 MANDATORY_QUERY_PARAM_MISSING, which
         // accused the consumer of omitting a parameter it had just supplied.
         set_nssai_mapping(Vec::new());
-        let resp = handle_ns_selection_pdn_connection("smf-pgw-1", r#"[{"sst":1}]"#);
+        let resp = handle_ns_selection_pdn_connection("smf-pgw-1", r#"[{"sst":1}]"#, None);
         assert_eq!(resp.status, 403);
         let pd: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
@@ -5458,7 +5458,8 @@ nssf:
             context::SNssai::new(1, Some(0x0000AB)),
             context::SNssai::new(3, Some(0x00FF01)),
         )]);
-        let resp = handle_ns_selection_pdn_connection("smf-pgw-1", r#"[{"sst":1,"sd":"0000ab"}]"#);
+        let resp =
+            handle_ns_selection_pdn_connection("smf-pgw-1", r#"[{"sst":1,"sd":"0000ab"}]"#, None);
         assert_eq!(resp.status, 200);
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
@@ -5473,12 +5474,12 @@ nssf:
 
         // A malformed array is a 400 on its own merits, not a 403.
         assert_eq!(
-            handle_ns_selection_pdn_connection("smf-pgw-1", "[]").status,
+            handle_ns_selection_pdn_connection("smf-pgw-1", "[]", None).status,
             400,
             "minItems: 1 must be enforced"
         );
         assert_eq!(
-            handle_ns_selection_pdn_connection("smf-pgw-1", "not json").status,
+            handle_ns_selection_pdn_connection("smf-pgw-1", "not json", None).status,
             400
         );
         set_nssai_mapping(Vec::new());
@@ -7415,7 +7416,7 @@ mod tests_allowed_nssai_derivation {
             ),
             (
                 refusal::NO_SNSSAI_MAPPING,
-                Box::new(|| handle_ns_selection_pdn_connection("amf-m", r#"[{"sst": 201}]"#)),
+                Box::new(|| handle_ns_selection_pdn_connection("amf-m", r#"[{"sst": 201}]"#, None)),
             ),
             (
                 refusal::SUBSCRIBED_NSSAI_INCORRECT,

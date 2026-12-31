@@ -785,7 +785,6 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let peer = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            drop(listener);
             // An empty SETTINGS frame, and then all of the request is read.
             let settings = [0, 0, 0, 4, 0, 0, 0, 0, 0];
             stream.write_all(&settings).await.unwrap();
@@ -794,12 +793,14 @@ mod tests {
                 assert!(stream.read_buf(&mut got).await.unwrap() > 0);
             }
         });
-        let association = SmPolicyAssociation {
-            sm_policy_uri: Some(resource_uri(None, "pol", ("127.0.0.1", port))),
-            ..SmPolicyAssociation::by_id("pol")
-        };
+        // Held, so that no server of another test gets the port and answers.
+        let down = nextgcore_sbi::test_support::down_port();
         let mut sent = Vec::new();
-        for _ in 0..2 {
+        for port in [port, down.port()] {
+            let association = SmPolicyAssociation {
+                sm_policy_uri: Some(resource_uri(None, "pol", ("127.0.0.1", port))),
+                ..SmPolicyAssociation::by_id("pol")
+            };
             let mut info = RequestInfo {
                 idempotency_key: "k",
                 sent: false,

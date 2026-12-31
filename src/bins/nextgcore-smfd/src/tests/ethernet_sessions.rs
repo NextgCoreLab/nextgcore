@@ -784,6 +784,45 @@ async fn the_pcf_hears_of_the_mac_addresses_3509() {
     udm.stop().await.ok();
 }
 
+/// A PCF that lost the association, and got a new one, hears of all addresses (#4027).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_association_hears_of_all_mac_addresses_4027() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let stand_in: StandInUpf = stand_in::associated_upf().await;
+    stand_in.client.forwards_ethernet_for_test(true).await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    crate::sm_policy_renewal::forget_tries_for_test();
+    let _config = Configured::new(POOL, ONLY);
+    let policy = json!({ "smPolicyId": "p-3509", "policyCtrlReqTriggers": ["UE_MAC_CH"] });
+    let pcf = Pcf::new(policy).await;
+    let supi = "imsi-001010000040278";
+    assert_eq!(make(supi, 5, Some(ETHERNET)).await.status, 201);
+    side_effects_settled().await;
+    let (reference, _) = contexts_of(supi).remove(0);
+    let sees = |macs: &[Mac]| {
+        let information = [crate::ethernet::tests::reported(144, macs, None)];
+        let report = usage_report(2, &information);
+        crate::ethernet::on_session_report(smf_n4_seid_for(&reference), &report);
+    };
+    let (first, second) = (Some("02-00-00-00-00-0A"), Some("02-00-00-00-00-0B"));
+    sees(&[Mac(A)]);
+    assert_eq!(pcf.gets(1).await, [told(first, None)]);
+    side_effects_settled().await;
+
+    *pcf.answers.lock().unwrap() = vec![404];
+    sees(&[Mac(B)]);
+    let heard = pcf.gets(3).await;
+    let expected = [second, second, first].map(|mac| told(mac, None));
+    assert_eq!(heard, expected, "not found, then at the new association");
+    release(&reference).await;
+    side_effects_settled().await;
+    std::env::remove_var("PCF_URI");
+    pcf.server.stop().await.ok();
+}
+
 /// A PCC rule with a flow of frames.
 fn rule(id: &str, flow: Value) -> Value {
     json!({

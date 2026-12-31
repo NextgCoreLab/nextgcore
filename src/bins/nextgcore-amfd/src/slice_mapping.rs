@@ -87,6 +87,25 @@ pub(crate) fn home_of_selected(
     })
 }
 
+/// [`home_slice`] for a slice of `selected`, which is not on the record of `ue` yet. One without
+/// a mapping that is subscribed as it is stands for itself.
+pub(crate) fn home_of_selected(
+    ue: &AmfUe,
+    selected: &crate::slice_selection::Selection,
+    subscription: &crate::slice_selection::Subscription,
+    s: &SNssai,
+) -> Option<SNssai> {
+    let home = find(&selected.mapping, s).map(normal);
+    home.or_else(|| {
+        let named = of_roamer(ue).and_then(|held| find(&held.named, s));
+        let home = normal(named.unwrap_or(s));
+        let mut subscribed = subscription.slices.iter();
+        subscribed
+            .any(|x| normal(&x.s_nssai) == home)
+            .then_some(home)
+    })
+}
+
 /// The S-NSSAI that the subscription of `ue` has for `s`.
 pub(crate) fn as_subscribed(ue: &AmfUe, s: &SNssai) -> SNssai {
     home_slice(ue, s).unwrap_or_else(|| s.clone())

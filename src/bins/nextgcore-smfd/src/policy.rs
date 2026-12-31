@@ -21,7 +21,7 @@
 
 use crate::session_address::SessionAddress;
 use crate::sm_policy_association::{RequestInfo, SmPolicyAssociation};
-use crate::{always_on, gsm_ies, secondary_auth};
+use crate::{always_on, gsm_ies, secondary_auth, sm_policy_renewal};
 use nextgcore_sbi::client::SbiClient;
 use std::time::Duration;
 
@@ -891,6 +891,12 @@ impl PolicyError {
                 detail: response.http.content.clone().unwrap_or_default(),
             },
         }
+    }
+
+    /// Whether the PCF does not have the association that a request was about
+    /// ([`SmPolicyAssociation::post`]).
+    fn is_lost_association(&self) -> bool {
+        matches!(self, Self::Rejected { status: 404, .. })
     }
 
     /// Whether the same request may do better a little later, or at another PCF (#2728).
@@ -1981,8 +1987,25 @@ pub fn rule_report(failures: &[serde_json::Value], allocated: &[String]) -> serd
     body
 }
 
-/// POST an `SmPolicyUpdateContextData` and return the answer's decision.
+/// POST an `SmPolicyUpdateContextData` and return the answer's decision. When the PCF does not
+/// have the association any more, the session gets a new one and `body` goes to that (#4027). So
+/// the caller holds no policy lock.
 pub async fn post_sm_policy_update(
+    association: &SmPolicyAssociation,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, PolicyError> {
+    let e = match post_update(association, body).await {
+        Err(e) if e.is_lost_association() => e,
+        done => return done,
+    };
+    // #4027. A report about PCC rules is one about those of the lost association.
+    match sm_policy_renewal::instead_of(association).await {
+        Some(new) if body.get("ruleReports").is_none() => post_update(&new, body).await,
+        _ => Err(e),
+    }
+}
+
+async fn post_update(
     association: &SmPolicyAssociation,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, PolicyError> {
@@ -2010,6 +2033,10 @@ pub async fn post_usage_report(
     let resp = association
         .post_with("update", body, Some(&mut *info))
         .await?;
+    // #4027: the session gets a new association, whose usage starts anew.
+    if resp.status == 404 {
+        sm_policy_renewal::instead_of(association).await;
+    }
     if resp.status != 200 {
         // Those of a proxy that got no answer.
         info.sent |= matches!(resp.status, 502 | 504);
