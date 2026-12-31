@@ -91,16 +91,16 @@ fn changed(given: &GivenSlices, now: String) -> GivenSlices {
 /// subscriber whose slices were not kept yet.
 ///
 /// The mark is left out when it cannot be read or written; the next read finds the change.
-pub async fn read(
+pub async fn record_with_mark(
     supi: &str,
     told: Option<Value>,
     nssai_of: NssaiOf,
 ) -> DbiResult<(NextgcoreSubscriptionData, Option<String>)> {
     let supi = supi.to_string();
-    run_blocking(move || read_now(&supi, told.as_ref(), nssai_of)).await
+    run_blocking(move || record_with_mark_now(&supi, told.as_ref(), nssai_of)).await
 }
 
-fn read_now(
+fn record_with_mark_now(
     supi: &str,
     told: Option<&Value>,
     nssai_of: NssaiOf,

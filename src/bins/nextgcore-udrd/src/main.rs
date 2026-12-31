@@ -3071,7 +3071,7 @@ async fn handle_provisioned_data(
     let include = |name: &str| -> bool { requested.as_ref().is_none_or(|set| set.contains(name)) };
 
     let read = if dataset == "am-data" || (dataset.is_empty() && include("AM")) {
-        slice_change::read(supi, None, nssai_of).await
+        slice_change::record_with_mark(supi, None, nssai_of).await
     } else {
         let read = nextgcore_dbi::subscription::nextgcore_dbi_subscription_data_async(supi.into());
         read.await.map(|data| (data, None))
@@ -4269,7 +4269,7 @@ async fn am_data_watch_baseline(sub_id: &str) {
     let sets = data_store::watched_data_sets(&sub, &supi);
     let data = if sets.contains(&"am-data") {
         // #3971: what a change of the slices is compared with.
-        let read = slice_change::read(&supi, None, nssai_of).await;
+        let read = slice_change::record_with_mark(&supi, None, nssai_of).await;
         read.ok().map(|(data, _)| std::sync::Arc::new(data))
     } else {
         read_watched_data(&supi).await
@@ -4438,7 +4438,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
                 return (supi, Some((now, None)));
             };
             let told = told["nssai"].take();
-            match slice_change::read(&supi, Some(told), nssai_of).await {
+            match slice_change::record_with_mark(&supi, Some(told), nssai_of).await {
                 Ok((data, mark)) => (supi, Some((std::sync::Arc::new(data), mark))),
                 Err(_) => (supi, Some((now, None))),
             }

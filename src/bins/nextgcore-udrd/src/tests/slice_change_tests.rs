@@ -194,7 +194,11 @@ async fn a_notification_has_the_mark_3971() {
     assert_eq!(am_data_watch_pass().await, 1);
     let told = drain(&mut rx)[0]["notifyItems"][0]["changes"].clone();
     assert_eq!(told[0]["op"], "REMOVE");
-    assert_eq!(read(supi, None).await, None, "there is nothing to mark");
+    assert_eq!(
+        mark_at_a_udr(supi, None).await,
+        None,
+        "there is nothing to mark"
+    );
     other.extend(slices(&[1, 2]));
     other.insert("msisdn", vec!["4917753"]);
     provision(supi, other);
@@ -214,8 +218,8 @@ async fn a_notification_has_the_mark_3971() {
 }
 
 /// The mark of a read by one of the UDRs.
-async fn read(supi: &str, told: Option<Value>) -> Option<String> {
-    let read = nextgcore_udrd::slice_change::read(supi, told, nssai_of);
+async fn mark_at_a_udr(supi: &str, told: Option<Value>) -> Option<String> {
+    let read = nextgcore_udrd::slice_change::record_with_mark(supi, told, nssai_of);
     read.await.expect("read").1
 }
 
@@ -226,7 +230,7 @@ async fn one_change_has_one_time_at_all_udrs_3971() {
     let _dbi = DbiTestStore::enable().await;
     let supi = "imsi-001019900039713";
     provision(supi, slices(&[1]));
-    assert_eq!(read(supi, None).await, None);
+    assert_eq!(mark_at_a_udr(supi, None).await, None);
     let mut last = None;
     for change in 0..60 {
         let writes = GIVEN_SLICES_WRITES.load(Ordering::SeqCst);
@@ -235,14 +239,14 @@ async fn one_change_has_one_time_at_all_udrs_3971() {
             udrs.spawn(async move {
                 let mut marks = Vec::new();
                 for _ in 0..6 {
-                    marks.push(read(supi, None).await);
+                    marks.push(mark_at_a_udr(supi, None).await);
                 }
                 marks
             });
         }
         provision(supi, slices(&[1, 2 + change % 2]));
         let marks = udrs.join_all().await.concat();
-        let new = read(supi, None).await;
+        let new = mark_at_a_udr(supi, None).await;
         assert!(new.is_some() && new != last, "{change}");
         let known = |mark: &Option<String>| *mark == new || *mark == last;
         assert!(
@@ -279,9 +283,9 @@ async fn the_time_of_the_faster_udr_counts_3971() {
     }
     let _dbi = DbiTestStore::enable().await;
     provision(SUPI, slices(&[1]));
-    assert_eq!(read(SUPI, None).await, None);
+    assert_eq!(mark_at_a_udr(SUPI, None).await, None);
     provision(SUPI, slices(&[2]));
-    let read = nextgcore_udrd::slice_change::read(SUPI, None, after_another);
+    let read = nextgcore_udrd::slice_change::record_with_mark(SUPI, None, after_another);
     let time = read.await.expect("read").1.expect("a mark");
     assert_eq!(
         nextgcore_sbi::datetime::rfc3339_to_epoch(&time),
