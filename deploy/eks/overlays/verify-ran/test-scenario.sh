@@ -134,6 +134,12 @@ no-ping as-security ping=0
 new-ran-id inactive-resume same-id=no
 -ue.resume-fallback inactive-resume fallback=0
 early-release inactive-resume released-after=70
+-amf.old-connection old-connection released=0
+one-stays-up old-connection deactivated=1
+no-ping old-connection ping=0+0
+stays-listed old-connection listed=yes
+update-served old-connection goes-on=0 told=0 registered=1
+-ue.network-dereg old-connection told=0
 -ue.resumed inactive-paging resumed=0
 -ue.default-nssai inactive-paging update=0
 late-paging inactive-paging released-after=2

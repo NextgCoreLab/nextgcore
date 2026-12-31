@@ -443,6 +443,8 @@ class Cluster(dict):
         ue = self['ue']
         if which == 'KILL':
             self.restart(name)
+        elif self.case('old-connection'):
+            self.radio(name.removesuffix('-ran'), which)
         elif name == 'gnb2-ran':
             self['gnb2-silent'] = self.now()
         elif name == 'ue-ran':
@@ -460,6 +462,28 @@ class Cluster(dict):
             self.say('gnb', 'ng-setup', later=50)
             self.register(later=60)
         return 'sent'
+
+    def radio(self, gnb, which):
+        """A gNB of the case old-connection is silent, or not any more. The UE goes to the one that it hears."""
+        ue, silent = self['ue'], self.setdefault('silent', [])
+        if which == 'STOP':
+            silent.append(gnb)
+            return
+        if gnb in silent:
+            silent.remove(gnb)
+        if not ue.get('sessions') or ue.get('at', 'gnb') not in silent:
+            return
+        old = ue['ran-id']
+        ue['at'], ue['ran-id'] = gnb, old + 1
+        self.say('amf', 'old-connection', old + 1, old)
+        for psi in ue['sessions'][:1 if fault('one-stays-up') else 2]:
+            self.say('amf', 'up-deactivated', old, psi)
+        if self.get('deregistered') and not fault('update-served'):
+            self.say('amf', 'deregistration-goes-on', old + 1)
+            self.say('ue', 'network-dereg')
+            ue['sessions'], self['registered'] = [], 0
+        else:
+            self.say('ue', 'registered')
 
     def cli_ue(self, node, command):
         ue, words = self['ue'], command.split()
@@ -514,7 +538,8 @@ class Cluster(dict):
         if words[0] == 'status':
             return f'is-ngap-up: {"false" if fault("ngap-down") else "true"}\n'
         if words[0] == 'ue-list':
-            if not ue.get('ran-id') or ue.get('released'):
+            elsewhere = self.case('old-connection') and ue.get('at') == 'gnb2' and not fault('stays-listed')
+            if not ue.get('ran-id') or ue.get('released') or elsewhere:
                 return 'ues: []'
             n = self.count()
             ids = [ue['ran-id']] if n == 1 else range(1, n + 1)
@@ -636,6 +661,9 @@ class Cluster(dict):
         raise SystemExit(f'no answer for {url}')
 
     def deregister(self, reason):
+        if self.case('old-connection'):  # the UE is away
+            self['deregistered'] = True
+            return
         self.say('ue', 'network-dereg')
         state = self['state-file']
         if reason == 'SUBSCRIPTION_WITHDRAWN':
