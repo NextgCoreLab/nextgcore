@@ -723,7 +723,7 @@ case_srb2() {
   seen="srb2=$(count gnb srb2) re-established=${again} session=$(new_session)"
   await 180 gnb2 ho-notify
   seen+=" notified=$(count gnb2 ho-notify) session=$(new_session)"
-  start_ues 1 1010 'sessions: []' && await 60 ue registered || { seen+=" and the UE without a session is not registered"; return; }
+  start_ues 1 1010 'sessions: []' 'no_default_session: true' && await 60 ue registered || { seen+=" and the UE without a session is not registered"; return; }
   sleep 3
   lose_radio 5
   await_n 60 2 ue registered

@@ -300,7 +300,9 @@ class Cluster(dict):
         self.connect(later=later)
         self.say('ue', 'registered', later=later)
         self['registered'] = n - (1 if fault('one-less') else 0)
-        asked = 0 if self.setting('sessions') == '[]' else 2 if self.case('cancel-for-release') else 1
+        # Without entries the UE asks for a session of its own, unless it is told not to.
+        none = self.setting('sessions') == '[]' and self.setting('no_default_session') == 'true'
+        asked = 0 if none else 2 if self.case('cancel-for-release') else 1
         ue['sessions'], ue['next'] = list(range(1, asked + 1)), asked + 1
         if not asked:
             return
