@@ -9,7 +9,7 @@ use super::handler_tests::{
 };
 use super::integrity_failure_tests::{protect_uplink, PcfEnv};
 use super::nsac_area_tests::AreaNsacf;
-use super::slice_selection_tests::{update_request, Serves};
+use super::slice_selection_tests::{stand_in, update_request, NssfEnv, Serves};
 use super::*;
 use crate::namf_server::inter_amf_handover::create_ue_context_in;
 use nextgcore_ngap_gen::generated as g;
@@ -1454,16 +1454,22 @@ const BOTH: [SNssai; 2] = [SNssai { sst: 1, sd: None }, SNssai { sst: 2, sd: Non
 impl Rig {
     /// UE `n` has arrived with both slices and a session on each, and its subscription is read.
     async fn arrives_with_both_slices(&mut self, n: u64) -> u64 {
-        self.arrives_with_both_slices_as(n, supi(n)).await
+        self.arrives_with_both_slices_as(n, supi(n), [1, 2]).await
     }
 
-    async fn arrives_with_both_slices_as(&mut self, n: u64, supi: String) -> u64 {
+    async fn arrives_with_both_slices_as(
+        &mut self,
+        n: u64,
+        supi: String,
+        [one, two]: [u8; 2],
+    ) -> u64 {
         assert!(supi.contains(super::context_transfer_tests::CHANGED_AT_UDM));
         let mut body = self.body(n, &["keep-1", "keep-2"]);
         let context = &mut body["ueContext"];
         context["supi"] = supi.into();
-        context["mmContextList"][0]["allowedNssai"] = json!([{ "sst": 1 }, { "sst": 2 }]);
-        context["sessionContextList"][1]["sNssai"] = json!({ "sst": 2 });
+        context["mmContextList"][0]["allowedNssai"] = json!([{ "sst": one }, { "sst": two }]);
+        context["sessionContextList"][0]["sNssai"] = json!({ "sst": one });
+        context["sessionContextList"][1]["sNssai"] = json!({ "sst": two });
         let asked = self.ask(SOURCE_AMF, &body).await;
         let id = asked.request.as_ref().expect("a HANDOVER REQUEST").ue;
         let admitted = [(1, vec![0xAA]), (2, vec![0xAB])];
@@ -1581,7 +1587,7 @@ async fn an_arrived_roamer_keeps_its_mapped_slices_3960() {
     let _both = Serves::set(&BOTH);
     let n = 28_390_601;
     let roamer = format!("imsi-99970{n:010}");
-    let id = rig.arrives_with_both_slices_as(n, roamer).await;
+    let id = rig.arrives_with_both_slices_as(n, roamer, [1, 2]).await;
     rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));
     let nas = rig.go_on(id).await;
     assert_eq!(nas.len(), 1, "only its 5G-GUTI: {nas:02x?}");
@@ -1593,6 +1599,51 @@ async fn an_arrived_roamer_keeps_its_mapped_slices_3960() {
     rig.go_on(id).await;
     assert_eq!(ue_of(&rig, id).allowed_nssai, BOTH);
     assert_eq!(sessions_of(id), [1, 2]);
+    rig.end(id);
+}
+
+/// #4003: a UE of another PLMN whose slices the UDM marks gets the command with its mapped
+/// slices, by the answer of the NSSF. It keeps them and its sessions, and the UDM gets the
+/// acknowledgement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arrived_roamer_is_told_of_a_change_with_its_mapped_slices_4003() {
+    let mut rig = rig().await;
+    let mapped = [5, 6].map(|sst| SNssai { sst, sd: None });
+    let _served = Serves::set(&mapped);
+    let allowed =
+        |sst, home| json!({ "allowedSnssai": { "sst": sst }, "mappedHomeSnssai": { "sst": home } });
+    let answer = json!({ "allowedNssaiList": [{
+        "allowedSnssaiList": [allowed(5, 1), allowed(6, 2)], "accessType": "3GPP_ACCESS",
+    }]});
+    let (_nssf, port, asked) = stand_in(Value::Null, Some(answer)).await;
+    let _nssf_env = NssfEnv::set(port);
+    let n = 28_390_603;
+    let roamer = format!("imsi-99970{n:010}");
+    let id = rig
+        .arrives_with_both_slices_as(n, roamer.clone(), [5, 6])
+        .await;
+    rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));
+    let nas = rig.go_on(id).await;
+    assert_eq!(nas.len(), 1, "one command: {nas:02x?}");
+    let command = command_of(&nas[0]);
+    assert_eq!(command.network_slicing_indication, Some(1));
+    assert_eq!(command.rejected_nssai, None);
+    let configured = command.configured_nssai.expect("a Configured NSSAI");
+    let configured = configured.s_nssai_list.iter();
+    let configured: Vec<_> = configured.map(|s| (s.sst, s.mapped_hplmn_sst)).collect();
+    assert_eq!(configured, [(5, Some(1)), (6, Some(2))]);
+    let selections = std::mem::take(&mut asked.lock().expect("asked").selections);
+    let home = json!({ "mcc": "999", "mnc": "70" });
+    assert_eq!(selections[0].get("home-plmn-id"), Some(&home));
+
+    let complete = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMPLETE];
+    rig.sends(id, &complete, 5).await;
+    rig.go_on(id).await;
+    assert_eq!(ue_of(&rig, id).allowed_nssai, mapped);
+    assert_eq!(sessions_of(id), [1, 2]);
+    let ack = format!("/{roamer}/am-data/subscribed-snssais-ack");
+    let is_told = |rig: &Rig| !bodies(&rig.calls, &ack).is_empty();
+    rig.turns_until("the acknowledgement", is_told).await;
     rig.end(id);
 }
 

@@ -249,6 +249,8 @@ This costs one more request each time. Without an answer within 2 s the registra
 
 An answer has the same effect on the Allowed NSSAI in both cases. When the NSSF allows at least one of the S-NSSAIs that the AMF selected, the ones that it does not allow are left out. When it allows none of them, the selection of the AMF stands. So with `always` the NSSF has to know the slices of all AMFs.
 
+**A UE of another PLMN (#4003).** Such a UE requests S-NSSAIs of this PLMN, and its subscription has those of its own. When a requested S-NSSAI is not in the subscription by its value, or none of the subscription can be allowed, the AMF asks the NSSF, also without `ask_nssf: always`, and the answer decides: the UE is allowed the S-NSSAIs of the answer that this AMF serves and whose `mappedHomeSnssai` is subscribed. Its Configured NSSAI has the mapping. The same is done when the subscribed slices of a registered UE change. The NSSF has to know the mapping: the one of nextgcore takes it from the `mappingOfNssai` of the request, which this AMF does not send yet. Without an answer the requested S-NSSAIs that are not in the subscription are rejected for the registration area, not for the PLMN. For a UE that came from another AMF the home PLMN is read from its SUPI.
+
 **Slice groups (NSAG, TS 23.501 §5.15.14).** A UE that supports them (5GMM capability, NSAG bit) gets the `nsagInfos` of the NSSF in the Registration Accept. It uses them for cell reselection and random access.
 
 - A UE is told its groups in an initial registration, when they change, and with each new Configured NSSAI, which would delete them otherwise. When it has none any more, it gets its Configured NSSAI again without groups.

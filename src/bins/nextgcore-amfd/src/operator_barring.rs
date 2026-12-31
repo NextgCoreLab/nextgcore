@@ -20,7 +20,36 @@ pub(crate) enum Bar {
 
 /// Whether `ue` is in another PLMN than its own.
 pub(crate) fn is_roaming(ue: &AmfUe) -> bool {
-    ue.home_plmn_id != PlmnId::default() && ue.home_plmn_id != ue.nr_tai.plmn_id
+    home_plmn(ue).is_some_and(|home| home != ue.nr_tai.plmn_id)
+}
+
+/// The PLMN of `ue`: the one of its SUCI, else of its SUPI, for a UE that came from another
+/// AMF and gave this one no SUCI. `None` when it is not known.
+pub(crate) fn home_plmn(ue: &AmfUe) -> Option<PlmnId> {
+    if ue.home_plmn_id != PlmnId::default() {
+        return Some(ue.home_plmn_id.clone());
+    }
+    let serving = &ue.nr_tai.plmn_id;
+    let imsi = ue.supi.as_deref()?.strip_prefix("imsi-")?;
+    let is_known = *serving != PlmnId::default() && imsi.bytes().all(|b| b.is_ascii_digit());
+    if !is_known || imsi.len() < 6 {
+        return None;
+    }
+    if imsi.starts_with(&format!("{}{}", serving.mcc(), serving.mnc())) {
+        return Some(serving.clone());
+    }
+    let (mcc, rest) = imsi.split_at(3);
+    Some(PlmnId::new(mcc, &rest[..mnc_digits(mcc)]))
+}
+
+/// How many digits the MNCs of `mcc` have (ITU-T E.212 assignments). An IMSI does not say it.
+fn mnc_digits(mcc: &str) -> usize {
+    match mcc {
+        "302" | "310" | "311" | "312" | "313" | "314" | "315" | "316" | "334" | "338" | "342"
+        | "344" | "346" | "348" | "352" | "354" | "356" | "358" | "360" | "365" | "366" | "376"
+        | "708" | "722" | "732" | "750" => 3,
+        _ => 2,
+    }
 }
 
 impl Bar {
@@ -86,5 +115,44 @@ mod tests {
         // One whose home network is not known is not taken for a roamer.
         roaming.home_plmn_id = PlmnId::default();
         assert_eq!(cause(&roaming) as u8, 15);
+    }
+
+    /// #4003: a UE that came from another AMF gave no SUCI here. Its SUPI says where it is
+    /// from.
+    #[test]
+    fn the_home_plmn_is_that_of_the_suci_or_of_the_supi_4003() {
+        let (none, here) = (PlmnId::default(), PlmnId::new("001", "01"));
+        let other = PlmnId::new("999", "70");
+        for (suci, supi, serving, home) in [
+            (&none, "imsi-001010000000001", &here, Some(here.clone())),
+            (&none, "imsi-999700000000001", &here, Some(other.clone())),
+            (&other, "imsi-001010000000001", &here, Some(other.clone())),
+            // Three digits, by the country and by the serving PLMN.
+            (
+                &none,
+                "imsi-310260000000001",
+                &here,
+                Some(PlmnId::new("310", "260")),
+            ),
+            (
+                &none,
+                "imsi-999700000000001",
+                &PlmnId::new("999", "700"),
+                Some(PlmnId::new("999", "700")),
+            ),
+            // Not known.
+            (&none, "imsi-999700000000001", &none, None),
+            (&none, "nai-user@example.com", &here, None),
+            (&none, "imsi-99970", &here, None),
+            (&none, "imsi-99970x000000001", &here, None),
+        ] {
+            let mut ue = AmfUe::default();
+            ue.home_plmn_id = suci.clone();
+            ue.supi = Some(supi.to_string());
+            ue.nr_tai.plmn_id = serving.clone();
+            assert_eq!(home_plmn(&ue), home, "{supi}");
+            let roams = home.is_some_and(|home| home != *serving);
+            assert_eq!(is_roaming(&ue), roams, "{supi}");
+        }
     }
 }
