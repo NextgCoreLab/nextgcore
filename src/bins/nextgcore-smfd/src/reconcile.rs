@@ -37,6 +37,7 @@
 
 use crate::context::PolicyBinding;
 use crate::easdf;
+use crate::nsac_home::{Counted, HomeCount};
 use crate::policy;
 use crate::sm_policy_association::SmPolicyAssociation;
 use nextgcore_core::backoff::ParkedAt;
@@ -75,6 +76,9 @@ pub enum Cleanup {
         nf_id: Option<String>,
         nsacf: Option<policy::NsacfEndpoint>,
         plmn: Option<(String, String)>,
+        /// #4020: for this S-NSSAI of the home PLMN too.
+        #[serde(default)]
+        home: Option<HomeCount>,
     },
     /// Npcf_SMPolicyControl_Delete of the SM Policy Association.
     SmPolicyDelete(SmPolicyAssociation),
@@ -121,6 +125,7 @@ impl Cleanup {
             nf_id: binding.nsac_nf_id.clone(),
             nsacf: binding.nsac_nsacf.clone(),
             plmn: binding.nsac_plmn.clone(),
+            home: binding.nsac_home.clone(),
         }
     }
 
@@ -334,8 +339,7 @@ enum Holder {
     /// An established session holds it, on this S-NSSAI.
     Established {
         nsac_admitted: bool,
-        sst: u8,
-        sd: Option<String>,
+        counted: Counted,
     },
 }
 
@@ -349,8 +353,7 @@ fn holder(supi: &str, psi: u8) -> Holder {
             .find(|b| b.supi == supi && b.psi == psi)
             .map(|b| Holder::Established {
                 nsac_admitted: b.nsac_admitted,
-                sst: b.sst,
-                sd: b.sd.clone(),
+                counted: Counted::of(b),
             })
     });
     if let Some(established) = bound {
@@ -394,25 +397,30 @@ async fn attempt(c: &Cleanup) -> Attempt {
             nf_id,
             nsacf,
             plmn,
+            home,
         } => {
+            let mut counted = Counted {
+                sst: *sst,
+                sd: sd.clone(),
+                home: home.clone(),
+            };
             // R27: in flight FIRST, then the check, then the send. A create for the
             // pair that registers after the check finds this entry and takes the
             // admission over or waits for the DECREASE (`await_release_in_flight_on`),
             // and one that registered before it is seen by the check, so no INCREASE
             // can slip between the two and be counted out.
-            let in_flight =
-                crate::ReleaseInFlight::begin_with(supi, *psi, Some((*sst, sd.clone())));
+            let in_flight = crate::ReleaseInFlight::begin_with(supi, *psi, Some(counted.clone()));
             match holder(supi, *psi) {
                 // A live session on the SAME S-NSSAI is counted under the entry this
                 // would remove (the NSACF keys by UE, PSI and S-NSSAI). One on another
                 // slice is not, and the old slice's DECREASE still goes (R27).
                 Holder::Established {
                     nsac_admitted: true,
-                    sst: live_sst,
-                    sd: live_sd,
-                } if crate::same_snssai((live_sst, live_sd.as_deref()), (*sst, sd.as_deref())) => {
-                    return Attempt::Superseded
-                }
+                    counted: live,
+                } => match counted.without(&live) {
+                    Some(left) => counted = left,
+                    None => return Attempt::Superseded,
+                },
                 Holder::Creating => return Attempt::Deferred,
                 Holder::Established { .. } | Holder::None => {}
             }
@@ -430,6 +438,7 @@ async fn attempt(c: &Cleanup) -> Attempt {
                     *psi,
                     *sst,
                     sd.as_deref(),
+                    counted.home.as_ref(),
                 ),
             )
             .await;
@@ -773,6 +782,7 @@ mod tests {
                 port,
             }),
             plmn: None,
+            home: None,
         }
     }
 
@@ -968,6 +978,7 @@ mod tests {
                     port: 7777,
                 }),
                 plmn: Some(("001".into(), "01".into())),
+                home: None,
             },
             Cleanup::SmPolicyDelete(SmPolicyAssociation {
                 sm_policy_id: "pol-1".into(),

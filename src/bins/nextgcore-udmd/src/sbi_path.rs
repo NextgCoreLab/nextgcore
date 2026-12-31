@@ -13,6 +13,7 @@ use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::{Producer, Wanted};
 use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::moved_consumer::{notify_consumer, Consumer};
 use nextgcore_sbi::subscriber::{Subscriber, SUBSCRIPTION_DATA};
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 
@@ -1134,9 +1135,13 @@ pub(crate) fn is_callback_uri(uri: &str) -> bool {
 /// all three are "POST this JSON to the absolute URI the consumer gave us", and
 /// having one implementation means a fix to the URI parsing or the client reaches
 /// every notification the UDM sends.
+///
+/// `consumer` is the NF whose URI it is. When nobody is at the address, the notification goes
+/// to the one in the profile of that NF (#4016).
 pub async fn udm_sbi_send_callback_notification(
     callback: nextgcore_sbi::callback::Callback,
     callback_uri: &str,
+    consumer: Option<&Consumer>,
     body: &serde_json::Value,
 ) -> Result<SbiResponse, String> {
     // A consumer's callback URI may carry its bearer token (the AMF's
@@ -1144,9 +1149,8 @@ pub async fn udm_sbi_send_callback_notification(
     let logged_uri = || nextgcore_sbi::log_redact::redact_last_segment(callback_uri);
     let to = CallbackUri::new(callback_uri)
         .map_err(|why| format!("the callback reference {} is {why}", logged_uri()))?;
-    let client = global_context().callback_client(&to);
-    client
-        .notify_json(callback, to.path(), body)
+    let client = |to: &CallbackUri| SbiClient::clone(&global_context().callback_client(to));
+    notify_consumer(&to, consumer, callback, body, client)
         .await
         .map_err(|e| format!("Notification POST to {} failed: {e}", logged_uri()))
 }

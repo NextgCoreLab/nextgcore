@@ -3259,6 +3259,62 @@ async fn a_taken_over_ue_has_its_policy_and_the_answer_of_the_pcf_2832() {
     crash(&mut peer, id);
 }
 
+/// #4027: the PCF does not have the policy associations of a UE that this AMF took over. The UE
+/// gets a new AM policy association, with this AMF's GUAMI. The UE policy association is
+/// forgotten, and made at the next Registration Accept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_taken_over_ue_gets_a_new_association_for_a_lost_one_4027() {
+    let (_smf, port, _seen) = fake_activating_smf().await;
+    let decided = serde_json::json!({ "rfsp": 5 });
+    let mut pcf = super::am_policy_renewal_tests::NewPcf::start(decided, true).await;
+    pcf.may_make(1);
+    let _env = SmfEnvGuard::acquire(pcf.port).await;
+    let _pcf = super::integrity_failure_tests::PcfEnv::set(pcf.port);
+    crate::context::amf_context_init(64, 1024, 4096);
+    let backend = Arc::new(MemoryBackend::default());
+    let (old_id, tmsi) = (4_100_701u64, 0x0410_0701u32);
+    let supi = "imsi-001010004100701";
+
+    let mut failed = storing_server(&backend).await;
+    seed_registered_ue(&mut failed, old_id, tmsi, supi, "ref-lost", port, false);
+    failed.ue_auth_state.with_mut(old_id, |s| {
+        s.amf_ue.policy_association.id = Some("am-1".to_string());
+        s.policy_association_id = Some("am-1".to_string());
+        s.amf_ue.ue_policy_association.id = Some("ue-1".to_string());
+        s.ue_policy_association_id = Some("ue-1".to_string());
+        s.amf_ue.am_policy = Some(Box::default());
+    });
+    let original = failed.ue_auth_state.get(old_id).expect("seeded");
+    store_now(&mut failed).await;
+    crash(&mut failed, old_id);
+    drop(failed);
+    let backend = only(&backend, supi);
+    stored_by(&backend, supi, DEAD_AMF);
+
+    let mut peer = set_peer_server(&backend).await;
+    peer.udm_override = Some(("127.0.0.1".to_string(), port));
+    peer.pcf_override = Some(("127.0.0.1".to_string(), pcf.port));
+    peer.sent_ngap = Some(Vec::new());
+    let nas = protected_idle_service_request(&original.amf_ue, tmsi, original.amf_ue.ul_count + 1);
+    peer.handle_initial_ue_message(1, &service_request_initial_ue(nas))
+        .await
+        .expect("handled");
+    for _ in 0..3 {
+        settle_offloaded_sbi(&mut peer).await;
+    }
+    let (what, update) = pcf.next().await;
+    assert_eq!(what, "POST /am-1/update");
+    let (what, create) = pcf.next().await;
+    assert_eq!(what, "POST ");
+    assert_eq!(create["guami"], update["guami"]);
+    let (id, ue) = peer.ue_auth_state.find_by_supi(supi).expect("taken over");
+    assert_eq!(ue.policy_association_id.as_deref(), Some("am-2"));
+    assert_eq!(crate::am_policy::rfsp(&ue.amf_ue), Some(5));
+    assert_eq!(ue.ue_policy_association_id, None);
+    assert_eq!(ue.amf_ue.ue_policy_association.id, None);
+    crash(&mut peer, id);
+}
+
 /// #3912: a change of the subscribed slices that the UE was not told yet outlives a restart of
 /// the AMF, which selects its slices again. Without one nothing is done.
 #[tokio::test]

@@ -202,9 +202,9 @@ async fn sessions_are_counted_at_the_nsacf_of_the_area_3008() {
     let found = resolve_nsacf_endpoint(1, sd, plmn).await;
     assert_eq!(found, at(port));
     let found = found.expect("an NSACF");
-    let admitted = policy::nsac_pdu_session_admit(&found, "smf-1", supi, 5, 1, sd).await;
+    let admitted = policy::nsac_pdu_session_admit(&found, "smf-1", supi, 5, 1, sd, None).await;
     assert_eq!(admitted, NsacAdmission::Admitted);
-    assert!(policy::nsac_pdu_session_release(&found, "smf-1", supi, 5, 1, sd).await);
+    assert!(policy::nsac_pdu_session_release(&found, "smf-1", supi, 5, 1, sd, None).await);
     let of = |flag: &str| -> (Value, Value, Value) {
         let snssai = json!({ "sst": 1, "sd": "00000a" });
         ("north".into(), flag.into(), snssai)
@@ -248,7 +248,7 @@ async fn the_nsacf_of_the_environment_is_told_the_area_3008() {
     assert_eq!(found, at(port));
     let found = found.expect("an NSACF");
     let supi = "imsi-001010030080202";
-    policy::nsac_pdu_session_admit(&found, "smf-1", supi, 5, 1, None).await;
+    policy::nsac_pdu_session_admit(&found, "smf-1", supi, 5, 1, None, None).await;
     let increase = ("north".into(), "INCREASE".into(), json!({ "sst": 1 }));
     assert_eq!(requests(&asked), [increase]);
     assert_eq!(nrf.areas(), []);
@@ -269,7 +269,7 @@ async fn an_nsacf_that_does_not_answer_is_replaced_3008() {
     *nrf.nsacfs.lock().expect("NSACFs") = vec![profile(&["north"], 1, new)];
     let found = found.expect("an NSACF");
     let supi = "imsi-001010030080203";
-    let answer = policy::nsac_pdu_session_admit(&found, "smf-1", supi, 5, 1, None).await;
+    let answer = policy::nsac_pdu_session_admit(&found, "smf-1", supi, 5, 1, None, None).await;
     assert_eq!(answer, NsacAdmission::Unavailable);
     // Not more often than every five seconds.
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -309,7 +309,7 @@ async fn a_session_goes_on_without_the_answer_of_the_nrf_3008() {
 
     let found = found.expect("an NSACF");
     let supi = "imsi-001010030080205";
-    policy::nsac_pdu_session_admit(&found, "smf-1", supi, 5, 1, None).await;
+    policy::nsac_pdu_session_admit(&found, "smf-1", supi, 5, 1, None, None).await;
     *nrf.nsacfs.lock().expect("NSACFs") = vec![profile(&["north"], 1, new)];
     nrf.silent.send_replace(true);
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -330,7 +330,7 @@ async fn without_an_area_nothing_is_said_of_it_3008() {
     assert_eq!(found, at(port));
     let found = found.expect("an NSACF");
     let supi = "imsi-001010030080204";
-    policy::nsac_pdu_session_admit(&found, "smf-1", supi, 5, 1, None).await;
+    policy::nsac_pdu_session_admit(&found, "smf-1", supi, 5, 1, None, None).await;
     let increase = (Value::Null, "INCREASE".into(), json!({ "sst": 1 }));
     assert_eq!(requests(&asked), [increase]);
     assert_eq!(nrf.areas(), [None]);

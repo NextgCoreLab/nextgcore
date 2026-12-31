@@ -46,6 +46,7 @@ use eap_authentication::EapExchange;
 use nextgcore_ngap_gen::generated as ngap_gen;
 use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::message_priority::with_priority;
+use nextgcore_sbi::moved_consumer::Consumer;
 
 use crate::policy_end::{spawn_policy_end, PolicyKind};
 use registration_steps::{
@@ -2162,7 +2163,23 @@ impl UeNasContext {
         true
     }
 
-    /// #1247: the same for the UE policy association (TS 29.525 §4.2.4.3).
+    /// #4027: hold the AM policy association `made`, with the `policy` of the PCF, in the place
+    /// of the one that the PCF lost. The subscribed values are in use where it decides nothing.
+    pub(crate) fn replace_am_policy_association(
+        &mut self,
+        made: crate::context::PolicyAssociation,
+        policy: crate::am_policy::AmPolicy,
+    ) {
+        self.policy_association_id = made.id.clone();
+        let ue = &mut self.amf_ue;
+        ue.pcf_am_policy_clear();
+        ue.policy_association = made;
+        ue.am_policy = Some(Box::new(policy));
+        crate::am_policy::enforce_ue_ambr(ue);
+    }
+
+    /// #1247: [`Self::forget_am_policy_association`] for the UE policy association (TS 29.525
+    /// §4.2.4.3).
     pub(crate) fn forget_ue_policy_association(&mut self, pol_asso_id: &str) -> bool {
         if self.ue_policy_association_id.as_deref() != Some(pol_asso_id)
             && self.amf_ue.ue_policy_association.id.as_deref() != Some(pol_asso_id)
@@ -2434,7 +2451,7 @@ impl UeNasContext {
 
     /// The SBI Message Priority of the requests of this UE's procedures (TS 29.500 §6.8.4,
     /// #3281), `None` for an ordinary UE.
-    fn sbi_priority(&self) -> Option<u8> {
+    pub(crate) fn sbi_priority(&self) -> Option<u8> {
         let emergency = self.is_emergency()
             || self.procedure.fallback
             || self.amf_ue.emergency_access_cause
@@ -15202,6 +15219,7 @@ impl NgapServer {
             );
             crate::namf_server::send_n1_message_notify(
                 callback_uri,
+                Consumer::verified(sub.owner.as_deref()),
                 Some(sub.subscription_id),
                 class.to_string(),
                 lcs_correlation_id,
@@ -15238,6 +15256,7 @@ impl NgapServer {
                 {
                     Some(callback_uri) => crate::namf_server::send_n1_message_notify(
                         callback_uri,
+                        None,
                         Some(IMPLICIT_SUBSCRIPTION_ID.to_string()),
                         class.to_string(),
                         lcs_correlation_id,
@@ -15361,6 +15380,7 @@ impl NgapServer {
             );
             crate::namf_server::send_n1_message_notify(
                 callback_uri,
+                Consumer::verified(sub.owner.as_deref()),
                 Some(sub.subscription_id),
                 "UPDP".to_string(),
                 None, // no LCS correlation for UE-policy
@@ -18602,6 +18622,7 @@ impl NgapServer {
         );
         crate::namf_server::send_non_ue_n2_info_notify(
             sub.n2_notify_callback_uri,
+            Consumer::verified(sub.owner.as_deref()),
             sub.subscription_id,
             sub.n2_information_class,
             message_identifier,
@@ -18730,6 +18751,7 @@ impl NgapServer {
             );
             crate::namf_server::send_non_ue_n2_info_notify(
                 sub.n2_notify_callback_uri,
+                Consumer::verified(sub.owner.as_deref()),
                 sub.subscription_id,
                 sub.n2_information_class,
                 0,
@@ -19095,6 +19117,7 @@ impl NgapServer {
                     {
                         Some(callback_uri) => crate::namf_server::send_n2_info_notify(
                             callback_uri,
+                            None,
                             IMPLICIT_SUBSCRIPTION_ID.to_string(),
                             lmf_corr,
                             Some(lmf),
@@ -19140,6 +19163,7 @@ impl NgapServer {
         );
         crate::namf_server::send_n2_info_notify(
             callback_uri,
+            Consumer::verified(sub.owner.as_deref()),
             sub.subscription_id,
             lcs_correlation_id,
             nf_id,
@@ -19226,6 +19250,7 @@ impl NgapServer {
             );
             crate::namf_server::send_non_ue_nrppa_info_notify(
                 sub.n2_notify_callback_uri,
+                Consumer::verified(sub.owner.as_deref()),
                 sub.subscription_id,
                 nf_id,
                 ran_node_id,
@@ -19261,6 +19286,7 @@ impl NgapServer {
         );
         crate::namf_server::send_n2_info_notify(
             callback_uri,
+            Consumer::verified(sub.owner.as_deref()),
             sub.subscription_id,
             sub.lcs_correlation_id,
             nf_id,
@@ -27656,7 +27682,7 @@ fn uecm_guami(plmn: &PlmnId, amf_id: &crate::context::AmfId) -> crate::context::
 
 /// The GUAMI of `amf_ue`'s registration at the UDM. A record written before it was kept has
 /// none, and was registered with this AMF's own.
-fn registered_uecm_guami(amf_ue: &AmfUe) -> crate::context::UecmGuami {
+pub(crate) fn registered_uecm_guami(amf_ue: &AmfUe) -> crate::context::UecmGuami {
     amf_ue.uecm_guami.clone().unwrap_or_else(|| {
         let (plmn, amf_id) = own_guami(amf_ue);
         uecm_guami(&plmn, &amf_id)
@@ -29226,7 +29252,7 @@ fn decode_bcd_digits(data: &[u8]) -> String {
 }
 
 /// MCC/MNC digit strings from a PLMN ID
-fn plmn_mcc_mnc_strings(plmn: &PlmnId) -> (String, String) {
+pub(crate) fn plmn_mcc_mnc_strings(plmn: &PlmnId) -> (String, String) {
     let mcc = format!("{}{}{}", plmn.mcc1, plmn.mcc2, plmn.mcc3);
     let mnc = if plmn.mnc3 == 0xf {
         format!("{}{}", plmn.mnc1, plmn.mnc2)
@@ -30135,6 +30161,8 @@ fn end_ng_connection(
 #[cfg(test)]
 mod tests {
     mod accept_to_come_tests;
+    /// #4027: a new AM policy association for one that the PCF lost.
+    mod am_policy_renewal_tests;
     /// #2832: the AM policy of the PCF.
     mod am_policy_tests;
     /// #3532: the producer that answered in the place of another one.
@@ -30188,6 +30216,8 @@ mod tests {
     mod mico_tests;
     pub(super) mod mobility_restriction_tests;
     mod move_to_eps_tests;
+    // #4016: the notifications of what a UE or an NG-RAN node sends.
+    mod moved_consumers_tests;
     mod n2_dtls_tests;
     // #2809, #2812: which registrations NAS congestion control refuses, and for how long.
     mod nas_congestion_tests;
@@ -38706,6 +38736,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_uplink_non_ue_associated_nrppa_relays_to_registered_lmf() {
+        // Its subscription is found for a node of any UE, and so is another test's.
+        let _ctx_guard = crate::test_support::CONTEXT_GUARD.lock().await;
         // This test drives production code against a loopback PLAINTEXT peer, i.e.
         // it describes a dev-profile deployment (issue #63). Declared explicitly
         // rather than inherited from the environment.

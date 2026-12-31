@@ -67,11 +67,33 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `nsacf.slice_quotas[].max_ues_3gpp`, `.max_ues_n3gpp` | u64 | absent (no limit of its own) | Maximum registered UEs on one access type, besides `max_ues`. |
 | `nsacf.slice_quotas[].max_pdu_3gpp`, `.max_pdu_n3gpp` | u64 | absent (no limit of its own) | Maximum PDU sessions on one access type, besides `max_pdu_sessions`. |
 | `nsacf.slice_quotas[].roaming_quotas` | list of `{mcc, mnc, max_ues, max_pdu_sessions}` | empty | The quota of each visited PLMN, which `roaming-quotas/query` answers (#3002). An `mnc` has two or three digits, and `01` is not `001`. At least one of the two limits is needed. A wrong or repeated entry fails startup. The quotas are not taken off the limits of the slice. |
+| `nsacf.slice_quotas[].plmn` | `{mcc, mnc}` | absent (this PLMN) | The S-NSSAI is of this home PLMN, and the limits are for its roamers here (#4020), see [Roamers](#roamers-4020). |
 | `nsacf.slice_quotas[].role` | `independent`, `distributed`, `primary` | `independent` | What this NSACF is for the slice when several share its limit (#3008), see [Several NSACFs for one slice](#several-nsacfs-for-one-slice). |
 | `nsacf.slice_quotas[].grant_step` | u64 | a tenth of the limit | With `role: primary`: how many UEs, and how many PDU sessions, a distributed NSACF gets at once. |
 | `nsacf.slice_quotas[].reserved_ues` | u64 | a tenth of the limit | With `role: primary`: how many UEs it never gives to distributed NSACFs. They are for the UEs that it counts itself, and for those that move between areas. |
 | `nsacf.slice_quotas[].primary_uri` | string | the NRF names it | With `role: distributed`: host and port of the primary NSACF. The scheme follows the SBI profile, as for every peer. |
 | `nsacf.nsac_service_areas` | list of strings | empty | The names of the NSAC service areas of this NSACF, for its NRF profile (`nsacfInfo.nsacSaiList`). `ENTIRE_PLMN` is reserved for a primary NSACF, which registers it itself when it has no area of its own. |
+
+## Roamers (#4020)
+
+A UE or a PDU session of a roamer counts for two S-NSSAIs: the one of this PLMN and the mapped one of the home PLMN (TS 23.502 §4.2.11.5.1). An entry with `plmn` is the maximum that was agreed with the home PLMN, with the values that the S-NSSAI has there:
+
+```yaml
+nsacf:
+  slice_quotas:
+    - sst: 5
+      max_ues: 1000
+    - sst: 1
+      plmn: { mcc: "262", mnc: "01" }
+      max_ues: 100
+      max_pdu_sessions: 200
+```
+
+- The role of such an entry is `independent`, and it has no `roaming_quotas`. Otherwise the NSACF does not start.
+- The SMF has to know the home PLMN too, see [`smf.nsac_home_plmns`](smf.md#roamers-the-s-nssai-of-the-home-plmn-4020).
+- Without an entry for the home PLMN, a request with both S-NSSAIs is counted for the one of this PLMN, and the answer for the other one is `SLICE_NOT_FOUND` with its `plmnId`.
+- A request without `plmnId` counts for the S-NSSAI of this PLMN.
+- The entries have no EAC mode: the notification to the AMF names an S-NSSAI without its PLMN.
 
 ## Several NSACFs for one slice
 

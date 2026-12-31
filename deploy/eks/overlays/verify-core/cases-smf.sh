@@ -149,7 +149,8 @@ case_idle() {
   release || { seen="ue-core is not idle"; return 1; }
   # shellcheck disable=SC2016  # expanded in the pod
   restart_udr 'rm "${NEXTGCORE_UDR_STATE_FILE:?}"' || { seen="the UDR did not start again"; return 1; }
-  restoring() { said smf 'A data loss at the UDR: 1 PDU sessions of this SMF are to be restored'; }
+  # The first UE has a session too.
+  restoring() { said smf 'A data loss at the UDR: [1-9][0-9]* PDU sessions of this SMF are to be restored'; }
   wait_for 120 restoring && wait_for 90 there
   seen="told=$(yes_if restoring) restored=$(yes_if there) idle=$(yes_if idle)"
   mark

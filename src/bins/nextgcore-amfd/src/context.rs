@@ -5,6 +5,7 @@
 use crate::event_targets::EventUe;
 use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_sbi::log_redact::log_ue;
+use nextgcore_sbi::moved_consumer::Consumer;
 use std::collections::HashMap;
 // #341: the derived resolvers read the UE identity off a live-store record.
 use crate::ue_store::UeIdentity;
@@ -1701,6 +1702,18 @@ impl LocationChange {
 }
 
 impl EventSubscription {
+    /// The NF whose callback `notify_uri` is (#4016): the creator, unless it subscribed for
+    /// another NF, as the UDM does. It says so with a URI of its own for a change of the
+    /// subscription ID (TS 29.518 §6.2.6.2.2). Which NF gets the reports is not known then.
+    pub(crate) fn consumer(&self) -> Option<Consumer> {
+        use nextgcore_sbi::types::NfType::{Dccf, Gmlc, Lmf, Nef, Nwdaf, Pcf, Smf};
+        if self.subs_change_notify_uri.is_some() {
+            return None;
+        }
+        let creator = self.owner.as_deref().or(Some(&self.nf_id));
+        Consumer::stated(creator, &[Dccf, Gmlc, Lmf, Nef, Nwdaf, Pcf, Smf])
+    }
+
     /// Whether `restored` is this subscription again: of the same consumer, about the same UEs,
     /// and with the same callback. The SUPI of a GPSI or PEI can be found out since.
     fn is_restored_as(&self, restored: &Self) -> bool {

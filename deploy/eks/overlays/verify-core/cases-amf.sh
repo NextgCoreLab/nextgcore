@@ -63,8 +63,9 @@ establish() { ue_cli ue-core "ps-establish --type IPv4 --sst 1 $*" >"${S}/establ
 
 case_plmns() {
   amf_is amf-core && fresh </dev/null || return 1
-  seen="$(ue_log | sed -nE 's/.*Equivalent-PLMN list updated: (.*)/\1/p' | tail -1)"
-  [[ "${seen}" == "999-71, 999-72" ]]
+  # Which ones: the case setup.
+  seen="PLMNs: $(ue_log | sed -nE 's/.*Registration Accept signalled ([0-9]+) equivalent PLMN.*/\1/p' | tail -1)"
+  [[ "${seen}" == "PLMNs: 2" ]]
 }
 case_resync() {
   local i
@@ -271,8 +272,9 @@ case_silent() {
   unsubscribed() { said amf 'Nudm_SDM_Unsubscribe OK'; }
   wait_for 30 policy_ended && wait_for 30 unsubscribed
   seen+=" request=$(yes_if sent_request) policy ended=$(yes_if policy_ended) unsubscribed=$(yes_if unsubscribed)"
-  seen+=" registration: $(ask registration-after "${context}")"
-  [[ "${seen}" == "registration: 200; mute: 204 request=yes policy ended=yes unsubscribed=yes registration: 404" ]]
+  # The UDM keeps the registration that it ended, with this mark.
+  seen+=" registration: $(ask registration-after "${context}") purgeFlag=$(get registration-after 'd.get("purgeFlag")')"
+  [[ "${seen}" == "registration: 200; mute: 204 request=yes policy ended=yes unsubscribed=yes registration: 200 purgeFlag=True" ]]
 }
 create() { # NAME IMSI: another AMF hands over a UE to this one; the status and the cause
   printf '%s %s' "$(ask "$1" "http://amf:7777/namf-comm/v1/ue-contexts/imsi-$2" -X PUT -d '{

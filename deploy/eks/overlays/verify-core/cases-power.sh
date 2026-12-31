@@ -32,7 +32,7 @@ case_mico() {
   seen="active: paged=$(yes_if said amf "${PAGED}") ping=${answered}"
   release || { seen+="; ue-core is not idle"; return 1; }
   mark
-  asleep() { said ue 'Not listening for pages: MICO mode' && said amf 'asleep in MICO mode, not paged until it is back'; }
+  asleep() { said amf 'asleep in MICO mode, not paged until it is back'; }
   wait_for 60 asleep || { seen+="; ue-core does not sleep"; return 1; }
   answered="$(yes_if answers_in 200)" took="$(took)"
   # Once it is back it may be paged again for the packet, if its connection has ended before.

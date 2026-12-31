@@ -4,11 +4,13 @@
 #
 #   configured  #3274  A UE has two slices and asks for both, and the AMF serves one. The NSSF is
 #               #3285  asked, and the UE gets the Configured NSSAI that it gives. When the AMF
-#                      serves both, the UE has both and is told no Configured NSSAI.
+#               #4025  serves both, the UE has both and is told no Configured NSSAI: it has said that
+#                      it knows its subscribed slices.
 #   slice-groups       The two slices have no group in common (NSSRG): the UE has one of them, none
 #               #3285  is rejected, and it is told a Configured NSSAI with that one. With a group in
-#               #3909  common it has both. The NSSF, asked for a slice that is not served, leaves
-#                      out the one without the common group too.
+#               #3909  common it has both, and is told so, as its subscription has changed. The NSSF,
+#               #3959  asked for a slice that is not served, leaves out the one without the common
+#                      group too.
 #   instances   #3619  The NSSF names a network slice instance: the session is at the SMF that
 #               #3724  lists it, also one with a comma in its name. Without that SMF it is at one
 #                      that lists none, and then at one of another instance. The profiles at the
@@ -122,7 +124,7 @@ case_slice-groups() {
   seen+="; one in common: $(in_data), $(allowed), configured $(given)"
   amf_is amf-core && with "['2']" || { seen+="; one is served: not registered"; return 1; }
   seen+="; one is served: $(allowed), configured $(given)"
-  [[ "${seen}" == "none in common: 200 1:1 2:2, allowed 1, rejected /, configured 1; one in common: 200 1:1 2:1+2, allowed 1, 2, rejected /, configured ; one is served: allowed 1, rejected /2, configured 1" ]]
+  [[ "${seen}" == "none in common: 200 1:1 2:2, allowed 1, rejected /, configured 1; one in common: 200 1:1 2:1+2, allowed 1, 2, rejected /, configured 2; one is served: allowed 1, rejected /2, configured 1" ]]
 }
 case_instances() {
   local fits='PDU session on 1: the SMF is one of network slice instance' none='PDU session on 1: the SMF lists no network slice instance'

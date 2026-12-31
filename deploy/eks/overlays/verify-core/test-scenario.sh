@@ -32,6 +32,8 @@ env = {e['name']: e.get('value') for e in get('Deployment', 'udr')['spec']['temp
 assert env['NEXTGCORE_UDR_STATE_FILE'].startswith('/var/lib/nextgcore/')
 env = {e['name']: e.get('value') for e in get('Deployment', 'udm')['spec']['template']['spec']['containers'][0]['env']}
 assert env['RUST_LOG'] == 'info' # what udm_is sets it back to
+env = {e['name']: e.get('value') for e in get('Deployment', 'smf')['spec']['template']['spec']['containers'][0]['env']}
+assert env['SMF_UDM'] == '1' # else no session is registered at the UDM
 for name in ('ue.yaml', 'gnb.yaml'):
     open(sys.argv[1] + '/' + name, 'w').write(get('ConfigMap', 'nextgsim-configs')['data'][name])
 # The SMFs of the network slice instances and the second NRF.
@@ -233,7 +235,7 @@ slices() { # what the UE gets when it registers
   fi
   if [[ "${wants}" == 1 ]] || grep -q '^        - sst: 2$' <(conf amf); then
     amf "UE 1: Allowed NSSAI [$([[ "${wants}" == 1 ]] && echo 1 || { fault one-of-two && echo 1 || echo '1, 2'; })], rejected for the PLMN [], for the registration area []"
-    if fault always-configured; then ue 'The network configured 2 S-NSSAI(s): they replace the configured NSSAI'; fi
+    if fault always-configured || { has groups-12 && ! fault change-not-said; }; then ue 'The network configured 2 S-NSSAI(s): they replace the configured NSSAI'; fi
     return
   fi
   amf "UE 1: Allowed NSSAI [1], rejected for the PLMN [$(fault rejected-in-plmn && echo 2)], for the registration area [$(fault rejected-in-plmn || echo 2)]"
@@ -318,7 +320,7 @@ lose() { # the UDR has started without its state
   if has udm-off; then set_ lost; return; fi
   udm 'A UDR may have lost data: the subscriptions at the UDR are checked now'
   fault amf-not-told || amf 'A data loss at the UDR: 1 UEs of this AMF are to be restored at the UDM'
-  fault smf-not-told || smf 'A data loss at the UDR: 1 PDU sessions of this SMF are to be restored at the UDM'
+  fault smf-not-told || smf "A data loss at the UDR: $(fault none-affected && echo 0 || echo 2) PDU sessions of this SMF are to be restored at the UDM"
 }
 resync() {
   ue 'Sending Authentication Failure (cause #21)'
@@ -351,6 +353,7 @@ register() {
   slices; tell
   fault mark-stays || clear_ marked
   echo first >"${STUB}/holder"
+  clear_ withdrawn
   asked POST /nudm-ueau/v1/suci-0-999-70-0000-0-0-0000000101/security-information/generate-auth-data
   asked PUT /nudm-uecm/v1/imsi-999700000000101/registrations/amf-3gpp-access
   asked GET /nudm-sdm/v2/imsi-999700000000101/am-data
@@ -372,7 +375,7 @@ register() {
 start_ue() {
   : >"${STUB}/ue-core.log"
   clear_ registered idle mute address emergency registered-again psi-1 psi-2 groups connected-before smf-registered smf-owed subscribed regrouped qos rates address-held
-  fault no-plmns || ue 'Equivalent-PLMN list updated: 999-71, 999-72'
+  ue "Registration Accept signalled $(fault no-plmns && echo 0 || echo 2) equivalent PLMN(s)"
   register
 }
 gone() { # the UE is deregistered
@@ -446,7 +449,7 @@ sleeps() { # what the time brings for a UE in MICO mode that is idle since $STUB
   saves mico && has idle && has registered || return
   local t=$(($(now) - $(cat "${STUB}/since")))
   if ((t >= 20)) && ! has asleep && ! fault no-sleep; then
-    set_ asleep; ue 'Not listening for pages: MICO mode'; amf 'UE 1: asleep in MICO mode, not paged until it is back'
+    set_ asleep; amf 'UE 1: asleep in MICO mode, not paged until it is back'
   fi
   if ((t >= 40)) && has mute && ! has late; then
     set_ late; fault not-late || amf 'UE 1: in MICO mode, late with its registration'
@@ -725,7 +728,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
       fault not-marked || set_ marked
       fault eps-not-told || amf '[ue-1] Deregistration notify: reason=FiveGsToEpsMobility, access=ThreeGppAccess'; exit
     fi
-    answer 204 ''; network_ends ;;
+    answer 204 ''; set_ withdrawn; network_ends ;;
   "exec deploy/pcf -c pcf -- curl "*" -X PUT "*"/registrations/amf-3gpp-access")
     id="$(sed -nE 's/.*"amfInstanceId": "([^"]*)".*/\1/p' <<<"$*")"
     if [[ "$*" == *'"udrRestartInd": true, "lastSynchronizationTime": "2020-01-01T00:00:00Z"'* ]] && ! fault old-accepted \
@@ -774,7 +777,8 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     printf '# TYPE x gauge\namf_udm_restoration_waiting_ues %s\n' "$(fault still-waits && echo 1 || echo 0)" ;;
   "exec deploy/smf -c smf -- curl "*" http://127.0.0.1:9090/metrics") echo 'smf_udm_restoration_waiting_sessions 0' ;;
   "exec deploy/pcf -c pcf -- curl "*"/registrations/amf-3gpp-access")
-    if has registered || fault registration-stays; then answer 200 '{}'; else answer 404 '{}'; fi ;;
+    if has registered || fault registration-stays; then answer 200 '{}'
+    elif has withdrawn; then answer 200 '{"purgeFlag": true}'; else answer 404 '{}'; fi ;;
   "exec deploy/pcf -c pcf -- curl "*"/namf-comm/v1/ue-contexts/imsi-"*)
     set_ created
     if fault create-404; then answer 404 '{"error": {"cause": "CONTEXT_NOT_FOUND"}}'
@@ -842,7 +846,7 @@ for case, sessions in (('ambr', []), ('dnn', [{'type': 'Ipv4', 's_nssai': {'sst'
 PY
 after_fault() { restored "$1"; }
 fails_alone <<'FAULTS'
-no-plmns|plmns|FAIL plmns:
+no-plmns|plmns|PLMNs: 0
 no-resync|resync|1: registered after 0/0
 resync-twice|resync|1: registered after 2/2
 resync-fails|resync|1: not registered after 1/1
@@ -894,7 +898,7 @@ not-withdrawn|silent|mute: 403
 not-mute|withdrawn|ue-core is not idle, or not mute
 not-mute|silent|ue-core is not mute
 subscription-stays|silent|unsubscribed=no
-registration-stays|silent|registration: 200
+registration-stays|silent|registration: 200 purgeFlag=None
 create-404|create|unknown: 404 CONTEXT_NOT_FOUND
 create-plain|create|unknown: 403 none
 create-ends|create|registered=yes ping=no
@@ -952,6 +956,7 @@ no-shell|loss|the UDR did not start again
 udm-not-told|loss|told=no/no/no
 amf-not-told|loss|told=yes/no/yes
 smf-not-told|loss|told=yes/yes/no
+none-affected|loss|told=yes/yes/no
 not-restored|loss|the UDR has not both registrations
 still-waits|loss|waiting=some
 subscriptions-gone|loss|change=no
@@ -983,6 +988,7 @@ groups-ignored|slice-groups|none in common: 200 1:1 2:2, allowed 1, 2, rejected 
 groups-reject|slice-groups|rejected 2/
 not-configured|slice-groups|allowed 1, rejected /, configured ;
 one-of-two|slice-groups|one in common: 200 1:1 2:1+2, allowed 1, rejected
+change-not-said|slice-groups|one in common: 200 1:1 2:1+2, allowed 1, 2, rejected /, configured ;
 groups-unknown|slice-groups|one is served: allowed 1, rejected /2, configured 2
 no-smfs|instances|the SMFs did not start
 no-lists|instances|at the NRF: 200 None
@@ -1049,6 +1055,7 @@ told-anyway|ended|asked=1 told=1 refused=1
 stays-connected|idle|ue-core is not idle
 no-shell|idle|the UDR did not start again
 smf-not-told|idle|told=no restored=yes
+none-affected|idle|told=no restored=yes
 smf-not-restored|idle|told=yes restored=no
 two-subscriptions|idle|notifications=2
 not-notified|idle|notifications=0

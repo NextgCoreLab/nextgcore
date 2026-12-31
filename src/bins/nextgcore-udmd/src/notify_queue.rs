@@ -7,14 +7,15 @@
 //! restart of the UDM loses what is in them.
 
 use crate::uecm::UecmAccess;
+use nextgcore_sbi::moved_consumer::Consumer;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// How long one attempt may take, connection included.
-const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one attempt may take, connection included, also when the consumer moved.
+pub(crate) const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most notifications waiting for one UE and callback.
 const MAX_PER_CALLBACK: usize = 32;
 /// The most notifications waiting for one host.
@@ -43,6 +44,8 @@ pub(crate) struct Notification {
     pub kind: nextgcore_sbi::callback::Callback,
     pub supi: String,
     pub callback: String,
+    /// The NF whose callback it is, if it is known.
+    pub consumer: Option<Consumer>,
     pub body: Value,
     /// What it is, for the log.
     pub what: String,
@@ -129,7 +132,12 @@ async fn send_in_order(key: Key) {
 
 /// One attempt: the status of the answer. The error does not name the callback whole.
 async fn post(n: &Notification) -> Result<u16, String> {
-    let sent = crate::sbi_path::udm_sbi_send_callback_notification(n.kind, &n.callback, &n.body);
+    let sent = crate::sbi_path::udm_sbi_send_callback_notification(
+        n.kind,
+        &n.callback,
+        n.consumer.as_ref(),
+        &n.body,
+    );
     match tokio::time::timeout(SEND_TIMEOUT, sent).await {
         Ok(answer) => answer.map(|resp| resp.status),
         Err(_) => Err(format!("no answer in {} s", SEND_TIMEOUT.as_secs())),
@@ -267,6 +275,7 @@ mod tests {
             kind: nextgcore_sbi::callback::Callback::NUDM_SDM,
             supi: supi.to_string(),
             callback: callback.to_string(),
+            consumer: None,
             body: json!({ "n": n }),
             what: "test".to_string(),
             wanted,

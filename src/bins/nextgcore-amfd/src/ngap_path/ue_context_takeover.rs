@@ -571,6 +571,11 @@ impl NgapServer {
         };
         if let Some(pol_asso_id) = state.policy_association_id.clone() {
             let (token, adopt) = token_for(&state.amf_ue.policy_association.notify_token);
+            let registered_here = crate::context::UecmGuami {
+                mcc: guami_mcc.clone(),
+                mnc: guami_mnc.clone(),
+                amf_id: amf_id_hex.clone(),
+            };
             let (uri, guami, pcf, supi) = (
                 crate::sbi_path::am_policy_notification_uri(&supi, Some(&token)),
                 guami.clone(),
@@ -606,6 +611,10 @@ impl NgapServer {
                             "UE {amf_ue_ngap_id}: AM policy association {pol_asso_id} not \
                              pointed at the new serving AMF: {e}"
                         );
+                        if crate::am_policy_renewal::is_lost(&e) {
+                            let guami = Some(registered_here);
+                            crate::am_policy_renewal::renew(&supi, &pol_asso_id, guami).await;
+                        }
                         None
                     }
                 }
@@ -641,6 +650,9 @@ impl NgapServer {
                             "UE {amf_ue_ngap_id}: UE policy association {pol_asso_id} not \
                              pointed at the new serving AMF: {e}"
                         );
+                        if crate::am_policy_renewal::is_lost(&e) {
+                            crate::am_policy_renewal::forget_ue_policy(&supi, &pol_asso_id);
+                        }
                         None
                     }
                 }
