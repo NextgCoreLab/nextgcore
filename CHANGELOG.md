@@ -18,20 +18,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   them. What the files of 0.1.0 lack:
   - `NEXTGCORE_SBI_PROFILE`. Without it the profile is `production`, and an NF without certificates
     refuses to start. For a lab set `dev` for every NF (cleartext h2c, no token verification). For
-    production give each NF its certificate, key and CA; the message at the start names the variables.
+    production give each NF its certificate, key and CA; the message at the start names the
+    variables.
   - TLS at the NRF, under `dev` too: `nrf.sbi.server[0].tls`, `https` NRF URIs, and for each NF
     `NEXTGCORE_NRF_TLS_CA`, `NEXTGCORE_NRF_TLS_CLIENT_CERT`, `NEXTGCORE_NRF_TLS_CLIENT_KEY` and
     `NEXTGCORE_<NF>_INSTANCE_ID`, the ID that its certificate names. Without them the NRF refuses the
     registration with 400 `INVALID_CLIENT`.
-  - Quotes around every `mcc` and `mnc`. The AMF, the MME and the NRF (`nrf.serving`, #3992) do not start
-    with a number, because its leading zeros are lost.
+  - Quotes around every `mcc` and `mnc`. The AMF, the MME and the NRF (`nrf.serving`, #3992) do not
+    start with a number, because its leading zeros are lost.
   - `nssf.sbi.oauth2.require: false` for a lab. The NSSF asks for access tokens under `dev` too, and
-    the other NFs send them only when they are set to.
+    answers an AMF without one with 401.
   - The peers of the UPF: `UPF_PFCP_ALLOWED_PEERS` or `--pfcp-allowed-peers`. Without it the UPF
     refuses every PFCP association. For the SGW-U it is `SGWU_PFCP_ALLOWED_PEERS`.
   - An address to advertise where an NF listens on 0.0.0.0: `NEXTGCORE_SBI_ADVERTISE` or
     `<nf>.sbi.server[0].advertise`. The AMF and the SMF refuse to start without it, the others do not
     register.
+
+  A session then has its subscribed Session-AMBR, where 0.1.0 with its compose files gave the built-in
+  100 Mbit/s. Update the gNB and UE simulators with the core.
 
   Docker Compose: use the `docker-compose.yml` of this release, whose service `sbi-tls` issues
   development certificates. Kubernetes manifests: `k8s/deploy.sh`, or `k8s/nf-tls-secrets.sh` for the
