@@ -337,7 +337,8 @@ pub struct UePolicyAssociation {
     pub triggers: Vec<String>,
     /// The UPSIs the UE reported as already installed, from the UE STATE INDICATION
     /// in its Registration Request's UE policy container, as `(mcc, mnc, upsc)`
-    /// (#91, TS 24.501 §5.5.1.2.2 / D.6.4).
+    /// (#91, TS 24.501 §5.5.1.2.2 / D.6.4), and those that it has confirmed since
+    /// (#4036), without the ones it has deleted.
     ///
     /// Empty means the UE reported nothing, which is NOT the same as reporting an
     /// empty list -- both lead to a full delivery, but only the second is a statement
@@ -1515,7 +1516,7 @@ fn with_section_record<T>(supi: &str, change: impl FnOnce(&mut SectionRecord) ->
 
 /// The sections of PLMN `mcc`-`mnc` the UE of `pol_asso_id` holds (#2840), each with
 /// its contents when they are known for sure: this PCF wrote them, the UE confirmed
-/// them, and it has reported the section in this association. UPSCs of another PLMN
+/// them, and it has done so or reported the section in this association. UPSCs of another PLMN
 /// name different content and are not among them.
 pub fn ue_policy_held_sections(
     pol_asso_id: &str,
@@ -1583,23 +1584,35 @@ pub fn ue_policy_set_command(pol_asso_id: &str, command: Vec<SectionChange>) {
 }
 
 /// Take over what the UE did with the command in flight; `failed` are the sections
-/// whose instruction it did not execute, which stay unknown.
+/// whose instruction it did not execute, and what they hold is not known then.
 fn record_command_result(pol_asso_id: &str, failed: &[u16]) {
-    let Some(assoc) = ue_policy_find(pol_asso_id) else {
+    let command = ue_policy_store().lock().ok().and_then(|mut m| {
+        let a = m.get_mut(pol_asso_id)?;
+        let (mcc, mnc) = a.plmn.clone()?;
+        let command = a.command.iter();
+        let command = command.map(|c| ((mcc.clone(), mnc.clone(), c.upsc), c.content.clone()));
+        let command: Vec<_> = command.collect();
+        // As if it had reported them: the next delivery needs only what differs.
+        for (upsi, content) in command.iter().filter(|(upsi, _)| !failed.contains(&upsi.2)) {
+            a.reported_upsis.retain(|known| known != upsi);
+            if content.is_some() {
+                a.reported_upsis.push(upsi.clone());
+            }
+        }
+        Some((a.supi.clone(), command))
+    });
+    let Some((supi, command)) = command else {
         return;
     };
-    let Some((mcc, mnc)) = assoc.plmn else { return };
-    with_section_record(&assoc.supi, |record| {
-        for change in assoc
-            .command
-            .into_iter()
-            .filter(|c| !failed.contains(&c.upsc))
-        {
-            let upsi = (mcc.clone(), mnc.clone(), change.upsc);
-            match change.content {
-                Some(content) => record.insert(upsi, Some(content)),
-                None => record.remove(&upsi),
-            };
+    with_section_record(&supi, |record| {
+        for (upsi, content) in command {
+            if failed.contains(&upsi.2) {
+                record.insert(upsi, None);
+            } else if content.is_some() {
+                record.insert(upsi, content);
+            } else {
+                record.remove(&upsi);
+            }
         }
     });
 }
@@ -3224,6 +3237,57 @@ mod tests {
         report(&second, &[]);
         assert!(held(&second).is_empty());
         ue_policy_remove(&second);
+    }
+
+    /// #4036: a section that the UE has confirmed is not sent to it again in the same
+    /// association, whether it is made of a rule or provisioned. What differs is sent alone.
+    #[test]
+    fn a_confirmed_section_is_not_sent_again_4036() {
+        let supi = "imsi-001010000040361";
+        let plmn = || Some(("001".to_string(), "01".to_string()));
+        let id = ue_policy_add(supi, "http://127.0.0.1:9/notify", "").pol_asso_id;
+        let delta = |policy: &Policy| {
+            let held = ue_policy_held_sections(&id, "001", "01");
+            let built = build_policy_delta(0x85, "001", "01", policy, &held);
+            built.expect("encodes").map(|(_, command)| command)
+        };
+        let confirm = |policy: &Policy, command: &[SectionChange]| {
+            ue_policy_start_delivery(&id, 0x85, 1, plmn(), policy.clone());
+            ue_policy_set_command(&id, command.to_vec());
+            assert_eq!(delta(policy).as_deref(), Some(command), "no answer yet");
+            let complete = nas_updp::ManageUePolicyComplete { pti: 0x85 };
+            apply_ue_policy_ul_container(&id, &complete.encode().expect("encodes"));
+            assert_eq!(delta(policy), None, "the UE has it");
+        };
+        let of_rules = Policy::of_rules(default_wire_rules());
+        let first = delta(&of_rules).expect("a command");
+        confirm(&of_rules, &first);
+
+        // The same section, provisioned, and with another one beside it.
+        let section = |change: &SectionChange, upsc| PolicySection {
+            upsc,
+            content: change.content.clone().expect("written"),
+        };
+        let provisioned = |upscs: &[u16]| Policy {
+            rules: Vec::new(),
+            sections: upscs.iter().map(|&n| section(&first[0], n)).collect(),
+        };
+        assert_eq!(delta(&provisioned(&[1])), None);
+        let two = provisioned(&[1, 2]);
+        let second = delta(&two).expect("a command");
+        let upscs = |command: &[SectionChange]| -> Vec<(u16, bool)> {
+            let is_written = |c: &SectionChange| (c.upsc, c.content.is_some());
+            command.iter().map(is_written).collect()
+        };
+        assert_eq!(upscs(&second), [(2, true)]);
+        confirm(&two, &second);
+
+        let third = delta(&of_rules).expect("a command");
+        assert_eq!(upscs(&third), [(2, false)]);
+        confirm(&of_rules, &third);
+        let codes = ue_policy_held_sections(&id, "001", "01");
+        assert_eq!(codes.into_keys().collect::<Vec<_>>(), [1]);
+        ue_policy_remove(&id);
     }
 
     /// #91 criterion 5: an over-length policy is PARTITIONED into ≥2 sections with
