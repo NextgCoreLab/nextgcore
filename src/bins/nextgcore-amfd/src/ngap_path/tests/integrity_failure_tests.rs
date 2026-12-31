@@ -3380,9 +3380,12 @@ async fn the_default_configured_nssai_counts_when_protected_4033() {
         server.forced_amf_ue_ngap_id = None;
         let _ = sent(&mut server);
         authenticate_to_rinmr_smc(&mut server, new_id, new_ran, "default NSSAI").await;
-        server
-            .ue_auth_state
-            .with_mut(new_id, |s| s.amf_ue.nssai_from_default = in_clear);
+        // On the copy of this connection, and on the record that it goes to.
+        for id in [old_id, new_id] {
+            server
+                .ue_auth_state
+                .with_mut(id, |s| s.amf_ue.nssai_from_default = in_clear);
+        }
         let secured = server.ue_auth_state.get(new_id).expect("copy").amf_ue;
         let complete = match is_protected {
             Some(is_set) => {
