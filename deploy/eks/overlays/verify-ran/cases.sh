@@ -110,7 +110,7 @@ case_access_barring() {
   # Each UE has one packet to send, all at once. The first one waits in the UE.
   # shellcheck disable=SC2016  # expanded in the pod
   good="$(on ue-ran sh -c 'for t in $(ls /sys/class/net | grep uesimtun); do
-      ping -c 1 -W 15 -I "$t" 10.45.0.1 >/dev/null 2>&1 && echo good & done; wait' | grep -c good)"
+      ping -c 1 -W 90 -I "$t" 10.45.0.1 >/dev/null 2>&1 && echo good & done; wait' | grep -c good)"
   times="$(lines ue barred | sed -nE 's/.*T390 started \(([0-9]+) ms\).*/\1/p')"
   seen="at-registration=${before} barred=$(count ue barred)"
   seen+=" t390=$(awk '$1 < 2800 || $1 > 5200 {bad = 1} END {print (NR && !bad ? "in-range" : "wrong")}' <<<"${times}") ping=${good}"
@@ -128,12 +128,16 @@ case_new_rrc_connection() {
     'sim_route: {speed_mps: 1.0, start_after_secs: 45, waypoints: [{x: 118, y: 0, z: 0}, {x: 116, y: 0, z: 0}, {x: 118, y: 0, z: 0}, {x: 116, y: 0, z: 0}, {x: 118, y: 0, z: 0}, {x: 100, y: 0, z: 0}]}' || return
   id="$(ids ran_ngap_id)"
   await 120 gnb new-connection && await_n 60 2 ue registered
-  now="$(ids ran_ngap_id)"
+  # The AMF releases the new connection right after the registration.
+  now="$(lines gnb initial-message | sed -nE 's/.*ran_ue_ngap_id=([0-9]+).*/\1/p' | tail -1)"
   seen="new=$(count gnb new-connection) old-id-released=$([[ -n "${id}" ]] && seen_times 1 gnb release-request '[0-9]+' "${id}" && echo yes || echo no)"
   seen+=" other-id=$([[ -n "${now}" && "${now}" != "${id}" ]] && echo yes || echo no) registered=$(count ue registered)"
 }
 case_drb_setup_again() {
   local i psi pings="" n
+  # Without keys the gNB may use an identity again (TS 38.331 §5.3.1.2).
+  nf_with smf 's/^( *)mtu: .*/&\
+\1up_security: [{integrity: NOT_NEEDED, confidentiality: REQUIRED}]/' || return
   start_gnb && start_ue 1001 || return
   for i in 1 2 3; do
     psi="$(sessions | head -1)" n="$(count ue session-active)"

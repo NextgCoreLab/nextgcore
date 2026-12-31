@@ -266,7 +266,7 @@ class Cluster(dict):
         ue['ran-id'] = ue.get('ran-id', 0) + 1
         ue['state'] = 'connected'
         self.say('ue', 'rrc-setup', later=later)
-        self.say('gnb', 'initial-message', later=later)
+        self.say('gnb', 'initial-message', 1, ue['ran-id'], later=later)
         self.say('gnb', 'as-answer', 1, 1, 'ACTIVE: NIA2, NEA2', later=later)
         if os.path.exists(SCENARIO + '/tap.txt') and self['pods'].get('gnb2-ran'):
             listed = self.get('forbidden') and not fault('setup-without') or fault('list-in-setup')
@@ -275,7 +275,8 @@ class Cluster(dict):
     def drb(self):
         ue = self['ue']
         ue['drb'] = ue.get('drb', 0) + 1
-        if self.case('drb-setup-again') and fault('one-drb'):
+        # Without keys an identity that is free again is used again.
+        if self.case('drb-setup-again') and ('confidentiality: REQUIRED' not in self.config('smf.yaml') or fault('one-drb')):
             ue['drb'] = 1
         self.say('gnb', 'drb-setup', 1, 1, f'DRB {ue["drb"]} <- QFIs [1]')
         self.say('gnb', 'tunnel', 1, 1, '0x1', '0x2a')
@@ -414,7 +415,7 @@ class Cluster(dict):
             return f'{n} packets transmitted, {n} received, 0% packet loss'
         if ue.get('state') == 'stopped':
             if self.case('inactive-paging'):
-                self.say('gnb', 'release-request', 1, 1, 1, 1, 'RanPagingFailure', later=20 if fault('late-paging') else 0)
+                self.say('gnb', 'release-request', 1, 1, 1, 1, 'RanPagingFailure', later=20 if fault('late-paging') else 5)
             return f'{n} packets transmitted, 0 received, 100% packet loss'
         if not ue.get('sessions') or fault('no-ping'):
             return f'{n} packets transmitted, 0 received, 100% packet loss'
@@ -518,7 +519,7 @@ class Cluster(dict):
         if words[0] == 'status':
             return f'is-ngap-up: {"false" if fault("ngap-down") else "true"}\n'
         if words[0] == 'ue-list':
-            if not ue.get('ran-id') or ue.get('released'):
+            if not ue.get('ran-id') or ue.get('released') or self.get('moved'):
                 return 'ues: []'
             n = self.count()
             ids = [ue['ran-id']] if n == 1 else range(1, n + 1)
@@ -529,7 +530,7 @@ class Cluster(dict):
                 self.say('gnb', 'new-connection')
                 self.say('gnb', 'release-request', 1, old, 1, 1, 'RadioLinkFailure')
                 self.say('ue', 'registered')
-                ue['ran-id'] = old if fault('same-ran-id') else old + 1
+                self.say('gnb', 'initial-message', 1, old if fault('same-ran-id') else old + 1)
             return text + ('\n  - ue_id: 1' if fault('bad-list') else '')
         if words[0] == 'ue-release':
             self.say('ue', 'rrc-released')

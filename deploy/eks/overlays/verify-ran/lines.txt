@@ -64,7 +64,7 @@ gnb warning            Warning message {:#06x}/{:#06x}: {}
 gnb new-connection     UE[{ue_id}] starts a new RRC connection; the old one is released
 gnb release-request    Sending UE Context Release Request: ue_id={}, ran_ue_ngap_id={}, amf_ue_ngap_id={}, amf_ctx_id={}, cause={:?}
 gnb rna-missed         UE[{ue_id}] in RRC_INACTIVE has missed its RNA update
-gnb initial-message    Sending Initial UE Message: ue_id={}
+gnb initial-message    Sending Initial UE Message: ue_id={}, ran_ue_ngap_id={}
 gnb path-switched      Path Switch Request Acknowledge: amf_ue_ngap_id={}, ran_ue_ngap_id={}, ncc={}, {} switched sessions
 gnb bind-failed        cannot bind the GTP-U socket to {}: {e}
 gnb srb2               UE[{ue_id}]: SRB2 is set up with the first DRB
