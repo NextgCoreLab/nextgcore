@@ -85,10 +85,13 @@ id_of() { # DEPLOYMENT: its nfInstanceId. The one of the SMF is not that of the 
   "${K[@]}" get deployment "$1" -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name=='NEXTGCORE_${nf}_INSTANCE_ID')].value}"
 }
 at_nrf() { # NAME NRF DEPLOYMENT: the status of the DEPLOYMENT's profile there, which is $S/NAME.json
-  local id
+  # An SMF registers as UNDISCOVERABLE until it has its UPF, and no AMF gets it until then: that instead of 200.
+  local id status
   id="$(id_of "$3")"
   [[ -n "${id}" ]] || { echo "no nfInstanceId of $3"; return; }
-  ask "$1" "$2/nnrf-nfm/v1/nf-instances/${id}" "${TLS[@]}"
+  status="$(ask "$1" "$2/nnrf-nfm/v1/nf-instances/${id}" "${TLS[@]}")"
+  [[ "${status}" != 200 || "$(get "$1" 'd["nfStatus"]')" == REGISTERED ]] || status="$(get "$1" 'd["nfStatus"]')"
+  echo "${status}"
 }
 profile() { # DEPLOYMENT: the status and `nsiList` of its profile at the NRF
   printf '%s %s' "$(at_nrf profile https://nrf:7777 "$1")" "$(get profile 'd.get("nsiList")')"

@@ -534,7 +534,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     if [[ -z "${nf}" ]]; then answer 404 '{}'; exit; fi
     if [[ "${nf}" == smf-nsi-3 && "${all}" != *https://nrf-2:* ]] && ! fault at-both || { [[ -n "${nf}" ]] && ! on "${nf}"; }; then answer 404 '{}'; exit; fi
     if fault no-lists; then list=""; fi
-    answer 200 "{\"nfInstanceId\": \"x\"${list:+, \"nsiList\": [${list}]}}" ;;
+    answer 200 "{\"nfInstanceId\": \"x\", \"nfStatus\": \"$([[ "${nf}" == smf-nsi-* ]] && fault no-upf && echo UNDISCOVERABLE || echo REGISTERED)\"${list:+, \"nsiList\": [${list}]}}" ;;
   "rollout restart deployment/amf") : >"${STUB}/amf.log"; clear_ registered address idle first; if ! reports; then clear_ doc-amf out-at; else gnb_reports; fi ;;
   "rollout restart deployment/pcf") ;;
   "rollout restart deployment/ue-core") start_ue ;;
@@ -1016,6 +1016,7 @@ change-not-said|slice-groups|one in common: 200 1:1 2:1+2, allowed 1, 2, rejecte
 groups-unknown|slice-groups|one is served: allowed 1, rejected /2, configured 2
 no-smfs|instances|the SMFs did not start
 no-lists|instances|at the NRF: 200 None
+no-upf|instances|at the NRF: UNDISCOVERABLE
 any-smf|instances|nsi-1: smf no
 comma|instances|Slice A, 1: smf no
 smf-stays|instances|without it: no session
@@ -1023,6 +1024,7 @@ other-first|instances|without it: smf-nsi-1 no
 not-logged|instances|nsi-1: smf-nsi-1 no
 no-session|instances|nsi-1: no session
 no-smfs|other-nrf|smf-nsi-3 is not at nrf-2
+no-upf|other-nrf|smf-nsi-3 is not at nrf-2
 at-both|other-nrf|own NRF: 200
 nrf-not-asked|other-nrf|may ask: smf asked=no
 any-nrf|other-nrf|may not: smf-nsi-3 asked=yes said=no
