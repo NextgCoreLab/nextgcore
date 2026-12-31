@@ -347,6 +347,7 @@ my $am = {}; # the AmPolicyData in the UDR
 my $GOLD = "  policy:\n    am_categories: [{ category: gold, rfsp: 7 }]\n";
 role(udr => sub { my ($r) = @_;
     return [201, $r->{json}, 'location', at('udr') . '/nudr-dr/v2/policy-data/subs-to-notify/1'] if $r->{method} eq 'POST';
+    return [200, {}] if $r->{path} =~ m{/subs-to-notify/}; # it holds what it has confirmed
     return [200, $am] if $r->{path} =~ m{/policy-data/ues/[^/]+/am-data};
     return [200, { rfspIndex => 1 }] if $r->{path} =~ m{/provisioned-data/am-data}; # which is for the UDM
     return [200, { smPolicySnssaiData => { '01' => { snssai => { sst => 1 }, smPolicyDnnData => {
@@ -813,6 +814,38 @@ sub case_udr_data_set {
         $there = 1;
         kill TERM => $pcf;
         waitpid $pcf, 0;
+    }
+}
+
+sub case_lost_subscription {
+    my ($number, $held, $online) = (0, 0, \'false'); # the subscription the UDR has, and the charging of the sessions
+    my $others = $role{udr}{answer};
+    role(udr => sub { my ($r) = @_;
+        if ($r->{method} eq 'POST') { $held = ++$number; return [201, $r->{json}, 'location', at('udr') . "/nudr-dr/v2/policy-data/subs-to-notify/$number"] }
+        if ($r->{path} =~ m{/subs-to-notify/(\d+)}) { return $1 == $held ? [200, {}] : [404, { status => 404, cause => 'SUBSCRIPTION_NOT_FOUND' }] }
+        return $others->($r) unless $r->{path} =~ m{/policy-data/ues/[^/]+/sm-data};
+        return [200, { smPolicySnssaiData => { '01' => { snssai => { sst => 1 }, smPolicyDnnData => { internet => { dnn => 'internet', online => $online } } } } }];
+    });
+    start($GOLD, PCF_POLICY_DATA_AUDIT_SECS => 1);
+    run(10, sub { $number }) or stop('the PCF has not subscribed');
+    my $ue = 'imsi-001010000004002';
+    my $r = ask('POST', '/npcf-am-policy-control/v1/policies', { notificationUri => at('amf') . '/callback/am', supi => $ue,
+        suppFeat => \'"0"', guami => $GUAMI, servingPlmn => $VISITED, rfsp => 2 });
+    sm_policy(supi => $ue);
+    run(3); # past the reading after the first subscription
+    show(am => $r->{status}, subscriptions => $number);
+    for my $data ('same', 'changed') {
+        my $since = now;
+        ($am, $online) = ({ subscCats => ['gold'] }, \'true') if $data eq 'changed';
+        $held = 0; # and nobody is notified
+        my $before = $number;
+        run(10, sub { $number > $before });
+        run(5); # some more looks
+        my @am = seen('amf', qr{^/callback/am/update$}, $since);
+        my @sm = seen('smf', qr{^/callback/update$}, $since);
+        my ($charging) = map { values %{ $_->{json}{smPolicyDecision}{chgDecs} || {} } } @sm;
+        show(data => $data, again => $number - $before, read => scalar(() = seen('udr', qr{/policy-data/ues/$ue/}, $since)) ? 'yes' : 'no',
+            amf => scalar @am, rfsp => @am ? $am[0]{json}{rfsp} : 'none', smf => scalar @sm, online => $charging ? $charging->{online} : 'none');
     }
 }
 

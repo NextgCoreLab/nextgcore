@@ -491,7 +491,7 @@ async fn attempt(c: &Cleanup) -> Attempt {
                 expiry: None,
             };
             match tokio::time::timeout(
-                crate::UDM_RELEASE_TIMEOUT,
+                SDM_UNSUBSCRIBE_TIMEOUT,
                 crate::udm::unsubscribe_sm_data(supi, &subscription),
             )
             .await
@@ -510,6 +510,11 @@ async fn attempt(c: &Cleanup) -> Attempt {
         }
     }
 }
+
+/// The longest an SDM subscription's end takes here (#4007). A UDM that came back has another
+/// address, and the old one may say nothing, so this leaves time for a search after the time in
+/// which that is found out. In a release that is not so: a new session can wait for it.
+const SDM_UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// #2223: how many peers one pass sends to at once (one cleanup in flight per
 /// peer), so dead peers cost a timeout each in parallel rather than in turn.
@@ -938,6 +943,13 @@ mod tests {
         let left = snapshot().len();
         clear_for_test();
         assert_eq!((got, left), (1, 0));
+    }
+
+    /// #4007: a try at the address of before, which says nothing, does not take all the time.
+    #[test]
+    fn an_unsubscribe_has_time_for_another_udm_4007() {
+        let udm = nextgcore_sbi::security::sbi_peer_client_config("192.0.2.1", 7777);
+        assert!(SDM_UNSUBSCRIBE_TIMEOUT >= udm.connect_timeout + crate::UDM_RELEASE_TIMEOUT);
     }
 
     /// #1875: every kind survives a JSON round trip in the shape the snapshot

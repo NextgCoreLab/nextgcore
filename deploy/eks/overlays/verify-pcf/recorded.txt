@@ -117,3 +117,9 @@ udr-data-set before search=scp data=default spare=0 decided=yes warned=0
 udr-data-set now search=pcf data=udr spare=0 decided=yes warned=0
 udr-data-set now search=pcf udr=gone data=default spare=0 decided=yes warned=1
 udr-data-set now search=scp data=udr spare=0 decided=yes warned=0
+lost-subscription before am=201 subscriptions=1
+lost-subscription before data=same again=1 read=no amf=0 rfsp=none smf=0 online=none
+lost-subscription before data=changed again=1 read=no amf=0 rfsp=none smf=0 online=none
+lost-subscription now am=201 subscriptions=1
+lost-subscription now data=same again=1 read=yes amf=0 rfsp=none smf=0 online=none
+lost-subscription now data=changed again=1 read=yes amf=1 rfsp=7 smf=1 online=1

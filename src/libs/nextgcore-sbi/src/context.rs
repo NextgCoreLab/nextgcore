@@ -334,7 +334,8 @@ pub fn search_result_validity(search_result: &serde_json::Value) -> Duration {
 /// to the endpoint clears it at once.
 pub const ENDPOINT_HOLD_DOWN: Duration = Duration::from_secs(30);
 
-/// How many endpoints with evicted instances are remembered; the oldest goes first.
+/// How many endpoints with evicted instances are remembered; the oldest goes first. There is no
+/// time limit: a resource can be as old as this process (#4007).
 const MAX_EVICTED: usize = 1024;
 
 /// How long the NRF is not asked again for a service at an endpoint that has no instance
@@ -365,8 +366,8 @@ pub(crate) enum MaySearch {
     No,
 }
 
-/// The instances that were at an endpoint when they were evicted, when that was, and the
-/// last search for others with each service.
+/// The instances that were at an endpoint when they were evicted or left it, the last of each NF
+/// type, when that was, and the last search for others with each service.
 struct Evicted {
     at: Instant,
     instances: Vec<NfInstance>,
@@ -571,17 +572,17 @@ impl SbiContext {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &dropped {
-            instances.remove(id);
+            if let Some(gone) = instances.remove(id) {
+                self.remember_left(&gone.instance, None);
+            }
         }
         let expires_at = Some(Instant::now() + validity.min(MAX_PEER_VALIDITY));
         for instance in fresh {
-            instances.insert(
-                instance.id.clone(),
-                CachedNfInstance {
-                    instance,
-                    expires_at,
-                },
-            );
+            let cached = CachedNfInstance {
+                instance,
+                expires_at,
+            };
+            self.put(&mut instances, cached);
         }
         drop(instances);
         for id in dropped {
@@ -651,13 +652,11 @@ impl SbiContext {
     /// staleness #235 was filed about.
     pub async fn add_nf_instance(&self, instance: NfInstance) {
         let mut instances = self.nf_instances.write().await;
-        instances.insert(
-            instance.id.clone(),
-            CachedNfInstance {
-                instance,
-                expires_at: None,
-            },
-        );
+        let cached = CachedNfInstance {
+            instance,
+            expires_at: None,
+        };
+        self.put(&mut instances, cached);
     }
 
     /// Add a discovered NF instance that stops being selectable after
@@ -669,19 +668,41 @@ impl SbiContext {
     /// entry immediately, which is the lever the tests use.
     pub async fn add_nf_instance_with_validity(&self, instance: NfInstance, validity: Duration) {
         let mut instances = self.nf_instances.write().await;
-        instances.insert(
-            instance.id.clone(),
-            CachedNfInstance {
-                instance,
-                expires_at: Some(Instant::now() + validity.min(MAX_PEER_VALIDITY)),
-            },
-        );
+        let cached = CachedNfInstance {
+            instance,
+            expires_at: Some(Instant::now() + validity.min(MAX_PEER_VALIDITY)),
+        };
+        self.put(&mut instances, cached);
     }
 
     /// Remove an NF instance
     pub async fn remove_nf_instance(&self, id: &str) -> Option<NfInstance> {
         let mut instances = self.nf_instances.write().await;
-        instances.remove(id).map(|cached| cached.instance)
+        let gone = instances.remove(id).map(|cached| cached.instance)?;
+        self.remember_left(&gone, None);
+        Some(gone)
+    }
+
+    /// Cache a profile in the place of the one that its instance had.
+    fn put(&self, instances: &mut HashMap<String, CachedNfInstance>, cached: CachedNfInstance) {
+        let id = cached.instance.id.clone();
+        if let Some(old) = instances.remove(&id) {
+            self.remember_left(&old.instance, Some(&cached.instance));
+        }
+        instances.insert(id, cached);
+    }
+
+    /// Remember that `old` was at the endpoints that its profile `now` is without (#4007). An
+    /// NF that stops deregisters, so its profile goes before any request to it fails. Who has
+    /// something there still sends its next request to the old address.
+    fn remember_left(&self, old: &NfInstance, now: Option<&NfInstance>) {
+        let left: std::collections::HashSet<(&str, u16)> = old
+            .endpoints()
+            .filter(|at| !now.is_some_and(|now| now.endpoints().any(|e| e == *at)))
+            .collect();
+        for (host, port) in left {
+            self.remember_evicted(format!("{host}:{port}"), std::slice::from_ref(old));
+        }
     }
 
     /// Evict a cached NF instance because sending to it failed (#235).
@@ -695,7 +716,11 @@ impl SbiContext {
     pub async fn evict_nf_instance_on_failure(&self, id: &str) -> bool {
         let removed = {
             let mut instances = self.nf_instances.write().await;
-            instances.remove(id).is_some()
+            let gone = instances.remove(id);
+            if let Some(gone) = &gone {
+                self.remember_left(&gone.instance, None);
+            }
+            gone.is_some()
         };
         if removed {
             log::info!(
@@ -769,9 +794,14 @@ impl SbiContext {
                 evicted.remove(&oldest);
             }
         }
-        let instances = instances.to_vec();
+        let mut instances = instances.to_vec();
         // What was asked already still counts.
-        let searched = evicted.remove(&endpoint).map(|e| e.searched);
+        let before = evicted.remove(&endpoint);
+        let (others, searched) = before.map(|e| (e.instances, e.searched)).unzip();
+        // An NF of another type had the address earlier: its resources are looked for too.
+        let mut others: Vec<NfInstance> = others.unwrap_or_default();
+        others.retain(|o| instances.iter().all(|i| i.nf_type != o.nf_type));
+        instances.append(&mut others);
         evicted.insert(
             endpoint,
             Evicted {
@@ -782,7 +812,8 @@ impl SbiContext {
         );
     }
 
-    /// The instances that served `service` at `host:port` and were evicted last (#3896). A
+    /// The instances that served `service` at `host:port` and were evicted last (#3896), or
+    /// whose profile went or changed (#4007). A
     /// consumer that chose one of them earlier still sends its next requests there. An
     /// address may be another NF's by now, so only an NF of the type that has the service is
     /// named. Its profile may be without it: discovery gives only the services asked for.
@@ -840,12 +871,24 @@ impl SbiContext {
     ///
     /// The reads below already ignore expired entries, so this is bookkeeping
     /// rather than correctness — it stops a long-lived consumer accumulating
-    /// dead profiles it will never look at.
+    /// dead profiles it will never look at. Who was at an address stays remembered (#4007): what
+    /// an NF holds there can be older than the validity of a profile.
     pub async fn purge_expired_nf_instances(&self) -> usize {
         let mut instances = self.nf_instances.write().await;
-        let before = instances.len();
-        instances.retain(|_, cached| !cached.is_expired());
-        before - instances.len()
+        let mut gone = Vec::new();
+        instances.retain(|_, cached| {
+            let expired = cached.is_expired();
+            if expired {
+                gone.push(cached.clone());
+            }
+            !expired
+        });
+        // The last one at an address is the one to remember.
+        gone.sort_by_key(|cached| cached.expires_at);
+        for cached in &gone {
+            self.remember_left(&cached.instance, None);
+        }
+        gone.len()
     }
 
     /// Get an NF instance by ID, or `None` if it is absent **or expired**.
