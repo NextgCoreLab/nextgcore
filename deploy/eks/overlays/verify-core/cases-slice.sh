@@ -4,8 +4,8 @@
 #
 #   configured  #3274  A UE has two slices and asks for both, and the AMF serves one. The NSSF is
 #               #3285  asked, and the UE gets the Configured NSSAI that it gives. When the AMF
-#               #4025  serves both, the UE has both and is told no Configured NSSAI: it has said that
-#                      it knows its subscribed slices.
+#               #4025  serves both, the UE has both. It is told its Configured NSSAI here too, as it
+#               #4033  has said that it asks for its default configured slices.
 #   slice-groups       The two slices have no group in common (NSSRG): the UE has one of them, none
 #               #3285  is rejected, and it is told a Configured NSSAI with that one. With a group in
 #               #3909  common it has both, and is told so, as its subscription has changed. The NSSF,
@@ -122,7 +122,7 @@ case_configured() {
   seen="one is served: $(allowed), configured $(given)"
   amf_is amf-two && fresh "${add}" <<<"${BOTH}" || { seen="one is served; then: ${seen}"; return 1; }
   seen+="; both: $(allowed), configured $(given)"
-  [[ "${seen}" == "one is served: allowed 1, rejected /2, configured 2; both: allowed 1, 2, rejected /, configured " ]]
+  [[ "${seen}" == "one is served: allowed 1, rejected /2, configured 2; both: allowed 1, 2, rejected /, configured 2" ]]
 }
 case_slice-groups() {
   local data="${UDM}/nudm-sdm/v2/imsi-${UE}/am-data?supported-features=400"
