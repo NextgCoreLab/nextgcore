@@ -140,6 +140,8 @@ impl NrfSubscription {
 pub struct NrfSubscriptions {
     /// Keyed by NF type (`"SMF"`, ...).
     pub by_nf_type: HashMap<String, NrfSubscription>,
+    /// This AMF ends: nothing is subscribed to any more.
+    is_over: bool,
 }
 
 /// The `SubscriptionData` for NF status changes of `nf_type` (TS 29.510
@@ -400,6 +402,9 @@ pub async fn maintain_all(
     amf_instance_id: &str,
     notify_base: &str,
 ) -> HashMap<String, MaintainOutcome> {
+    if subs.is_over {
+        return HashMap::new();
+    }
     let mut set = tokio::task::JoinSet::new();
     for nf_type in CACHED_PEER_NF_TYPES {
         let current = subs.by_nf_type.get(nf_type).cloned();
@@ -451,8 +456,11 @@ pub async fn maintain_all(
 }
 
 /// NFStatusUnsubscribe (TS 29.510 §5.2.2.5.4) for every held subscription,
-/// concurrently and each bounded by [`NRF_REQUEST_TIMEOUT`].
+/// concurrently and each bounded by [`NRF_REQUEST_TIMEOUT`]. It is for the end of this
+/// AMF: [`maintain_all`] subscribes no more, as the maintainer goes on until the process
+/// is gone.
 pub async fn unsubscribe_all(subs: &mut NrfSubscriptions, nrf_uri: &str) -> usize {
+    subs.is_over = true;
     let mut set = tokio::task::JoinSet::new();
     for (_, sub) in subs.by_nf_type.drain() {
         unregister_token(&sub.token);
