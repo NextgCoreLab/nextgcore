@@ -4067,6 +4067,23 @@ mod tests {
             delegated_token_scope(&SbiRequest::get(path)),
             "nudr-dr nudr-dr:subscription-data:authentication-subscription:read"
         );
+        for path in ["pp-data", "pp-data-store/af-1"] {
+            let path = format!("/nudr-dr/v2/subscription-data/imsi-001010000000001/{path}");
+            for (request, scope) in [
+                (SbiRequest::put(&path), "nudr-dr nudr-dr:subscription-data"),
+                (
+                    SbiRequest::patch(&path),
+                    "nudr-dr nudr-dr:subscription-data",
+                ),
+                (
+                    SbiRequest::delete(&path),
+                    "nudr-dr nudr-dr:subscription-data",
+                ),
+                (SbiRequest::get(&path), "nudr-dr"),
+            ] {
+                assert_eq!(delegated_token_scope(&request), scope, "{path}");
+            }
+        }
         assert_eq!(
             delegated_token_scope(&SbiRequest::post("/nudm-uecm/v1/registrations")),
             "nudm-uecm"
