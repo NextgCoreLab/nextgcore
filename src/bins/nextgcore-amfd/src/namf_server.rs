@@ -22477,6 +22477,17 @@ mod tests_transfer_smf_2385 {
         assert_eq!(mm["epsNasSecurityMode"], mode);
         assert_eq!(mm["s1UeNetworkCapability"], "FwTgYMBA");
 
+        // #4011: of a UE at home there is no mapping of its slices to send.
+        assert_eq!(mm.get("nssaiMappingList"), None);
+        let mut roamer = ue.clone();
+        roamer.home_plmn_id = PlmnId::new("999", "70");
+        roamer.nr_tai.plmn_id = PlmnId::new("001", "01");
+        roamer.allowed_nssai = vec![crate::context::SNssai { sst: 5, sd: None }];
+        let mapping = json!([{ "mappedSnssai": { "sst": 5 }, "hSnssai": { "sst": 1 } }]);
+        crate::slice_mapping::take_over(&mut roamer, &json!({ "nssaiMappingList": mapping }));
+        let mm = &build_ue_context_json(&roamer, &[])["mmContextList"][0];
+        assert_eq!(mm["nssaiMappingList"], mapping);
+
         // Not readable: as absent, so that the UE is told again.
         let unreadable = moved(&ue, &|json| {
             let mm = &mut json["mmContextList"][0];

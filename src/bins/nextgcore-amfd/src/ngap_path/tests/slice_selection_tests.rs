@@ -1581,6 +1581,70 @@ async fn the_mapping_of_a_roamer_goes_to_the_nssf_and_back_4011() {
     }
 }
 
+/// **#4011, TS 29.518 Table 6.1.6.2.34-1.** A roamer comes with a mobility registration that
+/// names no home S-NSSAI. The one of the old AMF goes to the NSSF, and stays when the answer
+/// has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mapping_of_the_old_amf_counts_4011() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let answer = serde_json::json!({
+        "allowedNssaiList": [{
+            "allowedSnssaiList": [{ "allowedSnssai": { "sst": 5 } }],
+            "accessType": "3GPP_ACCESS",
+        }],
+    });
+    let nssai = serde_json::json!({ "defaultSingleNssais": [{ "sst": 1 }] });
+    let (_nf, port, asked) = stand_in(nssai, Some(answer)).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let (_pcf, _nssf) = (PcfEnv::set(port), NssfEnv::set(port));
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let _serves = Serves::set(&[s(1), s(5)]);
+    let mut server = capturing_ngap_server().await;
+    server.udm_override = Some(("127.0.0.1".to_string(), port));
+    let id = 7_401_501;
+    secured_registered_ue(&mut server, id, 61);
+    let supi = format!("imsi-99970{id:010}");
+    let mapping = serde_json::json!([
+        { "mappedSnssai": { "sst": 5 }, "hSnssai": { "sst": 1 } },
+    ]);
+    let old = PendingContextTransfer {
+        peer_host: "127.0.0.1".to_string(),
+        peer_port: port,
+        presented: foreign_guti_1731(id as u32),
+        supi: supi.clone(),
+        ue_context: serde_json::json!({
+            "supi": supi,
+            "mmContextList": [{ "accessType": "3GPP_ACCESS", "nssaiMappingList": mapping }],
+        }),
+        to_release: Vec::new(),
+        own_updates: Arc::default(),
+    };
+    server.ue_auth_state.with_mut(id, |state| {
+        state.registered = false;
+        state.amf_ue.supi = Some(supi);
+        let mobility = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+        state.amf_ue.registration_type = mobility;
+        state.amf_ue.requested_nssai = vec![s(5)];
+        state.amf_ue.nr_tai.plmn_id = old.presented.plmn_id.clone();
+        state.amf_ue.nr_tai.tac = 1;
+        state.pending_context_transfer = Some(Box::new(old));
+    });
+    let _ = server.complete_registration(ASSOC, id, 61).await;
+    server.settle_steps().await;
+    let state = server.ue_auth_state.get(id).expect("registered");
+    assert_eq!(state.amf_ue.allowed_nssai, [s(5)]);
+    let home = crate::slice_mapping::home_slice(&state.amf_ue, &s(5));
+    assert_eq!(home, Some(s(1)));
+    let selections = asked.lock().expect("asked").selections.clone();
+    assert_eq!(selections.len(), 1);
+    assert_eq!(
+        selections[0]["slice-info-request-for-registration"]["mappingOfNssai"],
+        serde_json::json!([{ "servingSnssai": { "sst": 5 }, "homeSnssai": { "sst": 1 } }])
+    );
+    server.forget_ue(id);
+}
+
 /// **#4011.** A slice that has the value of a subscribed one, and stands for another one at
 /// home, is the NSSF's to decide.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1649,11 +1713,29 @@ async fn the_smf_gets_the_home_slice_of_a_session_4011() {
     let select = serde_json::json!({ "subscribedSnssaiInfos": {
         "1": { "dnnInfos": [{ "dnn": "ims", "defaultDnnIndicator": true }] },
         "2": { "dnnInfos": [{ "dnn": "xr", "defaultDnnIndicator": true }] },
+        "3": { "dnnInfos": [{ "dnn": "a" }, { "dnn": "b" }] },
         "5": { "dnnInfos": [{ "dnn": "wrong", "defaultDnnIndicator": true }] },
     } });
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_nf, port, asked) = stand_in(nssai.clone(), None).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
     let mut server = capturing_ngap_server().await;
+    // The DNN that is configured for a slice of this PLMN.
+    let configured = |new| {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut ctx.default_dnn, new)
+    };
+    let before = configured(vec![
+        crate::smf_selection::ConfiguredDnn {
+            s_nssai: s(3),
+            dnn: "a".to_string(),
+        },
+        crate::smf_selection::ConfiguredDnn {
+            s_nssai: s(6),
+            dnn: "b".to_string(),
+        },
+    ]);
     let of_nssf = |s_nssai, home| crate::slice_mapping::MappedSlice {
         s_nssai: s(s_nssai),
         home: s(home),
@@ -1694,6 +1776,13 @@ async fn the_smf_gets_the_home_slice_of_a_session_4011() {
             on(&[5, 2]),
             (5, Some(1), Some("ims")),
         ),
+        (
+            8,
+            &away,
+            vec![of_nssf(6, 3)],
+            on(&[6]),
+            (6, Some(3), Some("b")),
+        ),
         (4, &away, vec![], on(&[6, 2]), (6, Some(2), Some("xr"))),
         // Not subscribed: it is not taken.
         (5, &away, vec![], on(&[6, 9]), (6, None, None)),
@@ -1733,6 +1822,7 @@ async fn the_smf_gets_the_home_slice_of_a_session_4011() {
         server.forget_ue(ue);
         super::handler_tests::forget_amf_sessions(ue);
     }
+    configured(before);
 }
 
 /// **#3285.** The same for a registration update, whose own 5GMM capability IE says that the
