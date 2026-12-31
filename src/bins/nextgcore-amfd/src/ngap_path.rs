@@ -1483,6 +1483,23 @@ struct NasRetx {
     nas: RetxNas,
 }
 
+impl NasRetx {
+    /// The gNB has set up the context: a Registration Accept is sent again in a Downlink NAS
+    /// Transport, and not with the Initial Context Setup Request that had it first (#4025).
+    /// [`reprotected_retransmission`] puts the protected message in.
+    fn leaves_the_context_setup(&mut self, amf_ue_ngap_id: u64, ran_ue_ngap_id: u32) {
+        let (NasProcTimer::T3550, RetxNas::Protected { plain, .. }) = (self.timer, &self.nas)
+        else {
+            return;
+        };
+        let transport = crate::ngap_asn1::build_downlink_nas_transport_asn1;
+        match transport(amf_ue_ngap_id, ran_ue_ngap_id, plain) {
+            Some(pdu) => self.ngap_pdu = pdu,
+            None => log::error!("Failed to build the Registration Accept's T3550 PDU"),
+        }
+    }
+}
+
 /// The downlink NAS message a [`NasRetx`] retransmits (#2405).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RetxNas {
@@ -25259,8 +25276,8 @@ impl NgapServer {
     /// The gNB has set up AS-layer security and delivered the piggybacked
     /// Registration Accept to the UE. The AMF marks the UE context as
     /// established and transitions the GMM FSM out of InitialContextSetup; the
-    /// NAS-layer Registration Complete then drives the move to Registered. The
-    /// ICS-based retransmission timer is cleared since the gNB has the NAS PDU.
+    /// NAS-layer Registration Complete then drives the move to Registered. T3550
+    /// goes on until it comes, and sends the Accept again without the request.
     ///
     /// Decoded with the generated codec (#417 stage 7), which applies the §10.3.4.2
     /// rules for a RESPONSE: a not-comprehended "ignore IE and notify sender" IE is
@@ -25375,13 +25392,12 @@ impl NgapServer {
         let updated = self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
             state.initial_context_setup_response_received = true;
             state.ics_requested_psis.clear();
-            // The gNB has the Registration Accept; stop retransmitting the ICS request of an
-            // initial registration. What else waits for the UE's answer goes on: the
-            // Accept of an update is sent again on its own (T3550, TS 24.501 §5.5.1.3.8 c)).
-            let registered = state.registered;
-            state
-                .retx
-                .take_if(|r| !registered && r.timer == NasProcTimer::T3550);
+            // The gNB has the Registration Accept, the UE maybe not: T3550 goes on until its
+            // COMPLETE (TS 24.501 §5.5.1.2.4), with the Accept on its own from here on.
+            let ran_ue_ngap_id = state.ran_ue_ngap_id;
+            if let Some(retx) = &mut state.retx {
+                retx.leaves_the_context_setup(amf_ue_ngap_id, ran_ue_ngap_id);
+            }
             // Leave InitialContextSetup; Registration Complete moves the FSM to
             // Registered (TS 24.501 §5.5.1.2.4).
             state.gmm_fsm.transition_to_registered();
@@ -55029,12 +55045,18 @@ mod tests {
         ngap.arm_retx(
             amf_ue_ngap_id,
             NasProcTimer::T3550,
-            vec![0x00, 0x0e],
-            RetxNas::Plain,
+            THE_REQUEST.to_vec(),
+            RetxNas::Protected {
+                plain: vec![0x7e, 0, 0x42],
+                sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            },
         );
     }
 
-    /// `(response received, FSM state, T3550 armed)` for the UE.
+    /// Stands for the Initial Context Setup Request.
+    const THE_REQUEST: [u8; 2] = [0x00, 0x0e];
+
+    /// `(response received, FSM state, T3550 sends the request again)` for the UE.
     fn ics_progress(
         ngap: &NgapServer,
         amf_ue_ngap_id: u64,
@@ -55043,17 +55065,18 @@ mod tests {
         (
             state.initial_context_setup_response_received,
             state.gmm_fsm.state,
-            state.retx.is_some(),
+            state.retx.expect("T3550 runs").ngap_pdu == THE_REQUEST,
         )
     }
 
     /// **#417 stage 7.** An ICS Response entering at `process_ngap_message` --
     /// procedure 14, SuccessfulOutcome -- establishes the context: the response is
-    /// recorded, the FSM leaves InitialContextSetup and T3550 stops. It does so with a
+    /// recorded, the FSM leaves InitialContextSetup and T3550 goes on without the request
+    /// (#4025). It does so with a
     /// not-comprehended IE marked ignore or notify, and with no RAN UE NGAP ID (which
     /// is criticality ignore), all of which the hand-written parser refused or
     /// reported nothing for; one marked reject terminates the procedure locally and
-    /// leaves the UE waiting, T3550 still armed to retransmit.
+    /// leaves the UE waiting, and T3550 sends the request again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ics_response_through_dispatch_applies_section_10_3_4() {
         use crate::gmm_sm::GmmState::{InitialContextSetup, Registered};
