@@ -347,7 +347,8 @@ class Cluster(dict):
             if case == 'unknown-dnn-backoff':
                 self.say('ue', 'session-request', 2, later=300 if fault('asks-early') else 600)
         if case == 'sor-upu' and self['restarts'].get('ue-ran'):
-            if not fault('nssai-lost'):
+            # With slices in its file the UE has a Configured NSSAI of the network by now.
+            if self.setting('configured_nssai') == '{slices: []}' and not fault('nssai-lost'):
                 self.say('ue', 'slices-rejected', 1)
             self.say('ue', 'steering', 1)
             self.say('udm', 'ack-verified', 'SoR')

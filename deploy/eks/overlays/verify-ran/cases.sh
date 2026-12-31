@@ -465,7 +465,9 @@ case_rereg_backoff() {
   seen+=" status=${status} requests=$(($(count ue session-request) - n)) within=$(since "${at}" "$(when ue session-request)")"
 }
 case_sor_upu() {
-  start_gnb && start_ue 1006 'state_file: /state/ue.json' || return
+  # Without slices in its file: the AMF gives a UE that asks for those of the file a Configured
+  # NSSAI, and with one the default configured NSSAI is not used.
+  start_gnb && start_ue 1006 'state_file: /state/ue.json' 'configured_nssai: {slices: []}' || return
   steer() { # PLMN-LIST
     mongo "db.subscribers.updateOne({imsi: \"999700000001006\"}, {\$set: {sor_info: {steeringContainer: [$1], ackInd: true}}}); print('set');" >>"${S}/sor.txt"
   }
