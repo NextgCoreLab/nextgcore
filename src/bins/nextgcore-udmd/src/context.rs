@@ -778,7 +778,8 @@ pub fn ee_grant_expiry(body: &mut serde_json::Value, now: u64) -> Result<Option<
 /// (#1440): where it lives, so it can be deleted; what it was made for, so a
 /// change of serving AMF, callback or events is noticed; and the capability token
 /// in the UDM's own subscription-change callback, so a forged change is refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AmfEeLeg {
     /// Absolute URI of the AMF's subscription resource (TS 29.518 §6.2.3.3.2).
     pub subscription_uri: String,
@@ -2006,6 +2007,23 @@ impl UdmContext {
         log::debug!("EE subscription inserted (id={})", sub.id);
         ee_list.insert(sub.id.clone(), sub);
         Some(lapsed)
+    }
+
+    /// Put `sub` back, which this UDM held before. The limits were applied then.
+    pub fn ee_subscription_put(&self, sub: UdmEeSubscription) {
+        if let Ok(mut ee_list) = self.ee_subscription_list.write() {
+            ee_list.insert(sub.id.clone(), sub);
+        }
+    }
+
+    /// The IDs of all EE subscriptions, in order.
+    pub fn ee_subscription_ids(&self) -> Vec<String> {
+        let ee_list = self.ee_subscription_list.read();
+        let mut ids: Vec<String> = ee_list
+            .map(|list| list.keys().cloned().collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
     }
 
     /// udmd#0: Find an EE subscription by ID.

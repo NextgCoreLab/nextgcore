@@ -90,7 +90,7 @@ From the clap `Args` struct in `src/bins/nextgcore-udmd/src/app.rs` (the binary'
 | `--tls-key` | path | `/etc/nextgcore/tls/server.key` | The private key for `--tls`. A missing file stops the start. |
 | `--max-ue` | usize | `global.max.ue`, else `1024` | UE contexts held at once (#2769), and the 100 % of the load reported to the NRF. Not the number of subscribers: see [Limits](#limits-2769). 0 is taken as not set. |
 | `--max-sess` | usize | `4096` | Session context pool capacity. |
-| `--state-file` | path | `NEXTGCORE_UDM_STATE_FILE`, else unset | The durable state file (#1836): SDM subscriptions, the UDR am-data subscriptions and the am-data changes waiting for an AMF. Unset (or empty) is memory-only, and udmd logs `no UDM state file`. A file that cannot be read fails the start rather than be overwritten. See "Durable state" below. |
+| `--state-file` | path | `NEXTGCORE_UDM_STATE_FILE`, else unset | The durable state file (#1836): SDM and event exposure subscriptions, the UDR am-data subscriptions and the am-data changes waiting for an AMF. Unset (or empty) is memory-only, and udmd logs `no UDM state file`. A file that cannot be read fails the start rather than be overwritten. See "Durable state" below. |
 
 ## Behavior notes
 
@@ -154,13 +154,18 @@ From the clap `Args` struct in `src/bins/nextgcore-udmd/src/app.rs` (the binary'
 - **The UDR decides who served the UE before.** An AMF registration that finds the UDR unable to answer gets 502 or 504
   and changes nothing, so the old AMF is always told of a change.
 
-## Durable state (#1836, #1885)
+## Durable state (#1836, #1885, #4044)
 
-With `--state-file` or `NEXTGCORE_UDM_STATE_FILE`, udmd writes its SDM
-subscriptions, its am-data subscriptions at the UDR and the queued am-data
+With `--state-file` or `NEXTGCORE_UDM_STATE_FILE`, udmd writes its SDM and
+event exposure subscriptions, its am-data subscriptions at the UDR and the queued am-data
 changes to that file before it answers, and restores them before its listener
 opens. The file is one udmd instance's: give each instance its own file, and
 never two processes one file.
+
+An event exposure subscription (`Nudm_EE`, for example of the NEF) is kept with its consumer, its
+expiry and the subscription that udmd holds for it at the serving AMF. One that lapsed while udmd
+was down is reported nothing, and its subscription at the AMF is ended. A subscribe, a change or an
+unsubscribe that cannot be written gets 500 and changes nothing.
 
 Every shipped deployment except compose leaves it off:
 
