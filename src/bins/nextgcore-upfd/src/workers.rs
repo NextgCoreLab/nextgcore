@@ -187,7 +187,11 @@ impl DataPlane {
                 .work(worker, ul_rx, dl_rx, tun_fd, gtpu.clone());
             names.insert(tasks.spawn(work).id(), "forwarding worker");
         }
-        log::info!("Forwarding with {} worker(s)", queues.len());
+        log::info!(
+            "Forwarding with {} worker(s): {}",
+            queues.len(),
+            self.workers_from
+        );
         *self.running.write().unwrap() = running;
 
         let queues: Arc<[Queues]> = queues.into();

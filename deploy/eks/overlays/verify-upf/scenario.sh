@@ -4,6 +4,10 @@
 # UPF beside the base one. VERIFY_CASE is one of these cases, or `all`, in this order
 # and without throughput:
 #
+#   default-workers   #2766  Without a setting and with a CPU limit of 2, the UPF forwards with 2
+#                            workers and says that it is the default. It gets a new pod for that,
+#                            and another one with the settings of the run. Not here: that it is 4
+#                            at most, which needs a limit above 4 (VERIFY_CPU=8).
 #   n3-address        #2742  The F-TEIDs carry the UPF's N3 address: that of the pod, and with
 #                            PFCP and GTP-U on two addresses the GTP-U one. With --gtpu-addr
 #                            0.0.0.0 alone the UPF ends and names --gtpu-advertise-addr.
@@ -73,8 +77,9 @@
 # that two reports give one paging, and that mbsmfd's own N4mb messages are taken.
 #
 # VERIFY_WORKERS=N gives the UPF N forwarding workers (#2766) for the cases, 1 to 64; without it
-# the UPF has the number it takes by itself. VERIFY_CPU=N is its CPU limit, 1 without it as in
-# the base: to compare numbers of workers, give both runs the same limit, of 4 or more.
+# the UPF has the number it takes by itself, one for each CPU of its limit and 4 at most; another
+# number ends the run. VERIFY_CPU=N is its CPU limit, 1 without it as in the base: to compare
+# numbers of workers, give both runs the same limit, of 4 or more.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no container may have restarted, but for the UPF in
@@ -83,7 +88,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="n3-address nat idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
+CASES="default-workers n3-address nat idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
 CASES+=" smf-tunnel"
 CASES+=" framed-routes"
 CASES+=" tsc"
@@ -129,7 +134,39 @@ as_told() {
 field() { tr ' ' '\n' <<<"$2" | sed -n "s/^$1=//p" | head -1; }
 number() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
+# The UPF with WORKERS forwarding workers, none for the number it takes by itself, and a limit of
+# CPUS. A deployment that has these values already does not restart.
+set_upf() { # WORKERS CPUS
+  "${K[@]}" set env deployment/verify-upf -c upf "UPF_WORKERS${1:+=}${1:--}" >/dev/null || die "cannot set UPF_WORKERS"
+  "${K[@]}" set resources deployment/verify-upf -c upf "--limits=cpu=$2" >/dev/null || die "cannot set the CPU limit"
+  "${K[@]}" rollout status deployment/verify-upf --timeout=180s >/dev/null || die "verify-upf did not become ready"
+  # The UPF looks the names of its allowed peers up every 10 s.
+  wait_for 90 answers || die "verify-upf gives upf-peer no session: ${told}"
+  forwarding="$(upf_log | grep -o 'Forwarding with [0-9]* worker.*' | tail -1)"
+  workers="$(sed -nE 's/^Forwarding with ([0-9]+) .*/\1/p' <<<"${forwarding}")"
+}
+answers() { AS=first peer fteid; }
+answers_b() { POD=upf-peer-b AS=first-b peer fteid; }
+# own_workers CPUS: how many the UPF must take by itself with that limit. A node can have fewer CPUs.
+own_workers() {
+  local n="$1" cpus
+  cpus="$(upf_sh nproc 2>/dev/null)"
+  if number "${cpus}" && ((cpus < n)); then n="${cpus}"; fi
+  echo "$((n < 4 ? n : 4))"
+}
+
 # Each case_* sets `seen`, and returns 0 if that is what must be seen.
+
+case_default-workers() {
+  local must
+  set_upf "" 2
+  must="$(own_workers 2)"
+  seen="limit=2 workers=${workers:-none}, ${forwarding#*: }"
+  [[ "${must}" == 2 ]] || seen+=", and the node has only ${must} CPU(s) for it"
+  set -- "${workers}" "${forwarding}"
+  set_upf "${WORKERS}" "${CPU}"
+  [[ "${must}" == 2 && "$1" == 2 && "$2" == *": the default with 2 CPU(s)" ]]
+}
 
 # A second upfd in the pod, on loopback, for as long as peer.pl asks it for a session.
 # Its end takes some seconds, and case nat needs its metrics port.
@@ -369,21 +406,15 @@ case_restart() {
     && [[ "${told}" == "ready=yes ping=yes silent=${silent} teid=other seid=other after=yes" ]]
 }
 
-# A deployment that has these values already does not restart.
-"${K[@]}" set env deployment/verify-upf -c upf "UPF_WORKERS${WORKERS:+=}${WORKERS:--}" >/dev/null || die "cannot set UPF_WORKERS"
-"${K[@]}" set resources deployment/verify-upf -c upf "--limits=cpu=${CPU}" >/dev/null || die "cannot set the CPU limit"
-for d in verify-upf upf-peer upf-peer-b; do
+for d in upf-peer upf-peer-b; do
   "${K[@]}" rollout status "deployment/${d}" --timeout=180s >/dev/null || die "${d} did not become ready"
 done
-# The UPF looks the names of its allowed peers up every 10 s.
-answers() { AS=first peer fteid; }
-answers_b() { POD=upf-peer-b AS=first-b peer fteid; }
-wait_for 90 answers || die "verify-upf gives upf-peer no session: ${told}"
+set_upf "${WORKERS}" "${CPU}"
 if [[ "${CASE}" == all || "${CASE}" == two-smfs ]]; then
   wait_for 90 answers_b || die "verify-upf gives upf-peer-b no session: ${told}"
 fi
-workers="$(upf_log | sed -nE 's/.*Forwarding with ([0-9]+) worker.*/\1/p' | tail -1)"
-[[ -z "${WORKERS}" || "${workers}" == "${WORKERS}" ]] || die "the UPF has ${workers:-no} worker(s), not ${WORKERS}"
+must="${WORKERS:-$(own_workers "${CPU}")}"
+[[ "${workers}" == "${must}" ]] || die "the UPF has ${workers:-no} worker(s), not ${must}"
 : >"${S}/results.txt"
 failed="" restarted=0
 [[ "${CASE}" == all ]] || CASES="${CASE}"
