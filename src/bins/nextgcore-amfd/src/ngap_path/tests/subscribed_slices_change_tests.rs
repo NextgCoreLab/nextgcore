@@ -530,7 +530,7 @@ async fn a_roamer_loses_the_slice_that_is_gone_at_home_4003() {
     subscribe(&supi, only_first()).await;
     let got = rig.run(id).await;
     let start = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMMAND, 0xD1];
-    let slices = [0x15, 2, 1, 5, 0x91, 0x31, 3, 2, 5, 1, 0x11, 2, 0x10, 6];
+    let slices = [0x15, 3, 2, 5, 1, 0x91, 0x31, 3, 2, 5, 1, 0x11, 2, 0x10, 6];
     assert_eq!(got.nas, [[&start[..], &slices].concat()]);
     rig.complete(id, 0).await;
     assert_eq!(
@@ -544,6 +544,10 @@ async fn a_roamer_loses_the_slice_that_is_gone_at_home_4003() {
         selections[0]["home-plmn-id"],
         json!({ "mcc": "999", "mnc": "70" })
     );
+    // #4011: the NSSF is to give a Configured NSSAI.
+    let info = &selections[0]["slice-info-request-for-registration"];
+    assert_eq!(info["defaultConfiguredSnssaiInd"], true);
+    assert_eq!(info.get("mappingOfNssai"), None, "nothing was known");
     rig.server.forget_ue(id);
 }
 
@@ -567,11 +571,66 @@ async fn a_roamer_keeps_its_mapped_slices_4003() {
     subscribe(&supi, more).await;
     let got = rig.run(id).await;
     let start = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMMAND, 0xD1];
-    let allowed = [0x15, 4, 1, 5, 1, 6, 0x91];
+    let allowed = [
+        0x15, 12, 2, 5, 1, 8, 6, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0xA, 0x91,
+    ];
     let configured = [0x31, 12, 2, 5, 1, 8, 6, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0xA];
     assert_eq!(got.nas, [[&start[..], &allowed, &configured].concat()]);
     rig.complete(id, 0).await;
     assert_eq!(released(&rig.seen, 0).await, NOTHING);
+
+    // #4011: the next question has the mapping of the answer before.
+    rig.asked.lock().expect("asked").selections.clear();
+    subscribe(&supi, both()).await;
+    rig.run(id).await;
+    let selections = std::mem::take(&mut rig.asked.lock().expect("asked").selections);
+    assert_eq!(selections.len(), 1);
+    assert_eq!(
+        selections[0]["slice-info-request-for-registration"]["mappingOfNssai"],
+        json!([
+            { "servingSnssai": { "sst": 5 }, "homeSnssai": { "sst": 1 } },
+            { "servingSnssai": { "sst": 6 }, "homeSnssai": { "sst": 2, "sd": "00000a" } },
+        ])
+    );
+    rig.server.forget_ue(id);
+}
+
+/// #4011, TS 29.531 Table 6.1.6.2.10-1: with `amf.ask_nssf: always` the NSSF is told of the
+/// change for a UE at home too, and the Configured NSSAI is the one that it gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_nssf_configures_the_ue_after_a_change_4011() {
+    let one = json!([{ "configuredSnssai": { "sst": 1 } }]);
+    let allowed = json!([{ "allowedSnssai": { "sst": 1 } }]);
+    let answer = json!({
+        "allowedNssaiList": [{ "allowedSnssaiList": allowed, "accessType": "3GPP_ACCESS" }],
+        "configuredNssai": one,
+    });
+    rig!(rig, Some(answer));
+    let id = 4_011_101;
+    let supi = rig.ue(id);
+    let _served = Serves::set(&[S1, S2]);
+    {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+        ctx.always_ask_nssf = true;
+    }
+    rig.change(id, |s| {
+        s.amf_ue.registration_type = crate::gmm_build::registration_type::INITIAL;
+        s.amf_ue.requested_nssai = vec![S1];
+        s.amf_ue.allowed_nssai = vec![S1];
+    });
+    let mut more = both();
+    more["singleNssais"] = json!([{ "sst": 3 }]);
+    subscribe(&supi, more).await;
+    let got = rig.run(id).await;
+    let selections = std::mem::take(&mut rig.asked.lock().expect("asked").selections);
+    assert_eq!(selections.len(), 1);
+    let info = &selections[0]["slice-info-request-for-registration"];
+    assert_eq!(info["defaultConfiguredSnssaiInd"], true);
+    assert_eq!(info.get("mappingOfNssai"), None);
+    let start = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMMAND, 0xD1];
+    let slices = [0x15, 2, 1, 1, 0x91, 0x31, 2, 1, 1];
+    assert_eq!(got.nas, [[&start[..], &slices].concat()]);
     rig.server.forget_ue(id);
 }
 

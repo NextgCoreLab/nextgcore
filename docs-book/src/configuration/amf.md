@@ -249,7 +249,15 @@ This costs one more request each time. Without an answer within 2 s the registra
 
 An answer has the same effect on the Allowed NSSAI in both cases. When the NSSF allows at least one of the S-NSSAIs that the AMF selected, the ones that it does not allow are left out. When it allows none of them, the selection of the AMF stands. So with `always` the NSSF has to know the slices of all AMFs.
 
-**A UE of another PLMN (#4003).** Such a UE requests S-NSSAIs of this PLMN, and its subscription has those of its own. When a requested S-NSSAI is not in the subscription by its value, or none of the subscription can be allowed, the AMF asks the NSSF, also without `ask_nssf: always`, and the answer decides: the UE is allowed the S-NSSAIs of the answer that this AMF serves and whose `mappedHomeSnssai` is subscribed. Its Configured NSSAI has the mapping. The same is done when the subscribed slices of a registered UE change. The NSSF has to know the mapping: the one of nextgcore takes it from the `mappingOfNssai` of the request, which this AMF does not send yet. Without an answer the requested S-NSSAIs that are not in the subscription are rejected for the registration area, not for the PLMN. For a UE that came from another AMF the home PLMN is read from its SUPI.
+**A UE of another PLMN (#4003).** Such a UE requests S-NSSAIs of this PLMN, and its subscription has those of its own. When a requested S-NSSAI is not in the subscription by its value, or none of the subscription can be allowed, the AMF asks the NSSF, also without `ask_nssf: always`, and the answer decides: the UE is allowed the S-NSSAIs of the answer that this AMF serves and whose `mappedHomeSnssai` is subscribed. Its Configured NSSAI has the mapping. The same is done when the subscribed slices of a registered UE change. The NSSF gets what is known of the mapping as `mappingOfNssai`; the one of nextgcore maps by it. Without an answer the requested S-NSSAIs that are not in the subscription are rejected for the registration area, not for the PLMN. For a UE that came from another AMF the home PLMN is read from its SUPI.
+
+**The home S-NSSAIs of its slices (#4011).** The AMF keeps which S-NSSAI of the home PLMN each slice of such a UE stands for. The NSSF says it, or the AMF that the UE comes from (`nssaiMappingList`). Where they do not, what the UE says in its Requested NSSAI or with a PDU session counts, if that S-NSSAI is subscribed. It is used so:
+
+- The Allowed NSSAI in the Registration Accept and in the Configuration Update Command has the mapped values, and another AMF gets them with the UE context.
+- The SMF gets `hplmnSnssai` with a new PDU session. The DNN, and the default slice of a session that names none, are those of the subscription to the home S-NSSAI.
+- A requested S-NSSAI that stands for another one at home is asked about at the NSSF, also when its value is in the subscription.
+
+After a change of the subscribed slices the question to the NSSF has `defaultConfiguredSnssaiInd`, for every UE, and the UE gets the Configured NSSAI of the answer.
 
 **Slice groups (NSAG, TS 23.501 §5.15.14).** A UE that supports them (5GMM capability, NSAG bit) gets the `nsagInfos` of the NSSF in the Registration Accept. It uses them for cell reselection and random access.
 

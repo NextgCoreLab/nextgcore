@@ -111,19 +111,17 @@ impl UeNasContext {
     /// slice that is not subscribed. That its slices are fewer than the subscribed ones is no
     /// sign: the NSSF, the area or the NSACF can be the reason. True when there is a change.
     ///
-    /// The slices of a UE of another PLMN are not compared: it is allowed slices of this PLMN,
-    /// and subscribed to those of its own. The other AMF does not say which is which.
+    /// A UE of another PLMN is allowed slices of this PLMN, and subscribed to those of its own:
+    /// its slices are compared where the other AMF says which is which.
     pub(super) fn arrived_with_a_slice_change(&mut self) -> bool {
         let ue = &mut self.amf_ue;
-        let home = crate::operator_barring::home_plmn(ue);
-        let at_home = home.is_some_and(|home| home == ue.nr_tai.plmn_id);
         let nssai = ue.am_data.as_ref().map(|data| &data["nssai"]);
         if !nssai.is_some_and(serde_json::Value::is_object) {
             return false;
         }
         let subscribed = subscription_of(ue).slices.into_iter().map(|x| x.s_nssai);
         let subscribed: Vec<SNssai> = subscribed.collect();
-        let has_gone = at_home && ue.allowed_nssai.iter().any(|x| !holds(&subscribed, x));
+        let has_gone = crate::slice_mapping::has_unsubscribed(ue, &subscribed);
         if time_of(ue).is_none() && !has_gone {
             return false;
         }
@@ -368,7 +366,9 @@ impl NgapServer {
         let start = |s: &mut UeNasContext| {
             let count = s.slice_change.count;
             s.slice_change.selecting = Some(count);
-            (count, Box::new(s.amf_ue.clone()))
+            let mut ue = Box::new(s.amf_ue.clone());
+            ue.slicing_subscription_changed = true;
+            (count, ue)
         };
         let Some((count, ue)) = self.ue_auth_state.with_mut(id, start) else {
             return;
@@ -454,6 +454,7 @@ impl NgapServer {
                     .or_else(|| ConfiguredNssai::of_subscription(&subscription, knows_groups))
                     .and_then(|configured| configured.without(&rejected_in_plmn, &subscription));
                 crate::slice_information::put(ue, slices.information);
+                crate::slice_mapping::put(ue, slices.mapping);
                 ue.no_slice_left = allowed.is_empty();
                 ue.allowed_nssai = allowed;
                 log::info!(

@@ -7618,6 +7618,10 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
         ue_context["mmContextList"][0]["allowedNssai"] =
             ue.allowed_nssai.iter().map(snssai_to_json).collect();
     }
+    let mapped = crate::slice_mapping::for_another_amf(ue);
+    if !mapped.is_empty() {
+        ue_context["mmContextList"][0]["nssaiMappingList"] = json!(mapped);
+    }
     let instances = crate::slice_information::for_another_amf(ue);
     if !instances.is_empty() {
         ue_context["mmContextList"][0]["nsInstanceList"] = json!(instances);
@@ -8807,6 +8811,7 @@ pub(crate) fn apply_ue_context_json(ue: &mut AmfUe, ue_context: &Value) -> Optio
     let of_3gpp = |c: &&Value| c["accessType"] == "3GPP_ACCESS";
     if let Some(context) = contexts.and_then(|list| list.iter().find(of_3gpp)) {
         crate::slice_information::take_over(ue, context);
+        crate::slice_mapping::take_over(ue, context);
     }
     supi
 }
@@ -22471,6 +22476,17 @@ mod tests_transfer_smf_2385 {
         let mode = json!({ "integrityAlgorithm": "EIA1", "cipheringAlgorithm": "EEA3" });
         assert_eq!(mm["epsNasSecurityMode"], mode);
         assert_eq!(mm["s1UeNetworkCapability"], "FwTgYMBA");
+
+        // #4011: of a UE at home there is no mapping of its slices to send.
+        assert_eq!(mm.get("nssaiMappingList"), None);
+        let mut roamer = ue.clone();
+        roamer.home_plmn_id = PlmnId::new("999", "70");
+        roamer.nr_tai.plmn_id = PlmnId::new("001", "01");
+        roamer.allowed_nssai = vec![crate::context::SNssai { sst: 5, sd: None }];
+        let mapping = json!([{ "mappedSnssai": { "sst": 5 }, "hSnssai": { "sst": 1 } }]);
+        crate::slice_mapping::take_over(&mut roamer, &json!({ "nssaiMappingList": mapping }));
+        let mm = &build_ue_context_json(&roamer, &[])["mmContextList"][0];
+        assert_eq!(mm["nssaiMappingList"], mapping);
 
         // Not readable: as absent, so that the UE is told again.
         let unreadable = moved(&ue, &|json| {

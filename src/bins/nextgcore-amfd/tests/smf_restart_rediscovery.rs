@@ -44,6 +44,7 @@ fn test_identity() -> SmContextIdentity {
         origination_timestamp: None,
         request_type: None,
         message_priority: None,
+        home_s_nssai: None,
     }
 }
 

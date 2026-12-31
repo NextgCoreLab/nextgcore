@@ -547,6 +547,7 @@ impl NgapServer {
         ue.nas_ue_ksi = request.ksi;
         ue.disaster_roaming = request.disaster_roaming;
         ue.requested_nssai = request.requested_nssai.clone();
+        crate::slice_mapping::request_names(ue, request.requested_mapping.clone());
         if let Some(suci) = &request.suci {
             ue.suci = Some(suci.clone());
             if let Some(plmn) = &request.plmn {

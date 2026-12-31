@@ -567,7 +567,7 @@ pub fn build_registration_accept_for_sessions(
     } else {
         &amf_ue.allowed_nssai
     };
-    let allowed_nssai = allowed_nssai(nssai_source);
+    let allowed_nssai = allowed_nssai(amf_ue, nssai_source);
 
     // T3512 value (IEI 0x5E, GPRS timer 3 — TS 24.501 §9.11.3.44 / TS 24.008
     // §10.5.7.4a Table 10.5.163b).
@@ -721,13 +721,18 @@ pub fn encode_tai_list(tai: &crate::context::Tai5gs) -> Vec<u8> {
 /// Table 9.11.3.36.1, NSSCI in bit 1).
 const NETWORK_SLICING_SUBSCRIPTION_CHANGED: u8 = 1;
 
-/// The Allowed NSSAI IE, `None` without a slice.
-fn allowed_nssai(slices: &[crate::context::SNssai]) -> Option<nextgcore_nas::fiveg::ie::Nssai> {
-    let one = |s: &crate::context::SNssai| match s.sd {
-        Some(sd) => {
-            nextgcore_types::SNssai::with_sd(s.sst, [(sd >> 16) as u8, (sd >> 8) as u8, sd as u8])
-        }
-        None => nextgcore_types::SNssai::new(s.sst),
+/// The Allowed NSSAI IE, `None` without a slice. For a UE of another PLMN it has the S-NSSAIs of
+/// the home PLMN too (TS 24.501 §5.5.1.2.4).
+fn allowed_nssai(
+    ue: &AmfUe,
+    slices: &[crate::context::SNssai],
+) -> Option<nextgcore_nas::fiveg::ie::Nssai> {
+    let one = |s: &crate::context::SNssai| {
+        let slice = crate::configured_nssai::ConfiguredSlice {
+            s_nssai: s.clone(),
+            home: crate::slice_mapping::home_slice(ue, s),
+        };
+        slice.to_nas()
     };
     (!slices.is_empty()).then(|| nextgcore_nas::fiveg::ie::Nssai {
         length: 0,
@@ -1253,7 +1258,7 @@ pub fn build_configuration_update_command(
             configuration_update_indication,
             guti,
             tai_list: param.tai_list.then(|| registration_area(amf_ue)),
-            allowed_nssai: slices.and_then(|s| allowed_nssai(&s.allowed)),
+            allowed_nssai: slices.and_then(|s| allowed_nssai(amf_ue, &s.allowed)),
             network_slicing_indication: slices.map(|_| NETWORK_SLICING_SUBSCRIPTION_CHANGED),
             service_area_list: param.service_area.then(|| {
                 use crate::mobility_restrictions::{all_areas_allowed, service_area_list};
