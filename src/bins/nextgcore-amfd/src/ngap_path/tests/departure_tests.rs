@@ -276,7 +276,8 @@ impl Rig {
             let (sst, sd) = SLICE;
             ue.allowed_nssai = vec![SNssai { sst, sd }];
             ue.ue_security_capability = crate::context::UeSecurityCapability {
-                ea: 0xE0,
+                // NEA0 alone, which it uses.
+                ea: 0x80,
                 ia: 0xE0,
                 ..Default::default()
             };

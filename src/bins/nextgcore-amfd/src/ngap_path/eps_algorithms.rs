@@ -167,14 +167,8 @@ fn select(ue: &AmfUe, integrity: &[u8], ciphering: &[u8]) -> Option<EpsNasAlgori
     let eia = wire_caps_to_mask(of_ue.eia) & 0x0E;
     let eea = wire_caps_to_mask(of_ue.eea) & 0x0F;
     Some(EpsNasAlgorithms {
-        integrity: nas_security::select_integrity_algorithm(
-            eia,
-            algorithm_order_to_mask(integrity, 0x0E),
-        )?,
-        ciphering: nas_security::select_encryption_algorithm(
-            eea,
-            algorithm_order_to_mask(ciphering, 0x0F),
-        ),
+        integrity: nas_security::select_integrity_algorithm(eia, integrity)?,
+        ciphering: nas_security::select_encryption_algorithm(eea, ciphering),
     })
 }
 
@@ -212,7 +206,8 @@ impl NgapServer {
         }
         let ctx = crate::context::amf_self();
         let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-        let selected = select(ue, &ctx.integrity_order, &ctx.ciphering_order);
+        let (integrity, ciphering) = allowed_nas_algorithms(&ctx);
+        let selected = select(ue, &integrity, &ciphering);
         if selected.is_none() {
             log::warn!(
                 "UE {}: no EPS NAS integrity algorithm in common (UE EIA {:#04x}); it gets none \

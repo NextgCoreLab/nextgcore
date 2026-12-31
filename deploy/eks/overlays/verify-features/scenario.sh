@@ -11,7 +11,7 @@
 #   snpn-refused  #2937     The same with the NID 00000000000: 5GMM cause #75, no authentication.
 #   plmn-cell     #2937     The AMF serves SNPN, and the cell has no NID: cause #15, no
 #                           authentication. A UE of another PLMN registers for emergency services
-#                           from the same cell: accepted.
+#                           from the same cell, with null algorithms.
 #   redcap        sim#943   A RedCap UE: INITIAL UE MESSAGE has the RedCap Indication, and the SMF
 #                 #2936     lowers the Session-AMBR. Neither for another UE at the same gNB. The
 #                           RAT type is in verify-core / rat.
@@ -24,7 +24,8 @@
 #
 # Each case starts gnb-features and ue-features anew, and the AMF, so that wire.pl of verify-ran
 # captures the NG SETUP REQUEST at the gNB. n2.py says at once what counts in the messages, and only
-# that is kept. The gNB and the UE of the base are off during the run.
+# that is kept. The gNB and the UE of the base are off during the run. AS security is on in all cases,
+# which needs a gNB and a UE of nextgsim with #1082 and #1084.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no container may have restarted, and the AMF has its
@@ -67,18 +68,12 @@ serve() { # [NIDS]: a new AMF, which serves these
   wait_for 90 pods_are amf 1
 }
 
-# With AS security the UE takes the network of a cell from SIB1, which has no NID
-# (nextgsim#1079). Without both, the UE takes the NID of its own configuration for that of the cell.
-gnb_file() { # [NID]
+gnb_file() { # [NID]: with AS security, so the UE takes the network of the cell from SIB1
   awk '!/^(nci|as_security_enabled|si_broadcast_period_ms):/' <<<"${GNB_BASE}"
-  echo 'nci: 0x000000020'
-  if [[ -n "${1:-}" ]]; then
-    printf 'snpn_config: {nid: "%s"}\nas_security_enabled: false\nsi_broadcast_period_ms: 0\n' "$1"
-  else
-    echo 'as_security_enabled: true'
-  fi
+  printf 'nci: 0x000000020\nas_security_enabled: true\n'
+  [[ -z "${1:-}" ]] || in_snpn "$1"
 }
-in_snpn() { printf 'snpn_config: {nid: "%s"}\nas_security_enabled: false\n' "$1"; } # NID: settings of a UE
+in_snpn() { printf 'snpn_config: {nid: "%s"}\n' "$1"; } # NID: settings of a gNB or a UE
 n2() { grep -E "^$1( |\$)" "${N2}"; }                                 # MESSAGE: its lines of the capture
 of() { n2 "$1" | sed -nE "s/.* $2=([^ ]*).*/\1/p" | sort -u | xargs; } # MESSAGE KEY: its values
 with_ie() { n2 initial | grep -E " ies=([0-9A-F,]*,)?$1(,|\$)"; }     # IEI: the requests that have it
@@ -127,10 +122,9 @@ supi: {supi_type: Imsi, value: "001010000000111"}
 hplmn: {mcc: 1, mnc: 1, long_mnc: false}
 sessions: []
 YAML
-  # Not whether the UE is registered: the gNB has no AS security with NIA0 (nextgsim#1080).
-  wait_for 90 has n2 accept
-  seen+="; emergency: initial=$(of initial nid) type=$(of initial type) accepted=$(yes_if has n2 accept)"
-  [[ "${seen}" == "initial=none type=1 cause=15 names= registered=no; emergency: initial=none type=4 accepted=yes" ]]
+  wait_for 90 registered
+  seen+="; emergency: initial=$(of initial nid) type=$(of initial type) accepted=$(yes_if has n2 accept) registered=$(yes_if registered)"
+  [[ "${seen}" == "initial=none type=1 cause=15 names= registered=no; emergency: initial=none type=4 accepted=yes registered=yes" ]]
 }
 case_redcap() {
   local setting all=""
