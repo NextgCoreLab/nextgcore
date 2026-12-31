@@ -42,7 +42,7 @@ spec:
           args: ["-c", "/etc/nextgsim/ue.yaml"]
           env:
             - name: RUST_LOG
-              value: "info,nr_ue=warn,nextgsim_ue::rrc=warn"
+              value: info
           securityContext:
             privileged: true
             capabilities:

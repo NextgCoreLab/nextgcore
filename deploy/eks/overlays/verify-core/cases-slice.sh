@@ -79,16 +79,30 @@ serving_smf() { # the SMF at which the last session was created
     -o jsonpath='{range .items[*]}{.status.podIP} {.metadata.labels.app\.kubernetes\.io/name}{"\n"}{end}' \
     | awk -v ip="${ip:-none}" '$1 == ip {print $2; found = 1} END {if (!found) print "none"}'
 }
-profile() { # LAST DIGITS OF THE ID: the status and `nsiList` of this profile at the NRF
-  printf '%s %s' "$(ask profile "https://nrf:7777/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-00000000$1" "${TLS[@]}")" "$(get profile 'd.get("nsiList")')"
+id_of() { # DEPLOYMENT: its nfInstanceId. The one of the SMF is not that of the base (lib/smf_instance_id.py)
+  local nf
+  nf="$(tr '[:lower:]' '[:upper:]' <<<"${1%%-*}")"
+  "${K[@]}" get deployment "$1" -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name=='NEXTGCORE_${nf}_INSTANCE_ID')].value}"
 }
-lists() { echo "$(profile 15f1); $(profile 15f2); $(profile 05f0)"; }
+at_nrf() { # NAME NRF DEPLOYMENT: the status of the DEPLOYMENT's profile there, which is $S/NAME.json
+  # An SMF registers as UNDISCOVERABLE until it has its UPF, and no AMF gets it until then: that instead of 200.
+  local id status
+  id="$(id_of "$3")"
+  [[ -n "${id}" ]] || { echo "no nfInstanceId of $3"; return; }
+  status="$(ask "$1" "$2/nnrf-nfm/v1/nf-instances/${id}" "${TLS[@]}")"
+  [[ "${status}" != 200 || "$(get "$1" 'd["nfStatus"]')" == REGISTERED ]] || status="$(get "$1" 'd["nfStatus"]')"
+  echo "${status}"
+}
+profile() { # DEPLOYMENT: the status and `nsiList` of its profile at the NRF
+  printf '%s %s' "$(at_nrf profile https://nrf:7777 "$1")" "$(get profile 'd.get("nsiList")')"
+}
+lists() { echo "$(profile smf-nsi-1); $(profile smf-nsi-2); $(profile smf)"; }
 LISTS="200 ['nsi-1']; 200 ['Slice A, 1']; 200 None"
 listed() { [[ "$(lists)" == "${LISTS}" ]]; }
 all_known() { # the NRF has every NF that the cases need, after its restart
-  local id
+  local nf
   listed || return 1
-  for id in 0af0 a05f 0d10 0d00 0cf0 55f0; do [[ "$(profile "${id}")" == "200 "* ]] || return 1; done
+  for nf in amf ausf udm udr pcf nssf; do [[ "$(profile "${nf}")" == "200 "* ]] || return 1; done
 }
 nssf_has() { [[ "$(metric nssf "$1")" == "$2" ]]; } # METRIC NUMBER
 reported() { nssf_has nssf_nssai_availability_nfs 1; }
@@ -148,9 +162,9 @@ case_instances() {
 case_other-nrf() {
   local not_asked='The NRF https://nrf-2:7777 of a network slice instance is not asked'
   asked() { log_of nrf-2 | grep -c 'NF Discovery: target=SMF, requester=AMF'; }
-  far() { [[ "$(ask far "${OTHER_NRF}/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-0000000015f3" "${TLS[@]}")" == 200 ]]; }
+  far() { [[ "$(at_nrf far "${OTHER_NRF}" smf-nsi-3)" == 200 ]]; }
   udm_is udm && scale nrf-2 1 && scale smf-nsi-3 1 && wait_for 90 far || { seen="smf-nsi-3 is not at nrf-2"; return 1; }
-  seen="own NRF: $(profile 15f3 | cut -d' ' -f1)"
+  seen="own NRF: $(profile smf-nsi-3 | cut -d' ' -f1)"
   nssf_is nssf-far && other_nrfs "${OTHER_NRF}" && amf_is amf-asks && fresh </dev/null || { seen+="; may ask: no session"; return 1; }
   seen+="; may ask: $(serving_smf) asked=$(yes_if [ "$(asked)" -ge 1 ]) ping=$(yes_if ping_ue)"
   local before

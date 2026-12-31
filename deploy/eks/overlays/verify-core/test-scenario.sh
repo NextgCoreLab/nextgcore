@@ -13,8 +13,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${here}/../../lib/verify-test.sh"
 
 render
-python3 - "${T}" <<'PY' && ok "the render" || nok "the render"
-import sys, yaml
+python3 - "${T}" "${here}" <<'PY' && ok "the render" || nok "the render"
+import glob, re, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1] + '/render.yaml')) if d]
 get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
 d = get('Deployment', 'ue-core')
@@ -58,6 +58,17 @@ for nf, base, nrf, lists in (('smf-nsi-1', 'smf', 'nrf', ['nsi-1']), ('smf-nsi-2
     # A setting that the base gets later on is missed here.
     assert not set(envs(base)) - set(envs(nf)) - {'RUST_BACKTRACE'}, (nf, set(envs(base)) - set(envs(nf)))
 assert len(ids) == 4 and len(nets) == 3
+# The IDs in a cluster: the one of the SMF is the profile's (lib/smf_instance_id.py).
+(smf_id,) = re.findall(r'^PROFILE_SMF_INSTANCE_ID="([0-9a-f-]+)"$', open(sys.argv[2] + '/../../profiles/demo/profile.env').read(), re.M)
+deployed = {d['metadata']['name']: [e['value'] for e in c.get('env', []) if re.fullmatch('NEXTGCORE_[A-Z]+_INSTANCE_ID', e['name'])]
+            for d in docs if d['kind'] == 'Deployment' for c in d['spec']['template']['spec']['containers']}
+deployed = {nf: smf_id if nf == 'smf' else found[0] for nf, found in deployed.items() if found}
+open(sys.argv[1] + '/ids', 'w').write(''.join(f'{i} {nf}\n' for nf, i in deployed.items()))
+for name in glob.glob(sys.argv[2] + '/scenario.sh') + glob.glob(sys.argv[2] + '/cases-*.sh'):
+    for i in re.findall('6b1d7e3c-[0-9a-f$-]+', open(name).read()):
+        assert i in deployed.values(), f'{name}: {i} is the ID of no NF'
+# A filter would hide lines that the cases read.
+assert {e['name']: e.get('value') for e in only('ue-core')['env']}['RUST_LOG'] == 'info'
 assert envs('upf')['UPF_PFCP_ALLOWED_PEERS'].split(',')[0].startswith('smf-pfcp.')
 PY
 
@@ -364,7 +375,7 @@ register() {
   if grep -q '^  sor: ' "${STUB}/udm.yaml" 2>/dev/null; then steering; parameters; fi
   if fault parameters-again && has parameters; then parameters; fi
   if has fenced && ! fault not-restricted; then ue 'DL NAS Transport with 5GMM cause #28: payload not forwarded'
-  elif grep -q 'sessions: \[\]' "${STUB}/ue.yaml"; then
+  elif grep -q '^sessions: \[\]' "${STUB}/ue.yaml" && grep -q '^no_default_session: true' "${STUB}/ue.yaml"; then
     if fault early-ambr; then ambr; fi
   elif grep -q 'apn: null' "${STUB}/ue.yaml" && has flipped && ! fault old-default && ! fault fixed-dnn; then session verify
   else
@@ -372,6 +383,7 @@ register() {
     if grep -q 'is_emergency: true' "${STUB}/ue.yaml" && ! fault one-session; then set_ psi-2; fi
   fi
 }
+refuse() { for s in "$@"; do amf "NAS congestion: rejecting registration from UE 9 with 5GMM #22 and a ${s}s T3346 back-off (TS 24.501 §5.3.9)"; done; } # SECS...: each one UE
 start_ue() {
   : >"${STUB}/ue-core.log"
   clear_ registered idle mute address emergency registered-again psi-1 psi-2 groups connected-before smf-registered smf-owed subscribed regrouped qos rates address-held
@@ -382,7 +394,6 @@ gone() { # the UE is deregistered
   has emergency || fault association-stays || amf 'Npcf_AMPolicyControl_Delete OK (polAssoId=1)'
   if has udm-off && ! fault not-tried; then
     amf '[ue-1] the purge of the registration at the UDM failed (attempt 1): Request failed'
-    amf '[ue-1] the end of SDM subscription 1 failed (attempt 1 of 5): Request failed; retrying in 1s'
     set_ owed
   else ends; fi
   fault ausf-keeps || ausf 'Authentication 7 deleted'
@@ -499,6 +510,9 @@ case "$*" in
   "set env deployment/amf NEXTGCORE_NRF_OTHER_INSTANCES-") clear_ others ;;
   "get pods -l app.kubernetes.io/part-of=nextgcore -o jsonpath="*)
     echo '10.0.0.9 amf'; for nf in smf smf-nsi-1 smf-nsi-2 smf-nsi-3; do if on "${nf}"; then echo "$(ip_of "${nf}") ${nf}"; fi; done ;;
+  "get deployment "*" -o jsonpath={.spec.template.spec.containers[0].env[?(@.name=='NEXTGCORE_"*"_INSTANCE_ID')].value}")
+    [[ "$5" == *"'NEXTGCORE_$(tr '[:lower:]' '[:upper:]' <<<"${3%%-*}")_INSTANCE_ID'"* ]] || exit 1
+    awk -v nf="$3" '$2 == nf {printf "%s", $1}' "${FILES}/ids" ;;
   "logs deploy/nrf-2 -c nrf-2") cat "${STUB}/nrf-2.log" 2>/dev/null ;;
   "exec deploy/nssf -c nssf -- curl "*" http://127.0.0.1:9090/metrics")
     if ! on nssf; then exit 1; fi
@@ -512,12 +526,14 @@ case "$*" in
 assert d["tai"] == {"plmnId": {"mcc": "999", "mnc": "70"}, "tac": "000001"} and d["supportedSnssaiList"] == [{"sst": 1}]
 print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 1; i < $#; i++)); do if [[ "${!i}" == -d ]]; then i=$((i + 1)); echo "${!i}"; fi; done)" >"${STUB}/doc-other" || exit 1
     answer 200 '{}'; tell ;;
-  "exec deploy/pcf -c pcf -- curl "*" --cacert /etc/nextgcore/certs/ca.crt --cert /etc/nextgcore/certs/pcf.crt --key /etc/nextgcore/certs/pcf.key https://nrf"*":7777/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-"*)
-    all="$*" list="" nf=""
-    case "${all: -4}" in 05f0) nf=smf ;; 15f1) nf=smf-nsi-1 list='"nsi-1"' ;; 15f2) nf=smf-nsi-2 list='"Slice A, 1"' ;; 15f3) nf=smf-nsi-3 list='"nsi-3"' ;; esac
+  "exec deploy/pcf -c pcf -- curl "*" --cacert /etc/nextgcore/certs/ca.crt --cert /etc/nextgcore/certs/pcf.crt --key /etc/nextgcore/certs/pcf.key https://nrf"*":7777/nnrf-nfm/v1/nf-instances/"*)
+    all="$*" list=""
+    nf="$(awk -v id="${all##*/}" '$1 == id {print $2}' "${FILES}/ids")"
+    case "${nf}" in smf-nsi-1) list='"nsi-1"' ;; smf-nsi-2) list='"Slice A, 1"' ;; smf-nsi-3) list='"nsi-3"' ;; esac
+    if [[ -z "${nf}" ]]; then answer 404 '{}'; exit; fi
     if [[ "${nf}" == smf-nsi-3 && "${all}" != *https://nrf-2:* ]] && ! fault at-both || { [[ -n "${nf}" ]] && ! on "${nf}"; }; then answer 404 '{}'; exit; fi
     if fault no-lists; then list=""; fi
-    answer 200 "{\"nfInstanceId\": \"x\"${list:+, \"nsiList\": [${list}]}}" ;;
+    answer 200 "{\"nfInstanceId\": \"x\", \"nfStatus\": \"$([[ "${nf}" == smf-nsi-* ]] && fault no-upf && echo UNDISCOVERABLE || echo REGISTERED)\"${list:+, \"nsiList\": [${list}]}}" ;;
   "rollout restart deployment/amf") : >"${STUB}/amf.log"; clear_ registered address idle first; if ! reports; then clear_ doc-amf out-at; else gnb_reports; fi ;;
   "rollout restart deployment/pcf") ;;
   "rollout restart deployment/ue-core") start_ue ;;
@@ -541,13 +557,15 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "scale deployment/ue --replicas=1") set_ first; clear_ first-idle ;;
   "scale deployment/ue --replicas=0") clear_ first ;;
   "scale deployment/ue-core --replicas=0") clear_ registered address idle ;;
-  "scale deployment/ue-core --replicas=1") if fault no-start; then exit 1; fi; start_ue ;;
-  "scale deployment/ue-core --replicas=3")
-    if ! has threshold || fault not-congested; then exit; fi
-    values="46 62 60 50 52 48"
-    if fault one-value; then values="60 60 60 60 60 60"; fi
-    if fault out-of-range; then values="46 62 60 50 52 90"; fi
-    for s in ${values}; do amf "NAS congestion: rejecting registration from UE 9 with 5GMM #22 and a ${s}s T3346 back-off (TS 24.501 §5.3.9)"; done ;;
+  "scale deployment/ue-core --replicas=1")
+    if fault no-start; then exit 1; fi
+    if ! has threshold; then start_ue; elif ! fault not-congested; then refuse 60; fi ;;
+  "exec deploy/ue-core -c ue -- timeout 60 nr-ue -c /etc/nextgsim/ue.yaml -n 8")
+    if ! has threshold || fault not-congested || fault one-ue; then exit; fi
+    values="46 62 60 50 52 48 60 54"
+    if fault one-value; then values="60 60 60 60 60 60 60 60"; fi
+    if fault out-of-range; then values="46 62 60 50 52 90 60 54"; fi
+    refuse ${values} ;;
   "get pods -l app.kubernetes.io/name=udm -o name") if fault udm-stays; then echo pod/udm-1; fi ;;
   "get pods -l app.kubernetes.io/name=smf-nsi-2 -o name") if fault smf-stays; then echo pod/smf-1; fi ;;
   "get pods -l app.kubernetes.io/name="*" -o name") ;;
@@ -805,6 +823,10 @@ passes plmns resync guti paged dnn slice sos policy ambr area barred withdrawn s
   steering update result purge outage emergency loss takeover framed nested quiet configured slice-groups instances other-nrf nsag report \
   rules group static qos ended idle rat setup forbidden limited restricted restore ambr-number-kinds mico edrx
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
+# `idle` ends with the UDM off, and `rat` comes after it.
+run left-off all not-released
+grep -q '^FAIL idle: .*ue-core has not released its session' "${T}/left-off/log" && grep -q '^PASS rat: ' "${T}/left-off/log" \
+  && ok "an NF that a case leaves off is there for the next one" || nok "an NF that a case leaves off"
 python3 - "${T}" <<'PY' && ok "what the NFs and ue-core are given" || nok "what the NFs and ue-core are given"
 import sys, yaml
 load = lambda f: yaml.safe_load(open(sys.argv[1] + '/' + f))
@@ -903,6 +925,7 @@ create-404|create|unknown: 404 CONTEXT_NOT_FOUND
 create-plain|create|unknown: 403 none
 create-ends|create|registered=yes ping=no
 not-congested|congestion|refused: six=no
+one-ue|congestion|refused: six=no
 one-value|congestion|different=no
 out-of-range|congestion|from 46 to 62 s=no
 first-not-paged|congestion|first UE: ping=no paged=no
@@ -940,8 +963,8 @@ not-marked|purge|purgeFlag=none
 still-named|purge|purgeFlag=True AMF data: 200
 mark-stays|purge|again: purgeFlag=True
 udm-stays|outage|the UDM is not off
-not-tried|outage|failed=no/no
-purge-lost|outage|failed=yes/yes arrived=no
+not-tried|outage|failed=no
+purge-lost|outage|failed=yes arrived=no
 subscription-stays|outage|arrived=yes/no
 registration-stays|outage|registration: 200
 unknown-user|outage|AUSF 404 USER_NOT_FOUND
@@ -992,6 +1015,7 @@ change-not-said|slice-groups|one in common: 200 1:1 2:1+2, allowed 1, 2, rejecte
 groups-unknown|slice-groups|one is served: allowed 1, rejected /2, configured 2
 no-smfs|instances|the SMFs did not start
 no-lists|instances|at the NRF: 200 None
+no-upf|instances|at the NRF: UNDISCOVERABLE
 any-smf|instances|nsi-1: smf no
 comma|instances|Slice A, 1: smf no
 smf-stays|instances|without it: no session
@@ -999,6 +1023,7 @@ other-first|instances|without it: smf-nsi-1 no
 not-logged|instances|nsi-1: smf-nsi-1 no
 no-session|instances|nsi-1: no session
 no-smfs|other-nrf|smf-nsi-3 is not at nrf-2
+no-upf|other-nrf|smf-nsi-3 is not at nrf-2
 at-both|other-nrf|own NRF: 200
 nrf-not-asked|other-nrf|may ask: smf asked=no
 any-nrf|other-nrf|may not: smf-nsi-3 asked=yes said=no
