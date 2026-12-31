@@ -26,8 +26,10 @@
 #   framed      #2974  The UDM has the framed route and the local breakout of the record, and the
 #                      session works as before.
 #   nested      #3385  The UDR stores a document of 64 levels, and refuses one of 65.
-#   quiet       #2656  The log of the UDM names no subscriber at info. At debug the line of a
-#                      request says which subscriber a name stands for, but no SUCI with its SUPI.
+#   quiet       #2656  The log of the UDM names no subscriber at info, and neither does
+#               #2811  that of the AMF, with a page of the idle UE (#2654). At debug the line of a
+#                      request at the UDM says which subscriber a name stands for, but no SUCI
+#                      with its SUPI.
 CASES+=" steering update result purge outage emergency loss takeover framed nested quiet"
 
 UE_DATA="${UDR}/subscription-data/imsi-${UE}"
@@ -232,11 +234,13 @@ case_quiet() {
   local ids="imsi-|suci-|msisdn-|imei-|imeisv-|${UE}|821000000101" line='Request for ue-[0-9a-f]{8}: [A-Z]+ /'
   count() { log_of udm | grep -cE -- "$1"; } # REGEX
   start_core </dev/null && again || { seen="${seen:-ue-core has not registered again}"; return 1; }
-  seen="info: names=$(yes_if in_log udm 'ue-[0-9a-f]{8}') identities=$(count "${ids}") requests=$(count "${line}")"
+  release && ping_ue || { seen="the idle UE has not answered its page"; return 1; }
+  seen="AMF: names=$(yes_if in_log amf 'ue-[0-9a-f]{8}') pages=$(yes_if in_log amf 'Paging sent to [1-9]') identities=$(log_of amf | grep -cE -- "${ids}"); "
+  seen+="info: names=$(yes_if in_log udm 'ue-[0-9a-f]{8}') identities=$(count "${ids}") requests=$(count "${line}")"
   udm_is udm info,nextgcore_udmd::app=debug && fresh </dev/null || { seen+="; ue-core has not registered with debug"; return 1; }
   seen+="; debug:"
   for service in ueau uecm sdm; do seen+=" ${service}=$(yes_if in_log udm "${line}nudm-${service}/v[0-9]+/(imsi|suci)-")"; done
   seen+=" names=$(log_of udm | sed -nE "s/.*Request for (ue-[0-9a-f]{8}): .*\/imsi-${UE}(\/.*)?$/\1/p" | sort -u | grep -c .)"
   seen+=" SUCI with SUPI=$(log_of udm | grep 'suci-' | grep -cE "imsi-|${UE}")"
-  [[ "${seen}" == "info: names=yes identities=0 requests=0; debug: ueau=yes uecm=yes sdm=yes names=1 SUCI with SUPI=0" ]]
+  [[ "${seen}" == "AMF: names=yes pages=yes identities=0; info: names=yes identities=0 requests=0; debug: ueau=yes uecm=yes sdm=yes names=1 SUCI with SUPI=0" ]]
 }

@@ -21,6 +21,7 @@ MUTATIONS = (
     "no-recommendation", "wrong-visited", "targets-differ", "no-banner", "no-grid",
     "metric-zero", "no-ping", "empty-ue", "revert", "page-all-recommends", "off-demo-line",
     "page-all-metric", "wrong-mode-banner", "revert-still-recommended",
+    "identity-logged",
 )
 
 
@@ -78,6 +79,8 @@ def capture(d, mode, mut=None):
         amf.append(p + f"page answered ue={UE} via gNB 0x6 attempt 1")
     amf.append("INFO Service Request from CM-IDLE: UE 1 -> 2, Service Accept in Initial Context "
                "Setup with 1 PDU session(s) (page answered, T3513 stopped)")
+    if mut == "identity-logged":
+        amf.append("INFO Registration Request: SUCI=suci-0-999-70-0000-0-0-0000000001")
     write(d, "amf.log", stamp(amf))
 
     for i, g in enumerate(GNBS):

@@ -31,6 +31,8 @@ struct Seen {
     changes: Vec<(String, String, Value)>,
     /// How often it was read.
     reads: usize,
+    /// It is read slowly, so that two reads overlap.
+    slow: bool,
     /// How many changes the UDR refuses with a 503.
     refuses: usize,
     /// The MANAGE UE POLICY COMMANDs, decoded.
@@ -180,7 +182,11 @@ async fn start_peer() -> (Peer, SbiServer) {
         let path = req.header.uri.clone();
         let told = (path.starts_with(UES) && req.header.method != "GET" && answered.status == 204)
             .then(|| state.lock().unwrap().data_uri.clone());
+        let slow = req.header.method == "GET" && state.lock().unwrap().slow;
         async move {
+            if slow {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
             if let Some(uri) = told {
                 let ue = path[UES.len()..].split('/').next().unwrap_or_default();
                 send(&uri, "POST", &json!({ "ueId": ue })).await;
@@ -674,6 +680,49 @@ async fn the_delivered_sections_are_stored_2862() {
         s.document == Some(default.clone())
     })
     .await;
+    drop(nf);
+    server.stop().await.ok();
+    let _ = std::fs::remove_dir_all(state.parent().unwrap());
+}
+
+/// Two notifications of one change at the same time, as when a notification comes while the
+/// PCF reads everything again after its start. The UE gets one command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_change_that_is_told_twice_is_delivered_once_4019() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let (peer, server) = start_peer().await;
+    peer.lock().unwrap().document = Some(rules_for("ims"));
+    let state = state_file("twice");
+    let supi = "imsi-001010000028625";
+    peer.lock().unwrap().slow = true;
+    let nf = start_pcf(&peer, &state).await;
+    let data_uri = peer.lock().unwrap().data_uri.clone();
+    let changed = json!([{ "ueId": supi }]);
+    let tell = || send(&data_uri, "POST", &changed);
+    // Less than T3501, which sends a command again.
+    let a_while = || tokio::time::sleep(Duration::from_millis(500));
+
+    // Told while the create reads the policy.
+    registers(&nf, supi).await;
+    tell().await;
+    eventually(&peer, "the first command", commands(1)).await;
+    a_while().await;
+    assert_eq!(peer.lock().unwrap().commands.len(), 1);
+    let uri = peer.lock().unwrap().n1_uri.clone();
+    assert_eq!(ue_accepts(&uri, &nf, pti(&peer, 0)).await, 204);
+    eventually(&peer, "the delivered sections", |s| !s.changes.is_empty()).await;
+
+    {
+        let mut seen = peer.lock().unwrap();
+        let document = seen.document.as_mut().unwrap();
+        document["urspRules"] = rules_for("video")["urspRules"].clone();
+    }
+    tokio::join!(tell(), tell());
+    eventually(&peer, "the changed policy", commands(2)).await;
+    a_while().await;
+    assert_eq!(peer.lock().unwrap().commands.len(), 2);
+    assert_eq!(ue_accepts(&uri, &nf, pti(&peer, 1)).await, 204);
+    eventually(&peer, "the new sections", |s| s.changes.len() == 2).await;
     drop(nf);
     server.stop().await.ok();
     let _ = std::fs::remove_dir_all(state.parent().unwrap());
