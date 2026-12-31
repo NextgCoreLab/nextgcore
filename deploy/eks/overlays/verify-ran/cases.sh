@@ -867,7 +867,9 @@ case_non_allowed_area() {
   for _ in 1 2 3; do data; sleep 5; done
   seen="applied=${applied} refused=$(count amf transfer-refused) unreachable=$(count smf unreachable)"
   seen+=" pages=$(($(count gnb page) + $(count gnb2 page))) before=$(arrived)"
-  await 150 smf paging-again && wait_for 30 has_arrived
+  # The UPF keeps a packet for 60 s, and the walk takes longer.
+  for _ in {1..15}; do data; await 10 smf paging-again && break; done
+  wait_for 30 has_arrived
   seen+=" again=$(count smf paging-again) arrived=$(arrived)"
   kill "${wired}" 2>/dev/null
 }

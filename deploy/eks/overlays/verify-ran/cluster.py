@@ -177,7 +177,7 @@ class Cluster(dict):
                 self.connect()
                 self.say('ue', 'registered')
                 self.say('smf', 'paging-again')
-                if not fault('data-lost'):
+                if not fault('data-lost') and self.now() - self.get('data-at', 0) < 60:  # the buffer of the UPF
                     self.packet('in 10.45.0.1:4000 10.45.0.2:6001 dscp=0 hex=00', 'tap-ue.txt')
             return
         if here == 'gnb' and self.get('forbidden') and not fault('goes-anyway'):
@@ -710,6 +710,7 @@ class Cluster(dict):
             if (port == 6001) != args[3].endswith(':5001'):
                 raise SystemExit(f'send: {args}')
         if mode == 'send' and self.case('non-allowed-area'):
+            self['data-at'] = self.now()
             if not self['ue'].get('refused') or fault('asks-each-time'):
                 self['ue']['refused'] = True
                 self.say('amf', 'transfer-refused')
