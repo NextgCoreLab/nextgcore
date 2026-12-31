@@ -439,6 +439,44 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - #3985 (amfd): the order of the NAS algorithms counts now. With `ciphering_order: [NEA0, NEA1,
   NEA2]`, as in the earlier configurations, a UE that has all gets NEA1, where it was NEA2; for NEA2
   write `[NEA2, NEA1, NEA0]`. For no ciphering, in a test network only, list NEA0 alone.
+- #4020 (nsacfd, smfd, amfd): to limit the roamers of a home PLMN by its S-NSSAIs, update the NSACF
+  first and give it entries in `nsacf.slice_quotas` with `plmn`. Then update the SMF and the AMF,
+  and name the home PLMN in `smf.nsac_home_plmns` and `amf.nsac_home_plmns`. An older NSACF counts
+  the S-NSSAI of the home PLMN as one of this PLMN. Without the settings nothing changes. An AMF or
+  SMF of another vendor that sends both S-NSSAIs gets SLICE_NOT_FOUND for the one of a home PLMN
+  without an entry (status 200 with an `acuFailureList`, not 204), and has to take it as "not
+  limited". To go back to an older nsacfd with such an entry in the state file, remove that file
+  first.
+- #4011 (smfd): an AMF of another vendor that sends `hplmnSnssai` already gets the sessions by the
+  subscription for that S-NSSAI from now on.
+- #4032 (nssfd): `nssf.nssai_mapping[]` counts now at the registration of a UE of another PLMN,
+  before the mapping in the request. Check the entries that you have, and give them a `home_plmn`
+  when roamers of several PLMNs come.
+- #4041 (amfd): the NSSF is asked about each UE of another PLMN when its slices are selected. When
+  it does not answer, the registration goes on as before, after 2 s at most.
+- #4033 (amfd): a UE that uses its default configured NSSAI gets a Configured NSSAI in the
+  REGISTRATION ACCEPT.
+- #4017 (udmd, udrd): update the UDM and the UDR together. An older UDM gets 403 for its writes of
+  the provisioned parameters, and a UDR of 0.1.0 does not register the scope that a new UDM asks
+  for.
+- #4027 (smfd): usage that was not reported yet when a PCF lost its associations counts for none of
+  its limits. For a session of an older state file the new SM policy association is made without the
+  PEI.
+- #4044 (udmd): an older udmd does not start with a state file that has event exposure
+  subscriptions. To go back, stop udmd and give the older one another file name in the same
+  directory (`NEXTGCORE_UDM_STATE_FILE`, `--state-file`, or `udm.durableState.fileName` of the Helm
+  chart). It starts without state then, and the consumers have to subscribe again. Before a later
+  upgrade with the first name, delete the file of that name, or its outdated content is read again.
+  With an `emptyDir` there is nothing to do.
+- #4048 (udmd): a UDM without a state file sends one notification to each consumer at each start,
+  and the consumers subscribe again.
+- #4045 (smfd): the Session-AMBR ceiling does not hold for the later decisions about a session of an
+  older state file, as before. It does for a session that is made after the update.
+- #4054 (pcfd): the PCF knows an SMF that restarted by its instance ID, so keep that ID over a
+  restart (`NEXTGCORE_SMF_INSTANCE_ID`, which the manifests and the Helm chart set). For an SMF that
+  does not send `smfId` or `servingNetwork` in the create nothing changes.
+- #3850 (demo overlays): the UE configurations of nine demo overlays no longer have the key `amf`. A
+  UE image built before NextgCoreLab/nextgsim#1017 still needs it.
 
 ### Added
 - **nrfd logs each refused access token request** (#2620). One WARN line names the RFC 6749 error,
@@ -1269,6 +1307,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - Helm chart: the image and the resources of the init containers (`global.initContainers`), the
   resources of the NFs (`global.resources`, `<nf>.resources`) and of the seed Job
   (`mongodb.init.resources`), and the `fsGroup` of the pods (`global.fsGroup`) can be set (#3965).
+- nsacfd: the mapped S-NSSAI of a roamer is counted for its home PLMN, with the maximum of an entry
+  with `plmn` in `nsacf.slice_quotas` (TS 23.502 §4.2.11.5.1), and a failure item names the PLMN.
+  Requests without `plmnId` count as before (#4020).
+- smfd, amfd: a PDU session and a UE of a roamer are counted at the NSACF for the S-NSSAIs of both
+  PLMNs, for the home PLMNs of the new settings `smf.nsac_home_plmns` and `amf.nsac_home_plmns`.
+  When one of the two is refused, the other count is given back (#4020).
+- nssfd: an entry of `nssf.nssai_mapping` can have a `home_plmn`, for roamers of several PLMNs
+  (#4032).
 
 ### Changed
 - All NFs, webui: a client address whose TLS handshakes fail gets at most one WARN per minute, which
@@ -1556,6 +1602,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - demos D440C, D441A, D441C and D445A: the lines `ue-mobility ingest` (nwdafd), `action=throttle`
   and `action=restore` (pcfd) and `ueid` (nefd) name the UE as `ue-xxxxxxxx` and not by its SUPI or
   External Identifier; a debug line says which UE that is (#3882).
+- udrd, udmd: the UDR takes writes of the provisioned parameters and of the authentication
+  subscription from the UDM only, as for the context data (#4017).
+- udmd, mbsmfd: a notification waits 2 s for a connection, before 5 s (#4016).
 
 ### Fixed
 - **An SCTP association that never sets NG up no longer holds a place for ever** (#3141). amfd sends
@@ -2964,6 +3013,87 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **E2E:** verify-udm, verify-senf, verify-smf and verify-upf fit the core of now, and their cases
   do not disturb each other. verify-features runs its SNPN cases with AS security on. verify-core
   has six cases that look at N2, and verify-two-amfs one of a UE that does not answer any more.
+- amfd: a UE of another PLMN is allowed the slices that the NSSF maps to its subscribed ones. They
+  were rejected for the PLMN, at a registration and at a change of the subscription (#4003).
+- amfd, smfd: the AMF keeps which S-NSSAIs of the home PLMN the slices of a UE of another PLMN stand
+  for. It takes them from the UE, the NSSF and another AMF, and gives them to the NSSF, the UE,
+  another AMF and the SMF (`hplmnSnssai`). The AMF finds the DNN of such a session by the home
+  S-NSSAI, the SMF asks the UDM for that one, and the UE and the CHF get both (#4011).
+- nssfd: `nssf.nssai_mapping[]` is used for the registration and the configuration update of a UE of
+  another PLMN: for its requested and default slices and in the Configured NSSAI. It goes before the
+  mapping in the request (#4032).
+- amfd: a roamer's slice that has the same value at home has its `hplmnSnssai` at the SMF, and its
+  mapping in the Allowed NSSAI. The NSSF is asked about the slices of each roamer when they are
+  selected, as its mapping goes first (#4041).
+- amfd: a UE that uses its default configured NSSAI gets a Configured NSSAI in the REGISTRATION
+  ACCEPT (TS 24.501 §5.5.1.2.4), and the NSSF is told with `defaultConfiguredSnssaiInd` (#4033).
+- amfd: the NSSF is asked without `requestedNssai` for a UE that requests no slice. Before, the list
+  was empty, and nssfd refused the request (#4032).
+- amfd: what the NSACF admitted is stored with the UE context, so a UE is counted out after a
+  restart of the AMF too (#4020).
+- amfd: when a UE comes back on a new NG connection, its old one is released at the gNB, and the
+  user planes that it does not ask for are deactivated (TS 23.501 §5.3.3.3.2). A de-registration by
+  the network that was unanswered on the old connection goes on or ends as TS 24.501 §5.5.2.3.5 says
+  (#4034).
+- amfd: while the DEREGISTRATION REQUEST of the network is unanswered, a SERVICE REQUEST or a
+  registration update of the UE on the same connection, or on a new one after an authentication, is
+  ignored, and an initial registration ends the de-registration, as TS 24.501 §5.5.2.3.5 says. After
+  some 5GMM causes an update ends it too (#4062).
+- amfd: the REGISTRATION ACCEPT of an initial registration is sent again until the UE answers, and
+  not only until the gNB does. The REGISTRATION COMPLETE counts for what the Accept told the UE: the
+  UDM gets the acknowledgement of changed subscribed slices, and the UE radio capability ID is known
+  to the UE (#4025).
+- amfd: an AMF that ends does not subscribe at the NSSF or the NRF once more (#4057).
+- amfd, smfd: a UE or a PDU session gets a new policy association when the PCF does not have the old
+  one any more, as after a restart without its state. The AMF and the SMF make it when the PCF
+  answers a report with 404, and use what the PCF decides then. Before, the last decisions stayed
+  until the UE registered again or the session was released. The usage monitoring of a session
+  starts anew, and its charging session goes on (#4027).
+- smfd: the QoS monitoring of a decision of the PCF is put in force after the UPF has taken the
+  Session-AMBR. When the UPF refuses the decision, the old monitoring stays with the old policy
+  (#4027).
+- smfd: the Session-AMBR ceiling of a RedCap UE holds for the whole PDU session. Before, the next
+  decision of the PCF or a changed subscription put the full Session-AMBR in force (#4045).
+- upfd: downlink data that waited for more than 60 s for a UE in MICO mode or extended DRX reaches
+  the UE. When the extended buffering ended, the UPF dropped it as too old while the UE was being
+  paged (#4030).
+- pcfd: a change of the policy data that is made while the UDR has no subscription of the PCF, for
+  instance after a restart of a UDR without a state file, reaches the open policy associations as
+  soon as the PCF has subscribed again. Before, they kept the old policy until the next change
+  (#4002).
+- pcfd: a change of the policy data of a UE is told once. When a notification of the UDR came while
+  the PCF read the data already, the UE got the same MANAGE UE POLICY COMMAND twice (#4018, #4019).
+- pcfd: a UE policy section that the UE has confirmed is not sent to it again when the policy data
+  is evaluated anew. An idle UE was paged for it (#4036).
+- pcfd: when an SMF gives a UE address out again after it lost its sessions, the older SM policy
+  association no longer keeps the address. An association without any address left is ended, its AF
+  sessions are terminated, and its binding at the BSF goes before the new one is registered. Before,
+  the BSF answered a query for the address with 400 `MULTIPLE_BINDING_INFO_FOUND` (#4054).
+- pcfd, udmd, amfd: a notification reaches an NF that restarted at another address. When nobody is
+  at the address of the callback URI, the sender gets the profile of that NF instance from the NRF
+  and sends the notification there once. This is for the policy associations and app sessions of the
+  PCF, for the subscriber data, the events and the deregistration notifications of the UDM, and for
+  the events, the new subscription IDs and the N1 and N2 notifications of the AMF. The SMF names
+  itself in the policy create (`smfId`) (#4016).
+- sbi: when an NF stops and comes back at another address, a request for a resource that it holds
+  goes there: the end of an SDM subscription, of an AM or UE policy association, of an SM context.
+  Before, that worked only when a request to the old address had failed while the NF was still
+  listed (#4007).
+- smfd: the later tries to end an SDM subscription have 10 s instead of 3 s, so another UDM is asked
+  when the address of the first one does not answer (#4007).
+- udrd: after a start with a state file that cannot be read, the AMF, the SMF and the other
+  consumers give the data of all their UEs again. The UDR named the time of the last write of the
+  file, and they left out what was older (#4009).
+- udmd: with a state file, the event exposure subscriptions (`Nudm_EE`) are kept over a restart,
+  with the subscriptions at the serving AMF. Before, only the SDM subscriptions were, and the NEF
+  got no events of the UDM after its restart (#4044).
+- udmd: a UDM that starts without its state has `recoveryTime` in its NF profile and tells the AMF,
+  SMF, SMSF and NEF once, so that they make their SDM and event exposure subscriptions again.
+  Before, a change of the subscription data did not reach the AMF and the SMF any more (#4048).
+- udmd: after a data loss at a UDR, the subscriptions there are checked for about five minutes with
+  growing pauses, instead of 10 s (#4048).
+- amfd, smfd: an SDM subscription that is made again ends the older one at the UDM that had it
+  (#4048).
 
 ### Security
 - amfd: a registration update and a Service Request that answers a page give the UE a new 5G-GUTI,
