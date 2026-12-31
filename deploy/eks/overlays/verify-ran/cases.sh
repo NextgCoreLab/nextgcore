@@ -713,7 +713,8 @@ new_session() { # one more, by NAS
 case_srb2() {
   local again=no
   walk 120 2.5 85
-  start_gnbs 1 && start_ue 1001 "${walk[@]}" || return
+  # gnb2-ran comes later: the UE would go there when it loses gnb-ran, and that gNB does not know it.
+  first_gnb 1 && start_ue 1001 "${walk[@]}" || return
   await 20 gnb srb2
   # The UE gives a cell up after 2 to 2.5 s without an answer, and then looks for one for 1 s.
   for _ in 1 2 3 4 5; do
@@ -722,6 +723,7 @@ case_srb2() {
     if await 6 ue re-established; then again=yes; break; fi
   done
   seen="srb2=$(count gnb srb2) re-established=${again} session=$(new_session)"
+  other_gnb 1 || return
   await 180 gnb2 ho-notify
   seen+=" notified=$(count gnb2 ho-notify) session=$(new_session)"
   start_ues 1 1010 'sessions: []' 'no_default_session: true' && await 60 ue registered || { seen+=" and the UE without a session is not registered"; return; }

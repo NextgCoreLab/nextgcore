@@ -132,7 +132,7 @@ class Cluster(dict):
         """When the UE passes into the other cell, and which one that is, for `due`."""
         found = re.search(r'speed_mps: ([\d.]+), start_after_secs: (\d+), waypoints: \[(.*)\]', self.setting('sim_route') or '')
         x = re.search(r'x: (\d+)', self.setting('sim_position') or 'x: 0')
-        if not found or not self['pods'].get('gnb2-ran'):
+        if not found or not (self['pods'].get('gnb2-ran') or self.case('srb2')):  # srb2 starts it later
             return
         at, x = self.now() + int(found[2]), int(x[1])
         far = x > 60
@@ -169,7 +169,7 @@ class Cluster(dict):
             if there == 'gnb':
                 self.say('gnb', 'ho-required')
             return
-        if not ue or here == there or fault('no-handover'):
+        if not ue or here == there or fault('no-handover') or not self['pods'].get('gnb2-ran'):
             return
         if ue['state'] == 'idle':
             ue['at'] = there
@@ -733,8 +733,8 @@ class Cluster(dict):
                     self.say('ue', 're-establishing')
             else:
                 ue['lost'] = ue.get('lost', 0) + 1
-                # The first try is too short, as it can be.
-                if ue['lost'] > 1:
+                # The first try is too short, as it can be. With another gNB in reach the UE goes to that one.
+                if ue['lost'] > 1 and not self['pods'].get('gnb2-ran'):
                     self.say('ue', 're-established')
             return ''
         if '/comm' in script:

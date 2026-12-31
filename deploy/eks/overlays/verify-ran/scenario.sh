@@ -137,9 +137,10 @@ start_gnb2() { # LINE...: gnb2-ran, with these settings
 # less by gnb-ran.
 start_gnbs() { # TAC-OF-GNB2 [LINE...]: the LINEs are for gnb-ran
   local tac="$1"; shift
-  start_gnb "handover_neighbours: [{nci: 0x000000030, tac: ${tac}}]" "$@" \
-    && start_gnb2 'nci: 0x000000030' "tac: ${tac}" 'sim_position: {x: 120, y: 0, z: 0}' 'handover_neighbours: [{nci: 0x000000020, tac: 1}]'
+  first_gnb "${tac}" "$@" && other_gnb "${tac}"
 }
+first_gnb() { start_gnb "handover_neighbours: [{nci: 0x000000030, tac: $1}]" "${@:2}"; } # the same, one after the other
+other_gnb() { start_gnb2 'nci: 0x000000030' "tac: $1" 'sim_position: {x: 120, y: 0, z: 0}' 'handover_neighbours: [{nci: 0x000000020, tac: 1}]'; }
 # The UE's settings for them. It is at x 35 for AFTER seconds, counted from its start, and then goes
 # to each X in turn.
 walk() { # AFTER M/S X...: sets `walk`
