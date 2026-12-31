@@ -168,6 +168,9 @@ spec:
               value: /etc/nextgcore/cca/smf-cca.key
             - name: NEXTGCORE_SBI_CCA_CERT_FILE
               value: /etc/nextgcore/cca/smf-cca.crt
+            # Without it the SMF asks the UDM nothing.
+            - name: SMF_UDM
+              value: "1"
           volumeMounts:
             - name: cca
               mountPath: /etc/nextgcore/cca

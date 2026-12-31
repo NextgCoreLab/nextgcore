@@ -3,7 +3,7 @@
 #   1. the render: each NF that is checked gets the files for a callback URI, and the consumer a
 #      certificate whose name is that of its Service;
 #   2. consumer.pl takes requests of curl over TLS and in clear, and no client without a
-#      certificate;
+#      certificate, and its log has whole lines;
 #   3. scenario.sh against a stub kubectl that plays the NFs. It passes, one case can be run
 #      alone, and each fault fails its case. The log lines of the stub are those of consumer.pl.
 # Needs kubectl (kustomize only), perl, openssl, curl with HTTP/2 and python3 with PyYAML.
@@ -33,6 +33,8 @@ for nf in senders:
     got = [env['NEXTGCORE_SBI_TLS_' + k] for k in ('CA', 'CLIENT_CERT', 'CLIENT_KEY')]
     assert got == [f'/etc/nextgcore/certs/{f}' for f in ('ca.crt', nf + '.crt', nf + '.key')], got
     assert env['NEXTGCORE_SBI_PROFILE'] == 'dev'
+    # Without it there is no registration of a session that the UDM and the UDR could tell of.
+    assert env.get('SMF_UDM') == ('1' if nf == 'smf' else None), nf
 d = get('Deployment', 'consumer')
 pod = d['spec']['template']['spec']
 assert d['metadata']['namespace'] == 'nextg-demo' and d['spec']['replicas'] == 1
@@ -75,6 +77,26 @@ want="got $((base + 1)) {\"tls\": 1};got $((base + 1)) {\"tls\": 2};got $((base 
 [[ "${status}" == "204 204 000 204 000" && "$(grep '^got ' "${T}/consumer.log" | tr '\n' ';')" == "${want}" ]] \
   && [[ "$(grep -cE '^depth=0 .*CN ?= ?amf$' "${T}/consumer.log")" == 2 ]] \
   && ok "consumer.pl takes TLS with a certificate, and clear" || { nok "consumer.pl: ${status}"; cat "${T}/consumer.log"; }
+kill "${consumer}"
+wait "${consumer}" 2>/dev/null
+# Each openssl writes its line in two pieces, and a request comes between them.
+mkdir "${T}/slow"
+printf '#!/bin/sh\nprintf "depth=0 O = 5" >&2\nsleep 3\nprintf "gc, CN = smf\\n" >&2\nexec sleep 60\n' >"${T}/slow/openssl"
+chmod +x "${T}/slow/openssl"
+base=$((base + 20))
+PATH="${T}/slow:${PATH}" VERIFY_BASE="${base}" NEXTGCORE_NRF_TLS_CA=ca NEXTGCORE_NRF_TLS_CLIENT_CERT=crt \
+  NEXTGCORE_NRF_TLS_CLIENT_KEY=key perl "${here}/consumer.pl" >"${T}/slow.log" 2>&1 &
+consumer=$!
+sleep 1
+status="$(sends '{"clear": 1}' --http2-prior-knowledge "http://127.0.0.1:$((base + 11))/a")"
+early="$(grep -c '^depth' "${T}/slow.log")"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [[ "$(grep -cx 'depth=0 O = 5gc, CN = smf' "${T}/slow.log")" != 6 ]] || break
+  sleep 1
+done
+[[ "${status} ${early}" == "204 0" && "$(sort "${T}/slow.log" | uniq -c | awk '{$1 = $1; print}' | tr '\n' ';')" \
+  == "6 depth=0 O = 5gc, CN = smf;1 got $((base + 11)) {\"clear\": 1};1 the consumer listens;" ]] \
+  && ok "the log has whole lines" || { nok "the log: ${status} ${early}"; cat "${T}/slow.log"; }
 kill "${consumer}"
 wait "${consumer}" 2>/dev/null
 
