@@ -38,12 +38,18 @@ perl "${here}/peer.pl" upf-away smf=/nonexistent dir="${T}/peer" >"${T}/got" 2>&
 # --- 2. scenario.sh --------------------------------------------------------------------------
 mkdir "${T}/bin"
 # ${FAULT} is what goes otherwise: old=CASE, rc=CASE, more=CASE, line=CASE:N (another line N),
-# cut=CASE:N (no line N), restarted or gone.
+# cut=CASE:N (no line N), restarted or gone. For the pod that state-volume deletes, whose name is in
+# ${OUT}/pod: kept (it is there afterwards), ended (the creates are over before), none (there are
+# none) or restarted-before (the restart is of the pod that goes).
 cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
+pod="$(cat "${OUT}/pod" 2>/dev/null || echo verify-smf-a)"
 case "$*" in
   "-n t rollout status deployment/verify-smf "*) [[ "${FAULT}" != gone ]]; exit ;;
+  "-n t get pods -l app.kubernetes.io/name=verify-smf -o jsonpath="*metadata.name*) printf '%s ' "${pod}"; exit ;;
+  "-n t delete pod ${pod} --wait=true --timeout=120s") [[ "${FAULT}" == kept ]] || echo verify-smf-b >"${OUT}/pod"; exit ;;
   "-n t get pods -l app.kubernetes.io/name=verify-smf -o jsonpath="*)
+    [[ "${FAULT} ${pod}" == "restarted-before verify-smf-a" ]] && { printf 'smf=1 '; exit; }
     [[ "${FAULT}" == restarted ]] && printf 'smf=1 ' || printf 'smf=0 '; exit ;;
   "-n t exec deploy/verify-smf -c smf -- sh -c "*) echo log; exit ;;
   "-n t exec deploy/verify-smf -c smf -- perl /verify/peer.pl "*" dir=/tmp/verify-smf state=/state/smf-state.json") ;;
@@ -52,6 +58,13 @@ esac
 c="${10}" what="${FAULT%%=*}" of="${FAULT#*=}"
 at="${of#*:}" of="${of%%:*}"
 [[ "${of}" == "${c}" ]] || what=""
+if [[ "${c}" == state-volume-load ]]; then # until the pod is deleted
+  [[ "${FAULT}" != none ]] || exit 1
+  echo answered=300
+  [[ "${FAULT}" != ended ]] || { echo load=ended; exit 0; }
+  for ((i = 0; i < 100; i++)); do [[ -e "${OUT}/pod" || "${FAULT}" == kept ]] && exit 137; sleep 0.1; done
+  exit 0
+fi
 when=now; [[ "${what}" != old ]] || when=before
 sed -n "s/^${c} ${when} //p" "${RECORDED:-${HERE}/recorded.txt}" | case "${what}" in
   line) sed "${at}s/=[^ ]*/=other/" ;;
@@ -64,7 +77,8 @@ STUB
 chmod +x "${T}/bin/kubectl"
 run() { # DIR CASE [FAULT]: its output in $T/DIR/log
   mkdir -p "${T}/$1"
-  PATH="${T}/bin:${PATH}" HERE="${here}" FAULT="${3:-}" NAMESPACE=t VERIFY_CASE="$2" OUT="${T}/$1" \
+  rm -f "${T}/$1/pod"
+  PATH="${T}/bin:${PATH}" VERIFY_POLL=0.05 HERE="${here}" FAULT="${3:-}" NAMESPACE=t VERIFY_CASE="$2" OUT="${T}/$1" \
     "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
 fails() { # NAME CASE FAULT: the case fails and no other
@@ -80,10 +94,23 @@ run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == "${want}" ]] && ok "
 for c in ${CASES}; do
   run "alone-${c}" "${c}" && [[ "$(grep -c '^PASS ' "${T}/alone-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
   fails "before-${c}" "${c}" "old=${c}"
-  lines="$(grep -c "^${c} " "${here}/cases.txt")"
+  lines="$(grep -c "^${c} now " "${here}/recorded.txt")" # without what comes from the next pod
   for ((i = 1; i <= lines; i++)); do fails "line-${i}-${c}" "${c}" "line=${c}:${i}"; done
   fails "cut-${c}" "${c}" "cut=${c}:${lines}"
 done
+fails after state-volume line=state-volume-after:1
+fails after-old state-volume old=state-volume-after
+fails after-cut state-volume cut=state-volume-after:1
+fails after-rc state-volume rc=state-volume-after
+while IFS='|' read -r fault text; do
+  fails "pod-${fault}" state-volume "${fault}"
+  grep -qF -- "${text}" "${T}/pod-${fault}/log" && ok "${fault}: ${text}" || nok "${fault}: not '${text}'"
+done <<'FAULTS'
+kept|got 'load=cut pod=verify-smf-a'
+ended|got 'load=ended pod=new'
+none|got 'error=no_creates'
+restarted-before|got 'error=restarts_before:smf=1'
+FAULTS
 fails more events more=events
 fails rc events rc=events
 sed 's/ control=valid / control=too-slow /; s/ p95=0\.[0-9]*/ p95=0.900/' "${here}/recorded.txt" >"${T}/recorded.txt"
@@ -103,10 +130,14 @@ run nothing nothing && nok "an unknown case passed" || { grep -qF "no case 'noth
 # --- 3. the render -----------------------------------------------------------------------------
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
 python3 - "${T}/render.yaml" "${here}/peer.pl" <<'PY' && ok "the render" || nok "the render"
-import sys, yaml
+import json, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
-assert get('ConfigMap', 'verify-smf-peer')['data']['peer.pl'] == open(sys.argv[2]).read()
+files = get('ConfigMap', 'verify-smf-peer')['data']
+assert files['peer.pl'] == open(sys.argv[2]).read()
+old = json.loads(files['old-state.json'])
+assert old['version'] == 2 and len(old['pfcpSessions']) == 2
+assert {'127.0.0.1:@UPF@'} == set(old['sessionUpfs'].values())
 d = get('Deployment', 'verify-smf')
 pod = d['spec']['template']['spec']
 assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork')

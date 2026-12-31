@@ -10,7 +10,9 @@
 #   dir=PATH           for its configuration, log and state file (/tmp/verify-smf)
 #   state=PATH         the state file of the case state-file (DIR/smf-state.json)
 #   sessions=N,N       how many sessions that case measures with (1000,10000)
+#   old=PATH           a state file of an older SMF, for state-volume (/verify/old-state.json)
 #   sbi=, pfcp=, metrics=PORT       of the SMF (7777, 8805, 9090)
+#   upf=PORT           of the UPF psa (one that is free; 8806 in the state-volume cases, whose UPF outlives a pod)
 #
 # It tells what it saw, `key=value` pairs on lines that are printed at once, and judges nothing:
 # scenario.sh does. Exit 1 if the SMF does not start or refuses what it must accept.
@@ -24,7 +26,7 @@ $SIG{PIPE} = 'IGNORE';
 my ($case, @rest) = @ARGV;
 die "usage: $0 CASE [KEY=VALUE...]\n" unless defined $case;
 my %arg = (smf => '/usr/local/bin/nf-binary', dir => '/tmp/verify-smf', sessions => '1000,10000',
-    sbi => 7777, pfcp => 8805, metrics => 9090,
+    old => '/verify/old-state.json', sbi => 7777, pfcp => 8805, metrics => 9090, upf => 0,
     map { split /=/, $_, 2 } @rest);
 $arg{state} //= "$arg{dir}/smf-state.json";
 
@@ -332,8 +334,8 @@ sub pfcp {
 # far_of => {PDR ID => FAR ID}, routes => {PDR ID => [the texts]} }.
 my %upf;
 my ($next_seid, $next_teid, $next_seq) = (0x5000, 0x100, 1);
-sub upf { my ($name, $address) = @_;
-    my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', Proto => 'udp') || stop("no socket: $!");
+sub upf { my ($name, $address, $port) = @_;
+    my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port // 0, Proto => 'udp') || stop("no socket: $!");
     $upf{$name} = { socket => $s, port => $s->sockport, node => inet_aton($address), mute => {}, session => {},
         started => pack('N', now + 2208988800), log => [] };
     $upf_of{ fileno $s } = $upf{$name};
@@ -436,6 +438,7 @@ sub on_pfcp {
         $u->{by_cp}{$to} = $up;
         $u->{session}{$up} = $s = { cp => $to, up => $up };
         rules($s, $ie);
+        syswrite $u->{notes}, "$up $to " . ($s->{ue} // 'none') . "\n" if $u->{notes};
         $body = $node . ie(19, "\1") . ie(57, pack('CQ>', 2, $up), $u->{node}) . created($u, $ie, $s);
     }
     elsif ($type == 52 || $type == 54) {
@@ -464,6 +467,19 @@ sub created { # a Created PDR for each F-TEID the SMF asks for, the same for one
     return $out;
 }
 sub restart_upf { my ($u) = @_; @$u{qw(session by_cp answered associated started)} = ({}, {}, {}, 0, pack 'N', now + 2208988800) }
+# The UPF outlives this process: its sessions are noted in the file PATH, and those noted there before
+# are its sessions again.
+sub keep_upf { my ($u, $path) = @_;
+    if (open my $f, '<', $path) {
+        while (<$f>) {
+            my ($up, $cp, $ue) = split;
+            $u->{session}{$up} = { cp => $cp, up => $up, ue => $ue };
+            $u->{by_cp}{$cp} = $up;
+            $next_seid = $up if $up > $next_seid;
+        }
+    }
+    open $u->{notes}, '>>', $path or stop("$path: $!");
+}
 sub got { my ($u, $type, $since) = @_; return grep { $_->{type} == $type && $_->{at} >= ($since // 0) } @{ $upf{$u}{log} } }
 sub downlink_data { # the UPF has a packet for a UE without a tunnel
     my ($u, $s) = @_;
@@ -602,7 +618,7 @@ sub pcf_decides { my ($s, $decision) = @_;
     return pcf_notifies($s, 'update', { resourceUri => 'http://pcf/sm-policies/' . policy_of($s)->{id}, smPolicyDecision => $decision });
 }
 
-upf('psa', '127.0.0.1');
+upf('psa', '127.0.0.1', $arg{upf} || ($case =~ /^state-volume/ ? 8806 : 0));
 my %idle; # the UEs without a connection: what may be skipped is not sent to them
 role(amf => sub { my ($r) = @_;
     return [204] unless $r->{path} =~ m{/imsi-0*(\d+)/n1-n2-messages$};
@@ -1253,29 +1269,33 @@ sub case_two_pcfs {
     show(same_set => $ends->('delete', $since));
 }
 
+my $ue = 0; # so many sessions, four of each UE
+sub many { # N more of them, 20 at a time or all at once -> the times; EACH hears of each answer
+    my ($n, $at_once, $each) = @_;
+    my (@open, @took);
+    my $last = $ue + $n;
+    while ($ue < $last || @open) {
+        while ($ue < $last && @open < $at_once) { ++$ue; push @open, create(1 + int($ue / 4), 5 + $ue % 4) }
+        run(60, sub { grep { $_->{done} } @open });
+        for (grep { $_->{done} } @open) {
+            stop('a create failed: ' . outcome($_)) unless ($_->{status} // '') eq '201';
+            push @took, $_->{done} - $_->{at};
+            $each->($_) if $each;
+        }
+        @open = grep { !$_->{done} } @open;
+    }
+    return sort { $a <=> $b } @took;
+}
+my $WRITES = sub { map { metric("smf_state_write_duration_seconds_$_") } qw(sum count) };
+
 sub case_state_file {
     my $limit = "global:\n  max:\n    ue: 4000\n"; # 16,000 sessions
-    my $ue = 0; # so many sessions, four of each UE
-    my $one_more = sub { ++$ue; return create(1 + int($ue / 4), 5 + $ue % 4) };
-    my $many = sub { # N of them, 20 at a time or all at once -> the times
-        my ($n, $at_once) = @_;
-        my (@open, @took);
-        my $last = $ue + $n;
-        while ($ue < $last || @open) {
-            push @open, $one_more->() while $ue < $last && @open < $at_once;
-            run(60, sub { grep { $_->{done} } @open });
-            for (grep { $_->{done} } @open) { stop('a create failed: ' . outcome($_)) unless ($_->{status} // '') eq '201'; push @took, $_->{done} - $_->{at} }
-            @open = grep { !$_->{done} } @open;
-        }
-        return sort { $a <=> $b } @took;
-    };
     my @sessions = split /,/, $arg{sessions};
     my $with = sub { # so many sessions, then 100 creates at once -> the times
         my ($sessions) = @_;
-        $many->($sessions - $ue, 20) if $sessions > $ue;
-        return $many->(100, 100);
+        many($sessions - $ue, 20) if $sessions > $ue;
+        return many(100, 100);
     };
-    my $writes = sub { map { metric("smf_state_write_duration_seconds_$_") } qw(sum count) };
     # The control: the same without a state file. This process answers for the PCF, the AMF and
     # the UPF and has its part in each time.
     start($limit);
@@ -1288,10 +1308,10 @@ sub case_state_file {
     unlink $arg{state};
     start($limit, ARGS => ['--state-file', $arg{state}]);
     for my $sessions (@sessions) {
-        $many->($sessions - $ue, 20) if $sessions > $ue;
-        my ($sum, $count) = $writes->();
+        many($sessions - $ue, 20) if $sessions > $ue;
+        my ($sum, $count) = $WRITES->();
         my @took = $with->($sessions);
-        my ($sum2, $count2) = $writes->();
+        my ($sum2, $count2) = $WRITES->();
         show(sessions => $sessions, creates => scalar(@took), control => $without{$sessions} < 0.5 ? 'valid' : 'too-slow',
             p95_without => sprintf('%.3f', $without{$sessions}), p95 => sprintf('%.3f', $took[94]), median => sprintf('%.3f', $took[49]),
             write => $count2 ne 'none' && $count2 > $count ? sprintf('%.3f', ($sum2 - $sum) / ($count2 - $count)) : 'none', failures => metric('smf_state_write_failures_total'));
@@ -1311,6 +1331,95 @@ sub case_state_file {
     open my $f, '<', $arg{state} or stop("no state file: $!");
     my $state = do { local $/; <$f> };
     show(path_switch => $r->{status}, tunnel => $n4->{far}{2}{peer}, state_file => $state =~ /\b127\.0\.0\.3\b/ ? 'new' : 'old');
+}
+
+# The state file on the volume over a long time, and when the pod is deleted. The UPF's sessions and the
+# references of the sessions that were answered are kept beside it, for the next pod.
+my $LARGE = "global:\n  max:\n    ue: 16000\n";
+my @WITH_STATE = (ARGS => ['--state-file', $arg{state}]);
+sub slurp { my ($path) = @_; open my $f, '<', $path or stop("$path: $!"); local $/; return scalar <$f> }
+sub form { # of the state file: one document, or a log with a checksum before each line
+    my $start = substr slurp($arg{state}), 0, 9;
+    return $start =~ /^\s*\{/ ? 'document' : $start =~ /^[0-9a-f]{8}/ ? 'log' : 'unknown';
+}
+sub p95 { my @t = sort { $a <=> $b } @_; return $t[int(0.95 * @t) - 1] }
+sub note_answers { # the reference of each answered create, in a file for the next pod
+    open my $f, '>>', "$arg{state}.answered" or stop("$arg{state}.answered: $!");
+    return sub { syswrite $f, reference($_[0]) . "\n" };
+}
+sub mean { my $sum = 0; $sum += $_ for @_; return $sum / @_ }
+
+sub case_state_volume {
+    start($LARGE);
+    my $without = p95(map { many(100, 100) } 1 .. 3);
+    kill_smf();
+    restart_upf($upf{psa});
+    $ue = 0;
+    # A state file of an older SMF, with the ports of now, and the sessions of it at the UPF.
+    my $old = slurp($arg{old});
+    $old =~ s/\@(PCF|AMF|UPF)\@/$1 eq 'UPF' ? $upf{psa}{port} : $role{lc $1}{port}/ge;
+    my $sessions = json($old)->{pfcpSessions};
+    open my $f, '>', $arg{state} or stop("$arg{state}: $!");
+    print $f $old;
+    close $f;
+    my @old = map { { ref => $_ } } sort keys %$sessions;
+    open $f, '>', "$arg{state}.upf" or stop("$arg{state}.upf: $!");
+    # The file has the SEIDs of the UPF. Those of the SMF follow from its first start and the number in the reference.
+    print $f "$sessions->{ $_->{ref} } " . ((1 << 48) + ($_->{ref} =~ /^(\d+)/)[0]) . " none\n" for @old;
+    close $f;
+    open $f, '>', "$arg{state}.answered" or stop("$arg{state}.answered: $!");
+    print $f "$_->{ref}\n" for @old;
+    close $f;
+    keep_upf($upf{psa}, "$arg{state}.upf");
+    my $note = note_answers();
+    start($LARGE, @WITH_STATE);
+    show(old => scalar(@old), retrieve => join(',', map { there($_) } @old), live => join(',', map { lives($_) } @old), file => form());
+    # Groups of 100 creates until the log is written whole, and five more.
+    my $whole = sub { my @at = slurp("$arg{dir}/smf.log") =~ /SMF state: written whole in (\d+) ms/g; return @at };
+    my $before = () = $whole->();
+    my (@took, @write, $took_ms, $p95_whole);
+    my ($groups, $more) = (0, 5);
+    while ($groups < 100 && $more) {
+        my ($sum, $count) = $WRITES->();
+        my @times = many(100, 100, $note);
+        printf STDERR "group %d p95 %.3f\n", $groups + 1, p95(@times);
+        my ($sum2, $count2) = $WRITES->();
+        ++$groups;
+        my @at = $whole->();
+        if (@at > $before) { ($before, $took_ms, $p95_whole) = (scalar(@at), $at[-1], p95(@times)); next }
+        push @took, @times;
+        push @write, ($sum2 - $sum) / ($count2 - $count) if $count2 ne 'none' && $count2 > $count;
+        --$more if defined $took_ms;
+    }
+    my ($first, $last) = @write >= 10 ? (mean(@write[0 .. 4]), mean(@write[-5 .. -1])) : ();
+    my $seconds = sub { defined $_[0] ? sprintf '%.3f', $_[0] : 'none' };
+    show(creates => 100, control => $without < 0.5 ? 'valid' : 'too-slow', groups => $groups, p95_without => $seconds->($without), p95 => $seconds->(p95(@took)),
+        first_writes => $seconds->($first), last_writes => $seconds->($last),
+        grows => !defined $first ? 'unknown' : $last > 2 * $first + 0.02 ? 'yes' : 'no', failures => metric('smf_state_write_failures_total'));
+    show(whole => defined $took_ms ? 'yes' : 'no', took_ms => $took_ms, p95 => $seconds->($p95_whole));
+}
+
+# The next step, after state-volume: creates until the pod is deleted. An answer is noted when it is there.
+sub case_state_volume_load {
+    keep_upf($upf{psa}, "$arg{state}.upf");
+    start($LARGE, @WITH_STATE);
+    my $note = note_answers();
+    $ue = 40000; # not a UE of before
+    my $n = 0;
+    many(12000, 20, sub { $note->($_[0]); show(answered => $n) if ++$n == 300 });
+    show(load => 'ended');
+}
+
+# In the next pod: each create that was answered is there.
+sub case_state_volume_after {
+    keep_upf($upf{psa}, "$arg{state}.upf");
+    my @answered = map { { ref => $_ } } split /\n/, slurp("$arg{state}.answered");
+    start($LARGE, @WITH_STATE);
+    my @last = @answered > 20 ? @answered[-20 .. -1] : @answered;
+    show(answered => scalar(@answered), missing => scalar(grep { there($_) ne '200' } @answered),
+        live => scalar(grep { lives($_) eq '200' } @last), file => form());
+    kill_smf();
+    unlink map { "$arg{state}.$_" } qw(upf answered);
 }
 
 # Two UEs come and go, one with a SUPI and one with a PEI only. What the log has of them.
@@ -2019,5 +2128,5 @@ sub case_self_test {
 }
 
 my $run = main->can("case_" . $case =~ tr/-/_/r) or die "no case $case\n";
-unlink $arg{state}; # the sessions of the case before would come back
+unlink $arg{state} unless $case =~ /^state-volume-/; # the sessions of the case before would come back
 $run->();
