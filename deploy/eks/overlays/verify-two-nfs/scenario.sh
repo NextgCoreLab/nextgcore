@@ -26,7 +26,10 @@ SECOND=(ausf-2 udm-2 udr-2 udr-3 pcf-2 smf-2 easdf easdf-2 easdf-3 nef ${FURTHER
 IDS="${here}/../../../../docker/rust/certs/nf-identities.txt"
 
 # --- NFs -------------------------------------------------------------------------------------
-id_of() { awk -v n="$1" '$1 == n {print $3}' "${IDS}"; } # NF
+id_of() { # NF
+  # Each namespace has an SMF with an ID of its own (PROFILE_SMF_INSTANCE_ID).
+  if [[ "$1" == smf ]]; then echo "${SMF_ID}"; else awk -v n="$1" '$1 == n {print $3}' "${IDS}"; fi
+}
 gone() { [[ -z "$("${K[@]}" get pods -l "app.kubernetes.io/name=$1" -o name 2>/dev/null)" ]]; }
 down() { # DEPLOYMENT...: no pod is left
   local d
@@ -110,7 +113,7 @@ at_nrf() { # NF PATH [CURL ARGS]: a request of this NF to the NRF. It shows its 
 priority() { # NF N: in its profile at the NRF
   local id status
   id="$(id_of "$1")"
-  [[ -n "${id}" ]] || die "nf-identities.txt has no $1"
+  [[ -n "${id}" ]] || die "no instance ID of $1 is known"
   status="$(at_nrf "$1" "nnrf-nfm/v1/nf-instances/${id}" -o /dev/null -w '%{http_code}' -X PATCH \
     -H 'Content-Type: application/json-patch+json' -d "[{\"op\":\"add\",\"path\":\"/priority\",\"value\":$2}]")"
   [[ "${status}" == 20[04] ]] || { seen="the NRF answers $1 ${status:-nothing} for its priority"; return 1; }
@@ -174,6 +177,8 @@ done
 config nextgsim-configs gnb.yaml >"${S}/base-gnb.yaml" && [[ -s "${S}/base-gnb.yaml" ]] || die "no gnb.yaml"
 NRF="$(sed -nE 's/^ *- uri: (https:.*)$/\1/p' "${S}/base/udm.yaml" | head -1)"
 [[ "${NRF}" == https://nrf.*:7777 ]] || die "udm.yaml does not name the NRF"
+SMF_ID="$("${K[@]}" get deployment smf -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="NEXTGCORE_SMF_INSTANCE_ID")].value}')"
+[[ -n "${SMF_ID}" ]] || die "the SMF has no NEXTGCORE_SMF_INSTANCE_ID"
 finish() { # the core as it was
   local d rc=0
   down ue-1 ue-2 "${SECOND[@]}" || rc=1

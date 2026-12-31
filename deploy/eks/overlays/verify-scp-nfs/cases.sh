@@ -25,7 +25,8 @@
 #   consent      #2931   The DCCF. It collects with the consent of a user only, and ends that when the
 #                        consent is taken back.
 #   ranging      #2931   The LMF. It gets the Application Layer ID of a UE from the NEF, and asks the UE for
-#                        its measurements. The UE image has none: its build is without sidelink.
+#                        its measurements. The UE names itself by its ProSe Layer-2 ID, and the UDR has another
+#                        one for it, so the LMF takes no range from the answer (TS 23.586 §4.3.5).
 # shellcheck source=../verify-two-nfs/cases.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../verify-two-nfs/cases.sh"
 CASES="callbacks own auth policy subscribed access sessions restoration events consent ranging"
@@ -111,7 +112,8 @@ case_callbacks() {
 
 VECTOR='^nudm-ueau POST ' OF_THE_UDM='^nudr-dr [A-Z]+ subscription-data/'
 registrations() { # with two UDMs, of which one is killed after the first UE
-  two_ues && core udm-2 && prefer udm-2 udm || return
+  # With a user consent: without one the UDR answers 404, and its metrics do not say to what.
+  two_ues "s.user_consent = {ANALYTICS: 'CONSENT_GIVEN'};" && core udm-2 && prefer udm-2 udm || return
   since udm udm-2 udr
   ue ue-1 "${UE_1}" && active ue-1 && settled || return
   seen="first: $(which_of "${VECTOR}" udm udm-2) UDM=$(found_by "${VECTOR}" udm udm-2) UDR=$(found_by "${OF_THE_UDM}" udr)"
@@ -297,6 +299,6 @@ case_ranging() {
     -d "{\"rsUeIdMappingInfo\": {\"appLayerId\": \"AAA\", \"gpsi\": \"msisdn-${MSISDN_1}\"}}")"
   # By the GPSI, then by the ID that came back.
   seen+="; ID: stored=${mapping} location=$(range) NEF=$(chosen "${lookup}" nef)"
-  seen+=" UE-asked=$(yes_no in_log lmf 'SLPP ranging for .*: no (UE-assisted SL-RTT capability|SL-RTT report with an ID)')"
+  seen+=" UE-asked=$(yes_no in_log lmf 'SLPP ranging for .*: its report names an applicationLayerID the network does not map to it')"
   [[ "${seen}" == "no ID: location=200 NEF=1 told=yes; ID: stored=201 location=200 NEF=2 UE-asked=yes" ]]
 }
