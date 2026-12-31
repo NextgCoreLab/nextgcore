@@ -526,6 +526,9 @@ struct AmfSection {
     report_slices: Option<bool>,
     /// TS 29.536 §4.1A: the NSAC service area that this AMF belongs to.
     nsac_service_area: Option<String>,
+    /// #4020: the home PLMNs whose roamers are counted for the S-NSSAI of that PLMN too.
+    #[serde(default)]
+    nsac_home_plmns: Vec<PlmnDigitsYaml>,
     /// TS 23.501 §5.3.4.3.1: the priorities of the slice groups (NSAG), local policy.
     slice_group_priority: Option<Vec<SliceGroupPriorityYaml>>,
     security: Option<SecurityYaml>,
@@ -581,6 +584,28 @@ fn nsac_service_area(setting: Option<&str>) -> anyhow::Result<Option<String>> {
         ),
         area => Ok(area.map(str::to_string)),
     }
+}
+
+/// A PLMN as a setting has it.
+#[derive(Debug, Default, Deserialize)]
+struct PlmnDigitsYaml {
+    #[serde(default)]
+    mcc: serde_yaml::Value,
+    #[serde(default)]
+    mnc: serde_yaml::Value,
+}
+
+/// The PLMNs of `amf.nsac_home_plmns`.
+fn nsac_home_plmns(entries: &[PlmnDigitsYaml]) -> anyhow::Result<Vec<context::PlmnId>> {
+    use nextgcore_core::plmn::{config_digits, PlmnPart};
+    let one = |(at, plmn): (usize, &PlmnDigitsYaml)| {
+        let field = |name: &str| format!("amf.nsac_home_plmns[{at}].{name}");
+        let mcc = config_digits(&field("mcc"), PlmnPart::Mcc, &plmn.mcc)?;
+        let mnc = config_digits(&field("mnc"), PlmnPart::Mnc, &plmn.mnc)?;
+        Ok(context::PlmnId::new(&mcc, &mnc))
+    };
+    let plmns: Result<_, String> = entries.iter().enumerate().map(one).collect();
+    plmns.map_err(anyhow::Error::msg)
 }
 
 /// An entry of `amf.slice_group_priority`.
@@ -1271,6 +1296,7 @@ impl AmfApp {
         ctx.always_ask_nssf = always_ask_nssf(amf_section.ask_nssf.as_deref())?;
         ctx.report_slices = amf_section.report_slices.unwrap_or(false);
         ctx.nsac_service_area = nsac_service_area(amf_section.nsac_service_area.as_deref())?;
+        ctx.nsac_home_plmns = nsac_home_plmns(&amf_section.nsac_home_plmns)?;
         ctx.mico = amf_section.mico.clone().unwrap_or_default();
         if let Err(why) = ctx.mico.check() {
             anyhow::bail!("amf.mico: {why}");
@@ -3017,6 +3043,7 @@ mod tests {
              - { s_nssai: { sst: 2 }, dnn: ims }\n  ask_nssf: always\n  \
              report_slices: true\n  \
              nsac_service_area: ' north '\n  \
+             nsac_home_plmns: [{ mcc: '262', mnc: '01' }, { mcc: '310', mnc: '260' }]\n  \
              mico: { enabled: false, max_t3512: 7200 }\n  \
              extended_drx: { max_cycle_ms: 20480, paging_time_window_ms: 5120 }\n  \
              slice_group_priority:\n    - { nsag_id: 7, priority: 0 }\n    \
@@ -3082,6 +3109,17 @@ mod tests {
             ctx.nsac_service_area.clone()
         };
         assert_eq!(area().as_deref(), Some("north"));
+        // #4020
+        let homes = || {
+            let ctx = context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.nsac_home_plmns.clone()
+        };
+        let both = [("262", "01"), ("310", "260")];
+        assert_eq!(
+            homes(),
+            both.map(|(mcc, mnc)| context::PlmnId::new(mcc, mnc))
+        );
         // #3632
         let mico = || {
             let ctx = context::amf_self();
@@ -3103,6 +3141,18 @@ mod tests {
             ("relative_capacity", "relative_capacity: -1"),
             ("nsac_service_area", "nsac_service_area: ' '"),
             ("nsac_service_area", "nsac_service_area: ENTIRE_PLMN"),
+            (
+                "nsac_home_plmns[0].mnc",
+                "nsac_home_plmns: [{ mcc: '262', mnc: 1 }]",
+            ),
+            (
+                "nsac_home_plmns[1].mcc",
+                "nsac_home_plmns: [{ mcc: '262', mnc: '01' }, { mcc: '26', mnc: '01' }]",
+            ),
+            (
+                "nsac_home_plmns[0].mnc",
+                "nsac_home_plmns: [{ mcc: '262' }]",
+            ),
             ("mico", "mico: { max_t3512: 3601 }"),
             ("mico", "mico: { max_t3512: 0 }"),
             ("extended_drx", "extended_drx: { max_cycle_ms: 10000 }"),

@@ -8959,6 +8959,7 @@ pub(crate) fn transferred_sm_context_ref(sm_context_ref: &str) -> Option<&str> {
 fn create_transferred_ue_context(
     ue_context_id: &str,
     ue_context: &Value,
+    tai: Tai5gs,
     prepared: crate::context::PreparedByPeer,
 ) -> Result<(AmfUe, usize), Box<SbiResponse>> {
     let ctx = amf_self();
@@ -9003,6 +9004,8 @@ fn create_transferred_ue_context(
     // records when it pulls a context in, reached here by the push direction.
     ue.amf_ue_context_transfer_state = UeContextTransferState::TransferNewAmf;
     ue.prepared_by_peer = Some(prepared);
+    // Before the context: the mapping of its slices is for the serving PLMN.
+    ue.nr_tai = tai;
 
     let supi = apply_ue_context_json(&mut ue, ue_context);
 
@@ -9140,9 +9143,12 @@ fn handle_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiR
     if target_id.get("ranNodeId").is_none() {
         return mandatory_ie_missing("targetId.ranNodeId");
     }
-    if target_id.get("tai").is_none() {
+    let Some(tai) = target_id.get("tai") else {
         return mandatory_ie_missing("targetId.tai");
-    }
+    };
+    let Some(tai) = parse_tai(tai) else {
+        return mandatory_ie_incorrect("targetId.tai", "not a Tai");
+    };
     if body.get("sourceToTargetData").is_none() {
         return mandatory_ie_missing("sourceToTargetData");
     }
@@ -9174,6 +9180,7 @@ fn handle_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiR
     let (ue, sessions) = match create_transferred_ue_context(
         ue_context_id,
         ue_context,
+        tai,
         crate::context::PreparedByPeer { owner },
     ) {
         Ok(created) => created,
@@ -17204,7 +17211,8 @@ mod tests {
         amf_context_init(64, 1024, 4096);
         let owner = Some(TEST_CONSUMER_1865.to_string());
         let prepared = crate::context::PreparedByPeer { owner };
-        create_transferred_ue_context(supi, &body["ueContext"], prepared)
+        let tai = parse_tai(&body["targetId"]["tai"]).expect("a TAI");
+        create_transferred_ue_context(supi, &body["ueContext"], tai, prepared)
             .map_err(|r| r.status)
             .expect("prepared");
         take_over_transferred_event_subscriptions(supi, Some(supi), &body["ueContext"]);
@@ -17759,6 +17767,38 @@ mod tests {
         let again = namf_request_handler(relocate_request(relocated)).await;
         assert_eq!(again.status, 201);
         let resp = namf_request_handler(cancel_relocate_request(relocated)).await;
+        assert_eq!(resp.status, 204);
+    }
+
+    /// #4011: the serving PLMN of the UE is that of the target. The mapping of its slices is for
+    /// that one, and stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relocated_ue_keeps_the_mapping_of_its_slices_4011() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        amf_context_init(64, 1024, 4096);
+        let supi = "imsi-262010000401101";
+        let mut request = relocate_request(supi);
+        let content = request.http.content.as_deref().expect("a body");
+        let mut body: Value = serde_json::from_str(content).expect("json");
+        body["ueContext"]["mmContextList"][0]["nssaiMappingList"] =
+            json!([{ "mappedSnssai": { "sst": 5 }, "hSnssai": { "sst": 1 } }]);
+        let mut wrong = body.clone();
+        wrong["targetId"]["tai"]["plmnId"]["mnc"] = json!("1");
+        request.http.content = Some(wrong.to_string());
+        let resp = namf_request_handler(request.clone()).await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(problem_cause(&resp), "MANDATORY_IE_INCORRECT");
+
+        request.http.content = Some(body.to_string());
+        let resp = namf_request_handler(request).await;
+        assert_eq!(resp.status, 201);
+        let ue = find_ue_by_context_id(supi).expect("held");
+        assert_eq!(ue.nr_tai.plmn_id, PlmnId::new("001", "01"));
+        assert_eq!(ue.nr_tai.tac, 0x74);
+        let slice = |sst| crate::context::SNssai { sst, sd: None };
+        let home = crate::slice_mapping::home_slice(&ue, &slice(5));
+        assert_eq!(home, Some(slice(1)));
+        let resp = namf_request_handler(cancel_relocate_request(supi)).await;
         assert_eq!(resp.status, 204);
     }
 

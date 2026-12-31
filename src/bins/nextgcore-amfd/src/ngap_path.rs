@@ -30184,6 +30184,8 @@ mod tests {
     mod no_security_context_tests;
     /// #3008: the NSACFs of an AMF in an NSAC service area.
     mod nsac_area_tests;
+    /// #4020: the counts of a roamer for the slices at home.
+    mod nsac_home_tests;
     mod off_task_smf_tests;
     mod operator_barring_tests;
     mod peer_handover_tests;
@@ -50609,6 +50611,8 @@ mod tests {
             nf_id: "amf-1876".to_string(),
             nsacf_host: "127.0.0.1".to_string(),
             nsacf_port: port,
+            home: None,
+            home_only: false,
         };
         let (explicit, implicit) = ("imsi-001010000018766", "imsi-001010000018767");
         for (id, supi) in [(7_187_601u64, explicit), (7_187_602u64, implicit)] {

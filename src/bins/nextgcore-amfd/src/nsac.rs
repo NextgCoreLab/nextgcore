@@ -29,13 +29,16 @@
 //!   tried and failed goes to the BACK of the queue, one not reached keeps its place
 //!   at the front; one parked longer than [`MAX_AGE`] ends as `expired`.
 //!
-//! Ceiling: memory-only. amfd has no durable store for its UE contexts either, so a
-//! restart forgets both the registrations and the DECREASEs they owe; the NSACF's
-//! own supervision of its UE lists is what covers that case.
+//! #4020: a UE of another PLMN also counts for the S-NSSAI of the home PLMN ([`HomeSlice`]),
+//! with the same requests. What the NSACF admitted is remembered for each of the two.
+//!
+//! The admissions are stored with the UE contexts. The parked DECREASEs are not: a restart
+//! forgets them, and the NSACF's own supervision of its UE lists covers that.
 
-use crate::context::SNssai;
+use crate::context::{PlmnId, SNssai};
 use nextgcore_core::backoff::ParkedAt;
 use nextgcore_sbi::log_redact::log_ue;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -55,8 +58,19 @@ pub const MAX_PASS: Duration = Duration::from_secs(30);
 #[cfg(test)]
 pub const MAX_PASS: Duration = Duration::from_secs(2);
 
+/// The S-NSSAI of the home PLMN that a UE of another PLMN counts for too (#4020, TS 23.502
+/// §4.2.11.5.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HomeSlice {
+    pub snssai: SNssai,
+    pub plmn: PlmnId,
+    pub serving: PlmnId,
+    /// The NSACF said that it counts the UE. An INCREASE without an answer leaves it open.
+    pub is_counted: bool,
+}
+
 /// One UE's admission on one S-NSSAI, as the NSACF granted it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Admission {
     pub supi: String,
     /// `3GPP_ACCESS` or `NON_3GPP_ACCESS` (TS 29.571 AccessType).
@@ -67,9 +81,63 @@ pub struct Admission {
     /// The NSACF that granted it.
     pub nsacf_host: String,
     pub nsacf_port: u16,
+    pub home: Option<HomeSlice>,
+    /// Only `home` is counted, and not `snssai`.
+    pub home_only: bool,
 }
 
-type Key = (String, String, u8, Option<u32>);
+impl Admission {
+    fn own_key(&self) -> Key {
+        key_of(&self.supi, &self.access_type, &self.snssai)
+    }
+
+    fn home_key(&self) -> Option<Key> {
+        let home = self.home.as_ref()?;
+        let mut key = key_of(&self.supi, &self.access_type, &home.snssai);
+        key.4 = Some(home.plmn.clone());
+        Some(key)
+    }
+
+    /// What it counts, that of the serving PLMN first.
+    fn keys(&self) -> Vec<Key> {
+        let own = (!self.home_only).then(|| self.own_key());
+        own.into_iter().chain(self.home_key()).collect()
+    }
+
+    fn without_home(&self) -> Self {
+        Self {
+            home: None,
+            ..self.clone()
+        }
+    }
+
+    fn at_home_only(&self) -> Self {
+        Self {
+            home_only: true,
+            ..self.clone()
+        }
+    }
+
+    /// Its S-NSSAIs, for a log line.
+    pub(crate) fn shown(&self) -> String {
+        let one = |s: &SNssai| format!("SST={} SD={:?}", s.sst, s.sd);
+        let own = (!self.home_only).then(|| one(&self.snssai));
+        let home = self.home.as_ref();
+        let home = home.map(|h| {
+            format!(
+                "{} of PLMN {}/{}",
+                one(&h.snssai),
+                h.plmn.mcc(),
+                h.plmn.mnc()
+            )
+        });
+        let both: Vec<String> = own.into_iter().chain(home).collect();
+        both.join(" and ")
+    }
+}
+
+/// SUPI, access type, S-NSSAI, and the home PLMN when the S-NSSAI is of that one.
+type Key = (String, String, u8, Option<u32>, Option<PlmnId>);
 
 fn key_of(supi: &str, access_type: &str, snssai: &SNssai) -> Key {
     (
@@ -77,6 +145,7 @@ fn key_of(supi: &str, access_type: &str, snssai: &SNssai) -> Key {
         access_type.to_string(),
         snssai.sst,
         snssai.sd,
+        None,
     )
 }
 
@@ -337,10 +406,22 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Record an admission the NSACF granted.
-pub fn record(admission: Admission) {
-    let key = key_of(&admission.supi, &admission.access_type, &admission.snssai);
-    lock(admissions()).insert(key, admission);
+/// Record an admission the NSACF granted. The one that it replaces is returned.
+pub fn record(admission: Admission) -> Option<Admission> {
+    lock(admissions()).insert(admission.own_key(), admission)
+}
+
+/// The admissions held now by SUPI and access type, for the stored UE contexts.
+pub fn by_ue() -> HashMap<(String, String), Vec<Admission>> {
+    let mut by_ue: HashMap<_, Vec<Admission>> = HashMap::new();
+    for a in lock(admissions()).values() {
+        let ue = (a.supi.clone(), a.access_type.clone());
+        by_ue.entry(ue).or_default().push(a.clone());
+    }
+    for held in by_ue.values_mut() {
+        held.sort_by_key(|a| (a.snssai.sst, a.snssai.sd));
+    }
+    by_ue
 }
 
 /// Whether (SUPI, access type, S-NSSAI) is admitted now.
@@ -390,6 +471,8 @@ pub struct Asked {
     pub nsacf: Option<(String, u16)>,
     /// The UE had the slice at another AMF.
     pub was_elsewhere: bool,
+    /// The S-NSSAI of the home PLMN to count it in on too.
+    pub home: Option<HomeSlice>,
 }
 
 /// Count a registering UE in at the NSACF on each S-NSSAI of `asked`, in order
@@ -404,6 +487,8 @@ pub struct Asked {
 ///   access is counted out again;
 /// - otherwise an S-NSSAI it held and no longer has in its Allowed NSSAI (`asked`
 ///   less the rejected ones) is counted out ("removed from the Allowed NSSAI").
+///
+/// #4020: with a `home` the UE needs both S-NSSAIs. When one is refused, the other is given back.
 pub async fn admit_registration(
     supi: &str,
     access_type: &str,
@@ -426,48 +511,50 @@ pub async fn admit_registration(
             nf_id: nf_id.to_string(),
             nsacf_host: nsacf_host.clone(),
             nsacf_port: *nsacf_port,
+            home: asked.home.clone(),
+            home_only: false,
         };
         // R27 #1940: registered as being admitted BEFORE looking for a DECREASE of
         // the key on the wire, under the admissions lock a DECREASE checks under. A
         // DECREASE that registered first is waited for (so it lands before this
         // INCREASE); one that checks after sees this one and is superseded, its
         // count handed to this INCREASE.
-        let key = key_of(supi, access_type, snssai);
-        let (slot, flights) = {
+        let mut own = Some(admission.clone());
+        let mut slots = Vec::new();
+        let mut flights = Vec::new();
+        {
             let _admitted = lock(admissions());
             let mut ops = lock(ops());
-            let slot = AdmittingSlot::enter(&mut ops, &key, Some(admission.clone()));
-            (slot, ops.in_flight.get(&key).cloned().unwrap_or_default())
-        };
+            for key in admission.keys() {
+                slots.push(AdmittingSlot::enter(&mut ops, &key, own.take()));
+                flights.extend(ops.in_flight.get(&key).cloned().unwrap_or_default());
+            }
+        }
         let until = tokio::time::Instant::now() + DECREASE_WAIT;
         for f in flights {
             f.wait(until).await;
         }
-        let answer = crate::sbi_path::call_nsacf_ue_admission(
-            nsacf_host,
-            *nsacf_port,
-            nf_id,
-            supi,
-            snssai.sst,
-            snssai.sd,
-            access_type,
-            asked.was_elsewhere,
-        )
-        .await;
+        let answer =
+            crate::sbi_path::call_nsacf_ue_admission(&admission, asked.was_elsewhere).await;
         // The DECREASEs superseded while this INCREASE was out: still owed unless
         // it (or an overlapping one, #2036) counts the UE at the same NSACF (it
         // counts a UE once).
-        let counted_here = matches!(&answer, Ok(res) if res.counted);
-        spawn_decreases(
-            slot.settle(counted_here.then(|| (admission.nsacf_host.clone(), admission.nsacf_port))),
-        );
+        let counted = answer
+            .as_ref()
+            .map_or([false; 2], |res| [res.counted, res.home_counted]);
+        let mut owed = Vec::new();
+        for (slot, counted) in slots.into_iter().zip(counted) {
+            let here = (admission.nsacf_host.clone(), admission.nsacf_port);
+            owed.extend(slot.settle(counted.then_some(here)));
+        }
+        spawn_decreases(owed);
         match answer {
             Ok(res) => {
                 granted |= res.admitted;
-                if res.counted {
-                    record(admission);
-                } else if res.unanswered {
+                if res.unanswered {
                     unanswered.push(admission);
+                } else {
+                    spawn_decreases(note_answer(admission, &res));
                 }
                 if !res.admitted {
                     rejected.push(snssai.clone());
@@ -503,6 +590,73 @@ pub async fn admit_registration(
     Admitted { granted, rejected }
 }
 
+/// Remember what the NSACF counts of `asked` by its answer `res`. Returns what it counts of
+/// before that and that nothing stands for any more: the UE has the slice for another one at
+/// home now.
+fn note_answer(
+    mut asked: Admission,
+    res: &crate::sbi_path::NsacfUeAdmissionResult,
+) -> Vec<Admission> {
+    let is_decision = res.counted || res.home_counted || !res.admitted;
+    if is_decision && !res.home_counted {
+        // It does not count it. A DECREASE for it could take the count of a slice of this PLMN.
+        let refused = asked.home_key();
+        let mut held = lock(admissions());
+        if let Some(held) = held.get_mut(&asked.own_key()) {
+            if held.home_key() == refused {
+                held.home = None;
+            }
+        }
+    }
+    if !res.counted && !res.home_counted {
+        return Vec::new();
+    }
+    asked.home_only = !res.counted;
+    asked.home = asked.home.take().filter(|_| res.home_counted);
+    if let Some(home) = &mut asked.home {
+        home.is_counted = true;
+    }
+    let is_now = asked.home_key();
+    let before = record(asked);
+    let before = before.filter(|b| b.home.is_some() && b.home_key() != is_now);
+    before.iter().map(Admission::at_home_only).collect()
+}
+
+/// What is left of `a` to give back now. Not what an admission that is held counts: two slices
+/// of a UE can be one at home. Not what is being admitted either, which owes it then.
+fn to_give_back(
+    admitted: &HashMap<Key, Admission>,
+    ops: &mut Ops,
+    mut a: Admission,
+) -> Option<Admission> {
+    if !a.home_only {
+        let own = a.own_key();
+        if admitted.get(&own).is_some_and(|held| !held.home_only) {
+            a.home_only = true;
+        } else if let Some(entry) = ops.admitting.get_mut(&own) {
+            entry.owed.push(a.without_home());
+            a.home_only = true;
+        }
+    }
+    if let Some(home) = a.home_key() {
+        let is_held = |held: &Admission| {
+            held.supi == a.supi
+                && held.home_key().as_ref() == Some(&home)
+                && peer_of(held) == peer_of(&a)
+        };
+        if admitted.values().any(is_held) {
+            a.home = None;
+        } else if let Some(entry) = ops.admitting.get_mut(&home) {
+            entry.owed.push(a.at_home_only());
+            a.home = None;
+        }
+    }
+    // An S-NSSAI of the home PLMN goes alone only when the NSACF counts it. Else it could take
+    // the count of a slice of this PLMN with the same value.
+    let is_counted = a.home.as_ref().is_some_and(|home| home.is_counted);
+    (!a.home_only || is_counted).then_some(a)
+}
+
 /// How a DECREASE ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -521,31 +675,27 @@ pub enum Outcome {
 /// the same key. Registered as in flight under the admissions lock, in the same
 /// step as the check, and finished when the NSACF answers; nothing is parked.
 async fn decrease_once(a: Admission) -> Outcome {
-    let key = key_of(&a.supi, &a.access_type, &a.snssai);
-    let flight = {
+    let (a, flight) = {
         let admitted = lock(admissions());
         let mut ops = lock(ops());
-        if admitted.contains_key(&key) {
+        let Some(a) = to_give_back(&admitted, &mut ops, a) else {
             return Outcome::Superseded;
-        }
-        if let Some(entry) = ops.admitting.get_mut(&key) {
-            entry.owed.push(a);
-            return Outcome::Superseded;
-        }
+        };
         let flight = Arc::new(Flight::default());
-        ops.in_flight
-            .entry(key.clone())
-            .or_default()
-            .push(flight.clone());
-        flight
+        for key in a.keys() {
+            ops.in_flight.entry(key).or_default().push(flight.clone());
+        }
+        (a, flight)
     };
-    let outcome = send(&a).await;
+    let outcome = crate::sbi_path::call_nsacf_ue_decrease(&a).await;
     {
         let mut ops = lock(ops());
-        if let Some(list) = ops.in_flight.get_mut(&key) {
-            list.retain(|f| !Arc::ptr_eq(f, &flight));
-            if list.is_empty() {
-                ops.in_flight.remove(&key);
+        for key in a.keys() {
+            if let Some(list) = ops.in_flight.get_mut(&key) {
+                list.retain(|f| !Arc::ptr_eq(f, &flight));
+                if list.is_empty() {
+                    ops.in_flight.remove(&key);
+                }
             }
         }
     }
@@ -555,7 +705,9 @@ async fn decrease_once(a: Admission) -> Outcome {
     // INCREASE is settled, a key admitted again is counted in once more (an INCREASE
     // of a UE the NSACF holds is idempotent).
     if outcome != Outcome::Failed && flight.overtaken.load(std::sync::atomic::Ordering::SeqCst) {
-        spawn_recount(key);
+        for key in a.keys() {
+            spawn_recount(key);
+        }
     }
     outcome
 }
@@ -577,50 +729,41 @@ fn spawn_recount(key: Key) {
         // finds it, and its DECREASE is handed to the re-count and sent once the
         // re-count's INCREASE is settled, instead of possibly landing first and
         // leaving the NSACF counting a UE the AMF has already dropped.
-        let (live, slot, flights) = {
+        let mut slots = Vec::new();
+        let mut flights = Vec::new();
+        let live = {
             let admitted = lock(admissions());
-            let Some(live) = admitted.get(&key).cloned() else {
+            let holds = |a: &&Admission| a.supi == key.0 && a.keys().contains(&key);
+            let Some(live) = admitted.values().find(holds).cloned() else {
                 return;
             };
             let mut ops = lock(ops());
-            if ops.admitting.contains_key(&key) {
+            if live.keys().iter().any(|k| ops.admitting.contains_key(k)) {
                 // Another INCREASE of the key is being decided: it counts the UE.
                 return;
             }
-            let slot = AdmittingSlot::enter(&mut ops, &key, None);
-            (
-                live,
-                slot,
-                ops.in_flight.get(&key).cloned().unwrap_or_default(),
-            )
+            for key in live.keys() {
+                slots.push(AdmittingSlot::enter(&mut ops, &key, None));
+                flights.extend(ops.in_flight.get(&key).cloned().unwrap_or_default());
+            }
+            live
         };
         let until = tokio::time::Instant::now() + DECREASE_WAIT;
         for f in flights {
             f.wait(until).await;
         }
         log::warn!(
-            "[{}] NSACF DECREASE for SST={} SD={:?} may have landed after its \
+            "[{}] NSACF DECREASE for {} may have landed after its \
              re-registration's INCREASE; counting the UE in again",
             log_ue(&live.supi),
-            live.snssai.sst,
-            live.snssai.sd
+            live.shown()
         );
         RECOUNTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = crate::sbi_path::call_nsacf_ue_admission(
-            &live.nsacf_host,
-            live.nsacf_port,
-            &live.nf_id,
-            &live.supi,
-            live.snssai.sst,
-            live.snssai.sd,
-            &live.access_type,
-            false,
-        )
-        .await;
+        let _ = crate::sbi_path::call_nsacf_ue_admission(&live, false).await;
         // The DECREASEs superseded while the re-count was out (the UE
         // deregistered, or its S-NSSAI was removed): the re-count does not own
         // the admission, so every one is still owed and is sent now, after it.
-        spawn_decreases(slot.settle(None));
+        spawn_decreases(slots.into_iter().flat_map(|s| s.settle(None)).collect());
     });
 }
 
@@ -659,19 +802,6 @@ pub async fn decrease_now(a: Admission) -> Outcome {
     outcome
 }
 
-async fn send(a: &Admission) -> Outcome {
-    crate::sbi_path::call_nsacf_ue_decrease(
-        &a.nsacf_host,
-        a.nsacf_port,
-        &a.nf_id,
-        &a.supi,
-        a.snssai.sst,
-        a.snssai.sd,
-        &a.access_type,
-    )
-    .await
-}
-
 fn evict(set: &mut VecDeque<Parked>) {
     // #1994: the oldest by park time, wherever rotation has put it (it popped the
     // front, which rotation makes the next to be tried, not the oldest).
@@ -679,11 +809,10 @@ fn evict(set: &mut VecDeque<Parked>) {
         nextgcore_core::backoff::evict_oldest(set, MAX_PENDING, |p| p.since)
     {
         log::error!(
-            "[{}] NSACF DECREASE for SST={} SD={:?} abandoned: {MAX_PENDING} are already \
+            "[{}] NSACF DECREASE for {} abandoned: {MAX_PENDING} are already \
              pending; the UE stays counted at the NSACF",
             log_ue(&old.supi),
-            old.snssai.sst,
-            old.snssai.sd
+            old.shown()
         );
         RECONCILED.inc(&["abandoned"]);
     }
@@ -703,11 +832,10 @@ pub fn park(a: Admission) {
         return;
     }
     log::warn!(
-        "[{}] NSACF DECREASE for SST={} SD={:?} failed; parked, retried every \
+        "[{}] NSACF DECREASE for {} failed; parked, retried every \
          {RECONCILE_PERIOD:?}",
         log_ue(&a.supi),
-        a.snssai.sst,
-        a.snssai.sd
+        a.shown()
     );
     set.push_back(Parked {
         a,
@@ -749,10 +877,9 @@ pub async fn reconcile_once() -> usize {
         let a = &p.a;
         if p.since.elapsed() > MAX_AGE {
             log::error!(
-                "[{}] parked NSACF DECREASE for SST={} SD={:?} expired after {MAX_AGE:?}",
+                "[{}] parked NSACF DECREASE for {} expired after {MAX_AGE:?}",
                 log_ue(&a.supi),
-                a.snssai.sst,
-                a.snssai.sd
+                a.shown()
             );
             RECONCILED.inc(&["expired"]);
             ended += 1;
@@ -795,10 +922,9 @@ pub async fn reconcile_once() -> usize {
         };
         let a = &p.a;
         log::info!(
-            "[{}] parked NSACF DECREASE for SST={} SD={:?}: {result}",
+            "[{}] parked NSACF DECREASE for {}: {result}",
             log_ue(&a.supi),
-            a.snssai.sst,
-            a.snssai.sd
+            a.shown()
         );
         RECONCILED.inc(&[result]);
         ended += 1;
@@ -873,6 +999,9 @@ pub fn clear_for_test() {
 }
 
 #[cfg(test)]
+pub(crate) mod home_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -892,6 +1021,7 @@ pub(crate) mod tests {
             snssai: snssai.clone(),
             nsacf: Some((nsacf_host.to_string(), nsacf_port)),
             was_elsewhere: false,
+            home: None,
         };
         let asked: Vec<Asked> = allowed.iter().map(one).collect();
         super::admit_registration(supi, access_type, &asked, nf_id).await
@@ -962,14 +1092,24 @@ pub(crate) mod tests {
         get()
     }
 
-    fn admission_2036(port: u16) -> Admission {
+    /// Of the NSACF at `port`.
+    pub(crate) fn admission(supi: &str, sst: u8, port: u16) -> Admission {
         Admission {
-            supi: "imsi-001010000020361".to_string(),
+            supi: supi.to_string(),
             access_type: "3GPP_ACCESS".to_string(),
-            snssai: snssai(1),
-            nf_id: "amf-2036".to_string(),
+            snssai: snssai(sst),
+            nf_id: "amf-1".to_string(),
             nsacf_host: "127.0.0.1".to_string(),
             nsacf_port: port,
+            home: None,
+            home_only: false,
+        }
+    }
+
+    fn admission_2036(port: u16) -> Admission {
+        Admission {
+            nf_id: "amf-2036".to_string(),
+            ..admission("imsi-001010000020361", 1, port)
         }
     }
 
@@ -1282,6 +1422,8 @@ pub(crate) mod tests {
             nf_id: "amf-1876".to_string(),
             nsacf_host: "127.0.0.1".to_string(),
             nsacf_port: port,
+            home: None,
+            home_only: false,
         };
         let (gone, back) = ("imsi-001010000018764", "imsi-001010000018765");
         let delivered = || RECONCILED.get(&["delivered"]);
@@ -1334,6 +1476,8 @@ pub(crate) mod tests {
             nf_id: "amf-1961".to_string(),
             nsacf_host: "127.0.0.1".to_string(),
             nsacf_port: port,
+            home: None,
+            home_only: false,
         }
     }
 
@@ -1499,6 +1643,8 @@ pub(crate) mod tests {
             nf_id: "amf-1940".to_string(),
             nsacf_host: "127.0.0.1".to_string(),
             nsacf_port: port,
+            home: None,
+            home_only: false,
         }
     }
 
@@ -1714,6 +1860,8 @@ pub(crate) mod tests {
                 nf_id: "amf-1876".to_string(),
                 nsacf_host: "127.0.0.1".to_string(),
                 nsacf_port: 1,
+                home: None,
+                home_only: false,
             });
         }
         let held = parked();
@@ -1732,6 +1880,8 @@ pub(crate) mod tests {
             nf_id: "amf-1994".to_string(),
             nsacf_host: "127.0.0.1".to_string(),
             nsacf_port: port,
+            home: None,
+            home_only: false,
         }
     }
 

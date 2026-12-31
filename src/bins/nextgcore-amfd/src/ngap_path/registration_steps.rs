@@ -1011,7 +1011,8 @@ async fn select_slices(
     // Network Slice Admission Control (TS 29.536 / TS 23.501 §5.15.11): the NSACF is
     // asked for each Allowed S-NSSAI. An NSACF that does not answer in time blocks no
     // registration, as one that is not reachable does not.
-    let asked = nsac_area::asked(allowed, &ue.nr_tai.plmn_id, elsewhere, until).await;
+    let mut asked = nsac_area::asked(allowed, &ue.nr_tai.plmn_id, elsewhere, until).await;
+    nsac_area::count_at_home(&mut asked, ue, supi, slices, subscription);
     // #1876: counted in, and on a denial counted out again; an S-NSSAI the UE no longer has
     // in its Allowed NSSAI is counted out too.
     let admitted = tokio::time::timeout_at(

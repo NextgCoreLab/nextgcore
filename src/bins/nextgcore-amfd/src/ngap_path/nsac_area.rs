@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::registration_steps::endpoint;
 use super::{nsac_access_type, UeNasContext};
 use crate::context::{PlmnId, SNssai};
-use crate::nsac::Asked;
+use crate::nsac::{Asked, HomeSlice};
 use crate::slice_selection::{normal, snssai_from_json};
 
 /// The most S-NSSAIs that are read of an Allowed NSSAI (TS 24.501 §9.11.3.37).
@@ -83,6 +83,7 @@ pub(super) async fn asked(
             snssai: snssai.clone(),
             nsacf: Some(nsacf.clone()),
             was_elsewhere: false,
+            home: None,
         };
         return allowed.iter().map(one).collect();
     };
@@ -101,6 +102,7 @@ pub(super) async fn asked(
         snssai: snssai.clone(),
         nsacf: None,
         was_elsewhere: elsewhere.iter().any(|s| normal(s) == normal(snssai)),
+        home: None,
     };
     let mut asked: Vec<Asked> = allowed.iter().map(one).collect();
     while let Some(found) = searches.join_next().await {
@@ -109,4 +111,40 @@ pub(super) async fn asked(
         }
     }
     asked
+}
+
+/// The home PLMN of `supi`, if it is one of `amf.nsac_home_plmns` and not the PLMN `serving`.
+/// Of 310-26 and 310-260 it is the longer one: an IMSI does not say it.
+fn home_plmn(supi: &str, serving: &PlmnId) -> Option<PlmnId> {
+    let imsi = supi.strip_prefix("imsi-")?;
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let is_home = |p: &&PlmnId| imsi.starts_with(&format!("{}{}", p.mcc(), p.mnc()));
+    let homes = ctx.nsac_home_plmns.iter().filter(is_home);
+    let home = homes.max_by_key(|p| p.mnc().len())?;
+    (home != serving).then(|| home.clone())
+}
+
+/// Count `ue` in `asked` for the S-NSSAIs of its home PLMN too (#4020, TS 23.502 §4.2.11.5.1).
+/// `slices` is what was selected for it.
+pub(super) fn count_at_home(
+    asked: &mut [Asked],
+    ue: &crate::context::AmfUe,
+    supi: &str,
+    slices: &crate::slice_selection::Selection,
+    subscription: &crate::slice_selection::Subscription,
+) {
+    let serving = &ue.nr_tai.plmn_id;
+    let Some(plmn) = home_plmn(supi, serving) else {
+        return;
+    };
+    for one in asked {
+        let snssai = crate::slice_mapping::home_of_selected(ue, slices, subscription, &one.snssai);
+        one.home = snssai.map(|snssai| HomeSlice {
+            snssai,
+            plmn: plmn.clone(),
+            serving: serving.clone(),
+            is_counted: false,
+        });
+    }
 }

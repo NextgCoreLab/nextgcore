@@ -38,6 +38,8 @@ fn registered_everywhere(rig: &mut Rig, n: u32, at: At, port: u16) -> Subscriber
         nf_id: "amf-2807".to_string(),
         nsacf_host: "127.0.0.1".to_string(),
         nsacf_port: rig.nsacf_port,
+        home: None,
+        home_only: false,
     });
     x
 }
