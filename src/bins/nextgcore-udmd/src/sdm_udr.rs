@@ -467,6 +467,8 @@ struct Snapshot {
     queues: HashMap<String, VecDeque<Queued>>,
     #[serde(default)]
     told: HashMap<String, Told>,
+    #[serde(default)]
+    ee_subscriptions: Vec<crate::ee_state::Saved>,
 }
 
 /// One record of the persisted state (#1896): what a write names, so it writes
@@ -481,6 +483,8 @@ pub(crate) enum Rec<'a> {
     Queue(&'a str),
     /// This SUPI's [`Told`] am-data.
     Told(&'a str),
+    /// The EE subscription with this id.
+    Ee(&'a str),
 }
 
 fn saved(s: UdmSdmSubscription) -> SavedSdmSubscription {
@@ -524,6 +528,11 @@ fn record_op(rec: Rec<'_>) -> Value {
             ("queue", supi, q.map(serde_json::to_value))
         }
         Rec::Told(supi) => ("told", supi, told(supi).map(serde_json::to_value)),
+        Rec::Ee(id) => (
+            "ee",
+            id,
+            crate::ee_state::saved(id).map(serde_json::to_value),
+        ),
     };
     match v.and_then(Result::ok) {
         Some(v) => json!({"t": t, "k": k, "v": v}),
@@ -550,6 +559,8 @@ fn all_ops() -> Vec<Value> {
     ops.extend(legs.iter().map(|s| record_op(Rec::Leg(s))));
     ops.extend(queues.iter().map(|s| record_op(Rec::Queue(s))));
     ops.extend(told.iter().map(|s| record_op(Rec::Told(s))));
+    let ee = crate::ee_state::ids();
+    ops.extend(ee.iter().map(|id| record_op(Rec::Ee(id))));
     ops.retain(|op| op.get("v").is_some());
     ops
 }
@@ -567,6 +578,7 @@ fn keys_of<T>(m: &'static Mutex<Option<HashMap<String, T>>>) -> Vec<String> {
 /// of this UDM's records is corruption.
 fn replay(ops: Vec<Value>) -> Result<Snapshot, String> {
     let mut subs: std::collections::BTreeMap<String, SavedSdmSubscription> = Default::default();
+    let mut ee: std::collections::BTreeMap<String, crate::ee_state::Saved> = Default::default();
     let mut snap = Snapshot::default();
     for (n, op) in ops.into_iter().enumerate() {
         let bad = |why: &str| format!("state log operation {n}: {why}");
@@ -608,10 +620,18 @@ fn replay(ops: Vec<Value>) -> Result<Snapshot, String> {
             ("told", None) => {
                 snap.told.remove(&k);
             }
+            // Without what is wrong in it: it may name the callback.
+            ("ee", Some(v)) => {
+                ee.insert(k, de(v).map_err(|_| bad("not an EE subscription"))?);
+            }
+            ("ee", None) => {
+                ee.remove(&k);
+            }
             (other, _) => return Err(bad(&format!("unknown kind {other}"))),
         }
     }
     snap.sdm_subscriptions = subs.into_values().collect();
+    snap.ee_subscriptions = ee.into_values().collect();
     Ok(snap)
 }
 
@@ -668,7 +688,7 @@ pub(crate) async fn persist_locked(
 }
 
 /// Open the state log `path` (`None`: memory-only) and restore what it holds:
-/// the SDM subscriptions, the legs, the queues and the `Told` am-data. Each
+/// the SDM and EE subscriptions, the legs, the queues and the `Told` am-data. Each
 /// restored queue's worker is started. A damaged log is an error and nothing is
 /// restored (the caller fails the start, and the file is kept); a torn last write
 /// is cut off ([`nextgcore_core::state_log`]). A #1836 snapshot at `path` is restored and
@@ -698,7 +718,8 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
                     let live = snap.sdm_subscriptions.len()
                         + snap.legs.len()
                         + snap.queues.len()
-                        + snap.told.len();
+                        + snap.told.len()
+                        + snap.ee_subscriptions.len();
                     (Some(log), snap, count > 2 * live.max(1))
                 }
             }
@@ -729,6 +750,8 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
             }
         };
     }
+    let restored_ee = snap.ee_subscriptions.len();
+    crate::ee_state::restore(snap.ee_subscriptions);
     let mut snap_queues = snap.queues;
     let mut snap_told = snap.told;
     information::restore(&mut snap_queues, &mut snap_told);
@@ -762,7 +785,8 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
     information::spawn_all();
     if enabled {
         log::info!(
-            "UDM state restored: {restored} SDM subscriptions, {} UDR legs",
+            "UDM state restored: {restored} SDM subscriptions, {restored_ee} EE subscriptions, \
+             {} UDR legs",
             lock(&LEGS).as_ref().map_or(0, HashMap::len)
         );
     }
@@ -4136,6 +4160,7 @@ mod tests {
         };
         let token = "0123456789abcdef0123456789a18961";
         let snapshot = Snapshot {
+            ee_subscriptions: Vec::new(),
             sdm_subscriptions: vec![sub],
             legs: HashMap::from([(
                 supi.to_string(),
@@ -4252,6 +4277,7 @@ mod tests {
         set_notify_base(Some("http://127.0.0.1:1".to_string()));
         let supi = "imsi-001010000018963";
         let snapshot = Snapshot {
+            ee_subscriptions: Vec::new(),
             sdm_subscriptions: vec![SavedSdmSubscription {
                 id: "sdm-18963".to_string(),
                 supi: supi.to_string(),
@@ -4362,6 +4388,7 @@ mod tests {
         let supi = "imsi-001010000018964";
         let token = "0123456789abcdef0123456789a18964";
         let snapshot = Snapshot {
+            ee_subscriptions: Vec::new(),
             sdm_subscriptions: vec![SavedSdmSubscription {
                 id: "sdm-18964".to_string(),
                 supi: supi.to_string(),

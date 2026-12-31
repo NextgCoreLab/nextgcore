@@ -689,8 +689,8 @@ pub async fn run() -> Result<()> {
     match &state_file {
         Some(path) => log::info!("UDM state file: {path}"),
         None => log::warn!(
-            "no UDM state file (--state-file / {STATE_FILE_ENV}): SDM subscriptions and \
-             queued am-data changes are lost on restart"
+            "no UDM state file (--state-file / {STATE_FILE_ENV}): SDM and EE subscriptions \
+             and queued am-data changes are lost on restart"
         ),
     }
     crate::sdm_udr::init_state(state_file.map(std::path::PathBuf::from))
@@ -726,6 +726,7 @@ pub async fn run() -> Result<()> {
     log::info!("SBI HTTP/2 server listening on {sbi_addr}");
     // #1836: audit the restored UDR legs now, then refresh them periodically.
     crate::sdm_udr::spawn_leg_refresh();
+    crate::ee_state::resume();
     // #1877: AMF unsubscribes that failed are retried until delivered.
     drop(crate::ee_amf::spawn_unsubscribe_reconciler());
     // #2125: and EE subscriptions lapse at their granted expiry.
@@ -3497,36 +3498,39 @@ async fn ee_subscribed_supi(ue_identity: &str) -> Result<Option<String>, Box<Sbi
 
 /// #3628: put `again` in the place of the subscription that it restores, if this UDM still has
 /// that. It keeps its ID, and what the AMF has for it.
-fn replace_ee_subscription(again: &UdmEeSubscription, old_id: Option<&str>) -> Option<String> {
-    if !again.restored {
-        return None;
-    }
-    let udm = udm_self();
-    let udm = udm.read().ok()?;
-    let held = udm.ee_subscription_held(again, old_id)?;
+async fn replace_ee_subscription(
+    again: &UdmEeSubscription,
+    old_id: Option<&str>,
+) -> Result<Option<String>, crate::ee_state::NotWritten> {
+    let find = || {
+        let udm = udm_self();
+        let udm = udm.read().ok()?;
+        udm.ee_subscription_held(again, old_id)
+    };
+    let Some(held) = again.restored.then(find).flatten() else {
+        return Ok(None);
+    };
     let id = held.id;
     let again = UdmEeSubscription {
         id: id.clone(),
         restored: held.amf_leg.is_none(),
         ..again.clone()
     };
-    udm.ee_subscription_update(again).then_some(id)
+    Ok(crate::ee_state::update(again).await?.then_some(id))
+}
+
+/// The answer when an EE subscription has no room, or cannot be written to the state file
+/// (TS 29.500 Table 5.2.7.2-1, #2788).
+fn ee_not_stored() -> SbiResponse {
+    let detail = "the EE subscription could not be stored";
+    send_problem(500, "INSUFFICIENT_RESOURCES", detail)
 }
 
 /// Store a new EE subscription. Returns its ID, or the answer when there is no room.
 async fn store_ee_subscription(sub: UdmEeSubscription) -> Result<String, Box<SbiResponse>> {
     let id = sub.id.clone();
-    let stored = udm_self()
-        .read()
-        .ok()
-        .and_then(|context| context.ee_subscription_store(sub));
-    let Some(lapsed) = stored else {
-        // TS 29.500 Table 5.2.7.2-1 (#2788).
-        return Err(Box::new(send_problem(
-            500,
-            "INSUFFICIENT_RESOURCES",
-            "the EE subscription could not be stored",
-        )));
+    let Ok(Some(lapsed)) = crate::ee_state::store(sub).await else {
+        return Err(Box::new(ee_not_stored()));
     };
     for sub in lapsed {
         crate::ee_amf::release_with(&sub, false).await;
@@ -3604,9 +3608,10 @@ pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> Sbi
     sub.owner = owner;
     sub.restored = restored;
     let old_id = old_id.as_ref().and_then(|id| id.as_str());
-    let subscription_id = match replace_ee_subscription(&sub, old_id) {
-        Some(id) => id,
-        None => match store_ee_subscription(sub).await {
+    let subscription_id = match replace_ee_subscription(&sub, old_id).await {
+        Err(_) => return ee_not_stored(),
+        Ok(Some(id)) => id,
+        Ok(None) => match store_ee_subscription(sub).await {
             Ok(id) => id,
             Err(refused) => return *refused,
         },
@@ -3663,14 +3668,7 @@ pub async fn handle_ee_unsubscribe(
     // DELETE is 404, as its modify is. It is taken out now and its AMF leg
     // released (on its own task, #1877) rather than left for the sweep.
     if sub.is_expired(crate::context::now_unix_secs()) {
-        let removed = udm_self()
-            .read()
-            .ok()
-            .and_then(|c| c.ee_subscription_remove(subscription_id));
-        if let Some(sub) = removed {
-            let task = tokio::spawn(async move { crate::ee_amf::release(&sub).await });
-            let _ = task.await;
-        }
+        let _ = remove_ee_subscription(subscription_id).await;
         return send_problem(404, "NOT_FOUND", "Subscription not found");
     }
     // #1865: only the consumer that created it, checked before any side effect.
@@ -3681,35 +3679,32 @@ pub async fn handle_ee_unsubscribe(
     ) {
         return refused;
     }
-    let removed = {
-        let ctx = udm_self();
-        let guard = ctx.read().ok();
-        guard
-            .as_ref()
-            .and_then(|c| c.ee_subscription_remove(subscription_id))
-    };
-    // #1440: and the subscription this UDM held at the AMF for it. #1877: on its
-    // own task, so a request dropped mid-release (the consumer went away) cannot
-    // leave the AMF reporting for a subscription the UDM no longer holds; the
-    // record is already gone, so nothing else would release it.
-    if let Some(sub) = removed {
-        let task = tokio::spawn(async move { crate::ee_amf::release(&sub).await });
-        let _ = task.await;
+    match remove_ee_subscription(subscription_id).await {
+        Ok(()) => SbiResponse::with_status(204),
+        Err(_) => ee_not_stored(),
     }
-    SbiResponse::with_status(204)
+}
+
+/// Remove an EE subscription, and the one this UDM held at the AMF for it (#1440). #1877: on a
+/// task of its own, so a request dropped meanwhile (the consumer went away) cannot leave the
+/// AMF reporting for a subscription the UDM no longer holds; once the record is gone, nothing
+/// else would release it.
+async fn remove_ee_subscription(id: &str) -> Result<(), crate::ee_state::NotWritten> {
+    let id = id.to_string();
+    let task = tokio::spawn(async move {
+        if let Some(sub) = crate::ee_state::remove(&id).await? {
+            crate::ee_amf::release(&sub).await;
+        }
+        Ok(())
+    });
+    task.await.unwrap_or(Ok(()))
 }
 
 /// #2125: remove every EE subscription lapsed at `now` (its granted
 /// `reportingOptions.expiry` passed) and release the subscription this UDM held
 /// at the AMF for it (#1440). Returns how many were removed.
 pub async fn sweep_expired_ee_subscriptions(now: u64) -> usize {
-    let expired = {
-        let ctx = udm_self();
-        let guard = ctx.read().ok();
-        guard
-            .map(|c| c.ee_subscriptions_take_expired(now))
-            .unwrap_or_default()
-    };
+    let expired = crate::ee_state::take_expired(now).await;
     let count = expired.len();
     // #2149 (R42 on #2144), the #2128 shape, now the shared sweep (#2186):
     // releases are grouped by the AMF holding each leg, one at a time per AMF, up
@@ -3931,15 +3926,10 @@ pub async fn handle_ee_modify(
     }
     sub.set_raw(stored.to_string());
 
-    let updated = {
-        let ctx = udm_self();
-        let guard = ctx.read().ok();
-        guard
-            .as_ref()
-            .is_some_and(|c| c.ee_subscription_update(sub))
-    };
-    if !updated {
-        return send_problem(404, "NOT_FOUND", "Subscription not found");
+    match crate::ee_state::update(sub).await {
+        Ok(true) => {}
+        Ok(false) => return send_problem(404, "NOT_FOUND", "Subscription not found"),
+        Err(_) => return ee_not_stored(),
     }
     // #1440: the patch may add or drop an AMF-detected event, or move the
     // callback the AMF notifies. #2149: or move the expiry its AMF leg carries.

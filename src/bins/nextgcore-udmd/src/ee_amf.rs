@@ -39,6 +39,7 @@
 //! every AMF in the PLMN; it keeps the fallback.
 
 use crate::context::{udm_self, AmfEeLeg, UdmEeSubscription};
+use crate::ee_state::set_leg;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::types::NfType;
 use serde_json::{json, Value};
@@ -888,16 +889,6 @@ pub fn render_unsubscribe_reconciler(out: &mut String) {
     UNSUBSCRIBES_RECONCILED.render(out);
 }
 
-/// Store `leg` on subscription `id` if it still exists; `false` when it is gone.
-/// Only the leg is written, never the rest of the subscription.
-fn store_leg(id: &str, leg: Option<AmfEeLeg>) -> bool {
-    let ctx = udm_self();
-    let Ok(context) = ctx.read() else {
-        return false;
-    };
-    context.ee_subscription_set_amf_leg(id, leg)
-}
-
 /// Drop `sub`'s leg at the AMF and here: the fallback resumes.
 async fn drop_leg(id: &str, sub: &UdmEeSubscription, why: &str) {
     if let Some(leg) = &sub.amf_leg {
@@ -907,7 +898,7 @@ async fn drop_leg(id: &str, sub: &UdmEeSubscription, why: &str) {
             leg.subscription_uri
         );
         amf_unsubscribe(&leg.subscription_uri).await;
-        store_leg(id, None);
+        set_leg(id, None).await;
     }
 }
 
@@ -1000,14 +991,15 @@ pub async fn reconcile(id: &str) {
                     refuse_short_grant(id, &sub, granted, now).await;
                     return;
                 }
-                store_leg(
+                set_leg(
                     id,
                     Some(AmfEeLeg {
                         expiry: sub.expiry,
                         amf_expiry: Some(granted),
                         ..leg.clone()
                     }),
-                );
+                )
+                .await;
                 return;
             }
         }
@@ -1021,13 +1013,14 @@ pub async fn reconcile(id: &str) {
         if fits(leg) && authority(&leg.subscription_uri) == Some(amf_base.as_str()) {
             // A taken-over leg (SUBSCRIPTION_ID_CHANGE) at the AMF that now
             // serves the UE: confirm it rather than subscribe a second time.
-            store_leg(
+            set_leg(
                 id,
                 Some(AmfEeLeg {
                     amf_instance_id: Some(serving_amf),
                     ..leg.clone()
                 }),
-            );
+            )
+            .await;
             return;
         }
     }
@@ -1070,7 +1063,7 @@ pub async fn reconcile(id: &str) {
                 amf_expiry: Some(granted),
             };
             renew_soon_if_short(id, granted, asked, now);
-            if !store_leg(id, Some(leg)) {
+            if !set_leg(id, Some(leg)).await {
                 // Unsubscribed while the AMF answered: do not leave it behind.
                 amf_unsubscribe(&subscription_uri).await;
                 return;
@@ -1252,13 +1245,14 @@ async fn renew_one(id: &str, now: u64) -> Modify {
         }
         Modify::Granted(granted) => {
             note_grant(id, granted, target, now);
-            store_leg(
+            set_leg(
                 id,
                 Some(AmfEeLeg {
                     amf_expiry: Some(granted),
                     ..leg
                 }),
-            );
+            )
+            .await;
             renew_soon_if_short(id, granted, target, now);
         }
         Modify::Refused => {
@@ -1495,14 +1489,15 @@ pub async fn handle_subs_change(
     );
     // Not yet confirmed at a serving AMF: the next UECM registration matches it
     // (by authority) and confirms it, and until then the fallback stays on.
-    store_leg(
+    set_leg(
         ee_subscription_id,
         Some(AmfEeLeg {
             subscription_uri: new_uri.to_string(),
             amf_instance_id: None,
             ..leg.clone()
         }),
-    );
+    )
+    .await;
     // The source AMF's copy, if it kept one (best-effort; 404 if it did not).
     amf_unsubscribe(&leg.subscription_uri).await;
     SbiResponse::no_content()
@@ -3301,13 +3296,14 @@ mod tests {
         renew_soon_if_short(&id, now + 15, now + 600, now + 13);
         // A newer grant replaces it before the timer fires.
         let leg = stored(&id).and_then(|s| s.amf_leg).expect("leg");
-        store_leg(
+        set_leg(
             &id,
             Some(AmfEeLeg {
                 amf_expiry: Some(now + 300),
                 ..leg
             }),
-        );
+        )
+        .await;
         tokio::time::sleep(LEG_RENEW_MIN_DELAY + Duration::from_millis(800)).await;
         let sent = arrivals.lock().unwrap().len();
         let kept = stored(&id)
