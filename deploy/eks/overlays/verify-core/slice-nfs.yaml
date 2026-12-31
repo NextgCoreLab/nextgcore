@@ -209,6 +209,8 @@ spec:
               value: "0.0.0.0"
             - name: SMF_PFCP_ADDR
               value: "0.0.0.0"
+            - name: SMF_UDM
+              value: "1"
             - name: SMF_PFCP_NODE_ID
               value: "smf-nsi-1.nextg-system.svc.cluster.local"
             - name: POD_IP
@@ -371,6 +373,8 @@ spec:
               value: "0.0.0.0"
             - name: SMF_PFCP_ADDR
               value: "0.0.0.0"
+            - name: SMF_UDM
+              value: "1"
             - name: SMF_PFCP_NODE_ID
               value: "smf-nsi-2.nextg-system.svc.cluster.local"
             - name: POD_IP
@@ -533,6 +537,8 @@ spec:
               value: "0.0.0.0"
             - name: SMF_PFCP_ADDR
               value: "0.0.0.0"
+            - name: SMF_UDM
+              value: "1"
             - name: SMF_PFCP_NODE_ID
               value: "smf-nsi-3.nextg-system.svc.cluster.local"
             - name: POD_IP

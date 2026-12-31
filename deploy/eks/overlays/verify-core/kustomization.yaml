@@ -45,6 +45,23 @@ patches:
                   capabilities:
                     add:
                       - NET_RAW
+  # Without it the SMF does not register its sessions at the UDM nor read the subscription.
+  - target:
+      kind: Deployment
+      name: smf
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: smf
+      spec:
+        template:
+          spec:
+            containers:
+              - name: smf
+                env:
+                  - name: SMF_UDM
+                    value: "1"
   # The UPF takes the associations of these SMFs too.
   - target:
       kind: Deployment
