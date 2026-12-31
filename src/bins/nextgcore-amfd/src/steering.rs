@@ -392,9 +392,37 @@ pub(crate) fn send_acknowledgement(
     udm: impl std::future::Future<Output = Producer> + Send + 'static,
     priority: Option<u8>,
 ) {
+    let (resource, _) = kind.acknowledged_at();
+    let of = (kind.name(), resource);
+    acknowledge(of, ue, supi, info, udm, priority);
+}
+
+/// Give the UDM the acknowledgement that UE `ue` has its new subscribed slices, which the UDM
+/// gave with the provisioningTime `time` (TS 29.503 §5.2.2.6.4, #3959), as
+/// [`send_acknowledgement`] does. An older UDM answers 404, which ends it.
+pub(crate) fn acknowledge_slices(
+    ue: u64,
+    supi: String,
+    time: &str,
+    udm: impl std::future::Future<Output = Producer> + Send + 'static,
+    priority: Option<u8>,
+) {
+    let of = ("new subscribed slices", "subscribed-snssais-ack");
+    let info = json!({ "provisioningTime": time });
+    acknowledge(of, ue, supi, info, udm, priority);
+}
+
+/// PUT `info` to the resource of the UE; the first of the pair is its name in the log.
+fn acknowledge(
+    (name, resource): (&'static str, &'static str),
+    ue: u64,
+    supi: String,
+    info: Value,
+    udm: impl std::future::Future<Output = Producer> + Send + 'static,
+    priority: Option<u8>,
+) {
     tokio::spawn(with_priority(priority, async move {
-        let what = format!("the acknowledgement of UE {ue} ({})", kind.name());
-        let (resource, _) = kind.acknowledged_at();
+        let what = format!("the acknowledgement of UE {ue} ({name})");
         let tries = async {
             let udm = udm.await;
             retry_peer_update(&what, || async {

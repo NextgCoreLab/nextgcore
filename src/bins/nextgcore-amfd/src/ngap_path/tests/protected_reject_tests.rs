@@ -211,6 +211,7 @@ async fn sent_again(rig: &mut Rig, x: &Subscriber) {
         retx.deadline = Instant::now() - Duration::from_secs(1);
     });
     rig.server.process_nas_timers().await.expect("timers");
+    super::handler_tests::keep_sent_to(&mut rig.server, x.id);
 }
 
 /// The AUTHENTICATION REQUESTs of both methods, the second one of EAP-AKA' too, and the
