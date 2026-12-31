@@ -246,7 +246,8 @@ slices() { # what the UE gets when it registers
   fi
   if [[ "${wants}" == 1 ]] || grep -q '^        - sst: 2$' <(conf amf); then
     amf "UE 1: Allowed NSSAI [$([[ "${wants}" == 1 ]] && echo 1 || { fault one-of-two && echo 1 || echo '1, 2'; })], rejected for the PLMN [], for the registration area []"
-    if fault always-configured || { has groups-12 && ! fault change-not-said; }; then ue 'The network configured 2 S-NSSAI(s): they replace the configured NSSAI'; fi
+    # The UE asks for its default configured slices, so it is told its Configured NSSAI in any case.
+    fault only-when-rejected || ue "The network configured ${wants} S-NSSAI(s): they replace the configured NSSAI"
     return
   fi
   amf "UE 1: Allowed NSSAI [1], rejected for the PLMN [$(fault rejected-in-plmn && echo 2)], for the registration area [$(fault rejected-in-plmn || echo 2)]"
@@ -1005,13 +1006,13 @@ both-logged|quiet|SUCI with SUPI=1
 not-configured|configured|one is served: allowed 1, rejected /2, configured ;
 rejected-in-plmn|configured|rejected 2/
 one-of-two|configured|both: allowed 1, rejected
-always-configured|configured|rejected /, configured 2
+only-when-rejected|configured|both: allowed 1, 2, rejected /, configured
 no-groups|slice-groups|none in common: 200 none,
-groups-ignored|slice-groups|none in common: 200 1:1 2:2, allowed 1, 2, rejected /, configured ;
+groups-ignored|slice-groups|none in common: 200 1:1 2:2, allowed 1, 2, rejected /, configured 2;
 groups-reject|slice-groups|rejected 2/
 not-configured|slice-groups|allowed 1, rejected /, configured ;
 one-of-two|slice-groups|one in common: 200 1:1 2:1+2, allowed 1, rejected
-change-not-said|slice-groups|one in common: 200 1:1 2:1+2, allowed 1, 2, rejected /, configured ;
+only-when-rejected|slice-groups|one in common: 200 1:1 2:1+2, allowed 1, 2, rejected /, configured ;
 groups-unknown|slice-groups|one is served: allowed 1, rejected /2, configured 2
 no-smfs|instances|the SMFs did not start
 no-lists|instances|at the NRF: 200 None
