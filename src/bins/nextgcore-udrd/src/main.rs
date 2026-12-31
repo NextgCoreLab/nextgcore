@@ -10102,6 +10102,14 @@ udr:
                 DATA,
             ),
             ("DELETE", format!("{ue}/authentication-data/authentication-status"), None, DATA),
+            (
+                "PUT",
+                format!("{ue}/ue-update-confirmation-data/subscribed-snssais"),
+                Some(json!({
+                    "provisioningTime": "2026-12-30T08:00:00Z", "ueUpdateStatus": "ACK_RECEIVED"
+                })),
+                DATA,
+            ),
         ]
     }
 
