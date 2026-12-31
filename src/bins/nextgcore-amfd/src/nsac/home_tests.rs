@@ -370,6 +370,12 @@ async fn an_unanswered_slice_at_home_does_not_go_alone_4020() {
     assert_eq!(left(with(true)), Some(with(true).at_home_only()));
     clear_for_test();
 
+    // The one of this PLMN with the value of the home one is another S-NSSAI.
+    let same = admission(supi, 1, 1).own_key();
+    let slot = AdmittingSlot::enter(&mut lock(ops()), &same, None);
+    assert_eq!(left(with(true)), Some(with(true)));
+    assert_eq!(slot.settle(None), []);
+
     // While one of the two is being admitted, that one is owed.
     for n in [0, 1] {
         let key = with(true).keys().swap_remove(n);

@@ -10620,6 +10620,47 @@ mod body_cap_tests {
         server.stop().await.expect("stop");
     }
 
+    /// Which of the two S-NSSAIs an `acuFailureList` names, also when they have the same value
+    /// and one item or both lack the `plmnId`.
+    #[test]
+    fn a_failure_item_is_of_one_of_the_two_plmns_4020() {
+        use crate::context::PlmnId;
+        use serde_json::json;
+        let s_nssai = |sst| crate::context::SNssai { sst, sd: None };
+        let home = json!({ "mcc": "262", "mnc": "01" });
+        let item = |sst: u8, plmn: Option<&serde_json::Value>| {
+            let mut item = json!({ "snssai": { "sst": sst }, "reason": "EXCEED_MAX_UE_NUM" });
+            if let Some(plmn) = plmn {
+                item["plmnId"] = plmn.clone();
+            }
+            item
+        };
+        let serving = json!({ "mcc": "001", "mnc": "01" });
+        for (n, own, items, counted) in [
+            (0, 5, vec![item(1, None)], [true, false]),
+            (1, 5, vec![item(5, None)], [false, true]),
+            (2, 1, vec![item(1, None)], [false, true]),
+            (3, 1, vec![item(1, Some(&serving))], [false, true]),
+            (4, 1, vec![item(1, Some(&home))], [true, false]),
+            (5, 1, vec![item(1, None), item(1, None)], [false; 2]),
+            (6, 1, vec![item(1, Some(&home)), item(1, None)], [false; 2]),
+            (7, 5, vec![], [true; 2]),
+        ] {
+            let asked = crate::nsac::Admission {
+                home: Some(crate::nsac::HomeSlice {
+                    snssai: s_nssai(1),
+                    plmn: PlmnId::new("262", "01"),
+                    serving: PlmnId::new("001", "01"),
+                    is_counted: false,
+                }),
+                ..crate::nsac::tests::admission("imsi-4020", own, 1)
+            };
+            let res = partly_admitted(&asked, &json!({ "imsi-4020": items }));
+            assert_eq!([res.counted, res.home_counted], counted, "case {n}");
+            assert_eq!(res.admitted, counted == [true; 2], "case {n}");
+        }
+    }
+
     /// The NSACF degrades open on a failed exchange, so a refused body admits where
     /// the padded partial-failure answer, read whole, would not.
     #[tokio::test]
