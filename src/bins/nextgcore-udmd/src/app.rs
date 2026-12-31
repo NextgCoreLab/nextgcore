@@ -2855,7 +2855,6 @@ pub async fn handle_get_sm_data(supi: &str, request: &SbiRequest) -> SbiResponse
 pub async fn handle_get_nssai(supi: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("Get NSSAI: {ue}", ue = log_ue(supi));
 
-    let changed = slice_change::time_of(supi);
     // Query UDR for am-data which contains NSSAI
     match crate::udm_nudr_dr_send_provisioned_data_get(supi, "am-data", 0, 0).await {
         Ok(udr_response) if udr_response.is_success() => {
@@ -2864,7 +2863,6 @@ pub async fn handle_get_nssai(supi: &str, request: &SbiRequest) -> SbiResponse {
                 if let Ok(am_data) = serde_json::from_str::<serde_json::Value>(body) {
                     if let Some(nssai) = am_data.get("nssai") {
                         let nssai = slice_groups::nssai_for(features_of(request), nssai);
-                        let nssai = slice_change::in_nssai(nssai, changed.as_deref());
                         return SbiResponse::with_status(200)
                             .with_json_body(&nssai)
                             .unwrap_or_else(|_| SbiResponse::with_status(200));
@@ -4153,8 +4151,8 @@ pub async fn handle_upu_ack(supi: &str, request: &SbiRequest) -> SbiResponse {
 }
 
 /// The acknowledgement of a change of the subscribed slices (TS 29.503 §5.2.2.6.4, #3959).
-/// Without a provisioningTime that is a DateTime it is refused. One of an older change, or one
-/// that is repeated, is taken and ends nothing.
+/// Without a provisioningTime that is a DateTime it is refused. The UDR has the change: one of an
+/// older change, or one that is repeated, ends nothing there.
 pub async fn handle_slices_ack(supi: &str, request: &SbiRequest) -> SbiResponse {
     let (supi, _) = split_snpn_supi(supi);
     let Some(body) = request.http.content.as_deref() else {
@@ -4179,17 +4177,16 @@ pub async fn handle_slices_ack(supi: &str, request: &SbiRequest) -> SbiResponse 
             )
         }
     };
-    let is_acknowledged =
-        ack["ueNotReachable"] != true && slice_change::acknowledged(supi, time).await;
+    let is_reached = ack["ueNotReachable"] != true;
     log::info!(
-        "Acknowledgement of the subscribed slices: {ue}, {}",
-        match is_acknowledged {
-            true => "the UE has them",
-            false => "not of the last change",
-        },
+        "Acknowledgement of the subscribed slices: {ue}, reached={is_reached}",
         ue = log_ue(supi)
     );
-    SbiResponse::with_status(204)
+    let refused = match is_reached {
+        true => slice_change::acknowledge(supi, time).await,
+        false => None,
+    };
+    refused.unwrap_or_else(|| SbiResponse::with_status(204))
 }
 
 /// Constant-time byte-slice comparison (fold-XOR over all bytes), the same

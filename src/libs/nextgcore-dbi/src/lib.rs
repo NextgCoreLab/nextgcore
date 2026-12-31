@@ -7,6 +7,7 @@
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod fake_mongo;
 pub mod federation;
+pub mod given_slices;
 pub mod graphdb; // B4.4: Graph database support
 pub mod ims;
 pub mod mongoc;
