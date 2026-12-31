@@ -4,7 +4,7 @@
 use super::super::ue_context_store::{MemoryBackend, UeContextBackend};
 use super::handler_tests::{secured_registered_ue, ASSOC};
 use super::integrity_failure_tests::PcfEnv;
-use super::slice_selection_tests::{stand_in, NssfEnv, Serves};
+use super::slice_selection_tests::{establish, stand_in, Asks, NssfEnv, Serves};
 use super::*;
 use crate::nsac::home_tests::{at_home, here, Nsacf};
 use serde_json::json;
@@ -138,6 +138,49 @@ async fn a_roamer_counts_for_its_slices_at_home_4020() {
         assert_eq!(nsacf.counts(&supi(id)), [], "case {n}");
         server.forget_ue(id);
     }
+}
+
+/// #4041: a slice that is subscribed by its value and that the operator maps to another one at
+/// home is that one: for the UE, at the NSACF and at the SMF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mapping_goes_before_the_same_value_at_home_4041() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _nsac = crate::nsac::NSAC_TEST_LOCK.lock().await;
+    crate::nsac::clear_for_test();
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let _serves = Serves::set(&[s(5), s(2)]);
+    let _homes = Homes::set(&[("262", "01")]);
+    let answer = json!({ "allowedNssaiList": [{
+        "allowedSnssaiList": [
+            { "allowedSnssai": { "sst": 2 }, "mappedHomeSnssai": { "sst": 1 } },
+        ],
+        "accessType": "3GPP_ACCESS",
+    }] });
+    let (_nf, port, asked) = stand_in(subscribed(), Some(answer)).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let nsacf = Nsacf::with(&[(at_home(1), 9), (at_home(2), 9)]).await;
+    let id = 40_410_301;
+    let mut server = register(id, port, &nsacf, |ue| ue.requested_nssai = vec![s(2)]).await;
+    assert_eq!(nsacf.counts(&supi(id)), [here(2), at_home(1)]);
+    let sent = take_sent_ngap(&mut server);
+    let allowed_nssai = [0x15, 3, 2, 2, 1];
+    let has_it = |pdu: &Vec<u8>| pdu.windows(5).any(|w| w == allowed_nssai);
+    assert!(sent.iter().any(|(_, pdu)| has_it(pdu)), "{sent:02x?}");
+
+    server.ue_auth_state.with_mut(id, |state| {
+        state.initial_context_setup_response_received = true;
+    });
+    let asks = Asks {
+        slice: Some(&[2]),
+        ..Default::default()
+    };
+    establish(&mut server, (id, 61), 5, asks, 0).await;
+    let homes = asked.lock().expect("asked").session_homes.clone();
+    assert_eq!(homes, [Some(json!({ "sst": 1 }))]);
+    server.forget_ue(id);
+    super::handler_tests::forget_amf_sessions(id);
+    crate::nsac::clear_for_test();
 }
 
 /// In its own PLMN, that is the serving one, the setting changes nothing.
