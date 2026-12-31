@@ -293,8 +293,8 @@ case_amf_pause() {
 }
 nas_timeouts() { echo $(($(count ue t3510-end) + $(count ue t3517-end))); }
 case_storm() {
-  # The UEs look for a cell first, then the gNB comes.
-  stop gnb-ran && start_ues 200 2001 || { seen="${seen:-the gNB does not stop}"; return; }
+  # The UEs look for a cell first, then the gNB comes. A new AMF does not count UEs of earlier cases.
+  stop gnb-ran && roll amf && start_ues 200 2001 || { seen="${seen:-the gNB does not stop, or the AMF does not start}"; return; }
   sleep 30
   put_gnb && scale gnb-ran 1 || { seen="gnb-ran did not start"; return; }
   wait_for 300 are_registered 200
@@ -308,6 +308,7 @@ case_storm() {
 }
 case_gnb_task_queues() {
   local traffic id
+  roll amf || { seen="the AMF does not start"; return; }
   start_gnb && start_ues 300 2001 || return
   wait_for 300 are_registered 300
   seen="registered=$(registered_ues)"
@@ -685,7 +686,7 @@ case_location() {
   asked() { echo "$(count amf location-control '[0-9]+' 'each change of the serving cell')+$(count amf location-control '[0-9]+' 'the presence in 1 area\(s\)')"; }
   presence() { grep -aoE '"presenceState": ?"[A-Z_]+"' "${S}/notified.txt" | tail -1 | cut -d'"' -f4; }
   is_present() { [[ "$(presence)" == "$1" ]]; }
-  sbi 20 amf namf-evts/v1/subscriptions --data "{\"subscription\": {\"eventList\": [{\"type\": \"LOCATION_REPORT\"},
+  sbi 20 amf namf-evts/v1/subscriptions --data "{\"subscription\": {\"eventList\": [{\"type\": \"LOCATION_REPORT\", \"locationFilterList\": [\"CELL_ID\"]},
       {\"type\": \"PRESENCE_IN_AOI_REPORT\", \"areaList\": [{\"presenceInfo\": {\"ncgiList\": [
         {\"plmnId\": {\"mcc\": \"999\", \"mnc\": \"70\"}, \"nrCellId\": \"000000020\"}]}}]}],
     \"eventNotifyUri\": \"http://${ip}:8080/verify-ran\", \"notifyCorrelationId\": \"verify-ran\",

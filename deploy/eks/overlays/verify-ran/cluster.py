@@ -217,7 +217,8 @@ class Cluster(dict):
             self.notified('OUT_OF_AREA' if not fault('still-in') else 'IN_AREA', '000000030' if not fault('old-cell') else '000000020')
 
     def notified(self, presence, cell):
-        self.packet(json.dumps({'reportList': [{'type': 'LOCATION_REPORT', 'location': {'nrLocation': {'ncgi': {'nrCellId': cell}}}}]}), 'notified.txt')
+        if presence == 'IN_AREA' and cell == '000000020' or self['by-cell']:  # both cells are in one TA
+            self.packet(json.dumps({'reportList': [{'type': 'LOCATION_REPORT', 'location': {'nrLocation': {'ncgi': {'nrCellId': cell}}}}]}), 'notified.txt')
         self.packet(json.dumps({'reportList': [{'type': 'PRESENCE_IN_AOI_REPORT', 'areaList': [
             {'presenceInfo': {'presenceState': presence, 'ncgiList': [{'nrCellId': '000000020'}]}}]}]}), 'notified.txt')
 
@@ -573,7 +574,7 @@ class Cluster(dict):
     def http(self, pod, args, body):
         url = args[-1]
         if url.endswith(':9090/metrics'):
-            return f'# HELP x\namf_registered_ue_count {self["registered"]}\n'
+            return f'# HELP x\namf_registered_ue_count {self["registered"] + (0 if self.get("rolls") else 2)}\n'  # two of earlier cases
         if 'non-ue-n2-messages' in url:
             octets = body.split(b'Content-Id: n2\r\n\r\n')[1].split(b'\r\n--ran--')[0]
             serial = 0x3010 if b'\x30\x10' in octets else 0x3000
@@ -616,6 +617,7 @@ class Cluster(dict):
             if sub['eventNotifyUri'] != 'http://10.0.0.9:8080/verify-ran':
                 raise SystemExit(f'consumer: {sub}')
             self['subscribed'] = True
+            self['by-cell'] = '"locationFilterList": ["CELL_ID"]' in ' '.join(args)
             self.say('amf', 'location-control', 1, 'each change of the serving cell')
             self.say('amf', 'location-control', 1, 'the presence in 1 area(s)')
             self.notified('IN_AREA', '000000020')
