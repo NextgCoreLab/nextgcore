@@ -108,6 +108,7 @@ mod qos_mon; // #1390: QOS_MON through per QoS flow QoS monitoring (N4 SRR, N2 i
 mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can again
 mod quota; // #2737: the quota of a rating group
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
+mod redcap; // #4045: the Session-AMBR of a RedCap UE
 mod release_in_eps; // #3760: the network ends a session that is in EPS
 mod remote_anchor; // #2738: a create for a session whose anchor is another SMF
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
@@ -6710,9 +6711,8 @@ async fn establish_sm_context(
     let pei = req_body["pei"].as_str().filter(|p| context::is_pei(p));
     let serving_nf_id = req_body["servingNfId"].as_str().unwrap_or("");
     let rat_type = req_body["ratType"].as_str().unwrap_or("NR");
-    // RedCap (Reduced Capability) UE indication (Rel-17, TS 29.502): drives a
-    // reduced session-AMBR cap below so a RedCap device's data path is policed
-    // to its narrowband capability.
+    // RedCap (Reduced Capability) UE indication of the AMF: the session has a ceiling for its
+    // Session-AMBR (`redcap`).
     let redcap_indication = req_body["redcapIndication"].as_bool().unwrap_or(false);
     let guami = &req_body["guami"];
     let serving_network = &req_body["servingNetwork"];
@@ -7554,49 +7554,9 @@ async fn establish_sm_context(
         }
     };
 
-    // ---- RedCap session-AMBR reduction (Rel-17, TS 23.501 §5.7.1) ----
-    // A RedCap UE's narrowband RF cannot sustain a normal-UE session-AMBR, so
-    // cap the authorized Session-AMBR to the configured RedCap ceiling. This
-    // single reduction propagates to the N1 PDU Session Establishment Accept,
-    // the PFCP QER MBR (and thus the UPF data-plane policing), and the stored
-    // policy binding below — no separate enforcement site needed.
+    // Before anything uses it: the N1 accept, the N4 QER and the policy binding below.
     if redcap_indication {
-        // RedCap session-AMBR ceiling (TS 38.101-1 RedCap peak-rate envelope):
-        // 150 Mbps DL / 50 Mbps UL. Configurable via REDCAP_SESS_AMBR_*_BPS.
-        let redcap_dl_cap = std::env::var("REDCAP_SESS_AMBR_DL_BPS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(150_000_000);
-        let redcap_ul_cap = std::env::var("REDCAP_SESS_AMBR_UL_BPS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(50_000_000);
-
-        let orig_dl = decision.sess_ambr_dl_bps;
-        let orig_ul = decision.sess_ambr_ul_bps;
-        // A zero AMBR means "unset/unlimited" in the authorized policy; treat
-        // it as exceeding the cap so the RedCap ceiling still applies.
-        decision.sess_ambr_dl_bps = if orig_dl == 0 {
-            redcap_dl_cap
-        } else {
-            orig_dl.min(redcap_dl_cap)
-        };
-        decision.sess_ambr_ul_bps = if orig_ul == 0 {
-            redcap_ul_cap
-        } else {
-            orig_ul.min(redcap_ul_cap)
-        };
-
-        log::info!(
-            "RedCap UE: session-AMBR reduced from UL/DL {}/{} to {}/{} bps \
-             (RedCap cap UL/DL {}/{} bps)",
-            orig_ul,
-            orig_dl,
-            decision.sess_ambr_ul_bps,
-            decision.sess_ambr_dl_bps,
-            redcap_ul_cap,
-            redcap_dl_cap,
-        );
+        redcap::cap(&mut decision);
     }
 
     let slice = (sst, snssai_sd.as_deref());
@@ -8067,6 +8027,7 @@ async fn establish_sm_context(
                     // (#2315: less those the UPF refused).
                     pcc_decisions: held_pcc_decisions,
                     access,
+                    redcap: redcap_indication,
                     revalidation_timer: 0,
                     // #2315: what the UPF accepted in the establishment.
                     pcc_sdf: sdf_rules.clone(),
@@ -16176,6 +16137,7 @@ fn decision_after(
         dec.def_arp = enforced.def_arp.clone();
         dec.def_rates = enforced.default_rates;
     }
+    redcap::cap_for(enforced, &mut dec);
     dec
 }
 
@@ -17037,6 +16999,7 @@ async fn apply_sm_data(
     // path decides what a subscription means (`apply_subscribed_baseline` over the
     // config default) rather than two.
     let mut decision = default_flow::local_decision(&binding.dnn, Some(subscribed));
+    redcap::cap_for(binding, &mut decision);
     let unchanged = || {
         log::info!(
             "[{}] SM data notification for ref={sm_context_ref} changes nothing this \
@@ -17477,6 +17440,7 @@ mod tests {
     mod qos_flows;
     mod qos_in_eps;
     mod qos_notification;
+    mod redcap;
     mod remote_anchor;
     mod restored;
     mod rule_change_in_eps;
@@ -23265,6 +23229,7 @@ mod tests {
                         sm_policy_pcf: crate::policy::PcfIdentity::default(),
                         told_pcf: None,
                         access: Default::default(),
+                        redcap: false,
                         revalidation_timer: 0,
                     },
                 );

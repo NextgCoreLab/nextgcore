@@ -1765,6 +1765,9 @@ pub struct PolicyBinding {
     pub pcc_decisions: crate::policy::PccDecisions,
     /// #2727: what the AMF said last of the UE's access. Empty in an older snapshot.
     pub access: crate::ue_access::UeAccess,
+    /// The AMF said that the UE is a RedCap one, so the Session-AMBR has a ceiling
+    /// ([`crate::redcap`]). Not known, so false, in an older snapshot.
+    pub redcap: bool,
     /// #2727: the running timer for `pcc_decisions.revalidation_time`, 0 for none.
     #[serde(skip)]
     pub revalidation_timer: u64,
@@ -2261,6 +2264,7 @@ impl PolicyBinding {
             dl_data_pending: false,
             downlink_unknown: false,
             access: Default::default(),
+            redcap: false,
             revalidation_timer: 0,
         }
     }
