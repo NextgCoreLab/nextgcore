@@ -86,6 +86,9 @@ struct UdrState {
     post_hold: Duration,
     /// Refuse every POST with a 500 (#1518).
     post_fail: bool,
+    /// The `AmPolicyData` of every UE, and how often it was read (#4002).
+    am_data: Option<serde_json::Value>,
+    am_reads: usize,
 }
 
 struct Udr {
@@ -152,6 +155,11 @@ fn udr_answer(state: &Mutex<UdrState>, req: &SbiRequest) -> SbiResponse {
         _ => {}
     }
     match (req.header.method.as_str(), path.as_str()) {
+        ("GET", p) if p.ends_with("/am-data") && st.am_data.is_some() => {
+            st.am_reads += 1;
+            let body = st.am_data.as_ref().map(ToString::to_string);
+            SbiResponse::with_status(200).with_body(body.unwrap_or_default(), "application/json")
+        }
         ("POST", BASE) if st.post_fail => {
             st.posts += 1;
             SbiResponse::with_status(500)
@@ -457,6 +465,89 @@ async fn a_udr_that_lost_the_subscription_gets_it_again() {
         1,
         "the UDR holds exactly one again"
     );
+    udr.server.stop().await.ok();
+}
+
+/// POST `body` to `path` at the PCF; the status of the answer.
+async fn ask_pcf(port: u16, path: &str, body: serde_json::Value) -> u16 {
+    let client = nextgcore_sbi::client::SbiClient::with_host_port("127.0.0.1", port);
+    let request = SbiRequest::post(path).with_body(body.to_string(), "application/json");
+    let answer = tokio::time::timeout(Duration::from_secs(10), client.send_request(request));
+    let status = answer.await.expect("bounded").expect("response").status;
+    client.close().await;
+    status
+}
+
+/// #4002: a change of the policy data while the UDR has no subscription is notified to nobody.
+/// The PCF reads the data of its open associations after each new subscription, the first one
+/// too, and tells the AMF of what is new. What did not change is told to nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_without_a_subscription_reaches_the_open_association_4002() {
+    let area = |id: &str| serde_json::json!({ "praInfos": { id: { "praId": id } } });
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let heard = told.clone();
+    let (_amf, amf) = serve(move |req| {
+        let body = req.http.content.clone().unwrap_or_default();
+        heard.lock().unwrap().push(body);
+        (Duration::ZERO, SbiResponse::with_status(204))
+    })
+    .await;
+    let of_area = |id: &str| {
+        let told = told.lock().unwrap();
+        let id = format!("\"praId\":\"{id}\"");
+        told.iter().filter(|body| body.contains(&id)).count()
+    };
+
+    let nrf = Nrf::start().await;
+    let udr = Udr::start(None).await;
+    udr.with(|s| (s.post_fail, s.am_data) = (true, Some(area("11"))));
+    nrf.register_only(udr.port);
+    let pcfd = spawn_pcfd("gap", &nrf, Some(1)).await;
+    let policy = serde_json::json!({
+        "notificationUri": format!("http://{amf}/am-policy"),
+        "supi": "imsi-001011518004002",
+        "suppFeat": "",
+    });
+    let created = ask_pcf(pcfd.port(), "/npcf-am-policy-control/v1/policies", policy).await;
+    assert_eq!(created, 201);
+
+    // Before the first subscription.
+    udr.with(|s| (s.post_fail, s.am_data) = (false, Some(area("12"))));
+    let within = Duration::from_secs(30);
+    eventually(
+        within,
+        "the change from before the first subscription",
+        || of_area("12") == 1,
+    )
+    .await;
+
+    // Lost, and nothing changed: read, and not told.
+    let reads = udr.with(|s| {
+        s.held.clear();
+        s.am_reads
+    });
+    eventually(within, "a read after the second subscription", || {
+        udr.with(|s| s.am_reads) > reads
+    })
+    .await;
+
+    // Lost, and changed.
+    udr.with(|s| {
+        s.am_data = Some(area("13"));
+        s.held.clear();
+    });
+    eventually(within, "the change from the time without one", || {
+        of_area("13") == 1
+    })
+    .await;
+    assert_eq!(told.lock().unwrap().len(), 2, "one for each change");
+    // While the subscription is held, the data is not read.
+    let (reads, gets) = udr.with(|s| (s.am_reads, s.gets));
+    eventually(within, "two more looks", || {
+        udr.with(|s| s.gets) >= gets + 2
+    })
+    .await;
+    assert_eq!(udr.with(|s| s.am_reads), reads);
     udr.server.stop().await.ok();
 }
 

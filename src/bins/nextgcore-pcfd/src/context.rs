@@ -2160,6 +2160,17 @@ impl PcfContext {
         due
     }
 
+    /// The SUPIs that have an AM policy association or an SM one, some of them twice.
+    pub(crate) fn supis_with_policies(&self) -> Vec<String> {
+        let am = read_through_poison(&self.ue_am_list);
+        let mut supis: Vec<String> = am.values().map(|ue| ue.supi.clone()).collect();
+        drop(am);
+        let sm = read_through_poison(&self.ue_sm_list);
+        let with_sessions = sm.values().filter(|ue| !ue.sess_ids.is_empty());
+        supis.extend(with_sessions.map(|ue| ue.supi.clone()));
+        supis
+    }
+
     /// Every AM policy association, ordered by id.
     pub fn ue_am_all(&self) -> Vec<PcfUeAm> {
         let mut all: Vec<PcfUeAm> = read_through_poison(&self.ue_am_list)
