@@ -622,6 +622,14 @@ pub fn ue_policy_find_by_supi(supi: &str) -> Vec<UePolicyAssociation> {
         .map(|m| m.values().filter(|a| a.supi == supi).cloned().collect())
         .unwrap_or_default()
 }
+/// The SUPIs that have a UE policy association.
+pub(crate) fn ue_policy_supis() -> Vec<String> {
+    let of = |a: &UePolicyAssociation| a.supi.clone();
+    let store = ue_policy_store().lock();
+    store
+        .map(|m| m.values().map(of).collect())
+        .unwrap_or_default()
+}
 pub fn ue_policy_find(pol_asso_id: &str) -> Option<UePolicyAssociation> {
     ue_policy_store().lock().ok()?.get(pol_asso_id).cloned()
 }

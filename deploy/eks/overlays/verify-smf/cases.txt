@@ -213,3 +213,10 @@ tsc tscu=1 notify=204 downlink=512:3/4-769:3/4 uplink=512:3/4-769:3/4 containers
 tsc removed=204 downlink=none uplink=none containers=none session=200
 tsc tscu=0 notify=204 downlink=512:3/4-769:3/4 uplink=512:3/4-769:3/4 containers=none told=1
 tsc removed=204 downlink=none uplink=none containers=none session=200
+# state-volume (#3232): the two sessions of the older file; groups of 100 creates, and a write at the end as long as at the
+# start; the group with the write of the whole file apart; the pod deleted during creates; each answered create in the next.
+state-volume old=2 retrieve=200,200 live=200,200 file=log
+state-volume creates=100 control=valid groups=[0-9]+ p95_without=[0-9.]+ p95=0\.[0-4][0-9]* first_writes=[0-9.]+ last_writes=[0-9.]+ grows=no failures=0
+state-volume whole=yes took_ms=[0-9]+ p95=[01]\.[0-9]+
+state-volume load=cut pod=new
+state-volume answered=[0-9]+ missing=0 live=20 file=log

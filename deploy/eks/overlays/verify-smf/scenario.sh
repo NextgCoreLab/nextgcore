@@ -119,6 +119,11 @@
 #                             come in one decision: both reach a UPF with the TSCU feature. One
 #                             without it gets the rule alone, and the log says so. The rule goes,
 #                             the session stays.
+#   state-volume       #3232  An SMF starts with the state file of an older one and has its sessions. Groups
+#                             of 100 creates until the file is written whole: none waits long, and a
+#                             write takes as long at the end as at the start. The pod is deleted during
+#                             more creates: the next one has each session whose create was answered.
+#                             The other cases have the pod before that, this one is the last.
 #
 # These cases check the messages of the SMF. They carry no user traffic but Router Solicitations. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
@@ -140,6 +145,7 @@ CASES+=" charging-online"
 CASES+=" framed-routes"
 CASES+=" secondary-auth"
 CASES+=" tsc"
+CASES+=" state-volume"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -148,6 +154,32 @@ die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 [[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
 mkdir -p "${S}" || die "cannot write ${S}"
 in_pod() { "${K[@]}" exec deploy/verify-smf -c smf -- "$@" </dev/null; }
+
+peer() { in_pod perl /verify/peer.pl "$1" dir=/tmp/verify-smf state=/state/smf-state.json; } # CASE
+smf_log() { in_pod sh -c 'cat /tmp/verify-smf/smf.log; rm -f /tmp/verify-smf/smf.log' 2>/dev/null; }
+of_pods() { "${K[@]}" get pods -l app.kubernetes.io/name=verify-smf -o jsonpath="$1" | tr ' ' '\n' | sort -u | xargs; } # JSONPATH
+restarts() { of_pods '{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}'; }
+names() { of_pods '{range .items[*]}{.metadata.name} {end}'; }
+
+# The second half of state-volume: the pod is deleted during creates, and the next one is asked for the sessions.
+# Its restarts are read before, as they go with it.
+delete_during_creates() {
+  local before now load tries=0 f="${S}/state-volume-load"
+  before="$(names)" now="$(restarts)"
+  [[ "${now}" == "smf=0" ]] || { echo "error=restarts_before:${now// /,}"; return 1; }
+  peer state-volume-load >"${f}.txt" 2>"${f}.err" &
+  load=$!
+  until grep -q '^answered=' "${f}.txt"; do
+    kill -0 "${load}" 2>/dev/null && ((++tries < 240)) || { echo "error=no_creates"; kill "${load}" 2>/dev/null; return 1; }
+    sleep "${VERIFY_POLL:-0.5}"
+  done
+  "${K[@]}" delete pod "${before}" --wait=true --timeout=120s >/dev/null || { echo "error=not_deleted"; kill "${load}" 2>/dev/null; return 1; }
+  wait "${load}"
+  "${K[@]}" rollout status deployment/verify-smf --timeout=300s >/dev/null || { echo "error=no_next_pod"; return 1; }
+  now="$(names)"
+  echo "load=$(grep -q '^load=ended' "${f}.txt" && echo ended || echo cut) pod=$([[ -n "${now}" && "${now}" != "${before}" ]] && echo new || echo "${now:-none}")"
+  peer state-volume-after 2>"${S}/state-volume-after.err"
+}
 
 # judge CASE: `wrong` is empty if $S/CASE.txt has the lines of cases.txt and no others. A line with
 # control=too-slow says nothing about the SMF, and is in `invalid`.
@@ -171,9 +203,14 @@ judge() {
 failed="" unmeasured=""
 for c in ${CASES}; do
   [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
-  in_pod perl /verify/peer.pl "${c}" dir=/tmp/verify-smf state=/state/smf-state.json >"${S}/${c}.txt" 2>"${S}/${c}.err"
+  peer "${c}" >"${S}/${c}.txt" 2>"${S}/${c}.err"
   rc=$?
-  in_pod sh -c 'cat /tmp/verify-smf/smf.log; rm -f /tmp/verify-smf/smf.log' >"${S}/${c}.smf.log" 2>/dev/null
+  smf_log >"${S}/${c}.smf.log"
+  if [[ "${c}" == state-volume && "${rc}" == 0 ]]; then
+    delete_during_creates >>"${S}/${c}.txt"
+    rc=$?
+    smf_log >"${S}/${c}-after.smf.log"
+  fi
   judge "${c}"
   ((rc == 0)) || wrong+="; peer.pl ended with ${rc}"
   if [[ -z "${wrong}" && -n "${invalid}" ]]; then
@@ -185,9 +222,8 @@ for c in ${CASES}; do
   fi
   printf '%s\n' "${v}" | tee -a "${S}/results.txt"
 done
-restarts="$("${K[@]}" get pods -l app.kubernetes.io/name=verify-smf \
-  -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' | tr ' ' '\n' | sort -u | xargs)"
-[[ "${restarts}" == "smf=0" ]] || die "the container restarted, or is not there: ${restarts}"
+restarted="$(restarts)"
+[[ "${restarted}" == "smf=0" ]] || die "the container restarted, or is not there: ${restarted}"
 [[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
 [[ -z "${unmeasured}" ]] || die "not an error of the SMF, but no valid measurement:${unmeasured}"
 say "PASS: $(grep -c . "${S}/results.txt") case(s)"

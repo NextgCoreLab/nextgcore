@@ -132,7 +132,7 @@ log_info "Waiting for UE registration (timeout: ${TIMEOUT_REGISTER}s)..."
 deadline=$((SECONDS + TIMEOUT_REGISTER))
 registered=false
 while [ $SECONDS -lt $deadline ]; do
-    if kubectl logs deployment/ue -n "${NAMESPACE}" 2>&1 | grep -q "Registration Accept"; then
+    if kubectl logs deployment/ue -n "${NAMESPACE}" 2>&1 | grep "Registration Accept" >/dev/null; then
         registered=true
         break
     fi
@@ -150,7 +150,7 @@ log_info "Waiting for PDU session establishment..."
 deadline=$((SECONDS + 30))
 pdu_done=false
 while [ $SECONDS -lt $deadline ]; do
-    if kubectl logs deployment/ue -n "${NAMESPACE}" 2>&1 | grep -q "PDU Session.*ACTIVE"; then
+    if kubectl logs deployment/ue -n "${NAMESPACE}" 2>&1 | grep "PDU Session.*ACTIVE" >/dev/null; then
         pdu_done=true
         break
     fi
@@ -363,7 +363,7 @@ assert_log_contains "smf" "PFCP Session Establishment" \
 
 # --- Detect UPF data plane mode ---
 UPF_NO_DATAPLANE=false
-if kubectl logs deployment/upf -n "${NAMESPACE}" --all-containers 2>&1 | grep -q "no-dataplane\|control-plane-only\|TUN creation failed"; then
+if kubectl logs deployment/upf -n "${NAMESPACE}" --all-containers 2>&1 | grep "no-dataplane\|control-plane-only\|TUN creation failed" >/dev/null; then
     UPF_NO_DATAPLANE=true
     log_warn "UPF running in no-dataplane mode (Kind/macOS nested containers)"
 fi

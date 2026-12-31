@@ -37,6 +37,10 @@
 //!   before it lapses. See [`renew_at`]. A 404 on that PUT means the UDR no longer
 //!   holds it, and a new one is created.
 //!
+//! - **After a new subscription** (#4002) the policy data of every UE with a policy
+//!   association is read once (`read_again`). A change from before the subscription was
+//!   notified to nobody: from the time without one after a loss, or before the first.
+//!
 //! # When the SCP does the discovery (#2931)
 //!
 //! The SCP finds the UDR for the POST, and the answer names it: renewal, audit and DELETE
@@ -68,6 +72,7 @@
 //! UDR's first notification is sent. Neither survives the subscription, so a
 //! previous subscription the UDR still holds (a failed DELETE) notifies into a 404.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -364,7 +369,27 @@ async fn subscribe(target: Target, stopping: &Stopping) -> Result<(), String> {
         notify_token,
         renewal_failed: false,
     });
+    TO_READ_AGAIN.store(true, Ordering::Release);
     Ok(())
+}
+
+/// There is a new subscription, and the policy data was not read since.
+static TO_READ_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// Read the policy data of the open policy associations if there is a new subscription. In a
+/// task of its own, so that it holds up no renewal; one at a time. What cannot be read now, as
+/// the UDRs are not known, is tried again with the next look.
+fn read_again(running: &mut Option<tokio::task::JoinHandle<()>>) {
+    if running.as_ref().is_some_and(|task| !task.is_finished()) {
+        return;
+    }
+    if TO_READ_AGAIN.swap(false, Ordering::AcqRel) {
+        *running = Some(tokio::spawn(async {
+            if !crate::app::reevaluate_every_ue().await {
+                TO_READ_AGAIN.store(true, Ordering::Release);
+            }
+        }));
+    }
 }
 
 fn with_subscription(request: SbiRequest, notification_uri: &str) -> SbiRequest {
@@ -629,6 +654,7 @@ pub async fn maintain(stopping: Stopping) {
     let mut backoff = BACKOFF_INITIAL;
     let mut failures: u32 = 0;
     let mut look_at = Instant::now();
+    let mut reading = None;
     while !stopping() {
         let before = held().len();
         let mut outcome = renew_those_due().await;
@@ -640,6 +666,7 @@ pub async fn maintain(stopping: Stopping) {
         if stopping() {
             return;
         }
+        read_again(&mut reading);
         match outcome {
             Ok(()) if looking => {
                 if failures > 0 {
