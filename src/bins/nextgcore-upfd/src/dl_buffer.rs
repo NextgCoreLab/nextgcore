@@ -26,6 +26,7 @@ struct Packet {
     /// The whole G-PDU, of an uplink packet.
     data: Arc<[u8]>,
     flow: Flow,
+    /// When it came, or left an [`Extension`]: [`Limits::max_age`] counts from then.
     since: Instant,
     uplink: Option<Uplink>,
 }
@@ -138,8 +139,8 @@ struct Inner {
     next: u64,
     /// The session of each packet, oldest first.
     order: BTreeMap<u64, u64>,
-    /// Those of [`Self::order`] that [`Limits::max_age`] is for.
-    aging: BTreeMap<u64, (u64, Instant)>,
+    /// The session of each of them that [`Limits::max_age`] is for, by [`Packet::since`].
+    aging: BTreeMap<(Instant, u64), u64>,
     /// By UP SEID.
     extended: HashMap<u64, Extended>,
     /// What all packets cost ([`cost`]).
@@ -154,15 +155,19 @@ impl Inner {
         extended.is_some_and(|e| e.fars.contains(&far_id))
     }
 
-    /// Whether the age limit is for each packet of `seid`, after a change of its extension.
-    fn sort_out(&mut self, seid: u64) {
+    /// Whether the age limit is for each packet of `seid`, after a change of its extension at
+    /// `now`. One that the limit was not for has all of its time from now on (#4030): the UE is
+    /// still to be paged for it.
+    fn sort_out(&mut self, seid: u64, now: Instant) {
         let fars = self.extended.get(&seid).map_or(&[][..], |e| &e.fars);
-        let packets = self.sessions.get(&seid).into_iter();
-        for (seq, packet) in packets.flat_map(|s| &s.packets) {
+        let packets = self.sessions.get_mut(&seid).into_iter();
+        for (seq, packet) in packets.flat_map(|s| &mut s.packets) {
+            let aging = (packet.since, *seq);
             if fars.contains(&packet.flow.0) {
-                self.aging.remove(seq);
-            } else {
-                self.aging.insert(*seq, (seid, packet.since));
+                self.aging.remove(&aging);
+            } else if !self.aging.contains_key(&aging) {
+                packet.since = now;
+                self.aging.insert((now, *seq), seid);
             }
         }
     }
@@ -179,7 +184,7 @@ impl Inner {
             self.sessions.remove(&seid);
         }
         self.order.remove(&seq);
-        self.aging.remove(&seq);
+        self.aging.remove(&(packet.since, seq));
         self.bytes -= cost(&packet.data);
         true
     }
@@ -251,7 +256,7 @@ impl DlBuffers {
         inner.bytes += bytes;
         inner.order.insert(seq, seid);
         if is_aging {
-            inner.aging.insert(seq, (seid, now));
+            inner.aging.insert((now, seq), seid);
         }
         let session = inner.sessions.entry(seid).or_default();
         let data = pkt.into();
@@ -268,10 +273,10 @@ impl DlBuffers {
 
     /// Buffer the packets of the FARs `fars` of session `seid` as `extension` says, from now
     /// on and with no report. It takes the place of an earlier one.
-    pub fn extend(&self, seid: u64, extension: Extension, fars: Vec<u32>) {
+    pub fn extend(&self, seid: u64, extension: Extension, fars: Vec<u32>, now: Instant) {
         let mut inner = self.lock();
         inner.extended.insert(seid, Extended { extension, fars });
-        inner.sort_out(seid);
+        inner.sort_out(seid, now);
     }
 
     /// The extension that `seid` has.
@@ -279,9 +284,9 @@ impl DlBuffers {
         self.lock().extended.get(&seid).map(|e| e.extension)
     }
 
-    /// The FARs of the BAR of `seid` that buffer are now `fars`. With the last one the
+    /// The FARs of the BAR of `seid` that buffer are `fars` from `now` on. With the last one the
     /// extended buffering ends.
-    pub fn extended_fars(&self, seid: u64, fars: Vec<u32>) {
+    pub fn extended_fars(&self, seid: u64, fars: Vec<u32>, now: Instant) {
         let mut inner = self.lock();
         let Some(extended) = inner.extended.get_mut(&seid) else {
             return;
@@ -291,7 +296,7 @@ impl DlBuffers {
         if has_ended {
             inner.extended.remove(&seid);
         }
-        inner.sort_out(seid);
+        inner.sort_out(seid, now);
     }
 
     /// End the extended buffering of `seid` at `now`. Its packets have the usual limits again,
@@ -311,7 +316,7 @@ impl DlBuffers {
                 }
             }
         }
-        inner.sort_out(seid);
+        inner.sort_out(seid, now);
     }
 
     /// Discard the packets older than [`Limits::max_age`] at `now`, and those whose
@@ -330,7 +335,7 @@ impl DlBuffers {
                 expired += 1;
             }
         }
-        while let Some((&seq, &(seid, since))) = inner.aging.first_key_value() {
+        while let Some((&(since, seq), &seid)) = inner.aging.first_key_value() {
             if now.saturating_duration_since(since) <= inner.limits.max_age {
                 break;
             }
@@ -435,7 +440,7 @@ impl DlBuffers {
     }
 
     /// Packet `seq` now belongs to `flow`: its rules changed while it was buffered.
-    pub fn regroup(&self, seid: u64, seq: u64, flow: Flow) {
+    pub fn regroup(&self, seid: u64, seq: u64, flow: Flow, now: Instant) {
         let mut inner = self.lock();
         let Some(session) = inner.sessions.get_mut(&seid) else {
             return;
@@ -447,7 +452,7 @@ impl DlBuffers {
         if old != flow {
             session.flows.entry(flow).or_default().packets += 1;
             session.leave(old);
-            inner.sort_out(seid);
+            inner.sort_out(seid, now);
         }
     }
 
@@ -501,7 +506,7 @@ impl DlBuffers {
         };
         for (seq, packet) in &session.packets {
             inner.order.remove(seq);
-            inner.aging.remove(seq);
+            inner.aging.remove(&(packet.since, *seq));
             inner.bytes -= cost(&packet.data);
         }
         session.packets.len()
@@ -591,7 +596,7 @@ mod tests {
         // Moved to another FAR, where nothing was reported.
         let moved: Flow = (4, Some(5));
         for (seq, _) in &b.peek(1)[..2] {
-            b.regroup(1, *seq, moved); // the packets of B
+            b.regroup(1, *seq, moved, now); // the packets of B
         }
         assert!(b.claim_report(1, moved, 7));
         assert!(!b.claim_report(1, B, 7), "no packet left");
@@ -614,7 +619,7 @@ mod tests {
         b.push(2, A, &[0; 9], 5, start);
         assert!(b.claim_report(1, A, 7));
         b.report_lost(1, A, start);
-        b.extend(1, extension(Some(600), None), vec![A.0]);
+        b.extend(1, extension(Some(600), None), vec![A.0], start);
         b.push(1, B, &[0; 9], 5, at(1));
         assert!(!b.claim_report(1, B, 7) && b.claim_report(1, OTHER_FAR, 7));
         assert_eq!(b.claim_lost_reports(at(100)), []);
@@ -628,7 +633,7 @@ mod tests {
         assert_eq!(b.expire(at(700)), 1, "the usual limit again");
 
         // Infinite, but within the limits in packets and bytes.
-        b.extend(1, extension(None, Some(3)), vec![A.0]);
+        b.extend(1, extension(None, Some(3)), vec![A.0], at(700));
         let push = |capacity| b.push(1, A, &[0; 9], capacity, at(700));
         assert_eq!(push(1), Pushed::Buffered { evicted: 0 });
         assert_eq!(push(1), Pushed::Full, "the limit per session");
@@ -657,20 +662,20 @@ mod tests {
             count: None,
         };
         let push = || b.push(1, A, &[0; 9], 5, start);
-        b.extend(1, extension, vec![]);
+        b.extend(1, extension, vec![], start);
         push();
-        b.extended_fars(1, vec![]);
-        b.extended_fars(1, vec![A.0]);
+        b.extended_fars(1, vec![], start);
+        b.extended_fars(1, vec![A.0], start);
         assert_eq!(b.expire(late), 0);
         // A packet that goes to a rule of another FAR leaves it.
         let (seq, _) = b.peek(1)[0];
-        b.regroup(1, seq, OTHER_FAR);
+        b.regroup(1, seq, OTHER_FAR, start);
         assert_eq!(b.expire(late), 1);
         push();
-        b.extended_fars(1, vec![]);
-        b.extended_fars(1, vec![A.0]);
+        b.extended_fars(1, vec![], start);
+        b.extended_fars(1, vec![A.0], start);
         assert_eq!(b.expire(late), 1, "the parameters are deleted");
-        b.extend(1, extension, vec![A.0]);
+        b.extend(1, extension, vec![A.0], start);
         push();
         assert!(!b.claim_report(1, A, 7));
         b.end_extension(1, start);
@@ -678,11 +683,52 @@ mod tests {
         assert_eq!(b.claim_lost_reports(start), [(1, A, 7)]);
         assert_eq!(b.claim_lost_reports(late), []);
         assert_eq!(b.expire(late), 1);
-        b.extend(1, extension, vec![A.0]);
+        b.extend(1, extension, vec![A.0], start);
         push();
         assert_eq!(b.clear(1), 1);
         push();
         assert_eq!(b.expire(late), 0, "dropping packets does not end it");
+    }
+
+    /// #4030: a packet that has waited for longer than the age limit is still there when the
+    /// extension ends, for the UE to be paged, and has the usual limit from then on. The packets
+    /// that never were under it have it from their arrival, and go before it.
+    #[test]
+    fn a_packet_outlives_the_end_of_its_extension_4030() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let extension = Extension {
+            bar_id: 1,
+            until: Some(at(600)),
+            count: None,
+        };
+        type End = fn(&DlBuffers, Instant);
+        let ends: [(&str, End); 4] = [
+            ("stopped", |b, now| b.end_extension(1, now)),
+            ("no FAR", |b, now| b.extended_fars(1, vec![], now)),
+            ("another FAR", |b, now| {
+                b.regroup(1, b.peek(1)[0].0, OTHER_FAR, now)
+            }),
+            ("for another FAR", |b, now| {
+                let extension = b.extension(1).expect("one");
+                b.extend(1, extension, vec![OTHER_FAR.0], now)
+            }),
+        ];
+        for (how, end) in ends {
+            let b = DlBuffers::default();
+            b.extend(1, extension, vec![A.0], start);
+            b.push(1, A, &[0; 9], 5, start);
+            b.push(2, A, &[0; 9], 5, at(50));
+            end(&b, at(98));
+            assert_eq!(b.expire(at(99)), 0, "{how}");
+            assert_eq!(b.expire(at(111)), 1, "{how}: the younger one");
+            assert_eq!((b.len(1), b.len(2)), (1, 0), "{how}");
+            // A change that does not concern it gives it no more time.
+            b.extended_fars(1, vec![9], at(120));
+            assert_eq!(b.expire(at(158)), 0, "{how}");
+            assert_eq!(b.expire(at(159)), 1, "{how}");
+            assert_eq!((b.bytes(), b.lock().aging.len()), (0, 0), "{how}");
+        }
     }
 
     /// **#2749**: a lost report is due again after a back-off that doubles with each

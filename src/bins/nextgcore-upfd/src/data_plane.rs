@@ -6633,7 +6633,8 @@ impl DataPlane {
             };
             for (seq, gpdu, to) in self.dl_buffers.peek_uplink(upf_seid) {
                 if let Some(far_id) = self.buffers_uplink(&session, &gpdu) {
-                    self.dl_buffers.regroup(upf_seid, seq, (far_id, None));
+                    let now = std::time::Instant::now();
+                    self.dl_buffers.regroup(upf_seid, seq, (far_id, None), now);
                 } else if self.dl_buffers.take(upf_seid, seq) {
                     self.uplink_packet(&gpdu, to.from, to.tun_fd, true).await;
                 }
@@ -6916,7 +6917,7 @@ impl DataPlane {
             count: b.extended_count.or(held.and_then(|e| e.count)),
         };
         let fars = session.buffering_fars(b.bar_id);
-        self.dl_buffers.extend(seid, extension, fars);
+        self.dl_buffers.extend(seid, extension, fars, now);
         // The session was deleted meanwhile.
         if self.sessions.find_by_seid(seid).is_none() {
             self.dl_buffers.end_extension(seid, now);
@@ -6941,7 +6942,8 @@ impl DataPlane {
     pub fn update_extension(&self, session: &DataPlaneSession) {
         if let Some(extension) = self.dl_buffers.extension(session.upf_seid) {
             let fars = session.buffering_fars(extension.bar_id);
-            self.dl_buffers.extended_fars(session.upf_seid, fars);
+            let now = std::time::Instant::now();
+            self.dl_buffers.extended_fars(session.upf_seid, fars, now);
         }
     }
 
@@ -6998,7 +7000,8 @@ impl DataPlane {
             match (route, &m) {
                 (Some(DlRoute::Buffer { far_id, nocp, .. }), Some(m)) => {
                     let flow = (far_id, session.dl_qfi(m));
-                    self.dl_buffers.regroup(upf_seid, seq, flow);
+                    let now = std::time::Instant::now();
+                    self.dl_buffers.regroup(upf_seid, seq, flow, now);
                     if nocp {
                         self.report_downlink(&session, flow, m.pdr_id);
                     }
