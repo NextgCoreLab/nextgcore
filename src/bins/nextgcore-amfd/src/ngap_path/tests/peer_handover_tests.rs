@@ -1647,6 +1647,50 @@ async fn an_arrived_roamer_is_told_of_a_change_with_its_mapped_slices_4003() {
     rig.end(id);
 }
 
+/// #4011: the other AMF says which slices of the home PLMN those of a roamer stand for. So one
+/// that is gone from its subscription is a change, and the question to the NSSF has the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arrived_roamer_has_its_mapping_4011() {
+    let mut rig = rig().await;
+    let mapped = [5, 6].map(|sst| SNssai { sst, sd: None });
+    let _served = Serves::set(&mapped);
+    let n = 28_390_604;
+    let mut body = rig.body(n, &["keep-1"]);
+    let context = &mut body["ueContext"];
+    context["supi"] = format!("imsi-99970{n:010}").into();
+    let mm = &mut context["mmContextList"][0];
+    mm["allowedNssai"] = json!([{ "sst": 5 }, { "sst": 6 }]);
+    mm["nssaiMappingList"] = json!([
+        { "mappedSnssai": { "sst": 5 }, "hSnssai": { "sst": 1 } },
+        { "mappedSnssai": { "sst": 6 }, "hSnssai": { "sst": 2, "sd": "00000A" } },
+    ]);
+    context["sessionContextList"][0]["sNssai"] = json!({ "sst": 5 });
+    let asked = rig.ask(SOURCE_AMF, &body).await;
+    let id = asked.request.as_ref().expect("a HANDOVER REQUEST").ue;
+    rig.gnb_admits(id, &[(1, vec![0xAA])]).await;
+    assert_eq!(asked.answer().await.status, 201);
+    let ue = ue_of(&rig, id);
+    let home = mapped
+        .each_ref()
+        .map(|s| crate::slice_mapping::home_slice(&ue, s));
+    let second = SNssai {
+        sst: 2,
+        sd: Some(0xA),
+    };
+    assert_eq!(home, [Some(SNssai { sst: 1, sd: None }), Some(second)]);
+
+    let data = |list: Value| json!({ "nssai": { "defaultSingleNssais": list } });
+    for (list, is_change) in [
+        (json!([{ "sst": 1 }, { "sst": 2, "sd": "00000A" }]), false),
+        (json!([{ "sst": 1 }]), true),
+    ] {
+        let mut state = rig.server.ue_auth_state.get(id).expect("the UE");
+        state.amf_ue.am_data = Some(data(list));
+        assert_eq!(state.arrived_with_a_slice_change(), is_change);
+    }
+    rig.end(id);
+}
+
 /// A UE that registers in its time gets no command before that, and is told once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_arrived_ue_that_registers_is_told_once_3960() {

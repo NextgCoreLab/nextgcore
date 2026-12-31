@@ -7618,6 +7618,10 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
         ue_context["mmContextList"][0]["allowedNssai"] =
             ue.allowed_nssai.iter().map(snssai_to_json).collect();
     }
+    let mapped = crate::slice_mapping::for_another_amf(ue);
+    if !mapped.is_empty() {
+        ue_context["mmContextList"][0]["nssaiMappingList"] = json!(mapped);
+    }
     let instances = crate::slice_information::for_another_amf(ue);
     if !instances.is_empty() {
         ue_context["mmContextList"][0]["nsInstanceList"] = json!(instances);
@@ -8807,6 +8811,7 @@ pub(crate) fn apply_ue_context_json(ue: &mut AmfUe, ue_context: &Value) -> Optio
     let of_3gpp = |c: &&Value| c["accessType"] == "3GPP_ACCESS";
     if let Some(context) = contexts.and_then(|list| list.iter().find(of_3gpp)) {
         crate::slice_information::take_over(ue, context);
+        crate::slice_mapping::take_over(ue, context);
     }
     supi
 }

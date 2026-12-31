@@ -86,6 +86,12 @@ fn seed_registered_ue(
         &[SNssai { sst: 1, sd: None }],
     );
     ue.amf_ue.slice_information = Some(information.with_instances(&instances));
+    let mapped = crate::slice_mapping::MappedSlice {
+        s_nssai: crate::context::SNssai { sst: 5, sd: None },
+        home: crate::context::SNssai { sst: 1, sd: None },
+    };
+    crate::slice_mapping::put(&mut ue.amf_ue, vec![mapped.clone()]);
+    crate::slice_mapping::request_names(&mut ue.amf_ue, vec![mapped]);
     ue.amf_ue.smf_select_data = Some(Box::new(serde_json::json!({
         "subscribedSnssaiInfos": { "01": { "dnnInfos": [{ "dnn": "xr" }] } },
     })));
@@ -298,6 +304,8 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
     assert_eq!(a.smf_select_data, b.smf_select_data);
     assert!(crate::slice_information::has_groups(b));
     assert_eq!(a.slice_information, b.slice_information);
+    assert_ne!(b.slice_mapping, Default::default());
+    assert_eq!(a.slice_mapping, b.slice_mapping);
     let slice = SNssai { sst: 1, sd: None };
     assert_eq!(crate::slice_information::instance_ids(b, &slice), ["a"]);
     assert_eq!(
@@ -1849,6 +1857,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         access_type: 1,
         registration_type: 1,
         requested_nssai: Vec::new(),
+        slice_mapping: Default::default(),
         allowed_nssai: vec![crate::context::SNssai {
             sst: 1,
             sd: Some(SLICE_SD),
