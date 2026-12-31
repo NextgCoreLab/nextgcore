@@ -5838,6 +5838,8 @@ mod tests {
         }
         assert_eq!(tell(uri.to_string(), lost.clone()).await, Ok(204));
         crate::data_restoration::settled().await;
+        // It is made in a task of its own.
+        wait_idle().await;
         assert_eq!(made(&udr), 2, "the lost subscription is made again");
         let told = peers.told();
         assert_eq!(told.len(), 1, "{told:?}");
