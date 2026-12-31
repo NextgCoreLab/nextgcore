@@ -5,6 +5,7 @@ configurations that scenario.sh wrote, as log lines and as N2 messages. The stat
   cluster.py ue       ue-features starts
   cluster.py emergency
                       ue-features is asked to register for emergency services
+  cluster.py ambr     the subscribed Session-AMBR of ue-features is that of $STUB/ambr
   cluster.py wait     until n2.py has read what the capture has
 
 $FAULT is one deviation, by its name below."""
@@ -131,6 +132,13 @@ def register(nid, ue, second=False, emergency=False):
         open(STUB + '/session', 'w').write('10.45.0.7/16')
         if (ue.get('redcap') and not fault('not-lowered')) or fault('all-lowered'):
             log('smf', '[INFO nextgcore_smfd] RedCap UE: session-AMBR reduced from UL/DL 1/1 to 1/1 bps')
+        down = 150 if ue.get('redcap') else 1000
+        unit, value = (11, down // 1000) if down >= 1000 else (6, down)
+        log('ue', 'INFO orchestrator: PDU Session Establishment Accept: PDU session 1 established: type Ipv4, SSC mode Mode1, '
+            f'IPv4 Some(10.45.0.7), AMBR DL unit {unit} value {value}')
+        open(STUB + '/enforced', 'w').write(f'{min(down, 50) if ue.get("redcap") else down}/{down}')
+        if os.path.exists(STUB + '/smf-again'):
+            os.remove(STUB + '/smf-again')
 
 
 def ue_starts():
@@ -146,6 +154,24 @@ def ue_is_asked():
     register(cell()[1], yaml.safe_load(read('ue.yaml')), emergency=True)
 
 
+def ambr():
+    """The SMF asks the PCF, and tells the UE what is new for it."""
+    if fault('no-decision'):
+        return
+    rate, ue = int(read('ambr')), yaml.safe_load(read('ue.yaml'))
+    capped = ue.get('redcap') and not fault('only-at-first') and not (
+        fault('forgotten') and os.path.exists(STUB + '/smf-again'))
+    capped = capped or fault('lowered-once-more')
+    up, down = (min(rate, 50), min(rate, 150)) if capped else (rate, rate)
+    was = read('enforced')
+    a, b = was.split('/')
+    log('smf', f'[INFO nextgcore_smfd] [ue-0a0b0c0d] PCF re-authorised ref=1: AMBR UL/DL {a}000000/{b}000000 -> '
+        f'{up}000000/{down}000000 bps, 5QI 9 -> 9, ARP 8 -> 8')
+    open(STUB + '/enforced', 'w').write(f'{up}/{down}')
+    if was != f'{up}/{down}' and not fault('not-told'):
+        log('ue', f'INFO task: PDU session 1: network set Session-AMBR DL {down} (unit 6) / UL {up} (unit 6)')
+
+
 def wait():
     """The facts of n2.py so far, which it writes beside the case."""
     lines = read('capture').splitlines(True)[int(read('read', '0')):]
@@ -158,5 +184,5 @@ def wait():
     open(STUB + '/read', 'w').write(str(len(read('capture').splitlines())))
 
 
-{'setup': setup, 'ue': ue_starts, 'emergency': ue_is_asked, 'wait': lambda: None}[sys.argv[1]]()
+{'setup': setup, 'ue': ue_starts, 'emergency': ue_is_asked, 'ambr': ambr, 'wait': lambda: None}[sys.argv[1]]()
 wait()

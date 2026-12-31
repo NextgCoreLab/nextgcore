@@ -1,0 +1,13 @@
+# The state file of the SMF, for the case redcap-change. The new pod gets it from the old one.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: verify-features-smf
+  labels:
+    app.kubernetes.io/name: smf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi

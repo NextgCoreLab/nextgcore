@@ -14,6 +14,7 @@ import sys
 
 STUB, FILES, FAULT = os.environ['STUB'], os.environ['FILES'], os.environ.get('FAULT', '')
 IDS = {line.split()[0]: line.split()[2] for line in open(os.environ['IDS']) if line.strip() and line[0] != '#'}
+IDS['smf'] = '6b1d7e3c-de00-4000-8000-0000000005f0'  # that of the profile, not that of the file
 BASE = ['nrf', 'udr', 'udm', 'ausf', 'nssf', 'pcf', 'bsf', 'smf', 'amf', 'gnb', 'ue']
 FIRST_DB, SECOND_DB = 'nextgcore', 'verify_two_nfs'
 
@@ -338,6 +339,8 @@ class Cluster(dict):
                     env.pop(item[:-1], None)
                 else:
                     env.update([item.split('=', 1)])
+        elif line.startswith('get deployment smf ') and 'NEXTGCORE_SMF_INSTANCE_ID' in line:
+            print(IDS['smf'], end='')
         elif line.startswith('get pods '):
             nf = re.search(r'name=(\S+)', line)[1]
             if self['pods'].get(nf) or (fault('stays') and nf == 'ue'):
