@@ -4,6 +4,7 @@
 
 use crate::context::{nssf_self, PlmnId, RoamingIndication, SNssai, Tai};
 use crate::home_nssf::NsiInformation;
+use crate::nssai_mapping::SliceMapping;
 
 /// Parameters for NS selection request
 #[derive(Debug, Clone, Default)]
@@ -171,6 +172,9 @@ pub struct RegistrationContextSnapshot {
     pub plmn_snssai_restriction: Option<Vec<SNssai>>,
     /// S-NSSAIs of this PLMN that are closed for the home PLMN of the UE.
     pub restricted_for_home: Vec<SNssai>,
+    /// The operator's mapping for the home PLMN of a UE of another PLMN (#4032). `None` for a
+    /// UE at home, whose S-NSSAIs are those of this PLMN.
+    pub roamer_mapping: Option<SliceMapping>,
 }
 
 /// Result of registration-scenario slice authorization
@@ -225,11 +229,14 @@ pub fn nssf_nsselection_handle_registration(
 
     let subscribed: Vec<SNssai> = info.subscribed.iter().map(|(s, _)| s.clone()).collect();
 
-    let mapped = |s: &SNssai| -> Option<SNssai> {
-        info.mapping_of_nssai
-            .iter()
-            .find(|(serving, _)| serving == s)
-            .map(|(_, home)| home.clone())
+    let is_roamer = snapshot.roamer_mapping.is_some();
+    let mapping = snapshot.roamer_mapping.clone().unwrap_or_default();
+    let mapping = mapping.completed_by(&info.mapping_of_nssai);
+    let mapped = |s: &SNssai| mapping.home_of(s).cloned();
+    // The S-NSSAIs of this PLMN for a subscribed one.
+    let serving_for = |s: &SNssai| match is_roamer {
+        true => mapping.serving_or_same(s),
+        false => vec![s.clone()],
     };
 
     // Subscription check (TS 23.501 §5.15.5.2.1 (B)): "verifies which S-NSSAI(s)
@@ -262,8 +269,12 @@ pub fn nssf_nsselection_handle_registration(
     // subscription, so the result never reaches past the subscription it was
     // checked against -- and nothing in the request tells the NSSF which spelling
     // `subscribedNssai` uses, so neither reading can be refused on the request's
-    // own evidence.
+    // own evidence. #4032: where the operator says what the S-NSSAI stands for,
+    // only that counts.
     let is_subscribed = |s: &SNssai| -> bool {
+        if let Some(home) = mapping.configured_home_of(s) {
+            return subscribed.contains(home);
+        }
         subscribed.contains(s) || mapped(s).is_some_and(|home| subscribed.contains(&home))
     };
 
@@ -280,11 +291,17 @@ pub fn nssf_nsselection_handle_registration(
         .filter(|(_, def)| *def)
         .map(|(s, _)| s.clone())
         .collect();
+    let default_here: Vec<SNssai> = default_marked.iter().flat_map(serving_for).collect();
 
     // The groups of an S-NSSAI, by either of its two spellings; `None` when it has none.
     let groups_of = |s: &SNssai| -> Option<&Vec<String>> {
         let find = |s: &SNssai| info.nssrg.iter().find(|(n, _)| n == s).map(|(_, g)| g);
         mapped(s).and_then(|home| find(&home)).or_else(|| find(s))
+    };
+    // The same for a subscribed one, which is of the home PLMN for a roamer.
+    let groups_of_subscribed = |s: &SNssai| match is_roamer {
+        true => info.nssrg.iter().find(|(n, _)| n == s).map(|(_, g)| g),
+        false => groups_of(s),
     };
     // TS 23.501 §5.15.12.1: with NSSRG information "the Allowed NSSAI for the UE can only
     // include S-NSSAIs which share a common NSSRG". A subscribed S-NSSAI without a group
@@ -344,7 +361,7 @@ pub fn nssf_nsselection_handle_registration(
     let candidates: Vec<SNssai> = if requested_something {
         info.requested.clone()
     } else {
-        default_marked.clone()
+        default_here.clone()
     };
 
     let (mut allowed, rejected_in_plmn, rejected_in_ta) = permit(&candidates);
@@ -360,8 +377,8 @@ pub fn nssf_nsselection_handle_registration(
     // with no Allowed NSSAI at all -- which §5.2.2.2.2 step 2a does not allow a
     // 200 to be. The requested S-NSSAIs stay in the rejected lists either way:
     // the consumer asked about those, and the fallback does not un-reject them.
-    if allowed.is_empty() && requested_something && !default_marked.is_empty() {
-        let (fallback, _, _) = permit(&default_marked);
+    if allowed.is_empty() && requested_something && !default_here.is_empty() {
+        let (fallback, _, _) = permit(&default_here);
         allowed = fallback;
     }
 
@@ -399,7 +416,7 @@ pub fn nssf_nsselection_handle_registration(
     } else {
         default_marked
             .iter()
-            .filter_map(groups_of)
+            .filter_map(groups_of_subscribed)
             .flatten()
             .collect()
     };
@@ -407,16 +424,22 @@ pub fn nssf_nsselection_handle_registration(
         let fits_default = default_marked.contains(s)
             || required_groups
                 .iter()
-                .all(|g| groups_of(s).is_some_and(|groups| groups.contains(g)));
-        if !fits_default || snapshot.restricted_for_home.contains(s) {
+                .all(|g| groups_of_subscribed(s).is_some_and(|groups| groups.contains(g)));
+        if !fits_default {
             continue;
         }
-        let applicable_in_plmn = match &snapshot.plmn_snssai_restriction {
-            Some(configured) => configured.contains(s),
-            None => true,
-        };
-        if applicable_in_plmn && !sel.configured.iter().any(|(c, _)| c == s) {
-            sel.configured.push((s.clone(), mapped(s)));
+        for here in serving_for(s) {
+            let applicable_in_plmn = match &snapshot.plmn_snssai_restriction {
+                Some(configured) => configured.contains(&here),
+                None => true,
+            };
+            if applicable_in_plmn
+                && !snapshot.restricted_for_home.contains(&here)
+                && !sel.configured.iter().any(|(c, _)| *c == here)
+            {
+                let home = mapped(&here);
+                sel.configured.push((here, home));
+            }
         }
     }
 
