@@ -35,6 +35,12 @@ for name, row in (('nef', 'nef'), ('udr-2', 'udr-2')):
     assert ids[row] in env.values() and env['NEXTGCORE_NRF_TLS_CLIENT_CERT'].endswith(f'/{row}.crt')
 smf = {e['name']: e.get('value') for e in get('Deployment', 'smf')['spec']['template']['spec']['containers'][0]['env']}
 assert smf['SMF_UDM'] == '1' # or it knows no framed routes
+(smf,) = get('Deployment', 'smf')['spec']['template']['spec']['containers']
+assert smf['command'] == ['sh', '-c'] and len(smf['args']) == 1
+open(sys.argv[1] + '/smf.sh', 'w').write(smf['args'][0])
+udm = get('Deployment', 'udm')['spec']['template']['spec']['containers'][0]['env']
+udm = next(e['value'] for e in udm if e['name'] == 'NEXTGCORE_UDM_INSTANCE_ID')
+assert f'UDM_ID={udm} ' in open(sys.argv[2] + '/deploy/eks/overlays/verify-exposure/cases-udm-lost.sh').read()
 ours = {d['metadata']['name']: d['spec'] for d in docs if d['kind'] == 'Service' and d['metadata']['name'] in ('nef', 'af', 'gnb-2')}
 assert len(ours) == 3 and all(s.get('type', 'ClusterIP') == 'ClusterIP' for s in ours.values())
 nef = {k: yaml.safe_load(v)['nef'] for k, v in get('ConfigMap', 'verify-exposure-nef')['data'].items()}
@@ -72,6 +78,24 @@ for nf in ('amf', 'udr'):
     open(f'{sys.argv[1]}/{nf}.yaml', 'w').write(get('ConfigMap', 'nextgcore-configs')['data'][f'{nf}.yaml'])
 open(sys.argv[1] + '/ue.yaml', 'w').write(get('ConfigMap', 'nextgsim-configs')['data']['ue.yaml'])
 PY
+
+# --- the SMF in its shell ------------------------------------------------------------------------
+mkdir "${T}/smf"
+cat >"${T}/smf/nf-binary" <<'STUB'
+#!/usr/bin/env bash
+echo "the SMF starts: $*"
+trap 'echo "the SMF is stopped"; exit' TERM
+while :; do /bin/sleep 0.1; done
+STUB
+chmod +x "${T}/smf/nf-binary"
+sed "s|/tmp/nf.pid|${T}/smf/pid|" "${T}/smf.sh" >"${T}/smf/run.sh"
+PATH="${T}/smf:${PATH}" sh "${T}/smf/run.sh" >"${T}/smf/log" 2>/dev/null &
+smf=$!
+smf_lines() { for _ in {1..100}; do [[ "$(grep -c "$1" "${T}/smf/log")" == "$2" ]] && return; sleep 0.1; done; return 1; } # TEXT N
+smf_lines starts 1 && kill -9 "$(cat "${T}/smf/pid")" && smf_lines starts 2 && kill "${smf}" && smf_lines stopped 1
+wait "${smf}"
+[[ "$(xargs <"${T}/smf/log")" == "the SMF starts: -c /etc/nextgcore/smf.yaml the SMF has ended the SMF starts: -c /etc/nextgcore/smf.yaml the SMF is stopped" ]] \
+  && ok "the SMF starts again when it is killed, and ends with its pod" || { nok "the SMF in its shell"; cat "${T}/smf/log"; }
 
 # --- the AF ------------------------------------------------------------------------------------
 perl "${here}/af.pl" 0 >"${T}/af.log" 2>&1 &
@@ -166,8 +190,36 @@ leg() { # the UDM asks the AMF for the loss of connectivity
   set_ leg
   fault no-leg || log udm 'EE subscription 7 (["LOSS_OF_CONNECTIVITY"]) forwarded to AMF a: http://amf/namf-evts/v1/subscriptions/1'
 }
+lost_state() { # the UDM has no state file any more: its consumers subscribe again
+  log udm 'This UDM started without a state: its consumers are told'
+  fault amf-forgets || set_ amf-again
+  fault smf-forgets || set_ smf-again
+  if fault nef-forgets; then set_ forgotten; return; fi
+  if has loss; then subscribed; fi
+  if has leg && ! fault nef-there-forgets; then leg; fi
+}
+changed_ambr() { # what the AMF and the SMF do, if the UDM tells them
+  if has amf-again; then
+    log amf 'UE 2: Nudm_SDM data change notification applied, and queued for the UE and the NG-RAN'
+    if fault amf-told-twice; then log amf 'UE 2: Nudm_SDM data change notification applied'; fi
+  fi
+  if has smf-again; then
+    echo '[2026-12-29T16:21:08.366Z INFO  nextgsim_ue::app::task] PDU session 1: network set Session-AMBR DL 500 (unit 6) / UL 500 (unit 6)' >>"${STUB}/ue.log"
+  fi
+}
+restoration() { # NF WHAT: its metrics
+  printf '# TYPE %s_udm_restoration_waiting_%s gauge\n%s_udm_restoration_waiting_%s 0\n' "$1" "$2" "$1" "$2"
+  printf '%s_udm_restoration_%s_total{result="%s"} %s\n' "$1" "$2" restored "$(has "$1-again" && echo 5 || echo 3)" "$1" "$2" given_up 0
+}
+second_ue() { # the SMF gives the address of the first session to the UE 999700000000112
+  set_ second
+  if fault two-bindings; then return; fi # as a PCF that keeps the policy of the first one
+  log pcf "SM Policy 1 ended: its SMF gave the address of the UE to the session of SM Policy 2$(fault names-ue && echo ' of imsi-999700000000112')"
+  if has af-session && ! fault af-not-told; then got '{"transaction":"/x/6","eventReports":[{"event":"SESSION_TERMINATION"}]}'; fi
+}
 new_udm() { # another pod, with the state file
   : >"${STUB}/udm.log"
+  if has stateless && ! fault keeps-state; then clear_ stateless; lost_state; return; fi
   if fault ee-lost; then set_ forgotten; fi
   log udm "UDM state restored: 1 SDM subscriptions, $(has loss && ! has forgotten && echo 1 || echo 0) EE subscriptions, 1 UDR legs"
   if fault asked-again && has leg; then leg; fi
@@ -264,6 +316,8 @@ ask() { # ROW METHOD PATH [BODY]
     "POST /3gpp-ueid/"*/pp) provision "$4" ;;
     "GET /3gpp-ueid/"*/pp/m-821000000113) if fault not-read; then reply 503; else reply 200 '' '{}'; fi ;;
     "DELETE /3gpp-ueid/"*/pp/m-821000000113) reply 204 ;;
+    "DELETE /3gpp-as-session-with-qos/v1/verify/subscriptions/6") reply 204 ;;
+    "DELETE /3gpp-as-session-with-qos/v1/verify/subscriptions/none") reply 404 ;;
     "POST /nnef-ueid/v1/get-ueid-mapping")
       m="${4##*msisdn-}"; m="${m%%\"*}"
       if has "map-udr-${m}"; then reply 200 '' "{\"appLayerId\":\"verify-${m}\"}"; else reply 204; fi ;;
@@ -299,7 +353,10 @@ ees() { # WHO METHOD PATH [BODY]
 qos() { # BODY: of an AF session with QoS
   local host="${1#*\"ueIpv4Addr\":\"}"; host="${host%%\"*}"
   [[ "$(config)" == qos && "$1" == *'"qosReference":"verify"'*"\"permit out 17 from 10.45.0.1 7480 to ${host}\""* ]] || exit 1
-  if [[ "${host}" != "$(cat "${STUB}/net").9" ]] || fault not-bound; then problem 500 'no PDU session' PDU_SESSION_NOT_AVAILABLE; return; fi
+  if [[ "${host}" == 10.45.0.7 ]]; then
+    set_ af-session
+    if has second && fault two-bindings; then problem 500 'no PDU session' PDU_SESSION_NOT_AVAILABLE; return; fi
+  elif [[ "${host}" != "$(cat "${STUB}/net").9" ]] || fault not-bound; then problem 500 'no PDU session' PDU_SESSION_NOT_AVAILABLE; return; fi
   if ! fault no-resources; then got '{"transaction":"/x/6","eventReports":[{"event":"SUCCESSFUL_RESOURCES_ALLOCATION"}]}'; fi
   set_ qos
   reply 201 /3gpp-as-session-with-qos/v1/x/subscriptions/6 '{}'
@@ -322,8 +379,24 @@ case "$*" in
   "rollout restart deployment/udm") new_udm ;;
   "scale deployment/ue-exposure --replicas=1")
     if fault no-start; then exit; fi
-    set_ registered
+    set_ registered; clear_ second
+    if has static && has smf-killed && grep -q 999700000000112 "${STUB}/ue.yaml"; then second_ue; fi
     if has loss && ! has leg && ! has forgotten && ! fault not-asked; then leg; fi ;;
+  "scale deployment/ue --replicas=0") ;;
+  "scale deployment/ue --replicas=1") fault no-base-ue || clear_ ue-lost ;;
+  "exec deploy/ue -c ue -- ip -4 -o addr show uesimtun0") if ! has ue-lost; then echo '3: uesimtun0 inet 10.45.0.2/32 scope global uesimtun0'; fi ;;
+  "exec deploy/smf -c smf -- sh -c kill -9 "*)
+    set_ smf-killed ue-lost
+    echo 'the SMF has ended' >>"${STUB}/smf.log"
+    if fault smf-stays-off; then exit; fi
+    if fault smf-crashes; then echo 'the SMF has ended' >>"${STUB}/smf.log"; fi
+    log smf 'NextGCore SMF ready'
+    fault no-upf || log smf 'PFCP association established with 10.0.0.8:8805 (UP features=None)' ;;
+  "exec deploy/udm -c udm -- sh -c rm -f /var/lib/nextgcore/udm-state.json*") set_ stateless ;;
+  "exec deploy/amf -c amf -- curl "*" http://127.0.0.1:9090/metrics") restoration amf ues ;;
+  "exec deploy/smf -c smf -- curl "*" http://127.0.0.1:9090/metrics") restoration smf sessions ;;
+  "exec deploy/nrf -c nrf -- curl "*" https://nrf:7777/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-000000000d10")
+    if fault no-recovery-time; then echo '{"nfType":"UDM"}'; else echo '{"nfType":"UDM","recoveryTime":"2026-12-29T16:21:08Z"}'; fi ;;
   "scale deployment/gnb-2 --replicas=1") set_ gnb-2 ;;
   "scale deployment/udr-2 --replicas=0") clear_ udr-2 ;;
   "scale deployment/udr-2 --replicas=1") set_ udr-2 ;;
@@ -333,7 +406,7 @@ case "$*" in
   "scale deployment/udr --replicas=1") clear_ no-udr ;;
   "get pods -l app.kubernetes.io/name=udm -o name") if fault udm-stays; then echo pod/udm; fi ;;
   "get pods -l app.kubernetes.io/name="*" -o name") ;;
-  "logs deploy/af -c af" | "logs deploy/amf -c amf" | "logs deploy/nef -c nef" | "logs deploy/udm -c udm")
+  "logs deploy/af -c af" | "logs deploy/amf -c amf" | "logs deploy/nef -c nef" | "logs deploy/udm -c udm" | "logs deploy/pcf -c pcf" | "logs deploy/smf -c smf")
     cat "${STUB}/$4.log" 2>/dev/null ;;
   "get configmap nextgcore-configs -o jsonpath={.data.amf\\.yaml}") cat "${FILES}/amf.yaml"; if fault two-areas; then echo '      tac: 1'; fi ;;
   "get configmap nextgcore-configs -o jsonpath={.data.udr\\.yaml}") cat "${FILES}/udr.yaml" ;;
@@ -343,12 +416,14 @@ case "$*" in
   "exec mongodb-0 -- mongosh "*"db.subscribers.replaceOne"*)
     [[ "$*" != *'delete s.user_consent;'* ]] || clear_ consent
     imsi="${all#*s.imsi = \'}"; imsi="${imsi%%\'*}"
-    clear_ net host qos ue.log
+    clear_ net host qos ue.log static
+    [[ "$*" != *"s.slice[0].session[0].ue = {ipv4: '10.45.0.7'};"* ]] || set_ static
     [[ "$*" != *"s.slice[0].session[0].ipv4_framed_routes = ['203.0.113.0/24'];"* ]] || echo 203.0.113 >"${STUB}/net"
     if fault no-seed; then echo MongoServerError; else echo "seeded ${imsi}"; fi ;;
   "exec mongodb-0 -- mongosh "*"db.subscribers.updateOne({imsi: '999700000000111'}, "*)
     if fault no-record; then echo 'changed 0'; exit; fi
     echo 'changed 1'
+    if [[ "$*" == *"{\$set: {ambr: "*"'slice.0.session.0.ambr': "* ]]; then changed_ambr; exit; fi
     if [[ "$*" == *"{\$set: {'slice.0.session.0.ipv4_framed_routes': ['198.51.100.0/24']}}"* ]]; then routes 198.51.100; exit; fi
     if [[ "$*" == *"'user_consent.EDGEAPP_UE_LOCATION': 'CONSENT_GIVEN'"* ]]; then set_ consent; else clear_ consent; revoke; fi ;;
   "exec deploy/nef -c nef -- sh -c touch /tmp/off; "*)
@@ -378,12 +453,17 @@ case "$*" in
   "exec deploy/udr -c udr -- curl "*"/subscription-data/imsi-999700000000111/authentication-data/authentication-status")
     if has status; then printf 200; else printf 404; fi ;;
   "exec deploy/udr -c udr -- sh -c rm -f /var/lib/nextgcore/udr-state.json*") set_ empty ;;
+  "exec deploy/bsf -c bsf -- curl "*"/nbsf-management/v1/pcfBindings?ipv4Addr=10.45.0.7")
+    if has second && fault two-bindings; then echo '{"status":400,"cause":"MULTIPLE_BINDING_INFO_FOUND"}'
+    elif has second; then echo '{"supi":"imsi-999700000000112"}'
+    elif ! has smf-killed || ! fault not-kept; then echo '{"supi":"imsi-999700000000111"}'; fi ;;
   "exec deploy/bsf -c bsf -- curl "*"/nbsf-management/v1/pcfBindings?ipv4Addr="*)
     net="${all##*=}"; net="${net%.9}"
     if [[ "$(cat "${STUB}/net")" != "${net}" ]] && ! fault both-bound; then exit; fi
     printf '{"supi":"imsi-%s"%s}' "$(fault other-session && echo 999700000000001 || echo 999700000000111)" \
       "$(fault no-list || echo ",\"ipv4FrameRouteList\":[\"${net}.0/24\"]")" ;;
-  "exec deploy/ue-exposure -c ue -- ip -4 -o addr show uesimtun0") if fault no-session; then exit; fi; echo '3: uesimtun0 inet 10.45.0.7/32 scope global uesimtun0' ;;
+  "exec deploy/ue-exposure -c ue -- ip -4 -o addr show uesimtun0") if fault no-session; then exit; fi
+    echo "3: uesimtun0 inet 10.45.0.$(has second && fault other-address && echo 8 || echo 7)/32 scope global uesimtun0" ;;
   "exec deploy/ue-exposure -c ue -- sh -c ip addr replace "*"/32 dev lo && ip route replace 10.45.0.1/32 dev uesimtun0")
     if fault no-host; then exit 1; fi; net="${all#*replace }"; echo "${net%%/*}" >"${STUB}/host" ;;
   "exec deploy/upf -c upf -- ping -c 5 -W 2 "*)
@@ -422,10 +502,10 @@ esac
 STUB
 
 restored() { # DIR: the NFs have their configuration back, and no UDM or UDR is off
-  cmp -s "${T}/amf.yaml" "$1/stub/amf.yaml" && [[ ! -e "$1/stub/no-udm" && ! -e "$1/stub/no-udr" && ! -e "$1/stub/udr-2" ]] \
+  cmp -s "${T}/amf.yaml" "$1/stub/amf.yaml" && [[ ! -e "$1/stub/no-udm" && ! -e "$1/stub/no-udr" && ! -e "$1/stub/udr-2" && ! -e "$1/stub/ue-lost" ]] \
     && { [[ ! -e "$1/stub/udr.yaml" ]] || cmp -s "${T}/udr.yaml" "$1/stub/udr.yaml"; }
 }
-passes location events consent refused late loss groups framed nearby udm-restart
+passes location events consent refused late loss groups framed nearby udm-restart udm-lost address-again
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
 python3 - "${T}" <<'PY' && ok "what the AMF, the UDR and ue-exposure are given" || nok "what the AMF, the UDR and ue-exposure are given"
 import sys, yaml
@@ -439,11 +519,29 @@ assert udr['udr'].pop('served_subscribers') == {'group_id': 'verify-1',
     'supi_ranges': [{'pattern': '^imsi-99970[0-9]+$'}], 'gpsi_ranges': [{'pattern': '^msisdn-[2-9][0-9]+$'}]}
 assert udr == was
 was, ue = load('ue.yaml'), load('good/scenario/ue-exposure.yaml')
-assert ue.pop('supi')['value'] == '999700000000111' and ue.pop('gnb_search_list') == ['gnb', 'gnb-2']
+# The last case is address-again, with its second subscriber.
+assert ue.pop('supi')['value'] == '999700000000112' and ue.pop('gnb_search_list') == ['gnb', 'gnb-2']
 assert was.pop('supi') and was.pop('gnb_search_list') and ue == was
 PY
 ! grep -rq Bearer "${T}/good" && ok "no token in the captures" || nok "a token in the captures"
 
+# LINE of an NF that the stub writes: it is in the source.
+src="${here}/../../../../src"
+while IFS='|' read -r nf line; do
+  tr -d '\n' <<<"$(cat "${src}/bins/nextgcore-${nf}/src/"*.rs)" | sed -E 's/\\ +//g' | grep -qF -- "${line}" && ok "${nf}: ${line}" || nok "${nf}: ${line}"
+done <<'LINES'
+udmd|This UDM started without a state: its consumers are told
+udmd|["recoveryTime"]
+amfd|: Nudm_SDM data change notification applied
+amfd|"amf_udm_restoration_waiting_ues"
+amfd|"amf_udm_restoration_ues_total"
+smfd|"smf_udm_restoration_waiting_sessions"
+smfd|"smf_udm_restoration_sessions_total"
+smfd|NextGCore SMF ready
+smfd|PFCP association established with
+pcfd| ended: its SMF gave the address of the UE to the session of SM Policy 
+bsfd|MULTIPLE_BINDING_INFO_FOUND
+LINES
 after_fault() { restored "$1"; }
 fails_alone <<'FAULTS'
 no-report|location|201 area=none
@@ -531,12 +629,33 @@ not-asked|udm-restart|restored=yes asked=no reasons=
 loss-twice|udm-restart|reasons=6 6
 no-leg|udm-restart|the AMF has no subscription
 stays|udm-restart|ue-exposure is still registered
+keeps-state|udm-lost|the UDM has not started without its state
+no-recovery-time|udm-lost|recoveryTime=False amf=yes
+amf-forgets|udm-lost|recoveryTime=True amf=no smf=yes nef=yes; changed: amf=0 ue=1
+smf-forgets|udm-lost|recoveryTime=True amf=yes smf=no nef=yes; changed: amf=1 ue=0
+nef-there-forgets|udm-lost|amf=yes smf=yes nef=no
+nef-forgets|udm-lost|smf=yes nef=no; changed: amf=1 ue=1 reasons=6 DELETE=204 ended=0; off: 201 nef=no asked=no reasons= DELETE=204 ended=0
+amf-told-twice|udm-lost|changed: amf=2 ue=1
+loss-twice|udm-lost|reasons=6 6
+leg-stays|udm-lost|DELETE=204 ended=0
+no-leg|udm-lost|the AMF has no subscription
+no-session|udm-lost|ue-exposure has no session
+stays|udm-lost|ue-exposure is still registered
+no-record|udm-lost|the record is not changed
+two-bindings|address-again|same=yes MULTIPLE_BINDING_INFO_FOUND told= ended=0 named=0 AF=500 told=
+not-kept|address-again|SMF killed: none
+af-not-told|address-again|second: same=yes imsi-999700000000112 told= ended=1
+names-ue|address-again|ended=1 named=1
+other-address|address-again|second: same=no
+no-session|address-again|ue-exposure has no session
+no-resources|address-again|AF=201 told=; SMF killed
 no-token|location|the AF has no token
 no-start|location|ue-exposure has not registered
 no-seed|refused|no subscriber
 no-seed|groups|no subscriber
 FAULTS
 stops_all <<'STOPS'
+smf-crashes|the SMF has ended 2 times, and was stopped 1 times
 two-areas|has not the lines to change
 no-cli|the gNB does not get nr-cli
 no-af|the AF, the EES or the NEF did not start
