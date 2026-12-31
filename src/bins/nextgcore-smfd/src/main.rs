@@ -76,6 +76,7 @@ mod gsm_sm;
 mod gtp_build;
 mod gtp_handler;
 mod gtp_path;
+mod home_slice; // #4011: the S-NSSAI of the home PLMN of a roamer
 pub mod mbs_session; // Rel-17: MBS multicast/broadcast session
 mod n2_transfer; // #417: the N2 SM transfers, on the generated NGAP codec
 mod n4_build;
@@ -6165,6 +6166,7 @@ async fn adopt_existing_session(
             .sd
             .as_deref()
             .and_then(|s| u32::from_str_radix(s, 16).ok()),
+        binding.home_slice.as_ref(),
         &binding.dnn,
         // Not when the other IP version was only not there at that time.
         (requested != binding.pdu_session_type && !binding.either_ip_allowed)
@@ -6579,6 +6581,15 @@ async fn establish_sm_context(
             "sNssai.sd is not 6 hexadecimal digits",
         );
     }
+    // #4011: the subscription of a roamer has the S-NSSAI of the home PLMN.
+    let home_slice = match home_slice::HomeSlice::of_create(&req_body) {
+        Ok(home) => home,
+        Err(wrong) => return refuse_request("INVALID_MSG_FORMAT", wrong),
+    };
+    let subscribed_slice = match &home_slice {
+        Some(home) => home.slice(),
+        None => (sst, snssai_sd.as_deref()),
+    };
     // Issue #73: `supi` is conditional-mandatory for a non-emergency session
     // (TS 29.502 §6.1.6.2.2), and it is now REJECTED when absent.
     //
@@ -6634,10 +6645,12 @@ async fn establish_sm_context(
         None => {
             log::info!(
                 "[{supi}] SmContextCreateData carries no dnn — resolving the subscribed \
-                 default for SST {sst} (TS 23.501 §5.6.1)",
+                 default for SST {} (TS 23.501 §5.6.1)",
+                subscribed_slice.0,
                 supi = crate::context::log_ue(&supi)
             );
-            match fetch_subscribed_default_dnn(&supi, sst, snssai_sd.as_deref()).await {
+            match fetch_subscribed_default_dnn(&supi, subscribed_slice.0, subscribed_slice.1).await
+            {
                 Ok(d) => d,
                 Err(e) => {
                     log::warn!(
@@ -7125,8 +7138,8 @@ async fn establish_sm_context(
         &supi,
         pdu_session_id,
         &dnn,
-        sst,
-        snssai_sd.as_deref(),
+        subscribed_slice.0,
+        subscribed_slice.1,
         serving_plmn
             .as_ref()
             .map(|(mcc, mnc)| (mcc.as_str(), mnc.as_str())),
@@ -7145,7 +7158,8 @@ async fn establish_sm_context(
         true => Ok(None),
         false => {
             let serving = policy::plmn_ref(&nsac_plmn);
-            udm::fetch_sm_data(&supi, &dnn, sst, snssai_sd.as_deref(), serving).await
+            let (sst, sd) = subscribed_slice;
+            udm::fetch_sm_data(&supi, &dnn, sst, sd, serving).await
         }
     };
     // #2666, TS 23.501 §5.10.3: the subscribed policy, else the configured one.
@@ -7354,8 +7368,8 @@ async fn establish_sm_context(
                 &supi,
                 &sdm_notify_uri(&sm_context_ref, &sdm_notify_token),
                 &dnn,
-                sst,
-                snssai_sd.as_deref(),
+                subscribed_slice.0,
+                subscribed_slice.1,
                 registered,
             )
             .await
@@ -8014,6 +8028,7 @@ async fn establish_sm_context(
                     first_ue_modification_pending: false,
                     sst,
                     sd: snssai_sd.clone(),
+                    home_slice: home_slice.clone(),
                     sdm_subscription_id: sdm_subscription.as_ref().map(|s| s.id.clone()),
                     sdm_subscription_udm: sdm_subscription.as_ref().and_then(|s| s.udm.clone()),
                     sdm_subscription_expiry: sdm_subscription.as_ref().and_then(|s| s.expiry),
@@ -8120,6 +8135,7 @@ async fn establish_sm_context(
         ndp::UE_INTERFACE_ID,
         sst,
         snssai_sd_u32,
+        home_slice.as_ref(),
         &dnn,
         // TS 24.501 §8.3.2.2: when it is not the type that the UE asked for.
         type_cause,
@@ -16875,11 +16891,12 @@ async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -
     // #310: this re-read is now shared by BOTH arms. Before, the PCF arm returned 204
     // before reaching it, so the change reached a PCF-authorised session through no
     // path at all.
+    let (sst, sd) = binding.subscribed_slice();
     let read = udm::fetch_sm_data(
         &binding.supi,
         &binding.dnn,
-        binding.sst,
-        binding.sd.as_deref(),
+        sst,
+        sd,
         policy::plmn_ref(&binding.nsac_plmn),
     )
     .await;
@@ -17365,6 +17382,7 @@ mod tests {
     mod final_unit;
     mod framed_routes;
     mod gbr_default_flow;
+    mod home_slice;
     mod ipv6_dedicated_bearers;
     mod ipv6_pcc_rules;
     mod ipv6_pdn_connections;
@@ -23137,6 +23155,7 @@ mod tests {
                         easdf_reported_eas: Vec::new(),
                         sst: 1,
                         sd: Some("010203".to_string()),
+                        home_slice: None,
                         // #293: no SDM subscription by default, so the release path
                         // has nothing to unsubscribe.
                         sdm_subscription_id: None,

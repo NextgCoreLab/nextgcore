@@ -253,6 +253,8 @@ async fn a_lost_subscription_is_made_again_2733() {
     let rig = rig(&ambient, Box::new(answer)).await;
     for (n, left, first) in [(1, 100, Some(patch(1))), (2, -1, None)] {
         let of = add(n, left);
+        let home = crate::home_slice::HomeSlice { sst: 7, sd: None };
+        assert!(change_session(&of, |_| true, |b| b.home_slice = Some(home)));
         assert_eq!(renew_due(now()).await, 1, "{n}");
         let sent = rig.sent();
         let asked = Vec::from_iter(first.into_iter().chain([post(n)]));
@@ -260,6 +262,8 @@ async fn a_lost_subscription_is_made_again_2733() {
         assert_eq!(lines(writes), asked);
         let read = format!("GET /nudm-sdm/v2/{}/sm-data", supi(n));
         assert!(!reads.is_empty() && reads.iter().all(|(r, _)| r.starts_with(&read)));
+        // As the UDM knows the slice of a roamer (#4011).
+        assert_eq!(writes.last().unwrap().1["singleNssai"], json!({ "sst": 7 }));
         let callback = writes.last().unwrap().1["callbackReference"].as_str();
         assert!(callback
             .unwrap()

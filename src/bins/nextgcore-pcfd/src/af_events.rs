@@ -234,7 +234,7 @@ fn tell(sess_id: u64, events: &[&str], body: impl Fn(&PcfApp, &PcfSess) -> Optio
         };
         match app.events_notif_uri() {
             Some(uri) => {
-                crate::sbi_path::pcf_sbi_send_af_events_notification(uri, body);
+                crate::sbi_path::pcf_sbi_send_af_events_notification(uri, app, body);
             }
             None => log::warn!(
                 "App session {}: {events:?}, but no notification URI",

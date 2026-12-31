@@ -71,10 +71,15 @@ metric() {
     | awk -v s="$1" '$1 == s {v = $2} END {print (v == "" ? "none" : v)}'
 }
 is() { [[ "$(metric "$1")" == "$2" ]]; }
-# peer NAME ARGUMENT...: peer.pl in n2-peer, its lines into $S/NAME.txt.
+# peer NAME ARGUMENT...: peer.pl in n2-peer, its lines into $S/NAME.txt. The name of an AMF that
+# has just started again has no address for some seconds: then it is started again, up to 20 times.
 peer() {
-  local name="$1"; shift
-  "${K[@]}" exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 "$@" >"${S}/${name}.txt" 2>"${S}/${name}.err"
+  local name="$1" i; shift
+  for i in {1..20}; do
+    "${K[@]}" exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 "$@" >"${S}/${name}.txt" 2>"${S}/${name}.err"
+    grep -q 'Bad hostname' "${S}/${name}.err" || return 0
+    [[ "${i}" == 20 ]] || sleep "${POLL}"
+  done
 }
 # field NAME LINE KEY: the value of KEY in the first line of $S/NAME.txt that starts with LINE.
 field() {

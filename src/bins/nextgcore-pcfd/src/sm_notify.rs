@@ -347,6 +347,7 @@ async fn attempt(
     let sent = sbi_path::send_notification_post_answer(
         nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_UPDATE,
         &uri,
+        sess.consumer().as_ref(),
         "/update",
         &prepared.body,
         ANSWER_TIMEOUT,

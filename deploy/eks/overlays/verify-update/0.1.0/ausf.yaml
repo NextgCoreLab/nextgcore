@@ -1,0 +1,16 @@
+logger:
+  file:
+    path: /var/log/nextgcore/ausf.log
+  level: info
+global:
+  max:
+    ue: 1024
+    peer: 64
+ausf:
+  sbi:
+    server:
+      - address: 0.0.0.0
+        port: 7777
+    client:
+      nrf:
+        - uri: http://nrf:7777

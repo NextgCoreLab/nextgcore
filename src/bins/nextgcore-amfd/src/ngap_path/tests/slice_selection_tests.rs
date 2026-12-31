@@ -1448,6 +1448,59 @@ async fn the_configured_nssai_of_the_nssf_goes_to_the_ue() {
     assert!(has(&first, &[0x31, 9]) && !has(&second, &[0x31, 9]));
 }
 
+/// **#4003, TS 23.501 §5.15.5.2.1 (B).** A UE of another PLMN requests slices of this one. The
+/// NSSF maps them to the subscribed ones: it is allowed them, and none is rejected. At home the
+/// same request is answered without the NSSF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roamer_registers_with_its_mapped_slice_4003() {
+    let answer = serde_json::json!({
+        "allowedNssaiList": [{
+            "allowedSnssaiList": [
+                { "allowedSnssai": { "sst": 5 }, "mappedHomeSnssai": { "sst": 1 } },
+            ],
+            "accessType": "3GPP_ACCESS",
+        }],
+    });
+    let nssai = serde_json::json!({ "defaultSingleNssais": [{ "sst": 1 }] });
+    for (n, home, wanted) in [
+        (0, PlmnId::new("999", "70"), Some(vec![s(5)])),
+        (1, PlmnId::new("001", "01"), Some(vec![s(1)])),
+    ] {
+        let id = 7_400_301 + n;
+        let (allowed, sent, selections) =
+            first_registration(id, &[s(5)], nssai.clone(), Some(answer.clone()), |ue| {
+                ue.home_plmn_id = home.clone();
+                let ctx = crate::context::amf_self();
+                let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+                ctx.plmn_support[0].s_nssai = vec![s(1), s(5)];
+            })
+            .await;
+        let roams = n == 0;
+        assert_eq!(allowed, wanted, "case {n}");
+        assert_eq!(selections.len(), usize::from(roams), "case {n}");
+        let accept = registration_accept_of_plain(&sent);
+        assert_eq!(
+            accept.rejected_nssai.is_none(),
+            roams,
+            "case {n}: {accept:?}"
+        );
+        let configured = [0x31, 3, 2, 5, 1];
+        assert_eq!(has(&sent, &configured), roams, "case {n}: {sent:02x?}");
+    }
+
+    // There is nothing to map for an emergency registration, nor without a list of slices.
+    use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
+    for (n, kind, nssai) in [(2, EMERGENCY, nssai), (3, INITIAL, serde_json::json!({}))] {
+        let id = 7_400_301 + n;
+        let answer = Some(answer.clone());
+        let (_, _, selections) = messages_to_the_ue(true, kind, id, &[s(5)], nssai, answer, |ue| {
+            ue.home_plmn_id = PlmnId::new("999", "70");
+        })
+        .await;
+        assert_eq!(selections, vec![], "case {n}");
+    }
+}
+
 /// **#3285.** The same for a registration update, whose own 5GMM capability IE says that the
 /// UE supports the groups.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
