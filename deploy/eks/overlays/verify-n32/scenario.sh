@@ -70,7 +70,7 @@ start() {
   "${K[@]}" rollout status "deployment/$1" --timeout=180s >/dev/null || die "$1 did not become ready"
 }
 log_of() { "${K[@]}" logs "deploy/$1" -c "$2"; } # DEPLOYMENT CONTAINER
-logged() { log_of "$1" "$2" 2>/dev/null | grep -qF -- "$3"; }
+logged() { log_of "$1" "$2" 2>/dev/null | grep -F -- "$3" >/dev/null; }
 
 gone() { [[ -z "$("${K[@]}" get pods -l "app.kubernetes.io/name in ($1)" -o name || echo unknown)" ]]; } # NAME[,NAME]...
 stop() { "${K[@]}" scale "deployment/$1" --replicas=0 >/dev/null || die "cannot stop $1"; }

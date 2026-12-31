@@ -711,9 +711,8 @@ async fn main() -> Result<()> {
                 nextgcore_metrics::nf::set_ready(true);
                 register(host, port, sbi_scheme).await;
                 // #2979: when the listener runs, as a consumer comes back at once.
-                if let Some(loss) = nextgcore_udrd::data_store::store().lost() {
+                if nextgcore_udrd::data_store::store().lost() {
                     tokio::spawn(nextgcore_udrd::data_restoration::tell_consumers(
-                        loss,
                         UDR_INFO.get(),
                     ));
                 }

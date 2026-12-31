@@ -72,7 +72,7 @@ switch-type() {
   roll ue && in_time 180 "the UE registers again" has_address ue
   sleep 5 # for an Assign that must not come
   # The log of the UCMF begins at its second start.
-  log_of ucmf | grep -q 'POST /nucmf-uecm/v1/dic-entries' && wrong+="; the AMF asks for an ID of the switched type"
+  in_log ucmf 'POST /nucmf-uecm/v1/dic-entries' && wrong+="; the AMF asks for an ID of the switched type"
   in_log ue 'assigned UE radio capability ID' && wrong+="; the UE has an ID again"
   log_of amf >"${S}/amf.log"
   seen="the connected UE of type ${tac} deletes its ID, and nobody asks for another one"
