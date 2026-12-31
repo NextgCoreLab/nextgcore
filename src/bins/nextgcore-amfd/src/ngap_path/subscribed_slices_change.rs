@@ -91,6 +91,14 @@ fn subscription_of(ue: &AmfUe) -> Subscription {
     nssai.map(Subscription::from_json).unwrap_or_default()
 }
 
+/// Whether the UE is in its own PLMN, by its SUPI: one that came by a handover has no other
+/// sign of it on its record.
+fn is_at_home(ue: &AmfUe) -> bool {
+    let (mcc, mnc) = plmn_mcc_mnc_strings(&ue.nr_tai.plmn_id);
+    let imsi = ue.supi.as_deref().and_then(|s| s.strip_prefix("imsi-"));
+    imsi.is_some_and(|imsi| imsi.starts_with(&format!("{mcc}{mnc}")))
+}
+
 /// The time of the subscribed slices that the UE has not acknowledged.
 fn time_of(ue: &AmfUe) -> Option<String> {
     let time = &ue.am_data.as_ref()?["nssai"][PROVISIONING_TIME];
@@ -110,6 +118,9 @@ impl UeNasContext {
     /// comes from may not have told it of a change: the UDM still marks one, or the UE has a
     /// slice that is not subscribed. That its slices are fewer than the subscribed ones is no
     /// sign: the NSSF, the area or the NSACF can be the reason. True when there is a change.
+    ///
+    /// The slices of a UE of another PLMN are not compared: it is allowed slices of this PLMN,
+    /// and subscribed to those of its own. The other AMF does not say which is which.
     pub(super) fn arrived_with_a_slice_change(&mut self) -> bool {
         let ue = &mut self.amf_ue;
         let nssai = ue.am_data.as_ref().map(|data| &data["nssai"]);
@@ -118,7 +129,7 @@ impl UeNasContext {
         }
         let subscribed = subscription_of(ue).slices.into_iter().map(|x| x.s_nssai);
         let subscribed: Vec<SNssai> = subscribed.collect();
-        let has_gone = ue.allowed_nssai.iter().any(|x| !holds(&subscribed, x));
+        let has_gone = is_at_home(ue) && ue.allowed_nssai.iter().any(|x| !holds(&subscribed, x));
         if time_of(ue).is_none() && !has_gone {
             return false;
         }

@@ -1454,9 +1454,14 @@ const BOTH: [SNssai; 2] = [SNssai { sst: 1, sd: None }, SNssai { sst: 2, sd: Non
 impl Rig {
     /// UE `n` has arrived with both slices and a session on each, and its subscription is read.
     async fn arrives_with_both_slices(&mut self, n: u64) -> u64 {
-        assert!(supi(n).contains(super::context_transfer_tests::CHANGED_AT_UDM));
+        self.arrives_with_both_slices_as(n, supi(n)).await
+    }
+
+    async fn arrives_with_both_slices_as(&mut self, n: u64, supi: String) -> u64 {
+        assert!(supi.contains(super::context_transfer_tests::CHANGED_AT_UDM));
         let mut body = self.body(n, &["keep-1", "keep-2"]);
         let context = &mut body["ueContext"];
+        context["supi"] = supi.into();
         context["mmContextList"][0]["allowedNssai"] = json!([{ "sst": 1 }, { "sst": 2 }]);
         context["sessionContextList"][1]["sNssai"] = json!({ "sst": 2 });
         let asked = self.ask(SOURCE_AMF, &body).await;
@@ -1568,6 +1573,29 @@ async fn an_arrived_ue_loses_a_slice_that_is_gone_3960() {
     rig.end(id);
 }
 
+/// A UE of another PLMN keeps a slice that its subscription does not name: it is allowed the
+/// slices of this PLMN, which the NSSF can have mapped to those of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arrived_roamer_keeps_its_mapped_slices_3960() {
+    let mut rig = rig().await;
+    let _both = Serves::set(&BOTH);
+    let n = 28_390_601;
+    let roamer = format!("imsi-99970{n:010}");
+    let id = rig.arrives_with_both_slices_as(n, roamer).await;
+    rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));
+    let nas = rig.go_on(id).await;
+    assert_eq!(nas.len(), 1, "only its 5G-GUTI: {nas:02x?}");
+    let command = command_of(&nas[0]);
+    assert_eq!(command.network_slicing_indication, None);
+    assert_eq!(command.rejected_nssai, None);
+    let complete = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMPLETE];
+    rig.sends(id, &complete, 5).await;
+    rig.go_on(id).await;
+    assert_eq!(ue_of(&rig, id).allowed_nssai, BOTH);
+    assert_eq!(sessions_of(id), [1, 2]);
+    rig.end(id);
+}
+
 /// A UE that registers in its time gets no command before that, and is told once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_arrived_ue_that_registers_is_told_once_3960() {
@@ -1599,29 +1627,44 @@ fn when_an_arrived_ue_has_a_slice_change_3960() {
     let time = "2026-12-30T08:00:01Z";
     let subscribed = json!([{ "sst": 1 }, { "sst": 2 }]);
     let one = &BOTH[..1];
-    for (nssai, allowed, is_change) in [
+    let (own, other) = ("imsi-001010000000001", "imsi-999700000000001");
+    let only_one = json!({ "defaultSingleNssais": [{ "sst": 1 }] });
+    for (supi, nssai, allowed, is_change) in [
         (
+            own,
             json!({ "defaultSingleNssais": subscribed }),
             &BOTH[..],
             false,
         ),
-        // The NSSF, the area or the NSACF took one.
-        (json!({ "defaultSingleNssais": subscribed }), one, false),
+        // Of another PLMN: its slices can be mapped ones.
+        (other, only_one.clone(), &BOTH, false),
         (
+            other,
+            json!({ "defaultSingleNssais": [{ "sst": 1 }], "provisioningTime": time }),
+            &BOTH,
+            true,
+        ),
+        // The NSSF, the area or the NSACF took one.
+        (
+            own,
+            json!({ "defaultSingleNssais": subscribed }),
+            one,
+            false,
+        ),
+        (
+            own,
             json!({ "defaultSingleNssais": subscribed, "provisioningTime": time }),
             one,
             true,
         ),
-        (
-            json!({ "defaultSingleNssais": [{ "sst": 1 }] }),
-            &BOTH,
-            true,
-        ),
-        (Value::Null, &BOTH, false),
+        (own, only_one, &BOTH, true),
+        (own, Value::Null, &BOTH, false),
     ] {
         let mut state = UeNasContext::new(3_960_001, 1, TARGET, false);
         state.amf_ue.am_data = Some(json!({ "nssai": nssai }));
         state.amf_ue.allowed_nssai = allowed.to_vec();
+        state.amf_ue.supi = Some(supi.to_string());
+        state.amf_ue.nr_tai.plmn_id = PlmnId::new("001", "01");
         assert_eq!(state.arrived_with_a_slice_change(), is_change, "{nssai}");
         assert_eq!(state.slice_change.due, is_change, "{nssai}");
         let requested = if is_change { allowed } else { &[] };
