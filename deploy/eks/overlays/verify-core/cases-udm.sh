@@ -112,7 +112,7 @@ case_purge() {
   [[ "${seen}" == "session: 1 internet {'sst': 1} {'mcc': '999', 'mnc': '70'} SMF=yes; ended: 204 AMF told=yes purgeFlag=True AMF data: 404; again: purgeFlag=None AMF data: 200" ]]
 }
 case_outage() { # the AMF tries five times, so the UDM is started at once
-  local rc=0 purge='the purge of the registration at the UDM' end='the end of SDM subscription'
+  local rc=0
   start_core </dev/null || return 1
   stop udm || { seen="the UDM is not off"; return 1; }
   mark
@@ -121,7 +121,8 @@ case_outage() { # the AMF tries five times, so the UDM is started at once
   purged() { said amf 'Nudm_UECM amf-3gpp-access purge OK'; }
   unsubscribed() { said amf 'Nudm_SDM_Unsubscribe OK'; }
   wait_for 120 purged && wait_for 60 unsubscribed
-  seen="no UDM: failed=$(yes_if said amf "${purge}.* failed \(attempt 1")/$(yes_if said amf "${end}.* failed \(attempt 1")"
+  # The end of the subscription comes after the purge, and can find the new UDM at once (#4007).
+  seen="no UDM: failed=$(yes_if said amf 'the purge of the registration at the UDM.* failed \(attempt 1')"
   seen+=" arrived=$(yes_if purged)/$(yes_if unsubscribed) registration: $(ask outage "${AMF_CONTEXT}")"
   stop udr && start_ue </dev/null && wait_for 90 rejected || { seen+="; ue-core is not refused without a UDR"; rc=1; }
   seen+="; no UDR: AUSF $(ask vector http://ausf:7777/nausf-auth/v1/ue-authentications -X POST \
@@ -129,7 +130,7 @@ case_outage() { # the AMF tries five times, so the UDM is started at once
   seen+=" registered=$(yes_if registered)"
   scale udr 1 || { seen+="; the UDR did not start again"; return 1; }
   seen+="; UDR back: registered=$(yes_if wait_for 300 registered)"
-  [[ "${rc}" == 0 && "${seen}" == "no UDM: failed=yes/yes arrived=yes/yes registration: 404; no UDR: AUSF 500 AV_GENERATION_PROBLEM registered=no; UDR back: registered=yes" ]]
+  [[ "${rc}" == 0 && "${seen}" == "no UDM: failed=yes arrived=yes/yes registration: 404; no UDR: AUSF 500 AV_GENERATION_PROBLEM registered=no; UDR back: registered=yes" ]]
 }
 barred_call() { # ue-core has both sessions, and then only the emergency session and a bar
   fresh <<<'reestablish_configured_sessions: false

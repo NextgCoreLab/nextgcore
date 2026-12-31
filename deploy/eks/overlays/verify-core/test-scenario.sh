@@ -394,7 +394,6 @@ gone() { # the UE is deregistered
   has emergency || fault association-stays || amf 'Npcf_AMPolicyControl_Delete OK (polAssoId=1)'
   if has udm-off && ! fault not-tried; then
     amf '[ue-1] the purge of the registration at the UDM failed (attempt 1): Request failed'
-    amf '[ue-1] the end of SDM subscription 1 failed (attempt 1 of 5): Request failed; retrying in 1s'
     set_ owed
   else ends; fi
   fault ausf-keeps || ausf 'Authentication 7 deleted'
@@ -964,8 +963,8 @@ not-marked|purge|purgeFlag=none
 still-named|purge|purgeFlag=True AMF data: 200
 mark-stays|purge|again: purgeFlag=True
 udm-stays|outage|the UDM is not off
-not-tried|outage|failed=no/no
-purge-lost|outage|failed=yes/yes arrived=no
+not-tried|outage|failed=no
+purge-lost|outage|failed=yes arrived=no
 subscription-stays|outage|arrived=yes/no
 registration-stays|outage|registration: 200
 unknown-user|outage|AUSF 404 USER_NOT_FOUND
