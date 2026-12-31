@@ -2365,16 +2365,18 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
         // policy it has. #2860: it is read again, a bounded number of times, since
         // nothing else starts this delivery again.
         let mut delays = ue_policy::retry_delays(ue_policy::t3501_duration()).into_iter();
-        let udr_doc = loop {
+        let (udr_doc, turn) = loop {
+            let turn = reevaluation_turn(&supi).await;
             let read = sbi_path::pcf_udr_ue_policy_set(&supi).await;
             // A newer delivery reads the UDR itself.
             if !ue_policy::ue_policy_delivery_is_current(&id, started) {
                 return;
             }
             let error = match read {
-                Ok(doc) => break doc,
+                Ok(doc) => break (doc, turn),
                 Err(e) => e,
             };
+            drop(turn);
             let Some(delay) = delays.next() else {
                 log::warn!(
                     "[{ue}] UE policy delivery for {id}: the UDR read failed ({error}) for \
@@ -2410,6 +2412,7 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
         ) else {
             return;
         };
+        drop(turn);
 
         deliver_ue_policy_rules(DeliveryJob {
             id,
@@ -4443,7 +4446,7 @@ async fn reevaluate_all_of(
             let Ok(Some(udr)) = udrs.of(&ue.ue_id) else {
                 continue;
             };
-            running.spawn(async move { ue.reevaluate(&udr).await });
+            running.spawn(async move { PoliciesOfUe::reevaluate(ue.ue_id, &udr).await });
         }
         if running.join_next().await.is_none() {
             break;
@@ -4453,6 +4456,18 @@ async fn reevaluate_all_of(
 
 /// How many UEs are re-evaluated at the same time.
 const REEVALUATED_AT_ONCE: usize = 16;
+
+/// Held while policies of `supi` are evaluated, from the read of its data to the decision
+/// (#4019). Two at a time would compare what they read with the same old policy and tell of the
+/// change twice, and the one with the older data could end last.
+async fn reevaluation_turn(supi: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    // Some UEs share one, and wait for each other without need.
+    static TURNS: [tokio::sync::Mutex<()>; 256] =
+        [const { tokio::sync::Mutex::const_new(()) }; 256];
+    let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(supi);
+    TURNS[hash as usize % TURNS.len()].lock().await
+}
 
 /// The live policy associations of a UE whose policy data changed.
 struct PoliciesOfUe {
@@ -4499,19 +4514,24 @@ impl PoliciesOfUe {
         })
     }
 
-    async fn reevaluate(self, udr: &Producer) {
-        let sm = reauthorise_sm_sessions(udr, &self.ue_id, self.sessions).await;
-        let am = match self.ue_am {
+    async fn reevaluate(ue_id: String, udr: &Producer) {
+        let _turn = reevaluation_turn(&ue_id).await;
+        // As they are after the wait.
+        let Some(ue) = Self::find(ue_id) else {
+            return;
+        };
+        let sm = reauthorise_sm_sessions(udr, &ue.ue_id, ue.sessions).await;
+        let am = match ue.ue_am {
             Some(ue_am) => reevaluate_am_policy(udr, ue_am).await,
             None => false,
         };
         let mut ue_pushed = 0usize;
-        for assoc in self.ue_policies {
+        for assoc in ue.ue_policies {
             if reevaluate_ue_policy(udr, assoc).await {
                 ue_pushed += 1;
             }
         }
-        log::debug!("Policy-data change is that of {}", self.ue_id);
+        log::debug!("Policy-data change is that of {}", ue.ue_id);
         // All UEs are read after a new subscription, and most have nothing new.
         let level = match sm > 0 || am || ue_pushed > 0 {
             true => log::Level::Info,
@@ -4554,6 +4574,7 @@ pub(crate) async fn sm_policy_data_changed_in_create(supi: String, sess_id: u64)
     let Some(udr) = udr_after_create(&supi).await else {
         return;
     };
+    let _turn = reevaluation_turn(&supi).await;
     let find = || pcf_self().read().ok()?.sess_find_by_id(sess_id);
     let Some(sess) = find() else {
         return;
@@ -4571,6 +4592,7 @@ pub(crate) async fn am_policy_data_changed_in_create(supi: String) {
     let Some(udr) = udr_after_create(&supi).await else {
         return;
     };
+    let _turn = reevaluation_turn(&supi).await;
     let find = || pcf_self().read().ok()?.ue_am_find_by_supi(&supi);
     let Some(ue_am) = find() else {
         return;

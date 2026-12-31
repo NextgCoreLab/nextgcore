@@ -277,6 +277,11 @@ case "$*" in
   "set env deployment/amf -c amf AMF_NAS_CONGESTION=1") fault not-congested && exit 1; start_amf ;;
   "set env deployment/amf -c amf AMF_NAS_CONGESTION-") fault stays-congested && exit 1; start_amf ;;
   "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 gnb 30 "*" 0016=end")
+    # The AMF has just started again. These are the words of the run on a cluster.
+    echo x >>"${STUB}/asked"
+    if fault no-address || [[ "$(grep -c . "${STUB}/asked")" -le 2 ]]; then
+      echo "no socket to amf:38412: IO::Socket::INET: Bad hostname 'amf'" >&2; exit 1
+    fi
     echo 'ngap=201500340000040001 after=0'
     fault not-told && { echo 'end=none after=30 unanswered=1'; exit; }
     echo 'ngap=001640080000010009400162 after=0' ;;
@@ -422,6 +427,7 @@ no-delivery|mbs-delivery|got=2015,4045,4045 gone=no
 gnb-left|mbs-delivery|got=2015,4045,2045,2046 gone=no
 ue-served|early|answer=00044029000003
 not-congested|overload|the AMF did not start congested back=yes
+no-address|overload|got= back=yes
 not-told|overload|got=2015 back=yes
 stays-congested|overload|got=2015,0016 back=no
 not-passed-on|transfer|to=2015 same=no

@@ -890,7 +890,14 @@ async fn select_slices(
     let knows_groups = ue.gmm_capability.nssrg;
     // #2815, TS 23.501 §5.15.5.2.1 (B): a requested and subscribed slice this AMF does not
     // serve is the NSSF's to decide.
-    let is_needed = known.is_some() || !slices.rejected_in_area.is_empty();
+    // #4003: so are the slices of a UE of another PLMN. It requests those of this PLMN, and is
+    // subscribed to those of its own.
+    let is_mapped = ue.registration_type != gmm_build::registration_type::EMERGENCY
+        && !subscription.slices.is_empty()
+        && crate::operator_barring::is_roaming(ue);
+    let is_needed = known.is_some()
+        || !slices.rejected_in_area.is_empty()
+        || (is_mapped && (!slices.rejected_in_plmn.is_empty() || slices.allowed.is_empty()));
     // `amf.ask_nssf`: for the rest that it says.
     let is_asked = always_ask
         && !subscription.has_none
@@ -925,7 +932,12 @@ async fn select_slices(
         };
         match answer {
             Ok(answer) => {
-                *slices = crate::slice_selection::apply_nssf(std::mem::take(slices), &answer);
+                use crate::slice_selection::{apply_nssf, apply_nssf_to_roamer};
+                let own = std::mem::take(slices);
+                *slices = match is_mapped {
+                    true => apply_nssf_to_roamer(own, &answer, subscription, &supported),
+                    false => apply_nssf(own, &answer),
+                };
                 slices.information = answer.information(ue, subscription);
                 let information = slices.information.as_deref();
                 let without_groups = answer.without_groups(ue, subscription, information);
@@ -933,7 +945,10 @@ async fn select_slices(
                 // NSSF returns. Not at each registration when it is asked at each: only when
                 // the UE has groups to delete.
                 slices.configured = if is_needed {
-                    let configured = answer.configured;
+                    let configured = match is_mapped {
+                        true => answer.configured_for_roamer(&slices.allowed),
+                        false => answer.configured,
+                    };
                     ConfiguredNssai::for_ue(configured, subscription, knows_groups)
                         .or(without_groups)
                 } else {
@@ -944,11 +959,18 @@ async fn select_slices(
                 "No answer from the NSSF ({e}): the registration goes on without it, and the UE \
                  keeps the slice groups and the slice instances it has"
             ),
-            Err(e) => log::warn!(
-                "No slice selection from the NSSF ({e}): the requested S-NSSAIs that are not \
-                 served here are rejected for the registration area, and the registration \
-                 goes on"
-            ),
+            Err(e) => {
+                log::warn!(
+                    "No slice selection from the NSSF ({e}): the requested S-NSSAIs that are \
+                     not served here are rejected for the registration area, and the \
+                     registration goes on"
+                );
+                // Whether these are subscribed is not known without the mapping.
+                if is_mapped {
+                    let unknown = std::mem::take(&mut slices.rejected_in_plmn);
+                    slices.rejected_in_area.extend(unknown);
+                }
+            }
         }
     }
     // §5.15.12.2: "the AMF assumes the UE configuration is not up-to-date". Not of a UE that

@@ -48,6 +48,9 @@
 #                                 gets the session that has it now, and the BSF names it once.
 #   udr-data-set    #3599         The PCF asks no UDR that has no policy data, also not when an SCP
 #                                 searches. When no other is left, the local default applies.
+#   lost-subscription #4002       The UDR has lost the subscription of the PCF, and the policy data
+#                                 changes meanwhile: the AMF and the SMF are told once, after the PCF
+#                                 has subscribed again. Without a change nobody is told.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -57,6 +60,7 @@ set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
 CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding policy-kept am-policy policy-array usage-limit moved-address udr-data-set"
+CASES+=" lost-subscription"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

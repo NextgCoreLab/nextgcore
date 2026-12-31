@@ -2378,6 +2378,7 @@ pub fn build_establishment_accept(
         ipv6_iid,
         sst,
         sd,
+        None,
         dnn,
         cause_5gsm,
         dns_servers,
@@ -2407,6 +2408,8 @@ pub fn build_establishment_accept_with(
     ipv6_iid: [u8; 8],
     sst: u8,
     sd: Option<u32>,
+    // #4011: of the home PLMN of a roamer.
+    home: Option<&crate::home_slice::HomeSlice>,
     dnn: &str,
     cause_5gsm: Option<u8>,
     // `dns_servers`: DNS servers for the ePCO IE (TS 24.501 §6.6.1); empty omits
@@ -2521,13 +2524,7 @@ pub fn build_establishment_accept_with(
 
     // S-NSSAI (IEI 0x22, TLV) — included whenever the AMF supplied an S-NSSAI,
     // i.e. the normal 5G SA case (TS 24.501 §8.3.2.5). smfd-04.
-    let mut snssai = Vec::with_capacity(4);
-    snssai.push(sst);
-    if let Some(sd) = sd {
-        snssai.push(((sd >> 16) & 0xff) as u8);
-        snssai.push(((sd >> 8) & 0xff) as u8);
-        snssai.push((sd & 0xff) as u8);
-    }
+    let snssai = crate::home_slice::nas_value(sst, sd, home);
     msg.push(0x22);
     msg.push(snssai.len() as u8);
     msg.extend_from_slice(&snssai);

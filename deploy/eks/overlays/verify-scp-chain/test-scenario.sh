@@ -66,7 +66,9 @@ if a[1] == 'deploy/udm-2':
     assert a[4:7] == ['--', 'sh', '-c'] and a[7] == 'kill -9 "$(cat /tmp/nf.pid)"', a
     down.add('udm-2')
     end()
-assert a[1] == 'deploy/pcf' and a[-1].startswith('https://nrf:7777/nnrf-disc/v1/nf-instances?target-nf-type=UDM&'), a
+# The NRF gives an NF type that the UDM does not name in allowedNfTypes no UDM.
+assert a[1] == 'deploy/amf' and a[-1] == 'https://nrf:7777/nnrf-disc/v1/nf-instances?target-nf-type=UDM&requester-nf-type=AMF', a
+assert a[a.index('--cert') + 1] == '/etc/nextgcore/certs/amf.crt', a
 gone = BREAK == 'unknown' or BREAK == 'unlisted' and 'udm-2' in down
 end(out='{"nfInstances":[%s]}' % ('' if gone else '{"nfInstanceId":"6b1d7e3c-0000-4000-8000-000000000d12"}'))
 STUB
@@ -113,6 +115,7 @@ for nf in 'amf ausf bsf nssf pcf smf udm udm-2 udr'.split():
     assert env['NEXTGCORE_SBI_SCP_DISCOVERY'] == 'scp', nf
     assert env['NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE'] == '/etc/nextgcore/cca/%s-cca.key' % nf
     assert env['NEXTGCORE_SBI_CCA_CERT_FILE'] == '/etc/nextgcore/cca/%s-cca.crt' % nf
+    assert env.get('SMF_UDM') == ('1' if nf == 'smf' else None), nf
     (v,) = [v for v in pod['volumes'] if v['name'] == 'cca']
     assert v['secret'] == {'secretName': 'nf-tls-%s-cca' % nf, 'defaultMode': 0o440}, nf
 nrf = yaml.safe_load(get('ConfigMap', 'nextgcore-configs')['data']['nrf.yaml'])

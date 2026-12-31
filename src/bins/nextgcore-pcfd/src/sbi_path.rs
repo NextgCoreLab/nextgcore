@@ -652,7 +652,7 @@ pub(crate) async fn deliver_notification(
 ) -> bool {
     let known = crate::policy_create::PolicyCreate::default();
     let to = NotifyTarget {
-        uri: notification_uri,
+        callback_uri: notification_uri,
         alternates,
         consumer: None,
     };
@@ -661,10 +661,10 @@ pub(crate) async fn deliver_notification(
 
 /// Where the notifications of an association go.
 struct NotifyTarget<'a> {
-    uri: &'a str,
-    /// Tried in turn after `uri`.
+    callback_uri: &'a str,
+    /// Tried in turn after `callback_uri`.
     alternates: &'a [String],
-    /// The NF that `uri` leads to.
+    /// The NF that `callback_uri` leads to.
     consumer: Option<&'a Consumer>,
 }
 
@@ -680,7 +680,7 @@ async fn deliver_after_create(
 ) -> bool {
     let mut early_wait = crate::policy_create::FIRST_EARLY_WAIT;
     let alternates = to.alternates.iter().map(|uri| (uri.as_str(), None));
-    for (endpoint_idx, (notify_uri, consumer)) in std::iter::once((to.uri, to.consumer))
+    for (endpoint_idx, (notify_uri, consumer)) in std::iter::once((to.callback_uri, to.consumer))
         .chain(alternates)
         .enumerate()
     {
@@ -753,7 +753,7 @@ fn spawn_notification(
     };
     runtime.spawn(async move {
         let to = NotifyTarget {
-            uri: &uri,
+            callback_uri: &uri,
             alternates: &[],
             consumer: consumer.as_ref(),
         };
@@ -810,7 +810,7 @@ pub fn pcf_sbi_send_am_policy_control_notify(
         let callback = nextgcore_sbi::callback::Callback::NPCF_AM_POLICY_UPDATE;
         let consumer = Consumer::verified(ue_am.owner.as_deref());
         let to = NotifyTarget {
-            uri: &uri,
+            callback_uri: &uri,
             alternates: &ue_am.alt_notif_uris,
             consumer: consumer.as_ref(),
         };

@@ -711,9 +711,8 @@ async fn main() -> Result<()> {
                 nextgcore_metrics::nf::set_ready(true);
                 register(host, port, sbi_scheme).await;
                 // #2979: when the listener runs, as a consumer comes back at once.
-                if let Some(loss) = nextgcore_udrd::data_store::store().lost() {
+                if nextgcore_udrd::data_store::store().lost() {
                     tokio::spawn(nextgcore_udrd::data_restoration::tell_consumers(
-                        loss,
                         UDR_INFO.get(),
                     ));
                 }
@@ -827,9 +826,11 @@ const UDM_CONTEXT_WRITER_NF_TYPES: &[&str] = &["UDM"];
 /// refusal's reason, and what the log calls the access (TS 29.504 §5.2.1.2:
 /// the UDR authorizes per data set). `None`: no NF-type rule here.
 ///
-/// - #2079: the UDM's context-data writes (`nudr-dr:subscription-data`,
-///   `...:registrations:write`); their GETs need no resource scope, so are not
-///   gated.
+/// - #2079: the writes of the UDM's context data, of what the UE acknowledged and of the
+///   provisioned parameters (`nudr-dr:subscription-data`, `...:registrations:write`); their
+///   GETs need no resource scope, so are not gated.
+/// - Every method on the AuthenticationSubscription (`...:authentication-subscription:read`
+///   and `:modify`): the ARPF is in the UDM (TS 23.501 §6.2.7, TS 33.501 §6.1.1).
 /// - #2303: every method on the Ranging/SL UE ID mappings (the three
 ///   `ueid-mappings` scopes). TS 23.586 §4.3.5 has the UDR store the mapping an
 ///   AF provisions, and §4.3.7 has the NEF both request that store and read it
@@ -838,15 +839,23 @@ const UDM_CONTEXT_WRITER_NF_TYPES: &[&str] = &["UDM"];
 ///   is O&M: the state file, or plain HTTP under the `dev` profile.
 fn scope_owner(scope: &str) -> Option<(nextgcore_sbi::types::NfType, &'static str, &'static str)> {
     use nextgcore_sbi::resource_scope::{
+        NUDR_DR_AUTH_SUBSCRIPTION_MODIFY, NUDR_DR_AUTH_SUBSCRIPTION_READ,
         NUDR_DR_REGISTRATIONS_WRITE, NUDR_DR_SUBSCRIPTION_DATA, NUDR_DR_UEID_MAPPINGS_CREATE,
         NUDR_DR_UEID_MAPPINGS_DELETE, NUDR_DR_UEID_MAPPINGS_READ,
     };
     use nextgcore_sbi::types::NfType;
+    if scope == NUDR_DR_AUTH_SUBSCRIPTION_READ || scope == NUDR_DR_AUTH_SUBSCRIPTION_MODIFY {
+        return Some((
+            NfType::Udm,
+            "only the UDM reads or writes the authentication subscription (TS 33.501 §6.1.1)",
+            "authentication subscription access",
+        ));
+    }
     if scope == NUDR_DR_SUBSCRIPTION_DATA || scope == NUDR_DR_REGISTRATIONS_WRITE {
         return Some((
             NfType::Udm,
-            "only the UDM writes this subscription-data context resource (TS 29.505)",
-            "UDM context write",
+            "only the UDM writes this subscription-data resource (TS 29.505)",
+            "UDM data write",
         ));
     }
     if [
@@ -1679,8 +1688,8 @@ fn subscriber_gpsis(
 
 /// `GET`/`PATCH /subscription-data/{ueId}/pp-data` — TS 29.505 §5.2.13.
 ///
-/// The UE-level Parameter Provision document. A `PUT` is accepted as well as
-/// PATCH so an operator (or the webui) can provision the document in one step;
+/// The UE-level Parameter Provision document, which the UDM writes. A `PUT` is accepted as
+/// well as PATCH so that the document can be provisioned in one step;
 /// TS 29.505 defines GET and PATCH, and PATCH on an absent document would
 /// otherwise have no way to ever start.
 fn handle_pp_data(supi: &str, method: &str, request: &SbiRequest) -> SbiResponse {
@@ -6028,6 +6037,7 @@ mod tests {
     mod conditional_requests;
     mod policy_data_notify;
     mod slice_change_tests;
+    mod udm_data_tests;
     mod usage_mon;
 
     use super::*;
@@ -10494,10 +10504,10 @@ udr:
         );
         assert_eq!(refused(&req("GET", None, None), true), None);
         // Resources outside the table are not gated here.
-        let mut pp =
-            SbiRequest::patch("/nudr-dr/v2/subscription-data/imsi-001010000020792/pp-data");
-        pp.peer_cert_nf_types = vec!["PCF".to_string()];
-        assert_eq!(refused(&pp, true), None);
+        let mut other =
+            SbiRequest::patch("/nudr-dr/v2/policy-data/ues/imsi-001010000020792/am-data");
+        other.peer_cert_nf_types = vec!["PCF".to_string()];
+        assert_eq!(refused(&other, true), None);
     }
 
     /// #2079: through the real handler (`udr_sbi_request_handler`) a PCF
