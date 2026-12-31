@@ -618,21 +618,22 @@ case_n2_handover() {
   seen+=" errors=$(ngap '(in|out)' initiating/9 "${S}/tap.txt" "${S}/tap2.txt" | wc -l | tr -d ' ')"
 }
 case_cancel_for_release() {
-  local two='{type: Ipv4, s_nssai: {sst: 1, sd: null}, apn: "internet", is_emergency: false}' uri status host
+  local uri status host
   # The UE goes to the cell of the base's gNB, PCI 16. gnb-ran takes that for the cell of gnb2-ran,
   # whose NCI gives the same PCI, and gnb2-ran is stopped: the preparation has no answer.
   start_gnb 'sim_position: {x: 120, y: 0, z: 0}' 'handover_neighbours: [{nci: 0x000000400, tac: 1}]' 'ngap_tngreloc_prep_secs: 30' \
     && start_gnb2 'nci: 0x000000400' 'sim_position: {x: 500, y: 0, z: 0}' || return
-  walk 45 5 50 85
+  walk 45 3 45 85
   host="$(sed -nE 's/^gnb_search_list: .*"gnb2-ran\.([^"]+)".*/\1/p' <<<"${walk[0]}")"
   # In single quotes the name stays that of the base's gNB.
-  start_ue 1001 "gnb_search_list: [\"gnb.${host}\", 'gnb.${host}']" 'sim_position: {x: 85, y: 0, z: 0}' "${walk[2]}" \
-    "sessions: [${two}, ${two}]" || return
+  start_ue 1001 "gnb_search_list: [\"gnb.${host}\", 'gnb.${host}']" 'sim_position: {x: 85, y: 0, z: 0}' "${walk[2]}" || return
+  # Not a second entry in `sessions`: the UE asks once for two that are the same.
   two_sessions() { (($(addresses | wc -l) == 2)); }
-  wait_for 30 two_sessions || { seen="the UE has not two sessions"; return; }
+  [[ "$(new_session)" == yes ]] && wait_for 30 two_sessions || { seen="the UE has not two sessions"; return; }
   uri="$(dereg_uri 1001 smf-registrations/1)"
   [[ -n "${uri}" ]] || { seen="the UDM has no registration of the SMF for session 1"; return; }
-  signal gnb2-ran nr-gnb STOP || { seen="gnb2-ran is not stopped"; return; }
+  # Not sooner: without an answer for some 50 s its association is lost, and the AMF knows no such gNB.
+  await 60 ue moves && signal gnb2-ran nr-gnb STOP || { seen="gnb2-ran is not stopped"; return; }
   await 90 gnb ho-required || { seen="no handover was asked for"; return; }
   status="$(post udm "${uri}" '{"deregReason": "PDU_SESSION_REACTIVATION_REQUIRED", "accessType": "3GPP_ACCESS", "pduSessionId": 1}')"
   await 30 ue session-released 1
@@ -723,7 +724,7 @@ case_srb2() {
   seen="srb2=$(count gnb srb2) re-established=${again} session=$(new_session)"
   await 180 gnb2 ho-notify
   seen+=" notified=$(count gnb2 ho-notify) session=$(new_session)"
-  start_ues 1 1010 'sessions: []' && await 60 ue registered || { seen+=" and the UE without a session is not registered"; return; }
+  start_ues 1 1010 'sessions: []' 'no_default_session: true' && await 60 ue registered || { seen+=" and the UE without a session is not registered"; return; }
   sleep 3
   lose_radio 5
   await_n 60 2 ue registered

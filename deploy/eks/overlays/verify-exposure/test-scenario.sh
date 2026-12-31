@@ -33,6 +33,8 @@ for name, replicas in (('nef', 1), ('af', 1), ('ees', 1), ('ue-exposure', 0), ('
 for name, row in (('nef', 'nef'), ('udr-2', 'udr-2')):
     env = {e['name']: e.get('value') for e in get('Deployment', name)['spec']['template']['spec']['containers'][0]['env']}
     assert ids[row] in env.values() and env['NEXTGCORE_NRF_TLS_CLIENT_CERT'].endswith(f'/{row}.crt')
+smf = {e['name']: e.get('value') for e in get('Deployment', 'smf')['spec']['template']['spec']['containers'][0]['env']}
+assert smf['SMF_UDM'] == '1' # or it knows no framed routes
 ours = {d['metadata']['name']: d['spec'] for d in docs if d['kind'] == 'Service' and d['metadata']['name'] in ('nef', 'af', 'gnb-2')}
 assert len(ours) == 3 and all(s.get('type', 'ClusterIP') == 'ClusterIP' for s in ours.values())
 nef = {k: yaml.safe_load(v)['nef'] for k, v in get('ConfigMap', 'verify-exposure-nef')['data'].items()}
@@ -208,9 +210,12 @@ t8() { # BODY
     problem 503 'the network function in charge cannot be reached' ''; return
   fi
   if [[ "$(config)" == consent ]]; then
-    if [[ "$1" != *'"supportedFeatures":"4000000","revocationNotifUri":'* ]] && ! fault any-feature; then
+    local features=0
+    if [[ "$1" =~ \"supportedFeatures\":\"([0-9A-Fa-f]+)\" ]]; then features=$((16#${BASH_REMATCH[1]})); fi
+    if [[ "$1" != *'"revocationNotifUri":'* ]] || ! ((features & 0x4000000)) && ! fault any-feature; then
       problem 403 'User consent is required' CONSENT_REVOCATION_NOT_SUPPORTED; return
     fi
+    if ! ((features & 0x20004)) && ! fault any-feature; then problem 400 'the event needs its feature' EVENT_FEATURE_MISMATCH; return; fi
     if ! has consent && ! fault no-question; then problem 403 'The user has not agreed to this' USER_CONSENT_NOT_GRANTED; return; fi
   fi
   location
@@ -389,7 +394,8 @@ case "$*" in
     for nf in ${list//,/ }; do
       if has "no-${nf}"; then continue; fi
       printf '%s=%s ' "${nf}" "$(fault restarted && [[ "${nf}" == udr ]] && echo 1 || echo 0)"
-    done ;;
+    done
+    printf 'e2e-tools=0 ' ;; # beside the UPF on OpenShift
   *) echo "unexpected: kubectl $*" | tee -a "${FILES}/unexpected" >&2; exit 1 ;;
 esac
 STUB

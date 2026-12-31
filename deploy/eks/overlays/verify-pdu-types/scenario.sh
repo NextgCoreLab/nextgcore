@@ -266,8 +266,11 @@ steps_arp-proxy() {
   for smf in smf-proxies smf-types; do
     seen+="$([[ "${smf}" == smf-proxies ]] && echo 'on: ' || echo '; off: ')"
     ues "${smf}" Ethernet Ethernet && with_address ue-1 192.0.2.11/24 && with_address ue-2 192.0.2.12/24 || return
-    # With its own request the UE shows its address.
-    pings ue-1 "${HOST}" >/dev/null
+    # The UPF learns the address from an answer of the UE to a request of the host, which every UE
+    # has got. A host that has an entry for the UE from an earlier case would not ask.
+    in_pod upf ip neigh flush dev tap0 >>"${S}/addresses.txt" 2>&1
+    pings upf 192.0.2.11 >/dev/null
+    in_pod upf ip neigh show dev tap0 >"${S}/neighbours-${smf}.txt" 2>&1
     asks arp "${HOST}" 192.0.2.11 upf_ethernet_arp_answers_total || return
   done
 }

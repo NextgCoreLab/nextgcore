@@ -286,6 +286,7 @@ case "$*" in
     for a in "$@"; do
       case "${a}" in --from-file=*) f="${a#--from-file=}"; cp "${f#*=}" "${STUB}/other-${f%%=*}" || exit 1 ;; esac
     done ;;
+  "label secret n2-gnb-other-ca nextg.io/scenario=verify-n2-dtls") : >"${STUB}/labelled" ;;
   "delete secret n2-gnb-other-ca --ignore-not-found") count deleted ;;
   "patch deployment n2-gnb --type strategic -p "*)
     python3 -c 'import json, sys
@@ -326,6 +327,7 @@ cmp -s "${g}/other-ca.crt" "${T}/pki/ca.crt" && ! openssl verify -CAfile "${g}/o
   && openssl x509 -in "${g}/other-tls.crt" -noout -text | grep -q 'DNS:n2-gnb.n2.example' \
   && ok "wrong-ca: the right name, and trust in the right CA" || nok "wrong-ca: its certificate"
 [[ -z "$(find "${T}/good/scenario" -name '*.key')" && -e "${g}/deleted" ]] && ok "wrong-ca: no key is left" || nok "wrong-ca: a key is left"
+[[ -e "${g}/labelled" ]] && ok "wrong-ca: the teardown finds the Secret by its label" || nok "wrong-ca: the Secret has no label"
 for c in required wrong-ca other-gnb plain-gnb amf-restart; do
   run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
     && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }

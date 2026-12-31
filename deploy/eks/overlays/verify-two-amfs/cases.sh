@@ -8,6 +8,7 @@ both_at_gnb() { # gNB 0 is connected to both AMFs
   gnb "amf_configs: [{address: ${AMF_HOST}, port: 38412}, {address: ${AMF_HOST/amf./amf-2.}, port: 38412}]" "$@" \
     && start_gnbs && await_n 60 2 gnb-0 ng-setup || { seen="${seen:-the gNB has not both AMFs}"; return 1; }
 }
+accepted() { echo $(($(count "$1" service-accept) + $(count "$1" accept-in-setup))); } # AMF: with sessions to set up or without
 case_amf_choice() {
   local first second one two good
   amfs "${SAME_SET}" 's/^( *)amf_name: .*/&\
@@ -19,7 +20,7 @@ case_amf_choice() {
   # shellcheck disable=SC2016  # expanded in the pod
   good="$(on ue-two sh -c 'for t in $(ls /sys/class/net | grep uesimtun); do
       ping -c 1 -W 15 -I "$t" 10.45.0.1 >/dev/null 2>&1 && echo good & done; wait' | grep -c good)"
-  one="$(count amf service-accept)" two="$(count amf-2 service-accept)"
+  one="$(accepted amf)" two="$(accepted amf-2)"
   seen="first=${first} second=${second} accepted-as-registered=$(yes_no test "${one}+${two}" = "${first}+${second}")"
   seen+=" registrations=$(count ue registering) ping=${good}"
 }
@@ -36,7 +37,7 @@ case_amf_set() {
   sleep 5 # the store has the UE as it is now
   stop amf || { seen+=" and the first AMF does not stop"; return; }
   wait_for 60 answered
-  seen+=" taken-over=$(count amf-2 taken-over) accepted=$(count amf-2 service-accept) ping=$(ping_dn)"
+  seen+=" taken-over=$(count amf-2 taken-over) accepted=$(accepted amf-2) ping=$(ping_dn)"
   wait_for 30 is_stored_at second
   seen+=" stored=$(stored_at)"
   n="$(count gnb-0 ng-setup)"

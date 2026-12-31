@@ -38,3 +38,12 @@ configMapGenerator:
       - ees.sh
 generatorOptions:
   disableNameSuffixHash: true
+patches:
+  # The SMF reads the framed routes in the subscription (case framed).
+  - target:
+      kind: Deployment
+      name: smf
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SMF_UDM, value: "1"}
