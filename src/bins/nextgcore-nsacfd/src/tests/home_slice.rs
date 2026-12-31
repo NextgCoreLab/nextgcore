@@ -49,14 +49,14 @@ fn counts(slice: &SNssai) -> (u64, u64) {
 
 fn own_item(flag: &str) -> serde_json::Value {
     json!({
-        "updateFlag": flag, "snssai": {"sst": SST}, "nsacMode": "VPLMN_NSAC_ADMISSION",
+        "updateFlag": flag, "snssai": {"sst": SST}, "nsacMode": "VPLMN_ADMISSION",
         "plmnId": {"mcc": "999", "mnc": "70"},
     })
 }
 
 fn home_item(flag: &str) -> serde_json::Value {
     json!({
-        "updateFlag": flag, "snssai": {"sst": SST}, "nsacMode": "VPLMN_NSAC_ADMISSION",
+        "updateFlag": flag, "snssai": {"sst": SST}, "nsacMode": "VPLMN_ADMISSION",
         "plmnId": {"mcc": "262", "mnc": "01"}, "servingPlmnId": {"mcc": "999", "mnc": "70"},
     })
 }
@@ -105,6 +105,15 @@ async fn both_slices_of_a_roamer_are_counted_and_given_back_4020() {
         assert_eq!((counts(&own), counts(&home)), (one, one), "{what}");
         assert_eq!(send(port, what, "imsi-1", &both("DECREASE")).await.0, 204);
         assert_eq!((counts(&own), counts(&home)), ((0, 0), (0, 0)), "{what}");
+    }
+
+    // Alone it counts for its PLMN too, as there is a maximum.
+    for (flag, one) in [("INCREASE", 1), ("DECREASE", 0)] {
+        assert_eq!(
+            send(port, "pdus", "imsi-1", &[home_item(flag)]).await.0,
+            204
+        );
+        assert_eq!((counts(&own), counts(&home)), ((0, 0), (0, one)), "{flag}");
     }
     server.stop().await.expect("stop");
 }
