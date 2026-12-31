@@ -10158,6 +10158,11 @@ udr:
             let client = &client;
             async move { client.send_request(req).await.expect("response") }
         };
+        let _dbi = DbiTestStore::enable().await;
+        nextgcore_dbi::test_store::provision_subscriber_document(
+            "imsi-001010000020791",
+            ambr_document("001010000020791", 1, 2),
+        );
         let supi = "imsi-001010000020791";
         // #2113: the stand-in tokens' subject; the NRF vouches for it as a UDM
         // (here seeded), so a token's scope decides.
@@ -10248,6 +10253,24 @@ udr:
         .await;
         let stored = send(SbiRequest::get(c("smsf-non-3gpp-access")), &other).await;
         let udm_delete = send(ctx_write_2079("DELETE", &c("ip-sm-gw"), None), &udm).await;
+
+        // #3971: what a UE has acknowledged. The refused writes of it stored nothing.
+        let path = format!("{ue}/ue-update-confirmation-data/subscribed-snssais");
+        let ack = json!({
+            "provisioningTime": "2026-12-30T08:00:00Z", "ueUpdateStatus": "ACK_RECEIVED"
+        });
+        let read_slices = send(
+            SbiRequest::get(data_store::provisioned_data_path(supi, "am-data")),
+            &other,
+        );
+        assert_eq!(read_slices.await.status, 200);
+        let refused = send(ctx_write_2079("PUT", &path, Some(ack.clone())), &other).await;
+        let not_stored = send(SbiRequest::get(&path), &other).await;
+        let taken = send(ctx_write_2079("PUT", &path, Some(ack.clone())), &udm_alt).await;
+        let acknowledged = send(SbiRequest::get(&path), &other).await;
+        let statuses = [&refused, &not_stored, &taken, &acknowledged].map(|r| r.status);
+        assert_eq!(statuses, [403, 404, 204, 200]);
+        assert_eq!(json_of(&acknowledged), ack);
         udr.stop().await.expect("stop");
 
         let challenge = |r: &SbiResponse| {
