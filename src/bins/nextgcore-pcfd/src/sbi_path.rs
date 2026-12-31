@@ -3905,21 +3905,24 @@ pub fn pcf_sess_deregister_bsf_binding(binding_id: String) {
         crate::bsf_reconcile::park(&binding_id);
         return;
     };
-    handle.spawn(async move {
-        match pcf_deregister_bsf_binding(&binding_id).await {
-            BsfDeregistration::Delivered => {
-                log::info!("PCF binding {binding_id} deregistered from BSF")
-            }
-            BsfDeregistration::Refused(status) => log::warn!(
-                "BSF refused the deregistration of binding {binding_id} ({status}); not retried"
-            ),
-            // #1877: retried until the BSF takes it, rather than left there.
-            BsfDeregistration::Failed(why) => {
-                log::warn!("BSF binding {binding_id} deregistration failed ({why}); parked");
-                crate::bsf_reconcile::park(&binding_id);
-            }
+    handle.spawn(end_bsf_binding(binding_id));
+}
+
+/// Deregister `binding_id` at the BSF; what fails is retried by [`crate::bsf_reconcile`].
+pub(crate) async fn end_bsf_binding(binding_id: String) {
+    match pcf_deregister_bsf_binding(&binding_id).await {
+        BsfDeregistration::Delivered => {
+            log::info!("PCF binding {binding_id} deregistered from BSF")
         }
-    });
+        BsfDeregistration::Refused(status) => log::warn!(
+            "BSF refused the deregistration of binding {binding_id} ({status}); not retried"
+        ),
+        // #1877: retried until the BSF takes it, rather than left there.
+        BsfDeregistration::Failed(why) => {
+            log::warn!("BSF binding {binding_id} deregistration failed ({why}); parked");
+            crate::bsf_reconcile::park(&binding_id);
+        }
+    }
 }
 
 #[cfg(test)]

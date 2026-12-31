@@ -62,6 +62,7 @@ pub mod policy_create; // #3921: what changes while an AM or SM policy create is
 pub mod policy_data_change; // #2966: the UEs of a policy data notification
 pub mod policy_data_sub; // #1458: the UDR policy-data subscription maintainer
 pub mod qos_mon; // #2221: the authorised QoS monitoring policy (qosMonDecs / refQosMon)
+pub mod reused_address; // #4054: an SMF gives the address of a lost session out again
 pub mod rule_status; // #2315: the SMF's PCC rule reports, and the rules held back for them
 pub mod sbi_path;
 /// #1402: the operator setting `pcf.policy.session_ambr_cap`.

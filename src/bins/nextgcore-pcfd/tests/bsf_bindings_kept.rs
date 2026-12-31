@@ -18,6 +18,22 @@ const SM_POLICIES: &str = "/npcf-smpolicycontrol/v1/sm-policies";
 /// Whether the NRF knows a BSF.
 static BSF_IS_UP: AtomicBool = AtomicBool::new(true);
 
+/// What the BSF has done, without the queries.
+static BSF_DID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes its time for a delete: what does not wait for it is done before.
+async fn the_bsf(req: SbiRequest) -> SbiResponse {
+    let method = req.header.method.clone();
+    if method == "DELETE" {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let answer = nextgcore_bsfd::bsf_sbi_request_handler(req).await;
+    if method != "GET" {
+        BSF_DID.lock().unwrap().push(method);
+    }
+    answer
+}
+
 struct Peers {
     bsf: SbiServer,
     nrf: SbiServer,
@@ -62,7 +78,8 @@ async fn peers() -> Peers {
         nf_instance_id: PCF_ID.to_string(),
     });
     BSF_IS_UP.store(true, Ordering::SeqCst);
-    let (bsf, bsf_port) = listen(nextgcore_bsfd::bsf_sbi_request_handler).await;
+    BSF_DID.lock().unwrap().clear();
+    let (bsf, bsf_port) = listen(the_bsf).await;
     let (nrf, nrf_port) = listen(move |req: SbiRequest| async move {
         if !req.header.uri.contains("/nnrf-disc/") {
             return SbiResponse::with_status(404);
@@ -418,5 +435,139 @@ async fn an_ethernet_session_is_found_by_its_mac_address_2869() {
         "no address left"
     );
     delete(&policy).await;
+    peers.stop().await;
+}
+
+const SMF: &str = "4053aaaa-0000-4000-8000-0000000000a1";
+
+/// The session of a UE at [`SMF`], with `with` in the create.
+async fn at_the_smf(supi: &str, psi: u8, with: Value) -> String {
+    let mut body = json!({ "smfId": SMF, "pduSessionId": psi });
+    for (name, value) in with.as_object().unwrap() {
+        body[name] = value.clone();
+    }
+    create(supi, "IPV4V6", body).await.0
+}
+
+/// An AF that remembers where it was called.
+async fn an_af() -> (
+    SbiServer,
+    u16,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let (server, port) = listen(move |req: SbiRequest| {
+        seen.lock().unwrap().push(req.header.uri.clone());
+        async { SbiResponse::with_status(204) }
+    })
+    .await;
+    (server, port, calls)
+}
+
+/// An SMF that lost its sessions gives their addresses out again, and deletes none of the old
+/// policy associations: an AF that asks for the UE of the address must find the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ue_that_got_the_address_of_a_lost_session_is_found_4054() {
+    let peers = peers().await;
+    let (af, af_port, calls) = an_af().await;
+    let ip = json!({ "ipv4Address": "10.40.53.1" });
+    let old = at_the_smf("imsi-001010000040531", 5, ip.clone()).await;
+    assert_eq!(
+        found("ipv4Addr", "10.40.53.1").await["supi"],
+        "imsi-001010000040531"
+    );
+    assert!(soon(|| binding_of(&old).is_some()).await);
+    let af_session = json!({ "ascReqData": {
+        "notifUri": format!("http://127.0.0.1:{af_port}/af"),
+        "suppFeat": "0", "ueIpv4": "10.40.53.1"
+    }});
+    let app_sessions = "/npcf-policyauthorization/v1/app-sessions";
+    assert_eq!(pcf(app_sessions, af_session).await.status, 201);
+
+    let new = at_the_smf("imsi-001010000040532", 5, ip).await;
+    assert!(soon(|| binding_of(&new).is_some()).await);
+    assert_eq!(
+        found("ipv4Addr", "10.40.53.1").await["supi"],
+        "imsi-001010000040532"
+    );
+    assert_eq!(session_of("10.40.53.1"), Some(new.clone()));
+    // Never two of them, for which an AF gets a 400.
+    assert_eq!(*BSF_DID.lock().unwrap(), ["POST", "DELETE", "POST"]);
+    let told = || {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|uri| uri.ends_with("/af/terminate"))
+    };
+    assert!(soon(told).await, "the AF of the old session");
+
+    // The delete of the old one was on the way.
+    delete(&old).await;
+    let again = pcf(&format!("{SM_POLICIES}/{old}/delete"), json!({})).await;
+    assert_eq!(again.status, 404);
+    found("ipv4Addr", "10.40.53.1").await;
+    delete(&new).await;
+    af.stop().await.ok();
+    peers.stop().await;
+}
+
+/// The binding for `name`=`value` once it is the one of `supi`.
+async fn found_of(supi: &str, name: &str, value: &str) -> bool {
+    for _ in 0..1000 {
+        if let (200, binding) = discover(name, value).await {
+            if binding["supi"] == supi {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// The address comes with an update, and a session that has another one keeps that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_with_another_address_loses_the_one_only_4054() {
+    let peers = peers().await;
+    let supi = |n: u8| format!("imsi-00101000004054{n}");
+    let (v4, v6) = ("10.40.54.1", "2001:db8:4054:1::/64");
+    let both = json!({ "ipv4Address": v4, "ipv6AddressPrefix": v6 });
+    let old = at_the_smf(&supi(1), 5, both).await;
+    let new = at_the_smf(&supi(2), 5, json!({ "ipv4Address": "10.40.54.2" })).await;
+    assert!(soon(|| binding_of(&old).is_some() && binding_of(&new).is_some()).await);
+    let held = binding_of(&old);
+
+    update(&new, json!({ "ipv4Address": v4 })).await;
+    assert!(found_of(&supi(2), "ipv4Addr", v4).await);
+    assert!(found_of(&supi(1), "ipv6Prefix", v6).await);
+    assert_eq!(binding_of(&old), held, "it lives");
+    assert_eq!(session_of("2001:db8:4054:1::9"), Some(old.clone()));
+
+    update(&new, json!({ "ipv6AddressPrefix": v6 })).await;
+    assert!(found_of(&supi(2), "ipv6Prefix", v6).await);
+    assert_eq!(binding_of(&old), None, "it had no other address");
+    delete(&new).await;
+    peers.stop().await;
+}
+
+/// A UE that gets its address again keeps its new session, whatever its PDU session ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_ue_can_have_its_address_again_4054() {
+    let peers = peers().await;
+    let supi = "imsi-001010000040551";
+    let ip = json!({ "ipv4Address": "10.40.55.1" });
+    let first = at_the_smf(supi, 5, ip.clone()).await;
+    let second = at_the_smf(supi, 5, ip.clone()).await;
+    let third = at_the_smf(supi, 6, ip.clone()).await;
+    assert!(soon(|| binding_of(&third).is_some()).await);
+    assert_eq!(session_of("10.40.55.1"), Some(third.clone()));
+    found("ipv4Addr", "10.40.55.1").await;
+    for gone in [&first, &second] {
+        assert_eq!(binding_of(gone), None);
+    }
+    update(&third, ip).await;
+    found("ipv4Addr", "10.40.55.1").await;
+    delete(&third).await;
     peers.stop().await;
 }
