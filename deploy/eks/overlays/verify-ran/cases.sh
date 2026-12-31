@@ -135,9 +135,6 @@ case_new_rrc_connection() {
 }
 case_drb_setup_again() {
   local i psi pings="" n
-  # Without keys the gNB may use an identity again (TS 38.331 §5.3.1.2).
-  nf_with smf 's/^( *)mtu: .*/&\
-\1up_security: [{integrity: NOT_NEEDED, confidentiality: REQUIRED}]/' || return
   start_gnb && start_ue 1001 || return
   for i in 1 2 3; do
     psi="$(sessions | head -1)" n="$(count ue session-active)"

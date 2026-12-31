@@ -277,7 +277,7 @@ class Cluster(dict):
         ue = self['ue']
         ue['drb'] = ue.get('drb', 0) + 1
         # Without keys an identity that is free again is used again.
-        if self.case('drb-setup-again') and ('confidentiality: REQUIRED' not in self.config('smf.yaml') or fault('one-drb')):
+        if self.case('drb-setup-again') and not fault('other-drb'):
             ue['drb'] = 1
         self.say('gnb', 'drb-setup', 1, 1, f'DRB {ue["drb"]} <- QFIs [1]')
         self.say('gnb', 'tunnel', 1, 1, '0x1', '0x2a')

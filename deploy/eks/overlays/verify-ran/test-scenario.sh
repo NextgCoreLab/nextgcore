@@ -145,7 +145,7 @@ identity-1 access-barring identity-1=1
 no-new-connection new-rrc-connection new=0 old-id-released=no
 same-ran-id new-rrc-connection other-id=no
 gnb.release-request=2=9 new-rrc-connection old-id-released=no
-one-drb drb-setup-again drbs=1
+other-drb drb-setup-again drbs=4
 reestablish drb-setup-again re-established=3
 -gnb.path-switched path-switch-key ncc=none
 old-ncc path-switch-key ue-ncc=0
