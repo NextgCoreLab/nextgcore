@@ -336,6 +336,8 @@ pub struct NssfAnswer {
     pub allowed: Vec<SNssai>,
     pub rejected_in_plmn: Vec<SNssai>,
     pub rejected_in_ta: Vec<SNssai>,
+    /// The `allowed` ones that have a `mappedHomeSnssai`, with it.
+    pub mapped: Vec<ConfiguredSlice>,
     /// `configuredNssai`, for the UE.
     pub configured: Vec<ConfiguredSlice>,
     /// `candidateAmfList`, `targetAmfSet`: the AMFs for the UE.
@@ -375,6 +377,15 @@ impl NssfAnswer {
                 .iter()
                 .filter_map(|s| snssai_from_json(&s["allowedSnssai"]))
                 .collect(),
+            mapped: allowed
+                .iter()
+                .filter_map(|s| {
+                    Some(ConfiguredSlice {
+                        s_nssai: snssai_from_json(&s["allowedSnssai"])?,
+                        home: Some(snssai_from_json(&s["mappedHomeSnssai"])?),
+                    })
+                })
+                .collect(),
             rejected_in_plmn: list("rejectedNssaiInPlmn"),
             rejected_in_ta: list("rejectedNssaiInTa"),
             configured: v["configuredNssai"]
@@ -405,6 +416,10 @@ impl NssfAnswer {
         let slices = |list: &[SNssai]| -> Vec<Value> { list.iter().map(snssai_to_json).collect() };
         let allowed = self.allowed.iter().map(|s| {
             let mut one = json!({ "allowedSnssai": snssai_to_json(s) });
+            let mapped = self.mapped.iter().find(|m| m.s_nssai == *s);
+            if let Some(home) = mapped.and_then(|m| m.home.as_ref()) {
+                one["mappedHomeSnssai"] = snssai_to_json(home);
+            }
             let of_it = self.instances.iter().filter(|i| i.s_nssai == *s);
             let instances: Vec<Value> = of_it.filter_map(|i| i.to_json()).collect();
             if !instances.is_empty() {
@@ -445,6 +460,25 @@ impl NssfAnswer {
             ..Self::from_json(&answer)
         };
         Some(answer).filter(|answer| !answer.allowed.is_empty())
+    }
+
+    /// The S-NSSAI of the home PLMN that it maps `s` to.
+    fn home_of(&self, s: &SNssai) -> Option<&SNssai> {
+        let mut all = self.mapped.iter().chain(&self.configured);
+        all.find_map(|m| m.home.as_ref().filter(|_| normal(&m.s_nssai) == normal(s)))
+    }
+
+    /// The Configured NSSAI for a UE of another PLMN: what it says, else the slices of
+    /// `allowed` with their mapping. The subscription has none of this PLMN.
+    pub(crate) fn configured_for_roamer(&self, allowed: &[SNssai]) -> Vec<ConfiguredSlice> {
+        if !self.configured.is_empty() {
+            return self.configured.clone();
+        }
+        let of_allowed = allowed.iter().map(|s| ConfiguredSlice {
+            s_nssai: s.clone(),
+            home: self.home_of(s).cloned(),
+        });
+        of_allowed.collect()
     }
 
     /// What it says about the slices of `ue` beside which are allowed. `None` when it says
@@ -519,6 +553,62 @@ pub fn apply_nssf(mut own: Selection, answer: &NssfAnswer) -> Selection {
     own
 }
 
+/// [`apply_nssf`] for a UE of another PLMN (#4003, TS 23.501 §5.15.5.2.1 (B)). It requests
+/// S-NSSAIs of this PLMN, and its subscription has those of its own: `own` has compared them
+/// without a mapping, so the NSSF decides which are allowed. Of these it gets the ones that are
+/// `supported` here, and whose S-NSSAI of the home PLMN is subscribed where the answer says it.
+/// What the answer does not name stays as in `own`, and so does the Allowed NSSAI when none of
+/// the answer's can be taken.
+pub fn apply_nssf_to_roamer(
+    own: Selection,
+    answer: &NssfAnswer,
+    subscription: &Subscription,
+    supported: &[SNssai],
+) -> Selection {
+    let is_subscribed = |home: &SNssai| {
+        let mut all = subscription.slices.iter();
+        all.any(|x| normal(&x.s_nssai) == normal(home))
+    };
+    let mut allowed: Vec<SNssai> = Vec::new();
+    for s in answer.allowed.iter().map(normal) {
+        let served = supported.is_empty() || holds(supported, &s);
+        if served && answer.home_of(&s).is_none_or(is_subscribed) && !allowed.contains(&s) {
+            allowed.push(s);
+        }
+    }
+    allowed.truncate(MAX_ALLOWED);
+    if allowed.is_empty() {
+        allowed.clone_from(&own.allowed);
+    }
+    let mut out = Selection {
+        no_common_group: own.no_common_group,
+        ..Selection::default()
+    };
+    out.no_common_group.retain(|s| !holds(&allowed, s));
+    // A default one that is not allowed was not requested: only what the NSSF rejects is told.
+    let dropped = own.allowed.into_iter().map(|s| (s, None));
+    let in_plmn = own.rejected_in_plmn.into_iter().map(|s| (s, Some(true)));
+    let in_area = own.rejected_in_area.into_iter().map(|s| (s, Some(false)));
+    for (s, own) in dropped.chain(in_plmn).chain(in_area) {
+        let is_subscribed = answer.home_of(&s).is_some_and(is_subscribed);
+        let of_the_plmn = if holds(&answer.rejected_in_plmn, &s) {
+            Some(true)
+        } else if holds(&answer.rejected_in_ta, &s) {
+            Some(false)
+        } else {
+            own.map(|of_the_plmn| of_the_plmn && !is_subscribed)
+        };
+        match of_the_plmn {
+            _ if holds(&allowed, &s) => {}
+            Some(true) => out.rejected_in_plmn.push(s),
+            Some(false) => out.rejected_in_area.push(s),
+            None => {}
+        }
+    }
+    out.allowed = allowed;
+    out
+}
+
 /// The request target of the Nnssf_NSSelection Get for a registration (TS 29.531
 /// §5.2.2.2.2, Table 6.1.3.2.3.1-1).
 fn nssf_target(nf_id: &str, ue: &AmfUe, subscription: &Subscription) -> String {
@@ -560,13 +650,10 @@ fn nssf_target(nf_id: &str, ue: &AmfUe, subscription: &Subscription) -> String {
         nextgcore_sbi::uri_encode::encode_query_value(&v.to_string()).to_string()
     };
     // The PLMN of the SUPI, for a UE of another PLMN than the serving one.
-    let home = if crate::operator_barring::is_roaming(ue) {
-        let home = &ue.home_plmn_id;
-        let home = serde_json::json!({ "mcc": home.mcc(), "mnc": home.mnc() });
-        format!("&home-plmn-id={}", encode(&home))
-    } else {
-        String::new()
-    };
+    let home = crate::operator_barring::home_plmn(ue).filter(|home| *home != ue.nr_tai.plmn_id);
+    let home = home.map(|home| serde_json::json!({ "mcc": home.mcc(), "mnc": home.mnc() }));
+    let home = home.map(|home| format!("&home-plmn-id={}", encode(&home)));
+    let home = home.unwrap_or_default();
     format!(
         "/nnssf-nsselection/v2/network-slice-information?nf-type=AMF&nf-id={nf_id}\
          &slice-info-request-for-registration={}&tai={}{home}",
@@ -831,6 +918,87 @@ mod tests {
         assert_eq!(got.rejected_in_area, vec![s(3), s(4)]);
         // An answer that allows nothing served here changes nothing.
         assert_eq!(apply_nssf(own.clone(), &NssfAnswer::default()), own);
+    }
+
+    /// #4003: of a roamer the NSSF's answer decides, with its mapping. `own` is what the
+    /// comparison without it gives for a subscription of SST 1 (default) and 2 at home.
+    #[test]
+    fn the_nssf_decides_for_a_roamer_4003() {
+        let subscription = Subscription {
+            slices: subscribed(&[s(1)], &[s(2)]),
+            ..Subscription::default()
+        };
+        let supported = [s(1), s(5), s(6), s(7)];
+        let allowed = |list: &[(u8, Option<u8>)]| {
+            let list = list.iter().map(|(sst, home)| {
+                let mut one = serde_json::json!({ "allowedSnssai": { "sst": sst } });
+                if let Some(home) = home {
+                    one["mappedHomeSnssai"] = serde_json::json!({ "sst": home });
+                }
+                one
+            });
+            let list: Vec<_> = list.collect();
+            serde_json::json!({ "allowedNssaiList":
+                [{ "allowedSnssaiList": list, "accessType": "3GPP_ACCESS" }] })
+        };
+        let with = |list: &[(u8, Option<u8>)], member: &str, value| {
+            let mut answer = allowed(list);
+            answer[member] = value;
+            answer
+        };
+        let sst = |sst: u8| serde_json::json!([{ "sst": sst }]);
+        let all = |list: &[u8]| -> Vec<SNssai> { list.iter().map(|sst| s(*sst)).collect() };
+        let (five, both) = ([(5, Some(1))], [(5, Some(1)), (6, Some(2))]);
+        let six = serde_json::json!([{ "configuredSnssai": { "sst": 6 },
+            "mappedHomeSnssai": { "sst": 2 } }]);
+        let cases: [(&[u8], _, [&[u8]; 3]); 10] = [
+            (&[5, 6], allowed(&both), [&[5, 6], &[], &[]]),
+            // One is not allowed: as the NSSF says, else by its mapping, else as before.
+            (
+                &[5, 6],
+                with(&five, "rejectedNssaiInPlmn", sst(6)),
+                [&[5], &[6], &[]],
+            ),
+            (
+                &[5, 6],
+                with(&five, "rejectedNssaiInTa", sst(6)),
+                [&[5], &[], &[6]],
+            ),
+            (
+                &[5, 6],
+                with(&five, "configuredNssai", six),
+                [&[5], &[], &[6]],
+            ),
+            (&[5, 6], allowed(&five), [&[5], &[6], &[]]),
+            // The mapping can be left out, and a wrong one is not taken: then the default one
+            // stands.
+            (&[5], allowed(&[(5, None)]), [&[5], &[], &[]]),
+            (&[5], allowed(&[(5, Some(3))]), [&[1], &[5], &[]]),
+            // Not served here.
+            (&[5], allowed(&[(8, Some(1))]), [&[1], &[5], &[]]),
+            // Nothing requested, and an answer without a slice.
+            (
+                &[],
+                allowed(&[(7, Some(1)), (7, Some(1))]),
+                [&[7], &[], &[]],
+            ),
+            (&[5], serde_json::json!({}), [&[1], &[5], &[]]),
+        ];
+        for (requested, answer, wanted) in cases {
+            let own = subscription.select(&all(requested), &supported, false);
+            assert_eq!(own.allowed, [s(1)]);
+            let got = NssfAnswer::from_json(&answer);
+            let got = apply_nssf_to_roamer(own, &got, &subscription, &supported);
+            let got = [got.allowed, got.rejected_in_plmn, got.rejected_in_area];
+            assert_eq!(got, wanted.map(all), "{requested:?} {answer}");
+        }
+        // Another AMF gets the mapping too.
+        let mut container = serde_json::json!({});
+        let answer = NssfAnswer::from_json(&allowed(&both));
+        answer.add_to_container(&mut container);
+        let got = NssfAnswer::from_container(&container).expect("the slices");
+        assert_eq!(got.mapped, answer.mapped);
+        assert_eq!(got.home_of(&s(6)), Some(&s(2)));
     }
 
     /// #3619, TS 29.518 §6.1.6.2.42: the instances go to another AMF with the slices. Without

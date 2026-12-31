@@ -91,14 +91,6 @@ fn subscription_of(ue: &AmfUe) -> Subscription {
     nssai.map(Subscription::from_json).unwrap_or_default()
 }
 
-/// Whether the UE is in its own PLMN, by its SUPI: one that came by a handover has no other
-/// sign of it on its record.
-fn is_at_home(ue: &AmfUe) -> bool {
-    let (mcc, mnc) = plmn_mcc_mnc_strings(&ue.nr_tai.plmn_id);
-    let imsi = ue.supi.as_deref().and_then(|s| s.strip_prefix("imsi-"));
-    imsi.is_some_and(|imsi| imsi.starts_with(&format!("{mcc}{mnc}")))
-}
-
 /// The time of the subscribed slices that the UE has not acknowledged.
 fn time_of(ue: &AmfUe) -> Option<String> {
     let time = &ue.am_data.as_ref()?["nssai"][PROVISIONING_TIME];
@@ -123,13 +115,15 @@ impl UeNasContext {
     /// and subscribed to those of its own. The other AMF does not say which is which.
     pub(super) fn arrived_with_a_slice_change(&mut self) -> bool {
         let ue = &mut self.amf_ue;
+        let home = crate::operator_barring::home_plmn(ue);
+        let at_home = home.is_some_and(|home| home == ue.nr_tai.plmn_id);
         let nssai = ue.am_data.as_ref().map(|data| &data["nssai"]);
         if !nssai.is_some_and(serde_json::Value::is_object) {
             return false;
         }
         let subscribed = subscription_of(ue).slices.into_iter().map(|x| x.s_nssai);
         let subscribed: Vec<SNssai> = subscribed.collect();
-        let has_gone = is_at_home(ue) && ue.allowed_nssai.iter().any(|x| !holds(&subscribed, x));
+        let has_gone = at_home && ue.allowed_nssai.iter().any(|x| !holds(&subscribed, x));
         if time_of(ue).is_none() && !has_gone {
             return false;
         }
@@ -433,9 +427,11 @@ impl NgapServer {
                 let subscribed = subscription.slices.iter().map(|x| x.s_nssai.clone());
                 let subscribed: Vec<SNssai> = subscribed.collect();
                 let mut rejected_in_plmn = slices.rejected_in_plmn;
-                // One that the UE had without a request is gone too.
+                // One that the UE had without a request is gone too. Not of a UE of another
+                // PLMN: what it is allowed is not named as in its subscription (#4003).
+                let at_home = !crate::operator_barring::is_roaming(ue);
                 for gone in ue.allowed_nssai.iter().filter(|x| !holds(&subscribed, x)) {
-                    if !holds(&rejected_in_plmn, gone) {
+                    if at_home && !holds(&rejected_in_plmn, gone) {
                         rejected_in_plmn.push(gone.clone());
                     }
                 }

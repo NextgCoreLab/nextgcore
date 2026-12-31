@@ -488,6 +488,110 @@ async fn a_rejected_slice_is_not_configured_3912() {
     rig.server.forget_ue(id);
 }
 
+/// The UE `id` is of another PLMN. It has the slices SST 5 and 6 of this one, which the NSSF
+/// maps to its subscribed SST 1 and SST 2/00000A.
+fn roams(rig: &Rig, id: u64) -> Serves {
+    let mapped = [5, 6].map(|sst| SNssai { sst, sd: None });
+    rig.change(id, |s| {
+        let ue = &mut s.amf_ue;
+        ue.home_plmn_id = PlmnId::new("999", "70");
+        ue.requested_nssai = mapped.to_vec();
+        ue.allowed_nssai = mapped.to_vec();
+    });
+    for (psi, slice) in (1u8..).zip(mapped.clone()) {
+        change_session(id, psi, |session| session.s_nssai = slice);
+    }
+    let [five, six] = mapped;
+    Serves::set(&[five, six, S1, S2])
+}
+
+/// The answer of an NSSF that maps the slices of [`roams`]: those `allowed`, and the rest of it.
+fn mapped_answer(allowed: &[(u8, Value)], more: Value) -> Value {
+    let one = |(sst, home): &(u8, Value)| json!({ "allowedSnssai": { "sst": sst }, "mappedHomeSnssai": home });
+    let list: Vec<Value> = allowed.iter().map(one).collect();
+    let mut answer = more;
+    answer["allowedNssaiList"] =
+        json!([{ "allowedSnssaiList": list, "accessType": "3GPP_ACCESS" }]);
+    answer
+}
+
+/// #4003: of a UE of another PLMN the slice whose subscribed one is gone is rejected and its
+/// session ends. The mapped one that stays is allowed and configured with its mapping, and
+/// rejected nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roamer_loses_the_slice_that_is_gone_at_home_4003() {
+    let first = json!({ "sst": 1 });
+    let configured = json!([{ "configuredSnssai": { "sst": 5 }, "mappedHomeSnssai": first }]);
+    let more = json!({ "configuredNssai": configured, "rejectedNssaiInPlmn": [{ "sst": 6 }] });
+    rig!(rig, Some(mapped_answer(&[(5, first)], more)));
+    let id = 4_003_101;
+    let supi = rig.ue(id);
+    let _served = roams(&rig, id);
+    subscribe(&supi, only_first()).await;
+    let got = rig.run(id).await;
+    let start = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMMAND, 0xD1];
+    let slices = [0x15, 2, 1, 5, 0x91, 0x31, 3, 2, 5, 1, 0x11, 2, 0x10, 6];
+    assert_eq!(got.nas, [[&start[..], &slices].concat()]);
+    rig.complete(id, 0).await;
+    assert_eq!(
+        released(&rig.seen, 1).await,
+        ["/nsmf-pdusession/v1/sm-contexts/sm-x-2/modify"]
+    );
+    assert_eq!(rig.allowed(id), [SNssai { sst: 5, sd: None }]);
+    let selections = std::mem::take(&mut rig.asked.lock().expect("asked").selections);
+    assert_eq!(selections.len(), 1);
+    assert_eq!(
+        selections[0]["home-plmn-id"],
+        json!({ "mcc": "999", "mnc": "70" })
+    );
+    rig.server.forget_ue(id);
+}
+
+/// #4003: a change that leaves the slices of a UE of another PLMN rejects none, also when the
+/// NSSF gives no Configured NSSAI. Both sessions stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roamer_keeps_its_mapped_slices_4003() {
+    let homes = [
+        (5, json!({ "sst": 1 })),
+        (6, json!({ "sst": 2, "sd": "00000A" })),
+    ];
+    rig!(rig, Some(mapped_answer(&homes, json!({}))));
+    let id = 4_003_201;
+    let supi = rig.ue(id);
+    let _served = roams(&rig, id);
+    let mut more = both();
+    more["singleNssais"]
+        .as_array_mut()
+        .expect("a list")
+        .push(json!({ "sst": 3 }));
+    subscribe(&supi, more).await;
+    let got = rig.run(id).await;
+    let start = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMMAND, 0xD1];
+    let allowed = [0x15, 4, 1, 5, 1, 6, 0x91];
+    let configured = [0x31, 12, 2, 5, 1, 8, 6, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0xA];
+    assert_eq!(got.nas, [[&start[..], &allowed, &configured].concat()]);
+    rig.complete(id, 0).await;
+    assert_eq!(released(&rig.seen, 0).await, NOTHING);
+    rig.server.forget_ue(id);
+}
+
+/// #4003: without an answer of the NSSF it is not known whether the slices of a roamer are
+/// subscribed: they are rejected for the registration area, not for the PLMN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_nssf_no_slice_of_a_roamer_is_rejected_for_the_plmn_4003() {
+    rig!(rig, None);
+    let id = 4_003_301;
+    let supi = rig.ue(id);
+    let _served = roams(&rig, id);
+    subscribe(&supi, only_first()).await;
+    let got = rig.run(id).await;
+    assert_eq!(got.nas.len(), 1, "{got:02x?}");
+    let rejected = [0x11, 4, 0x11, 5, 0x11, 6];
+    assert!(got.nas[0].ends_with(&rejected), "{got:02x?}");
+    assert_eq!(rig.allowed(id), [S1]);
+    rig.server.forget_ue(id);
+}
+
 /// A UE that registers is left to its registration, and one that is registered for emergency
 /// services keeps its slice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
