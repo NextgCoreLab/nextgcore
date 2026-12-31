@@ -1,0 +1,78 @@
+# verify-nssai: the Allowed and the Configured NSSAI of a UE at home and of a roamer, checked on
+# running pods with the NSSF of this project. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-nssai                     every case
+#   VERIFY_CASE=mapped k8s/demo-check.sh verify-nssai  one of them (scenario.sh lists them)
+#
+#   ue-nssai.yaml      ue-nssai, the UE that the cases use; not started
+#   nsacf.yaml         the NSACF of the case `mapped`; not started
+#   scenario.sh        the cases
+#   slices.py          what the slices are in a capture at the gNB
+#   sbi.pl             what the AMF asks the NSSF and the SMF about them
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#   core.py            the core that they use
+#
+# The NFs, the gNB and the first UE are those of the demo base. ClusterIP only, no host path but
+# the UE's /dev/net/tun and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - ue-nssai.yaml
+  - nsacf.yaml
+patches:
+  # The cases capture N2 at the gNB, and the requests of the AMF at the NSSF and at the SMF.
+  - target:
+      kind: Deployment
+      name: gnb
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: gnb
+      spec:
+        template:
+          spec:
+            containers:
+              - name: gnb
+                securityContext:
+                  capabilities:
+                    add:
+                      - NET_RAW
+  - target:
+      kind: Deployment
+      name: nssf
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: nssf
+      spec:
+        template:
+          spec:
+            containers:
+              - name: nssf
+                securityContext:
+                  runAsUser: 0
+                  capabilities:
+                    add:
+                      - NET_RAW
+  - target:
+      kind: Deployment
+      name: smf
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: smf
+      spec:
+        template:
+          spec:
+            containers:
+              - name: smf
+                securityContext:
+                  runAsUser: 0
+                  capabilities:
+                    add:
+                      - NET_RAW

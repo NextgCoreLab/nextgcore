@@ -129,6 +129,8 @@ case "$*" in
       if [[ -n "${new}" ]]; then echo "${new}"; n=$((n + $(wc -l <<<"${new}"))); fi
       /bin/sleep 0.05
     done ;;
+  "exec deploy/ue-features -c ue -- nr-cli --dump") echo ue0 ;;
+  "exec deploy/ue-features -c ue -- nr-cli ue0 --exec emergency-register") model emergency ;;
   *" ip -4 -o addr show "*) [[ ! -e "${STUB}/session" ]] || echo "3: uesimtun0 inet $(cat "${STUB}/session") scope global" ;;
   *"/metrics") fault uncounted || [[ ! -e "${STUB}/counted" ]] \
     || echo "amf_registration_requests_total{type=\"disaster_roaming_initial\"} $(cat "${STUB}/counted")" ;;
@@ -172,8 +174,9 @@ not-registered|snpn plmn-cell redcap mint plmn redcap-change|registered=no
 admits|snpn-refused plmn-cell|cause= names=5G:mnc070.mcc999.3gppnetwork.org:00000000000 registered=yes
 other-cause|snpn-refused plmn-cell|cause=62
 asks-first|snpn-refused plmn-cell|cause=15 names=5G:mnc070.mcc999.3gppnetwork.org registered=no
-no-emergency|plmn-cell|type=4 accepted=no registered=no
-no-null-algorithms|plmn-cell|type=4 accepted=yes registered=no
+emergency-at-once|plmn-cell|visitor: initial=none types=4 cause= accepted=yes registered=yes
+no-emergency|plmn-cell|types=1 4 cause=15 accepted=no registered=no
+no-null-algorithms|plmn-cell|types=1 4 cause=15 accepted=yes registered=no
 no-nid-in-sib1|snpn snpn-refused|type=4
 no-indication|redcap|redcap true: indication=no
 all-redcap|redcap|redcap false: indication=yes
