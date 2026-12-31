@@ -70,8 +70,9 @@
 //! resend after a timeout can reach a consumer that did apply the first copy; in
 //! order, that is a no-op at amfd ("Retries are idempotent", amfd `sdm_notify.rs`:
 //! ADD/REPLACE set the member to its value, a REMOVE of an absent member changes
-//! nothing). A queue holds at most [`MAX_QUEUED_PER_SUPI`] notifications; one more
-//! is answered 503, which the UDR resends at its next pass.
+//! nothing). A queue holds at most [`MAX_QUEUED_PER_SUPI`] notifications. One more takes the
+//! place of the oldest one if only consumers that do not answer still wait for that; else it
+//! is answered 503, and the UDR resends it at its next pass.
 //!
 //! # Durability (#1836)
 //!
@@ -173,13 +174,16 @@ static SUPI_LOCKS: Mutex<Option<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
 /// ([`wait_idle`]).
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// The most accepted notifications of one SUPI waiting for delivery. One more is
-/// answered 503, and the UDR resends it at its next pass.
+/// The most accepted notifications of one SUPI waiting for delivery. For one more the oldest
+/// is given up, or it is answered 503 (`enqueue_locked`).
 pub const MAX_QUEUED_PER_SUPI: usize = 32;
 
 /// One accepted notification waiting for delivery.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Queued {
+    /// Tells it from the others, in this process only.
+    #[serde(skip, default = "next_change_id")]
+    id: u64,
     /// What it changes.
     #[serde(deserialize_with = "saved_changes")]
     changes: BySet<Vec<Value>>,
@@ -191,6 +195,11 @@ struct Queued {
     /// #3959: the time for the subscribed slices in it, if they change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     slices_changed: Option<String>,
+}
+
+fn next_change_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The `changes` of a [`Queued`]; those of a state file from before #2783 are to am-data.
@@ -1408,8 +1417,8 @@ pub enum Refreshed {
     Kept,
     /// The UDR answered 404: it is gone, and is being made again.
     Gone,
-    /// No answer, or another status: tried again at the next refresh, and before it after a
-    /// data loss (`data_restoration`).
+    /// No answer, or another status, or not asked as the others got none: tried again at the
+    /// next refresh, and before it after a data loss (`data_restoration`).
     Failed,
 }
 
@@ -1498,7 +1507,11 @@ async fn refresh_leg(supi: &str, held_leg: UdrLeg) -> Refreshed {
     }
 }
 
-/// One refresh of every leg (#1836), at most 32 at once: `refresh_leg` each, and
+/// The most legs that are refreshed at the same time. When so many fail one after the other,
+/// the UDR is taken as gone.
+const REFRESHED_AT_ONCE: usize = 32;
+
+/// One refresh of every leg (#1836), at most `REFRESHED_AT_ONCE`: `refresh_leg` each, and
 /// the due `resync`s. A SUPI whose leg is wanted but missing (its reconciles gave
 /// up) is reconciled again. Returns each SUPI's outcome.
 pub async fn refresh_legs() -> Vec<(String, Refreshed)> {
@@ -1523,34 +1536,58 @@ pub async fn refresh_legs() -> Vec<(String, Refreshed)> {
     out
 }
 
-/// [`refresh_legs`] for the SUPIs that `of` names, and nothing else.
+/// [`refresh_legs`] for the SUPIs that `of` names, and nothing else. Without a UDR it ends
+/// after the first [`REFRESHED_AT_ONCE`], as each call can last [`UDR_TIMEOUT`].
 pub(crate) async fn refresh_each(of: impl Fn(&str) -> bool) -> Vec<(String, Refreshed)> {
-    let legs: Vec<(String, UdrLeg)> = lock(&LEGS)
+    // A new map has an order of its own: the ones left out are not the same each time.
+    let legs: HashMap<String, UdrLeg> = lock(&LEGS)
         .iter()
         .flatten()
         .filter(|(supi, _)| of(supi))
         .map(|(supi, l)| (supi.clone(), l.clone()))
         .collect();
-    let limit = Arc::new(tokio::sync::Semaphore::new(32));
+    let mut legs = legs.into_iter();
     let mut each = tokio::task::JoinSet::new();
-    for (supi, l) in legs {
-        let limit = limit.clone();
-        each.spawn(async move {
-            let _permit = limit.acquire_owned().await.ok();
-            if told(&supi).is_some_and(|t| t.resync) {
-                Box::pin(resync(&supi, GENERATION.load(Ordering::SeqCst))).await;
-            }
-            let outcome = Box::pin(refresh_leg(&supi, l)).await;
-            (supi, outcome)
-        });
-    }
     let mut out = Vec::new();
-    while let Some(done) = each.join_next().await {
-        if let Ok(r) = done {
-            out.push(r);
+    let mut failed_in_a_row = 0;
+    loop {
+        // Each failure takes a place until another one is answered.
+        let places = REFRESHED_AT_ONCE.saturating_sub(failed_in_a_row + each.len());
+        for (supi, l) in legs.by_ref().take(places) {
+            each.spawn(refresh_one(supi, l));
+        }
+        let Some(done) = each.join_next().await else {
+            break;
+        };
+        match done {
+            Ok((supi, outcome)) => {
+                let failed = outcome == Refreshed::Failed;
+                failed_in_a_row = if failed { failed_in_a_row + 1 } else { 0 };
+                out.push((supi, outcome));
+            }
+            Err(e) => {
+                failed_in_a_row += 1;
+                log::warn!("The refresh of a UDR leg ended without an outcome: {e}");
+            }
         }
     }
+    let left: Vec<_> = legs.map(|(supi, _)| (supi, Refreshed::Failed)).collect();
+    if !left.is_empty() {
+        log::warn!(
+            "{REFRESHED_AT_ONCE} UDR leg refreshes failed in a row: {} others are not tried now",
+            left.len()
+        );
+    }
+    out.extend(left);
     out
+}
+
+async fn refresh_one(supi: String, leg: UdrLeg) -> (String, Refreshed) {
+    if told(&supi).is_some_and(|t| t.resync) {
+        Box::pin(resync(&supi, GENERATION.load(Ordering::SeqCst))).await;
+    }
+    let outcome = Box::pin(refresh_leg(&supi, leg)).await;
+    (supi, outcome)
 }
 
 /// Refresh the legs now, then every [`LEG_REFRESH_ENV`] seconds (default 300).
@@ -2134,8 +2171,10 @@ fn restore_queue(supi: &str, saved: Option<VecDeque<Queued>>) {
 
 /// Queue `changes` for delivery to `supi`'s consumers, behind every change accepted
 /// before them. `Ok(true)` when the SUPI had no queue, so the caller starts its
-/// worker ([`delivery::start_or_wake`]) once the change is written. `Err` when the queue is
-/// full ([`MAX_QUEUED_PER_SUPI`]); `over_cap` lets one re-derived change in past
+/// worker ([`delivery::start_or_wake`]) once the change is written. When the queue is full
+/// ([`MAX_QUEUED_PER_SUPI`]) the oldest change is given up if only consumers that do not
+/// answer still wait for it, so that they do not keep new changes from the others; `Err` if
+/// another one waits for it. `over_cap` lets one re-derived change in past
 /// the bound ([`resync`]). The caller holds [`STATE_LOCK`].
 fn enqueue_locked(
     supi: &str,
@@ -2146,6 +2185,7 @@ fn enqueue_locked(
     let mut map = lock(&QUEUES);
     let map = map.get_or_insert_with(HashMap::new);
     let entry = Queued {
+        id: next_change_id(),
         changes,
         pending: None,
         slices_changed,
@@ -2156,7 +2196,17 @@ fn enqueue_locked(
         // is on the ones waiting behind it.
         let waiting = queue.len().saturating_sub(1);
         if waiting >= MAX_QUEUED_PER_SUPI && !(over_cap && waiting <= MAX_QUEUED_PER_SUPI) {
-            return Err(());
+            let oldest = queue.front();
+            if !oldest.is_some_and(|q| delivery::waits_for_failing_only(supi, q)) {
+                return Err(());
+            }
+            let given_up = queue.pop_front().and_then(|q| q.pending);
+            log::warn!(
+                "[{ue}] {waiting} data changes wait for delivery: the oldest is given up for a \
+                 new one, not delivered to SDM subscriptions {:?}",
+                given_up.unwrap_or_default(),
+                ue = log_ue(supi)
+            );
         }
         queue.push_back(entry);
         return Ok(false);
@@ -3070,7 +3120,7 @@ mod tests {
         made: u32,
         /// Subscription paths the UDR no longer holds (PATCH answers 404).
         dropped: BTreeSet<String>,
-        /// So many PATCHes are answered 503 first.
+        /// So many PATCHes are answered 500 first: after a 503 the client holds back others.
         refused: usize,
         /// The time that each answer takes.
         slow: Duration,
@@ -3121,7 +3171,7 @@ mod tests {
                         }
                         "PATCH" if st.refused > 0 => {
                             st.refused -= 1;
-                            SbiResponse::with_status(503)
+                            SbiResponse::with_status(500)
                         }
                         "PATCH" if st.dropped.contains(&path) => SbiResponse::with_status(404),
                         "PATCH" | "DELETE" => SbiResponse::with_status(204),
@@ -3135,6 +3185,12 @@ mod tests {
             .expect("udr starts");
         wait_listening(addr).await;
         (server, format!("http://127.0.0.1:{}", addr.port()), state)
+    }
+
+    /// How many PATCHes the programmable UDR has answered.
+    fn patches(udr: &Mutex<UdrState>) -> usize {
+        let udr = udr.lock().expect("udr");
+        udr.seen.iter().filter(|(m, _, _)| m == "PATCH").count()
     }
 
     type Answered = Arc<Mutex<Vec<(u16, Value)>>>;
@@ -3539,6 +3595,140 @@ mod tests {
         assert_eq!(waiting, vec![of_the_dead; 3], "kept for the dead one only");
         clear_legs();
         wait_idle().await;
+    }
+
+    /// #3983: when the queue is full and only a consumer that does not answer waits for the oldest
+    /// change, that one is given up: the other consumer gets the new change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_dead_consumer_does_not_fill_the_queue_3983() {
+        let (_udr, udr_base, _udr_state) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        let _long = RetryBaseForTest::set(60_000);
+        let (_udm, udm_base) = udm_server().await;
+        set_notify_base(Some(udm_base.clone()));
+        let status = |s| Arc::new(std::sync::atomic::AtomicU16::new(s));
+        let (_dead, dead_base, dead) = scripted_consumer(vec![], status(503)).await;
+        let (_live, live_base, live) = scripted_consumer(vec![], status(204)).await;
+        let supi = "imsi-001010000039832";
+        sdm_subscribe(supi, &format!("{dead_base}/cb/sdm-notify/d")).await;
+        sdm_subscribe(supi, &format!("{live_base}/cb/sdm-notify/l")).await;
+        let token = leg_token(supi).expect("leg");
+        let udm_callback = format!("{udm_base}{}", data_change_path(supi, &token));
+        // The first is in delivery, the others wait: with the last two the queue is over full.
+        let all = MAX_QUEUED_PER_SUPI + 3;
+        for n in 0..all {
+            let change = udr_notify(supi, &udm_callback, &json!({"n": n + 1}), &json!({"n": n}));
+            assert_eq!(post(&udm_callback, &change).await, 204, "{n}");
+            wait_answers(&live, 204, n + 1).await;
+            wait_answers(&dead, 503, 1).await;
+            // Until the worker has taken note of the answers.
+            for _ in 0..500 {
+                let noted = lock(&QUEUES).as_ref().expect("queues")[supi]
+                    .iter()
+                    .all(|q| q.pending.as_ref().is_some_and(|p| p.len() == 1));
+                if noted {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let numbers = |from: usize| (from..all).map(|n| json!(n)).collect::<Vec<_>>();
+        assert_eq!(answered(&live, None), numbers(0), "each once, in order");
+        let waiting: Vec<Value> = lock(&QUEUES).as_ref().expect("queues")[supi]
+            .iter()
+            .map(|q| q.changes["am-data"][0]["newValue"].clone())
+            .collect();
+        assert_eq!(waiting, numbers(2), "the two oldest are given up");
+        clear_legs();
+        wait_idle().await;
+    }
+
+    /// #3983: a change is given up for a new one while its consumer is told it once more. The
+    /// answer does not count for the next change, which the consumer still gets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn an_answer_to_a_change_given_up_is_for_no_other_3983() {
+        static TOLD_SO_FAR: AtomicUsize = AtomicUsize::new(0);
+        let (_udr, udr_base, _udr_state) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm_base) = udm_server().await;
+        set_notify_base(Some(udm_base.clone()));
+        // The first time too late for the UDM, the second time in time but slowly.
+        let delay = |_: &Value| match TOLD_SO_FAR.fetch_add(1, Ordering::SeqCst) {
+            0 => CALL_TIMEOUT + Duration::from_millis(500),
+            1 => CALL_TIMEOUT / 2,
+            _ => Duration::ZERO,
+        };
+        let (_slow, slow_base, seen) = slow_consumer(delay, true).await;
+        let supi = "imsi-001010000039833";
+        sdm_subscribe(supi, &format!("{slow_base}/cb/sdm-notify/s")).await;
+        let token = leg_token(supi).expect("leg");
+        let udm_callback = format!("{udm_base}{}", data_change_path(supi, &token));
+        let change =
+            |n: usize| udr_notify(supi, &udm_callback, &json!({"n": n + 1}), &json!({"n": n}));
+        for n in 0..=MAX_QUEUED_PER_SUPI {
+            assert_eq!(post(&udm_callback, &change(n)).await, 204, "{n}");
+        }
+        let told = || {
+            let seen = seen.lock().expect("seen");
+            let value = |n: &Value| n["notifyItems"][0]["changes"][0]["newValue"].clone();
+            seen.iter().map(value).collect::<Vec<_>>()
+        };
+        for _ in 0..1000 {
+            if told().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(told(), [json!(0), json!(0)]);
+        let last = MAX_QUEUED_PER_SUPI + 1;
+        assert_eq!(post(&udm_callback, &change(last)).await, 204);
+        wait_idle().await;
+        let expected = [0].into_iter().chain(0..=last).map(|n| json!(n));
+        assert_eq!(told(), expected.collect::<Vec<_>>());
+        clear_legs();
+    }
+
+    /// #3984: without a UDR a refresh ends after the first legs, as each call can last long. A
+    /// UDR that answers one of them is asked for all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_refresh_ends_soon_without_a_udr_3984() {
+        let (_udr, udr_base, udr) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        set_notify_base(Some("http://127.0.0.1:9".to_string()));
+        let all = 2 * REFRESHED_AT_ONCE + 16;
+        for n in 0..all {
+            let leg = UdrLeg {
+                subscription_path: format!("/nudr-dr/v2/subscription-data/subs-to-notify/{n}"),
+                token: format!("token-{n}"),
+                callback_reference: String::new(),
+                expiry: None,
+                monitored: Vec::new(),
+            };
+            set_leg(&format!("imsi-0010100003984{n:02}"), Some(leg));
+        }
+        // How many are asked and how many kept, when so many are refused first.
+        let refresh = |refused: usize| {
+            let udr = udr.clone();
+            async move {
+                {
+                    let mut udr = udr.lock().expect("udr");
+                    udr.refused = refused;
+                    udr.seen.clear();
+                }
+                let out = refresh_each(|_| true).await;
+                assert_eq!(out.len(), all, "each has an outcome");
+                let kept = out.iter().filter(|(_, of)| *of == Refreshed::Kept);
+                (patches(&udr), kept.count())
+            }
+        };
+        assert_eq!(refresh(usize::MAX).await, (REFRESHED_AT_ONCE, 0));
+        let but_one = REFRESHED_AT_ONCE - 1;
+        assert_eq!(refresh(but_one).await, (all, all - but_one));
+        assert_eq!(refresh(0).await, (all, all));
+        clear_legs();
     }
 
     /// **#1836 part 2, bounded.** A consumer that never answers 2xx is resent the
@@ -3963,6 +4153,7 @@ mod tests {
             queues: HashMap::from([(
                 supi.to_string(),
                 VecDeque::from([Queued {
+                    id: next_change_id(),
                     changes: am_data(json!({"op": "REPLACE", "path": "/gpsis",
                                             "newValue": ["msisdn-2"]})),
                     pending: None,
@@ -4081,6 +4272,7 @@ mod tests {
             queues: HashMap::from([(
                 supi.to_string(),
                 VecDeque::from([Queued {
+                    id: next_change_id(),
                     changes: am_data(json!({"op": "REPLACE", "path": "/gpsis",
                                             "newValue": ["msisdn-2"]})),
                     pending: None,
@@ -4200,6 +4392,7 @@ mod tests {
             queues: HashMap::from([(
                 supi.to_string(),
                 VecDeque::from([Queued {
+                    id: next_change_id(),
                     changes: am_data(json!({"op": "REPLACE", "path": "/gpsis",
                                             "newValue": ["msisdn-2"]})),
                     pending: None,
@@ -5667,6 +5860,44 @@ mod tests {
         assert_eq!(tell(uri.to_string(), json!({})).await, Ok(204));
         crate::data_restoration::settled().await;
         assert_eq!(peers.told().len(), 1 + 3);
+
+        sbi.clear_nrf_uri().await;
+        set_notify_base(None);
+        clear_legs();
+    }
+
+    /// #3984: the consumers are told of the data loss while the UDR does not answer the checks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn the_consumers_do_not_wait_for_the_checks_at_the_udr_3984() {
+        use nextgcore_sbi::test_support::restoration_peers::{RestorationPeers, Subscribes};
+
+        let (_udr, udr_base, udr) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm_base) = udm_server().await;
+        set_notify_base(Some(udm_base.clone()));
+        sdm_subscribe("imsi-001010000039842", "http://127.0.0.1:1/cb").await;
+        let peers = RestorationPeers::start(&[("AMF", "amf-1", Subscribes::InTheProfile)]).await;
+        let sbi = nextgcore_sbi::context::global_context();
+        sbi.set_nrf_uri(peers.uri.clone()).await;
+        let http = nextgcore_sbi::types::UriScheme::Http;
+        let profile = crate::app::build_udm_nf_profile("id", "10.0.0.1", 7777, http);
+        let uri = &profile["defaultNotificationSubscriptions"][0]["callbackUri"];
+        let uri = uri.as_str().expect("callbackUri");
+
+        udr.lock().expect("udr").slow = Duration::from_secs(6);
+        let lost = json!({"udmDataToResync": ["UDM_UECM_REGISTRATION"]});
+        assert_eq!(post(uri, &lost).await, 204);
+        for _ in 0..500 {
+            if !peers.told().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(peers.told().len(), 1);
+        assert_eq!(patches(&udr), 0, "the check has no answer yet");
+        crate::data_restoration::settled().await;
+        assert_eq!(patches(&udr), 1);
 
         sbi.clear_nrf_uri().await;
         set_notify_base(None);

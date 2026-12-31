@@ -4,15 +4,32 @@
 //! answer comes again with backoff. It holds back its own later changes only (#3983).
 
 use super::*;
+use std::sync::MutexGuard;
 use std::time::Instant;
 use tokio::sync::Notify;
 use tokio::task::{Id, JoinError, JoinSet};
 
-/// SUPI -> what wakes its worker for a new change. An entry is there while the worker runs.
-static WAKE: Mutex<Option<HashMap<String, Arc<Notify>>>> = Mutex::new(None);
+/// SUPI -> what its worker shares. An entry is there while the worker runs.
+static WORKERS: Mutex<Option<HashMap<String, Arc<Worker>>>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Worker {
+    /// There is a new change.
+    wake: Notify,
+    /// The SDM subscriptions whose consumer has not answered since its last failure.
+    failing: Mutex<BTreeSet<String>>,
+}
+
+impl Worker {
+    fn failing(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.failing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// A consumer that has not answered its oldest change yet.
 struct Unanswered {
+    /// The change ([`Queued::id`]).
+    change: u64,
     tries: u32,
     since: Instant,
     next: Instant,
@@ -24,32 +41,41 @@ pub(super) fn start_or_wake(supi: &str, started: bool) {
     if started {
         return spawn_worker(supi.to_string());
     }
-    if let Some(wake) = lock(&WAKE).as_ref().and_then(|m| m.get(supi)) {
-        wake.notify_one();
+    if let Some(worker) = lock(&WORKERS).as_ref().and_then(|m| m.get(supi)) {
+        worker.wake.notify_one();
     }
+}
+
+/// Whether `change` waits only for consumers that failed and have not answered since.
+pub(super) fn waits_for_failing_only(supi: &str, change: &Queued) -> bool {
+    let workers = lock(&WORKERS);
+    let worker = workers.as_ref().and_then(|m| m.get(supi));
+    worker
+        .zip(change.pending.as_ref())
+        .is_some_and(|(worker, pending)| pending.is_subset(&worker.failing()))
 }
 
 /// Every worker looks whether it is still wanted (tests).
 #[cfg(test)]
 pub(super) fn wake_all() {
-    for wake in lock(&WAKE).iter().flat_map(HashMap::values) {
-        wake.notify_one();
+    for worker in lock(&WORKERS).iter().flat_map(HashMap::values) {
+        worker.wake.notify_one();
     }
 }
 
 /// Start `supi`'s worker: it empties the SUPI's queue ([`drain`]).
 pub(super) fn spawn_worker(supi: String) {
     let generation = GENERATION.load(Ordering::SeqCst);
-    let wake = Arc::new(Notify::new());
-    lock(&WAKE)
+    let worker = Arc::new(Worker::default());
+    lock(&WORKERS)
         .get_or_insert_with(HashMap::new)
-        .insert(supi.clone(), wake.clone());
+        .insert(supi.clone(), worker.clone());
     IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     tokio::spawn(async move {
-        Box::pin(drain(&supi, generation, &wake)).await;
-        if let Some(map) = lock(&WAKE).as_mut() {
+        Box::pin(drain(&supi, generation, &worker)).await;
+        if let Some(map) = lock(&WORKERS).as_mut() {
             // The worker of a later queue may have its own here already.
-            if map.get(&supi).is_some_and(|w| Arc::ptr_eq(w, &wake)) {
+            if map.get(&supi).is_some_and(|w| Arc::ptr_eq(w, &worker)) {
                 map.remove(&supi);
             }
         }
@@ -65,11 +91,11 @@ struct Left {
     changed: bool,
 }
 
-/// Strike the consumers in `done` from their oldest change, and those that are not among
-/// `consumers` any more from every change. A change that nobody has to be told goes. When none
-/// is left the queue is removed, under the same lock, so the next accepted change starts a new
-/// worker. `None` without a queue.
-fn advance(supi: &str, consumers: &[UdmSdmSubscription], done: &[String]) -> Option<Left> {
+/// Strike the consumers in `done` from the change that each is done with, and those that are not
+/// among `consumers` any more from every change. A change that nobody has to be told goes. When
+/// none is left the queue is removed, under the same lock, so the next accepted change starts a
+/// new worker. `None` without a queue.
+fn advance(supi: &str, consumers: &[UdmSdmSubscription], done: &[(String, u64)]) -> Option<Left> {
     let mut map = lock(&QUEUES);
     let map = map.as_mut()?;
     let queue = map.get_mut(supi)?;
@@ -88,8 +114,10 @@ fn advance(supi: &str, consumers: &[UdmSdmSubscription], done: &[String]) -> Opt
             .iter()
             .position(|q| q.pending.as_ref().is_some_and(|p| p.contains(id)))
     };
-    for id in done {
-        if let Some(pending) = oldest(queue, id).and_then(|at| queue[at].pending.as_mut()) {
+    for (id, change) in done {
+        // It is not there any more when it was given up meanwhile for a new one.
+        let change = queue.iter_mut().find(|q| q.id == *change);
+        if let Some(pending) = change.and_then(|q| q.pending.as_mut()) {
             pending.remove(id);
         }
     }
@@ -109,11 +137,11 @@ fn advance(supi: &str, consumers: &[UdmSdmSubscription], done: &[String]) -> Opt
 /// Empty `supi`'s queue. Each step is written before the next (#1836), so a restart resumes
 /// where it stopped and tells no one twice who had answered. A consumer is given up for a
 /// change after [`retry_window`]. Stops when a restart's generation replaced `generation`.
-async fn drain(supi: &str, generation: u64, wake: &Notify) {
+async fn drain(supi: &str, generation: u64, worker: &Worker) {
     let mut telling: JoinSet<Delivery> = JoinSet::new();
-    let mut told_by: HashMap<Id, String> = HashMap::new();
+    let mut told_by: HashMap<Id, (String, u64)> = HashMap::new();
     let mut unanswered: HashMap<String, Unanswered> = HashMap::new();
-    let mut done: Vec<String> = Vec::new();
+    let mut done: Vec<(String, u64)> = Vec::new();
     loop {
         let due = {
             // Under the state lock, so a change is taken only once it is written.
@@ -144,17 +172,23 @@ async fn drain(supi: &str, generation: u64, wake: &Notify) {
             return;
         }
         if !crate::notify::notifications_enabled() {
-            done = due.into_iter().map(|(consumer, _)| consumer.id).collect();
+            done = due
+                .into_iter()
+                .map(|(c, change)| (c.id, change.id))
+                .collect();
             continue;
         }
-        unanswered.retain(|id, _| due.iter().any(|(consumer, _)| consumer.id == *id));
+        unanswered.retain(|id, u| {
+            let mut due = due.iter();
+            due.any(|(consumer, change)| consumer.id == *id && change.id == u.change)
+        });
         let now = Instant::now();
         for (consumer, change) in due {
             let waits = unanswered.get(&consumer.id).is_some_and(|u| u.next > now);
-            if waits || told_by.values().any(|id| *id == consumer.id) {
+            if waits || told_by.values().any(|(id, _)| *id == consumer.id) {
                 continue;
             }
-            let (supi, id) = (supi.to_string(), consumer.id.clone());
+            let (supi, id) = (supi.to_string(), (consumer.id.clone(), change.id));
             let task = telling.spawn(async move {
                 #[cfg(test)]
                 if PANIC_DELIVERY.load(Ordering::SeqCst) {
@@ -168,25 +202,30 @@ async fn drain(supi: &str, generation: u64, wake: &Notify) {
         let next = unanswered.values().filter(idle).map(|u| u.next).min();
         let mut ended = tokio::select! {
             Some(ended) = telling.join_next_with_id() => Some(ended),
-            () = wake.notified() => None,
+            () = worker.wake.notified() => None,
             () = tokio::time::sleep_until(next.unwrap_or(now).into()), if next.is_some() => None,
         };
         while let Some(result) = ended {
-            if let Some(id) = answered(supi, result, &mut told_by, &mut unanswered) {
-                done.push(id);
-            }
+            done.extend(answered(
+                supi,
+                worker,
+                result,
+                &mut told_by,
+                &mut unanswered,
+            ));
             ended = telling.try_join_next_with_id();
         }
     }
 }
 
-/// One delivery has ended. The consumer, if it is done with its oldest change.
+/// One delivery has ended. The consumer and the change, if it is done with it.
 fn answered(
     supi: &str,
+    worker: &Worker,
     result: Result<(Id, Delivery), JoinError>,
-    told_by: &mut HashMap<Id, String>,
+    told_by: &mut HashMap<Id, (String, u64)>,
     unanswered: &mut HashMap<String, Unanswered>,
-) -> Option<String> {
+) -> Option<(String, u64)> {
     let (task, delivery) = result.unwrap_or_else(|e| {
         // #1896 follow-up: a delivery task that ended without an outcome (it panicked, or was
         // cancelled) has no answer from its consumer, so the change is resent to it.
@@ -196,13 +235,16 @@ fn answered(
         );
         (e.id(), Delivery::Retry)
     });
-    let id = told_by.remove(&task)?;
+    let (id, change) = told_by.remove(&task)?;
     if delivery == Delivery::Done {
+        worker.failing().remove(&id);
         unanswered.remove(&id);
-        return Some(id);
+        return Some((id, change));
     }
+    worker.failing().insert(id.clone());
     let now = Instant::now();
     let this = unanswered.entry(id.clone()).or_insert(Unanswered {
+        change,
         tries: 0,
         since: now,
         next: now,
@@ -219,5 +261,5 @@ fn answered(
         ue = log_ue(supi)
     );
     unanswered.remove(&id);
-    Some(id)
+    Some((id, change))
 }

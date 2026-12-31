@@ -546,6 +546,7 @@ async fn a_waiting_change_survives_a_restart_2790() {
         let held = STATE_LOCK.lock().await;
         let change = json!({"op": "ADD", "path": "/sorInfo", "newValue": steering("01")});
         let queued = Queued {
+            id: next_change_id(),
             changes: am_data(change),
             pending: None,
             slices_changed: None,

@@ -135,7 +135,12 @@ async fn restore(lost: &Value) {
         return;
     }
     log::warn!("A UDR may have lost data: the subscriptions at the UDR are checked now");
-    check_subscriptions().await;
+    // The consumers do not wait for the checks, which take long when a UDR is gone.
+    tokio::join!(check_subscriptions(), tell_consumers(lost));
+}
+
+/// Tell the consumers of the UDM of the data loss `lost`.
+async fn tell_consumers(lost: &Value) {
     let Some(nrf_uri) = nextgcore_sbi::context::global_context().get_nrf_uri().await else {
         return;
     };
@@ -165,7 +170,12 @@ async fn restore(lost: &Value) {
 /// the first call can go to the address that the UDR had before, and all can fail so.
 async fn check_subscriptions() {
     let mut legs = crate::sdm_udr::refresh_legs().await;
-    log::info!("{} subscriptions at the UDR checked", legs.len());
+    let answered = legs.iter().filter(|(_, of)| *of != Refreshed::Failed);
+    log::info!(
+        "{} of {} subscriptions at the UDR checked",
+        answered.count(),
+        legs.len()
+    );
     for attempt in 1..=TRIES {
         let failed: BTreeSet<String> = legs
             .into_iter()
