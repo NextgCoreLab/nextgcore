@@ -5,7 +5,8 @@
 #   CASES="one two"
 #   source "$(dirname "${BASH_SOURCE[0]}")/../../lib/verify.sh"
 #   case_one() { seen="what was seen"; [[ "${seen}" == "what must be seen" ]]; }
-#   run_cases                 # PASS or FAIL for each case, the names of the failed in `failed`
+#   run_cases                 # PASS or FAIL for each case, the names of the failed in `failed`; a
+#                             # script may define before_case, without which a case does not run
 #
 # It needs NAMESPACE and OUT, and takes VERIFY_CASE (`all`, or one case) and VERIFY_POLL (the
 # seconds between two looks). It gives CASE, K (kubectl in the namespace), S (where the captures
@@ -104,7 +105,7 @@ run_cases() {
   for c in ${CASES}; do
     [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
     seen=""
-    if "case_${c}"; then v=PASS; else v=FAIL failed+=" ${c}"; fi
+    if { ! declare -F before_case >/dev/null || before_case; } && "case_${c}"; then v=PASS; else v=FAIL failed+=" ${c}"; fi
     printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
   done
 }

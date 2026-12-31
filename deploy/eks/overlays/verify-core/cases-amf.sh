@@ -188,7 +188,8 @@ case_policy() {
   [[ "${seen}" == "changed: sent=yes gNB=50000000/40000000; again: associations=1 gNB=50000000/40000000; emergency: registered=yes associations=0 ended=1; normal: associations=1 gNB=50000000/40000000" ]]
 }
 case_ambr() {
-  amf_is amf-core && start_ue <<<'sessions: []' && wait_for 120 registered || { seen="ue-core has not registered"; return 1; }
+  local none=$'sessions: []\nno_default_session: true'
+  amf_is amf-core && start_ue <<<"${none}" && wait_for 120 registered || { seen="ue-core has not registered"; return 1; }
   seen="no session: $(gnb_ambr)"
   mark; establish --apn internet; wait_for 60 has_ambr
   seen+="; first session: $(gnb_ambr)"
@@ -291,11 +292,14 @@ case_create() {
 }
 back_offs() { since_amf | sed -nE 's/.*NAS congestion: rejecting registration .* and a ([0-9]+)s T3346 back-off.*/\1/p'; }
 case_congestion() { # the values are random, one of nine, so there are at least six
+  # A UE gives one: the refusal has no integrity protection, and so the UE waits 15 to 30 minutes
+  # (TS 24.501 §5.3.9). The others run beside the one of ue-core.
   local rc=0 values
   scale ue-core 0 && amf_is amf-core 1 && scale ue 1 && wait_for 180 has_address ue || { seen="the first UE has no session"; rc=1; }
   if ((rc == 0)); then
     mark
-    ue_file "${UE}" </dev/null >"${S}/ue-core.yaml" && patch_file verify-core-ue ue.yaml "${S}/ue-core.yaml" && scale ue-core 3
+    ue_file "${UE}" </dev/null >"${S}/ue-core.yaml" && patch_file verify-core-ue ue.yaml "${S}/ue-core.yaml" && scale ue-core 1
+    "${K[@]}" exec deploy/ue-core -c ue -- timeout 60 nr-ue -c /etc/nextgsim/ue.yaml -n 8 >"${S}/more-ues.log" 2>&1 </dev/null &
     six() { (($(back_offs | grep -c .) >= 6)); }
     wait_for 240 six
     values="$(back_offs)"
