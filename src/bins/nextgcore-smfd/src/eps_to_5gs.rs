@@ -1271,6 +1271,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                     psi,
                     nsac_sst,
                     nsac_sd.as_deref(),
+                    None,
                 )
                 .await;
                 return sm_context_error(
@@ -1319,6 +1320,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                 psi,
                 nsac_sst,
                 nsac_sd.as_deref(),
+                None,
             )
             .await;
             return sm_context_error(
@@ -1378,6 +1380,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                     psi,
                     nsac_sst,
                     nsac_sd.as_deref(),
+                    None,
                 )
                 .await;
             }
@@ -1525,6 +1528,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         nsac_nf_id: nsac_nf_id.clone(),
                         nsac_nsacf: nsac_nsacf.clone(),
                         nsac_plmn: nsac_plmn.clone(),
+                        nsac_home: None,
                         // #1518: made since, so no token-less URI is served for it.
                         callback_tokens: true,
                         sm_policy_notify_token: None,
@@ -2340,6 +2344,7 @@ async fn end_preparation(sm_context_ref: &str) {
                     psi,
                     sst,
                     sd.as_deref(),
+                    None,
                 )
                 .await;
             }

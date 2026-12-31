@@ -1906,6 +1906,8 @@ pub struct PolicyBinding {
     /// `perPlmnSnssaiList` entry.
     #[serde(default)]
     pub nsac_plmn: Option<(String, String)>,
+    /// #4020: the S-NSSAI of the home PLMN that the session is counted for too.
+    pub nsac_home: Option<crate::nsac_home::HomeCount>,
     /// Whether this binding was made since #1518, when every callback URI this SMF
     /// hands out for a session carries a token. `false` only for a binding restored
     /// from a snapshot written before then (the member is absent, and serde takes
@@ -2238,6 +2240,7 @@ impl PolicyBinding {
             nsac_nf_id: None,
             nsac_nsacf: None,
             nsac_plmn: None,
+            nsac_home: None,
             // Absent from a snapshot only when it was written before #1518.
             callback_tokens: false,
             sm_policy_notify_token: None,
@@ -2395,6 +2398,8 @@ pub struct SmfContext {
     pub nsi_list: Vec<String>,
     /// #3008: `smf.nsac_service_area`, checked.
     pub nsac_service_area: Option<String>,
+    /// #4020: `smf.nsac_home_plmns`, checked: MCC and MNC.
+    pub nsac_home_plmns: Vec<(String, String)>,
 
     // Lists
     /// SMF UE list (by pool ID)
@@ -2564,6 +2569,15 @@ pub struct SmfContext {
     state: state_records::StateFile,
 }
 
+/// The NSACF admission of a session: SUPI, PSI, SST, SD, and the S-NSSAI of the home PLMN (#4020).
+pub type SalvagedNsac = (
+    String,
+    u8,
+    u8,
+    Option<String>,
+    Option<crate::nsac_home::HomeCount>,
+);
+
 /// A session the SMF restored but cannot actually serve, because the record that
 /// carried its policy state did not survive (issue #193).
 ///
@@ -2591,8 +2605,8 @@ pub struct UnrestorableSession {
     /// And its prefix (#2668).
     pub ue_ipv6: Option<Ipv6Addr>,
     /// The NSACF admission, if the raw record says it was admitted (#1072 review
-    /// m1): SUPI, PSI, SST and SD, so boot can count the session out.
-    pub nsac: Option<(String, u8, u8, Option<String>)>,
+    /// m1), so boot can count the session out.
+    pub nsac: Option<SalvagedNsac>,
 }
 
 /// Why smfd durable state could not be loaded (issue #191).
@@ -2632,6 +2646,7 @@ impl SmfContext {
             served_slices: Vec::new(),
             nsi_list: Vec::new(),
             nsac_service_area: None,
+            nsac_home_plmns: Vec::new(),
             always_on: Vec::new(),
             emergency_dnns: crate::emergency_dnns::default(),
             secondary_auth: Vec::new(),
@@ -2928,7 +2943,9 @@ impl SmfContext {
                                 let psi = u8::try_from(v.get("psi")?.as_u64()?).ok()?;
                                 let sst = u8::try_from(v.get("sst")?.as_u64()?).ok()?;
                                 let sd = v.get("sd").and_then(|d| d.as_str()).map(str::to_string);
-                                Some((supi, psi, sst, sd))
+                                let home = v.get("nsac_home").cloned();
+                                let home = home.and_then(|h| serde_json::from_value(h).ok());
+                                Some((supi, psi, sst, sd, home))
                             });
                         match serde_json::from_value::<PolicyBinding>(v) {
                             Ok(b) => Some((k, b)),

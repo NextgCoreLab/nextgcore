@@ -1382,6 +1382,14 @@ pub enum NsacAdmission {
     /// PDU session rejected (HTTP 403, or 200 with this SUPI in acuFailureList)
     /// — reject with 5GSM cause #69.
     Rejected,
+    /// #4020: admitted. The NSACF has no maximum for the S-NSSAI of the home PLMN, and does not
+    /// count the session for it.
+    NotLimitedAtHome,
+    /// #4020: refused for the S-NSSAI of one PLMN. The other one is counted, to give back: that of
+    /// the home PLMN in `counted`, or else that of the serving PLMN.
+    PartlyRejected {
+        counted: Option<crate::nsac_home::HomeCount>,
+    },
     /// NSACF returned an unexpected status, or the request provably never left
     /// (no connection). The caller decides the fail-open vs fail-closed policy.
     Unavailable,
@@ -1424,8 +1432,9 @@ pub async fn nsac_pdu_session_admit(
     psi: u8,
     sst: u8,
     sd: Option<&str>,
+    home: Option<&crate::nsac_home::HomeCount>,
 ) -> NsacAdmission {
-    let body = crate::nsac_area::request("INCREASE", nf_id, supi, psi, sst, sd);
+    let body = crate::nsac_area::request("INCREASE", nf_id, supi, psi, sst, sd, home);
     let client = nsacf.client();
     let resp = match client.post_json("/nnsacf-nsac/v1/slices/pdus", &body).await {
         Ok(r) => r,
@@ -1467,25 +1476,19 @@ pub async fn nsac_pdu_session_admit(
         // Partial failure: UeACResponseData.acuFailureList keyed by SUPI. Our
         // SUPI appearing means this PDU session's S-NSSAI failed.
         200 => {
-            let our_supi_failed = resp
-                .http
-                .content
-                .as_deref()
-                .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
-                .and_then(|j| {
-                    j.get("acuFailureList")
-                        .and_then(|m| m.get(supi))
-                        .map(|entries| !entries.is_null())
-                })
-                .unwrap_or(false);
-            if our_supi_failed {
+            let body = resp.http.content.as_deref();
+            let body = body.and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok());
+            let failures = body.map(|body| body["acuFailureList"][supi].clone());
+            let verdict = crate::nsac_home::verdict(&failures.unwrap_or_default(), (sst, sd), home);
+            if !matches!(
+                verdict,
+                NsacAdmission::Admitted | NsacAdmission::NotLimitedAtHome
+            ) {
                 log::info!(
                     "NSACF rejected PDU session for S-NSSAI[SST:{sst} SD:{sd:?}] (acuFailureList)"
                 );
-                NsacAdmission::Rejected
-            } else {
-                NsacAdmission::Admitted
             }
+            verdict
         }
         other => {
             log::warn!("NSACF PDU-session admission returned HTTP {other} (expected 204/200/403)");
@@ -1513,8 +1516,9 @@ pub async fn nsac_pdu_session_release(
     psi: u8,
     sst: u8,
     sd: Option<&str>,
+    home: Option<&crate::nsac_home::HomeCount>,
 ) -> bool {
-    nsac_decrease(nsacf, nf_id, supi, psi, sst, sd, false).await
+    nsac_decrease(nsacf, nf_id, supi, psi, sst, sd, home, false).await
 }
 
 /// [`nsac_pdu_session_release`] with failures logged at debug and not counted.
@@ -1525,10 +1529,12 @@ pub async fn nsac_pdu_session_release_precautionary(
     psi: u8,
     sst: u8,
     sd: Option<&str>,
+    home: Option<&crate::nsac_home::HomeCount>,
 ) -> bool {
-    nsac_decrease(nsacf, nf_id, supi, psi, sst, sd, true).await
+    nsac_decrease(nsacf, nf_id, supi, psi, sst, sd, home, true).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn nsac_decrease(
     nsacf: &NsacfEndpoint,
     nf_id: &str,
@@ -1536,9 +1542,10 @@ async fn nsac_decrease(
     psi: u8,
     sst: u8,
     sd: Option<&str>,
+    home: Option<&crate::nsac_home::HomeCount>,
     precautionary: bool,
 ) -> bool {
-    let body = crate::nsac_area::request("DECREASE", nf_id, supi, psi, sst, sd);
+    let body = crate::nsac_area::request("DECREASE", nf_id, supi, psi, sst, sd, home);
     let client = nsacf.client();
     let result = client.post_json("/nnsacf-nsac/v1/slices/pdus", &body).await;
     client.close().await;
@@ -3027,8 +3034,20 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 2,
         };
-        let increase = || nsac_pdu_session_admit(&nsacf, "smf", "imsi-001010000003967", 5, 1, None);
-        let decrease = || nsac_decrease(&nsacf, "smf", "imsi-001010000003967", 5, 1, None, false);
+        let increase =
+            || nsac_pdu_session_admit(&nsacf, "smf", "imsi-001010000003967", 5, 1, None, None);
+        let decrease = || {
+            nsac_decrease(
+                &nsacf,
+                "smf",
+                "imsi-001010000003967",
+                5,
+                1,
+                None,
+                None,
+                false,
+            )
+        };
         cache_nsacf("3967", &nsacf, Duration::from_secs(3600));
 
         let no_token = oauth2_client_for(1, nextgcore_sbi::types::NfType::Smf);
@@ -4230,20 +4249,20 @@ mod tests {
 
         let run = async {
             // Within quota -> Admitted
-            let res = nsac_pdu_session_admit(&nsacf, "smf-1", "imsi-1", 5, 1, None).await;
+            let res = nsac_pdu_session_admit(&nsacf, "smf-1", "imsi-1", 5, 1, None, None).await;
             assert_eq!(res, NsacAdmission::Admitted);
 
             // Over-limit marker (psi 99) -> Rejected (NSACF 403 total failure)
-            let res = nsac_pdu_session_admit(&nsacf, "smf-1", "imsi-2", 99, 1, None).await;
+            let res = nsac_pdu_session_admit(&nsacf, "smf-1", "imsi-2", 99, 1, None, None).await;
             assert_eq!(res, NsacAdmission::Rejected);
 
             // #1766: a 403 from the NSACF's OAuth2 gate (psi 98) is not a quota
             // decision: Unavailable, not Rejected.
-            let res = nsac_pdu_session_admit(&nsacf, "smf-1", "imsi-3", 98, 1, None).await;
+            let res = nsac_pdu_session_admit(&nsacf, "smf-1", "imsi-3", 98, 1, None, None).await;
             assert_eq!(res, NsacAdmission::Unavailable);
 
             // DECREASE release is best-effort and must not panic
-            nsac_pdu_session_release(&nsacf, "smf-1", "imsi-1", 5, 1, None).await;
+            nsac_pdu_session_release(&nsacf, "smf-1", "imsi-1", 5, 1, None, None).await;
         };
         tokio::time::timeout(Duration::from_secs(10), run)
             .await
@@ -4261,7 +4280,7 @@ mod tests {
         };
         let res = tokio::time::timeout(
             Duration::from_secs(8),
-            nsac_pdu_session_admit(&nsacf, "smf-1", "imsi-1", 5, 1, None),
+            nsac_pdu_session_admit(&nsacf, "smf-1", "imsi-1", 5, 1, None, None),
         )
         .await
         .expect("bounded");

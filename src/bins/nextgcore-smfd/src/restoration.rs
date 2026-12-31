@@ -626,9 +626,10 @@ pub fn begin_unrestorable_at_boot() -> tokio::task::JoinHandle<(usize, usize)> {
     for seid in released_legs {
         crate::iupf::release_leg(seid);
     }
-    for (supi, psi, sst, sd) in nsac {
+    for (supi, psi, sst, sd, home) in nsac {
         tokio::spawn(async move {
-            crate::rollback_nsac(true, &supi, psi, sst, sd.as_deref()).await;
+            let (sd, home) = (sd.as_deref(), home.as_ref());
+            crate::rollback_nsac_as(true, None, None, None, &supi, psi, sst, sd, home).await;
         });
     }
 
@@ -1429,7 +1430,7 @@ mod tests {
                     sm_context_ref: "boot-nsac-ref".to_string(),
                     status_uri: None,
                     reason: "policy binding could not be restored: test".to_string(),
-                    nsac: Some(("imsi-001010000010724".to_string(), 5, 1, None)),
+                    nsac: Some(("imsi-001010000010724".to_string(), 5, 1, None, None)),
                 },
             );
         }
