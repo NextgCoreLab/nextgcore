@@ -87,7 +87,7 @@ case "$*" in
     if [[ "$2 $3" == "deployment/ue-features --replicas=1" ]]; then
       : >"${STUB}/ue.log"; rm -f "${STUB}/session"; model ue
     elif [[ "$2 $3" == "deployment/gnb-features --replicas=1" ]]; then
-      : >"${STUB}/capture"; rm -f "${STUB}/read"; fault no-capture || touch "${STUB}/tap-due"
+      echo x >>"${STUB}/gnb-features.pods"; : >"${STUB}/capture"; rm -f "${STUB}/read"; fault no-capture || touch "${STUB}/tap-due"
     fi ;;
   "set env deployment/amf "*)
     fault amf-stays && exit 1
@@ -105,11 +105,11 @@ case "$*" in
     cat >/dev/null
     fault no-capture && { echo "no packet socket: Operation not permitted"; exit 1; }
     echo tapping
-    n=0
-    while up gnb-features 0; do
-      tail -n "+$((n + 1))" "${STUB}/capture" >"${STUB}/new"
-      m="$(wc -l <"${STUB}/new")"
-      if ((m > 0)); then cat "${STUB}/new"; n=$((n + m)); fi
+    # It ends with its pod, also when the next one is there before it looks.
+    n=0 pod="$(cat "${STUB}/gnb-features.pods")"
+    while up gnb-features 0 && [[ "$(cat "${STUB}/gnb-features.pods")" == "${pod}" ]]; do
+      new="$(tail -n "+$((n + 1))" "${STUB}/capture")"
+      if [[ -n "${new}" ]]; then echo "${new}"; n=$((n + $(wc -l <<<"${new}"))); fi
       /bin/sleep 0.05
     done ;;
   *" ip -4 -o addr show "*) [[ ! -e "${STUB}/session" ]] || echo "3: uesimtun0 inet $(cat "${STUB}/session") scope global" ;;

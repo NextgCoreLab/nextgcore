@@ -28,7 +28,7 @@ class BehindScp(Cluster):
 
     def send(self, sender, nf, what, named=False):
         """A request; `named` is one about a resource, which goes to the NF that has it."""
-        self.ask(nf, what)
+        self.ask(nf, f'{what.split()[0]} unmatched 404' if what.endswith(' 404') else what)
         delegates = self.env(sender, 'NEXTGCORE_SBI_SCP_DISCOVERY') == 'scp'
         if delegates and not named and not fault(f'{sender}-finds-itself') or fault('chooses-always'):
             self.chose(nf, what)
@@ -103,6 +103,8 @@ class BehindScp(Cluster):
         self.send('amf', udm, 'nudm-uecm PUT {id}/registrations/amf-3gpp-access 201')
         self.send('amf', udm, 'nudm-sdm POST {id}/sdm-subscriptions 201')
         self.send(udm, udr, 'nudr-dr PUT subscription-data/{id}/context-data/amf-3gpp-access 201')
+        given = imsi in self.get('consents', [])
+        self.send(udm, udr, f'nudr-dr GET subscription-data/{{id}}/uc-data {200 if given else 404}')
         asked = re.search(r'^configured_nssai: (.*)', config, re.M)
         if asked and 'sst: 2' in asked[1] and 'sst: 2' not in self.config('amf') and not fault('no-nssf'):
             assert 'sst: 2' in self.config('gnb'), 'the cell has not the slice'
@@ -233,7 +235,8 @@ class BehindScp(Cluster):
             return
         self.send('lmf', 'nef', 'nnef-ueid POST get-ueid-mapping 200')
         if not fault('ue-not-asked'):
-            self.log('lmf', f'SLPP ranging for {ue}: no SL-RTT report with an ID (error)')
+            self.log('lmf', f'SLPP ranging for {ue}: its report names an applicationLayerID '
+                     'the network does not map to it; no range')
 
     def t8(self, method, path, body):
         before = {nf: dict(self['asked'][nf]) for nf in ('udm', 'udm-2')}
@@ -249,8 +252,10 @@ class BehindScp(Cluster):
         if 'updateOne' not in js:
             super().mongosh(js)
             imsi = re.search(r"s\.imsi = '(\d+)'", js)
-            if imsi and "s.user_consent = {ANALYTICS: 'CONSENT_GIVEN'}" in js:
-                self['consents'], self['ended'] = [imsi[1]], False
+            if imsi:
+                given = "s.user_consent = {ANALYTICS: 'CONSENT_GIVEN'}" in js
+                self['consents'] = [i for i in self.get('consents', []) if i != imsi[1]] + [imsi[1]] * given
+                self['ended'] = False
             return
         print('changed 0' if fault('no-record') else 'changed 1')
         if 'CONSENT_NOT_GIVEN' in js:
