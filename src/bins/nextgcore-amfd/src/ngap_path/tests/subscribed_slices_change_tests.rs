@@ -900,6 +900,74 @@ async fn an_initial_registration_tells_the_change_of_the_udm_3959() {
     }
 }
 
+/// #4025: an initial registration has the UE's answer with its REGISTRATION COMPLETE, and not
+/// with the one of the gNB. Until then T3550 sends the REGISTRATION ACCEPT again, after the
+/// answer of the gNB without the Initial Context Setup Request. The COMPLETE acknowledges the
+/// slices, and the UE has the radio capability ID that the Accept had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_initial_registration_ends_with_the_answer_of_the_ue_4025() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    rig!(rig, None);
+    let id = 4_025_001;
+    let ran = ran_of(id);
+    rig.ue(id);
+    rig.change(id, |s| {
+        s.registered = false;
+        s.amf_ue.registration_type = crate::gmm_build::registration_type::INITIAL;
+        s.amf_ue.am_data.as_mut().expect("held")["nssai"] = at(both(), 1);
+        s.amf_ue.racs_supported = true;
+        s.amf_ue.ue_radio_capability_id = Some(vec![0x12, 0x34, 0x56]);
+        s.amf_ue.ue_radio_capability_id_known_to_ue = false;
+    });
+    let accept = rig.server.send_registration_accept(ASSOC, id, ran);
+    accept.await.expect("sent");
+    // The Accepts with an Initial Context Setup Request, and those without.
+    let sent = |rig: &mut Rig| {
+        keep_sent_to(&mut rig.server, id);
+        let pdus = take_sent_ngap(&mut rig.server);
+        let setups = pdus.iter().filter_map(|(_, pdu)| decode_ics(pdu));
+        let alone = pdus.iter().filter_map(|(_, pdu)| match decode_sent(pdu) {
+            Sent::DownlinkNas { nas_pdu, .. } => Some(nas_pdu),
+            _ => None,
+        });
+        let setups: Vec<_> = setups.filter_map(|ics| ics.nas_pdu).collect();
+        (setups, alone.collect::<Vec<_>>())
+    };
+    let (setups, alone) = sent(&mut rig);
+    assert_eq!((setups.len(), alone.len()), (1, 0));
+    let accept = registration_accept_of(&setups[0]);
+    assert_eq!(accept.network_slicing_indication, Some(1));
+
+    for has_answer in [false, true] {
+        if has_answer {
+            let answer = crate::ngap_asn1::tests::ics_response_pdu(id, ran);
+            let handled = rig.server.process_ngap_message(ASSOC, &answer).await;
+            handled.expect("handled");
+            sent(&mut rig);
+        }
+        rig.change(id, |s| {
+            s.retx.as_mut().expect("T3550 runs").deadline = Instant::now();
+        });
+        rig.server.process_nas_timers().await.expect("the timers");
+        let (setups, alone) = sent(&mut rig);
+        let wanted = if has_answer { (0, 1) } else { (1, 0) };
+        assert_eq!((setups.len(), alone.len()), wanted, "{has_answer}");
+        let again = registration_accept_of(setups.iter().chain(&alone).next().expect("one"));
+        assert_eq!(again, accept, "{has_answer}");
+    }
+    assert_eq!(rig.acknowledged(id, 0).await, NOTHING, "not by the gNB");
+    let knows = |s: &UeNasContext| s.amf_ue.ue_radio_capability_id_known_to_ue;
+    assert_eq!(rig.server.ue_auth_state.with(id, knows), Some(false));
+
+    rig.registers(id, 0).await;
+    assert_eq!(rig.acknowledged(id, 1).await, [time(1)]);
+    assert_eq!(rig.time(id), Value::Null);
+    let ends = |s: &UeNasContext| (s.registered, s.retx.is_none(), knows(s));
+    let ended = rig.server.ue_auth_state.with(id, ends);
+    assert_eq!(ended, Some((true, true, true)));
+    rig.server.forget_ue(id);
+}
+
 /// The identifiers of the IEs of a plain message behind its header, a half-octet one as `x0`.
 fn iei_of(command: &[u8]) -> Vec<u8> {
     let (mut found, mut rest) = (Vec::new(), &command[3..]);
