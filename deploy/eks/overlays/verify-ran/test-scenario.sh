@@ -26,6 +26,7 @@ for name in ('gnb', 'gnb2', 'ue'):
     assert d['metadata']['namespace'] == 'nextg-demo' and d['spec']['replicas'] == 0
     assert p['shareProcessNamespace'] and not p.get('hostNetwork') and c['image'] == base['image'] and c['name'] == name
 assert pod('amf')['shareProcessNamespace']
+assert {'name': 'SMF_UDM', 'value': '1'} in pod('smf')['containers'][0]['env'] # or it does not ask the UDM
 for name in ('gnb-ran', 'gnb2-ran'):
     s = get('Service', name)['spec']
     assert s['clusterIP'] == 'None' and s['selector'] == get('Deployment', name)['spec']['selector']['matchLabels']

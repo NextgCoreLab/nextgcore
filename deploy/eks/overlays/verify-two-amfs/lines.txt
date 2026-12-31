@@ -21,6 +21,7 @@ amf dereg-notify       Deregistration notify: reason={:?}, access={:?}
 amf paged              Paging sent to {sent}/{} gNB(s) {scope}:
 amf challenged         Authentication Request sent to UE {amf_ue_ngap_id}
 amf service-accept     Service Accept sent to UE {amf_ue_ngap_id}
+amf accept-in-setup    Service Accept in Initial Context Setup with {} PDU session(s)
 amf not-taken          UE {id}: AMF {} hands it over; PDU sessions not taken: {not_taken:?}
 amf arrival-ended      UE {id}: the handover from another AMF has ended: {:?}
 amf taken-over         taken over from AMF instance it was stored by, as UE {id}

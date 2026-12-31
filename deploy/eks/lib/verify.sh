@@ -108,11 +108,12 @@ run_cases() {
     printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
   done
 }
-restarts() { # APP...: `<container>=<restarts>` of their pods, each once
+restarts() { # APP...: `<container>=<restarts>` of their pods, each once, without the tools that a
+  # platform puts beside the ue and the upf (platforms/openshift/platform.env)
   local IFS=,
   "${K[@]}" get pods -l "app.kubernetes.io/name in ($*)" \
     -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' \
-    | tr ' ' '\n' | sort -u | IFS=' ' xargs
+    | tr ' ' '\n' | sed '/^e2e-tools=/d' | sort -u | IFS=' ' xargs
 }
 verdict() { # the last line of a run
   [[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"

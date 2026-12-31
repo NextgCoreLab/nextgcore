@@ -97,7 +97,8 @@ case_events() {
 }
 
 case_consent() {
-  local extra=',"supportedFeatures":"4000000","revocationNotifUri":"http://af:7780/"' round want=""
+  # User_consent_revocation (27) and, for the event, Location_notification (3).
+  local extra=',"supportedFeatures":"4000004","revocationNotifUri":"http://af:7780/"' round want=""
   consent() { record "{\$set: {'user_consent.EDGEAPP_UE_LOCATION': '$1'}}"; }
   nef_is consent && fresh 'delete s.user_consent;' || return 1
   seen="cannot be told: $(ask no-feature probe-af POST "${T8}" "$(t8 LOCATION_REPORTING)") $(get no-feature 'd["cause"]')"

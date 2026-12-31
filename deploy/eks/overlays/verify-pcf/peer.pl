@@ -305,6 +305,7 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
 
 # --- the PCF --------------------------------------------------------------------------------------
 my $state; # the PCF's state file, if it is to have one
+my $log_from; # where the log of the PCF that runs begins, after those of the PCFs before it in this case
 sub start { # [YAML [ENVIRONMENT]]: more of the PCF's configuration
     my ($more, %env) = (@_, @_ ? () : '');
     stop("something listens on port $SBI") if listening();
@@ -312,7 +313,8 @@ sub start { # [YAML [ENVIRONMENT]]: more of the PCF's configuration
     open my $f, '>', "$arg{dir}/pcf.yaml" or stop("$arg{dir}: $!");
     print $f "pcf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n    client:\n      nrf:\n        - uri: ", at('nrf'), "\n$more";
     close $f;
-    unlink "$arg{dir}/pcf.log";
+    unlink "$arg{dir}/pcf.log" unless defined $log_from;
+    $log_from = -s "$arg{dir}/pcf.log" // 0;
     $pcf = fork // stop("fork: $!");
     if (!$pcf) {
         delete $ENV{$_} for grep { /^(PCF|DB_|NRF|NEXTGCORE|RUST|OTEL)/ } keys %ENV;
@@ -799,7 +801,8 @@ sub case_udr_data_set {
         ($data) = grep { ($_->{headers}{'3gpp-sbi-discovery-data-set'} // '') ne '' } seen('scp', qr{/sm-data}, $since) unless $data;
         return ($data ? 'udr' : 'default', scalar(() = seen('spare', qr{/policy-data/}, $since)), $decision->{sessRules} ? 'yes' : 'no');
     };
-    my $told = sub { open my $f, '<', "$arg{dir}/pcf.log" or return 0; return scalar grep { / WARN / && /P_UE/ } <$f> };
+    # The search for the subscription to policy data has a warning of its own, every 30 s (policy_data_sub.rs).
+    my $told = sub { open my $f, '<', "$arg{dir}/pcf.log" or return 0; seek $f, $log_from, 0; return scalar grep { / WARN / && /Until the NRF lists a UDR/ } <$f> };
     for my $by ('pcf', 'scp') {
         start('', $by eq 'scp' ? (NEXTGCORE_SBI_SCP => at('scp'), NEXTGCORE_SBI_SCP_DISCOVERY => 'scp',
             NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE => signing_key()) : ());

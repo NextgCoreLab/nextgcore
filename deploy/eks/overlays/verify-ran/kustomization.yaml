@@ -37,3 +37,12 @@ patches:
       - op: add
         path: /spec/template/spec/shareProcessNamespace
         value: true
+  # The SMF reads the subscription and registers its sessions at the UDM (cases session-type,
+  # release-collision and cancel-for-release).
+  - target:
+      kind: Deployment
+      name: smf
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SMF_UDM, value: "1"}

@@ -83,3 +83,11 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value: {name: NEXTGCORE_SBI_TLS_CLIENT_KEY, value: /etc/nextgcore/certs/nrf.key}
+  # The SMF registers its sessions at the UDM (cases registrations and scp).
+  - target:
+      kind: Deployment
+      name: smf
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SMF_UDM, value: "1"}
