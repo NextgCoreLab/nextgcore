@@ -1547,8 +1547,9 @@ impl SbiClient {
         let service_name = path.split(['/', '?']).next().unwrap_or("");
         let service = crate::types::SbiServiceType::from_name(service_name)?;
         let ctx = crate::context::global_context();
-        let (known, before) = (evicted.is_empty(), ctx.evicted_from(service, failed));
-        let evicted = if known { &before } else { evicted };
+        // With those `evicted`, unless another NF had the address at last.
+        let before = ctx.evicted_from(service, failed);
+        let evicted = if before.is_empty() { evicted } else { &before };
         let first = evicted.first()?;
         let bound = request
             .http
@@ -4005,6 +4006,61 @@ mod tests {
 
         ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
         ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
+    }
+
+    /// #4007: an NF that stops deregisters, and comes back at another address. Nothing failed
+    /// at the old one so far, and what is held there is asked for at the new one.
+    #[tokio::test]
+    async fn an_address_is_remembered_when_its_profile_goes_or_changes_4007() {
+        use crate::context::{global_context, NfInstance};
+        use crate::types::NfType;
+        let _guard = crate::context::GLOBAL_FAILOVER_TEST_LOCK.lock().await;
+        let ctx = global_context();
+        let ttl = Duration::from_secs(3600);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let new = serve_fixed(200, vec![], "{}", hits.clone()).await.port();
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
+        let held = "/nsmf-pdusession/v1/sm-contexts/r1/modify";
+
+        for (n, how) in [
+            "gone", "evicted", "unlisted", "replaced", "changed", "added",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let old = dead_port();
+            let id = format!("smf-4007-{how}");
+            ctx.add_nf_instance(smf_profile(&id, old.port())).await;
+            let now = vec![smf_profile(&id, new)];
+            match how {
+                "gone" => drop(ctx.remove_nf_instance(&id).await),
+                "evicted" => assert!(ctx.evict_nf_instance_on_failure(&id).await),
+                "unlisted" => ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await,
+                "replaced" => {
+                    ctx.replace_nf_instances(NfType::Smf, now.clone(), ttl)
+                        .await
+                }
+                "changed" => {
+                    let changed = now[0].clone();
+                    ctx.add_nf_instance_with_validity(changed, ttl).await;
+                }
+                _ => ctx.add_nf_instance(now[0].clone()).await,
+            }
+            // An NF of another type has the address in between.
+            let mut udm: NfInstance = smf_profile("udm-4007", old.port());
+            udm.nf_type = NfType::Udm;
+            ctx.add_nf_instance(udm).await;
+            ctx.remove_nf_instance("udm-4007").await;
+            ctx.add_nf_instance(now[0].clone()).await;
+
+            let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", old.port()));
+            let request = SbiRequest::post(held).with_body("{}".to_string(), "application/json");
+            let answer = client.send_request(request).await;
+            assert_eq!(answer.expect(how).status, 200, "{how}");
+            assert_eq!(hits.load(Ordering::SeqCst), n + 1, "{how}");
+            ctx.remove_nf_instance(&id).await;
+            ctx.clear_endpoint_failure("127.0.0.1", old.port());
+        }
     }
 
     /// #3896: while nobody else serves the requests to a dead address, the NRF is asked for

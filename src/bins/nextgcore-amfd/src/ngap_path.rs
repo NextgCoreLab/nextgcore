@@ -30160,6 +30160,8 @@ mod tests {
     mod repeated_request_tests;
     /// #3474: a UE in a non-allowed area, and a change of what restricts it.
     mod restricted_service_tests;
+    /// #4007: a producer that comes back at another address.
+    mod returned_producer_tests;
     /// #3281: the SBI Message Priority of the requests of a UE's procedures.
     mod sbi_priority_tests;
     /// #2931: the SCP finds the AUSF, the UDM and the NSSF.
