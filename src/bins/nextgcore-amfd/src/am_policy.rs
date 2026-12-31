@@ -365,6 +365,10 @@ impl InUse {
         }
     }
 
+    pub(crate) fn restrictions_differ(&self, now: &Self) -> bool {
+        self.restrictions != now.restrictions
+    }
+
     /// Have the NGAP task tell the NG-RAN node and the UE `id` what is not as before.
     pub(crate) fn queue_changes(&self, ctx: &AmfContext, id: u64, now: &Self) {
         if self.rfsp != now.rfsp || self.ue_ambr != now.ue_ambr {
@@ -414,7 +418,7 @@ pub(crate) fn take(ue_id: u64, id: &str, update: &Value, in_part: bool) -> Taken
     });
     let changed = change.and_then(|(before, now, ue)| {
         before.queue_changes(&ctx, ue_id, &now);
-        (before.restrictions != now.restrictions).then_some(ue)
+        before.restrictions_differ(&now).then_some(ue)
     });
     drop(ctx);
     if let Some(ue) = changed {
@@ -440,7 +444,8 @@ pub(crate) fn take_answer(supi: &str, id: &str, answer: &Value) {
 }
 
 /// Report `changes` to the PCF that holds the policy association of `ue`, off the caller's
-/// task, and apply its answer.
+/// task, and apply its answer. If that PCF does not have the association any more, the UE gets a
+/// new one ([`crate::am_policy_renewal`]).
 pub(crate) fn spawn_report(ue: &AmfUe, changes: Value) {
     let (Some(supi), Some(id)) = (ue.supi.clone(), ue.policy_association.id.clone()) else {
         return;
@@ -463,7 +468,12 @@ pub(crate) fn spawn_report(ue: &AmfUe, changes: Value) {
         };
         match answer.await {
             Ok(answer) => take_answer(&supi, &id, &answer),
-            Err(e) => log::warn!("AM policy association {id}: change not reported: {e}"),
+            Err(e) => {
+                log::warn!("AM policy association {id}: change not reported: {e}");
+                if crate::am_policy_renewal::is_lost(&e) {
+                    crate::am_policy_renewal::renew(&supi, &id, None).await;
+                }
+            }
         }
     });
 }

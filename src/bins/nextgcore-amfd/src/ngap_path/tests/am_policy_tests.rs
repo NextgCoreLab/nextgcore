@@ -544,7 +544,7 @@ async fn a_policy_update_that_cannot_be_applied_is_refused_2832() {
 }
 
 /// The UDM's notification of the `change` of the am-data of the UE `supi`: the status.
-async fn change_am_data(supi: &str, change: Value) -> u16 {
+pub(super) async fn change_am_data(supi: &str, change: Value) -> u16 {
     let item = json!({
         "resourceId": format!("/nudm-sdm/v2/{supi}/am-data"),
         "changes": [change],
