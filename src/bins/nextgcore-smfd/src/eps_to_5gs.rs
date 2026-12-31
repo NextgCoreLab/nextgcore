@@ -1463,6 +1463,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         sm_policy_uri: None,
                         supi: supi.to_string(),
                         gpsi: None,
+                        pei: None,
                         group_ids,
                         psi,
                         pti: 0,
