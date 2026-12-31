@@ -1667,7 +1667,14 @@ pub(crate) fn race_point(_name: &'static str) {
                 .map(|i| hooks.remove(i).1)
         };
         // Run outside the lock: the hook writes the context.
-        if let Some(hook) = hook {
+        let Some(hook) = hook else { return };
+        // A hook may wait for the test, and the thread may be a worker of the test's runtime.
+        // Its other tasks and its timers go on elsewhere then: the test's own sleeps stood
+        // still until the hook gave up.
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+            tokio::task::block_in_place(hook);
+        } else {
             hook();
         }
     }
@@ -1741,6 +1748,32 @@ pub(crate) static PROCESS_STATE_TEST_LOCK: tokio::sync::Mutex<()> =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A race-point hook that waits on the only worker of a runtime does not stop its timers.
+    #[test]
+    fn a_waiting_hook_leaves_the_worker_to_the_runtime() {
+        use std::time::Duration;
+        let _ambient = crate::pfcp_path::process_state_test_guard_blocking();
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        on_race_point("worker_is_free", move || {
+            let _ = reached_tx.send(());
+            let _ = ended_tx.send(released.recv_timeout(Duration::from_secs(10)).is_ok());
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            tokio::spawn(async { race_point("worker_is_free") });
+            reached.recv().expect("the hook runs");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        });
+        let _ = release.send(());
+        assert_eq!(ended.recv(), Ok(true), "the timer ended before the hook");
+    }
 
     #[test]
     fn test_ue_add_remove() {
