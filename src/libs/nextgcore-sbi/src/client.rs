@@ -4023,7 +4023,7 @@ mod tests {
         let held = "/nsmf-pdusession/v1/sm-contexts/r1/modify";
 
         for (n, how) in [
-            "gone", "evicted", "unlisted", "replaced", "changed", "added",
+            "gone", "evicted", "expired", "unlisted", "replaced", "changed", "added",
         ]
         .into_iter()
         .enumerate()
@@ -4035,6 +4035,12 @@ mod tests {
             match how {
                 "gone" => drop(ctx.remove_nf_instance(&id).await),
                 "evicted" => assert!(ctx.evict_nf_instance_on_failure(&id).await),
+                "expired" => {
+                    let was = smf_profile(&id, old.port());
+                    ctx.add_nf_instance_with_validity(was, Duration::ZERO).await;
+                    ctx.purge_expired_nf_instances().await;
+                    assert!(ctx.get_nf_instance(&id).await.is_none());
+                }
                 "unlisted" => ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await,
                 "replaced" => {
                     ctx.replace_nf_instances(NfType::Smf, now.clone(), ttl)

@@ -871,12 +871,24 @@ impl SbiContext {
     ///
     /// The reads below already ignore expired entries, so this is bookkeeping
     /// rather than correctness — it stops a long-lived consumer accumulating
-    /// dead profiles it will never look at.
+    /// dead profiles it will never look at. Who was at an address stays remembered (#4007): what
+    /// an NF holds there can be older than the validity of a profile.
     pub async fn purge_expired_nf_instances(&self) -> usize {
         let mut instances = self.nf_instances.write().await;
-        let before = instances.len();
-        instances.retain(|_, cached| !cached.is_expired());
-        before - instances.len()
+        let mut gone = Vec::new();
+        instances.retain(|_, cached| {
+            let expired = cached.is_expired();
+            if expired {
+                gone.push(cached.clone());
+            }
+            !expired
+        });
+        // The last one at an address is the one to remember.
+        gone.sort_by_key(|cached| cached.expires_at);
+        for cached in &gone {
+            self.remember_left(&cached.instance, None);
+        }
+        gone.len()
     }
 
     /// Get an NF instance by ID, or `None` if it is absent **or expired**.

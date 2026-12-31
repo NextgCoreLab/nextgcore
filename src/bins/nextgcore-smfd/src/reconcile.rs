@@ -945,8 +945,6 @@ mod tests {
         assert_eq!((got, left), (1, 0));
     }
 
-    /// #1875: every kind survives a JSON round trip in the shape the snapshot
-    /// writes, tagged by kind.
     /// #4007: a try at the address of before, which says nothing, does not take all the time.
     #[test]
     fn an_unsubscribe_has_time_for_another_udm_4007() {
@@ -954,6 +952,8 @@ mod tests {
         assert!(SDM_UNSUBSCRIBE_TIMEOUT >= udm.connect_timeout + crate::UDM_RELEASE_TIMEOUT);
     }
 
+    /// #1875: every kind survives a JSON round trip in the shape the snapshot
+    /// writes, tagged by kind.
     #[test]
     fn a_cleanup_round_trips_through_the_snapshot_shape_1875() {
         let all = vec![
