@@ -61,6 +61,8 @@ async fn an_unauthenticated_emergency_registration_advances_the_uplink_count() {
     // `an_emergency_registration_reaches_the_emergency_handler`. (A down port does too,
     // but the AUSF call to it took 5 s per registration.)
     let _ausf = crate::test_support::AUSF_ENV_LOCK.lock().await;
+    // #3985: the null algorithms, also when none of them is configured.
+    let _orders = AlgorithmOrders::set(&[2, 1], &[2, 1]);
     let mut server = capturing_ngap_server().await;
     server
         .emergency
@@ -190,28 +192,32 @@ async fn an_unauthenticated_emergency_registration_advances_the_uplink_count() {
     }
 }
 
-/// The AMF's configured NAS integrity algorithm order, replaced for a test and put back
-/// on drop. It is process-wide: hold `CONTEXT_GUARD`.
-struct IntegrityOrder(Vec<u8>);
+/// The configured NAS integrity and ciphering algorithm orders of the AMF, replaced for a test
+/// and put back on drop. They are process-wide: hold `CONTEXT_GUARD`.
+struct AlgorithmOrders(Vec<u8>, Vec<u8>);
 
-impl IntegrityOrder {
+impl AlgorithmOrders {
     #[track_caller]
-    fn set(order: &[u8]) -> Self {
-        crate::test_support::assert_context_guard_held("IntegrityOrder::set");
+    fn set(integrity: &[u8], ciphering: &[u8]) -> Self {
+        crate::test_support::assert_context_guard_held("AlgorithmOrders::set");
+        let mut orders = Self(integrity.to_vec(), ciphering.to_vec());
+        orders.swap();
+        orders
+    }
+
+    fn swap(&mut self) {
         let ctx = crate::context::amf_self();
         let mut c = ctx.write().unwrap_or_else(|e| e.into_inner());
-        let saved = std::mem::replace(&mut c.integrity_order, order.to_vec());
-        c.num_of_integrity_order = order.len();
-        Self(saved)
+        std::mem::swap(&mut c.integrity_order, &mut self.0);
+        std::mem::swap(&mut c.ciphering_order, &mut self.1);
+        c.num_of_integrity_order = c.integrity_order.len();
+        c.num_of_ciphering_order = c.ciphering_order.len();
     }
 }
 
-impl Drop for IntegrityOrder {
+impl Drop for AlgorithmOrders {
     fn drop(&mut self) {
-        let ctx = crate::context::amf_self();
-        let mut c = ctx.write().unwrap_or_else(|e| e.into_inner());
-        c.num_of_integrity_order = self.0.len();
-        c.integrity_order = std::mem::take(&mut self.0);
+        self.swap();
     }
 }
 
@@ -236,12 +242,12 @@ impl Drop for IntegrityOrder {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_authenticated_emergency_registration_is_not_given_ia0() {
     let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
-    let _order = IntegrityOrder::set(&[2, 1, 3, 0]);
-    // The AMF's integrity mask, computed as the SECURITY MODE COMMAND path computes it.
-    let amf_int_mask = {
+    let _order = AlgorithmOrders::set(&[2, 1, 3, 0], &[]);
+    // The order of the AMF, read as the SECURITY MODE COMMAND path reads it.
+    let integrity_order = {
         let ctx = crate::context::amf_self();
         let c = ctx.read().unwrap_or_else(|e| e.into_inner());
-        super::super::algorithm_order_to_mask(&c.integrity_order, 0x0E)
+        super::super::allowed_nas_algorithms(&c).0
     };
     let supi = "imsi-999700000002380";
     let (_ausf, ausf_port) = confirming_ausf("AUTHENTICATION_SUCCESS", supi).await;
@@ -271,7 +277,7 @@ async fn an_authenticated_emergency_registration_is_not_given_ia0() {
         assert_eq!(
             nas_security::select_integrity_algorithm(
                 super::super::wire_caps_to_mask(ue_ia),
-                amf_int_mask
+                &integrity_order
             ),
             Some(smc_algorithms.map_or(0, |a| a & 0x0F)),
             "{what}: precondition, the integrity algorithm the AMF's selector picks"
@@ -310,6 +316,52 @@ async fn an_authenticated_emergency_registration_is_not_given_ia0() {
                 "{what}: the SECURITY MODE COMMAND selects 128-5G-IA2"
             ),
         }
+        take_sent_ngap(&mut server);
+        server.forget_ue(id);
+    }
+}
+
+/// #3985, TS 33.501 §6.7.1.1: the SECURITY MODE COMMAND names the algorithms that come first in
+/// the order of the AMF, of those that the UE has. The same UE gets others with another order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_configured_order_decides_the_nas_algorithms_3985() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let supi = "imsi-999700000003985";
+    let (_ausf, ausf_port) = confirming_ausf("AUTHENTICATION_SUCCESS", supi).await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    let mut server = capturing_ngap_server().await;
+    // 5G-EA0 to EA2, and 5G-EA0 alone.
+    let (all, null) = (0xE0, 0x80);
+    let orders: [(u8, &[u8], &[u8], u8); 6] = [
+        (all, &[2, 1, 0], &[2, 1, 0], 0x22),
+        (all, &[1, 2], &[1, 2, 0], 0x11),
+        // The null algorithms come last at every place.
+        (all, &[0, 3, 1, 2], &[0, 1, 2], 0x11),
+        (null, &[2, 1, 0], &[0, 1, 2], 0x02),
+        // No ciphering.
+        (all, &[2, 1, 0], &[0], 0x02),
+        // None configured.
+        (all, &[], &[], 0x22),
+    ];
+    for (id, (ea, integrity, ciphering, wanted)) in (39_850u64..).zip(orders) {
+        let _order = AlgorithmOrders::set(integrity, ciphering);
+        let initial = crate::gmm_build::registration_type::INITIAL;
+        authenticating_ue(&mut server, id, 85, initial);
+        server.ue_auth_state.with_mut(id, |s| {
+            s.amf_ue.ue_security_capability.ea = ea;
+            s.amf_ue.ue_security_capability.ia = 0xE0;
+        });
+        server
+            .handle_authentication_response_nas(ASSOC, id, 85, &authentication_response())
+            .await
+            .expect("authentication response handled");
+        server.settle_steps().await;
+        let sent = downlink_nas(&mut server);
+        assert_eq!(
+            sent[0].get(7..11),
+            Some(&[0x7E, 0x00, message_type::SECURITY_MODE_COMMAND, wanted][..]),
+            "{ea:#04x} {integrity:?} {ciphering:?}"
+        );
         take_sent_ngap(&mut server);
         server.forget_ue(id);
     }
