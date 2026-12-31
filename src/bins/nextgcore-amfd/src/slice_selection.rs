@@ -646,6 +646,12 @@ pub fn apply_nssf_to_roamer(
     out
 }
 
+/// Whether `ue` is to get a Configured NSSAI: its subscribed slices changed, or it has none for
+/// this PLMN (`defaultConfiguredSnssaiInd` of TS 29.531 Table 6.1.6.2.10-1).
+pub(crate) fn needs_configured(ue: &AmfUe) -> bool {
+    ue.slicing_subscription_changed || ue.nssai_from_default
+}
+
 /// The request target of the Nnssf_NSSelection Get for a registration (TS 29.531
 /// §5.2.2.2.2, Table 6.1.3.2.3.1-1).
 fn nssf_target(nf_id: &str, ue: &AmfUe, subscription: &Subscription) -> String {
@@ -669,8 +675,11 @@ fn nssf_target(nf_id: &str, ue: &AmfUe, subscription: &Subscription) -> String {
             one
         })
         .collect();
-    let mut info =
-        serde_json::json!({ "requestedNssai": requested, "subscribedNssai": subscribed });
+    let mut info = serde_json::json!({ "subscribedNssai": subscribed });
+    // Table 6.1.6.2.10-1: 1..N of them.
+    if !requested.is_empty() {
+        info["requestedNssai"] = requested.into();
+    }
     if ue.gmm_capability.nssrg {
         info["ueSupNssrgInd"] = true.into();
     } else if subscription.suppress_groups {
@@ -694,8 +703,7 @@ fn nssf_target(nf_id: &str, ue: &AmfUe, subscription: &Subscription) -> String {
     if !mapped.is_empty() {
         info["mappingOfNssai"] = mapped.into();
     }
-    // "When the AMF receives the network slice subscription change indication".
-    if ue.slicing_subscription_changed {
+    if needs_configured(ue) {
         info["defaultConfiguredSnssaiInd"] = true.into();
     }
     let tai = crate::namf_server::tai_json(tai);

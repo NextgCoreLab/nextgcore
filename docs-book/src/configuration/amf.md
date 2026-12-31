@@ -258,7 +258,11 @@ An answer has the same effect on the Allowed NSSAI in both cases. When the NSSF 
 - The SMF gets `hplmnSnssai` with a new PDU session. The DNN, and the default slice of a session that names none, are those of the subscription to the home S-NSSAI.
 - A requested S-NSSAI that stands for another one at home is asked about at the NSSF, also when its value is in the subscription.
 
+A slice of such a UE that nobody maps, and that is in the subscription as it is, stands for itself: the UE and the SMF get the same S-NSSAI as the one of the home PLMN (#4041).
+
 After a change of the subscribed slices the question to the NSSF has `defaultConfiguredSnssaiInd`, for every UE, and the UE gets the Configured NSSAI of the answer.
+
+**A UE without a Configured NSSAI for this PLMN (#4033).** Such a UE can make its Requested NSSAI from its default configured NSSAI, and says so (Network slicing indication, TS 24.501 §9.11.3.36). It then gets a Configured NSSAI in the REGISTRATION ACCEPT, also when a registration update requests the slices that it has. When the NSSF is asked, the question has `defaultConfiguredSnssaiInd`, and the UE gets what the NSSF gives. Otherwise it gets its subscribed S-NSSAIs. For a UE of another PLMN the NSSF is always asked in this case. Without its answer the UE gets none, as the subscription does not say which S-NSSAIs it has in this PLMN.
 
 **Slice groups (NSAG, TS 23.501 §5.15.14).** A UE that supports them (5GMM capability, NSAG bit) gets the `nsagInfos` of the NSSF in the Registration Accept. It uses them for cell reselection and random access.
 

@@ -5675,6 +5675,9 @@ pub struct AmfUe {
     /// The next Registration Accept says that the subscribed slices changed. As
     /// [`Self::configured_nssai`].
     pub slicing_subscription_changed: bool,
+    /// The UE made its Requested NSSAI from the default configured NSSAI: it has no Configured
+    /// NSSAI for this PLMN (TS 24.501 §9.11.3.36). As [`Self::configured_nssai`].
+    pub nssai_from_default: bool,
     /// Its subscription changed, and none of the slices is served here any more.
     pub no_slice_left: bool,
     /// The power saving that the registration request asks for.
@@ -5967,6 +5970,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("configured_nssai", &self.configured_nssai);
         let changed = &self.slicing_subscription_changed;
         d.field("slicing_subscription_changed", changed);
+        d.field("nssai_from_default", &self.nssai_from_default);
         d.field("no_slice_left", &self.no_slice_left);
         d.field("power_saving_asked", &self.power_saving_asked);
         d.field("mico", &self.mico);
@@ -6537,6 +6541,7 @@ impl AmfUe {
             rejected_nssai_in_plmn: Vec::new(),
             configured_nssai: None,
             slicing_subscription_changed: false,
+            nssai_from_default: false,
             no_slice_left: false,
             power_saving_asked: Default::default(),
             mico: None,

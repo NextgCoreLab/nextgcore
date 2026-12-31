@@ -55,21 +55,21 @@ fn in_serving_plmn(ue: &mut AmfUe) -> &mut SliceMapping {
 }
 
 /// The S-NSSAI of the home PLMN that `s` stands for. `None` for a UE at home, and where it is
-/// not known. One that only the UE names has to be subscribed.
+/// not known. One that only the UE names has to be subscribed. Without a mapping `s` stands for
+/// itself when it is subscribed as it is (#4041).
 pub(crate) fn home_slice(ue: &AmfUe, s: &SNssai) -> Option<SNssai> {
     let held = of_roamer(ue)?;
     if let Some(home) = find(&held.given, s) {
         return Some(home.clone());
     }
-    let home = find(&held.named, s)?;
+    let home = normal(find(&held.named, s).unwrap_or(s));
     let nssai = &ue.am_data.as_ref()?["nssai"];
     let subscribed = crate::slice_selection::subscribed_from_json(nssai);
     let mut subscribed = subscribed.iter().map(|x| normal(&x.s_nssai));
-    subscribed.any(|x| x == normal(home)).then(|| home.clone())
+    subscribed.any(|x| x == home).then_some(home)
 }
 
-/// [`home_slice`] for a slice of `selected`, which is not on the record of `ue` yet. One without
-/// a mapping that is subscribed as it is stands for itself.
+/// [`home_slice`] for a slice of `selected`, which is not on the record of `ue` yet.
 pub(crate) fn home_of_selected(
     ue: &AmfUe,
     selected: &crate::slice_selection::Selection,
@@ -128,7 +128,8 @@ pub(crate) fn of_requested(ue: &AmfUe) -> Vec<MappedSlice> {
     mapped.collect()
 }
 
-/// [`of_requested`] for the slices whose home S-NSSAI is in `subscription`.
+/// [`of_requested`] for the slices whose home S-NSSAI is in `subscription`. Behind them each
+/// subscribed one stands for itself.
 pub(crate) fn subscribed_only(
     ue: &AmfUe,
     subscription: &crate::slice_selection::Subscription,
@@ -139,6 +140,10 @@ pub(crate) fn subscribed_only(
     };
     let mut mapped = of_requested(ue);
     mapped.retain(is_subscribed);
+    mapped.extend(subscription.slices.iter().map(|x| MappedSlice {
+        s_nssai: x.s_nssai.clone(),
+        home: x.s_nssai.clone(),
+    }));
     mapped
 }
 
@@ -253,8 +258,9 @@ mod tests {
         let mut ue = roamer();
         request_names(&mut ue, vec![mapped(5, 2), mapped(6, 2), mapped(7, 9)]);
         put(&mut ue, vec![mapped(5, 1)]);
-        let home = |ue: &AmfUe| [5, 6, 7, 8].map(|sst| home_slice(ue, &s(sst)).map(|h| h.sst));
-        assert_eq!(home(&ue), [Some(1), Some(2), None, None]);
+        let home = |ue: &AmfUe| [5, 6, 7, 8, 2].map(|sst| home_slice(ue, &s(sst)).map(|h| h.sst));
+        // #4041: SST 2 is subscribed as it is.
+        assert_eq!(home(&ue), [Some(1), Some(2), None, None, Some(2)]);
         assert_eq!(as_subscribed(&ue, &s(6)), s(2));
         assert_eq!(as_subscribed(&ue, &s(7)), s(7));
         let no_sd = SNssai {
@@ -266,17 +272,17 @@ mod tests {
         // Not while the subscription is not known.
         let mut unknown = ue.clone();
         unknown.am_data = None;
-        assert_eq!(home(&unknown), [Some(1), None, None, None]);
+        assert_eq!(home(&unknown), [Some(1), None, None, None, None]);
         // Not in another PLMN, nor at home.
         let mut moved = ue.clone();
         moved.nr_tai.plmn_id = PlmnId::new("001", "02");
-        assert_eq!(home(&moved), [None; 4]);
+        assert_eq!(home(&moved), [None; 5]);
         assert_eq!(given(&moved), []);
         put(&mut moved, vec![mapped(8, 2)]);
-        assert_eq!(home(&moved), [None, None, None, Some(2)]);
+        assert_eq!(home(&moved), [None, None, None, Some(2), Some(2)]);
         let mut at_home = ue;
         at_home.home_plmn_id = at_home.nr_tai.plmn_id.clone();
-        assert_eq!(home(&at_home), [None; 4]);
+        assert_eq!(home(&at_home), [None; 5]);
         assert_eq!(for_another_amf(&at_home), [Value::Null; 0]);
     }
 

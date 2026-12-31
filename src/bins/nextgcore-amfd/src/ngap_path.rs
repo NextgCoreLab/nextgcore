@@ -9414,6 +9414,7 @@ impl NgapServer {
             state.amf_ue.requested_nssai.clear();
             crate::slice_mapping::request_names(&mut state.amf_ue, Vec::new());
             state.amf_ue.power_saving_asked = Default::default();
+            state.amf_ue.nssai_from_default = false;
             state.procedure.placement = placement;
             // The UE is authenticated, so it has the 5G-GUTI its request named.
             let named = match &whole_request {
@@ -27580,6 +27581,7 @@ fn registration_accept_once(
     amf_ue.rejected_nssai_in_plmn.clear();
     amf_ue.configured_nssai = None;
     amf_ue.slicing_subscription_changed = false;
+    amf_ue.nssai_from_default = false;
     accept
 }
 
@@ -27796,6 +27798,8 @@ struct ParsedRegistrationRequest {
     requested_nssai: Vec<SNssai>,
     /// The home S-NSSAIs that the Requested NSSAI names.
     requested_mapping: Vec<crate::slice_mapping::MappedSlice>,
+    /// The Requested NSSAI is made from the default configured NSSAI (IEI 9-, DCNI).
+    nssai_from_default: bool,
     /// The NID of the SNPN that assigned the 5G-GUTI, when it is another one than the SNPN
     /// the UE registers with (IEI 0x32, §8.2.6.36). Not the one that serves the UE.
     guti_nid: Option<String>,
@@ -27883,6 +27887,7 @@ impl ParsedRegistrationRequest {
         // Registration Accept indicates IWK N26 only to a UE that has it (§5.5.1.2.4).
         ue.gmm_capability.s1_mode = self.s1_mode;
         ue.power_saving_asked = self.power_saving;
+        ue.nssai_from_default = self.nssai_from_default && !self.requested_nssai.is_empty();
         if let Some(capability) = &self.s1_capability {
             ue.ue_network_capability = capability.clone();
         }
@@ -28978,6 +28983,8 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                     req.payload_container_type = Some(b & 0x0F);
                 }
                 req.power_saving.mico |= b & 0xF0 == 0xB0;
+                // Network slicing indication: bit 2 (TS 24.501 Table 9.11.3.36.1).
+                req.nssai_from_default |= b & 0xF2 == 0x92;
                 pos += 1;
             }
             // Bits 5 to 8 zero: "comprehension required" (TS 24.007 §11.2.4), and no element
@@ -30973,6 +30980,31 @@ mod tests {
         req.store_ies(&mut state);
         assert!(state.amf_ue.gmm_capability.nssrg);
         assert!(state.amf_ue.gmm_capability.nsag);
+    }
+
+    /// #4033, TS 24.501 Table 9.11.3.36.1: bit 2 of the Network slicing indication is read. It
+    /// says how the Requested NSSAI was made, so without one it says nothing.
+    #[test]
+    fn the_parser_reads_the_default_configured_nssai_indication_4033() {
+        let (nas, _) = eps_mobility_registration_request(false);
+        let nssai = [0x2F, 2, 1, 1];
+        let mut state = UeNasContext::new(1, 1, 1, false);
+        for (more, wanted) in [
+            ([&nssai[..], &[0x92]].concat(), true),
+            ([&[0x93], &nssai[..]].concat(), true),
+            ([&nssai[..], &[0x91]].concat(), false),
+            ([&nssai[..], &[0x90]].concat(), false),
+            ([&nssai[..], &[0xB2]].concat(), false),
+            (nssai.to_vec(), false),
+        ] {
+            let nas = [&nas[..], &more].concat();
+            let mut req = parse_registration_request_pdu(&nas).expect("parse");
+            req.store_ies(&mut state);
+            assert_eq!(state.amf_ue.nssai_from_default, wanted, "{more:02x?}");
+            req.requested_nssai.clear();
+            req.store_ies(&mut state);
+            assert!(!state.amf_ue.nssai_from_default, "{more:02x?}");
+        }
     }
 
     /// #116 criterion 2: the LIVE parser captures the UE's S1-mode capability.

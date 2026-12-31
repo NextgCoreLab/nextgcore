@@ -900,7 +900,8 @@ async fn select_slices(
     let is_needed = known.is_some()
         || !slices.rejected_in_area.is_empty()
         || (is_mapped
-            && (!slices.rejected_in_plmn.is_empty()
+            && (ue.nssai_from_default
+                || !slices.rejected_in_plmn.is_empty()
                 || slices.allowed.is_empty()
                 || crate::slice_mapping::requests_another(ue)));
     // `amf.ask_nssf`: for the rest that it says.
@@ -937,7 +938,7 @@ async fn select_slices(
         };
         match answer {
             Ok(answer) => {
-                use crate::slice_selection::{apply_nssf, apply_nssf_to_roamer};
+                use crate::slice_selection::{apply_nssf, apply_nssf_to_roamer, needs_configured};
                 let mut own = std::mem::take(slices);
                 let mut mapping = answer.mapping();
                 if mapping.is_empty() {
@@ -953,8 +954,8 @@ async fn select_slices(
                 let without_groups = answer.without_groups(ue, subscription, information);
                 // §5.15.5.2.1: the AMF provides the UE with the Configured NSSAI that the
                 // NSSF returns. Not at each registration when it is asked at each: only when
-                // the UE has groups to delete, or its subscribed slices changed.
-                slices.configured = if is_needed || ue.slicing_subscription_changed {
+                // the UE has groups to delete, its subscribed slices changed, or it has none.
+                slices.configured = if is_needed || needs_configured(ue) {
                     let configured = match is_mapped {
                         true => {
                             let known = crate::slice_mapping::subscribed_only(ue, subscription);
@@ -990,7 +991,13 @@ async fn select_slices(
     // does not support the groups and has every slice all the same, as the UDM wants (TS
     // 24.501 §5.5.1.2.4 and §5.5.1.3.4).
     let up_to_date = !knows_groups && subscription.suppress_groups;
-    if slices.configured.is_none() && !slices.no_common_group.is_empty() && !up_to_date {
+    let is_outdated = !slices.no_common_group.is_empty() && !up_to_date;
+    // #4033: nor has one that uses the default configured NSSAI. The subscription of a UE of
+    // another PLMN does not say which slices it has in this one.
+    let has_none = ue.nssai_from_default
+        && ue.registration_type != gmm_build::registration_type::EMERGENCY
+        && !crate::operator_barring::is_roaming(ue);
+    if slices.configured.is_none() && (is_outdated || has_none) {
         slices.configured = ConfiguredNssai::of_subscription(subscription, knows_groups);
     }
     // TS 23.502 §4.12.2.3: an Emergency Registration is not subject to subscription
@@ -1192,7 +1199,9 @@ impl NgapServer {
         // #3912: a UE without a slice gets one, or none, as it is subscribed now.
         let names_no_other = requested.is_empty()
             || crate::slice_selection::same_slices(requested, &state.amf_ue.requested_nssai);
-        if (names_no_other && !state.amf_ue.no_slice_left)
+        let is_as_before =
+            names_no_other && !state.amf_ue.no_slice_left && !state.amf_ue.nssai_from_default;
+        if is_as_before
             || state.amf_ue.unauthenticated_emergency
             || self.emergency.emergency_context(amf_ue_ngap_id).is_some()
         {
