@@ -1,0 +1,31 @@
+# verify-helm: the Helm chart (deploy/helm/nextgcore) with an existing MongoDB that has access
+# control, on running pods. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-helm                       every case
+#   VERIFY_CASE=secret k8s/demo-check.sh verify-helm    one of them (scenario.sh lists them)
+#
+#   mongodb.yaml       mongodb-auth, that MongoDB, not started: scenario.sh makes its Secret first
+#   user.js            makes the user of the NFs when it starts
+#   values.py          the values of the release, from the pods of the demo base
+#   leaks.py           looks for the password in what the cluster holds
+#   scenario.sh        the run; see its header. It installs the chart as the release `chart` in the
+#                      same namespace and removes it at the end
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the
+#                      kubectl and the helm they use
+#
+# Needs helm beside kubectl, and openssl for the certificates of the release. The gNB and the UE are
+# those of the base, and its NFs are stopped meanwhile. ClusterIP only, no host path but /dev/net/tun
+# and no node change. The images, the group and the node of the UPF are read from the base, so EKS,
+# kind and OpenShift run the same.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - mongodb.yaml
+configMapGenerator:
+  - name: verify-helm
+    files:
+      - user.js
+generatorOptions:
+  disableNameSuffixHash: true
