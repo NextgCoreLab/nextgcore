@@ -3864,9 +3864,13 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             sess.sm_packet_delay_failure_report =
                 negotiate_sm_features(policy_data.get("suppFeat").and_then(|v| v.as_str())).1;
             sess.vplmn_qos = vplmn_qos.clone();
-            if let Ok(context) = ctx.read() {
-                context.sess_update(&sess);
-            }
+            // #4054: with its address, which no other session of this SMF has any more.
+            let store = || {
+                if let Ok(context) = ctx.read() {
+                    context.sess_update(&sess);
+                }
+            };
+            let ((), freed) = Box::pin(crate::reused_address::take(sess.id, None, store)).await;
 
             // UAV flight-policy authorization (Rel-18, TS 23.256). When the
             // session DNN identifies a UAV session, apply altitude / flight-zone
@@ -3940,7 +3944,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             // Register the PCF↔PDU-session binding with the BSF so an AF can
             // discover the serving PCF (TS 23.503 §6.1.1.2, TS 29.521). Best
             // effort: tried again until the BSF has it, while the session lives (#2870).
-            crate::bsf_bindings::request(sess.id);
+            freed.then_request(sess.id);
             if udr_dnn_data.is_some() {
                 log::info!(
                     "UDR SmPolicyData retrieved over Nudr_DataRepository for {ue} dnn={dnn}",
@@ -4183,10 +4187,14 @@ pub async fn handle_sm_policy_delete(sm_policy_id: &str, request: &SbiRequest) -
         None
     };
 
-    if let Some(ref sess) = sess {
+    let owner = match &sess {
+        Some(sess) => Some(sess.owner.clone()),
+        None => crate::reused_address::owner_of_ended(sm_policy_id),
+    };
+    if let Some(owner) = owner {
         // #1937: only the NF that created it, before anything is read or changed.
         if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
-            sess.owner.as_deref(),
+            owner.as_deref(),
             request,
             "Npcf_SMPolicyControl_Delete",
         ) {
@@ -4228,6 +4236,16 @@ pub async fn handle_sm_policy_delete(sm_policy_id: &str, request: &SbiRequest) -
             );
             SbiResponse::with_status(204)
         }
+        // #4054: ended when the SMF gave its address out again.
+        None if Box::pin(crate::reused_address::deleted_late(
+            sm_policy_id,
+            request.http.content.as_deref(),
+        ))
+        .await =>
+        {
+            log::info!("SM Policy {sm_policy_id} deleted by the SMF, after it was ended");
+            SbiResponse::with_status(204)
+        }
         None => send_not_found(
             &format!("SM Policy {sm_policy_id} not found"),
             Some("POLICY_NOT_FOUND"),
@@ -4244,7 +4262,7 @@ pub async fn handle_sm_policy_delete(sm_policy_id: &str, request: &SbiRequest) -
 ///
 /// PS_TO_CS_HO (§4.2.5.3 iii) is not derived: it applies only with the
 /// IMS_SBI feature, which this PCF does not advertise.
-fn terminate_af_app_sessions(apps: &[PcfApp]) -> usize {
+pub(crate) fn terminate_af_app_sessions(apps: &[PcfApp]) -> usize {
     let ids: Vec<String> = apps.iter().map(|a| a.app_session_id.clone()).collect();
     remember_terminated_app_sessions(&ids);
     for app in apps {
@@ -4968,27 +4986,46 @@ pub async fn handle_sm_policy_update_notify(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
             };
-            let changed = ctx.read().ok().and_then(|context| {
-                context.sess_modify(sess.id, |latest| {
-                    let before = crate::bsf_bindings::UeAddresses::of(latest);
-                    latest.addresses_released(text("relIpv4Address"), text("relIpv6AddressPrefix"));
-                    if let Some(ip) = text("ipv4Address") {
-                        latest.set_ipv4addr(ip);
-                    }
-                    if let Some(prefix) = text("ipv6AddressPrefix") {
-                        latest.set_ipv6prefix(prefix);
-                    }
-                    // #1527: SmPolicyUpdateContextData.ipDomain (TS 29.512 §4.2.4.1).
-                    if let Some(domain) = text("ipDomain") {
-                        latest.ip_domain = Some(domain.to_string());
-                    }
-                    latest.ue_mac_changed(text("ueMac"), text("relUeMac"));
-                    before != crate::bsf_bindings::UeAddresses::of(latest)
+            // #2876 stores the serving network of the update below; #4054 compares it here.
+            let network = crate::af_events::serving_network(&update_data);
+            let change = || {
+                ctx.read().ok().and_then(|context| {
+                    context.sess_modify(sess.id, |latest| {
+                        let before = crate::bsf_bindings::UeAddresses::of(latest);
+                        latest.addresses_released(
+                            text("relIpv4Address"),
+                            text("relIpv6AddressPrefix"),
+                        );
+                        if let Some(ip) = text("ipv4Address") {
+                            latest.set_ipv4addr(ip);
+                        }
+                        if let Some(prefix) = text("ipv6AddressPrefix") {
+                            latest.set_ipv6prefix(prefix);
+                        }
+                        // #1527: SmPolicyUpdateContextData.ipDomain (TS 29.512 §4.2.4.1).
+                        if let Some(domain) = text("ipDomain") {
+                            latest.ip_domain = Some(domain.to_string());
+                        }
+                        latest.ue_mac_changed(text("ueMac"), text("relUeMac"));
+                        before != crate::bsf_bindings::UeAddresses::of(latest)
+                    })
                 })
-            });
+            };
+            let new_address = text("ipv4Address").or(text("ipv6AddressPrefix")).is_some();
+            let (changed, freed) = match new_address {
+                true => {
+                    let taking = crate::reused_address::take(sess.id, network, change);
+                    let (changed, freed) = Box::pin(taking).await;
+                    (changed, Some(freed))
+                }
+                false => (change(), None),
+            };
             if changed == Some(true) {
                 log::info!("SM Policy Update: UE address changed; updating the BSF binding");
-                crate::bsf_bindings::request(sess.id);
+                match freed {
+                    Some(freed) => freed.then_request(sess.id),
+                    None => crate::bsf_bindings::request(sess.id),
+                }
             }
 
             // TS 29.523 `AC_TY_CH`: SmPolicyUpdateContextData carries `accessType`,
