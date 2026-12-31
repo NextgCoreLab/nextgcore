@@ -1116,12 +1116,19 @@ enum IdleRegistrationCheck {
     Ignored,
 }
 
-/// What a UE asks for in the initial NAS message of a new NG connection.
+/// What a UE asks for in the initial NAS message of a new NG connection, or on the one it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InitialAsks {
     /// With the 5GS registration type ([`crate::gmm_build::registration_type`]).
     Registration(u8),
     Service,
+}
+
+impl InitialAsks {
+    /// Whether it is an initial or an emergency registration.
+    fn is_initial(self) -> bool {
+        matches!(self, Self::Registration(which) if is_initial(which))
+    }
 }
 
 /// The de-registration by the network that ran on the old NG connection of a UE.
@@ -2766,6 +2773,25 @@ impl UeNasContext {
             authenticated: false,
         }));
         live
+    }
+
+    /// The de-registration by the network that runs for this UE, which asks for something else
+    /// on a new connection ([`deregistration_goes_on`]). T3522 does not run here any more.
+    fn take_deregistration(&mut self, asks: InitialAsks) -> OldDeregistration {
+        let is_running = |retx: &mut NasRetx| retx.timer == NasProcTimer::T3522;
+        match self.retx.take_if(is_running) {
+            None => OldDeregistration::None,
+            Some(retx) if deregistration_goes_on(&retx, asks) => OldDeregistration::GoesOn(retx),
+            Some(_) => {
+                log::info!(
+                    "UE {}: its de-registration by the network is aborted by its {asks:?} (TS \
+                     24.501 §5.5.2.3.5)",
+                    self.amf_ue.id
+                );
+                self.network_deregistration_pending = false;
+                OldDeregistration::Aborted
+            }
+        }
     }
 
     /// Forget the claim, and the 5G NAS security context taken with it.
@@ -6715,6 +6741,9 @@ impl NgapServer {
         }
         if msg_type != message_type::UL_NAS_TRANSPORT {
             self.releases_held.remove(&ul_nas.amf_ue_ngap_id);
+        }
+        if integrity_verified && self.yields_to_deregistration(ul_nas.amf_ue_ngap_id, &inner) {
+            return Ok(());
         }
 
         match msg_type {
@@ -11634,7 +11663,9 @@ impl NgapServer {
     /// preparation is cancelled at the target and the SMFs, the user planes are deactivated,
     /// a procedure on it is aborted. False when the UE has no context to move after that. It
     /// was de-registered, or taken over, or its registration had not completed. The new
-    /// connection then has to authenticate, and the message proves nothing.
+    /// connection then has to authenticate, and the message proves nothing. Also false when a
+    /// de-registration by the network goes on on the new connection, as the registration there
+    /// is not served then ([`deregistration_goes_on`]).
     async fn move_held_context(
         &mut self,
         held_id: u64,
@@ -11642,6 +11673,8 @@ impl NgapServer {
         mut new: UeNasContext,
     ) -> bool {
         let connection = (new.association_id, new.ran_ue_ngap_id);
+        let asks = InitialAsks::Registration(new.amf_ue.registration_type);
+        let deregistration = self.take_deregistration(held_id, asks);
         let old_connection = self.end_old_connection(held_id).await;
         let emergency = self.emergency.emergency_context(held_id).cloned();
         let mut guti = None;
@@ -11684,7 +11717,30 @@ impl NgapServer {
             self.release_old_connection(held_id, old, amf_ue_ngap_id, connection)
                 .await;
         }
-        moved
+        if moved && matches!(deregistration, OldDeregistration::Aborted) && asks.is_initial() {
+            self.offload_superseded_releases(amf_ue_ngap_id, amf_ue_ngap_id);
+            self.forget_ue_sessions(amf_ue_ngap_id);
+        }
+        let OldDeregistration::GoesOn(deregistration) = deregistration else {
+            return moved;
+        };
+        if moved {
+            // The registration on the new connection ends, so there is none to undo.
+            self.ue_auth_state
+                .with_mut(amf_ue_ngap_id, |s| s.reauth_rollback = None);
+            let sent = self.go_on_with_deregistration(connection, amf_ue_ngap_id, deregistration);
+            if let Err(e) = sent.await {
+                log::warn!("UE {amf_ue_ngap_id}: DEREGISTRATION REQUEST not sent: {e}");
+            }
+        }
+        false
+    }
+
+    /// [`UeNasContext::take_deregistration`] of UE `id`, if there is one.
+    fn take_deregistration(&self, id: u64, asks: InitialAsks) -> OldDeregistration {
+        self.ue_auth_state
+            .with_mut(id, |s| s.take_deregistration(asks))
+            .unwrap_or(OldDeregistration::None)
     }
 
     /// End the NG connection of UE `held_id`, which was verified on another one, as if it was
@@ -11765,20 +11821,7 @@ impl NgapServer {
         if verified.cm_idle {
             return Some((verified, OldDeregistration::None));
         }
-        let deregistration = verified
-            .retx
-            .take_if(|retx| retx.timer == NasProcTimer::T3522);
-        let deregistration = match deregistration {
-            None => OldDeregistration::None,
-            Some(retx) if deregistration_goes_on(&retx, asks) => OldDeregistration::GoesOn(retx),
-            Some(_) => {
-                log::info!(
-                    "UE {old_id}: its de-registration by the network is aborted by its {asks:?} \
-                     (TS 24.501 §5.5.2.3.5)"
-                );
-                OldDeregistration::Aborted
-            }
-        };
+        let deregistration = verified.take_deregistration(asks);
         let kamf = verified.amf_ue.kamf;
         self.ue_auth_state.insert(old_id, verified);
         let old = self.end_old_connection(old_id).await?;
@@ -11833,6 +11876,45 @@ impl NgapServer {
         Ok(())
     }
 
+    /// Whether the 5GMM message `plain` of a UE is not served, as a de-registration by the
+    /// network runs on its connection ([`deregistration_goes_on`]). T3522 goes on then. A
+    /// registration that is served ends that de-registration, an initial or emergency one after
+    /// the release of the PDU sessions (TS 24.501 §5.5.2.3.5 d), e)).
+    fn yields_to_deregistration(&mut self, amf_ue_ngap_id: u64, plain: &[u8]) -> bool {
+        let asks = match plain.get(2) {
+            Some(&message_type::SERVICE_REQUEST) => InitialAsks::Service,
+            Some(&message_type::REGISTRATION_REQUEST) => {
+                let Some(request) = parse_registration_request_pdu(plain) else {
+                    return false;
+                };
+                InitialAsks::Registration(request.registration_type)
+            }
+            _ => return false,
+        };
+        let goes_on = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            let is_running = |retx: &&NasRetx| retx.timer == NasProcTimer::T3522;
+            let goes_on = deregistration_goes_on(s.retx.as_ref().filter(is_running)?, asks);
+            if !goes_on {
+                s.retx = None;
+                s.network_deregistration_pending = false;
+            }
+            Some(goes_on)
+        });
+        let Some(goes_on) = goes_on.flatten() else {
+            return false;
+        };
+        let what = if goes_on { "goes on" } else { "is aborted" };
+        log::info!(
+            "UE {amf_ue_ngap_id}: its de-registration by the network {what} at its {asks:?} (TS \
+             24.501 §5.5.2.3.5)"
+        );
+        if asks.is_initial() {
+            self.offload_superseded_releases(amf_ue_ngap_id, amf_ue_ngap_id);
+            self.forget_ue_sessions(amf_ue_ngap_id);
+        }
+        goes_on
+    }
+
     /// UE `old` is `new` now. Remembered as long as work started for `old` can come back.
     fn note_moved_ue(&mut self, old: u64, new: u64) {
         let now = Instant::now();
@@ -11854,7 +11936,8 @@ impl NgapServer {
     /// else this AMF holds for the subscriber (#774), as a verified one does at
     /// authentication. If that context is gone, nothing is resumed: the UE is rejected
     /// with #9 (TS 24.501 §5.5.1.2.5, §5.6.1.5) and the copy discarded. True when the
-    /// procedure goes on.
+    /// procedure goes on. It does not when a de-registration by the network runs that goes
+    /// on instead ([`deregistration_goes_on`]).
     async fn commit_provisional_context(
         &mut self,
         association_id: u64,
@@ -11863,30 +11946,51 @@ impl NgapServer {
         service_request: bool,
     ) -> Result<bool> {
         self.authentication_is_secured(amf_ue_ngap_id);
-        let Some((old_id, supi, initial)) = self
+        let connection = (association_id, ran_ue_ngap_id);
+        let Some((old_id, supi, registration_type)) = self
             .ue_auth_state
             .with_mut(amf_ue_ngap_id, |s| {
                 s.pending_idle_move.map(|old| {
                     (
                         old,
                         s.amf_ue.supi.clone().unwrap_or_default(),
-                        s.amf_ue.registration_type == crate::gmm_build::registration_type::INITIAL,
+                        s.amf_ue.registration_type,
                     )
                 })
             })
             .flatten()
         else {
             if !service_request {
-                self.resume_earlier_registration(amf_ue_ngap_id).await;
+                let deregistration = self.resume_earlier_registration(amf_ue_ngap_id).await;
+                if let OldDeregistration::GoesOn(deregistration) = deregistration {
+                    self.go_on_with_deregistration(connection, amf_ue_ngap_id, deregistration)
+                        .await?;
+                    return Ok(false);
+                }
             }
             return Ok(true);
         };
+        let initial = registration_type == crate::gmm_build::registration_type::INITIAL;
+        let asks = if service_request {
+            InitialAsks::Service
+        } else {
+            InitialAsks::Registration(registration_type)
+        };
+        let deregistration = self.take_deregistration(old_id, asks);
+        // §5.5.2.3.5 d): the PDU sessions are released for an emergency registration too then.
+        let initial =
+            initial || (matches!(deregistration, OldDeregistration::Aborted) && asks.is_initial());
         if self
             .adopt_idle_context(old_id, amf_ue_ngap_id, &supi, !service_request)
             .await
         {
             self.ue_auth_state
                 .with_mut(amf_ue_ngap_id, |s| s.pending_idle_move = None);
+            if let OldDeregistration::GoesOn(deregistration) = deregistration {
+                self.go_on_with_deregistration(connection, amf_ue_ngap_id, deregistration)
+                    .await?;
+                return Ok(false);
+            }
             // #686 PR 2: as on the verified path, a taken-over UE's peers learn of this
             // AMF before the update goes on (a SERVICE REQUEST does this where served).
             if !service_request {
