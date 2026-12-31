@@ -30137,6 +30137,8 @@ mod tests {
     mod mico_tests;
     pub(super) mod mobility_restriction_tests;
     mod move_to_eps_tests;
+    // #4016: the notifications of what a UE or an NG-RAN node sends.
+    mod moved_consumers_tests;
     mod n2_dtls_tests;
     // #2809, #2812: which registrations NAS congestion control refuses, and for how long.
     mod nas_congestion_tests;
@@ -38650,6 +38652,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_uplink_non_ue_associated_nrppa_relays_to_registered_lmf() {
+        // Its subscription is found for a node of any UE, and so is another test's.
+        let _ctx_guard = crate::test_support::CONTEXT_GUARD.lock().await;
         // This test drives production code against a loopback PLAINTEXT peer, i.e.
         // it describes a dev-profile deployment (issue #63). Declared explicitly
         // rather than inherited from the environment.

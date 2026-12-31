@@ -7,6 +7,7 @@ use std::time::Duration;
 use nextgcore_amfd::namf_server::{
     fire_amf_event, namf_request_handler, send_n1_message_notify, send_n2_info_notify,
     send_non_ue_n2_info_notify, send_non_ue_nrppa_info_notify,
+    take_over_transferred_event_subscriptions,
 };
 use nextgcore_sbi::context::global_context;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -87,6 +88,15 @@ async fn the_amf_reaches_consumers_that_came_back_elsewhere_4016() {
     assert_eq!(all(1).await, ["/nef/event"]);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(all(0).await, [""; 0]);
+
+    // The new ID of a subscription that came from another AMF goes to the NF that made it.
+    let transferred = json!({ "eventSubscriptionList": [{
+        "eventList": [{ "type": "LOCATION_REPORT" }], "eventNotifyUri": old("/of-another-nf/3"),
+        "notifyCorrelationId": "2", "nfId": UDM, "supi": SUPI,
+        "subsChangeNotifyUri": old("/udm/change") }] });
+    let taken = take_over_transferred_event_subscriptions(SUPI, Some(SUPI), &transferred);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(all(1).await, ["/udm/change"]);
 
     let nf = || Consumer::verified(Some(NEF));
     let (id, class) = (|| "1".to_string(), || "UPDP".to_string());
