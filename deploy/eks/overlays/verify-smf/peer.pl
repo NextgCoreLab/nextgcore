@@ -1680,6 +1680,8 @@ sub case_charging_kept {
     run(25, sub { seen('chf2', qr{/update$}) });
     delete $upf{psa}{queried};
     show(moved => $told->('chf2', 'update', $used), created => scalar(() = seen('chf2', qr{/chargingdata$})));
+    # Only once the SMF has the answer: before, it still holds the Update and not the Termination when it is killed.
+    run(10, sub { slurp("$arg{dir}/smf.log") =~ /: Update \d+ taken by the CHF/ });
     gone('chf2');
     $upf{psa}{last_usage} = $usage->(79, $urr{traffic}, 1, 700);
     release($s);
