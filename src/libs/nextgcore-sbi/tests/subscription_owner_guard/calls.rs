@@ -217,9 +217,10 @@ fn blocks(code: &str) -> Vec<(usize, usize, String)> {
             // At the start of an item, not `-> impl Trait`.
             let line = code[..at].rfind('\n').map_or(0, |k| k + 1);
             let before = code[line..at].trim();
-            if !(before.is_empty() || before.ends_with(['}', ';', '{', ')', ']']))
-                && !matches!(before, "pub" | "unsafe" | "pub unsafe")
-            {
+            let is_item = before.is_empty()
+                || before.ends_with(['}', ';', '{', ')', ']'])
+                || matches!(before, "pub" | "unsafe" | "pub unsafe");
+            if !is_item {
                 continue;
             }
             let Some(open) = code[at..].find(['{', ';']).map(|k| at + k) else {
