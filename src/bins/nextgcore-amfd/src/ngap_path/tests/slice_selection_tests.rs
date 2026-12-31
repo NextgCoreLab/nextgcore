@@ -1697,7 +1697,8 @@ async fn a_ue_with_the_default_configured_nssai_is_configured_4033() {
     for (n, is_default) in [(31, true), (32, false)] {
         let setup = |ue: &mut crate::context::AmfUe| ue.nssai_from_default = is_default;
         let id = 40_330_300 + n;
-        let done = first_registration(id, &[s(1)], subscription(), Some(one.clone()), setup);
+        let requested = [s(1)];
+        let done = first_registration(id, &requested, subscription(), Some(one.clone()), setup);
         let (_, sent, selections) = ALWAYS_ASKED.scope((None, None), done).await;
         assert_eq!(selections.len(), 1, "case {n}");
         assert!(!has(&sent, &ALL_SUBSCRIBED), "case {n}");
