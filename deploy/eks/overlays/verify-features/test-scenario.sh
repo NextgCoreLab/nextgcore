@@ -155,7 +155,9 @@ not-registered|snpn plmn-cell redcap mint plmn|registered=no
 admits|snpn-refused plmn-cell|cause= names=5G:mnc070.mcc999.3gppnetwork.org:00000000000 registered=yes
 other-cause|snpn-refused plmn-cell|cause=62
 asks-first|snpn-refused plmn-cell|cause=15 names=5G:mnc070.mcc999.3gppnetwork.org registered=no
-no-emergency|plmn-cell|type=4 accepted=no
+no-emergency|plmn-cell|type=4 accepted=no registered=no
+no-null-algorithms|plmn-cell|type=4 accepted=yes registered=no
+no-nid-in-sib1|snpn snpn-refused|type=4
 no-indication|redcap|redcap true: indication=no
 all-redcap|redcap|redcap false: indication=yes
 not-lowered|redcap|redcap true: indication=yes lowered=no

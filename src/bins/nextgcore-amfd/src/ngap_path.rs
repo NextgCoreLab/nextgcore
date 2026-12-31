@@ -8861,23 +8861,15 @@ impl NgapServer {
         state.amf_ue.replace_kamf(kamf);
         state.as_rekeying.new_kamf();
 
-        // Select NAS algorithms from the UE's replayed capabilities and the
-        // AMF-supported set (configured order; default NIA2/NEA2 preference)
-        let amf_int_mask = {
+        // Select the NAS algorithms from the UE's replayed capabilities, in the order of this AMF
+        // (TS 33.501 §6.7.1.1).
+        let (integrity_order, ciphering_order) = {
             let ctx_arc = crate::context::amf_self();
             // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`,
             // which cannot poison, so bailing here would be a new failure mode
             // rather than a preserved one (#363).
             let ctx = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
-            algorithm_order_to_mask(&ctx.integrity_order, 0x0E) // NIA1-3, never NIA0 by preference
-        };
-        let amf_enc_mask = {
-            let ctx_arc = crate::context::amf_self();
-            // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`,
-            // which cannot poison, so bailing here would be a new failure mode
-            // rather than a preserved one (#363).
-            let ctx = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
-            algorithm_order_to_mask(&ctx.ciphering_order, 0x0F)
+            allowed_nas_algorithms(&ctx)
         };
         let ue_int_mask = wire_caps_to_mask(state.amf_ue.ue_security_capability.ia);
         let ue_enc_mask = wire_caps_to_mask(state.amf_ue.ue_security_capability.ea);
@@ -8889,11 +8881,11 @@ impl NgapServer {
         // `select_encryption_algorithm` keeps returning NEA0 on empty
         // intersection and is left unchanged.
         let Some(selected_int) =
-            nas_security::select_integrity_algorithm(ue_int_mask, amf_int_mask)
+            nas_security::select_integrity_algorithm(ue_int_mask, &integrity_order)
         else {
             log::error!(
                 "UE {amf_ue_ngap_id}: no common NAS integrity algorithm \
-                 (ue_ia={:#04x}, amf_mask={amf_int_mask:#06x}); rejecting registration \
+                 (ue_ia={:#04x}, order={integrity_order:?}); rejecting registration \
                  (TS 33.501 §5.5.2 fail-closed)",
                 state.amf_ue.ue_security_capability.ia
             );
@@ -8909,17 +8901,16 @@ impl NgapServer {
         //
         // The empty-intersection case above already fails closed. The residual hole is
         // NIA0 being *selected* and applied: `select_integrity_algorithm` returns
-        // `Some(0)` when NIA0 is the only algorithm in the intersection, and the AMF
-        // mask contains NIA0 whenever the operator lists it in `integrity_order` —
-        // `algorithm_order_to_mask`'s `0x0E` is only the default for an EMPTY
-        // configuration, not a ceiling on what a configured order may contain. So a
+        // `Some(0)` when NIA0 is the only algorithm in the intersection, and the order
+        // of the AMF contains NIA0 whenever the operator lists it in `integrity_order` —
+        // only the default for an EMPTY configuration is without it. So a
         // deployment that names NIA0 in its order, facing a UE that advertises only
         // NIA0, would run an ordinary registration with no NAS integrity protection
         // at all, and nothing said so.
         //
         // Checked HERE rather than inside `select_integrity_algorithm`: whether NIA0 is
         // permissible is a property of the SESSION, not of the algorithm sets, and the
-        // selector is a pure function of two masks with no access to the registration
+        // selector is a pure function of the two lists with no access to the registration
         // type. Putting the check in the selector would mean passing the session in, or
         // — worse — silently masking NIA0 out and reporting an empty intersection,
         // which would tell the operator their configuration is unsupported rather than
@@ -8937,7 +8928,7 @@ impl NgapServer {
         {
             log::error!(
                 "UE {amf_ue_ngap_id}: NIA0 (null integrity) selected for an AUTHENTICATED \
-                 registration (type={}, ue_ia={:#04x}, amf_mask={amf_int_mask:#06x}); \
+                 registration (type={}, ue_ia={:#04x}, order={integrity_order:?}); \
                  rejecting registration — TS 33.501 §5.2.3 permits NIA0 only for an \
                  unauthenticated emergency session. Remove NIA0 from the AMF's \
                  integrity_order to stop offering it.",
@@ -8954,7 +8945,7 @@ impl NgapServer {
 
         state.amf_ue.selected_int_algorithm = selected_int;
         state.amf_ue.selected_enc_algorithm =
-            nas_security::select_encryption_algorithm(ue_enc_mask, amf_enc_mask);
+            nas_security::select_encryption_algorithm(ue_enc_mask, &ciphering_order);
 
         let knas_int = nextgcore_crypt::kdf::nextgcore_kdf_nas_5gs(
             0x02, // N-NAS-int-alg (TS 33.501 Annex A.8)
@@ -29465,34 +29456,16 @@ fn apply_user_location(amf_ue: &mut AmfUe, location: &crate::ngap_types::UserLoc
     amf_ue.stamp_location_now();
 }
 
-/// Convert a configured algorithm preference order into a support mask;
-/// `default_mask` when no order is configured
-///
-/// `pub(crate)` so #363's one-context test can assert the NAS algorithm selection
-/// through the SAME reader the registration path uses, rather than reimplementing the
-/// mask arithmetic in the test and proving only that two copies of it agree.
-pub(crate) fn algorithm_order_to_mask(order: &[u8], default_mask: u8) -> u8 {
-    if order.is_empty() {
-        return default_mask;
-    }
-    let mut mask = 0u8;
-    for alg in order {
-        if *alg < 8 {
-            mask |= 1 << *alg;
-        }
-    }
-    mask
-}
-
-/// The NIA and NEA numbers that this AMF selects from for a NAS security context.
+/// The NIA and NEA numbers that this AMF selects from for a NAS security context, the one with
+/// the highest priority first (TS 33.501 §6.7.1.1): those that are configured, else a default.
 pub(crate) fn allowed_nas_algorithms(ctx: &crate::context::AmfContext) -> (Vec<u8>, Vec<u8>) {
-    let numbers = |order: &[u8], default_mask: u8| {
-        let mask = algorithm_order_to_mask(order, default_mask);
-        (0..8).filter(|n| mask & (1 << n) != 0).collect()
+    let or_default = |order: &[u8], default: &[u8]| match order {
+        [] => default.to_vec(),
+        _ => order.to_vec(),
     };
     (
-        numbers(&ctx.integrity_order, 0x0E),
-        numbers(&ctx.ciphering_order, 0x0F),
+        or_default(&ctx.integrity_order, &[2, 1, 3]),
+        or_default(&ctx.ciphering_order, &[2, 1, 3, 0]),
     )
 }
 
@@ -31302,11 +31275,6 @@ mod tests {
         assert_eq!(wire_caps_to_mask(0xF0), 0x0F); // EA0-3 -> algorithms 0..3
         assert_eq!(wire_caps_to_mask(0x80), 0x01); // EA0 only
         assert_eq!(wire_caps_to_mask(0x20), 0x04); // EA2 only
-                                                   // Selection from EA0-3 with default AMF mask prefers NEA2/NIA2
-        assert_eq!(
-            nas_security::select_integrity_algorithm(wire_caps_to_mask(0xF0), 0x0E),
-            Some(2)
-        );
     }
 
     #[test]

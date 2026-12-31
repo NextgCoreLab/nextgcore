@@ -16,6 +16,7 @@ use nextgcore_sbi::uri_encode::encode_query_value;
 use serde_json::{json, Map, Value};
 
 use crate::context::{AmfUe, SNssai, Tai5gs};
+use crate::emergency::is_emergency_dnn;
 use crate::sbi_path::{self, SbiError, SbiResult};
 use crate::slice_information::{instance_ids, instance_nrfs};
 use crate::slice_selection::{normal, snssai_to_json};
@@ -69,8 +70,9 @@ fn dnn_infos<'a>(data: &'a Value, slice: &SNssai) -> Option<&'a Vec<Value>> {
 }
 
 /// The DNN the AMF determines for a new PDU session on `slice` for which the UE named
-/// `requested`: the default DNN of the subscription when it named none, else the one that is
-/// configured. `Ok(None)` when there is neither: the SMF decides.
+/// `requested`. When it named none: the default DNN of the subscription, else the one that is
+/// configured, else the only one that is subscribed (#3980), which the SMF would take as well.
+/// `Ok(None)` when there is none of them: the SMF decides.
 ///
 /// `Err` has the DNN that is not subscribed for the slice, when no wildcard DNN is. With no
 /// SMF Selection Subscription data for the slice nothing is refused here.
@@ -88,6 +90,12 @@ pub fn determine_dnn(
         let of_slice = |c: &&ConfiguredDnn| normal(&c.s_nssai) == normal(slice);
         configured.iter().find(of_slice).map(|c| c.dnn.clone())
     };
+    // Neither the wildcard DNN nor the emergency DNN is one to choose.
+    let only = || {
+        let mut names = infos.iter().filter_map(name);
+        let only = names.next().filter(|_| names.next().is_none())?;
+        (only != WILDCARD && !is_emergency_dnn(Some(&only))).then_some(only)
+    };
     let dnn = match requested {
         Some(dnn) => dnn.to_string(),
         None => {
@@ -96,7 +104,7 @@ pub fn determine_dnn(
                 .filter(|info| info["defaultDnnIndicator"] == true)
                 .filter_map(name)
                 .find(|dnn| dnn != WILDCARD);
-            match default.or_else(configured) {
+            match default.or_else(configured).or_else(only) {
                 Some(dnn) => dnn,
                 None => return Ok(None),
             }
@@ -884,10 +892,9 @@ mod tests {
                 determine_dnn(Some(data), &S1, None, &configured),
                 some("ims")
             );
-            assert_eq!(determine_dnn(Some(data), &S1, None, &[]), Ok(None));
         }
         // Another slice has no DNN configured.
-        let other = data("01-00000a", json!([{ "dnn": "ims" }]));
+        let other = data("01-00000a", json!([{ "dnn": "ims" }, { "dnn": "xr" }]));
         assert_eq!(
             determine_dnn(Some(&other), &S1A, None, &configured),
             Ok(None)
@@ -898,6 +905,40 @@ mod tests {
             determine_dnn(Some(&xr), &S1, None, &configured),
             Err("ims".to_string())
         );
+    }
+
+    /// #3980: the only DNN of the slice is the default one, by the rule of the SMF: with several
+    /// ones and no flag the subscription does not say which.
+    #[test]
+    fn the_only_subscribed_dnn_is_the_default_one_3980() {
+        for (infos, wanted) in [
+            (json!([{ "dnn": "ims" }]), some("ims")),
+            (
+                json!([{ "dnn": "ims", "defaultDnnIndicator": false }]),
+                some("ims"),
+            ),
+            // An entry without a name is none.
+            (json!([{}, { "dnn": "ims" }]), some("ims")),
+            (json!([{ "dnn": "ims" }, { "dnn": "xr" }]), Ok(None)),
+            (json!([{ "dnn": "ims" }, { "dnn": "*" }]), Ok(None)),
+            (json!([{ "dnn": "*" }]), Ok(None)),
+            (json!([{ "dnn": "sos" }]), Ok(None)),
+            (json!([]), Ok(None)),
+        ] {
+            let got = determine_dnn(Some(&data("01", infos.clone())), &S1, None, &[]);
+            assert_eq!(got, wanted, "{infos}");
+        }
+        // The configured one comes first.
+        let configured = [ConfiguredDnn {
+            s_nssai: S1,
+            dnn: "xr".to_string(),
+        }];
+        let any = data("01", json!([{ "dnn": "ims" }, { "dnn": "*" }]));
+        let got = determine_dnn(Some(&any), &S1, None, &configured);
+        assert_eq!(got, some("xr"));
+        let one = data("01", json!([{ "dnn": "ims" }]));
+        let got = determine_dnn(Some(&one), &S1, None, &configured);
+        assert_eq!(got, Err("xr".to_string()));
     }
 
     /// TS 24.501 §5.4.5.3.1: refused when neither the DNN nor the wildcard DNN is subscribed

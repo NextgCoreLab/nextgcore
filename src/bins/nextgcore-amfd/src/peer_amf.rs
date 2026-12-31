@@ -349,8 +349,9 @@ const NAS_COUNT_MAX: u64 = 0xFF_FFFF;
 
 impl ReceivedSecurity {
     /// Reads the `ue_context` of a UE in a handover (TS 33.501 §6.9.2.3.3). `integrity` and
-    /// `ciphering` are the algorithms allowed here. When those of the UE are not, others are
-    /// selected. The reason of a refusal names no value.
+    /// `ciphering` are the algorithms allowed here, by priority. The first ones that the UE has
+    /// are selected, which can be others than it uses (§6.7.1.2). The reason of a refusal
+    /// names no value.
     pub(crate) fn read(
         ue_context: &Value,
         integrity: &[u8],
@@ -392,8 +393,8 @@ impl ReceivedSecurity {
         Ok(read)
     }
 
-    /// Replaces the algorithms that are not allowed here by those that a SECURITY MODE COMMAND
-    /// would name.
+    /// Selects the algorithms that a SECURITY MODE COMMAND of this AMF would name
+    /// (TS 33.501 §6.7.1.2).
     fn select_algorithms(
         &mut self,
         integrity: &[u8],
@@ -401,21 +402,16 @@ impl ReceivedSecurity {
     ) -> Result<(), &'static str> {
         const NONE: &str = "the UE has no NAS algorithm that is allowed here";
         use crate::nas_security::{select_encryption_algorithm, select_integrity_algorithm};
-        use crate::ngap_path::{algorithm_order_to_mask, wire_caps_to_mask};
+        use crate::ngap_path::wire_caps_to_mask;
         let before = (self.nia, self.nea);
-        if !integrity.contains(&self.nia) {
-            let of_ue = wire_caps_to_mask(self.capability.ia);
-            self.nia = select_integrity_algorithm(of_ue, algorithm_order_to_mask(integrity, 0))
-                .filter(|nia| *nia != 0)
-                .ok_or(NONE)?;
-        }
-        if !ciphering.contains(&self.nea) {
-            let of_ue = wire_caps_to_mask(self.capability.ea);
-            let here = algorithm_order_to_mask(ciphering, 0);
-            self.nea = select_encryption_algorithm(of_ue, here);
-            if of_ue & here & (1 << self.nea) == 0 {
-                return Err(NONE);
-            }
+        self.nia = select_integrity_algorithm(wire_caps_to_mask(self.capability.ia), integrity)
+            .filter(|nia| *nia != 0)
+            .ok_or(NONE)?;
+        let of_ue = wire_caps_to_mask(self.capability.ea);
+        self.nea = select_encryption_algorithm(of_ue, ciphering);
+        // NEA0 is also the answer when there is none in common.
+        if !ciphering.contains(&self.nea) || of_ue & (1 << self.nea) == 0 {
+            return Err(NONE);
         }
         self.other_algorithms = before != (self.nia, self.nea);
         Ok(())

@@ -1145,7 +1145,7 @@ fn an_eps_to_5gs_handover_runs_against_the_amfs_own_n26_codec() {
         ))
     );
     assert_eq!(sec.ue_network_capability, vec![0xE0, 0x60]);
-    amf::map_eps_security_context(sec, None, 0xFF, 0xFF, |_, _, _, _| [0; 4])
+    amf::map_eps_security_context(sec, None, &[2, 1], &[2, 1, 0], |_, _, _, _| [0; 4])
         .expect("amfd can map mmed's EPS security context to a 5G one");
     assert_eq!(
         crate::n26_path::eps_to_5gs_relocation(mme_ue_id).map(|r| r.source_enb_ue_id),

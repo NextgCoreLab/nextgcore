@@ -635,8 +635,6 @@ fn nas_5gs_security_decode_legacy(
 // while the legacy path derives it from `access_type`. So byte-identity with
 // the legacy encoder holds for 3GPP access (bearer 1) only; non-3GPP access is
 // the known divergence locked by `drift_non_3gpp_bearer_divergence_locked`.
-// PQC algorithms (NEA4/NIA4, id 4) are not supported by nextgcore-nas protect and are
-// out of scope for this adapter (the legacy path still handles them).
 
 /// Convert a 24-bit AmfUe NAS COUNT (u32) to an nextgcore-nas `NasCount`.
 fn nas_count_from_u32(v: u32) -> nextgcore_nas::common::security::NasCount {
@@ -1034,120 +1032,39 @@ pub fn nas_mac_calculate(
 // Security Algorithm Selection (B18.13)
 // ============================================================================
 
-/// Security algorithm set
-#[derive(Debug, Clone, Default)]
-pub struct SecurityAlgorithmSet {
-    /// Encryption algorithms (NEA0, NEA1, NEA2, NEA3)
-    pub encryption: u8, // bit mask
-    /// Integrity algorithms (NIA0, NIA1, NIA2, NIA3)
-    pub integrity: u8, // bit mask
-}
-
-/// PQC algorithm identifiers (research prototype, not in any frozen 3GPP release; using spare 5G-EA4/5G-IA4 slots)
-pub mod pqc_algorithm {
-    /// 5G-EA4: Hybrid KEM (X25519 + ML-KEM-768) for key derivation
-    pub const NEA4_PQC_HYBRID: u8 = 4;
-    /// 5G-IA4: ML-DSA-65 for integrity (FIPS 204)
-    pub const NIA4_PQC_DSA: u8 = 4;
-}
-
-/// PQC configuration for NAS security
-#[derive(Debug, Clone, Default)]
-pub struct PqcConfig {
-    /// Enable PQC algorithms in algorithm selection
-    pub enabled: bool,
-    /// Prefer PQC over classical when both UE and network support it
-    pub prefer_pqc: bool,
-}
-
-/// Select best encryption algorithm
+/// The NAS ciphering algorithm (n for NEAn) with the highest priority: the first one of `order`
+/// that the UE has (TS 33.501 §6.7.1.1, §6.7.1.2). `ue_algos` has bit n for NEAn.
 ///
-/// Returns algorithm ID (0=NEA0, 1=NEA1, 2=NEA2, 3=NEA3, 4=NEA4-PQC)
-/// Selection priority (PQC enabled): NEA4 > NEA2 > NEA1 > NEA3 > NEA0
-/// Selection priority (PQC disabled): NEA2 > NEA1 > NEA3 > NEA0
-pub fn select_encryption_algorithm(ue_algos: u8, amf_supported: u8) -> u8 {
-    select_encryption_algorithm_with_pqc(ue_algos, amf_supported, &PqcConfig::default())
+/// NEA0 comes last wherever it is in `order`: every UE has it, so those after it would never be
+/// used. For no ciphering, `order` has NEA0 alone.
+///
+/// NEA0 when they have none in common: null ciphering is a permitted selection (§6.7.2).
+pub fn select_encryption_algorithm(ue_algos: u8, order: &[u8]) -> u8 {
+    first_in_common(ue_algos, order).unwrap_or(0)
 }
 
-/// Select best encryption algorithm with PQC support
-pub fn select_encryption_algorithm_with_pqc(
-    ue_algos: u8,
-    amf_supported: u8,
-    pqc: &PqcConfig,
-) -> u8 {
-    let supported = ue_algos & amf_supported;
-
-    // If PQC enabled + preferred, try NEA4 first
-    if pqc.enabled && pqc.prefer_pqc && supported & (1 << 4) != 0 {
-        return pqc_algorithm::NEA4_PQC_HYBRID;
-    }
-
-    // Classical priority: NEA2 (AES) > NEA1 (SNOW 3G) > NEA3 (ZUC) > NEA0 (null)
-    if supported & (1 << 2) != 0 {
-        2 // NEA2 (AES-CTR)
-    } else if supported & (1 << 1) != 0 {
-        1 // NEA1 (SNOW 3G)
-    } else if supported & (1 << 3) != 0 {
-        3 // NEA3 (ZUC)
-    } else if pqc.enabled && supported & (1 << 4) != 0 {
-        pqc_algorithm::NEA4_PQC_HYBRID // Fallback to PQC if no classical available
-    } else {
-        0 // NEA0 (null encryption)
-    }
+/// The NAS integrity algorithm (n for NIAn) with the highest priority: the first one of `order`
+/// that the UE has (TS 33.501 §6.7.1.1, §6.7.1.2). `ue_algos` has bit n for NIAn.
+///
+/// NIA0 comes last wherever it is in `order`: it is only for an unauthenticated emergency
+/// session (§5.2.3), which does not get its algorithms from here. A UE that has another one of
+/// the list must not be refused for it.
+///
+/// `None` when they have none in common, so that the caller refuses the UE (§5.5.2, §6.7.2).
+pub fn select_integrity_algorithm(ue_algos: u8, order: &[u8]) -> Option<u8> {
+    first_in_common(ue_algos, order)
 }
 
-/// Select best integrity algorithm
-///
-/// Returns algorithm ID (0=NIA0, 1=NIA1, 2=NIA2, 3=NIA3, 4=NIA4-PQC)
-/// Selection priority (PQC enabled): NIA4 > NIA2 > NIA1 > NIA3 > NIA0
-/// Selection priority (PQC disabled): NIA2 > NIA1 > NIA3 > NIA0
-pub fn select_integrity_algorithm(ue_algos: u8, amf_supported: u8) -> Option<u8> {
-    select_integrity_algorithm_with_pqc(ue_algos, amf_supported, &PqcConfig::default())
+/// The first one of `order` that the UE has, with the null algorithm last.
+fn first_in_common(ue_algos: u8, order: &[u8]) -> Option<u8> {
+    let common = |n: &u8| has_algorithm(ue_algos, *n);
+    let first = order.iter().copied().find(|n| *n != 0 && common(n));
+    first.or_else(|| order.iter().copied().find(common))
 }
 
-/// Select best integrity algorithm with PQC support.
-///
-/// Returns `Some(alg)` (0=NIA0, 1=NIA1, 2=NIA2, 3=NIA3, 4=NIA4-PQC) when the
-/// UE-advertised and AMF-supported NIA sets intersect, or `None` when they do
-/// not.
-///
-/// Fail-closed (TS 33.501 §5.5.2 / §6.7.2): on an empty intersection this
-/// returns `None` so the caller aborts the SMC/registration. It MUST NOT
-/// fabricate NIA2 for an algorithm the UE never advertised. This is
-/// deliberately asymmetric with ciphering: NEA0 (null ciphering) is a permitted
-/// selection per §6.7.2, so the ciphering twin (`select_encryption_algorithm`)
-/// returns NEA0 on an empty intersection; integrity has no such permitted null
-/// fallback for NAS signalling, so the empty-intersection result here is `None`
-/// (never NIA0/NIA2 by default).
-pub fn select_integrity_algorithm_with_pqc(
-    ue_algos: u8,
-    amf_supported: u8,
-    pqc: &PqcConfig,
-) -> Option<u8> {
-    let supported = ue_algos & amf_supported;
-
-    // If PQC enabled + preferred, try NIA4 first
-    if pqc.enabled && pqc.prefer_pqc && supported & (1 << 4) != 0 {
-        return Some(pqc_algorithm::NIA4_PQC_DSA);
-    }
-
-    // Classical priority: NIA2 (AES) > NIA1 (SNOW 3G) > NIA3 (ZUC) > NIA0 (null)
-    if supported & (1 << 2) != 0 {
-        Some(2) // NIA2 (AES-CMAC)
-    } else if supported & (1 << 1) != 0 {
-        Some(1) // NIA1 (SNOW 3G)
-    } else if supported & (1 << 3) != 0 {
-        Some(3) // NIA3 (ZUC)
-    } else if pqc.enabled && supported & (1 << 4) != 0 {
-        Some(pqc_algorithm::NIA4_PQC_DSA)
-    } else if supported & (1 << 0) != 0 {
-        Some(0) // NIA0 (null integrity) - the UE explicitly advertised only NIA0
-    } else {
-        // Empty intersection: no common NAS integrity algorithm. Fail closed —
-        // never default to NIA2 (that would fabricate an algorithm the UE never
-        // advertised). The caller must reject the registration.
-        None
-    }
+/// Whether `algos` has the algorithm n at bit n.
+fn has_algorithm(algos: u8, n: u8) -> bool {
+    n < 8 && algos & (1 << n) != 0
 }
 
 /// Whether NIA0 (null NAS integrity) may be applied to a session with this 5GS
@@ -1185,146 +1102,11 @@ pub fn select_integrity_algorithm_with_pqc(
 /// a UE, and duplicating it into a test would prove only that the copy agrees with itself.
 ///
 /// It is deliberately NOT inside [`select_integrity_algorithm`]: that is a pure function
-/// of the UE and AMF algorithm masks and has no session to consult, and masking NIA0 out
+/// of the UE and AMF algorithms and has no session to consult, and masking NIA0 out
 /// there would report an empty intersection — telling the operator their configuration is
 /// unsupported rather than that this particular request is refused.
 pub fn nia0_permitted(registration_type: u8, authenticated: bool) -> bool {
     registration_type == crate::gmm_build::registration_type::EMERGENCY && !authenticated
-}
-
-/// NAS ciphering enforcement policy (Item 118)
-///
-/// Controls whether null algorithms (NEA0/NIA0) are accepted.
-/// Per 3GPP TS 33.501 §5.2.3, null integrity (NIA0) SHALL NOT be used
-/// for NAS signaling in production — it "is only allowed for unauthenticated emergency
-/// session as specified in clause 10.2.2". Null ciphering (NEA0) MAY be used
-/// in limited contexts but is strongly discouraged. (Cite corrected from §6.7.2 in #361.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum NasCipheringPolicy {
-    /// Allow null algorithms (development/testing only)
-    AllowNull,
-    /// Reject null integrity but allow null ciphering (TS 33.501 minimum)
-    #[default]
-    RejectNullIntegrity,
-    /// Reject all null algorithms (recommended for production)
-    RejectAllNull,
-}
-
-/// Validate selected algorithms against the ciphering policy
-///
-/// Returns Ok(()) if the algorithms are acceptable, Err with reason if not.
-pub fn validate_algorithm_policy(
-    enc_algorithm: u8,
-    int_algorithm: u8,
-    policy: NasCipheringPolicy,
-) -> Result<(), &'static str> {
-    match policy {
-        NasCipheringPolicy::AllowNull => Ok(()),
-        NasCipheringPolicy::RejectNullIntegrity => {
-            if int_algorithm == 0 {
-                Err("NIA0 (null integrity) rejected by security policy (TS 33.501 §5.2.3)")
-            } else {
-                Ok(())
-            }
-        }
-        NasCipheringPolicy::RejectAllNull => {
-            if int_algorithm == 0 {
-                Err("NIA0 (null integrity) rejected by security policy")
-            } else if enc_algorithm == 0 {
-                Err("NEA0 (null ciphering) rejected by security policy")
-            } else {
-                Ok(())
-            }
-        }
-    }
-}
-
-/// Select security algorithms for UE
-///
-/// This is called during security mode command to select algorithms
-pub fn select_security_algorithms(
-    amf_ue: &mut AmfUe,
-    ue_security_capability: &SecurityAlgorithmSet,
-    amf_supported: &SecurityAlgorithmSet,
-) {
-    select_security_algorithms_with_policy(
-        amf_ue,
-        ue_security_capability,
-        amf_supported,
-        NasCipheringPolicy::default(),
-    );
-}
-
-/// Select security algorithms for UE with ciphering policy enforcement
-pub fn select_security_algorithms_with_policy(
-    amf_ue: &mut AmfUe,
-    ue_security_capability: &SecurityAlgorithmSet,
-    amf_supported: &SecurityAlgorithmSet,
-    policy: NasCipheringPolicy,
-) {
-    // Select encryption algorithm
-    let selected_enc =
-        select_encryption_algorithm(ue_security_capability.encryption, amf_supported.encryption);
-    amf_ue.selected_enc_algorithm = selected_enc;
-
-    // Select integrity algorithm. `None` = empty intersection (no common NAS
-    // integrity algorithm). The live SMC path (`ngap_path`) aborts the
-    // registration on `None`; this convenience helper is used for
-    // reporting/tests, so it falls back to NIA0 here and lets the ciphering
-    // policy enforcement below act — it never fabricates NIA2 by default.
-    let selected_int =
-        select_integrity_algorithm(ue_security_capability.integrity, amf_supported.integrity)
-            .unwrap_or(0);
-    amf_ue.selected_int_algorithm = selected_int;
-
-    // Enforce ciphering policy
-    if let Err(reason) = validate_algorithm_policy(selected_enc, selected_int, policy) {
-        log::warn!(
-            "[{}] NAS algorithm policy violation: {} (enc={}, int={})",
-            amf_ue.log_name(),
-            reason,
-            get_encryption_algorithm_name(selected_enc),
-            get_integrity_algorithm_name(selected_int),
-        );
-
-        // Force to strongest available non-null algorithms
-        if selected_int == 0
-            && matches!(
-                policy,
-                NasCipheringPolicy::RejectNullIntegrity | NasCipheringPolicy::RejectAllNull
-            )
-        {
-            amf_ue.selected_int_algorithm = 2; // Force NIA2 (AES-CMAC)
-            log::info!(
-                "[{}] Forced integrity algorithm to NIA2 (AES-CMAC)",
-                amf_ue.log_name(),
-            );
-        }
-        if selected_enc == 0 && policy == NasCipheringPolicy::RejectAllNull {
-            amf_ue.selected_enc_algorithm = 2; // Force NEA2 (AES-CTR)
-            log::info!(
-                "[{}] Forced encryption algorithm to NEA2 (AES-CTR)",
-                amf_ue.log_name(),
-            );
-        }
-    }
-
-    log::info!(
-        "[{}] Selected security algorithms: enc={}EA{}, int={}IA{}",
-        amf_ue.log_name(),
-        if amf_ue.selected_enc_algorithm == 0 {
-            "N"
-        } else {
-            "1"
-        },
-        amf_ue.selected_enc_algorithm,
-        if amf_ue.selected_int_algorithm == 0 {
-            "N"
-        } else {
-            "1"
-        },
-        amf_ue.selected_int_algorithm
-    );
 }
 
 /// Get algorithm name for logging
@@ -1334,7 +1116,6 @@ pub fn get_encryption_algorithm_name(algo: u8) -> &'static str {
         1 => "128-NEA1",
         2 => "128-NEA2",
         3 => "128-NEA3",
-        4 => "PQC-NEA4 (X25519+ML-KEM-768)",
         _ => "Unknown",
     }
 }
@@ -1346,7 +1127,6 @@ pub fn get_integrity_algorithm_name(algo: u8) -> &'static str {
         1 => "128-NIA1",
         2 => "128-NIA2",
         3 => "128-NIA3",
-        4 => "PQC-NIA4 (ML-DSA-65)",
         _ => "Unknown",
     }
 }
@@ -2298,80 +2078,44 @@ mod tests {
         assert_eq!(sender_ue.dl_count, 1);
     }
 
+    /// #3985: the first algorithm of the order that the UE has.
     #[test]
-    fn test_select_encryption_algorithm_nea2() {
-        let ue_algos = 0b1110; // Supports NEA1, NEA2, NEA3
-        let amf_algos = 0b1111; // Supports all
-        let selected = select_encryption_algorithm(ue_algos, amf_algos);
-        assert_eq!(selected, 2); // Should select NEA2 (highest priority)
-    }
-
-    #[test]
-    fn test_select_encryption_algorithm_nea1() {
-        let ue_algos = 0b1010; // Supports NEA1, NEA3
-        let amf_algos = 0b1111;
-        let selected = select_encryption_algorithm(ue_algos, amf_algos);
-        assert_eq!(selected, 1); // Should select NEA1
-    }
-
-    #[test]
-    fn test_select_encryption_algorithm_nea0_fallback() {
-        let ue_algos = 0b0001; // Supports only NEA0
-        let amf_algos = 0b1111;
-        let selected = select_encryption_algorithm(ue_algos, amf_algos);
-        assert_eq!(selected, 0); // Should select NEA0 (null)
-    }
-
-    #[test]
-    fn test_select_integrity_algorithm_nia2() {
-        let ue_algos = 0b1110; // Supports NIA1, NIA2, NIA3
-        let amf_algos = 0b1111;
-        let selected = select_integrity_algorithm(ue_algos, amf_algos);
-        assert_eq!(selected, Some(2)); // Should select NIA2 (highest priority)
-    }
-
-    #[test]
-    fn test_select_integrity_algorithm_nia1() {
-        let ue_algos = 0b1010; // Supports NIA1, NIA3
-        let amf_algos = 0b1111;
-        let selected = select_integrity_algorithm(ue_algos, amf_algos);
-        assert_eq!(selected, Some(1)); // Should select NIA1
-    }
-
-    #[test]
-    fn test_select_integrity_algorithm_nia3() {
-        let ue_algos = 0b1000; // Supports NIA3 only
-        let amf_algos = 0b1111;
-        let selected = select_integrity_algorithm(ue_algos, amf_algos);
-        assert_eq!(selected, Some(3)); // Should select NIA3
-    }
-
-    #[test]
-    fn test_select_integrity_algorithm_no_match() {
-        // Empty intersection: fail closed (TS 33.501 §5.5.2). The function must
-        // return None, NOT a fabricated NIA2 the UE never advertised.
-        assert_eq!(select_integrity_algorithm(0b0000, 0b1111), None);
-        assert_eq!(select_integrity_algorithm(0x00, 0x00), None);
-        // UE advertises only an algorithm the AMF does not support -> None.
-        assert_eq!(select_integrity_algorithm(0b0010, 0b1100), None);
-    }
-
-    #[test]
-    fn test_select_security_algorithms() {
-        let mut ue = create_test_ue();
-        let ue_capability = SecurityAlgorithmSet {
-            encryption: 0b1110, // NEA1, NEA2, NEA3
-            integrity: 0b1110,  // NIA1, NIA2, NIA3
-        };
-        let amf_capability = SecurityAlgorithmSet {
-            encryption: 0b1111, // All
-            integrity: 0b1111,  // All
-        };
-
-        select_security_algorithms(&mut ue, &ue_capability, &amf_capability);
-
-        assert_eq!(ue.selected_enc_algorithm, 2); // NEA2
-        assert_eq!(ue.selected_int_algorithm, 2); // NIA2
+    fn the_order_decides_the_nas_algorithms_3985() {
+        const ALL: u8 = 0b1111;
+        for (ue, order, wanted) in [
+            (ALL, &[2u8, 1, 3, 0][..], 2),
+            (ALL, &[3, 1, 2, 0], 3),
+            (ALL, &[1, 2], 1),
+            // NEA0 is last at every place, and in use when it is the only one.
+            (ALL, &[0, 1, 2], 1),
+            (ALL, &[2, 0, 1], 2),
+            (ALL, &[0], 0),
+            (0b0001, &[0, 1, 2], 0),
+            (0b0110, &[3, 1, 2], 1),
+            // None in common.
+            (0b0001, &[2, 1], 0),
+            (ALL, &[], 0),
+            (ALL, &[9], 0),
+        ] {
+            let got = select_encryption_algorithm(ue, order);
+            assert_eq!(got, wanted, "{ue:#06b} {order:?}");
+        }
+        for (ue, order, wanted) in [
+            (ALL, &[2u8, 1, 3, 0][..], Some(2)),
+            (ALL, &[3, 1, 2], Some(3)),
+            (ALL, &[1, 2], Some(1)),
+            // NIA0 is last at every place.
+            (ALL, &[0, 1, 2], Some(1)),
+            (0b0001, &[0, 1], Some(0)),
+            // None in common: no algorithm that the UE does not have.
+            (0b0001, &[1, 2, 3], None),
+            (0b0010, &[2, 3], None),
+            (0, &[2, 1, 0], None),
+            (ALL, &[], None),
+        ] {
+            let got = select_integrity_algorithm(ue, order);
+            assert_eq!(got, wanted, "{ue:#06b} {order:?}");
+        }
     }
 
     #[test]
@@ -2388,91 +2132,6 @@ mod tests {
         assert_eq!(get_integrity_algorithm_name(1), "128-NIA1");
         assert_eq!(get_integrity_algorithm_name(2), "128-NIA2");
         assert_eq!(get_integrity_algorithm_name(3), "128-NIA3");
-    }
-
-    // ======================================================================
-    // NAS Ciphering Enforcement (Item 118)
-    // ======================================================================
-
-    #[test]
-    fn test_validate_algorithm_policy_allow_null() {
-        assert!(validate_algorithm_policy(0, 0, NasCipheringPolicy::AllowNull).is_ok());
-        assert!(validate_algorithm_policy(2, 2, NasCipheringPolicy::AllowNull).is_ok());
-    }
-
-    #[test]
-    fn test_validate_algorithm_policy_reject_null_integrity() {
-        // NIA0 should be rejected
-        assert!(validate_algorithm_policy(2, 0, NasCipheringPolicy::RejectNullIntegrity).is_err());
-        // NEA0 is OK (only integrity null is rejected)
-        assert!(validate_algorithm_policy(0, 2, NasCipheringPolicy::RejectNullIntegrity).is_ok());
-        // Both non-null OK
-        assert!(validate_algorithm_policy(2, 2, NasCipheringPolicy::RejectNullIntegrity).is_ok());
-    }
-
-    #[test]
-    fn test_validate_algorithm_policy_reject_all_null() {
-        assert!(validate_algorithm_policy(0, 2, NasCipheringPolicy::RejectAllNull).is_err());
-        assert!(validate_algorithm_policy(2, 0, NasCipheringPolicy::RejectAllNull).is_err());
-        assert!(validate_algorithm_policy(0, 0, NasCipheringPolicy::RejectAllNull).is_err());
-        assert!(validate_algorithm_policy(2, 2, NasCipheringPolicy::RejectAllNull).is_ok());
-    }
-
-    #[test]
-    fn test_select_algorithms_with_policy_forces_non_null() {
-        let mut ue = create_test_ue();
-        let ue_capability = SecurityAlgorithmSet {
-            encryption: 0b0001, // Only NEA0
-            integrity: 0b0001,  // Only NIA0
-        };
-        let amf_capability = SecurityAlgorithmSet {
-            encryption: 0b0001,
-            integrity: 0b0001,
-        };
-
-        select_security_algorithms_with_policy(
-            &mut ue,
-            &ue_capability,
-            &amf_capability,
-            NasCipheringPolicy::RejectNullIntegrity,
-        );
-
-        // Integrity should be forced to NIA2
-        assert_eq!(ue.selected_int_algorithm, 2);
-        // Encryption can stay NEA0 (only null integrity rejected)
-        assert_eq!(ue.selected_enc_algorithm, 0);
-    }
-
-    #[test]
-    fn test_select_algorithms_with_policy_reject_all() {
-        let mut ue = create_test_ue();
-        let ue_capability = SecurityAlgorithmSet {
-            encryption: 0b0001,
-            integrity: 0b0001,
-        };
-        let amf_capability = SecurityAlgorithmSet {
-            encryption: 0b0001,
-            integrity: 0b0001,
-        };
-
-        select_security_algorithms_with_policy(
-            &mut ue,
-            &ue_capability,
-            &amf_capability,
-            NasCipheringPolicy::RejectAllNull,
-        );
-
-        // Both should be forced to algorithm 2
-        assert_eq!(ue.selected_enc_algorithm, 2);
-        assert_eq!(ue.selected_int_algorithm, 2);
-    }
-
-    #[test]
-    fn test_default_policy_is_reject_null_integrity() {
-        assert_eq!(
-            NasCipheringPolicy::default(),
-            NasCipheringPolicy::RejectNullIntegrity
-        );
     }
 
     // ======================================================================
@@ -2712,22 +2371,21 @@ mod tests {
 
     /// `select_integrity_algorithm` CAN return NIA0 — which is why the gate is needed.
     ///
-    /// This pins the precondition the whole fix rests on. #115 described the AMF mask as
-    /// excluding NIA0, and `algorithm_order_to_mask`'s `0x0E` argument is only the default
-    /// for an EMPTY configured order; an operator that lists NIA0 gets bit 0 set, the
-    /// intersection is non-empty, and `Some(0)` comes back.
+    /// This pins the precondition the whole fix rests on: only the default order, for an
+    /// EMPTY configured one, is without NIA0. An operator that lists it gets `Some(0)` for a
+    /// UE that has nothing else.
     #[test]
     fn the_selector_returns_nia0_when_it_is_the_only_common_algorithm() {
         assert_eq!(
-            select_integrity_algorithm(0x01, 0x01),
+            select_integrity_algorithm(0x01, &[2, 1, 0]),
             Some(0),
             "NIA0 is selectable when both sides offer only it — so applying the result \
              without a session-level gate is what left ordinary registrations unprotected"
         );
         assert_eq!(
-            select_integrity_algorithm(0x01, 0x0E),
+            select_integrity_algorithm(0x01, &[2, 1, 3]),
             None,
-            "with NIA0 absent from the AMF mask the intersection is empty and the \
+            "with NIA0 absent from the order of the AMF the intersection is empty and the \
              existing fail-close handles it"
         );
     }
