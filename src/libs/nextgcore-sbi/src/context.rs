@@ -967,9 +967,12 @@ impl SbiContext {
 
     /// The client for the callback URI of a consumer (#3265), such as the `notifyUri` of a
     /// subscription. The scheme of the URI decides on TLS. Cached with those of
-    /// [`SbiContext::get_callback_client`].
+    /// [`SbiContext::get_callback_client`]. A consumer that is gone shows after 2 s, so that
+    /// there is time to look for it ([`crate::moved_consumer`]).
     pub fn callback_client(&self, uri: &crate::callback::CallbackUri) -> Arc<SbiClient> {
-        let client = Arc::new(SbiClient::new(uri.client_config()));
+        let config = uri.client_config();
+        let config = config.with_connect_timeout(Duration::from_secs(2));
+        let client = Arc::new(SbiClient::new(config));
         // One that is there already is kept.
         lock(&self.callback_clients).insert(uri.origin(), client)
     }

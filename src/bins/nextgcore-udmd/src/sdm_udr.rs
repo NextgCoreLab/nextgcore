@@ -1990,11 +1990,13 @@ async fn tell(supi: &str, sub: &UdmSdmSubscription, items: Vec<Value>) -> Answer
     };
     let target = nextgcore_sbi::log_redact::redact_last_segment(callback);
     let body = modification_notification(&sub.id, items);
+    let consumer = sub.consumer();
     let sent = tokio::time::timeout(
-        CALL_TIMEOUT,
+        crate::notify_queue::SEND_TIMEOUT,
         crate::sbi_path::udm_sbi_send_callback_notification(
             nextgcore_sbi::callback::Callback::NUDM_SDM,
             callback,
+            consumer.as_ref(),
             &body,
         ),
     )
@@ -2644,6 +2646,7 @@ mod tests {
         crate::sbi_path::udm_sbi_send_callback_notification(
             nextgcore_sbi::callback::Callback::NUDM_SDM,
             uri,
+            None,
             body,
         )
         .await
@@ -3643,6 +3646,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
     async fn an_answer_to_a_change_given_up_is_for_no_other_3983() {
+        use crate::notify_queue::SEND_TIMEOUT;
         static TOLD_SO_FAR: AtomicUsize = AtomicUsize::new(0);
         let (_udr, udr_base, _udr_state) = programmable_udr(gpsis(1)).await;
         let _locks = setup(&udr_base).await;
@@ -3650,8 +3654,8 @@ mod tests {
         set_notify_base(Some(udm_base.clone()));
         // The first time too late for the UDM, the second time in time but slowly.
         let delay = |_: &Value| match TOLD_SO_FAR.fetch_add(1, Ordering::SeqCst) {
-            0 => CALL_TIMEOUT + Duration::from_millis(500),
-            1 => CALL_TIMEOUT / 2,
+            0 => SEND_TIMEOUT + Duration::from_millis(500),
+            1 => SEND_TIMEOUT / 2,
             _ => Duration::ZERO,
         };
         let (_slow, slow_base, seen) = slow_consumer(delay, true).await;

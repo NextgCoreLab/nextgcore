@@ -14,6 +14,7 @@ use crate::consumer_gate;
 use crate::context::udm_self;
 use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::moved_consumer::Consumer;
 use nextgcore_sbi::types::NfType;
 use serde_json::{json, Value};
 
@@ -420,6 +421,7 @@ impl UdrClient {
                     kind: nextgcore_sbi::callback::Callback::NUDM_UECM_DEREGISTRATION,
                     supi: supi.to_string(),
                     callback: callback_uri.to_string(),
+                    consumer: Consumer::stated(Some(amf_id), &[NfType::Amf]),
                     body,
                     what: "Deregistration notification".to_string(),
                     wanted: crate::notify_queue::Wanted::NotServedBy(amf_id.to_string(), access),
@@ -433,7 +435,14 @@ impl UdrClient {
     }
 
     /// The same for the SMF that had the PDU session (#2777).
-    fn tell_old_smf(&self, supi: &str, pdu_session_id: &str, callback_uri: &str, body: Value) {
+    fn tell_old_smf(
+        &self,
+        supi: &str,
+        pdu_session_id: &str,
+        body: Value,
+        smf_id: &str,
+        callback_uri: &str,
+    ) {
         match self {
             UdrClient::Live => {
                 let wanted = pdu_session_id.to_string();
@@ -441,6 +450,7 @@ impl UdrClient {
                     kind: nextgcore_sbi::callback::Callback::NUDM_UECM_DEREGISTRATION,
                     supi: supi.to_string(),
                     callback: callback_uri.to_string(),
+                    consumer: Consumer::stated(Some(smf_id), &[NfType::Smf]),
                     body,
                     what: "Deregistration notification to the SMF".to_string(),
                     wanted: crate::notify_queue::Wanted::SessionNotRegisteredHere(wanted),
@@ -1287,7 +1297,7 @@ async fn tell_old_smf(
     if let Ok(psi) = pdu_session_id.parse::<u8>() {
         body["pduSessionId"] = json!(psi);
     }
-    client.tell_old_smf(supi, pdu_session_id, &callback, body);
+    client.tell_old_smf(supi, pdu_session_id, body, &old, &callback);
 }
 
 /// The `deregCallbackUri` of the registration for the PDU session, as the UDR has it.
@@ -2115,6 +2125,7 @@ mod tests {
         let err = crate::sbi_path::udm_sbi_send_callback_notification(
             nextgcore_sbi::callback::Callback::NUDM_UECM_DEREGISTRATION,
             &format!("dereg-notify/{token}"),
+            None,
             &json!({}),
         )
         .await

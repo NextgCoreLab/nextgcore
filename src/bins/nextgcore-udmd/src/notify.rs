@@ -20,6 +20,7 @@
 
 use crate::notify_queue::{Notification, Wanted};
 use nextgcore_sbi::log_redact::log_ue;
+use nextgcore_sbi::moved_consumer::Consumer;
 use serde_json::{json, Value};
 
 /// Env switch to silence both producers.
@@ -284,6 +285,7 @@ async fn notify_ue_context(supi: &str, event: UeContextEvent, to_ee: bool) -> To
             kind: nextgcore_sbi::callback::Callback::NUDM_SDM,
             supi: supi.to_string(),
             callback: callback.to_string(),
+            consumer: sub.consumer(),
             body,
             what: format!("SDM ModificationNotification ({changed})"),
             // #2770: it may end before its turn comes.
@@ -336,6 +338,7 @@ async fn notify_ue_context(supi: &str, event: UeContextEvent, to_ee: bool) -> To
             kind: nextgcore_sbi::callback::Callback::NUDM_EE,
             supi: supi.to_string(),
             callback: sub.callback_reference.clone(),
+            consumer: Consumer::verified(sub.owner.as_deref()),
             body,
             what: format!("EE MonitoringReport ({})", event.ee_event_type()),
             wanted: Wanted::EeSubscription(sub.id.clone()),

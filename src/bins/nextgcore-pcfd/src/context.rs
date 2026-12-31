@@ -823,7 +823,7 @@ pub fn next_demo_cap_generation() -> u64 {
 /// The SMF that an SM policy association is of: the one that proved to be `owner`, else the one
 /// that the create named as `smf_id` (#4016).
 fn smf_of(owner: Option<&str>, smf_id: Option<&str>) -> Option<Consumer> {
-    Consumer::verified(owner).or_else(|| Consumer::stated(smf_id, NfType::Smf))
+    Consumer::verified(owner).or_else(|| Consumer::stated(smf_id, &[NfType::Smf]))
 }
 
 impl PcfSess {

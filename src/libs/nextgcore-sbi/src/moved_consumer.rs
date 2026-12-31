@@ -42,7 +42,7 @@ const MAX_KNOWN: usize = 1024;
 pub struct Consumer {
     id: String,
     /// What it has to be, when only the body of its request named it.
-    nf_type: Option<NfType>,
+    nf_types: Option<&'static [NfType]>,
 }
 
 impl Consumer {
@@ -53,27 +53,30 @@ impl Consumer {
     }
 
     /// The NF that the request named as `id`, for a consumer that proved no identity. A
-    /// notification goes to it only if it is an `nf_type`, the type that has such callbacks.
-    pub fn stated(id: Option<&str>, nf_type: NfType) -> Option<Self> {
-        Self::new(id?, Some(nf_type))
+    /// notification goes to it only if it is one of `nf_types`, those that have such callbacks.
+    pub fn stated(id: Option<&str>, nf_types: &'static [NfType]) -> Option<Self> {
+        Self::new(id?, Some(nf_types))
     }
 
-    fn new(id: &str, nf_type: Option<NfType>) -> Option<Self> {
+    fn new(id: &str, nf_types: Option<&'static [NfType]>) -> Option<Self> {
         // It becomes a part of a path.
         let is_id = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
         is_id.then(|| Self {
             id: id.to_ascii_lowercase(),
-            nf_type,
+            nf_types,
         })
     }
 
     /// Whether `profile` is that of this consumer.
     fn is_of(&self, profile: &Value) -> bool {
         let has = |name: &str, is: &dyn Fn(&str) -> bool| profile[name].as_str().is_some_and(is);
+        let is_one_of = |wanted: &[NfType]| {
+            has("nfType", &|t| {
+                wanted.iter().any(|w| t.eq_ignore_ascii_case(w.to_str()))
+            })
+        };
         has("nfInstanceId", &|id| same_nf_instance_id(id, &self.id))
-            && self
-                .nf_type
-                .is_none_or(|wanted| has("nfType", &|t| t.eq_ignore_ascii_case(wanted.to_str())))
+            && self.nf_types.is_none_or(is_one_of)
     }
 }
 
@@ -86,12 +89,22 @@ pub async fn notify_consumer<T: serde::Serialize>(
     body: &T,
     client: impl Fn(&CallbackUri) -> SbiClient,
 ) -> SbiResult<SbiResponse> {
+    let request = callback.request(to.path()).with_json_body(body)?;
+    send_to_consumer(to, consumer, request, client).await
+}
+
+/// [`notify_consumer`] for a `request` that is made already, for the path of `to`.
+pub async fn send_to_consumer(
+    to: &CallbackUri,
+    consumer: Option<&Consumer>,
+    request: SbiRequest,
+    client: impl Fn(&CallbackUri) -> SbiClient,
+) -> SbiResult<SbiResponse> {
+    let again = consumer.map(|_| request.clone());
     let found = consumer.and_then(|c| known().get(c, to));
     let first = found.as_ref().unwrap_or(to);
-    let result = client(first)
-        .notify_json(callback, first.path(), body)
-        .await;
-    let (Some(consumer), Err(failed)) = (consumer, &result) else {
+    let result = client(first).send_request(request).await;
+    let (Some(consumer), Some(again), Err(failed)) = (consumer, again, &result) else {
         return result;
     };
     if !matches!(
@@ -113,7 +126,7 @@ pub async fn notify_consumer<T: serde::Serialize>(
         first.origin(),
         now.origin()
     );
-    let result = client(&now).notify_json(callback, now.path(), body).await;
+    let result = client(&now).send_request(again).await;
     if result.is_ok() && now.origin() != to.origin() {
         known().keep(consumer, to, now);
     }

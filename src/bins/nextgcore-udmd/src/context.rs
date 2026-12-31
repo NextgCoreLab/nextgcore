@@ -3,6 +3,8 @@
 //! Port of src/udm/context.c - UDM context with UE list, session list, and hash tables
 
 use crate::sdm_udr::information::UeParameters;
+use nextgcore_sbi::moved_consumer::Consumer;
+use nextgcore_sbi::types::NfType;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -612,6 +614,14 @@ impl UdmSdmSubscription {
             looked_up: false,
             order: 0,
         }
+    }
+
+    /// The NF whose callback it has (#4016): the one that proved its identity, else the one
+    /// that `nfInstanceId` names.
+    pub(crate) fn consumer(&self) -> Option<Consumer> {
+        const SUBSCRIBERS: &[NfType] = &[NfType::Amf, NfType::Smf, NfType::Smsf];
+        Consumer::verified(self.owner.as_deref())
+            .or_else(|| Consumer::stated(self.nf_instance_id.as_deref(), SUBSCRIBERS))
     }
 }
 
