@@ -21,6 +21,7 @@
 #                           metric counts one, and the UDM has the AMF of that subscription. The
 #                           first subscription has none of these.
 #   plmn          sim#844   No NID anywhere: the serving network name has none, and the UE registers.
+#   redcap-change #4045     Another Session-AMBR for a RedCap UE: see cases-redcap-change.sh.
 #
 # Each case starts gnb-features and ue-features anew, and the AMF, so that wire.pl of verify-ran
 # captures the NG SETUP REQUEST at the gNB. n2.py says at once what counts in the messages, and only
@@ -37,6 +38,8 @@ set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC2034  # verify.sh reads it
 CASES="snpn snpn-refused plmn-cell redcap mint plmn"
+# shellcheck source=cases-redcap-change.sh
+source "${here}/cases-redcap-change.sh"
 SNPN=7AB01234567 UE=999700000000111 SECOND=999700000000112
 NAME=5G:mnc070.mcc999.3gppnetwork.org
 # shellcheck source=../../lib/verify.sh
