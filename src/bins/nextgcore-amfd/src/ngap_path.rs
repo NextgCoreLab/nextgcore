@@ -2162,7 +2162,23 @@ impl UeNasContext {
         true
     }
 
-    /// #1247: the same for the UE policy association (TS 29.525 §4.2.4.3).
+    /// #4027: hold the AM policy association `made`, with the `policy` of the PCF, in the place
+    /// of the one that the PCF lost. The subscribed values are in use where it decides nothing.
+    pub(crate) fn replace_am_policy_association(
+        &mut self,
+        made: crate::context::PolicyAssociation,
+        policy: crate::am_policy::AmPolicy,
+    ) {
+        self.policy_association_id = made.id.clone();
+        let ue = &mut self.amf_ue;
+        ue.pcf_am_policy_clear();
+        ue.policy_association = made;
+        ue.am_policy = Some(Box::new(policy));
+        crate::am_policy::enforce_ue_ambr(ue);
+    }
+
+    /// #1247: [`Self::forget_am_policy_association`] for the UE policy association (TS 29.525
+    /// §4.2.4.3).
     pub(crate) fn forget_ue_policy_association(&mut self, pol_asso_id: &str) -> bool {
         if self.ue_policy_association_id.as_deref() != Some(pol_asso_id)
             && self.amf_ue.ue_policy_association.id.as_deref() != Some(pol_asso_id)
@@ -2434,7 +2450,7 @@ impl UeNasContext {
 
     /// The SBI Message Priority of the requests of this UE's procedures (TS 29.500 §6.8.4,
     /// #3281), `None` for an ordinary UE.
-    fn sbi_priority(&self) -> Option<u8> {
+    pub(crate) fn sbi_priority(&self) -> Option<u8> {
         let emergency = self.is_emergency()
             || self.procedure.fallback
             || self.amf_ue.emergency_access_cause
@@ -27656,7 +27672,7 @@ fn uecm_guami(plmn: &PlmnId, amf_id: &crate::context::AmfId) -> crate::context::
 
 /// The GUAMI of `amf_ue`'s registration at the UDM. A record written before it was kept has
 /// none, and was registered with this AMF's own.
-fn registered_uecm_guami(amf_ue: &AmfUe) -> crate::context::UecmGuami {
+pub(crate) fn registered_uecm_guami(amf_ue: &AmfUe) -> crate::context::UecmGuami {
     amf_ue.uecm_guami.clone().unwrap_or_else(|| {
         let (plmn, amf_id) = own_guami(amf_ue);
         uecm_guami(&plmn, &amf_id)
@@ -29226,7 +29242,7 @@ fn decode_bcd_digits(data: &[u8]) -> String {
 }
 
 /// MCC/MNC digit strings from a PLMN ID
-fn plmn_mcc_mnc_strings(plmn: &PlmnId) -> (String, String) {
+pub(crate) fn plmn_mcc_mnc_strings(plmn: &PlmnId) -> (String, String) {
     let mcc = format!("{}{}{}", plmn.mcc1, plmn.mcc2, plmn.mcc3);
     let mnc = if plmn.mnc3 == 0xf {
         format!("{}{}", plmn.mnc1, plmn.mnc2)
@@ -30135,6 +30151,8 @@ fn end_ng_connection(
 #[cfg(test)]
 mod tests {
     mod accept_to_come_tests;
+    /// #4027: a new AM policy association for one that the PCF lost.
+    mod am_policy_renewal_tests;
     /// #2832: the AM policy of the PCF.
     mod am_policy_tests;
     /// #3532: the producer that answered in the place of another one.

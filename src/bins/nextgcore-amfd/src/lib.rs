@@ -7,6 +7,7 @@
 //! thin wrapper around [`run`].
 
 pub mod am_policy; // the AM policy of the PCF (TS 29.507)
+pub(crate) mod am_policy_renewal; // a new AM policy association for one that the PCF lost
 pub mod amf_sm;
 pub mod configured_nssai;
 pub mod congestion; // NAS-level congestion control posture (TS 24.501 §5.3.5)
