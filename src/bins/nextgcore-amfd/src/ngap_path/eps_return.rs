@@ -90,7 +90,8 @@ impl NgapServer {
 
     /// The UE of the record `id` has shown who it is, with an update of a registration that
     /// `id` does not have (TS 24.501 §5.5.1.3.2): it has the one of its earlier record here.
-    pub(super) async fn resume_earlier_registration(&mut self, id: u64) {
+    /// And what becomes of a de-registration by the network that ran there.
+    pub(super) async fn resume_earlier_registration(&mut self, id: u64) -> OldDeregistration {
         let updates = self.ue_auth_state.with_mut(id, |s| {
             let kind = s.amf_ue.registration_type;
             let updates = kind == gmm_build::registration_type::MOBILITY_UPDATING;
@@ -98,13 +99,17 @@ impl NgapServer {
             (updates && is_new).then(|| s.amf_ue.supi.clone())?
         });
         let Some(supi) = updates.flatten() else {
-            return;
+            return OldDeregistration::None;
         };
         if let Some((old_id, _)) = self.earlier_record(id, &supi) {
+            let asks = InitialAsks::Registration(gmm_build::registration_type::MOBILITY_UPDATING);
+            let deregistration = self.take_deregistration(old_id, asks);
             if self.adopt_idle_context(old_id, id, &supi, true).await {
                 crate::n26_moved::is_in_5gs(id);
                 self.complete_takeover(id, ue_context_takeover::TakeoverVia::Registration);
+                return deregistration;
             }
         }
+        OldDeregistration::None
     }
 }

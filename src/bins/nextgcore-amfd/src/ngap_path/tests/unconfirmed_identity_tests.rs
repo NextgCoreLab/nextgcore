@@ -1547,41 +1547,46 @@ async fn one_record_is_the_subscribers_during_the_move() {
     rig.finish(&owner, &[id]);
 }
 
-/// The held UE is being de-registered by the network, or has not completed its registration.
-/// The end of its connection ends its record, so there is nothing to move: the new connection
-/// has no keys and is authenticated.
+/// The held UE has not completed its registration. The end of its connection ends its record,
+/// so there is nothing to move: the new connection has no keys and is authenticated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_context_that_ends_with_its_connection_does_not_move() {
     let mut rig = Rig::new().await;
-    for (n, registered) in [(35, true), (36, false)] {
-        let mut owner = rig.owner(n).await;
-        rig.connected(&mut owner, OWNERS_GNB);
-        rig.server.ue_auth_state.with_mut(owner.id, |s| {
-            s.registered = registered;
-            s.retx = registered.then(|| NasRetx {
-                timer: NasProcTimer::T3522,
-                deadline: Instant::now() + Duration::from_secs(60),
-                retries: 0,
-                ngap_pdu: vec![0x00],
-                nas: RetxNas::Protected {
-                    plain: plain(message_type::DEREGISTRATION_REQUEST_TO_UE, &[1]),
-                    sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
-                },
-            });
-        });
-        let (id, ran) = rig.claim(&owner).await;
-        rig.uplink(id, ran, &protected(&owner, &deregistration_request(), 5))
-            .await;
-        assert_eq!(rig.held(owner.id), "nothing", "registered={registered}");
-        let s = rig.server.ue_auth_state.get(id).expect("goes on");
-        assert!(!s.registered && s.amf_ue.supi.is_none() && !s.secure_exchange);
-        assert!(!s.amf_ue.security_context_available);
-        assert!(rig.server.protect_nas(id, &update_complete()).is_none());
-        rig.uplink(id, ran, &authentication_response()).await;
-        let s = rig.server.ue_auth_state.get(id).expect("UE");
-        assert_eq!(s.amf_ue.supi.as_deref(), Some(owner.supi.as_str()));
-        rig.server.forget_ue(id);
-    }
+    let mut owner = rig.owner(36).await;
+    rig.connected(&mut owner, OWNERS_GNB);
+    let is_incomplete = |s: &mut UeNasContext| s.registered = false;
+    rig.server.ue_auth_state.with_mut(owner.id, is_incomplete);
+    let (id, ran) = rig.claim(&owner).await;
+    rig.uplink(id, ran, &protected(&owner, &deregistration_request(), 5))
+        .await;
+    assert_eq!(rig.held(owner.id), "nothing");
+    let s = rig.server.ue_auth_state.get(id).expect("goes on");
+    assert!(!s.registered && s.amf_ue.supi.is_none() && !s.secure_exchange);
+    assert!(!s.amf_ue.security_context_available);
+    assert!(rig.server.protect_nas(id, &update_complete()).is_none());
+    rig.uplink(id, ran, &authentication_response()).await;
+    let s = rig.server.ue_auth_state.get(id).expect("UE");
+    assert_eq!(s.amf_ue.supi.as_deref(), Some(owner.supi.as_str()));
+    rig.server.forget_ue(id);
+    crate::nsac::clear_for_test();
+}
+
+/// TS 24.501 §5.5.2.3.5 c): the held UE is being de-registered by the network, and sends a
+/// DEREGISTRATION REQUEST on its new connection: that ends its registration there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_deregistrations_are_complete_on_the_new_connection() {
+    let mut rig = Rig::new().await;
+    let mut owner = rig.owner(35).await;
+    rig.connected(&mut owner, OWNERS_GNB);
+    rig.server
+        .send_network_initiated_deregistration(owner.id, false, None)
+        .await
+        .expect("sent");
+    let (id, ran) = rig.claim(&owner).await;
+    rig.uplink(id, ran, &protected(&owner, &deregistration_request(), 5))
+        .await;
+    assert_eq!(rig.records_of(&owner), Vec::<u64>::new());
+    rig.assert_claimant_gone(id, false);
     crate::nsac::clear_for_test();
 }
 
