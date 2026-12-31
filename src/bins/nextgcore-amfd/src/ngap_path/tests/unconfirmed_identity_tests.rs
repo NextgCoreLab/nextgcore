@@ -176,6 +176,8 @@ impl Rig {
             nf_id: "amf-unconfirmed".to_string(),
             nsacf_host: "127.0.0.1".to_string(),
             nsacf_port: self.nsacf_port,
+            home: None,
+            home_only: false,
         });
         assert!(crate::context::amf_self()
             .read()

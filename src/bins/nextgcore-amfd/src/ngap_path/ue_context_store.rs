@@ -226,6 +226,9 @@ pub struct StoredUeContext {
     #[serde(default)]
     pub priority_subscription: bool,
     pub slice_admission_granted: bool,
+    /// What it counts for at the NSACF. Absent in a record from before #4020.
+    #[serde(default)]
+    pub admissions: Vec<crate::nsac::Admission>,
     pub racs_supported: bool,
     pub ue_radio_capability_id: Option<Vec<u8>>,
     pub ue_radio_capability_id_known_to_ue: bool,
@@ -1011,6 +1014,7 @@ impl NgapServer {
             redcap_indication: ue.redcap_indication,
             priority_subscription: ue.priority_subscription,
             slice_admission_granted: ue.slice_admission_granted,
+            admissions: Vec::new(),
             racs_supported: ue.racs_supported,
             ue_radio_capability_id: ue.ue_radio_capability_id.clone(),
             ue_radio_capability_id_known_to_ue: ue.ue_radio_capability_id_known_to_ue,
@@ -1088,6 +1092,7 @@ impl NgapServer {
         // See `serve_until`: a UE that is not there may only be out of the store.
         let may_delete = !self.message_given_up;
         let mut sessions = self.stored_sessions_by_ue();
+        let mut admissions = crate::nsac::by_ue();
         let mut current: HashMap<String, StoredUeContext> = HashMap::new();
         let mut held: HashSet<String> = HashSet::new();
         let mut known: HashSet<String> = HashSet::new();
@@ -1098,7 +1103,10 @@ impl NgapServer {
                 continue;
             }
             let ue_sessions = sessions.remove(&id).unwrap_or_default();
-            if let Some(rec) = Self::stored_ue_context(&state, ue_sessions, instance) {
+            if let Some(mut rec) = Self::stored_ue_context(&state, ue_sessions, instance) {
+                let access = super::nsac_access_type(rec.access_type).to_string();
+                let admitted = admissions.remove(&(rec.supi.clone(), access));
+                rec.admissions = admitted.unwrap_or_default();
                 held.insert(rec.supi.clone());
                 current.insert(rec.supi.clone(), rec);
             } else if state.registered {
@@ -1312,6 +1320,9 @@ impl NgapServer {
             std::time::Instant::now(),
         );
         self.ue_auth_state.insert(id, state);
+        for admission in &rec.admissions {
+            crate::nsac::record(admission.clone());
+        }
         for s in &rec.sessions {
             self.sm_context_refs
                 .insert((id, s.psi), s.sm_context_ref.clone());

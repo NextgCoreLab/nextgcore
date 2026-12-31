@@ -196,6 +196,7 @@ async fn register(
     pending: Option<PendingContextTransfer>,
 ) -> Vec<SNssai> {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let _nsac = crate::nsac::NSAC_TEST_LOCK.lock().await;
     let nssai = json!({ "defaultSingleNssais": [{ "sst": 1 }, { "sst": 2, "sd": "00000A" }] });
     let (_nf, port, _) = stand_in(nssai, None).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
@@ -316,6 +317,7 @@ async fn without_an_nsacf_there_is_no_address_3008() {
         snssai,
         nsacf: None,
         was_elsewhere,
+        home: None,
     };
     assert_eq!(asked.await, [of(S1, false), of(S2A, true)]);
 }
@@ -438,6 +440,8 @@ fn the_slices_of_a_handover_are_for_one_registration_3008() {
 /// When the NRF tells that the NSACF has changed, or it does not answer, the NRF is asked again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_nsacf_that_is_gone_is_replaced_3008() {
+    // Its NRF is that of the other tests too, while they hold no lock of this one.
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let plmn = PlmnId::new("001", "01");
     let at = |port: u16| Some(("127.0.0.1".to_string(), port));
     let gone = nextgcore_sbi::test_support::refused_port();
@@ -456,18 +460,8 @@ async fn an_nsacf_that_is_gone_is_replaced_3008() {
     assert_eq!(find().await, at(gone));
 
     *nrf.nsacfs.lock().expect("NSACFs") = vec![last.of(json!(["north"]), 1)];
-    let one = (1, None, "3GPP_ACCESS", false);
-    let supi = "imsi-001010030080141";
-    let call = crate::sbi_path::call_nsacf_ue_admission(
-        "127.0.0.1",
-        gone,
-        "amf-1",
-        supi,
-        one.0,
-        one.1,
-        one.2,
-        one.3,
-    );
+    let admission = crate::nsac::tests::admission("imsi-001010030080141", 1, gone);
+    let call = crate::sbi_path::call_nsacf_ue_admission(&admission, false);
     assert!(call.await.expect("admitted").unanswered);
     drop(env);
     // Not more often than every five seconds.

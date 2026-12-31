@@ -593,6 +593,8 @@ pub struct AmfContext {
     pub report_slices: bool,
     /// `amf.nsac_service_area`: the NSAC service area of this AMF (#3008).
     pub nsac_service_area: Option<String>,
+    /// `amf.nsac_home_plmns` (#4020).
+    pub nsac_home_plmns: Vec<PlmnId>,
     /// `amf.mico`.
     pub mico: crate::power_saving::Settings,
     /// `amf.extended_drx`.
@@ -1834,6 +1836,7 @@ impl AmfContext {
             always_ask_nssf: false,
             report_slices: false,
             nsac_service_area: None,
+            nsac_home_plmns: Vec::new(),
             mico: Default::default(),
             extended_drx: Default::default(),
             slice_group_priority: Default::default(),

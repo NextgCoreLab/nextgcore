@@ -46,6 +46,10 @@ amf:
   # The NSAC service area of this AMF, when the network has several (TS 29.536 4.1A). Then set
   # it at every AMF.
   # nsac_service_area: north
+  # The home PLMNs whose roamers count for the S-NSSAI of their home PLMN too (TS 23.502
+  # 4.2.11.5.1). Give the NSACF its slice_quotas with that plmn first.
+  # nsac_home_plmns:
+  #   - { mcc: "262", mnc: "01" }
   # The priorities of the slice groups, 0 the highest. A group that is not named has 255.
   # slice_group_priority:
   #   - { nsag_id: 1, priority: 10 }

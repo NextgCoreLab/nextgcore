@@ -289,6 +289,8 @@ fn admit(rig: &Rig) {
         nf_id: "amf-connection-end".to_string(),
         nsacf_host: "127.0.0.1".to_string(),
         nsacf_port: rig.nsacf_port,
+        home: None,
+        home_only: false,
     });
 }
 

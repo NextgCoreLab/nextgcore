@@ -6680,44 +6680,99 @@ pub async fn call_pcf_am_policy_delete(
 }
 
 /// Result of an Nnsacf UE-admission query (TS 29.536).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NsacfUeAdmissionResult {
-    /// Whether the UE was admitted for the requested S-NSSAI.
+    /// Whether the UE was admitted for the requested S-NSSAI, and for the one of the home PLMN
+    /// when it has a maximum there.
     pub admitted: bool,
     /// #1876: whether the NSACF answered and counted the UE in (204, or a 200 that
     /// does not list it): an admission there is a count to undo. False for every
     /// degrade-open answer, which counted nothing.
     pub counted: bool,
+    /// As `counted`, for the S-NSSAI of the home PLMN (#4020).
+    pub home_counted: bool,
     /// #1876: no answer at all (a transport error): the NSACF may have applied the
     /// INCREASE, so a precautionary DECREASE reconciles it.
     pub unanswered: bool,
 }
 
-/// `UeACRequestData` for one S-NSSAI (TS 29.536 §6.1.6.2.2/.9/.5), with the NSAC service area
-/// of this AMF.
+/// `UeACRequestData` for what `a` counts (TS 29.536 §6.1.6.2.2/.9/.5), with the NSAC service
+/// area of this AMF. The mapped S-NSSAI of the home PLMN is a second operation, and then both
+/// name their PLMN (Table 6.1.6.2.5-1).
 fn ue_admission_body(
-    nf_id: &str,
-    supi: &str,
-    (sst, sd): (u8, Option<u32>),
-    access_type: &str,
+    a: &crate::nsac::Admission,
     update_flag: &str,
+    was_elsewhere: bool,
 ) -> serde_json::Value {
-    let mut snssai = serde_json::json!({ "sst": sst });
-    if let Some(sd) = sd {
-        snssai["sd"] = serde_json::Value::String(format!("{sd:06X}"));
+    let snssai = |s: &crate::context::SNssai| match s.sd {
+        Some(sd) => serde_json::json!({ "sst": s.sst, "sd": format!("{sd:06X}") }),
+        None => serde_json::json!({ "sst": s.sst }),
+    };
+    let mut own = serde_json::json!({ "updateFlag": update_flag, "snssai": snssai(&a.snssai) });
+    if was_elsewhere {
+        own["ueRegInd"] = true.into();
+    }
+    let mut operations = Vec::new();
+    if let Some(home) = &a.home {
+        own["plmnId"] = plmn_json(&home.serving);
+        own["nsacMode"] = "VPLMN_ADMISSION".into();
+        let mut mapped = own.clone();
+        mapped["snssai"] = snssai(&home.snssai);
+        mapped["plmnId"] = plmn_json(&home.plmn);
+        mapped["servingPlmnId"] = plmn_json(&home.serving);
+        operations.push(mapped);
+    }
+    if !a.home_only {
+        operations.insert(0, own);
     }
     let mut body = serde_json::json!({
-        "nfId": nf_id,
+        "nfId": a.nf_id,
         "ueACRequestInfo": [{
-            "supi": supi,
-            "anType": access_type,
-            "acuOperationList": [{ "updateFlag": update_flag, "snssai": snssai }],
+            "supi": a.supi,
+            "anType": a.access_type,
+            "acuOperationList": operations,
         }],
     });
     if let Some(area) = nsac_service_area() {
         body["nsacServiceArea"] = area.into();
     }
     body
+}
+
+/// What a 200 says of `a`, by its `acuFailureList`.
+fn partly_admitted(
+    a: &crate::nsac::Admission,
+    failure_list: &serde_json::Value,
+) -> NsacfUeAdmissionResult {
+    let failures = &failure_list[&a.supi];
+    let mut own_failed = a.home.is_none() && !failures.is_null();
+    let mut home_failed = a.home.is_none();
+    let mut is_limited_at_home = false;
+    if let Some(home) = &a.home {
+        use crate::slice_selection::{normal, snssai_from_json};
+        for failed in failures.as_array().into_iter().flatten() {
+            let s_nssai = snssai_from_json(&failed["snssai"]);
+            let is = |s| s_nssai.as_ref().map(normal) == Some(normal(s));
+            let is_at_home = match failed["plmnId"].is_null() {
+                false => failed["plmnId"] == plmn_json(&home.plmn),
+                // The two can have the same value. Then the first one is of this PLMN.
+                true => is(&home.snssai) && (own_failed || !is(&a.snssai)),
+            };
+            if is_at_home {
+                home_failed = true;
+                // Without a maximum for it the home PLMN does not limit the UE.
+                is_limited_at_home |= failed["reason"] != "SLICE_NOT_FOUND";
+            } else {
+                own_failed = true;
+            }
+        }
+    }
+    NsacfUeAdmissionResult {
+        admitted: !own_failed && !is_limited_at_home,
+        counted: !own_failed,
+        home_counted: !home_failed,
+        unanswered: false,
+    }
 }
 
 /// The NSAC service area of this AMF, if it belongs to one (#3008).
@@ -6760,7 +6815,7 @@ fn configured_endpoint(address: &str, port: &str, default_port: u16) -> Option<(
     Some((host, port.unwrap_or(default_port)))
 }
 
-/// Nnsacf_NSAC UE-admission query (TS 29.536 §6.1.3.2).
+/// Nnsacf_NSAC UE-admission query (TS 29.536 §6.1.3.2) for `a`.
 ///
 /// POST {apiRoot}/nnsacf-nsac/v1/slices/ues with a nested `UeACRequestData`
 /// (§6.1.6.2.2): `ueACRequestInfo[]` each with a mandatory `supi`, `anType` and
@@ -6773,22 +6828,18 @@ fn configured_endpoint(address: &str, port: &str, default_port: u16) -> Option<(
 /// Degrade-open: any transport error or unexpected status returns
 /// `admitted=true`, so a missing/failing NSACF never blocks registration.
 pub async fn call_nsacf_ue_admission(
-    nsacf_host: &str,
-    nsacf_port: u16,
-    nf_id: &str,
-    supi: &str,
-    snssai_sst: u8,
-    snssai_sd: Option<u32>,
-    access_type: &str,
+    a: &crate::nsac::Admission,
     was_elsewhere: bool,
 ) -> SbiResult<NsacfUeAdmissionResult> {
+    let (nsacf_host, nsacf_port) = (a.nsacf_host.as_str(), a.nsacf_port);
     let client = peer_client(nextgcore_sbi::types::NfType::Nsacf, nsacf_host, nsacf_port);
-
-    let slice = (snssai_sst, snssai_sd);
-    let mut body = ue_admission_body(nf_id, supi, slice, access_type, "INCREASE");
-    if was_elsewhere {
-        body["ueACRequestInfo"][0]["acuOperationList"][0]["ueRegInd"] = true.into();
-    }
+    let body = ue_admission_body(a, "INCREASE", was_elsewhere);
+    let uncounted = |admitted, unanswered| NsacfUeAdmissionResult {
+        admitted,
+        counted: false,
+        home_counted: false,
+        unanswered,
+    };
 
     let response = match client.post_json("/nnsacf-nsac/v1/slices/ues", &body).await {
         Ok(r) => r,
@@ -6796,23 +6847,19 @@ pub async fn call_nsacf_ue_admission(
             // Degrade-open: NSACF unreachable -> admit.
             log::warn!("NSACF UE admission unreachable, admitting (degrade-open): {e}");
             nextgcore_sbi::nsacf_selection::failed(nsacf_host, nsacf_port, &e);
-            return Ok(NsacfUeAdmissionResult {
-                admitted: true,
-                counted: false,
-                unanswered: true,
-            });
+            return Ok(uncounted(true, true));
         }
     };
 
-    // #1876: whether the NSACF itself decided (rather than this AMF degrading open).
-    let decided = match response.status {
-        204 | 200 => true,
-        403 => !response.is_bearer_refusal(),
-        _ => false,
-    };
-    let admitted = match response.status {
+    let answer = match response.status {
         // All requested S-NSSAIs admitted.
-        204 => true,
+        204 => partly_admitted(a, &serde_json::Value::Null),
+        // Partial failure: UeACResponseData.acuFailureList keyed by SUPI.
+        200 => {
+            let body = response.http.content.as_deref();
+            let body = body.and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok());
+            partly_admitted(a, &body.unwrap_or_default()["acuFailureList"])
+        }
         // #1766: the NSACF's OAuth2 gate refusing our token is not an admission
         // decision; it degrades open like any other unexpected answer.
         401 | 403 if response.is_bearer_refusal() => {
@@ -6820,71 +6867,45 @@ pub async fn call_nsacf_ue_admission(
                 "NSACF refused the AMF's access token ({}), admitting (degrade-open)",
                 response.status
             );
-            true
+            uncounted(true, false)
         }
         // Total failure (ProblemDetails) -> not admitted.
-        403 => false,
-        // Partial failure: UeACResponseData.acuFailureList keyed by SUPI. Our
-        // SUPI appearing means our single requested S-NSSAI failed.
-        200 => {
-            let our_supi_failed = response
-                .http
-                .content
-                .as_deref()
-                .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
-                .and_then(|j| {
-                    j.get("acuFailureList")
-                        .and_then(|m| m.get(supi))
-                        .map(|entries| !entries.is_null())
-                })
-                .unwrap_or(false);
-            !our_supi_failed
-        }
+        403 => uncounted(false, false),
         // Unexpected status: degrade-open rather than block registration.
         other => {
             log::warn!("NSACF UE admission returned status {other}, admitting (degrade-open)");
-            true
+            uncounted(true, false)
         }
     };
 
     log::info!(
-        "Nnsacf UE admission (SST={snssai_sst}, SD={snssai_sd:?}, supi={ue}): admitted={admitted}",
-        ue = log_ue(&supi)
+        "Nnsacf UE admission ({}, supi={ue}): admitted={}",
+        a.shown(),
+        answer.admitted,
+        ue = log_ue(&a.supi)
     );
-    Ok(NsacfUeAdmissionResult {
-        admitted,
-        counted: decided && admitted,
-        unanswered: false,
-    })
+    Ok(answer)
 }
 
-/// #1876: Nnsacf_NSAC_NumOfUEsUpdate DECREASE for one S-NSSAI (TS 29.536 §5.2.2.2,
+/// #1876: Nnsacf_NSAC_NumOfUEsUpdate DECREASE for what `a` counts (TS 29.536 §5.2.2.2,
 /// TS 23.502 §4.2.11.2): count the UE out. Same request as
 /// [`call_nsacf_ue_admission`] with `updateFlag` DECREASE, but its answer is read
 /// for delivery, not admission: 2xx (or 404, the NSACF does not hold the UE) is
 /// [`crate::nsac::Outcome::Accepted`]; another 4xx is `Refused`; no answer, a 5xx or
 /// a refused token is `Failed`, which the caller parks for the reconciler.
-pub async fn call_nsacf_ue_decrease(
-    nsacf_host: &str,
-    nsacf_port: u16,
-    nf_id: &str,
-    supi: &str,
-    snssai_sst: u8,
-    snssai_sd: Option<u32>,
-    access_type: &str,
-) -> crate::nsac::Outcome {
+pub async fn call_nsacf_ue_decrease(a: &crate::nsac::Admission) -> crate::nsac::Outcome {
     // #1945: bounded by the NSAC module's own timeouts, which an INCREASE's wait
     // for this DECREASE covers, not by the SBI client's 30 s default.
     let client = crate::attach_oauth2(
         SbiClient::new(
-            nextgcore_sbi::security::sbi_peer_client_config(nsacf_host, nsacf_port)
+            nextgcore_sbi::security::sbi_peer_client_config(&a.nsacf_host, a.nsacf_port)
                 .with_max_response_body(max_response_body_for(nextgcore_sbi::types::NfType::Nsacf))
                 .with_connect_timeout(crate::nsac::DECREASE_CONNECT_TIMEOUT)
                 .with_request_timeout(crate::nsac::DECREASE_REQUEST_TIMEOUT),
         ),
         nextgcore_sbi::types::NfType::Nsacf,
     );
-    nsacf_ue_decrease_bounded(&client, nf_id, supi, snssai_sst, snssai_sd, access_type).await
+    nsacf_ue_decrease_bounded(&client, a).await
 }
 
 /// #2005 (R32 on #2002): one DECREASE on `client`, its OAuth2 token fetch
@@ -6894,25 +6915,16 @@ pub async fn call_nsacf_ue_decrease(
 /// so the whole call is bounded, and running out is `Failed` (parked).
 pub(crate) async fn nsacf_ue_decrease_bounded(
     client: &SbiClient,
-    nf_id: &str,
-    supi: &str,
-    snssai_sst: u8,
-    snssai_sd: Option<u32>,
-    access_type: &str,
+    a: &crate::nsac::Admission,
 ) -> crate::nsac::Outcome {
-    match tokio::time::timeout(
-        crate::nsac::DECREASE_BOUND,
-        nsacf_ue_decrease_on(client, nf_id, supi, snssai_sst, snssai_sd, access_type),
-    )
-    .await
-    {
+    let bound = crate::nsac::DECREASE_BOUND;
+    match tokio::time::timeout(bound, nsacf_ue_decrease_on(client, a)).await {
         Ok(outcome) => outcome,
         Err(_) => {
             log::warn!(
-                "[{ue}] NSACF DECREASE for SST={snssai_sst} not done within {:?} (token \
-                 fetch included)",
-                crate::nsac::DECREASE_BOUND,
-                ue = log_ue(&supi)
+                "[{ue}] NSACF DECREASE for {} not done within {bound:?} (token fetch included)",
+                a.shown(),
+                ue = log_ue(&a.supi)
             );
             crate::nsac::Outcome::Failed
         }
@@ -6921,46 +6933,30 @@ pub(crate) async fn nsacf_ue_decrease_bounded(
 
 async fn nsacf_ue_decrease_on(
     client: &SbiClient,
-    nf_id: &str,
-    supi: &str,
-    snssai_sst: u8,
-    snssai_sd: Option<u32>,
-    access_type: &str,
+    a: &crate::nsac::Admission,
 ) -> crate::nsac::Outcome {
     use crate::nsac::Outcome;
-    let slice = (snssai_sst, snssai_sd);
-    let body = ue_admission_body(nf_id, supi, slice, access_type, "DECREASE");
+    let body = ue_admission_body(a, "DECREASE", false);
+    let (ue, slices) = (log_ue(&a.supi), a.shown());
     match client.post_json("/nnsacf-nsac/v1/slices/ues", &body).await {
         Ok(r) if r.is_success() || r.status == 404 => Outcome::Accepted,
         Ok(r) if (r.status == 401 || r.status == 403) && r.is_bearer_refusal() => {
             log::warn!(
                 "[{ue}] NSACF refused the AMF's token for a DECREASE ({})",
-                r.status,
-                ue = log_ue(&supi)
+                r.status
             );
             Outcome::Failed
         }
         Ok(r) if (400..500).contains(&r.status) => {
-            log::warn!(
-                "[{ue}] NSACF refused a DECREASE for SST={snssai_sst}: {}",
-                r.status,
-                ue = log_ue(&supi)
-            );
+            log::warn!("[{ue}] NSACF refused a DECREASE for {slices}: {}", r.status);
             Outcome::Refused
         }
         Ok(r) => {
-            log::warn!(
-                "[{ue}] NSACF DECREASE for SST={snssai_sst} answered {}",
-                r.status,
-                ue = log_ue(&supi)
-            );
+            log::warn!("[{ue}] NSACF DECREASE for {slices} answered {}", r.status);
             Outcome::Failed
         }
         Err(e) => {
-            log::warn!(
-                "[{ue}] NSACF DECREASE for SST={snssai_sst} failed: {e}",
-                ue = log_ue(&supi)
-            );
+            log::warn!("[{ue}] NSACF DECREASE for {slices} failed: {e}");
             Outcome::Failed
         }
     }
@@ -7784,11 +7780,7 @@ mod tests {
         let started = std::time::Instant::now();
         let outcome = nsacf_ue_decrease_bounded(
             &client,
-            "amf-2005",
-            "imsi-001010000002005",
-            1,
-            None,
-            "3GPP_ACCESS",
+            &crate::nsac::tests::admission("imsi-001010000002005", 1, 1),
         )
         .await;
         let took = started.elapsed();
@@ -8535,13 +8527,7 @@ mod tests {
         let run = async {
             // 204 No Content -> admitted (registration proceeds).
             let r = call_nsacf_ue_admission(
-                "127.0.0.1",
-                port,
-                "amf-1",
-                "imsi-admit",
-                1,
-                None,
-                "3GPP_ACCESS",
+                &crate::nsac::tests::admission("imsi-admit", 1, port),
                 false,
             )
             .await
@@ -8550,13 +8536,7 @@ mod tests {
 
             // 403 ProblemDetails (total failure) -> not admitted.
             let r = call_nsacf_ue_admission(
-                "127.0.0.1",
-                port,
-                "amf-1",
-                "imsi-reject",
-                1,
-                None,
-                "3GPP_ACCESS",
+                &crate::nsac::tests::admission("imsi-reject", 1, port),
                 false,
             )
             .await
@@ -8566,13 +8546,7 @@ mod tests {
             // #1766: a 403 from the NSACF's OAuth2 gate is not an admission
             // decision, so it degrades open like any other unexpected answer.
             let r = call_nsacf_ue_admission(
-                "127.0.0.1",
-                port,
-                "amf-1",
-                "imsi-scope",
-                1,
-                None,
-                "3GPP_ACCESS",
+                &crate::nsac::tests::admission("imsi-scope", 1, port),
                 false,
             )
             .await
@@ -8584,13 +8558,7 @@ mod tests {
 
             // 200 acuFailureList naming our SUPI -> not admitted.
             let r = call_nsacf_ue_admission(
-                "127.0.0.1",
-                port,
-                "amf-1",
-                "imsi-partial",
-                1,
-                None,
-                "3GPP_ACCESS",
+                &crate::nsac::tests::admission("imsi-partial", 1, port),
                 false,
             )
             .await
@@ -8666,16 +8634,7 @@ mod tests {
         let port = nextgcore_sbi::test_support::refused_port();
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            call_nsacf_ue_admission(
-                "127.0.0.1",
-                port,
-                "amf-1",
-                "imsi-x",
-                1,
-                None,
-                "3GPP_ACCESS",
-                false,
-            ),
+            call_nsacf_ue_admission(&crate::nsac::tests::admission("imsi-x", 1, port), false),
         )
         .await
         .expect("bounded")
@@ -10661,6 +10620,47 @@ mod body_cap_tests {
         server.stop().await.expect("stop");
     }
 
+    /// Which of the two S-NSSAIs an `acuFailureList` names, also when they have the same value
+    /// and one item or both lack the `plmnId`.
+    #[test]
+    fn a_failure_item_is_of_one_of_the_two_plmns_4020() {
+        use crate::context::PlmnId;
+        use serde_json::json;
+        let s_nssai = |sst| crate::context::SNssai { sst, sd: None };
+        let home = json!({ "mcc": "262", "mnc": "01" });
+        let item = |sst: u8, plmn: Option<&serde_json::Value>| {
+            let mut item = json!({ "snssai": { "sst": sst }, "reason": "EXCEED_MAX_UE_NUM" });
+            if let Some(plmn) = plmn {
+                item["plmnId"] = plmn.clone();
+            }
+            item
+        };
+        let serving = json!({ "mcc": "001", "mnc": "01" });
+        for (n, own, items, counted) in [
+            (0, 5, vec![item(1, None)], [true, false]),
+            (1, 5, vec![item(5, None)], [false, true]),
+            (2, 1, vec![item(1, None)], [false, true]),
+            (3, 1, vec![item(1, Some(&serving))], [false, true]),
+            (4, 1, vec![item(1, Some(&home))], [true, false]),
+            (5, 1, vec![item(1, None), item(1, None)], [false; 2]),
+            (6, 1, vec![item(1, Some(&home)), item(1, None)], [false; 2]),
+            (7, 5, vec![], [true; 2]),
+        ] {
+            let asked = crate::nsac::Admission {
+                home: Some(crate::nsac::HomeSlice {
+                    snssai: s_nssai(1),
+                    plmn: PlmnId::new("262", "01"),
+                    serving: PlmnId::new("001", "01"),
+                    is_counted: false,
+                }),
+                ..crate::nsac::tests::admission("imsi-4020", own, 1)
+            };
+            let res = partly_admitted(&asked, &json!({ "imsi-4020": items }));
+            assert_eq!([res.counted, res.home_counted], counted, "case {n}");
+            assert_eq!(res.admitted, counted == [true; 2], "case {n}");
+        }
+    }
+
     /// The NSACF degrades open on a failed exchange, so a refused body admits where
     /// the padded partial-failure answer, read whole, would not.
     #[tokio::test]
@@ -10671,19 +10671,10 @@ mod body_cap_tests {
         )
         .await;
         let admit = || async {
-            call_nsacf_ue_admission(
-                "127.0.0.1",
-                port,
-                "amf",
-                "imsi-1674",
-                1,
-                None,
-                "3GPP_ACCESS",
-                false,
-            )
-            .await
-            .expect("an answer")
-            .admitted
+            call_nsacf_ue_admission(&crate::nsac::tests::admission("imsi-1674", 1, port), false)
+                .await
+                .expect("an answer")
+                .admitted
         };
         len.store(MAX_SMALL_RESPONSE_BODY, Ordering::SeqCst);
         assert!(!admit().await, "read whole: the failure list refuses");

@@ -1049,6 +1049,9 @@ impl NgapServer {
             self.forget_ue(id);
         }
         self.forget_global_ue_entries(id, &state);
+        // Its counts at the NSACF go on with the new AMF, which gives them back.
+        let access_type = super::nsac_access_type(state.amf_ue.access_type);
+        crate::nsac::take(supi, access_type, &[]);
     }
 
     /// Before a deregistration that releases the UE's sessions and policies (`then`),
