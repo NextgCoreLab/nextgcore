@@ -390,12 +390,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   first.
 - #3849 (pcrfd): `--max-sess` is a limit now. Take it out, or check its value.
 - #3232 (smfd): smfd rewrites its state file in a new format at the first start. It reads the file
-  of an earlier release and keeps the sessions. An earlier smfd does not start with the new file,
-  and leaves it as it is. To go back with the sessions, copy the state file before the upgrade,
-  while the SMF is stopped, and give that copy to the earlier smfd; it has the sessions of that
-  time. Or start the earlier smfd without the file: the sessions are lost. The volume needs room for
-  about three times the state plus 8 MiB. Read the file with `cut -c18- FILE | jq -c '.[]'`; it is
-  no longer one JSON document.
+  of an earlier version and keeps the sessions; 0.1.0 had no state file. An earlier smfd does not
+  start with the new file, and leaves it as it is. To go back with the sessions, copy the state file
+  before the upgrade, while the SMF is stopped, and give that copy to the earlier smfd; it has the
+  sessions of that time. Or start the earlier smfd without the file: the sessions are lost. The
+  volume needs room for about three times the state plus 8 MiB. Read the file with `cut -c18- FILE |
+  jq -c '.[]'`; it is no longer one JSON document.
 - #3911 (udrd, amfd, smfd): update the AMF and the SMF before the UDR. A new AMF or SMF reads the
   slice keys of an older UDR; an older one does not find a slice under the new keys: such an SMF
   finds no default DNN, and such an AMF leaves the DNN to the SMF. While the UDR is still the old
@@ -2892,8 +2892,6 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   request is refused with 5GMM #91 (#3973).
 - amfd: a UE that comes by a handover from another AMF and does not register is told of a change of
   its subscribed slices, and loses a slice that is not subscribed any more (#3960).
-- amfd: a UE of another PLMN is allowed the slices that the NSSF maps to its subscribed ones. They
-  were rejected for the PLMN, at a registration and at a change of the subscription (#4003).
 - nas: the IEs of the CONFIGURATION UPDATE COMMAND go in the order of TS 24.501 Table 8.2.19.1.1,
   and the Network slicing indication is known in it and in the REGISTRATION ACCEPT (#3912).
 - udrd, hssd, amfd: a slice of a subscriber record whose `sd` is not six hex digits is no longer
