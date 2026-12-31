@@ -78,6 +78,11 @@ const NF_REGISTRATION_RESOURCES: &[&str] = &[
 /// `nudr-dr:subscription-data` alone.
 const UDM_SUBSCRIPTION_COLLECTIONS: &[&str] = &["sdm-subscriptions", "ee-subscriptions"];
 
+/// The resources of a UE outside `context-data` whose writes need
+/// [`NUDR_DR_SUBSCRIPTION_DATA`]: what the UE acknowledged (#3971, TS 29.505 §5.2.25 to
+/// §5.2.25C) and its provisioned parameters. The UDM stores both.
+const UDM_WRITTEN_RESOURCES: &[&str] = &["ue-update-confirmation-data", "pp-data", "pp-data-store"];
+
 /// TS 29.509 (`TS29509_Nausf_UEAuthentication.yaml`, the `security` of
 /// `/ue-authentications/deregister`): the resource-level scope of the
 /// Deregister service operation (§5.2.2.3), which "the NF Service Consumer (e.g.
@@ -128,7 +133,7 @@ pub const NNSACF_NSAC_LOCAL_CONFIGS_UPDATE: &str = "nnsacf-nsac:local-configs-up
 /// `authentication-data/authentication-status[/{servingNetworkName}]` or on
 /// the `sdm-subscriptions` / `ee-subscriptions` collections needs
 /// [`NUDR_DR_SUBSCRIPTION_DATA`], as does one on
-/// `ue-update-confirmation-data` (#3971). A token satisfies them per [`token_grants`].
+/// `ue-update-confirmation-data` (#3971), `pp-data` or `pp-data-store`. A token satisfies them per [`token_grants`].
 ///
 /// `nnsacf-nsac` `slices/local-configs/update` (TS 29.536 `LocalNumberUpdate`,
 /// POST) needs [`NNSACF_NSAC_LOCAL_CONFIGS_UPDATE`] for every method, so a
@@ -182,8 +187,10 @@ pub fn required_resource_scope(method: &str, uri: &str) -> Option<&'static str> 
     if auth_data && parts.get(5) == Some(&"authentication-status") {
         return Some(NUDR_DR_SUBSCRIPTION_DATA);
     }
-    // #3971: what the UE acknowledged, which the UDM stores (TS 29.505 §5.2.25 to §5.2.25C).
-    if parts.get(4) == Some(&"ue-update-confirmation-data") {
+    if parts
+        .get(4)
+        .is_some_and(|r| UDM_WRITTEN_RESOURCES.contains(r))
+    {
         return Some(NUDR_DR_SUBSCRIPTION_DATA);
     }
     // udrd's router serves context-data at parts[4] and, after a servingPlmnId
@@ -475,8 +482,12 @@ mod tests {
             format!("{ue}/ue-update-confirmation-data/upu-data"),
             format!("{ue}/ue-update-confirmation-data/subscribed-cag"),
             format!("{ue}/authentication-data/authentication-status/5G%3Amnc001.mcc001"),
+            format!("{ue}/pp-data"),
+            format!("{ue}/pp-data/"),
+            format!("{ue}/pp-data?supported-features=1"),
+            format!("{ue}/pp-data-store/af-1"),
         ] {
-            for m in ["PUT", "DELETE"] {
+            for m in ["PUT", "PATCH", "DELETE", "POST"] {
                 assert_eq!(
                     required_resource_scope(m, &uri),
                     Some(NUDR_DR_SUBSCRIPTION_DATA),
@@ -485,9 +496,9 @@ mod tests {
             }
             assert_eq!(required_resource_scope("GET", &uri), None, "{uri}");
         }
-        // Other writes keep the service scope (pp-data has its own consumers).
+        // Other writes keep the service scope.
         assert_eq!(
-            required_resource_scope("PATCH", &format!("{ue}/pp-data")),
+            required_resource_scope("PATCH", &format!("{ue}/identity-data")),
             None
         );
         assert_eq!(
