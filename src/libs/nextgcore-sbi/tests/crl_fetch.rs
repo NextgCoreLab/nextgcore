@@ -2,9 +2,9 @@
 //! certificates of its peers (#3456), on both sides of a connection.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
@@ -18,8 +18,21 @@ use rcgen::{
     RevokedCertParams, SerialNumber,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 const YEAR: u64 = 365 * 24 * 3600;
+
+/// The end of a wait is for a program that is wrong. It is far longer than a fetch that gets no
+/// answer and the next one take, on a slow machine too.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+async fn until(what: &str, is_so: impl Fn() -> bool) {
+    let end = Instant::now() + PATIENCE;
+    while !is_so() {
+        assert!(Instant::now() < end, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 
 struct Ca {
     cert: Certificate,
@@ -124,24 +137,29 @@ impl Lists {
         };
         let served = lists.clone();
         tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    match stream.read_u8().await {
-                        Ok(byte) => request.push(byte),
-                        Err(_) => break,
-                    }
-                }
-                let request = String::from_utf8(request).unwrap();
-                let path = request.split(' ').nth(1).unwrap_or_default().to_string();
-                let answer = served.answers.lock().unwrap().get(&path).cloned();
-                let missing = || b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_vec();
-                let answer = answer.map_or_else(missing, |make| make());
-                *served.asked.lock().unwrap().entry(path).or_default() += 1;
-                let _ = stream.write_all(&answer).await;
+            // One that asks for nothing does not keep the others from their answer.
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(served.clone().serve(stream));
             }
         });
         lists
+    }
+
+    async fn serve(self, mut stream: TcpStream) {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            match stream.read_u8().await {
+                Ok(byte) => request.push(byte),
+                Err(_) => return,
+            }
+        }
+        let request = String::from_utf8_lossy(&request);
+        let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+        let answer = self.answers.lock().unwrap().get(&path).cloned();
+        let missing = || b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_vec();
+        let answer = answer.map_or_else(missing, |make| make());
+        *self.asked.lock().unwrap().entry(path).or_default() += 1;
+        let _ = stream.write_all(&answer).await;
     }
 
     fn url(&self, path: &str) -> String {
@@ -173,25 +191,13 @@ impl Lists {
 
     /// Wait until `path` was asked for `times`.
     async fn wait_for(&self, path: &str, times: usize) {
-        for _ in 0..500 {
-            if self.asked(path) >= times {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("{path} was asked for {} times", self.asked(path));
+        until(path, || self.asked(path) >= times).await;
     }
 }
 
 /// Wait until the lists of `fetcher` have changed `times`.
 async fn changed(fetcher: &CrlFetcher, times: u64) {
-    for _ in 0..500 {
-        if fetcher.changes() >= times {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the lists changed {} times", fetcher.changes());
+    until("a change of the lists", || fetcher.changes() >= times).await;
 }
 
 fn checked_with(fetcher: &CrlFetcher) -> Revocation {
@@ -246,13 +252,11 @@ impl Rig {
     }
 
     async fn becomes(&self, client: &(String, String), taken: bool) {
-        for _ in 0..500 {
-            if self.takes(client).await == taken {
-                return;
-            }
+        let end = Instant::now() + PATIENCE;
+        while self.takes(client).await != taken {
+            assert!(Instant::now() < end, "never: the client is taken: {taken}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("the client is not taken: {taken}");
     }
 }
 
@@ -340,31 +344,32 @@ async fn a_list_is_renewed_before_it_ends_3456() {
     let (lists, ca) = (Lists::start().await, Arc::new(Ca::new("ca")));
     let client = ca.issue(10, &[lists.url("/ca.crl")]);
     let fetcher = lists.fetcher();
+    // Somebody else has a connection to that port, and says nothing.
+    let _silent = TcpStream::connect(("127.0.0.1", lists.port)).await.unwrap();
     let rig = Rig::new(&ca, checked_with(&fetcher)).await;
     let last = Arc::new(AtomicBool::new(false));
     let given = Arc::new(AtomicUsize::new(0));
+    // The changes of the lists before the last one.
+    let before = Arc::new(AtomicU64::new(0));
     let (issuer, is_last, count) = (ca.clone(), last.clone(), given.clone());
+    let (lists_in_use, changes) = (fetcher.clone(), before.clone());
     lists.make("/ca.crl", move || {
         if !is_last.load(Ordering::SeqCst) {
             return http("200 OK", &issuer.list(&[], 60, 6));
+        }
+        if count.load(Ordering::SeqCst) == 0 {
+            changes.store(lists_in_use.changes(), Ordering::SeqCst);
         }
         count.fetch_add(1, Ordering::SeqCst);
         http("200 OK", &issuer.list(&[10], 30, YEAR as i64))
     });
     rig.becomes(&client, true).await;
     last.store(true, Ordering::SeqCst);
-    for _ in 0..1000 {
-        if given.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        given.load(Ordering::SeqCst) > 0,
-        "it is not asked for again"
-    );
-    rig.becomes(&client, false).await;
-    assert!(fetcher.changes() >= 2);
+    let is_given = || given.load(Ordering::SeqCst) > 0;
+    until("it is asked for again", is_given).await;
+    // Refused for the list that names it, and not because a short one has ended.
+    changed(&fetcher, before.load(Ordering::SeqCst) + 1).await;
+    assert!(!rig.takes(&client).await);
     // One that is not needed yet is not asked for.
     let times = given.load(Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(1)).await;
