@@ -85,6 +85,8 @@ struct SliceQuotaYaml {
     sst: u8,
     /// SD as the 6-hex-digit string form of TS 23.003 §28.4.2 (e.g. "000000").
     sd: Option<String>,
+    /// The S-NSSAI is of this PLMN, and the limits are for its roamers here (#4020).
+    plmn: Option<PlmnYaml>,
     max_ues: Option<u64>,
     max_pdu_sessions: Option<u64>,
     /// The limits of one access type, below the total (#3004).
@@ -110,13 +112,43 @@ struct SliceQuotaYaml {
     primary_uri: Option<String>,
 }
 
+/// A PLMN in a setting of `nsacf.slice_quotas[]`.
+#[derive(Debug, Deserialize)]
+struct PlmnYaml {
+    /// Text or a number: YAML reads `01` as text, and 70 as a number.
+    mcc: serde_yaml::Value,
+    mnc: serde_yaml::Value,
+}
+
+impl PlmnYaml {
+    fn read(&self) -> Result<PlmnId> {
+        let digits = |name: &str, value: &serde_yaml::Value, lengths: &[usize]| {
+            let text = match value {
+                serde_yaml::Value::String(text) => text.clone(),
+                serde_yaml::Value::Number(number) => number.to_string(),
+                _ => String::new(),
+            };
+            if !lengths.contains(&text.len()) || !text.chars().all(|c| c.is_ascii_digit()) {
+                anyhow::bail!(
+                    "nsacf.slice_quotas: the {name} {text:?} of a PLMN does not have \
+                     {lengths:?} digits"
+                );
+            }
+            Ok(text)
+        };
+        Ok(PlmnId {
+            mcc: digits("mcc", &self.mcc, &[3])?,
+            mnc: digits("mnc", &self.mnc, &[2, 3])?,
+        })
+    }
+}
+
 /// One of `nsacf.slice_quotas[].roaming_quotas[]`: what `roaming-quotas/query` answers for a
 /// visited PLMN (TS 29.536 §5.2.2.6.2).
 #[derive(Debug, Deserialize)]
 struct RoamingQuotaYaml {
-    /// Text or a number: YAML reads `01` as text, and 70 as a number.
-    mcc: serde_yaml::Value,
-    mnc: serde_yaml::Value,
+    #[serde(flatten)]
+    plmn: PlmnYaml,
     max_ues: Option<u64>,
     max_pdu_sessions: Option<u64>,
 }
@@ -125,6 +157,25 @@ impl SliceQuotaYaml {
     fn s_nssai(&self) -> SNssai {
         let sd = self.sd.as_deref();
         SNssai::new(self.sst, sd.and_then(|s| u32::from_str_radix(s, 16).ok()))
+    }
+
+    /// What the limits are for, or why the setting is wrong (#4020).
+    fn counted(&self) -> Result<SNssai> {
+        let Some(plmn) = &self.plmn else {
+            return Ok(self.s_nssai());
+        };
+        let s_nssai = self.s_nssai().of_plmn(Some(plmn.read()?));
+        let slice = s_nssai.to_key();
+        if self.role()? != Role::Independent {
+            anyhow::bail!("nsacf.slice_quotas: S-NSSAI {slice}: plmn needs role independent");
+        }
+        if !self.roaming_quotas.is_empty() {
+            anyhow::bail!(
+                "nsacf.slice_quotas: S-NSSAI {slice}: roaming_quotas are for an S-NSSAI of this \
+                 PLMN, without plmn"
+            );
+        }
+        Ok(s_nssai)
     }
 
     /// The role, or why it does not fit the other settings of the slice (#3008).
@@ -164,26 +215,9 @@ impl SliceQuotaYaml {
 
     /// The quotas of the visited PLMNs, or why the setting is wrong.
     fn roaming(&self) -> Result<Vec<RoamingQuota>> {
-        let digits = |name: &str, value: &serde_yaml::Value, lengths: &[usize]| {
-            let text = match value {
-                serde_yaml::Value::String(text) => text.clone(),
-                serde_yaml::Value::Number(number) => number.to_string(),
-                _ => String::new(),
-            };
-            if !lengths.contains(&text.len()) || !text.chars().all(|c| c.is_ascii_digit()) {
-                anyhow::bail!(
-                    "nsacf.slice_quotas: the {name} {text:?} of a roaming quota does not have \
-                     {lengths:?} digits"
-                );
-            }
-            Ok(text)
-        };
         let mut all: Vec<RoamingQuota> = Vec::new();
         for quota in &self.roaming_quotas {
-            let plmn = PlmnId {
-                mcc: digits("mcc", &quota.mcc, &[3])?,
-                mnc: digits("mnc", &quota.mnc, &[2, 3])?,
-            };
+            let plmn = quota.plmn.read()?;
             let PlmnId { mcc, mnc } = &plmn;
             if quota.max_ues.is_none() && quota.max_pdu_sessions.is_none() {
                 anyhow::bail!("nsacf.slice_quotas: the roaming quota of {mcc}-{mnc} has no limit");
@@ -561,7 +595,7 @@ async fn main() -> Result<()> {
                     nsacf.hierarchy(args.state_file.is_some(), |name| std::env::var(name).ok())?;
                 let _ = primary::SETTINGS.set(hierarchy);
                 for q in nsacf.slice_quotas.as_deref().unwrap_or(&[]) {
-                    let s_nssai = q.s_nssai();
+                    let s_nssai = q.counted()?;
                     let role = q.role()?;
                     let (max_ues, max_pdu) = if role == Role::Distributed {
                         with_nsacf_context(|c| c.restored_share(&s_nssai)).unwrap_or_default()
@@ -572,7 +606,9 @@ async fn main() -> Result<()> {
                     let limits = q.access_limits()?;
                     let roaming = q.roaming()?;
                     let added = with_nsacf_context(|c| {
-                        c.configure_roaming(&s_nssai, roaming);
+                        if s_nssai.plmn.is_none() {
+                            c.configure_roaming(&s_nssai, roaming);
+                        }
                         let added =
                             c.quota_add_with_limits(s_nssai.clone(), max_ues, max_pdu, limits);
                         c.configure_role(&s_nssai, role, q.grant_step, q.reserved_ues);
@@ -581,14 +617,14 @@ async fn main() -> Result<()> {
                     .unwrap_or(false);
                     if added {
                         log::info!(
-                            "Provisioned slice quota from config: S-NSSAI[SST:{} SD:{:?}] max_ues={} max_pdu_sessions={}",
-                            q.sst, q.sd, max_ues, max_pdu
+                            "Provisioned slice quota from config: S-NSSAI {} max_ues={max_ues} \
+                             max_pdu_sessions={max_pdu}",
+                            s_nssai.to_key()
                         );
                     } else {
                         log::error!(
-                            "Failed to provision slice quota from config: S-NSSAI[SST:{} SD:{:?}]",
-                            q.sst,
-                            q.sd
+                            "Failed to provision slice quota from config: S-NSSAI {}",
+                            s_nssai.to_key()
                         );
                     }
                 }
@@ -1015,9 +1051,8 @@ struct AcuOperationItem {
     /// The UE had this S-NSSAI in another NSAC service area (#3008).
     #[serde(default)]
     ue_reg_ind: Option<bool>,
-    /// Roaming information elements. Parsed and logged so a roaming request
-    /// round-trips and is diagnosable; they do not yet drive per-PLMN quota
-    /// selection — see the spec's Ceilings.
+    /// Roaming information elements. `plmnId` and `servingPlmnId` say whose S-NSSAI it is
+    /// ([`counted_slices`]), the others are logged only.
     #[serde(default)]
     plmn_id: Option<serde_json::Value>,
     #[serde(default)]
@@ -1028,6 +1063,27 @@ struct AcuOperationItem {
     nsac_mode: Option<String>,
     #[serde(default)]
     number_exceed_info: Option<serde_json::Value>,
+}
+
+/// What each item of `list` is counted under (#4020, TS 23.502 §4.2.11.5.1).
+///
+/// The mapped S-NSSAI of the home PLMN comes with a `servingPlmnId` (TS 29.536 Table
+/// 6.1.6.2.5-1). It is counted apart when there is a maximum for that PLMN, or when the list
+/// has the S-NSSAI of the serving PLMN too: an NSACF of the serving PLMN gets both (§5.2.2.4).
+/// Alone it can also be for the NSACF of the home PLMN, whose own slice it is.
+fn counted_slices(list: &[AcuOperationItem]) -> Vec<SNssai> {
+    let plmn = |id: &Option<serde_json::Value>| id.as_ref().and_then(PlmnId::from_json);
+    let of = |op: &AcuOperationItem| {
+        let home = plmn(&op.plmn_id)?;
+        let serving = plmn(&op.serving_plmn_id).filter(|serving| *serving != home)?;
+        let both = || {
+            list.iter()
+                .any(|op| plmn(&op.plmn_id).as_ref() == Some(&serving))
+        };
+        let limited = with_nsacf_context(|c| c.has_quota_of(&home)) == Some(true);
+        (limited || both()).then_some(home)
+    };
+    list.iter().map(|op| op.snssai.0.of_plmn(of(op))).collect()
 }
 
 impl AcuOperationItem {
@@ -1234,6 +1290,9 @@ impl AcFailure {
             "snssai": s_nssai.to_json(),
             "reason": reason.as_str(),
         });
+        if let Some(plmn) = &s_nssai.plmn {
+            item["plmnId"] = plmn.to_json();
+        }
         if let Some(psi) = pdu_session_id {
             item["pduSessionId"] = serde_json::json!(psi);
         }
@@ -1557,9 +1616,9 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
             accesses: info.release_set(),
             ..ue
         };
-        for op in &info.acu_operation_list {
+        let slices = counted_slices(&info.acu_operation_list);
+        for (op, s_nssai) in info.acu_operation_list.iter().zip(&slices) {
             total_ops += 1;
-            let s_nssai = &op.snssai.0;
             let ue = moved::Ue {
                 registered: op.ue_reg_ind == Some(true),
                 ..ue
@@ -1760,9 +1819,9 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
         let session_key = format!("{}:{}", info.supi, info.pdu_session_id);
         let (first, second) = (info.an_type.as_deref(), info.additional_an_type.as_deref());
         let accesses = access_set(first, second);
-        for op in &info.acu_operation_list {
+        let slices = counted_slices(&info.acu_operation_list);
+        for (op, s_nssai) in info.acu_operation_list.iter().zip(&slices) {
             total_ops += 1;
-            let s_nssai = &op.snssai.0;
             log::debug!(
                 "[{}] PDU AC {} psi={} S-NSSAI[SST:{} SD:{:?}] access={}",
                 info.supi,
@@ -1958,6 +2017,7 @@ async fn handle_slice_quota_list() -> SbiResponse {
         .map(|(snssai, ue_util, pdu_util)| {
             serde_json::json!({
                 "sNssai": snssai.to_json(),
+                "plmnId": snssai.plmn.as_ref().map(PlmnId::to_json),
                 "ueUtilization": ue_util,
                 "pduUtilization": pdu_util,
             })
@@ -1984,6 +2044,7 @@ async fn handle_slice_quota_get(quota_id: &str) -> SbiResponse {
             .with_json_body(&serde_json::json!({
                 "quotaId": quota_id,
                 "sNssai": quota.s_nssai.to_json(),
+                "plmnId": quota.s_nssai.plmn.as_ref().map(PlmnId::to_json),
                 "maxUes": quota.max_ues,
                 "maxPduSessions": quota.max_pdu_sessions,
                 "currentUes": quota.current_ues(),
@@ -2055,6 +2116,7 @@ async fn handle_utilization_report() -> SbiResponse {
         .map(|(snssai, ue_util, pdu_util)| {
             serde_json::json!({
                 "sNssai": snssai.to_json(),
+                "plmnId": snssai.plmn.as_ref().map(PlmnId::to_json),
                 "ueUtilization": ue_util,
                 "pduUtilization": pdu_util,
             })
@@ -2117,21 +2179,6 @@ fn parse_access_limits_or_keep(
             .or_else(|| existing.and_then(|q| q.max_pdu_n3gpp)),
         access_types: existing.map(|q| q.access_types),
     }
-}
-
-/// Parse a TS 29.571 `PlmnId` (`{mcc, mnc}`), rejecting anything that does not
-/// actually name a PLMN. Both members are mandatory in `PlmnId` itself, so a
-/// `{}` or a `null` is not a PLMN and must not satisfy a mandatory `plmnId` IE.
-fn plmn_id_from_json(v: &serde_json::Value) -> Option<PlmnId> {
-    let mcc = v.get("mcc")?.as_str()?;
-    let mnc = v.get("mnc")?.as_str()?;
-    if mcc.is_empty() || mnc.is_empty() {
-        return None;
-    }
-    Some(PlmnId {
-        mcc: mcc.to_string(),
-        mnc: mnc.to_string(),
-    })
 }
 
 /// Decode the JSON body of a custom operation, or the `ProblemDetails` to return.
@@ -2349,7 +2396,7 @@ async fn handle_roaming_quotas_query(request: &SbiRequest) -> SbiResponse {
     // `plmnId` must be present and must be a PLMN (mcc+mnc), not any JSON value:
     // a body carrying `"plmnId": null` or `{}` is naming no PLMN, and accepting it
     // would make the mandatory IE decorative.
-    let plmn_id = match data.get("plmnId").and_then(plmn_id_from_json) {
+    let plmn_id = match data.get("plmnId").and_then(PlmnId::from_json) {
         Some(p) => p,
         None => {
             return problem_details(
@@ -3346,6 +3393,7 @@ fn parse_host_port(uri: &str) -> Option<(String, u16)> {
 
 #[cfg(test)]
 mod tests {
+    mod home_slice;
     mod requester;
     /// #1865: the verified subscriber the handler-level tests act as, so they
     /// pass under both SBI profiles (production refuses an anonymous

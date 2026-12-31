@@ -19,11 +19,23 @@ use tokio::sync::Notify;
 pub struct SNssai {
     pub sst: u8,
     pub sd: Option<u32>,
+    /// The home PLMN of the roamers that it is for, when it is an S-NSSAI of that PLMN
+    /// (#4020, TS 23.502 §4.2.11.5.1). `None` for one of this PLMN.
+    pub plmn: Option<PlmnId>,
 }
 
 impl SNssai {
     pub fn new(sst: u8, sd: Option<u32>) -> Self {
-        Self { sst, sd }
+        let plmn = None;
+        Self { sst, sd, plmn }
+    }
+
+    /// The same values in the home PLMN `plmn`.
+    pub fn of_plmn(&self, plmn: Option<PlmnId>) -> Self {
+        Self {
+            plmn,
+            ..self.clone()
+        }
     }
 
     /// Serialize as TS 29.571 Snssai JSON
@@ -62,11 +74,14 @@ impl SNssai {
 
     /// Canonical string key for this S-NSSAI: `{sst}` or `{sst}-{sd-hex}`.
     /// Used as the `eacModeList` map key (TS 29.536 §6.1.6.2.4) and as the
-    /// per-access membership-map key. Round-trips with `from_path_segment`.
+    /// per-access membership-map key. Round-trips with `from_path_segment`, except
+    /// for one of another PLMN, which has the PLMN in front.
     pub fn to_key(&self) -> String {
+        let of = |PlmnId { mcc, mnc }: &PlmnId| format!("{mcc}-{mnc}:");
+        let plmn = self.plmn.as_ref().map(of).unwrap_or_default();
         match self.sd {
-            Some(sd) => format!("{}-{sd:06x}", self.sst),
-            None => format!("{}", self.sst),
+            Some(sd) => format!("{plmn}{}-{sd:06x}", self.sst),
+            None => format!("{plmn}{}", self.sst),
         }
     }
 }
@@ -307,6 +322,24 @@ pub enum UpdateOutcome {
 pub struct PlmnId {
     pub mcc: String,
     pub mnc: String,
+}
+
+impl PlmnId {
+    /// Serialize as TS 29.571 PlmnId JSON
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "mcc": self.mcc, "mnc": self.mnc })
+    }
+
+    /// Parse a TS 29.571 `PlmnId`, rejecting anything that does not actually name a PLMN.
+    /// Both members are mandatory in `PlmnId` itself, so a `{}` or a `null` is not a PLMN
+    /// and must not satisfy a mandatory `plmnId` IE.
+    pub fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let digits = |name| v.get(name)?.as_str().filter(|text| !text.is_empty());
+        Some(Self {
+            mcc: digits("mcc")?.to_string(),
+            mnc: digits("mnc")?.to_string(),
+        })
+    }
 }
 
 /// Slice admission result
@@ -758,7 +791,7 @@ pub struct NsacfContext {
     /// Slice quota configurations
     quota_list: RwLock<HashMap<u64, SliceQuota>>,
     /// S-NSSAI -> quota ID hash
-    snssai_hash: RwLock<HashMap<(u8, Option<u32>), u64>>,
+    snssai_hash: RwLock<HashMap<SNssai, u64>>,
     /// The quotas of the visited PLMNs, by the S-NSSAI of the configuration (#3002). Not in
     /// [`SliceQuota`]: a quota can be made at runtime or restored, and has none of these.
     roaming: RwLock<HashMap<(u8, Option<u32>), Vec<RoamingQuota>>>,
@@ -916,7 +949,7 @@ impl NsacfContext {
     pub fn eac_mode_list(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut out = serde_json::Map::new();
         if let Ok(quotas) = self.quota_list.read() {
-            for q in quotas.values() {
+            for q in quotas.values().filter(|q| q.s_nssai.plmn.is_none()) {
                 out.insert(
                     q.s_nssai.to_key(),
                     serde_json::Value::String(
@@ -1025,14 +1058,13 @@ impl NsacfContext {
         }; // quota_list guard dropped before taking snssai_hash (no two-map hold)
 
         if let Ok(mut snssai_hash) = self.snssai_hash.write() {
-            snssai_hash.insert((s_nssai.sst, s_nssai.sd), quota.id);
+            snssai_hash.insert(s_nssai.clone(), quota.id);
         }
 
         log::info!(
-            "Slice quota configured: S-NSSAI[SST:{} SD:{:?}] max_ues={} max_pdu={} with {} UE(s) \
+            "Slice quota configured: S-NSSAI {} max_ues={} max_pdu={} with {} UE(s) \
              and {} PDU session(s)",
-            s_nssai.sst,
-            s_nssai.sd,
+            s_nssai.to_key(),
             max_ues,
             max_pdu_sessions,
             quota.current_ues(),
@@ -1046,7 +1078,7 @@ impl NsacfContext {
         // Copy the id and drop the hash guard before any other lock is taken
         let hash = self.snssai_hash.read().ok()?;
         // An SD-specific quota takes precedence.
-        if let Some(id) = hash.get(&(s_nssai.sst, s_nssai.sd)).copied() {
+        if let Some(id) = hash.get(s_nssai).copied() {
             return Some(id);
         }
         // Fall back to an SST-wide quota (provisioned with no SD): a per-SST
@@ -1055,9 +1087,17 @@ impl NsacfContext {
         // NAS encoders emit (TS 23.003 §28.4 — SD is optional). A genuinely
         // unconfigured SST still returns None and is rejected as before.
         if s_nssai.sd.is_some() {
-            return hash.get(&(s_nssai.sst, None)).copied();
+            let whole_sst = SNssai::new(s_nssai.sst, None).of_plmn(s_nssai.plmn.clone());
+            return hash.get(&whole_sst).copied();
         }
         None
+    }
+
+    /// Whether there is a maximum for the roamers of `plmn`.
+    pub fn has_quota_of(&self, plmn: &PlmnId) -> bool {
+        let hash = self.snssai_hash.read().unwrap_or_else(|e| e.into_inner());
+        hash.keys()
+            .any(|s_nssai| s_nssai.plmn.as_ref() == Some(plmn))
     }
 
     pub fn quota_find_by_snssai(&self, s_nssai: &SNssai) -> Option<SliceQuota> {
@@ -1133,13 +1173,12 @@ impl NsacfContext {
             return false;
         };
         if let Ok(mut snssai_hash) = self.snssai_hash.write() {
-            snssai_hash.remove(&(quota.s_nssai.sst, quota.s_nssai.sd));
+            snssai_hash.remove(&quota.s_nssai);
         }
         log::info!(
-            "Slice quota removed: id={} S-NSSAI[SST:{} SD:{:?}]",
+            "Slice quota removed: id={} S-NSSAI {}",
             id,
-            quota.s_nssai.sst,
-            quota.s_nssai.sd
+            quota.s_nssai.to_key()
         );
         self.state_changed();
         true
@@ -1765,6 +1804,7 @@ impl NsacfContext {
                     "id": q.id,
                     "sst": q.s_nssai.sst,
                     "sd": q.s_nssai.sd,
+                    "plmnId": q.s_nssai.plmn.as_ref().map(PlmnId::to_json),
                     "maxUes": q.max_ues,
                     "maxPduSessions": q.max_pdu_sessions,
                     "maxUes3gpp": q.max_ues_3gpp,
@@ -1867,7 +1907,8 @@ impl NsacfContext {
                     continue;
                 };
                 let sd = q.get("sd").and_then(|v| v.as_u64()).map(|v| v as u32);
-                let s_nssai = SNssai::new(sst as u8, sd);
+                let plmn = q.get("plmnId").and_then(PlmnId::from_json);
+                let s_nssai = SNssai::new(sst as u8, sd).of_plmn(plmn);
                 let mut quota = SliceQuota::new(id, s_nssai.clone(), max_ues, max_pdu);
                 // Optional per-access ceilings (nsacf-05); absent in legacy files.
                 quota.max_ues_3gpp = q.get("maxUes3gpp").and_then(|v| v.as_u64());
@@ -1937,7 +1978,7 @@ impl NsacfContext {
                     Err(_) => continue,
                 };
                 if let Ok(mut hash) = self.snssai_hash.write() {
-                    hash.insert((s_nssai.sst, s_nssai.sd), id);
+                    hash.insert(s_nssai, id);
                 }
                 restored += 1;
             }
@@ -1970,7 +2011,13 @@ fn by_nf_from_json(entries: Option<&serde_json::Value>) -> Vec<(String, AccessSe
 
 /// Update the quota's EAC flag against the threshold; returns the transition
 /// (if any). Must be called with the quota mutably borrowed.
+///
+/// An S-NSSAI of a home PLMN has no EAC mode: the `eacModeList` names an S-NSSAI without
+/// its PLMN (TS 29.536 §6.1.6.2.4).
 pub(crate) fn update_eac(quota: &mut SliceQuota, threshold_percent: u8) -> Option<EacTransition> {
+    if quota.s_nssai.plmn.is_some() {
+        return None;
+    }
     // u128: a slice without a limit has u64::MAX. One with the limit 0 is full.
     let should_be_active = u128::from(quota.current_ues()) * 100
         >= u128::from(quota.own_limit(Counted::Ues)) * u128::from(threshold_percent);
