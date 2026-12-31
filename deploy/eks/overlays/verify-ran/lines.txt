@@ -95,6 +95,9 @@ amf transfer-refused   UE {}: N1N2MessageTransfer for PDU session {psi} refused:
 amf sdm-applied        UE {}: Nudm_SDM data change notification applied{}
 amf am-renewed         UE {ue_id}: AM policy association {id} in the place of the lost {lost}
 smf sm-renewed         ref={r}: SM policy {} in place of {lost}: AMBR UL/DL={}/{} bps, 5QI={}, {} PCC rule(s)
+amf old-connection     UE {amf_ue_ngap_id}: its old N2 connection, as UE {old_id}, is released
+amf up-deactivated     UE {amf_ue_ngap_id}: PSI {psi} user plane deactivated (AN release)
+amf deregistration-goes-on UE {amf_ue_ngap_id}: it is being de-registered by the network, which goes on on its new connection
 pcf am-created         AM Policy created for {} (id={}, triggers={:?})
 pcf am-updated         AM Policy {pol_asso_id} updated (changed: {changed:?}, triggers={:?})
 amf ng-removed         NG interface of association {association_id} removed by the gNB
