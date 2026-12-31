@@ -405,6 +405,23 @@ async fn an_nssf_that_was_started_again_gets_everything() {
         assert_eq!(nssf.requests(), expected, "{at}");
     }
 
+    // The AMF ends (#4057): what is made at the NSSF then stays there.
+    end_for_good(&mut ours, &mut report).await;
+    assert_eq!(nssf.requests(), ["DELETE s4", "DELETE amf-3716"]);
+    let (own, now) = (("amf-3716", "http://192.0.2.7/n"), start + after(70));
+    let find = || async { Ok(nssf.at.clone()) };
+    pass(
+        &mut ours,
+        Some(&mut report),
+        served(1),
+        true,
+        own,
+        now,
+        find,
+    )
+    .await;
+    assert_eq!(nssf.requests(), Vec::<String>::new());
+
     use crate::nrf_subscription::{apply_notification, NotifyAction::*};
     let is_told = || NSSF_HAS_CHANGED.swap(false, Ordering::Relaxed);
     let one = Evict("nf-3716".to_string());

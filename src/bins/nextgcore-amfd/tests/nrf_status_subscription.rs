@@ -285,6 +285,10 @@ async fn subscribes_per_type_renews_resubscribes_and_unsubscribes() {
     let mut held = held;
     held.sort();
     assert_eq!(deleted, held);
+
+    // A pass of the maintainer during the rest of the shutdown subscribes no more (#4057).
+    nrf_subscription::maintain_all(&mut subs, &nrf.uri(), "amf-668", NOTIFY_URI).await;
+    assert!(nrf.take().is_empty());
 }
 
 /// A blackholed NRF (TEST-NET-1, no answer at all) costs one bounded wait
