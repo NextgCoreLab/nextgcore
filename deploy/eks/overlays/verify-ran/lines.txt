@@ -6,8 +6,7 @@
 ue registered          Received Registration Accept: UE is now
 ue registering         Sending Registration Request ({:?}), len={}, cleartext_only={}, initial_protected={}
 ue auth-failure        Sending Authentication Failure (cause #{})
-ue auth-failures       consecutive authentication failures
-ue bar                 Local release connection requested (cell treated as barred: {treat_barred})
+ue auth-rejected       Authentication Reject without integrity protection: the TA is barred until T3247 expires, the USIM stays valid (event {} of {USIM_INVALID_EVENTS_MAX})
 ue wait-time           T302 started ({wait_time_s} s)
 ue rrc-setup           Received RRC Setup from cell {} (tid {})
 ue rrc-released        RRC connection released
@@ -31,6 +30,7 @@ ue synch-failure       SQN out of range: synch failure
 ue session-active      PDU Session {psi} is now ACTIVE
 ue session-accept      PDU Session Establishment Accept: PDU session {psi} established: type {:?}, SSC mode
 ue session-request     Sending PDU Session Establishment Request: PSI={psi},
+ue session-refused     PDU Session Establishment Reject: cause {:?} (#{})
 ue session-failed      PDU session {psi} establishment failed: {:?} (#{})
 ue session-released    PDU session {psi} released
 ue ambr-changed        PDU session {psi}: network set Session-AMBR DL {} (unit {}) / UL {} (unit {})
@@ -39,7 +39,7 @@ ue network-dereg       Network-initiated de-registration: sending Deregistration
 ue moves               Simulated motion started: {kind} from
 ue steering            Steering of roaming: {} preferred PLMN(s)
 ue default-nssai       The home network sent a new default configured NSSAI
-ue slices-asked        Signalling {} configured S-NSSAI(s) in RRCSetupComplete
+ue slices-rejected     rejected NSSAI now holds {} S-NSSAI(s); they are excluded from the next requested NSSAI
 ue policy-rules        UE policy: UPSC {} has {} URSP rule(s) that this UE can use
 ue policy-reply        Sending UE policy delivery reply
 ue unknown-key         UE configuration: {warning}
@@ -64,7 +64,7 @@ gnb warning            Warning message {:#06x}/{:#06x}: {}
 gnb new-connection     UE[{ue_id}] starts a new RRC connection; the old one is released
 gnb release-request    Sending UE Context Release Request: ue_id={}, ran_ue_ngap_id={}, amf_ue_ngap_id={}, amf_ctx_id={}, cause={:?}
 gnb rna-missed         UE[{ue_id}] in RRC_INACTIVE has missed its RNA update
-gnb initial-message    Sending Initial UE Message: ue_id={}
+gnb initial-message    Sending Initial UE Message: ue_id={}, ran_ue_ngap_id={}
 gnb path-switched      Path Switch Request Acknowledge: amf_ue_ngap_id={}, ran_ue_ngap_id={}, ncc={}, {} switched sessions
 gnb bind-failed        cannot bind the GTP-U socket to {}: {e}
 gnb srb2               UE[{ue_id}]: SRB2 is set up with the first DRB

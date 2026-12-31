@@ -11,6 +11,8 @@ case_old_connection() {
 comes_back() {
   local old
   walk 0 1 50
+  # A new AMF does not count UEs of earlier cases.
+  roll amf || { seen="the AMF does not start"; return; }
   # Not neighbours: the UE stays where it comes back, and no gNB has it handed over.
   start_gnb && start_gnb2 'nci: 0x000000030' 'tac: 1' 'sim_position: {x: 120, y: 0, z: 0}' \
     && start_ue 1001 "${walk[0]}" 'sim_position: {x: 50, y: 0, z: 0}' || return

@@ -132,7 +132,7 @@ class Cluster(dict):
         """When the UE passes into the other cell, and which one that is, for `due`."""
         found = re.search(r'speed_mps: ([\d.]+), start_after_secs: (\d+), waypoints: \[(.*)\]', self.setting('sim_route') or '')
         x = re.search(r'x: (\d+)', self.setting('sim_position') or 'x: 0')
-        if not found or not self['pods'].get('gnb2-ran'):
+        if not found or not (self['pods'].get('gnb2-ran') or self.case('srb2')):  # srb2 starts it later
             return
         at, x = self.now() + int(found[2]), int(x[1])
         far = x > 60
@@ -169,7 +169,7 @@ class Cluster(dict):
             if there == 'gnb':
                 self.say('gnb', 'ho-required')
             return
-        if not ue or here == there or fault('no-handover'):
+        if not ue or here == there or fault('no-handover') or not self['pods'].get('gnb2-ran'):
             return
         if ue['state'] == 'idle':
             ue['at'] = there
@@ -177,7 +177,7 @@ class Cluster(dict):
                 self.connect()
                 self.say('ue', 'registered')
                 self.say('smf', 'paging-again')
-                if not fault('data-lost'):
+                if not fault('data-lost') and self.now() - self.get('data-at', 0) < 60:  # the buffer of the UPF
                     self.packet('in 10.45.0.1:4000 10.45.0.2:6001 dscp=0 hex=00', 'tap-ue.txt')
             return
         if here == 'gnb' and self.get('forbidden') and not fault('goes-anyway'):
@@ -217,7 +217,8 @@ class Cluster(dict):
             self.notified('OUT_OF_AREA' if not fault('still-in') else 'IN_AREA', '000000030' if not fault('old-cell') else '000000020')
 
     def notified(self, presence, cell):
-        self.packet(json.dumps({'reportList': [{'type': 'LOCATION_REPORT', 'location': {'nrLocation': {'ncgi': {'nrCellId': cell}}}}]}), 'notified.txt')
+        if presence == 'IN_AREA' and cell == '000000020' or self['by-cell']:  # both cells are in one TA
+            self.packet(json.dumps({'reportList': [{'type': 'LOCATION_REPORT', 'location': {'nrLocation': {'ncgi': {'nrCellId': cell}}}}]}), 'notified.txt')
         self.packet(json.dumps({'reportList': [{'type': 'PRESENCE_IN_AOI_REPORT', 'areaList': [
             {'presenceInfo': {'presenceState': presence, 'ncgiList': [{'nrCellId': '000000020'}]}}]}]}), 'notified.txt')
 
@@ -266,7 +267,7 @@ class Cluster(dict):
         ue['ran-id'] = ue.get('ran-id', 0) + 1
         ue['state'] = 'connected'
         self.say('ue', 'rrc-setup', later=later)
-        self.say('gnb', 'initial-message', later=later)
+        self.say('gnb', 'initial-message', 1, ue['ran-id'], later=later)
         self.say('gnb', 'as-answer', 1, 1, 'ACTIVE: NIA2, NEA2', later=later)
         if os.path.exists(SCENARIO + '/tap.txt') and self['pods'].get('gnb2-ran'):
             listed = self.get('forbidden') and not fault('setup-without') or fault('list-in-setup')
@@ -275,7 +276,8 @@ class Cluster(dict):
     def drb(self):
         ue = self['ue']
         ue['drb'] = ue.get('drb', 0) + 1
-        if self.case('drb-setup-again') and fault('one-drb'):
+        # Without keys an identity that is free again is used again.
+        if self.case('drb-setup-again') and not fault('other-drb'):
             ue['drb'] = 1
         self.say('gnb', 'drb-setup', 1, 1, f'DRB {ue["drb"]} <- QFIs [1]')
         self.say('gnb', 'tunnel', 1, 1, '0x1', '0x2a')
@@ -291,10 +293,9 @@ class Cluster(dict):
         if self.setting('misspelt_key'):
             self.say('ue', 'unknown-key', 'unknown key `misspelt_key` is ignored: check its spelling')
         if case == 'wrong-key':
-            for _ in range(3):
+            for _ in range(2):
                 self.say('ue', 'auth-failure', 20)
-            self.say('ue', 'auth-failures')
-            self.say('ue', 'bar', 'true')
+            self.say('ue', 'auth-rejected', 1)
             if fault('secret'):
                 self.log('ue', 'the MAC 0x1234567890abcdef is wrong')
             return
@@ -337,14 +338,20 @@ class Cluster(dict):
                         'tap.txt' if 't3502:' in self.config('amf.yaml') else 'tap-without.txt')
         if case == 'overload' and n > 3:
             self.say('gnb', 'overloaded')
-        if case == 'rereg-backoff' or case == 'unknown-dnn-backoff':
+        # Two entries that are the same are one session.
+        two = len(set(re.findall(r'\{type:.*?\}, .*?\}', self.setting('sessions') or ''))) == 2
+        if two and case in ('rereg-backoff', 'unknown-dnn-backoff'):
             cause = 26 if case == 'rereg-backoff' else 27
             self.say('ue', 'session-request', 2)
             self.say('ue', 'session-failed', 2, 'Unknown', cause)
             if case == 'unknown-dnn-backoff':
                 self.say('ue', 'session-request', 2, later=300 if fault('asks-early') else 600)
         if case == 'sor-upu' and self['restarts'].get('ue-ran'):
-            self.say('ue', 'slices-asked', 1 if fault('nssai-lost') else 2)
+            # With slices in its file the UE has a Configured NSSAI of the network by now.
+            if self.setting('configured_nssai') == '{slices: []}' and not fault('nssai-lost'):
+                self.say('ue', 'slices-rejected', 1)
+            self.say('ue', 'steering', 1)
+            self.say('udm', 'ack-verified', 'SoR')
         if case == 'fresh-suci':
             key = ('ab' if fault('same-suci') else f'{self["restarts"].get("ue-ran", 0):02x}') * 32
             for way in ('in', 'out'):
@@ -415,7 +422,7 @@ class Cluster(dict):
             return f'{n} packets transmitted, {n} received, 0% packet loss'
         if ue.get('state') == 'stopped':
             if self.case('inactive-paging'):
-                self.say('gnb', 'release-request', 1, 1, 1, 1, 'RanPagingFailure', later=20 if fault('late-paging') else 0)
+                self.say('gnb', 'release-request', 1, 1, 1, 1, 'RanPagingFailure', later=20 if fault('late-paging') else 5)
             return f'{n} packets transmitted, 0 received, 100% packet loss'
         if not ue.get('sessions') or fault('no-ping'):
             return f'{n} packets transmitted, 0 received, 100% packet loss'
@@ -524,8 +531,13 @@ class Cluster(dict):
                 self.say('ue', 'type-overridden', 'Ipv6', 'Ipv4')
                 kind = 'Ipv4'
             if self.case('session-type') and sst == '2' and fault('other-slice'):
+                self.say('ue', 'type-overridden', 'Ipv6', 'Ipv4')
                 kind = 'Ipv4'
             self.say('ue', 'session-request', psi)
+            if self.case('session-type') and kind == 'Ipv6':
+                ue['sessions'].remove(psi)
+                self.say('ue', 'session-refused', 'PduSessionTypeIpv4OnlyAllowed', 50)
+                return 'ok'
             self.say('ue', 'session-accept', psi, kind)
             self.say('ue', 'session-active', psi)
             self.drb()
@@ -539,7 +551,7 @@ class Cluster(dict):
             return f'is-ngap-up: {"false" if fault("ngap-down") else "true"}\n'
         if words[0] == 'ue-list':
             elsewhere = self.case('old-connection') and ue.get('at') == 'gnb2' and not fault('stays-listed')
-            if not ue.get('ran-id') or ue.get('released') or elsewhere:
+            if not ue.get('ran-id') or ue.get('released') or self.get('moved') or elsewhere:
                 return 'ues: []'
             n = self.count()
             ids = [ue['ran-id']] if n == 1 else range(1, n + 1)
@@ -550,7 +562,7 @@ class Cluster(dict):
                 self.say('gnb', 'new-connection')
                 self.say('gnb', 'release-request', 1, old, 1, 1, 'RadioLinkFailure')
                 self.say('ue', 'registered')
-                ue['ran-id'] = old if fault('same-ran-id') else old + 1
+                self.say('gnb', 'initial-message', 1, old if fault('same-ran-id') else old + 1)
             return text + ('\n  - ue_id: 1' if fault('bad-list') else '')
         if words[0] == 'ue-release':
             self.say('ue', 'rrc-released')
@@ -588,7 +600,7 @@ class Cluster(dict):
     def http(self, pod, args, body):
         url = args[-1]
         if url.endswith(':9090/metrics'):
-            return f'# HELP x\namf_registered_ue_count {self["registered"]}\n'
+            return f'# HELP x\namf_registered_ue_count {self["registered"] + (0 if self.get("rolls") else 2)}\n'  # two of earlier cases
         if 'non-ue-n2-messages' in url:
             octets = body.split(b'Content-Id: n2\r\n\r\n')[1].split(b'\r\n--ran--')[0]
             serial = 0x3010 if b'\x30\x10' in octets else 0x3000
@@ -631,6 +643,7 @@ class Cluster(dict):
             if sub['eventNotifyUri'] != 'http://10.0.0.9:8080/verify-ran':
                 raise SystemExit(f'consumer: {sub}')
             self['subscribed'] = True
+            self['by-cell'] = '"locationFilterList": ["CELL_ID"]' in ' '.join(args)
             self.say('amf', 'location-control', 1, 'each change of the serving cell')
             self.say('amf', 'location-control', 1, 'the presence in 1 area(s)')
             self.notified('IN_AREA', '000000020')
@@ -652,9 +665,10 @@ class Cluster(dict):
             self.deregister(data['deregReason'])
             return '204'
         if 'app-sessions' in url:
+            described = data['ascReqData']['medComponents']['1']['medSubComps']['1']['fDescs']
             self['ue']['new-flow'] = not fault('one-flow')
-            self.say('gnb', 'flows-remapped', 1, 'DRB 1 <- QFIs [1, 2]' if fault('no-new-drb') else 'new DRB 2 <- QFIs [2]', '')
-            return '201'
+            self.say('gnb', 'flows-remapped', 1, 'new DRB 2 <- QFIs [2]' if fault('a-new-drb') else 'DRB 1 <- QFIs [1, 2]', '')
+            return '201' if 'permit in 17 from 10.45.0.2 to 10.45.0.1 5001' in described else '400'
         if 'ue-policy-set' in url:
             rules = data['urspRules']
             return '204' if {'startTime', 'stopTime'} == set(rules[0]['routeSelectionDescriptors'][0]['timeWindow']) else '400'
@@ -726,6 +740,7 @@ class Cluster(dict):
             if (port == 6001) != args[3].endswith(':5001'):
                 raise SystemExit(f'send: {args}')
         if mode == 'send' and self.case('non-allowed-area'):
+            self['data-at'] = self.now()
             if not self['ue'].get('refused') or fault('asks-each-time'):
                 self['ue']['refused'] = True
                 self.say('amf', 'transfer-refused')
@@ -737,7 +752,7 @@ class Cluster(dict):
                 open(STUB + '/clock', 'r+').write(str(self.now() + 1))
                 self.catch_up()
         if mode == 'send' and self.case('qos-rules'):
-            for port, qfi in ((5001, 1 if fault('one-qfi') else 2), (5002, 2 if fault('all-to-new') else 1)):
+            for port, qfi in ((5001, 2 if fault('a-new-qfi') else 1), (5002, 2 if fault('all-to-new') else 1)):
                 self.packet(f'out 10.0.0.2:2152 10.0.0.3:2152 dscp=0 type=255 qfi={qfi} to={port}')
         if mode == 'gtp':
             if args[1:] != ['gnb-ran', '0x2a', '10.45.0.1', '10.45.0.2']:
@@ -761,8 +776,8 @@ class Cluster(dict):
                     self.say('ue', 're-establishing')
             else:
                 ue['lost'] = ue.get('lost', 0) + 1
-                # The first try is too short, as it can be.
-                if ue['lost'] > 1:
+                # The first try is too short, as it can be. With another gNB in reach the UE goes to that one.
+                if ue['lost'] > 1 and not self['pods'].get('gnb2-ran'):
                     self.say('ue', 're-established')
             return ''
         if '/comm' in script:
@@ -778,8 +793,11 @@ class Cluster(dict):
                 self['second'] = True
                 self.say('second', 'rrc-released', later=12)
             return None
-        if 'curve25519' in script:
-            return ' '.join(str(i) for i in range(32))
+        if 'curve25519' in script:  # the file has the key in hex, which openssl does not read
+            return ' '.join(str(i) for i in range(32)) if '-inform DER' in script else ''
+        if 'cpu.stat' in script:
+            return ('usage_usec 9\nnr_periods 80\nnr_throttled 7\nUdp: InDatagrams NoPorts InErrors RcvbufErrors SndbufErrors\n'
+                    'Udp: 5000 1 2 3 4')
         if 'ping -c 1' in script:
             if self.case('access-barring'):
                 for _ in range(9):
@@ -802,7 +820,7 @@ class Cluster(dict):
             return self.http(pod, args, body)
         if args[0] == 'ping':
             return self.ping(args, pod == 'ue-ran')
-        if args[0] == 'sh':
+        if args[0] in ('sh', 'bash'):
             return self.shell(pod, args, body)
         if args[0] == 'date':
             t = self.now()
@@ -824,7 +842,7 @@ class Cluster(dict):
     def logs(self, args):
         who = args[args.index('-c') + 1]
         if '--previous' in args:
-            return self.get('previous', '')
+            return self.get('previous', '') + '\nINFO a task has stopped' * 9  # after the error
         # What is to come is in the log already, with its time.
         now = self.now()
         lines = sorted(self['logs'].get(who, '').splitlines(True), key=lambda line: line[:20])

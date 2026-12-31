@@ -92,6 +92,8 @@ all="$(awk '!/^#/ && NF {print $1}' "${here}/cases.txt" | xargs)"
 run good all && [[ "$(sed -nE 's/^PASS ([a-z0-9-]+): .*/\1/p' "${T}/good/log" | xargs)" == "${all}" ]] \
   && ok "every case passes" || nok "every case passes"
 sed 's/^/# /' "${T}/good/log"
+grep -qxF '[scenario] gnb-task-queues, after: ue-ran throttled in 7 of 80 periods, 3 receive buffer errors' "${T}/good/log" \
+  && ok "the waits for the CPU" || nok "the waits for the CPU"
 run nothing nothing && nok "an unknown case passed" \
   || { grep -qF "no case 'nothing'" "${T}/nothing/log" && ok "an unknown case" || nok "an unknown case"; }
 cmp "${T}/good/stub/amf.yaml" "${T}/amf.yaml" && cmp "${T}/good/stub/smf.yaml" "${T}/smf.yaml" \
@@ -117,8 +119,8 @@ fi
 
 # FAULT CASE TEXT: with FAULT (see cluster.py), CASE fails, and TEXT is what was seen.
 cat >"${T}/faults" <<'FAULTS'
-+ue.auth-failure wrong-key failures=6
--ue.bar wrong-key barred=0
++ue.auth-failure wrong-key failures=4
+-ue.auth-rejected wrong-key rejected=0
 secret wrong-key secrets=1
 -gnb.overloaded overload overloaded=0
 second.wait-time=1=1 overload wait-time=1 waited
@@ -151,7 +153,7 @@ identity-1 access-barring identity-1=1
 no-new-connection new-rrc-connection new=0 old-id-released=no
 same-ran-id new-rrc-connection other-id=no
 gnb.release-request=2=9 new-rrc-connection old-id-released=no
-one-drb drb-setup-again drbs=1
+other-drb drb-setup-again drbs=4
 reestablish drb-setup-again re-established=3
 -gnb.path-switched path-switch-key ncc=none
 old-ncc path-switch-key ue-ncc=0
@@ -161,7 +163,7 @@ no-dscp ue-ambr dscp=0
 no-capture ue-ambr no capture
 one-flow qos-rules flows=1
 no-rates qos-rules rates=no
-one-qfi qos-rules port-5001=1
+a-new-qfi qos-rules port-5001=2
 all-to-new qos-rules port-5002=2
 second-passes gtpu-extension-headers second=1
 third-dropped gtpu-extension-headers third=0
@@ -202,11 +204,12 @@ keys-stay network-rereg keys=yes
 ue.session-failed=3=31 rereg-backoff refused=31
 still-backs-off rereg-backoff requests=1
 -ue.steering sor-upu steering=0
-nssai-lost sor-upu slices=1
+nssai-lost sor-upu new-slice=0
 ack-refused sor-upu refused=2
 type-kept session-type first=Ipv4v6
 -ue.type-overridden session-type overridden=0
-other-slice session-type third=Ipv4
+other-slice session-type third=Ipv4 overridden=2
+ue.session-refused=2=38 session-type third=Ipv4 overridden=1
 asks-early unknown-dnn-backoff requests=2
 ue.session-failed=3=31 unknown-dnn-backoff cause=31
 smf-refuses release-collision status=404
@@ -237,7 +240,8 @@ n2-error n2-handover errors=1
 -gnb.ho-cancelled cancel-for-release order=no
 released-first cancel-for-release order=no
 both-released cancel-for-release ping=0
-no-new-drb qos-flows new-drb=0
+a-new-drb qos-flows new-drb=1
+-gnb.flows-remapped qos-flows remapped=0
 ping-on-new qos-flows uplink=2
 -gnb.path-switched qos-flows switched=0
 switch-loses-flow qos-flows downlink=default+default

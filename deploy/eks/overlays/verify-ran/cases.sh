@@ -6,9 +6,9 @@
 # --- NAS security and rejects ----------------------------------------------------------------
 case_wrong_key() {
   start_gnb && start_ues 1 1001 'key: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]' || return
-  await 90 ue auth-failures && await 30 ue bar true
+  await 90 ue auth-rejected
   sleep 10
-  seen="failures=$(count ue auth-failure 20) barred=$(count ue bar true)"
+  seen="failures=$(count ue auth-failure 20) rejected=$(count ue auth-rejected)"
   seen+=" secrets=$(log_of ue | grep -aciE '\b(x?mac|sqn|autn|rand|ak)[a-z_-]*[ =:"]+\[?(0x)?[0-9a-f]{6}')"
   seen+=" registered=$(count ue registered)"
 }
@@ -110,7 +110,7 @@ case_access_barring() {
   # Each UE has one packet to send, all at once. The first one waits in the UE.
   # shellcheck disable=SC2016  # expanded in the pod
   good="$(on ue-ran sh -c 'for t in $(ls /sys/class/net | grep uesimtun); do
-      ping -c 1 -W 15 -I "$t" 10.45.0.1 >/dev/null 2>&1 && echo good & done; wait' | grep -c good)"
+      ping -c 1 -W 90 -I "$t" 10.45.0.1 >/dev/null 2>&1 && echo good & done; wait' | grep -c good)"
   times="$(lines ue barred | sed -nE 's/.*T390 started \(([0-9]+) ms\).*/\1/p')"
   seen="at-registration=${before} barred=$(count ue barred)"
   seen+=" t390=$(awk '$1 < 2800 || $1 > 5200 {bad = 1} END {print (NR && !bad ? "in-range" : "wrong")}' <<<"${times}") ping=${good}"
@@ -128,7 +128,8 @@ case_new_rrc_connection() {
     'sim_route: {speed_mps: 1.0, start_after_secs: 45, waypoints: [{x: 118, y: 0, z: 0}, {x: 116, y: 0, z: 0}, {x: 118, y: 0, z: 0}, {x: 116, y: 0, z: 0}, {x: 118, y: 0, z: 0}, {x: 100, y: 0, z: 0}]}' || return
   id="$(ids ran_ngap_id)"
   await 120 gnb new-connection && await_n 60 2 ue registered
-  now="$(ids ran_ngap_id)"
+  # The AMF releases the new connection right after the registration.
+  now="$(lines gnb initial-message | sed -nE 's/.*ran_ue_ngap_id=([0-9]+).*/\1/p' | tail -1)"
   seen="new=$(count gnb new-connection) old-id-released=$([[ -n "${id}" ]] && seen_times 1 gnb release-request '[0-9]+' "${id}" && echo yes || echo no)"
   seen+=" other-id=$([[ -n "${now}" && "${now}" != "${id}" ]] && echo yes || echo no) registered=$(count ue registered)"
 }
@@ -179,10 +180,12 @@ case_ue_ambr() {
   seen+=" dscp=$(sed -nE 's/^out .* dscp=([0-9]+) type=255 .* to=5001$/\1/p' "${S}/tap.txt" | sort -u | xargs)"
 }
 gbr_flow() { # UE-ADDRESS: an AF asks for a flow for UDP with port 5001 of the server; the status of the PCF
+  # A description is for one direction only (TS 29.214 §5.3.8).
   own_post pcf npcf-policyauthorization/v1/app-sessions "{\"ascReqData\": {
     \"notifUri\": \"http://127.0.0.1:1/af\", \"suppFeat\": \"0\", \"ueIpv4\": \"$1\", \"dnn\": \"internet\",
     \"medComponents\": {\"1\": {\"medCompN\": 1, \"medType\": \"AUDIO\", \"fStatus\": \"ENABLED\", \"marBwUl\": \"1 Mbps\", \"marBwDl\": \"1 Mbps\",
-      \"medSubComps\": {\"1\": {\"fNum\": 1, \"fDescs\": [\"permit out 17 from 10.45.0.1 5001 to $1\"]}}}}}}"
+      \"medSubComps\": {\"1\": {\"fNum\": 1, \"fDescs\": [\"permit out 17 from 10.45.0.1 5001 to $1\",
+        \"permit in 17 from $1 to 10.45.0.1 5001\"]}}}}}}"
 }
 two_flows() { cli ue0 ps-list >"${S}/ps-list.txt"; (($(grep -c 'qfi:' "${S}/ps-list.txt") == 2)); }
 default_qfi() { awk '/qfi:/ {q = $NF} /five-qi: 9$/ {print q; exit}' "${S}/ps-list.txt"; }
@@ -200,7 +203,7 @@ case_qos_rules() {
   default="$(default_qfi)"
   qfi="$(qfi_to 5001)"
   seen="created=${status} flows=${flows} rates=$(grep -q 'fbr-uplink:' "${S}/ps-list.txt" && echo yes || echo no)"
-  seen+=" port-5001=$([[ "${qfi}" =~ ^[0-9]+$ && "${qfi}" != "${default}" ]] && echo new || echo "${qfi:-none}")"
+  seen+=" port-5001=$([[ -n "${qfi}" && "${qfi}" == "${default}" ]] && echo default || echo "${qfi:-none}")"
   qfi="$(qfi_to 5002)"
   seen+=" port-5002=$([[ -n "${qfi}" && "${qfi}" == "${default}" ]] && echo default || echo "${qfi:-none}")"
 }
@@ -289,8 +292,8 @@ case_amf_pause() {
 }
 nas_timeouts() { echo $(($(count ue t3510-end) + $(count ue t3517-end))); }
 case_storm() {
-  # The UEs look for a cell first, then the gNB comes.
-  stop gnb-ran && start_ues 200 2001 || { seen="${seen:-the gNB does not stop}"; return; }
+  # The UEs look for a cell first, then the gNB comes. A new AMF does not count UEs of earlier cases.
+  stop gnb-ran && roll amf && start_ues 200 2001 || { seen="${seen:-the gNB does not stop, or the AMF does not start}"; return; }
   sleep 30
   put_gnb && scale gnb-ran 1 || { seen="gnb-ran did not start"; return; }
   wait_for 300 are_registered 200
@@ -302,11 +305,29 @@ case_storm() {
     NF {bad = 1}
     END {print bad ? "invalid" : n + 0}' "${S}/ue-list.txt")"
 }
+load_of() { # DEPLOYMENT: what its container has missed so far, for want of CPU time or of a buffer
+  # Its own cgroup: a privileged container may see that of the node at /sys/fs/cgroup.
+  # shellcheck disable=SC2016  # expanded in the pod
+  on "$1" sh -c 'cat "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/cpu.stat"; grep ^Udp: /proc/net/snmp' 2>/dev/null | awk '
+    BEGIN {t = p = e = "?"}
+    $1 == "nr_periods" {p = $2}
+    $1 == "nr_throttled" {t = $2}
+    $1 == "Udp:" && !n {for (n = NF; n > 1 && $n != "RcvbufErrors"; n--); next}
+    $1 == "Udp:" {e = $n}
+    END {printf "throttled in %s of %s periods, %s receive buffer errors\n", t, p, e}'
+}
+loads() { # WHEN
+  local d
+  for d in gnb-ran ue-ran; do say "gnb-task-queues, $1: ${d} $(load_of "${d}")"; done | tee -a "${S}/loads.txt"
+}
 case_gnb_task_queues() {
   local traffic id
+  roll amf || { seen="the AMF does not start"; return; }
+  : >"${S}/loads.txt"
   start_gnb && start_ues 300 2001 || return
   wait_for 300 are_registered 300
   seen="registered=$(registered_ues)"
+  loads before
   send_all() { # each UE sends a packet
     # shellcheck disable=SC2016  # expanded in the pod
     on ue-ran sh -c 'for t in $(ls /sys/class/net | grep uesimtun); do
@@ -321,6 +342,7 @@ case_gnb_task_queues() {
   wait_for 120 ngap_up
   all_back() { are_registered 300 || { send_all; are_registered 300; }; }
   wait_for 420 all_back
+  loads after
   seen+=" gnb-restarts=$(restarts_of gnb-ran) ngap-up=$(sed -nE 's/^is-ngap-up: *//p' "${S}/gnb-status.txt") registered=$(registered_ues)"
 }
 case_warnings() {
@@ -370,7 +392,9 @@ suci_outputs() { # the ephemeral public keys of the SUCIs of profile A that went
 }
 case_fresh_suci() {
   local key
-  key="$(on udm sh -c 'openssl pkey -in /etc/nextgcore/hnet/curve25519-1.key -pubout -outform DER | tail -c 32 | od -An -v -tu1' | xargs | tr ' ' ',')"
+  # The file has the 32 octets of the private key in hex; openssl wants them in their DER form.
+  key="$(on udm bash -c 'printf "$({ printf 302e020100300506032b656e04220420; cat /etc/nextgcore/hnet/curve25519-1.key; } | tr -d "[:space:]" | sed "s/../\\\\x&/g")" \
+    | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | od -An -v -tu1' | xargs | tr ' ' ',')"
   [[ "${key}" =~ ^([0-9]+,){31}[0-9]+$ ]] || { seen="no public key of the UDM"; return; }
   start_gnb || return
   wire_bg tap.txt gnb-ran tap 300 38412 || { seen="no capture: $(cat "${S}/tap.txt")"; return; }
@@ -428,9 +452,10 @@ case_network_rereg() {
   seen+=" registered=$(seen_times 1 ue registered && echo yes || echo no)"
 }
 case_rereg_backoff() {
-  local two='{type: Ipv4, s_nssai: {sst: 1, sd: null}, apn: "internet", is_emergency: false}' n status at
-  # The subscriber's address is with the first session, so the second one is refused.
-  start_gnb && start_ue 1004 "sessions: [${two}, ${two}]" || return
+  local rest='s_nssai: {sst: 1, sd: null}, apn: "internet", is_emergency: false' n status at
+  # The subscriber's address is with the first session, so the second one is refused. The UE takes
+  # two entries that are the same for one session.
+  start_gnb && start_ue 1004 "sessions: [{type: Ipv4, ${rest}}, {type: Ipv4v6, ${rest}}]" || return
   await 30 ue session-failed
   seen="refused=$(lines ue session-failed | sed -nE 's/.*\(#([0-9]+)\).*/\1/p' | tail -1)"
   n="$(count ue session-request)"
@@ -440,8 +465,9 @@ case_rereg_backoff() {
   seen+=" status=${status} requests=$(($(count ue session-request) - n)) within=$(since "${at}" "$(when ue session-request)")"
 }
 case_sor_upu() {
-  local slices
-  start_gnb && start_ue 1006 'state_file: /state/ue.json' || return
+  # Without slices in its file: the AMF gives a UE that asks for those of the file a Configured
+  # NSSAI, and with one the default configured NSSAI is not used.
+  start_gnb && start_ue 1006 'state_file: /state/ue.json' 'configured_nssai: {slices: []}' || return
   steer() { # PLMN-LIST
     mongo "db.subscribers.updateOne({imsi: \"999700000001006\"}, {\$set: {sor_info: {steeringContainer: [$1], ackInd: true}}}); print('set');" >>"${S}/sor.txt"
   }
@@ -454,10 +480,10 @@ case_sor_upu() {
   await 60 ue default-nssai && await_n 20 1 udm ack-verified UPU
   seen="steering=$(count ue steering 1) nssai=$(count ue default-nssai) verified=$(count udm ack-verified '(SoR|UPU)')"
   kill_ue && wait_for 120 has_session || { seen+=" and the UE is not back"; return; }
-  slices="$(lines ue slices-asked | sed -nE 's/.*Signalling ([0-9]+) .*/\1/p' | tail -1)"
+  seen+=" new-slice=$(count ue slices-rejected 1)" # asked for, and the AMF does not serve it
   steer "${one}, ${two}"
   await 60 ue steering 2 && await_n 20 2 udm ack-verified SoR
-  seen+=" slices=${slices:-none} steering=$(lines ue steering | sed -nE 's/.*roaming: ([0-9]+) .*/\1/p' | tail -1)"
+  seen+=" steering=$(lines ue steering | sed -nE 's/.*roaming: ([0-9]+) .*/\1/p' | tail -1)"
   seen+=" verified=$(count udm ack-verified '(SoR|UPU)') refused=$(count udm ack-refused)"
 }
 
@@ -471,10 +497,10 @@ case_session_type() {
   seen="first=$(accepted_type)"
   cli ue0 ps-establish --type IPv6 --apn internet --sst 1 >/dev/null
   await_n 30 2 ue session-accept
-  seen+=" second=$(accepted_type) overridden=$(count ue type-overridden Ipv6 Ipv4)"
+  seen+=" second=$(accepted_type)"
   cli ue0 ps-establish --type IPv6 --apn internet --sst 2 >/dev/null
-  await_n 30 3 ue session-accept
-  seen+=" third=$(accepted_type)"
+  await 30 ue session-refused '[A-Za-z0-9]+' 50 && seen+=" third=refused" || seen+=" third=$(accepted_type)"
+  seen+=" overridden=$(count ue type-overridden Ipv6 Ipv4)"
 }
 case_unknown_dnn_backoff() {
   local s='s_nssai: {sst: 1, sd: null}, is_emergency: false' line psi
@@ -566,7 +592,7 @@ case_gnb_bind_failure() {
   ended() { code="$("${K[@]}" get pods -l app.kubernetes.io/name=gnb-ran \
     -o jsonpath='{.items[0].status.containerStatuses[0].lastState.terminated.exitCode}' 2>/dev/null)"; [[ -n "${code}" ]]; }
   wait_for 90 ended
-  "${K[@]}" logs deployment/gnb-ran -c gnb --previous 2>/dev/null | tail -5 >"${S}/bind.txt"
+  "${K[@]}" logs deployment/gnb-ran -c gnb --previous 2>/dev/null >"${S}/bind.txt"
   grep -qE -- "$(re gnb bind-failed '192\.0\.2\.1:2152')" "${S}/bind.txt" && named=yes
   seen="exit=${code:-none} named=${named}"
   start_gnb && start_ue 1001 && seen="exit=${code:-none} named=${named} registered=yes"
@@ -647,9 +673,9 @@ case_qos_flows() {
   start_gnb && start_ue 1001 || return
   ue="$(ue_address)"
   status="$(gbr_flow "${ue}")"
-  wait_for 30 two_flows && await 20 gnb flows-remapped '[0-9]+' '.*new DRB.*' ''
+  wait_for 30 two_flows && await 20 gnb flows-remapped
   old="$(default_qfi)" new="$(awk '/qfi:/ {print $NF}' "${S}/ps-list.txt" | grep -vx "${old:-none}" | head -1)"
-  seen="created=${status} new-drb=$(count gnb flows-remapped '[0-9]+' '.*new DRB.*' '')"
+  seen="created=${status} remapped=$(count gnb flows-remapped) new-drb=$(count gnb flows-remapped '[0-9]+' '.*new DRB.*' '')"
   wire_bg tap.txt gnb-ran tap 45 2152 || { seen="no capture: $(cat "${S}/tap.txt")"; return; }
   tap="${wired}"
   ping_dn >"${S}/ping.txt"
@@ -679,7 +705,7 @@ case_location() {
   asked() { echo "$(count amf location-control '[0-9]+' 'each change of the serving cell')+$(count amf location-control '[0-9]+' 'the presence in 1 area\(s\)')"; }
   presence() { grep -aoE '"presenceState": ?"[A-Z_]+"' "${S}/notified.txt" | tail -1 | cut -d'"' -f4; }
   is_present() { [[ "$(presence)" == "$1" ]]; }
-  sbi 20 amf namf-evts/v1/subscriptions --data "{\"subscription\": {\"eventList\": [{\"type\": \"LOCATION_REPORT\"},
+  sbi 20 amf namf-evts/v1/subscriptions --data "{\"subscription\": {\"eventList\": [{\"type\": \"LOCATION_REPORT\", \"locationFilterList\": [\"CELL_ID\"]},
       {\"type\": \"PRESENCE_IN_AOI_REPORT\", \"areaList\": [{\"presenceInfo\": {\"ncgiList\": [
         {\"plmnId\": {\"mcc\": \"999\", \"mnc\": \"70\"}, \"nrCellId\": \"000000020\"}]}}]}],
     \"eventNotifyUri\": \"http://${ip}:8080/verify-ran\", \"notifyCorrelationId\": \"verify-ran\",
@@ -713,7 +739,8 @@ new_session() { # one more, by NAS
 case_srb2() {
   local again=no
   walk 120 2.5 85
-  start_gnbs 1 && start_ue 1001 "${walk[@]}" || return
+  # gnb2-ran comes later: the UE would go there when it loses gnb-ran, and that gNB does not know it.
+  first_gnb 1 && start_ue 1001 "${walk[@]}" || return
   await 20 gnb srb2
   # The UE gives a cell up after 2 to 2.5 s without an answer, and then looks for one for 1 s.
   for _ in 1 2 3 4 5; do
@@ -722,6 +749,7 @@ case_srb2() {
     if await 6 ue re-established; then again=yes; break; fi
   done
   seen="srb2=$(count gnb srb2) re-established=${again} session=$(new_session)"
+  other_gnb 1 || return
   await 180 gnb2 ho-notify
   seen+=" notified=$(count gnb2 ho-notify) session=$(new_session)"
   start_ues 1 1010 'sessions: []' 'no_default_session: true' && await 60 ue registered || { seen+=" and the UE without a session is not registered"; return; }
@@ -861,7 +889,9 @@ case_non_allowed_area() {
   for _ in 1 2 3; do data; sleep 5; done
   seen="applied=${applied} refused=$(count amf transfer-refused) unreachable=$(count smf unreachable)"
   seen+=" pages=$(($(count gnb page) + $(count gnb2 page))) before=$(arrived)"
-  await 150 smf paging-again && wait_for 30 has_arrived
+  # The UPF keeps a packet for 60 s, and the walk takes longer.
+  for _ in {1..15}; do data; await 10 smf paging-again && break; done
+  wait_for 30 has_arrived
   seen+=" again=$(count smf paging-again) arrived=$(arrived)"
   kill "${wired}" 2>/dev/null
 }
