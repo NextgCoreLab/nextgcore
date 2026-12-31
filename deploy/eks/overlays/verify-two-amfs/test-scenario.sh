@@ -209,6 +209,13 @@ stays-counted slice-areas-handover left=0+0+1/0+1+0
 no-fallback slice-areas-handover without-south=1+-+0/0+-+0
 told-twice slice-areas-handover told=2
 -smf.nsacf-of-plmn slice-areas-handover told=0
+never-expires no-answer implicit=0
+-amf.purged no-answer purged=0
+-amf.unsubscribed no-answer unsubscribed=0
+-amf.policy-ended no-answer policy-ended=0
+stays-counted no-answer left=1+0+0/0+1+0
+still-there no-answer first=1 second=0
+not-idle no-answer the UE is not idle
 created-twice broadcast first=2015,0044,0044
 one-amf-only broadcast second=2015 set-up
 setup-fails broadcast set-up=0+0

@@ -29,6 +29,10 @@ amf handover-failed    UE {id}: the handover to another AMF has failed: {why}
 amf passed-on          UE {amf_ue_ngap_id}: AMF {} serves its slices [{}]: its registration goes on there
 amf passed-to-it       UE {id}: its registration goes on here
 amf left-open          AMF {amf} leaves open what became of a registration ({why}): it gets no other one for {} s
+amf implicit           Implicit deregistration timer expired for UE {amf_ue_ngap_id}:
+amf purged             Nudm_UECM amf-3gpp-access purge OK
+amf unsubscribed       Nudm_SDM_Unsubscribe OK (subscriptionId={subscription_id})
+amf policy-ended       Npcf_AMPolicyControl_Delete OK (polAssoId={pol_asso_id})
 amf nsac-refused       NSACF admitted no S-NSSAI of the Allowed NSSAI; rejecting the registration with 5GMM #62
 amf nsacf-of-plmn      the NRF knows no NSACF for NSAC service area {area:?} and {slice}: the one for the entire PLMN is taken
 amf mbs-set-up         Broadcast MBS session {}: NG-RAN node {:#x} {}

@@ -217,11 +217,11 @@ case_other_integrity() {
 # --- NSAC service areas ----------------------------------------------------------------------
 in_area() { printf '%s' 's/^( *)amf_name: .*/&\
 \1nsac_service_area: '"$1/"; } # AREA: a change of an AMF's settings
-areas() { # the AMFs in north and south, the SMF in south, and the three NSACFs
+areas() { # [NAME=VALUE...] of the AMFs. They are in north and south, the SMF in south, and there are the three NSACFs
   local nf
   areas_on=1
   for nf in ${NSACFS}; do start "${nf}" || { seen="${nf} did not start"; return 1; }; done
-  amfs "${OWN_SET}" "$(in_area north)" "$(in_area south)" || return
+  amfs "${OWN_SET}" "$(in_area north)" "$(in_area south)" "$@" || return
   config nextgcore-configs smf.yaml >"${S}/smf.yaml" && cp "${S}/smf.yaml" "${S}/smf-south.yaml" || return
   sed -E 's/^smf:$/&\
   nsac_service_area: south/' "${S}/smf.yaml" >"${S}/smf-south.yaml"
@@ -279,6 +279,17 @@ case_slice_areas_handover() {
   # The first session finds that the NSACF does not answer, and is not counted.
   kill_ue && wait_for 120 has_session && sleep 10 && kill_ue && wait_for 120 has_session || { seen+=" and the UE is not back"; return; }
   seen+=" without-south=$(counted 1+-+0/0+-+1) told=$(count smf nsacf-of-plmn)"
+}
+case_no_answer() {
+  areas AMF_MOBILE_REACHABLE_SECS=20 AMF_IMPLICIT_DEREG_SECS=20 && two_gnbs && start_ue || return
+  release_ue || return
+  signal ue-two nr-ue STOP || { seen="the UE does not stop"; return; }
+  seen="counted=$(counted 1+0+0/0+1+0)"
+  await 90 amf implicit
+  seen+=" implicit=$(count amf implicit)"
+  await 40 amf purged && await 40 amf unsubscribed && await 40 amf policy-ended
+  seen+=" purged=$(count amf purged) unsubscribed=$(count amf unsubscribed) policy-ended=$(count amf policy-ended)"
+  seen+=" left=$(counted 0+0+0/0+0+0) $(ues 0 0)"
 }
 
 # --- MBS -------------------------------------------------------------------------------------

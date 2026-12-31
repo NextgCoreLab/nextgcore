@@ -3,7 +3,8 @@
 #   1. scenario.sh against a stub kubectl that plays the core and ue-core. Its lines are written
 #      after the source of amfd, smfd, pcfd, nssfd, nrfd, udmd, udrd, ausfd, nr-ue and nr-gnb. The scenario
 #      passes, one case can be run alone, and each case fails on every answer that is not the one it needs;
-#   2. the render: what scenario.sh changes is there, no published port and no toggles.
+#   2. n2.py: the messages of the AMF, as its encoder writes them;
+#   3. the render: what scenario.sh changes is there, no published port and no toggles.
 # Needs kubectl (kustomize only) and python3 with PyYAML.
 # shellcheck disable=SC2015,SC2016  # ok and nok never fail; the stub expands later
 set -uo pipefail
@@ -58,6 +59,42 @@ assert len(ids) == 4 and len(nets) == 3
 assert envs('upf')['UPF_PFCP_ALLOWED_PEERS'].split(',')[0].startswith('smf-pfcp.')
 PY
 
+[[ "$(python3 - "${T}" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1] + '/render.yaml')) if d]
+(c,) = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'gnb')['spec']['template']['spec']['containers']
+print(c['name'], c.get('securityContext'))
+PY
+)" == "gnb {'capabilities': {'add': ['NET_RAW']}}" ]] && ok "the gNB can capture N2" || nok "the gNB can capture N2"
+
+reads() { # HEX LINE...: of a message to the gNB
+  local hex="$1" want got; shift
+  want="$(printf '%s\n' "$@")"
+  got="$(python3 "${here}/n2.py" <<<"in 10.0.0.1:38412 10.0.0.2:38412 dscp=0 ngap=initiating/$((16#${hex:2:2})) hex=${hex}")"
+  [[ "${got}" == "${want}" ]] && ok "n2.py: ${want//$'\n'/, }" || { nok "n2.py: ${want}"; echo "${got}"; }
+}
+# Octets of the AMF's own encoder, with a key of zeros.
+reads 000e0051000006000a00020001005500020002001c00070099f907020040000000020001007700091c000e000700038000005e00200000000000000000000000000000000000000000000000000000000000000000 'context ambr=none rfsp=none sessions=no list=none'
+reads 000e00808b000009000a00020001005500020002001c00070099f907020040000000020001007700091c000e000700038000005e002000000000000000000000000000000000000000000000000000000000000000000024400b4099f9071099f91799f927001f4002000600264021207e0042010177000bf299f907020040000000011502010127078099f907000001 \
+  'context ambr=none rfsp=7 sessions=no plmns=999-71,999-72 forbidden=none area=none' 'accept area=not:000001'
+reads 000e00808900000a000a00020001005500020002006e000a0c02faf0803002625a00001c00070099f90702004000470009000001002003010203000000020001007700091c000e000700038000005e00200000000000000000000000000000000000000000000000000000000000000000002440134899f9071099f91799f9270299f90700000001001f40020006 \
+  'context ambr=50000000/40000000 rfsp=7 sessions=yes plmns=999-71,999-72 forbidden=none area=not:000001'
+reads 001d002a000004000a00020001005500020002004a0009000001002003010203006e400a0c3b9aca00303b9aca00 'sessions ambr=1000000000/1000000000'
+reads 001d001c000003000a00020001005500020002004a0009000002002003010203 'sessions ambr=none'
+reads 00044038000004000a000200010055000200020026000e0d7e0054d127078099f907000001002440134899f9071099f91799f9270299f90700000001 \
+  'downlink plmns=999-71,999-72 forbidden=none area=not:000001' 'command area=not:000001'
+reads 0004402d000004000a000200010055000200020026000b0a7e0054d127046099f9070024400b4099f9071099f91799f927 \
+  'downlink plmns=999-71,999-72 forbidden=none area=none' 'command area=all'
+reads 00044040000004000a000200010055000200020026000e0d7e0201020304057e004701580f0024401b1899f9070099f90700010000010000020499f90710000003000004 \
+  'downlink plmns=none forbidden=000001,000002 area=only:000003,000004' 'end cause=15'
+reads 00044037000004000a0002000100550002000200260005047e00440f0024401b7099f9070099f9171099f907400099f917400099f9070000000001 \
+  'downlink plmns=999-71 forbidden=000001 area=none' 'reject cause=15'
+reads 00044018000003000a0002000100550002000200260005047e005c00 ''
+reads 00280023000004000a00020001005500020002001f40020006006e400a0c02faf0803002625a00 'modify ambr=50000000/40000000 rfsp=7'
+reads 00044038000004000a000200010055000200020026000e0d7e0054d127078099f907000001002440134899f9071099f91799f9270299 'unreadable procedure=4 IndexError'
+[[ -s "${here}/../verify-ran/wire.pl" ]] && grep -q 'ngap=%s/%d hex=%s' "${here}/../verify-ran/wire.pl" \
+  && ok "the line of wire.pl" || nok "the line of wire.pl"
+
 stub_kubectl <<'STUB'
 # The state of the core: a file for each thing that is so.
 has() { [[ -e "${STUB}/$1" ]]; }
@@ -71,6 +108,52 @@ pcf() { echo "[2026-12-29T16:21:08.366Z WARN  nextgcore_pcfd::nudr_handler] $*" 
 ausf() { echo "[2026-12-29T16:21:08.366Z INFO  nextgcore_ausfd::app] $*" >>"${STUB}/ausf.log"; }
 gnb() { echo "2026-12-29T16:21:08.366Z  INFO nr_gnb: $*" >>"${STUB}/gnb.log"; }
 now() { cat "${STUB}/clock"; }
+# N2, for a case that captures it. A message is written as the tap of the gNB does, and is through
+# n2.py when the line behind it is, which n2.py passes on.
+pdu() { # CODE IE...: an initiating message
+  local code="$1" body IFS=; shift
+  body="00$(printf %04x "$#")$*"
+  printf '%02x00%s%s\n' "${code}" "$(size "$((${#body} / 2))")" "${body}"
+}
+size() { if (($1 < 128)); then printf %02x "$1"; else printf %04x "$(($1 | 0x8000))"; fi; }
+ie() { printf '%04x40%s%s' "$1" "$(size "$((${#2} / 2))")" "$2"; } # ID HEX
+nas() { # HEX: ciphered, if the UE can do that
+  local message="$1"
+  grep -q 'nea2: false' "${STUB}/ue.yaml" || message=7e020000000001ffffffff
+  ie 38 "$(size "$((${#message} / 2))")${message}"
+}
+n2() { # CODE IE...
+  local n
+  if ! kill -0 "$(cat "${STUB}/tap" 2>/dev/null || echo x)" 2>/dev/null; then return; fi
+  n="$(wc -l <"${STUB}/n2" | xargs)"
+  printf 'in 10.0.0.1:38412 10.0.0.2:38412 dscp=0 ngap=initiating/%d hex=00%s\ntapping %s\n' "$1" "$(pdu "$@")" "${n}" >>"${STUB}/n2"
+  for _ in {1..500}; do grep -qsx "tapping ${n}" "${OUT}"/scenario/*.n2 && return; /bin/sleep 0.02; done
+  echo "n2.py has not read a message" | tee -a "${FILES}/unexpected" >&2
+}
+restrictions() { # the Mobility Restriction List of the equivalent PLMNs, and of the non-allowed area
+  if fault no-list; then return; fi
+  if has fenced && ! fault gnb-not-told; then ie 36 4899f9071099f91799f9270299f90700000001; else ie 36 4099f9071099f91799f927; fi
+}
+priority() { if fault no-priority; then return; elif has fast; then ie 31 0006; elif has rfsp-5; then ie 31 0004; fi; }
+rates() { if has fast; then ie 110 0c02faf0803002625a00; else ie 110 0c3b9aca00303b9aca00; fi; }
+area() { # the Service area list
+  if has fenced; then echo 27078099f907000001; elif [[ "$1" == command ]]; then fault list-stays || echo 27046099f907; fi
+}
+context() { # [IE...]: of a UE that registers, or of one that comes back for its session
+  local ies=("$@")
+  if [[ $# == 0 ]]; then
+    ies=("$(rates)" "$(ie 71 00)")
+    has listed && ies+=("$(nas "7e0054d1$(area command)")")
+  elif fault early-ambr; then ies+=("$(rates)"); fi
+  [[ -z "$(restrictions)" ]] || ies+=("$(restrictions)")
+  [[ -z "$(priority)" ]] || ies+=("$(priority)")
+  clear_ listed ambr-at-gnb; [[ $# != 0 ]] || set_ ambr-at-gnb
+  n2 14 "${ies[@]}"
+}
+listed() { # the list of the UE changes
+  if fault not-told; then return; fi
+  if has idle; then set_ listed; else n2 4 "$(restrictions)" "$(nas "7e0054d1$(area command)")"; fi
+}
 new_tmsi() { # the next one, into $STUB/tmsi
   local n=$(($(cat "${STUB}/n" 2>/dev/null || echo 0) + 1))
   echo "${n}" >"${STUB}/n"; printf '0x%08x' "$((0xa0000000 + n))" >"${STUB}/tmsi"
@@ -80,7 +163,14 @@ ambr() { # what the gNB has for the UE with a session
   if fault no-ambr; then return; fi
   if has fast && ! { fault ambr-once && has registered-again; }; then gnb 'UE[1]: UE-AMBR in use, bit/s: DL Some(50000000), UL Some(40000000)'
   elif has slow; then gnb 'UE[1]: UE-AMBR in use, bit/s: DL Some(500000000), UL Some(400000000)'
+    if { has long || has double; } && ! fault session-ignored; then gnb 'UE[1]: UE-AMBR in use, bit/s: DL Some(50000000), UL Some(40000000)'; fi
   else gnb 'UE[1]: UE-AMBR in use, bit/s: DL Some(1000000000), UL Some(1000000000)'; fi
+}
+zero() { { has long && fault long-is-zero; } || { has double && fault double-is-zero; }; }
+session_rates() { if zero; then echo 0/0; elif has long || has double; then echo 40000000/50000000; else echo 1000000000/1000000000; fi; }
+bit_rates() { # UPLINK DOWNLINK: of the record, as the UDM gives them
+  if zero; then set -- 0 0; fi
+  echo "{\"uplink\": \"$1 Mbps\", \"downlink\": \"$2 Mbps\"}"
 }
 session() { # DNN
   local rat=NR rules=0
@@ -100,9 +190,10 @@ session() { # DNN
     fault not-named || pcf 'provisioned PCC rule internet-n2: 1 flow(s) have no valid description, the rule is not used'
     if fault both-rules; then rules=2; fi
   fi
-  smf "SM policy created: id=policy-7, 5QI=9, AMBR UL/DL=1000000000/1000000000 bps, ${rules} PCC rule(s)"
-  if has static && has psi-1; then set_ psi-2; fi
+  smf "SM policy created: id=policy-7, 5QI=9, AMBR UL/DL=$(session_rates) bps, ${rules} PCC rule(s)"
+  if has psi-1; then set_ psi-2; fi
   set_ address psi-1 smf-registered; ambr
+  if has ambr-at-gnb && ! fault ambr-twice || fault no-ambr; then n2 29 "$(ie 74 00)"; else set_ ambr-at-gnb; n2 29 "$(rates)"; fi
   heard EST
 }
 on() { [[ ! -e "${STUB}/off-$1" ]] && { [[ "$1" != smf-nsi-* && "$1" != nrf-2 ]] || has "on-$1"; }; } # NF
@@ -224,6 +315,7 @@ steering() {
 }
 lose() { # the UDR has started without its state
   if fault udm-not-told; then return; fi
+  if has udm-off; then set_ lost; return; fi
   udm 'A UDR may have lost data: the subscriptions at the UDR are checked now'
   fault amf-not-told || amf 'A data loss at the UDR: 1 UEs of this AMF are to be restored at the UDM'
   fault smf-not-told || smf 'A data loss at the UDR: 1 PDU sessions of this SMF are to be restored at the UDM'
@@ -236,7 +328,9 @@ register() {
   new_tmsi
   if has udr-off; then set_ waiting; ue 'Registration Reject: cause ProtocolErrorUnspecified (#111)'; return; fi
   clear_ waiting
-  if has barred && ! fault bar-forgotten; then ue "Registration Reject: cause PlmnNotAllowed (#$(fault other-bar && echo 11 || echo 15))"; return; fi
+  if { has barred || has forbidden; } && ! fault bar-forgotten; then
+    ue "Registration Reject: cause PlmnNotAllowed (#$(fault other-bar && echo 11 || echo 15))"; n2 4 "$(nas "7e0044$(fault other-bar && echo 0b || echo 0f)")"; return
+  fi
   if has no-slice; then
     if fault unprotected; then ue '#62 without integrity protection: the TA is barred until T3247 expires'; fi
     if fault slow-reject; then ue 'T3510 expired: releasing the NAS signalling connection locally'; fi
@@ -253,6 +347,7 @@ register() {
   if fault two-associations; then amf 'Npcf_AMPolicyControl_Create OK (polAssoId=2)'; fi
   amf "[ue-1] Registration Complete (5G-TMSI=$(tmsi))"
   set_ registered; clear_ idle emergency; fault no-result || set_ result
+  context "$(nas "7e00420101$(fault accept-without-area || area accept)")"
   slices; tell
   fault mark-stays || clear_ marked
   echo first >"${STUB}/holder"
@@ -264,7 +359,8 @@ register() {
   if fault always-loud; then udm 'Request for ue-00000002: GET /nudm-sdm/v2/x'; fi
   if grep -q '^  sor: ' "${STUB}/udm.yaml" 2>/dev/null; then steering; parameters; fi
   if fault parameters-again && has parameters; then parameters; fi
-  if grep -q 'sessions: \[\]' "${STUB}/ue.yaml"; then
+  if has fenced && ! fault not-restricted; then ue 'DL NAS Transport with 5GMM cause #28: payload not forwarded'
+  elif grep -q 'sessions: \[\]' "${STUB}/ue.yaml"; then
     if fault early-ambr; then ambr; fi
   elif grep -q 'apn: null' "${STUB}/ue.yaml" && has flipped && ! fault old-default && ! fault fixed-dnn; then session verify
   else
@@ -301,7 +397,10 @@ ends() { # what the UDM gets of a deregistration
   fault purge-lost || amf '[ue-1] Nudm_UECM amf-3gpp-access purge OK'
 }
 page() { amf "Paging sent to $(fault no-gnb && echo 0 || echo 1)/1 gNB(s) in the registration area: 5G-S-TMSI=(1, 0, $(tmsi)), attempt 1"; }
-request() { amf 'Network-initiated Deregistration Request sent to UE 1'; }
+request() {
+  amf 'Network-initiated Deregistration Request sent to UE 1'
+  if has forbidden; then n2 4 "$(nas "7e00470158$(fault other-bar && echo 0b || echo 0f)")"; fi
+}
 network_ends() {
   if has psi-2 && ! fault not-held; then
     amf 'UE 1: not deregistered as long as it uses emergency services; its other PDU sessions are released'
@@ -333,7 +432,7 @@ due() { # T3512 of the idle UE
   amf "Registration Accept (update) sent to UE 2 (5G-TMSI=$(tmsi), 0 re-activated PDU session(s))"
   amf "[ue-1] Registration Complete (5G-TMSI=$(fault other-confirmed && echo 0xdeadbeef || tmsi))"
 }
-connected() { clear_ idle; ambr; tell; }
+connected() { clear_ idle; ambr; tell; context; }
 # A UE that saves power (cases-power.sh). The times are those of the clock above.
 saves() { grep -q "^power_saving: {$1" "${STUB}/ue.yaml" 2>/dev/null; }
 long_cycle() { grep -q '^  extended_drx: {max_cycle_ms: 40960}$' "${STUB}/amf.yaml" 2>/dev/null || fault long-default; }
@@ -422,6 +521,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "scale deployment/udm --replicas=1")
     if has udm-off; then : >"${STUB}/udm.log"; clear_ udm-off; fi
     if has owed; then clear_ owed; ends; fi
+    if has lost && ! fault told-once; then lose; fi; clear_ lost
     if has smf-owed && ! fault registration-kept; then clear_ smf-owed smf-registered; fi ;;
   "scale deployment/udr --replicas=0") set_ udr-off ;;
   "scale deployment/udr --replicas=1")
@@ -461,7 +561,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "patch configmap "*) patched "$@" ;;
   "get pod -l app.kubernetes.io/name=mongodb -o jsonpath="*) echo mongodb-0 ;;
   "exec mongodb-0 -- mongosh "*"db.subscribers.replaceOne"*)
-    clear_ no-slice barred flipped wrong-key slow sqn-zero parameters framed groups-2 groups-12 rules member static
+    clear_ rfsp-5 no-slice barred forbidden fenced long double flipped wrong-key slow sqn-zero parameters framed groups-2 groups-12 rules member static
     [[ "$*" != *"s.slice[0].nssrg = ['1'];"*"nssrg: ['2']});"* ]] || set_ groups-2
     [[ "$*" != *"s.slice[0].nssrg = ['1'];"*"nssrg: ['1', '2']});"* ]] || set_ groups-12
     if [[ "$*" == *".pcc_rule = ["*"{flow: [{direction: 1, description: 'permit out ip from 192.0.2.10 to assigned'}], qos: {index: 9, "*"{flow: [{direction: 1}], qos: {index: 9, "* ]]; then set_ rules; fi
@@ -469,12 +569,26 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     if [[ "$*" == *"s.slice[0].session[0].ue = {ipv4: '10.45.200.7'};"* ]]; then set_ static; fi
     if [[ "$*" == *'.ipv4_framed_routes = ["192.0.2.0/24"];'*'.lbo_roaming_allowed = true;'* ]]; then set_ framed; fi
     [[ "$*" != *'s.slice[0].sst = 2;'* ]] || set_ no-slice
+    [[ "$*" != *"s.am_data = {rfspIndex: 5};"* ]] || set_ rfsp-5
+    [[ "$*" != *"s.am_data = {forbiddenAreas: [{tacs: ['000001']}]};"* ]] || set_ forbidden
+    [[ "$*" != *"s.am_data = {serviceAreaRestriction: {restrictionType: 'NOT_ALLOWED_AREAS', areas: [{tacs: ['000001']}]}};"* ]] || set_ fenced
+    for kind in NumberLong Double; do # both rates of the UE, and both of its session
+      [[ "$*" != *"({uplink: {value: ${kind}(up), unit: 2}, downlink: {value: ${kind}(down), unit: 2}});"*'s.ambr = rates(400, 500);'*'.ambr = rates(40, 50);'* ]] \
+        || { set_ slow; [[ "${kind}" == Double ]] && set_ double || set_ long; }
+    done
     if fault no-seed; then echo MongoServerError; else echo 'seeded 999700000000101'; fi ;;
   "exec mongodb-0 -- mongosh "*"db.subscribers.updateOne({imsi: '999700000000101'}, "*)
     if fault no-record; then echo 'changed 0'; exit; fi
     echo 'changed 1'
     case "$*" in
       *"'security.sqn': NumberLong(0)"*) set_ sqn-zero ;;
+      *"{\$set: {'am_data.forbiddenAreas': [{tacs: ['000001']}]}}"*) set_ forbidden; if has registered && ! fault bar-later; then network_ends; fi ;;
+      *"{\$set: {'am_data.serviceAreaRestriction': {restrictionType: 'NOT_ALLOWED_AREAS', areas: [{tacs: ['000001']}]}}}"*) set_ fenced; listed ;;
+      *"{\$unset: {'am_data.serviceAreaRestriction': 1}}"*) if ! fault still-fenced; then clear_ fenced; listed; fi ;;
+      *"{\$set: {'ambr.uplink': {value: "[34]"00, unit: 2}}}"*)
+        for ((i = $(fault two-subscriptions && echo 2 || echo 1); i > 0; i--)); do
+          fault subscriptions-gone || amf 'UE 1: Nudm_SDM data change notification applied, and queued for the UE and the NG-RAN'
+        done ;;
       *"'security.k': '0'.repeat(32)"*) set_ wrong-key ;;
       *"'slice.0.session.0.default_dnn_indicator': false, 'slice.0.session.1.default_dnn_indicator': true"*) set_ flipped ;;
       *"{\$unset: {internal_group_ids: 1}}"*) clear_ member; fault not-read || smf '[ue-00000001] SM data notification for ref=1 changes nothing this session depends on' ;;
@@ -516,7 +630,9 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "exec deploy/ue-core -c ue -- nr-cli ue-101 --exec deregister "*) gone; set_ registered-again ;;
   "exec deploy/ue-core -c ue -- nr-cli ue-101 --exec enable-5gs") echo 'Enabling 5GS services'; register ;;
   "exec deploy/ue-core -c ue -- nr-cli ue-101 --exec emergency-register")
-    echo 'Initiating emergency registration'; set_ emergency
+    echo 'Initiating emergency registration'
+    if fault no-emergency && has forbidden; then exit; fi
+    set_ emergency
     if has wrong-key; then
       refuses=no
       if grep -q 'allow_unauthenticated: false' "${STUB}/amf.yaml" && ! fault always-allowed; then refuses=yes; fi
@@ -559,6 +675,11 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
       connected
     fi
     received 10 ;;
+  "exec -i deploy/gnb -c gnb -- perl - tap 900 38412")
+    grep -q 'ngap=%s/%d hex=%s' || exit 1 # its script
+    if fault no-capture; then echo 'no packet socket: Operation not permitted'; exit; fi
+    : >"${STUB}/n2"; echo $$ >"${STUB}/tap"; echo tapping
+    exec tail -n +1 -f "${STUB}/n2" ;;
   "exec deploy/gnb -c gnb -- test -x /tmp/nr-cli") ! fault no-cli && ! has no-cli-there ;;
   "exec deploy/ue -c ue -- sh -c cat "*) echo nr-cli ;;
   "exec -i deploy/gnb -c gnb -- sh -c "*) # the first UE has to be there to give it
@@ -586,6 +707,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     case "$*" in
       *'{"subscCats":["verify-fast"]}'*)
         set_ fast
+        n2 40 "$(rates)" "$(ie 31 "00$(fault other-rfsp && echo 07 || echo 06)")"
         amf "UE 1: UE Context Modification Request sent with UE-AMBR (DL, UL) Some((50000000, 40000000)) bps, RFSP index Some($(fault other-rfsp && echo 8 || echo 7)) (TS 38.413 §8.3.4)"
         ambr ;;
       *'{"subscCats":["verify-fenced"]}'*)
@@ -634,7 +756,10 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     answer 200 "$(fault no-smf-data && echo '{}' || echo '{"pduSessions": {"1": {"dnn": "internet", "smfInstanceId": "6b1d7e3c-0000-4000-8000-000000000001", "plmnId": {"mcc": "999", "mnc": "70"}, "singleNssai": {"sst": 1}}}}')" ;;
   "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/ue-context-in-amf-data")
     if has marked && ! fault still-named; then answer 404 '{}'; else answer 200 '{}'; fi ;;
+  "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/am-data")
+    answer 200 "{\"subscribedUeAmbr\": $(bit_rates 400 500)}" ;;
   "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/sm-data")
+    if has long || has double; then answer 200 "[{\"dnnConfigurations\": {\"internet\": {\"sessionAmbr\": $(bit_rates 40 50)}}}]"; exit; fi
     answer 200 "[{\"dnnConfigurations\": {\"internet\": {$(has framed && ! fault no-route && echo '"ipv4FrameRouteList": [{"ipv4Mask": "192.0.2.0/24"}]')}}}]" ;;
   "exec deploy/pcf -c pcf -- curl "*"/nudm-sdm/v2/imsi-999700000000101/smf-select-data")
     answer 200 "{\"subscribedSnssaiInfos\": {\"1\": {\"dnnInfos\": [{\"dnn\": \"internet\"$(has framed && ! fault no-breakout && echo ', "lboRoamingAllowed": true')}]}}}" ;;
@@ -673,7 +798,7 @@ restored() { # DIR: the NFs have their configuration back, and the first UE is o
 }
 passes plmns resync guti paged dnn slice sos policy ambr area barred withdrawn silent create congestion \
   steering update result purge outage emergency loss takeover framed nested quiet configured slice-groups instances other-nrf nsag report \
-  rules group static qos ended idle rat mico edrx
+  rules group static qos ended idle rat setup forbidden limited restricted restore ambr-number-kinds mico edrx
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
 python3 - "${T}" <<'PY' && ok "what the NFs and ue-core are given" || nok "what the NFs and ue-core are given"
 import sys, yaml
@@ -956,6 +1081,43 @@ no-answer|edrx|in a window: gNB=yes ping=no
 long-default|edrx|10.24 s: given=no
 refused-default|edrx|paged at once=2/3
 stays-connected|edrx|ue-core is not idle
+no-capture|setup|no capture: no packet socket
+early-ambr|setup|registered: ambr=1000000000/1000000000
+no-list|setup|registered: nothing
+no-ambr|setup|first session: none
+ambr-twice|setup|second: 1000000000/1000000000
+other-rfsp|setup|policy: ambr=50000000/40000000 rfsp=8
+no-priority|setup|registered: ambr=none rfsp=none
+no-policy-data|setup|the policy data is not stored
+stays-connected|setup|ue-core is not idle
+no-emergency|forbidden|emergency: registered=no
+bar-later|forbidden|connected: nothing registered=yes
+other-bar|forbidden|connected: cause=11 registered=no
+bar-forgotten|forbidden|back: nothing registered=yes
+no-record|forbidden|the area is not forbidden
+no-emergency|limited|refused: cause=15; emergency: registered=no
+other-bar|limited|refused: cause=11
+not-told|restricted|connected: UE=nothing gNB=nothing
+gnb-not-told|restricted|connected: UE=not:000001 gNB=none
+stays-connected|restricted|ue-core is not idle
+paged-anyway|restricted|refused=no pages=1
+still-fenced|restricted|ended: ping=no
+list-stays|restricted|ended: ping=yes UE=none
+accept-without-area|restricted|anew: UE=none gNB=not:000001
+not-restricted|restricted|session sent back=no
+stays-connected|restore|ue-core is not idle
+no-shell|restore|the UDR did not start again
+amf-not-told|restore|idle: told=no
+still-waits|restore|has no registration at the UDR
+subscriptions-gone|restore|idle: told=yes restored=yes notifications=0
+two-subscriptions|restore|idle: told=yes restored=yes notifications=2
+udm-stays|restore|the UDM is not off
+told-once|restore|UDM back: told=no
+no-answer|restore|registered=yes ping=no
+long-is-zero|ambr-number-kinds|NumberLong: UE 200 {'uplink': '0 Mbps', 'downlink': '0 Mbps'}
+double-is-zero|ambr-number-kinds|Double: UE 200 {'uplink': '0 Mbps', 'downlink': '0 Mbps'}
+no-ambr|ambr-number-kinds|gNB= session
+session-ignored|ambr-number-kinds|gNB=500000000/400000000 session
 FAULTS
 grep -q '^PASS result: ' <(run removal-noted result removal-noted; cat "${T}/removal-noted/log") && ok "a result that is marked as removed" || nok "a result that is marked as removed"
 stops_all <<'STOPS'

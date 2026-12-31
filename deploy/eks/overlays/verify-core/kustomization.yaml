@@ -12,6 +12,8 @@
 #   cases-slice.sh     the cases with network slices: the AMF with the NSSF, SMFs and NRFs
 #   cases-smf.sh       the cases of the SMF and the PCF
 #   cases-power.sh     the cases of a UE in MICO mode or with extended DRX
+#   cases-n2.sh        the cases that look at N2, and more of the AMF with the UDM
+#   n2.py              what a capture at the gNB says for them, without its octets
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
 # The NFs, the gNB and the first UE are those of the demo base. scenario.sh writes the
@@ -25,6 +27,24 @@ resources:
   - ue-core.yaml
   - slice-nfs.yaml
 patches:
+  # cases-n2.sh captures N2 at the gNB, which needs NET_RAW.
+  - target:
+      kind: Deployment
+      name: gnb
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: gnb
+      spec:
+        template:
+          spec:
+            containers:
+              - name: gnb
+                securityContext:
+                  capabilities:
+                    add:
+                      - NET_RAW
   # The UPF takes the associations of these SMFs too.
   - target:
       kind: Deployment
