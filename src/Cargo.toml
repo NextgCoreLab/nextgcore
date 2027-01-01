@@ -12,6 +12,7 @@ members = [
     "libs/nextgcore-gtp",
     "libs/nextgcore-pfcp",
     "libs/nextgcore-nas",
+    "libs/nextgcore-sms",
     "libs/nextgcore-sbi",
     "libs/nextgcore-diameter",
     "libs/nextgcore-radius",
@@ -208,6 +209,7 @@ nextgcore-crypt = { path = "libs/nextgcore-crypt" }
 nextgcore-gtp = { path = "libs/nextgcore-gtp" }
 nextgcore-pfcp = { path = "libs/nextgcore-pfcp" }
 nextgcore-nas = { path = "libs/nextgcore-nas" }
+nextgcore-sms = { path = "libs/nextgcore-sms" }
 nextgcore-sbi = { path = "libs/nextgcore-sbi" }
 nextgcore-diameter = { path = "libs/nextgcore-diameter" }
 nextgcore-radius = { path = "libs/nextgcore-radius" }

@@ -29,6 +29,7 @@ rustup install nightly
 | `fuzz_nrppa_message` | NRPPa | NG-RAN positioning: generated codec (`nextgcore-nrppa-gen`) |
 | `fuzz_lpp_message` | LPP | UE positioning: generated codec (`nextgcore-lpp-gen`) |
 | `fuzz_ucmf_capability` | TS 38.331 / TS 36.331 UE radio capability | The UCMF's transcoding and paging derivation (`nextgcore-ucmfd/src/rac.rs`) |
+| `fuzz_sms_message` | CP/RP layer, SMS TPDUs | Short messages in the NAS SMS container (`nextgcore-sms`) |
 
 Every target calls the real library decoders (the PFCP/GTP/NAS/Diameter targets
 pick one decoder per input from its first byte). This directory is its own cargo
@@ -103,3 +104,4 @@ mkdir -p corpus/fuzz_pfcp_message/
 - Diameter: RFC 6733, 3GPP TS 29.272/273/212/214/229
 - NGAP: 3GPP TS 38.413; S1AP: 3GPP TS 36.413
 - NRPPa: 3GPP TS 38.455; LPP: 3GPP TS 37.355
+- SMS: 3GPP TS 24.011, TS 23.040
