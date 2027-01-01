@@ -9,7 +9,10 @@ ue auth-failure        Sending Authentication Failure (cause #{})
 ue auth-rejected       Authentication Reject without integrity protection: the TA is barred until T3247 expires, the USIM stays valid (event {} of {USIM_INVALID_EVENTS_MAX})
 ue wait-time           T302 started ({wait_time_s} s)
 ue rrc-setup           Received RRC Setup from cell {} (tid {})
+# The RRC and the NAS of a UE each write this one: one release is two lines. To count UEs there is
+# the next one, which is there once for each release by the gNB.
 ue rrc-released        RRC connection released
+ue rrc-release         Received RRC Release from cell {cell_id}
 ue suspended           Suspended to RRC_INACTIVE: I-RNTI={:#x}, t380={:?} min, RNA of {} cell(s), NCC={}
 ue resumed             RRC resume complete on cell {}
 ue resume-fallback     RRCSetup received during resume

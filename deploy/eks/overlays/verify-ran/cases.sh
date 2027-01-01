@@ -106,7 +106,7 @@ case_access_barring() {
     'uac_barring: {info_sets: [{factor_percent: 50, time_s: 4, checked_identities: []}], common: [{access_category: 7, info_set: 1}]}' || return
   start_ues 20 1010 && await_n 180 20 ue session-active || { seen="${seen:-the UEs have no sessions: $(count ue session-active)}"; return; }
   before="$(count ue barred)"
-  await_n 90 20 ue rrc-released || { seen="idle: $(count ue rrc-released)"; return; }
+  await_n 90 20 ue rrc-release || { seen="idle: $(count ue rrc-release)"; return; }
   # Each UE has one packet to send, all at once. The first one waits in the UE.
   # shellcheck disable=SC2016  # expanded in the pod
   good="$(on ue-ran sh -c 'for t in $(ls /sys/class/net | grep uesimtun); do

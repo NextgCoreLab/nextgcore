@@ -155,6 +155,7 @@ update-served old-connection goes-on=0 told=0 registered=1
 -ue.default-nssai inactive-paging update=0
 late-paging inactive-paging released-after=2
 registration-barred access-barring at-registration=1
+-ue.rrc-release access-barring idle: 0
 -ue.barred access-barring barred=0 t390=wrong
 long-t390 access-barring t390=wrong
 one-silent access-barring ping=19
