@@ -3,6 +3,7 @@
 use crate::address::{Address, NumberingPlan, TypeOfNumber};
 use crate::cp::{CpMessage, TransactionId};
 use crate::data_coding::DataCoding;
+use crate::gsm7;
 use crate::rp::{RpCause, RpMessage};
 use crate::time::{EnhancedPeriod, Timestamp, ValidityPeriod};
 use crate::tpdu::{
@@ -254,6 +255,10 @@ fn read_all(tpdu: &Tpdu) {
     if let Some(u) = user_data {
         let _ = u.ucs2();
         let _ = u.header().and_then(|h| h.concatenation());
+        if let Ok(septets) = u.septets() {
+            let text = gsm7::decode(&septets);
+            assert_eq!(gsm7::decode(&gsm7::encode(&text).unwrap()), text);
+        }
         // exactly one reading, and the decoder has checked its length
         assert_eq!(u.septets().is_ok(), u.in_septets());
         assert_eq!(u.octets().is_ok(), !u.in_septets());

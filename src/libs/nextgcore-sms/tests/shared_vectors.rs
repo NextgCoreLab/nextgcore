@@ -1,43 +1,24 @@
-//! `shared-vectors.txt` is the same file as in nextgsim, whose codec was written apart from this
-//! one. Every vector is a whole CP message, so the payload container of a NAS transport message.
+//! `shared-vectors.txt` and `shared-text-vectors.txt` are the same files as in nextgsim, whose codec
+//! was written apart from this one. Every vector of the first is a whole CP message, so the payload container of a NAS transport message.
 //! Each value of a line is compared with the decoded message, and the message is coded again.
 
 use nextgcore_sms::address::{Address, TypeOfNumber};
 use nextgcore_sms::cp::CpMessage;
+use nextgcore_sms::gsm7;
 use nextgcore_sms::rp::RpMessage;
 use nextgcore_sms::time::{Timestamp, ValidityPeriod};
 use nextgcore_sms::tpdu::{Carrier, Tpdu};
-use nextgcore_sms::user_data::UserData;
+use nextgcore_sms::user_data::{ConcatenationReference, UserData};
 use nextgcore_sms::Direction;
 use std::collections::BTreeMap;
 
 type Fields = BTreeMap<&'static str, String>;
 
-/// Enough of the GSM 7 bit default alphabet for the vectors: these characters have their ASCII
-/// codes (TS 23.038 clause 6.2.1), and three are in the extension table (clause 6.2.1.1)
-fn text(septets: &[u8]) -> String {
-    let mut out = String::new();
-    let mut septets = septets.iter();
-    while let Some(septet) = septets.next() {
-        out.push(match septet {
-            0x1b => match septets.next() {
-                Some(0x28) => '{',
-                Some(0x29) => '}',
-                Some(0x65) => '€',
-                other => panic!("no vector has {other:?} of the extension table"),
-            },
-            c if c.is_ascii_alphanumeric() => char::from(*c),
-            c => panic!("no vector has {c:#x}"),
-        });
-    }
-    out
-}
-
 fn address(a: &Address) -> String {
     match (a.digits(), a.type_of_number()) {
         (Some(digits), TypeOfNumber::International) => format!("+{digits}"),
         (Some(digits), _) => digits,
-        (None, _) => text(&a.septets().unwrap()),
+        (None, _) => gsm7::decode(&a.septets().unwrap()),
     }
 }
 
@@ -50,14 +31,17 @@ fn time(t: Timestamp) -> String {
     format!("20{y}-{m}-{d}T{h}:{min}:{s}{sign}{hours:02}:{minutes:02}")
 }
 
-fn user_data(u: &UserData, out: &mut Fields) {
-    out.insert("tp_udl", u.length().to_string());
-    let text = if u.in_septets() {
-        text(&u.septets().unwrap())
+fn text(u: &UserData) -> String {
+    if u.in_septets() {
+        gsm7::decode(&u.septets().unwrap())
     } else {
         u.ucs2().unwrap()
-    };
-    out.insert("text", text);
+    }
+}
+
+fn user_data(u: &UserData, out: &mut Fields) {
+    out.insert("tp_udl", u.length().to_string());
+    out.insert("text", text(u));
     if u.has_header() {
         let header = &u.raw()[..=usize::from(u.raw()[0])];
         out.insert("tp_udhi", "1".into());
@@ -212,6 +196,68 @@ fn shared_vectors() {
             .map(|(key, value)| (key, value.to_string()))
             .collect();
         assert_eq!(decoded, Some((expected, octets)), "{name}");
+    }
+    assert_eq!(count, 29, "vectors read");
+}
+
+/// The user data alone: read in the unit of its TP-DCS, and written from its text
+#[test]
+fn shared_text_vectors() {
+    let lines = include_str!("shared-text-vectors.txt")
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let mut count = 0;
+    for line in lines {
+        // the text comes last and may have the separator in it
+        let columns: Vec<&str> = line.splitn(7, " | ").collect();
+        let [name, dcs, udhi, udl, ud, part, escaped] = columns[..] else {
+            panic!("seven columns expected: {line}");
+        };
+        let mut expected = String::new();
+        let mut chars = escaped.chars();
+        while let Some(c) = chars.next() {
+            expected.push(match c {
+                '\\' => match chars.next() {
+                    Some('n') => '\n',
+                    Some('r') => '\r',
+                    Some('f') => '\u{c}',
+                    Some('\\') => '\\',
+                    other => panic!("{name}: {other:?}"),
+                },
+                c => c,
+            });
+        }
+        let first = 0x01 | u8::from(udhi == "1") << 6;
+        let (dcs, length) = (hex::decode(dcs).unwrap()[0], udl.parse().unwrap());
+        let mut octets = vec![first, 0, 1, 0x91, 0xf1, 0, dcs, length];
+        octets.extend(hex::decode(ud).unwrap());
+        let tpdu = Tpdu::decode(Direction::MsToNetwork, Carrier::RpData, &octets).unwrap();
+        assert_eq!(tpdu.encode(), Ok(octets), "{name}");
+        let Tpdu::Submit(submit) = tpdu else {
+            panic!("{name}");
+        };
+        let u = &submit.user_data;
+        assert_eq!(text(u), expected, "{name}");
+        let header = u.header();
+        let concatenation = header.as_ref().and_then(|h| h.concatenation());
+        let found = concatenation.map_or("-".into(), |c| {
+            let (bits, reference) = match c.reference {
+                ConcatenationReference::Short(r) => (8, u16::from(r)),
+                ConcatenationReference::Long(r) => (16, r),
+            };
+            format!("{bits}:{reference}:{}:{}", c.total, c.sequence)
+        });
+        assert_eq!(found, part, "{name}");
+        // these are not what a sender writes: unknown escapes, and a header that is ignored
+        if !matches!(name, "escape-unknown" | "escape-twice" | "part-broken") {
+            let again = if u.in_septets() {
+                UserData::from_septets(header.as_ref(), &gsm7::encode(&expected).unwrap())
+            } else {
+                UserData::from_ucs2(header.as_ref(), &expected)
+            };
+            assert_eq!(again.as_ref(), Ok(u), "{name}");
+        }
+        count += 1;
     }
     assert_eq!(count, 29, "vectors read");
 }

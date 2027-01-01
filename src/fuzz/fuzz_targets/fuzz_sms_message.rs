@@ -12,6 +12,7 @@
 use libfuzzer_sys::fuzz_target;
 use nextgcore_sms::address::Address;
 use nextgcore_sms::cp::CpMessage;
+use nextgcore_sms::gsm7;
 use nextgcore_sms::rp::RpMessage;
 use nextgcore_sms::tpdu::{Carrier, Tpdu};
 use nextgcore_sms::user_data::UserData;
@@ -100,6 +101,10 @@ fn read_user_data(user_data: &UserData) {
     assert_eq!(user_data.septets().is_ok(), user_data.in_septets());
     assert_eq!(user_data.octets().is_ok(), !user_data.in_septets());
     let _ = user_data.ucs2();
+    if let Ok(septets) = user_data.septets() {
+        let text = gsm7::decode(&septets);
+        assert_eq!(gsm7::encode(&text).map(|s| gsm7::decode(&s)), Ok(text));
+    }
     let _ = user_data.header().and_then(|h| h.concatenation());
 }
 

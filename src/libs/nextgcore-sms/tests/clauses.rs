@@ -3,6 +3,7 @@
 use nextgcore_sms::address::{Address, NumberingPlan, TypeOfNumber};
 use nextgcore_sms::cp::{self, CpCause, CpMessage, TransactionId};
 use nextgcore_sms::data_coding::{Alphabet, DataCoding};
+use nextgcore_sms::gsm7;
 use nextgcore_sms::rp::{self, Attempt, RpCause, RpMessage};
 use nextgcore_sms::time::{relative_period, EnhancedPeriod, Timestamp, ValidityPeriod};
 use nextgcore_sms::tpdu::{
@@ -133,14 +134,68 @@ fn data_coding() {
         (&[0xf4, 0xf7], Data8, false),
     ] {
         for dcs in values {
-            let expected = DataCoding {
-                alphabet,
-                compressed,
-            };
-            assert_eq!(DataCoding::of(*dcs), expected, "{dcs:#x}");
+            let coding = DataCoding::of(*dcs);
+            assert_eq!(
+                (coding.alphabet, coding.compressed),
+                (alphabet, compressed),
+                "{dcs:#x}"
+            );
             let septets = alphabet == Gsm7 && !compressed;
             assert_eq!(DataCoding::of(*dcs).counts_septets(), septets, "{dcs:#x}");
         }
+    }
+}
+
+/// TS 23.038 clause 4: a class is there with bit 4 of general data coding, and in the last group
+#[test]
+fn message_class() {
+    for (dcs, class) in [
+        (0x00, None),
+        (0x03, None),
+        (0x10, Some(0)),
+        (0x15, Some(1)),
+        (0x7a, Some(2)),
+        (0xf0, Some(0)),
+        (0xf7, Some(3)),
+        // reserved character set, reserved group, message waiting
+        (0x1f, None),
+        (0x93, None),
+        (0xd9, None),
+        (0xe1, None),
+    ] {
+        assert_eq!(DataCoding::of(dcs).class, class, "{dcs:#x}");
+    }
+}
+
+/// TS 23.038 clauses 6.2.1 and 6.2.1.1: what a receiver shows for codes without a character
+#[test]
+fn codes_of_the_alphabet() {
+    for code in 0..0x80 {
+        let text = gsm7::decode(&[code]);
+        assert_eq!(text.chars().count(), 1);
+        if code != 0x1b {
+            assert_eq!(gsm7::encode(&text), Ok(vec![code]), "{code:#x}");
+        }
+        // behind the escape: a character of its own, a space, or that of the default alphabet
+        let extended = gsm7::decode(&[0x1b, code]);
+        match code {
+            0x0a | 0x14 | 0x28 | 0x29 | 0x2f | 0x3c..=0x3e | 0x40 | 0x65 => {
+                assert_ne!(extended, text);
+                assert_eq!(gsm7::encode(&extended), Ok(vec![0x1b, code]), "{code:#x}");
+            }
+            0x1b => assert_eq!(extended, " "),
+            _ => assert_eq!(extended, text, "{code:#x}"),
+        }
+    }
+    assert_eq!(gsm7::decode(&[0x61, 0x1b]), "a ");
+    for text in ["ç", "П", "😀", "`", "\t", "a\u{1b}"] {
+        assert_eq!(
+            gsm7::encode(text),
+            Err(SmsError::Value(
+                "character of the GSM 7 bit default alphabet"
+            )),
+            "{text:?}"
+        );
     }
 }
 

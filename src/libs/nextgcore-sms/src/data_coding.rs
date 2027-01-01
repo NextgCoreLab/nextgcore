@@ -11,14 +11,16 @@ pub enum Alphabet {
     Ucs2,
 }
 
-/// The part of TP-DCS that says how to read the user data. The message class and the message
-/// waiting indications are for the mobile station and are not read here.
+/// What TP-DCS says about the user data. The message waiting indications and the mark for automatic
+/// deletion are for the mobile station and are not read here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DataCoding {
     /// The characters, before the compression if there is one
     pub alphabet: Alphabet,
     /// Compressed as in TS 23.042
     pub compressed: bool,
+    /// Message class, 0 to 3
+    pub class: Option<u8>,
 }
 
 impl DataCoding {
@@ -28,7 +30,9 @@ impl DataCoding {
         let plain = |alphabet| Self {
             alphabet,
             compressed: false,
+            class: None,
         };
+        let class = Some(dcs & 0b11);
         match dcs >> 4 {
             // general data coding, and the same marked for automatic deletion
             0b0000..=0b0111 => {
@@ -41,12 +45,20 @@ impl DataCoding {
                 Self {
                     alphabet,
                     compressed: dcs & 1 << 5 != 0,
+                    class: class.filter(|_| dcs & 1 << 4 != 0),
                 }
             }
             // message waiting, the text in UCS2
             0b1110 => plain(Alphabet::Ucs2),
-            0b1111 if dcs & 1 << 2 != 0 => plain(Alphabet::Data8),
-            // reserved groups, message waiting with 7 bit text, and data coding with 7 bit text
+            0b1111 => Self {
+                class,
+                ..plain(if dcs & 1 << 2 != 0 {
+                    Alphabet::Data8
+                } else {
+                    Alphabet::Gsm7
+                })
+            },
+            // reserved groups, and message waiting with 7 bit text
             _ => plain(Alphabet::Gsm7),
         }
     }
