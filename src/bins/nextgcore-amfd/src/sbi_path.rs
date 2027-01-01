@@ -3022,6 +3022,19 @@ pub(crate) fn peer_client(nf: nextgcore_sbi::types::NfType, host: &str, port: u1
     crate::attach_oauth2(capped_client(host, port, max_response_body_for(nf)), nf)
 }
 
+/// [`peer_client`] whose connection attempts end after `connect`.
+pub(crate) fn peer_client_within(
+    nf: nextgcore_sbi::types::NfType,
+    host: &str,
+    port: u16,
+    connect: std::time::Duration,
+) -> SbiClient {
+    let config = nextgcore_sbi::security::sbi_peer_client_config(host, port)
+        .with_max_response_body(max_response_body_for(nf))
+        .with_connect_timeout(connect);
+    crate::attach_oauth2(SbiClient::new(config), nf)
+}
+
 /// [`peer_client`] for a `producer`, which may be one that the SCP finds (#2931).
 pub(crate) fn producer_client(producer: &Producer, nf: nextgcore_sbi::types::NfType) -> SbiClient {
     match producer {
