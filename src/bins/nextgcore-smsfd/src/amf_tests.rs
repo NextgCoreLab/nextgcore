@@ -1,5 +1,5 @@
 use super::*;
-use crate::stand_in::{StandIn, AMF_ID, REACH, TRANSFER};
+use crate::stand_in::{StandIn, AMF_ID, MOVED_PRODUCER, REACH, TRANSFER};
 
 const SUPI: &str = "imsi-999700000000001";
 
@@ -66,9 +66,9 @@ async fn a_refusal_says_whether_the_ue_is_only_busy() {
 
 #[tokio::test]
 async fn an_amf_that_moved_is_searched_again() {
+    let _alone = MOVED_PRODUCER.lock().await;
     let (core, amfs) = start().await;
-    // Nothing listens at port 1.
-    core.was_at(1);
+    core.was_at(nextgcore_sbi::test_support::refused_port());
     failed(amfs.reach(AMF_ID, SUPI).await);
     assert_eq!(amfs.reach(AMF_ID, SUPI).await, Ok(()));
     assert_eq!(core.searches(), 2);

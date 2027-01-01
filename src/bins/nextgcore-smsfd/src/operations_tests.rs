@@ -355,6 +355,7 @@ async fn sms_that_comes_back_leaves_one_subscription_at_the_udm() {
 /// Only this test uses the global context, which is the one that the client asks.
 #[tokio::test]
 async fn a_udm_that_has_moved_is_found_again() {
+    let _alone = MOVED_PRODUCER.lock().await;
     let udm = StandIn::start().await;
 
     udm.was_at(nextgcore_sbi::test_support::refused_port());

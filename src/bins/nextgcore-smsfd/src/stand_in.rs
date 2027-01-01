@@ -33,6 +33,11 @@ pub const ROUTE: &str = "route";
 pub const REACH: &str = "reach";
 pub const TRANSFER: &str = "transfer";
 
+/// For a test that sends to a producer that is not there. The client then uses the context of
+/// the process, whose search for producers belongs to one of these tests: another one that
+/// runs it at the same time would take the connection with it when it ends.
+pub static MOVED_PRODUCER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Default)]
 struct State {
     management: Value,
