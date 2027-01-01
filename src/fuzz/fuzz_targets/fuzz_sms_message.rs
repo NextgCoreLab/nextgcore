@@ -96,7 +96,9 @@ fn read_address(address: &Address) {
 }
 
 fn read_user_data(user_data: &UserData) {
-    let _ = (user_data.septets(), user_data.octets(), user_data.ucs2());
+    // the decoder has checked that one of the two readings of the length fits
+    assert!(user_data.septets().is_ok() || user_data.octets().is_ok());
+    let _ = user_data.ucs2();
     let _ = user_data.header().and_then(|h| h.concatenation());
 }
 

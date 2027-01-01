@@ -315,7 +315,9 @@ impl UserData {
             has_header,
             octets: octets.to_vec(),
         };
-        if has_header && (octets.is_empty() || out.header_octets() > octets.len()) {
+        // the header has to fit in one of the two readings of the length
+        let fits = out.septets().is_ok() || out.octets().is_ok();
+        if has_header && (octets.is_empty() || !fits) {
             return Err(SmsError::Length("user data header"));
         }
         Ok(out)
