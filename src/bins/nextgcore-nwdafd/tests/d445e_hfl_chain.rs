@@ -184,13 +184,18 @@ fn value<'a>(log: &'a str, key: &str) -> &'a str {
     log[at + key.len()..].split_whitespace().next().unwrap()
 }
 
-/// No log shows an access token or what follows a callback segment.
+/// No log shows an access token or what follows a callback segment: the path of a request is
+/// redacted, and the route has `{token}` there.
 fn no_secret(logs: &[String]) {
     for log in logs {
         assert!(!log.contains("eyJ"), "a JWT\n{log}");
+        assert!(!log.contains("forged"), "the token of a request\n{log}");
         for segment in ["/hfl-prov/", "/fl-train/"] {
             for rest in log.split(segment).skip(1) {
-                assert!(rest.starts_with("<redacted>"), "{segment}\n{log}");
+                let hidden = ["<redacted>", "{token}"]
+                    .iter()
+                    .any(|h| rest.starts_with(h));
+                assert!(hidden, "{segment}\n{log}");
             }
         }
     }
