@@ -1547,6 +1547,7 @@ fn handle_sdm_notify_callback(
     let mut groups_changed = false;
     let mut slices_changed = false;
     let mut for_ue = false;
+    let mut sms_changed = false;
     let outcome = guard.ue_store().with_mut(ue.id, |state| {
         // Again under the lock: a re-subscription may have replaced the token.
         if !admitted(&state.amf_ue) {
@@ -1594,6 +1595,9 @@ fn handle_sdm_notify_callback(
             if slices_changed {
                 state.subscribed_slices_changed();
             }
+            if let Some(is_subscribed) = new.sms_subscribed {
+                sms_changed = state.sms_subscription_changed(is_subscribed);
+            }
             result
         }))
     });
@@ -1610,6 +1614,9 @@ fn handle_sdm_notify_callback(
             before.queue_changes(&guard, ue.id, now);
             if slices_changed {
                 guard.subscribed_slices_changed_add(ue.id);
+            }
+            if sms_changed {
+                guard.sms_update_add(ue.id);
             }
             // Not for a UE that is deregistered now: it is not paged for the information.
             if for_ue {

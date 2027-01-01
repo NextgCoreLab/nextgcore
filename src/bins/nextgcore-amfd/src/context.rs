@@ -800,6 +800,8 @@ pub struct AmfContext {
     ue_ambr_modification_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The UEs whose service area restriction in use changed, for the NGAP task.
     service_area_update_queue: RwLock<std::collections::BTreeSet<u64>>,
+    /// The UEs that are to be told whether SMS is available, for the NGAP task.
+    sms_update_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The tracking areas whose slice groups changed, for the NGAP task (#3716).
     slice_groups_changed: RwLock<Vec<Tai5gs>>,
     subscribed_slices_changed: RwLock<std::collections::BTreeSet<u64>>,
@@ -1901,6 +1903,7 @@ impl AmfContext {
             connected_downlink_queue: RwLock::new(Vec::new()),
             ue_ambr_modification_queue: RwLock::new(std::collections::BTreeSet::new()),
             service_area_update_queue: RwLock::new(std::collections::BTreeSet::new()),
+            sms_update_queue: RwLock::default(),
             slice_groups_changed: RwLock::default(),
             subscribed_slices_changed: RwLock::default(),
             served_areas: RwLock::default(),
@@ -3287,6 +3290,18 @@ impl AmfContext {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q).into_iter().collect()
+    }
+
+    pub(crate) fn sms_update_add(&self, amf_ue_ngap_id: u64) {
+        let queue = self.sms_update_queue.write();
+        queue
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(amf_ue_ngap_id);
+    }
+
+    pub(crate) fn sms_update_drain(&self) -> std::collections::BTreeSet<u64> {
+        let queue = self.sms_update_queue.write();
+        std::mem::take(&mut *queue.unwrap_or_else(|e| e.into_inner()))
     }
 
     /// The tracking areas of the connected gNBs.

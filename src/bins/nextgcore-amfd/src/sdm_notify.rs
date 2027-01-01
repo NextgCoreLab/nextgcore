@@ -15,6 +15,9 @@
 //! (`AmfUe::smf_select_data`); a new PDU session is set up with what it says then
 //! ([`crate::smf_selection`]). One notification may change both.
 //!
+//! Of the `sms-data` the AMF keeps nothing: it acts on a change of `smsSubscribed` at once
+//! (`UeNasContext::sms_subscription_changed`, #3865).
+//!
 //! `sorInfo` and `upuInfo` are for the UE ([`crate::steering`]). They are taken in and not
 //! kept with the am-data. The answer does not wait for the UE. Information that cannot be
 //! coded for the UE is left out, with a warning, when the notification has other changes.
@@ -187,6 +190,8 @@ impl Touched {
 pub(crate) struct Applied {
     pub(crate) am_data: Option<Value>,
     pub(crate) smf_select_data: Option<Value>,
+    /// Whether the UE is subscribed to SMS over NAS.
+    pub(crate) sms_subscribed: Option<bool>,
     /// The information for the UE itself ([`crate::steering`]), `None` for one that is
     /// withdrawn. It is not a part of the am-data that the AMF keeps.
     pub(crate) for_ue: Vec<(Kind, Option<Waiting>)>,
@@ -228,6 +233,7 @@ pub(crate) fn applied(
         smf_select.cloned().unwrap_or_else(no_data),
         Touched::default(),
     );
+    let mut sms = (no_data(), Touched::default());
     let mut for_ue = Vec::new();
     let mut other_changes = false;
     for item in items {
@@ -240,6 +246,8 @@ pub(crate) fn applied(
             &mut am
         } else if names(resource, supi, "smf-select-data") {
             &mut smf
+        } else if names(resource, supi, "sms-data") {
+            &mut sms
         } else {
             return Err(NotApplied::NotSubscribed(
                 "the resourceId is not of a resource this AMF monitors for the UE".to_string(),
@@ -272,6 +280,7 @@ pub(crate) fn applied(
     }
     check_applicable(current, &am.0, &am.1)?;
     check_smf_select(smf_select, &smf.0, &smf.1)?;
+    let sms_subscribed = sms_subscription(&sms.0, &sms.1)?;
     let count = for_ue.len();
     let for_ue: Vec<(Kind, Option<Waiting>)> = for_ue
         .into_iter()
@@ -289,8 +298,30 @@ pub(crate) fn applied(
     Ok(Applied {
         am_data: changed(am),
         smf_select_data: changed(smf),
+        sms_subscribed,
         for_ue,
     })
+}
+
+/// Whether the UE is subscribed to SMS after a change of the sms-data, `None` without one. An
+/// `smsSubscribed` that is gone is no subscription.
+fn sms_subscription(after: &Value, touched: &Touched) -> Result<Option<bool>, NotApplied> {
+    const MEMBER: &str = "smsSubscribed";
+    if !touched.any() {
+        return Ok(None);
+    }
+    if !touched.whole && !touched.members.contains(MEMBER) {
+        return Err(NotApplied::NotAllowed(
+            "a change of an sms-data member that this AMF does not act on".to_string(),
+        ));
+    }
+    match &after[MEMBER] {
+        Value::Null => Ok(Some(false)),
+        Value::Bool(is_subscribed) => Ok(Some(*is_subscribed)),
+        _ => Err(NotApplied::Malformed(
+            "smsSubscribed is no boolean".to_string(),
+        )),
+    }
 }
 
 /// The information for the UE that `change`, of the am-data, is about, if it is one of the
@@ -306,7 +337,8 @@ fn for_the_ue(change: &Value) -> Option<(Kind, Option<Value>)> {
 }
 
 /// Whether `resource` (a `resourceId`, absolute or a path) is the data set `set` of `supi`,
-/// `/nudm-sdm/v2/{supi}/{set}`. This AMF subscribes to am-data and smf-select-data.
+/// `/nudm-sdm/v2/{supi}/{set}`. This AMF subscribes to am-data,
+/// smf-select-data and sms-data.
 fn names(resource: &str, supi: &str, set: &str) -> bool {
     let path = resource.split(['?', '#']).next().unwrap_or_default();
     let path = path.trim_end_matches('/');
@@ -599,6 +631,7 @@ mod tests {
             let want = Applied {
                 am_data: None,
                 smf_select_data: Some(of("ims")),
+                sms_subscribed: None,
                 for_ue: Vec::new(),
             };
             assert_eq!(got, Ok(want), "{changes}");
@@ -613,6 +646,7 @@ mod tests {
         let want = Applied {
             am_data: Some(json!({})),
             smf_select_data: Some(of("ims")),
+            sms_subscribed: None,
             for_ue: Vec::new(),
         };
         assert_eq!(apply(Some(&xr), both(&part)), Ok(want));
@@ -634,6 +668,48 @@ mod tests {
         for (data, items, status) in refusals {
             let got = apply(data, items.clone()).map_err(|e| e.status());
             assert_eq!(got, Err(status), "{items}");
+        }
+    }
+
+    /// Whether the UE is subscribed to SMS after a change of its sms-data.
+    #[test]
+    fn a_change_of_the_sms_subscription_is_applied_3865() {
+        let apply = |changes: Value| {
+            let n = json!({ "subscriptionId": "sub-1", "notifyItems": [{
+                "resourceId": format!("/nudm-sdm/v2/{SUPI}/sms-data"),
+                "changes": changes,
+            }]});
+            let applied = applied(SUPI, &held(json!({})), None, Some("sub-1"), &n);
+            applied.map(|a| a.sms_subscribed).map_err(|e| e.status())
+        };
+        let part = "/smsSubscribed";
+        for (change, wanted) in [
+            (
+                json!({ "op": "REPLACE", "path": part, "newValue": false }),
+                Ok(Some(false)),
+            ),
+            (
+                json!({ "op": "ADD", "path": part, "newValue": true }),
+                Ok(Some(true)),
+            ),
+            (
+                json!({ "op": "REPLACE", "path": "", "newValue": { "smsSubscribed": true } }),
+                Ok(Some(true)),
+            ),
+            (
+                json!({ "op": "REPLACE", "path": "", "newValue": {} }),
+                Ok(Some(false)),
+            ),
+            (
+                json!({ "op": "REPLACE", "path": part, "newValue": "yes" }),
+                Err(400),
+            ),
+            (
+                json!({ "op": "ADD", "path": "/sharedSmsSubsDataId", "newValue": "1-a" }),
+                Err(400),
+            ),
+        ] {
+            assert_eq!(apply(json!([change])), wanted, "{change}");
         }
     }
 

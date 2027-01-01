@@ -53,6 +53,8 @@ pub const AMF_ASSISTED_EVENTS: &[(&str, &str)] = &[
     ("LOSS_OF_CONNECTIVITY", "LOSS_OF_CONNECTIVITY"),
     ("LOCATION_REPORTING", "LOCATION_REPORT"),
     ("UE_REACHABILITY_FOR_DATA", "REACHABILITY_REPORT"),
+    // Of a UE that has an SMSF. That it gets one is for the UDM to report.
+    (crate::notify::REACHABLE_FOR_SMS, "REACHABILITY_REPORT"),
 ];
 
 /// The base (`scheme://host:port`) of this UDM's own SBI endpoint, for the
@@ -149,8 +151,8 @@ pub fn subs_change_path(ee_subscription_id: &str, token: &str) -> String {
 /// The `AmfEvent`s `sub` needs the AMF for (TS 29.518 §6.2.6.2.3), one per event type.
 ///
 /// - The location: the AMF reports changes of the TA, with a filter also those of the cell.
-/// - The reachability for data is "UE Reachability for DL Traffic" at the AMF. With
-///   `INDIRECT_REPORT` the UDM reports it itself (TS 29.503 Table 6.4.6.3.3-1).
+/// - The reachability for data, and for SMS, is "UE Reachability for DL Traffic" at the AMF. With
+///   `INDIRECT_REPORT` for the data the UDM reports it itself (TS 29.503 Table 6.4.6.3.3-1).
 fn amf_events(sub: &UdmEeSubscription) -> Vec<Value> {
     let body: Value = serde_json::from_str(&sub.raw).unwrap_or_default();
     let configurations = |event_type: &str| -> Vec<&Value> {
@@ -165,7 +167,8 @@ fn amf_events(sub: &UdmEeSubscription) -> Vec<Value> {
     let mut events = Vec::new();
     for (ee_type, amf_type) in AMF_ASSISTED_EVENTS {
         let configs = configurations(ee_type);
-        if configs.is_empty() {
+        // One event at the AMF is for the data and for SMS.
+        if configs.is_empty() || events.iter().any(|e: &Value| e["type"] == *amf_type) {
             continue;
         }
         let mut event = json!({ "type": amf_type });
@@ -178,8 +181,9 @@ fn amf_events(sub: &UdmEeSubscription) -> Vec<Value> {
                 }
             }
             "REACHABILITY_REPORT" => {
+                let for_data = configurations(crate::notify::REACHABLE);
                 let cfg = |member: &'static str| {
-                    configs
+                    for_data
                         .iter()
                         .map(move |c| &c["reachabilityForDataCfg"][member])
                 };
@@ -2172,6 +2176,8 @@ mod tests {
             amf_events(&UdmEeSubscription::for_ue("imsi-1", "http://nef/n", raw))
         };
         let reachability = |cfg: Value| json!({ "eventType": "UE_REACHABILITY_FOR_DATA", "reachabilityForDataCfg": cfg });
+        let for_data = json!({ "eventType": "UE_REACHABILITY_FOR_DATA" });
+        let for_sms = json!({ "eventType": "UE_REACHABILITY_FOR_SMS" });
         let ta = json!({ "type": "LOCATION_REPORT" });
         let cell = json!({ "type": "LOCATION_REPORT", "locationFilterList": ["TAI", "CELL_ID"] });
         let dl = json!({ "type": "REACHABILITY_REPORT", "reachabilityFilter": "UE_REACHABLE_DL_TRAFFIC" });
@@ -2185,12 +2191,12 @@ mod tests {
                 json!({ "1": location("CELL_LEVEL"), "2": location("TA_LEVEL") }),
                 vec![cell],
             ),
-            (
-                json!({ "1": { "eventType": "UE_REACHABILITY_FOR_DATA" } }),
-                vec![dl],
-            ),
+            (json!({ "1": for_data }), vec![dl.clone()]),
             (json!({ "1": direct }), vec![spaced]),
             (json!({ "1": indirect }), vec![]),
+            (json!({ "1": for_sms }), vec![dl.clone()]),
+            (json!({ "1": for_sms, "2": for_data }), vec![dl.clone()]),
+            (json!({ "1": for_sms, "2": indirect }), vec![]),
             (
                 json!({ "1": { "eventType": "PDN_CONNECTIVITY_STATUS" } }),
                 vec![],
@@ -2198,6 +2204,51 @@ mod tests {
         ] {
             assert_eq!(of(configs.clone()), wanted, "{configs}");
         }
+    }
+
+    /// The SMSF orders the reachability for SMS: the UDM reports it when an SMSF registers for
+    /// the UE, also while the AMF reports the activity of the UE.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM/AMF state
+    async fn the_reachability_for_sms_is_reported_3865() {
+        let supi = "imsi-001010000003865";
+        let _guard = setup(supi);
+        let (_amf, _) = real_amf("amf-3865").await;
+        let (_smsf, uri, seen) = nef_stub("sms3865").await;
+        let client = mock_udr();
+        assert_eq!(register(supi, "amf-3865", &client).await, 201);
+        let configs = json!({ "1": { "eventType": "UE_REACHABILITY_FOR_SMS" } });
+        let id = ee_subscribe(supi, &uri, configs).await;
+        let leg = leg_of(&id).expect("subscribed at the serving AMF");
+        let at_amf = amf_subscription(&leg.subscription_uri).expect("the AMF has it");
+        assert!(at_amf.reachability_filter.is_some());
+        assert_eq!(at_amf.notify_uri, uri);
+
+        let smsf = json!({
+            "smsfInstanceId": "smsf-1",
+            "plmnId": { "mcc": "001", "mnc": "01" },
+        });
+        for (n, access) in [UecmAccess::ThreeGpp, UecmAccess::Non3Gpp]
+            .into_iter()
+            .enumerate()
+        {
+            let answer = crate::uecm::process_smsf_registration(supi, &smsf, &client, access).await;
+            assert_eq!(answer.status, 201);
+            crate::notify_queue::wait_idle(supi).await;
+            assert_eq!(udm_raised(&seen), n + 1);
+            let last = bodies(&seen).pop().expect("a report");
+            let report = &last["reportList"][0];
+            assert_eq!(report["eventType"], "UE_REACHABILITY_FOR_SMS");
+            assert_eq!(
+                report["report"],
+                json!({ "smsfAccessType": access.access_type() })
+            );
+        }
+        // The registration of an AMF is not for SMS.
+        assert_eq!(register(supi, "amf-3865", &client).await, 200);
+        crate::notify_queue::wait_idle(supi).await;
+        assert_eq!(udm_raised(&seen), 2);
+        clear(supi);
     }
 
     /// #3023: the location and the reachability are subscribed at the AMF that serves the

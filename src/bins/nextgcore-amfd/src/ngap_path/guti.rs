@@ -23,6 +23,7 @@ impl UeNasContext {
     pub(super) fn has_update_owed(&self) -> bool {
         self.guti_reallocation_owed
             || self.service_area_owed
+            || self.amf_ue.sms.owed.is_some()
             || self.slice_groups_owed.is_some()
             || self.slice_change.owed.is_some()
     }

@@ -280,6 +280,9 @@ pub struct StoredUeContext {
     /// was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smsf: Option<Box<crate::sms::Smsf>>,
+    /// The same of `is_wanted`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wants_sms: bool,
     /// `AmfUe::mico`. Absent when it has none, and in a record written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mico: Option<crate::power_saving::Mico>,
@@ -1038,6 +1041,7 @@ impl NgapServer {
             am_data: ue.am_data.clone(),
             smf_select_data: ue.smf_select_data.clone(),
             smsf: ue.sms.smsf.clone(),
+            wants_sms: ue.sms.is_wanted,
             mico: ue.mico,
             extended_drx: ue.extended_drx,
             slice_information: ue.slice_information.clone(),
@@ -1479,6 +1483,7 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.am_data = rec.am_data.clone();
     ue.smf_select_data = rec.smf_select_data.clone();
     ue.sms.smsf = rec.smsf.clone();
+    ue.sms.is_wanted = rec.wants_sms;
     ue.slice_information = rec.slice_information.clone();
     ue.am_policy = rec.am_policy.clone();
     ue.assigned_tacs = rec.assigned_tacs.clone();

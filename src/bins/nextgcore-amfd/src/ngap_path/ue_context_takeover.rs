@@ -441,6 +441,9 @@ impl NgapServer {
         let Some(supi) = state.amf_ue.supi.clone() else {
             return;
         };
+        if taken_over {
+            self.bring_sms_here(amf_ue_ngap_id, matches!(via, TakeoverVia::Registration));
+        }
         let instance = self.amf_instance();
         let (plmn, region, set, pointer) = our.unwrap_or((
             state.amf_ue.nr_tai.plmn_id.clone(),
@@ -1032,6 +1035,7 @@ impl NgapServer {
             "UE {id} is served by another AMF of the set now; its context is \
              forgotten here, its sessions and policies stay with the new AMF"
         );
+        self.leave_sms_to_new_amf(id);
         if !state.cm_idle && state.is_bound() {
             if let Err(e) = self
                 .release_ue(

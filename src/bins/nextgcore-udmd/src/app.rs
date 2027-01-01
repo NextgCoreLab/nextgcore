@@ -3412,6 +3412,9 @@ fn unsupported_cause(ue_identity: &str, config: &serde_json::Value) -> Option<&'
     if !crate::notify::EE_EVENT_TYPES.contains(&event) {
         return Some(UNSUPPORTED_EVENT_TYPE);
     }
+    if config["reachabilityForSmsCfg"] == "REACHABILITY_FOR_SMS_OVER_IP" {
+        return Some(UNSUPPORTED_REPORT_OPTIONS);
+    }
     if event != crate::notify::LOCATION {
         return None;
     }
@@ -5626,7 +5629,7 @@ mod tests {
             ("NEF", &["nudm-sdm", "nudm-uecm", "nudm-ee", "nudm-pp"][..]),
             ("AMF", &["nudm-sdm", "nudm-uecm", "nudm-pp"]),
             ("SMF", &["nudm-sdm", "nudm-uecm"]),
-            ("SMSF", &["nudm-sdm", "nudm-uecm"]),
+            ("SMSF", &["nudm-sdm", "nudm-uecm", "nudm-ee"]),
             ("LMF", &["nudm-sdm"]),
             ("NWDAF", &["nudm-sdm", "nudm-uecm", "nudm-ee"]),
             ("HSS", &["nudm-uecm", "nudm-mt"]),

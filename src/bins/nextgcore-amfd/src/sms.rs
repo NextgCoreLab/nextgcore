@@ -52,6 +52,10 @@ pub struct SmsOverNas {
     pub smsf: Option<Box<Smsf>>,
     /// The NF instance ID of the SMSF that another AMF named in the UE context.
     pub named: Option<String>,
+    /// The last REGISTRATION REQUEST asked for SMS.
+    pub is_wanted: bool,
+    /// What a Configuration Update Command has to tell the UE: whether SMS is available.
+    pub owed: Option<bool>,
 }
 
 /// An SMSF that serves a UE.
@@ -388,7 +392,6 @@ async fn delete(supi: &str, smsf: &Smsf) -> SbiResult<()> {
 pub(crate) struct Uplink {
     pub(crate) amf_ue_ngap_id: u64,
     pub(crate) supi: String,
-    pub(crate) smsf: Smsf,
     pub(crate) message: Message,
     /// As in [`Request`].
     pub(crate) context: Value,
@@ -453,13 +456,24 @@ fn return_to_ue(uplink: Uplink) {
     });
 }
 
+/// The SMSF that serves the subscriber now.
+fn smsf_of(supi: &str) -> Option<Smsf> {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let all = ctx.ue_store().find_all_by_supi(supi);
+    all.iter().find_map(|(_, state)| state.smsf().cloned())
+}
+
 /// Give the SMSF an SMS. One that has lost the context of the UE gets it again, once.
 async fn uplink_sms(uplink: &Uplink) -> SbiResult<()> {
     let lost = |e: &SbiError| {
         matches!(e, SbiError::PeerStatus { status: 404, cause, .. }
             if cause.as_deref() == Some("CONTEXT_NOT_FOUND"))
     };
-    match post(uplink).await {
+    let none = || SbiError::RequestFailed("no SMSF serves the UE any more".to_string());
+    // Not the one of when it came: an SMS before it may have brought another activation.
+    let smsf = smsf_of(&uplink.supi).ok_or_else(none)?;
+    match post(uplink, &smsf).await {
         Err(e) if lost(&e) => {}
         other => return other,
     }
@@ -467,36 +481,59 @@ async fn uplink_sms(uplink: &Uplink) -> SbiResult<()> {
         "[{}] the SMSF has no context of the UE any more: SMS is activated again",
         log_ue(&uplink.supi)
     );
-    let smsf = uplink.smsf.clone();
-    let made = put(&uplink.supi, smsf, &uplink.context, uplink.priority).await;
-    let (now, answer) = match made {
-        Ok(activation) => (Some(activation), Ok(())),
-        Err(e) => (None, Err(e)),
-    };
-    replace(&uplink.supi, &uplink.smsf, now);
+    let (now, answer) =
+        match put(&uplink.supi, smsf.clone(), &uplink.context, uplink.priority).await {
+            Ok(activation) => (Some(activation), Ok(())),
+            Err(e) => (None, Err(e)),
+        };
+    replace(&uplink.supi, Some(&smsf), now);
     answer?;
-    post(uplink).await
+    post(uplink, &smsf_of(&uplink.supi).ok_or_else(none)?).await
 }
 
-/// The record of the UE that has `before` gets what `now` has made. Without such a record it is
-/// ended.
-fn replace(supi: &str, before: &Smsf, mut now: Option<Activation>) {
+/// The record of the UE that has `before` gets what `now` has made, or loses its SMSF, and the
+/// UE is told. Without such a record the new activation is ended.
+fn replace(supi: &str, before: Option<&Smsf>, mut now: Option<Activation>) {
+    let is_lost = now.is_none();
+    let mut new = None;
     let ctx = crate::context::amf_self();
     let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
     for (id, _) in ctx.ue_store().find_all_by_supi(supi) {
-        ctx.ue_store().with_mut(id, |state| {
+        let replaced = ctx.ue_store().with_mut(id, |state| {
             let sms = state.sms_mut();
-            if sms.smsf.as_deref() == Some(before) {
-                sms.smsf = now.take().map(|made| Box::new(made.take()));
+            if sms.smsf.as_deref() != before {
+                return false;
             }
+            if let Some(made) = now.take() {
+                new = Some(Box::new(made.take()));
+            }
+            sms.smsf = new.clone();
+            if is_lost {
+                sms.owed = Some(false);
+            }
+            true
         });
+        if is_lost && replaced == Some(true) {
+            ctx.sms_update_add(id);
+        }
+    }
+}
+
+/// How long the activation for a UE that came from another AMF may take. Nobody waits for it.
+const MOVE_WAIT: Duration = Duration::from_secs(20);
+
+/// This AMF serves the UE now: the SMSF, which had `before` from another AMF, is told.
+pub(crate) async fn bring_here(request: Request, before: Option<Smsf>) {
+    let supi = request.supi.clone();
+    match activate(request, MOVE_WAIT).await {
+        Outcome::Activated(made) => replace(&supi, before.as_ref(), Some(made)),
+        _ => replace(&supi, before.as_ref(), None),
     }
 }
 
 /// Nsmsf_SMService_UplinkSMS (TS 29.540 §5.2.2.4).
-async fn post(uplink: &Uplink) -> SbiResult<()> {
+async fn post(uplink: &Uplink, smsf: &Smsf) -> SbiResult<()> {
     const PART: &str = "sms";
-    let smsf = &uplink.smsf;
     let mut record = json!({
         "smsRecordId": unguessable_id(),
         "smsPayload": { "contentId": PART },
