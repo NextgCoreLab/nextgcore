@@ -40,6 +40,7 @@ const QUERIES: &[(&str, &str, &str)] = &[
     ("smfd/main.rs", "search_udms", "with the setting only to know who may notify a data loss"),
     ("smfd/pcf_selection.rs", "ask", "needs the profiles of the PCFs, for their set and their notifications"),
     ("smfd/policy.rs", "resolve_nsacf_endpoint", "one NSACF for all SMFs: it counts the sessions"),
+    ("smsfd/amf.rs", "discover", "the AMF that has the UE"),
     ("smsfd/udm.rs", "discover", NOT_WITH_THE_SETTING),
     ("tsctsf/actuation.rs", "resolve_pcf_endpoint", "always the same PCF: it has the application session"),
     ("udmd/sbi_path.rs", "nrf_answer", "the AUSF that has the KAUSF of a UE; without the setting the UDR"),

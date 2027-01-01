@@ -1,4 +1,4 @@
-//! A stand-in for the NRF and the UDM, and an SMSF that uses it.
+//! A stand-in for the NRF, the UDM and the AMF, and an SMSF that uses it.
 
 use crate::messages::Limits;
 use crate::operations::Smsf;
@@ -19,13 +19,19 @@ use std::time::Duration;
 
 pub const SMSF_ID: &str = "38650000-0000-4000-8000-00000000535f";
 
-/// The requests to the UDM, as the tests name them.
+pub const AMF_ID: &str = "38650000-0000-4000-8000-0000000000a1";
+
+/// The requests to the UDM and the AMF, as the tests name them.
 pub const REGISTER: &str = "register";
 pub const DEREGISTER: &str = "deregister";
 pub const MANAGEMENT: &str = "management";
 pub const SUBSCRIBE: &str = "subscribe";
 pub const UNSUBSCRIBE: &str = "unsubscribe";
 pub const RENEW: &str = "renew";
+pub const TRANSLATE: &str = "translate";
+pub const ROUTE: &str = "route";
+pub const REACH: &str = "reach";
+pub const TRANSFER: &str = "transfer";
 
 #[derive(Default)]
 struct State {
@@ -39,7 +45,9 @@ struct State {
     lifetime: Option<i64>,
     /// The data change after the next request of this name.
     change: Option<(&'static str, Value)>,
-    /// The port that the next search gives for the UDM, in place of the right one.
+    /// How often the NRF was asked.
+    searches: usize,
+    /// The port that the next search gives, in place of the right one.
     old_port: Option<u16>,
 }
 
@@ -59,6 +67,10 @@ pub fn subscribed(mo: bool, mt: bool) -> Value {
 
 fn name_of(method: &str, path: &str) -> &'static str {
     match method {
+        "GET" if path.ends_with("/id-translation-result") => TRANSLATE,
+        "POST" if path.ends_with("/registrations/send-routing-info-sm") => ROUTE,
+        "POST" if path.starts_with("/namf-mt/") && path.ends_with("/ue-reachind") => REACH,
+        "POST" if path.starts_with("/namf-comm/") && path.ends_with("/n1-n2-messages") => TRANSFER,
         "PUT" if path.ends_with("/registrations/smsf-3gpp-access") => REGISTER,
         "DELETE" if path.ends_with("/registrations/smsf-3gpp-access") => DEREGISTER,
         "GET" if path.ends_with("/sms-mng-data") => MANAGEMENT,
@@ -93,13 +105,24 @@ impl StandIn {
         }
     }
 
-    /// The next search finds the UDM at `port`, where it is not any more.
+    /// The next search finds the producer at `port`, where it is not any more.
     pub fn was_at(&self, port: u16) {
         lock(&self.state).old_port = Some(port);
     }
 
     pub fn port(&self) -> Option<u16> {
         self.nrf_uri.rsplit(':').next()?.parse().ok()
+    }
+
+    pub fn searches(&self) -> usize {
+        lock(&self.state).searches
+    }
+
+    /// The context of an NF that uses this NRF.
+    pub async fn sbi(&self) -> Arc<SbiContext> {
+        let sbi = SbiContext::new_isolated();
+        sbi.set_nrf_uri(&self.nrf_uri).await;
+        sbi
     }
 
     pub async fn smsf(&self, file: Option<&Path>) -> Arc<Smsf> {
@@ -178,7 +201,11 @@ impl StandIn {
 async fn answer(state: &Mutex<State>, request: &SbiRequest, port: u16) -> SbiResponse {
     let path = request.header.uri.split('?').next().unwrap_or_default();
     if path == "/nnrf-disc/v1/nf-instances" {
-        let port = lock(state).old_port.take().unwrap_or(port);
+        let port = {
+            let mut state = lock(state);
+            state.searches += 1;
+            state.old_port.take().unwrap_or(port)
+        };
         let service = |name: &str| {
             json!({"serviceInstanceId": name, "serviceName": name, "scheme": "http",
                 "nfServiceStatus": "REGISTERED",
@@ -187,12 +214,25 @@ async fn answer(state: &Mutex<State>, request: &SbiRequest, port: u16) -> SbiRes
         let udm = json!({"nfInstanceId": "38650000-0000-4000-8000-0000000000d1",
             "nfType": "UDM", "nfStatus": "REGISTERED", "ipv4Addresses": ["127.0.0.1"],
             "nfServices": [service("nudm-sdm"), service("nudm-uecm")]});
-        let found = json!({"validityPeriod": 3600, "nfInstances": [udm]});
+        let amf = json!({"nfInstanceId": AMF_ID,
+            "nfType": "AMF", "nfStatus": "REGISTERED", "ipv4Addresses": ["127.0.0.1"],
+            "nfServices": [service("namf-comm"), service("namf-mt")]});
+        let wanted = request.http.get_param("target-nf-type");
+        let of_type = if wanted.is_some_and(|t| t == "AMF") {
+            amf
+        } else {
+            udm
+        };
+        let found = json!({"validityPeriod": 3600, "nfInstances": [of_type]});
         return json_answer(200, &found);
     }
     let name = name_of(&request.header.method, path);
     let body = request.http.content.as_deref().unwrap_or("null");
-    let body = serde_json::from_str(body).expect("JSON");
+    let mut body: Value = serde_json::from_str(body).expect("JSON");
+    if let Some(part) = request.http.parts.first() {
+        body["part"] = json!({"id": part.content_id, "type": part.content_type,
+            "octets": hex::encode(&part.data)});
+    }
     let (delay, forced, management, expires) = {
         let mut state = lock(state);
         state.asked.push((name, body));
@@ -227,6 +267,10 @@ async fn answer(state: &Mutex<State>, request: &SbiRequest, port: u16) -> SbiRes
             json_answer(201, &held).with_header("Location", location)
         }
         RENEW => json_answer(200, &held),
+        TRANSLATE => json_answer(200, &json!({"supi": "imsi-999700000000002"})),
+        ROUTE => json_answer(200, &json!({"supi": "imsi-999700000000002"})),
+        REACH => json_answer(200, &json!({"reachability": "REACHABLE"})),
+        TRANSFER => json_answer(200, &json!({"cause": "N1_N2_TRANSFER_INITIATED"})),
         _ => SbiResponse::with_status(204),
     }
 }

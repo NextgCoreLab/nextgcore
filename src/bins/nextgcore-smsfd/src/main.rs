@@ -7,6 +7,7 @@
 //!
 //! An operation that is not there answers `501 NOT_IMPLEMENTED`, never a success.
 
+mod amf;
 mod callback;
 mod messages;
 mod metrics;
