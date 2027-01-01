@@ -94,6 +94,9 @@ def main():
     for line in sys.stdin:
         if line.startswith('tapping') or line.startswith('no '):
             print(line, end='', flush=True)
+        left = re.search(r' octets=(\d+) dscp=\d+ unread=(\d+)$', line)
+        if left:
+            print(f'unread octets={left[2]} of {left[1]}', flush=True)
         at = re.match(r'(in|out) .* ngap=initiating/(\d+) hex=([0-9a-f]+)$', line)
         if not at:
             continue

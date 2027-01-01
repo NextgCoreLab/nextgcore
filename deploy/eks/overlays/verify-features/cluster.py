@@ -65,8 +65,11 @@ def protected(message):
 
 
 def send(way, code, *ies):
+    said = f'octets=136 dscp=0 ngap=initiating/{code} hex={ngap(code, *ies).hex()}'
+    if fault('not-split') and code == 15 and 'redcap: true' in read('ue.yaml'):
+        said = 'octets=256 dscp=0 unread=120'
     with open(CAPTURE, 'a') as f:
-        f.write(f'{way} 10.0.0.2:38412 10.0.0.1:38412 dscp=0 ngap=initiating/{code} hex={ngap(code, *ies).hex()}\n')
+        f.write(f'{way} 10.0.0.2:38412 10.0.0.1:38412 {said}\n')
 
 
 def cell():

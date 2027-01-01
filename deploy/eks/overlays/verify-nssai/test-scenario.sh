@@ -106,6 +106,7 @@ reads "$(nas in 14 7e0201020304007e00420101)" 'accept allowed=none configured=no
 reads "$(nas in 14 7e0201020304007e0054)" ''
 reads 'create {"sst":2,"sd":"00000A"} {"sst": 1}' 'session 2/00000a:1'
 reads 'create {"sst":2} none' 'session 2'
+reads 'in 10.0.0.1:38412 10.0.0.2:38412 octets=256 dscp=0 unread=120' 'unread octets=120 of 256'
 reads 'create oops' 'unreadable request AttributeError'
 reads 'select nf-type=AMF&slice-info-request-for-registration={"requestedNssai":[{"sst":2}],"defaultConfiguredSnssaiInd":true}&home-plmn-id={"mcc":"001","mnc":"01"}' \
   'query requested=2 default-configured=yes home=001-01'
@@ -199,6 +200,7 @@ not-indicated|home unserved update roamer same mapped|request update slices=1 de
 one-for-all|update|request update slices=1:1,2:2 default-configured=no
 new-session|update|new sessions=1
 not-counted|mapped|counted 0 0
+not-split|home unserved update roamer same mapped|home: 2 line(s) of its capture were not read, see home.wire
 no-ping|update roamer same mapped|ping=no
 no-update|update same|no update in the other PLMN
 no-session|home unserved update roamer same mapped|has no session

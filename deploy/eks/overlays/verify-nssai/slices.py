@@ -124,6 +124,9 @@ def main():
     for line in sys.stdin:
         if line.startswith('tapping') or line.startswith('no '):
             print(line, end='', flush=True)
+        left = re.search(r' octets=(\d+) dscp=\d+ unread=(\d+)$', line)
+        if left:
+            print(f'unread octets={left[2]} of {left[1]}', flush=True)
         if re.match('select |create ', line):
             try:
                 print(asked(line), flush=True)

@@ -47,7 +47,9 @@ def ie(ident, value):
 def n2(way, code, nas):
     body = b'\0\0\1' + ie(38, bytes([len(nas)]) + nas)
     pdu = bytes([0, code, 0]) + (0x8000 | len(body)).to_bytes(2, 'big') + body
-    return f'{way} 10.0.0.2:38412 10.0.0.1:38412 dscp=0 ngap=initiating/{code} hex={pdu.hex()}'
+    if code == 14 and fault('not-split'):
+        return f'{way} 10.0.0.2:38412 10.0.0.1:38412 octets=256 dscp=0 unread=120'
+    return f'{way} 10.0.0.2:38412 10.0.0.1:38412 octets=136 dscp=0 ngap=initiating/{code} hex={pdu.hex()}'
 
 
 def protected(message):
