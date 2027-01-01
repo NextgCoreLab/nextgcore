@@ -172,13 +172,20 @@ async fn neither_the_text_nor_a_number_is_in_the_log() {
 
     let log = process.log();
     assert!(log.contains("TRACE") || log.contains("DEBUG"), "{log}");
-    let hex = |text: &[u8]| text.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let ucs2: Vec<u8> = TEXT.encode_utf16().flat_map(u16::to_be_bytes).collect();
-    let list = |octets: &[u8]| {
-        let octets: Vec<String> = octets.iter().map(u8::to_string).collect();
-        octets.join(", ")
+    let octets = |form: fn(&u8) -> String, between: &str| {
+        let octets: Vec<String> = ucs2[..8].iter().map(form).collect();
+        octets.join(between)
     };
-    let mut secrets = vec![TEXT.to_string(), hex(&ucs2[..8]), list(&ucs2[..8])];
+    let hex = |octet: &u8| format!("{octet:02x}");
+    let mut secrets = vec![
+        TEXT.to_string(),
+        octets(hex, ""),
+        octets(hex, " "),
+        octets(hex, ", "),
+        octets(|octet| format!("{octet:x}"), ", "),
+        octets(u8::to_string, ", "),
+    ];
     secrets.extend(NUMBERS.map(String::from));
     for (n, secret) in secrets.iter().enumerate() {
         let line = log.lines().find(|l| l.to_lowercase().contains(secret));
