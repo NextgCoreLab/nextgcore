@@ -7,15 +7,20 @@ const NUMBER: &str = "491700000002";
 async fn the_receiver_of_a_message_is_found_by_the_number() {
     let core = StandIn::start().await;
     let smsf = core.smsf(None).await;
-    let supi = Ok("imsi-999700000000002".to_string());
-    assert_eq!(smsf.udm.receiver(NUMBER).await, supi);
+    let receiver = |is_elsewhere| {
+        let supi = "imsi-999700000000002".to_string();
+        Ok(Receiver { supi, is_elsewhere })
+    };
+    assert_eq!(smsf.udm.receiver(NUMBER).await, receiver(false));
     assert_eq!(
         core.asked_with_bodies(),
         [(TRANSLATE, Value::Null), (ROUTE, json!({}))]
     );
+    core.routes_to("38650000-0000-4000-8000-0000000053ff");
+    assert_eq!(smsf.udm.receiver(NUMBER).await, receiver(true));
     // The UE is switched off: the message waits.
     core.answers(ROUTE, 404, "ABSENT_SUBSCRIBER_SM");
-    assert_eq!(smsf.udm.receiver(NUMBER).await, supi);
+    assert_eq!(smsf.udm.receiver(NUMBER).await, receiver(false));
 }
 
 #[tokio::test]

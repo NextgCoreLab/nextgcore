@@ -8,7 +8,7 @@ use crate::store::{NotKept, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -74,8 +74,8 @@ pub struct Message {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Taken {
     Stored(u64),
-    /// It was taken before.
-    Repeated,
+    /// It was taken before, at this time.
+    Repeated(i64),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -163,8 +163,8 @@ impl Messages {
         let now = message.stored_at;
         let mut waiting = self.lock();
         waiting.taken.retain(|_, at| now - *at < REPEATED_WITHIN);
-        if mark.is_some_and(|mark| waiting.taken.contains_key(&mark)) {
-            return Err(Ok(Taken::Repeated));
+        if let Some(at) = mark.and_then(|mark| waiting.taken.get(&mark)) {
+            return Err(Ok(Taken::Repeated(*at)));
         }
         let count = |is: &dyn Fn(&Message) -> bool| {
             waiting.by_id.values().filter(|h| is(&h.message)).count()
@@ -201,15 +201,26 @@ impl Messages {
         Some((*id, held.message.clone()))
     }
 
-    /// The receivers with a message that is to be tried at `now`.
-    pub fn due(&self, now: i64) -> Vec<String> {
+    /// How many messages wait for `to`.
+    pub fn count_for(&self, to: &str) -> usize {
         let waiting = self.lock();
         let kept = waiting.by_id.values().filter(|h| h.is_kept);
-        let due = kept.filter(|h| h.message.next_at <= now);
-        let mut due: Vec<String> = due.map(|h| h.message.to.clone()).collect();
-        due.sort_unstable();
-        due.dedup();
-        due
+        kept.filter(|h| h.message.to == to).count()
+    }
+
+    /// The receivers whose first message is to be tried at `now`. The others for the same
+    /// receiver wait for that one.
+    pub fn due(&self, now: i64) -> Vec<String> {
+        let waiting = self.lock();
+        let mut seen = HashSet::new();
+        let kept = waiting.by_id.values().filter(|h| h.is_kept);
+        let first = kept.filter(|h| seen.insert(h.message.to.as_str()));
+        let due = first.filter(|h| h.message.next_at <= now);
+        due.map(|h| h.message.to.clone()).collect()
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// The messages that are too old at `now`.

@@ -4,6 +4,7 @@
 
 use crate::callback;
 use crate::operations::{Activated, Deactivation, NotActivated, NotDeactivated, Smsf};
+use crate::relay::NoContext;
 use bytes::Bytes;
 use nextgcore_sbi::constants::content_type::APPLICATION_JSON;
 use nextgcore_sbi::constants::custom_header::SENDER_TIMESTAMP;
@@ -354,7 +355,10 @@ async fn answer(
             };
             Ok(deactivate(smsf, asked).await)
         }
-        Operation::UplinkSms => Ok(uplink(uplink_sms(supi, request)?)),
+        Operation::UplinkSms => {
+            let caller = caller(request, operation, production)?;
+            Ok(uplink(smsf, uplink_sms(supi, request)?, caller.as_deref()))
+        }
         Operation::Update | Operation::MtSms => Ok(not_built(operation.name())),
     }
 }
@@ -413,8 +417,21 @@ async fn deactivate(smsf: &Arc<Smsf>, asked: Deactivation) -> SbiResponse {
     }
 }
 
-fn uplink(_sms: UplinkSms) -> SbiResponse {
-    not_built(Operation::UplinkSms.name())
+fn uplink(smsf: &Arc<Smsf>, sms: UplinkSms, caller: Option<&str>) -> SbiResponse {
+    if sms.access == Some(Access::Non3Gpp) {
+        return not_built("SMS over non-3GPP access");
+    }
+    let taken = json!({
+        "smsRecordId": sms.record_id,
+        "deliveryStatus": "SMS_DELIVERY_SMSF_ACCEPTED",
+    });
+    match smsf.uplink(sms, caller) {
+        Ok(()) => SbiResponse::ok().with_body(taken.to_string(), APPLICATION_JSON),
+        Err(NoContext) => send_not_found(
+            "the requester has no UE context for SMS here",
+            Some("CONTEXT_NOT_FOUND"),
+        ),
+    }
 }
 
 /// The reference and the token of a notification URI.

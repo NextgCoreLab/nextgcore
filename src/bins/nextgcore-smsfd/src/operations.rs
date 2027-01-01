@@ -8,17 +8,20 @@
 //! that it ends, or after a newer one. `3gpp-Sbi-Sender-Timestamp` (TS 29.500 §6.11.2) says
 //! which was sent first. It is compared only between requests of one AMF.
 
+use crate::amf::Amfs;
 use crate::metrics::ACTIVATIONS;
 use crate::service::Activation;
 use crate::store::{Management, NotKept, Store, Subscription, UeContext};
+use crate::talk::{Talks, Timers};
 use crate::udm::{Refusal, Udm};
 use nextgcore_sbi::callback_auth::{token_eq, CallbackToken};
 use nextgcore_sbi::owner_binding::{same_nf_instance_id, unguessable_id};
 use nextgcore_sbi::types::NfType;
+use nextgcore_sms::address::Address;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 
 /// The time for all requests to the UDM of one activation. The AMF waits 3 s.
 const UDM_BUDGET: Duration = Duration::from_secs(2);
@@ -148,6 +151,13 @@ pub struct Deactivation {
 pub struct Smsf {
     pub udm: Udm,
     pub store: Store,
+    pub amfs: Amfs,
+    /// The number that a UE gets with each message (RP-OA).
+    pub service_centre: Address,
+    pub talks: Talks,
+    pub timers: Timers,
+    /// For each UE that is tried now.
+    pub attempts: Semaphore,
     joining: Joining,
     turns: Turns,
     /// The results of the changes that wait for their turn, by the SUPI.
@@ -156,8 +166,17 @@ pub struct Smsf {
 }
 
 impl Smsf {
-    pub fn new(udm: Udm, store: Store) -> Self {
+    pub fn new(udm: Udm, store: Store, service_centre: Address) -> Self {
+        let amfs = Amfs {
+            sbi: udm.sbi.clone(),
+            oauth2: udm.oauth2.clone(),
+        };
         Self {
+            amfs,
+            service_centre,
+            talks: Talks::default(),
+            timers: Timers::default(),
+            attempts: Semaphore::new(crate::delivery::AT_ONCE),
             udm,
             store,
             joining: Joining::default(),
@@ -201,8 +220,12 @@ impl Smsf {
     }
 
     pub async fn activate(self: &Arc<Self>, wanted: Activation) -> Result<Activated, NotActivated> {
-        let smsf = self.clone();
+        let (smsf, supi) = (self.clone(), wanted.supi.clone());
         let done = Self::to_the_end(async move { smsf.activate_in_turn(wanted).await }).await;
+        if matches!(done, Some(Ok(_))) {
+            // The UE has come back. What waits for it is tried at once.
+            self.deliver(&supi, true);
+        }
         let done = done.unwrap_or(Err(NotActivated::Unavailable));
         ACTIVATIONS.inc(&[match &done {
             Ok(Activated::Created { .. }) => "created",

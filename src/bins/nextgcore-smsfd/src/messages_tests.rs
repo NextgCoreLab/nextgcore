@@ -70,12 +70,12 @@ async fn a_repetition_is_known_for_ten_minutes_and_not_stored() {
     let store = Store::open(None, Limits::default());
     store.take(sms(ANNA, BEN, b"1", 1000)).await.expect("taken");
     let mut again = sms(ANNA, BEN, b"1", 1599);
-    assert_eq!(store.take(again.clone()).await, Ok(Taken::Repeated));
+    assert_eq!(store.take(again.clone()).await, Ok(Taken::Repeated(1000)));
     again.tpdu[0] |= REJECT_DUPLICATES;
-    assert_eq!(store.take(again.clone()).await, Ok(Taken::Repeated));
+    assert_eq!(store.take(again.clone()).await, Ok(Taken::Repeated(1000)));
     // Also when it has been delivered.
     store.finish(1).await.expect("kept");
-    assert_eq!(store.take(again.clone()).await, Ok(Taken::Repeated));
+    assert_eq!(store.take(again.clone()).await, Ok(Taken::Repeated(1000)));
     assert_eq!(store.messages.count(), 0);
     // Another text, another sender, and the same one later are new.
     for new in [
@@ -130,7 +130,7 @@ async fn what_waits_is_there_after_a_restart_with_its_times_and_its_repetition()
     let (id, message) = store.messages.first_for(BEN).expect("a message");
     assert_eq!((id, message.attempts, message.next_at), (2, 1, 1060));
     let again = store.take(sms(ANNA, BEN, b"2", 1100)).await;
-    assert_eq!(again, Ok(Taken::Repeated));
+    assert_eq!(again, Ok(Taken::Repeated(1000)));
     let next = store.take(sms(ANNA, BEN, b"3", 1100)).await;
     assert_eq!(next, Ok(Taken::Stored(3)));
 }
@@ -158,4 +158,18 @@ async fn a_message_that_is_not_written_yet_only_counts_for_the_limits() {
     assert!(store.messages.too_old(i64::MAX).is_empty());
     let second = store.take(sms(CARL, BEN, b"2", 0)).await;
     assert_eq!(second, Err(NotTaken::Full));
+}
+
+/// The ones behind it would only page a UE again that did not answer.
+#[tokio::test]
+async fn the_first_message_says_when_its_receiver_is_tried() {
+    let store = Store::open(None, Limits::default());
+    for (to, text) in [(BEN, b"1"), (BEN, b"2"), (CARL, b"3")] {
+        store.take(sms(ANNA, to, text, 0)).await.expect("taken");
+    }
+    store.postpone(1, 0).await.expect("kept");
+    assert_eq!(store.messages.due(0), [CARL]);
+    assert_eq!(store.messages.due(60), [BEN, CARL]);
+    store.finish(1).await.expect("kept");
+    assert_eq!(store.messages.due(0), [BEN, CARL]);
 }

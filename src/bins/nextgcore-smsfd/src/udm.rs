@@ -11,6 +11,7 @@ use nextgcore_sbi::delegated::{delegates, Producer, Wanted};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::nf_addressing::{read_instance_addresses, read_service_addresses};
 use nextgcore_sbi::oauth::OAuth2Client;
+use nextgcore_sbi::owner_binding::same_nf_instance_id;
 use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::subscriber::{self, Subscriber};
 use nextgcore_sbi::types::{NfType, SbiServiceType};
@@ -47,6 +48,14 @@ fn confirmed(response: &SbiResponse, now: i64) -> Option<Expiry> {
     let held: Value = serde_json::from_str(response.http.content.as_deref()?).ok()?;
     let at = rfc3339_to_epoch_signed(held["expires"].as_str()?)?;
     Some(Expiry::confirmed(at, now))
+}
+
+/// The receiver of a message.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Receiver {
+    pub supi: String,
+    /// It is at another SMSF. This one does not pass messages on.
+    pub is_elsewhere: bool,
 }
 
 /// Why the UDM did not do what it was asked.
@@ -184,9 +193,9 @@ impl Udm {
         })
     }
 
-    /// The SUPI of the subscriber with the number `digits`, who may receive messages. Whether
-    /// the UE is at an SMSF now makes no difference: the message waits.
-    pub async fn receiver(&self, digits: &str) -> Result<String, Refusal> {
+    /// The subscriber with the number `digits`, who may receive messages. When the UE is at no
+    /// SMSF now, the message waits.
+    pub async fn receiver(&self, digits: &str) -> Result<Receiver, Refusal> {
         let gpsi = format!("msisdn-{digits}");
         let supi = self.supi_of(&gpsi).await?;
         let path = format!(
@@ -200,7 +209,17 @@ impl Udm {
         // Without a cause it is not about the subscriber: the UDM refuses this SMSF, or does
         // not know the operation.
         match (response.status, cause(&response).as_deref()) {
-            (200, _) | (404, Some("ABSENT_SUBSCRIBER_SM")) => Ok(supi),
+            (200, _) => {
+                let text = response.http.content.as_deref().unwrap_or_default();
+                let info: Value = serde_json::from_str(text).unwrap_or_default();
+                let at = info["smsf3Gpp"]["smsfInstanceId"].as_str();
+                let is_elsewhere = at.is_some_and(|at| !same_nf_instance_id(at, &self.smsf_id));
+                Ok(Receiver { supi, is_elsewhere })
+            }
+            (404, Some("ABSENT_SUBSCRIBER_SM")) => Ok(Receiver {
+                supi,
+                is_elsewhere: false,
+            }),
             (404, Some("USER_NOT_FOUND")) => Err(Refusal::UnknownUser),
             (403, Some("SERVICE_NOT_PROVISIONED" | "SERVICE_NOT_ALLOWED")) => {
                 Err(Refusal::NotAllowed)

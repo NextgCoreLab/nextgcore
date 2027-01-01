@@ -9,14 +9,19 @@
 
 mod amf;
 mod callback;
+mod delivery;
 mod messages;
 mod metrics;
 mod operations;
+#[cfg(test)]
+mod phone;
+mod relay;
 mod renewal;
 mod service;
 #[cfg(test)]
 mod stand_in;
 mod store;
+mod talk;
 mod udm;
 
 use crate::messages::Limits;
@@ -32,6 +37,7 @@ use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::security::{SbiProfile, SbiSecurityPolicy};
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
 use nextgcore_sbi::types::{NfType, SbiServiceType, UriScheme};
+use nextgcore_sms::address::Address;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -152,8 +158,7 @@ struct Settings {
     nrf_uri: String,
     require_oauth2: bool,
     plmn: Plmn,
-    /// Digits, with a `+` before an international number.
-    service_centre: String,
+    service_centre: Address,
     limits: Limits,
 }
 
@@ -227,7 +232,7 @@ fn settle(args: &Args, yaml: Option<&str>) -> Result<Settings> {
             .or(sbi.oauth2.and_then(|o| o.require))
             .unwrap_or(false),
         plmn,
-        service_centre: centre,
+        service_centre: relay::address(&centre)?,
         limits,
     })
 }
@@ -370,6 +375,7 @@ async fn main() -> Result<()> {
     let smsf = Arc::new(Smsf::new(
         udm,
         Store::open(path.as_deref(), settings.limits),
+        settings.service_centre.clone(),
     ));
     smsf.follow_the_udm();
     let sbi_config = sbi_config.with_oauth2_callback_exemptions(vec![callback::exemption(&smsf)]);
@@ -385,7 +391,9 @@ async fn main() -> Result<()> {
 
     let _metrics = nextgcore_metrics::nf::serve_nf_metrics("SMSF", "SMSF_METRICS_PORT", {
         let smsf = smsf.clone();
-        Arc::new(move || metrics::render_prometheus(smsf.store.count()))
+        Arc::new(move || {
+            metrics::render_prometheus(smsf.store.count(), smsf.store.messages.count())
+        })
     })
     .await;
 
@@ -407,6 +415,7 @@ async fn main() -> Result<()> {
     )
     .await;
     let renewals = renewal::spawn(smsf.clone());
+    let deliveries = delivery::spawn(smsf.clone());
     log::info!("NextGCore SMSF ready (instance: {nf_instance_id})");
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -414,6 +423,7 @@ async fn main() -> Result<()> {
     }
     log::info!("Shutting down...");
     renewals.abort();
+    deliveries.abort();
     // TS 29.510 §5.2.2.4: the NRF knows it before the listener goes away.
     nextgcore_sbi::heartbeat::deregister_self().await;
     sbi_server
@@ -492,6 +502,8 @@ mod tests {
         Args::try_parse_from(centre.iter().chain(extra)).unwrap()
     }
 
+    use crate::relay::address;
+
     #[test]
     fn the_service_centre_must_be_a_number_and_has_no_default() {
         let none = Args::try_parse_from(["nextgcore-smsfd"]).unwrap();
@@ -500,8 +512,11 @@ mod tests {
             let yaml = format!("smsf:\n  service_centre: {centre}\n");
             settle(&none, Some(&yaml)).map(|s| s.service_centre)
         };
-        assert_eq!(with("\"+491700000001\"").unwrap(), "+491700000001");
-        assert_eq!(with("\"12345\"").unwrap(), "12345");
+        assert_eq!(
+            with("\"+491700000001\"").unwrap(),
+            address("+491700000001").unwrap()
+        );
+        assert_eq!(with("\"12345\"").unwrap(), address("12345").unwrap());
         for wrong in [
             "\"\"",
             "\"+\"",
@@ -513,7 +528,10 @@ mod tests {
             assert!(with(wrong).is_err(), "{wrong}");
         }
         let option = settle(&args(&[]), Some("smsf:\n  service_centre: \"12345\"\n"));
-        assert_eq!(option.unwrap().service_centre, "+491700000000");
+        assert_eq!(
+            option.unwrap().service_centre,
+            address("+491700000000").unwrap()
+        );
     }
 
     #[test]
@@ -628,9 +646,10 @@ mod tests {
 
     #[test]
     fn the_metrics_name_the_nf() {
-        let text = metrics::render_prometheus(3);
+        let text = metrics::render_prometheus(3, 4);
         assert!(text.contains("nf=\"smsf\""), "{text}");
         assert!(text.contains("\nsmsf_ue_contexts 3\n"), "{text}");
+        assert!(text.contains("\nsmsf_messages_waiting 4\n"), "{text}");
     }
 
     #[test]

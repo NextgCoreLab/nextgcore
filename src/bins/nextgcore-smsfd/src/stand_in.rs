@@ -3,6 +3,7 @@
 use crate::messages::Limits;
 use crate::operations::Smsf;
 use crate::store::Store;
+use crate::talk::Timers;
 use crate::udm::{now, Plmn, Udm};
 use nextgcore_sbi::context::SbiContext;
 use nextgcore_sbi::datetime::epoch_to_rfc3339_signed;
@@ -11,6 +12,7 @@ use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
 use nextgcore_sbi::server::SbiServer;
 use nextgcore_sbi::test_support::sbi_server_on_free_port;
+use nextgcore_sms::cp::CpMessage;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -45,7 +47,11 @@ struct State {
     answers: HashMap<&'static str, (u16, &'static str)>,
     delays: HashMap<&'static str, Duration>,
     asked: Vec<(&'static str, Value)>,
+    /// The CP messages for the UEs, and whether each was said to be the last one.
+    downlink: Vec<(String, CpMessage, bool)>,
     subscriptions: usize,
+    /// The SMSF of the receiver, if it is another one.
+    routes_to: Option<String>,
     /// In seconds: the UDM confirms an expiry after this time.
     lifetime: Option<i64>,
     /// The data change after the next request of this name.
@@ -119,6 +125,10 @@ impl StandIn {
         self.nrf_uri.rsplit(':').next()?.parse().ok()
     }
 
+    pub fn routes_to(&self, smsf_id: &str) {
+        lock(&self.state).routes_to = Some(smsf_id.to_string());
+    }
+
     pub fn searches(&self) -> usize {
         lock(&self.state).searches
     }
@@ -128,6 +138,25 @@ impl StandIn {
         let sbi = SbiContext::new_isolated();
         sbi.set_nrf_uri(&self.nrf_uri).await;
         sbi
+    }
+
+    /// The next CP message for `supi`, and whether it was said to be the last one.
+    pub async fn next_for(&self, supi: &str) -> (CpMessage, bool) {
+        for _ in 0..500 {
+            if let Some(next) = self.got(supi) {
+                return next;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the UE gets no message");
+    }
+
+    /// [`Self::next_for`], if it is there already.
+    pub fn got(&self, supi: &str) -> Option<(CpMessage, bool)> {
+        let mut state = lock(&self.state);
+        let at = state.downlink.iter().position(|(to, ..)| to == supi)?;
+        let (_, message, is_last) = state.downlink.remove(at);
+        Some((message, is_last))
     }
 
     pub async fn smsf(&self, file: Option<&Path>) -> Arc<Smsf> {
@@ -148,7 +177,14 @@ impl StandIn {
             api_root: "http://smsf.example:7777".to_string(),
             searches: SearchAgain::new(),
         };
-        Arc::new(Smsf::new(udm, Store::open(file, Limits::default())))
+        let centre = crate::relay::address("+491700000000").expect("a number");
+        let mut smsf = Smsf::new(udm, Store::open(file, Limits::default()), centre);
+        smsf.timers = Timers {
+            tc1: Duration::from_millis(300),
+            tr1n: Duration::from_millis(1500),
+            busy: Duration::from_millis(50),
+        };
+        Arc::new(smsf)
     }
 
     pub fn has(&self, management: Value) {
@@ -235,6 +271,13 @@ async fn answer(state: &Mutex<State>, request: &SbiRequest, port: u16) -> SbiRes
     let body = request.http.content.as_deref().unwrap_or("null");
     let mut body: Value = serde_json::from_str(body).expect("JSON");
     if let Some(part) = request.http.parts.first() {
+        let message = CpMessage::decode(&part.data).ok();
+        let supi = path.split('/').nth(4).unwrap_or_default().to_string();
+        let is_last = body["lastMsgIndication"] == true;
+        let mut state = lock(state);
+        if let Some(message) = message.filter(|_| !state.answers.contains_key(name)) {
+            state.downlink.push((supi, message, is_last));
+        }
         body["part"] = json!({"id": part.content_id, "type": part.content_type,
             "octets": hex::encode(&part.data)});
     }
@@ -273,7 +316,12 @@ async fn answer(state: &Mutex<State>, request: &SbiRequest, port: u16) -> SbiRes
         }
         RENEW => json_answer(200, &held),
         TRANSLATE => json_answer(200, &json!({"supi": "imsi-999700000000002"})),
-        ROUTE => json_answer(200, &json!({"supi": "imsi-999700000000002"})),
+        ROUTE => {
+            let at = lock(state).routes_to.clone();
+            let at = at.unwrap_or_else(|| SMSF_ID.to_string());
+            let info = json!({"supi": "imsi-999700000000002", "smsf3Gpp": {"smsfInstanceId": at}});
+            json_answer(200, &info)
+        }
         REACH => json_answer(200, &json!({"reachability": "REACHABLE"})),
         TRANSFER => json_answer(200, &json!({"cause": "N1_N2_TRANSFER_INITIATED"})),
         _ => SbiResponse::with_status(204),
