@@ -1266,6 +1266,20 @@ fn debit(plan: RatePlan, gbr: Option<&mut TokenBucket>, mbr: Option<&mut TokenBu
     }
 }
 
+/// Give `bucket` the rate `kbps`; 0 is no limit. The tokens of a bucket that was there
+/// stay, up to the new burst size: an Update QER does not grant a new burst.
+fn set_rate(bucket: &mut Option<TokenBucket>, kbps: u64) {
+    let old = bucket.take();
+    *bucket = (kbps > 0).then(|| {
+        let mut new = TokenBucket::from_mbr_kbps(kbps);
+        if let Some(mut old) = old {
+            old.refill();
+            new.tokens = old.tokens.min(new.max_tokens);
+        }
+        new
+    });
+}
+
 /// Lightweight QER for QoS enforcement in the data plane
 #[derive(Debug)]
 pub struct DataPlaneQer {
@@ -1348,32 +1362,16 @@ impl DataPlaneQer {
     pub fn set_mbr(&mut self, ul_kbps: u64, dl_kbps: u64) {
         self.ul_mbr = ul_kbps;
         self.dl_mbr = dl_kbps;
-        *self.ul_mbr_bucket.lock().unwrap() = if ul_kbps > 0 {
-            Some(TokenBucket::from_mbr_kbps(ul_kbps))
-        } else {
-            None
-        };
-        *self.dl_mbr_bucket.lock().unwrap() = if dl_kbps > 0 {
-            Some(TokenBucket::from_mbr_kbps(dl_kbps))
-        } else {
-            None
-        };
+        set_rate(&mut self.ul_mbr_bucket.lock().unwrap(), ul_kbps);
+        set_rate(&mut self.dl_mbr_bucket.lock().unwrap(), dl_kbps);
     }
 
     /// Set GBR (kbps) and arm the guaranteed-rate token buckets.
     pub fn set_gbr(&mut self, ul_kbps: u64, dl_kbps: u64) {
         self.ul_gbr = ul_kbps;
         self.dl_gbr = dl_kbps;
-        *self.ul_gbr_bucket.lock().unwrap() = if ul_kbps > 0 {
-            Some(TokenBucket::from_mbr_kbps(ul_kbps))
-        } else {
-            None
-        };
-        *self.dl_gbr_bucket.lock().unwrap() = if dl_kbps > 0 {
-            Some(TokenBucket::from_mbr_kbps(dl_kbps))
-        } else {
-            None
-        };
+        set_rate(&mut self.ul_gbr_bucket.lock().unwrap(), ul_kbps);
+        set_rate(&mut self.dl_gbr_bucket.lock().unwrap(), dl_kbps);
     }
 
     /// Apply an Update QER (#1478, TS 29.244 Table 7.5.4.5-1): each IE it carries
@@ -8483,6 +8481,12 @@ pub struct TokenBucket {
     pub last_refill: std::time::Instant,
 }
 
+/// The averaging window over which a bit rate holds: the default of the GBR 5QIs
+/// (TS 23.501 Table 5.7.4-1), which the UPF has pre-configured because the 5QI does not
+/// come over N4 (TS 29.244 Table 7.5.2.5-1 NOTE 1). The Session-AMBR, whose window is left
+/// to the implementation there, has the same one.
+const AVERAGING_WINDOW_SECS: f64 = 2.0;
+
 impl TokenBucket {
     /// Create a new token bucket.
     ///
@@ -8499,13 +8503,14 @@ impl TokenBucket {
 
     /// Create a token bucket from a Maximum Bit Rate value in kbps.
     ///
-    /// The burst size is set to the equivalent of 10 ms worth of traffic to
-    /// allow short-term bursts typical in 5G QoS scheduling.
+    /// The burst size is what the rate allows in one averaging window, so that a flow
+    /// which keeps its rate over the window loses nothing, however its packets are
+    /// spaced (TS 23.501 §5.7.3.6).
     pub fn from_mbr_kbps(mbr_kbps: u64) -> Self {
         // Convert kbps to bytes/s
         let bytes_per_sec = (mbr_kbps as f64) * 125.0;
-        // Burst = 10ms worth of data (minimum 1500 bytes for an Ethernet frame)
-        let burst = (bytes_per_sec * 0.01).max(1500.0);
+        // At least 1500 bytes, for an Ethernet frame.
+        let burst = (bytes_per_sec * AVERAGING_WINDOW_SECS).max(1500.0);
         Self::new(burst, bytes_per_sec)
     }
 
@@ -9900,9 +9905,9 @@ mod tests {
     #[test]
     fn test_qer_check_rate_mbr_gates_traffic() {
         let mut qer = DataPlaneQer::new(1);
-        // 8 kbps = 1000 bytes/s; burst = max(10 bytes, 1500) = 1500 bytes
+        // 8 kbps = 1000 bytes/s; burst = 2 s of it = 2000 bytes
         qer.set_mbr(8, 8);
-        // Consume the whole burst
+        // Consume most of the burst
         assert!(qer.check_rate(1500, true));
         // Next packet must be dropped (bucket empty, negligible refill)
         assert!(!qer.check_rate(1500, true), "MBR must gate traffic");
@@ -9914,7 +9919,7 @@ mod tests {
     #[test]
     fn test_qer_check_rate_gbr_guarantees_traffic() {
         let mut qer = DataPlaneQer::new(1);
-        qer.set_mbr(8, 8); // tiny MBR: burst 1500 bytes
+        qer.set_mbr(8, 8); // tiny MBR: burst 2000 bytes
         qer.set_gbr(8, 8); // equal GBR
                            // First packet passes via the GBR bucket
         assert!(qer.check_rate(1000, true));
@@ -9950,10 +9955,10 @@ mod tests {
             "GBR applied, QFI kept"
         );
         assert!(qer.is_gbr());
-        // The kept MBR still polices: its bucket holds at most 1500 B (the burst
-        // floor), so a 1501 B packet never fits, however long the runner takes.
+        // The kept MBR still polices: its bucket holds at most 2 s of 64 kbps, 16000 B,
+        // so one more byte never fits, however long the runner takes.
         assert!(
-            !qer.check_rate(1501, true),
+            !qer.check_rate(16_001, true),
             "the 64 kbps cap stands (unlimited would pass it)"
         );
 
@@ -9968,6 +9973,78 @@ mod tests {
             "gates it carries applied"
         );
         assert!(!qer.rqi);
+    }
+
+    /// How many of `ticks` x `per_tick` uplink packets of 1000 octets a QER passes, with
+    /// 50 ms between the ticks. The time is that of the buckets, no clock is waited for.
+    fn passed_4095(qer: &DataPlaneQer, ticks: u32, per_tick: impl Fn(u32) -> u32) -> u32 {
+        (0..ticks)
+            .map(|tick| {
+                for bucket in [&qer.ul_gbr_bucket, &qer.ul_mbr_bucket] {
+                    if let Some(b) = bucket.lock().unwrap().as_mut() {
+                        b.last_refill -= std::time::Duration::from_millis(50);
+                    }
+                }
+                let packets = 0..per_tick(tick);
+                packets.filter(|_| qer.check_rate(1000, true)).count() as u32
+            })
+            .sum()
+    }
+
+    /// #4095 (TS 23.501 §5.7.3.6): a flow below its bit rate over the averaging window
+    /// loses nothing when its packets come in groups, by an MBR or a GBR; one above it
+    /// gets the rate, and at most one window of it more.
+    #[test]
+    fn a_rate_holds_over_the_averaging_window_4095() {
+        let with = |gbr, mbr| {
+            let mut qer = DataPlaneQer::new(1);
+            qer.set_gbr(gbr, 0);
+            qer.set_mbr(mbr, 0);
+            qer
+        };
+        // 2 and 3 packets in turn: 0.4 Mbit/s of 2, by the MBR alone and with a GBR.
+        let in_turn = |tick| 2 + tick % 2;
+        assert_eq!(passed_4095(&with(0, 2000), 40, in_turn), 100);
+        assert_eq!(passed_4095(&with(2000, 2000), 40, in_turn), 100);
+        // 4 Mbit/s of 10.
+        assert_eq!(passed_4095(&with(0, 10_000), 80, |_| 25), 2000);
+        // 4 Mbit/s of 2 for 20 s: 250 packets each second, and 500 at once.
+        let passed = passed_4095(&with(0, 2000), 400, |_| 25);
+        assert!((5400..=5600).contains(&passed), "{passed} of 10000");
+    }
+
+    /// #4095: an Update QER changes the rate and does not grant a new burst.
+    #[test]
+    fn an_update_qer_grants_no_new_burst_4095() {
+        let mut qer = DataPlaneQer::new(1);
+        qer.set_mbr(8, 8);
+        qer.set_gbr(8, 8);
+        // Both buckets, of 2000 octets each.
+        assert!(qer.check_rate(2000, true));
+        assert!(!qer.check_rate(1000, true));
+        let update = |rate| crate::n4_build::ParsedUpdateQer {
+            qer_id: 1,
+            mbr: Some((rate, rate)),
+            gbr: Some((rate, rate)),
+            ..Default::default()
+        };
+        for rate in [8, 16] {
+            qer.apply_update(&update(rate));
+            assert!(!qer.check_rate(1000, true), "{rate} kbit/s");
+        }
+        assert!(
+            qer.check_rate(1000, false),
+            "the other direction has its own"
+        );
+        // A lower rate takes what its burst size does not hold.
+        let mut qer = DataPlaneQer::new(1);
+        qer.set_mbr(1000, 1000);
+        qer.apply_update(&crate::n4_build::ParsedUpdateQer {
+            mbr: Some((8, 8)),
+            ..Default::default()
+        });
+        assert!(!qer.check_rate(3000, true));
+        assert!(qer.check_rate(2000, true));
     }
 
     /// #2741: a QFI is no 5QI. The rates tell a GBR flow, in either direction, whose
@@ -13293,8 +13370,10 @@ mod tests {
         let tb = TokenBucket::from_mbr_kbps(1000); // 1 Mbps
                                                    // refill_rate should be 1000 * 125 = 125_000 bytes/s
         assert!((tb.refill_rate - 125_000.0).abs() < 1.0);
-        // burst should be max(125_000 * 0.01, 1500) = max(1250, 1500) = 1500
-        assert!((tb.max_tokens - 1500.0).abs() < 1.0);
+        // burst should be one averaging window of it: 2 s
+        assert!((tb.max_tokens - 250_000.0).abs() < 1.0);
+        // and at least an Ethernet frame
+        assert!((TokenBucket::from_mbr_kbps(1).max_tokens - 1500.0).abs() < 1.0);
     }
 
     // -- Task 4: encap_gtp / decap_gtp tests --
