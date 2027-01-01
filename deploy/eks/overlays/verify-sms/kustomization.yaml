@@ -1,0 +1,26 @@
+# verify-sms: short messages over NAS, from one UE to another through the SMSF, checked on running
+# pods (#3865). Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-sms                       every case
+#   VERIFY_CASE=long k8s/demo-check.sh verify-sms      one of them (scenario.sh lists them)
+#
+#   ues.yaml           ue-a, ue-b and ue-c, the UEs that the cases use; not started
+#   scenario.sh        the cases
+#   sms.py             the texts, what a UE has sent and received, and what a log must not have
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#   core.py            the core and the UEs that they use
+#
+# deploy-eks.sh adds the SMSF: profiles/demo/profile.env sets SMSF=true for this overlay, so its
+# state is on a claim of the default class. On a cluster without a default class:
+#
+#   SMSF=emptydir k8s/demo-check.sh verify-sms
+#
+# The case smsf-restart then starts the container anew, and not the pod, which would lose the state.
+# The other NFs, the gNB and the first UE are those of the demo base. ClusterIP only, no host path
+# but the UE's /dev/net/tun and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - ues.yaml
