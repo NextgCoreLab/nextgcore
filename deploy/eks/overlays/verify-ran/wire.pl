@@ -18,10 +18,16 @@
 #                                         unknown type 0x04, which may be skipped; port 4002
 #                                         behind one of type 0x83, which may not; port 4003 with
 #                                         the S flag, no E flag and 0x85 in the last octet
+#   read PORT                             for the self-test: what tap says of each line of stdin,
+#                                         the octets of a UDP packet to this PORT
 #
 # A line of tap: `in|out FROM:PORT TO:PORT dscp=N` and `hex=` with the octets, or for GTP-U
 # `type=N qfi=N to=PORT`, the port of the packet in the G-PDU. SCTP in UDP (N2) has one line for
 # each NGAP message, `ngap=initiating|successful|unsuccessful/PROCEDURE-CODE hex=...`.
+#
+# The kernel can join UDP packets of a flow that follow each other closely (GRO). A UDP socket has
+# them apart again, but a packet socket has one long packet, with the payloads one after the other.
+# tap takes those of GTP-U and N2 apart. Others it cannot: they do not say where they end.
 use strict;
 use warnings;
 use POSIX ();
@@ -33,6 +39,16 @@ die "usage: tap|send|sink|numbers|notified|gtp ...\n" unless defined $mode;
 
 sub now { return (POSIX::times())[0] / POSIX::sysconf(POSIX::_SC_CLK_TCK()) } # seconds, by 1/100
 sub nap { return select undef, undef, undef, $_[0] }
+
+# The GTP-U messages of a packet, by the length that each has.
+sub gtp_messages {
+    my ($m) = @_;
+    my @messages;
+    while (length $m >= 8) {
+        push @messages, substr $m, 0, 8 + unpack('n', substr $m, 2, 2), '';
+    }
+    return @messages;
+}
 
 # The PDU session container and the inner port of a GTP-U message.
 sub gtp {
@@ -65,6 +81,11 @@ sub ngap {
     my ($m, $from) = @_;
     my ($at, @messages) = (12);
     while ($at + 4 <= length $m) {
+        # The header of the next packet of joined ones: the same ports and verification tag.
+        if ($at + 12 <= length $m && substr($m, $at, 8) eq substr $m, 0, 8) {
+            $at += 12;
+            next;
+        }
         my ($type, $flags, $n) = unpack 'CCn', substr $m, $at, 4;
         last if $n < 4;
         if ($type == 0 && $n > 16 && $at + $n <= length $m) {
@@ -104,11 +125,24 @@ sub tap {
         next unless $port{$sport} || $port{$dport};
         my $m = substr $p, $ihl + 8, $len - $ihl - 8;
         my $way = unpack('x10C', $from) == 4 ? 'out' : 'in';
-        my $gtp = ($sport == 2152 || $dport == 2152) && length $m >= 8;
-        my $n2 = $sport == 38412 || $dport == 38412;
         my $sender = inet_ntoa($src) . ":$sport";
         printf "%s %s %s:%d dscp=%d %s\n", $way, $sender, inet_ntoa($dst), $dport, $tos >> 2, $_
-            for $n2 ? ngap($m, $sender) : $gtp ? gtp($m) : 'hex=' . unpack 'H*', $m;
+            for said($m, $sender, $sport, $dport);
+    }
+}
+
+sub said { # what a line has of the octets, for each message
+    my ($m, $sender, @ports) = @_;
+    return ngap($m, $sender) if grep { $_ == 38412 } @ports;
+    return map { gtp($_) } gtp_messages($m) if length $m >= 8 && grep { $_ == 2152 } @ports;
+    return 'hex=' . unpack 'H*', $m;
+}
+
+sub read_hex {
+    my ($port) = @_;
+    while (my $line = <STDIN>) {
+        chomp $line;
+        print join(' ', said(pack('H*', $line), 'self-test', $port)) || 'nothing', "\n";
     }
 }
 
@@ -253,5 +287,5 @@ sub send_gtp {
 }
 
 my %modes = (tap => \&tap, send => \&send_udp, sink => \&sink, numbers => \&numbers, notified => \&notified,
-    gtp => \&send_gtp);
+    gtp => \&send_gtp, read => \&read_hex);
 ($modes{$mode} or die "no mode $mode\n")->(@args);
