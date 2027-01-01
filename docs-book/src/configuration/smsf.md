@@ -86,3 +86,17 @@ The number must have 5 to 15 digits and nothing else but a leading `+`. Short co
 ## Metrics endpoint
 
 `SMSF_METRICS_PORT` (default `9090`) and `NEXTGCORE_METRICS_BIND` (default `127.0.0.1`) place the unauthenticated Prometheus `/metrics` endpoint. The compose file and the manifests set `0.0.0.0` inside the private container or pod network and publish no host port.
+
+Besides the families that every NF shares ([Observability](../observability.md)) the SMSF has these. None has a number, a SUPI or a text in it.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `smsf_activations_total` | counter | `result` | Activations of SMS for a UE. `created`; `updated`: the UE had a context; `refused`: the UDM does not know the UE or its subscription does not allow SMS; `timed_out`: the AMF had ended the request already, or a newer one came first; `failed`: no usable answer of the UDM. |
+| `smsf_messages_total` | counter | `result` | Messages that UEs sent. `stored`; `repeated`: it was stored before, and is not stored again; `refused`. |
+| `smsf_deliveries_total` | counter | `result` | Messages to UEs, status reports among them. `delivered`; `refused`: by the UE; `too_old`: its validity ended; `given_up`: the sender wanted one attempt only, and it failed; `failed`: one attempt failed. |
+| `smsf_messages_waiting` | gauge | | Messages that wait for their receiver, status reports among them. Right again after a restart with the state file. |
+| `smsf_ue_contexts` | gauge | | UEs with SMS activated at this SMSF. |
+
+- `failed` counts attempts, and the other results of `smsf_deliveries_total` count messages. A message that is tried three times and then delivered adds 2 to `failed` and 1 to `delivered`; one that is given up adds 1 to both `failed` and `given_up`.
+- A counter has no line for a `result` that has not happened since the start. The gauges are always there, also with 0.
+- `smsf_messages_waiting` that stays near `smsf.limits.total` means that the SMSF is about to refuse messages.
