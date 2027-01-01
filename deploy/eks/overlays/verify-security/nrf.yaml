@@ -1,0 +1,36 @@
+# The base's nrf.yaml with the CA of the certificates for client credentials assertions: with it the NRF
+# checks them.
+# base-diff: nrf.yaml nrf.sbi.oauth2
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextgcore-configs
+  namespace: nextg-demo
+data:
+  nrf.yaml: |
+    logger:
+      level: info
+    nrf:
+      serving:
+        - plmn_id:
+            mcc: "999"
+            mnc: "70"
+      sbi:
+        server:
+          - address: 0.0.0.0
+            advertise: nrf.nextg-system.svc.cluster.local
+            port: 7777
+            tls:
+              enabled: true
+              cert: /etc/nextgcore/certs/nrf.crt
+              key: /etc/nextgcore/certs/nrf.key
+              ca: /etc/nextgcore/certs/ca.crt
+              client_auth: optional
+              min_version: "1.2"
+        oauth2:
+          cca_trust_anchors: /etc/nextgcore/certs/ca.crt
+      nf_set_allowlist:
+        - nf_set_id: set001.region02.amfset.5gc.mnc070.mcc999
+          nf_types: [AMF]
+          nf_instance_ids:
+            - "6b1d7e3c-0000-4000-8000-000000000af0"

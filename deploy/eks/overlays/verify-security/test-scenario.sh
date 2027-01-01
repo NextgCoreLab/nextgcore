@@ -29,6 +29,16 @@ def env_of(name):
         # As Kubernetes does it: only what stands before.
         env[e['name']] = re.sub(r'\$\((\w+)\)', lambda m: str(env.get(m[1], m[0])), e['value']) if 'value' in e else None
     return env
+def signs(name): # its assertions, with files of its own
+    have = {e['name']: e.get('value') for e in deployments[name]['spec']['template']['spec']['containers'][0].get('env', [])}
+    return [have.get(f'NEXTGCORE_SBI_CCA_{k}_FILE') for k in ('SIGNING_KEY', 'CERT')] == [f'/etc/nextgcore/cca/{name}-cca.{f}' for f in ('key', 'crt')]
+signers = [n for n in deployments if signs(n)]
+# What the model gives scenario.sh is what the cluster has.
+for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue'):
+    with open(f'{sys.argv[3]}/{n}.yaml', 'w') as f:
+        f.write(maps['nextgsim-configs' if n in ('gnb', 'ue') else 'nextgcore-configs'][f'{n}.yaml'])
+with open(f'{sys.argv[3]}/signers', 'w') as f:
+    f.write(' '.join(signers))
 nfs = {n for n in deployments if n != 'upf' and any(e.get('name') == 'NEXTGCORE_SBI_PROFILE'
        for e in deployments[n]['spec']['template']['spec']['containers'][0].get('env', []))}
 assert nfs == {'amf', 'ausf', 'bsf', 'mbsmf', 'nrf', 'nrf-2', 'nssf', 'pcf', 'scp', 'smf', 'udm', 'udr'}, nfs
@@ -46,6 +56,15 @@ for n in nfs:
             assert v == k.split('_')[0].lower(), (n, k, v)
 assert env_of('nrf')['NEXTGCORE_NRF_INSTANCE_ID'] == ids['nrf']
 assert env_of('mbsmf')['NEXTGCORE_MB_SMF_INSTANCE_ID'] == ids['mbsmf'] and deployments['mbsmf']['spec']['replicas'] == 0
+# Each NF that the scenario puts behind the SCP has its own key and certificate for assertions, and
+# both NRFs have the CA to check them.
+assert set(signers) == {'amf', 'ausf', 'pcf', 'smf', 'udm'}, signers
+for n in signers:
+    spec = deployments[n]['spec']['template']['spec']
+    assert [v['secret'] for v in spec['volumes'] if v['name'] == 'cca'] == [{'secretName': f'nf-tls-{n}-cca', 'defaultMode': 0o440}], n
+    assert {'name': 'cca', 'mountPath': '/etc/nextgcore/cca', 'readOnly': True} in spec['containers'][0]['volumeMounts'], n
+for name, file in (('nextgcore-configs', 'nrf.yaml'), ('nrf-2', 'nrf-2.yaml')):
+    assert yaml.safe_load(maps[name][file])['nrf']['sbi']['oauth2'] == {'cca_trust_anchors': '/etc/nextgcore/certs/ca.crt'}, name
 scp = deployments['scp']['spec']
 args = scp['template']['spec']['containers'][0]['args']
 assert scp['replicas'] == 0 and args[args.index('--nf-instance-id') + 1] == ids['scp'] and '--tls' in args
@@ -74,10 +93,6 @@ assert all(mounts[n] == '/etc/nextgcore/certs/' + n and n in ids for n in secret
 env = {e['name']: e['value'] for e in c['env']}
 assert env['CALLER_IDS'].split() == [ids[n] for n in secrets] and env['NEXTGCORE_NRF_TLS_SERVER_NAME'] == 'nrf'
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
-# What the model gives scenario.sh is what the cluster has.
-for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue'):
-    with open(f'{sys.argv[3]}/{n}.yaml', 'w') as f:
-        f.write(maps['nextgsim-configs' if n in ('gnb', 'ue') else 'nextgcore-configs'][f'{n}.yaml'])
 PY
 
 # --- caller.sh ---------------------------------------------------------------------------------
@@ -163,7 +178,7 @@ assert nrf['uri'] == 'https://nrf-front:7777'
 nrf['uri'] = base['amf']['amf']['sbi']['client']['nrf'][0]['uri']
 assert front == base['amf']
 sbi = want['nrf']['nrf']['sbi']
-sbi['oauth2'] = {'trust_forwarded_client_cert': True, 'trusted_xfcc_terminators': ['urn:uuid:6b1d7e3c-0000-4000-8000-000000005c90']}
+sbi['oauth2'] = {**sbi['oauth2'], 'trust_forwarded_client_cert': True, 'trusted_xfcc_terminators': ['urn:uuid:6b1d7e3c-0000-4000-8000-000000005c90']}
 sbi['server'][0]['tls']['client_auth'] = 'required'
 assert with_scp == want['nrf'], with_scp
 PY
@@ -218,6 +233,7 @@ other-claim issuer ACCESS_TOKEN_CLAIM_MISMATCH/aud
 no-reject issuer refused=no
 past-the-scp scp without the SCP: session=yes
 not-by-the-scp scp the SCP found the UDM for: AMF=no SMF=no
+no-key scp amf does not start with
 scp-asks-nobody scp no-certificate=200
 scp-takes-any-name scp other-name=200
 nswo-for-all nswo not allowed: EAP_AKA_PRIME
@@ -231,6 +247,7 @@ no-such-record nswo the record is not changed
 not-seeded plmns no settings for two PLMNs
 first-plmn-only plmns direct: 001-01=no 999-70=yes
 first-plmn-by-the-scp plmns scp: 001-01=no 999-70=yes
+no-key plmns scp: amf does not start with
 old-registration plmns direct: 001-01=no 999-70=no
 token-of-the-first plmns for 001-01: token 999-70=201 001-01=403
 any-network plmns for 999-70: token 999-70=201 001-01=201
@@ -246,9 +263,9 @@ registers-elsewhere nrf-redirect listed: registered=yes at-nrf-2=no
 no-heartbeat nrf-redirect missed=yes
 asks-the-first nrf-redirect by-the-first=yes
 FAULTS
-ahead < <(while read -r fault name _; do echo "fault-${fault}|${name}|${fault}"; done <"${T}/faults")
+ahead < <(while read -r fault name _; do echo "fault-${fault}-${name}|${name}|${fault}"; done <"${T}/faults")
 while read -r fault name text; do
-  d="fault-${fault}"
+  d="fault-${fault}-${name}"
   grep "^FAIL ${name}: " "${T}/${d}/log" | grep -qF -- "${text}" && given_back "${T}/${d}" \
     && ok "${fault}: ${name} fails" || { nok "${fault}: ${name}"; cat "${T}/${d}/log"; }
 done <"${T}/faults"

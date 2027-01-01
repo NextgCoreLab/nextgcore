@@ -5,6 +5,7 @@
 #   VERIFY_CASE=issuer k8s/demo-check.sh verify-security   one of them (scenario.sh)
 #
 #   production.yaml    the profile, and addresses that the certificates name
+#   nrf.yaml           the configuration of the NRF: the CA for assertions
 #   callers.yaml       a pod with the certificates of NFs that do not run here
 #   caller.sh          its requests
 #   nswo.pl            the answer of a UE to EAP-AKA', for caller.sh
@@ -39,6 +40,7 @@ generatorOptions:
   disableNameSuffixHash: true
 patches:
   - path: production.yaml
+  - path: nrf.yaml
   # The base has the files of an NF in these variables. Kubernetes puts their values in.
   - target:
       kind: Deployment
@@ -83,6 +85,39 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value: {name: NEXTGCORE_SBI_TLS_CLIENT_KEY, value: /etc/nextgcore/certs/nrf.key}
+  # The key and certificate for the client credentials assertions of each NF that a case puts behind an
+  # SCP that finds the producers (TS 33.501 §13.3.8): without them it does not start then. Each Secret
+  # is made at the deployment by k8s/nf-tls-secrets.sh, because it is mounted here.
+  - target: {kind: Deployment, name: amf}
+    patch: |-
+      - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-amf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/volumeMounts/-, value: {name: cca, mountPath: /etc/nextgcore/cca, readOnly: true}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/amf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/amf-cca.crt}}
+  - target: {kind: Deployment, name: ausf}
+    patch: |-
+      - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-ausf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/volumeMounts/-, value: {name: cca, mountPath: /etc/nextgcore/cca, readOnly: true}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/ausf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/ausf-cca.crt}}
+  - target: {kind: Deployment, name: pcf}
+    patch: |-
+      - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-pcf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/volumeMounts/-, value: {name: cca, mountPath: /etc/nextgcore/cca, readOnly: true}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/pcf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/pcf-cca.crt}}
+  - target: {kind: Deployment, name: smf}
+    patch: |-
+      - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-smf-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/volumeMounts/-, value: {name: cca, mountPath: /etc/nextgcore/cca, readOnly: true}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/smf-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/smf-cca.crt}}
+  - target: {kind: Deployment, name: udm}
+    patch: |-
+      - {op: add, path: /spec/template/spec/volumes/-, value: {name: cca, secret: {secretName: nf-tls-udm-cca, defaultMode: 0440}}}
+      - {op: add, path: /spec/template/spec/containers/0/volumeMounts/-, value: {name: cca, mountPath: /etc/nextgcore/cca, readOnly: true}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE, value: /etc/nextgcore/cca/udm-cca.key}}
+      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: NEXTGCORE_SBI_CCA_CERT_FILE, value: /etc/nextgcore/cca/udm-cca.crt}}
   # The SMF registers its sessions at the UDM (cases registrations and scp).
   - target:
       kind: Deployment
