@@ -171,6 +171,12 @@ subscriber:
   amf: "8000"
   dnn: "internet"
   sst: 1
+  # The phone number, 5 to 15 digits in quotes. Needed to receive short messages.
+  msisdn: ""
+  # Short messages (#3865), for example {mo: true, mt: true}: mo may send, mt may receive,
+  # mo_barred and mt_barred bar that. Without it the subscriber has no SMS. Like the rest of
+  # this block it is for a new record: one that is there is not changed.
+  sms: {}
 
 # UDM home-network keys for SUCI de-concealment (ECIES profile A/B).
 #

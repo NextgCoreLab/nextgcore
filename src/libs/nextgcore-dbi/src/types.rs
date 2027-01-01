@@ -102,6 +102,9 @@ pub const NEXTGCORE_USER_CONSENT_STRING: &str = "user_consent";
 /// #3202: the subscriber's Closed Access Groups, a TS 29.503 `CagInfo` per PLMN
 /// (`"001-01"`).
 pub const NEXTGCORE_CAG_INFOS_STRING: &str = "cag_infos";
+/// #3865: the short message service of the subscriber ([`NextgcoreSms`]), a document with the
+/// booleans `mo`, `mt`, `mo_barred` and `mt_barred`.
+pub const NEXTGCORE_SMS_STRING: &str = "sms";
 /// #2833: the groups that the subscriber is in, an array of TS 29.571 `GroupId`.
 pub const NEXTGCORE_INTERNAL_GROUP_IDS_STRING: &str = "internal_group_ids";
 /// #2790: the steering of roaming information for the subscriber: the `steeringContainer`
@@ -434,6 +437,8 @@ pub struct NextgcoreSubscriptionData {
     /// #3202: the Closed Access Groups by PLMN (TS 29.503 `CagData.cagInfos`). Empty when
     /// none is provisioned.
     pub cag_infos: std::collections::BTreeMap<String, NextgcoreCagInfo>,
+    /// #3865: the short message service. None when it is not provisioned.
+    pub sms: NextgcoreSms,
     /// #2833: the groups that the subscriber is in (TS 29.503 `internalGroupIds`).
     pub internal_group_ids: Vec<String>,
     /// #2790: the steering of roaming information ([`NEXTGCORE_SOR_INFO_STRING`]) as
@@ -456,6 +461,19 @@ pub struct NextgcoreCagInfo {
     pub allowed: Vec<String>,
     /// `cagOnlyIndicator`, when it is provisioned.
     pub only: Option<bool>,
+}
+
+/// The short message service of a subscriber (TS 29.503 `SmsManagementSubscriptionData`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextgcoreSms {
+    /// The subscriber may send.
+    pub mo: bool,
+    /// The subscriber may receive.
+    pub mt: bool,
+    /// Sending is barred for now.
+    pub mo_barred: bool,
+    /// Receiving is barred for now.
+    pub mt_barred: bool,
 }
 
 impl NextgcoreSubscriptionData {

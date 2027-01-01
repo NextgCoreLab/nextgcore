@@ -2221,9 +2221,9 @@ jobs:
           docker compose exec -T --user root smf chmod 0755 /tmp/namf_event_probe
           # mcc/mnc/tac are the DEPLOYED values: nextgsim/config/gnb.yaml carries
           # `plmn: {mcc: 999, mnc: 70}` and `tac: 1`, matching configs/5gc/amf.yaml's
-          # `tai`. The AMF encodes a TAC <= 0xFFFF as 4 hex digits (TS 29.571), so
-          # tac 1 is "0001". A report assembled from a default `Tai5gs` would say
-          # mcc 000 / mnc 000 / tac 0000 -- which is what makes the assertion
+          # `tai`. A 5GS TAC has 3 octets (TS 38.413 9.3.3.10), 6 hex digits in TS 29.571,
+          # so tac 1 is "000001". A report assembled from a default `Tai5gs` would say
+          # mcc 000 / mnc 000 / tac 000000 -- which is what makes the assertion
           # discriminating rather than merely satisfiable.
           #
           # The exit code is captured to /tmp/probe.rc because the process is
@@ -2232,7 +2232,7 @@ jobs:
           # outcome this assertion exists to avoid.
           docker compose exec -T -d smf sh -c \
             '/tmp/namf_event_probe registration 172.23.0.5:7777 8397 172.23.0.4 \
-               imsi-999700000000001 imsi-999709999999999 999 70 0001 240 \
+               imsi-999700000000001 imsi-999709999999999 999 70 000001 240 \
                > /tmp/probe.log 2>&1; echo $? > /tmp/probe.rc'
           # Wait for the probe's own SUBSCRIBED line, NOT a sleep: the AMF matches a
           # notification against STORED subscriptions, so a registration that lands
@@ -2526,7 +2526,7 @@ jobs:
           # been delivered, so every notification this probe receives was fired later.
           docker compose exec -T -d smf sh -c \
             '/tmp/namf_event_probe service-request 172.23.0.5:7777 8403 172.23.0.4 \
-               imsi-999700000000001 imsi-999709999999999 999 70 0001 240 \
+               imsi-999700000000001 imsi-999709999999999 999 70 000001 240 \
                > /tmp/probe2.log 2>&1; echo $? > /tmp/probe2.rc'
           for _ in $(seq 1 60); do
             if docker compose exec -T smf sh -c 'cat /tmp/probe2.log 2>/dev/null' \
@@ -2804,7 +2804,7 @@ jobs:
 
       - name: "Assert the AMF DELIVERED the SERVICE REQUEST Namf notifications (#403)"
         # BLOCKING as of run 36270918151, which printed all five body assertions green
-        # (SUPI, `reachability == REACHABLE`, mcc 999 / mnc 70 / tac 0001) with NOTHING
+        # (SUPI, `reachability == REACHABLE`, mcc 999 / mnc 70 / tac 000001) with NOTHING
         # delivered to the negative control. This is the assertion #403 exists to make,
         # and it can now fail the job. See the block comment above.
         #

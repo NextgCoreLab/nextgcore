@@ -143,6 +143,14 @@ const Subscriber = new Schema({
       cagOnlyIndicator: Boolean
     }, { typeKey: '$type', _id: false })
   },
+  // Short messages (#3865): may send (mo) and receive (mt), and each barred for now. None
+  // without it.
+  sms: {
+    mo: Boolean,
+    mt: Boolean,
+    mo_barred: Boolean,
+    mt_barred: Boolean
+  },
   // Steering of roaming, { steeringContainer, ackInd } (TS 29.503 SorInfo), and UE parameters
   // update, { upuDataList, upuAckInd } (TS 29.503 UpuInfo). The UDR checks them.
   sor_info: Schema.Types.Mixed,

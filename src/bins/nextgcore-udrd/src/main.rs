@@ -1483,6 +1483,22 @@ fn build_uc_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
     serde_json::json!({ "userConsentPerPurposeList": data.user_consent })
 }
 
+/// The `SmsSubscriptionData` (TS 29.503 §6.1.6.2.13) for the AMF: whether the subscriber has
+/// SMS at all (#3865).
+fn build_sms_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
+    serde_json::json!({ "smsSubscribed": data.sms.mo || data.sms.mt })
+}
+
+/// The `SmsManagementSubscriptionData` (TS 29.503 §6.1.6.2.14) for the SMSF (#3865).
+fn build_sms_mng_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
+    serde_json::json!({
+        "moSmsSubscribed": data.sms.mo,
+        "moSmsBarringAll": data.sms.mo_barred,
+        "mtSmsSubscribed": data.sms.mt,
+        "mtSmsBarringAll": data.sms.mt_barred,
+    })
+}
+
 /// `GET /subscription-data/{ueId}/uc-data` (TS 29.505 §5.2.51), provisioned in the
 /// subscriber record as `user_consent` (#3355); with `uc-purpose` the consent for this
 /// purpose. DATA_NOT_FOUND when there is none.
@@ -4244,6 +4260,8 @@ fn provisioned_data_set(
         "smf-selection-subscription-data" => Some(build_smf_selection_data(data)),
         "sm-data" => Some(build_sm_data(data)),
         "uc-data" => Some(build_uc_data(data)),
+        "sms-data" => Some(build_sms_data(data)),
+        "sms-mng-data" => Some(build_sms_mng_data(data)),
         _ => None,
     }
 }
@@ -12538,6 +12556,93 @@ udr:
         provision(None);
         let removed = json!([{"op": "REMOVE", "path": list, "origValue": revoked}]);
         assert_eq!(told().await, Some(removed));
+
+        let path = format!("{subscriptions}/{}", id.as_str().expect("id"));
+        assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
+        am_data_watch_pass().await;
+        udm.stop().await.expect("stop");
+        udr.stop().await.expect("stop");
+    }
+
+    /// #3865 (TS 29.505 §5.2.1): the short message service of the subscriber record, and its
+    /// changes. A record without it has no SMS.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_short_message_service_is_served_and_its_change_told_3865() {
+        use nextgcore_dbi::mongodb::bson::{doc, Document};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, _l, _p, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        let (supi, imsi) = ("imsi-001019900038651", "001019900038651");
+        let provision = |sms: Option<Document>| {
+            let mut record = ambr_document(imsi, 1, 2);
+            if let Some(sms) = sms {
+                record.insert("sms", sms);
+            }
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        };
+        let [sms, management] =
+            ["sms-data", "sms-mng-data"].map(|set| data_store::provisioned_data_path(supi, set));
+        let get = async |path: &str| {
+            let resp = client.get(path).await.expect("GET");
+            (resp.status, json_of(&resp))
+        };
+        let of = |mo: bool, mo_barred: bool, mt: bool, mt_barred: bool| {
+            json!({"moSmsSubscribed": mo, "moSmsBarringAll": mo_barred,
+                "mtSmsSubscribed": mt, "mtSmsBarringAll": mt_barred})
+        };
+        provision(None);
+        let (udm, port, mut rx) = status_listener(204).await;
+        let body = json!({
+            "callbackReference": format!("http://127.0.0.1:{port}/sms"),
+            "monitoredResourceUris": [&sms, &management],
+        });
+        let subscriptions = "/nudr-dr/v2/subscription-data/subs-to-notify";
+        let resp = client.post_json(subscriptions, &body).await.expect("POST");
+        assert_eq!(resp.status, 201);
+        let id = json_of(&resp)["subscriptionId"].clone();
+        let mut told = async || {
+            am_data_watch_pass().await;
+            let told = drain(&mut rx);
+            assert!(told.len() < 2, "one notification for a change");
+            let items = told.first().map(|n| n["notifyItems"].clone());
+            items.map(|items| {
+                let items = items.as_array().expect("items").iter();
+                items
+                    .map(|i| (i["resourceId"].clone(), i["changes"].clone()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(get(&sms).await, (200, json!({"smsSubscribed": false})));
+        assert_eq!(
+            get(&management).await,
+            (200, of(false, false, false, false))
+        );
+        assert_eq!(told().await, None);
+
+        // To receive only, then barred: the AMF is concerned with the first change only.
+        provision(Some(doc! {"mt": true}));
+        assert_eq!(get(&sms).await, (200, json!({"smsSubscribed": true})));
+        assert_eq!(get(&management).await, (200, of(false, false, true, false)));
+        let replaced = |path: &str, new: bool| json!([{"op": "REPLACE", "path": path, "newValue": new, "origValue": !new}]);
+        let first = vec![
+            (json!(sms), replaced("/smsSubscribed", true)),
+            (json!(management), replaced("/mtSmsSubscribed", true)),
+        ];
+        assert_eq!(told().await, Some(first));
+        provision(Some(doc! {"mt": true, "mt_barred": true}));
+        let barred = vec![(json!(management), replaced("/mtSmsBarringAll", true))];
+        assert_eq!(told().await, Some(barred));
+        assert_eq!(told().await, None, "told once");
+        assert_eq!(get(&management).await, (200, of(false, false, true, true)));
+
+        provision(Some(doc! {"mo": true, "mo_barred": true}));
+        assert_eq!(get(&sms).await, (200, json!({"smsSubscribed": true})));
+        // With the serving PLMN in the path, as TS 29.505 has it.
+        let visited = management.replace("/provisioned-data/", "/00101/provisioned-data/");
+        assert_eq!(get(&visited).await, (200, of(true, true, false, false)));
+        let unknown = sms.replace(supi, "imsi-001019900038652");
+        let (status, body) = get(&unknown).await;
+        assert_eq!((status, &body["cause"]), (404, &json!("USER_NOT_FOUND")));
 
         let path = format!("{subscriptions}/{}", id.as_str().expect("id"));
         assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);

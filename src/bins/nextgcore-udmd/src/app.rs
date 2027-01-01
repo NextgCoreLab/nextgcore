@@ -1107,7 +1107,7 @@ async fn route_nudm_uecm(
 /// Methods the `nudm-sdm` resource at `parts` supports, or `None` when the path
 /// names no SDM resource this UDM serves.
 ///
-/// The many SDM data sets this UDM does not serve (`trace-data`, `sms-data`,
+/// The many SDM data sets this UDM does not serve (`trace-data`,
 /// `lcs-*`, `v2x-data`, ...) are deliberately absent: they are #226's to add as
 /// real resources, and until then their URIs name nothing here.
 fn sdm_allowed_methods(parts: &[&str]) -> Option<&'static [&'static str]> {
@@ -1227,16 +1227,12 @@ async fn route_nudm_sdm(
         ("ue-context-in-smf-data", "", "GET") => {
             Box::pin(handle_get_ue_context_in_smf_data(supi)).await
         }
+        ("ue-context-in-smsf-data", "", "GET") => {
+            Box::pin(crate::sms::handle_get_ue_context_in_smsf_data(supi)).await
+        }
         (
-            "ue-context-in-smsf-data"
-            | "sms-data"
-            | "sms-mng-data"
-            | "trace-data"
-            | "lcs-mo-data"
-            | "lcs-bca-data"
-            | "v2x-data"
-            | "prose-data"
-            | "mbs-data",
+            "sms-data" | "sms-mng-data" | "trace-data" | "lcs-mo-data" | "lcs-bca-data"
+            | "v2x-data" | "prose-data" | "mbs-data",
             "",
             "GET",
         ) => Box::pin(handle_get_sdm_data_set(supi, resource, request)).await,
@@ -2000,7 +1996,9 @@ pub async fn handle_query_ue_info(supi: &str, request: &SbiRequest) -> SbiRespon
 // UE Context Management handlers
 
 /// Parse a request body as JSON, or return the ProblemDetails response.
-fn parse_request_json(request: &SbiRequest) -> Result<serde_json::Value, Box<SbiResponse>> {
+pub(crate) fn parse_request_json(
+    request: &SbiRequest,
+) -> Result<serde_json::Value, Box<SbiResponse>> {
     let body = match &request.http.content {
         Some(content) => content,
         None => {
@@ -2098,10 +2096,8 @@ async fn route_uecm_registrations(
         },
         // GET .../registrations/location -> LocationInfo (TS 29.503 §5.3.2.5).
         "location" if method == "GET" => Box::pin(handle_location_info_get(supi)).await,
-        // POST .../registrations/send-routing-info-sm needs the SMS routing
-        // information the UDM does not hold (TS 29.503 §5.3.2.7).
         "send-routing-info-sm" if method == "POST" => {
-            send_not_implemented("send-routing-info-sm is not yet implemented")
+            Box::pin(crate::sms::handle_send_routing_info(supi, request)).await
         }
         _ => unmatched(uecm_allowed_methods(parts), method, uri),
     }
@@ -2598,10 +2594,16 @@ async fn ue_context_in_smf_data(supi: &str, known: bool) -> Result<serde_json::V
     if known || data.as_object().is_some_and(|data| !data.is_empty()) {
         return Ok(data);
     }
+    subscriber_is_known(supi).await.map(|()| data)
+}
+
+/// `Err` with the answer for the consumer when the UDR does not hold the subscriber, or
+/// cannot say.
+pub(crate) async fn subscriber_is_known(supi: &str) -> Result<(), SbiResponse> {
     let names = ("dataset-names".to_string(), "AM,SMF_SEL,SM".to_string());
     let params = std::collections::HashMap::from([names]);
     match crate::udm_nudr_dr_send_provisioned_data_get_with_params(supi, "", &params).await {
-        Ok(resp) if resp.is_success() => Ok(data),
+        Ok(resp) if resp.is_success() => Ok(()),
         Ok(resp) if resp.status == 404 => Err(nextgcore_sbi::server::send_not_found(
             "no subscription data for this SUPI",
             Some("DATA_NOT_FOUND"),
@@ -4412,7 +4414,7 @@ pub fn handle_ack_info(supi: &str, request: &SbiRequest, kind: &str) -> SbiRespo
 // UE Authentication handlers
 
 /// Build an RFC 7807 / TS 29.500 ProblemDetails response.
-fn send_problem(status: u16, cause: &str, detail: &str) -> SbiResponse {
+pub(crate) fn send_problem(status: u16, cause: &str, detail: &str) -> SbiResponse {
     SbiResponse::with_status(status)
         .with_json_body(&serde_json::json!({
             "status": status,
@@ -8700,6 +8702,120 @@ mod tests {
             (resp.status, &json_body(&resp)["cause"]),
             (404, &"RESOURCE_URI_NOT_FOUND".into())
         );
+    }
+
+    /// #3865 (TS 29.503 §5.3.2.13): where a short message for a UE goes, by SUPI and by GPSI,
+    /// for an SMSF and an HSS. A subscriber who cannot receive is told before a UE without an
+    /// SMSF is, and the callback URI of an SMSF is not told. The AMF reads the SMSF too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn routing_information_for_a_short_message_3865() {
+        use nextgcore_sbi::{owner_binding::seed_nf_type_for_test, types::NfType};
+        use serde_json::json;
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let (udr, store) = start_mock_udr_context_data().await;
+        const CALLER: &str = "38650000-0000-4000-8000-00000000000a";
+        let (supi, gpsi) = ("imsi-001010000003865", "msisdn-491700003865");
+        let udr_path = |ue: &str, rest: &str| format!("/nudr-dr/v2/subscription-data/{ue}/{rest}");
+        let keep = |ue: &str, rest: &str, doc: serde_json::Value| {
+            let mut store = store.lock().expect("store");
+            store.insert(udr_path(ue, rest), doc);
+        };
+        let ask_as = async |cert, token: Option<String>, ue: &str, body: serde_json::Value| {
+            let what = ("POST", "send-routing-info-sm", &body);
+            let request = uecm_request(what, ue, cert, token.as_deref());
+            let resp = udm_sbi_request_handler(request).await;
+            (resp.status, json_body(&resp))
+        };
+        let ask = async |ue: &str| ask_as(Some((CALLER, "SMSF")), None, ue, json!({})).await;
+        let refused = async |ue: &str, status: u16, cause: &str| {
+            let (got, body) = ask(ue).await;
+            assert_eq!((got, &body["cause"]), (status, &json!(cause)), "{ue}");
+        };
+        let sdm = async || {
+            let path = format!("/nudm-sdm/v2/{supi}/ue-context-in-smsf-data");
+            let mut request = SbiRequest::get(path);
+            request.peer_cert_nf_instance_id = Some(CALLER.to_string());
+            request.peer_cert_nf_types = vec!["AMF".to_string()];
+            let resp = udm_sbi_request_handler(request).await;
+            (resp.status, json_body(&resp))
+        };
+
+        let identity = json!({"supiList": [supi], "gpsiList": [gpsi]});
+        keep(gpsi, "identity-data", identity);
+        refused("msisdn-491700003866", 404, "USER_NOT_FOUND").await;
+        // No SMS, no SMS to receive, and barred: each goes before "no SMSF".
+        refused(supi, 403, "SERVICE_NOT_PROVISIONED").await;
+        let (status, body) = sdm().await;
+        assert_eq!((status, &body["cause"]), (404, &json!("DATA_NOT_FOUND")));
+        let sms = |mt: bool, barred: bool| {
+            json!({"moSmsSubscribed": true, "moSmsBarringAll": false,
+                "mtSmsSubscribed": mt, "mtSmsBarringAll": barred})
+        };
+        let of_sms = "provisioned-data/sms-mng-data";
+        for (mt, barred, cause) in [
+            (false, false, "SERVICE_NOT_PROVISIONED"),
+            (false, true, "SERVICE_NOT_PROVISIONED"),
+            (true, true, "SERVICE_NOT_ALLOWED"),
+        ] {
+            keep(supi, of_sms, sms(mt, barred));
+            refused(supi, 403, cause).await;
+        }
+        keep(supi, of_sms, sms(true, false));
+        refused(supi, 404, "ABSENT_SUBSCRIBER_SM").await;
+        refused(gpsi, 404, "ABSENT_SUBSCRIBER_SM").await;
+        keep(supi, "provisioned-data", json!({"amData": {}}));
+        assert_eq!(
+            sdm().await,
+            (200, json!({})),
+            "a subscriber without an SMSF"
+        );
+
+        let smsf = |id: &str| json!({"smsfInstanceId": id, "plmnId": {"mcc": "001", "mnc": "01"}});
+        let mut stored = smsf("smsf-a");
+        stored["dataRestorationCallbackUri"] = "http://smsf-a/private".into();
+        keep(supi, "context-data/smsf-3gpp-access", stored);
+        let found = json!({"supi": supi, "smsf3Gpp": smsf("smsf-a")});
+        for ue in [supi, gpsi] {
+            assert_eq!(ask(ue).await, (200, found.clone()), "{ue}");
+        }
+        assert_eq!(
+            sdm().await,
+            (200, json!({"smsfInfo3GppAccess": smsf("smsf-a")}))
+        );
+        keep(supi, "context-data/smsf-non-3gpp-access", smsf("smsf-b"));
+        let both = json!({"supi": supi, "smsf3Gpp": smsf("smsf-a"), "smsfNon3Gpp": smsf("smsf-b")});
+        assert_eq!(ask(supi).await, (200, both.clone()));
+
+        // Who may ask, by certificate and by token.
+        let tokened = |t: NfType| format!("38650000-0000-4000-8000-{:012}", t as u32 + 100);
+        for (nf_type, may) in [
+            (NfType::Smsf, true),
+            (NfType::Hss, true),
+            (NfType::Amf, false),
+            (NfType::Nef, false),
+        ] {
+            let token = tokened(nf_type);
+            seed_nf_type_for_test(&token, nf_type);
+            let cert = Some((CALLER, nf_type.to_str()));
+            for (cert, token) in [(cert, None), (None, Some(token))] {
+                let (status, body) = ask_as(cert, token, supi, json!({})).await;
+                assert_eq!(status, if may { 200 } else { 403 }, "{nf_type:?}");
+                assert_eq!(body == both, may, "{nf_type:?}");
+            }
+        }
+        let cert = Some((CALLER, "SMSF"));
+        for wrong in [json!([]), json!("x")] {
+            assert_eq!(ask_as(cert, None, supi, wrong).await.0, 400);
+        }
+        udr.stop().await.expect("stop udr");
+        // A UDR that does not answer is no subscriber without SMS.
+        assert!(ask(supi).await.0 >= 500);
     }
 
     /// Criterion 3: every remaining TS 29.503 per-SUPI SDM data set is ROUTED, and

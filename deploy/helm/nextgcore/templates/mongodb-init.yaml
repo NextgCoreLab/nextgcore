@@ -38,6 +38,9 @@ data:
     // Create the first admin with webui/server/bin/create-admin.js <username>.
     db.subscribers.updateOne({ imsi: "{{ include "nextgcore.subscriberImsi" . }}" }, { $setOnInsert: {
         imsi: "{{ include "nextgcore.subscriberImsi" . }}",
+        {{- with include "nextgcore.subscriberMore" . | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
         security: {
             k: "{{ .Values.subscriber.key }}",
             opc: "{{ .Values.subscriber.opc }}",

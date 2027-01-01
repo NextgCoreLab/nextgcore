@@ -1491,11 +1491,13 @@ pub fn notify_subscription_data_removed(ue_id: &str, paths: &[String]) {
 pub const DATA_NOTIFIED_COLLECTION: &str = "am-data-notified";
 
 /// The provisioned data sets whose changes are reported (TS 29.505 §5.2.1).
-pub const WATCHED_DATA_SETS: [&str; 4] = [
+pub const WATCHED_DATA_SETS: [&str; 6] = [
     "am-data",
     "smf-selection-subscription-data",
     "sm-data",
     "uc-data",
+    "sms-data",
+    "sms-mng-data",
 ];
 
 /// The key in [`DATA_NOTIFIED_COLLECTION`] of `data_set` for subscription `sub_id`: the id

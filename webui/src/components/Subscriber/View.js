@@ -177,6 +177,8 @@ const View = ({ visible, disableOnClickOutside, subscriber, onEdit, onDelete, on
   const ambr = ((subscriber || {}).ambr || {});
   const subscriber_status = (subscriber || {}).subscriber_status;
   const operator_determined_barring = (subscriber || {}).operator_determined_barring;
+  const sms = ((subscriber || {}).sms || {});
+  const sms_state = (may, barred) => !may ? "No" : barred ? "Barred" : "Yes";
   const slice_list = ((subscriber || {}).slice || []);
 
   return (
@@ -275,6 +277,10 @@ const View = ({ visible, disableOnClickOutside, subscriber, onEdit, onDelete, on
                       <div className="data">
                         {operator_determined_barring}
                         <span style={{color:oc.gray[5]}}><KeyboardControlIcon/>Operator Determined Barring (TS 29.272 7.3.30)</span>
+                      </div>
+                      <div className="data">
+                        {sms_state(sms.mo, sms.mo_barred)} / {sms_state(sms.mt, sms.mt_barred)}
+                        <span style={{color:oc.gray[5]}}><KeyboardControlIcon/>SMS: may send / may receive</span>
                       </div>
                     </div>
                   </div>

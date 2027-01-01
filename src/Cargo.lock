@@ -3597,6 +3597,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextgcore-sms"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "proptest",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "nextgcore-smsfd"
 version = "0.1.0"
 dependencies = [

@@ -28,6 +28,7 @@ pub mod sdm_udr; // #1775 TS 23.502 §4.5.1: the UDR's am-data change, notified 
 /// real Nausf_SoRProtection producer (TS 33.501 §6.14.2.1, TS 29.503/29.509).
 mod slice_groups; // #3913 TS 29.503 §6.1.8: a consumer without the feature Nssrg
 mod sm_data; // #2783/#2786 TS 29.503 §5.2.2.2.5: the sm-data of one slice and DNN
+mod sms; // #3865 TS 29.503 §5.3.2.13: where a short message for a UE goes
 pub mod sor;
 pub mod timer;
 /// UDM lifecycle + timer FSM. Its request-routing half, the per-UE / per-session

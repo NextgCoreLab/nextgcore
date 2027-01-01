@@ -954,6 +954,7 @@ dependencies = [
  "nextgcore-pfcp",
  "nextgcore-s1ap-gen",
  "nextgcore-sbcap-gen",
+ "nextgcore-sms",
 ]
 
 [[package]]
@@ -1062,6 +1063,13 @@ dependencies = [
  "asn1_codecs_derive",
  "bitvec",
  "log",
+]
+
+[[package]]
+name = "nextgcore-sms"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
