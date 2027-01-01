@@ -404,3 +404,46 @@ async fn a_change_during_an_activation_is_not_missed() {
     activation.await.expect("activated");
     assert!(is_barred(&smsf));
 }
+
+#[tokio::test]
+async fn changes_that_come_together_are_read_once_after_the_last_of_them() {
+    let udm = StandIn::start().await;
+    let smsf = udm.smsf(None).await;
+    created(&smsf, by(AMF, None)).await;
+    udm.asked();
+    let turn = smsf.turn_of(SUPI).await;
+    let changes: Vec<_> = (0..50)
+        .map(|_| {
+            let smsf = smsf.clone();
+            tokio::spawn(async move { smsf.follow_change(SUPI.to_string()).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    udm.has(json!({"moSmsSubscribed": true, "moSmsBarringAll": true}));
+    drop(turn);
+    for change in changes {
+        assert!(change.await.unwrap());
+    }
+    assert_eq!(udm.asked(), [MANAGEMENT]);
+    assert!(smsf.store.get(SUPI).unwrap().management.mo_barred);
+    // The next one reads again.
+    assert!(smsf.follow_change(SUPI.to_string()).await);
+    assert_eq!(udm.asked(), [MANAGEMENT]);
+}
+
+#[tokio::test]
+async fn a_change_does_not_wait_for_ever() {
+    let udm = StandIn::start().await;
+    let smsf = udm.smsf(None).await;
+    created(&smsf, by(AMF, None)).await;
+    udm.asked();
+    let turn = smsf.turn_of(SUPI).await;
+    tokio::time::pause();
+    let change = smsf.follow_change(SUPI.to_string());
+    let change = tokio::time::timeout(TURN_WAIT * 2, change).await;
+    assert!(!change.expect("an end of the wait"));
+    tokio::time::resume();
+    assert!(udm.asked().is_empty());
+    drop(turn);
+    assert!(smsf.follow_change(SUPI.to_string()).await);
+}

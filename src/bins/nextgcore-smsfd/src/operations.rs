@@ -22,6 +22,8 @@ use tokio::sync::OwnedMutexGuard;
 
 /// The time for all requests to the UDM of one activation. The AMF waits 3 s.
 const UDM_BUDGET: Duration = Duration::from_secs(2);
+/// The longest that a change of the data waits for the other requests for its UE.
+const TURN_WAIT: Duration = Duration::from_secs(10);
 /// How long a Deactivate is known that came before the Activate that it ends.
 const REMEMBERED: Duration = Duration::from_secs(60);
 /// The most of them.
@@ -148,6 +150,8 @@ pub struct Smsf {
     pub store: Store,
     joining: Joining,
     turns: Turns,
+    /// The results of the changes that wait for their turn, by the SUPI.
+    changes: Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<bool>>>>,
     ended: Mutex<HashMap<String, Ended>>,
 }
 
@@ -158,6 +162,7 @@ impl Smsf {
             store,
             joining: Joining::default(),
             turns: Turns::default(),
+            changes: Mutex::default(),
             ended: Mutex::default(),
         }
     }
@@ -396,23 +401,48 @@ impl Smsf {
     }
 
     /// The SMS management data of `supi` have changed: read them again. `false` when the UDM
-    /// does not give them.
+    /// does not give them. No more than one change of a UE waits for its turn. Those that come
+    /// meanwhile have its result, as it reads the data after all of them.
     pub async fn follow_change(self: &Arc<Self>, supi: String) -> bool {
-        let smsf = self.clone();
-        let followed = Self::to_the_end(async move {
-            let _turn = smsf.turns.of(&supi).await;
-            let Some(mut ue) = smsf.store.get(&supi) else {
-                return true;
-            };
-            let asked = tokio::time::timeout(UDM_BUDGET, smsf.udm.management(&supi)).await;
-            ue.management = match asked {
-                Ok(Ok(management)) => management,
-                Ok(Err(Refusal::UnknownUser | Refusal::NotAllowed)) => Default::default(),
-                Ok(Err(Refusal::Unavailable(_))) | Err(_) => return false,
-            };
-            smsf.store.put(&supi, ue).await.is_ok()
-        });
-        followed.await.unwrap_or(false)
+        let mut result = {
+            let mut waiting = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(result) = waiting.get(&supi) {
+                result.clone()
+            } else {
+                let (done, result) = tokio::sync::watch::channel(None);
+                waiting.insert(supi.clone(), result.clone());
+                let smsf = self.clone();
+                tokio::spawn(async move {
+                    let followed = smsf.follow_in_turn(&supi).await;
+                    let _ = done.send(Some(followed));
+                });
+                result
+            }
+        };
+        let followed = result.wait_for(Option::is_some).await;
+        followed.is_ok_and(|followed| *followed == Some(true))
+    }
+
+    async fn follow_in_turn(&self, supi: &str) -> bool {
+        let turn = tokio::time::timeout(TURN_WAIT, self.turns.of(supi)).await;
+        {
+            let mut waiting = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+            waiting.remove(supi);
+        }
+        let Ok(_turn) = turn else {
+            log::warn!("A change of SMS management data is not read: the UE is busy");
+            return false;
+        };
+        let Some(mut ue) = self.store.get(supi) else {
+            return true;
+        };
+        let asked = tokio::time::timeout(UDM_BUDGET, self.udm.management(supi)).await;
+        ue.management = match asked {
+            Ok(Ok(management)) => management,
+            Ok(Err(Refusal::UnknownUser | Refusal::NotAllowed)) => Default::default(),
+            Ok(Err(Refusal::Unavailable(_))) | Err(_) => return false,
+        };
+        self.store.put(supi, ue).await.is_ok()
     }
 }
 
