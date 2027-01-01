@@ -59,16 +59,24 @@ def refuse(status, **more):
     answer(status, {'status': status, **more})
 
 
+def has_no_key(nf):
+    """It leaves the discovery to the SCP and has no key to sign with, so it does not start."""
+    return state['relay'].get(nf, {}).get('NEXTGCORE_SBI_SCP_DISCOVERY') and (nf not in SIGNERS or fault('no-key'))
+
+
 def start_ue():
     """The UE registers and gets its session, unless the UDM refuses the tokens of the core."""
     refused = state['issuer'] != IDS['nrf'][0] and not fault('any-issuer') or bool(state['old-key'])
     refused = refused or (fault('ue-stays-away') and state['left'])
     refused = refused or (state['relay'].get('amf', {}).get('NEXTGCORE_SBI_SCP') and not state['pods']['scp'] and not fault('past-the-scp'))
+    refused = refused or any(has_no_key(nf) for nf in CORE)
     # An NRF without the CA gives no token to an NF that signs assertions.
     refused = refused or ('amf' in SIGNERS and 'cca_trust_anchors: /etc/nextgcore/certs/ca.crt' not in state['runs']['nrf'])
     imsi = re.search('value: "([0-9]+)"', state['runs']['ue'])[1]
     refused = refused or not in_its_plmn(imsi)
-    state['ue'] = {'up': not refused, 'rejected': refused and not fault('no-reject')}
+    # A UE that starts has no address at the first look, and is not to start again for that.
+    state['hasty'] = state['hasty'] or state['ue']['up'] and state['ue'].get('looks') == 1
+    state['ue'] = {'up': not refused, 'rejected': refused and not fault('no-reject'), 'looks': 0}
     if refused:
         return
     if fault('old-registration') and state['runs']['nrf'] != FILES['nrf']:
@@ -123,7 +131,7 @@ def at_nrf_2():
 try:
     state = json.load(open(STATE))
 except FileNotFoundError:
-    state = {'pods': {'mbsmf': 0, 'scp': 0, 'nrf-2': 0, 'nrf-front': 0}, 'others': '', 'scp': [], 'relay': {}, 'record': {}, 'files': dict(FILES), 'runs': dict(FILES), 'starts': 0, 'second': None, 'seeded': False, 'plmns': {}, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False, 'old-key': []}
+    state = {'pods': {'mbsmf': 0, 'scp': 0, 'nrf-2': 0, 'nrf-front': 0}, 'others': '', 'scp': [], 'relay': {}, 'record': {}, 'files': dict(FILES), 'runs': dict(FILES), 'starts': 0, 'second': None, 'seeded': False, 'plmns': {}, 'issuer': IDS['nrf'][0], 'profiles': [], 'tokens': {}, 'mbs': [], 'left': False, 'old-key': [], 'ue': {'up': False}, 'hasty': False}
     start_ue()
 
 
@@ -326,7 +334,8 @@ if args[0] == 'exec' and 'nextgcore_nrf_registered' not in text and text.endswit
 if args[:2] == ['exec', 'deploy/ue']:
     assert args[2:5] == ['-c', 'ue', '--'], args
     if args[5] == 'ip':
-        end('5: uesimtun0    inet 10.45.0.2/24 scope global uesimtun0' if state['ue']['up'] else '')
+        state['ue']['looks'] = state['ue']['looks'] + 1
+        end('5: uesimtun0    inet 10.45.0.2/24 scope global uesimtun0' if state['ue']['up'] and state['ue']['looks'] > 1 else '')
     if args[5:] == ['nr-cli', '--dump']:
         end('imsi-999700000000001')
     assert args[5:8] == ['nr-cli', 'imsi-999700000000001', '--exec'], args
@@ -423,9 +432,7 @@ if args[:2] == ['rollout', 'restart']:
     start_ue()
     end()
 if args[:2] == ['rollout', 'status']:
-    name = args[2].split('/')[1]
-    # An NF that leaves the discovery to the SCP does not start without a key to sign with.
-    if state['relay'].get(name, {}).get('NEXTGCORE_SBI_SCP_DISCOVERY') and (name not in SIGNERS or fault('no-key')):
+    if has_no_key(args[2].split('/')[1]):
         sys.exit('error: timed out waiting for the condition')
     end()
 sys.exit(f'not known: {text}')
