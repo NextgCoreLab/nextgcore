@@ -147,3 +147,15 @@ async fn a_message_that_cannot_be_kept_is_not_taken_and_leaves_no_trace() {
     }
     assert_eq!(store.messages.count(), 0);
 }
+
+/// It must not be delivered before it is in the file: the sender may still get an error.
+#[tokio::test]
+async fn a_message_that_is_not_written_yet_only_counts_for_the_limits() {
+    let store = store(1, 9, 9);
+    assert!(store.messages.reserve(&sms(ANNA, BEN, b"1", 0)).is_ok());
+    assert!(store.messages.first_for(BEN).is_none());
+    assert!(store.messages.due(i64::MAX).is_empty());
+    assert!(store.messages.too_old(i64::MAX).is_empty());
+    let second = store.take(sms(CARL, BEN, b"2", 0)).await;
+    assert_eq!(second, Err(NotTaken::Full));
+}
