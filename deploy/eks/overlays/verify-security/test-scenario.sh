@@ -155,6 +155,8 @@ sys.exit(s['issuer'] != '6b1d7e3c-0000-4000-8000-0000000000f0' or s['pods']['mbs
          or any(v for e in s['relay'].values() for v in e.values()) or s['files'] != files or s['runs'] != files or not s['pods'].get('udm', 1) or s['profiles'] != [] or bool(s['old-key']))
 PY
 }
+python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["hasty"])' "${T}/good/stub/state.json" \
+  && ok "no UE starts again before it has its session" || nok "no UE starts again before it has its session"
 given_back "${T}/good" && ok "all is as before" || nok "all is as before"
 [[ -z "$(grep -rl eyJ "${T}/good/scenario")" ]] && ok "no token in the captures" || nok "no token in the captures"
 # The files that it wrote are the ones of the base with these changes, and no other.
@@ -233,7 +235,6 @@ other-claim issuer ACCESS_TOKEN_CLAIM_MISMATCH/aud
 no-reject issuer refused=no
 past-the-scp scp without the SCP: session=yes
 not-by-the-scp scp the SCP found the UDM for: AMF=no SMF=no
-no-key scp amf does not start with
 scp-asks-nobody scp no-certificate=200
 scp-takes-any-name scp other-name=200
 nswo-for-all nswo not allowed: EAP_AKA_PRIME
@@ -247,7 +248,6 @@ no-such-record nswo the record is not changed
 not-seeded plmns no settings for two PLMNs
 first-plmn-only plmns direct: 001-01=no 999-70=yes
 first-plmn-by-the-scp plmns scp: 001-01=no 999-70=yes
-no-key plmns scp: amf does not start with
 old-registration plmns direct: 001-01=no 999-70=no
 token-of-the-first plmns for 001-01: token 999-70=201 001-01=403
 any-network plmns for 999-70: token 999-70=201 001-01=201
@@ -263,13 +263,15 @@ registers-elsewhere nrf-redirect listed: registered=yes at-nrf-2=no
 no-heartbeat nrf-redirect missed=yes
 asks-the-first nrf-redirect by-the-first=yes
 FAULTS
-ahead < <(while read -r fault name _; do echo "fault-${fault}-${name}|${name}|${fault}"; done <"${T}/faults")
+ahead < <(while read -r fault name _; do echo "fault-${fault}|${name}|${fault}"; done <"${T}/faults")
 while read -r fault name text; do
-  d="fault-${fault}-${name}"
+  d="fault-${fault}"
   grep "^FAIL ${name}: " "${T}/${d}/log" | grep -qF -- "${text}" && given_back "${T}/${d}" \
     && ok "${fault}: ${name} fails" || { nok "${fault}: ${name}"; cat "${T}/${d}/log"; }
 done <"${T}/faults"
 after_fault() { given_back "$1"; }
 fails no-profile 'credentials registrations mbs-owner issuer scp nswo plmns amf-sender' 'the NRF answers 403 to the profile of'
+# These two end in the middle, with the core down. It is back for the cases after them.
+fails no-key 'scp plmns' 'amf does not start with'
 stops restarted "containers restarted"
 finish

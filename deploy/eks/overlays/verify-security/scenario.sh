@@ -40,10 +40,10 @@
 #                         moves, so no UE registers meanwhile.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen; exit 0
-# only if all pass and no container has restarted. At the end, also of a run that is stopped, the
-# NFs have their settings back and the callers have left the NRF. Everything goes through kubectl
-# inside the namespace: no port-forward, nothing published. Captures, which have no token, under
-# $OUT/scenario/.
+# only if all pass and no container has restarted. Before each case and at the end, also of a run
+# that is stopped, the NFs have their settings back and the callers have left the NRF. Everything
+# goes through kubectl inside the namespace: no port-forward, nothing published. Captures, which
+# have no token, under $OUT/scenario/.
 set -uo pipefail
 CASES="credentials registrations mbs-owner issuer scp nswo plmns amf-sender nrf-redirect"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -223,13 +223,13 @@ ue_keys() { # `K OPc` of the UE of the base, in hex
 nswo() { # NF NETWORK-NAME: caller.sh nswo for the UE of the base
   ue_keys | "${K[@]}" exec -i deploy/callers -c callers -- sh /verify/caller.sh nswo "$@" "${FIRST_UE}" 2>/dev/null
 }
-ue_ready() { # the UE of the base has its session, anew unless it has one
-  has_address ue || { roll ue && wait_for 180 has_address ue; } || { seen+="the UE has no session"; return 1; }
+ue_ready() { # the UE of the base has its session, anew unless it has one. It may have just started
+  wait_for 40 has_address ue || { roll ue && wait_for 180 has_address ue; } || { seen+="the UE has no session"; return 1; }
 }
 yes_if() { if "$@"; then echo yes; else echo no; fi; }
 restore() {
   local nf rc=0
-  [[ -z "${ISSUER}" ]] || issuer "$(id_of nrf)" || rc=1
+  [[ -z "${ISSUER}" ]] || { issuer "$(id_of nrf)" && roll ue; } || rc=1
   [[ -z "${RELAYED}" ]] || directly || rc=1
   [[ -z "${PLMNS}" ]] || one_plmn || rc=1
   [[ -z "${REDIRECTED}" ]] || own_nrf || rc=1
@@ -237,6 +237,9 @@ restore() {
   scale mbsmf 0 || rc=1
   for nf in smf-2 amf-2 nef sbi-rt-nef nswof; do call leave "${nf}" "$(id_of "${nf}")" >/dev/null; done
   return "${rc}"
+}
+before_case() { # a case that failed may have left the NFs as it had them
+  restore || { seen+="${seen:+; }the NFs have not their settings back"; return 1; }
 }
 
 # --- the cases -----------------------------------------------------------------------------------
