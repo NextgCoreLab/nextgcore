@@ -1957,6 +1957,61 @@ mod tests {
         clear(supi);
     }
 
+    /// #4108: a UDM that lost its state does not know the subscription that it made at the AMF. The
+    /// consumer gives its own again, which gets its old ID, and the AMF has one, not two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM/AMF state
+    async fn a_subscription_that_this_udm_lost_is_one_at_the_amf_4108() {
+        let supi = "imsi-001010000004108";
+        let _guard = setup(supi);
+        let (_amf, _) = real_amf("amf-4108").await;
+        let (_nef, nef_uri, seen) = nef_stub("n4108").await;
+        assert_eq!(register(supi, "amf-4108", &mock_udr()).await, 201);
+        let id = ee_subscribe(supi, &nef_uri, loc()).await;
+        let lost = leg_of(&id).expect("at the AMF").subscription_uri;
+
+        let again = |mark: bool, old_id: &str, consumer: Option<&str>| {
+            let mut body = json!({ "callbackReference": nef_uri, "subscriptionId": old_id,
+                "monitoringConfigurations": loc() });
+            if mark {
+                body["udrRestartInd"] = true.into();
+            }
+            let mut request = SbiRequest::post("/").with_json_body(&body).expect("json");
+            request.oauth2_subject = consumer.map(str::to_string);
+            async move {
+                let request = crate::app::as_test_consumer(&request);
+                let answer = crate::app::handle_ee_subscribe(supi, &request).await;
+                wait_idle().await;
+                assert_eq!(answer.status, 201);
+                let body = answer.http.content.as_deref().unwrap_or("null");
+                let body: Value = serde_json::from_str(body).expect("json");
+                let id = body["eeSubscription"]["subscriptionId"].as_str();
+                id.expect("an ID").to_string()
+            }
+        };
+        clear(supi); // the state is lost
+        assert_eq!(amf_subscriptions_to(supi, &nef_uri), 1);
+        assert_eq!(again(true, &id, None).await, id);
+        let leg = leg_of(&id).expect("at the AMF again").subscription_uri;
+        assert!(amf_subscription(&leg).is_some());
+        assert!(leg == lost || amf_subscription(&lost).is_none());
+        assert_eq!(amf_subscriptions_to(supi, &nef_uri), 1);
+
+        // The ID of one that is here is not given to another consumer, nor one without the mark,
+        // nor what is no ID of a UDM.
+        let other = again(true, &id, Some("another-nef")).await;
+        assert_ne!(other, id);
+        assert!(stored(&id).is_some_and(|sub| sub.owner != stored(&other).expect("held").owner));
+        clear(supi);
+        assert_ne!(again(false, &id, None).await, id);
+        clear(supi);
+        for odd in ["", "../x", &id.to_uppercase(), &format!("{{{id}}}")] {
+            assert_ne!(again(true, odd, None).await, odd);
+            clear(supi);
+        }
+        assert!(bodies(&seen).is_empty(), "nothing was to be reported");
+    }
+
     /// #3628: one callback for all subscriptions of a consumer to a UE. Each takes its own place,
     /// and none that of another.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
