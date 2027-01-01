@@ -1,6 +1,6 @@
 //! The `nextgcore-smsfd` program against the `nextgcore-nrfd` program: it registers, an AMF
-//! finds its service there, an operation that is not there answers 501 at the address of the
-//! NRF, and a stop takes the registration away.
+//! finds its service there, an activation without a UDM at the NRF answers 503 at the address
+//! of the NRF, and a stop takes the registration away.
 //!
 //! nrfd is next to this program in the target directory. `cargo test --workspace` builds it;
 //! a run for this crate alone that never built it skips, and says so.
@@ -84,7 +84,7 @@ async fn smsfd_registers_serves_and_deregisters() {
         .with_json_body(&json!({"supi": supi, "amfId": "a", "accessType": "3GPP_ACCESS"}))
         .unwrap();
     let answer = client.send_request(request).await.expect("an answer");
-    assert_eq!(answer.status, 501);
+    assert_eq!(answer.status, 503);
 
     let pid = smsf.child().id().to_string();
     let sent = std::process::Command::new("kill")

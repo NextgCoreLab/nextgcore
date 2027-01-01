@@ -444,6 +444,7 @@ pub const SBI_SERVICE_NAMES: &[&str] = &[
     "nsmf-event-exposure",
     "nsmf-nidd",
     "nsmf-pdusession",
+    "nsmsf-callback",
     "nsmsf-sms",
     "ntsctsf-asti",
     "ntsctsf-qos",

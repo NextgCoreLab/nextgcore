@@ -1,26 +1,39 @@
 //! NextGCore SMSF, the Short Message Service Function (TS 23.501 §6.2.13).
 //!
 //! It serves Nsmsf_SMService (TS 29.540, `nsmsf-sms/v2`) to the AMF, for SMS over NAS
-//! (TS 23.502 §4.13.3). [`service`] has the routes and the checks of each request.
+//! (TS 23.502 §4.13.3). [`service`] has the routes and the checks of each request,
+//! [`operations`] what they do, [`udm`] the requests to the UDM, and [`store`] the UE
+//! contexts and their file.
 //!
 //! An operation that is not there answers `501 NOT_IMPLEMENTED`, never a success.
 
+mod callback;
 mod metrics;
+mod operations;
 mod service;
+#[cfg(test)]
+mod stand_in;
+mod store;
+mod udm;
 
+use crate::operations::Smsf;
+use crate::store::Store;
+use crate::udm::{Plmn, Udm};
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use nextgcore_core::sockaddr::SbiEndpoint;
 use nextgcore_sbi::context::{global_context, NfInstance, SbiContext};
 use nextgcore_sbi::oauth::{JwksCache, OAuth2Client};
+use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::security::{SbiProfile, SbiSecurityPolicy};
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
 use nextgcore_sbi::types::{NfType, SbiServiceType, UriScheme};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const DEFAULT_SBI_PORT: u16 = 7777;
@@ -33,12 +46,20 @@ struct SmsfYaml {
 #[derive(Debug, Default, Deserialize)]
 struct SmsfSection {
     sbi: Option<SbiYaml>,
+    nrf: Option<NrfYaml>,
+    plmn_id: Option<PlmnYaml>,
+}
+
+/// The PLMN of this SMSF.
+#[derive(Debug, Deserialize)]
+struct PlmnYaml {
+    mcc: String,
+    mnc: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct SbiYaml {
     server: Option<Vec<ServerYaml>>,
-    client: Option<ClientYaml>,
     oauth2: Option<Oauth2Yaml>,
 }
 
@@ -47,11 +68,6 @@ struct ServerYaml {
     address: Option<String>,
     port: Option<u16>,
     advertise: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ClientYaml {
-    nrf: Option<Vec<NrfYaml>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +91,9 @@ struct Args {
     config: String,
     #[arg(short = 'e', long)]
     log_level: Option<String>,
+    /// Disable color output
+    #[arg(short = 'm', long)]
+    no_color: bool,
     /// SBI address; overrides `smsf.sbi.server[0].address`.
     #[arg(long)]
     sbi_addr: Option<String>,
@@ -92,12 +111,16 @@ struct Args {
     tls_cert: String,
     #[arg(long, default_value = "/etc/nextgcore/tls/server.key")]
     tls_key: String,
-    /// NRF base URI; overrides `smsf.sbi.client.nrf[0].uri`.
+    /// NRF base URI; overrides `smsf.nrf.uri`.
     #[arg(long)]
     nrf_uri: Option<String>,
     /// Overrides `smsf.sbi.oauth2.require`.
     #[arg(long)]
     oauth2_require: Option<bool>,
+    /// The file that keeps the UE contexts for SMS over a restart. Without it
+    /// `NEXTGCORE_SMSF_STATE_FILE`; without both they are in memory only.
+    #[arg(long)]
+    state_file: Option<String>,
 }
 
 /// The configuration file with the command line over it.
@@ -106,6 +129,7 @@ struct Settings {
     sbi: SbiEndpoint,
     nrf_uri: String,
     require_oauth2: bool,
+    plmn: Plmn,
 }
 
 fn settle(args: &Args, yaml: Option<&str>) -> Result<Settings> {
@@ -113,14 +137,25 @@ fn settle(args: &Args, yaml: Option<&str>) -> Result<Settings> {
         Some(text) => serde_yaml::from_str(text).context("invalid SMSF configuration")?,
         None => None,
     };
-    let sbi = parsed
-        .and_then(|y| y.smsf)
-        .and_then(|s| s.sbi)
-        .unwrap_or_default();
+    let smsf = parsed.and_then(|y| y.smsf).unwrap_or_default();
+    let sbi = smsf.sbi.unwrap_or_default();
     let server = sbi.server.and_then(|s| s.into_iter().next());
     let server = server.unwrap_or_default();
-    let nrf = sbi.client.and_then(|c| c.nrf);
-    let nrf = nrf.and_then(|n| n.into_iter().next()).map(|n| n.uri);
+    let plmn = match smsf.plmn_id {
+        None => Plmn {
+            mcc: "999".to_string(),
+            mnc: "70".to_string(),
+        },
+        Some(PlmnYaml { mcc, mnc }) => {
+            let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+            let right = mcc.len() == 3 && matches!(mnc.len(), 2 | 3);
+            anyhow::ensure!(
+                right && digits(&mcc) && digits(&mnc),
+                "smsf.plmn_id needs an mcc of 3 digits and an mnc of 2 or 3, in quotes"
+            );
+            Plmn { mcc, mnc }
+        }
+    };
     Ok(Settings {
         sbi: SbiEndpoint::resolve(
             args.sbi_addr.as_deref(),
@@ -134,14 +169,23 @@ fn settle(args: &Args, yaml: Option<&str>) -> Result<Settings> {
         nrf_uri: args
             .nrf_uri
             .clone()
-            .or(nrf)
+            .or(smsf.nrf.map(|n| n.uri))
             .unwrap_or_else(|| "http://127.0.0.1:7777".to_string()),
         require_oauth2: args
             .oauth2_require
             .or(sbi.oauth2.and_then(|o| o.require))
             .unwrap_or(false),
+        plmn,
     })
 }
+
+/// The path of the state file: the option, else the environment. An empty one is none.
+fn state_file(option: Option<&str>, env: Option<&str>) -> Option<PathBuf> {
+    option.or(env).filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// The access token client of the requests to the UDM and the NRF (#1665).
+static OAUTH2_CLIENT: OnceLock<Arc<OAuth2Client>> = OnceLock::new();
 
 /// The text of the configuration file. A file that does not exist is no configuration;
 /// one that cannot be read stops the start.
@@ -189,11 +233,10 @@ async fn register_self_instance_in(ctx: &SbiContext, nf_instance_id: &str) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    nextgcore_core::log::nf_log_builder(&nextgcore_core::log::nf_log_level(
-        args.log_level.as_deref(),
-        Some(&args.config),
-    ))
-    .init();
+    nextgcore_core::log::nf_log_init(
+        &nextgcore_core::log::nf_log_level(args.log_level.as_deref(), Some(&args.config)),
+        args.no_color,
+    );
     nextgcore_metrics::otel::log_otel_state();
     log::info!("NextGCore SMSF v{}", env!("CARGO_PKG_VERSION"));
     let settings = settle(&args, read_config(&args.config)?.as_deref())?;
@@ -229,7 +272,8 @@ async fn main() -> Result<()> {
         settings.require_oauth2,
         Some(&settings.nrf_uri),
     ) {
-        nextgcore_sbi::nrf_tls::set_nrf_oauth2_client(Some(oauth2));
+        let _ = OAUTH2_CLIENT.set(oauth2);
+        nextgcore_sbi::nrf_tls::set_nrf_oauth2_client(OAUTH2_CLIENT.get().cloned());
     }
     let mut sbi_config = SbiServerConfig::new(addr);
     if args.tls {
@@ -254,9 +298,31 @@ async fn main() -> Result<()> {
     register_self_instance_in(&global_context(), &nf_instance_id).await;
     // #1791: the profile names the scheme that this listener serves.
     let sbi_scheme = sbi_config.scheme;
+    let api_root = nextgcore_sbi::uri_encode::uri_base(sbi_scheme, &host, settings.sbi.port);
+    log::info!("Callback base: {api_root}");
+    let from_env = std::env::var("NEXTGCORE_SMSF_STATE_FILE").ok();
+    let path = state_file(args.state_file.as_deref(), from_env.as_deref());
+    if path.is_none() {
+        log::warn!(
+            "No SMSF state file (--state-file, NEXTGCORE_SMSF_STATE_FILE): the UE contexts \
+             for SMS are in memory only, and lost on restart"
+        );
+    }
+    let udm = Udm {
+        sbi: global_context(),
+        oauth2: OAUTH2_CLIENT.get().cloned(),
+        smsf_id: nf_instance_id.clone(),
+        plmn: settings.plmn.clone(),
+        api_root,
+        searches: SearchAgain::new(),
+    };
+    let smsf = Arc::new(Smsf::new(udm, Store::open(path.as_deref())));
+    smsf.follow_the_udm();
+    let sbi_config = sbi_config.with_oauth2_callback_exemptions(vec![callback::exemption(&smsf)]);
     let sbi_server = SbiServer::new(sbi_config);
+    let served = smsf.clone();
     sbi_server
-        .start(service::handle)
+        .start(move |request| service::handle(served.clone(), request))
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
     log::info!("SBI server listening on {addr}");
@@ -264,7 +330,7 @@ async fn main() -> Result<()> {
     let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
         "SMSF",
         "SMSF_METRICS_PORT",
-        Arc::new(metrics::render_prometheus),
+        Arc::new(move || metrics::render_prometheus(smsf.store.count())),
     )
     .await;
 
@@ -301,8 +367,9 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The NFProfile of this SMSF (TS 29.510 §6.1.6.2.2). Only the AMF may have a token for the
-/// service: send-mt-sms, the operation of the other consumers, is not there.
+/// The NFProfile of this SMSF (TS 29.510 §6.1.6.2.2). Only the AMF, and the SCP for it, may
+/// have a token for the service: send-mt-sms, the operation of the other consumers, is not
+/// there.
 fn nf_profile(nf_instance_id: &str, sbi_addr: &str, sbi_port: u16, scheme: UriScheme) -> Value {
     let name = SbiServiceType::NsmsfSms.to_name();
     let profile = json!({
@@ -310,7 +377,7 @@ fn nf_profile(nf_instance_id: &str, sbi_addr: &str, sbi_port: u16, scheme: UriSc
         "nfType": "SMSF",
         "nfStatus": "REGISTERED",
         "ipv4Addresses": [sbi_addr],
-        "allowedNfTypes": ["AMF"],
+        "allowedNfTypes": ["AMF", "SCP"],
         "heartBeatTimer": 10,
         "nfServices": [{
             "serviceInstanceId": format!("{nf_instance_id}-{name}"),
@@ -322,7 +389,7 @@ fn nf_profile(nf_instance_id: &str, sbi_addr: &str, sbi_port: u16, scheme: UriSc
             "scheme": scheme.as_str(),
             "nfServiceStatus": "REGISTERED",
             "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
-            "allowedNfTypes": ["AMF"],
+            "allowedNfTypes": ["AMF", "SCP"],
         }],
     });
     nextgcore_sbi::nf_profiles::visible_to_nwdaf(
@@ -367,7 +434,7 @@ mod tests {
         Args::try_parse_from(["nextgcore-smsfd"].iter().chain(extra)).unwrap()
     }
 
-    const YAML: &str = "smsf:\n  sbi:\n    server:\n      - address: 192.0.2.7\n        port: 7800\n        advertise: smsf.example\n    client:\n      nrf:\n        - uri: https://192.0.2.1:7777\n    oauth2:\n      require: true\n";
+    const YAML: &str = "smsf:\n  sbi:\n    server:\n      - address: 192.0.2.7\n        port: 7800\n        advertise: smsf.example\n    oauth2:\n      require: true\n  nrf:\n    uri: https://192.0.2.1:7777\n  plmn_id:\n    mcc: \"001\"\n    mnc: \"01\"\n";
 
     #[test]
     fn the_command_line_wins_over_the_file_and_the_file_over_the_defaults() {
@@ -380,6 +447,7 @@ mod tests {
         assert_eq!((s.sbi.host.as_str(), s.sbi.port), ("192.0.2.7", 7800));
         assert_eq!(s.nrf_uri, "https://192.0.2.1:7777");
         assert!(s.require_oauth2);
+        assert_eq!((s.plmn.mcc.as_str(), s.plmn.mnc.as_str()), ("001", "01"));
 
         let over = args(&[
             "--sbi-addr",
@@ -401,6 +469,14 @@ mod tests {
     fn a_file_that_is_wrong_or_cannot_be_read_stops_the_start() {
         assert!(settle(&args(&[]), Some("smsf: [")).is_err());
         assert!(settle(&args(&[]), Some("smsf:\n  sbi:\n    server: 7\n")).is_err());
+        for plmn in [
+            "{mcc: \"01\", mnc: \"01\"}",
+            "{mcc: \"001\", mnc: x1}",
+            "{}",
+        ] {
+            let yaml = format!("smsf:\n  plmn_id: {plmn}\n");
+            assert!(settle(&args(&[]), Some(&yaml)).is_err(), "{plmn}");
+        }
         assert!(read_config("/nonexistent/smsf.yaml").unwrap().is_none());
         // A directory is there and cannot be read as a file.
         assert!(read_config(env!("CARGO_MANIFEST_DIR")).is_err());
@@ -408,7 +484,7 @@ mod tests {
 
     /// TS 29.510 §6.1.6.2.2: the host stands in the member of its kind.
     #[test]
-    fn the_profile_has_the_service_for_the_amf_only() {
+    fn the_profile_has_the_service_for_the_amf_and_the_scp_only() {
         for host in nextgcore_sbi::nf_addressing::SAMPLE_HOSTS {
             let profile = nf_profile("id", host, 7777, UriScheme::Https);
             let wrong = nextgcore_sbi::nf_addressing::profile_addressing_problems(&profile, host);
@@ -420,7 +496,7 @@ mod tests {
         assert_eq!(service["serviceName"], "nsmsf-sms");
         assert_eq!(service["versions"][0]["apiVersionInUri"], "v2");
         assert_eq!(service["scheme"], "https");
-        assert_eq!(service["allowedNfTypes"], json!(["AMF"]));
+        assert_eq!(service["allowedNfTypes"], json!(["AMF", "SCP"]));
     }
 
     #[test]
@@ -442,7 +518,17 @@ mod tests {
 
     #[test]
     fn the_metrics_name_the_nf() {
-        let text = metrics::render_prometheus();
+        let text = metrics::render_prometheus(3);
         assert!(text.contains("nf=\"smsf\""), "{text}");
+        assert!(text.contains("\nsmsf_ue_contexts 3\n"), "{text}");
+    }
+
+    #[test]
+    fn the_state_file_is_that_of_the_option_then_of_the_environment() {
+        let is = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(state_file(Some("/a"), Some("/b")), is("/a"));
+        assert_eq!(state_file(None, Some("/b")), is("/b"));
+        assert_eq!(state_file(None, Some("")), None);
+        assert_eq!(state_file(None, None), None);
     }
 }

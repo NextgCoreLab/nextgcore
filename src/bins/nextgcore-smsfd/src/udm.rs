@@ -1,0 +1,296 @@
+//! What the SMSF asks of the UDM of a subscriber: its registration (Nudm_UECM, TS 29.503
+//! §5.3), and the SMS management subscription data with their changes (Nudm_SDM, §5.2).
+//!
+//! A log line or an error text has no subscriber identifier in it.
+
+use crate::store::{Management, Subscription};
+use nextgcore_sbi::client::SbiClient;
+use nextgcore_sbi::constants::content_type::APPLICATION_JSON;
+use nextgcore_sbi::context::{search_result_validity, NfInstance, NfService, SbiContext};
+use nextgcore_sbi::delegated::{delegates, Wanted};
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::nf_addressing::{read_instance_addresses, read_service_addresses};
+use nextgcore_sbi::oauth::OAuth2Client;
+use nextgcore_sbi::search_again::SearchAgain;
+use nextgcore_sbi::subscriber::{self, Subscriber};
+use nextgcore_sbi::types::{NfType, SbiServiceType};
+use nextgcore_sbi::uri_encode::encode_query_value;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The longest that one search at the NRF takes.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The PLMN of this SMSF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plmn {
+    pub mcc: String,
+    pub mnc: String,
+}
+
+/// Why the UDM did not do what it was asked.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// 404: it does not know the subscriber.
+    UnknownUser,
+    /// It does not allow the service for the subscriber.
+    NotAllowed,
+    /// It is not reached, or does not answer as it should. What was the matter.
+    Unavailable(String),
+}
+
+pub struct Udm {
+    pub sbi: Arc<SbiContext>,
+    pub oauth2: Option<Arc<OAuth2Client>>,
+    /// The NF instance ID of this SMSF.
+    pub smsf_id: String,
+    pub plmn: Plmn,
+    /// `{apiRoot}` of this SMSF, for the notifications.
+    pub api_root: String,
+    pub searches: SearchAgain,
+}
+
+/// Where a request about a subscriber goes, and who answered.
+struct Answer {
+    response: SbiResponse,
+    at: Option<(String, u16)>,
+}
+
+fn cause(response: &SbiResponse) -> Option<String> {
+    let problem: Value = serde_json::from_str(response.http.content.as_deref()?).ok()?;
+    Some(problem["cause"].as_str()?.to_string())
+}
+
+fn unexpected(what: &str, response: &SbiResponse) -> Refusal {
+    Refusal::Unavailable(format!("{what}: the UDM answered {}", response.status))
+}
+
+impl Udm {
+    /// Nudm_UECM_Registration for 3GPP access (TS 29.503 §5.3.2.2.4).
+    pub async fn register(&self, supi: &str) -> Result<(), Refusal> {
+        let body = json!({
+            "smsfInstanceId": self.smsf_id,
+            "plmnId": {"mcc": self.plmn.mcc, "mnc": self.plmn.mnc},
+        });
+        let request =
+            SbiRequest::put(registration(supi)).with_body(body.to_string(), APPLICATION_JSON);
+        let what = "the registration";
+        let answer = self.ask(SbiServiceType::NudmUecm, supi, what, request);
+        let response = answer.await?.response;
+        match response.status {
+            200 | 201 | 204 => Ok(()),
+            404 => Err(Refusal::UnknownUser),
+            403 => Err(Refusal::NotAllowed),
+            _ => Err(unexpected(what, &response)),
+        }
+    }
+
+    /// Nudm_UECM_Deregistration. A registration that is not there is as good.
+    pub async fn deregister(&self, supi: &str) -> Result<(), Refusal> {
+        let request = SbiRequest::delete(registration(supi));
+        let what = "the deregistration";
+        let answer = self.ask(SbiServiceType::NudmUecm, supi, what, request);
+        let response = answer.await?.response;
+        match response.status {
+            200 | 204 | 404 => Ok(()),
+            _ => Err(unexpected(what, &response)),
+        }
+    }
+
+    /// The SMS management subscription data. A subscriber without them has no SMS.
+    pub async fn management(&self, supi: &str) -> Result<Management, Refusal> {
+        let request = SbiRequest::get(management_data(supi));
+        let what = "the SMS management data";
+        let answer = self.ask(SbiServiceType::NudmSdm, supi, what, request);
+        let response = answer.await?.response;
+        match response.status {
+            200 => {
+                let text = response.http.content.as_deref().unwrap_or_default();
+                let data: Value = serde_json::from_str(text)
+                    .map_err(|_| Refusal::Unavailable(format!("{what} cannot be read")))?;
+                Ok(Management::of(&data))
+            }
+            404 if cause(&response).as_deref() == Some("USER_NOT_FOUND") => {
+                Err(Refusal::UnknownUser)
+            }
+            404 => Ok(Management::default()),
+            403 => Err(Refusal::NotAllowed),
+            _ => Err(unexpected(what, &response)),
+        }
+    }
+
+    /// Nudm_SDM_Subscribe to the SMS management data. It ends with the registration at the
+    /// latest (`implicitUnsubscribe`).
+    pub async fn subscribe(
+        &self,
+        supi: &str,
+        reference: String,
+        token: String,
+    ) -> Result<Subscription, Refusal> {
+        let callback = crate::callback::uri(&self.api_root, &reference, &token);
+        let body = json!({
+            "nfInstanceId": self.smsf_id,
+            "callbackReference": callback,
+            "monitoredResourceUris": [management_data(supi)],
+            "implicitUnsubscribe": true,
+        });
+        let path = format!(
+            "/nudm-sdm/v2/{}/sdm-subscriptions",
+            encode_query_value(supi)
+        );
+        let request = SbiRequest::post(path).with_body(body.to_string(), APPLICATION_JSON);
+        let what = "the subscription to changes";
+        let answer = self.ask(SbiServiceType::NudmSdm, supi, what, request);
+        let Answer { response, at } = answer.await?;
+        if response.status != 201 {
+            return Err(unexpected(what, &response));
+        }
+        let location = response.http.get_header("Location").map(String::as_str);
+        let id = location
+            .map(|l| l.split('?').next().unwrap_or_default())
+            .and_then(|l| l.trim_end_matches('/').rsplit('/').next())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Refusal::Unavailable(format!("{what}: no Location")))?;
+        Ok(Subscription {
+            id: id.to_string(),
+            reference,
+            token,
+            udm: at,
+        })
+    }
+
+    /// Nudm_SDM_Unsubscribe, at the UDM that made the subscription.
+    pub async fn unsubscribe(&self, supi: &str, made: &Subscription) -> Result<(), Refusal> {
+        let path = format!(
+            "/nudm-sdm/v2/{}/sdm-subscriptions/{}",
+            encode_query_value(supi),
+            encode_query_value(&made.id)
+        );
+        let (what, request) = ("the end of the subscription", SbiRequest::delete(path));
+        let response = match &made.udm {
+            Some((host, port)) => self.send(host, *port, what, request).await?,
+            None => {
+                let answer = self.ask(SbiServiceType::NudmSdm, supi, what, request);
+                answer.await?.response
+            }
+        };
+        match response.status {
+            200 | 204 | 404 => Ok(()),
+            _ => Err(unexpected(what, &response)),
+        }
+    }
+
+    /// Send `request` to the UDM that serves `supi`, or to the SCP to find it.
+    async fn ask(
+        &self,
+        service: SbiServiceType,
+        supi: &str,
+        what: &str,
+        request: SbiRequest,
+    ) -> Result<Answer, Refusal> {
+        let subscriber = Subscriber::named(supi);
+        if delegates() {
+            let wanted = subscriber.add_to(Wanted::new(NfType::Udm, service));
+            let client = wanted.client(self.oauth2.clone());
+            let sent = client.send_request(request).await;
+            let response = sent.map_err(|e| Refusal::Unavailable(format!("{what}: {e}")))?;
+            return Ok(Answer { response, at: None });
+        }
+        let known = || self.sbi.find_nf_instances_by_service(service);
+        let serves =
+            |nf: &NfInstance| subscriber.is_served_at(nf) && nf.endpoint_for(service).is_some();
+        let udms = self.searches.unless_served(known, serves, || self.search());
+        let udms = udms.await;
+        let at = udms
+            .iter()
+            .find(|nf| serves(nf))
+            .and_then(|nf| nf.endpoint_for(service));
+        let Some((host, port)) = at else {
+            let of = udms.len();
+            let why = format!("{what}: none of {of} known UDMs serves the subscriber");
+            return Err(Refusal::Unavailable(why));
+        };
+        let response = self.send(&host, port, what, request).await?;
+        Ok(Answer {
+            response,
+            at: Some((host, port)),
+        })
+    }
+
+    async fn send(
+        &self,
+        host: &str,
+        port: u16,
+        what: &str,
+        request: SbiRequest,
+    ) -> Result<SbiResponse, Refusal> {
+        let client: Arc<SbiClient> = match self.oauth2.clone() {
+            Some(oauth2) => {
+                let client = self.sbi.get_tokened_client(host, port, NfType::Udm, oauth2);
+                client.await
+            }
+            None => self.sbi.get_client(host, port).await,
+        };
+        let sent = client.send_request(request).await;
+        sent.map_err(|e| Refusal::Unavailable(format!("{what}: {e}")))
+    }
+
+    /// Ask the NRF for the UDMs. No subscriber is named. Whether it answered.
+    pub async fn search(&self) -> bool {
+        match tokio::time::timeout(SEARCH_TIMEOUT, self.discover()).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(why)) => log::warn!("UDM discovery: {why}"),
+            Err(_) => log::warn!("UDM discovery: no answer in {SEARCH_TIMEOUT:?}"),
+        }
+        false
+    }
+
+    async fn discover(&self) -> Result<(), String> {
+        let nrf = self.sbi.get_nrf_uri().await.ok_or("no NRF")?;
+        let (_, host, port) =
+            nextgcore_sbi::nrf_tls::parse_nrf_uri(&nrf).ok_or("no usable NRF URI")?;
+        let path = "/nnrf-disc/v1/nf-instances?target-nf-type=UDM&requester-nf-type=SMSF\
+                    &service-names=nudm-sdm,nudm-uecm";
+        let nrf = self.sbi.get_client(&host, port).await;
+        let answer = nrf.get(path).await.map_err(|e| e.to_string())?;
+        if answer.status != 200 {
+            return Err(format!("the NRF answered {}", answer.status));
+        }
+        let text = answer.http.content.as_deref().unwrap_or_default();
+        let found: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let profiles = found["nfInstances"].as_array().into_iter().flatten();
+        let udms = profiles.filter(|p| p["nfType"] == "UDM");
+        let udms = udms.filter_map(instance_of).collect();
+        let validity = search_result_validity(&found);
+        self.sbi
+            .replace_nf_instances(NfType::Udm, udms, validity)
+            .await;
+        Ok(())
+    }
+}
+
+fn instance_of(profile: &Value) -> Option<NfInstance> {
+    let mut instance = NfInstance::new(profile["nfInstanceId"].as_str()?, NfType::Udm);
+    read_instance_addresses(&mut instance, profile);
+    instance.subscriber_info = subscriber::of_profile(profile);
+    instance.nf_set_ids = NfInstance::set_ids_from_profile(profile);
+    for json in nextgcore_sbi::service_list::services_of(profile) {
+        let name = json["serviceName"].as_str().unwrap_or_default();
+        if let Some(kind) = SbiServiceType::from_name(name) {
+            let mut service = NfService::new(name, kind);
+            read_service_addresses(&mut service, json);
+            instance.add_service(service);
+        }
+    }
+    Some(instance)
+}
+
+fn registration(supi: &str) -> String {
+    let supi = encode_query_value(supi);
+    format!("/nudm-uecm/v1/{supi}/registrations/smsf-3gpp-access")
+}
+
+fn management_data(supi: &str) -> String {
+    format!("/nudm-sdm/v2/{}/sms-mng-data", encode_query_value(supi))
+}

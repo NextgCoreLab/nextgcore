@@ -1,4 +1,5 @@
 use super::*;
+use crate::stand_in::{StandIn, SUBSCRIBE};
 use nextgcore_sbi::message::SbiPart;
 use serde_json::json;
 
@@ -49,12 +50,18 @@ fn sms_part() -> Vec<SbiPart> {
 
 /// The status and the cause of the answer, under the production rules for the caller.
 async fn asked(request: SbiRequest) -> (u16, String) {
-    let response = match answer(&request, true).await {
+    let peer = StandIn::start().await;
+    asked_of(&peer.smsf(None).await, request).await
+}
+
+async fn asked_of(smsf: &Arc<Smsf>, request: SbiRequest) -> (u16, String) {
+    let response = match answer(smsf, &request, true).await {
         Ok(response) => response,
         Err(refused) => *refused,
     };
     let text = response.http.content.clone().unwrap_or_default();
-    assert!(!text.contains("99970") && !text.contains("49170"), "{text}");
+    let names = text.contains("99970") || text.contains("49170");
+    assert!(response.status < 400 || !names, "{text}");
     let problem: Value = serde_json::from_str(&text).unwrap_or_default();
     let cause = problem["cause"].as_str().unwrap_or_default().to_string();
     (response.status, cause)
@@ -67,10 +74,8 @@ fn is(status: u16, cause: &str) -> (u16, String) {
 #[tokio::test]
 async fn an_operation_that_is_not_there_answers_501() {
     let none = is(501, "NOT_IMPLEMENTED");
-    assert_eq!(asked(put(&context())).await, none);
     assert_eq!(asked(sendsms(&record(), sms_part())).await, none);
     for request in [
-        SbiRequest::delete(uri("")),
         SbiRequest::patch(uri("")),
         SbiRequest::post(uri("/send-mt-sms")),
     ] {
@@ -93,12 +98,14 @@ async fn the_resources_and_methods_are_those_of_ts_29_540() {
         let request = by(SbiRequest::put(path), "AMF", AMF);
         assert_eq!(asked(request).await, unknown);
     }
+    let smsf = StandIn::start().await.smsf(None).await;
     for (request, allowed) in [
         (SbiRequest::get(uri("")), "PUT, PATCH, DELETE"),
         (SbiRequest::put(uri("/sendsms")), "POST"),
         (SbiRequest::get(uri("/send-mt-sms")), "POST"),
     ] {
-        let refused = answer(&request, true).await.expect_err("refused");
+        let refused = answer(&smsf, &request, true).await;
+        let refused = refused.expect_err("refused");
         assert_eq!(refused.status, 405);
         assert_eq!(refused.http.get_header("Allow").unwrap(), allowed);
     }
@@ -202,7 +209,8 @@ fn an_uplink_message_is_read_with_its_octets() {
 
 #[tokio::test]
 async fn only_an_amf_is_served_and_an_activation_only_for_itself() {
-    for request in [put(&context()), sendsms(&record(), sms_part())] {
+    let delete = by(SbiRequest::delete(uri("")), "AMF", AMF);
+    for request in [put(&context()), sendsms(&record(), sms_part()), delete] {
         assert_eq!(asked(by(request.clone(), "SMF", AMF)).await.0, 403);
         let mut nobody = request;
         nobody.peer_cert_nf_instance_id = None;
@@ -212,13 +220,116 @@ async fn only_an_amf_is_served_and_an_activation_only_for_itself() {
     let other = by(put(&context()), "AMF", OTHER_AMF);
     assert_eq!(asked(other).await.0, 403);
     // The dev profile has callers that prove nothing.
+    let peer = StandIn::start().await;
+    let smsf = peer.smsf(None).await;
     let mut nobody = put(&context());
     nobody.peer_cert_nf_instance_id = None;
     nobody.peer_cert_nf_types = vec![];
-    assert_eq!(answer(&nobody, false).await.expect("served").status, 501);
+    let served = answer(&smsf, &nobody, false).await.expect("served");
+    assert_eq!(served.status, 201);
     let other = by(put(&context()), "AMF", OTHER_AMF);
-    assert_eq!(
-        answer(&other, false).await.expect_err("refused").status,
-        403
-    );
+    let refused = answer(&smsf, &other, false).await.expect_err("refused");
+    assert_eq!(refused.status, 403);
+}
+
+/// TS 29.540 §6.1.3.3.3.
+#[tokio::test]
+async fn a_context_is_created_replaced_and_deleted() {
+    let peer = StandIn::start().await;
+    let smsf = peer.smsf(None).await;
+    let created = answer(&smsf, &put(&context()), true).await.expect("made");
+    assert_eq!(created.status, 201);
+    let location = created.http.get_header("Location").expect("Location");
+    assert_eq!(*location, format!("http://smsf.example:7777{}", uri("")));
+    let body: Value = serde_json::from_str(created.http.content.as_deref().unwrap()).unwrap();
+    assert_eq!(body, context());
+    let old = created.http.get_header("ETag").expect("ETag").clone();
+
+    let replaced = answer(&smsf, &put(&context()), true).await.expect("taken");
+    assert_eq!((replaced.status, &replaced.http.content), (204, &None));
+    let new = replaced.http.get_header("ETag").expect("ETag").clone();
+
+    let delete = |tag: &str, sent: &str| {
+        let request = SbiRequest::delete(uri("")).with_header("If-Match", tag);
+        by(request.with_header(SENDER_TIMESTAMP, sent), "AMF", AMF)
+    };
+    let now = nextgcore_sbi::datetime::now_origination_timestamp();
+    assert_eq!(asked_of(&smsf, delete(&old, &now)).await.0, 412);
+    let other = by(delete(&new, &now), "AMF", OTHER_AMF);
+    assert_eq!(asked_of(&smsf, other).await, is(404, "CONTEXT_NOT_FOUND"));
+    assert_eq!(asked_of(&smsf, delete(&new, &now)).await.0, 204);
+    let none = asked_of(&smsf, delete(&new, &now)).await;
+    assert_eq!(none, is(404, "CONTEXT_NOT_FOUND"));
+    // The time of the sender is read from the request.
+    let late = put(&context()).with_header(SENDER_TIMESTAMP, "Sun, 06 Nov 1994 08:49:37.123 GMT");
+    assert_eq!(asked_of(&smsf, late).await, is(504, "TIMED_OUT_REQUEST"));
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_udm_has_its_cause() {
+    let peer = StandIn::start().await;
+    let smsf = peer.smsf(None).await;
+    peer.answers(SUBSCRIBE, 500, "X");
+    let down = asked_of(&smsf, put(&context())).await;
+    assert_eq!(down, is(503, "SERVICE_UNAVAILABLE"));
+    peer.answers(crate::stand_in::REGISTER, 404, "USER_NOT_FOUND");
+    let unknown = asked_of(&smsf, put(&context())).await;
+    assert_eq!(unknown, is(404, "USER_NOT_FOUND"));
+    peer.is_good_again();
+    peer.has(json!({}));
+    let not_allowed = asked_of(&smsf, put(&context())).await;
+    assert_eq!(not_allowed, is(403, "SERVICE_NOT_ALLOWED"));
+}
+
+/// Nudm_SDM_Notification (TS 29.503 §5.2.2.5.2).
+#[tokio::test]
+async fn a_notification_is_taken_with_its_token_only() {
+    let peer = StandIn::start().await;
+    let smsf = peer.smsf(None).await;
+    assert_eq!(asked_of(&smsf, put(&context())).await.0, 201);
+    let made = smsf.store.get(SUPI).and_then(|ue| ue.subscription);
+    let made = made.expect("a subscription");
+    let notify = |token: &str, body: Value| {
+        let path = callback::uri("", &made.reference, token);
+        SbiRequest::post(path).with_json_body(&body).unwrap()
+    };
+    let changed = json!({"notifyItems": [{"resourceId": "x", "changes": []}]});
+    peer.has(json!({"moSmsSubscribed": true, "moSmsBarringAll": true}));
+    let wrong = asked_of(&smsf, notify("0", changed.clone())).await;
+    assert_eq!(wrong, is(404, "CONTEXT_NOT_FOUND"));
+    let empty = asked_of(&smsf, notify(&made.token, json!({}))).await;
+    assert_eq!(empty, is(400, MISSING));
+    let barred = || smsf.store.get(SUPI).unwrap().management.mo_barred;
+    assert!(!barred());
+    let good = notify(&made.token, changed);
+    assert_eq!(asked_of(&smsf, good.clone()).await.0, 204);
+    assert!(barred());
+    peer.answers(crate::stand_in::MANAGEMENT, 503, "X");
+    assert_eq!(asked_of(&smsf, good.clone()).await.0, 503);
+    let mut get = good;
+    get.header.method = "GET".to_string();
+    assert_eq!(asked_of(&smsf, get).await.0, 405);
+}
+
+/// TS 33.501 §13.4.1: without an access token a UDM with its certificate, and nobody else.
+#[tokio::test]
+async fn a_notification_needs_no_access_token_from_a_udm() {
+    use nextgcore_sbi::callback_auth::{admits_without_bearer_from, VerifiedPeer};
+    let peer = StandIn::start().await;
+    let smsf = peer.smsf(None).await;
+    assert_eq!(asked_of(&smsf, put(&context())).await.0, 201);
+    let made = smsf.store.get(SUPI).and_then(|ue| ue.subscription);
+    let made = made.expect("a subscription");
+    let exemptions = [callback::exemption(&smsf)];
+    let admits = async |nf_type: &str, token: &str| {
+        let path = callback::uri("", &made.reference, token);
+        let peer = VerifiedPeer {
+            nf_instance_id: AMF.to_string(),
+            nf_types: vec![nf_type.to_string()],
+        };
+        admits_without_bearer_from(&exemptions, "POST", &path, Some(&peer)).await
+    };
+    assert!(admits("UDM", &made.token).await);
+    assert!(!admits("AMF", &made.token).await);
+    assert!(!admits("UDM", "0").await);
 }

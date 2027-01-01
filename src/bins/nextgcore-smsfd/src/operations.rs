@@ -1,0 +1,363 @@
+//! Activate and Deactivate (TS 29.540 §5.2.2.2, §5.2.2.3; TS 23.502 §4.13.3.1, §4.13.3.2),
+//! and the changes of the SMS management data.
+//!
+//! The requests for one UE go one after the other. Each of them runs to its end also when the
+//! AMF does not wait for the answer, so no half of a context is left behind.
+//!
+//! An AMF that got no answer in time sends a Deactivate, which can come before the Activate
+//! that it ends, or after a newer one. `3gpp-Sbi-Sender-Timestamp` (TS 29.500 §6.11.2) says
+//! which was sent first. It is compared only between requests of one AMF.
+
+use crate::metrics::ACTIVATIONS;
+use crate::service::Activation;
+use crate::store::{Management, NotKept, Store, Subscription, UeContext};
+use crate::udm::{Refusal, Udm};
+use nextgcore_sbi::callback_auth::CallbackToken;
+use nextgcore_sbi::owner_binding::{same_nf_instance_id, unguessable_id};
+use nextgcore_sbi::types::NfType;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use tokio::sync::OwnedMutexGuard;
+
+/// The time for all requests to the UDM of one activation. The AMF waits 3 s.
+const UDM_BUDGET: Duration = Duration::from_secs(2);
+/// How long a Deactivate is known that came before the Activate that it ends.
+const REMEMBERED: Duration = Duration::from_secs(60);
+/// The most of them.
+const REMEMBERED_MAX: usize = 10_000;
+
+type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// One request at a time for each UE.
+#[derive(Default)]
+struct Turns(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
+
+impl Turns {
+    async fn of(&self, supi: &str) -> OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if turns.len() >= 1024 {
+                turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            }
+            turns.entry(supi.to_string()).or_default().clone()
+        };
+        turn.lock_owned().await
+    }
+}
+
+/// A Deactivate for a UE without a context.
+struct Ended {
+    /// Nobody, when its sender has no verified identity.
+    amf_id: Option<String>,
+    sent: i64,
+    at: Instant,
+}
+
+pub enum Activated {
+    Created { etag: String },
+    Updated { etag: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotActivated {
+    /// The AMF has ended this activation already.
+    TimedOut,
+    UnknownUser,
+    NotAllowed,
+    Unavailable,
+}
+
+impl From<NotKept> for NotActivated {
+    fn from(_: NotKept) -> Self {
+        Self::Unavailable
+    }
+}
+
+impl From<Refusal> for NotActivated {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::UnknownUser => Self::UnknownUser,
+            Refusal::NotAllowed => Self::NotAllowed,
+            Refusal::Unavailable(why) => {
+                log::warn!("SMS is not activated for a UE: {why}");
+                Self::Unavailable
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotDeactivated {
+    NoContext,
+    /// `If-Match` has another entity tag.
+    Changed,
+    /// The state file cannot be written. The context stays.
+    NotKept,
+}
+
+/// A Deactivate. `amf_id` is the verified identity of the sender, if it has one.
+pub struct Deactivation {
+    pub supi: String,
+    pub amf_id: Option<String>,
+    pub sent: Option<i64>,
+    pub if_match: Option<String>,
+}
+
+pub struct Smsf {
+    pub udm: Udm,
+    pub store: Store,
+    turns: Turns,
+    ended: Mutex<HashMap<String, Ended>>,
+}
+
+impl Smsf {
+    pub fn new(udm: Udm, store: Store) -> Self {
+        Self {
+            udm,
+            store,
+            turns: Turns::default(),
+            ended: Mutex::default(),
+        }
+    }
+
+    /// The client asks the NRF again when the UDM that it knows is not there any more.
+    pub fn follow_the_udm(self: &Arc<Self>) {
+        let smsf = self.clone();
+        let hook = move |nf_type, _service| -> BoxFuture<bool> {
+            let smsf = smsf.clone();
+            Box::pin(async move { nf_type != NfType::Udm || smsf.udm.search().await })
+        };
+        self.udm.sbi.set_rediscovery_hook(Arc::new(hook));
+    }
+
+    /// Runs `work` to its end, whether or not the caller waits.
+    async fn to_the_end<T: Send + 'static>(
+        work: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
+        tokio::spawn(work).await.ok()
+    }
+
+    pub async fn activate(self: &Arc<Self>, wanted: Activation) -> Result<Activated, NotActivated> {
+        let smsf = self.clone();
+        let done = Self::to_the_end(async move { smsf.activate_in_turn(wanted).await }).await;
+        let done = done.unwrap_or(Err(NotActivated::Unavailable));
+        ACTIVATIONS.inc(&[match &done {
+            Ok(Activated::Created { .. }) => "created",
+            Ok(Activated::Updated { .. }) => "updated",
+            Err(NotActivated::TimedOut) => "timed_out",
+            Err(NotActivated::UnknownUser | NotActivated::NotAllowed) => "refused",
+            Err(NotActivated::Unavailable) => "failed",
+        }]);
+        done
+    }
+
+    async fn activate_in_turn(
+        self: Arc<Self>,
+        wanted: Activation,
+    ) -> Result<Activated, NotActivated> {
+        let turn = self.turns.of(&wanted.supi).await;
+        let old = self.store.get(&wanted.supi);
+        if self.is_ended(&wanted) || old.as_ref().is_some_and(|ue| is_newer(ue, &wanted)) {
+            return Err(NotActivated::TimedOut);
+        }
+        let etag = format!("\"{}\"", unguessable_id());
+        let Activation { supi, gpsi, .. } = wanted;
+        let mut ue = UeContext {
+            gpsi: gpsi.or_else(|| old.as_ref().and_then(|ue| ue.gpsi.clone())),
+            amf_id: wanted.amf_id,
+            sent: wanted.sent,
+            etag: etag.clone(),
+            management: Management::default(),
+            subscription: None,
+        };
+        // TS 23.502 §4.13.3.1 step 7a: the AMF is replaced, and the UDM is not asked.
+        if let Some(old) = old.as_ref().filter(|ue| ue.management.is_subscribed()) {
+            ue.management = old.management;
+            ue.subscription = old.subscription.clone();
+            self.store.put(&supi, ue).await?;
+            return Ok(Activated::Updated { etag });
+        }
+        let refused = match tokio::time::timeout(UDM_BUDGET, self.join_udm(&supi)).await {
+            Ok(Ok((management, subscription))) => {
+                ue.management = management;
+                ue.subscription = Some(subscription.clone());
+                match self.store.put(&supi, ue).await {
+                    Ok(()) => {
+                        let replaced = old.and_then(|ue| ue.subscription);
+                        self.after(turn, supi, move |smsf, supi| async move {
+                            smsf.unsubscribe(&supi, replaced).await;
+                        });
+                        return Ok(Activated::Created { etag });
+                    }
+                    Err(e) => (e.into(), Some(subscription)),
+                }
+            }
+            Ok(Err(refusal)) => (refusal.into(), None),
+            Err(_) => {
+                let why = format!("no answer of the UDM in {UDM_BUDGET:?}");
+                (Refusal::Unavailable(why).into(), None)
+            }
+        };
+        let (refused, made) = refused;
+        if old.is_some() && self.store.remove(&supi).await.is_err() {
+            log::error!("The context of a UE without SMS stays in the SMSF");
+        }
+        let held = old.and_then(|ue| ue.subscription);
+        self.after(turn, supi, move |smsf, supi| async move {
+            smsf.unsubscribe(&supi, held).await;
+            smsf.leave_udm(&supi, made).await;
+        });
+        Err(refused)
+    }
+
+    /// Not waited for by the AMF, but before the next request for this UE.
+    fn after<F: std::future::Future<Output = ()> + Send + 'static>(
+        self: Arc<Self>,
+        turn: OwnedMutexGuard<()>,
+        supi: String,
+        work: impl FnOnce(Arc<Self>, String) -> F,
+    ) {
+        let work = work(self, supi);
+        tokio::spawn(async move {
+            work.await;
+            drop(turn);
+        });
+    }
+
+    /// The requests to the UDM for a new context (TS 23.502 §4.13.3.1 steps 4 to 6).
+    async fn join_udm(&self, supi: &str) -> Result<(Management, Subscription), Refusal> {
+        self.udm.register(supi).await?;
+        let management = self.udm.management(supi).await?;
+        if !management.is_subscribed() {
+            return Err(Refusal::NotAllowed);
+        }
+        let token = CallbackToken::mint().as_str().to_string();
+        let made = self.udm.subscribe(supi, unguessable_id(), token).await?;
+        Ok((management, made))
+    }
+
+    /// Whether the AMF ended `wanted` before it came.
+    fn is_ended(&self, wanted: &Activation) -> bool {
+        let ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        ended.get(&wanted.supi).is_some_and(|ended| {
+            ended.at.elapsed() < REMEMBERED
+                && is_or_unknown(ended.amf_id.as_deref(), &wanted.amf_id)
+                && wanted.sent.is_some_and(|sent| sent < ended.sent)
+        })
+    }
+
+    fn note_ended(&self, asked: Deactivation) {
+        let Some(sent) = asked.sent else {
+            return;
+        };
+        let amf_id = asked.amf_id;
+        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        if ended.len() >= REMEMBERED_MAX {
+            ended.retain(|_, e| e.at.elapsed() < REMEMBERED);
+        }
+        if ended.len() < REMEMBERED_MAX {
+            let at = Instant::now();
+            ended.insert(asked.supi, Ended { amf_id, sent, at });
+        }
+    }
+
+    pub async fn deactivate(self: &Arc<Self>, asked: Deactivation) -> Result<(), NotDeactivated> {
+        let smsf = self.clone();
+        let done = Self::to_the_end(async move { smsf.deactivate_in_turn(asked).await }).await;
+        done.unwrap_or(Err(NotDeactivated::NotKept))
+    }
+
+    async fn deactivate_in_turn(
+        self: Arc<Self>,
+        asked: Deactivation,
+    ) -> Result<(), NotDeactivated> {
+        let turn = self.turns.of(&asked.supi).await;
+        let Some(ue) = self.store.get(&asked.supi) else {
+            self.note_ended(asked);
+            return Err(NotDeactivated::NoContext);
+        };
+        let of_another = !is_or_unknown(asked.amf_id.as_deref(), &ue.amf_id);
+        let is_old = matches!((asked.sent, ue.sent), (Some(now), Some(then)) if now < then);
+        if of_another || is_old {
+            return Err(NotDeactivated::NoContext);
+        }
+        if asked
+            .if_match
+            .as_deref()
+            .is_some_and(|tags| !names(tags, &ue.etag))
+        {
+            return Err(NotDeactivated::Changed);
+        }
+        let supi = asked.supi.clone();
+        let removed = self.store.remove(&supi).await;
+        removed.map_err(|NotKept| NotDeactivated::NotKept)?;
+        // An Activate that was sent before can still be on its way.
+        self.note_ended(asked);
+        self.after(turn, supi, move |smsf, supi| async move {
+            smsf.leave_udm(&supi, ue.subscription).await;
+        });
+        Ok(())
+    }
+
+    async fn unsubscribe(&self, supi: &str, made: Option<Subscription>) {
+        let Some(made) = made else {
+            return;
+        };
+        let ended = tokio::time::timeout(UDM_BUDGET, self.udm.unsubscribe(supi, &made)).await;
+        if !matches!(ended, Ok(Ok(()))) {
+            log::warn!("A subscription at the UDM is not ended: {ended:?}");
+        }
+    }
+
+    /// End at the UDM what an activation made there. A registration that stays says that SMS
+    /// goes to this SMSF, which has no context then.
+    async fn leave_udm(&self, supi: &str, made: Option<Subscription>) {
+        self.unsubscribe(supi, made).await;
+        let left = tokio::time::timeout(UDM_BUDGET, self.udm.deregister(supi)).await;
+        if !matches!(left, Ok(Ok(()))) {
+            log::warn!("A registration at the UDM is not ended: {left:?}");
+        }
+    }
+
+    /// The SMS management data of `supi` have changed: read them again. `false` when the UDM
+    /// does not give them.
+    pub async fn follow_change(self: &Arc<Self>, supi: String) -> bool {
+        let smsf = self.clone();
+        let followed = Self::to_the_end(async move {
+            let _turn = smsf.turns.of(&supi).await;
+            let Some(mut ue) = smsf.store.get(&supi) else {
+                return true;
+            };
+            let asked = tokio::time::timeout(UDM_BUDGET, smsf.udm.management(&supi)).await;
+            ue.management = match asked {
+                Ok(Ok(management)) => management,
+                Ok(Err(Refusal::UnknownUser | Refusal::NotAllowed)) => Default::default(),
+                Ok(Err(Refusal::Unavailable(_))) | Err(_) => return false,
+            };
+            smsf.store.put(&supi, ue).await.is_ok()
+        });
+        followed.await.unwrap_or(false)
+    }
+}
+
+/// Whether `ue` is from a later request of the AMF that sent `wanted`.
+fn is_newer(ue: &UeContext, wanted: &Activation) -> bool {
+    same_nf_instance_id(&ue.amf_id, &wanted.amf_id)
+        && matches!((ue.sent, wanted.sent), (Some(then), Some(now)) if now < then)
+}
+
+fn is_or_unknown(sender: Option<&str>, amf_id: &str) -> bool {
+    sender.is_none_or(|sender| same_nf_instance_id(sender, amf_id))
+}
+
+/// Whether the `If-Match` value `tags` has `etag` (RFC 9110 §13.1.1).
+fn names(tags: &str, etag: &str) -> bool {
+    tags.split(',')
+        .map(str::trim)
+        .any(|t| t == "*" || t == etag)
+}
+
+#[cfg(test)]
+#[path = "operations_tests.rs"]
+mod tests;

@@ -2,16 +2,22 @@
 //! must carry. No text, no octet of a message and no subscriber identifier goes into a log
 //! line or an error text.
 
+use crate::callback;
+use crate::operations::{Activated, Deactivation, NotActivated, NotDeactivated, Smsf};
 use bytes::Bytes;
+use nextgcore_sbi::constants::content_type::APPLICATION_JSON;
+use nextgcore_sbi::constants::custom_header::SENDER_TIMESTAMP;
+use nextgcore_sbi::datetime::origination_timestamp_to_epoch_ms;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::owner_binding;
 use nextgcore_sbi::server::{
     send_bad_request, send_error, send_forbidden, send_method_not_allowed_with_allow,
-    send_not_found,
+    send_not_found, send_service_unavailable,
 };
 use nextgcore_sbi::types::NfType;
-use nextgcore_sbi::uri_encode::decode_query_value;
-use serde_json::{Map, Value};
+use nextgcore_sbi::uri_encode::{decode_query_value, encode_query_value};
+use serde_json::{json, Map, Value};
+use std::sync::Arc;
 
 pub const API: &str = "nsmsf-sms";
 pub const API_VERSION: &str = "v2";
@@ -193,6 +199,13 @@ pub struct Activation {
     pub amf_id: String,
     pub access: Access,
     pub additional_access: Option<Access>,
+    /// When the AMF sent it, by its clock, in ms since the epoch.
+    pub sent: Option<i64>,
+}
+
+/// `3gpp-Sbi-Sender-Timestamp` (TS 29.500 §5.2.3.2.2). One that cannot be read is none.
+fn sent(request: &SbiRequest) -> Option<i64> {
+    origination_timestamp_to_epoch_ms(request.http.get_header(SENDER_TIMESTAMP)?)
 }
 
 fn activation(supi: String, request: &SbiRequest) -> Result<Activation, Refused> {
@@ -226,6 +239,7 @@ fn activation(supi: String, request: &SbiRequest) -> Result<Activation, Refused>
         amf_id,
         access: first,
         additional_access: additional,
+        sent: sent(request),
     })
 }
 
@@ -279,29 +293,37 @@ fn uplink_sms(supi: String, request: &SbiRequest) -> Result<UplinkSms, Refused> 
     })
 }
 
-/// The `403` for an activation whose `amfId` is not the AMF that sends it: messages for the
-/// UE go to that AMF.
-fn amf_is_the_caller(request: &SbiRequest, amf_id: &str, production: bool) -> Result<(), Refused> {
+/// The verified identity of the sender. Under the `production` profile it must have one.
+fn caller(
+    request: &SbiRequest,
+    operation: Operation,
+    production: bool,
+) -> Result<Option<String>, Refused> {
     let refuse = |why: &str| {
-        let detail = format!("{}: {why}", Operation::Activate.name());
+        let detail = format!("{}: {why}", operation.name());
         Err(Box::new(send_forbidden(&detail, None)))
     };
     match owner_binding::verified_consumer_id_with(request, production) {
-        Ok(Some(caller)) if owner_binding::same_nf_instance_id(&caller, amf_id) => Ok(()),
-        Ok(Some(_)) => refuse("amfId is not the requester"),
         Ok(None) if production => refuse("the requester has no verified identity"),
-        Ok(None) => Ok(()),
+        Ok(caller) => Ok(caller),
         Err(why) => refuse(&why),
     }
 }
 
-pub async fn handle(request: SbiRequest) -> SbiResponse {
-    answer(&request, owner_binding::identity_required())
+pub async fn handle(smsf: Arc<Smsf>, request: SbiRequest) -> SbiResponse {
+    answer(&smsf, &request, owner_binding::identity_required())
         .await
         .unwrap_or_else(|refused| *refused)
 }
 
-async fn answer(request: &SbiRequest, production: bool) -> Result<SbiResponse, Refused> {
+async fn answer(
+    smsf: &Arc<Smsf>,
+    request: &SbiRequest,
+    production: bool,
+) -> Result<SbiResponse, Refused> {
+    if let Some(named) = callback_of(&request.header.uri) {
+        return notified(smsf, request, named).await;
+    }
     let (operation, supi) = route(request.header.method.as_str(), &request.header.uri)?;
     if operation == Operation::MtSms {
         return Ok(not_built(operation.name()));
@@ -315,25 +337,119 @@ async fn answer(request: &SbiRequest, production: bool) -> Result<SbiResponse, R
     match operation {
         Operation::Activate => {
             let wanted = activation(supi, request)?;
-            amf_is_the_caller(request, &wanted.amf_id, production)?;
-            Ok(activate(wanted))
+            // Messages for the UE go to the AMF that is named.
+            let caller = caller(request, operation, production)?;
+            if caller.is_some_and(|c| !owner_binding::same_nf_instance_id(&c, &wanted.amf_id)) {
+                let detail = format!("{}: amfId is not the requester", operation.name());
+                return Err(Box::new(send_forbidden(&detail, None)));
+            }
+            Ok(activate(smsf, wanted).await)
+        }
+        Operation::Deactivate => {
+            let asked = Deactivation {
+                supi,
+                amf_id: caller(request, operation, production)?,
+                sent: sent(request),
+                if_match: request.http.get_header("If-Match").cloned(),
+            };
+            Ok(deactivate(smsf, asked).await)
         }
         Operation::UplinkSms => Ok(uplink(uplink_sms(supi, request)?)),
-        Operation::Deactivate | Operation::Update | Operation::MtSms => {
-            Ok(not_built(operation.name()))
-        }
+        Operation::Update | Operation::MtSms => Ok(not_built(operation.name())),
     }
 }
 
-fn activate(wanted: Activation) -> SbiResponse {
+async fn activate(smsf: &Arc<Smsf>, wanted: Activation) -> SbiResponse {
     if wanted.access == Access::Non3Gpp || wanted.additional_access.is_some() {
         return not_built("SMS over non-3GPP access");
     }
-    not_built(Operation::Activate.name())
+    let Activation { supi, amf_id, .. } = &wanted;
+    let mut body = json!({"supi": supi, "amfId": amf_id, "accessType": "3GPP_ACCESS"});
+    if let Some(gpsi) = &wanted.gpsi {
+        body["gpsi"] = json!(gpsi);
+    }
+    let supi = encode_query_value(supi);
+    let location = format!(
+        "{}/{API}/{API_VERSION}/ue-contexts/{supi}",
+        smsf.udm.api_root
+    );
+    match smsf.activate(wanted).await {
+        Ok(Activated::Created { etag }) => SbiResponse::with_status(201)
+            .with_header("Location", location)
+            .with_header("ETag", etag)
+            .with_body(body.to_string(), APPLICATION_JSON),
+        Ok(Activated::Updated { etag }) => SbiResponse::with_status(204).with_header("ETag", etag),
+        Err(NotActivated::TimedOut) => send_error(
+            504,
+            "Gateway Timeout",
+            "the requester has sent a later request for this UE",
+            Some("TIMED_OUT_REQUEST"),
+        ),
+        Err(NotActivated::UnknownUser) => {
+            send_not_found("the UDM does not know the UE", Some("USER_NOT_FOUND"))
+        }
+        Err(NotActivated::NotAllowed) => send_forbidden(
+            "the UE has no subscription to SMS",
+            Some("SERVICE_NOT_ALLOWED"),
+        ),
+        Err(NotActivated::Unavailable) => send_service_unavailable("SMS cannot be activated now"),
+    }
+}
+
+async fn deactivate(smsf: &Arc<Smsf>, asked: Deactivation) -> SbiResponse {
+    match smsf.deactivate(asked).await {
+        Ok(()) => SbiResponse::with_status(204),
+        Err(NotDeactivated::NoContext) => send_not_found(
+            "the requester has no UE context for SMS here",
+            Some("CONTEXT_NOT_FOUND"),
+        ),
+        Err(NotDeactivated::Changed) => send_error(
+            412,
+            "Precondition Failed",
+            "the UE context for SMS has another entity tag",
+            None,
+        ),
+        Err(NotDeactivated::NotKept) => send_service_unavailable("SMS cannot be deactivated now"),
+    }
 }
 
 fn uplink(_sms: UplinkSms) -> SbiResponse {
     not_built(Operation::UplinkSms.name())
+}
+
+/// The reference and the token of a notification URI.
+fn callback_of(uri: &str) -> Option<(&str, &str)> {
+    let path = uri.split('?').next()?.trim_start_matches('/');
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        [callback::API, "v1", reference, "sdm-notify", token] => Some((reference, token)),
+        _ => None,
+    }
+}
+
+/// Nudm_SDM_Notification (TS 29.503 §5.2.2.5.2). What is said to have changed is not taken
+/// from the notification: the data are read again.
+async fn notified(
+    smsf: &Arc<Smsf>,
+    request: &SbiRequest,
+    (reference, token): (&str, &str),
+) -> Result<SbiResponse, Refused> {
+    if request.header.method != "POST" {
+        let refused =
+            send_method_not_allowed_with_allow(&request.header.method, "the callback", &["POST"]);
+        return Err(Box::new(refused));
+    }
+    let body = json_body(request)?;
+    if !body.get("notifyItems").is_some_and(Value::is_array) {
+        return Err(bad("notifyItems is missing or no list", MISSING));
+    }
+    let Some(supi) = smsf.store.subscriber_of(reference, token) else {
+        let detail = "this SMSF has no such subscription";
+        return Err(Box::new(send_not_found(detail, Some("CONTEXT_NOT_FOUND"))));
+    };
+    Ok(match smsf.follow_change(supi).await {
+        true => SbiResponse::with_status(204),
+        false => send_service_unavailable("the changed data cannot be read now"),
+    })
 }
 
 #[cfg(test)]
