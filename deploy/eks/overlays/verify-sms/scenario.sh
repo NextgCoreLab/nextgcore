@@ -10,7 +10,12 @@
 #                    part. ue-b has each of them complete, and once.
 #   switched-off     ue-b is off. The message is accepted and waits in the SMSF. ue-b registers and
 #                    has it once; nothing waits any more, and the report comes.
-#   smsf-restart     The same, and the SMSF gets a new pod while the message waits. With its state on
+#   silent           ue-b is registered and idle, and does not answer a page. The message waits, and
+#                    the SMSF asks the UDM to be told when ue-b can be reached. After two attempts by
+#                    time the next one is 5 min away. ue-b is heard again and sends user data, no
+#                    message and no registration with SMS: it has the message within a minute, once,
+#                    and the SMSF ends its order at the UDM.
+#   smsf-restart     As switched-off, and the SMSF gets a new pod while the message waits. With its state on
 #                    an emptyDir, which a new pod does not keep, only the container is started anew.
 #   smsf-away        The SMSF is away for a while, and ue-a stays registered. It hears nothing of
 #                    that: a message that it sends meanwhile comes back with cause #90, and the next
@@ -41,7 +46,7 @@
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC2034  # verify.sh reads it
-CASES="connected idle long switched-off smsf-restart smsf-away no-subscription subscription unknown-number no-smsf not-asked"
+CASES="connected idle long switched-off silent smsf-restart smsf-away no-subscription subscription unknown-number no-smsf not-asked"
 # shellcheck source=../../lib/verify.sh
 source "${here}/../../lib/verify.sh"
 
@@ -60,6 +65,10 @@ not_allowed() { [[ "$(state "$1" sms)" == "not allowed" ]]; }
 metric() { # NAME: of the SMSF, the sum over its labels
   "${K[@]}" exec deploy/smsf -c smsf -- curl -sf --max-time 5 http://127.0.0.1:9090/metrics 2>/dev/null \
     | awk -v name="$1" '{sub(/\{.*\}/, "", $1)} $1 == name {n += $2; there = 1} END {print there ? n : "none"}'
+}
+counted() { # NF REGEX: of its metrics, the sum of the lines with REGEX
+  "${K[@]}" exec "deploy/$1" -c "$1" -- curl -sf --max-time 5 http://127.0.0.1:9090/metrics 2>/dev/null \
+    | awk -v re="$2" '$0 ~ re {n += $NF} END {print n + 0}'
 }
 asked() { local n; n="$(metric "${ASKED}")"; echo "${n/none/0}"; } # it is not there before the first one
 waits() { [[ "$(metric "${WAITING}")" == "$1" ]]; } # N
@@ -205,6 +214,38 @@ OFF_AND_BACK='off: accepted parts=1 report=waiting waiting=1; back: accepted par
 case_switched-off() {
   while_off 'quokka off three' : || return 1
   [[ "${seen}" == "${OFF_AND_BACK}" ]] && clean
+}
+route() { # add|del: with the route, nothing that ue-b sends reaches the gNB
+  # shellcheck disable=SC2016  # expanded in the pod
+  "${K[@]}" exec deploy/ue-b -c ue -- sh -c 'ip route "$0" blackhole "$(getent hosts gnb | awk "NR == 1 {print \$1}")"' "$1" >"${S}/route.txt" 2>&1
+}
+user_data() { # of ue-b, which the UPF answers
+  "${K[@]}" exec deploy/ue-b -c ue -- ping -c 3 -W 2 -I uesimtun0 10.45.0.1 2>&1 | tee "${S}/uplink.txt" \
+    | grep -E '[1-9][0-9]* (packets )?received' >/dev/null
+}
+tries() { counted smsf '^smsf_deliveries_total.result="failed"'; }
+orders() { counted udm "^nextgcore_sbi_request_total.service=\"nudm-ee\",operation=\"$1 .*ee-subscriptions"; } # POST|DELETE
+case_silent() {
+  local text='quokka silent twelve' activations tried made ended
+  release ue-b || { seen="ue-b is not idle"; return 1; }
+  activations="$(asked)" tried="$(tries)" made="$(orders POST)" ended="$(orders DELETE)"
+  route add || { seen="ue-b is still heard"; return 1; }
+  send ue-a "${NUMBER_B}" "${text}" --report || { route del; return 1; }
+  has_tried() { (($(tries) > tried)); }
+  wait_for 60 has_tried
+  wait_for 90 false # the second attempt by time is 60 s after the first one
+  tried=$(($(tries) - tried))
+  seen="silent: $(sent ue-a) waiting=$(metric "${WAITING}") attempts from 2 to 4=$(yes_if [ "${tried}" -ge 2 -a "${tried}" -le 4 ]) orders=$(($(orders POST) - made))"
+  route del || { seen+="; ue-b is not heard again"; stop ue-b; return 1; }
+  wait_for 60 user_data || { seen+="; ue-b has no answer to its user data"; return 1; }
+  wait_for 60 here_is ue-b "${NUMBER_A}" "${text}"
+  wait_for 30 ends ue-a
+  ended_one() { (($(orders DELETE) > ended)); }
+  wait_for 15 ended_one
+  sleep "$((3 * POLL))"
+  seen+="; back: $(sent ue-a) waiting=$(metric "${WAITING}") received: $(got ue-b "${NUMBER_A}" "${text}")"
+  seen+=" activations=$(($(asked) - activations)) orders ended=$(($(orders DELETE) - ended))"
+  [[ "${seen}" == "silent: accepted parts=1 report=waiting waiting=1 attempts from 2 to 4=yes orders=1; back: accepted parts=1 report=delivered waiting=0 received: copies=1 parts=1 times=1 activations=0 orders ended=1" ]] && clean
 }
 new_pod() { stop smsf && smsf_on; }
 new_container() { # the SMSF ends as at a stop of its pod, and the kubelet starts it again

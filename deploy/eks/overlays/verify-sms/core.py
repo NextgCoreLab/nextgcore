@@ -2,7 +2,7 @@
 $STUB/core.json. $FAULT has the deviations; test-scenario.sh lists which cases each one fails.
 
   core.py subscriber MONGOSH-TEXT | scale DEPLOYMENT N | restart | cli UE COMMAND | release
-          | metrics | address UE
+          | route add|del | user-data | metrics | udm | address UE
 
 The log of each NF and UE is in $STUB/NAME.log, for the stub: it is asked very often.
 """
@@ -23,7 +23,7 @@ def fault(name):
 
 
 def new_ue():
-    return {'registered': False, 'idle': False, 'allowed': False, 'sent': [], 'received': [], 'incomplete': []}
+    return {'registered': False, 'idle': False, 'mute': False, 'allowed': False, 'sent': [], 'received': [], 'incomplete': []}
 
 
 def load():
@@ -31,7 +31,8 @@ def load():
         return json.load(open(PATH))
     except FileNotFoundError:
         return {'smsf': True, 'records': {}, 'ues': {u: new_ue() for u in ('ue-a', 'ue-b', 'ue-c')},
-                'waiting': [], 'asked': 0, 'known': [], 'moved': False}
+                'waiting': [], 'asked': 0, 'known': [], 'moved': False,
+                'failed': 0, 'orders': {'POST': 0, 'DELETE': 0}}
 
 
 C = load()
@@ -152,6 +153,11 @@ def send(ue, command):
     b = next(x for x in C['ues'] if os.path.exists(f'{STUB}/{x}.yaml') and config(x)[0] == receiver)
     message = {'to': b, 'by': ue, 'id': m['id'], 'from': record(ue)['number'], 'text': text,
                'parts': parts, 'service': '15550100000'}
+    if C['ues'][b]['mute']:
+        C['waiting'].append(message)
+        C['failed'] += 20 if fault('pages-on') else 3
+        C['orders']['POST'] += not fault('no-order')
+        return None
     if b in C['known'] and C['ues'][b]['registered']:
         return deliver(message)
     if fault('needs-the-receiver'):
@@ -184,8 +190,24 @@ def cli(ue, command):
         sys.exit(f'not known: {command}')
 
 
+def user_data(ue):
+    u = C['ues'][ue]
+    if u['mute'] or fault('no-user-data'):
+        return print('3 packets transmitted, 0 received')
+    u['idle'] = False
+    print('3 packets transmitted, 3 received')
+    if fault('registers-again'):
+        register(ue)
+    if C['orders']['POST'] > C['orders']['DELETE'] and not fault('not-reported'):
+        waiting, C['waiting'] = C['waiting'], []
+        for m in waiting:
+            deliver(m) if m['to'] == ue else C['waiting'].append(m)
+        C['orders']['DELETE'] += not fault('order-stays')
+    return None
+
+
 def new_smsf():
-    C['asked'] = 0
+    C['asked'] = C['failed'] = 0
     new_pod('smsf')
     if fault('forgets-messages'):
         C['waiting'] = []
@@ -227,8 +249,16 @@ def main(mode, *args):
     elif mode == 'release':
         for u in C['ues'].values():
             u['idle'] = u['registered'] and not fault('stays-connected')
+    elif mode == 'route':
+        C['ues']['ue-b']['mute'] = args[0] == 'add'
+    elif mode == 'user-data':
+        user_data('ue-b')
+    elif mode == 'udm':
+        for method, n in C['orders'].items():
+            print(f'nextgcore_sbi_request_total{{service="nudm-ee",operation="{method} {{id}}/ee-subscriptions",status="200"}} {n}')
     elif mode == 'metrics':
         if C['smsf']:
+            print(f'smsf_deliveries_total{{result="failed"}} {C["failed"]}')
             if C['asked']:
                 print(f'smsf_activations_total{{result="ok"}} {C["asked"]}')
             print(f'smsf_ue_contexts {len(C["known"])}\nnextgcore_nrf_registered 1')
