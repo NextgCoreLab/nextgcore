@@ -5552,10 +5552,8 @@ pub async fn notify_amf_status_change(status_change: &str) {
                 continue;
             }
         };
-        let client = crate::attach_oauth2(
-            crate::namf_server::notify_client(&callback),
-            nextgcore_sbi::types::NfType::Nrf,
-        );
+        // No NRF issues an access token for a callback.
+        let client = crate::namf_server::notify_client(&callback);
         match tokio::time::timeout(
             std::time::Duration::from_secs(2),
             client.notify_json(
@@ -7522,7 +7520,7 @@ pub async fn call_smf_cancel_sm_context_handover(
 /// TS 23.502 §4.9.1.3), answered with the SMF's N2 SM information when it has any
 /// (#964):
 /// - `PREPARING` with the source's Handover Required Transfer (`HANDOVER_REQUIRED`) and
-///   the target's `targetId`: answered with `PDU_RES_SETUP_REQ`, the target's Handover
+///   in `target` the `targetId`, and with a change of the AMF `targetServingNfId`: answered with `PDU_RES_SETUP_REQ`, the target's Handover
 ///   Request Transfer (§5.2.2.3.4.2);
 /// - `PREPARED` with the target's Handover Request Acknowledge Transfer
 ///   (`HANDOVER_REQ_ACK`): answered with `HANDOVER_CMD`, the source's Handover Command
@@ -7537,10 +7535,10 @@ pub async fn call_smf_n2_handover(
     sm_context_ref: &str,
     ho_state: &str,
     n2: Option<(&str, &[u8])>,
-    target_id: Option<&serde_json::Value>,
+    target: Option<&serde_json::Value>,
     cause: Option<&str>,
 ) -> Result<Option<(String, Vec<u8>)>, String> {
-    call_smf_n2_handover_step(smf, sm_context_ref, ho_state, n2, target_id, cause)
+    call_smf_n2_handover_step(smf, sm_context_ref, ho_state, n2, target, cause)
         .await
         .map_err(|refusal| refusal.reason)
 }
@@ -7566,19 +7564,33 @@ impl N2HandoverRefusal {
     }
 }
 
+/// What tells the SMF at `PREPARING` where the UE goes (TS 29.502 §5.2.2.3.4.2): the `targetId`, and
+/// "for a N2 handover with AMF change" this AMF.
+pub fn handover_target(
+    target_id: Option<serde_json::Value>,
+    target_amf: Option<&str>,
+) -> serde_json::Value {
+    let mut target = serde_json::json!({});
+    if let Some(target_id) = target_id {
+        target["targetId"] = target_id;
+    }
+    if let Some(target_amf) = target_amf {
+        target["targetServingNfId"] = target_amf.into();
+    }
+    target
+}
+
 /// [`call_smf_n2_handover`], keeping the N2 SM information of an error answer.
 pub async fn call_smf_n2_handover_step(
     smf: &DialledSmf,
     sm_context_ref: &str,
     ho_state: &str,
     n2: Option<(&str, &[u8])>,
-    target_id: Option<&serde_json::Value>,
+    target: Option<&serde_json::Value>,
     cause: Option<&str>,
 ) -> Result<Option<(String, Vec<u8>)>, N2HandoverRefusal> {
-    let mut body = serde_json::json!({ "hoState": ho_state });
-    if let Some(target_id) = target_id {
-        body["targetId"] = target_id.clone();
-    }
+    let mut body = target.cloned().unwrap_or_else(|| serde_json::json!({}));
+    body["hoState"] = ho_state.into();
     if let Some(cause) = cause {
         body["cause"] = serde_json::json!(cause);
     }
@@ -10364,7 +10376,7 @@ mod body_cap_tests {
     }
 
     /// No client in the crate is built uncapped: every one comes from `peer_client` or
-    /// `capped_client`, or from `notify_client`, which caps itself. Tests may still
+    /// `capped_client`, or from `notify_client_of`, which caps itself. Tests may still
     /// dial their loopback stand-ins with `with_host_port("127.0.0.1", ..)`.
     #[test]
     fn no_peer_client_is_built_without_a_body_cap() {
@@ -10412,11 +10424,17 @@ mod body_cap_tests {
             }
         }
         let src = include_str!("namf_server.rs");
-        let notify = &src[src.find("fn notify_client(").expect("notify_client")..];
-        let notify = &notify[..notify.find("\n}\n").expect("its end")];
+        let body_of = |name: &str| {
+            let from = &src[src.find(&format!("fn {name}(")).expect(name)..];
+            &from[..from.find("\n}\n").expect("its end")]
+        };
+        for name in ["notify_client", "direct_notify_client"] {
+            assert!(body_of(name).contains("notify_client_of("), "{name}");
+        }
         assert!(
-            notify.contains("with_max_response_body(crate::sbi_path::MAX_SMALL_RESPONSE_BODY)"),
-            "notify_client caps its answers"
+            body_of("notify_client_of")
+                .contains("with_max_response_body(crate::sbi_path::MAX_SMALL_RESPONSE_BODY)"),
+            "the clients for notifications cap their answers"
         );
     }
 

@@ -2242,6 +2242,7 @@ async fn handle_completed_inner(
         // timer, to be used to release the resource of indirect data forwarding tunnel"*).
         start_forwarding_release_timer(sm_context_ref, smf_n4_seid, upf_seid, forwarding_ids);
     }
+    crate::handover_target::forget(sm_context_ref);
     completed()
 }
 

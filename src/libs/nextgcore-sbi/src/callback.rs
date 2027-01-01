@@ -236,9 +236,15 @@ impl CallbackUri {
     /// The configuration of a client for it: `https` with the certificates of this NF,
     /// `http` in clear. The requests go through the SCP, if there is one.
     pub fn client_config(&self) -> SbiClientConfig {
-        let mut config = self.direct_config(SbiProfile::resolve(), TlsPaths::from_env());
+        let mut config = self.direct_client_config();
         config.scps = crate::scp::configured();
         config
+    }
+
+    /// [`Self::client_config`] without an SCP, for a consumer that takes the notification by the
+    /// certificate of this NF.
+    pub fn direct_client_config(&self) -> SbiClientConfig {
+        self.direct_config(SbiProfile::resolve(), TlsPaths::from_env())
     }
 
     /// The dev profile needs no certificates, so there it uses the files that exist.

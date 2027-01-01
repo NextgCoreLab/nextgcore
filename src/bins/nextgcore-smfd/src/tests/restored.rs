@@ -37,7 +37,7 @@ async fn a_restored_session_is_retrieved_3261() {
     let _ = std::fs::remove_file(&path);
 
     let resp = retrieve_sm_context(REF, &Default::default(), super::eps_transfer::PGW_C);
-    let handover = handover_preparing_response(REF, None);
+    let handover = handover_preparing_response(REF, None, None);
     let restored = || {
         let ctx = smf_self();
         let ctx = ctx.read().unwrap();

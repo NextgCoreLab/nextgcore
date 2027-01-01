@@ -424,13 +424,11 @@ impl NgapServer {
     /// The UE is at the target gNB (TS 23.502 §4.9.1.3.3 step 5), so it is this AMF's now. Before
     /// anything is reported about it.
     pub(super) async fn arrive_from_peer_amf(&mut self, id: u64) {
-        let Some((supi, ue_context)) = self
-            .peer_handovers
-            .get_mut(&id)
-            .map(|p| (p.supi.clone(), std::mem::take(&mut p.ue_context)))
-        else {
+        let Some(peer) = self.peer_handovers.get_mut(&id) else {
             return;
         };
+        let (supi, ue_context) = (peer.supi.clone(), std::mem::take(&mut peer.ue_context));
+        let some_stayed_behind = !peer.not_taken.is_empty();
         // An older record of the UE, from before it went to the other AMF.
         for (old, state) in self.ue_auth_state.find_all_by_supi(&supi) {
             log::info!("UE {id} was UE {old} here before: that record is dropped");
@@ -439,6 +437,7 @@ impl NgapServer {
         }
         self.ue_auth_state.with_mut(id, |s| {
             s.from_amf = FromAmf::Arrived;
+            s.sessions_moved_in = some_stayed_behind.then_some(true);
             s.slices_elsewhere = SlicesElsewhere::of_arrival(&s.amf_ue.allowed_nssai);
             // What the HANDOVER REQUEST set up at the gNB is a UE context as after an Initial
             // Context Setup.
