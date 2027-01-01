@@ -1532,7 +1532,7 @@ fn handle_sdm_notify_callback(
         return context_not_found(supi);
     };
     // It reads the UE store, which is locked below.
-    let rat = crate::sbi_path::serving_rat_type(&ue);
+    let rat = guard.serving_rat_of_ue(ue.id);
     // TS 29.507 §4.2.3.2: the PCF decides on a changed subscribed UE-AMBR or service area.
     let mut report = None;
     let mut groups_changed = false;
@@ -16302,6 +16302,41 @@ mod tests {
             assert_eq!(resp.status, 204, "{what}");
             assert_eq!(queued(ue.id), Vec::from_iter(item), "{what}");
         }
+    }
+
+    /// #4099: a notification takes the lock of the context once. A second time, it would wait
+    /// behind a writer that waits for the first.
+    #[test]
+    fn an_sdm_notification_does_not_wait_for_a_writer_4099() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let _serial = dereg_queue_test_lock().blocking_lock();
+        let supi = "imsi-001010000040990";
+        setup_ue(supi, true, true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                drop(amf_self().write());
+            }
+        });
+        let (done, ends) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = { runtime }.enable_all().build().expect("a runtime");
+            let change = json!([{ "op": "REMOVE", "path": "/odbPacketServices" }]);
+            let body = am_data_change(supi, change);
+            let token = format!("sdm-{supi}");
+            for _ in 0..500 {
+                let answer = runtime.block_on(post_sdm_notify(supi, Some(&token), &body));
+                assert_eq!(answer.status, 204);
+            }
+            let _ = done.send(());
+        });
+        let ended = ends.recv_timeout(std::time::Duration::from_secs(30));
+        stop.store(true, Ordering::Relaxed);
+        assert!(ended.is_ok(), "it waits for itself");
+        writer.join().expect("the writer ends");
     }
 
     /// #1748: a notification is acted on only with the UE's current SDM subscription

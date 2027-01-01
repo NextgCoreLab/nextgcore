@@ -155,6 +155,22 @@ pub(super) struct SessionTakeover {
     refused: Vec<u8>,
 }
 
+#[cfg(test)]
+impl SessionTakeover {
+    /// All the sessions in `ue_context` are taken.
+    pub(super) fn of_all(ue_context: &serde_json::Value) -> Self {
+        let sessions = transferred_sessions(ue_context).0.into_iter();
+        let taken = sessions.map(|session| TakenSession {
+            session,
+            nonce: String::new(),
+        });
+        Self {
+            taken: taken.collect(),
+            ..Self::default()
+        }
+    }
+}
+
 /// This AMF, as the SMFs are told of it.
 pub(super) struct ServingAmf {
     pub(super) instance: String,
@@ -383,6 +399,40 @@ impl NgapServer {
             s.sessions_moved_in = Some(!refused.is_empty());
         });
         self.commit_context_transfer(amf_ue_ngap_id, refused);
+    }
+
+    /// The registration of UE `supi` has failed after SMFs were told that this AMF serves it:
+    /// release the PDU sessions in `takeover` there. The UDM has named this AMF to the old one,
+    /// which drops the UE (TS 23.502 §4.2.2.2.2 step 14d), and the SMFs do not take a release
+    /// from that one any more.
+    ///
+    /// Not when the UE is here again and comes with the same context: they go on then.
+    pub(super) fn release_taken_sessions(&mut self, supi: &str, takeover: SessionTakeover) {
+        use gmm_build::registration_type::MOBILITY_UPDATING;
+        let goes_on = self
+            .ue_auth_state
+            .find_all_by_supi(supi)
+            .iter()
+            .any(|(_, s)| {
+                s.pending_context_transfer.is_some()
+                    && s.amf_ue.registration_type == MOBILITY_UPDATING
+            });
+        if goes_on {
+            return;
+        }
+        for TakenSession { session, .. } in takeover.taken {
+            let places = Arc::clone(&self.udm_purge_permits);
+            let _cleanup = tokio::spawn(async move {
+                let what = format!("the release of PDU session {} of a cut move", session.psi);
+                let release = || async {
+                    let smf = session.smf.dial().await;
+                    crate::sbi_path::call_smf_release_sm_context(&smf, &session.sm_ref).await
+                };
+                crate::peer_end::end_at_peer(&what, &places, release).await;
+            });
+            #[cfg(test)]
+            self.cleanups.push(_cleanup);
+        }
     }
 
     /// Put `session`, which another AMF had, on the record of the UE. `nonce` is of the
