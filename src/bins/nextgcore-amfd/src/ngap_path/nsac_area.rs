@@ -1,11 +1,12 @@
 //! The NSACFs for a registration, and what this AMF says there of a UE that comes from another
 //! AMF (#3008, TS 23.502 §4.2.11.2a).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
 
-use super::registration_steps::endpoint;
+use super::registration_steps::within;
 use super::{nsac_access_type, UeNasContext};
 use crate::context::{PlmnId, SNssai};
 use crate::nsac::{Asked, HomeSlice};
@@ -68,6 +69,24 @@ fn allowed_in(ue_context: &Value, access_type: &str) -> Vec<SNssai> {
     allowed.filter_map(snssai_from_json).collect()
 }
 
+/// The NSACF when this AMF belongs to no area: from the NRF, or the one of `NSACF_SBI_ADDR`.
+/// `None`: there is none by `until`, and no other address is asked, as a program there could
+/// answer. It is told once, until there is one again.
+async fn nsacf_of_plmn(until: tokio::time::Instant) -> Option<(String, u16)> {
+    static IS_MISSING: AtomicBool = AtomicBool::new(false);
+    let service = crate::sbi_path::SbiServiceType::NnsacfNsac;
+    let found = within(until, crate::sbi_path::resolve_nf_endpoint_async(service)).await;
+    let was_missing = IS_MISSING.swap(found.is_err(), Ordering::Relaxed);
+    match &found {
+        Err(e) if !was_missing => {
+            log::warn!("no NSACF is known: UEs have their slices and are not counted ({e})");
+        }
+        Ok(_) if was_missing => log::info!("there is an NSACF: UEs are counted again"),
+        _ => {}
+    }
+    found.ok()
+}
+
 /// Where to count a UE in on each S-NSSAI of `allowed`, in the serving PLMN `plmn`. With an
 /// NSAC service area each slice has the NSACF of that area, and the NSACF learns which of them
 /// the UE had `elsewhere`.
@@ -78,10 +97,10 @@ pub(super) async fn asked(
     until: tokio::time::Instant,
 ) -> Vec<Asked> {
     let Some(area) = crate::sbi_path::nsac_service_area() else {
-        let nsacf = endpoint(until, crate::sbi_path::SbiServiceType::NnsacfNsac).await;
+        let nsacf = nsacf_of_plmn(until).await;
         let one = |snssai: &SNssai| Asked {
             snssai: snssai.clone(),
-            nsacf: Some(nsacf.clone()),
+            nsacf: nsacf.clone(),
             was_elsewhere: false,
             home: None,
         };

@@ -134,8 +134,7 @@ async fn the_scp_finds_the_ausf_the_udm_and_the_nssf_2931() {
         .await;
     let run = tokio::task::spawn_blocking(move || {
         let test = "ngap_path::tests::scp_discovery_tests::in_a_process_of_its_own_2931";
-        std::process::Command::new(std::env::current_exe().expect("this program"))
-            .args(["--exact", test, "--ignored", "--nocapture"])
+        super::subscriber_selection_tests::alone(test)
             .env("NEXTGCORE_SBI_PROFILE", "dev")
             .env(
                 "NEXTGCORE_SBI_SCP",

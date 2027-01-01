@@ -139,7 +139,7 @@ At `info` and above the log names no subscriber (#2656): a UE is written as `ue-
 | `AMF_PEER_SBI_ADDR` / `AMF_PEER_SBI_PORT` | Fallback peer AMF (UE context transfer by 5G-GUTI) when the NRF cannot discover one. Port default `7777`. |
 | `AMF_UNSAFE_ACCEPT_ANY_AMF` | **Unsafe, for test networks only.** `1`/`true`/`yes`/`on`: take a registration with the keys of the UE from whoever sends it. Off by default; the AMF warns of it at the start. In the `production` profile the start fails when it is set. See [Registration with AMF re-allocation](#registration-with-amf-re-allocation-3274). |
 | `LMF_SBI_ADDR` / `LMF_SBI_PORT` | Fallback LMF when none is discoverable via the NRF. |
-| `NSACF_SBI_ADDR` / `NSACF_SBI_PORT` | Fallback NSACF when the NRF knows none for the slice and the NSAC service area. Port default `7777`. |
+| `NSACF_SBI_ADDR` / `NSACF_SBI_PORT` | Fallback NSACF when the NRF knows none for the slice and the NSAC service area. Port default `7777`. Without an NSACF from either, the AMF sends no admission request: UEs have their slices and are not counted. |
 | `NWDAF_SBI_ADDR` / `NWDAF_SBI_PORT` | Fallback NWDAF for `paging.strategy: nwdaf-mobility` when none serving `nnwdaf-analyticsinfo` is discoverable via the NRF (logged when used). Port default `7777`. |
 | `UCMF_SBI_ADDR` / `UCMF_SBI_PORT` | Fallback UCMF for RACS (UE Radio Capability ID resolution) when none is discoverable via the NRF. Port default `7777`. |
 | `AMF_NAMF_LOC_LMF` | `off`/`0`/`false` makes Namf_Location answer from the stored NGAP cell identity with no LMF round trip. Default on. |

@@ -21,8 +21,7 @@ const SUCI: &str = "suci-0-001-01-0-0-0-3532";
 async fn a_resource_is_at_the_producer_that_answered_3532() {
     let run = tokio::task::spawn_blocking(|| {
         let test = "ngap_path::tests::answering_producer_tests::in_a_process_of_its_own_3532";
-        std::process::Command::new(std::env::current_exe().expect("this program"))
-            .args(["--exact", test, "--ignored", "--nocapture"])
+        super::subscriber_selection_tests::alone(test)
             .env("NEXTGCORE_SBI_PROFILE", "dev")
             .output()
             .expect("it runs")

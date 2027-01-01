@@ -1972,8 +1972,7 @@ async fn the_keys_go_to_the_right_amf_only_2839() {
         use nextgcore_sbi::security::TlsPaths;
         let test = "ngap_path::tests::departure_tests::in_production_2839";
         let file = |name: &str| at.join(name);
-        std::process::Command::new(std::env::current_exe().expect("this program"))
-            .args(["--exact", test, "--ignored", "--nocapture"])
+        super::subscriber_selection_tests::alone(test)
             .env("NEXTGCORE_SBI_PROFILE", "production")
             .env(
                 "NEXTGCORE_SBI_SCP",

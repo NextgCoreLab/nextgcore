@@ -302,23 +302,26 @@ async fn an_nsacf_of_another_area_is_not_asked_3008() {
     assert_eq!(south.asked(), []);
 }
 
-/// Then there is no request at all, not even one to a default address.
+/// Then there is no request at all, not even one to a default address. So it is also for an AMF
+/// that belongs to no area (#4129).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_an_nsacf_there_is_no_address_3008() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let _env = super::SmfEnvGuard::acquire(1).await;
     crate::context::amf_context_init(64, 1024, 4096);
-    let _north = North::set();
     let _nrf = Nrf::with(Vec::new()).await;
     let until = tokio::time::Instant::now() + Duration::from_secs(5);
     let plmn = PlmnId::new("001", "01");
-    let asked = super::nsac_area::asked(&[S1, S2A], &plmn, &[S2A], until);
     let of = |snssai, was_elsewhere| crate::nsac::Asked {
         snssai,
         nsacf: None,
         was_elsewhere,
         home: None,
     };
+    let asked = super::nsac_area::asked(&[S1, S2A], &plmn, &[S2A], until);
+    assert_eq!(asked.await, [of(S1, false), of(S2A, false)]);
+    let _north = North::set();
+    let asked = super::nsac_area::asked(&[S1, S2A], &plmn, &[S2A], until);
     assert_eq!(asked.await, [of(S1, false), of(S2A, true)]);
 }
 

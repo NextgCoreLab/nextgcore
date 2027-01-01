@@ -1252,10 +1252,8 @@ async fn a_record_that_moved_is_found_3567() {
 async fn each_group_waits_for_its_own_udms_3567() {
     let run = tokio::task::spawn_blocking(|| {
         let test = "ngap_path::tests::udm_restoration_tests::in_a_process_of_its_own_3567";
-        std::process::Command::new(std::env::current_exe().expect("this program"))
-            .args(["--exact", test, "--ignored", "--nocapture"])
+        super::subscriber_selection_tests::alone(test)
             .env("NEXTGCORE_SBI_PROFILE", "dev")
-            .env_remove("UDM_SBI_ADDR")
             .output()
             .expect("it runs")
     })
