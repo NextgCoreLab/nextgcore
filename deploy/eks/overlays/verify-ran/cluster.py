@@ -148,7 +148,7 @@ class Cluster(dict):
             self.crosses(self['due'].pop(0)[1])
 
     def ngap(self, way, message, octets='', file='tap.txt'):
-        self.packet(f'{way} 10.0.0.1:38412 10.0.0.2:38412 dscp=0 ngap={message} hex=00{octets}', file)
+        self.packet(f'{way} 10.0.0.1:38412 10.0.0.2:38412 octets=100 dscp=0 ngap={message} hex=00{octets}', file)
 
     def restrictions(self):
         """The octets of the Mobility Restriction List, as the codec writes them."""
@@ -178,7 +178,7 @@ class Cluster(dict):
                 self.say('ue', 'registered')
                 self.say('smf', 'paging-again')
                 if not fault('data-lost') and self.now() - self.get('data-at', 0) < 60:  # the buffer of the UPF
-                    self.packet('in 10.45.0.1:4000 10.45.0.2:6001 dscp=0 hex=00', 'tap-ue.txt')
+                    self.packet('in 10.45.0.1:4000 10.45.0.2:6001 octets=100 dscp=0 hex=00', 'tap-ue.txt')
             return
         if here == 'gnb' and self.get('forbidden') and not fault('goes-anyway'):
             for _ in range(3):
@@ -336,7 +336,7 @@ class Cluster(dict):
         if fault('t3502-always'):
             t3502 = '160121'
         if case == 't3502':
-            self.packet(f'in 10.0.0.1:38412 10.0.0.2:38412 dscp=0 hex=007e004200{t3502}',
+            self.packet(f'in 10.0.0.1:38412 10.0.0.2:38412 octets=100 dscp=0 hex=007e004200{t3502}',
                         'tap.txt' if 't3502:' in self.config('amf.yaml') else 'tap-without.txt')
         if case == 'overload' and n > 3:
             self.say('gnb', 'overloaded')
@@ -357,14 +357,14 @@ class Cluster(dict):
         if case == 'fresh-suci':
             key = ('ab' if fault('same-suci') else f'{self["restarts"].get("ue-ran", 0):02x}') * 32
             for way in ('in', 'out'):
-                self.packet(f'{way} 10.0.0.2:38412 10.0.0.1:38412 dscp=0 hex=000f01000199f907f0ff0101{key}ffee')
+                self.packet(f'{way} 10.0.0.2:38412 10.0.0.1:38412 octets=100 dscp=0 hex=000f01000199f907f0ff0101{key}ffee')
         if case == 'storm' and fault('timers'):
             self.say('ue', 't3510-end')
         if case == 'ursp':
             octets = '900101' + ('80' + '6955b900' + '00000000' + '4004' + '99f907000001')
             if fault('ims-only'):
                 octets = '900101'
-            self.packet(f'in 10.0.0.1:38412 10.0.0.2:38412 dscp=0 hex=0004{octets}')
+            self.packet(f'in 10.0.0.1:38412 10.0.0.2:38412 octets=100 dscp=0 hex=0004{octets}')
             self.say('ue', 'policy-rules', 1, 1)
             self.say('ue', 'policy-reply')
         if case == 'access-barring':
@@ -436,7 +436,7 @@ class Cluster(dict):
         if self.case('rfsp-change') and n > 100:
             return f'{n} packets transmitted, {n - (4 if fault("loses") else 0)} received, 0% packet loss'
         if self.case('qos-flows'):
-            self.packet(f'out 10.0.0.2:2152 10.0.0.3:2152 dscp=0 type=255 qfi={2 if fault("ping-on-new") else 1} to=none')
+            self.packet(f'out 10.0.0.2:2152 10.0.0.3:2152 octets=100 dscp=0 type=255 qfi={2 if fault("ping-on-new") else 1} to=none')
         if self.case('periodic-registration') and n > 100:
             for _ in range(3):
                 self.say('ue', 't3512-end' if fault('connected-update') else 't3512-restart')
@@ -730,7 +730,7 @@ class Cluster(dict):
                 return 'no packet socket: Operation not permitted'
             if self.case('ue-ambr'):
                 dscp = 0 if fault('no-dscp') else 10
-                return f'tapping\nout 10.0.0.2:2152 10.0.0.3:2152 dscp={dscp} type=255 qfi=1 to=5001'
+                return f'tapping\nout 10.0.0.2:2152 10.0.0.3:2152 octets=100 dscp={dscp} type=255 qfi=1 to=5001'
             return 'tapping'
         if mode == 'sink':
             wrong = 'up-unlimited' if pod == 'upf' else 'down-unlimited'
@@ -745,7 +745,7 @@ class Cluster(dict):
         if mode == 'send' and self.case('qos-flows'):
             port = int(args[-1])
             qfi = 2 if port == 6001 and not fault('switch-loses-flow') else 1
-            self.packet(f'in 10.0.0.3:2152 10.0.0.2:2152 dscp=0 type=255 qfi={qfi} to={port}')
+            self.packet(f'in 10.0.0.3:2152 10.0.0.2:2152 octets=100 dscp=0 type=255 qfi={qfi} to={port}')
             if (port == 6001) != args[3].endswith(':5001'):
                 raise SystemExit(f'send: {args}')
         if mode == 'send' and self.case('non-allowed-area'):
@@ -762,15 +762,15 @@ class Cluster(dict):
                 self.catch_up()
         if mode == 'send' and self.case('qos-rules'):
             for port, qfi in ((5001, 2 if fault('a-new-qfi') else 1), (5002, 2 if fault('all-to-new') else 1)):
-                self.packet(f'out 10.0.0.2:2152 10.0.0.3:2152 dscp=0 type=255 qfi={qfi} to={port}')
+                self.packet(f'out 10.0.0.2:2152 10.0.0.3:2152 octets=100 dscp=0 type=255 qfi={qfi} to={port}')
         if mode == 'gtp':
             if args[1:] != ['gnb-ran', '0x2a', '10.45.0.1', '10.45.0.2']:
                 raise SystemExit(f'gtp: {args}')
             for port in (4001, 4003) + ((4002,) if fault('second-passes') else ()):
                 if not (fault('third-dropped') and port == 4003):
-                    self.packet(f'in 10.45.0.1:4000 10.45.0.2:{port} dscp=0 hex=00', 'tap-ue.txt')
+                    self.packet(f'in 10.45.0.1:4000 10.45.0.2:{port} octets=100 dscp=0 hex=00', 'tap-ue.txt')
             if not fault('no-notification'):
-                self.packet('out 10.0.0.2:2152 10.0.0.3:2152 dscp=0 type=31 qfi=none to=none', 'tap-n3.txt')
+                self.packet('out 10.0.0.2:2152 10.0.0.3:2152 octets=100 dscp=0 type=31 qfi=none to=none', 'tap-n3.txt')
             self.say('gnb', 'unknown-header', '0x83')
         return 'sent=3'
 
