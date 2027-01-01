@@ -11,7 +11,8 @@
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no NF may have restarted by itself.
 #
-# The cases production-* run with the `production` SBI profile at every NF, the others with `dev`.
+# Every NF has the `production` SBI profile, so they talk over mutual TLS and with access tokens. What
+# a case asks an NF itself goes with the certificate of another NF, from the pod of that one.
 # Not here: an AMF without a client certificate, as an NF does not start without one in that profile.
 #
 # Everything goes through kubectl inside the namespace: no port-forward, nothing published.
@@ -102,6 +103,7 @@ SAME_SET='s/^( *)set: 1$/&\
 BOTH='s/^( *)integrity_order: .*/&\
 \1horizontal_derivation_at_handover: true/'
 changed_env=""
+id_of() { awk -v nf="$1" '$1 == nf {print $3}' "${here}/../../../../docker/rust/certs/nf-identities.txt"; } # NF: its instance ID
 edit() { # FILE SED-EXPRESSION: changed in place, and it must change something
   [[ -n "$2" ]] || return 0
   sed -E "$2" "$1" >"$1.new"
@@ -120,14 +122,28 @@ amfs() { # WHERE FIRST SECOND [NAME=VALUE...]: both anew. FIRST and SECOND chang
   smf_from="$(smf_lines)"
   size amf 1 && size amf-2 1 && up amf && up amf-2 || { seen="the AMFs did not start"; return 1; }
 }
-env_back() { # what `amfs` set for the case; the token switch has a value of its own
+env_back() { # what `amfs` set for the case
   local v
   local -a names=()
   for v in ${changed_env}; do
-    if [[ "${v}" == NEXTGCORE_SBI_OAUTH2_REQUIRE ]]; then names+=("${v}=1"); else names+=("${v}-"); fi
+    if [[ "${v}" == NEXTGCORE_SBI_ADVERTISE ]]; then
+      "${K[@]}" set env deployment/amf-2 "${v}=amf-2" >/dev/null || return
+    else names+=("${v}-"); fi
   done
   ((${#names[@]} == 0)) || "${K[@]}" set env deployment/amf deployment/amf-2 "${names[@]}" >/dev/null || return
   changed_env=""
+}
+ask_as() { # NF TYPE PEER PEER-TYPE PATH [CURL ARGS]: what PEER answers to NF. The token stays in its pod
+  local nf="$1" type="$2" peer="$3" peer_type="$4" path="$5"; shift 5
+  # shellcheck disable=SC2016  # expanded in the pod
+  on "${nf}" sh -c '
+    nf="$1" id="$2" type="$3" peer="$4" peer_type="$5" path="$6"; shift 6
+    certs=/etc/nextgcore/certs
+    as() { curl -s --http2 --max-time 20 --cacert "${certs}/ca.crt" --cert "${certs}/${nf}.crt" --key "${certs}/${nf}.key" "$@"; }
+    as -d grant_type=client_credentials -d "nfInstanceId=${id}" -d "nfType=${type}" -d "targetNfType=${peer_type}" \
+      -d "scope=${path%%/*}" https://nrf:7777/oauth2/token | sed -nE "s/.*\"access_token\": ?\"([^\"]+)\".*/Authorization: Bearer \1/p" \
+      | as -H @- "$@" "https://${peer}:7777/${path}"' \
+    ask-as "${nf}" "$(id_of "${nf}")" "${type}" "${peer}" "${peer_type}" "${path}" "$@" 2>/dev/null
 }
 ues_at() { # AMF: how many UEs are registered there
   on "$1" curl -sf --max-time 5 http://127.0.0.1:9090/metrics 2>/dev/null \
@@ -140,7 +156,7 @@ ues() { # of both, once they are FIRST and SECOND or after a while
 }
 which_amf() { sed -E 's/.*6b1d7e3c-0000-4000-8000-000000000af0.*/first/; s/.*6b1d7e3c-0000-4000-8000-000000000af2.*/second/' | grep . || echo none; }
 at() { # the AMF that the UDM has for the UE
-  sbi 20 udr nudr-dr/v2/subscription-data/imsi-999700000001001/context-data/amf-3gpp-access \
+  ask_as udm UDM udr UDR nudr-dr/v2/subscription-data/imsi-999700000001001/context-data/amf-3gpp-access \
     | from_json 'd["amfInstanceId"]' | which_amf
 }
 is_at() { [[ "$(at)" == "$1" ]]; }
@@ -240,8 +256,6 @@ size ue 0 && size gnb 0 && wait_for 90 gone ue && wait_for 90 gone gnb || die "t
 # Each case_* sets `seen`. cases.txt says what it must be.
 # shellcheck source=cases.sh
 source "${here}/cases.sh"
-# shellcheck source=production.sh
-source "${here}/production.sh"
 
 NSACFS="nsacf nsacf-north nsacf-south"
 areas_on="" smf_changed=""
@@ -252,32 +266,20 @@ areas_back() { # what `areas` did
   areas_on="" smf_changed=""
   return "${rc}"
 }
-WITH_TOKENS=(deployment/ausf deployment/nssf deployment/pcf deployment/smf deployment/udm) # and the AMFs
-tokens_off="" nssf_changed=""
-tokens() { # 0|1: whether these NFs ask for access tokens and use them
-  local d
-  "${K[@]}" set env "${WITH_TOKENS[@]}" "NEXTGCORE_SBI_OAUTH2_REQUIRE=$1" >/dev/null || return
-  for d in "${WITH_TOKENS[@]}"; do up "${d#*/}" || return; done
+nssf_changed=""
+is_registered() { # NF: at the NRF
+  on "$1" curl -sf --max-time 5 http://127.0.0.1:9090/metrics 2>/dev/null | grep -x 'nextgcore_nrf_registered 1' >/dev/null
 }
-nssf_names_second() { # the AMF Set of the second AMF, once it starts again
+nssf_names_second() { # the AMF Set of the second AMF
   config nextgcore-configs nssf.yaml >"${S}/nssf.yaml" \
     && awk '{print} /^nssf:$/ {print "  amf_set_id: \"999-70-02-002\""}' "${S}/nssf.yaml" >"${S}/nssf-set.yaml" || return
   grep -q '^  amf_set_id: ' "${S}/nssf-set.yaml" || { seen="nssf.yaml has not what the case changes"; return 1; }
   nssf_changed=1
-  patch_file nextgcore-configs nssf.yaml "${S}/nssf-set.yaml"
+  patch_file nextgcore-configs nssf.yaml "${S}/nssf-set.yaml" && roll nssf && wait_for 90 is_registered nssf
 }
 nssf_back() { # what `nssf_names_second` did
   [[ -n "${nssf_changed}" ]] || return 0
   patch_file nextgcore-configs nssf.yaml "${S}/nssf.yaml" && roll nssf && nssf_changed=""
-}
-without_tokens() { # and the NSSF names the second AMF
-  nssf_names_second || { seen="${seen:-the NSSF cannot be changed}"; return 1; }
-  tokens_off=1
-  tokens 0 || { seen="the NFs did not start without tokens"; return 1; }
-}
-tokens_back() { # what `without_tokens` did
-  [[ -n "${tokens_off}" ]] || return 0
-  tokens 1 && tokens_off=""
 }
 finish() {
   signal smf nf-binary CONT; signal amf-2 nf-binary CONT
@@ -286,8 +288,6 @@ finish() {
   env_back || rc=1
   areas_back || rc=1
   nssf_back || rc=1
-  tokens_back || rc=1
-  out_of_production || rc=1
   patch_file nextgcore-configs amf.yaml "${S}/amf.yaml" && start amf || rc=1
   size gnb 1; size ue 1
   return "${rc}"
@@ -299,20 +299,18 @@ for c in ${CASES}; do
   [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
   printf '%s\n' "${c}" >"${S}/case" # where a run is, or was stopped
   seen="" gnbs=0
-  [[ "${c}" == production-* ]] || out_of_production || die "before ${c}: the NFs have not their environment back"
   "case_${c//-/_}"
   must="$(sed -nE "s/^${c} [^ ]+ //p" "${here}/cases.txt")"
   if [[ "${seen}" =~ ${must} ]]; then v=PASS; else v=FAIL failed+=" ${c}"; fi
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
   mkdir -p "${S}/${c}"
-  for who in ue amf amf-2 smf ${areas_on:+${NSACFS}} $(for ((n = 0; n < gnbs; n++)); do echo "gnb-${n}"; done); do log_of "${who}" >"${S}/${c}/${who}.log"; done
+  for who in ue amf amf-2 smf udm pcf ${areas_on:+${NSACFS}} $(for ((n = 0; n < gnbs; n++)); do echo "gnb-${n}"; done); do log_of "${who}" >"${S}/${c}/${who}.log"; done
   signal smf nf-binary CONT; signal amf-2 nf-binary CONT
   r="$(restarts amf amf-2 smf udm pcf)"
   [[ "${r}" == "amf-2=0 amf=0 pcf=0 smf=0 udm=0" ]] || restarted+=" [${c}: ${r}]"
   env_back || die "after ${c}: the AMFs have not their environment back"
   areas_back || die "after ${c}: the SMF has not its configuration back"
   nssf_back || die "after ${c}: the NSSF has not its configuration back"
-  tokens_back || die "after ${c}: the NFs have not their settings back"
 done
 [[ -z "${restarted}" ]] || die "containers restarted, or are not there:${restarted}"
 trap - EXIT

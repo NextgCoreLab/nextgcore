@@ -49,13 +49,25 @@ spec:
             - name: NEXTGCORE_NSACF_INSTANCE_ID
               value: "6b1d7e3c-0000-4000-8000-00000005acf0"
             - name: NEXTGCORE_SBI_PROFILE
-              value: "dev"
+              value: production
             - name: RUST_LOG
               value: info
+            # A name that the certificate has.
             - name: NEXTGCORE_SBI_ADVERTISE
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
+              value: nsacf
+            - name: NEXTGCORE_SBI_TLS_CA
+              value: $(NEXTGCORE_NRF_TLS_CA)
+            - name: NEXTGCORE_SBI_TLS_CERT
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)
+            - name: NEXTGCORE_SBI_TLS_KEY
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)
+            - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)
+            - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)
+            # The NRF of the base (NEXTGCORE_NRF_INSTANCE_ID in nrf.yaml).
+            - name: NEXTGCORE_SBI_TOKEN_ISSUERS
+              value: 6b1d7e3c-0000-4000-8000-0000000000f0
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -92,6 +104,21 @@ spec:
           secret:
             secretName: nf-tls-nsacf
             defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nsacf
+  labels:
+    app.kubernetes.io/name: nsacf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: nsacf
+  ports:
+    - name: sbi
+      port: 7777
+      targetPort: 7777
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -140,13 +167,25 @@ spec:
             - name: NEXTGCORE_NSACF_INSTANCE_ID
               value: "6b1d7e3c-0000-4000-8000-00000005acfa"
             - name: NEXTGCORE_SBI_PROFILE
-              value: "dev"
+              value: production
             - name: RUST_LOG
               value: info
+            # A name that the certificate has.
             - name: NEXTGCORE_SBI_ADVERTISE
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
+              value: nsacf-north
+            - name: NEXTGCORE_SBI_TLS_CA
+              value: $(NEXTGCORE_NRF_TLS_CA)
+            - name: NEXTGCORE_SBI_TLS_CERT
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)
+            - name: NEXTGCORE_SBI_TLS_KEY
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)
+            - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)
+            - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)
+            # The NRF of the base (NEXTGCORE_NRF_INSTANCE_ID in nrf.yaml).
+            - name: NEXTGCORE_SBI_TOKEN_ISSUERS
+              value: 6b1d7e3c-0000-4000-8000-0000000000f0
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -183,6 +222,21 @@ spec:
           secret:
             secretName: nf-tls-nsacf-north
             defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nsacf-north
+  labels:
+    app.kubernetes.io/name: nsacf-north
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: nsacf-north
+  ports:
+    - name: sbi
+      port: 7777
+      targetPort: 7777
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -231,13 +285,25 @@ spec:
             - name: NEXTGCORE_NSACF_INSTANCE_ID
               value: "6b1d7e3c-0000-4000-8000-00000005acfb"
             - name: NEXTGCORE_SBI_PROFILE
-              value: "dev"
+              value: production
             - name: RUST_LOG
               value: info
+            # A name that the certificate has.
             - name: NEXTGCORE_SBI_ADVERTISE
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
+              value: nsacf-south
+            - name: NEXTGCORE_SBI_TLS_CA
+              value: $(NEXTGCORE_NRF_TLS_CA)
+            - name: NEXTGCORE_SBI_TLS_CERT
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)
+            - name: NEXTGCORE_SBI_TLS_KEY
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)
+            - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)
+            - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)
+            # The NRF of the base (NEXTGCORE_NRF_INSTANCE_ID in nrf.yaml).
+            - name: NEXTGCORE_SBI_TOKEN_ISSUERS
+              value: 6b1d7e3c-0000-4000-8000-0000000000f0
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -274,6 +340,21 @@ spec:
           secret:
             secretName: nf-tls-nsacf-south
             defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nsacf-south
+  labels:
+    app.kubernetes.io/name: nsacf-south
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: nsacf-south
+  ports:
+    - name: sbi
+      port: 7777
+      targetPort: 7777
 ---
 # Of three UEs, one place is for UEs that change their area.
 apiVersion: v1
