@@ -18,18 +18,18 @@ fn sms(from: &str, to: &str, text: &[u8], now: i64) -> Message {
 }
 
 fn store(per_receiver: usize, per_sender: usize, total: usize) -> Store {
-    let mut store = Store::open(None);
-    store.messages = Messages::default().with_limits(Limits {
+    let limits = Limits {
         per_receiver,
         per_sender,
         total,
-    });
-    store
+        ..Limits::default()
+    };
+    Store::open(None, limits)
 }
 
 #[tokio::test]
 async fn the_messages_of_a_receiver_stay_in_their_order() {
-    let store = Store::open(None);
+    let store = Store::open(None, Limits::default());
     for (to, text) in [(BEN, b"1"), (CARL, b"2"), (BEN, b"3")] {
         store.take(sms(ANNA, to, text, 0)).await.expect("taken");
     }
@@ -67,7 +67,7 @@ async fn a_limit_is_for_the_receiver_the_sender_and_all() {
 /// TS 23.040 §9.2.3.25: the sender may set TP-RD when it sends the message again.
 #[tokio::test]
 async fn a_repetition_is_known_for_ten_minutes_and_not_stored() {
-    let store = Store::open(None);
+    let store = Store::open(None, Limits::default());
     store.take(sms(ANNA, BEN, b"1", 1000)).await.expect("taken");
     let mut again = sms(ANNA, BEN, b"1", 1599);
     assert_eq!(store.take(again.clone()).await, Ok(Taken::Repeated));
@@ -99,7 +99,7 @@ async fn a_repetition_is_known_for_ten_minutes_and_not_stored() {
 
 #[tokio::test]
 async fn an_attempt_that_failed_is_followed_by_the_next_one_later_each_time() {
-    let store = Store::open(None);
+    let store = Store::open(None, Limits::default());
     store.take(sms(ANNA, BEN, b"1", 0)).await.expect("taken");
     assert_eq!(store.messages.due(0), [BEN]);
     let mut now = 0;
@@ -120,13 +120,13 @@ async fn an_attempt_that_failed_is_followed_by_the_next_one_later_each_time() {
 async fn what_waits_is_there_after_a_restart_with_its_times_and_its_repetition() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("state");
-    let store = Store::open(Some(&path));
+    let store = Store::open(Some(&path), Limits::default());
     store.take(sms(ANNA, BEN, b"1", 1000)).await.expect("taken");
     store.take(sms(ANNA, BEN, b"2", 1000)).await.expect("taken");
     store.postpone(2, 1000).await.expect("kept");
     store.finish(1).await.expect("kept");
     drop(store);
-    let store = Store::open(Some(&path));
+    let store = Store::open(Some(&path), Limits::default());
     let (id, message) = store.messages.first_for(BEN).expect("a message");
     assert_eq!((id, message.attempts, message.next_at), (2, 1, 1060));
     let again = store.take(sms(ANNA, BEN, b"2", 1100)).await;
@@ -140,7 +140,7 @@ async fn a_message_that_cannot_be_kept_is_not_taken_and_leaves_no_trace() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("state");
     std::fs::write(&path, "no state log\n").expect("written");
-    let store = Store::open(Some(&path));
+    let store = Store::open(Some(&path), Limits::default());
     for _ in 0..2 {
         let taken = store.take(sms(ANNA, BEN, b"1", 0)).await;
         assert_eq!(taken, Err(NotTaken::NotKept));

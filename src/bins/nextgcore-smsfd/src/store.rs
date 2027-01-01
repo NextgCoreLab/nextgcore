@@ -6,7 +6,7 @@
 //! async worker waits for the disk, and changes that come during a write share the next one.
 //! A file that cannot be read is left as it is, and no context is taken then.
 
-use crate::messages::{Messages, MESSAGE};
+use crate::messages::{Limits, Messages, MESSAGE};
 use nextgcore_core::state_log::{Opened, StateLog};
 use nextgcore_sbi::callback_auth::token_eq;
 use serde::{Deserialize, Serialize};
@@ -132,21 +132,21 @@ pub struct Store {
 
 impl Store {
     /// The store of the file at `path`, or one in memory only.
-    pub fn open(path: Option<&Path>) -> Self {
-        Self::open_with(path, ERASED_WITHIN)
+    pub fn open(path: Option<&Path>, limits: Limits) -> Self {
+        Self::open_with(path, limits, ERASED_WITHIN)
     }
 
     /// `erased_within` is that of [`ERASED_WITHIN`].
-    fn open_with(path: Option<&Path>, erased_within: Duration) -> Self {
+    fn open_with(path: Option<&Path>, limits: Limits, erased_within: Duration) -> Self {
         let empty = |kept| Self {
             contexts: Mutex::default(),
-            messages: Messages::default(),
+            messages: Messages::new(limits),
             kept,
         };
         let Some(path) = path else {
             return empty(Kept::InMemory);
         };
-        Self::load(path, erased_within).unwrap_or_else(|why| {
+        Self::load(path, limits, erased_within).unwrap_or_else(|why| {
             log::error!(
                 "The SMSF state file cannot be read. It is left as it is, and no SMS is \
                  activated until it is repaired or moved away and the SMSF is started again: \
@@ -156,7 +156,7 @@ impl Store {
         })
     }
 
-    fn load(path: &Path, erased_within: Duration) -> Result<Self, String> {
+    fn load(path: &Path, limits: Limits, erased_within: Duration) -> Result<Self, String> {
         let (log, opened) = StateLog::open(path)?;
         let Opened::Log { ops, .. } = opened else {
             return Err("it is not a state log".to_string());
@@ -166,7 +166,7 @@ impl Store {
             live.apply(op)?;
         }
         let mut contexts = Contexts::default();
-        let messages = Messages::default();
+        let messages = Messages::new(limits);
         for ((kind, supi), value) in &live.0 {
             if kind == MESSAGE {
                 let message = serde_json::from_value(value.clone()).ok();

@@ -1,5 +1,6 @@
 //! A stand-in for the NRF and the UDM, and an SMSF that uses it.
 
+use crate::messages::Limits;
 use crate::operations::Smsf;
 use crate::store::Store;
 use crate::udm::{now, Plmn, Udm};
@@ -119,7 +120,7 @@ impl StandIn {
             api_root: "http://smsf.example:7777".to_string(),
             searches: SearchAgain::new(),
         };
-        Arc::new(Smsf::new(udm, Store::open(file)))
+        Arc::new(Smsf::new(udm, Store::open(file, Limits::default())))
     }
 
     pub fn has(&self, management: Value) {

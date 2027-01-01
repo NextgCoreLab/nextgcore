@@ -22,12 +22,16 @@ const REPEATED_WITHIN: i64 = 600;
 /// TP-RD in the first octet of an SMS-SUBMIT (TS 23.040 §9.2.3.25). A repetition may have it.
 const REJECT_DUPLICATES: u8 = 0x04;
 
-/// How many messages wait at most.
+/// How many messages wait at most, and how long, in seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub per_receiver: usize,
     pub per_sender: usize,
     pub total: usize,
+    /// Of a message without TP-VP.
+    pub default_validity: i64,
+    /// Also of one with a longer TP-VP.
+    pub max_validity: i64,
 }
 
 impl Default for Limits {
@@ -36,6 +40,8 @@ impl Default for Limits {
             per_receiver: 50,
             per_sender: 50,
             total: 10_000,
+            default_validity: 24 * 3600,
+            max_validity: 7 * 24 * 3600,
         }
     }
 }
@@ -113,9 +119,11 @@ pub struct Messages {
 }
 
 impl Messages {
-    pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.limits = limits;
-        self
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Waiting> {

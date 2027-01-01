@@ -65,7 +65,8 @@ async fn smsfd_registers_serves_and_deregisters() {
         .spawn_async(|cmd, port, _| {
             child_env(cmd);
             pki.nrf_client_env(cmd, "smsf");
-            cmd.env("NEXTGCORE_SMSF_INSTANCE_ID", SMSF_ID);
+            cmd.env("NEXTGCORE_SMSF_INSTANCE_ID", SMSF_ID)
+                .args(["--service-centre", "+491700000000"]);
             cmd.args(["-c", "/nonexistent/smsf.yaml", "--sbi-addr", "127.0.0.1"])
                 .args(["--sbi-port", &port.to_string(), "--nrf-uri", &nrf_uri]);
         })

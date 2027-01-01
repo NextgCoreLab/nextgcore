@@ -18,6 +18,7 @@ mod stand_in;
 mod store;
 mod udm;
 
+use crate::messages::Limits;
 use crate::operations::Smsf;
 use crate::store::Store;
 use crate::udm::{Plmn, Udm};
@@ -50,6 +51,20 @@ struct SmsfSection {
     sbi: Option<SbiYaml>,
     nrf: Option<NrfYaml>,
     plmn_id: Option<PlmnYaml>,
+    service_centre: Option<String>,
+    #[serde(default)]
+    limits: LimitsYaml,
+}
+
+/// An unknown key is an error: a limit that is misspelled would not hold.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsYaml {
+    per_receiver: Option<usize>,
+    per_sender: Option<usize>,
+    total: Option<usize>,
+    default_validity_hours: Option<u32>,
+    max_validity_hours: Option<u32>,
 }
 
 /// The PLMN of this SMSF.
@@ -123,6 +138,10 @@ struct Args {
     /// `NEXTGCORE_SMSF_STATE_FILE`; without both they are in memory only.
     #[arg(long)]
     state_file: Option<String>,
+    /// The number of this service centre, which a UE gets with each message; overrides
+    /// `smsf.service_centre`. One of both must be there.
+    #[arg(long)]
+    service_centre: Option<String>,
 }
 
 /// The configuration file with the command line over it.
@@ -132,6 +151,9 @@ struct Settings {
     nrf_uri: String,
     require_oauth2: bool,
     plmn: Plmn,
+    /// Digits, with a `+` before an international number.
+    service_centre: String,
+    limits: Limits,
 }
 
 fn settle(args: &Args, yaml: Option<&str>) -> Result<Settings> {
@@ -158,6 +180,32 @@ fn settle(args: &Args, yaml: Option<&str>) -> Result<Settings> {
             Plmn { mcc, mnc }
         }
     };
+    let centre = args.service_centre.clone().or(smsf.service_centre);
+    let centre = centre.context(
+        "smsf.service_centre (or --service-centre) is not set: the number of this service centre",
+    )?;
+    let number = centre.strip_prefix('+').unwrap_or(&centre);
+    anyhow::ensure!(
+        (3..=15).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit()),
+        "smsf.service_centre needs 3 to 15 digits, in quotes, with or without a + before them"
+    );
+    let default = Limits::default();
+    let hours = |hours: Option<u32>, default| hours.map_or(default, |h| i64::from(h) * 3600);
+    let limits = Limits {
+        per_receiver: smsf.limits.per_receiver.unwrap_or(default.per_receiver),
+        per_sender: smsf.limits.per_sender.unwrap_or(default.per_sender),
+        total: smsf.limits.total.unwrap_or(default.total),
+        default_validity: hours(smsf.limits.default_validity_hours, default.default_validity),
+        max_validity: hours(smsf.limits.max_validity_hours, default.max_validity),
+    };
+    anyhow::ensure!(
+        limits.per_receiver.min(limits.per_sender).min(limits.total) > 0,
+        "smsf.limits: a limit of 0 takes no message"
+    );
+    anyhow::ensure!(
+        (1..=limits.max_validity).contains(&limits.default_validity),
+        "smsf.limits: default_validity_hours must be at least 1 and at most max_validity_hours"
+    );
     Ok(Settings {
         sbi: SbiEndpoint::resolve(
             args.sbi_addr.as_deref(),
@@ -178,6 +226,8 @@ fn settle(args: &Args, yaml: Option<&str>) -> Result<Settings> {
             .or(sbi.oauth2.and_then(|o| o.require))
             .unwrap_or(false),
         plmn,
+        service_centre: centre,
+        limits,
     })
 }
 
@@ -316,7 +366,10 @@ async fn main() -> Result<()> {
         api_root,
         searches: SearchAgain::new(),
     };
-    let smsf = Arc::new(Smsf::new(udm, Store::open(path.as_deref())));
+    let smsf = Arc::new(Smsf::new(
+        udm,
+        Store::open(path.as_deref(), settings.limits),
+    ));
     smsf.follow_the_udm();
     let sbi_config = sbi_config.with_oauth2_callback_exemptions(vec![callback::exemption(&smsf)]);
     // #1791: the profile names the scheme that this listener serves.
@@ -434,7 +487,60 @@ mod tests {
     use super::*;
 
     fn args(extra: &[&str]) -> Args {
-        Args::try_parse_from(["nextgcore-smsfd"].iter().chain(extra)).unwrap()
+        let centre = ["nextgcore-smsfd", "--service-centre", "+491700000000"];
+        Args::try_parse_from(centre.iter().chain(extra)).unwrap()
+    }
+
+    #[test]
+    fn the_service_centre_must_be_a_number_and_has_no_default() {
+        let none = Args::try_parse_from(["nextgcore-smsfd"]).unwrap();
+        assert!(settle(&none, Some(YAML)).is_err());
+        let with = |centre: &str| {
+            let yaml = format!("smsf:\n  service_centre: {centre}\n");
+            settle(&none, Some(&yaml)).map(|s| s.service_centre)
+        };
+        assert_eq!(with("\"+491700000001\"").unwrap(), "+491700000001");
+        assert_eq!(with("\"12345\"").unwrap(), "12345");
+        for wrong in [
+            "\"\"",
+            "\"+\"",
+            "\"12\"",
+            "\"12a45\"",
+            "\"1234567890123456\"",
+            "[]",
+        ] {
+            assert!(with(wrong).is_err(), "{wrong}");
+        }
+        let option = settle(&args(&[]), Some("smsf:\n  service_centre: \"12345\"\n"));
+        assert_eq!(option.unwrap().service_centre, "+491700000000");
+    }
+
+    #[test]
+    fn a_limit_is_that_of_the_file_or_the_default() {
+        let with = |limits: &str| {
+            let yaml = format!("smsf:\n  limits: {limits}\n");
+            settle(&args(&[]), Some(&yaml)).map(|s| s.limits)
+        };
+        assert_eq!(with("{}").unwrap(), Limits::default());
+        let all = "{per_receiver: 1, per_sender: 2, total: 3, default_validity_hours: 4, \
+                   max_validity_hours: 5}";
+        let wanted = Limits {
+            per_receiver: 1,
+            per_sender: 2,
+            total: 3,
+            default_validity: 4 * 3600,
+            max_validity: 5 * 3600,
+        };
+        assert_eq!(with(all).unwrap(), wanted);
+        for wrong in [
+            "{per_receiver: 0}",
+            "{total: -1}",
+            "{per_reciever: 5}",
+            "{default_validity_hours: 0}",
+            "{max_validity_hours: 23}",
+        ] {
+            assert!(with(wrong).is_err(), "{wrong}");
+        }
     }
 
     const YAML: &str = "smsf:\n  sbi:\n    server:\n      - address: 192.0.2.7\n        port: 7800\n        advertise: smsf.example\n    oauth2:\n      require: true\n  nrf:\n    uri: https://192.0.2.1:7777\n  plmn_id:\n    mcc: \"001\"\n    mnc: \"01\"\n";

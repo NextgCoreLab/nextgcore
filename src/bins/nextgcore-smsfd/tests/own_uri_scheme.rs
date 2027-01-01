@@ -10,7 +10,9 @@ fn the_api_root_has_the_scheme_of_the_listener() {
         |port| {
             let args = ["-c", "/nonexistent/smsf.yaml", "--sbi-addr", "127.0.0.1"];
             let port = ["--sbi-port".to_string(), port.to_string()];
-            args.map(String::from).into_iter().chain(port).collect()
+            let centre = ["--service-centre", "+491700000000"].map(String::from);
+            let args = args.map(String::from).into_iter();
+            args.chain(port).chain(centre).collect()
         },
         Some(|cert: &str, key: &str| {
             ["--tls", "--tls-cert", cert, "--tls-key", key]
