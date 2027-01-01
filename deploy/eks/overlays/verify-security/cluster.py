@@ -25,6 +25,8 @@ BASE = ['amf', 'ausf', 'bsf', 'nrf', 'nssf', 'pcf', 'smf', 'udm', 'udr']
 USERS = {'nudm-uecm': ['AMF', 'SMF'], 'nudm-sdm': ['AMF', 'SMF'], 'nausf-auth': ['AMF', 'NSWOF'], 'nmbsmf-mbssession': ['NEF'],
          'namf-comm': ['AMF', 'SMF']}
 GUAMI = {'plmnId': {'mcc': '999', 'mnc': '70'}, 'amfId': '020040'}
+# The NFs that have a key and a certificate for their assertions in the render.
+SIGNERS = open(f'{os.environ["FILES"]}/signers').read().split()
 # The configurations that the scenario changes, as test-scenario.sh has them from the render.
 FILES = {n: open(f'{os.environ["FILES"]}/{n}.yaml').read() for n in ('nrf', 'amf', 'ausf', 'gnb', 'ue')}
 FIRST, SECOND = '999700000000001', '001010000000001'
@@ -62,6 +64,8 @@ def start_ue():
     refused = state['issuer'] != IDS['nrf'][0] and not fault('any-issuer') or bool(state['old-key'])
     refused = refused or (fault('ue-stays-away') and state['left'])
     refused = refused or (state['relay'].get('amf', {}).get('NEXTGCORE_SBI_SCP') and not state['pods']['scp'] and not fault('past-the-scp'))
+    # An NRF without the CA gives no token to an NF that signs assertions.
+    refused = refused or ('amf' in SIGNERS and 'cca_trust_anchors: /etc/nextgcore/certs/ca.crt' not in state['runs']['nrf'])
     imsi = re.search('value: "([0-9]+)"', state['runs']['ue'])[1]
     refused = refused or not in_its_plmn(imsi)
     state['ue'] = {'up': not refused, 'rejected': refused and not fault('no-reject')}
@@ -419,5 +423,9 @@ if args[:2] == ['rollout', 'restart']:
     start_ue()
     end()
 if args[:2] == ['rollout', 'status']:
+    name = args[2].split('/')[1]
+    # An NF that leaves the discovery to the SCP does not start without a key to sign with.
+    if state['relay'].get(name, {}).get('NEXTGCORE_SBI_SCP_DISCOVERY') and (name not in SIGNERS or fault('no-key')):
+        sys.exit('error: timed out waiting for the condition')
     end()
 sys.exit(f'not known: {text}')

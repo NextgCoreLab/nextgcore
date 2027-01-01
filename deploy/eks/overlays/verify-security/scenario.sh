@@ -121,8 +121,7 @@ through_scp() { # own|scp: the NFs find the producers themselves, or the SCP doe
     # The NRF takes the certificate of a consumer from this SCP, and requests over TLS with a
     # certificate only, as it must for that under the production profile.
     config nextgcore-configs nrf.yaml >"${S}/nrf.yaml"
-    sed -e 's/client_auth: optional/client_auth: required/' -e "s/^  sbi:\$/&\\
-    oauth2:\\
+    sed -e 's/client_auth: optional/client_auth: required/' -e "s/^    oauth2:\$/&\\
       trust_forwarded_client_cert: true\\
       trusted_xfcc_terminators: [\"urn:uuid:$(id_of scp)\"]/" "${S}/nrf.yaml" >"${S}/nrf-scp.yaml"
     [[ "$(grep -cE 'client_auth: required|trusted_xfcc_terminators' "${S}/nrf-scp.yaml")" == 2 ]] && nrf_is nrf-scp.yaml bsf nssf udr \

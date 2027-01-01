@@ -28,6 +28,8 @@ data:
               ca: /etc/nextgcore/certs/ca.crt
               client_auth: optional
               min_version: "1.2"
+        oauth2:
+          cca_trust_anchors: /etc/nextgcore/certs/ca.crt
       nf_set_allowlist:
         - nf_set_id: set001.region02.amfset.5gc.mnc070.mcc999
           nf_types: [AMF]
