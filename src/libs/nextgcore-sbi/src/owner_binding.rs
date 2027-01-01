@@ -583,7 +583,7 @@ pub async fn nrf_lists_nf_type_at(
 }
 
 /// [`nrf_lists_nf_type_at`] at the configured NRF, through the cache.
-async fn nrf_lists_nf_type(id: &str, nf_type: crate::types::NfType) -> Result<bool, String> {
+pub async fn nrf_lists_nf_type(id: &str, nf_type: crate::types::NfType) -> Result<bool, String> {
     if seeded_nf_type(id, nf_type) {
         return Ok(true);
     }

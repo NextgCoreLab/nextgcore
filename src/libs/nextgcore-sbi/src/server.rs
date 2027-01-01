@@ -22,10 +22,12 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 pub use crate::callback_auth::OAuth2CallbackExemption;
+use crate::callback_auth::Verdict;
 use crate::cert_reload::LoadedTls;
 use crate::conn_limits::{Activity, Admitted, ConnectionLimits, ConnectionTable};
 use crate::error::{SbiError, SbiResult};
 use crate::failed_accepts::FailedAccepts;
+use crate::limited_warnings::LimitedWarnings;
 use crate::message::{SbiHttpMessage, SbiRequest, SbiResponse, TlsExporterSecret};
 use crate::overload::OverloadReporter;
 use crate::revocation::Revocation;
@@ -617,14 +619,14 @@ impl OAuthVerifier {
                 nf_types: request.peer_cert_nf_types.clone(),
             }
         });
-        let exempt = crate::callback_auth::admits_without_bearer_from(
+        let notification = crate::callback_auth::verdict_of(
             &self.callback_exemptions,
             &request.header.method,
             &request.header.uri,
             peer.as_ref(),
         )
         .await;
-        if exempt {
+        if matches!(notification, Some((_, Verdict::Admitted))) {
             log::debug!(
                 "cid={} {} {}: callback admitted on its callback token, no bearer required",
                 request.correlation_id,
@@ -660,6 +662,10 @@ impl OAuthVerifier {
                 Ok(())
             }
             Err(refusal) => {
+                let refusal = match notification {
+                    Some((route, verdict)) => refusal_of_notification(route, verdict, refusal),
+                    None => refusal,
+                };
                 // #2320: counted and logged, so a producer keeps a trace of
                 // the access it denied.
                 refusal.note(request);
@@ -743,6 +749,38 @@ impl OAuthVerifier {
             None => Ok((sub, granted)),
         }
     }
+}
+
+/// The refusal of a notification to the callback `route`, which has no bearer that counts
+/// (`refusal`) and on which the NF's check said `verdict`. Logged at WARN, at most once a
+/// minute for each route and reason: what the sender wanted to tell is lost to this NF.
+fn refusal_of_notification(
+    route: &OAuth2CallbackExemption,
+    verdict: Verdict,
+    refusal: BearerRefusal,
+) -> BearerRefusal {
+    static REFUSED: LimitedWarnings = LimitedWarnings::new();
+    let (why, refusal) = match (verdict, refusal) {
+        // Our fault: no keys to verify the bearer with.
+        (_, refusal @ BearerRefusal::KeysUnavailable(_)) => return refusal,
+        (Verdict::Admitted, refusal) => return refusal,
+        (Verdict::Refused(why), refusal) => (why, refusal),
+        // A sender without a bearer is told to try again. A bearer that does not count is
+        // refused for what it is.
+        (Verdict::Unknown(why), BearerRefusal::Absent(_)) => {
+            (why, BearerRefusal::KeysUnavailable(why.to_string()))
+        }
+        (Verdict::Unknown(why), refusal) => (why, refusal),
+    };
+    let route = route.route();
+    if let Some(left_out) = REFUSED.note(&format!("{route} {why}")) {
+        log::warn!(
+            "a notification to {route} is refused: it has no valid access token, and {why} \
+             ({left_out} more refused since the previous warning, at most one per {}s)",
+            crate::limited_warnings::INTERVAL.as_secs()
+        );
+    }
+    refusal
 }
 
 /// TS 29.500 §6.7.3's decision on a verified (or refused) bearer token, shared by
@@ -5160,7 +5198,8 @@ mod accept_path_tests {
 /// when their path carries a callback token the NF holds; nothing else is.
 #[cfg(test)]
 mod oauth2_callback_exemption_tests {
-    use super::{path_segment_refusal, OAuth2CallbackExemption, SbiServer, SbiServerConfig};
+    use super::{path_segment_refusal, refusal_of_notification, BearerRefusal, Verdict};
+    use super::{OAuth2CallbackExemption, SbiServer, SbiServerConfig};
     use crate::message::{SbiRequest, SbiResponse};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -5284,6 +5323,58 @@ mod oauth2_callback_exemption_tests {
 
     fn empty_jwks() -> Option<serde_json::Value> {
         Some(serde_json::json!({"keys": []}))
+    }
+
+    /// A notification that is refused is told of once, with the reason and without its token
+    /// and its subscriber.
+    #[tokio::test]
+    async fn a_refused_notification_is_logged_with_its_reason() {
+        nextgcore_core::test_log::init();
+        let watch = nextgcore_core::test_log::watch("nx-told/v1");
+        let (listener, addr) = crate::test_support::bound_listener().into_parts();
+        let route = "/nx-told/v1/{var}/dereg-notify/{token}";
+        let mut cfg = SbiServerConfig::new(addr).with_oauth2_callback_exemption(
+            OAuth2CallbackExemption::for_verified_peer("POST", route, |_, _| async { true }),
+        );
+        cfg.require_oauth2 = true;
+        cfg.oauth2_jwks = empty_jwks();
+        let server = SbiServer::on_listener(cfg, listener);
+        let answer = |_: SbiRequest| async { SbiResponse::no_content() };
+        server.start(answer).await.expect("server starts");
+        let path = format!("/nx-told/v1/ue-1/dereg-notify/{GOOD}");
+        for _ in 0..3 {
+            assert_eq!(send(addr, "POST", &path).await.0, 401);
+        }
+        assert_eq!(send(addr, "GET", &path).await.0, 401, "not the route");
+        let warnings = || -> Vec<String> {
+            let lines = watch.records().into_iter();
+            lines.filter(|l| l.starts_with("WARN")).collect()
+        };
+        let told = warnings();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains(&format!("a notification to POST {route} is refused")));
+        assert!(told[0].contains("its sender has no client certificate"));
+        assert!(!told[0].contains(GOOD) && !told[0].contains("ue-1"));
+        server.stop().await.expect("stop");
+    }
+
+    /// Whom the NF cannot look up now is told to try again, if there is no bearer that is
+    /// refused for what it is.
+    #[test]
+    fn a_sender_that_cannot_be_looked_up_is_told_to_try_again() {
+        let route = OAuth2CallbackExemption::new("POST", "/nx/v1/dereg-notify/{token}", |_| true);
+        let status = |verdict, refusal| {
+            refusal_of_notification(&route, verdict, refusal)
+                .into_response()
+                .status
+        };
+        let absent = || BearerRefusal::Absent("none".to_string());
+        let bad = || BearerRefusal::InvalidToken("bad".to_string());
+        assert_eq!(status(Verdict::Unknown("x"), absent()), 503);
+        assert_eq!(status(Verdict::Unknown("x"), bad()), 401);
+        assert_eq!(status(Verdict::Refused("x"), absent()), 401);
+        let no_keys = BearerRefusal::KeysUnavailable("none".to_string());
+        assert_eq!(status(Verdict::Refused("x"), no_keys), 503);
     }
 
     #[tokio::test]

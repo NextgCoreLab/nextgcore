@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::delegated::Producer;
+use nextgcore_sbi::limited_warnings::LimitedWarnings;
 use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::moved_consumer::Consumer;
@@ -1858,27 +1859,38 @@ async fn owner_or_amf_relocation(
     else {
         return Ok(None);
     };
-    let refused = Box::new(refused);
+    // Logged without the caller, its certificate and the association.
+    let refuse = |why: &'static str| {
+        static REFUSED: LimitedWarnings = LimitedWarnings::new();
+        if let Some(left_out) = REFUSED.note(&format!("{operation} {why}")) {
+            log::warn!(
+                "{operation} refused (403): the caller did not create the association, and {why} \
+                 ({left_out} more refused since the previous warning, at most one per {}s)",
+                nextgcore_sbi::limited_warnings::INTERVAL.as_secs()
+            );
+        }
+        Err(Box::new(refused))
+    };
     if body
         .get("notificationUri")
         .and_then(|v| v.as_str())
         .is_none()
     {
-        return Err(refused);
+        return refuse("the update has no notificationUri, as that of a new serving AMF has");
     }
     let Some(guami) = body.get("guami").and_then(ue_policy::AmfGuami::from_json) else {
-        return Err(refused);
+        return refuse("the update has no guami, as that of a new serving AMF has");
     };
     let caller = match nextgcore_sbi::owner_binding::verified_consumer_id(request) {
         Ok(Some(caller)) => caller,
-        _ => return Err(refused),
+        _ => return refuse("its identity is not verified"),
     };
     let types = &request.peer_cert_nf_types;
     // #2035: a relocation comes from an AMF of this PLMN (TS 29.507 §4.2.3.2),
     // whose profile this NRF holds; one relayed by a SEPP is from another
     // PLMN and is refused outright.
     if types.iter().any(|t| t.eq_ignore_ascii_case("SEPP")) {
-        return Err(refused);
+        return refuse("it is relayed by a SEPP");
     }
     // #1992: over a certificate only; a token with no certificate is refused.
     if request
@@ -1886,7 +1898,7 @@ async fn owner_or_amf_relocation(
         .as_deref()
         .is_none_or(|c| c.trim().is_empty())
     {
-        return Err(refused);
+        return refuse("it has no client certificate");
     }
     // #2099: the caller is an AMF by the shared rule: its own certificate's
     // NF types, else (through an SCP) the NRF profile of its verified token
@@ -1896,14 +1908,16 @@ async fn owner_or_amf_relocation(
             .await
     {
         log::debug!("{operation}: relocation refused: {why}");
-        return Err(refused);
+        return refuse("it is not shown to be an AMF");
     }
     if !sbi_path::amf_serves_guami(&caller, &guami).await {
         log::debug!(
             "{operation}: relocation refused: the NRF has no AMF profile for {caller} serving \
              the claimed GUAMI"
         );
-        return Err(refused);
+        return refuse(
+            "the NRF does not list it as an AMF with the GUAMI of the update, in one AMF Set",
+        );
     }
     log::info!("{operation}: AMF relocation, the association now belongs to {caller}");
     Ok(Some(caller))
@@ -14236,6 +14250,39 @@ mod tests {
             "notifId": notif_id,
             "eventSubs": events,
         })
+    }
+
+    /// Why a change of the serving AMF is refused is told once, without the caller and its
+    /// GUAMI.
+    #[tokio::test]
+    async fn a_refused_change_of_the_amf_is_logged_with_its_reason() {
+        nextgcore_core::test_log::init();
+        const OPERATION: &str = "Npcf_Test_Refused_Change";
+        const NEW_AMF: &str = "aaaaaaaa-1993-4000-8000-0000000000a2";
+        let watch = nextgcore_core::test_log::watch(OPERATION);
+        let update = serde_json::json!({
+            "notificationUri": "http://127.0.0.1:9/namf-callback/v1/am-policy/secret-1993",
+            "guami": { "plmnId": { "mcc": "001", "mnc": "01" }, "amfId": "020041" },
+        });
+        let mut request = make_request("POST", "/", None);
+        request.peer_cert_nf_instance_id = None;
+        request.oauth2_subject = Some(NEW_AMF.to_string());
+        for body in [&update, &update, &serde_json::json!({})] {
+            let owner = Some("aaaaaaaa-1993-4000-8000-0000000000a1");
+            let answer = owner_or_amf_relocation(owner, &request, body, OPERATION).await;
+            assert_eq!(answer.expect_err("refused").status, 403);
+        }
+        let told: Vec<String> = watch
+            .records()
+            .into_iter()
+            .filter(|l| l.starts_with("WARN"))
+            .collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("it has no client certificate"), "{told:?}");
+        assert!(told[1].contains("the update has no notificationUri"));
+        for secret in [NEW_AMF, "secret-1993", "020041"] {
+            assert!(told.iter().all(|l| !l.contains(secret)), "{told:?}");
+        }
     }
 
     /// #1992 (R32 on #1988, R30 on #2013): a new AMF relocating an AM or UE
