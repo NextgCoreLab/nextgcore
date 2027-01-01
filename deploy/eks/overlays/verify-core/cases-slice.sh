@@ -143,6 +143,7 @@ case_slice-groups() {
 case_instances() {
   local fits='PDU session on 1: the SMF is one of network slice instance' none='PDU session on 1: the SMF lists no network slice instance'
   local other='PDU session on 1: no SMF of network slice instance .* so it goes to one of another instance'
+  SLICE_NFS="smf-nsi-1 smf-nsi-2"
   udm_is udm && scale smf-nsi-1 1 && scale smf-nsi-2 1 || { seen="the SMFs did not start"; return 1; }
   wait_for 90 listed
   seen="at the NRF: $(lists)"
@@ -163,6 +164,7 @@ case_other-nrf() {
   local not_asked='The NRF https://nrf-2:7777 of a network slice instance is not asked'
   asked() { log_of nrf-2 | grep -c 'NF Discovery: target=SMF, requester=AMF'; }
   far() { [[ "$(at_nrf far "${OTHER_NRF}" smf-nsi-3)" == 200 ]]; }
+  SLICE_NFS="smf-nsi-3 nrf-2"
   udm_is udm && scale nrf-2 1 && scale smf-nsi-3 1 && wait_for 90 far || { seen="smf-nsi-3 is not at nrf-2"; return 1; }
   seen="own NRF: $(profile smf-nsi-3 | cut -d' ' -f1)"
   nssf_is nssf-far && other_nrfs "${OTHER_NRF}" && amf_is amf-asks && fresh </dev/null || { seen+="; may ask: no session"; return 1; }
@@ -186,6 +188,7 @@ case_nsag() {
   udm_is udm && nssf_is nssf && amf_is amf-asks && fresh <<<'slice_groups: true' || return 1
   wait_for 60 nssf_has nssf_subscriptions 1
   seen="subscriptions=$(metric nssf nssf_subscriptions); connected:"
+  NSSF_NOW="not known" # as long as it has the report of the other AMF
   mark
   status="$(report 5)"; wait_for 60 told_groups '5 on 1'
   seen+=" ${status} $(groups)"
@@ -202,7 +205,8 @@ case_nsag() {
   seen+="; idle: pages=${pages} told=$(times ue 'Slice groups')"
   ping_ue; wait_for 60 told_groups '6 on 1'
   seen+=", then $(groups)"
-  "${K[@]}" exec deploy/pcf -c pcf -- curl -s --http2-prior-knowledge --max-time 20 -X DELETE "${AVAILABILITY}" >/dev/null 2>&1 </dev/null
+  "${K[@]}" exec deploy/pcf -c pcf -- curl -s --http2-prior-knowledge --max-time 20 -X DELETE "${AVAILABILITY}" >/dev/null 2>&1 </dev/null \
+    && NSSF_NOW=nssf
   AMF_NOW="not known"
   stop amf; wait_for 60 nssf_has nssf_subscriptions 0
   seen+="; AMF off: subscriptions=$(metric nssf nssf_subscriptions)"
