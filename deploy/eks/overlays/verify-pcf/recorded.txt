@@ -1,4 +1,5 @@
 # What peer.pl printed for a real PCF, before and after the fixes: CASE before|now LINE.
+# `resent` is the PCF before #4036, which sent a confirmed section again.
 changed-rules before first=262-01/1:internet commands=1 complete=204
 changed-rules before changed=262-01/1:ims commands=1 complete=204
 changed-rules before unchanged=262-01/1:ims commands=1 complete=204
@@ -21,9 +22,17 @@ changed-rules now first=001-01/1:internet commands=1 complete=204
 changed-rules now changed=001-01/1:ims commands=1 complete=204
 changed-rules now unchanged=nothing commands=0 complete=none
 changed-rules now removed=001-01/2:none commands=1 complete=204
+updates resent delivered=1 complete=204
+updates resent new_amf=200/UE_POLICY commands=0
+updates resent reported=200/UE_POLICY commands=1 told=0
+updates resent changed=001-01/1:ims update=200/UE_POLICY commands=1 complete=204
+updates resent ending=200/UE_POLICY told=1 commands=0
+updates resent terminate=/callback/2/terminate cause=UE_SUBSCRIPTION
+updates resent delete=204 told=0
 updates now delivered=1 complete=204
 updates now new_amf=200/UE_POLICY commands=0
-updates now reported=200/UE_POLICY commands=1 told=0
+updates now reported=200/UE_POLICY commands=0 told=0
+updates now changed=001-01/1:ims update=200/UE_POLICY commands=1 complete=204
 updates now ending=200/UE_POLICY told=1 commands=0
 updates now terminate=/callback/2/terminate cause=UE_SUBSCRIPTION
 updates now delete=204 told=0

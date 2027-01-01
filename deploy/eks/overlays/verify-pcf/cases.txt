@@ -5,7 +5,8 @@ changed-rules unchanged=nothing commands=0 complete=none
 changed-rules removed=001-01/2:none commands=1 complete=204
 updates delivered=1 complete=204
 updates new_amf=200/UE_POLICY commands=0
-updates reported=200/UE_POLICY commands=1 told=0
+updates reported=200/UE_POLICY commands=0 told=0
+updates changed=001-01/1:ims update=200/UE_POLICY commands=1 complete=204
 updates ending=200/UE_POLICY told=1 commands=0
 updates terminate=/callback/2/terminate cause=UE_SUBSCRIPTION
 updates delete=204 told=0

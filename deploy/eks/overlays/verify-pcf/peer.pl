@@ -446,7 +446,10 @@ sub case_updates {
     show(new_amf => $answer, commands => commands(2, 2) - 1);
     my $n = @commands;
     show(reported => updated($at, { triggers => ['UE_POLICY'] }), commands => commands($n + 1, 3) - $n, told => notified() - $told);
-    accepts();
+    ($n, $dnn) = (scalar @commands, 'ims');
+    my $update = updated($at, { triggers => ['UE_POLICY'] });
+    my $new = commands($n + 1, 3) - $n;
+    show(changed => $new ? sections($commands[-1]) : 'nothing', update => $update, commands => $new, complete => $new ? accepts() : 'none');
     $told = notified();
     $n = @commands;
     show(ending => updated($at, { triggers => ['REQ_UE_POL_ASS_TERM'] }), told => do { run(1); notified() - $told }, commands => @commands - $n);

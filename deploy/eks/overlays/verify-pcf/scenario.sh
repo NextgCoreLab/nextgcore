@@ -9,6 +9,8 @@
 #   updates         #2857, #2858, #2859  An update with only a new AMF sends the UE nothing, the
 #                                 answers name the PCF's own triggers, and no update or delete of the
 #                                 AMF is notified back. The PCF ends the association when asked to.
+#                   #4036         An update with the trigger UE_POLICY sends nothing while the UE has
+#                                 confirmed its policy as it is, and the section when it has changed.
 #   no-answer       #2856         A UE that does not answer gets the command five times, the same one.
 #   ue-away         #2860         The AMF cannot reach the UE and takes no subscription: the PCF tries
 #                                 again by itself.
