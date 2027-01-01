@@ -105,6 +105,8 @@ reads 00044037000004000a0002000100550002000200260005047e00440f0024401b7099f90700
 reads 00044018000003000a0002000100550002000200260005047e005c00 ''
 reads 00280023000004000a00020001005500020002001f40020006006e400a0c02faf0803002625a00 'modify ambr=50000000/40000000 rfsp=7'
 reads 00044038000004000a000200010055000200020026000e0d7e0054d127078099f907000001002440134899f9071099f91799f9270299 'unreadable procedure=4 IndexError'
+[[ "$(python3 "${here}/n2.py" <<<'in 10.0.0.1:38412 10.0.0.2:38412 octets=256 dscp=0 unread=120')" == 'unread octets=120 of 256' ]] \
+  && ok "n2.py: unread" || nok "n2.py: unread"
 [[ -s "${here}/../verify-ran/wire.pl" ]] && grep -q 'ngap=%s/%d hex=%s' "${here}/../verify-ran/wire.pl" \
   && ok "the line of wire.pl" || nok "the line of wire.pl"
 
@@ -143,7 +145,8 @@ n2() { # CODE IE...
   local n
   if ! kill -0 "$(cat "${STUB}/tap" 2>/dev/null || echo x)" 2>/dev/null; then return; fi
   n="$(wc -l <"${STUB}/n2" | xargs)"
-  printf 'in 10.0.0.1:38412 10.0.0.2:38412 dscp=0 ngap=initiating/%d hex=00%s\ntapping %s\n' "$1" "$(pdu "$@")" "${n}" >>"${STUB}/n2"
+  if [[ "$1" == 29 ]] && fault not-split; then printf 'in 10.0.0.1:38412 10.0.0.2:38412 octets=256 dscp=0 unread=120\ntapping %s\n' "${n}" >>"${STUB}/n2"
+  else printf 'in 10.0.0.1:38412 10.0.0.2:38412 octets=136 dscp=0 ngap=initiating/%d hex=00%s\ntapping %s\n' "$1" "$(pdu "$@")" "${n}" >>"${STUB}/n2"; fi
   for _ in {1..500}; do grep -qsx "tapping ${n}" "${OUT}"/scenario/*.n2 && return; /bin/sleep 0.02; done
   echo "n2.py has not read a message" | tee -a "${FILES}/unexpected" >&2
 }
@@ -1020,6 +1023,7 @@ not-held|emergency|held=no
 normal-stays|emergency|held=yes sessions=2
 not-ended|emergency|ended=no registered=yes
 bar-stays|emergency|stays=no registered=no
+no-start|loss|ue-core did not start
 no-shell|loss|the UDR did not start again
 udm-not-told|loss|told=no/no/no
 amf-not-told|loss|told=yes/no/yes
@@ -1170,6 +1174,7 @@ no-capture|setup|no capture: no packet socket
 early-ambr|setup|registered: ambr=1000000000/1000000000
 no-list|setup|registered: nothing
 no-ambr|setup|first session: none
+not-split|setup|setup: 3 line(s) of its capture were not read, see setup.n2
 ambr-twice|setup|second: 1000000000/1000000000
 other-rfsp|setup|policy: ambr=50000000/40000000 rfsp=8
 no-priority|setup|registered: ambr=none rfsp=none

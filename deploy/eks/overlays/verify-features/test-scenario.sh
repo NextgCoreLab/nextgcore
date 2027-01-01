@@ -61,6 +61,7 @@ reads "${at}/14 hex=000e001300000100260 is not hexadecimal" ''
 reads "${at}/14 hex=000e00150000010026000f0e7e02aabbccdd017e004201410102" 'accept disaster=yes'
 reads "${at}/14 hex=000e00150000010026000f0e7e02aabbccdd017e004201010102" 'accept disaster=no'
 reads 'out 10.0.0.2:38412 10.0.0.1:38412 dscp=0 ngap=initiating/46 hex=002e40040000' 'unreadable procedure=46 KeyError'
+reads 'in 10.0.0.1:38412 10.0.0.2:38412 octets=256 dscp=0 unread=120' 'unread octets=120 of 256'
 
 src="${here}/../../../../src/bins"
 while read -r nf line; do
@@ -178,6 +179,7 @@ emergency-at-once|plmn-cell|visitor: initial=none types=4 cause= accepted=yes re
 no-emergency|plmn-cell|types=1 4 cause=15 accepted=no registered=no
 no-null-algorithms|plmn-cell|types=1 4 cause=15 accepted=yes registered=no
 no-nid-in-sib1|snpn snpn-refused|type=4
+not-split|redcap|redcap: 1 line(s) of its capture were not read, see redcap.n2
 no-indication|redcap|redcap true: indication=no
 all-redcap|redcap|redcap false: indication=yes
 not-lowered|redcap|redcap true: indication=yes lowered=no

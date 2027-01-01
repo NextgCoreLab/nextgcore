@@ -163,6 +163,7 @@ scale ue 0 && amf_is amf-core || die "the AMF did not start"
 
 run_cases
 end_capture
+unread n2
 log_of amf >"${S}/amf.log"
 [[ "$(restarts amf ausf gnb nssf pcf smf udm udr | tee "${S}/restarts.txt")" == "amf=0 ausf=0 gnb=0 nssf=0 pcf=0 smf=0 udm=0 udr=0" ]] \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"

@@ -83,6 +83,11 @@ n2() { grep -E "^$1( |\$)" "${N2}"; }                                 # MESSAGE:
 of() { n2 "$1" | sed -nE "s/.* $2=([^ ]*).*/\1/p" | sort -u | xargs; } # MESSAGE KEY: its values
 with_ie() { n2 initial | grep -E " ies=([0-9A-F,]*,)?$1(,|\$)"; }     # IEI: the requests that have it
 has() { "$@" >/dev/null; }                                            # CMD...
+forget() { # what the capture has had, but for what was not read
+  local kept
+  kept="$(grep '^unread' "${N2}")"
+  printf '%s' "${kept:+${kept}$'\n'}" >"${N2}"
+}
 start() { # NAME [NIDS [NID-OF-THE-CELL]]: the AMF and the gNB, with NG set up while the capture runs
   N2="${S}/$1.n2"
   stop ue-features && stop gnb-features && gnb_file "${3:-}" >"${S}/gnb.yaml" \
@@ -121,7 +126,7 @@ case_snpn-refused() {
 case_plmn-cell() {
   start plmn-cell "${SNPN}" && start_ue </dev/null || return 1
   refused
-  : >"${N2}"
+  forget
   start_ue <<'YAML' || return 1
 supi: {supi_type: Imsi, value: "001010000000111"}
 hplmn: {mcc: 1, mnc: 1, long_mnc: false}
@@ -135,7 +140,7 @@ case_redcap() {
   local setting all=""
   start redcap || return 1
   for setting in true false; do
-    : >"${N2}"
+    forget
     start_ue <<<"redcap: ${setting}" || return 1
     wait_for 120 registered && wait_for 60 has_address ue-features
     all+="redcap ${setting}: indication=$(of initial redcap) lowered=$(yes_if lowered) session=$(yes_if has_address ue-features); "
@@ -186,6 +191,7 @@ trap 'finish || say "the AMF, the gNB or the UE of the base is not back"' EXIT
 stop ue && stop gnb || die "the gNB and the UE of the base do not stop"
 
 run_cases
+unread n2
 log_of amf >"${S}/amf.log"
 ue_log >"${S}/ue.log"
 r="$(restarts amf ausf smf udm udr gnb-features ue-features)"

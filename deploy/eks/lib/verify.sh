@@ -116,6 +116,12 @@ restarts() { # APP...: `<container>=<restarts>` of their pods, each once, withou
     -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' \
     | tr ' ' '\n' | sed '/^e2e-tools=/d' | sort -u | IFS=' ' xargs
 }
+unread() { # SUFFIX: of each case that failed, what the reader of its capture, $S/CASE.SUFFIX, could not read
+  local c n
+  for c in ${failed}; do
+    n="$(grep -cs '^unread' "${S}/${c}.$1")" && say "${c}: ${n} line(s) of its capture were not read, see ${c}.$1"
+  done
+}
 verdict() { # the last line of a run
   [[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
   say "PASS: $(grep -c . "${S}/results.txt") case(s)"

@@ -193,6 +193,7 @@ udr_again() { # N SHELL COMMAND: the command, and then the Nth restart of the co
 }
 case_loss() {
   local rc=0
+  start_core </dev/null || return 1
   losses || rc=1
   # A new pod: at the end of the run a container that has restarted is one that has crashed.
   stop udr && scale udr 1 || { seen+="; the UDR has no new pod"; return 1; }
@@ -201,7 +202,6 @@ case_loss() {
 }
 losses() { # all in one pod: on kind and OpenShift the state file is on an emptyDir, which ends with it
   local file='"${NEXTGCORE_UDR_STATE_FILE:?}"'
-  start_core </dev/null || return 1
   lost() { said udm 'A UDR may have lost data'; }
   amf_told() { said amf 'A data loss at the UDR: [1-9][0-9]* UEs of this AMF are to be restored'; }
   smf_told() { said smf 'A data loss at the UDR: [1-9][0-9]* PDU sessions of this SMF are to be restored'; }
