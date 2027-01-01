@@ -398,6 +398,11 @@ start_ue() {
   ue "Registration Accept signalled $(fault no-plmns && echo 0 || echo 2) equivalent PLMN(s)"
   register
 }
+replaced() { # the UE starts again, and the AMF has not heard that it left
+  has registered && has mute || return 0
+  fault left-before || amf '[ue-1] Initial registration of a genuine UE (now UE 2): deleting its earlier context UE 1 (CM-IDLE, 1 PDU session(s)) and releasing its sessions at the SMF (TS 24.501 §5.5.1.2.8 f), TS 23.502 §4.2.2.2.2 step 14d)'
+  fault subscription-left || amf '[ue-1] Nudm_SDM_Unsubscribe OK (subscriptionId=1)'
+}
 gone() { # the UE is deregistered
   has emergency || fault association-stays || amf 'Npcf_AMPolicyControl_Delete OK (polAssoId=1)'
   if has udm-off && ! fault not-tried; then
@@ -544,7 +549,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     answer 200 "{\"nfInstanceId\": \"x\", \"nfStatus\": \"$([[ "${nf}" == smf-nsi-* ]] && fault no-upf && echo UNDISCOVERABLE || echo REGISTERED)\"${list:+, \"nsiList\": [${list}]}}" ;;
   "rollout restart deployment/amf") : >"${STUB}/amf.log"; clear_ registered address idle first; if ! reports; then clear_ doc-amf out-at; else gnb_reports; fi ;;
   "rollout restart deployment/pcf") ;;
-  "rollout restart deployment/ue-core") start_ue ;;
+  "rollout restart deployment/ue-core") replaced; start_ue ;;
   "scale deployment/udm --replicas=0") set_ udm-off ;;
   "scale deployment/udm --replicas=1")
     if has udm-off; then : >"${STUB}/udm.log"; clear_ udm-off; fi
@@ -634,6 +639,9 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
       *"{subscriber_status: 0}"*)
         fault bar-stays || clear_ barred
         amf 'UE 1: Nudm_SDM data change notification applied, and queued for the UE and the NG-RAN' ;;
+      *'{$set: {sor_info: {steeringContainer: [{plmnId: {mcc: "001", mnc: "01"}, accessTechList: ["NR"]}], ackInd: true}}}'*)
+        if fault with-registration; then amf "[ue-1] Registration Complete (5G-TMSI=$(tmsi))"; fi
+        steering ;;
       *"upu_info: {upuDataList: [{defaultConfNssai: [{sst: 1}]}], upuAckInd: true}"*) set_ parameters; parameters ;;
       *) echo "unexpected record: $*" >&2; exit 1 ;;
     esac ;;
@@ -829,7 +837,7 @@ restored() { # DIR: the NFs have their configuration back, and the first UE is o
   [[ ! -e "$1/stub/udm.yaml" ]] || { cmp -s "${T}/udm.yaml" "$1/stub/udm.yaml" && [[ "$(cat "$1/stub/level")" == info ]]; }
 }
 passes plmns resync guti paged dnn slice sos policy ambr area barred withdrawn silent create congestion \
-  steering update result purge outage emergency loss takeover framed nested quiet configured slice-groups instances other-nrf nsag report \
+  steering update replaced result purge outage emergency loss takeover framed nested quiet configured slice-groups instances other-nrf nsag report \
   rules group static qos ended idle rat setup forbidden limited restricted restore ambr-number-kinds mico edrx
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
 # `idle` ends with the UDM off, and `rat` comes after it.
@@ -971,6 +979,12 @@ no-start|slice|ue-core did not start
 no-steering|steering|steering=0/0 parameters=1/1
 wrong-mac|steering|steering=1/0 parameters=1/1 refused=1
 no-parameters|steering|steering=1/1 parameters=0/0
+not-mute|replaced|ue-core is not mute
+left-before|replaced|anew: replaced=no
+subscription-left|replaced|replaced=yes subscription ended=no
+no-steering|replaced|changed: steering=0/0
+wrong-mac|replaced|changed: steering=1/0
+with-registration|replaced|steering=1/1 registrations=1
 no-parameters|update|changed: parameters=0/0
 parameters-again|update|again: parameters=1/1
 no-record|update|the UE parameters are not set

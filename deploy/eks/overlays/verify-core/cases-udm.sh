@@ -5,6 +5,10 @@
 #                      gets both with its registration, and the UDM verifies both answers.
 #   update      #2790  UE parameters come into the record of a connected UE: it gets them, and the
 #                      UDM verifies the answer. The next registration does not bring them again.
+#   replaced    #4094  The UE starts again and its deregistration has not reached the AMF, which has
+#                      its earlier context. The AMF ends the SDM subscription of that one, and a
+#                      steering list that comes into the record arrives at the UE at once. That the
+#                      UDM goes on after a refused subscription is not seen here: none is left.
 #   result      #3162  The UDR has the authentication result of a registered UE. The AUSF and the
 #                      UDR have none after the deregistration.
 #   purge       #2779  The UDM knows the PDU session of a UE. An HSS ends the registration, as for a
@@ -30,7 +34,7 @@
 #               #2811  that of the AMF, with a page of the idle UE (#2654). At debug the line of a
 #                      request at the UDM says which subscriber a name stands for, but no SUCI
 #                      with its SUPI.
-CASES+=" steering update result purge outage emergency loss takeover framed nested quiet"
+CASES+=" steering update replaced result purge outage emergency loss takeover framed nested quiet"
 
 UE_DATA="${UDR}/subscription-data/imsi-${UE}"
 AMF_CONTEXT="${UDM}/nudm-uecm/v1/imsi-${UE}/registrations/amf-3gpp-access"
@@ -78,6 +82,21 @@ case_update() {
   wait_for 30 at_least 1 ue "${UPDATED}"
   seen+="; again: parameters=$(times ue "${UPDATED}")/$(times udm 'UPU-MAC-I_UE verified')"
   [[ "${seen}" == "changed: parameters=1/1; again: parameters=0/0" ]]
+}
+case_replaced() {
+  start_core </dev/null || return 1
+  mute || { seen="ue-core is not mute"; return 1; }
+  mark; UE_FROM=0
+  roll ue-core; wait_for 120 registered && wait_for 60 has_address ue-core || { seen="ue-core has not registered again"; return 1; }
+  ended() { said amf 'Nudm_SDM_Unsubscribe OK'; }
+  wait_for 30 ended
+  seen="anew: replaced=$(yes_if said amf 'Initial registration of a genuine UE .*deleting its earlier context') subscription ended=$(yes_if ended)"
+  mark
+  record '{$set: {sor_info: {steeringContainer: [{plmnId: {mcc: "001", mnc: "01"}, accessTechList: ["NR"]}], ackInd: true}}}' \
+    || { seen+="; the steering list is not set"; return 1; }
+  wait_for 60 at_least 1 udm 'SoR-MAC-I_UE verified'
+  seen+="; changed: steering=$(times ue "${STEERED}")/$(times udm 'SoR-MAC-I_UE verified') registrations=$(times amf 'Registration Complete')"
+  [[ "${seen}" == "anew: replaced=yes subscription ended=yes; changed: steering=1/1 registrations=0" ]]
 }
 case_result() {
   local at="${UE_DATA}/authentication-data/authentication-status" before
