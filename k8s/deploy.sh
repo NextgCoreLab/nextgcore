@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
 # NextG 5G/6G Kubernetes Deployment Script
 # Deploys nextgcore (5G Core) and nextgsim (UE/gNB) on a Kind cluster
+#
+#   ./deploy.sh                 the core without an SMSF
+#   SMSF=true ./deploy.sh       with the SMSF (SMS over NAS), components/smsf
+#   SMSF=emptydir ./deploy.sh   the same without a claim, components/smsf-emptydir
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLUSTER_NAME="nextg"
 NAMESPACE="nextg-system"
+SMSF="${SMSF:-false}"
+case "${SMSF}" in
+  false)    SMSF_COMPONENT="" ;;
+  true|pvc) SMSF_COMPONENT="${SCRIPT_DIR}/components/smsf" ;;
+  emptydir) SMSF_COMPONENT="${SCRIPT_DIR}/components/smsf-emptydir" ;;
+  *) echo "ERROR: SMSF must be true, false or emptydir, not ${SMSF}" >&2; exit 1 ;;
+esac
 NEXTGSIM_K8S="${SCRIPT_DIR}/../../nextgsim/k8s"
 
 echo "============================================"
@@ -32,6 +43,16 @@ fi
 # #2524: /version rather than cluster-info, the same check on every platform.
 kubectl --context "kind-${CLUSTER_NAME}" get --raw /version >/dev/null \
   && echo "  kind-${CLUSTER_NAME}: API reachable."
+# Without SMSF, one that runs is neither updated nor removed: its volume has the
+# messages that wait. The same warning as in deploy-eks.sh.
+if [ -z "${SMSF_COMPONENT}" ]; then
+  LIVE_SMSF="$(kubectl --context "kind-${CLUSTER_NAME}" get deployment smsf -n "${NAMESPACE}" -o name --ignore-not-found)" \
+    || { echo "ERROR: cannot read the live smsf Deployment" >&2; exit 1; }
+  if [ -n "${LIVE_SMSF}" ]; then
+    echo "  WARNING: SMSF=false, but one RUNS, and this deploy neither updates nor removes it. To remove it:" >&2
+    echo "    kubectl delete -n ${NAMESPACE} deployment/smsf service/smsf configmap/smsf-config" >&2
+  fi
+fi
 
 # --- Step 2: Load Docker images into Kind ---
 echo ""
@@ -50,6 +71,7 @@ done
 
 # Core NF images
 CORE_IMAGES=(nrf ausf udm udr pcf nssf bsf amf smf upf)
+[ -z "${SMSF_COMPONENT}" ] || CORE_IMAGES+=(smsf)
 for nf in "${CORE_IMAGES[@]}"; do
   img="nextgcore-rust/${nf}:latest"
   if docker image inspect "$img" &>/dev/null; then
@@ -105,7 +127,14 @@ fi
 # docker/rust/certs/nf-identities.txt) and the CA certificate. Issued here,
 # kept on a re-run while current; the CA key never enters the cluster. The
 # Secret mounts are not optional: a pod without its Secret does not start.
-NF_TLS_CA="$("${SCRIPT_DIR}/nf-tls-secrets.sh" "${NAMESPACE}" "${SCRIPT_DIR}"/manifests/*.yaml)"
+NF_MANIFESTS=("${SCRIPT_DIR}"/manifests/*.yaml)
+if [ -n "${SMSF_COMPONENT}" ]; then
+  SMSF_MANIFEST="$(mktemp -t nextg-smsf-XXXXXX)"
+  trap 'rm -f "${SMSF_MANIFEST}"' EXIT
+  kubectl kustomize "${SMSF_COMPONENT}" > "${SMSF_MANIFEST}"
+  NF_MANIFESTS+=("${SMSF_MANIFEST}")
+fi
+NF_TLS_CA="$("${SCRIPT_DIR}/nf-tls-secrets.sh" "${NAMESPACE}" "${NF_MANIFESTS[@]}")"
 # Each NF manifest is applied pointed at that CA's Secrets (nf-tls-<name> ->
 # nf-tls-<name>-<version>) and stamped with it, so a new CA moves the NRF and
 # every client together, and a failed issue leaves the running pods' Secrets
@@ -155,6 +184,12 @@ done
 echo "  Deploying AMF..."
 apply_nf amf
 kubectl rollout status deployment/amf -n "${NAMESPACE}" --timeout=120s
+
+if [ -n "${SMSF_COMPONENT}" ]; then
+  echo "  Deploying SMSF (${SMSF})..."
+  "${SCRIPT_DIR}/nf-tls-secrets.sh" --stamp "${NF_TLS_CA}" "${SMSF_MANIFEST}" | kubectl apply -f -
+  kubectl rollout status deployment/smsf -n "${NAMESPACE}" --timeout=120s
+fi
 
 # The UPF is applied BEFORE waiting on the SMF: the SMF's resolve-upf
 # initContainer blocks until upf.<ns>.svc.cluster.local resolves, so waiting

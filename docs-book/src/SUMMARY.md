@@ -27,6 +27,7 @@
   - [TSCTSF](configuration/tsctsf.md)
   - [NEF](configuration/nef.md)
   - [UCMF (RACS)](configuration/ucmf.md)
+  - [SMSF (SMS over NAS)](configuration/smsf.md)
   - [SCP](configuration/scp.md)
   - [SEPP](configuration/sepp.md)
   - [MME (4G/EPC)](configuration/mme.md)

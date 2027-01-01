@@ -153,6 +153,12 @@
       "nf_name": "nextgcore-smfd"
     },
     {
+      "image": "nextgcore-smsf",
+      "dockerfile": "docker/rust/Dockerfile.nf",
+      "context": "docker/rust",
+      "nf_name": "nextgcore-smsfd"
+    },
+    {
       "image": "nextgcore-tsctsf",
       "dockerfile": "docker/rust/Dockerfile.nf",
       "context": "docker/rust",
@@ -192,10 +198,6 @@
     {
       "path": "docker/rust/Dockerfile.builder",
       "reason": "build stage: compiles the binaries the images COPY; not a runtime image"
-    },
-    {
-      "path": "src/bins/nextgcore-smsfd",
-      "reason": "no image yet, its deployment follows"
     },
     {
       "path": "src/bins/nextgcore-webui",

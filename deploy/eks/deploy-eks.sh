@@ -15,6 +15,9 @@
 #   AMF_UE_CONTEXT_STORE=true ./deploy-eks.sh    # #686: UE contexts survive an AMF restart
 #   UDM_DURABLE_STATE=pvc ./deploy-eks.sh        # #1885: udmd's state file on a gp3 PVC
 #                                                #   (emptydir: container restarts only)
+#   SMSF=true ./deploy-eks.sh                    # with SMS over NAS: adds the SMSF, its
+#                                                #   waiting messages on a PVC (emptydir:
+#                                                #   they survive container restarts only)
 #   N2_DTLS=true ./deploy-eks.sh                 # #2688: DTLS on N2, needs the sctp module
 #                                                #   on the nodes (README.md)
 #   RECREATE_MONGODB=true ./deploy-eks.sh        # allow recreating the mongodb
@@ -115,6 +118,18 @@ case "${UDM_DURABLE_STATE}" in
   auto|false|pvc|emptydir) ;;
   *) printf 'UDM_DURABLE_STATE must be auto, false, pvc or emptydir, not %s\n' "${UDM_DURABLE_STATE}" >&2; exit 1 ;;
 esac
+# SMS over NAS, which needs the SMSF. The profiles do not have one.
+#   false    (the default) without: the AMF allows no UE to use SMS over NAS.
+#   true     with, the waiting messages on a claim: components/smsf (gp3) on EKS, else
+#            k8s/components/smsf (the default class). "pvc" is the same.
+#   emptydir with, k8s/components/smsf-emptydir, for a cluster without a provisioner: a
+#            deleted or rescheduled pod loses the waiting messages.
+SMSF="${SMSF:-false}"
+case "${SMSF}" in
+  true|false|emptydir) ;;
+  pvc) SMSF=true ;;
+  *) printf 'SMSF must be true, false or emptydir, not %s\n' "${SMSF}" >&2; exit 1 ;;
+esac
 # #2688: DTLS over SCTP on N2 (TS 33.501 §9.2), for the AMF and its gNBs (lib/n2_dtls.py). It
 # needs the sctp module on the nodes. "auto" (the default) adopts the live AMF's mode, so that a
 # plain re-run never takes the protection away. A fresh install resolves auto to false.
@@ -181,7 +196,8 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   LIVE_DP_JSON="$(mktemp -t nextg-live-dp-XXXXXX.json)"
   LIVE_UDM_JSON="$(mktemp -t nextg-live-udm-XXXXXX.json)"
   LIVE_AMF_JSON="$(mktemp -t nextg-live-amf-XXXXXX.json)"
-  trap 'rm -f "${LIVE_STS_JSON}" "${LIVE_DP_JSON}" "${LIVE_UDM_JSON}" "${LIVE_AMF_JSON}"' EXIT
+  LIVE_SMSF_JSON="$(mktemp -t nextg-live-smsf-XXXXXX.json)"
+  trap 'rm -f "${LIVE_STS_JSON}" "${LIVE_DP_JSON}" "${LIVE_UDM_JSON}" "${LIVE_AMF_JSON}" "${LIVE_SMSF_JSON}"' EXIT
   kubectl get statefulset mongodb -n "${NAMESPACE}" -o json > "${LIVE_STS_JSON}" 2>/dev/null \
     || : > "${LIVE_STS_JSON}"
   : > "${LIVE_DP_JSON}"
@@ -197,6 +213,9 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   # An error other than "no such Deployment" must not read as "without DTLS".
   kubectl get deployment amf -n "${NAMESPACE}" --ignore-not-found -o json > "${LIVE_AMF_JSON}" \
     || die "cannot read the live amf Deployment"
+  # Nor must it read as "no SMSF runs".
+  kubectl get deployment smsf -n "${NAMESPACE}" --ignore-not-found -o json > "${LIVE_SMSF_JSON}" \
+    || die "cannot read the live smsf Deployment"
   LIVE_STORAGE="$(python3 "${SCRIPT_DIR}/lib/live_modes.py" storage "${LIVE_STS_JSON}")"
   LIVE_DATAPLANE="$(python3 "${SCRIPT_DIR}/lib/live_modes.py" dataplane "${LIVE_DP_JSON}" \
     "${DATAPLANE_PRIMARY:-upf}")"
@@ -216,6 +235,10 @@ if [[ "${DRY_RUN}" != "true" ]]; then
       absent) UDM_DURABLE_STATE=false; UDM_STATE_NOTE=" (auto: fresh install)" ;;
       *) die "the live udm Deployment sets NEXTGCORE_UDM_STATE_FILE or a udm-state volume this script did not render (a kubectl patch?). Remove it (README.md, \"UDM durable state\") or set UDM_DURABLE_STATE=false|pvc|emptydir." ;;
     esac
+  fi
+  SMSF_NOTE=""
+  if [[ "${SMSF}" == "false" && -s "${LIVE_SMSF_JSON}" ]]; then
+    SMSF_NOTE=" (one RUNS, and this deploy neither updates nor removes it: README.md, \"SMSF\")"
   fi
   N2_DTLS_NOTE=""
   if [[ "${N2_DTLS}" == "auto" ]]; then
@@ -250,6 +273,7 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   mongo and UDR  : $([[ "${EPHEMERAL_STORAGE}" == "true" ]] && echo "emptyDir (EPHEMERAL - data lost on restart)" || echo "gp3 PVC")${STORAGE_NOTE}
   AMF UE store   : ${AMF_UE_CONTEXT_STORE}
   UDM state file : ${UDM_DURABLE_STATE}${UDM_STATE_NOTE}
+  SMSF           : ${SMSF}${SMSF_NOTE}
   DTLS on N2     : ${N2_DTLS}${N2_DTLS_NOTE}
 
 EOF
@@ -275,42 +299,53 @@ fi
 # --- render ----------------------------------------------------------------
 
 RENDERED="$(mktemp -t nextg-eks-XXXXXX.yaml)"
-trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}" "${LIVE_AMF_JSON:-}"' EXIT
+trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}" "${LIVE_AMF_JSON:-}" "${LIVE_SMSF_JSON:-}"' EXIT
 
 log "rendering kustomize overlay..."
 RENDER_SRC="${PROFILE_RENDER_DIR:-${PROFILE_DIR}}"
-# #1885: the UDM state component goes on through a throwaway kustomization over
-# the profile, so no profile has to list it. kustomize refuses absolute paths,
+# #1885: the optional components go on through a throwaway kustomization over the
+# profile, so no profile has to list them. kustomize refuses absolute paths,
 # hence relative ones from the temporary directory.
-UDM_WRAP=""
+COMPONENTS=()
 if [[ "${UDM_DURABLE_STATE}" != "false" ]]; then
   [[ " ${PROFILE_CORE_NFS[*]} " == *" udm:"* ]] \
     || die "UDM_DURABLE_STATE=${UDM_DURABLE_STATE}: profile ${PROFILE_NAME} runs no udm"
   case "${UDM_DURABLE_STATE}" in
-    pvc)      UDM_COMPONENT="${SCRIPT_DIR}/components/udm-durable-state" ;;
-    emptydir) UDM_COMPONENT="${CORE_DIR}/k8s/components/udm-durable-state-emptydir" ;;
+    pvc)      COMPONENTS+=("${SCRIPT_DIR}/components/udm-durable-state") ;;
+    emptydir) COMPONENTS+=("${CORE_DIR}/k8s/components/udm-durable-state-emptydir") ;;
   esac
-  UDM_WRAP="$(mktemp -d -t nextg-udm-state-XXXXXX)"
-  python3 - "${UDM_WRAP}" "${RENDER_SRC}" "${UDM_COMPONENT}" "${NAMESPACE}" <<'PY' \
-    || die "UDM state kustomization failed"
+fi
+if [[ "${SMSF}" != "false" ]]; then
+  [[ " ${PROFILE_CORE_NFS[*]} " == *" amf:"* ]] \
+    || die "SMSF=${SMSF}: profile ${PROFILE_NAME} runs no amf"
+  case "${SMSF}" in
+    true)     COMPONENTS+=("${PLATFORM_COMPONENTS}/smsf") ;;
+    emptydir) COMPONENTS+=("${CORE_DIR}/k8s/components/smsf-emptydir") ;;
+  esac
+fi
+WRAP=""
+if (( ${#COMPONENTS[@]} )); then
+  WRAP="$(mktemp -d -t nextg-components-XXXXXX)"
+  python3 - "${WRAP}" "${RENDER_SRC}" "${NAMESPACE}" "${COMPONENTS[@]}" <<'PY' \
+    || die "kustomization of the components failed"
 import os, sys
-wrap, src, comp = (os.path.realpath(a) for a in sys.argv[1:4])
-ns = sys.argv[4]
+wrap, src = (os.path.realpath(a) for a in sys.argv[1:3])
 with open(os.path.join(wrap, 'kustomization.yaml'), 'w') as f:
     f.write('apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n'
-            f'namespace: {ns}\n'
-            f'resources:\n  - {os.path.relpath(src, wrap)}\n'
-            f'components:\n  - {os.path.relpath(comp, wrap)}\n')
+            f'namespace: {sys.argv[3]}\n'
+            f'resources:\n  - {os.path.relpath(src, wrap)}\ncomponents:\n')
+    for comp in sys.argv[4:]:
+        f.write(f'  - {os.path.relpath(os.path.realpath(comp), wrap)}\n')
 PY
-  RENDER_SRC="${UDM_WRAP}"
-  log "UDM durable state: ${UDM_DURABLE_STATE} ($(basename "${UDM_COMPONENT}"))"
+  RENDER_SRC="${WRAP}"
+  for c in "${COMPONENTS[@]}"; do log "component: $(basename "${c}")"; done
 fi
 render_rc=0
 # shellcheck disable=SC2086  # PROFILE_KUSTOMIZE_FLAGS is a word list
 kubectl kustomize ${PROFILE_KUSTOMIZE_FLAGS} "${RENDER_SRC}" > "${RENDERED}" || render_rc=$?
-if [[ -n "${UDM_WRAP}" ]]; then
-  rm -f "${UDM_WRAP}/kustomization.yaml"
-  rmdir "${UDM_WRAP}"
+if [[ -n "${WRAP}" ]]; then
+  rm -f "${WRAP}/kustomization.yaml"
+  rmdir "${WRAP}"
 fi
 [[ "${render_rc}" -eq 0 ]] || die "kustomize render failed"
 
@@ -714,7 +749,7 @@ for d in docs:
                                              'udr', 'pcf', 'nssf', 'bsf',
                                              'nef', 'nwdaf', 'ees', 'easdf', 'lmf',
                                              'mbsmf', 'nsacf', 'ucmf', 'pin', 'dccf',
-                                             'scp', 'sepp', 'tsctsf'):
+                                             'scp', 'sepp', 'smsf', 'tsctsf'):
             nf = next((c for c in pod.get('containers', []) if c['name'] == name), None)
             has_profile = nf is not None and any(
                 e['name'] == 'NEXTGCORE_SBI_PROFILE' for e in nf.get('env', []))
@@ -929,6 +964,10 @@ restart_if_resolved_before_ready() {
 }
 
 profile_rollout
+if [[ "${SMSF}" != "false" ]]; then
+  nextg_rollout_wait deployment/smsf 300 \
+    || warn "smsf not ready - kubectl logs -n ${NAMESPACE} deploy/smsf"
+fi
 
 # --- verify the running pods carry the images we just deployed --------------
 #
@@ -948,7 +987,7 @@ profile_rollout
 # (IMAGE_TAG=latest) moving underneath an unchanged spec -- hence that warning.
 log "verifying running pods match the deployed images..."
 PODS_JSON="${RENDERED}.pods.json"
-trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${PODS_JSON}" "${PEER_A_JSON}" "${PEER_B_JSON}" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}" "${LIVE_AMF_JSON:-}"' EXIT
+trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${PODS_JSON}" "${PEER_A_JSON}" "${PEER_B_JSON}" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}" "${LIVE_AMF_JSON:-}" "${LIVE_SMSF_JSON:-}"' EXIT
 
 # #1353: "replacements not Ready" (exit 2) can be a pod in a designed restart rather
 # than a failing rollout -- PROFILE=epc's epc-peers-check.sh liveness restarts a pod

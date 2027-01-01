@@ -147,6 +147,7 @@ For the 4G EPC with nextgsim's LTE eNB and UE, use `docker-compose-epc.yml`
 | SMF | 172.23.0.4 | 8805 (PFCP), 7777 (SBI) |
 | **UPF** | **172.23.0.7** | **2152 (GTP-U)**, 8805 (PFCP) |
 | NWDAF, EES, LMF, MB-SMF, NSACF, PIN, DCCF, SCP, SEPP | 172.23.0.30-38 | SBI |
+| SMSF | 172.23.0.41 | SBI |
 | UCMF | 172.23.0.39 | 7777 (SBI) |
 | gNB / UE (nextgsim) | 172.23.0.100 / .101 | |
 | Prometheus / Grafana / Jaeger | 172.23.0.200-202 | 9090 / 3000 / 16686 |
@@ -221,6 +222,7 @@ nextgcore/
 | **EASDF** | Edge Application Server Discovery Function | TS 23.548 |
 | **TSCTSF** | Time Sensitive Communication and Time Synchronization Function | TS 23.501 §5.27-5.28 |
 | **UCMF** | UE radio Capability Management Function (RACS) | TS 29.673, TS 29.675 |
+| **SMSF** | Short Message Service Function (SMS over NAS) | TS 29.540 |
 
 ### Evolved Packet Core (EPC)
 

@@ -28,6 +28,7 @@
 #   REGISTRY=localhost:5002 ./build-and-push.sh   # kind's local registry: no aws
 #   REPO_PREFIX=nextg IMAGE_TAG=v1 ./build-and-push.sh
 #   FORCE_PUSH=true ./build-and-push.sh        # re-push tags already pushed
+#   SMSF=true ./build-and-push.sh             # the SMSF's image too, as for deploy-eks.sh
 #   PROFILE=epc ./build-and-push.sh            # another profile's images (default 5g)
 #   CORE_BIN_DIR=/path/to/bins ./build-and-push.sh  # core binaries from elsewhere
 #
@@ -51,6 +52,14 @@ REPO_PREFIX="${REPO_PREFIX:-nextg}"
 # NF -> binary name. The image name is the short NF name; the binary is the
 # daemon name. Dockerfile.nf symlinks it to /usr/local/bin/nf-binary.
 CORE_NFS=("${PROFILE_CORE_NFS[@]}")
+# The SMSF is not in the profiles: the same SMSF as for deploy-eks.sh adds its image.
+case "${SMSF:-false}" in
+  true|false|pvc|emptydir) ;;
+  *) printf 'SMSF must be true, false or emptydir, not %s\n' "${SMSF}" >&2; exit 1 ;;
+esac
+if [[ " ${CORE_NFS[*]} " == *" amf:"* && "${SMSF:-false}" != false ]]; then
+  CORE_NFS+=("smsf:nextgcore-smsfd")
+fi
 # Where the core binaries are read from. The default is the repo's binaries/;
 # a feature build (6G) points this at its own output dir instead of
 # overwriting the shared one.

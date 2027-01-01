@@ -15,6 +15,7 @@
 #                                         a loopback registry is plain HTTP)
 #   REGISTRY=registry.example.org:5000    the same, asked without --insecure
 #   ... and FORCE_PUSH=true               all pushed
+#   SMSF=true or emptydir, and without    smsf pushed too, and not
 #   REGISTRY unset                        aws names the account; ECR login,
 #                                         repositories and tag lookups via aws;
 #                                         pushed to the account's ECR registry
@@ -75,7 +76,7 @@ check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; sed 's/^/     
 run() {
   local bin="$1"; shift
   : >"${T}/aws.log"; : >"${T}/docker.log"
-  env -u REGISTRY -u REPO_PREFIX -u AWS_REGION -u AWS_DEFAULT_REGION -u FORCE_PUSH -u CORE_BIN_DIR \
+  env -u REGISTRY -u SMSF -u REPO_PREFIX -u AWS_REGION -u AWS_DEFAULT_REGION -u FORCE_PUSH -u CORE_BIN_DIR \
     PATH="${bin}:${PATH}" STUB_AWS_LOG="${T}/aws.log" STUB_DOCKER_LOG="${T}/docker.log" \
     IMAGE_TAG=t1 PROFILE=5g "$@" "${BASH}" "${CORE}/deploy/eks/build-and-push.sh" >"${T}/out" 2>&1
   rc=$?
@@ -103,6 +104,24 @@ run "${T}/bin" REGISTRY=registry.example.org:5000 STUB_PRESENT="registry.example
 check "a remote registry: aws never runs; amf:t1 found over TLS (no --insecure) and kept" \
   '[[ ${rc} == 0 && ! -s ${T}/aws.log && $(pushes) == $((N - 1)) ]] && grep -qx "manifest inspect registry.example.org:5000/nextg/amf:t1" "${T}/docker.log" && ! grep -q -- "--insecure" "${T}/docker.log"'
 
+# The SMSF is in no profile; its image follows SMSF.
+run "${T}/bin" REGISTRY=localhost:5002 SMSF=true
+check "SMSF=true without its binary: exit 1 before any build, naming it" \
+  '[[ ${rc} == 1 && ! -s ${T}/docker.log ]] && grep -q "nextgcore/binaries/nextgcore-smsfd" "${T}/out"'
+: >"${CORE}/binaries/nextgcore-smsfd"
+for v in SMSF=true SMSF=pvc SMSF=emptydir; do
+  run "${T}/bin" REGISTRY=localhost:5002 "${v}"
+  check "${v} with its binary: smsf pushed too" \
+    '[[ ${rc} == 0 && $(pushes) == $((N + 1)) ]] && pushed localhost:5002/nextg/smsf:t1'
+done
+for v in SMSF=false SMSF=; do
+  run "${T}/bin" REGISTRY=localhost:5002 "${v}"
+  check "${v}: no smsf, with its binary there" '[[ ${rc} == 0 && $(pushes) == "${N}" ]]'
+done
+run "${T}/bin" REGISTRY=localhost:5002 SMSF=yes
+check "another SMSF: refused" '[[ ${rc} == 1 && ! -s ${T}/docker.log ]]'
+rm -f "${CORE}/binaries/nextgcore-smsfd"
+
 ECR_HOST=123456789012.dkr.ecr.us-west-2.amazonaws.com
 run "${T}/bin"
 check "no REGISTRY: aws names the account, logs docker in, looks up repositories and tags" \
@@ -119,7 +138,7 @@ check "no REGISTRY, AWS credentials expired: exit 1 before any build" \
 if ! PATH="/usr/bin:/bin" command -v aws >/dev/null; then
   run_noaws() {
     : >"${T}/docker.log"
-    env -u REGISTRY -u REPO_PREFIX -u FORCE_PUSH -u CORE_BIN_DIR PATH="${T}/noaws:/usr/bin:/bin" \
+    env -u REGISTRY -u SMSF -u REPO_PREFIX -u FORCE_PUSH -u CORE_BIN_DIR PATH="${T}/noaws:/usr/bin:/bin" \
       STUB_DOCKER_LOG="${T}/docker.log" IMAGE_TAG=t1 PROFILE=5g "$@" \
       "${BASH}" "${CORE}/deploy/eks/build-and-push.sh" >"${T}/out" 2>&1
     rc=$?

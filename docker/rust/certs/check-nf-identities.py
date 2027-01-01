@@ -1265,7 +1265,7 @@ def helm_checks(table):
                                      helm_template(HELM_RELEASE, ['global.siteId=ci']).stdout)
     # An empty siteId is fine once nothing is derived.
     pins = ['%s.nfInstanceId=6b1d7e3c-0000-4000-8000-%012x' % (nf, i) for i, nf in enumerate(
-        'nrf amf smf ausf udm udr pcf nssf bsf'.split())]
+        'nrf amf smf ausf udm udr pcf nssf bsf smsf'.split())]
     r = helm_template(HELM_RELEASE, ['global.siteId='] + pins)
     if r.returncode != 0:
         errors.append('helm template with every nfInstanceId pinned and no siteId failed:\n%s'

@@ -27,7 +27,7 @@
 #   3. udm, ausf                   (subscriber data + auth; AMF depends on them)
 #   4. pcf, bsf, nssf, nsacf       (policy / binding / slice-selection)
 #   5. amf, smf                    (control-plane consumers of the above)
-#   6. rest: lmf, mbsmf, nwdaf, dccf, ees, pin
+#   6. rest: lmf, mbsmf, nwdaf, dccf, smsf, ees, pin
 #
 # Enablement mechanism per NF:
 #   * nrf/udr/nssf/nsacf/bsf  — config-file swap (`<nf>-oauth2.yaml`; each keeps
@@ -35,6 +35,7 @@
 #   * udm/ausf/pcf/amf/smf/lmf/mbsmf/nwdaf/dccf — env `NEXTGCORE_SBI_OAUTH2_REQUIRE=1`
 #     (honored by their oauth2_required() knob; sets server enforcement + installs
 #     the outbound OAUTH2_CLIENT).
+#   * smsf — `--oauth2-require true` on its command line.
 #   * ees, pin — enable via their own per-NF knob (ees config `require_oauth2` /
 #     pin `--oauth2-require`); they do not read the env knob.
 # Out of the SBA token-audience model (intentionally NOT enforced here):
@@ -228,6 +229,13 @@ services:
       - NEXTGCORE_SBI_OAUTH2_REQUIRE=1
       - NEXTGCORE_DCCF_INSTANCE_ID=6b1d7e3c-0000-4000-8000-00000000dccf
       - NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE=/var/lib/nextgcore/cca/dccf-cca.key
+      - NEXTGCORE_SBI_CCA_PUBLIC_JWK_DIR=/etc/nextgcore/cca-public
+    volumes: *cca-volumes
+  smsf:
+    command: ["-c", "/etc/nextgcore/smsf.yaml", "--oauth2-require", "true"]
+    environment:
+      - NEXTGCORE_SMSF_INSTANCE_ID=6b1d7e3c-0000-4000-8000-000000005350
+      - NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE=/var/lib/nextgcore/cca/smsf-cca.key
       - NEXTGCORE_SBI_CCA_PUBLIC_JWK_DIR=/etc/nextgcore/cca-public
     volumes: *cca-volumes
 

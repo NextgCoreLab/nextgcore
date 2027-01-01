@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""The state file of udmd (#1885) and udrd (#2965) is on a volume of its own.
+"""The state file of udmd (#1885), udrd (#2965) and smsfd is on a volume of its own.
 
-Both keep state in the file NEXTGCORE_<NF>_STATE_FILE names. udmd's is off unless
-it is enabled; udrd's is on in k8s/ and in the Helm chart. This checks rendered
+Each keeps state in the file NEXTGCORE_<NF>_STATE_FILE names. udmd's is off unless
+it is enabled; udrd's is on in k8s/ and in the Helm chart; smsfd's is on wherever
+there is an SMSF, which the base and the chart's defaults do not have. This checks rendered
 manifests (`helm template`, `kubectl kustomize`), offline:
 
-  --nf NAME    the NF of the options after it, udm or udr. udm without it.
+  --nf NAME    the NF of the options after it, udm, udr or smsf. udm without it.
+  --none FILE  the render has no Deployment, Service, ConfigMap or claim of it.
   --off FILE   its Deployment has no state file variable, no <nf>-state volume or
                mount, and the render no <nf>-state claim: it is memory-only.
   --on MODE:FILE  (MODE pvc or emptydir) its Deployment sets the variable to a
@@ -27,7 +29,7 @@ import sys
 
 import yaml
 
-NFS = ('udm', 'udr')
+NFS = ('udm', 'udr', 'smsf')
 ONE_WRITER_MODES = ('ReadWriteOnce', 'ReadWriteOncePod')
 
 
@@ -74,6 +76,12 @@ def check_off(docs, nf):
         if name == volume or name.endswith('-' + volume):
             errs.append(f'PersistentVolumeClaim {name} rendered with durable state off')
     return errs
+
+
+def check_none(docs, nf):
+    """No object of an optional NF: nothing named <nf>, <nf>-... or <release>-<nf>..."""
+    return [f'{d["kind"]} {d["metadata"]["name"]} rendered without {nf}' for d in docs
+            if nf in (d.get('metadata', {}).get('name') or '').split('-')]
 
 
 def check_on(docs, mode, nf):
@@ -191,6 +199,10 @@ def _cases(nf):
         ('read-only mount', check_on(mutate('pvc', lambda d: pod(d)['containers'][0]['volumeMounts'][0].update(
             readOnly=True)), 'pvc', nf), True),
         ('no Deployment', check_off([], nf), True),
+        ('nothing of it', check_none([{'kind': 'Service', 'metadata': {'name': 'amf'}}], nf), False),
+        ('a Deployment where none is wanted', check_none(off, nf), True),
+        ('a stray claim where none is wanted', check_none(
+            [{'kind': 'PersistentVolumeClaim', 'metadata': {'name': f't-{nf}-state'}}], nf), True),
     ]
 
 
@@ -219,6 +231,8 @@ def main(argv):
             continue
         if opt == '--off':
             found = check_off(_docs(val), nf)
+        elif opt == '--none':
+            found = check_none(_docs(val), nf)
         elif opt == '--on' and val.split(':', 1)[0] in ('pvc', 'emptydir') and ':' in val:
             mode, path = val.split(':', 1)
             found, val = check_on(_docs(path), mode, nf), path

@@ -1,0 +1,22 @@
+# The SMSF (SMS over NAS, TS 23.501 6.2.13). The base runs without one: the AMF then
+# tells a UE that asks for it that SMS over NAS is not allowed.
+#
+# Adds the Service and the Deployment smsf, its ConfigMap smsf-config, and the claim
+# smsf-state (ReadWriteOnce, 1Gi, the default class) with the messages that wait for
+# their receiver. The pod needs the Secret nf-tls-smsf, which k8s/nf-tls-secrets.sh
+# issues when this manifest is in its list.
+#
+# One SMSF for the whole core: two of them do not hand messages to each other.
+#
+# Use it from an overlay:
+#   components:
+#     - <path>/k8s/components/smsf
+# or SMSF=true k8s/deploy.sh. On EKS use deploy/eks/components/smsf (gp3), or
+# SMSF=true ./deploy-eks.sh. With no volume provisioner, use ../smsf-emptydir.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - configmap.yaml
+  - pvc.yaml
+  - smsf.yaml

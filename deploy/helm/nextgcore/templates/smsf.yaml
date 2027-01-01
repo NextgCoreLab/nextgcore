@@ -1,0 +1,157 @@
+{{- if .Values.smsf.enabled }}
+{{- include "nextgcore.stateCheck" (dict "root" . "nf" "smsf") }}
+# A ConfigMap of its own: in the shared one it would change checksum/config, and
+# turning the SMSF on would restart every other NF.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-smsf-config
+  labels:
+    app.kubernetes.io/name: smsf
+    {{- include "nextgcore.labels" . | nindent 4 }}
+data:
+  smsf.yaml: |
+    {{- include "nextgcore.smsfConfig" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-smsf
+  labels:
+    app.kubernetes.io/name: smsf
+    app.kubernetes.io/instance: {{ .Release.Name }}-smsf
+    app.kubernetes.io/component: control-plane
+    {{- include "nextgcore.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.smsf.replicas }}
+  {{- include "nextgcore.singleInstance" (dict "root" . "nf" "smsf") }}
+  # Recreate: the new pod must not register while the old one, holding the
+  # same nfInstanceId, still shuts down and NFDeregisters it (#753, #1617).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: smsf
+      app.kubernetes.io/instance: {{ .Release.Name }}-smsf
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: smsf
+        app.kubernetes.io/instance: {{ .Release.Name }}-smsf
+      annotations:
+        # Roll the pod when its config changes.
+        checksum/config: {{ include "nextgcore.smsfConfig" . | sha256sum }}
+    spec:
+      {{- include "nextgcore.nrfTlsPodSecurity" . | nindent 6 }}
+      initContainers:
+        {{- include "nextgcore.advertiseInit" (dict "root" . "nf" "smsf") | nindent 8 }}
+        {{- include "nextgcore.waitForNrf" . | nindent 8 }}
+      containers:
+        - name: smsf
+          image: {{ include "nextgcore.image" (dict "global" .Values.global "nf" .Values.smsf) }}
+          imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+          {{- include "nextgcore.nfResources" (dict "root" . "nf" "smsf") | nindent 10 }}
+          args: ["-c", "/etc/nextgcore/smsf.yaml"]
+          ports:
+            - name: sbi
+              containerPort: {{ .Values.smsf.service.port }}
+              protocol: TCP
+            {{- if .Values.smsf.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.smsf.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          {{- include "nextgcore.sbiProbes" . | nindent 10 }}
+          volumeMounts:
+            {{- include "nextgcore.nrfTlsMount" . | nindent 12 }}
+            {{- include "nextgcore.configMounts" (dict "nf" "smsf" "rewritten" true) | nindent 12 }}
+            {{- if .Values.smsf.durableState.enabled }}
+            {{- include "nextgcore.stateMount" (dict "root" . "nf" "smsf") | nindent 12 }}
+            {{- end }}
+          env:
+            {{- include "nextgcore.nrfTlsEnv" (dict "root" . "nf" "smsf") | nindent 12 }}
+            - name: NEXTGCORE_SBI_PROFILE
+              # Issue #63: every NF's outbound SBI calls -- including its own NRF
+              # registration and discovery -- follow the SBI profile, which
+              # defaults to PRODUCTION (mTLS). Without this the NF starts but
+              # cannot load its client certificate, never registers, and is
+              # undiscoverable. The chart mounts none by default, so it opts out
+              # explicitly. Set global.sbiProfile=production once certs exist.
+              value: {{ include "nextgcore.sbiProfile" . | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.global.logLevel }}
+            {{- if .Values.smsf.metrics.enabled }}
+            # /metrics (#1334) defaults to 127.0.0.1 (#837); in the pod it must
+            # accept the pod IP for Prometheus. Not exposed beyond the cluster.
+            - name: NEXTGCORE_METRICS_BIND
+              value: "0.0.0.0"
+            - name: SMSF_METRICS_PORT
+              value: "{{ .Values.smsf.metrics.port }}"
+            {{- end }}
+            - name: NEXTGCORE_SBI_ADVERTISE
+              # #1312: the host registered with the NRF and put in callback
+              # URIs, set apart from the bind so a wildcard bind can never be
+              # advertised. The pod IP, which the init container also binds.
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- if .Values.smsf.durableState.enabled }}
+            {{- include "nextgcore.stateEnv" (dict "root" . "nf" "smsf") | nindent 12 }}
+            {{- end }}
+      volumes:
+        {{- include "nextgcore.nrfTlsVolume" (dict "root" . "nf" "smsf") | nindent 8 }}
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-smsf-config
+        - name: config-resolved
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+        {{- if .Values.smsf.durableState.enabled }}
+        {{- include "nextgcore.stateVolume" (dict "root" . "nf" "smsf") | nindent 8 }}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-smsf
+  labels:
+    app.kubernetes.io/name: smsf
+    {{- include "nextgcore.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.smsf.service.type }}
+  ports:
+    - port: {{ .Values.smsf.service.port }}
+      targetPort: sbi
+      protocol: TCP
+      name: sbi
+    {{- if .Values.smsf.metrics.enabled }}
+    - port: {{ .Values.smsf.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+      name: metrics
+    {{- end }}
+  selector:
+    app.kubernetes.io/name: smsf
+    app.kubernetes.io/instance: {{ .Release.Name }}-smsf
+{{- include "nextgcore.statePvc" (dict "root" . "nf" "smsf") }}
+{{- end }}
+
+{{- define "nextgcore.smsfConfig" -}}
+logger:
+  level: {{ .Values.global.logLevel }}
+smsf:
+  sbi:
+    server:
+      - address: 0.0.0.0
+        port: {{ .Values.global.sbi.port }}
+  nrf:
+    uri: {{ include "nextgcore.nrfUri" . }}
+  plmn_id:
+    {{- include "nextgcore.plmnId" . | nindent 4 }}
+  {{- $sc := .Values.smsf.serviceCentre }}
+  {{- if not (and (kindIs "string" $sc) (regexMatch "^[+]?[0-9]{3,15}$" $sc)) }}
+  {{- fail "smsf.serviceCentre must be a number of 3 to 15 digits, with or without a leading +, as a string: quote it in the values file or pass it with --set-string" }}
+  {{- end }}
+  service_centre: {{ $sc | quote }}
+{{- end }}

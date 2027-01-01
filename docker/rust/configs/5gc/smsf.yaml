@@ -1,0 +1,20 @@
+# SMSF (Short Message Service Function) Configuration
+# TS 23.501 6.2.13, TS 29.540 Nsmsf_SMService.
+# The messages that wait for their receiver are in the file that
+# NEXTGCORE_SMSF_STATE_FILE names (docker-compose.yml: the smsf_state volume).
+logger:
+  level: info
+
+smsf:
+  sbi:
+    server:
+      - address: 172.23.0.41
+        port: 7777
+  nrf:
+    uri: https://172.23.0.10:7777
+  plmn_id:
+    mcc: "999"
+    mnc: "70"
+  # The number of the service centre, which each UE gets with a message. The one of
+  # nextgsim; put your own.
+  service_centre: "+15550100000"

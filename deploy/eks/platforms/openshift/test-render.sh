@@ -262,6 +262,9 @@ case "\$*" in
   "get deployment amf -n "*" --ignore-not-found -o json")
                      [[ "\${STUB_AMF:-}" != unreadable ]] || { echo 'Error from server (Forbidden)' >&2; exit 1; }
                      [[ -z "\${STUB_AMF:-}" ]] || cat "\${STUB_AMF}"; exit 0 ;;
+  "get deployment smsf -n "*" --ignore-not-found -o json")
+                     [[ "\${STUB_SMSF:-}" != unreadable ]] || { echo 'Error from server (Forbidden)' >&2; exit 1; }
+                     [[ -z "\${STUB_SMSF:-}" ]] || cat "\${STUB_SMSF}"; exit 0 ;;
   "get "*) echo 'Error from server (NotFound)' >&2; exit 1 ;;
   "create secret"*) exit 1 ;;
 esac
@@ -272,7 +275,7 @@ chmod +x "${T}/bin/kubectl"
 apply() {   # PROFILE [VAR=value ...] -> rc, the calls in ${T}/log
   local p="$1"; shift
   : >"${T}/log"; rm -f "${T}/applied.yaml"
-  echo y | env -u REGISTRY -u REPO_PREFIX -u ENABLE_DATAPLANE -u EPHEMERAL_STORAGE -u DRY_RUN -u PLATFORM -u N2_DTLS \
+  echo y | env -u REGISTRY -u REPO_PREFIX -u ENABLE_DATAPLANE -u EPHEMERAL_STORAGE -u DRY_RUN -u PLATFORM -u N2_DTLS -u SMSF \
     -u OPENSHIFT_DATAPLANE_NODE_LABELLED \
     PATH="${T}/bin:${PATH}" STUB_LOG="${T}/log" PROFILE="${p}" OPENSHIFT_PROJECT="${PROJ}" \
     OPENSHIFT_APPLIED="${T}/applied.yaml" IMAGE_TAG=c1 EPHEMERAL_STORAGE=true ENABLE_DATAPLANE=false \
@@ -308,6 +311,23 @@ is "p1 apply: N2_DTLS=false takes it away" 'grep -q "DTLS on N2     : false$" "$
 apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 STUB_AMF=unreadable
 is "p1 apply: the live amf cannot be read: stopped, nothing created" \
   '[[ ${rc} != 0 ]] && grep -q "cannot read the live amf" "${T}/out" && ! called "^create"'
+# The SMSF, which no profile has: with SMSF=true or emptydir only.
+OS_SMSF='grep -q "secretName: nf-tls-smsf" "${T}/applied.yaml"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1
+is "p1 apply: nothing said, no SMSF" 'grep -q "SMSF           : false$" "${T}/out" && ! grep -q "name: smsf" "${T}/applied.yaml"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 SMSF=true
+is "p1 apply: SMSF=true: a claim of the default class" \
+  "${OS_SMSF}"' && python3 -c "import sys, yaml; c = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d[\"kind\"] == \"PersistentVolumeClaim\" and d[\"metadata\"][\"name\"] == \"smsf-state\"]; sys.exit(len(c) != 1 or \"storageClassName\" in c[0][\"spec\"])" "${T}/applied.yaml"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 SMSF=emptydir
+is "p1 apply: SMSF=emptydir: in the project, without a claim" \
+  "${OS_SMSF}"' && ! grep -q "claimName: smsf-state" "${T}/applied.yaml"'
+echo '{"kind": "Deployment"}' >"${T}/smsf.json"
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 STUB_SMSF="${T}/smsf.json"
+is "p1 apply: nothing said, one runs: not rendered, and the summary says that it stays" \
+  'grep -q "SMSF           : false (one RUNS, and this deploy neither" "${T}/out" && ! grep -q "name: smsf" "${T}/applied.yaml"'
+apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 STUB_SMSF=unreadable
+is "p1 apply: the live smsf cannot be read: stopped, nothing created" \
+  '[[ ${rc} != 0 ]] && grep -q "cannot read the live smsf" "${T}/out" && ! called "^create"'
 apply "${OS_PROFILE}" ${OS_EXTRA[@]+"${OS_EXTRA[@]}"} STUB_NS_EXISTS=1 OPENSHIFT_PROJECT=
 is "p1 apply: no OPENSHIFT_PROJECT, stopped before the project check and the save" \
   '[[ ${rc} != 0 ]] && grep -q "set OPENSHIFT_PROJECT" "${T}/out" && ! called "^get namespace" && [[ ! -e ${T}/applied.yaml ]]'

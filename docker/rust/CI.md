@@ -39,7 +39,7 @@ Exit codes (CI gates on them directly):
   pin space `df` reports as used; the preflight error text explains the
   `tmutil` remedy.
 - ~8 GB RAM for the 13 health-gated containers (mongodb + 10 5GC NFs + gNB + UE).
-  Note `docker-compose.yml` has no profiles, so `docker compose up -d` also
+  Note that `docker compose up -d` also
   starts the advanced NFs (nwdaf/ees/lmf/mbsmf/nsacf/ucmf/pin/dccf/scp/sepp) and
   observability (prometheus/grafana/jaeger) — 26 containers total; budget
   12-16 GB to keep those running.

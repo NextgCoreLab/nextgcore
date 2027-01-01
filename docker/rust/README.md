@@ -179,8 +179,9 @@ copies of each at once and fails on a shared name, subnet or tag, or a default
 
 ### Starting a subset
 
-`docker-compose.yml` has no profiles: `docker compose up -d` starts every
-service, including SCP and SEPP. Start a subset by naming services, as the CI
+`docker compose up -d` starts every service, including SCP and SEPP, except the SMSF:
+SMS over NAS is off without `--profile sms` (`docker compose --profile sms up -d`, and
+the same for `down`). Start a subset by naming services, as the CI
 E2E does:
 
 ```bash
@@ -283,7 +284,7 @@ configs/
 │   ├── pcf.yaml
 │   ├── nssf.yaml
 │   ├── bsf.yaml
-│   ├── nsacf.yaml, nwdaf.yaml, lmf.yaml, mbsmf.yaml, ees.yaml, pin.yaml, dccf.yaml, ucmf.yaml
+│   ├── nsacf.yaml, nwdaf.yaml, lmf.yaml, mbsmf.yaml, ees.yaml, pin.yaml, dccf.yaml, ucmf.yaml, smsf.yaml
 │   ├── *-oauth2.yaml      # variants for the oauth2 overlay (nrf, udr, bsf, nssf, nsacf)
 │   └── hnet/              # Home network keys
 ├── epc/                    # EPC configurations

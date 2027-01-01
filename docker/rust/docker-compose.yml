@@ -5,7 +5,8 @@
 #   ./build.sh   (builds all Docker images)
 #
 # Usage:
-#   docker compose up -d              # Start all services
+#   docker compose up -d              # Start all services, without SMS
+#   docker compose --profile sms up -d   # ... and the SMSF, for SMS over NAS
 #   docker compose logs -f amf gnb ue # Follow key logs
 #   docker compose down               # Stop all services
 
@@ -91,6 +92,7 @@ services:
       - tls-ucmf:/tls/ucmf
       - tls-pin:/tls/pin
       - tls-dccf:/tls/dccf
+      - tls-smsf:/tls/smsf
 
   # ==========================================================================
   # Infrastructure
@@ -692,6 +694,36 @@ services:
       nrf:
         condition: service_healthy
 
+  # SMS over NAS, with `--profile sms` only; without it the AMF allows no UE to use SMS.
+  # One SMSF only: two of them do not hand messages to each other.
+  smsf:
+    profiles: [sms]
+    image: nextgcore-rust/smsf:latest
+    container_name: nextgcore-smsf
+    <<: [*common, *nf-healthcheck]
+    environment:
+      <<: *common-env
+      # Pinned to the URN of certs/smsf.crt (certs/nf-identities.txt, #1617).
+      NEXTGCORE_SMSF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-000000005350
+      NEXTGCORE_NRF_TLS_CLIENT_CERT: /etc/nextgcore/certs/smsf.crt
+      NEXTGCORE_NRF_TLS_CLIENT_KEY: /etc/nextgcore/certs/smsf.key
+      # The waiting messages survive a restart and `docker compose down`. The file has
+      # their text and numbers, not encrypted (mode 0600).
+      NEXTGCORE_SMSF_STATE_FILE: /var/lib/nextgcore/smsf-state.json
+    command: ["-c", "/etc/nextgcore/smsf.yaml"]
+    volumes:
+      - ./configs/5gc/smsf.yaml:/etc/nextgcore/smsf.yaml:ro
+      - tls-smsf:/etc/nextgcore/certs:ro
+      - smsf_state:/var/lib/nextgcore
+    networks:
+      core:
+        ipv4_address: 172.23.0.41
+    depends_on:
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+
   scp:
     image: nextgcore-rust/scp:latest
     container_name: nextgcore-scp
@@ -853,12 +885,15 @@ volumes:
   tls-ucmf:
   tls-pin:
   tls-dccf:
+  tls-smsf:
   # Durable UDR state snapshot (issue #66). Named rather than a bind mount so it
   # is owned by the image's `nextgcore` user -- the NF processes run non-root, and
   # a bind mount would arrive owned by the host user.
   udr_state:
   # Durable UDM state snapshot (#1836), named for the same reason.
   udm_state:
+  # The messages that wait in the SMSF, named for the same reason.
+  smsf_state:
   mongodb_data:
   prometheus_data:
   grafana_data:

@@ -1,0 +1,12 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smsf
+spec:
+  template:
+    spec:
+      volumes:
+        # Survives a container restart, NOT a pod delete or reschedule.
+        - name: smsf-state
+          persistentVolumeClaim: null
+          emptyDir: {}
