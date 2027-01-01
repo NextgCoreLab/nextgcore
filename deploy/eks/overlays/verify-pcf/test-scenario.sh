@@ -35,7 +35,7 @@ perl "${here}/peer.pl" no-answer pcf=/nonexistent dir="${T}/peer" >"${T}/got" 2>
 
 # --- 2. scenario.sh --------------------------------------------------------------------------
 mkdir "${T}/bin"
-# ${FAULT} is what goes otherwise: old=CASE, rc=CASE, more=CASE, line=CASE:N (another line N),
+# ${FAULT} is what goes otherwise: old=CASE, resent=CASE, rc=CASE, more=CASE, line=CASE:N (another line N),
 # cut=CASE:N (no line N), restarted or gone.
 cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
@@ -50,7 +50,7 @@ esac
 c="${10}" what="${FAULT%%=*}" of="${FAULT#*=}"
 at="${of#*:}" of="${of%%:*}"
 [[ "${of}" == "${c}" ]] || what=""
-when=now; [[ "${what}" != old ]] || when=before
+when=now; [[ "${what}" != old ]] || when=before; [[ "${what}" != resent ]] || when=resent
 sed -n "s/^${c} ${when} //p" "${RECORDED}" | case "${what}" in
   line) sed "${at}s/=[^ ]*/=other/" ;;
   cut) sed "${at}d" ;;
@@ -84,6 +84,7 @@ for c in ${CASES}; do
 done
 fails more no-answer more=no-answer
 fails rc no-answer rc=no-answer
+fails resent updates resent=updates
 run others all old=no-answer && nok "one case fails: the run passed" || {
   [[ "$(grep -c '^PASS ' "${T}/others/log")" == "$((want - 1))" ]] && ok "the others go on" || nok "the others go on"
 }
