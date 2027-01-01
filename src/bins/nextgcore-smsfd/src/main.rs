@@ -10,6 +10,7 @@
 mod callback;
 mod metrics;
 mod operations;
+mod renewal;
 mod service;
 #[cfg(test)]
 mod stand_in;
@@ -327,11 +328,10 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
     log::info!("SBI server listening on {addr}");
 
-    let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
-        "SMSF",
-        "SMSF_METRICS_PORT",
-        Arc::new(move || metrics::render_prometheus(smsf.store.count())),
-    )
+    let _metrics = nextgcore_metrics::nf::serve_nf_metrics("SMSF", "SMSF_METRICS_PORT", {
+        let smsf = smsf.clone();
+        Arc::new(move || metrics::render_prometheus(smsf.store.count()))
+    })
     .await;
 
     // #1482: a failed attempt is repeated in the background, and the heartbeat starts after
@@ -351,12 +351,14 @@ async fn main() -> Result<()> {
         |id| nextgcore_sbi::heartbeat::spawn_heartbeat_worker(id, 5),
     )
     .await;
+    let renewals = renewal::spawn(smsf.clone());
     log::info!("NextGCore SMSF ready (instance: {nf_instance_id})");
 
     while !shutdown.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     log::info!("Shutting down...");
+    renewals.abort();
     // TS 29.510 §5.2.2.4: the NRF knows it before the listener goes away.
     nextgcore_sbi::heartbeat::deregister_self().await;
     sbi_server

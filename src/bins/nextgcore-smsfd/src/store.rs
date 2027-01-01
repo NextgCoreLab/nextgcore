@@ -55,6 +55,17 @@ pub struct Subscription {
     pub token: String,
     /// The UDM that made it, if that is known.
     pub udm: Option<(String, u16)>,
+    /// `None` when the UDM names none: it lasts as long as the registration.
+    pub expiry: Option<Expiry>,
+}
+
+/// The expiry that the UDM confirmed for a subscription (TS 29.503 table 6.1.6.2.3-1), in
+/// seconds since the epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Expiry {
+    pub at: i64,
+    /// When this SMSF asks for a later one.
+    pub renew_at: i64,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +188,17 @@ impl Store {
         let supi = contexts.by_reference.get(reference)?;
         let held = contexts.by_supi.get(supi)?.subscription.as_ref()?;
         token_eq(&held.token, token).then(|| supi.clone())
+    }
+
+    /// The UEs whose subscription is to be renewed at `now`, and the UDM that has it.
+    pub fn due(&self, now: i64) -> Vec<(Option<(String, u16)>, String)> {
+        let contexts = self.lock();
+        let due = contexts.by_supi.iter().filter_map(|(supi, ue)| {
+            let held = ue.subscription.as_ref()?;
+            let is_due = held.expiry?.renew_at <= now;
+            is_due.then(|| (held.udm.clone(), supi.clone()))
+        });
+        due.collect()
     }
 
     /// Keep `ue`, in place of the context that the UE had.

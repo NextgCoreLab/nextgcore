@@ -442,7 +442,7 @@ async fn notified(
     if !body.get("notifyItems").is_some_and(Value::is_array) {
         return Err(bad("notifyItems is missing or no list", MISSING));
     }
-    let Some(supi) = smsf.store.subscriber_of(reference, token) else {
+    let Some(supi) = smsf.subscriber_of(reference, token) else {
         let detail = "this SMSF has no such subscription";
         return Err(Box::new(send_not_found(detail, Some("CONTEXT_NOT_FOUND"))));
     };

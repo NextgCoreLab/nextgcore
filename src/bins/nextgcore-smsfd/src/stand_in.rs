@@ -2,8 +2,9 @@
 
 use crate::operations::Smsf;
 use crate::store::Store;
-use crate::udm::{Plmn, Udm};
+use crate::udm::{now, Plmn, Udm};
 use nextgcore_sbi::context::SbiContext;
+use nextgcore_sbi::datetime::epoch_to_rfc3339_signed;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
@@ -23,6 +24,7 @@ pub const DEREGISTER: &str = "deregister";
 pub const MANAGEMENT: &str = "management";
 pub const SUBSCRIBE: &str = "subscribe";
 pub const UNSUBSCRIBE: &str = "unsubscribe";
+pub const RENEW: &str = "renew";
 
 #[derive(Default)]
 struct State {
@@ -32,6 +34,10 @@ struct State {
     delays: HashMap<&'static str, Duration>,
     asked: Vec<(&'static str, Value)>,
     subscriptions: usize,
+    /// In seconds: the UDM confirms an expiry after this time.
+    lifetime: Option<i64>,
+    /// The data change after the next request of this name.
+    change: Option<(&'static str, Value)>,
     /// The port that the next search gives for the UDM, in place of the right one.
     old_port: Option<u16>,
 }
@@ -57,6 +63,7 @@ fn name_of(method: &str, path: &str) -> &'static str {
         "GET" if path.ends_with("/sms-mng-data") => MANAGEMENT,
         "POST" if path.ends_with("/sdm-subscriptions") => SUBSCRIBE,
         "DELETE" if path.contains("/sdm-subscriptions/") => UNSUBSCRIBE,
+        "PATCH" if path.contains("/sdm-subscriptions/") => RENEW,
         _ => panic!("the stand-in has no {method} {path}"),
     }
 }
@@ -119,6 +126,14 @@ impl StandIn {
         lock(&self.state).management = management;
     }
 
+    pub fn has_after(&self, name: &'static str, management: Value) {
+        lock(&self.state).change = Some((name, management));
+    }
+
+    pub fn confirms(&self, lifetime: Option<i64>) {
+        lock(&self.state).lifetime = lifetime;
+    }
+
     pub fn answers(&self, name: &'static str, status: u16, cause: &'static str) {
         lock(&self.state).answers.insert(name, (status, cause));
     }
@@ -136,6 +151,11 @@ impl StandIn {
     /// What the UDM was asked so far. It is empty after that.
     pub fn asked(&self) -> Vec<&'static str> {
         self.asked_with_bodies().into_iter().map(|a| a.0).collect()
+    }
+
+    /// How many requests the UDM got since the last [`Self::asked`].
+    pub fn count(&self) -> usize {
+        lock(&self.state).asked.len()
     }
 
     pub fn asked_with_bodies(&self) -> Vec<(&'static str, Value)> {
@@ -172,23 +192,30 @@ async fn answer(state: &Mutex<State>, request: &SbiRequest, port: u16) -> SbiRes
     let name = name_of(&request.header.method, path);
     let body = request.http.content.as_deref().unwrap_or("null");
     let body = serde_json::from_str(body).expect("JSON");
-    let (delay, forced) = {
+    let (delay, forced, management, expires) = {
         let mut state = lock(state);
         state.asked.push((name, body));
         (
             state.delays.get(name).copied(),
             state.answers.get(name).copied(),
+            state.management.clone(),
+            state.lifetime.map(|l| epoch_to_rfc3339_signed(now() + l)),
         )
     };
+    let changed = lock(state).change.take_if(|(after, _)| *after == name);
+    if let Some((_, management)) = changed {
+        lock(state).management = management;
+    }
     if let Some(delay) = delay {
         tokio::time::sleep(delay).await;
     }
     if let Some((status, cause)) = forced {
         return json_answer(status, &json!({"status": status, "cause": cause}));
     }
+    let held = expires.map_or_else(|| json!({}), |at| json!({"expires": at}));
     match name {
         REGISTER => json_answer(201, &json!({"smsfInstanceId": SMSF_ID})),
-        MANAGEMENT => json_answer(200, &lock(state).management),
+        MANAGEMENT => json_answer(200, &management),
         SUBSCRIBE => {
             let number = {
                 let mut state = lock(state);
@@ -196,8 +223,9 @@ async fn answer(state: &Mutex<State>, request: &SbiRequest, port: u16) -> SbiRes
                 state.subscriptions
             };
             let location = format!("http://127.0.0.1:{port}{path}/sub-{number}");
-            json_answer(201, &json!({})).with_header("Location", location)
+            json_answer(201, &held).with_header("Location", location)
         }
+        RENEW => json_answer(200, &held),
         _ => SbiResponse::with_status(204),
     }
 }

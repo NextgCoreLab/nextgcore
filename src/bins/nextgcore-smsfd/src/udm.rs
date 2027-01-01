@@ -3,9 +3,10 @@
 //!
 //! A log line or an error text has no subscriber identifier in it.
 
-use crate::store::{Management, Subscription};
+use crate::store::{Expiry, Management, Subscription};
 use nextgcore_sbi::constants::content_type::APPLICATION_JSON;
 use nextgcore_sbi::context::{search_result_validity, NfInstance, NfService, SbiContext};
+use nextgcore_sbi::datetime::{epoch_to_rfc3339_signed, now_epoch_secs, rfc3339_to_epoch_signed};
 use nextgcore_sbi::delegated::{delegates, Producer, Wanted};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::nf_addressing::{read_instance_addresses, read_service_addresses};
@@ -26,6 +27,26 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(1);
 pub struct Plmn {
     pub mcc: String,
     pub mnc: String,
+}
+
+/// The lifetime that this SMSF proposes for a subscription that has an expiry, in seconds.
+/// The UDM may confirm a shorter one.
+const LIFETIME: i64 = 86_400;
+
+const MERGE_PATCH: &str = "application/merge-patch+json";
+
+/// A renewed subscription has this expiry, or none any more.
+pub struct Renewed(pub Option<Expiry>);
+
+pub fn now() -> i64 {
+    i64::try_from(now_epoch_secs()).unwrap_or(i64::MAX)
+}
+
+/// `expires` of the `SdmSubscription` in `response`.
+fn confirmed(response: &SbiResponse, now: i64) -> Option<Expiry> {
+    let held: Value = serde_json::from_str(response.http.content.as_deref()?).ok()?;
+    let at = rfc3339_to_epoch_signed(held["expires"].as_str()?)?;
+    Some(Expiry::confirmed(at, now))
 }
 
 /// Why the UDM did not do what it was asked.
@@ -159,30 +180,54 @@ impl Udm {
                 Producer::At(host, port) => Some((host, port)),
                 Producer::Delegated(_) => None,
             },
+            expiry: confirmed(&response, now()),
         })
+    }
+
+    /// Ask for a later expiry (Nudm_SDM_ModifySubscription, TS 29.503 §5.2.2.7.2). The one
+    /// that is confirmed, or `None` when the UDM does not know the subscription.
+    pub async fn renew(&self, supi: &str, made: &Subscription) -> Result<Option<Renewed>, Refusal> {
+        let now = now();
+        let expires = epoch_to_rfc3339_signed(now + LIFETIME);
+        let request = SbiRequest::patch(subscription(supi, &made.id))
+            .with_body(json!({"expires": expires}).to_string(), MERGE_PATCH);
+        let what = "the renewal of the subscription";
+        let response = self.send_to_its_udm(supi, made, what, request).await?;
+        match response.status {
+            200 => Ok(Some(Renewed(confirmed(&response, now)))),
+            204 => Ok(Some(Renewed(Some(Expiry::confirmed(now + LIFETIME, now))))),
+            404 => Ok(None),
+            _ => Err(unexpected(what, &response)),
+        }
     }
 
     /// Nudm_SDM_Unsubscribe, at the UDM that made the subscription.
     pub async fn unsubscribe(&self, supi: &str, made: &Subscription) -> Result<(), Refusal> {
-        let path = format!(
-            "/nudm-sdm/v2/{}/sdm-subscriptions/{}",
-            encode_query_value(supi),
-            encode_query_value(&made.id)
-        );
-        let (what, request) = ("the end of the subscription", SbiRequest::delete(path));
-        let response = match &made.udm {
-            Some((host, port)) => {
-                let udm = Producer::At(host.clone(), *port);
-                self.send(&udm, what, request).await?
-            }
-            None => {
-                let answer = self.ask(SbiServiceType::NudmSdm, supi, what, request);
-                answer.await?.response
-            }
-        };
+        let what = "the end of the subscription";
+        let request = SbiRequest::delete(subscription(supi, &made.id));
+        let response = self.send_to_its_udm(supi, made, what, request).await?;
         match response.status {
             200 | 204 | 404 => Ok(()),
             _ => Err(unexpected(what, &response)),
+        }
+    }
+
+    async fn send_to_its_udm(
+        &self,
+        supi: &str,
+        made: &Subscription,
+        what: &str,
+        request: SbiRequest,
+    ) -> Result<SbiResponse, Refusal> {
+        match &made.udm {
+            Some((host, port)) => {
+                let udm = Producer::At(host.clone(), *port);
+                self.send(&udm, what, request).await
+            }
+            None => {
+                let answer = self.ask(SbiServiceType::NudmSdm, supi, what, request);
+                Ok(answer.await?.response)
+            }
         }
     }
 
@@ -300,6 +345,11 @@ fn instance_of(profile: &Value) -> Option<NfInstance> {
 fn registration(supi: &str) -> String {
     let supi = encode_query_value(supi);
     format!("/nudm-uecm/v1/{supi}/registrations/smsf-3gpp-access")
+}
+
+fn subscription(supi: &str, id: &str) -> String {
+    let (supi, id) = (encode_query_value(supi), encode_query_value(id));
+    format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{id}")
 }
 
 fn management_data(supi: &str) -> String {

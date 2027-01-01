@@ -12,7 +12,7 @@ use crate::metrics::ACTIVATIONS;
 use crate::service::Activation;
 use crate::store::{Management, NotKept, Store, Subscription, UeContext};
 use crate::udm::{Refusal, Udm};
-use nextgcore_sbi::callback_auth::CallbackToken;
+use nextgcore_sbi::callback_auth::{token_eq, CallbackToken};
 use nextgcore_sbi::owner_binding::{same_nf_instance_id, unguessable_id};
 use nextgcore_sbi::types::NfType;
 use std::collections::HashMap;
@@ -43,6 +43,45 @@ impl Turns {
             turns.entry(supi.to_string()).or_default().clone()
         };
         turn.lock_owned().await
+    }
+}
+
+/// The subscriptions that are not in a context yet, by their reference: the UE and the token.
+/// A notification can come before the context is there.
+#[derive(Default)]
+pub struct Joining(Mutex<HashMap<String, (String, String)>>);
+
+/// It is in [`Joining`] as long as this is there.
+pub struct Joins<'a> {
+    joining: &'a Joining,
+    reference: String,
+}
+
+impl Joining {
+    fn note(&self, reference: &str, supi: &str, token: &str) -> Joins<'_> {
+        let of = (supi.to_string(), token.to_string());
+        let mut joining = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        joining.insert(reference.to_string(), of);
+        Joins {
+            joining: self,
+            reference: reference.to_string(),
+        }
+    }
+
+    fn subscriber_of(&self, reference: &str, token: &str) -> Option<String> {
+        let joining = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (supi, held) = joining.get(reference)?;
+        token_eq(held, token).then(|| supi.clone())
+    }
+}
+
+impl Drop for Joins<'_> {
+    fn drop(&mut self) {
+        let mut joining = self.joining.0.lock();
+        let joining = joining.as_mut().map_err(|e| e.get_mut());
+        joining
+            .unwrap_or_else(|joining| joining)
+            .remove(&self.reference);
     }
 }
 
@@ -107,6 +146,7 @@ pub struct Deactivation {
 pub struct Smsf {
     pub udm: Udm,
     pub store: Store,
+    joining: Joining,
     turns: Turns,
     ended: Mutex<HashMap<String, Ended>>,
 }
@@ -116,9 +156,26 @@ impl Smsf {
         Self {
             udm,
             store,
+            joining: Joining::default(),
             turns: Turns::default(),
             ended: Mutex::default(),
         }
+    }
+
+    /// Who the subscription with this reference and this token is for.
+    pub fn subscriber_of(&self, reference: &str, token: &str) -> Option<String> {
+        let joining = self.joining.subscriber_of(reference, token);
+        joining.or_else(|| self.store.subscriber_of(reference, token))
+    }
+
+    /// A notification for the subscription is taken from now on, until the result is dropped.
+    /// It waits for its turn.
+    pub fn joins(&self, reference: &str, supi: &str, token: &str) -> Joins<'_> {
+        self.joining.note(reference, supi, token)
+    }
+
+    pub async fn turn_of(&self, supi: &str) -> OwnedMutexGuard<()> {
+        self.turns.of(supi).await
     }
 
     /// The client asks the NRF again when the UDM that it knows is not there any more.
@@ -178,28 +235,36 @@ impl Smsf {
             self.store.put(&supi, ue).await?;
             return Ok(Activated::Updated { etag });
         }
-        let refused = match tokio::time::timeout(UDM_BUDGET, self.join_udm(&supi)).await {
-            Ok(Ok((management, subscription))) => {
+        let (reference, token) = (unguessable_id(), CallbackToken::mint());
+        let joins = self.joins(&reference, &supi, token.as_str());
+        let mut made = None;
+        let joined = self.join_udm(&supi, &reference, token.as_str(), &mut made);
+        let joined = match tokio::time::timeout(UDM_BUDGET, joined).await {
+            Ok(joined) => joined.map_err(NotActivated::from),
+            Err(_) => {
+                let why = format!("no answer of the UDM in {UDM_BUDGET:?}");
+                Err(Refusal::Unavailable(why).into())
+            }
+        };
+        let refused = match joined {
+            Ok(management) => {
                 ue.management = management;
-                ue.subscription = Some(subscription.clone());
+                ue.subscription = made.clone();
                 match self.store.put(&supi, ue).await {
                     Ok(()) => {
+                        drop(joins);
                         let replaced = old.and_then(|ue| ue.subscription);
                         self.after(turn, supi, move |smsf, supi| async move {
                             smsf.unsubscribe(&supi, replaced).await;
                         });
                         return Ok(Activated::Created { etag });
                     }
-                    Err(e) => (e.into(), Some(subscription)),
+                    Err(e) => e.into(),
                 }
             }
-            Ok(Err(refusal)) => (refusal.into(), None),
-            Err(_) => {
-                let why = format!("no answer of the UDM in {UDM_BUDGET:?}");
-                (Refusal::Unavailable(why).into(), None)
-            }
+            Err(refused) => refused,
         };
-        let (refused, made) = refused;
+        drop(joins);
         if old.is_some() && self.store.remove(&supi).await.is_err() {
             log::error!("The context of a UE without SMS stays in the SMSF");
         }
@@ -225,16 +290,26 @@ impl Smsf {
         });
     }
 
-    /// The requests to the UDM for a new context (TS 23.502 §4.13.3.1 steps 4 to 6).
-    async fn join_udm(&self, supi: &str) -> Result<(Management, Subscription), Refusal> {
+    /// The requests to the UDM for a new context (TS 23.502 §4.13.3.1 steps 4 to 6). `made` is
+    /// the subscription, also when a later request fails.
+    ///
+    /// It comes before the data are read: a change before that is in the data, and one after
+    /// it is notified.
+    async fn join_udm(
+        &self,
+        supi: &str,
+        reference: &str,
+        token: &str,
+        made: &mut Option<Subscription>,
+    ) -> Result<Management, Refusal> {
         self.udm.register(supi).await?;
+        let (reference, token) = (reference.to_string(), token.to_string());
+        *made = Some(self.udm.subscribe(supi, reference, token).await?);
         let management = self.udm.management(supi).await?;
-        if !management.is_subscribed() {
-            return Err(Refusal::NotAllowed);
+        match management.is_subscribed() {
+            true => Ok(management),
+            false => Err(Refusal::NotAllowed),
         }
-        let token = CallbackToken::mint().as_str().to_string();
-        let made = self.udm.subscribe(supi, unguessable_id(), token).await?;
-        Ok((management, made))
     }
 
     /// Whether the AMF ended `wanted` before it came.
@@ -300,7 +375,7 @@ impl Smsf {
         Ok(())
     }
 
-    async fn unsubscribe(&self, supi: &str, made: Option<Subscription>) {
+    pub async fn unsubscribe(&self, supi: &str, made: Option<Subscription>) {
         let Some(made) = made else {
             return;
         };

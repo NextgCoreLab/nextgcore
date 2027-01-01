@@ -6,7 +6,7 @@ use serde_json::json;
 const SUPI: &str = "imsi-999700000000001";
 const AMF: &str = "4d5f0000-0000-4000-8000-00000000a3f1";
 const OTHER_AMF: &str = "4d5f0000-0000-4000-8000-00000000a3f2";
-const JOINED: [&str; 3] = [REGISTER, MANAGEMENT, SUBSCRIBE];
+const JOINED: [&str; 3] = [REGISTER, SUBSCRIBE, MANAGEMENT];
 
 fn by(amf: &str, sent: Option<i64>) -> Activation {
     Activation {
@@ -64,7 +64,7 @@ async fn a_new_context_is_registered_read_and_followed_and_its_end_undoes_it() {
         asked[0].1,
         json!({"smsfInstanceId": SMSF_ID, "plmnId": plmn})
     );
-    let subscription = &asked[2].1;
+    let subscription = &asked[1].1;
     assert_eq!(subscription["nfInstanceId"], SMSF_ID);
     assert_eq!(subscription["implicitUnsubscribe"], true);
     let resource = format!("/nudm-sdm/v2/{SUPI}/sms-mng-data");
@@ -197,7 +197,8 @@ async fn a_ue_without_sms_is_refused_and_leaves_nothing_at_the_udm() {
             refused(&smsf, by(AMF, None)).await,
             NotActivated::NotAllowed
         );
-        udm.is_asked(&[REGISTER, MANAGEMENT, DEREGISTER]).await;
+        let all = [&JOINED[..], &[UNSUBSCRIBE, DEREGISTER]].concat();
+        udm.is_asked(&all).await;
         assert!(smsf.store.get(SUPI).is_none());
     }
     // One direction is enough, and so is a subscription that is barred.
@@ -231,22 +232,26 @@ async fn what_the_udm_refuses_is_told_and_taken_back() {
             404,
             "USER_NOT_FOUND",
             NotActivated::UnknownUser,
-            2,
+            3,
         ),
         (
             MANAGEMENT,
             404,
             "DATA_NOT_FOUND",
             NotActivated::NotAllowed,
-            2,
+            3,
         ),
-        (MANAGEMENT, 503, "X", NotActivated::Unavailable, 2),
-        (SUBSCRIBE, 501, "X", NotActivated::Unavailable, 3),
+        (MANAGEMENT, 503, "X", NotActivated::Unavailable, 3),
+        (SUBSCRIBE, 501, "X", NotActivated::Unavailable, 2),
     ] {
         udm.answers(name, status, cause);
         let why = refused(&smsf, by(AMF, None)).await;
         assert_eq!(why, wanted, "{name} {status} {cause}");
-        let all = [&JOINED[..calls], &[DEREGISTER]].concat();
+        let back: &[_] = match name {
+            MANAGEMENT => &[UNSUBSCRIBE, DEREGISTER],
+            _ => &[DEREGISTER],
+        };
+        let all = [&JOINED[..calls], back].concat();
         udm.is_asked(&all).await;
         assert!(smsf.store.get(SUPI).is_none());
         udm.is_good_again();
@@ -323,8 +328,9 @@ async fn a_change_of_the_subscription_is_read_and_a_ue_without_sms_is_asked_for_
         refused(&smsf, by(AMF, None)).await,
         NotActivated::NotAllowed
     );
-    udm.is_asked(&[REGISTER, MANAGEMENT, UNSUBSCRIBE, DEREGISTER])
-        .await;
+    // The old subscription and the new one.
+    let all = [&JOINED[..], &[UNSUBSCRIBE, UNSUBSCRIBE, DEREGISTER]].concat();
+    udm.is_asked(&all).await;
     assert!(smsf.store.get(SUPI).is_none());
     assert!(smsf.follow_change(SUPI.to_string()).await);
 }
@@ -363,4 +369,37 @@ async fn a_udm_that_has_moved_is_found_again() {
     assert_eq!(made.udm.map(|(_, port)| port), udm.port());
     created(&smsf, by(AMF, None)).await;
     assert_eq!(udm.asked(), [&[SUBSCRIBE][..], &JOINED].concat());
+}
+
+/// A change before the data are read is in them, and one after that is notified.
+#[tokio::test]
+async fn a_change_during_an_activation_is_not_missed() {
+    let barred = json!({"moSmsSubscribed": true, "moSmsBarringAll": true});
+    let is_barred = |smsf: &Smsf| smsf.store.get(SUPI).unwrap().management.mo_barred;
+    let udm = StandIn::start().await;
+    let smsf = udm.smsf(None).await;
+    udm.has_after(SUBSCRIBE, barred.clone());
+    created(&smsf, by(AMF, None)).await;
+    assert!(is_barred(&smsf));
+
+    udm.has(subscribed(true, true));
+    let smsf = udm.smsf(None).await;
+    udm.asked();
+    udm.has_after(MANAGEMENT, barred);
+    udm.waits(MANAGEMENT, Duration::from_millis(300));
+    let of_amf = smsf.clone();
+    let activation = tokio::spawn(async move { created(&of_amf, by(AMF, None)).await });
+    while udm.count() < JOINED.len() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The UDM notifies before the context is there.
+    let uri = udm.asked_with_bodies()[1].1["callbackReference"].clone();
+    let uri = uri.as_str().expect("a URI").to_string();
+    let parts: Vec<&str> = uri.rsplit('/').collect();
+    assert!(smsf.store.get(SUPI).is_none());
+    assert_eq!(smsf.subscriber_of(parts[2], "0"), None);
+    let supi = smsf.subscriber_of(parts[2], parts[0]).expect("known");
+    assert!(smsf.follow_change(supi).await);
+    activation.await.expect("activated");
+    assert!(is_barred(&smsf));
 }

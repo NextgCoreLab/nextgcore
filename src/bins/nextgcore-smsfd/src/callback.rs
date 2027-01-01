@@ -22,7 +22,7 @@ pub fn exemption(smsf: &Arc<Smsf>) -> OAuth2CallbackExemption {
             let [reference] = cb.vars.as_slice() else {
                 return false;
             };
-            peer.has_nf_type("UDM") && smsf.store.subscriber_of(reference, &cb.token).is_some()
+            peer.has_nf_type("UDM") && smsf.subscriber_of(reference, &cb.token).is_some()
         }
     })
 }

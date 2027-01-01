@@ -18,6 +18,10 @@ fn ue(amf: &str) -> UeContext {
             reference: format!("ref-{amf}"),
             token: "secret".to_string(),
             udm: Some(("192.0.2.1".to_string(), 80)),
+            expiry: Some(Expiry {
+                at: 2000,
+                renew_at: 1000,
+            }),
         }),
     }
 }
