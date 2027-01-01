@@ -82,21 +82,28 @@ def gpdu(qfi, port):
 def said(port, *packets):
     out = subprocess.run(['perl', sys.argv[1] + '/wire.pl', 'read', str(port)], input=''.join(p.hex() + '\n' for p in packets),
                          stdout=subprocess.PIPE, check=True, text=True).stdout
-    return out.splitlines()
+    begin = f'in 10.0.0.1:{port} 10.0.0.2:55475 octets='
+    assert all(line.startswith(begin) for line in out.splitlines()), out
+    return [line[len(begin):].replace(' dscp=0', '') for line in out.splitlines()]
 nas, setup, answer = b'\0\x04' + bytes(104), b'\0\x1d' + bytes(88), b'\x20\x1d' + bytes(37) # the first two as long as on a cluster
 one, two, three = (f'ngap={k} hex={m.hex()}' for k, m in (('initiating/4', nas), ('initiating/29', setup), ('successful/29', answer)))
 sack = struct.pack('>BBHIIHH', 3, 0, 16, 1, 9, 0, 0)
 for got, want in (
-        (said(38412, sctp(data(1, nas)), sctp(data(2, setup))), [one, two]),
-        (said(38412, sctp(data(1, nas), data(2, setup))), [f'{one} {two}']), # two chunks in one packet
-        (said(38412, sctp(data(1, nas)) + sctp(data(2, setup))), [f'{one} {two}']), # two packets that are joined
-        (said(38412, sctp(sack) + sctp(data(1, answer)) + sctp(sack, data(2, setup))), [f'{three} {two}']),
-        (said(38412, sctp(data(1, nas)) + sctp(data(1, nas)) + sctp(data(2, setup))), [f'{one} {two}']), # sent again
-        (said(38412, sctp(data(1, nas[:50], 2)) + sctp(data(2, nas[50:], 1))), [one]), # a message in parts
-        (said(38412, sctp(sack) + sctp(sack)), ['nothing']),
+        (said(38412, sctp(data(1, nas)), sctp(data(2, setup))), [f'136 {one}', f'120 {two}']),
+        (said(38412, sctp(data(1, nas), data(2, setup))), [f'244 {one}', f'244 {two}']), # two chunks in one packet
+        (said(38412, sctp(data(1, nas)) + sctp(data(2, setup))), [f'256 {one}', f'256 {two}']), # two packets that are joined
+        (said(38412, sctp(sack) + sctp(data(1, answer)) + sctp(sack, data(2, setup))), [f'232 {three}', f'232 {two}']),
+        (said(38412, sctp(data(1, nas)) + sctp(data(1, nas)) + sctp(data(2, setup))), [f'392 {one}', f'392 {two}']), # sent again
+        (said(38412, sctp(data(1, nas[:50], 2)) + sctp(data(2, nas[50:], 1))), [f'164 {one}']), # a message in parts
+        (said(38412, sctp(sack) + sctp(sack)), []),
+        # Not certain, so not read: another association, a header without a chunk before it, a chunk that is cut.
+        (said(38412, sctp(data(1, nas)) + sctp(data(2, setup), tag=8)), [f'256 {one}', '256 unread=120']),
+        (said(38412, sctp() + sctp(data(1, nas))), ['148 unread=136']),
+        (said(38412, sctp(data(1, nas)) + sctp(data(2, setup))[:-4]), [f'252 {one}', '252 unread=104']),
         (said(2152, gpdu(1, 4001) + gpdu(9, 4002), gpdu(5, 4003)),
-         ['type=255 qfi=1 to=4001 type=255 qfi=9 to=4002', 'type=255 qfi=5 to=4003']),
-        (said(6001, b'abc'), ['hex=616263'])):
+         ['88 type=255 qfi=1 to=4001', '88 type=255 qfi=9 to=4002', '44 type=255 qfi=5 to=4003']),
+        (said(2152, gpdu(1, 4001) + gpdu(9, 4002)[:-1]), ['87 type=255 qfi=1 to=4001', '87 unread=43']),
+        (said(6001, b'abc'), ['3 hex=616263'])):
     assert got == want, (got, want)
 PY
 # Octets that the codec of nextgsim reads: a warning for TAC 1 of 999-70, and its cancellation.
