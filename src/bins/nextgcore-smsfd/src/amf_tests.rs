@@ -49,11 +49,7 @@ async fn a_refusal_says_whether_the_ue_is_only_busy() {
         let sent = amfs.transfer(AMF_ID, SUPI, vec![9], true).await;
         assert_eq!(sent, Err(NotNow::Busy));
     }
-    for (status, cause) in [
-        (409, "UE_IN_CM_IDLE_STATE"),
-        (504, "UE_NOT_RESPONDING"),
-        (404, "CONTEXT_NOT_FOUND"),
-    ] {
+    for (status, cause) in [(409, "UE_IN_CM_IDLE_STATE"), (404, "CONTEXT_NOT_FOUND")] {
         core.answers(TRANSFER, status, cause);
         core.answers(REACH, status, cause);
         let why = failed(amfs.transfer(AMF_ID, SUPI, vec![9], true).await);
@@ -62,6 +58,12 @@ async fn a_refusal_says_whether_the_ue_is_only_busy() {
         assert!(why.contains(&status.to_string()), "{why}");
         assert!(!why.contains(SUPI), "{why}");
     }
+    core.answers(TRANSFER, 504, "UE_NOT_REACHABLE");
+    core.answers(REACH, 504, "UE_NOT_RESPONDING");
+    let sent = amfs.transfer(AMF_ID, SUPI, vec![9], true).await;
+    assert!(matches!(sent, Err(NotNow::NotReached(_))), "{sent:?}");
+    let reached = amfs.reach(AMF_ID, SUPI).await;
+    assert!(matches!(reached, Err(NotNow::NotReached(_))), "{reached:?}");
 }
 
 #[tokio::test]

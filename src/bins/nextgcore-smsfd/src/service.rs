@@ -2,7 +2,7 @@
 //! must carry. No text, no octet of a message and no subscriber identifier goes into a log
 //! line or an error text.
 
-use crate::callback;
+use crate::callback::{self, About};
 use crate::operations::{Activated, Deactivation, NotActivated, NotDeactivated, Smsf};
 use crate::relay::NoContext;
 use bytes::Bytes;
@@ -434,35 +434,64 @@ fn uplink(smsf: &Arc<Smsf>, sms: UplinkSms, caller: Option<&str>) -> SbiResponse
     }
 }
 
-/// The reference and the token of a notification URI.
-fn callback_of(uri: &str) -> Option<(&str, &str)> {
+/// What a notification URI is about, its reference and its token.
+fn callback_of(uri: &str) -> Option<(About, &str, &str)> {
     let path = uri.split('?').next()?.trim_start_matches('/');
     match path.split('/').collect::<Vec<_>>().as_slice() {
-        [callback::API, "v1", reference, "sdm-notify", token] => Some((reference, token)),
+        [callback::API, "v1", reference, segment, token] => {
+            Some((About::of_segment(segment)?, reference, token))
+        }
         _ => None,
     }
 }
 
-/// Nudm_SDM_Notification (TS 29.503 §5.2.2.5.2). What is said to have changed is not taken
-/// from the notification: the data are read again.
+/// Whether a report of the UDM or of the AMF says that the UE can be reached. The UDM has a
+/// list of `MonitoringReport` (TS 29.503 §6.4.5.2), this UDM in a `reportList`. The AMF has an
+/// `AmfEventNotification`, whose reports can name another state (TS 29.518 §6.2.6.2.5).
+fn is_reachable(text: &str) -> Result<bool, Refused> {
+    let body: Value = serde_json::from_str(text)
+        .map_err(|_| bad("the body is not in JSON", "INVALID_MSG_FORMAT"))?;
+    let Some(reports) = body.as_array().or_else(|| body["reportList"].as_array()) else {
+        return Err(bad("the body has no list of reports", MISSING));
+    };
+    let can = |report: &Value| report.get("reachability").is_none_or(|r| r == "REACHABLE");
+    Ok(reports.iter().any(can))
+}
+
+/// A notification of the UDM or the AMF. Of a change only that there is one is taken from it:
+/// the data are read again.
 async fn notified(
     smsf: &Arc<Smsf>,
     request: &SbiRequest,
-    (reference, token): (&str, &str),
+    (about, reference, token): (About, &str, &str),
 ) -> Result<SbiResponse, Refused> {
     if request.header.method != "POST" {
         let refused =
             send_method_not_allowed_with_allow(&request.header.method, "the callback", &["POST"]);
         return Err(Box::new(refused));
     }
-    let body = json_body(request)?;
-    if !body.get("notifyItems").is_some_and(Value::is_array) {
-        return Err(bad("notifyItems is missing or no list", MISSING));
-    }
-    let Some(supi) = smsf.subscriber_of(reference, token) else {
+    let text = request.http.content.as_deref().unwrap_or_default();
+    let is_reachable = match about {
+        About::Reachability => is_reachable(text)?,
+        About::Data
+            if json_body(request)?
+                .get("notifyItems")
+                .is_some_and(Value::is_array) =>
+        {
+            false
+        }
+        About::Data => return Err(bad("notifyItems is missing or no list", MISSING)),
+    };
+    let Some(supi) = smsf.subscriber_of(about, reference, token) else {
         let detail = "this SMSF has no such subscription";
         return Err(Box::new(send_not_found(detail, Some("CONTEXT_NOT_FOUND"))));
     };
+    if about == About::Reachability {
+        if is_reachable {
+            smsf.is_back(&supi);
+        }
+        return Ok(SbiResponse::with_status(204));
+    }
     Ok(match smsf.follow_change(supi).await {
         true => SbiResponse::with_status(204),
         false => send_service_unavailable("the changed data cannot be read now"),

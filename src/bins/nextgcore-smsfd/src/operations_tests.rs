@@ -398,8 +398,10 @@ async fn a_change_during_an_activation_is_not_missed() {
     let uri = uri.as_str().expect("a URI").to_string();
     let parts: Vec<&str> = uri.rsplit('/').collect();
     assert!(smsf.store.get(SUPI).is_none());
-    assert_eq!(smsf.subscriber_of(parts[2], "0"), None);
-    let supi = smsf.subscriber_of(parts[2], parts[0]).expect("known");
+    assert_eq!(smsf.subscriber_of(About::Data, parts[2], "0"), None);
+    let supi = smsf
+        .subscriber_of(About::Data, parts[2], parts[0])
+        .expect("known");
     assert!(smsf.follow_change(supi).await);
     activation.await.expect("activated");
     assert!(is_barred(&smsf));

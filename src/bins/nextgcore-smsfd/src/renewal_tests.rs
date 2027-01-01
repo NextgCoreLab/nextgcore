@@ -89,7 +89,10 @@ async fn a_subscription_that_is_gone_or_over_is_made_anew_and_the_data_are_read(
             .management
             .mo_barred
     );
-    assert_eq!(smsf.subscriber_of(&first.reference, &first.token), None);
+    assert_eq!(
+        smsf.subscriber_of(About::Data, &first.reference, &first.token),
+        None
+    );
 
     udm.has(subscribed(true, true));
     smsf.renew_due(second.expiry.expect("an expiry").at).await;

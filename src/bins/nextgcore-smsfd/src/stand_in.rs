@@ -33,6 +33,9 @@ pub const RENEW: &str = "renew";
 pub const TRANSLATE: &str = "translate";
 pub const ROUTE: &str = "route";
 pub const REACH: &str = "reach";
+/// The reachability of a UE.
+pub const ORDER: &str = "order";
+pub const END_ORDER: &str = "end order";
 pub const TRANSFER: &str = "transfer";
 
 /// For a test that sends to a producer that is not there. The client then uses the context of
@@ -87,6 +90,8 @@ fn name_of(method: &str, path: &str) -> &'static str {
         "GET" if path.ends_with("/sms-mng-data") => MANAGEMENT,
         "POST" if path.ends_with("/sdm-subscriptions") => SUBSCRIBE,
         "DELETE" if path.contains("/sdm-subscriptions/") => UNSUBSCRIBE,
+        "POST" if path.ends_with("/ee-subscriptions") => ORDER,
+        "DELETE" if path.contains("/ee-subscriptions/") => END_ORDER,
         "PATCH" if path.contains("/sdm-subscriptions/") => RENEW,
         _ => panic!("the stand-in has no {method} {path}"),
     }
@@ -254,10 +259,18 @@ async fn answer(state: &Mutex<State>, request: &SbiRequest, port: u16) -> SbiRes
         };
         let udm = json!({"nfInstanceId": "38650000-0000-4000-8000-0000000000d1",
             "nfType": "UDM", "nfStatus": "REGISTERED", "ipv4Addresses": ["127.0.0.1"],
-            "nfServices": [service("nudm-sdm"), service("nudm-uecm")]});
+            "nfServices": [service("nudm-sdm"), service("nudm-uecm"), service("nudm-ee")]});
         let amf = json!({"nfInstanceId": AMF_ID,
             "nfType": "AMF", "nfStatus": "REGISTERED", "ipv4Addresses": ["127.0.0.1"],
             "nfServices": [service("namf-comm"), service("namf-mt")]});
+        // Only the services that are asked for.
+        let (mut udm, mut amf) = (udm, amf);
+        if let Some(names) = request.http.get_param("service-names") {
+            let is_asked = |s: &Value| names.split(',').any(|name| s["serviceName"] == name);
+            for nf in [&mut udm, &mut amf] {
+                nf["nfServices"].as_array_mut().unwrap().retain(is_asked);
+            }
+        }
         let wanted = request.http.get_param("target-nf-type");
         let of_type = if wanted.is_some_and(|t| t == "AMF") {
             amf
@@ -305,14 +318,19 @@ async fn answer(state: &Mutex<State>, request: &SbiRequest, port: u16) -> SbiRes
     match name {
         REGISTER => json_answer(201, &json!({"smsfInstanceId": SMSF_ID})),
         MANAGEMENT => json_answer(200, &management),
-        SUBSCRIBE => {
+        SUBSCRIBE | ORDER => {
             let number = {
                 let mut state = lock(state);
                 state.subscriptions += 1;
                 state.subscriptions
             };
             let location = format!("http://127.0.0.1:{port}{path}/sub-{number}");
-            json_answer(201, &held).with_header("Location", location)
+            let options = held["expires"].as_str().map(|at| json!({"expiry": at}));
+            let made = match name {
+                ORDER => json!({"eeSubscription": {"reportingOptions": options}}),
+                _ => held,
+            };
+            json_answer(201, &made).with_header("Location", location)
         }
         RENEW => json_answer(200, &held),
         TRANSLATE => json_answer(200, &json!({"supi": "imsi-999700000000002"})),

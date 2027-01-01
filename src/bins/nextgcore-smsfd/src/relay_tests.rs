@@ -219,6 +219,7 @@ fn only_a_subscriber_with_a_number_may_send() {
         etag: String::new(),
         management: management(&data),
         subscription: None,
+        reachability: None,
     };
     let number = Some("msisdn-491700000001");
     let barred = json!({"moSmsSubscribed": true, "moSmsBarringAll": true});

@@ -29,6 +29,8 @@ const CONTENT_ID: &str = "sms";
 pub enum NotNow {
     /// It registers or is handed over, which takes a moment.
     Busy,
+    /// It does not answer, or cannot be paged. What was the matter.
+    NotReached(String),
     /// What was the matter.
     Failed(String),
 }
@@ -146,6 +148,8 @@ fn refused(what: &str, response: &SbiResponse) -> NotNow {
         (409, "TEMPORARY_REJECT_REGISTRATION_ONGOING" | "TEMPORARY_REJECT_HANDOVER_ONGOING") => {
             NotNow::Busy
         }
+        // UE_NOT_RESPONDING or UE_NOT_REACHABLE, for a message at another place in the body.
+        (504, _) => NotNow::NotReached(format!("{what}: the AMF answered 504")),
         (status, _) => NotNow::Failed(format!("{what}: the AMF answered {status}")),
     }
 }

@@ -6,6 +6,7 @@
 //! async worker waits for the disk, and changes that come during a write share the next one.
 //! A file that cannot be read is left as it is, and no context is taken then.
 
+use crate::callback::About;
 use crate::messages::{Limits, Messages, MESSAGE};
 use nextgcore_core::state_log::{Opened, StateLog};
 use nextgcore_sbi::callback_auth::token_eq;
@@ -52,7 +53,7 @@ impl Management {
     }
 }
 
-/// A subscription to changes of the SMS management data.
+/// A subscription at the UDM: to changes of the SMS management data, or to the reachability.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscription {
     pub id: String,
@@ -84,6 +85,16 @@ pub struct UeContext {
     pub etag: String,
     pub management: Management,
     pub subscription: Option<Subscription>,
+    /// The order to be told when the UE can be reached ([`crate::reachability`]). Older files
+    /// do not have it.
+    #[serde(default)]
+    pub reachability: Option<Subscription>,
+}
+
+impl UeContext {
+    fn subscriptions(&self) -> impl Iterator<Item = &Subscription> {
+        self.subscription.iter().chain(&self.reachability)
+    }
 }
 
 #[derive(Default)]
@@ -96,7 +107,7 @@ struct Contexts {
 impl Contexts {
     fn take(&mut self, supi: &str) -> Option<UeContext> {
         let old = self.by_supi.remove(supi)?;
-        if let Some(s) = &old.subscription {
+        for s in old.subscriptions() {
             self.by_reference.remove(&s.reference);
         }
         Some(old)
@@ -104,7 +115,7 @@ impl Contexts {
 
     fn put(&mut self, supi: String, ue: UeContext) {
         self.take(&supi);
-        if let Some(s) = &ue.subscription {
+        for s in ue.subscriptions() {
             self.by_reference.insert(s.reference.clone(), supi.clone());
         }
         self.by_supi.insert(supi, ue);
@@ -206,10 +217,15 @@ impl Store {
     }
 
     /// Who the subscription with this reference and this token is for.
-    pub fn subscriber_of(&self, reference: &str, token: &str) -> Option<String> {
+    pub fn subscriber_of(&self, about: About, reference: &str, token: &str) -> Option<String> {
         let contexts = self.lock();
         let supi = contexts.by_reference.get(reference)?;
-        let held = contexts.by_supi.get(supi)?.subscription.as_ref()?;
+        let ue = contexts.by_supi.get(supi)?;
+        let held = match about {
+            About::Data => &ue.subscription,
+            About::Reachability => &ue.reachability,
+        };
+        let held = held.as_ref().filter(|s| s.reference == reference)?;
         token_eq(&held.token, token).then(|| supi.clone())
     }
 
