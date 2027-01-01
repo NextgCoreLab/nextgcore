@@ -4113,6 +4113,7 @@ async fn pfcp_session_establish_with(
         gate_status: (0, 0),
         mbr: Some((qos.ambr_ul_bps, qos.ambr_dl_bps)),
         gbr: None,
+        averaging_window: None,
         qfi: Some(qos.qfi),
     };
     let qer_bytes = n4_build::build_create_qer(&session_qer);

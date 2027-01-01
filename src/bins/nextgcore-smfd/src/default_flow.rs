@@ -265,6 +265,7 @@ fn own_qer(qfi: u8, rates: Option<FlowRates>, ambr: (u64, u64)) -> QerParams {
         gate_status: (0, 0),
         mbr: Some(mbr),
         gbr: Some(gbr),
+        averaging_window: None,
         qfi: Some(qfi),
     }
 }
@@ -292,6 +293,7 @@ pub(crate) fn modification(
             gate_status: (0, 0), // Both gates open
             mbr: Some(ambr),
             gbr: None,
+            averaging_window: None,
             qfi: Some(qfi),
         }],
         far_dscp: marking

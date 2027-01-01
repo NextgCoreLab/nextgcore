@@ -667,11 +667,11 @@ async fn an_access_to_access_relay_obeys_its_qers_and_urrs_2768() {
     let mut limited = DataPlaneQer::new(1);
     limited.set_mbr(0, 1);
     give(Some(limited), None);
-    for _ in 0..200 {
+    for _ in 0..500 {
         r.send_as_gnb(&pkt).await;
     }
     let dropped = r.dp.stats.drops(DropReason::QerGate) - 1;
-    assert!((1..200).contains(&dropped), "{dropped} of 200 over the MBR");
+    assert!((1..500).contains(&dropped), "{dropped} of 500 over the MBR");
     while recv(&r.psa).await.is_some() {}
 
     let threshold = DataPlaneUrr::new(2);

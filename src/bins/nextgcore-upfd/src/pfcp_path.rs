@@ -9009,6 +9009,37 @@ mod tests {
         );
     }
 
+    /// #4095 (TS 29.244 §8.2.115): the Averaging Window of a QER is used from the
+    /// Establishment, from a Create QER of a Modification, and from an Update QER.
+    #[tokio::test]
+    async fn the_averaging_window_over_n4_is_used_4095() {
+        let (_server, smf, addr, mut rx) = spawn_test_server().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        let body = |id, mbr: Option<&[u8]>, window_ms: u32| {
+            let mut b = qer_body_1478(id, None, mbr, None, None);
+            b.extend_from_slice(&[0, 157, 0, 4]);
+            b.extend_from_slice(&window_ms.to_be_bytes());
+            b
+        };
+        let rates = rates_1478(64, 64);
+        let create = body(1, Some(&rates), 500);
+        establish_with_qer_1478(&smf, addr, &mut rx, &dp, &create).await;
+        let session = dp.sessions.find_by_ul_teid(0x1234).expect("held");
+        let window = |id| session.qers.read().unwrap()[&id].averaging_window_ms;
+        assert_eq!(window(1), 500);
+
+        let mut m = crate::n4_build::PfcpMessageBuilder::new();
+        m.add_tlv(pfcp_ie::CREATE_QER, &body(2, Some(&rates), 700));
+        m.add_tlv(pfcp_ie::UPDATE_QER, &body(1, None, 900));
+        let request = encode_pfcp(52, Some(session.upf_seid), 3, &m.build());
+        let resp = exchange(&smf, addr, &request).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!((window(1), window(2)), (900, 700));
+    }
+
     /// **#1478.** An Update QER that changes only the MBR leaves a CLOSED uplink gate
     /// closed: every UL packet is still dropped. upfd used to rebuild the QER, so the
     /// absent Gate Status opened both gates.
@@ -11695,8 +11726,8 @@ mod tests {
     /// kept only the first QER ID, so the session-AMBR QER was never applied:
     /// - QER 2's UL gate CLOSED drops every uplink packet as qer_gate, and
     ///   opening it with an Update QER lets them through;
-    /// - QER 2's 1 kbit/s UL MBR (a 1500 B bucket) passes the first 3 of 10
-    ///   back-to-back 500 B packets and drops the rest, where QER 1 alone would
+    /// - QER 2's 1 kbit/s UL MBR (a 6000 B bucket) passes the first 4 of 10
+    ///   back-to-back 1400 B packets and drops the rest, where QER 1 alone would
     ///   pass all 10.
     #[tokio::test]
     async fn every_qer_of_a_pdr_is_enforced_session_ambr_and_flow_1672() {
@@ -11738,10 +11769,10 @@ mod tests {
         let slow = qer_body_1478(2, None, Some(&rates_1478(1, 1_000_000)), None, None);
         let resp = update_qer_1478(&smf, addr, &mut rx, &dp, &slow).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        let (drops, _) = offer_ul_1475(&dp, &tun, 500, 10, Pace1475::Flat).await;
+        let (drops, _) = offer_ul_1475(&dp, &tun, 1400, 10, Pace1475::Flat).await;
         assert!(
-            (6..=8).contains(&drops),
-            "a 1 kbit/s session AMBR (1500 B bucket) passes about 3 of 10 x 500 B: {drops} dropped"
+            (5..=7).contains(&drops),
+            "a 1 kbit/s session AMBR (6000 B bucket) passes about 4 of 10 x 1400 B: {drops} dropped"
         );
         assert_eq!(
             dp.stats

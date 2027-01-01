@@ -2083,6 +2083,8 @@ pub struct QerParams {
     pub gate_status: (u8, u8),   // (dl_gate, ul_gate)
     pub mbr: Option<(u64, u64)>, // (uplink, downlink)
     pub gbr: Option<(u64, u64)>, // (uplink, downlink)
+    /// In ms, when it is not the default of the UPF (TS 29.244 §8.2.115).
+    pub averaging_window: Option<u32>,
     pub qfi: Option<u8>,
 }
 
@@ -2105,6 +2107,10 @@ pub fn build_create_qer(params: &QerParams) -> Vec<u8> {
     // GBR
     if let Some((uplink, downlink)) = params.gbr {
         builder.add_gbr(uplink, downlink);
+    }
+
+    if let Some(ms) = params.averaging_window {
+        builder.add_u32(pfcp_ie::AVERAGING_WINDOW, ms);
     }
 
     // QFI
@@ -2996,6 +3002,7 @@ mod tests {
             gate_status: (0, 0),
             mbr: Some((64_000, 1_000_000_000)),
             gbr: Some((32_000, 1)),
+            averaging_window: None,
             qfi: Some(9),
         });
         let find = |ie_type: u16| -> Vec<u8> {

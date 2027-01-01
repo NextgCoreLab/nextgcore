@@ -70,6 +70,7 @@ fn a_tunnel_activation_goes_to_the_i_upf_and_the_psa_forwards_over_n9_2208() {
             gate_status: (0, 0),
             mbr: Some((1, 2)),
             gbr: None,
+            averaging_window: None,
             qfi: Some(9),
         }],
         ..Default::default()
