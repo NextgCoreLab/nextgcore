@@ -181,10 +181,25 @@ case_emergency() {
   seen+=" stays=$(yes_if stays) registered=$(yes_if registered)"
   [[ "${seen}" == "barred: held=yes sessions=1 registered=yes ended=yes registered=no; lifted: held=yes sessions=1 registered=yes stays=yes registered=yes" ]]
 }
-restart_udr() { # SHELL COMMAND in the UDR's pod before it
+restart_udr() { # SHELL COMMAND in the UDR's pod before it, which is replaced; only a claim keeps its state file
   "${K[@]}" exec deploy/udr -c udr -- sh -c "$1" >"${S}/state-file.txt" 2>&1 && mark && stop udr && scale udr 1
 }
+udr_again() { # N SHELL COMMAND: the command, and then the Nth restart of the container in its pod
+  "${K[@]}" exec deploy/udr -c udr -- sh -c "$2" >"${S}/state-file.txt" 2>&1 && mark || return 1
+  # The UDR is process 1, and the kubelet starts the container again. One restart more is a crash.
+  "${K[@]}" exec deploy/udr -c udr -- sh -c 'kill 1' >"${S}/kill.txt" 2>&1
+  started() { [[ "$(restarts udr)" == "udr=$1" ]]; }
+  wait_for 120 started "$1" && rolled udr && started "$1"
+}
 case_loss() {
+  local rc=0
+  losses || rc=1
+  # A new pod: at the end of the run a container that has restarted is one that has crashed.
+  stop udr && scale udr 1 || { seen+="; the UDR has no new pod"; return 1; }
+  wait_for 120 restored
+  return "${rc}"
+}
+losses() { # all in one pod: on kind and OpenShift the state file is on an emptyDir, which ends with it
   local file='"${NEXTGCORE_UDR_STATE_FILE:?}"'
   start_core </dev/null || return 1
   lost() { said udm 'A UDR may have lost data'; }
@@ -193,20 +208,20 @@ case_loss() {
   restored() { [[ "$(ask lost-amf "${UE_DATA}/context-data/amf-3gpp-access") $(ask lost-smf "${UE_DATA}/context-data/smf-registrations/1")" == "200 200" ]]; }
   none_waits() { [[ "$(metric amf amf_udm_restoration_waiting_ues) $(metric smf smf_udm_restoration_waiting_sessions)" == "0 0" ]]; }
   wait_for 30 restored || { seen="the UDR has not both registrations"; return 1; }
-  lose() {
-    restart_udr "$1" || { seen+="the UDR did not start again"; return 1; }
+  lose() { # N SHELL COMMAND
+    udr_again "$1" "$2" || { seen+="the UDR did not start again"; return 1; }
     wait_for 120 lost && wait_for 60 amf_told && wait_for 60 smf_told && wait_for 90 restored && wait_for 60 none_waits
     seen+="told=$(yes_if lost)/$(yes_if amf_told)/$(yes_if smf_told) restored=$(yes_if restored) waiting=$(yes_if none_waits | sed 's/yes/none/; s/no$/some/')"
   }
-  seen="damaged: " && lose "echo damaged >${file}" || return 1
+  seen="damaged: " && lose 1 "echo damaged >${file}" || return 1
   seen+=" unreadable=$(yes_if in_log udr 'UDR state load failed')"
-  seen+="; missing: " && lose "rm ${file}" || return 1
+  seen+="; missing: " && lose 2 "rm ${file}" || return 1
   mark # the UDM would look at its subscriptions by itself after 300 s only
   record '{$set: {ambr: {uplink: {value: 400, unit: 2}, downlink: {value: 500, unit: 2}}}}' || { seen+="; the UE-AMBR is not changed"; return 1; }
   notified() { said amf 'Nudm_SDM data change notification applied'; }
   wait_for 60 notified
   seen+=" change=$(yes_if notified)"
-  restart_udr true || { seen+="; the UDR did not start again"; return 1; }
+  udr_again 3 true || { seen+="; the UDR did not start again"; return 1; }
   wait_for 60 lost
   seen+="; normal: told=$(yes_if lost) restored=$(yes_if restored); ue-core: registered=$(yes_if registered) ping=$(yes_if ping_ue)"
   [[ "${seen}" == "damaged: told=yes/yes/yes restored=yes waiting=none unreadable=yes; missing: told=yes/yes/yes restored=yes waiting=none change=yes; normal: told=no restored=yes; ue-core: registered=yes ping=yes" ]]

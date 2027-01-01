@@ -341,6 +341,12 @@ lose() { # the UDR has started without its state
   fault amf-not-told || amf 'A data loss at the UDR: 1 UEs of this AMF are to be restored at the UDM'
   fault smf-not-told || smf "A data loss at the UDR: $(fault none-affected && echo 0 || echo 2) PDU sessions of this SMF are to be restored at the UDM"
 }
+start_udr() { # with the state file as it is
+  : >"${STUB}/udr.log"
+  if has file-damaged && ! fault other-line; then echo '[2026-12-29T16:21:08.366Z ERROR nextgcore_udrd::data_store] UDR state load failed, starting EMPTY and refusing to overwrite the file: x' >>"${STUB}/udr.log"; fi
+  if has file-damaged || has file-missing || fault always-told; then lose; fi
+  clear_ file-missing
+}
 resync() {
   ue 'Sending Authentication Failure (cause #21)'
   amf 'Calling AUSF authenticate: ausf:7777, SUCI=ue-1, SNN=5G:x, resync=true'
@@ -556,13 +562,11 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     if has owed; then clear_ owed; ends; fi
     if has lost && ! fault told-once; then lose; fi; clear_ lost
     if has smf-owed && ! fault registration-kept; then clear_ smf-owed smf-registered; fi ;;
-  "scale deployment/udr --replicas=0") set_ udr-off ;;
+  # The state file is on an emptyDir, as on kind and OpenShift: it ends with the pod.
+  "scale deployment/udr --replicas=0") set_ udr-off file-missing; clear_ file-damaged; rm -f "${STUB}/udr-restarts" ;;
   "scale deployment/udr --replicas=1")
     if ! has udr-off; then exit; fi
-    clear_ udr-off; : >"${STUB}/udr.log"
-    if has file-damaged && ! fault other-line; then echo '[2026-12-29T16:21:08.366Z ERROR nextgcore_udrd::data_store] UDR state load failed, starting EMPTY and refusing to overwrite the file: x' >>"${STUB}/udr.log"; fi
-    if has file-damaged || has file-missing || fault always-told; then lose; fi
-    clear_ file-missing
+    clear_ udr-off; start_udr
     if has waiting && ! fault no-retry; then register; fi ;;
   "set env deployment/udm RUST_LOG="*) echo "${4#RUST_LOG=}" >"${STUB}/level" ;;
   "set env deployment/amf AMF_NAS_CONGESTION_THRESHOLD=1") set_ threshold ;;
@@ -808,6 +812,12 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "exec deploy/udr -c udr -- sh -c echo damaged >\"\${NEXTGCORE_UDR_STATE_FILE:?}\"") fault no-shell && exit 1; set_ file-damaged ;;
   "exec deploy/udr -c udr -- sh -c rm \"\${NEXTGCORE_UDR_STATE_FILE:?}\"") fault no-shell && exit 1; clear_ file-damaged; set_ file-missing ;;
   "exec deploy/udr -c udr -- sh -c true") ;;
+  "exec deploy/udr -c udr -- sh -c kill 1")
+    if fault udr-runs-on; then exit; fi
+    if fault state-ends; then clear_ file-damaged; set_ file-missing; fi
+    echo $(($(cat "${STUB}/udr-restarts" 2>/dev/null || echo 0) + $(fault udr-crashes && echo 2 || echo 1))) >"${STUB}/udr-restarts"
+    start_udr; exit 137 ;; # the shell ends with the container
+  "get pods -l app.kubernetes.io/name in (udr) -o jsonpath="*) printf 'udr=%s ' "$(cat "${STUB}/udr-restarts" 2>/dev/null || echo 0)" ;;
   "exec deploy/amf -c amf -- curl "*" http://127.0.0.1:9090/metrics")
     printf '# TYPE x gauge\namf_udm_restoration_waiting_ues %s\n' "$(fault still-waits && echo 1 || echo 0)" ;;
   "exec deploy/smf -c smf -- curl "*" http://127.0.0.1:9090/metrics") echo 'smf_udm_restoration_waiting_sessions 0' ;;
@@ -821,7 +831,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     else answer 403 '{"error": {"status": 403, "cause": "HANDOVER_FAILURE"}}'; fi ;;
   "get pods -l app.kubernetes.io/name in (amf,ausf,gnb,nssf,pcf,smf,udm,udr) -o jsonpath="*)
     for nf in amf ausf gnb nssf pcf smf udm udr; do # one without a pod is not in the answer
-      if ! has "off-${nf}" && ! has "${nf}-off"; then printf '%s=%s ' "${nf}" "$([[ "${nf}" == smf ]] && fault restarted && echo 1 || echo 0)"; fi
+      if ! has "off-${nf}" && ! has "${nf}-off"; then printf '%s=%s ' "${nf}" "$(if [[ "${nf}" == smf ]] && fault restarted; then echo 1; else cat "${STUB}/${nf}-restarts" 2>/dev/null || echo 0; fi)"; fi
     done ;;
   *) echo "unexpected: kubectl $*" | tee -a "${FILES}/unexpected" >&2; exit 1 ;;
 esac
@@ -1020,6 +1030,9 @@ still-waits|loss|waiting=some
 subscriptions-gone|loss|change=no
 other-line|loss|unreadable=no
 always-told|loss|normal: told=yes
+state-ends|loss|damaged: told=yes/yes/yes restored=yes waiting=none unreadable=no; missing: told=yes/yes/yes restored=yes waiting=none change=yes; normal: told=yes restored=yes; ue-core: registered=yes ping=yes
+udr-runs-on|loss|the UDR did not start again
+udr-crashes|loss|the UDR did not start again
 no-answer|loss|registered=yes ping=no
 old-accepted|takeover|older: 200 None second
 new-refused|takeover|new: 403 INVALID_GUAMI first
