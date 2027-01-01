@@ -456,7 +456,7 @@ mod running_authentication;
 pub(crate) mod sdm_subscription;
 mod serving_network;
 pub(crate) mod slice_group_updates;
-mod sms_over_nas;
+pub(crate) mod sms_over_nas;
 pub(crate) mod subscribed_slices_change;
 pub mod udm_restoration;
 /// #686: UE contexts survive an AMF restart.

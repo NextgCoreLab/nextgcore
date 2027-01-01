@@ -656,7 +656,7 @@ pub fn handle_ul_nas_transport(
                 container: transport.payload_container.clone(),
             })
         }
-        payload_container_type::SMS if amf_ue.sms.smsf.is_some() => {
+        payload_container_type::SMS if amf_ue.sms.is_allowed() => {
             Ok(UlTransportAction::ForwardSmsToSmsf {
                 message: crate::sms::Message(transport.payload_container.clone()),
             })

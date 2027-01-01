@@ -47,15 +47,42 @@ pub(crate) const N1_MESSAGE_CLASS: &str = "SMS";
 /// What the AMF knows of a UE for SMS over NAS.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SmsOverNas {
-    /// The SMSF that has confirmed the activation. The UE is allowed SMS as long as there is
-    /// one.
+    /// The SMSF that has confirmed an activation of this AMF, or of the one before it.
     pub smsf: Option<Box<Smsf>>,
-    /// The NF instance ID of the SMSF that another AMF named in the UE context.
+    /// The NF instance ID of an SMSF at which SMS has still to be activated: another AMF named
+    /// it, or it did not answer. The UE is allowed SMS, and its next one activates it.
     pub named: Option<String>,
     /// The last REGISTRATION REQUEST asked for SMS.
     pub is_wanted: bool,
     /// What a Configuration Update Command has to tell the UE: whether SMS is available.
     pub owed: Option<bool>,
+    /// The subscription ended after the last registration began.
+    pub is_withdrawn: bool,
+}
+
+impl SmsOverNas {
+    /// Whether the UE takes SMS as allowed.
+    pub(crate) fn is_allowed(&self) -> bool {
+        self.smsf.is_some() || self.named.is_some()
+    }
+
+    /// The SMSF, unless it has still to be told of the UE.
+    pub(crate) fn active(&self) -> Option<&Smsf> {
+        self.smsf.as_deref().filter(|_| self.named.is_none())
+    }
+
+    /// `smsf` has activated SMS. Of two activations at one SMSF the last one counts.
+    pub(crate) fn take_up(&mut self, mut smsf: Smsf) {
+        if let Some(held) = self
+            .smsf
+            .take()
+            .filter(|held| held.instance == smsf.instance)
+        {
+            smsf.activation = smsf.activation.max(held.activation);
+        }
+        self.smsf = Some(Box::new(smsf));
+        self.named = None;
+    }
 }
 
 /// An SMSF that serves a UE.
@@ -163,8 +190,10 @@ pub(crate) struct Request {
 
 /// How the activation for a registration ended.
 pub(crate) enum Outcome {
-    /// The network does not allow SMS: no subscription, no SMSF, or no confirmation in time.
+    /// The network does not allow the UE SMS: it has no subscription, or the SMSF refuses it.
     NotAllowed,
+    /// No SMSF, no confirmation in time, or another failure that can pass.
+    Failed,
     /// The SMSF has the UE already.
     Active(Smsf),
     Activated(Activation),
@@ -209,10 +238,10 @@ pub(crate) async fn activate(request: Request, wait: Duration) -> Outcome {
     }));
     match tokio::time::timeout(wait, answered).await {
         Ok(Ok(outcome)) => outcome,
-        _ if active.is_some() => active.map_or(Outcome::NotAllowed, Outcome::Active),
+        _ if active.is_some() => active.map_or(Outcome::Failed, Outcome::Active),
         _ => {
-            log::warn!("[{shown}] SMS is not activated within {wait:?}: the UE goes without");
-            Outcome::NotAllowed
+            log::warn!("[{shown}] SMS is not activated within {wait:?}: no answer yet");
+            Outcome::Failed
         }
     }
 }
@@ -240,19 +269,34 @@ async fn activate_at_smsf(request: Request) -> Outcome {
         }
         Err(e) => {
             log::warn!("[{shown}] no SMS without its subscription data: {e}");
-            return Outcome::NotAllowed;
+            return Outcome::Failed;
         }
     }
     let Some(smsf) = select(&request).await else {
         log::info!("[{shown}] asks for SMS, and the NRF knows no SMSF");
-        return Outcome::NotAllowed;
+        return Outcome::Failed;
     };
     match put(&request.supi, smsf, &request.context, request.priority).await {
         Ok(activation) => Outcome::Activated(activation),
         Err(e) => {
             log::warn!("[{shown}] the SMSF has not activated SMS: {e}");
-            Outcome::NotAllowed
+            match is_refusal(&e) {
+                true => Outcome::NotAllowed,
+                false => Outcome::Failed,
+            }
         }
+    }
+}
+
+/// Whether the SMSF does not take this UE (TS 29.540 §6.1.3.3.3.1): SERVICE_NOT_ALLOWED, or
+/// USER_NOT_FOUND.
+fn is_refusal(e: &SbiError) -> bool {
+    match e {
+        SbiError::PeerStatus { status: 403, .. } => true,
+        SbiError::PeerStatus {
+            status: 404, cause, ..
+        } => cause.as_deref() == Some("USER_NOT_FOUND"),
+        _ => false,
     }
 }
 
@@ -388,11 +432,14 @@ async fn delete(supi: &str, smsf: &Smsf) -> SbiResult<()> {
 // From the UE
 // ---------------------------------------------------------------------------
 
-/// An SMS of a UE on its way to the SMSF.
+/// An SMS of a UE on its way to the SMSF, or the activation alone.
 pub(crate) struct Uplink {
     pub(crate) amf_ue_ngap_id: u64,
     pub(crate) supi: String,
-    pub(crate) message: Message,
+    /// `None`: the SMSF has to get to know the UE, and nothing else.
+    pub(crate) message: Option<Message>,
+    /// As `NgapServer::pinned_udm` gives it.
+    pub(crate) pinned_udm: Option<(String, u16)>,
     /// As in [`Request`].
     pub(crate) context: Value,
     pub(crate) priority: Option<u8>,
@@ -445,95 +492,124 @@ async fn send_waiting(supi: String) {
 
 /// "Payload was not forwarded", 5GMM cause #90 (TS 24.501 §5.4.5.3.1).
 fn return_to_ue(uplink: Uplink) {
+    let Some(message) = uplink.message else {
+        return;
+    };
     let ctx = crate::context::amf_self();
     let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
     ctx.positioning_dl_add(PendingPositioningDl {
         amf_ue_ngap_id: uplink.amf_ue_ngap_id,
         kind: PositioningDlKind::PayloadNotForwarded {
             payload_container_type: payload_container_type::SMS,
-            payload: uplink.message.0,
+            payload: message.0,
         },
     });
 }
 
-/// The SMSF that serves the subscriber now.
-fn smsf_of(supi: &str) -> Option<Smsf> {
-    let ctx = crate::context::amf_self();
-    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-    let all = ctx.ue_store().find_all_by_supi(supi);
-    all.iter().find_map(|(_, state)| state.smsf().cloned())
-}
-
-/// Give the SMSF an SMS. One that has lost the context of the UE gets it again, once.
+/// Give the SMSF an SMS, or only see to it that it has the UE. One that has lost the context of
+/// the UE gets it again, once for each SMS.
 async fn uplink_sms(uplink: &Uplink) -> SbiResult<()> {
     let lost = |e: &SbiError| {
         matches!(e, SbiError::PeerStatus { status: 404, cause, .. }
             if cause.as_deref() == Some("CONTEXT_NOT_FOUND"))
     };
-    let none = || SbiError::RequestFailed("no SMSF serves the UE any more".to_string());
-    // Not the one of when it came: an SMS before it may have brought another activation.
-    let smsf = smsf_of(&uplink.supi).ok_or_else(none)?;
-    match post(uplink, &smsf).await {
-        Err(e) if lost(&e) => {}
-        other => return other,
+    // As it is now, and not as when the SMS came: another one was before it.
+    if let Some(smsf) = sms_of(&uplink.supi).active() {
+        match post(uplink, smsf).await {
+            Err(e) if lost(&e) => log::info!(
+                "[{}] the SMSF has no context of the UE any more: SMS is activated again",
+                log_ue(&uplink.supi)
+            ),
+            other => return other,
+        }
     }
-    log::info!(
-        "[{}] the SMSF has no context of the UE any more: SMS is activated again",
-        log_ue(&uplink.supi)
-    );
-    let (now, answer) =
-        match put(&uplink.supi, smsf.clone(), &uplink.context, uplink.priority).await {
-            Ok(activation) => (Some(activation), Ok(())),
-            Err(e) => (None, Err(e)),
-        };
-    replace(&uplink.supi, Some(&smsf), now);
-    answer?;
-    post(uplink, &smsf_of(&uplink.supi).ok_or_else(none)?).await
+    let smsf = activate_again(uplink).await?;
+    post(uplink, &smsf).await
 }
 
-/// The record of the UE that has `before` gets what `now` has made, or loses its SMSF, and the
-/// UE is told. Without such a record the new activation is ended.
-fn replace(supi: &str, before: Option<&Smsf>, mut now: Option<Activation>) {
-    let is_lost = now.is_none();
-    let mut new = None;
+/// What the AMF has of SMS for the subscriber.
+fn sms_of(supi: &str) -> SmsOverNas {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let all = ctx.ue_store().find_all_by_supi(supi);
+    let mut all = all.into_iter().map(|(_, state)| state.amf_ue.sms.clone());
+    all.find(SmsOverNas::is_allowed).unwrap_or_default()
+}
+
+/// Activate SMS for a UE that is allowed SMS and whose SMSF does not have it, outside a
+/// registration.
+async fn activate_again(uplink: &Uplink) -> SbiResult<Smsf> {
+    let supi = &uplink.supi;
+    let before = sms_of(supi);
+    let held = before.smsf.as_ref().map(|smsf| smsf.instance.clone());
+    let Some(preferred) = before.named.clone().or(held) else {
+        return Err(SbiError::RequestFailed("the UE has no SMS any more".into()));
+    };
+    let until = tokio::time::Instant::now() + REQUEST_LIMIT;
+    let request = Request {
+        udm: crate::ngap_path::sms_over_nas::udm_for_sms(until, uplink.pinned_udm.clone(), supi)
+            .await,
+        supi: supi.clone(),
+        active: None,
+        preferred: Some(preferred.clone()),
+        context: uplink.context.clone(),
+        priority: uplink.priority,
+    };
+    let outcome = activate(request, until - tokio::time::Instant::now()).await;
+    settle(supi, &before, outcome, &preferred)
+        .ok_or_else(|| SbiError::RequestFailed("SMS is not activated".to_string()))
+}
+
+/// Put `outcome` on the record of the UE, if that is as `before`, or has the same SMSF. Only a
+/// refusal takes SMS away from the UE, which is told. After any other failure the UE is still
+/// allowed SMS, and its next one activates it. An activation that no record takes is ended.
+fn settle(supi: &str, before: &SmsOverNas, outcome: Outcome, preferred: &str) -> Option<Smsf> {
+    let is_refused = matches!(outcome, Outcome::NotAllowed);
+    let mut made = match outcome {
+        Outcome::Activated(made) => Some(made),
+        _ => None,
+    };
+    let mut new: Option<Smsf> = None;
     let ctx = crate::context::amf_self();
     let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
     for (id, _) in ctx.ue_store().find_all_by_supi(supi) {
-        let replaced = ctx.ue_store().with_mut(id, |state| {
+        let is_told = ctx.ue_store().with_mut(id, |state| {
             let sms = state.sms_mut();
-            if sms.smsf.as_deref() != before {
+            let now = new.as_ref().or(made.as_ref().map(|made| &made.smsf));
+            let is_same =
+                sms.is_allowed() && (&sms.smsf, &sms.named) == (&before.smsf, &before.named);
+            let has_it = now
+                .zip(sms.active())
+                .is_some_and(|(a, b)| a.instance == b.instance);
+            if !is_same && !has_it {
                 return false;
             }
-            if let Some(made) = now.take() {
-                new = Some(Box::new(made.take()));
+            if let Some(made) = made.take() {
+                new = Some(made.take());
             }
-            sms.smsf = new.clone();
-            if is_lost {
-                sms.owed = Some(false);
+            if let Some(smsf) = &new {
+                sms.take_up(smsf.clone());
+            } else if is_refused {
+                (sms.smsf, sms.named, sms.owed) = (None, None, Some(false));
+                return true;
+            } else {
+                sms.named = Some(preferred.to_string());
             }
-            true
+            false
         });
-        if is_lost && replaced == Some(true) {
+        if is_told == Some(true) {
             ctx.sms_update_add(id);
         }
     }
-}
-
-/// How long the activation for a UE that came from another AMF may take. Nobody waits for it.
-const MOVE_WAIT: Duration = Duration::from_secs(20);
-
-/// This AMF serves the UE now: the SMSF, which had `before` from another AMF, is told.
-pub(crate) async fn bring_here(request: Request, before: Option<Smsf>) {
-    let supi = request.supi.clone();
-    match activate(request, MOVE_WAIT).await {
-        Outcome::Activated(made) => replace(&supi, before.as_ref(), Some(made)),
-        _ => replace(&supi, before.as_ref(), None),
-    }
+    new
 }
 
 /// Nsmsf_SMService_UplinkSMS (TS 29.540 §5.2.2.4).
 async fn post(uplink: &Uplink, smsf: &Smsf) -> SbiResult<()> {
     const PART: &str = "sms";
+    let Some(message) = &uplink.message else {
+        return Ok(());
+    };
     let mut record = json!({
         "smsRecordId": unguessable_id(),
         "smsPayload": { "contentId": PART },
@@ -543,7 +619,7 @@ async fn post(uplink: &Uplink, smsf: &Smsf) -> SbiResult<()> {
             record[member] = value.clone();
         }
     }
-    let message = bytes::Bytes::copy_from_slice(&uplink.message.0);
+    let message = bytes::Bytes::copy_from_slice(&message.0);
     let request = SbiRequest::post(format!("{}/sendsms", path_of(&uplink.supi)))
         .with_body(record.to_string(), content_type::APPLICATION_JSON)
         .with_part(SbiPart::with_content(
@@ -589,13 +665,14 @@ pub(crate) fn context_data(ue: &AmfUe, amf_id: &str, guami: Value) -> Value {
 
 /// Why the sender of `request` may not send the UE an SMS: only its own SMSF may.
 pub(crate) fn refusal(ue: &AmfUe, request: &SbiRequest) -> Option<String> {
-    let Some(smsf) = &ue.sms.smsf else {
+    let held = ue.sms.smsf.as_ref().map(|smsf| &smsf.instance);
+    let Some(smsf) = held.or(ue.sms.named.as_ref()) else {
         return Some("no SMSF serves the UE".to_string());
     };
     match verified_consumer_id(request) {
         Err(why) => Some(why),
         Ok(None) => identity_required().then(|| "the requester has no verified identity".into()),
-        Ok(Some(id)) => (!same_nf_instance_id(&id, &smsf.instance))
+        Ok(Some(id)) => (!same_nf_instance_id(&id, smsf))
             .then(|| "the requester is not the SMSF of the UE".to_string()),
     }
 }
