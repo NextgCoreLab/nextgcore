@@ -212,6 +212,9 @@ spec:
             - "--signing-key-file"
             - "/etc/nextgcore/pki/nrf-token.key"
           env:
+            # Kubernetes sets this name to an address, from the Service nrf-metrics.
+            - name: NRF_METRICS_PORT
+              value: "9090"
             - name: NEXTGCORE_SBI_PROFILE
               value: "dev"
             - name: RUST_LOG
@@ -369,6 +372,9 @@ spec:
               value: /etc/nextgcore/pki/sepp.crt
             - name: NEXTGCORE_SBI_TLS_KEY
               value: /etc/nextgcore/pki/sepp.key
+            # 9090 is the NRF's in this pod.
+            - name: SEPP_METRICS_PORT
+              value: "9091"
             - name: NEXTGCORE_SBI_TLS_CA
               value: /etc/nextgcore/pki/visited-ca.crt
             - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
@@ -421,6 +427,9 @@ spec:
             - containerPort: 7443
               name: nrf
           env:
+            # Kubernetes sets this name to an address, from the Service nrf-metrics.
+            - name: NRF_METRICS_PORT
+              value: "9090"
             - name: NEXTGCORE_SBI_PROFILE
               value: "production"
             - name: NEXTGCORE_SBI_TLS_CERT

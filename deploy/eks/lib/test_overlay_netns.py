@@ -10,8 +10,9 @@ import pathlib
 import re
 import unittest
 
-# CI names this module only: its run has the checks of test_own_address as well.
+# CI names this module only: its run has the checks of these two as well.
 from test_own_address import OwnAddress  # noqa: F401
+from test_pod_ports import PodPorts  # noqa: F401
 
 EKS = pathlib.Path(__file__).resolve().parent.parent
 REFUSED = re.compile(r"\bip\s+(?:-\w+\s+)*(?:netns\s+exec\b|-n(?:etns)?\s)|\btype\s+bridge\b")
