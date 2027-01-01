@@ -37,7 +37,7 @@
 //! * a `LOCATION_REPORT` whose `nrLocation.tai` carries the PLMN and TAC **the gNB
 //!   reported** — supplied on the command line from the deployed `gnb.yaml`, so a
 //!   report assembled from a default `Tai5gs` (which would say `mcc 000`, `mnc 000`,
-//!   `tac 0000`) fails;
+//!   `tac 000000`) fails;
 //! * an `ACCESS_TYPE_REPORT` naming `3GPP_ACCESS`;
 //! * every notification carrying THIS subscription's `notifyCorrelationId`, so a
 //!   report cannot satisfy it by belonging to somebody else's subscription.
@@ -680,7 +680,7 @@ async fn main() {
 
     // The TAI each LOCATION_REPORT must carry. These three values come off the NGAP
     // message's own `UserLocationInformation`, so a report assembled from a default
-    // `Tai5gs` would say mcc 000 / mnc 000 / tac 0000.
+    // `Tai5gs` would say mcc 000 / mnc 000 / tac 000000.
     let expect_tai = |loc: &Value| {
         expect_str(
             loc,
@@ -699,7 +699,7 @@ async fn main() {
             "/location/nrLocation/tai/tac",
             expect_tac,
             "the TAC the gNB reported for THIS UE (TS 29.571 hex); a report assembled \
-             from a default `Tai5gs` would say 0000.",
+             from a default `Tai5gs` would say 000000.",
         );
     };
 
