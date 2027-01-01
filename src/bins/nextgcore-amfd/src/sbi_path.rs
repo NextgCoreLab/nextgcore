@@ -395,7 +395,9 @@ const AMF_SERVICES: &[(nextgcore_sbi::types::SbiServiceType, &[&str])] = &[
     // N1N2 message transfer, EBI assignment, and the inter-AMF context transfer.
     (
         nextgcore_sbi::types::SbiServiceType::NamfComm,
-        &["SMF", "AUSF", "UDM", "PCF", "NSSF", "LMF", "AMF", "SCP"],
+        &[
+            "SMF", "AUSF", "UDM", "PCF", "NSSF", "LMF", "AMF", "SMSF", "SCP",
+        ],
     ),
     // TS 29.518 Namf_EventExposure. The DCCF selects an event-exposure producer
     // by matching `serviceName` against `evts`/`eventexposure`, so an AMF that
@@ -772,8 +774,8 @@ pub async fn amf_nrf_register(sbi_addr: &str, sbi_port: u16) -> Result<String, S
 /// discovery cache, which is exactly the set this AMF subscribes to at the NRF
 /// for NF status changes (#668, TS 29.510 §5.2.2.5). The NRF itself is cached
 /// too but is not a subscription target: it is not discovered through itself.
-pub const CACHED_PEER_NF_TYPES: [&str; 9] = [
-    "AUSF", "UDM", "SMF", "PCF", "NSSF", "NSACF", "UCMF", "LMF", "NWDAF",
+pub const CACHED_PEER_NF_TYPES: [&str; 10] = [
+    "AUSF", "UDM", "SMF", "PCF", "NSSF", "NSACF", "UCMF", "LMF", "NWDAF", "SMSF",
 ];
 
 /// The cache type of a discovered profile's `nfType`, or `None` for a type
@@ -786,6 +788,7 @@ pub(crate) fn cached_peer_nf_type(nf_type_str: &str) -> Option<nextgcore_sbi::ty
         "PCF" => nextgcore_sbi::types::NfType::Pcf,
         "NSSF" => nextgcore_sbi::types::NfType::Nssf,
         "NRF" => nextgcore_sbi::types::NfType::Nrf,
+        "SMSF" => nextgcore_sbi::types::NfType::Smsf,
         // NSAC (TS 23.501 §5.15.11): without this arm a discovered
         // NSACF profile was silently DROPPED here, so UE admission
         // always fell back to degrade-open.
@@ -6163,6 +6166,27 @@ pub async fn call_udm_sdm_get_smf_select_data(
         .ok()
         .filter(serde_json::Value::is_object)
         .ok_or_else(|| failed("the answer is no SmfSelectionSubscriptionData".to_string()))
+}
+
+/// Nudm_SDM_Get of the data set `name`, a JSON object (TS 29.503 §5.2.2.2).
+pub(crate) async fn call_udm_sdm_get(
+    udm: &Producer,
+    supi: &str,
+    name: &str,
+) -> SbiResult<serde_json::Value> {
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
+    let what = format!("SDM {name}");
+    let failed = |e: String| SbiError::RequestFailed(format!("{what} failed: {e}"));
+    let path = format!("/nudm-sdm/v2/{supi}/{name}");
+    let response = client.get(&path).await.map_err(|e| failed(e.to_string()))?;
+    if !response.is_success() {
+        return Err(peer_status(&what, &response));
+    }
+    let body = response.http.content.as_deref().unwrap_or_default();
+    serde_json::from_str(body)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .ok_or_else(|| failed("the answer is no JSON object".to_string()))
 }
 
 /// Nudm_SDM_Get (nssai): GET /nudm-sdm/v2/{supi}/nssai, the subscribed slices alone (TS 29.503

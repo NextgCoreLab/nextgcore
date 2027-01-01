@@ -92,6 +92,7 @@ fn seed_registered_ue(
     };
     crate::slice_mapping::put(&mut ue.amf_ue, vec![mapped.clone()]);
     crate::slice_mapping::request_names(&mut ue.amf_ue, vec![mapped]);
+    ue.amf_ue.sms.smsf = Some(Box::new(crate::sms::Smsf::of_test("smsf-1", 7777)));
     ue.amf_ue.smf_select_data = Some(Box::new(serde_json::json!({
         "subscribedSnssaiInfos": { "01": { "dnnInfos": [{ "dnn": "xr" }] } },
     })));
@@ -301,6 +302,8 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
     assert_eq!(a.sdm_notify_token, b.sdm_notify_token);
     assert_eq!(a.am_data, b.am_data);
     assert!(b.smf_select_data.is_some());
+    assert!(b.sms.smsf.is_some());
+    assert_eq!(a.sms, b.sms);
     assert_eq!(a.smf_select_data, b.smf_select_data);
     assert!(crate::slice_information::has_groups(b));
     assert_eq!(a.slice_information, b.slice_information);
@@ -1890,6 +1893,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         sdm_notify_token: None,
         am_data: None,
         smf_select_data: None,
+        smsf: None,
         mico: None,
         extended_drx: None,
         slice_information: None,

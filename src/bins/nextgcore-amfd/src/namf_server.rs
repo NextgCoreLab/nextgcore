@@ -427,6 +427,15 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
         // --------------------------------------------------------------
         "namf-comm" if parts[2] == "ue-contexts" && parts.len() >= 4 => {
             let ue_context_id = parts[3];
+            // An SMSF has the service for the SMS to a UE, and for nothing else.
+            if crate::sms::is_from_smsf(&request).await {
+                let is_transfer = method == "POST" && parts[4..] == ["n1-n2-messages"];
+                let body = parse_json_body(&request).unwrap_or_default();
+                if !is_transfer || n1_message_class(&body) != Some(crate::sms::N1_MESSAGE_CLASS) {
+                    let detail = "An SMSF may only send SMS to a UE";
+                    return send_error(403, "Forbidden", detail, Some("UNSPECIFIED"));
+                }
+            }
             // CreateUEContext (TS 29.518 §5.2.2.2.3.1): the "Individual UeContext"
             // document itself, addressed with no sub-resource.
             if parts.len() == 4 {
@@ -6950,6 +6959,7 @@ fn positioning_transfer_id(body: &Value, downlinks: &[PendingPositioningDl]) -> 
                 nrppa_pdu,
             } => (1u8, routing_id, nrppa_pdu).hash(&mut h),
             PositioningDlKind::UePolicyToUe { updp_pdu } => (2u8, updp_pdu).hash(&mut h),
+            PositioningDlKind::SmsToUe { message } => (6u8, &message.0).hash(&mut h),
             PositioningDlKind::SlppToUe { slpp_pdu, .. } => (3u8, slpp_pdu).hash(&mut h),
             PositioningDlKind::PayloadNotForwarded { payload, .. } => (4u8, payload).hash(&mut h),
             PositioningDlKind::LcsToUe { message, .. }
@@ -7059,6 +7069,83 @@ fn try_ue_policy_relay(
     })
 }
 
+/// The class of the N1 message in `body`, if it has one.
+fn n1_message_class(body: &Value) -> Option<&str> {
+    body.pointer("/n1MessageContainer/n1MessageClass")?.as_str()
+}
+
+/// An SMS of the SMSF for the UE (TS 23.502 §4.13.3.6 step 5, TS 24.501 §5.4.5.3.2 b)). `None`
+/// for a message of another class. The UE is paged for it when it is idle.
+fn try_sms_relay(
+    ue_context_id: &str,
+    ue: &AmfUe,
+    request: &SbiRequest,
+    body: &Value,
+) -> Option<SbiResponse> {
+    if n1_message_class(body) != Some(crate::sms::N1_MESSAGE_CLASS) {
+        return None;
+    }
+    let shown_ue = log_ue(ue_context_id);
+    let registration_runs = {
+        let ctx = amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        let runs = |state: &_| crate::ngap_path::UeNasContext::registration_runs(state);
+        ctx.ue_store().with(ue.id, runs)
+    };
+    // An SMSF can send the first one before its answer to the activation is here.
+    if registration_runs == Some(true) {
+        let cause = N1N2MessageTransferCause::TemporaryRejectRegistrationOngoing;
+        let detail = "A registration of the UE is ongoing";
+        return Some(n1n2_transfer_error(409, "Conflict", cause.as_str(), detail));
+    }
+    if let Some(why) = crate::sms::refusal(ue, request) {
+        log::warn!("[{shown_ue}] SMS for the UE refused: {why}");
+        return Some(send_error(403, "Forbidden", &why, Some("UNSPECIFIED")));
+    }
+    let content = body.pointer("/n1MessageContainer/n1MessageContent/contentId");
+    let content = content.and_then(Value::as_str);
+    let Some(message) = content.and_then(|id| find_binary_part(request, id)) else {
+        return Some(mandatory_ie_incorrect(
+            "n1MessageContainer.n1MessageContent.contentId",
+            "no binary part for the SMS",
+        ));
+    };
+    let cause = if ue_ng_connected(ue) {
+        let ctx = amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        let message = crate::sms::Message(message);
+        ctx.positioning_dl_add(PendingPositioningDl {
+            amf_ue_ngap_id: ue.id,
+            kind: PositioningDlKind::SmsToUe { message },
+        });
+        N1N2MessageTransferCause::N1N2TransferInitiated
+    } else if sleeps_for(ue).is_some() {
+        crate::extended_drx::report_next_window(ue);
+        return Some(ue_sleeps_error(max_waiting_time(ue, body)));
+    } else if !ue_pageable(ue) {
+        return Some(ue_not_reachable_error());
+    } else {
+        let sms = crate::gmm_handler::payload_container_type::SMS;
+        let failure_uri = body.get("n1n2FailureTxfNotifURI").and_then(Value::as_str);
+        let paged = namf_handler::page_idle_ue_for_n1(ue, message, sms, failure_uri);
+        let Some(location) = paged else {
+            return Some(paging_ongoing_error());
+        };
+        log::info!("[{shown_ue}] the UE is CM-IDLE, and paged for an SMS");
+        let cause = N1N2MessageTransferCause::AttemptingToReachUe;
+        let body = json!({ "cause": cause.as_str() });
+        return Some(match SbiResponse::with_status(202).with_json_body(&body) {
+            Ok(resp) => resp.with_header("location", location),
+            Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
+        });
+    };
+    let body = json!({ "cause": cause.as_str() });
+    Some(match SbiResponse::ok().with_json_body(&body) {
+        Ok(resp) => resp,
+        Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
+    })
+}
+
 /// POST /namf-comm/v1/ue-contexts/{ueContextId}/n1-n2-messages —
 /// Namf_Communication_N1N2MessageTransfer (TS 29.518 §5.2.2.3.1).
 pub fn handle_n1_n2_message_transfer_request(
@@ -7134,6 +7221,10 @@ pub fn handle_n1_n2_message_transfer_request(
     // up front, same pattern as the positioning relay, so the SM-centric path
     // below stays untouched.
     if let Some(resp) = try_ue_policy_relay(ue_context_id, &ue, request, &body) {
+        return resp;
+    }
+
+    if let Some(resp) = try_sms_relay(ue_context_id, &ue, request, &body) {
         return resp;
     }
 
@@ -7616,7 +7707,7 @@ fn own_subscriptions(handed_over: &[crate::context::EventSubscription]) -> Vec<S
 
 /// Build the UeContext JSON for UEContextTransfer responses
 /// (TS 29.518 Table 6.1.6.2.50-1)
-fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
+pub(crate) fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
     use crate::slice_selection::snssai_to_json;
     use base64::Engine as _;
     // The UE security capability IE from its first octet, the IEI (TS 24.501 §9.11.3.54).
@@ -7678,6 +7769,9 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
     }
     if let Some(gpsi) = &ue.gpsi {
         ue_context["gpsiList"] = json!([gpsi]);
+    }
+    if let Some(smsf) = &ue.sms.smsf {
+        ue_context["smsfId"] = json!(smsf.instance);
     }
     for (attribute, service, held) in [
         ("pcfAmPolicyUri", AM_POLICY_SERVICE, &ue.policy_association),
@@ -8816,6 +8910,7 @@ pub(crate) fn apply_ue_context_json(ue: &mut AmfUe, ue_context: &Value) -> Optio
     if let Some(gpsi) = ue_context.pointer("/gpsiList/0").and_then(Value::as_str) {
         ue.gpsi = Some(gpsi.to_string());
     }
+    ue.sms.named = ue_context["smsfId"].as_str().map(String::from);
     let ambr = |direction: &str| {
         ue_context["subUeAmbr"][direction]
             .as_str()

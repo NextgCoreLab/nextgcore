@@ -276,6 +276,10 @@ pub struct StoredUeContext {
     /// `AmfUe::smf_select_data`. Absent in a record written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smf_select_data: Option<Box<serde_json::Value>>,
+    /// The SMSF of `AmfUe::sms`. Absent when it has none, and in a record written before it
+    /// was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smsf: Option<Box<crate::sms::Smsf>>,
     /// `AmfUe::mico`. Absent when it has none, and in a record written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mico: Option<crate::power_saving::Mico>,
@@ -1033,6 +1037,7 @@ impl NgapServer {
             sdm_notify_token: ue.sdm_notify_token.clone(),
             am_data: ue.am_data.clone(),
             smf_select_data: ue.smf_select_data.clone(),
+            smsf: ue.sms.smsf.clone(),
             mico: ue.mico,
             extended_drx: ue.extended_drx,
             slice_information: ue.slice_information.clone(),
@@ -1473,6 +1478,7 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.sdm_notify_token = rec.sdm_notify_token.clone();
     ue.am_data = rec.am_data.clone();
     ue.smf_select_data = rec.smf_select_data.clone();
+    ue.sms.smsf = rec.smsf.clone();
     ue.slice_information = rec.slice_information.clone();
     ue.am_policy = rec.am_policy.clone();
     ue.assigned_tacs = rec.assigned_tacs.clone();
