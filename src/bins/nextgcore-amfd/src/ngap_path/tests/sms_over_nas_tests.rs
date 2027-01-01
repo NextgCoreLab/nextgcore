@@ -679,6 +679,18 @@ async fn the_smsf_gets_to_know_the_new_amf_3865() {
     gone(&mut rig, &x);
     peers.forget();
 
+    // A UE that was handed over comes with the `smsfId` alone.
+    let x = registered(&mut rig, 386_604, At::Connected, &[], peers.port);
+    rig.server.ue_auth_state.with_mut(x.id, |s| {
+        s.sms_mut().named = Some(SMSF.to_string());
+        s.taken_over = true;
+    });
+    rig.server.complete_takeover(x.id, Service);
+    assert_eq!(peers.asked(1).await, ["PUT"]);
+    assert_eq!(smsf_of(&rig, x.id).as_deref(), Some(SMSF));
+    gone(&mut rig, &x);
+    peers.forget();
+
     // The SMSF does not take it: the UE has no SMS, and is told.
     peers.plan(|p| p.activations = [(403, 0)].into());
     let x = comes(&mut rig, 386_601, Service);

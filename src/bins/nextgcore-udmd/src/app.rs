@@ -8399,6 +8399,25 @@ mod tests {
         clear_ee_subscription(&id);
     }
 
+    /// The reachability for SMS is the one over NAS.
+    #[test]
+    fn what_a_subscription_for_sms_can_ask_for_3865() {
+        for (cfg, cause) in [
+            (None, None),
+            (Some("REACHABILITY_FOR_SMS_OVER_NAS"), None),
+            (
+                Some("REACHABILITY_FOR_SMS_OVER_IP"),
+                Some(UNSUPPORTED_REPORT_OPTIONS),
+            ),
+        ] {
+            let mut config = serde_json::json!({ "eventType": "UE_REACHABILITY_FOR_SMS" });
+            if let Some(cfg) = cfg {
+                config["reachabilityForSmsCfg"] = cfg.into();
+            }
+            assert_eq!(unsupported_cause("imsi-1", &config), cause, "{cfg:?}");
+        }
+    }
+
     /// #3023: the location is subscribed for one UE and on change; anything else is refused.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
