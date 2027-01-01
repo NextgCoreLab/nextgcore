@@ -456,7 +456,7 @@ mod running_authentication;
 pub(crate) mod sdm_subscription;
 mod serving_network;
 pub(crate) mod slice_group_updates;
-mod sms_over_nas;
+pub(crate) mod sms_over_nas;
 pub(crate) mod subscribed_slices_change;
 pub mod udm_restoration;
 /// #686: UE contexts survive an AMF restart.
@@ -4362,6 +4362,7 @@ impl NgapServer {
         // a changed subscribed UE-AMBR (#1776, TS 23.502 §4.5.1). Dormant when none.
         self.process_ue_ambr_modifications().await;
         self.process_service_area_updates().await;
+        self.process_sms_updates().await;
         self.process_slice_group_updates();
         self.process_slice_changes().await;
         self.process_ue_information().await;
@@ -13404,7 +13405,7 @@ impl NgapServer {
         );
         log::info!(
             "Configuration Update Command sent to UE {amf_ue_ngap_id} (5G-GUTI, service \
-             area, slices, slice groups), T3555 armed"
+             area, slices, slice groups, SMS), T3555 armed"
         );
         Ok(())
     }
@@ -14017,7 +14018,8 @@ impl NgapServer {
             let service_area = std::mem::take(&mut state.service_area_owed);
             let groups = state.slice_groups_owed.take();
             let news = state.slice_change.owed.take();
-            let is_due = service_area || groups.is_some() || news.is_some();
+            let sms = state.amf_ue.sms.owed.take();
+            let is_due = service_area || groups.is_some() || news.is_some() || sms.is_some();
             if state.guti_reallocation_owed || !is_due {
                 state.prepare_new_guti(&served);
             }
@@ -14045,6 +14047,7 @@ impl NgapServer {
             };
             let mut command = gmm_build::build_configuration_update_command(&state.amf_ue, &param)?;
             // Behind the other IEs (TS 24.501 Table 8.2.19.1.1).
+            command.extend(sms.map(gmm_build::sms_indication_ie));
             let nssrg = configured.as_ref().and_then(|c| c.nssrg_ie());
             command.extend(nssrg.into_iter().flatten());
             if groups.is_some() || configured.is_some() {
@@ -16652,27 +16655,34 @@ impl NgapServer {
             guard.service_area_update_drain()
         };
         for amf_ue_ngap_id in pending {
-            let id = self.ue_id_now(amf_ue_ngap_id);
-            let connected = self
-                .ue_auth_state
-                .with_mut(id, |s| {
-                    s.service_area_owed = true;
-                    let is_set_up = !s.is_cm_idle()
-                        && s.is_bound()
-                        && s.registered
-                        && s.initial_context_setup_response_received;
-                    is_set_up.then_some((s.association_id, s.ran_ue_ngap_id))
-                })
-                .flatten();
-            let Some((association_id, ran_ue_ngap_id)) = connected else {
-                continue;
-            };
-            if let Err(e) = self
-                .reallocate_guti_via_configuration_update(association_id, id, ran_ue_ngap_id)
-                .await
-            {
-                log::warn!("UE {id}: the new service area restriction was not sent: {e}");
-            }
+            self.send_owed_update(amf_ue_ngap_id, |s| s.service_area_owed = true)
+                .await;
+        }
+    }
+
+    /// Note with `owe` what a UE has to be told, and send it the Configuration Update Command
+    /// when it is connected and set up.
+    async fn send_owed_update(&mut self, amf_ue_ngap_id: u64, owe: fn(&mut UeNasContext)) {
+        let id = self.ue_id_now(amf_ue_ngap_id);
+        let connected = self
+            .ue_auth_state
+            .with_mut(id, |s| {
+                owe(s);
+                let is_set_up = !s.is_cm_idle()
+                    && s.is_bound()
+                    && s.registered
+                    && s.initial_context_setup_response_received;
+                (is_set_up && s.has_update_owed()).then_some((s.association_id, s.ran_ue_ngap_id))
+            })
+            .flatten();
+        let Some((association_id, ran_ue_ngap_id)) = connected else {
+            return;
+        };
+        if let Err(e) = self
+            .reallocate_guti_via_configuration_update(association_id, id, ran_ue_ngap_id)
+            .await
+        {
+            log::warn!("UE {id}: a Configuration Update Command was not sent: {e}");
         }
     }
 

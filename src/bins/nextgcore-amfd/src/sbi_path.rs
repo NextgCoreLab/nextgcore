@@ -6300,6 +6300,7 @@ fn sdm_subscription_body(
         "monitoredResourceUris": [
             format!("/nudm-sdm/v2/{supi}/am-data"),
             format!("/nudm-sdm/v2/{supi}/smf-select-data"),
+            format!("/nudm-sdm/v2/{supi}/sms-data"),
         ],
         "implicitUnsubscribe": true,
         "supportedFeatures": SDM_FEATURES,

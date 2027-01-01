@@ -1771,6 +1771,10 @@ pub async fn process_smsf_registration(
     if replaced.is_some() {
         crate::sdm_udr::end_unregistered(supi, replaced.as_deref(), client).await;
     }
+    if reason == restored::Reason::New || replaced.is_some() {
+        let event = crate::notify::UeContextEvent::SmsfRegistered(access);
+        crate::notify::notify_ue_context_change(supi, event).await;
+    }
     let status = if is_update { 200 } else { 201 };
     let mut resp = SbiResponse::with_status(status)
         .with_json_body(&stored)

@@ -3412,6 +3412,9 @@ fn unsupported_cause(ue_identity: &str, config: &serde_json::Value) -> Option<&'
     if !crate::notify::EE_EVENT_TYPES.contains(&event) {
         return Some(UNSUPPORTED_EVENT_TYPE);
     }
+    if config["reachabilityForSmsCfg"] == "REACHABILITY_FOR_SMS_OVER_IP" {
+        return Some(UNSUPPORTED_REPORT_OPTIONS);
+    }
     if event != crate::notify::LOCATION {
         return None;
     }
@@ -5626,7 +5629,7 @@ mod tests {
             ("NEF", &["nudm-sdm", "nudm-uecm", "nudm-ee", "nudm-pp"][..]),
             ("AMF", &["nudm-sdm", "nudm-uecm", "nudm-pp"]),
             ("SMF", &["nudm-sdm", "nudm-uecm"]),
-            ("SMSF", &["nudm-sdm", "nudm-uecm"]),
+            ("SMSF", &["nudm-sdm", "nudm-uecm", "nudm-ee"]),
             ("LMF", &["nudm-sdm"]),
             ("NWDAF", &["nudm-sdm", "nudm-uecm", "nudm-ee"]),
             ("HSS", &["nudm-uecm", "nudm-mt"]),
@@ -8394,6 +8397,25 @@ mod tests {
         assert_eq!((status, &body["cause"]), (501, &unsupported.into()));
         assert_eq!(stored(), before);
         clear_ee_subscription(&id);
+    }
+
+    /// The reachability for SMS is the one over NAS.
+    #[test]
+    fn what_a_subscription_for_sms_can_ask_for_3865() {
+        for (cfg, cause) in [
+            (None, None),
+            (Some("REACHABILITY_FOR_SMS_OVER_NAS"), None),
+            (
+                Some("REACHABILITY_FOR_SMS_OVER_IP"),
+                Some(UNSUPPORTED_REPORT_OPTIONS),
+            ),
+        ] {
+            let mut config = serde_json::json!({ "eventType": "UE_REACHABILITY_FOR_SMS" });
+            if let Some(cfg) = cfg {
+                config["reachabilityForSmsCfg"] = cfg.into();
+            }
+            assert_eq!(unsupported_cause("imsi-1", &config), cause, "{cfg:?}");
+        }
     }
 
     /// #3023: the location is subscribed for one UE and on change; anything else is refused.

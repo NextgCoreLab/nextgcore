@@ -49,7 +49,7 @@ pub fn service_consumers(name: &str) -> &'static [&'static str] {
         "nudm-uecm" => &[
             "AMF", "SMF", "SMSF", "NEF", "GMLC", "NWDAF", "TSCTSF", "EIF", "SMS_GMSC", "HSS",
         ],
-        "nudm-ee" => &["NEF", "NWDAF", "SMS_GMSC"],
+        "nudm-ee" => &["NEF", "NWDAF", "SMS_GMSC", "SMSF"],
         "nudm-pp" => &["NEF", "AMF"],
         "nudm-mt" => &["HSS"],
         _ => &[],

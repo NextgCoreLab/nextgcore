@@ -1547,6 +1547,7 @@ fn handle_sdm_notify_callback(
     let mut groups_changed = false;
     let mut slices_changed = false;
     let mut for_ue = false;
+    let mut sms_changed = false;
     let outcome = guard.ue_store().with_mut(ue.id, |state| {
         // Again under the lock: a re-subscription may have replaced the token.
         if !admitted(&state.amf_ue) {
@@ -1594,6 +1595,9 @@ fn handle_sdm_notify_callback(
             if slices_changed {
                 state.subscribed_slices_changed();
             }
+            if let Some(is_subscribed) = new.sms_subscribed {
+                sms_changed = state.sms_subscription_changed(is_subscribed);
+            }
             result
         }))
     });
@@ -1610,6 +1614,9 @@ fn handle_sdm_notify_callback(
             before.queue_changes(&guard, ue.id, now);
             if slices_changed {
                 guard.subscribed_slices_changed_add(ue.id);
+            }
+            if sms_changed {
+                guard.sms_update_add(ue.id);
             }
             // Not for a UE that is deregistered now: it is not paged for the information.
             if for_ue {
@@ -7770,8 +7777,9 @@ pub(crate) fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
     if let Some(gpsi) = &ue.gpsi {
         ue_context["gpsiList"] = json!([gpsi]);
     }
-    if let Some(smsf) = &ue.sms.smsf {
-        ue_context["smsfId"] = json!(smsf.instance);
+    let smsf = ue.sms.smsf.as_ref().map(|smsf| &smsf.instance);
+    if let Some(smsf) = smsf.or(ue.sms.named.as_ref()) {
+        ue_context["smsfId"] = json!(smsf);
     }
     for (attribute, service, held) in [
         ("pcfAmPolicyUri", AM_POLICY_SERVICE, &ue.policy_association),
@@ -8911,6 +8919,8 @@ pub(crate) fn apply_ue_context_json(ue: &mut AmfUe, ue_context: &Value) -> Optio
         ue.gpsi = Some(gpsi.to_string());
     }
     ue.sms.named = ue_context["smsfId"].as_str().map(String::from);
+    // It would have no SMSF if it had not asked for SMS.
+    ue.sms.is_wanted = ue.sms.named.is_some();
     let ambr = |direction: &str| {
         ue_context["subUeAmbr"][direction]
             .as_str()

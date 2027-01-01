@@ -1214,6 +1214,11 @@ pub(crate) fn tai_list(tais: &[crate::context::Tai5gs]) -> nextgcore_ftypes::Tai
     }
 }
 
+/// The SMS indication IE (TS 24.501 §9.11.3.50A): bit 1 is the SMS availability indication.
+pub(crate) fn sms_indication_ie(is_available: bool) -> u8 {
+    0xF0 | u8::from(is_available)
+}
+
 /// Build Configuration Update Command message
 pub fn build_configuration_update_command(
     amf_ue: &AmfUe,

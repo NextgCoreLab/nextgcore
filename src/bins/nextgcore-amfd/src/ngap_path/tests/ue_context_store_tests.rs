@@ -93,6 +93,8 @@ fn seed_registered_ue(
     crate::slice_mapping::put(&mut ue.amf_ue, vec![mapped.clone()]);
     crate::slice_mapping::request_names(&mut ue.amf_ue, vec![mapped]);
     ue.amf_ue.sms.smsf = Some(Box::new(crate::sms::Smsf::of_test("smsf-1", 7777)));
+    ue.amf_ue.sms.is_wanted = true;
+    ue.amf_ue.sms.named = Some("smsf-1".to_string());
     ue.amf_ue.smf_select_data = Some(Box::new(serde_json::json!({
         "subscribedSnssaiInfos": { "01": { "dnnInfos": [{ "dnn": "xr" }] } },
     })));
@@ -1894,6 +1896,8 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         am_data: None,
         smf_select_data: None,
         smsf: None,
+        smsf_named: None,
+        wants_sms: false,
         mico: None,
         extended_drx: None,
         slice_information: None,

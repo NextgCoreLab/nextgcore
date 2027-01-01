@@ -44,10 +44,12 @@ pub fn notifications_enabled() -> bool {
 /// The events a Nudm_EE subscription can have here: those that [`UeContextEvent`]
 /// reports as, and the location, which only the AMF reports. A request for another one is
 /// refused (#2792).
-pub const EE_EVENT_TYPES: [&str; 4] = [REACHABLE, LOSS, PDN_STATUS, LOCATION];
+pub const EE_EVENT_TYPES: [&str; 5] = [REACHABLE, REACHABLE_FOR_SMS, LOSS, PDN_STATUS, LOCATION];
 /// Reported by the serving AMF only (`ee_amf`).
 pub(crate) const LOCATION: &str = "LOCATION_REPORTING";
-const REACHABLE: &str = "UE_REACHABILITY_FOR_DATA";
+pub(crate) const REACHABLE: &str = "UE_REACHABILITY_FOR_DATA";
+/// For SMS over NAS (#3865).
+pub(crate) const REACHABLE_FOR_SMS: &str = "UE_REACHABILITY_FOR_SMS";
 const LOSS: &str = "LOSS_OF_CONNECTIVITY";
 const PDN_STATUS: &str = "PDN_CONNECTIVITY_STATUS";
 
@@ -65,6 +67,8 @@ pub enum UeContextEvent {
     SmfRegistered,
     /// An SMF deregistered its PDU session(s).
     SmfDeregistered,
+    /// An SMSF registered for an access (§5.3.2.2.6).
+    SmsfRegistered(crate::uecm::UecmAccess),
 }
 
 impl UeContextEvent {
@@ -80,6 +84,7 @@ impl UeContextEvent {
                 "ue-context-in-amf-data"
             }
             Self::SmfRegistered | Self::SmfDeregistered => "ue-context-in-smf-data",
+            Self::SmsfRegistered(_) => "ue-context-in-smsf-data",
         }
     }
 
@@ -92,6 +97,8 @@ impl UeContextEvent {
             Self::AmfRegistered | Self::AmfContextUpdated => REACHABLE,
             Self::AmfDeregistered => LOSS,
             Self::SmfRegistered | Self::SmfDeregistered => PDN_STATUS,
+            // Table 6.4.6.3.3-1: "reported when an SMSF is being registered in UDM".
+            Self::SmsfRegistered(_) => REACHABLE_FOR_SMS,
         }
     }
 
@@ -158,6 +165,8 @@ pub fn build_monitoring_report(
             }
             if event == UeContextEvent::AmfDeregistered {
                 item["report"] = json!({ "lossOfConnectReason": UDM_DETECTED_LOSS_REASON });
+            } else if let UeContextEvent::SmsfRegistered(access) = event {
+                item["report"] = json!({ "smsfAccessType": access.access_type() });
             } else if !is_gpsi(ue) {
                 item["report"] = json!({ "supi": ue });
             }
@@ -307,6 +316,7 @@ async fn notify_ue_context(supi: &str, event: UeContextEvent, to_ee: bool) -> To
         // this subscriber as it is now, the AMF reports the event itself, with its
         // own reason; raising it here too would report one loss twice.
         if !configurations.is_empty()
+            && !matches!(event, UeContextEvent::SmsfRegistered(_))
             && crate::ee_amf::amf_reports(sub, event.ee_event_type(), serving_amf.as_deref())
         {
             log::debug!(
@@ -842,6 +852,7 @@ mod tests {
             AmfDeregistered,
             SmfRegistered,
             SmfDeregistered,
+            SmsfRegistered(crate::uecm::UecmAccess::ThreeGpp),
         ] {
             assert!(EE_EVENT_TYPES.contains(&event.ee_event_type()));
             let of = |ue| build_monitoring_report(ue, &["1"], event, "t")["reportList"][0].clone();

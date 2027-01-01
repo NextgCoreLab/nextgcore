@@ -1,11 +1,15 @@
 //! SMS over NAS (TS 23.502 §4.13.3, TS 24.501 §5.5.1.2.4, #3865): the activation at the SMSF,
 //! and the messages between a UE and its SMSF.
 
-use super::authenticated_supi_tests::{protected, registered, At, Subscriber, X};
+use super::authenticated_supi_tests::{
+    as_suci, protected, registered, At, Method, Subscriber, X, Y,
+};
 use super::connection_end_tests::{uplink, ASSOC};
-use super::eap_authentication_tests::serve;
+use super::eap_authentication_tests::{serve, Ausf};
 use super::handler_tests::{decode_ics, decode_sent, switch_off_deregistration_request, Sent};
-use super::integrity_failure_tests::ue_reads;
+use super::integrity_failure_tests::{
+    authentication_response, security_mode_complete_with, ue_reads,
+};
 use super::new_guti_tests::update;
 use super::unconfirmed_identity_tests::Rig;
 use super::*;
@@ -551,6 +555,314 @@ async fn the_sms_of_a_ue_go_to_its_smsf_in_order_3865() {
     peers.leave().await;
 }
 
+/// Two SMS that wait for each other, and the SMSF loses the context before each of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_sms_goes_to_the_smsf_that_the_ue_has_then_3865() {
+    let mut rig = Rig::with_positioning().await;
+    let peers = Peers::new(&mut rig).await;
+    let x = with_smsf(&mut rig, 386_565, At::Connected, &peers);
+    peers.plan(|p| p.uplinks = [(404, 300), (200, 0), (404, 0), (200, 0)].into());
+    for count in [5, 6] {
+        says(&mut rig, &x, &ul_sms(&CP_DATA), count).await;
+    }
+    let each = ["POST sendsms", "PUT", "POST sendsms"];
+    assert_eq!(peers.asked(6).await, [each, each].concat());
+    assert_eq!(smsf_of(&rig, x.id).as_deref(), Some(SMSF));
+    rig.server.process_positioning_downlinks().await;
+    assert!(told(&mut rig, &x).is_empty(), "none comes back");
+    gone(&mut rig, &x);
+    peers.leave().await;
+}
+
+/// The UDM says that the subscription to SMS of X is `is_subscribed` now.
+async fn subscription_is(rig: &mut Rig, x: &Subscriber, is_subscribed: bool) {
+    rig.server.ue_auth_state.with_mut(x.id, |s| {
+        s.amf_ue.sdm_notify_token = Some("sdm-x".to_string());
+    });
+    notify_subscription(is_subscribed).await;
+    rig.server.process_sms_updates().await;
+}
+
+async fn notify_subscription(is_subscribed: bool) {
+    let uri = format!("/namf-callback/v1/{X}/sdmsubscription-notify/sdm-x");
+    let change = json!({ "op": "REPLACE", "path": "/smsSubscribed", "newValue": is_subscribed });
+    let notification = SbiRequest::post(uri).with_json_body(&json!({ "notifyItems": [{
+        "resourceId": format!("/nudm-sdm/v2/{X}/sms-data"),
+        "changes": [change],
+    }]}));
+    let answer = namf_request_handler(notification.expect("json")).await;
+    assert_eq!(answer.status, 204, "{:?}", answer.http.content);
+}
+
+/// The SMS indication of the one CONFIGURATION UPDATE COMMAND sent (TS 24.501 §9.11.3.50A).
+fn indication(rig: &mut Rig, x: &Subscriber, what: &str) -> u8 {
+    let told = told(rig, x);
+    assert_eq!(told.len(), 1, "{what}: {told:02x?}");
+    let command = message_type::CONFIGURATION_UPDATE_COMMAND;
+    assert_eq!(told[0][2], command, "{what}");
+    *told[0].last().expect("octets")
+}
+
+const UPDATED: [u8; 3] = [0x7E, 0, message_type::CONFIGURATION_UPDATE_COMPLETE];
+
+/// The subscription ends and begins again while the UE is registered: the SMSF loses the UE,
+/// the UE is told both, and then it asks for SMS again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_the_subscription_reaches_the_ue_3865() {
+    let mut rig = Rig::new().await;
+    let peers = Peers::new(&mut rig).await;
+    let x = registered(&mut rig, 386_590, At::Connected, &[], peers.port);
+    updates(&mut rig, &x, MOBILITY_UPDATING, Some(1), 5).await;
+    assert!(is_allowed(&mut rig, &x, "subscribed"));
+    says(&mut rig, &x, &COMPLETE, 6).await;
+    rig.sent();
+    peers.forget();
+
+    subscription_is(&mut rig, &x, true).await;
+    assert!(told(&mut rig, &x).is_empty(), "it has SMS");
+    subscription_is(&mut rig, &x, false).await;
+    assert_eq!(indication(&mut rig, &x, "withdrawn"), 0xF0);
+    assert_eq!(peers.asked(1).await, ["DELETE"]);
+    assert_eq!(smsf_of(&rig, x.id), None);
+    says(&mut rig, &x, &UPDATED, 7).await;
+    rig.sent();
+    subscription_is(&mut rig, &x, false).await;
+    assert!(told(&mut rig, &x).is_empty(), "it knows");
+
+    subscription_is(&mut rig, &x, true).await;
+    assert_eq!(indication(&mut rig, &x, "given"), 0xF1);
+    assert_eq!(peers.asked(1).await, ["DELETE"], "the UE asks first");
+    says(&mut rig, &x, &UPDATED, 8).await;
+    rig.sent();
+    updates(&mut rig, &x, MOBILITY_UPDATING, Some(1), 9).await;
+    assert!(is_allowed(&mut rig, &x, "given"));
+    assert_eq!(peers.asked(2).await, ["DELETE", "PUT"]);
+    gone(&mut rig, &x);
+    peers.forget();
+
+    // One that does not ask for SMS sees nothing of it.
+    let x = registered(&mut rig, 386_591, At::Connected, &[], peers.port);
+    for is_subscribed in [true, false] {
+        subscription_is(&mut rig, &x, is_subscribed).await;
+        assert!(told(&mut rig, &x).is_empty(), "{is_subscribed}");
+    }
+    gone(&mut rig, &x);
+
+    // One that is idle is told later, and not paged for it.
+    let x = with_smsf(&mut rig, 386_592, At::Idle, &peers);
+    subscription_is(&mut rig, &x, false).await;
+    assert!(rig.sent().is_empty());
+    assert_eq!(peers.asked(1).await, ["DELETE"]);
+    let s = rig.server.ue_auth_state.get(x.id).expect("X");
+    assert!(s.has_update_owed());
+    gone(&mut rig, &x);
+    peers.leave().await;
+}
+
+/// The UE comes from another AMF, which its SMSF still has for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_smsf_gets_to_know_the_new_amf_3865() {
+    let mut rig = Rig::new().await;
+    let peers = Peers::new(&mut rig).await;
+    let comes = |rig: &mut Rig, n, via| {
+        let x = with_smsf(rig, n, At::Connected, &peers);
+        rig.server
+            .ue_auth_state
+            .with_mut(x.id, |s| s.taken_over = true);
+        rig.server.complete_takeover(x.id, via);
+        x
+    };
+    use ue_context_takeover::TakeoverVia::{Registration, Service};
+
+    let x = comes(&mut rig, 386_600, Service);
+    let asked = peers.at_smsf(1).await;
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].what.starts_with("PUT "), "{}", asked[0].what);
+    assert_eq!(asked[0].body["amfId"], amf_instance_id());
+    assert_eq!(smsf_of(&rig, x.id).as_deref(), Some(SMSF));
+    gone(&mut rig, &x);
+    peers.forget();
+
+    // A UE that was handed over comes with the `smsfId` alone.
+    let x = registered(&mut rig, 386_604, At::Connected, &[], peers.port);
+    rig.server.ue_auth_state.with_mut(x.id, |s| {
+        s.sms_mut().named = Some(SMSF.to_string());
+        s.taken_over = true;
+    });
+    rig.server.complete_takeover(x.id, Service);
+    assert_eq!(peers.asked(1).await, ["PUT"]);
+    assert_eq!(smsf_of(&rig, x.id).as_deref(), Some(SMSF));
+    gone(&mut rig, &x);
+    peers.forget();
+
+    // The SMSF does not take it: the UE has no SMS, and is told.
+    peers.plan(|p| p.activations = [(403, 0)].into());
+    let x = comes(&mut rig, 386_601, Service);
+    assert_eq!(peers.asked(1).await, ["PUT"]);
+    assert_eq!(smsf_of(&rig, x.id), None);
+    rig.sent();
+    rig.server.process_sms_updates().await;
+    assert_eq!(indication(&mut rig, &x, "refused"), 0xF0);
+    gone(&mut rig, &x);
+    peers.forget();
+    peers.plan(|p| p.activations = [(204, 0)].into());
+
+    // In a registration update the Accept waits for it. The next update finds it active.
+    let x = comes(&mut rig, 386_602, Registration);
+    rig.sent();
+    updates(&mut rig, &x, MOBILITY_UPDATING, Some(1), 5).await;
+    assert!(is_allowed(&mut rig, &x, "moved"));
+    assert_eq!(peers.asked(1).await, ["PUT"]);
+    says(&mut rig, &x, &COMPLETE, 6).await;
+    rig.sent();
+    updates(&mut rig, &x, MOBILITY_UPDATING, Some(1), 7).await;
+    assert_eq!(peers.asked(1).await, ["PUT"]);
+    gone(&mut rig, &x);
+    peers.forget();
+
+    let x = comes(&mut rig, 386_603, Registration);
+    rig.sent();
+    updates(&mut rig, &x, MOBILITY_UPDATING, None, 5).await;
+    assert_eq!(peers.asked(1).await, ["DELETE"], "asks no more");
+    gone(&mut rig, &x);
+    peers.leave().await;
+}
+
+/// The SMS requested bit is not cleartext: it comes with the whole request in the SECURITY
+/// MODE COMPLETE (TS 24.501 §4.4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_request_in_the_security_mode_complete_counts_3865() {
+    let mut rig = Rig::new().await;
+    let peers = Peers::new(&mut rig).await;
+    let x = registered(&mut rig, 386_610, At::Connected, &[], peers.port);
+    let answers_of = vec![Method::Aka.starts(), Method::Aka.confirms(Some(X))];
+    let _ausf = Ausf::of(&rig, answers_of).await;
+    let mut request = as_suci(Y, gmm_build::registration_type::INITIAL);
+    says(&mut rig, &x, &request, 5).await;
+    says(&mut rig, &x, &authentication_response(), 6).await;
+    rig.server.ue_auth_state.with_mut(x.id, |s| {
+        s.amf_ue.pei = Some("imeisv-0000000000386610".to_string());
+    });
+    let s = rig.server.ue_auth_state.get(x.id).expect("X");
+    request.extend_from_slice(&[0x53, 0x01, 1]);
+    let complete = security_mode_complete_with(&s.amf_ue, &request);
+    uplink(&mut rig.server, x.id, x.ran, &complete).await;
+    rig.server.settle_steps().await;
+    assert_eq!(peers.asked(1).await, ["PUT"]);
+    assert_eq!(smsf_of(&rig, x.id).as_deref(), Some(SMSF));
+    gone(&mut rig, &x);
+    peers.leave().await;
+}
+
+/// The SMSF is away for a while: the UE hears nothing of it, and has SMS again with the next
+/// message. Only a refusal takes SMS away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_smsf_that_is_away_costs_no_sms_later_3865() {
+    let mut rig = Rig::with_positioning().await;
+    let peers = Peers::new(&mut rig).await;
+    // The SMSF lost the context, or the UE was handed over with the `smsfId` alone.
+    for (n, handed_over) in [(386_620, false), (386_621, true)] {
+        peers.plan(|p| {
+            p.activations = [(503, 0), (503, 0), (201, 0)].into();
+            p.uplinks = match handed_over {
+                true => [(200, 0)].into(),
+                false => [(404, 0), (200, 0)].into(),
+            };
+        });
+        let x = if handed_over {
+            let x = registered(&mut rig, n, At::Connected, &[], peers.port);
+            let mut ue = AmfUe::default();
+            let context = json!({ "supi": X, "smsfId": SMSF });
+            crate::namf_server::apply_ue_context_json(&mut ue, &context);
+            rig.server.ue_auth_state.with_mut(x.id, |s| {
+                *s.sms_mut() = ue.sms.clone();
+                s.taken_over = true;
+            });
+            let service = ue_context_takeover::TakeoverVia::Service;
+            rig.server.complete_takeover(x.id, service);
+            assert_eq!(peers.asked(1).await, ["PUT"]);
+            rig.sent();
+            x
+        } else {
+            with_smsf(&mut rig, n, At::Connected, &peers)
+        };
+        // One activation for each SMS, which comes back as long as the SMSF is away.
+        let (mut count, mut asked) = (5, 1);
+        for _ in usize::from(handed_over)..2 {
+            says(&mut rig, &x, &ul_sms(&CP_DATA), count).await;
+            asked += 1;
+            assert_eq!(peers.asked(asked).await.len(), asked, "{handed_over}");
+            rig.server.process_positioning_downlinks().await;
+            rig.server.process_sms_updates().await;
+            let back = told(&mut rig, &x);
+            assert_eq!(back.len(), 1, "only the SMS: {back:02x?}");
+            assert_eq!(back[0][2], message_type::DL_NAS_TRANSPORT);
+            assert_eq!(back[0][11..], [0x58, 90]);
+            count += 1;
+        }
+        says(&mut rig, &x, &ul_sms(&CP_DATA), count).await;
+        let all = peers.asked(asked + 2).await;
+        assert_eq!(all[asked..], ["PUT", "POST sendsms"], "{handed_over}");
+        assert_eq!(all.iter().filter(|a| *a == "PUT").count(), 3);
+        rig.server.process_positioning_downlinks().await;
+        rig.server.process_sms_updates().await;
+        assert!(told(&mut rig, &x).is_empty(), "{handed_over}");
+        assert_eq!(smsf_of(&rig, x.id).as_deref(), Some(SMSF));
+
+        // It counts as a UE that asked for SMS.
+        if handed_over {
+            subscription_is(&mut rig, &x, false).await;
+            assert_eq!(indication(&mut rig, &x, "withdrawn"), 0xF0);
+            let last = peers.asked(asked + 3).await.pop();
+            assert_eq!(last.as_deref(), Some("DELETE"));
+            says(&mut rig, &x, &UPDATED, count + 1).await;
+            rig.sent();
+            subscription_is(&mut rig, &x, true).await;
+            assert_eq!(indication(&mut rig, &x, "given"), 0xF1);
+        }
+        gone(&mut rig, &x);
+        peers.forget();
+    }
+
+    // The SMSF has lost the UE, and refuses it now.
+    peers.plan(|p| {
+        p.activations = [(403, 0)].into();
+        p.uplinks = [(404, 0)].into();
+    });
+    let x = with_smsf(&mut rig, 386_622, At::Connected, &peers);
+    says(&mut rig, &x, &ul_sms(&CP_DATA), 5).await;
+    assert_eq!(peers.asked(2).await, ["POST sendsms", "PUT"]);
+    rig.server.process_sms_updates().await;
+    assert_eq!(indication(&mut rig, &x, "refused"), 0xF0);
+    rig.server.process_sms_updates().await;
+    assert!(told(&mut rig, &x).is_empty(), "once");
+    gone(&mut rig, &x);
+    peers.leave().await;
+}
+
+/// The subscription ends while the activation of a registration runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_that_ends_meanwhile_gives_no_sms_3865() {
+    let mut rig = Rig::new().await;
+    let peers = Peers::new(&mut rig).await;
+    peers.plan(|p| p.activations = [(201, 1_000)].into());
+    let x = registered(&mut rig, 386_630, At::Connected, &[], peers.port);
+    rig.server.ue_auth_state.with_mut(x.id, |s| {
+        s.amf_ue.sdm_notify_token = Some("sdm-x".to_string());
+    });
+    let ends = async {
+        assert_eq!(peers.asked(1).await, ["PUT"]);
+        notify_subscription(false).await;
+    };
+    let registers = updates(&mut rig, &x, MOBILITY_UPDATING, Some(1), 5);
+    tokio::join!(registers, ends);
+    assert!(!is_allowed(&mut rig, &x, "withdrawn"));
+    assert_eq!(peers.asked(2).await, ["PUT", "DELETE"]);
+    assert_eq!(smsf_of(&rig, x.id), None);
+    gone(&mut rig, &x);
+    peers.leave().await;
+}
+
 fn transfer(class: &str, from: Option<&str>) -> SbiRequest {
     let uri = format!("/namf-comm/v1/ue-contexts/{X}/n1-n2-messages");
     let sms = bytes::Bytes::from_static(&CP_DATA);
@@ -654,6 +966,7 @@ fn the_smsf_of_a_ue_is_kept_and_handed_on_3865() {
     crate::namf_server::apply_ue_context_json(&mut at_new_amf, &context);
     assert_eq!(at_new_amf.sms.named.as_deref(), Some(SMSF));
     assert_eq!(at_new_amf.sms.smsf, None, "not active here yet");
+    assert!(at_new_amf.sms.is_wanted);
 }
 
 /// What is logged of a message in transit is its length only.

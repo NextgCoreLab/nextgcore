@@ -1119,7 +1119,8 @@ async fn a_session_is_on_a_subscribed_dnn_2814() {
     server.settle_steps().await;
     let subscribed = asked.lock().expect("asked").subscriptions.clone();
     assert_eq!(subscribed.len(), 1);
-    let sets = ["am-data", "smf-select-data"].map(|d| format!("/nudm-sdm/v2/{supi}/{d}"));
+    let sets =
+        ["am-data", "smf-select-data", "sms-data"].map(|d| format!("/nudm-sdm/v2/{supi}/{d}"));
     assert_eq!(
         subscribed[0]["monitoredResourceUris"],
         serde_json::json!(sets)

@@ -30,6 +30,25 @@ impl UeNasContext {
         &mut self.amf_ue.sms
     }
 
+    /// The UDM says whether the UE is subscribed to SMS now (TS 24.501 §5.4.4.2). True when the
+    /// UE is to be told. One that did not ask for SMS is not told that it is available. After
+    /// that the UE asks for it in a registration update.
+    pub(crate) fn sms_subscription_changed(&mut self, is_subscribed: bool) -> bool {
+        let is_allowed = self.amf_ue.sms.is_allowed();
+        let is_news = match is_subscribed {
+            true => !is_allowed && self.amf_ue.sms.is_wanted,
+            false => is_allowed || self.amf_ue.sms.owed == Some(true),
+        };
+        self.amf_ue.sms.is_withdrawn = !is_subscribed;
+        if !is_subscribed {
+            self.end_sms();
+        }
+        if is_news {
+            self.amf_ue.sms.owed = Some(is_subscribed);
+        }
+        is_news
+    }
+
     /// A registration of the UE has not ended: its Registration Accept is still to come, or to
     /// be acknowledged.
     pub(crate) fn registration_runs(&self) -> bool {
@@ -66,6 +85,11 @@ impl NgapServer {
             let ue = &state.amf_ue;
             let for_emergency =
                 is_emergency || state.is_emergency() || ue.unauthenticated_emergency;
+            state.amf_ue.sms.is_wanted = asked.is_wanted && !for_emergency;
+            // The Accept says it.
+            state.amf_ue.sms.owed = None;
+            state.amf_ue.sms.is_withdrawn = false;
+            let ue = &state.amf_ue;
             let Some(supi) = ue
                 .supi
                 .clone()
@@ -74,7 +98,7 @@ impl NgapServer {
                 state.end_sms();
                 return None;
             };
-            let is_update = state.registered && asked.is_update;
+            let is_update = state.registered && asked.is_update && ue.sms.named.is_none();
             let held = ue.sms.smsf.as_deref();
             Some((
                 supi,
@@ -89,10 +113,9 @@ impl NgapServer {
             return false;
         };
         self.begin_step(amf_ue_ngap_id, StepKind::Sms, move |_| async move {
-            let service = crate::sbi_path::SbiServiceType::NudmSdm;
             let until = tokio::time::Instant::now() + sms::ACTIVATION_WAIT;
             let request = sms::Request {
-                udm: registration_steps::udm_by(until, udm, service, &supi).await,
+                udm: udm_for_sms(until, udm, &supi).await,
                 supi,
                 active,
                 preferred,
@@ -114,14 +137,13 @@ impl NgapServer {
     ) -> Result<()> {
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
             let smsf = match outcome {
-                Outcome::NotAllowed => return state.end_sms(),
+                // The UDM has said so since the activation began.
+                _ if state.amf_ue.sms.is_withdrawn => return state.end_sms(),
+                Outcome::NotAllowed | Outcome::Failed => return state.end_sms(),
                 Outcome::Active(smsf) => smsf,
                 Outcome::Activated(made) => made.take(),
             };
-            state.amf_ue.sms = sms::SmsOverNas {
-                smsf: Some(Box::new(smsf)),
-                named: None,
-            };
+            state.amf_ue.sms.take_up(smsf);
         });
         self.send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
             .await
@@ -143,14 +165,46 @@ impl NgapServer {
         });
     }
 
+    /// This AMF has the UE from another one: its SMSF gets to know the new AMF. A registration
+    /// does that before its Accept, and for any other UE it is done here.
+    pub(super) fn bring_sms_here(&self, amf_ue_ngap_id: u64, registers: bool) {
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
+            let sms = &mut state.amf_ue.sms;
+            if let Some(smsf) = &sms.smsf {
+                sms.named = Some(smsf.instance.clone());
+            }
+        });
+        if !registers {
+            self.send_to_smsf(amf_ue_ngap_id, None);
+        }
+    }
+
+    /// Tell the UEs whose SMS the network has given or taken away. One that is not connected is
+    /// told on its next connection.
+    pub(super) async fn process_sms_updates(&mut self) {
+        let pending = {
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.sms_update_drain()
+        };
+        for id in pending {
+            self.send_owed_update(id, |_| ()).await;
+        }
+    }
+
     /// An SMS of the UE, for its SMSF (TS 24.501 §5.4.5.2.3 b)).
     pub(super) fn forward_ul_sms(&self, amf_ue_ngap_id: u64, message: sms::Message) {
+        self.send_to_smsf(amf_ue_ngap_id, Some(message));
+    }
+
+    fn send_to_smsf(&self, amf_ue_ngap_id: u64, message: Option<sms::Message>) {
         let uplink = self.ue_auth_state.with(amf_ue_ngap_id, |state| {
+            state.amf_ue.sms.is_allowed().then_some(())?;
             Some(sms::Uplink {
                 amf_ue_ngap_id,
                 supi: state.amf_ue.supi.clone()?,
-                smsf: state.amf_ue.sms.smsf.as_deref()?.clone(),
                 message,
+                pinned_udm: self.pinned_udm(),
                 context: context_data(&state.amf_ue),
                 priority: state.sbi_priority(),
             })
@@ -159,4 +213,14 @@ impl NgapServer {
             sms::send(uplink);
         }
     }
+}
+
+/// The UDM for the `sms-data` of `supi`.
+pub(crate) async fn udm_for_sms(
+    until: tokio::time::Instant,
+    pinned: Option<(String, u16)>,
+    supi: &str,
+) -> nextgcore_sbi::delegated::Producer {
+    let service = crate::sbi_path::SbiServiceType::NudmSdm;
+    registration_steps::udm_by(until, pinned, service, supi).await
 }
