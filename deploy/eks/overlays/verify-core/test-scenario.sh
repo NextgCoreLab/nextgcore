@@ -116,7 +116,11 @@ clear_() { local f; for f in "$@"; do rm -f "${STUB:?}/${f:?}"; done; }
 amf() { echo "[2026-12-29T16:21:08.366Z INFO  nextgcore_amfd::ngap_path] $*" >>"${STUB}/amf.log"; }
 ue() { echo "2026-12-29T16:21:08.366Z  INFO nr_ue: $*" >>"${STUB}/ue-core.log"; }
 udm() { echo "[2026-12-29T16:21:08.366Z INFO  nextgcore_udmd::app] $*" >>"${STUB}/udm.log"; }
-smf() { echo "[2026-12-29T16:21:08.366Z INFO  nextgcore_smfd] $*" >>"${STUB}/smf.log"; }
+smf() { # of the base: nothing, when the session is at another one
+  [[ "$(cat "${STUB}/smf" 2>/dev/null || echo smf)" == smf ]] || return 0
+  echo "[2026-12-29T16:21:08.366Z INFO  nextgcore_smfd] $*" >>"${STUB}/smf.log"
+}
+fenced() { has fenced || has fenced-by-policy; } # by the subscription, or by the PCF
 pcf() { echo "[2026-12-29T16:21:08.366Z WARN  nextgcore_pcfd::nudr_handler] $*" >>"${STUB}/pcf.log"; }
 ausf() { echo "[2026-12-29T16:21:08.366Z INFO  nextgcore_ausfd::app] $*" >>"${STUB}/ausf.log"; }
 gnb() { echo "2026-12-29T16:21:08.366Z  INFO nr_gnb: $*" >>"${STUB}/gnb.log"; }
@@ -145,12 +149,12 @@ n2() { # CODE IE...
 }
 restrictions() { # the Mobility Restriction List of the equivalent PLMNs, and of the non-allowed area
   if fault no-list; then return; fi
-  if has fenced && ! fault gnb-not-told; then ie 36 4899f9071099f91799f9270299f90700000001; else ie 36 4099f9071099f91799f927; fi
+  if fenced && ! fault gnb-not-told; then ie 36 4899f9071099f91799f9270299f90700000001; else ie 36 4099f9071099f91799f927; fi
 }
 priority() { if fault no-priority; then return; elif has fast; then ie 31 0006; elif has rfsp-5; then ie 31 0004; fi; }
 rates() { if has fast; then ie 110 0c02faf0803002625a00; else ie 110 0c3b9aca00303b9aca00; fi; }
 area() { # the Service area list
-  if has fenced; then echo 27078099f907000001; elif [[ "$1" == command ]]; then fault list-stays || echo 27046099f907; fi
+  if fenced; then echo 27078099f907000001; elif [[ "$1" == command ]]; then fault list-stays || echo 27046099f907; fi
 }
 context() { # [IE...]: of a UE that registers, or of one that comes back for its session
   local ies=("$@")
@@ -216,7 +220,10 @@ choose_smf() { # for a session on SST 1: into $STUB/smf, and what the AMF says
   local id nrf smf=smf
   id="$(conf nssf | sed -nE 's/^ *nsi_id: "(.*)"$/\1/p')" nrf="$(conf nssf | grep -A2 '^      nsi:' | sed -nE 's/.*uri: (.*)/\1/p')"
   echo smf >"${STUB}/smf"
-  if ! grep -q '^  ask_nssf: always$' <(conf amf) || [[ -z "${id}" ]]; then return; fi
+  if ! grep -q '^  ask_nssf: always$' <(conf amf) || [[ -z "${id}" ]]; then
+    if on smf-nsi-1; then echo smf-nsi-1 >"${STUB}/smf"; fi # no instance is asked for, so any SMF will do
+    return
+  fi
   if [[ "${nrf}" == https://nrf-2:7777 ]]; then
     if [[ "$(cat "${STUB}/others" 2>/dev/null)" == "${nrf}" ]] || fault any-nrf; then
       if ! fault nrf-not-asked; then
@@ -375,7 +382,7 @@ register() {
   if fault always-loud; then udm 'Request for ue-00000002: GET /nudm-sdm/v2/x'; fi
   if grep -q '^  sor: ' "${STUB}/udm.yaml" 2>/dev/null; then steering; parameters; fi
   if fault parameters-again && has parameters; then parameters; fi
-  if has fenced && ! fault not-restricted; then ue 'DL NAS Transport with 5GMM cause #28: payload not forwarded'
+  if fenced && ! fault not-restricted; then ue 'DL NAS Transport with 5GMM cause #28: payload not forwarded'
   elif grep -q '^sessions: \[\]' "${STUB}/ue.yaml" && grep -q '^no_default_session: true' "${STUB}/ue.yaml"; then
     if fault early-ambr; then ambr; fi
   elif grep -q 'apn: null' "${STUB}/ue.yaml" && has flipped && ! fault old-default && ! fault fixed-dnn; then session verify
@@ -492,7 +499,7 @@ received() { echo "10 packets transmitted, $1 received"; }
 settle
 case "$*" in
   "rollout status deployment/"*) ;;
-  "rollout restart deployment/nrf") ;;
+  "rollout restart deployment/nrf") ! fault no-nrf-again ;;
   "rollout restart deployment/gnb") clear_ no-cli-there; if fault no-gnb-again; then exit 1; fi; : >"${STUB}/gnb.log"; set_ no-cli-there; gnb_reports ;;
   "scale deployment/gnb --replicas=0") set_ off-gnb; echo "$(($(now) + 60))" >"${STUB}/out-at" ;;
   "scale deployment/gnb --replicas=1") if has off-gnb; then clear_ off-gnb; set_ no-cli-there; gnb_reports; fi ;;
@@ -569,6 +576,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     refuse ${values} ;;
   "get pods -l app.kubernetes.io/name=udm -o name") if fault udm-stays; then echo pod/udm-1; fi ;;
   "get pods -l app.kubernetes.io/name=smf-nsi-2 -o name") if fault smf-stays; then echo pod/smf-1; fi ;;
+  "get pods -l app.kubernetes.io/name=gnb -o name") if fault gnb-stays; then echo pod/gnb-1; fi ;;
   "get pods -l app.kubernetes.io/name="*" -o name") ;;
   "logs deploy/amf -c amf") due; sleeps; cat "${STUB}/amf.log" ;;
   "logs deploy/udm -c udm" | "logs deploy/udr -c udr" | "logs deploy/smf -c smf" | "logs deploy/ausf -c ausf" | "logs deploy/pcf -c pcf")
@@ -668,7 +676,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     set_ registered ;;
   "exec deploy/ue-core -c ue -- nr-cli ue-101 --exec ps-establish --type IPv4 --sst 1 --apn "*)
     dnn="${*: -1}"; dnn="${dnn##* }"
-    if has fenced && ! fault not-restricted; then ue 'DL NAS Transport with 5GMM cause #28: payload not forwarded'
+    if fenced && ! fault not-restricted; then ue 'DL NAS Transport with 5GMM cause #28: payload not forwarded'
     elif [[ "${dnn}" == nowhere ]] && ! fault any-dnn; then ue 'DL NAS Transport with 5GMM cause #91: payload not forwarded'
     elif fault fixed-dnn; then session internet
     else session "${dnn}"; fi ;;
@@ -688,7 +696,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "exec deploy/upf -c upf -- ping "*" 10.45.0.3" | "exec deploy/upf -c upf -- ping "*" 10.45.200.7")
     if ! has address || fault no-answer || { fault create-ends && has created; }; then received 0; exit; fi
     if has idle; then
-      if has fenced; then
+      if fenced; then
         if fault paged-anyway; then page; else amf 'UE 1: N1N2MessageTransfer for PDU session 1 refused: the UE is in a non-allowed area (TS 23.502 §4.2.3.3 step 3b)'; fi
         received 0; exit
       fi
@@ -726,7 +734,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
       answer 204 ''; exit
     fi
     answer 204 ''
-    clear_ fast fenced
+    clear_ fast fenced-by-policy
     case "$*" in
       *'{"subscCats":["verify-fast"]}'*)
         set_ fast
@@ -734,9 +742,9 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
         amf "UE 1: UE Context Modification Request sent with UE-AMBR (DL, UL) Some((50000000, 40000000)) bps, RFSP index Some($(fault other-rfsp && echo 8 || echo 7)) (TS 38.413 §8.3.4)"
         ambr ;;
       *'{"subscCats":["verify-fenced"]}'*)
-        set_ fenced
+        set_ fenced-by-policy
         fault not-told || amf 'Configuration Update Command sent to UE 1 (5G-GUTI, service area, slice groups), T3555 armed' ;;
-      *'{"subscCats":["verify-open"]}'*) if fault still-fenced; then set_ fenced; fi ;;
+      *'{"subscCats":["verify-open"]}'*) if fault still-fenced; then set_ fenced-by-policy; fi ;;
       *'{"subscCats":[]}'*) ;;
       *) echo "unexpected policy: $*" >&2; exit 1 ;;
     esac ;;
@@ -817,7 +825,7 @@ restored() { # DIR: the NFs have their configuration back, and the first UE is o
   # These are changed by some of the cases only.
   local f
   for f in nssf gnb; do [[ ! -e "$1/stub/${f}.yaml" ]] || cmp -s "${T}/${f}.yaml" "$1/stub/${f}.yaml" || return 1; done
-  for f in off-amf off-gnb off-nssf off-smf on-smf-nsi-1 on-smf-nsi-2 on-smf-nsi-3 on-nrf-2 others no-cli-there; do [[ ! -e "$1/stub/${f}" ]] || return 1; done
+  for f in off-amf off-gnb off-nssf off-smf on-smf-nsi-1 on-smf-nsi-2 on-smf-nsi-3 on-nrf-2 others no-cli-there fast fenced-by-policy; do [[ ! -e "$1/stub/${f}" ]] || return 1; done
   [[ ! -e "$1/stub/udm.yaml" ]] || { cmp -s "${T}/udm.yaml" "$1/stub/udm.yaml" && [[ "$(cat "$1/stub/level")" == info ]]; }
 }
 passes plmns resync guti paged dnn slice sos policy ambr area barred withdrawn silent create congestion \
@@ -828,6 +836,18 @@ restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NF
 run left-off all not-released
 grep -q '^FAIL idle: .*ue-core has not released its session' "${T}/left-off/log" && grep -q '^PASS rat: ' "${T}/left-off/log" \
   && ok "an NF that a case leaves off is there for the next one" || nok "an NF that a case leaves off"
+left() { # FAULT CASE SEEN CASE...: CASE ends in the middle, and each CASE after it finds all as it was
+  local fault="$1" case="$2" seen="$3" c d="${T}/left-$1" missing=""; shift 3
+  grep -q "^FAIL ${case}: .*${seen}\$" "${d}/log" || missing="${case}"
+  for c; do grep -q "^PASS ${c}: " "${d}/log" || missing+=" ${c}"; done
+  [[ -z "${missing}" ]] && restored "${d}" && ok "${fault}: what ${case} leaves is not there for $*" \
+    || { nok "${fault}: what ${case} leaves:${missing}"; cat "${d}/log"; }
+}
+ahead < <(for f in stays-connected no-nrf-again gnb-stays; do echo "left-${f}|all|${f}"; done)
+left stays-connected area 'ue-core is not idle' barred result          # the category
+left stays-connected nsag 'ue-core is not idle' report              # the report of another AMF
+left no-nrf-again instances 'the NRF did not start again' rules ended  # two SMFs
+left gnb-stays report 'the gNB is not off' qos idle                    # a gNB without nr-cli, and its slice group
 python3 - "${T}" <<'PY' && ok "what the NFs and ue-core are given" || nok "what the NFs and ue-core are given"
 import sys, yaml
 load = lambda f: yaml.safe_load(open(sys.argv[1] + '/' + f))
@@ -1020,6 +1040,7 @@ no-upf|instances|at the NRF: UNDISCOVERABLE
 any-smf|instances|nsi-1: smf no
 comma|instances|Slice A, 1: smf no
 smf-stays|instances|without it: no session
+no-nrf-again|instances|the NRF did not start again
 other-first|instances|without it: smf-nsi-1 no
 not-logged|instances|nsi-1: smf-nsi-1 no
 no-session|instances|nsi-1: no session
@@ -1044,6 +1065,7 @@ not-told-groups|report|group ;
 group-stays|report|gNB anew: reported=yes group 7 on 1, 8 on 1
 not-again|report|NSSF anew: no
 report-stays|report|then yes
+gnb-stays|report|the gNB is not off
 no-gnb-again|report|the AMF has not reported
 both-rules|rules|rules=2 named=yes
 not-named|rules|rules=1 named=no

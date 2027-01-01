@@ -57,7 +57,9 @@ set_up_amf() { # amf-core.yaml, amf-refuses.yaml and pcf-core.yaml from what the
     print "      - {category: verify-open, service_area: {}}"}' "${S}/pcf.yaml" >"${S}/pcf-core.yaml"
 }
 category() { # [NAME]: the subscriber category of ue-core at the UDR, none without a NAME
-  [[ "$(ask category "${UDR}/policy-data/ues/imsi-${UE}/am-data" -X PUT -d "{\"subscCats\":[${1:+\"$1\"}]}")" =~ ^20[014]$ ]]
+  CATEGORY="${1:-${CATEGORY}}"
+  [[ "$(ask category "${UDR}/policy-data/ues/imsi-${UE}/am-data" -X PUT -d "{\"subscCats\":[${1:+\"$1\"}]}")" =~ ^20[014]$ ]] || return 1
+  CATEGORY="${1:-}"
 }
 establish() { ue_cli ue-core "ps-establish --type IPv4 --sst 1 $*" >"${S}/establish.txt"; } # [--apn DNN]
 

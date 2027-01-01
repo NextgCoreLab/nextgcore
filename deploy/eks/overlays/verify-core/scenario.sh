@@ -57,14 +57,20 @@ not_registered() { [[ "$(state rm-state)" == RM-DEREGISTERED ]]; }
 idle() { [[ "$(state cm-state "$@")" == CM-IDLE ]]; } # [DEPLOYMENT]
 OFF="" # the NFs that were stopped
 stop() { # DEPLOYMENT: until it has no pod
-  case "$1" in ue-core | smf-nsi-*) ;; *) OFF="${OFF/ $1/} $1" ;; esac
+  case "$1" in ue-core | smf-nsi-* | nrf-2) ;; *) OFF="${OFF/ $1/} $1" ;; esac
   no_pod() { [[ -z "$("${K[@]}" get pods -l "app.kubernetes.io/name=$1" -o name)" ]]; }
   scale "$1" 0 && wait_for 90 no_pod "$1"
 }
-before_case() { # a case that failed in the middle may have left NFs off
+SLICE_NFS="" # those of slice-nfs.yaml that a case has started
+CATEGORY=""  # what the UDR has of ue-core
+before_case() { # a case that failed in the middle may have left NFs off or on, or a setting
   local nf
   for nf in ${OFF}; do scale "${nf}" 1 || { seen="${nf}, which a case before has stopped, does not start"; return 1; }; done
   OFF=""
+  for nf in ${SLICE_NFS}; do stop "${nf}" || { seen="${nf}, which a case before has started, does not stop"; return 1; }; done
+  SLICE_NFS=""
+  [[ -z "${CATEGORY}" ]] || category || say "ue-core keeps its category of a case before"
+  gnb_is gnb || { seen="the gNB does not get its configuration back"; return 1; }
 }
 start_ue() { # [JAVASCRIPT]: ue-core anew, its settings from stdin, its record changed by JAVASCRIPT
   ue_file "${UE}" >"${S}/ue-core.yaml" && stop ue-core && subscriber "${UE}" 821000000101 "${1:-}" \
@@ -138,7 +144,8 @@ for nf in amf nssf pcf udm; do config nextgcore-configs "${nf}.yaml" >"${S}/${nf
 restore() {
   local rc=0
   end_capture
-  before_case && scale udr 1 && scale udm 1 && udm_is udm || rc=1
+  before_case || rc=1
+  scale udr 1 && scale udm 1 && udm_is udm || rc=1
   restore_slices || rc=1
   amf_is amf || rc=1
   patch_file nextgcore-configs pcf.yaml "${S}/pcf.yaml" && roll pcf || rc=1
