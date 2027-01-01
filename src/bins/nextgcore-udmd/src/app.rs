@@ -3530,10 +3530,13 @@ fn ee_not_stored() -> SbiResponse {
     send_problem(500, "INSUFFICIENT_RESOURCES", detail)
 }
 
-/// Store a new EE subscription. Returns its ID, or the answer when there is no room.
-async fn store_ee_subscription(sub: UdmEeSubscription) -> Result<String, Box<SbiResponse>> {
-    let id = sub.id.clone();
-    let Ok(Some(lapsed)) = crate::ee_state::store(sub).await else {
+/// Store a new EE subscription, which had `old_id` before a data loss. Returns its ID, or the
+/// answer when there is no room.
+async fn store_ee_subscription(
+    sub: UdmEeSubscription,
+    old_id: Option<&str>,
+) -> Result<String, Box<SbiResponse>> {
+    let Ok(Some((id, lapsed))) = crate::ee_state::store(sub, old_id).await else {
         return Err(Box::new(ee_not_stored()));
     };
     for sub in lapsed {
@@ -3615,7 +3618,7 @@ pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> Sbi
     let subscription_id = match replace_ee_subscription(&sub, old_id).await {
         Err(_) => return ee_not_stored(),
         Ok(Some(id)) => id,
-        Ok(None) => match store_ee_subscription(sub).await {
+        Ok(None) => match store_ee_subscription(sub, old_id.filter(|_| restored)).await {
             Ok(id) => id,
             Err(refused) => return *refused,
         },
