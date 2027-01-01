@@ -1145,6 +1145,7 @@ fn live(mut sub: NefMonitoringSubscription, name: &str) -> NefMonitoringSubscrip
         subscription_id: name.to_string(),
         delete_path: format!("/namf-evts/v1/subscriptions/{name}"),
         producer_base: Some("http://127.0.0.1:9".to_string()),
+        producer_id: None,
     });
     sub
 }

@@ -264,10 +264,7 @@ async fn restore(id: &str, at: &Place) -> Outcome {
         // It has no ID, so it can neither be kept nor ended. It ends with its expiry.
         return Outcome::Failed;
     };
-    let made = SouthboundRef {
-        producer_base: peer.base_of(&client, &answer),
-        ..made
-    };
+    let made = peer.made_there(made, &client, &answer).await;
     let expiry = crate::confirmed_expiry(old.producer, &answer).unwrap_or(expiry);
     let is_kept = nef_self()
         .read()

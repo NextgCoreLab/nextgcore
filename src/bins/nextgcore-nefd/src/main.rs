@@ -3605,10 +3605,7 @@ async fn attempt_southbound_subscribe(
             match extract_southbound_ref(producer, &req.path, &response) {
                 // #1877 (R27): remember where it was made.
                 Some(southbound) => SouthboundOutcome::Live(
-                    SouthboundRef {
-                        producer_base: peer.base_of(&client, &response),
-                        ..southbound
-                    },
+                    peer.made_there(southbound, &client, &response).await,
                     confirmed_expiry(producer, &response).unwrap_or(requested),
                 ),
                 None => {
@@ -3676,6 +3673,7 @@ fn extract_southbound_ref(
             subscription_id,
             delete_path,
             producer_base: None,
+            producer_id: None,
         });
     }
     let body: serde_json::Value = serde_json::from_str(response.http.content.as_deref()?).ok()?;
@@ -3691,6 +3689,7 @@ fn extract_southbound_ref(
         subscription_id: subscription_id.clone(),
         delete_path: format!("{subscribe_path}/{subscription_id}"),
         producer_base: None,
+        producer_id: None,
     })
 }
 
@@ -6209,6 +6208,7 @@ mod tests {
                         subscription_id: leg.to_string(),
                         delete_path: format!("/namf-evts/v1/subscriptions/{leg}"),
                         producer_base: Some("http://127.0.0.1:9".to_string()),
+                        producer_id: None,
                     });
                     sub.southbound_expiry = Some(now_unix_secs() + 600);
                 }
@@ -6657,6 +6657,7 @@ mod tests {
                     subscription_id: leg.to_string(),
                     delete_path: format!("/namf-evts/v1/subscriptions/{leg}"),
                     producer_base: Some(uri.clone()),
+                    producer_id: None,
                 });
                 sub.southbound_expiry = Some(expiry);
                 sub
@@ -6880,6 +6881,7 @@ mod tests {
                     subscription_id: path.rsplit('/').next().unwrap().to_string(),
                     delete_path: path.to_string(),
                     producer_base: Some(uri.clone()),
+                    producer_id: None,
                 });
                 sub.southbound_expiry = Some(now + 10);
                 let id = sub.id.clone();
@@ -7223,6 +7225,7 @@ mod tests {
             subscription_id: id.to_string(),
             delete_path,
             producer_base: Some(base.to_string()),
+            producer_id: None,
         });
         sub.southbound_expiry = Some(expiry);
         let sub_id = sub.id.clone();
@@ -7845,6 +7848,7 @@ mod tests {
                 subscription_id: id.to_string(),
                 delete_path: format!("/namf-evts/v1/subscriptions/{id}"),
                 producer_base: Some(base),
+                producer_id: None,
             };
             southbound_reconcile::park(at(format!("http://{hole}"), "dead-1877"));
             southbound_reconcile::park(at(amf_uri.clone(), "s-1877"));
@@ -7909,6 +7913,7 @@ mod tests {
                 subscription_id: id.to_string(),
                 delete_path: format!("/namf-evts/v1/subscriptions/{id}"),
                 producer_base: Some(base),
+                producer_id: None,
             };
             let dead = format!("http://{hole}");
             southbound_reconcile::park(at(dead.clone(), "dead-2223"));
@@ -7967,6 +7972,7 @@ mod tests {
                 subscription_id: id.to_string(),
                 delete_path: format!("/namf-evts/v1/subscriptions/{id}"),
                 producer_base: Some(base.to_string()),
+                producer_id: None,
             };
             for n in 0..3 {
                 southbound_reconcile::park(at(&dead_uri, &format!("dead-{n}")));
@@ -8023,6 +8029,7 @@ mod tests {
             subscription_id: "kept-1994".to_string(),
             delete_path: "/namf-evts/v1/subscriptions/kept-1994".to_string(),
             producer_base: Some(kept.to_string()),
+            producer_id: None,
         });
 
         block_on(southbound_reconcile::reconcile_once());
@@ -8320,6 +8327,7 @@ mod tests {
             subscription_id: format!("p-{id}"),
             delete_path: format!("/x/{id}"),
             producer_base: None,
+            producer_id: None,
         });
         if !tokened {
             sub.notify_token = None;
@@ -10272,6 +10280,7 @@ mod southbound_oauth2_1661_tests {
                     subscription_id: "s-1".to_string(),
                     delete_path: "/namf-evts/v1/subscriptions/s-1".to_string(),
                     producer_base: Some(uri.clone()),
+                    producer_id: None,
                 })
                 .await;
                 (gpsi, sub)
