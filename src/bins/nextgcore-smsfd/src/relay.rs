@@ -8,7 +8,7 @@ use crate::metrics::MESSAGES;
 use crate::operations::Smsf;
 use crate::service::UplinkSms;
 use crate::store::UeContext;
-use crate::talk::{Begun, SENT_AT_MOST};
+use crate::talk::{Begun, Talk, SENT_AT_MOST};
 use crate::udm::{now, Refusal};
 use nextgcore_sbi::owner_binding::same_nf_instance_id;
 use nextgcore_sms::address::{Address, NumberingPlan, TypeOfNumber};
@@ -88,7 +88,7 @@ impl Smsf {
                 Begun::New(acked) => {
                     let smsf = self.clone();
                     tokio::spawn(async move {
-                        smsf.originated(supi, ti, user_data, acked).await;
+                        smsf.originated(supi, talk, ti, user_data, acked).await;
                     });
                     return Ok(());
                 }
@@ -116,11 +116,11 @@ impl Smsf {
     async fn originated(
         self: Arc<Self>,
         supi: String,
+        talk: Arc<Talk>,
         ti: TransactionId,
         rpdu: Vec<u8>,
         acked: Arc<Notify>,
     ) {
-        let talk = self.talks.of(&supi);
         let ti = ti.of_peer();
         if let Err(why) = self.send(&supi, &CpMessage::Ack { ti }, false).await {
             log::info!("The CP-ACK to a UE: {why:?}");

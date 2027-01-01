@@ -187,7 +187,8 @@ impl Messages {
         Ok(id)
     }
 
-    fn get(&self, id: u64) -> Option<Message> {
+    /// The message, if it still waits.
+    pub fn get(&self, id: u64) -> Option<Message> {
         let waiting = self.lock();
         let held = waiting.by_id.get(&id).filter(|h| h.is_kept)?;
         Some(held.message.clone())

@@ -366,3 +366,28 @@ async fn a_receiver_who_is_barred_now_keeps_the_messages() {
     smsf.deliver_due(now() + 1).await;
     assert_eq!(text(bob.takes().await), "hello");
 }
+
+/// The message is over while the sweep ends another one.
+#[tokio::test]
+async fn a_message_that_is_over_is_not_ended_again_as_too_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = StandIn::start().await;
+    let smsf = core.smsf(Some(&dir.path().join("state"))).await;
+    let alice = Phone::new(&core, &smsf, ALICE);
+    alice.switch_on().await;
+    for (value, text) in [(1, "one"), (2, "two")] {
+        let mut old = with_report(text);
+        old.validity_period = Some(ValidityPeriod::Enhanced {
+            single_shot: false,
+            period: EnhancedPeriod::Seconds(60),
+        });
+        alice.sends_well(value, old).await;
+    }
+    let old = smsf.store.messages.too_old(now() + 61);
+    assert_eq!(old.len(), 2);
+    // The sweep has its list when it writes the report of the first one.
+    let (_, finished) = tokio::join!(smsf.deliver_due(now() + 61), smsf.store.finish(old[1].0));
+    finished.expect("kept");
+    assert_eq!(smsf.store.messages.count_for(BOB), 0);
+    assert_eq!(smsf.store.messages.count_for(ALICE), 1, "one report");
+}

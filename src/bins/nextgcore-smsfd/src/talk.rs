@@ -173,6 +173,12 @@ impl Talk {
         })
     }
 
+    /// Whether the UE can still repeat a message of the last transaction.
+    fn is_recent(&self) -> bool {
+        let ended = self.lock().ended;
+        ended.is_some_and(|(_, at)| at.elapsed() < REPEATS_FOR)
+    }
+
     /// Whether the caller is the one that now delivers to the UE. Otherwise that one does it
     /// once more, `early` also before the time of the next attempt.
     pub fn claim(&self, early: bool) -> bool {
@@ -223,7 +229,7 @@ impl Talks {
     pub fn of(&self, supi: &str) -> Arc<Talk> {
         let mut talks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if talks.len() >= 1024 {
-            talks.retain(|_, talk| Arc::strong_count(talk) > 1);
+            talks.retain(|_, talk| Arc::strong_count(talk) > 1 || talk.is_recent());
         }
         talks.entry(supi.to_string()).or_default().clone()
     }

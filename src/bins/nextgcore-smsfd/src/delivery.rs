@@ -70,8 +70,11 @@ impl Smsf {
             let talk = self.talks.of(&message.to);
             // Who delivers to this UE now looks at the age, too.
             if talk.try_claim() {
-                self.end(id, &message, Status::VALIDITY_PERIOD_EXPIRED)
-                    .await;
+                // It can be over since the list was made.
+                if self.store.messages.get(id).is_some() {
+                    self.end(id, &message, Status::VALIDITY_PERIOD_EXPIRED)
+                        .await;
+                }
                 self.release(&message.to, &talk);
             }
         }

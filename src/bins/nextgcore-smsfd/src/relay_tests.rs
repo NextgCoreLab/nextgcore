@@ -335,3 +335,38 @@ async fn only_the_amf_of_the_ue_brings_its_messages() {
     assert_eq!(alice.smsf.uplink(sms(ALICE), Some(other)), Err(NoContext));
     assert_eq!(alice.smsf.uplink(sms(BOB), Some(&amf)), Err(NoContext));
 }
+
+/// The entries of UEs without a transaction go when there are many UEs.
+#[tokio::test]
+async fn a_transaction_that_has_begun_keeps_its_ue_when_there_are_many() {
+    let core = StandIn::start().await;
+    let alice = start(&core).await;
+    let data = rp_data(1, &tpdu(submit("hello")));
+    alice.says_rp(ti(false, 1), &data);
+    // Before the task for the message has run.
+    for n in 0..1100 {
+        alice.smsf.talks.of(&format!("imsi-99970{n:010}"));
+    }
+    alice.gets_ack(ti(true, 1)).await;
+    assert!(matches!(alice.gets_rp().await.1, RpMessage::Ack { .. }));
+    alice.says(&CpMessage::Ack { ti: ti(false, 1) });
+    no_repetition(&alice, alice.smsf.timers).await;
+}
+
+/// Else its repeated message would have a CP-ERROR as answer.
+#[tokio::test]
+async fn a_transaction_that_is_just_over_is_known_when_there_are_many_ues() {
+    let core = StandIn::start().await;
+    let alice = start(&core).await;
+    let talk = alice.smsf.talks.of(ALICE);
+    let over = talk.open().ti;
+    drop(talk);
+    for n in 0..1100 {
+        alice.smsf.talks.of(&format!("imsi-99970{n:010}"));
+    }
+    alice.says(&CpMessage::Data {
+        ti: over.of_peer(),
+        user_data: vec![2, 1],
+    });
+    alice.gets_ack(over).await;
+}
