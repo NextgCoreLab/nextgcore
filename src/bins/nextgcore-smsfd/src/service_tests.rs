@@ -74,7 +74,6 @@ fn is(status: u16, cause: &str) -> (u16, String) {
 #[tokio::test]
 async fn an_operation_that_is_not_there_answers_501() {
     let none = is(501, "NOT_IMPLEMENTED");
-    assert_eq!(asked(sendsms(&record(), sms_part())).await, none);
     for request in [
         SbiRequest::patch(uri("")),
         SbiRequest::post(uri("/send-mt-sms")),
@@ -84,6 +83,28 @@ async fn an_operation_that_is_not_there_answers_501() {
     let mut body = context();
     body["accessType"] = json!("NON_3GPP_ACCESS");
     assert_eq!(asked(put(&body)).await, none);
+    let mut body = record();
+    body["accessType"] = json!("NON_3GPP_ACCESS");
+    assert_eq!(asked(sendsms(&body, sms_part())).await, none);
+}
+
+#[tokio::test]
+async fn an_uplink_message_is_accepted_for_a_context_with_its_record() {
+    let peer = StandIn::start().await;
+    let smsf = peer.smsf(None).await;
+    let uplink = || sendsms(&record(), sms_part());
+    assert_eq!(
+        asked_of(&smsf, uplink()).await,
+        is(404, "CONTEXT_NOT_FOUND")
+    );
+    assert_eq!(asked_of(&smsf, put(&context())).await.0, 201);
+    let response = answer(&smsf, &uplink(), true).await.expect("taken");
+    assert_eq!(response.status, 200);
+    let body: Value = serde_json::from_str(&response.http.content.unwrap()).unwrap();
+    let wanted = json!({"smsRecordId": "r1", "deliveryStatus": "SMS_DELIVERY_SMSF_ACCEPTED"});
+    assert_eq!(body, wanted);
+    let other = by(uplink(), "AMF", OTHER_AMF);
+    assert_eq!(asked_of(&smsf, other).await, is(404, "CONTEXT_NOT_FOUND"));
 }
 
 #[tokio::test]

@@ -8,20 +8,25 @@
 //! that it ends, or after a newer one. `3gpp-Sbi-Sender-Timestamp` (TS 29.500 §6.11.2) says
 //! which was sent first. It is compared only between requests of one AMF.
 
+use crate::amf::Amfs;
 use crate::metrics::ACTIVATIONS;
 use crate::service::Activation;
 use crate::store::{Management, NotKept, Store, Subscription, UeContext};
+use crate::talk::{Talks, Timers};
 use crate::udm::{Refusal, Udm};
-use nextgcore_sbi::callback_auth::CallbackToken;
+use nextgcore_sbi::callback_auth::{token_eq, CallbackToken};
 use nextgcore_sbi::owner_binding::{same_nf_instance_id, unguessable_id};
 use nextgcore_sbi::types::NfType;
+use nextgcore_sms::address::Address;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 
 /// The time for all requests to the UDM of one activation. The AMF waits 3 s.
 const UDM_BUDGET: Duration = Duration::from_secs(2);
+/// The longest that a change of the data waits for the other requests for its UE.
+const TURN_WAIT: Duration = Duration::from_secs(10);
 /// How long a Deactivate is known that came before the Activate that it ends.
 const REMEMBERED: Duration = Duration::from_secs(60);
 /// The most of them.
@@ -43,6 +48,45 @@ impl Turns {
             turns.entry(supi.to_string()).or_default().clone()
         };
         turn.lock_owned().await
+    }
+}
+
+/// The subscriptions that are not in a context yet, by their reference: the UE and the token.
+/// A notification can come before the context is there.
+#[derive(Default)]
+pub struct Joining(Mutex<HashMap<String, (String, String)>>);
+
+/// It is in [`Joining`] as long as this is there.
+pub struct Joins<'a> {
+    joining: &'a Joining,
+    reference: String,
+}
+
+impl Joining {
+    fn note(&self, reference: &str, supi: &str, token: &str) -> Joins<'_> {
+        let of = (supi.to_string(), token.to_string());
+        let mut joining = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        joining.insert(reference.to_string(), of);
+        Joins {
+            joining: self,
+            reference: reference.to_string(),
+        }
+    }
+
+    fn subscriber_of(&self, reference: &str, token: &str) -> Option<String> {
+        let joining = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (supi, held) = joining.get(reference)?;
+        token_eq(held, token).then(|| supi.clone())
+    }
+}
+
+impl Drop for Joins<'_> {
+    fn drop(&mut self) {
+        let mut joining = self.joining.0.lock();
+        let joining = joining.as_mut().map_err(|e| e.get_mut());
+        joining
+            .unwrap_or_else(|joining| joining)
+            .remove(&self.reference);
     }
 }
 
@@ -107,18 +151,55 @@ pub struct Deactivation {
 pub struct Smsf {
     pub udm: Udm,
     pub store: Store,
+    pub amfs: Amfs,
+    /// The number that a UE gets with each message (RP-OA).
+    pub service_centre: Address,
+    pub talks: Talks,
+    pub timers: Timers,
+    /// For each UE that is tried now.
+    pub attempts: Semaphore,
+    joining: Joining,
     turns: Turns,
+    /// The results of the changes that wait for their turn, by the SUPI.
+    changes: Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<bool>>>>,
     ended: Mutex<HashMap<String, Ended>>,
 }
 
 impl Smsf {
-    pub fn new(udm: Udm, store: Store) -> Self {
+    pub fn new(udm: Udm, store: Store, service_centre: Address) -> Self {
+        let amfs = Amfs {
+            sbi: udm.sbi.clone(),
+            oauth2: udm.oauth2.clone(),
+        };
         Self {
+            amfs,
+            service_centre,
+            talks: Talks::default(),
+            timers: Timers::default(),
+            attempts: Semaphore::new(crate::delivery::AT_ONCE),
             udm,
             store,
+            joining: Joining::default(),
             turns: Turns::default(),
+            changes: Mutex::default(),
             ended: Mutex::default(),
         }
+    }
+
+    /// Who the subscription with this reference and this token is for.
+    pub fn subscriber_of(&self, reference: &str, token: &str) -> Option<String> {
+        let joining = self.joining.subscriber_of(reference, token);
+        joining.or_else(|| self.store.subscriber_of(reference, token))
+    }
+
+    /// A notification for the subscription is taken from now on, until the result is dropped.
+    /// It waits for its turn.
+    pub fn joins(&self, reference: &str, supi: &str, token: &str) -> Joins<'_> {
+        self.joining.note(reference, supi, token)
+    }
+
+    pub async fn turn_of(&self, supi: &str) -> OwnedMutexGuard<()> {
+        self.turns.of(supi).await
     }
 
     /// The client asks the NRF again when the UDM that it knows is not there any more.
@@ -139,8 +220,12 @@ impl Smsf {
     }
 
     pub async fn activate(self: &Arc<Self>, wanted: Activation) -> Result<Activated, NotActivated> {
-        let smsf = self.clone();
+        let (smsf, supi) = (self.clone(), wanted.supi.clone());
         let done = Self::to_the_end(async move { smsf.activate_in_turn(wanted).await }).await;
+        if matches!(done, Some(Ok(_))) {
+            // The UE has come back. What waits for it is tried at once.
+            self.deliver(&supi, true);
+        }
         let done = done.unwrap_or(Err(NotActivated::Unavailable));
         ACTIVATIONS.inc(&[match &done {
             Ok(Activated::Created { .. }) => "created",
@@ -178,28 +263,36 @@ impl Smsf {
             self.store.put(&supi, ue).await?;
             return Ok(Activated::Updated { etag });
         }
-        let refused = match tokio::time::timeout(UDM_BUDGET, self.join_udm(&supi)).await {
-            Ok(Ok((management, subscription))) => {
+        let (reference, token) = (unguessable_id(), CallbackToken::mint());
+        let joins = self.joins(&reference, &supi, token.as_str());
+        let mut made = None;
+        let joined = self.join_udm(&supi, &reference, token.as_str(), &mut made);
+        let joined = match tokio::time::timeout(UDM_BUDGET, joined).await {
+            Ok(joined) => joined.map_err(NotActivated::from),
+            Err(_) => {
+                let why = format!("no answer of the UDM in {UDM_BUDGET:?}");
+                Err(Refusal::Unavailable(why).into())
+            }
+        };
+        let refused = match joined {
+            Ok(management) => {
                 ue.management = management;
-                ue.subscription = Some(subscription.clone());
+                ue.subscription = made.clone();
                 match self.store.put(&supi, ue).await {
                     Ok(()) => {
+                        drop(joins);
                         let replaced = old.and_then(|ue| ue.subscription);
                         self.after(turn, supi, move |smsf, supi| async move {
                             smsf.unsubscribe(&supi, replaced).await;
                         });
                         return Ok(Activated::Created { etag });
                     }
-                    Err(e) => (e.into(), Some(subscription)),
+                    Err(e) => e.into(),
                 }
             }
-            Ok(Err(refusal)) => (refusal.into(), None),
-            Err(_) => {
-                let why = format!("no answer of the UDM in {UDM_BUDGET:?}");
-                (Refusal::Unavailable(why).into(), None)
-            }
+            Err(refused) => refused,
         };
-        let (refused, made) = refused;
+        drop(joins);
         if old.is_some() && self.store.remove(&supi).await.is_err() {
             log::error!("The context of a UE without SMS stays in the SMSF");
         }
@@ -225,16 +318,26 @@ impl Smsf {
         });
     }
 
-    /// The requests to the UDM for a new context (TS 23.502 §4.13.3.1 steps 4 to 6).
-    async fn join_udm(&self, supi: &str) -> Result<(Management, Subscription), Refusal> {
+    /// The requests to the UDM for a new context (TS 23.502 §4.13.3.1 steps 4 to 6). `made` is
+    /// the subscription, also when a later request fails.
+    ///
+    /// It comes before the data are read: a change before that is in the data, and one after
+    /// it is notified.
+    async fn join_udm(
+        &self,
+        supi: &str,
+        reference: &str,
+        token: &str,
+        made: &mut Option<Subscription>,
+    ) -> Result<Management, Refusal> {
         self.udm.register(supi).await?;
+        let (reference, token) = (reference.to_string(), token.to_string());
+        *made = Some(self.udm.subscribe(supi, reference, token).await?);
         let management = self.udm.management(supi).await?;
-        if !management.is_subscribed() {
-            return Err(Refusal::NotAllowed);
+        match management.is_subscribed() {
+            true => Ok(management),
+            false => Err(Refusal::NotAllowed),
         }
-        let token = CallbackToken::mint().as_str().to_string();
-        let made = self.udm.subscribe(supi, unguessable_id(), token).await?;
-        Ok((management, made))
     }
 
     /// Whether the AMF ended `wanted` before it came.
@@ -300,7 +403,7 @@ impl Smsf {
         Ok(())
     }
 
-    async fn unsubscribe(&self, supi: &str, made: Option<Subscription>) {
+    pub async fn unsubscribe(&self, supi: &str, made: Option<Subscription>) {
         let Some(made) = made else {
             return;
         };
@@ -321,23 +424,48 @@ impl Smsf {
     }
 
     /// The SMS management data of `supi` have changed: read them again. `false` when the UDM
-    /// does not give them.
+    /// does not give them. No more than one change of a UE waits for its turn. Those that come
+    /// meanwhile have its result, as it reads the data after all of them.
     pub async fn follow_change(self: &Arc<Self>, supi: String) -> bool {
-        let smsf = self.clone();
-        let followed = Self::to_the_end(async move {
-            let _turn = smsf.turns.of(&supi).await;
-            let Some(mut ue) = smsf.store.get(&supi) else {
-                return true;
-            };
-            let asked = tokio::time::timeout(UDM_BUDGET, smsf.udm.management(&supi)).await;
-            ue.management = match asked {
-                Ok(Ok(management)) => management,
-                Ok(Err(Refusal::UnknownUser | Refusal::NotAllowed)) => Default::default(),
-                Ok(Err(Refusal::Unavailable(_))) | Err(_) => return false,
-            };
-            smsf.store.put(&supi, ue).await.is_ok()
-        });
-        followed.await.unwrap_or(false)
+        let mut result = {
+            let mut waiting = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(result) = waiting.get(&supi) {
+                result.clone()
+            } else {
+                let (done, result) = tokio::sync::watch::channel(None);
+                waiting.insert(supi.clone(), result.clone());
+                let smsf = self.clone();
+                tokio::spawn(async move {
+                    let followed = smsf.follow_in_turn(&supi).await;
+                    let _ = done.send(Some(followed));
+                });
+                result
+            }
+        };
+        let followed = result.wait_for(Option::is_some).await;
+        followed.is_ok_and(|followed| *followed == Some(true))
+    }
+
+    async fn follow_in_turn(&self, supi: &str) -> bool {
+        let turn = tokio::time::timeout(TURN_WAIT, self.turns.of(supi)).await;
+        {
+            let mut waiting = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+            waiting.remove(supi);
+        }
+        let Ok(_turn) = turn else {
+            log::warn!("A change of SMS management data is not read: the UE is busy");
+            return false;
+        };
+        let Some(mut ue) = self.store.get(supi) else {
+            return true;
+        };
+        let asked = tokio::time::timeout(UDM_BUDGET, self.udm.management(supi)).await;
+        ue.management = match asked {
+            Ok(Ok(management)) => management,
+            Ok(Err(Refusal::UnknownUser | Refusal::NotAllowed)) => Default::default(),
+            Ok(Err(Refusal::Unavailable(_))) | Err(_) => return false,
+        };
+        self.store.put(supi, ue).await.is_ok()
     }
 }
 

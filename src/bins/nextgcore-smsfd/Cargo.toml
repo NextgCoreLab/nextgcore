@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 nextgcore-core = { workspace = true }
 nextgcore-sbi = { workspace = true }
+nextgcore-sms = { workspace = true }
 nextgcore-metrics = { workspace = true }
 log.workspace = true
 env_logger.workspace = true
@@ -24,6 +25,7 @@ serde_json.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 bytes.workspace = true
+hex = { workspace = true, features = ["serde"] }
 
 [lints]
 workspace = true
@@ -31,3 +33,4 @@ workspace = true
 [dev-dependencies]
 nextgcore-sbi = { workspace = true, features = ["test-support"] }
 tempfile = "3.24"
+tokio = { workspace = true, features = ["test-util"] }

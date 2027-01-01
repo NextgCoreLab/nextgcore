@@ -1,10 +1,12 @@
-//! The UE contexts for SMS, in memory and in the state file.
+//! The UE contexts for SMS, in memory and in the state file, which also has the messages
+//! ([`crate::messages`]).
 //!
 //! Each change is in the file before it counts and before the request that made it is
 //! answered; one that cannot be written is not made. One thread writes ([`Writer`]), so no
 //! async worker waits for the disk, and changes that come during a write share the next one.
 //! A file that cannot be read is left as it is, and no context is taken then.
 
+use crate::messages::{Limits, Messages, MESSAGE};
 use nextgcore_core::state_log::{Opened, StateLog};
 use nextgcore_sbi::callback_auth::token_eq;
 use serde::{Deserialize, Serialize};
@@ -17,6 +19,10 @@ use tokio::sync::oneshot;
 
 /// The wait before a compaction that failed is tried again.
 const RETRY: Duration = Duration::from_secs(10);
+
+/// The text of a message that has left is in the file no longer than this: the file is
+/// written anew. Else that is only done when it has grown by some megabytes.
+pub const ERASED_WITHIN: Duration = Duration::from_secs(600);
 
 /// The kind of record in the state file.
 const UE: &str = "ue";
@@ -55,6 +61,17 @@ pub struct Subscription {
     pub token: String,
     /// The UDM that made it, if that is known.
     pub udm: Option<(String, u16)>,
+    /// `None` when the UDM names none: it lasts as long as the registration.
+    pub expiry: Option<Expiry>,
+}
+
+/// The expiry that the UDM confirmed for a subscription (TS 29.503 table 6.1.6.2.3-1), in
+/// seconds since the epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Expiry {
+    pub at: i64,
+    /// When this SMSF asks for a later one.
+    pub renew_at: i64,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,20 +126,27 @@ pub struct NotKept;
 /// The callers make the changes of one UE one after the other.
 pub struct Store {
     contexts: Mutex<Contexts>,
+    pub messages: Messages,
     kept: Kept,
 }
 
 impl Store {
     /// The store of the file at `path`, or one in memory only.
-    pub fn open(path: Option<&Path>) -> Self {
+    pub fn open(path: Option<&Path>, limits: Limits) -> Self {
+        Self::open_with(path, limits, ERASED_WITHIN)
+    }
+
+    /// `erased_within` is that of [`ERASED_WITHIN`].
+    fn open_with(path: Option<&Path>, limits: Limits, erased_within: Duration) -> Self {
         let empty = |kept| Self {
             contexts: Mutex::default(),
+            messages: Messages::new(limits),
             kept,
         };
         let Some(path) = path else {
             return empty(Kept::InMemory);
         };
-        Self::load(path).unwrap_or_else(|why| {
+        Self::load(path, limits, erased_within).unwrap_or_else(|why| {
             log::error!(
                 "The SMSF state file cannot be read. It is left as it is, and no SMS is \
                  activated until it is repaired or moved away and the SMSF is started again: \
@@ -132,7 +156,7 @@ impl Store {
         })
     }
 
-    fn load(path: &Path) -> Result<Self, String> {
+    fn load(path: &Path, limits: Limits, erased_within: Duration) -> Result<Self, String> {
         let (log, opened) = StateLog::open(path)?;
         let Opened::Log { ops, .. } = opened else {
             return Err("it is not a state log".to_string());
@@ -142,7 +166,16 @@ impl Store {
             live.apply(op)?;
         }
         let mut contexts = Contexts::default();
+        let messages = Messages::new(limits);
         for ((kind, supi), value) in &live.0 {
+            if kind == MESSAGE {
+                let message = serde_json::from_value(value.clone()).ok();
+                let (Ok(id), Some(message)) = (supi.parse(), message) else {
+                    return Err("it has a message that cannot be read".to_string());
+                };
+                messages.restore(id, message);
+                continue;
+            }
             if kind != UE {
                 return Err(format!("it has an unknown kind of record, {kind:?}"));
             }
@@ -152,9 +185,10 @@ impl Store {
             contexts.put(supi.clone(), ue);
         }
         let rewrite = ops.len() > live.0.len();
-        let writer = Writer::start(log, live, rewrite).map_err(|e| e.to_string())?;
+        let writer = Writer::start(log, live, rewrite, erased_within).map_err(|e| e.to_string())?;
         Ok(Self {
             contexts: Mutex::new(contexts),
+            messages,
             kept: Kept::InFile(writer),
         })
     }
@@ -179,6 +213,17 @@ impl Store {
         token_eq(&held.token, token).then(|| supi.clone())
     }
 
+    /// The UEs whose subscription is to be renewed at `now`, and the UDM that has it.
+    pub fn due(&self, now: i64) -> Vec<(Option<(String, u16)>, String)> {
+        let contexts = self.lock();
+        let due = contexts.by_supi.iter().filter_map(|(supi, ue)| {
+            let held = ue.subscription.as_ref()?;
+            let is_due = held.expiry?.renew_at <= now;
+            is_due.then(|| (held.udm.clone(), supi.clone()))
+        });
+        due.collect()
+    }
+
     /// Keep `ue`, in place of the context that the UE had.
     pub async fn put(&self, supi: &str, ue: UeContext) -> Result<(), NotKept> {
         self.write(json!({"t": UE, "k": supi, "v": ue})).await?;
@@ -192,7 +237,7 @@ impl Store {
         Ok(())
     }
 
-    async fn write(&self, op: Value) -> Result<(), NotKept> {
+    pub async fn write(&self, op: Value) -> Result<(), NotKept> {
         match &self.kept {
             Kept::InMemory => Ok(()),
             Kept::InFile(writer) => writer.write(op).await,
@@ -236,11 +281,16 @@ struct Writer {
 }
 
 impl Writer {
-    fn start(log: StateLog, live: Live, rewrite: bool) -> std::io::Result<Self> {
+    fn start(
+        log: StateLog,
+        live: Live,
+        rewrite: bool,
+        erased_within: Duration,
+    ) -> std::io::Result<Self> {
         let (queue, writes) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("smsf-state".to_string())
-            .spawn(move || write_all(&writes, log, live, rewrite))?;
+            .spawn(move || write_all(&writes, log, live, rewrite, erased_within))?;
         Ok(Self {
             queue: Some(queue),
             thread: Some(thread),
@@ -266,9 +316,17 @@ impl Drop for Writer {
     }
 }
 
-fn write_all(writes: &mpsc::Receiver<Write>, mut log: StateLog, mut live: Live, rewrite: bool) {
+fn write_all(
+    writes: &mpsc::Receiver<Write>,
+    mut log: StateLog,
+    mut live: Live,
+    rewrite: bool,
+    erased_within: Duration,
+) {
     // When the file is to be written anew.
     let mut due = rewrite.then(Instant::now);
+    // The last attempt failed, and the next one has its time.
+    let mut has_failed = false;
     loop {
         let first = match due {
             Some(at) => writes.recv_timeout(at.saturating_duration_since(Instant::now())),
@@ -285,8 +343,12 @@ fn write_all(writes: &mpsc::Receiver<Write>, mut log: StateLog, mut live: Live, 
                         // Ours have a kind and a key.
                         let _ = live.apply(op);
                     }
-                    if *full && due.is_none() {
+                    let has_left = |op: &Value| op["t"] == MESSAGE && op.get("v").is_none();
+                    // No later than it is due already.
+                    if *full && !has_failed {
                         due = Some(Instant::now());
+                    } else if due.is_none() && ops.iter().any(has_left) {
+                        due = Some(Instant::now() + erased_within);
                     }
                 }
                 Err(e) => log::error!("The SMSF state file cannot be written: {e}"),
@@ -299,8 +361,12 @@ fn write_all(writes: &mpsc::Receiver<Write>, mut log: StateLog, mut live: Live, 
         }
         if due.is_some_and(|at| closed || at <= Instant::now()) {
             due = match log.compact(&live.all()) {
-                Ok(()) => None,
+                Ok(()) => {
+                    has_failed = false;
+                    None
+                }
                 Err(e) => {
+                    has_failed = true;
                     log::warn!("The SMSF state file was not compacted: {e}");
                     Some(Instant::now() + RETRY)
                 }

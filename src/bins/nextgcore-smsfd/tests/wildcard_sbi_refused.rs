@@ -11,6 +11,7 @@ fn spawn(extra: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_nextgcore-smsfd"))
         .arg("-c")
         .arg(dir.join("absent.yaml"))
+        .args(["--service-centre", "+491700000000"])
         .args(extra)
         .env("NEXTGCORE_SBI_PROFILE", "dev")
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")

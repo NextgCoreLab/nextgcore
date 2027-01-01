@@ -1,4 +1,5 @@
 use super::*;
+use crate::messages::Limits;
 
 const SUPI: &str = "imsi-999700000000001";
 
@@ -18,6 +19,10 @@ fn ue(amf: &str) -> UeContext {
             reference: format!("ref-{amf}"),
             token: "secret".to_string(),
             udm: Some(("192.0.2.1".to_string(), 80)),
+            expiry: Some(Expiry {
+                at: 2000,
+                renew_at: 1000,
+            }),
         }),
     }
 }
@@ -31,7 +36,7 @@ fn path() -> (tempfile::TempDir, std::path::PathBuf) {
 #[tokio::test]
 async fn a_context_is_there_after_a_restart_and_a_removed_one_is_not() {
     let (_dir, path) = path();
-    let store = Store::open(Some(&path));
+    let store = Store::open(Some(&path), Limits::default());
     store.put(SUPI, ue("a")).await.expect("kept");
     store
         .put("imsi-999700000000002", ue("b"))
@@ -42,7 +47,7 @@ async fn a_context_is_there_after_a_restart_and_a_removed_one_is_not() {
     let text = std::fs::read_to_string(&path).expect("a file");
     assert!(text.contains(SUPI));
     drop(store);
-    let store = Store::open(Some(&path));
+    let store = Store::open(Some(&path), Limits::default());
     assert!(store.get(SUPI) == Some(ue("a")));
     assert_eq!(store.count(), 1);
     assert_eq!(
@@ -63,7 +68,7 @@ async fn a_context_is_there_after_a_restart_and_a_removed_one_is_not() {
 
 #[tokio::test]
 async fn a_subscription_is_found_with_its_token_only_and_until_it_is_replaced() {
-    let store = Store::open(None);
+    let store = Store::open(None, Limits::default());
     store.put(SUPI, ue("a")).await.expect("kept");
     assert_eq!(
         store.subscriber_of("ref-a", "secret").as_deref(),
@@ -89,7 +94,7 @@ async fn a_file_that_cannot_be_read_stays_and_no_context_is_taken() {
     for text in wrong {
         let (_dir, path) = path();
         std::fs::write(&path, &text).expect("written");
-        let store = Store::open(Some(&path));
+        let store = Store::open(Some(&path), Limits::default());
         assert_eq!(store.count(), 0);
         assert_eq!(store.put(SUPI, ue("a")).await, Err(NotKept), "{text}");
         assert!(store.get(SUPI).is_none());
@@ -116,6 +121,7 @@ async fn a_change_that_cannot_be_written_is_not_made() {
     });
     let store = Store {
         contexts: Mutex::default(),
+        messages: Messages::default(),
         kept: Kept::InFile(Writer {
             queue: Some(queue),
             thread: Some(thread),
@@ -131,7 +137,7 @@ async fn a_change_that_cannot_be_written_is_not_made() {
 #[tokio::test]
 async fn a_failed_write_is_told_and_does_not_come_back() {
     let (_dir, path) = path();
-    let store = Store::open(Some(&path));
+    let store = Store::open(Some(&path), Limits::default());
     store.put(SUPI, ue("a")).await.expect("kept");
     let good = std::fs::read(&path).expect("a file");
     // The log does not write to a file that is not its own any more.
@@ -141,7 +147,7 @@ async fn a_failed_write_is_told_and_does_not_come_back() {
     std::fs::remove_dir(&path).expect("removed");
     std::fs::write(&path, &good).expect("back");
     drop(store);
-    let count = Store::open(Some(&path)).count();
+    let count = Store::open(Some(&path), Limits::default()).count();
     assert_eq!((refused, count), (Err(NotKept), 1));
 }
 
@@ -149,7 +155,7 @@ async fn a_failed_write_is_told_and_does_not_come_back() {
 #[tokio::test]
 async fn many_changes_of_one_context_do_not_grow_the_file_without_end() {
     let (_dir, path) = path();
-    let store = Store::open(Some(&path));
+    let store = Store::open(Some(&path), Limits::default());
     let mut long = ue("a");
     long.gpsi = Some(format!("extid-{}@example.org", "x".repeat(300_000)));
     for _ in 0..40 {
@@ -158,5 +164,51 @@ async fn many_changes_of_one_context_do_not_grow_the_file_without_end() {
     drop(store);
     let size = std::fs::metadata(&path).expect("a file").len();
     assert!(size < 9_500_000, "{size}");
-    assert!(Store::open(Some(&path)).get(SUPI) == Some(long));
+    assert!(Store::open(Some(&path), Limits::default()).get(SUPI) == Some(long));
+}
+
+/// The record of a message that has left stays in the log until the file is written anew.
+#[tokio::test]
+async fn the_text_of_a_message_that_has_left_leaves_the_file_in_time() {
+    use crate::messages::{Kind, Message, Taken};
+    let (_dir, path) = path();
+    let within = Duration::from_millis(300);
+    let store = Store::open_with(Some(&path), Limits::default(), within);
+    store.put(SUPI, ue("a")).await.expect("kept");
+    let text = |number: u8| Message {
+        kind: Kind::Submit,
+        to: "imsi-999700000000002".to_string(),
+        from: Some((SUPI.to_string(), "491700000001".to_string())),
+        tpdu: [&[1, number][..], b"meet at noon"].concat(),
+        stored_at: 1000,
+        ends_at: 2000,
+        attempts: 0,
+        next_at: 1000,
+    };
+    let is_there = |number: u8| {
+        let file = std::fs::read_to_string(&path).expect("a file");
+        file.contains(&hex::encode(text(number).tpdu))
+    };
+    for number in [1, 2] {
+        let taken = store.take(text(number)).await;
+        assert_eq!(taken, Ok(Taken::Stored(u64::from(number))));
+        assert!(is_there(number));
+    }
+    let began = Instant::now();
+    store.finish(1).await.expect("written");
+    // Other changes in the meantime do not put it off.
+    while is_there(1) {
+        assert!(began.elapsed() < within * 10, "still there");
+        store.put(SUPI, ue("b")).await.expect("kept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(is_there(2));
+    drop(store);
+    let store = Store::open(Some(&path), Limits::default());
+    let (id, message) = store
+        .messages
+        .first_for("imsi-999700000000002")
+        .expect("it");
+    assert!(id == 2 && message == text(2));
+    assert!(store.get(SUPI) == Some(ue("b")));
 }
