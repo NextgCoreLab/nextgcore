@@ -341,6 +341,12 @@ lose() { # the UDR has started without its state
   fault amf-not-told || amf 'A data loss at the UDR: 1 UEs of this AMF are to be restored at the UDM'
   fault smf-not-told || smf "A data loss at the UDR: $(fault none-affected && echo 0 || echo 2) PDU sessions of this SMF are to be restored at the UDM"
 }
+start_udr() { # with the state file as it is
+  : >"${STUB}/udr.log"
+  if has file-damaged && ! fault other-line; then echo '[2026-12-29T16:21:08.366Z ERROR nextgcore_udrd::data_store] UDR state load failed, starting EMPTY and refusing to overwrite the file: x' >>"${STUB}/udr.log"; fi
+  if has file-damaged || has file-missing || fault always-told; then lose; fi
+  clear_ file-missing
+}
 resync() {
   ue 'Sending Authentication Failure (cause #21)'
   amf 'Calling AUSF authenticate: ausf:7777, SUCI=ue-1, SNN=5G:x, resync=true'
@@ -397,6 +403,11 @@ start_ue() {
   clear_ registered idle mute address emergency registered-again psi-1 psi-2 groups connected-before smf-registered smf-owed subscribed regrouped qos rates address-held
   ue "Registration Accept signalled $(fault no-plmns && echo 0 || echo 2) equivalent PLMN(s)"
   register
+}
+replaced() { # the UE starts again, and the AMF has not heard that it left
+  has registered && has mute || return 0
+  fault left-before || amf '[ue-1] Initial registration of a genuine UE (now UE 2): deleting its earlier context UE 1 (CM-IDLE, 1 PDU session(s)) and releasing its sessions at the SMF (TS 24.501 §5.5.1.2.8 f), TS 23.502 §4.2.2.2.2 step 14d)'
+  fault subscription-left || amf '[ue-1] Nudm_SDM_Unsubscribe OK (subscriptionId=1)'
 }
 gone() { # the UE is deregistered
   has emergency || fault association-stays || amf 'Npcf_AMPolicyControl_Delete OK (polAssoId=1)'
@@ -544,20 +555,18 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     answer 200 "{\"nfInstanceId\": \"x\", \"nfStatus\": \"$([[ "${nf}" == smf-nsi-* ]] && fault no-upf && echo UNDISCOVERABLE || echo REGISTERED)\"${list:+, \"nsiList\": [${list}]}}" ;;
   "rollout restart deployment/amf") : >"${STUB}/amf.log"; clear_ registered address idle first; if ! reports; then clear_ doc-amf out-at; else gnb_reports; fi ;;
   "rollout restart deployment/pcf") ;;
-  "rollout restart deployment/ue-core") start_ue ;;
+  "rollout restart deployment/ue-core") replaced; start_ue ;;
   "scale deployment/udm --replicas=0") set_ udm-off ;;
   "scale deployment/udm --replicas=1")
     if has udm-off; then : >"${STUB}/udm.log"; clear_ udm-off; fi
     if has owed; then clear_ owed; ends; fi
     if has lost && ! fault told-once; then lose; fi; clear_ lost
     if has smf-owed && ! fault registration-kept; then clear_ smf-owed smf-registered; fi ;;
-  "scale deployment/udr --replicas=0") set_ udr-off ;;
+  # The state file is on an emptyDir, as on kind and OpenShift: it ends with the pod.
+  "scale deployment/udr --replicas=0") set_ udr-off file-missing; clear_ file-damaged; rm -f "${STUB}/udr-restarts" ;;
   "scale deployment/udr --replicas=1")
     if ! has udr-off; then exit; fi
-    clear_ udr-off; : >"${STUB}/udr.log"
-    if has file-damaged && ! fault other-line; then echo '[2026-12-29T16:21:08.366Z ERROR nextgcore_udrd::data_store] UDR state load failed, starting EMPTY and refusing to overwrite the file: x' >>"${STUB}/udr.log"; fi
-    if has file-damaged || has file-missing || fault always-told; then lose; fi
-    clear_ file-missing
+    clear_ udr-off; start_udr
     if has waiting && ! fault no-retry; then register; fi ;;
   "set env deployment/udm RUST_LOG="*) echo "${4#RUST_LOG=}" >"${STUB}/level" ;;
   "set env deployment/amf AMF_NAS_CONGESTION_THRESHOLD=1") set_ threshold ;;
@@ -634,6 +643,9 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
       *"{subscriber_status: 0}"*)
         fault bar-stays || clear_ barred
         amf 'UE 1: Nudm_SDM data change notification applied, and queued for the UE and the NG-RAN' ;;
+      *'{$set: {sor_info: {steeringContainer: [{plmnId: {mcc: "001", mnc: "01"}, accessTechList: ["NR"]}], ackInd: true}}}'*)
+        if fault with-registration; then amf "[ue-1] Registration Complete (5G-TMSI=$(tmsi))"; fi
+        steering ;;
       *"upu_info: {upuDataList: [{defaultConfNssai: [{sst: 1}]}], upuAckInd: true}"*) set_ parameters; parameters ;;
       *) echo "unexpected record: $*" >&2; exit 1 ;;
     esac ;;
@@ -800,6 +812,12 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
   "exec deploy/udr -c udr -- sh -c echo damaged >\"\${NEXTGCORE_UDR_STATE_FILE:?}\"") fault no-shell && exit 1; set_ file-damaged ;;
   "exec deploy/udr -c udr -- sh -c rm \"\${NEXTGCORE_UDR_STATE_FILE:?}\"") fault no-shell && exit 1; clear_ file-damaged; set_ file-missing ;;
   "exec deploy/udr -c udr -- sh -c true") ;;
+  "exec deploy/udr -c udr -- sh -c kill 1")
+    if fault udr-runs-on; then exit; fi
+    if fault state-ends; then clear_ file-damaged; set_ file-missing; fi
+    echo $(($(cat "${STUB}/udr-restarts" 2>/dev/null || echo 0) + $(fault udr-crashes && echo 2 || echo 1))) >"${STUB}/udr-restarts"
+    start_udr; exit 137 ;; # the shell ends with the container
+  "get pods -l app.kubernetes.io/name in (udr) -o jsonpath="*) printf 'udr=%s ' "$(cat "${STUB}/udr-restarts" 2>/dev/null || echo 0)" ;;
   "exec deploy/amf -c amf -- curl "*" http://127.0.0.1:9090/metrics")
     printf '# TYPE x gauge\namf_udm_restoration_waiting_ues %s\n' "$(fault still-waits && echo 1 || echo 0)" ;;
   "exec deploy/smf -c smf -- curl "*" http://127.0.0.1:9090/metrics") echo 'smf_udm_restoration_waiting_sessions 0' ;;
@@ -813,7 +831,7 @@ print(*[g for i in d.get("nsagInfos", []) for g in i["nsagIds"]])' "$(for ((i = 
     else answer 403 '{"error": {"status": 403, "cause": "HANDOVER_FAILURE"}}'; fi ;;
   "get pods -l app.kubernetes.io/name in (amf,ausf,gnb,nssf,pcf,smf,udm,udr) -o jsonpath="*)
     for nf in amf ausf gnb nssf pcf smf udm udr; do # one without a pod is not in the answer
-      if ! has "off-${nf}" && ! has "${nf}-off"; then printf '%s=%s ' "${nf}" "$([[ "${nf}" == smf ]] && fault restarted && echo 1 || echo 0)"; fi
+      if ! has "off-${nf}" && ! has "${nf}-off"; then printf '%s=%s ' "${nf}" "$(if [[ "${nf}" == smf ]] && fault restarted; then echo 1; else cat "${STUB}/${nf}-restarts" 2>/dev/null || echo 0; fi)"; fi
     done ;;
   *) echo "unexpected: kubectl $*" | tee -a "${FILES}/unexpected" >&2; exit 1 ;;
 esac
@@ -829,7 +847,7 @@ restored() { # DIR: the NFs have their configuration back, and the first UE is o
   [[ ! -e "$1/stub/udm.yaml" ]] || { cmp -s "${T}/udm.yaml" "$1/stub/udm.yaml" && [[ "$(cat "$1/stub/level")" == info ]]; }
 }
 passes plmns resync guti paged dnn slice sos policy ambr area barred withdrawn silent create congestion \
-  steering update result purge outage emergency loss takeover framed nested quiet configured slice-groups instances other-nrf nsag report \
+  steering update replaced result purge outage emergency loss takeover framed nested quiet configured slice-groups instances other-nrf nsag report \
   rules group static qos ended idle rat setup forbidden limited restricted restore ambr-number-kinds mico edrx
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
 # `idle` ends with the UDM off, and `rat` comes after it.
@@ -971,6 +989,12 @@ no-start|slice|ue-core did not start
 no-steering|steering|steering=0/0 parameters=1/1
 wrong-mac|steering|steering=1/0 parameters=1/1 refused=1
 no-parameters|steering|steering=1/1 parameters=0/0
+not-mute|replaced|ue-core is not mute
+left-before|replaced|anew: replaced=no
+subscription-left|replaced|replaced=yes subscription ended=no
+no-steering|replaced|changed: steering=0/0
+wrong-mac|replaced|changed: steering=1/0
+with-registration|replaced|steering=1/1 registrations=1
 no-parameters|update|changed: parameters=0/0
 parameters-again|update|again: parameters=1/1
 no-record|update|the UE parameters are not set
@@ -1006,6 +1030,9 @@ still-waits|loss|waiting=some
 subscriptions-gone|loss|change=no
 other-line|loss|unreadable=no
 always-told|loss|normal: told=yes
+state-ends|loss|damaged: told=yes/yes/yes restored=yes waiting=none unreadable=no; missing: told=yes/yes/yes restored=yes waiting=none change=yes; normal: told=yes restored=yes; ue-core: registered=yes ping=yes
+udr-runs-on|loss|the UDR did not start again
+udr-crashes|loss|the UDR did not start again
 no-answer|loss|registered=yes ping=no
 old-accepted|takeover|older: 200 None second
 new-refused|takeover|new: 403 INVALID_GUAMI first
