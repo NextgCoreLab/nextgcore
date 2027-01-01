@@ -378,7 +378,8 @@ case "$*" in
   "scale deployment/ue-exposure --replicas=0" | "scale deployment/gnb-2 --replicas=0") ;;
   "rollout restart deployment/udm") new_udm ;;
   "scale deployment/ue-exposure --replicas=1")
-    if fault no-start; then exit; fi
+    clear_ registered
+    if fault no-start || has no-udm || has no-udr; then exit; fi
     set_ registered; clear_ second
     if has static && has smf-killed && grep -q 999700000000112 "${STUB}/ue.yaml"; then second_ue; fi
     if has loss && ! has leg && ! has forgotten && ! fault not-asked; then leg; fi ;;
@@ -427,6 +428,7 @@ case "$*" in
     if [[ "$*" == *"{\$set: {'slice.0.session.0.ipv4_framed_routes': ['198.51.100.0/24']}}"* ]]; then routes 198.51.100; exit; fi
     if [[ "$*" == *"'user_consent.EDGEAPP_UE_LOCATION': 'CONSENT_GIVEN'"* ]]; then set_ consent; else clear_ consent; revoke; fi ;;
   "exec deploy/nef -c nef -- sh -c touch /tmp/off; "*)
+    if has off; then exit 1; fi # the process of the file is not there
     set_ off
     if fault stays-on; then clear_ off; exit; fi
     echo 'the NEF has ended' >>"${STUB}/nef.log" ;;
@@ -507,6 +509,14 @@ restored() { # DIR: the NFs have their configuration back, and no UDM or UDR is 
 }
 passes location events consent refused late loss groups framed nearby udm-restart udm-lost address-again
 restored "${T}/good" && ok "the NFs get their configuration back" || nok "the NFs' configuration"
+# `refused` ends with the UDM off, and `late` with the NEF off.
+run left-off all 'udm-stays stays'
+[[ "$(sed -nE 's/^(PASS|FAIL) ([a-z0-9-]+): .*/\1 \2/p' "${T}/left-off/log" | xargs)" == "$(xargs <<'RESULTS'
+PASS location PASS events PASS consent FAIL refused FAIL late FAIL loss PASS groups PASS framed PASS nearby
+FAIL udm-restart FAIL udm-lost PASS address-again
+RESULTS
+)" ]] && grep -q '^FAIL late: .*ue-exposure is still registered' "${T}/left-off/log" && restored "${T}/left-off" \
+  && ok "an NF that a case leaves off is there for the next one" || { nok "an NF that a case leaves off"; cat "${T}/left-off/log"; }
 python3 - "${T}" <<'PY' && ok "what the AMF, the UDR and ue-exposure are given" || nok "what the AMF, the UDR and ue-exposure are given"
 import sys, yaml
 load = lambda f: yaml.safe_load(open(sys.argv[1] + '/' + f))

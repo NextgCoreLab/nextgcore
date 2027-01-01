@@ -94,7 +94,7 @@ nef_off() {
   before="$(nef_ends)"
   # shellcheck disable=SC2016  # expanded in the pod
   "${K[@]}" exec deploy/nef -c nef -- sh -c 'touch /tmp/off; kill "$(cat /tmp/nf.pid)"' || return 1
-  NEF_STOPS=$((NEF_STOPS + 1))
+  NEF_STOPS=$((NEF_STOPS + 1)) NEF_OFF=yes
   nef_ended() { (($(nef_ends) > before)); }
   wait_for 30 nef_ended
 }
@@ -103,7 +103,7 @@ nef_on() { # [CONFIGURATION]: a file of verify-exposure-nef, or as it was
   before="$(log_of nef | grep -c 'NextGCore NEF ready')"
   "${K[@]}" exec deploy/nef -c nef -- sh -c "${1:+echo $1 >/tmp/config; }rm -f /tmp/off" || return 1
   nef_ready() { (($(log_of nef | grep -c 'NextGCore NEF ready') > before)); }
-  wait_for 60 nef_ready
+  wait_for 60 nef_ready && NEF_OFF=no
 }
 nef_is() { # CONFIGURATION: the NEF runs with it, and the AF has a token
   if [[ "${NEF_NOW}" != "$1" ]]; then
@@ -148,9 +148,15 @@ udr_is() { # NAME: the UDR runs with $S/NAME.yaml
   UDR_NOW="not known"
   patch_file nextgcore-configs udr.yaml "${S}/$1.yaml" && roll udr && UDR_NOW="$1"
 }
+before_case() { # a case that failed in the middle may have left NFs off, or the further ones on
+  seen="what a case before has changed is not back"
+  scale gnb-2 0 && scale udr-2 0 && scale udm 1 && scale udr 1 && udr_is udr || return 1
+  [[ "${NEF_OFF}" == no ]] || nef_on || return 1
+  seen=""
+}
 
 # --- set-up ----------------------------------------------------------------------------------
-NEF_NOW=nef NEF_STOPS=0 UDR_NOW=udr
+NEF_NOW=nef NEF_OFF=no NEF_STOPS=0 UDR_NOW=udr
 { config nextgcore-configs amf.yaml >"${S}/amf.yaml" && config nextgcore-configs udr.yaml >"${S}/udr.yaml"; } \
   || die "no amf.yaml or udr.yaml"
 [[ "$(grep -c '^      tac: 1$' "${S}/amf.yaml") $(grep -c '^udr:$' "${S}/udr.yaml")" == "1 1" ]] \
