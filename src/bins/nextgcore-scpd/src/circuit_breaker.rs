@@ -5,7 +5,8 @@
 //! short-circuits to `503` without contacting the producer, so a flapping or
 //! down backend cannot amplify latency across every consumer. A transport
 //! failure or an overload answer records a failure (see
-//! `crate::proxy::shows_overload`); anything else records a success. After
+//! `crate::proxy::shows_overload`); anything else records a success. When the consumer gives
+//! up first, the SCP finds out whether the producer can be reached at all. After
 //! `open_timeout` the breaker admits one probe at a time (HalfOpen), closing again
 //! after enough consecutive successes.
 //!
@@ -54,6 +55,8 @@ pub struct CircuitBreaker {
     pub opened_at: Option<Instant>,
     /// Whether a probe is on its way.
     probing: bool,
+    /// Whether somebody finds out if the endpoint can be reached.
+    checking: bool,
 }
 
 impl CircuitBreaker {
@@ -69,6 +72,7 @@ impl CircuitBreaker {
             open_timeout,
             opened_at: None,
             probing: false,
+            checking: false,
         }
     }
 
@@ -101,6 +105,28 @@ impl CircuitBreaker {
     pub fn release(&mut self, admission: Admission) {
         if admission == Admission::Probe {
             self.probing = false;
+        }
+    }
+
+    /// A request ended without a result. Whether the caller is to find out if the endpoint
+    /// can be reached: one does that at a time, and ends it with
+    /// [`end_check`](Self::end_check). A probe is on its way until then.
+    pub fn start_check(&mut self, admission: Admission) -> bool {
+        if self.checking {
+            self.release(admission);
+            return false;
+        }
+        self.checking = true;
+        true
+    }
+
+    /// The result of the check for a request that was admitted so. To be reached is no
+    /// answer, so it does not count as a success.
+    pub fn end_check(&mut self, admission: Admission, reached: bool) {
+        self.checking = false;
+        match reached {
+            true => self.release(admission),
+            false => self.record(admission, false),
         }
     }
 
@@ -212,6 +238,42 @@ mod tests {
         assert_eq!(cb.admit_at(opened + TIMEOUT), None);
         cb.release(Probe);
         assert_eq!(cb.admit_at(opened + TIMEOUT), Some(Probe));
+    }
+
+    /// #4135: a request without a result counts when its endpoint cannot be reached. Being
+    /// reached is no good answer.
+    #[test]
+    fn a_check_counts_only_as_a_failure_4135() {
+        let mut cb = CircuitBreaker::new(2, TIMEOUT);
+        for reached in [false, true] {
+            assert!(cb.start_check(Normal));
+            assert!(!cb.start_check(Normal), "one at a time");
+            cb.end_check(Normal, reached);
+            assert_eq!((cb.state, cb.failure_count), (CircuitState::Closed, 1));
+        }
+        assert!(cb.start_check(Normal));
+        cb.end_check(Normal, false);
+        assert_eq!(cb.state, CircuitState::Open);
+
+        let at = |cb: &CircuitBreaker| cb.opened_at.expect("open time") + TIMEOUT;
+        let now = at(&cb);
+        assert_eq!(cb.admit_at(now), Some(Probe));
+        assert!(cb.start_check(Probe));
+        assert_eq!(cb.admit_at(now), None, "the probe is still out");
+        cb.end_check(Probe, true);
+        assert_eq!(
+            (cb.state, cb.half_open_success),
+            (CircuitState::HalfOpen, 0)
+        );
+        // A check from before has not ended: the probe makes room at once.
+        assert_eq!(cb.admit_at(now), Some(Probe));
+        assert!(cb.start_check(Normal));
+        assert!(!cb.start_check(Probe));
+        assert_eq!(cb.admit_at(now), Some(Probe));
+        cb.end_check(Normal, true);
+        assert!(cb.start_check(Probe));
+        cb.end_check(Probe, false);
+        assert_eq!(cb.state, CircuitState::Open);
     }
 
     #[test]

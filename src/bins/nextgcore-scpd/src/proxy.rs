@@ -444,13 +444,16 @@ pub(crate) fn shows_overload(response: &SbiResponse) -> bool {
     }
 }
 
-/// A request that a circuit breaker admitted. It ends with [`Self::record`]; when
-/// it is dropped before, as when the consumer goes away, a probe makes room for the
-/// next one.
+/// A request that a circuit breaker admitted. It ends with [`Self::record`]. When it is
+/// dropped before, as when the consumer goes away, a probe makes room for the next one. A
+/// consumer that waits for less than [`ScpProxyConfig::connect_timeout`] would hide that the
+/// producer is not there, so the connection is then tried to the end without it.
 struct CircuitPermit {
     breaker: Arc<Mutex<CircuitBreaker>>,
     admission: Admission,
     recorded: bool,
+    /// Of the endpoint, once the request is sent with it.
+    client: Option<Arc<SbiClient>>,
 }
 
 impl CircuitPermit {
@@ -465,11 +468,25 @@ impl CircuitPermit {
 
 impl Drop for CircuitPermit {
     fn drop(&mut self) {
-        if !self.recorded {
-            self.breaker
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .release(self.admission);
+        if self.recorded {
+            return;
+        }
+        let admission = self.admission;
+        let mut breaker = self.breaker.lock().unwrap_or_else(|p| p.into_inner());
+        let runtime = tokio::runtime::Handle::try_current();
+        let (Some(client), Ok(runtime)) = (self.client.take(), runtime) else {
+            return breaker.release(admission);
+        };
+        if breaker.start_check(admission) {
+            let breaker = self.breaker.clone();
+            runtime.spawn(async move {
+                let reached = client.reach().await;
+                if let Err(e) = &reached {
+                    log::info!("SCP: a consumer gave up, and the producer is not there: {e}");
+                }
+                let mut breaker = breaker.lock().unwrap_or_else(|p| p.into_inner());
+                breaker.end_check(admission, reached.is_ok());
+            });
         }
     }
 }
@@ -1270,6 +1287,7 @@ impl ScpProxy {
             breaker,
             admission,
             recorded: false,
+            client: None,
         })
     }
 
@@ -1993,7 +2011,7 @@ impl ScpProxy {
             };
         }
 
-        let Some(permit) = self.circuit_permit(&next.authority_key()) else {
+        let Some(mut permit) = self.circuit_permit(&next.authority_key()) else {
             return ForwardOutcome::Undeliverable(Undeliverable {
                 target: target.to_uri(),
                 error: None,
@@ -2083,6 +2101,7 @@ impl ScpProxy {
             }
         }
 
+        permit.client = Some(client.clone());
         let mut upstream = match client.send_request(fwd).await {
             Ok(response) => response,
             Err(e) => {

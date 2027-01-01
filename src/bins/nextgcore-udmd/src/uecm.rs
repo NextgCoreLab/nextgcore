@@ -3845,7 +3845,7 @@ mod tests {
         assert!(
             bodies
                 .iter()
-                .any(|b| b["reportList"][0]["eventType"] == "UE_REACHABILITY_FOR_DATA"),
+                .any(|b| b[0]["eventType"] == "UE_REACHABILITY_FOR_DATA"),
             "no EE MonitoringReport among {bodies:?}"
         );
 
@@ -3972,7 +3972,7 @@ mod tests {
         (server, format!("http://127.0.0.1:{}/ee", addr.port()), seen)
     }
 
-    /// How many notifications `seen` received. A POST with an empty `reportList`
+    /// How many notifications `seen` received. A POST with an empty list
     /// is still a POST, and `reported` alone would not see it.
     fn posts(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
         seen.lock().expect("sink").len()
@@ -3983,7 +3983,7 @@ mod tests {
         seen.lock()
             .expect("sink")
             .iter()
-            .flat_map(|b| b["reportList"].as_array().cloned().unwrap_or_default())
+            .flat_map(|b| b.as_array().cloned().unwrap_or_default())
             .map(|r| {
                 (
                     r["eventType"].as_str().unwrap_or("").to_string(),

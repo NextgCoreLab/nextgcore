@@ -136,44 +136,55 @@ pub(crate) fn is_gpsi(ue: &str) -> bool {
     ue.starts_with("msisdn-") || ue.starts_with("extid-")
 }
 
-/// Build the `MonitoringReport` body (TS 29.503 §6.4.6.2.4).
+/// The body of an Event Occurrence Notification: a bare list of `MonitoringReport` (TS 29.503
+/// Table 6.4.5.2-2, §6.4.6.2.4), one for each of `reference_ids`, which are the keys of the
+/// configurations that monitor this event (#1438).
 ///
-/// `timeStamp` is a member of the MonitoringReport (M). A
-/// `LOSS_OF_CONNECTIVITY` report carries the `LossConnectivityReport` its
-/// `report` must hold (§6.4.6.2.17, `lossOfConnectReason` M), #1444. The other
-/// event types keep the `report.supi` this UDM has always sent, unless the
-/// subscription is for the GPSI `ue`: its reports name that and not the SUPI (#2789).
+/// `subscribed` is the `ueIdentity` of the subscription. A report for a GPSI names that and
+/// not the SUPI (#2789), and one for a SUPI needs no name. For `anyUE` the SUPI is in
+/// `report`, as the UDM has no GPSI for it here.
 pub fn build_monitoring_report(
-    ue: &str,
+    subscribed: &str,
+    supi: &str,
     reference_ids: &[&str],
     event: UeContextEvent,
     timestamp: &str,
 ) -> Value {
-    // #1438: one MonitoringReport per configuration that monitors this event,
-    // each echoing its configuration key as `referenceId` (TS 29.503 §6.4.6.2.4).
-    // This used to echo the subscription id, which is not a key the consumer gave.
-    let reports: Vec<Value> = reference_ids
-        .iter()
-        .map(|reference_id| {
-            let mut item = json!({
-                "referenceId": reference_id,
-                "eventType": event.ee_event_type(),
-                "timeStamp": timestamp,
-            });
-            if is_gpsi(ue) {
-                item["gpsi"] = json!(ue);
-            }
-            if event == UeContextEvent::AmfDeregistered {
+    let reports = reference_ids.iter().map(|reference_id| {
+        // A `Uint64` here, although it is a string as the key of a map (Table 6.4.6.3.2-1).
+        let reference_id = reference_id
+            .parse::<u64>()
+            .map_or_else(|_| json!(reference_id), |id| json!(id));
+        let mut item = json!({
+            "referenceId": reference_id,
+            "eventType": event.ee_event_type(),
+            "timeStamp": timestamp,
+        });
+        if is_gpsi(subscribed) {
+            item["gpsi"] = json!(subscribed);
+        }
+        match event {
+            UeContextEvent::AmfDeregistered => {
                 item["report"] = json!({ "lossOfConnectReason": UDM_DETECTED_LOSS_REASON });
-            } else if let UeContextEvent::SmsfRegistered(access) = event {
-                item["report"] = json!({ "smsfAccessType": access.access_type() });
-            } else if !is_gpsi(ue) {
-                item["report"] = json!({ "supi": ue });
             }
-            item
-        })
-        .collect();
-    json!({ "reportList": reports })
+            UeContextEvent::SmfRegistered => {
+                item["report"] = json!({ "pdnConnStat": "ESTABLISHED" });
+            }
+            UeContextEvent::SmfDeregistered => {
+                item["report"] = json!({ "pdnConnStat": "RELEASED" });
+            }
+            UeContextEvent::SmsfRegistered(access) => {
+                item["reachabilityForSmsReport"] =
+                    json!({ "smsfAccessType": access.access_type() });
+            }
+            UeContextEvent::AmfRegistered | UeContextEvent::AmfContextUpdated => {}
+        }
+        if subscribed == "anyUE" {
+            item["report"]["supi"] = json!(supi);
+        }
+        item
+    });
+    reports.collect()
 }
 
 // The RFC 3339 migration: udmd's own `epoch_to_rfc3339` used to live here. It is
@@ -338,12 +349,8 @@ async fn notify_ue_context(supi: &str, event: UeContextEvent, to_ee: bool) -> To
             .iter()
             .map(|c| c.reference_id.as_str())
             .collect();
-        let ue = if is_gpsi(&sub.ue_identity) {
-            &sub.ue_identity
-        } else {
-            supi
-        };
-        let body = build_monitoring_report(ue, &reference_ids, event, &timestamp);
+        let body =
+            build_monitoring_report(&sub.ue_identity, supi, &reference_ids, event, &timestamp);
         told.ee.push(crate::notify_queue::send(Notification {
             kind: nextgcore_sbi::callback::Callback::NUDM_EE,
             supi: supi.to_string(),
@@ -535,11 +542,12 @@ mod tests {
 
         let r = build_monitoring_report(
             "imsi-001010000000001",
+            "imsi-001010000000001",
             &["loc-1"],
             UeContextEvent::AmfDeregistered,
             "2026-09-07T12:00:00Z",
         );
-        let report = &r["reportList"][0];
+        let report = &r[0];
         // #1438: the configuration key, as the consumer gave it.
         assert_eq!(report["referenceId"], "loc-1");
         assert_eq!(report["eventType"], "LOSS_OF_CONNECTIVITY");
@@ -551,17 +559,19 @@ mod tests {
             json!({ "lossOfConnectReason": "DEREGISTERED" })
         );
 
-        // The other event types keep their report body, with the same timeStamp.
+        // There is no report for this event, and a number is a number (Uint64).
         let r = build_monitoring_report(
             "imsi-001010000000001",
-            &["r-1"],
+            "imsi-001010000000001",
+            &["18446744073709551615"],
             UeContextEvent::AmfRegistered,
             "2026-09-07T12:00:00Z",
         );
-        let report = &r["reportList"][0];
+        let report = &r[0];
         assert_eq!(report["eventType"], "UE_REACHABILITY_FOR_DATA");
         assert_eq!(report["timeStamp"], "2026-09-07T12:00:00Z");
-        assert_eq!(report["report"]["supi"], "imsi-001010000000001");
+        assert_eq!(report["referenceId"], u64::MAX);
+        assert_eq!(report.get("report"), None);
     }
 
     #[test]
@@ -619,11 +629,8 @@ mod tests {
 
         let ee_bodies = wait_for(&ee_seen, 1).await;
         assert_eq!(ee_bodies.len(), 1, "got {ee_bodies:?}");
-        assert_eq!(
-            ee_bodies[0]["reportList"][0]["eventType"],
-            "UE_REACHABILITY_FOR_DATA"
-        );
-        assert_eq!(ee_bodies[0]["reportList"][0]["report"]["supi"], supi);
+        assert_eq!(ee_bodies[0][0]["eventType"], "UE_REACHABILITY_FOR_DATA");
+        assert_eq!(ee_bodies[0].as_array().map(Vec::len), Some(1));
     }
 
     /// A subscription monitoring a DIFFERENT data set is not notified — otherwise
@@ -713,7 +720,7 @@ mod tests {
         // this stub too. Count only the reports for this test's SUPI.
         let ours = |seen: &[serde_json::Value]| {
             seen.iter()
-                .filter(|b| b["reportList"][0]["report"]["supi"] == "imsi-001010000000085")
+                .filter(|b| b[0]["report"]["supi"] == "imsi-001010000000085")
                 .count()
         };
         // What a concurrent test does: a UECM event for ANOTHER SUPI. The anyUE
@@ -843,22 +850,47 @@ mod tests {
         assert_eq!(second.delivered().await, (0, 0));
     }
 
+    /// TS 29.503 Table 6.4.5.2-2 and §6.4.6.2.4: a bare list, with the members that the event
+    /// has. Only a report for `anyUE` has the SUPI, a GPSI subscription gets its GPSI (#2789).
     #[test]
-    fn the_report_of_a_gpsi_subscription_has_no_supi_and_only_known_events_are_reported() {
+    fn the_notification_is_a_list_of_monitoring_reports() {
         use UeContextEvent::*;
-        for event in [
-            AmfRegistered,
-            AmfContextUpdated,
-            AmfDeregistered,
-            SmfRegistered,
-            SmfDeregistered,
-            SmsfRegistered(crate::uecm::UecmAccess::ThreeGpp),
+        let status = |s: &str| json!({ "report": { "pdnConnStat": s } });
+        for (event, has) in [
+            (AmfRegistered, json!({})),
+            (AmfContextUpdated, json!({})),
+            (
+                AmfDeregistered,
+                json!({ "report": { "lossOfConnectReason": "DEREGISTERED" } }),
+            ),
+            (SmfRegistered, status("ESTABLISHED")),
+            (SmfDeregistered, status("RELEASED")),
+            (
+                SmsfRegistered(crate::uecm::UecmAccess::Non3Gpp),
+                json!({ "reachabilityForSmsReport": { "smsfAccessType": "NON_3GPP_ACCESS" } }),
+            ),
         ] {
             assert!(EE_EVENT_TYPES.contains(&event.ee_event_type()));
-            let of = |ue| build_monitoring_report(ue, &["1"], event, "t")["reportList"][0].clone();
-            assert_eq!(of("msisdn-49")["gpsi"], "msisdn-49");
-            assert_eq!(of("msisdn-49").pointer("/report/supi"), None);
-            assert_eq!(of("imsi-1").get("gpsi"), None);
+            let of =
+                |subscribed| build_monitoring_report(subscribed, "imsi-1", &["1", "2"], event, "t");
+            let expected = |more: Value| -> Value {
+                let report = |id: u64| {
+                    let mut report = json!({
+                        "referenceId": id, "eventType": event.ee_event_type(), "timeStamp": "t",
+                    });
+                    for members in [&has, &more] {
+                        let members = members.as_object().expect("members").clone();
+                        report.as_object_mut().expect("a report").extend(members);
+                    }
+                    report
+                };
+                json!([report(1), report(2)])
+            };
+            assert_eq!(of("imsi-1"), expected(json!({})));
+            assert_eq!(of("msisdn-49"), expected(json!({ "gpsi": "msisdn-49" })));
+            let mut report = has["report"].clone();
+            report["supi"] = json!("imsi-1");
+            assert_eq!(of("anyUE"), expected(json!({ "report": report })));
         }
         for (event, _) in crate::ee_amf::AMF_ASSISTED_EVENTS {
             assert!(EE_EVENT_TYPES.contains(event));
