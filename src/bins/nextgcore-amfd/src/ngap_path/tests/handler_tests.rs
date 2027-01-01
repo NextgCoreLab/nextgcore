@@ -1231,7 +1231,11 @@ pub(super) async fn path_switch_smf() -> (
                 // #2681: with its transfer.
                 let info = req.http.parts.iter();
                 let info = info.filter(|p| p.content_id.as_deref() == Some("n2SmInfo"));
+                let cell = &body["ueLocation"]["nrLocation"]["ncgi"]["nrCellId"];
                 let seen = match (n2_type.as_str(), info.last()) {
+                    ("PATH_SWITCH_REQ", _) => {
+                        format!("{n2_type} at {}", cell.as_str().unwrap_or("no cell"))
+                    }
                     ("PATH_SWITCH_SETUP_FAIL", Some(part)) => {
                         format!("{n2_type} {:02x?}", &part.data[..])
                     }
@@ -1412,8 +1416,14 @@ async fn a_session_the_smf_does_not_switch_is_released_in_the_acknowledge() {
     assert_eq!(
         seen_calls,
         vec![
-            ("fail-ps745-6".to_string(), "PATH_SWITCH_REQ".to_string()),
-            ("ps745-ok-5".to_string(), "PATH_SWITCH_REQ".to_string()),
+            (
+                "fail-ps745-6".to_string(),
+                "PATH_SWITCH_REQ at 000000007".to_string()
+            ),
+            (
+                "ps745-ok-5".to_string(),
+                "PATH_SWITCH_REQ at 000000007".to_string()
+            ),
         ]
     );
     // #778 follow-up: the session the Acknowledge releases has no user plane on the

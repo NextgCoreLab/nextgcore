@@ -3157,6 +3157,7 @@ pub async fn call_smf_update_sm_context_n2(
     sm_context_ref: &str,
     n2_sm_info_type: &str,
     n2_sm_info: &[u8],
+    ue_location: Option<serde_json::Value>,
 ) -> SbiResult<SmContextUpdateResponse> {
     log::info!(
         "Calling SMF SM Context Update ({n2_sm_info_type}): ref={sm_context_ref}, \
@@ -3164,10 +3165,13 @@ pub async fn call_smf_update_sm_context_n2(
         n2_sm_info.len()
     );
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "n2SmInfo": { "contentId": "n2SmInfo" },
         "n2SmInfoType": n2_sm_info_type,
     });
+    if let Some(location) = ue_location {
+        body["ueLocation"] = location;
+    }
 
     let path = smf.path(sm_context_ref, "modify");
     let request = SbiRequest::post(&path)
@@ -7527,7 +7531,8 @@ pub async fn call_smf_cancel_sm_context_handover(
 ///   Transfer;
 /// - `PREPARED` with a Handover Resource Allocation Unsuccessful Transfer
 ///   (`HANDOVER_RES_ALLOC_FAIL`) for a session the target refused;
-/// - `COMPLETED` (§5.2.2.3.4.3) and `CANCELLED` with a cause (§5.2.2.3.4.4), bare.
+/// - `COMPLETED` (§5.2.2.3.4.3), in `target` with the `ueLocation`, and `CANCELLED` with a cause
+///   (§5.2.2.3.4.4).
 ///
 /// `Ok(None)` is a success with no N2 SM information in the answer.
 pub async fn call_smf_n2_handover(
@@ -9593,6 +9598,7 @@ mod tests {
             "7",
             "PDU_RES_NTY_REL",
             &[0x00],
+            None,
         )
         .await
         .expect("update");
