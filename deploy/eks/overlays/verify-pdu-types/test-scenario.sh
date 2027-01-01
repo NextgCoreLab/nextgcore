@@ -42,6 +42,11 @@ assert at['/verify']['configMap']['name'] == 'verify-pdu-types' and set(data('ve
 env = {e['name']: e.get('value') for e in c['env']}
 subnet, dnn = env['UPF_UE_IPV6_SUBNETS'], env['UPF_ETHERNET_TAP'].split('=')
 smf = yaml.safe_load(data('nextgcore-configs')['smf.yaml'])['smf']
+# The SMF writes its sessions down, for the time of the pod.
+(c,) = pod('smf')['containers']
+(at,) = [m['name'] for m in c['volumeMounts'] if m['mountPath'] == '/state']
+assert {'name': 'NEXTGCORE_SMF_STATE_FILE', 'value': '/state/smf.state'} in c['env']
+assert {'name': at, 'emptyDir': {}} in pod('smf')['volumes']
 assert subnet in [s['subnet'] for s in smf['session']] and dnn == ['factory', 'tap0'] and smf['mtu'] == 1400
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 open(T + '/base.sh', 'w').write(data('verify-pdu-types')['base.sh'])
@@ -144,10 +149,15 @@ long-lost ethernet longest=0
 long-passes ethernet longer=3
 interface-stays ethernet released=no
 never-bound ethernet-flow created=500
-no-flow ethernet-flow up=default down=default
-in-on-default ethernet-flow up=default down=new
-out-on-default ethernet-flow up=new down=default
-all-in-flow ethernet-flow other=new/new
+no-flow ethernet-flow up=default down=default other=default/default rule=none
+sdap ethernet-flow up=new down=new
+out-on-default ethernet-flow up=default down=default other=default/default rule=yes
+all-in-flow ethernet-flow other=default/new
+no-rule ethernet-flow down=new other=default/default rule=none
+other-rule ethernet-flow down=new other=default/default rule=none
+rule-down-only ethernet-flow down=new other=default/default rule=none
+rule-unconfirmed ethernet-flow rule=unconfirmed
+no-state ethernet-flow rule=unreadable
 mixed-taken ethernet-flow mixed=201/ flows=2
 other-cause ethernet-flow mixed=400/OTHER
 mixed-changes ethernet-flow flows=3
@@ -176,9 +186,14 @@ no-objection nd-proxy refused=no state=CM-IDLE
 dad-answered-by-upf nd-proxy refused=yes state=CM-IDLE by-upf=1
 never-bound ipv6-flow created=500
 no-ipv6-binding ipv6-flow ipv6: created=500
-in-on-default ipv6-flow up=default down=new
-out-on-default ipv6-flow up=new down=default
-all-in-flow ipv6-flow other=new/new
+sdap ipv6-flow up=new down=new
+out-on-default ipv6-flow up=default down=default other=default/default rule=yes
+all-in-flow ipv6-flow other=default/new
+no-rule ipv6-flow down=new other=default/default rule=none
+other-rule ipv6-flow down=new other=default/default rule=none
+rule-down-only ipv6-flow down=new other=default/default rule=none
+rule-unconfirmed ipv6-flow rule=unconfirmed
+no-state ipv6-flow rule=unreadable
 no-change ipv6-flow disabled=404
 gate-open ipv6-flow disabled=200 down=new
 all-stopped ipv6-flow disabled=200 down=none other=none
@@ -212,6 +227,10 @@ done <"${T}/faults"
 stops_all <<'STOPS'
 no-tap|the UPF has no TAP device
 no-nr-cli|the gNB does not get nr-cli
-restarted|containers restarted
+restarted|containers restarted, or are not there: gnb=0 pcf=0 smf=0 upf=1
+gone-pcf|containers restarted, or are not there: gnb=0 smf=0 upf=0
 STOPS
+# The last case leaves no UE behind, another one does.
+run ue-restarted arp-proxy ue-restarted && nok "a UE that restarted" \
+  || { grep -q 'containers restarted, or are not there: .* ue=1 ' "${T}/ue-restarted/log" && ok "a UE that restarted" || { nok "a UE that restarted"; cat "${T}/ue-restarted/log"; }; }
 finish

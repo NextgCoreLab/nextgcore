@@ -152,6 +152,25 @@ qfi() { # DEPLOYMENT WAY WHAT: `new`, `default`, or the QFIs that WHAT has in th
   else echo "${got:-none}"; fi
 }
 
+rule() { # DEPLOYMENT FLOW: `yes` when the UE has confirmed a QoS rule of its new flow with an uplink filter for FLOW
+  # The SMF's file has a line for each write: a checksum, and the records that changed.
+  in_pod smf cat /state/smf.state | python3 -c 'import json, sys
+ue, flow, default, out = sys.argv[1:]
+held = {}
+for line in sys.stdin:
+    for op in json.loads(line.split(" ", 1)[1]):
+        if op["t"] == "policyBinding":
+            held[op["k"]] = op.get("v")
+if not held:
+    sys.exit("no session is written down")
+own = [b for b in held.values() if b and b["supi"] == "imsi-99970000000020" + ue[-1]]
+rules = [(r, b) for b in own for r in b["pcc_sdf"] if r["flow"] and str(r["flow"]["qfi"]) != default]
+json.dump([{"rule": r, "unconfirmed": b["qos_unsynced"]} for r, b in rules], open(out, "w"), indent=1)
+fits = [(r, b) for r, b in rules if r["ue"] and any(f["uplink"] and flow in f["flow"] for f in r["ue"]["filters"])]
+print("none" if not fits else "unconfirmed" if all(r["ue"]["qri"] in b["qos_unsynced"]["ueRules"] for r, b in fits) else "yes")
+' "$1" "$2" "$(default_of "$1")" "${S}/rule-$1.json" 2>"${S}/rule-error.txt" || echo unreadable
+}
+
 # --- the cases -------------------------------------------------------------------------------
 steps_ethernet() {
   local one mtu bad n3 up
@@ -201,7 +220,7 @@ steps_ethernet-flow() {
   wire ue-1 send "${IFACE}" "${host}" 88b5 3 >>"${S}/sent.txt"
   wire ue-1 send "${IFACE}" "${host}" 88b6 3 >>"${S}/sent.txt"
   wait "${watched}"
-  seen+=" up=$(qfi ue-1 in 'eth 88b5') down=$(qfi ue-1 out 'eth 88b5') other=$(qfi ue-1 in 'eth 88b6')/$(qfi ue-1 out 'eth 88b6')"
+  seen+=" up=$(qfi ue-1 in 'eth 88b5') down=$(qfi ue-1 out 'eth 88b5') other=$(qfi ue-1 in 'eth 88b6')/$(qfi ue-1 out 'eth 88b6') rule=$(rule ue-1 "\"ethertype\":$((16#88B5))")"
   status="$(flow eth-mixed ueMac "${own}" '"ethfDescs": [{"ethType": "88B7"}], "fDescs": ["permit out 17 from 192.0.2.1 5006 to any"]')"
   sleep 5
   seen+=" mixed=${status:-none}/$(cause_of eth-mixed) flows=$(flows ue-1)"
@@ -211,7 +230,7 @@ steps_ethernet-flow() {
   wait_for 30 two_flows ue-2
   seen+="; ip: created=${status:-none}"
   udp_both_ways ue-2 "${HOST4}" "${ue}" || return
-  seen+=" up=$(qfi ue-2 in 'udp 6000 5004') down=$(qfi ue-2 out 'udp 5004 6000') other=$(qfi ue-2 in 'udp 6000 5005')/$(qfi ue-2 out 'udp 5005 6000')"
+  seen+=" up=$(qfi ue-2 in 'udp 6000 5004') down=$(qfi ue-2 out 'udp 5004 6000') other=$(qfi ue-2 in 'udp 6000 5005')/$(qfi ue-2 out 'udp 5005 6000') rule=$(rule ue-2 "${HOST4} 5004")"
   status="$(flow ip-mixed ueIpv4 "${ue}" "\"ethfDescs\": [{\"ethType\": \"88B7\"}], \"fDescs\": [\"${udp} ${HOST4} 5006 to ${ue}\"]")"
   sleep 5
   seen+=" mixed=${status:-none}/$(cause_of ip-mixed) flows=$(flows ue-2)"
@@ -294,11 +313,11 @@ steps_ipv6-flow() {
   for d in ue-1 ue-2; do
     wait_for 60 has_address6 "${d}"
     ue="$(address6 "${d}")"
-    status="$(flow "flow-${d}" ueIpv6 "${ue}" "\"fDescs\": [\"permit out 17 from ${HOST6} 5004 to ${ue}\"]")"
+    status="$(flow "flow-${d}" ueIpv6 "${ue}" "\"fDescs\": [\"permit out 17 from ${HOST6} 5004 to ${ue}\", \"permit in 17 from ${ue} to ${HOST6} 5004\"]")"
     wait_for 30 two_flows "${d}"
     seen+="$([[ "${d}" == ue-1 ]] && echo 'ipv4v6:' || echo '; ipv6:') created=${status:-none}"
     udp_both_ways "${d}" "${HOST6}" "${ue}" || return
-    seen+=" up=$(qfi "${d}" in 'udp 6000 5004') down=$(qfi "${d}" out 'udp 5004 6000') other=$(qfi "${d}" in 'udp 6000 5005')/$(qfi "${d}" out 'udp 5005 6000')"
+    seen+=" up=$(qfi "${d}" in 'udp 6000 5004') down=$(qfi "${d}" out 'udp 5004 6000') other=$(qfi "${d}" in 'udp 6000 5005')/$(qfi "${d}" out 'udp 5005 6000') rule=$(rule "${d}" "${HOST6} 5004")"
     [[ "${d}" == ue-1 ]] || continue
     uri="$(session_of flow-ue-1)"
     changes disable DISABLED
@@ -423,7 +442,9 @@ scale ue 0 || die "the first UE does not stop"
 
 run_cases
 for nf in pcf smf upf; do log_of "${nf}" >"${S}/${nf}.log"; done
-[[ "$(restarts gnb pcf smf ue-1 ue-2 upf | tee "${S}/restarts.txt")" == "gnb=0 pcf=0 smf=0 ue=0 upf=0" ]] \
+# The case `subscription` leaves no UE behind.
+restarts gnb pcf smf ue-1 ue-2 upf >"${S}/restarts.txt"
+grep -qxE 'gnb=0 pcf=0 smf=0 (ue=0 )?upf=0' "${S}/restarts.txt" \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
 [[ -z "${failed}" ]] || verdict
 trap - EXIT

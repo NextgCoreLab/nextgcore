@@ -33,7 +33,7 @@ def end(text='', code=0):
 try:
     state = json.load(open(STATE))
 except FileNotFoundError:
-    state = {'pods': {}, 'ues': {}, 'smf': '', 'answers': {'arp': 0, 'nd': 0}, 'apps': {}, 'knows': [], 'host-has': [],
+    state = {'pods': {n: 1 for n in ('gnb', 'pcf', 'smf', 'upf')}, 'ues': {}, 'smf': '', 'answers': {'arp': 0, 'nd': 0}, 'apps': {}, 'knows': [], 'host-has': [],
              'udm': False, 'records': {}, 'warnings': 0, 'told': 0, 'seen': []}
 
 
@@ -85,7 +85,7 @@ def start_ue(name):
         if not fault('no-prefix'):
             addresses.append(GLOBAL[name] + '/64')
     state['ues'][name] = {'kind': kind, 'up': given and not fault('no-session'), 'addresses': addresses,
-                          'cm': 'CM-CONNECTED', 'flow': None, 'gate': 'ENABLED', 'more': 0, 'dad': False}
+                          'cm': 'CM-CONNECTED', 'flow': None, 'rule': None, 'gate': 'ENABLED', 'more': 0, 'dad': False}
     ue = state['ues'][name]
     ue['refused'] = read_by_smf(name) if dnn == 'factory' and given else None
     ue['up'] = ue['up'] and ue['refused'] is None
@@ -138,10 +138,12 @@ def ping(pod, args):
 
 
 def seen_on_n3(ue, way, what, kind):
-    """A packet of `ue`; `kind` is `flow` when it is one of the AF's flow, else `other`."""
+    """A packet of `ue`; `kind` is `flow` when it is one of the AF's flow, else `other`. The simulator is without SDAP:
+    the gNB gives every uplink packet the default QFI."""
     u = state['ues'][ue]
     reach(ue)
     flow = kind == 'flow' and u['flow'] is not None and not fault(f'{way}-on-default') or fault('all-in-flow')
+    flow = flow and (way == 'out' or fault('sdap'))
     gate_closed = kind == 'flow' and u['gate'] == 'DISABLED' and not fault('gate-open')
     if gate_closed or (u['gate'] == 'DISABLED' and fault('all-stopped')):
         return
@@ -261,6 +263,28 @@ def nr_cli(pod, command):
     sys.exit(f'nr-cli {command}')
 
 
+def sessions():
+    """The file in which the SMF writes down its sessions: what changed, one line for a write."""
+    def line(*records):
+        return '0123456789abcdef ' + json.dumps([{'t': t, 'k': k, **({'v': v} if v else {})} for t, k, v in records])
+
+    def binding(ue, rules, unconfirmed):
+        return 'policyBinding', f'ref-{ue}', {'supi': f'imsi-99970000000020{ue[-1]}', 'pcc_sdf': rules, 'qos_unsynced': {'ueRules': unconfirmed}}
+
+    lines = [line(('version', '', 1), binding('ue-3', [], [])), line(('policyBinding', 'ref-ue-3', None))]
+    for name, ue in state['ues'].items():
+        lines.append(line(binding(name, [{'ruleId': 'default', 'flow': None, 'ue': None}], [])))
+        if ue['flow'] is None:
+            continue
+        flow = (ue['rule'] or '').replace('5004', '5009').replace(str(0x88b5), '1') if fault('other-rule') else ue['rule']
+        filters = [{'flow': flow, 'uplink': up, 'downlink': not up} for up in ((False,) if fault('rule-down-only') else (False, True))]
+        own = {'ruleId': 'af', 'flow': {'qerId': 769, 'qfi': 2}, 'ue': flow and {'qri': 1, 'filters': filters}}
+        lines.append(line(binding(name, [own], [1])))
+        if not fault('rule-unconfirmed'):
+            lines.append(line(binding(name, [own], [])))
+    end('\n'.join(lines))
+
+
 def http(status, headers=(), body=None):
     text = json.dumps(body) if body is not None else ''
     end('\r\n'.join([f'HTTP/2 {status} ', *headers, '', text]))
@@ -295,12 +319,16 @@ def af(method, path, body):
         ways = {d['fDir']: (d['ethType'], d['sourceMacAddr'], d['destMacAddr']) for d in sub['ethfDescs']}
         ue_mac, host = (MAC[n].replace(':', '-') for n in (ue, 'upf'))
         assert ways == {'DOWNLINK': ('88B5', host, ue_mac), 'UPLINK': ('88B5', ue_mac, host)}, ways
+        rule = json.dumps({'remote': host, 'ue': ue_mac, 'ethertype': 0x88b5}, separators=(',', ':'))
     else:
         host, own = ('2001:db8:46::1', GLOBAL[ue]) if 'ueIpv6' in asked else ('10.45.0.1', FOUR[ue])
         want = [f'permit out 17 from {host} 5004 to {own}', f'permit in 17 from {own} to {host} 5004']
         assert sub['fDescs'] in (want, want[:1]), sub
+        # Without a description for the uplink the UE gets no rule.
+        rule = want[0] if sub['fDescs'] == want else None
     if not fault('no-flow'):
         state['ues'][ue]['flow'] = 1
+        state['ues'][ue]['rule'] = None if fault('no-rule') else rule
     state['apps'][ue] = ue
     http(201, [f'location: http://10.0.0.7:7777/npcf-policyauthorization/v1/app-sessions/{ue}'], {})
 
@@ -336,6 +364,8 @@ def run(pod, command):
         end('node') if command[1] == '--dump' else nr_cli(pod, command[3])
     if text == 'test -x /tmp/nr-cli':
         end(code=1 if fault('no-nr-cli') else 0)
+    if pod == 'smf' and text == 'cat /state/smf.state':
+        end(code=1) if fault('no-state') else sessions()
     if text == 'ip neigh flush dev tap0':
         state['host-has'] = []
     if text == 'true' or text.startswith('ip neigh flush dev '):
@@ -429,7 +459,10 @@ if args[:2] == ['get', 'pods'] and '-o name' in text:
 if args[:2] == ['get', 'pod']:
     end('mongo-0')
 if args[:2] == ['get', 'pods']:
-    end(' '.join(f'{c}={1 if c == "upf" and fault("restarted") else 0}' for c in ('gnb', 'pcf', 'smf', 'ue', 'ue', 'upf')))
+    # Only a pod that is there has containers.
+    there = [n for n in re.search(r'name in \((.*)\)', text)[1].split(',') if state['pods'].get(n) and not fault('gone-' + n)]
+    again = {'upf': fault('restarted'), 'ue-1': fault('ue-restarted')}
+    end(' '.join(f'{"ue" if n.startswith("ue-") else n}={int(again.get(n, False))}' for n in there))
 if args[0] == 'logs':
     pod = args[1].split('/')[1]
     if pod == 'udr':

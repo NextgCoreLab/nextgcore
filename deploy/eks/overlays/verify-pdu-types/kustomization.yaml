@@ -31,6 +31,30 @@ configMapGenerator:
 generatorOptions:
   disableNameSuffixHash: true
 patches:
+  # The SMF writes down its sessions, where scenario.sh reads the QoS rules that a UE has confirmed.
+  # A new pod starts without them.
+  - target:
+      kind: Deployment
+      name: smf
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: smf
+      spec:
+        template:
+          spec:
+            containers:
+              - name: smf
+                env:
+                  - name: NEXTGCORE_SMF_STATE_FILE
+                    value: /state/smf.state
+                volumeMounts:
+                  - name: state
+                    mountPath: /state
+            volumes:
+              - name: state
+                emptyDir: {}
   - target:
       kind: Deployment
       name: upf
