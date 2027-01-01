@@ -191,7 +191,7 @@ async fn a_path_switch_tells_the_smf_of_a_failed_session_2681() {
     seen.sort();
     let told = |psi: u8, what: &str| (format!("ps2681-{psi}"), what.to_string());
     let expected = vec![
-        told(5, "PATH_SWITCH_REQ"),
+        told(5, "PATH_SWITCH_REQ at 000000007"),
         told(6, "PATH_SWITCH_SETUP_FAIL [01, 20]"),
     ];
     assert_eq!(seen, expected);
