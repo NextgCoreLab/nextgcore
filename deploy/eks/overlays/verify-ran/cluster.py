@@ -316,6 +316,8 @@ class Cluster(dict):
         # Without entries the UE asks for a session of its own, unless it is told not to.
         none = self.setting('sessions') == '[]' and self.setting('no_default_session') == 'true'
         asked = 0 if none else 1
+        if not self['pods'].get('upf', 1):
+            asked = 0
         ue['sessions'], ue['next'] = list(range(1, asked + 1)), asked + 1
         if not asked:
             return
@@ -694,6 +696,9 @@ class Cluster(dict):
         if 'bulkWrite' in script:
             return 'seeded 12' if fault('not-seeded') else 'seeded 330'
         if '$unset' in script:
+            self['unset'] = self.get('unset', 0) + 1
+            if fault('record-kept-once') and self['unset'] == 1:
+                return 'MongoServerError'
             return 'MongoServerError' if fault('record-kept') else 'unset'
         if 'am_data' in script and not fault('not-taken'):
             self.am_data(script[script.index('am_data: ') + 9:])
@@ -867,6 +872,8 @@ class Cluster(dict):
             return 'mongodb-0'
         if app and 'podIP' in joined:
             return '10.0.0.9'
+        if app and app[1] == 'upf' and fault('upf-stays') and self.case('upf-loss'):
+            return 'pod/upf-0'
         if app and joined.endswith('-o name'):
             return f'pod/{app[1]}-0' if self['pods'].get(app[1], 1) else ''
         if app and 'exitCode' in joined:
