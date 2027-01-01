@@ -39,6 +39,9 @@ pub(super) async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u1
                     .as_deref()
                     .and_then(|c| serde_json::from_str(c).ok())
                     .unwrap_or_default();
+                if uri.contains(SLOW_PURGE) && body["purgeFlag"] == true {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
                 let call = (method.clone(), uri.clone(), body.clone());
                 sink.lock().expect("sink").push(call);
                 let ok = |body: Value| SResp::ok().with_body(body.to_string(), "application/json");
@@ -137,6 +140,9 @@ const GONE_AT_UDM: &str = "28390601";
 
 /// The UDM takes its time for the data of this UE.
 const SLOW_AT_UDM: &str = "33010004";
+
+/// The purge of these UEs takes its time on the way to the UDM.
+const SLOW_PURGE: &str = "3301000";
 
 /// The bodies of the calls whose path ends with `end`.
 pub(super) fn bodies(calls: &Calls, end: &str) -> Vec<Value> {
@@ -255,6 +261,12 @@ async fn move_in(id: u64, how: Move, sessions: impl FnOnce(u16) -> Value) -> Mov
     server.settle_steps().await;
     let took = started.elapsed();
     super::drive_sbi(&mut server).await;
+    // The purge at the UDM runs on its own too.
+    for purge in server.udm_purges.values() {
+        let ended = udm_purge_ended(purge.done.clone());
+        let ended = tokio::time::timeout(Duration::from_secs(5), ended);
+        ended.await.expect("the purge ends");
+    }
     // The status update runs on its own.
     for _ in 0..250 {
         if !bodies(&calls, "/transfer-update").is_empty() {

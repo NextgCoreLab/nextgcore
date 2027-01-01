@@ -14,12 +14,54 @@ const OF_A: &str = "imsi-001010000000001";
 const OF_B: &str = "imsi-001010000000501";
 const OF_NOBODY: &str = "imsi-001010000000901";
 
+/// This program with the ignored test `test` only. It gets nothing that the tests of this
+/// process set meanwhile: the producers of the environment are theirs, and a stand-in of the
+/// new process can have the port of one that has stopped.
+pub(super) fn alone(test: &str) -> std::process::Command {
+    let is_of_a_test = |name: &std::ffi::OsString| {
+        let name = name.to_string_lossy();
+        name.starts_with("AMF_") || name.ends_with("_SBI_ADDR") || name.ends_with("_SBI_PORT")
+    };
+    let mut command = std::process::Command::new(std::env::current_exe().expect("this program"));
+    command
+        .args(["--exact", test, "--ignored", "--nocapture"])
+        // Not `env_remove`: another test can set one between that and the start.
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| !is_of_a_test(name)));
+    command
+}
+
+/// The producers that other tests set stay in this process.
+#[tokio::test]
+async fn a_process_of_its_own_has_no_producers_of_another_test() {
+    let _env = super::SmfEnvGuard::acquire(1).await;
+    let _nssf = super::slice_selection_tests::NssfEnv::set(1);
+    let test = "ngap_path::tests::subscriber_selection_tests::no_producer_is_set";
+    let run = tokio::task::spawn_blocking(|| alone(test).output().expect("it runs"));
+    let run = run.await.unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{out}{err}");
+    assert!(out.contains("1 passed"), "{out}");
+}
+
+#[test]
+#[ignore = "a_process_of_its_own_has_no_producers_of_another_test runs it"]
+fn no_producer_is_set() {
+    for name in ["SMF", "NSSF", "NSACF"] {
+        for what in ["ADDR", "PORT"] {
+            let name = format!("{name}_SBI_{what}");
+            assert_eq!(std::env::var_os(&name), None, "{name}");
+        }
+    }
+    assert!(std::env::var_os("PATH").is_some());
+}
+
 #[tokio::test]
 async fn the_ausf_and_the_udm_that_serve_the_ue_are_asked_3511() {
     let run = tokio::task::spawn_blocking(|| {
         let test = "ngap_path::tests::subscriber_selection_tests::in_a_process_of_its_own_3511";
-        std::process::Command::new(std::env::current_exe().expect("this program"))
-            .args(["--exact", test, "--ignored", "--nocapture"])
+        alone(test)
             .env("NEXTGCORE_SBI_PROFILE", "dev")
             .output()
             .expect("it runs")

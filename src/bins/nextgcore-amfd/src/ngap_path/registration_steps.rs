@@ -597,7 +597,7 @@ const SDM_SUBSCRIBE_WAIT: Duration = Duration::from_secs(4);
 const NSSF_WAIT: Duration = Duration::from_secs(2);
 
 /// `call`, given up at `until`.
-async fn within<T>(
+pub(super) async fn within<T>(
     until: tokio::time::Instant,
     call: impl std::future::Future<Output = SbiResult<T>>,
 ) -> SbiResult<T> {
@@ -619,7 +619,7 @@ pub(super) async fn udm_by(
 }
 
 /// The endpoint of `service`, or the default when none is found by `until`.
-pub(super) async fn endpoint(
+async fn endpoint(
     until: tokio::time::Instant,
     service: crate::sbi_path::SbiServiceType,
 ) -> (String, u16) {

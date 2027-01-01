@@ -18,10 +18,8 @@ const SUPI: &str = "imsi-001010000004007";
 async fn alone(name: &'static str, scp: Option<String>) {
     let run = tokio::task::spawn_blocking(move || {
         let test = format!("ngap_path::tests::returned_producer_tests::{name}");
-        let mut command = std::process::Command::new(std::env::current_exe().expect("a program"));
-        command
-            .args(["--exact", &test, "--ignored", "--nocapture"])
-            .env("NEXTGCORE_SBI_PROFILE", "dev");
+        let mut command = super::subscriber_selection_tests::alone(&test);
+        command.env("NEXTGCORE_SBI_PROFILE", "dev");
         if let Some(scp) = scp {
             command.env("NEXTGCORE_SBI_SCP", scp);
         }

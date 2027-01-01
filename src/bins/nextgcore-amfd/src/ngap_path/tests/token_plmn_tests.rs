@@ -20,8 +20,7 @@ use super::*;
 async fn the_ausf_gets_the_token_of_the_serving_plmn_3286() {
     let run = tokio::task::spawn_blocking(|| {
         let test = "ngap_path::tests::token_plmn_tests::in_a_process_of_its_own_3286";
-        std::process::Command::new(std::env::current_exe().expect("this program"))
-            .args(["--exact", test, "--ignored", "--nocapture"])
+        super::subscriber_selection_tests::alone(test)
             .env("NEXTGCORE_SBI_PROFILE", "dev")
             .output()
             .expect("it runs")
