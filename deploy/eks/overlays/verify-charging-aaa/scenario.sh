@@ -418,7 +418,8 @@ steps_aaa-authorizes() {
   local n
   aaa_plan_first ambr=10,20 "address=${STATIC}" route=192.0.2.64/28 && accepted office "${RIGHT}" || return
   seen="address=$(address ue-1) down=$(ue_said | sed -nE 's/.*Establishment Accept: .* AMBR DL unit 6 value ([0-9]+).*/\1/p' | tail -1 | or_none)"
-  in_pod ue-1 ip addr add "${BEHIND}/32" dev lo >"${S}/behind.txt" 2>&1
+  # With strict reverse-path filtering the pod takes packets to this address only from where its route goes.
+  { in_pod ue-1 ip addr add "${BEHIND}/32" dev lo && in_pod ue-1 ip route replace "${WEB}/32" dev "${IFACE}"; } >"${S}/behind.txt" 2>&1
   seen+=" behind=$([[ "$(net ue-1 behind "${BEHIND}")" == ready ]] && net upf ask "${BEHIND}" 5)/5"
   traffic up-to-10 1 2000 500
   seen+=" passed=$(came up-to-10); change: answer=$(asks coa=2,6)"

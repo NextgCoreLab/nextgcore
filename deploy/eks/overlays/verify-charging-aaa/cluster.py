@@ -34,7 +34,7 @@ except FileNotFoundError:
     state = {'pods': {}, 'smf': open(FILES + '/smf.yaml').read(), 'smf_log': [], 'chf': ['up'], 'plan': {}, 'runs': {},
              's': None, 'sessions': 0, 'rule': '', 'online': False, 'cell': 1, 'restarts': 0, 'apps': {}, 'policies': {},
              'asked': 0, 'window': 0, 'not_charged': 0, 'hosts': 0, 'env': '', 'secret': None, 'aaa': [], 'aaa_plan': {},
-             'ue_log': [], 'udr_log': ['a line'], 'counts': {}, 'upf': 0, 'rate': None, 'address': '10.45.0.2', 'behind': False, 'taken': []}
+             'ue_log': [], 'udr_log': ['a line'], 'counts': {}, 'upf': 0, 'rate': None, 'address': '10.45.0.2', 'behind': False, 'routed': False, 'taken': []}
     state['smf_log'].append('Charging is off: no CHF is configured (smf.charging.chf), named by the PCF, or')
 
 
@@ -191,7 +191,8 @@ def net(pod, args):
         assert args[1] == '192.0.2.65' and state['behind']
         end('ready')
     if mode == 'ask':
-        end('0' if 'route' not in state['aaa_plan'] or fault('no-route') else args[2])
+        # The pod filters strictly by the reverse path.
+        end('0' if 'route' not in state['aaa_plan'] or not state['routed'] or fault('no-route') else args[2])
     if mode == 'lookup':
         s = state['s']
         end('none' if s and s['over'] and not fault('dns-passes') else '192.0.2.80')
@@ -286,7 +287,7 @@ def dn_aaa_asks():
 
 
 def start_ue():
-    state['ue_log'], state['behind'] = [], False
+    state['ue_log'], state['behind'], state['routed'] = [], False, False
     if fault('no-session'):
         return
     if 'secondary_authentication:' in state['smf']:
@@ -408,6 +409,9 @@ def run(pod, command):
         end()
     if text == 'ip addr add 192.0.2.65/32 dev lo' and pod == 'ue-1':
         state['behind'] = True
+        end()
+    if text == 'ip route replace 192.0.2.80/32 dev uesimtun0' and pod == 'ue-1':
+        state['routed'] = True
         end()
     if text.startswith('ip addr add ') or text.startswith('ip addr del '):
         assert re.fullmatch(r'ip addr (add|del) 192\.0\.2\.(80|10|53)/32 dev lo', text), text
