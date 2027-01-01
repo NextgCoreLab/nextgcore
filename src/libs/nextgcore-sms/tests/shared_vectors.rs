@@ -248,8 +248,11 @@ fn shared_text_vectors() {
             format!("{bits}:{reference}:{}:{}", c.total, c.sequence)
         });
         assert_eq!(found, part, "{name}");
-        // these are not what a sender writes: unknown escapes, and a header that is ignored
-        if !matches!(name, "escape-unknown" | "escape-twice" | "part-broken") {
+        // these are not what a sender writes: unknown escapes, and headers that are ignored
+        if !matches!(
+            name,
+            "escape-unknown" | "escape-twice" | "part-broken" | "part-octet-left"
+        ) {
             let again = if u.in_septets() {
                 UserData::from_septets(header.as_ref(), &gsm7::encode(&expected).unwrap())
             } else {
@@ -259,5 +262,5 @@ fn shared_text_vectors() {
         }
         count += 1;
     }
-    assert_eq!(count, 29, "vectors read");
+    assert_eq!(count, 30, "vectors read");
 }
