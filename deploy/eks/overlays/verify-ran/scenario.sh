@@ -108,7 +108,11 @@ signal() { # DEPLOYMENT PROCESS SIGNAL
 pods_of() { "${K[@]}" get pods -l "app.kubernetes.io/name=$1" -o name 2>/dev/null; }
 gone() { [[ -z "$(pods_of "$1")" ]]; }
 launch() { "${K[@]}" scale "deployment/$1" --replicas=1 >/dev/null; } # one that may not become ready
-stop() { scale "$1" 0 && wait_for 90 gone "$1"; }
+OFF="" # the NFs, and the gNB of the base, that a case has stopped
+stop() {
+  case "$1" in *-ran | ue) ;; *) OFF="${OFF/ $1/} $1" ;; esac
+  scale "$1" 0 && wait_for 90 gone "$1"
+}
 restarts_of() { "${K[@]}" get pods -l "app.kubernetes.io/name=$1" -o jsonpath='{.items[*].status.containerStatuses[*].restartCount}'; }
 kill_ue() { # as a crash: the container starts again, with what is in /state
   local before
@@ -219,8 +223,10 @@ nf_env() { # NF NAME=VALUE...
   "${K[@]}" set env "deployment/${nf}" "$@" >/dev/null && rolled "${nf}" || { seen="the ${nf} did not start"; return 1; }
   new_log "${nf}"
 }
-nfs_back() {
+nfs_back() { # also those that a case which failed in the middle has left off
   local nf one
+  for nf in ${OFF}; do scale "${nf}" 1 || return 1; done
+  OFF=""
   for nf in ${changed_files}; do patch_file nextgcore-configs "${nf}.yaml" "${S}/${nf}.yaml" && roll "${nf}" || return 1; done
   changed_files=""
   for one in ${changed_env[@]+"${changed_env[@]}"}; do
@@ -316,12 +322,14 @@ source "${here}/cases-pcf-restart.sh"
 source "${here}/cases-old-connection.sh"
 
 finish() {
+  local rc=0
   stop ue-ran; stop gnb-ran; stop gnb2-ran
-  scale upf 1; scale ausf 1; scale pcf 1; scale ue 1
   signal amf nf-binary CONT
+  nfs_back || rc=1
+  scale ue 1 || rc=1
   am_data_back || say "the subscribers keep their am_data"
   category_back || say "a subscriber keeps its category"
-  nfs_back
+  return "${rc}"
 }
 trap 'finish || say "an NF has not its configuration back"' EXIT
 : >"${S}/results.txt"
@@ -336,9 +344,10 @@ for c in ${CASES}; do
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
   mkdir -p "${S}/${c}"
   for who in ue gnb gnb2 amf smf pcf; do log_of "${who}" >"${S}/${c}/${who}.log"; done
-  am_data_back || die "after ${c}: the subscribers have not their records back"
-  category_back || die "after ${c}: a subscriber keeps its category"
-  nfs_back || die "after ${c}: an NF has not its configuration back"
+  # The cases after it need all of this, so it is tried more than once.
+  wait_for 120 am_data_back || die "after ${c}: the subscribers have not their records back"
+  wait_for 120 category_back || die "after ${c}: a subscriber keeps its category"
+  wait_for 120 nfs_back || die "after ${c}: an NF has not its configuration back"
 done
 r="$(restarts amf smf udm pcf)"
 [[ "${r}" == "amf=0 pcf=0 smf=0 udm=0" ]] || die "containers restarted, or are not there: ${r}"

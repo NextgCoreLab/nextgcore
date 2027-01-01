@@ -100,6 +100,15 @@ cmp "${T}/good/stub/amf.yaml" "${T}/amf.yaml" && cmp "${T}/good/stub/smf.yaml" "
   && cmp "${T}/good/stub/pcf.yaml" "${T}/pcf.yaml" \
   && ok "the NFs have their configurations back" || nok "the NFs have their configurations back"
 
+# A case that ends in the middle, with the UPF off.
+run left all upf-stays && nok "a case that ends in the middle passed"
+[[ "$(sed -nE 's/^FAIL ([a-z0-9-]+): .*/\1/p' "${T}/left/log" | xargs)" == upf-loss ]] \
+  && grep -qxF 'FAIL upf-loss: the UPF does not stop' "${T}/left/log" && grep -q '^PASS pcf-restart: ' "${T}/left/log" \
+  && ok "an NF that a case leaves off is there for the next one" || { nok "an NF that a case leaves off"; cat "${T}/left/log"; }
+# MongoDB refuses the first try to take a record back.
+run once non-allowed-area record-kept-once && ok "what a case changes is taken back at the second try" \
+  || { nok "what a case changes is taken back at the second try"; cat "${T}/once/log"; }
+
 # A run that is stopped while the UE has a category and the PCF another configuration.
 mkdir -p "${T}/stopped/stub"
 echo 1000 >"${T}/stopped/stub/clock"
