@@ -1,0 +1,66 @@
+# Test vectors for the codecs of the short message service.
+#
+# One vector per line: name | source | layer | direction | hex | fields
+#
+# source     `built` for octets that were put together by hand from the clauses, otherwise the clause
+#            that has them as an example. TS 24.011 and TS 23.040 have no example of a whole message.
+# layer      cp, rp, or a TPDU with the RP message that carries it: tp-data, tp-ack, tp-error
+# direction  ms-n or n-ms
+# hex        the octets; the blanks have no meaning. Coding the fields gives the same octets.
+# fields     name=value in this order, or `refused` for a message that a decoder must not accept
+#
+# Flags are 0 or 1 as sent. An address is type/plan:digits, or type/plan:hex of its septets if it is
+# alphanumeric. A time is the local time and the zone in quarters of an hour. The user data is
+# udh (the header without its length octet) and then septets, octets or ucs2, all in hex: which of
+# the three applies is what TS 23.038 says for the dcs of the line.
+
+cp-data             | built | cp | ms-n | 09 01 1c 0001000591214365f712012a0b91515510 0021f3000005e8329bfd06 | type=data flag=0 ti=0 rpdu=0001000591214365f712012a0b915155100021f3000005e8329bfd06
+cp-ack              | built | cp | n-ms | 89 04 | type=ack flag=1 ti=0
+cp-error            | built | cp | n-ms | 99 10 61 | type=error flag=1 ti=1 cause=97
+cp-too-short        | built | cp | ms-n | 09 | refused
+cp-data-cut         | built | cp | ms-n | 09 01 05 0601 | refused
+cp-data-empty       | built | cp | ms-n | 09 01 00 | refused
+cp-ti-7             | built | cp | ms-n | 79 04 | refused
+cp-other-protocol   | built | cp | ms-n | 08 04 | refused
+cp-unknown-type     | built | cp | ms-n | 09 02 | refused
+
+rp-data-ms          | built | rp | ms-n | 00 01 00 0591214365f7 12 012a0b915155100021f3000005e8329bfd06 | type=data mr=1 sc=international/1:1234567 tpdu=012a0b915155100021f3000005e8329bfd06
+rp-data-network     | built | rp | n-ms | 01 02 0591214365f7 00 17 0409d0e8329bfd0600007270102143654005e8329bfd06 | type=data mr=2 sc=international/1:1234567 tpdu=0409d0e8329bfd0600007270102143654005e8329bfd06
+rp-ack-ms           | built | rp | ms-n | 02 02 41 02 0000 | type=ack mr=2 tpdu=0000
+rp-ack-network      | built | rp | n-ms | 03 01 | type=ack mr=1 tpdu=-
+rp-error-network    | built | rp | n-ms | 05 01 01 26 | type=error mr=1 cause=38 diagnostic=- tpdu=-
+rp-error-ms         | built | rp | ms-n | 04 02 02 16 00 41 03 00d300 | type=error mr=2 cause=22 diagnostic=0 tpdu=00d300
+rp-smma             | built | rp | ms-n | 06 03 | type=smma mr=3
+rp-smma-network     | built | rp | n-ms | 06 03 | refused
+rp-data-wrong-way   | built | rp | n-ms | 00 01 00 0591214365f7 01 00 | refused
+rp-address-of-one   | built | rp | ms-n | 00 01 00 0191 01 00 | refused
+rp-user-data-cut    | built | rp | ms-n | 00 01 00 0591214365f7 12 012a | refused
+rp-no-reference     | built | rp | ms-n | 00 | refused
+
+submit-7-bit        | built | tp-data | ms-n | 01 2a 0b91515510 0021f3 00 00 05 e8329bfd06 | type=submit rd=0 srr=0 rp=0 mr=42 da=international/1:15550100123 pid=0 dcs=0 vp=- udh=- septets=68656c6c6f
+submit-8-bit        | built | tp-data | ms-n | 31 01 05a12143f5 00 04 a7 03 0080ff | type=submit rd=0 srr=1 rp=0 mr=1 da=national/1:12345 pid=0 dcs=4 vp=relative:167 udh=- octets=0080ff
+submit-ucs2         | built | tp-data | ms-n | 1d 02 05801a00fb 00 08 72101011030040 04 03a920ac | type=submit rd=1 srr=0 rp=0 mr=2 da=unknown/0:*100# pid=0 dcs=8 vp=absolute:2027-01-01T11:30:00/4 udh=- ucs2=03a920ac
+submit-enhanced-vp  | built | tp-data | ms-n | 89 03 05a12143f5 00 00 43100300000000 00 | type=submit rd=0 srr=0 rp=1 mr=3 da=national/1:12345 pid=0 dcs=0 vp=single-shot:01:30:00 udh=- septets=
+submit-part-1-of-2  | built | tp-data | ms-n | 41 04 0b91515510 0021f3 00 00 0c 0500035a0201 d06536fb0d | type=submit rd=0 srr=0 rp=0 mr=4 da=international/1:15550100123 pid=0 dcs=0 vp=- udh=00035a0201 septets=68656c6c6f
+submit-16-bit-ref   | built | tp-data | ms-n | 41 04 0b91515510 0021f3 00 04 08 0608041234 0201 aa | type=submit rd=0 srr=0 rp=0 mr=4 da=international/1:15550100123 pid=0 dcs=4 vp=- udh=080412340201 octets=aa
+submit-emergency    | built | tp-data | ms-n | 01 05 05f190 19a1f1 00 00 01 41 | type=submit rd=0 srr=0 rp=0 mr=5 da=emergency/1:911*1 pid=0 dcs=0 vp=- udh=- septets=41
+submit-udl-too-long | built | tp-data | ms-n | 01 05 05a12143f5 00 00 08 e8329bfd06 | refused
+submit-udl-too-small| built | tp-data | ms-n | 01 05 05a12143f5 00 00 02 e8329bfd06 | refused
+submit-udh-too-long | built | tp-data | ms-n | 41 05 05a12143f5 00 04 03 030001 | refused
+submit-udh-septets  | built | tp-data | ms-n | 41 05 05a12143f5 00 00 0a 080406000000000000 | refused
+submit-udh-missing  | built | tp-data | ms-n | 41 05 05a12143f5 00 00 00 | refused
+submit-long-address | built | tp-data | ms-n | 01 05 1591 1111111111111111111111 00 00 00 | refused
+submit-vp-reserved  | built | tp-data | ms-n | 09 05 05a12143f5 00 00 04000000000000 00 | refused
+submit-vp-extended  | built | tp-data | ms-n | 09 05 05a12143f5 00 00 81010000000000 00 | refused
+submit-vp-0-seconds | built | tp-data | ms-n | 09 05 05a12143f5 00 00 02000000000000 00 | refused
+command             | built | tp-data | ms-n | 02 01 00 00 2a 05a12143f5 00 | refused
+reserved-mti        | built | tp-data | ms-n | 03 01 05a12143f5 00 00 00 | refused
+
+deliver-alphanumeric| built | tp-data | n-ms | 04 09d0e8329bfd06 00 00 72701021436540 05 e8329bfd06 | type=deliver mms=1 lp=0 sri=0 rp=0 oa=alphanumeric/0:68656c6c6f pid=0 dcs=0 scts=2027-07-01T12:34:56/4 udh=- septets=68656c6c6f
+deliver-formatted   | TS 23.040 9.2.3.24.10.2.1 (the header), the rest built | tp-data | n-ms | 40 05a12143f5 00 00 7210109000000a 0c 050a030f1210 d06536fb0d | type=deliver mms=0 lp=0 sri=0 rp=0 oa=national/1:12345 pid=0 dcs=0 scts=2027-01-01T09:00:00/-20 udh=0a030f1210 septets=68656c6c6f
+deliver-report-ack  | built | tp-ack | ms-n | 00 00 | type=deliver-report fcs=- pid=- dcs=- ud=-
+deliver-report-error| built | tp-error | ms-n | 00 d3 07 00 00 02 e834 | type=deliver-report fcs=211 pid=0 dcs=0 udh=- septets=6869
+submit-report-ack   | built | tp-ack | n-ms | 01 00 72701021436540 | type=submit-report fcs=- scts=2027-07-01T12:34:56/4 pid=- dcs=- ud=-
+submit-report-error | built | tp-error | n-ms | 01 c5 00 72701021436540 | type=submit-report fcs=197 scts=2027-07-01T12:34:56/4 pid=- dcs=- ud=-
+status-report       | built | tp-data | n-ms | 06 2a 0b91515510 0021f3 72701021436540 72701021437540 00 | type=status-report mms=1 lp=0 srq=0 mr=42 ra=international/1:15550100123 scts=2027-07-01T12:34:56/4 dt=2027-07-01T12:34:57/4 st=0 pid=- dcs=- ud=-
+status-report-data  | built | tp-data | n-ms | 2a 2a 05a12143f5 72701021436540 72701021437540 46 06 04 01 aa | type=status-report mms=0 lp=1 srq=1 mr=42 ra=national/1:12345 scts=2027-07-01T12:34:56/4 dt=2027-07-01T12:34:57/4 st=70 pid=- dcs=4 udh=- octets=aa
