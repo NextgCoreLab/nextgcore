@@ -577,6 +577,27 @@ fn parse_cag_infos(
         .collect()
 }
 
+/// The short message service of a record (#3865). What is not clearly a service is none, and
+/// what is not clearly free is barred.
+fn parse_sms(document: &Document) -> crate::types::NextgcoreSms {
+    let Ok(sms) = document.get_document(NEXTGCORE_SMS_STRING) else {
+        return Default::default();
+    };
+    let given = |name| sms.get_bool(name) == Ok(true);
+    let barred = |name| {
+        !matches!(
+            sms.get(name),
+            None | Some(Bson::Null | Bson::Boolean(false))
+        )
+    };
+    crate::types::NextgcoreSms {
+        mo: given("mo"),
+        mt: given("mt"),
+        mo_barred: barred("mo_barred"),
+        mt_barred: barred("mt_barred"),
+    }
+}
+
 /// The groups of a record (#2833). What is not a `GroupId` (TS 29.571 Table 5.3.2-1) is left
 /// out.
 fn parse_internal_group_ids(document: &Document) -> Vec<String> {
@@ -692,6 +713,7 @@ pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubsc
     }
 
     subscription_data.cag_infos = parse_cag_infos(document);
+    subscription_data.sms = parse_sms(document);
     subscription_data.internal_group_ids = parse_internal_group_ids(document);
     subscription_data.suppress_nssrg = document.get_bool(NEXTGCORE_SUPPRESS_NSSRG_STRING).ok();
 
@@ -1243,6 +1265,39 @@ mod tests {
         assert_eq!(read(Bson::from("5"), Bson::Int32(2)), 0);
         assert_eq!(read(Bson::Int32(5), Bson::Int32(77)), u64::MAX);
         assert_eq!(parse_ambr(&doc! {}).downlink, 0);
+    }
+
+    /// #3865: only `true` gives the service, and only `false` or nothing leaves it free.
+    #[test]
+    fn the_short_message_service_of_a_record_3865() {
+        use crate::types::NextgcoreSms;
+        let of = |document: Document| parse_subscription_document(&document).sms;
+        let none = NextgcoreSms::default();
+        for document in [
+            doc! {},
+            doc! { "sms": Bson::Null },
+            doc! { "sms": true },
+            doc! { "sms": {} },
+            doc! { "sms": { "mo": "true", "mt": 1 } },
+        ] {
+            assert_eq!(of(document.clone()), none, "{document}");
+        }
+        let both = NextgcoreSms {
+            mo: true,
+            mt: true,
+            ..none
+        };
+        assert_eq!(of(doc! { "sms": { "mo": true, "mt": true } }), both);
+        let free = doc! { "mo": true, "mt": true, "mo_barred": false, "mt_barred": Bson::Null };
+        assert_eq!(of(doc! { "sms": free }), both);
+        let barred = NextgcoreSms {
+            mt: true,
+            mo_barred: true,
+            mt_barred: true,
+            ..none
+        };
+        let record = doc! { "mt": true, "mo_barred": true, "mt_barred": "yes" };
+        assert_eq!(of(doc! { "sms": record }), barred);
     }
 
     /// #3202: the CAG IDs of each PLMN; what is not one, or not a PLMN, allows nothing.
