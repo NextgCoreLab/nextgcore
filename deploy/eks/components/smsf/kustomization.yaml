@@ -1,0 +1,16 @@
+# EKS: k8s/components/smsf with its claim on gp3 (EBS CSI, installed by the
+# CloudFormation template), as ../udm-durable-state. An unbound claim would leave the
+# smsf pod Pending.
+#
+# deploy-eks.sh adds it with SMSF=true; see README.md, "SMSF".
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+components:
+  - ../../../../k8s/components/smsf
+
+patches:
+  - path: pvc-gp3.yaml
+    target:
+      kind: PersistentVolumeClaim
+      name: smsf-state

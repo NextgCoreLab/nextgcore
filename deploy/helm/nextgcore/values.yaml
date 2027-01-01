@@ -533,3 +533,42 @@ bsf:
   metrics:
     enabled: true
     port: 9090
+
+# SMSF - Short Message Service Function (SMS over NAS). Off: the AMF then allows no
+# UE to use SMS over NAS. Its certificate, Secret nf-tls-smsf, is issued with the
+# others when it is on. One SMSF for the whole core: two of them do not hand messages
+# to each other.
+smsf:
+  enabled: false
+  # The number of the service centre, which each UE gets with a message: 3 to 15 digits,
+  # with or without a leading +, in quotes. The default is that of nextgsim; put your own.
+  serviceCentre: "+15550100000"
+  replicas: 1
+  # This NF's nfInstanceId (#1617), as the other NFs'.
+  nfInstanceId: ""
+  image:
+    repository: nextgcore-rust/smsf
+    tag: latest
+  service:
+    type: ClusterIP
+    port: 7777
+  # /metrics: a ClusterIP Service port, bound in the pod only.
+  metrics:
+    enabled: true
+    port: 9090
+  # smsfd's state file: the messages that wait for their receiver. The keys are those
+  # of udm.durableState. The file has the text and the numbers of the messages, not
+  # encrypted (mode 0600); a backup of the volume has them too.
+  durableState:
+    enabled: true
+    # auto: pvc, or emptyDir when mongodb.persistence.enabled is false. With an
+    # emptyDir a deleted or rescheduled pod loses the waiting messages.
+    type: auto
+    mountPath: /var/lib/nextgcore
+    fileName: smsf-state.json
+    persistence:
+      # Empty: the chart creates <release>-smsf-state, deleted with the release.
+      existingClaim: ""
+      storageClass: ""
+      accessMode: ReadWriteOnce
+      size: 1Gi

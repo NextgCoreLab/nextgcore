@@ -1,0 +1,18 @@
+# The state file of smsfd. ReadWriteOnce: one node mounts it, and the Deployment's
+# single Recreate replica is its one writer.
+#
+# The file has the text and the numbers of the waiting messages, not encrypted
+# (mode 0600). A backup or a snapshot of the volume has them too.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: smsf-state
+  namespace: nextg-system
+  labels:
+    app.kubernetes.io/name: smsf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi

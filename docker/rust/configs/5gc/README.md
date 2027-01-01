@@ -29,6 +29,7 @@ and the files here).
 | SCP | 172.23.0.37 | 7777 | - | Service Communication Proxy (`../scp.yaml`) |
 | SEPP | 172.23.0.38 | 7777 | - | Security Edge Protection Proxy (`../sepp1.yaml`) |
 | UCMF | 172.23.0.39 | 7777 | - | UE radio Capability Management Function (RACS) |
+| SMSF | 172.23.0.41 | 7777 | 9090 (metrics) | Short Message Service Function (SMS over NAS) |
 
 ## Infrastructure
 

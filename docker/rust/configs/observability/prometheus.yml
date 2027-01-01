@@ -60,6 +60,16 @@ scrape_configs:
           nf_type: "BSF"
           instance_name: "bsf-1"
 
+  - job_name: "nextgcore-smsf"
+    # By name: without `--profile sms` there is no smsf, and so no target that is down.
+    dns_sd_configs:
+      - names: ["smsf"]
+        type: A
+        port: 9090
+    relabel_configs:
+      - {target_label: nf_type, replacement: "SMSF"}
+      - {target_label: instance_name, replacement: "smsf-1"}
+
   - job_name: "nextgcore-amf"
     static_configs:
       - targets: ["172.23.0.5:9090"]

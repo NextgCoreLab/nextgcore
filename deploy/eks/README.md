@@ -886,6 +886,39 @@ all three, for `k8s/`, the 5g and 6g profiles, and the Helm chart
 (`udm.durableState`, see `deploy/helm/nextgcore/README.md`). The same script checks
 the UDR's file, which is on in all of them.
 
+## SMSF
+
+`SMSF` says whether the core supports SMS over NAS. It is off in every profile: the AMF
+then allows no UE to use it.
+
+```bash
+SMSF=true ./build-and-push.sh && SMSF=true ./deploy-eks.sh   # with SMS
+./deploy-eks.sh                                              # without
+DRY_RUN=true SMSF=true ./deploy-eks.sh                       # render only
+```
+
+| `SMSF` | What is deployed |
+|---|---|
+| `false`, or not set | No SMSF. One that runs is **not** removed, and not updated, see below. |
+| `true` | The SMSF, its waiting messages on PersistentVolumeClaim `smsf-state` (ReadWriteOnce, 1Gi): `components/smsf` on EKS (gp3), `k8s/components/smsf` on the other platforms (the default class). `pvc` is the same. |
+| `emptydir` | The same on an `emptyDir`, for a cluster without a volume provisioner: `k8s/components/smsf-emptydir`. |
+
+Set it on **every** run, as the image tag: unlike `UDM_DURABLE_STATE` it is not taken from
+what runs. The summary before the apply warns when an SMSF runs that this run leaves out.
+
+- **The service centre.** `service_centre` in `k8s/components/smsf/configmap.yaml` is the
+  number that each UE gets with a message. It is that of nextgsim; put your own.
+- **Waiting messages.** The SMSF keeps a message whose receiver cannot be reached in
+  `smsf-state.json`. With `emptydir` a pod that is deleted, evicted, rescheduled or
+  replaced by a rollout loses them, and nobody is told.
+- **What the file holds.** The text and the numbers of these messages, not encrypted, mode
+  0600. A backup or a snapshot of the volume has them too.
+- **One SMSF.** One replica, strategy `Recreate`. Do not scale it and do not run a second
+  one: two SMSFs do not hand messages to each other.
+- **Switching it off.** Deploy without `SMSF`, then delete it:
+  `kubectl delete -n <namespace> deployment/smsf service/smsf configmap/smsf-config`.
+  The claim stays with its messages until you delete `pvc/smsf-state` as well.
+
 ## Known limitations
 
 Infrastructure (see `Outputs.Caveats` in the template):

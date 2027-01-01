@@ -16,6 +16,9 @@
 #   PLATFORM_DRYRUN_SUFFIX    added to the profile's DRY_RUN file name
 #                             (rendered.dryrun.demo.yaml ->
 #                             rendered.dryrun.demo.openshift.yaml); empty on eks
+#   PLATFORM_COMPONENTS       the directory of the components with a claim: by
+#                             default k8s/components (the cluster's default
+#                             class); eks has its own, on gp3
 #   PROFILE_NAMESPACE and PROFILE_NAMESPACE_OWNED/_MANIFEST, PROFILE_POD_SECURITY
 #                             when the platform decides the namespace: an
 #                             OpenShift project is given, whatever the profile
@@ -94,6 +97,7 @@ nextg_load_platform() {
     kubectl -n "${PROFILE_NAMESPACE:?}" exec "deploy/$1" -c "$2" -- "${@:4}" </dev/null
   }
   PLATFORM_DRYRUN_SUFFIX=""
+  PLATFORM_COMPONENTS="${eks_dir}/../../k8s/components"
 
   # shellcheck source=/dev/null
   source "${PLATFORM_DIR}/platform.env" || {

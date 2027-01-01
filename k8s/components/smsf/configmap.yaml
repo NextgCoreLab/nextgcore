@@ -1,0 +1,28 @@
+# The configuration of smsfd. A ConfigMap of its own: the base's nextgcore-configs
+# stays as it is for a core without an SMSF.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: smsf-config
+  namespace: nextg-system
+  labels:
+    app.kubernetes.io/name: smsf
+    app.kubernetes.io/part-of: nextgcore
+data:
+  smsf.yaml: |
+    logger:
+      level: info
+    smsf:
+      sbi:
+        server:
+          # The init container puts the pod IP here.
+          - address: 0.0.0.0
+            port: 7777
+      nrf:
+        uri: https://nrf.nextg-system.svc.cluster.local:7777
+      plmn_id:
+        mcc: "999"
+        mnc: "70"
+      # The number of the service centre, which each UE gets with a message. The one
+      # of nextgsim; put your own.
+      service_centre: "+15550100000"

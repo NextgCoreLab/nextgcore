@@ -322,7 +322,7 @@ The nfType each NF registers (TS 29.510 §6.1.6.3.3), the one its certificate
 names in RFC 9310 NFTypes, and so the <TYPE> of its NEXTGCORE_<TYPE>_INSTANCE_ID.
 */}}
 {{- define "nextgcore.nfType" -}}
-{{- $t := dict "nrf" "NRF" "amf" "AMF" "smf" "SMF" "ausf" "AUSF" "udm" "UDM" "udr" "UDR" "pcf" "PCF" "nssf" "NSSF" "bsf" "BSF" -}}
+{{- $t := dict "nrf" "NRF" "amf" "AMF" "smf" "SMF" "ausf" "AUSF" "udm" "UDM" "udr" "UDR" "pcf" "PCF" "nssf" "NSSF" "bsf" "BSF" "smsf" "SMSF" -}}
 {{- required (printf "no nfType for %s" .) (get $t .) -}}
 {{- end -}}
 
@@ -331,7 +331,7 @@ The NFs of this chart that dial the NRF (all but the UPF), and the NRF. Each
 pins an nfInstanceId and mounts Secret nf-tls-<nf> (#1617).
 */}}
 {{- define "nextgcore.nrfNfs" -}}
-nrf amf smf ausf udm udr pcf nssf bsf
+nrf amf smf ausf udm udr pcf nssf bsf smsf
 {{- end -}}
 
 {{/*
@@ -452,7 +452,7 @@ replacement just registered (#753, #1617).
 {{- end -}}
 
 {{/*
-An NF's durable state file (udmd #1836, #1885; udrd #2965), when
+An NF's durable state file (udmd #1836, #1885; udrd #2965; smsfd), when
 <nf>.durableState.enabled. Each takes (dict "root" . "nf" "udm"). One writer per
 file: the state is one instance's, so a second replica, or a claim shared
 ReadWriteMany, would be two processes rewriting one snapshot.
