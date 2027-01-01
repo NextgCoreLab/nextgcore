@@ -13042,6 +13042,28 @@ mod tests {
         );
     }
 
+    /// The report of a reached threshold goes out with the event, with VOLTH and the usage.
+    #[tokio::test]
+    async fn the_event_of_a_threshold_sends_the_report() {
+        let (server, smf, _addr, _rx, dp, upf_seid) = established_session().await;
+        let urr = urr1(&dp, upf_seid);
+        urr.set_reporting(Some(800), None, None, None, None);
+        urr.record(900, true);
+        let (tx, rx) = mpsc::channel(8);
+        dp.set_report_channel(tx);
+        assert!(
+            dp.send_report_event(crate::data_plane::UpfReportEvent::ThresholdReached {
+                upf_seid,
+                smf_seid: 0x4242,
+            })
+        );
+        let task = tokio::spawn(async move { crate::runtime::run_reports(&dp, rx, &server).await });
+        let report = recv_report(&smf).await;
+        task.abort();
+        assert_eq!(report_triggers_in(&report)[0][0] & 0x02, 0x02, "VOLTH");
+        assert_eq!(usage_reports_in_report(&report), vec![(1, 900)]);
+    }
+
     fn urr1(
         dp: &crate::data_plane::DataPlane,
         upf_seid: u64,

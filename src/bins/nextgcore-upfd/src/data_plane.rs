@@ -1490,7 +1490,8 @@ pub enum UrrOutcome {
     Continue,
     /// A Volume/Time THRESHOLD was reached: the UP function reports usage and
     /// **keeps forwarding** (§8.2.13, §8.2.14 — a threshold is a reporting
-    /// condition, not a gate).
+    /// condition, not a gate). Of the packets until the report is taken only the first
+    /// one has this: it is what the report is raised for.
     ThresholdExceeded,
     /// A Volume/Time QUOTA was exhausted **by this packet**: stop forwarding, and
     /// report (§5.2.2.2.2).
@@ -1911,19 +1912,22 @@ impl DataPlaneUrr {
                 UrrReportReason::TimeQuota
             };
         }
-        let volume_reached = self
-            .volume_threshold_total()
-            .is_some_and(|t| self.thr_used_total.load(Ordering::Relaxed) >= t)
-            || self
-                .volume_threshold_ul()
-                .is_some_and(|t| self.thr_used_ul.load(Ordering::Relaxed) >= t)
-            || self
-                .volume_threshold_dl()
-                .is_some_and(|t| self.thr_used_dl.load(Ordering::Relaxed) >= t);
+        let volume_reached = self.volume_threshold_reached();
         if !volume_reached && self.time_threshold_hit.load(Ordering::Relaxed) {
             return UrrReportReason::TimeThreshold;
         }
         UrrReportReason::VolumeThreshold
+    }
+
+    /// Whether the volume counted toward a threshold is as much as that.
+    fn volume_threshold_reached(&self) -> bool {
+        [
+            (self.volume_threshold_total(), &self.thr_used_total),
+            (self.volume_threshold_ul(), &self.thr_used_ul),
+            (self.volume_threshold_dl(), &self.thr_used_dl),
+        ]
+        .into_iter()
+        .any(|(threshold, used)| threshold.is_some_and(|t| used.load(Ordering::Relaxed) >= t))
     }
 
     /// The quota currently REACHED, if any: a provisioned volume quota consumed in
@@ -2179,7 +2183,9 @@ impl DataPlaneUrr {
     /// Apply an Update URR's reporting IEs (#842 review, TS 29.244 §7.5.4): an ABSENT
     /// IE (`None`) leaves its value unchanged, so a quota-only modification no longer
     /// deletes the thresholds and the Measurement Period. A present one replaces the
-    /// value and, when it changed, is measured against the ongoing counts.
+    /// value, and a threshold is measured against the ongoing counts, also when the value
+    /// is the same: it comes with a new quota, and what an earlier report had is not part
+    /// of it (§5.2.2.3.1).
     pub fn update_reporting(
         &self,
         volume_total: Option<u64>,
@@ -2188,7 +2194,6 @@ impl DataPlaneUrr {
         time_threshold_secs: Option<u32>,
         measurement_period_secs: Option<u32>,
     ) {
-        let mut volume_changed = false;
         let mut meter = self.meter.lock().unwrap();
         if volume_total.is_some() || volume_ul.is_some() || volume_dl.is_some() {
             // A present Volume Threshold IE replaces the IE as a whole (§8.2.13).
@@ -2197,17 +2202,17 @@ impl DataPlaneUrr {
                 (&self.volume_threshold_ul_raw, volume_ul),
                 (&self.volume_threshold_dl_raw, volume_dl),
             ] {
-                let v = v.unwrap_or(NO_VOLUME_THRESHOLD);
-                volume_changed |= slot.swap(v, Ordering::Relaxed) != v;
+                slot.store(v.unwrap_or(NO_VOLUME_THRESHOLD), Ordering::Relaxed);
             }
-        }
-        if volume_changed {
             self.rebase_volume_threshold_to_ongoing(&meter);
+            // What is not reported yet may be as much already, and the last packet.
+            if self.acc_total_pkts.load(Ordering::Relaxed) > 0 && self.volume_threshold_reached() {
+                self.threshold_exceeded.store(true, Ordering::Relaxed);
+            }
         }
         if let Some(t) = time_threshold_secs {
-            if self.time_threshold_secs_raw.swap(t, Ordering::Relaxed) != t {
-                meter.thr_anchor = meter.report_anchor;
-            }
+            self.time_threshold_secs_raw.store(t, Ordering::Relaxed);
+            meter.thr_anchor = meter.report_anchor;
         }
         if let Some(p) = measurement_period_secs {
             // #772: a changed Measurement Period starts its schedule now.
@@ -2405,20 +2410,20 @@ impl DataPlaneUrr {
         }
 
         // ---- Thresholds: report, keep forwarding ----
-        if dir_threshold.is_some_and(|t| thr_dir >= t)
+        let volume_reached = dir_threshold.is_some_and(|t| thr_dir >= t)
             || self
                 .volume_threshold_total()
-                .is_some_and(|t| thr_total >= t)
-        {
-            self.threshold_exceeded.store(true, Ordering::Relaxed);
+                .is_some_and(|t| thr_total >= t);
+        if volume_reached && !self.threshold_exceeded.swap(true, Ordering::Relaxed) {
             outcome = UrrOutcome::ThresholdExceeded;
         }
 
         // Check time threshold
         if self.time_threshold_crossed(&meter) {
             self.time_threshold_hit.store(true, Ordering::Relaxed);
-            self.threshold_exceeded.store(true, Ordering::Relaxed);
-            outcome = UrrOutcome::ThresholdExceeded;
+            if !self.threshold_exceeded.swap(true, Ordering::Relaxed) {
+                outcome = UrrOutcome::ThresholdExceeded;
+            }
         }
 
         outcome
@@ -4400,7 +4405,8 @@ impl DataPlaneSession {
     /// stop measuring the others (a wrong bill rather than a lost setting).
     ///
     /// The second element is the id of the URR whose quota was exhausted, if any, so a
-    /// report can name the rule that gated the traffic rather than the session.
+    /// report can name the rule that gated the traffic rather than the session. The third
+    /// one is whether the packet reached a threshold of a URR.
     ///
     /// #2737: a packet that a quota stops is no usage for the other URRs either. They would
     /// count what a UE goes on sending while it has none, and it would be charged.
@@ -4413,7 +4419,7 @@ impl DataPlaneSession {
         bytes: u64,
         is_uplink: bool,
         passes: impl Fn(&DataPlaneUrr) -> bool,
-    ) -> (UrrOutcome, Option<u32>) {
+    ) -> (UrrOutcome, Option<u32>, bool) {
         let urrs = self.urrs.read().unwrap();
         // Those come first, a bit for each; a PDR does not name more than 64 URRs.
         let mut without = 0u64;
@@ -4431,6 +4437,7 @@ impl DataPlaneSession {
         };
         let mut worst = UrrOutcome::Continue;
         let mut exhausted_id = None;
+        let mut reached = false;
         let mut stopped = false;
         for (first, urr_id) in of(true).chain(of(false)) {
             if stopped && !first {
@@ -4440,7 +4447,9 @@ impl DataPlaneSession {
                 if !first && urr.has_no_quota(is_uplink) && passes(urr) {
                     continue;
                 }
-                match urr.record(bytes, is_uplink) {
+                let outcome = urr.record(bytes, is_uplink);
+                reached |= outcome == UrrOutcome::ThresholdExceeded;
+                match outcome {
                     // This packet took the last of the quota, and needs none.
                     UrrOutcome::QuotaJustExhausted if passes(urr) => {
                         exhausted_id = exhausted_id.or(Some(*urr_id));
@@ -4465,7 +4474,7 @@ impl DataPlaneSession {
                 stopped |= first && !worst.may_forward();
             }
         }
-        (worst, exhausted_id)
+        (worst, exhausted_id, reached)
     }
 
     /// [`Self::meter`] for a packet that needs a quota of each URR.
@@ -4476,7 +4485,8 @@ impl DataPlaneSession {
         bytes: u64,
         is_uplink: bool,
     ) -> (UrrOutcome, Option<u32>) {
-        self.meter(urr_ids, bytes, is_uplink, |_| false)
+        let (outcome, exhausted, _) = self.meter(urr_ids, bytes, is_uplink, |_| false);
+        (outcome, exhausted)
     }
 
     /// #3626: give `m` the FAR for Quota Action, when a URR of its PDR has no quota for this
@@ -4635,6 +4645,9 @@ pub enum UpfReportEvent {
         smf_seid: u64,
         urr_id: u32,
     },
+    /// A packet reached a volume or time threshold → a Usage Report, before the rest of a
+    /// quota is used up (TS 29.244 §5.2.2.3.1). The harvest sends it if this is dropped.
+    ThresholdReached { upf_seid: u64, smf_seid: u64 },
     /// N3 user-plane paths declared FAILED (`failure`) or RECOVERED, to be reported
     /// to the CP function in a PFCP Node Report (#935, TS 29.244 §7.4.5.1). They used
     /// to be only logged, so the SMF never learnt a gNB path was down or back.
@@ -4646,7 +4659,7 @@ pub enum UpfReportEvent {
 
 impl UpfReportEvent {
     /// The kinds of reports, as [`REPORTS_WITHOUT_ROOM_METRIC`] names them.
-    const KINDS: [&'static str; 7] = [
+    const KINDS: [&'static str; 8] = [
         "downlink_data",
         "error_indication",
         "path",
@@ -4654,6 +4667,7 @@ impl UpfReportEvent {
         "qos_monitoring",
         "path_qos",
         "n6_delay",
+        "threshold",
     ];
 
     /// Its place in [`Self::KINDS`].
@@ -4666,6 +4680,7 @@ impl UpfReportEvent {
             Self::QosMonitoringReport { .. } => 4,
             Self::PathQosReport { .. } => 5,
             Self::N6DelayReport { .. } => 6,
+            Self::ThresholdReached { .. } => 7,
         }
     }
 }
@@ -5364,12 +5379,15 @@ impl DataPlane {
             log::debug!("No report channel attached; dropping report event");
             return false;
         };
-        // A Downlink Data Report that finds no room is raised again (#2749), most other
-        // reports are not: downlink data for many idle UEs leaves them half the queue.
-        if matches!(event, UpfReportEvent::DownlinkDataReport { .. })
-            && tx.capacity() <= tx.max_capacity() / 2
+        // A Downlink Data Report that finds no room is raised again (#2749), and the usage
+        // that reached a threshold is harvested; most other reports are not: these two leave
+        // them half the queue.
+        if matches!(
+            event,
+            UpfReportEvent::DownlinkDataReport { .. } | UpfReportEvent::ThresholdReached { .. }
+        ) && tx.capacity() <= tx.max_capacity() / 2
         {
-            log::debug!("The report queue is half full: a Downlink Data Report waits");
+            log::debug!("The report queue is half full: a report waits");
             self.stats.reports_without_room[kind].fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -6479,7 +6497,13 @@ impl DataPlane {
             (m.by_quota && urr.quota_far_id().is_some()) || urr.exempts(is_uplink, tuple)
         };
         let bytes = inner.len() as u64;
-        let (outcome, exhausted) = session.meter(&m.urr_ids, bytes, is_uplink, passes);
+        let (outcome, exhausted, reached) = session.meter(&m.urr_ids, bytes, is_uplink, passes);
+        if reached {
+            self.send_report_event(UpfReportEvent::ThresholdReached {
+                upf_seid: session.upf_seid,
+                smf_seid: session.smf_seid,
+            });
+        }
         // Only the packet that uses the quota up has one here.
         if let Some(urr_id) = exhausted {
             self.report_quota_exhausted(session, urr_id);
@@ -10834,6 +10858,87 @@ mod tests {
             rx.try_recv().is_err(),
             "a gated session must not raise one report per dropped packet"
         );
+    }
+
+    /// A packet that reaches a threshold raises the report (TS 29.244 §5.2.2.3.1), in both
+    /// directions. The ones after it do not, until the report is taken.
+    #[tokio::test]
+    async fn a_reached_threshold_raises_one_report() {
+        let ue_ip = Ipv4Addr::new(10, 45, 0, 84);
+        let dp = dp_with_ul_session(ue_ip, 0x804).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        dp.set_report_channel(tx);
+        let urr = provision_quota(&dp, 0x55, 3, 1_000_000);
+        urr.set_reporting(Some(50), None, None, None, None);
+        let mut raised = || {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|e| match e {
+                    UpfReportEvent::ThresholdReached { upf_seid, smf_seid } => {
+                        (*upf_seid, *smf_seid) == (0x55, 0x1055)
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        let session = dp.sessions.find_by_seid(0x55).unwrap();
+        let m = session.match_tunnel_pdr(0x804, None, None).unwrap();
+
+        let mut inner = make_ipv4_udp_packet(ue_ip.octets(), [8, 8, 8, 8], 1234, 53);
+        finalize_ipv4(&mut inner);
+        let gpdu = encapsulate_dl_gpdu(&inner, 0x804, None);
+        let peer = "127.0.0.1:2152".parse().unwrap();
+        dp.handle_uplink_packet(&gpdu, peer, -1).await;
+        assert_eq!(raised(), 0, "{} octets", inner.len());
+        for _ in 0..3 {
+            dp.handle_uplink_packet(&gpdu, peer, -1).await;
+        }
+        assert_eq!(raised(), 1);
+        assert_eq!(dp.take_due_urr_reports(0x55).len(), 1);
+        for _ in 0..4 {
+            dp.charge(&session, &m, false, &inner).unwrap();
+        }
+        assert_eq!(raised(), 1, "after the report, and for the downlink");
+    }
+
+    /// A threshold that comes with a new quota counts from the report that the quota's end
+    /// gave (TS 29.244 §5.2.2.3.1), also when its value is the one before. It was reached at
+    /// once, and the next report came before the threshold.
+    #[test]
+    fn the_same_threshold_with_a_new_quota_starts_anew() {
+        let urr = DataPlaneUrr::new(1);
+        urr.set_reporting(Some(800), None, None, None, None);
+        urr.set_quotas(Some(1000), None, None, None);
+        for quota in 0..2 {
+            // One packet that reaches both: the quota is reported.
+            assert_eq!(urr.record(1000, true), UrrOutcome::QuotaJustExhausted);
+            assert_eq!(urr.claim_report(), Some(UrrReportReason::VolumeQuota));
+            urr.take_report(false);
+            urr.update_reporting(Some(800), None, None, None, None);
+            urr.update_quotas(Some(1000), None, None, None);
+            assert_eq!(urr.record(500, true), UrrOutcome::Continue, "{quota}");
+            assert_eq!(urr.claim_report(), None, "{quota}");
+            assert_eq!(urr.record(300, true), UrrOutcome::ThresholdExceeded);
+            assert_eq!(urr.claim_report(), Some(UrrReportReason::VolumeThreshold));
+            urr.take_report(true);
+            urr.update_reporting(Some(800), None, None, None, None);
+            urr.update_quotas(Some(1000), None, None, None);
+        }
+    }
+
+    /// The ongoing measurement counts against a new threshold (TS 29.244 §5.2.2.3.1): when it
+    /// is as much already, the report does not wait for another packet.
+    #[test]
+    fn a_new_threshold_that_is_reached_already_is_reported() {
+        let urr = DataPlaneUrr::new(1);
+        urr.set_reporting(Some(3000), None, None, None, None);
+        urr.update_reporting(Some(0), None, None, None, None);
+        assert_eq!(urr.report_due(), None, "no usage");
+        urr.update_reporting(Some(3000), None, None, None, None);
+        urr.record(2000, true);
+        urr.update_reporting(Some(2001), None, None, None, None);
+        assert_eq!(urr.report_due(), None);
+        urr.update_reporting(Some(2000), None, None, None, None);
+        assert_eq!(urr.report_due(), Some(UrrReportReason::VolumeThreshold));
     }
 
     /// #80: a threshold reports and KEEPS FORWARDING, which is what distinguishes it
