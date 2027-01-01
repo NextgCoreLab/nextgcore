@@ -22,6 +22,7 @@ use nextgcore_sbi::server::SbiServer;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const SMSF: &str = "0d3b6c1e-3865-4c7a-9a51-000000000001";
@@ -93,12 +94,7 @@ impl Peers {
 
     /// The NRF lists SMSF `id`.
     async fn list(&self, id: &str) {
-        let mut service = NfService::new("nsmsf-sms", SbiServiceType::NsmsfSms);
-        service.ip_addresses = vec!["127.0.0.1".to_string()];
-        service.port = self.port;
-        let mut smsf = NfInstance::new(id, NfType::Smsf);
-        smsf.add_service(service);
-        global_context().add_nf_instance(smsf).await;
+        list_smsf(id, self.port).await;
     }
 
     fn plan(&self, change: impl FnOnce(&mut Plan)) {
@@ -140,6 +136,15 @@ impl Peers {
             global_context().remove_nf_instance(id).await;
         }
     }
+}
+
+async fn list_smsf(id: &str, port: u16) {
+    let mut service = NfService::new("nsmsf-sms", SbiServiceType::NsmsfSms);
+    service.ip_addresses = vec!["127.0.0.1".to_string()];
+    service.port = port;
+    let mut smsf = NfInstance::new(id, NfType::Smsf);
+    smsf.add_service(service);
+    global_context().add_nf_instance(smsf).await;
 }
 
 async fn answer(req: SbiRequest, sink: &Mutex<Vec<Got>>, plan: &Mutex<Plan>) -> SbiResponse {
@@ -859,6 +864,135 @@ async fn a_subscription_that_ends_meanwhile_gives_no_sms_3865() {
     assert!(!is_allowed(&mut rig, &x, "withdrawn"));
     assert_eq!(peers.asked(2).await, ["PUT", "DELETE"]);
     assert_eq!(smsf_of(&rig, x.id), None);
+    gone(&mut rig, &x);
+    peers.leave().await;
+}
+
+/// An address at which nothing answers, as that of a pod that is gone: a listener with a full
+/// backlog, for which the kernel drops each new SYN. It lasts as long as the sockets.
+async fn silent_address() -> (u16, tokio::net::TcpListener, Vec<tokio::net::TcpStream>) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+    socket
+        .bind("127.0.0.1:0".parse().expect("an address"))
+        .expect("bound");
+    let listener = socket.listen(1).expect("listens");
+    let at = listener.local_addr().expect("an address");
+    let mut held = Vec::new();
+    while let Ok(stream) = tokio::time::timeout(
+        Duration::from_millis(300),
+        tokio::net::TcpStream::connect(at),
+    )
+    .await
+    {
+        held.push(stream.expect("connected"));
+        assert!(held.len() < 50, "the backlog has no end");
+    }
+    (at.port(), listener, held)
+}
+
+/// The SMSF has a new address, and at the old one nothing answers. The first SMS gets there
+/// within its time, and the next one goes there at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sms_find_the_new_address_of_the_smsf_4132() {
+    let mut rig = Rig::with_positioning().await;
+    let peers = Peers::new(&mut rig).await;
+    let (old, _listener, _held) = silent_address().await;
+    let (new, searches) = (peers.port, Arc::new(AtomicUsize::new(0)));
+    let count = Arc::clone(&searches);
+    global_context().set_rediscovery_hook(Arc::new(move |nf, _| {
+        let count = Arc::clone(&count);
+        Box::pin(async move {
+            if nf == NfType::Smsf {
+                count.fetch_add(1, Ordering::SeqCst);
+                list_smsf(SMSF, new).await;
+            }
+            true
+        })
+    }));
+    let port = |rig: &Rig, x: &Subscriber| {
+        let s = rig.server.ue_auth_state.get(x.id).expect("X");
+        s.amf_ue.sms.smsf.as_ref().expect("an SMSF").port()
+    };
+    let at_old = |rig: &mut Rig, n| {
+        let x = with_smsf(rig, n, At::Connected, &peers);
+        rig.server.ue_auth_state.with_mut(x.id, |s| {
+            s.sms_mut().smsf = Some(Box::new(Smsf::of_test(SMSF, old)));
+        });
+        x
+    };
+    let quick = Duration::from_millis(1_000);
+
+    // The new one has the context of the UE, or has to get it again.
+    for (n, has_context) in [(386_640, true), (386_641, false)] {
+        list_smsf(SMSF, old).await;
+        let first: &[&str] = match has_context {
+            true => &["POST sendsms"],
+            false => &["POST sendsms", "PUT", "POST sendsms"],
+        };
+        if !has_context {
+            peers.plan(|p| p.uplinks = [(404, 0), (200, 0)].into());
+        }
+        let x = at_old(&mut rig, n);
+        says(&mut rig, &x, &ul_sms(&CP_DATA), 5).await;
+        assert_eq!(peers.asked(first.len()).await, first);
+        assert_eq!(port(&rig, &x), new);
+        let began = Instant::now();
+        says(&mut rig, &x, &ul_sms(&CP_DATA), 6).await;
+        let all = peers.asked(first.len() + 1).await;
+        assert!(began.elapsed() < quick, "{has_context}");
+        assert_eq!(all.len(), first.len() + 1, "{all:?}");
+        rig.server.process_positioning_downlinks().await;
+        assert!(told(&mut rig, &x).is_empty(), "none comes back");
+        gone(&mut rig, &x);
+        peers.forget();
+    }
+
+    // Another UE of the old address profits from what the NRF has said.
+    let x = at_old(&mut rig, 386_642);
+    let (began, before) = (Instant::now(), searches.load(Ordering::SeqCst));
+    says(&mut rig, &x, &ul_sms(&CP_DATA), 5).await;
+    assert_eq!(peers.asked(1).await, ["POST sendsms"]);
+    assert!(began.elapsed() < quick);
+    assert_eq!(searches.load(Ordering::SeqCst), before);
+    assert_eq!(port(&rig, &x), new);
+    gone(&mut rig, &x);
+    peers.forget();
+
+    // A registration: the Accept with SMS comes in time.
+    list_smsf(SMSF, old).await;
+    let x = registered(&mut rig, 386_643, At::Connected, &[], peers.port);
+    updates(&mut rig, &x, MOBILITY_UPDATING, Some(1), 5).await;
+    assert!(is_allowed(&mut rig, &x, "a new address"));
+    assert_eq!(peers.asked(1).await, ["PUT"]);
+    assert_eq!(port(&rig, &x), new);
+    gone(&mut rig, &x);
+    peers.forget();
+
+    // The end of SMS gets there too.
+    list_smsf(SMSF, old).await;
+    let x = at_old(&mut rig, 386_644);
+    updates(&mut rig, &x, MOBILITY_UPDATING, None, 5).await;
+    assert_eq!(peers.asked(1).await, ["DELETE"]);
+    gone(&mut rig, &x);
+
+    global_context().set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
+    global_context().clear_endpoint_failure("127.0.0.1", old);
+    peers.leave().await;
+}
+
+/// An SMS that the SMSF has got and not answered goes nowhere else: it could be sent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_sms_without_an_answer_is_not_sent_again_4132() {
+    let mut rig = Rig::with_positioning().await;
+    let peers = Peers::new(&mut rig).await;
+    peers.list(OTHER_SMSF).await;
+    peers.plan(|p| p.uplinks = [(200, 6_000), (200, 0)].into());
+    let x = with_smsf(&mut rig, 386_650, At::Connected, &peers);
+    says(&mut rig, &x, &ul_sms(&CP_DATA), 5).await;
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    rig.server.process_positioning_downlinks().await;
+    assert_eq!(told(&mut rig, &x).len(), 1, "it comes back");
+    assert_eq!(peers.asked(1).await, ["POST sendsms"]);
     gone(&mut rig, &x);
     peers.leave().await;
 }

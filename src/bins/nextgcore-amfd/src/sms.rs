@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::constants::{content_type, custom_header::SENDER_TIMESTAMP};
 use nextgcore_sbi::context::{global_context, NfInstance};
 use nextgcore_sbi::datetime::now_origination_timestamp;
 use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::log_redact::log_ue;
-use nextgcore_sbi::message::{SbiPart, SbiRequest};
+use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
 use nextgcore_sbi::message_priority::with_priority;
 use nextgcore_sbi::owner_binding::{
     identity_required, is_relay_certificate, same_nf_instance_id, unguessable_id,
@@ -22,13 +23,14 @@ use nextgcore_sbi::owner_binding::{
 };
 use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
+use nextgcore_sbi::uri_encode::uri_authority;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Semaphore};
 
 use crate::context::{AmfUe, PendingPositioningDl, PositioningDlKind};
 use crate::gmm_handler::payload_container_type;
 use crate::sbi_path::{
-    amf_nrf_discover, call_udm_sdm_get, peer_client, peer_status, SbiError, SbiResult,
+    amf_nrf_discover, call_udm_sdm_get, peer_client_within, peer_status, SbiError, SbiResult,
 };
 
 /// The longest a registration waits for the activation. A UE gets its Registration Accept
@@ -38,6 +40,10 @@ pub(crate) const ACTIVATION_WAIT: Duration = Duration::from_secs(3);
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 /// The time limit for an SMS of a UE, which repeats its CP-DATA after that (TS 24.011 §10).
 const UPLINK_LIMIT: Duration = Duration::from_secs(5);
+/// The time limit to connect to the SMSF. What was not delivered goes once to its new address
+/// (#4132). That and the question to the NRF have to fit into [`UPLINK_LIMIT`] and, after the
+/// `sms-data`, into [`ACTIVATION_WAIT`]. A first SYN that is lost is repeated after 1 s.
+const CONNECT_LIMIT: Duration = Duration::from_millis(1_500);
 /// How many SMS of one UE wait for their turn.
 const MAX_WAITING: usize = 16;
 
@@ -105,6 +111,18 @@ impl Smsf {
             port,
             activation: 0,
         })
+    }
+
+    /// The same context, now at `it` if there is one.
+    fn moved_to(&self, it: Option<Self>) -> Self {
+        let mut now = it.unwrap_or_else(|| self.clone());
+        now.activation = self.activation;
+        now
+    }
+
+    #[cfg(test)]
+    pub(crate) fn port(&self) -> u16 {
+        self.port
     }
 
     #[cfg(test)]
@@ -338,6 +356,30 @@ async fn select(request: &Request) -> Option<Smsf> {
     of_ue.or_else(|| found.iter().find_map(Smsf::of))
 }
 
+fn client_of(smsf: &Smsf) -> SbiClient {
+    peer_client_within(NfType::Smsf, &smsf.host, smsf.port, CONNECT_LIMIT)
+}
+
+/// The SMSF that gave `answer` to a request for `smsf`. The client has sent it elsewhere when it
+/// could not be delivered, and names the address then.
+async fn answered_by(smsf: &Smsf, answer: &SbiResponse) -> Smsf {
+    let Some(authority) = &answer.header.authority else {
+        return smsf.clone();
+    };
+    let known = global_context()
+        .find_nf_instances_by_service(SbiServiceType::NsmsfSms)
+        .await;
+    let mut known = known.iter().filter_map(Smsf::of);
+    let it = known.find(|nf| uri_authority(&nf.host, nf.port) == *authority);
+    smsf.moved_to(it)
+}
+
+/// `smsf` at the address that the NRF gave last, for another UE perhaps.
+async fn at_last_address(smsf: &Smsf) -> Smsf {
+    let known = global_context().get_nf_instance(&smsf.instance).await;
+    smsf.moved_to(known.and_then(|nf| Smsf::of(&nf)))
+}
+
 fn path_of(supi: &str) -> String {
     format!("/nsmsf-sms/v2/ue-contexts/{supi}")
 }
@@ -350,7 +392,7 @@ async fn put(
     priority: Option<u8>,
 ) -> SbiResult<Activation> {
     let (activation, stamp) = begin(supi);
-    let client = peer_client(NfType::Smsf, &smsf.host, smsf.port);
+    let client = client_of(&smsf);
     let request = SbiRequest::put(path_of(supi))
         .with_body(context.to_string(), content_type::APPLICATION_JSON)
         .with_header(SENDER_TIMESTAMP, stamp);
@@ -369,6 +411,7 @@ async fn put(
         .map_err(|e| failed(e.to_string()))?;
     if answer.is_success() {
         made.is_confirmed = true;
+        made.smsf = answered_by(&made.smsf, &answer).await;
         return Ok(made);
     }
     // 502 and 504 can be of a proxy, which does not know what the SMSF has done.
@@ -415,7 +458,7 @@ async fn delete(supi: &str, smsf: &Smsf) -> SbiResult<()> {
     let Some(stamp) = end_of(supi, smsf.activation) else {
         return Ok(());
     };
-    let client = peer_client(NfType::Smsf, &smsf.host, smsf.port);
+    let client = client_of(smsf);
     let request = SbiRequest::delete(path_of(supi)).with_header(SENDER_TIMESTAMP, stamp);
     let failed = |e: String| SbiError::RequestFailed(format!("SMS deactivation failed: {e}"));
     let answer = tokio::time::timeout(REQUEST_LIMIT, client.send_request(request))
@@ -515,16 +558,33 @@ async fn uplink_sms(uplink: &Uplink) -> SbiResult<()> {
     };
     // As it is now, and not as when the SMS came: another one was before it.
     if let Some(smsf) = sms_of(&uplink.supi).active() {
-        match post(uplink, smsf).await {
+        match post(uplink, &at_last_address(smsf).await).await {
             Err(e) if lost(&e) => log::info!(
                 "[{}] the SMSF has no context of the UE any more: SMS is activated again",
                 log_ue(&uplink.supi)
             ),
-            other => return other,
+            other => return other.map(|by| keep_address(&uplink.supi, smsf, by)),
         }
     }
     let smsf = activate_again(uplink).await?;
-    post(uplink, &smsf).await
+    post(uplink, &smsf).await.map(drop)
+}
+
+/// The next SMS goes to `now`, which has taken one in the place of `before`.
+fn keep_address(supi: &str, before: &Smsf, now: Smsf) {
+    if now == *before {
+        return;
+    }
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    for (id, _) in ctx.ue_store().find_all_by_supi(supi) {
+        ctx.ue_store().with_mut(id, |state| {
+            let sms = state.sms_mut();
+            if sms.smsf.as_deref() == Some(before) {
+                sms.smsf = Some(Box::new(now.clone()));
+            }
+        });
+    }
 }
 
 /// What the AMF has of SMS for the subscriber.
@@ -604,11 +664,11 @@ fn settle(supi: &str, before: &SmsOverNas, outcome: Outcome, preferred: &str) ->
     new
 }
 
-/// Nsmsf_SMService_UplinkSMS (TS 29.540 §5.2.2.4).
-async fn post(uplink: &Uplink, smsf: &Smsf) -> SbiResult<()> {
+/// Nsmsf_SMService_UplinkSMS (TS 29.540 §5.2.2.4): the SMSF that has taken the SMS.
+async fn post(uplink: &Uplink, smsf: &Smsf) -> SbiResult<Smsf> {
     const PART: &str = "sms";
     let Some(message) = &uplink.message else {
-        return Ok(());
+        return Ok(smsf.clone());
     };
     let mut record = json!({
         "smsRecordId": unguessable_id(),
@@ -627,14 +687,14 @@ async fn post(uplink: &Uplink, smsf: &Smsf) -> SbiResult<()> {
             "application/vnd.3gpp.sms",
             message,
         ));
-    let client = peer_client(NfType::Smsf, &smsf.host, smsf.port);
+    let client = client_of(smsf);
     let failed = |e: String| SbiError::RequestFailed(format!("UplinkSMS failed: {e}"));
     let answer = tokio::time::timeout(UPLINK_LIMIT, client.send_request(request))
         .await
         .map_err(|_| SbiError::Timeout)?
         .map_err(|e| failed(e.to_string()))?;
     match answer.is_success() {
-        true => Ok(()),
+        true => Ok(answered_by(smsf, &answer).await),
         false => Err(peer_status("UplinkSMS", &answer)),
     }
 }
