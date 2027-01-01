@@ -120,6 +120,7 @@ async fn a_change_that_cannot_be_written_is_not_made() {
     });
     let store = Store {
         contexts: Mutex::default(),
+        messages: Messages::default(),
         kept: Kept::InFile(Writer {
             queue: Some(queue),
             thread: Some(thread),
@@ -163,4 +164,50 @@ async fn many_changes_of_one_context_do_not_grow_the_file_without_end() {
     let size = std::fs::metadata(&path).expect("a file").len();
     assert!(size < 9_500_000, "{size}");
     assert!(Store::open(Some(&path)).get(SUPI) == Some(long));
+}
+
+/// The record of a message that has left stays in the log until the file is written anew.
+#[tokio::test]
+async fn the_text_of_a_message_that_has_left_leaves_the_file_in_time() {
+    use crate::messages::{Kind, Message, Taken};
+    let (_dir, path) = path();
+    let within = Duration::from_millis(300);
+    let store = Store::open_with(Some(&path), within);
+    store.put(SUPI, ue("a")).await.expect("kept");
+    let text = |number: u8| Message {
+        kind: Kind::Submit,
+        to: "imsi-999700000000002".to_string(),
+        from: Some((SUPI.to_string(), "491700000001".to_string())),
+        tpdu: [&[1, number][..], b"meet at noon"].concat(),
+        stored_at: 1000,
+        ends_at: 2000,
+        attempts: 0,
+        next_at: 1000,
+    };
+    let is_there = |number: u8| {
+        let file = std::fs::read_to_string(&path).expect("a file");
+        file.contains(&hex::encode(text(number).tpdu))
+    };
+    for number in [1, 2] {
+        let taken = store.take(text(number)).await;
+        assert_eq!(taken, Ok(Taken::Stored(u64::from(number))));
+        assert!(is_there(number));
+    }
+    let began = Instant::now();
+    store.finish(1).await.expect("written");
+    // Other changes in the meantime do not put it off.
+    while is_there(1) {
+        assert!(began.elapsed() < within * 10, "still there");
+        store.put(SUPI, ue("b")).await.expect("kept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(is_there(2));
+    drop(store);
+    let store = Store::open(Some(&path));
+    let (id, message) = store
+        .messages
+        .first_for("imsi-999700000000002")
+        .expect("it");
+    assert!(id == 2 && message == text(2));
+    assert!(store.get(SUPI) == Some(ue("b")));
 }

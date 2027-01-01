@@ -24,6 +24,7 @@ serde_json.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 bytes.workspace = true
+hex = { workspace = true, features = ["serde"] }
 
 [lints]
 workspace = true

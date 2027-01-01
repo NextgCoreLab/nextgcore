@@ -125,3 +125,14 @@ async fn a_renewal_that_fails_is_tried_again_later() {
     assert!(still.id == first.id);
     assert_eq!(still.expiry.expect("an expiry").renew_at, at + AGAIN);
 }
+
+/// Another renewal can have been first while this one waited for its turn.
+#[tokio::test]
+async fn a_subscription_that_is_not_due_any_more_is_left_alone() {
+    let udm = StandIn::start().await;
+    udm.confirms(Some(1000));
+    let smsf = activated(&udm, None).await;
+    let due = held(&smsf).expiry.expect("an expiry").renew_at;
+    assert!(smsf.renew(SUPI, due - 1).await);
+    assert!(udm.asked().is_empty());
+}
