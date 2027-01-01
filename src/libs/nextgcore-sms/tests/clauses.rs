@@ -2,6 +2,7 @@
 
 use nextgcore_sms::address::{Address, NumberingPlan, TypeOfNumber};
 use nextgcore_sms::cp::{self, CpCause, CpMessage, TransactionId};
+use nextgcore_sms::data_coding::{Alphabet, DataCoding};
 use nextgcore_sms::rp::{self, Attempt, RpCause, RpMessage};
 use nextgcore_sms::time::{relative_period, EnhancedPeriod, Timestamp, ValidityPeriod};
 use nextgcore_sms::tpdu::{
@@ -107,6 +108,67 @@ fn malformed_header_is_ignored() {
     };
     assert_eq!(submit.user_data.header(), Some(UserDataHeader::default()));
     assert_eq!(submit.user_data.octets(), Ok(&[0xaa][..]));
+}
+
+/// TS 23.038 clause 4, each coding group
+#[test]
+fn data_coding() {
+    use Alphabet::{Data8, Gsm7, Ucs2};
+    for (values, alphabet, compressed) in [
+        // general data coding, without and with a class, and marked for deletion
+        (&[0x00, 0x03, 0x10, 0x13, 0x40, 0x53][..], Gsm7, false),
+        (&[0x04, 0x14, 0x17, 0x44, 0x57], Data8, false),
+        (&[0x08, 0x18, 0x1b, 0x48, 0x5b], Ucs2, false),
+        (&[0x20, 0x30, 0x33, 0x60, 0x73], Gsm7, true),
+        (&[0x24, 0x34, 0x64, 0x77], Data8, true),
+        (&[0x28, 0x38, 0x68, 0x7b], Ucs2, true),
+        // the reserved character set and the reserved groups are as 00
+        (&[0x0c, 0x1f, 0x2c, 0x3f, 0x4c, 0x7f], Gsm7, false),
+        (&[0x80, 0x84, 0x88, 0x9f, 0xa4, 0xb8, 0xbf], Gsm7, false),
+        // message waiting
+        (&[0xc0, 0xc8, 0xcb, 0xd0, 0xdb], Gsm7, false),
+        (&[0xe0, 0xe3, 0xe8, 0xeb], Ucs2, false),
+        // data coding and message class
+        (&[0xf0, 0xf3], Gsm7, false),
+        (&[0xf4, 0xf7], Data8, false),
+    ] {
+        for dcs in values {
+            let expected = DataCoding {
+                alphabet,
+                compressed,
+            };
+            assert_eq!(DataCoding::of(*dcs), expected, "{dcs:#x}");
+            let septets = alphabet == Gsm7 && !compressed;
+            assert_eq!(DataCoding::of(*dcs).counts_septets(), septets, "{dcs:#x}");
+        }
+    }
+}
+
+/// TS 23.040 clause 9.2.3.16: 8 septets are 7 octets
+#[test]
+fn length_follows_the_data_coding() {
+    let decode = |dcs: u8, length: u8, n: usize| {
+        let text = "00".repeat(n);
+        let message = format!("01 05 05a12143f5 00 {dcs:02x} {length:02x} {text}");
+        Tpdu::decode(MsToNetwork, Carrier::RpData, &octets(&message))
+    };
+    for (dcs, right, wrong) in [(0x00, 7, 8), (0x04, 8, 7), (0x08, 8, 7), (0x20, 8, 7)] {
+        let tpdu = decode(dcs, 8, right).unwrap();
+        let Tpdu::Submit(submit) = &tpdu else {
+            panic!("{tpdu:?}");
+        };
+        assert_eq!(submit.user_data.in_septets(), dcs == 0);
+        assert!(decode(dcs, 8, wrong).is_err(), "{dcs:#x}");
+        // and a message whose TP-DCS does not fit is not written
+        let other = Submit {
+            data_coding_scheme: if dcs == 0 { 4 } else { 0 },
+            ..submit.clone()
+        };
+        assert_eq!(
+            Tpdu::Submit(other).encode(),
+            Err(SmsError::Value("TP-Data-Coding-Scheme"))
+        );
+    }
 }
 
 /// TS 23.040 clause 9.2.3.12.1
@@ -323,7 +385,8 @@ fn parameter_indicator() {
 fn status_report_length() {
     let time = Timestamp::from_utc_seconds(1_798_804_800, 0).unwrap();
     let report = |digits: &str, header_field: Option<u8>, length: usize| {
-        let part = |n| UserData::from_octets(None, &vec![0; n]).unwrap();
+        // as many septets as fill the octets
+        let part = |n: usize| UserData::from_septets(None, &vec![0; n * 8 / 7]).unwrap();
         Tpdu::StatusReport(StatusReport {
             more_messages: false,
             loop_prevention: false,
@@ -346,9 +409,10 @@ fn status_report_length() {
     assert!(!report(&"1".repeat(20), Some(0), 132));
     let longest = |n: usize| {
         octets(&format!(
-            "06 00 0091 {0} {0} 00 04 {n:02x} {1}",
+            "06 00 0091 {0} {0} 00 04 {2:02x} {1}",
             "72101021000000",
-            "00".repeat(n)
+            "00".repeat(n),
+            n * 8 / 7
         ))
     };
     let decode = |n| Tpdu::decode(NetworkToMs, Carrier::RpData, &longest(n));
@@ -557,7 +621,8 @@ fn debug_shows_no_text_and_no_number() {
         UserData::from_ucs2(Some(&header), text).unwrap(),
     ] {
         shown.push(format!("{user_data:?}"));
-        let tpdu = Tpdu::Submit(Submit::new(1, number(digits), 0, user_data));
+        let dcs = if user_data.in_septets() { 0 } else { 8 };
+        let tpdu = Tpdu::Submit(Submit::new(1, number(digits), dcs, user_data));
         let tpdu_octets = tpdu.encode().unwrap();
         let rp = RpMessage::Data {
             reference: 1,

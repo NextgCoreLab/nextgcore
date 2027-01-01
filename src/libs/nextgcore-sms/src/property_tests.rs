@@ -2,6 +2,7 @@
 
 use crate::address::{Address, NumberingPlan, TypeOfNumber};
 use crate::cp::{CpMessage, TransactionId};
+use crate::data_coding::DataCoding;
 use crate::rp::{RpCause, RpMessage};
 use crate::time::{EnhancedPeriod, Timestamp, ValidityPeriod};
 use crate::tpdu::{
@@ -133,19 +134,29 @@ fn validity_period() -> impl Strategy<Value = ValidityPeriod> {
     ]
 }
 
+/// A TP-DCS as drawn if it fits the user data, else a plain one that does
+fn fitting(dcs: u8, user_data: &UserData) -> u8 {
+    match (user_data.in_septets(), DataCoding::of(dcs).counts_septets()) {
+        (true, false) => 0,
+        (false, true) => 4,
+        _ => dcs,
+    }
+}
+
 fn optional() -> impl Strategy<Value = Optional> {
     (
         option::of(any::<u8>()),
         option::of(any::<u8>()),
         option::of(user_data()),
     )
-        .prop_map(
-            |(protocol_identifier, data_coding_scheme, user_data)| Optional {
-                protocol_identifier,
-                data_coding_scheme,
-                user_data,
+        .prop_map(|(protocol_identifier, dcs, user_data)| Optional {
+            protocol_identifier,
+            data_coding_scheme: match &user_data {
+                Some(u) if dcs.is_some() || !u.in_septets() => Some(fitting(dcs.unwrap_or(4), u)),
+                _ => dcs,
             },
-        )
+            user_data,
+        })
 }
 
 fn tpdu() -> impl Strategy<Value = Tpdu> {
@@ -166,7 +177,7 @@ fn tpdu() -> impl Strategy<Value = Tpdu> {
                     message_reference: octets[0],
                     destination,
                     protocol_identifier: octets[1],
-                    data_coding_scheme: octets[2],
+                    data_coding_scheme: fitting(octets[2], &user_data),
                     validity_period,
                     user_data,
                 })
@@ -186,7 +197,7 @@ fn tpdu() -> impl Strategy<Value = Tpdu> {
                     reply_path: flags[3],
                     originator,
                     protocol_identifier: octets[0],
-                    data_coding_scheme: octets[1],
+                    data_coding_scheme: fitting(octets[1], &user_data),
                     time_stamp,
                     user_data,
                 })
@@ -241,10 +252,11 @@ fn read_all(tpdu: &Tpdu) {
         let _ = (a.digits(), a.septets(), a.numbering_plan());
     }
     if let Some(u) = user_data {
-        let _ = (u.septets(), u.octets(), u.ucs2());
+        let _ = u.ucs2();
         let _ = u.header().and_then(|h| h.concatenation());
-        // the message said so, and the length was checked
-        assert!(u.septets().is_ok() || u.octets().is_ok());
+        // exactly one reading, and the decoder has checked its length
+        assert_eq!(u.septets().is_ok(), u.in_septets());
+        assert_eq!(u.octets().is_ok(), !u.in_septets());
     }
     let _ = format!("{tpdu:?}");
 }

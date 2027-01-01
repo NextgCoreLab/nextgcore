@@ -223,21 +223,26 @@ impl Submit {
         if let Some(period) = self.validity_period {
             period.encode(&mut out)?;
         }
-        self.user_data.encode(&mut out, MAX_USER_DATA)?;
+        self.user_data
+            .encode(self.data_coding_scheme, &mut out, MAX_USER_DATA)?;
         Ok(out)
     }
 
     fn decode(first: u8, r: &mut Reader<'_>) -> SmsResult<Self> {
+        let message_reference = r.octet("TP-Message-Reference")?;
+        let destination = Address::decode_tp(r, "TP-Destination-Address")?;
+        let protocol_identifier = r.octet("TP-Protocol-Identifier")?;
+        let dcs = r.octet("TP-Data-Coding-Scheme")?;
         Ok(Self {
             reject_duplicates: first & BIT2 != 0,
             status_report_request: first & BIT5 != 0,
             reply_path: first & REPLY_PATH != 0,
-            message_reference: r.octet("TP-Message-Reference")?,
-            destination: Address::decode_tp(r, "TP-Destination-Address")?,
-            protocol_identifier: r.octet("TP-Protocol-Identifier")?,
-            data_coding_scheme: r.octet("TP-Data-Coding-Scheme")?,
+            message_reference,
+            destination,
+            protocol_identifier,
+            data_coding_scheme: dcs,
             validity_period: ValidityPeriod::decode(first >> 3 & 0x03, r)?,
-            user_data: UserData::decode(r, first & HEADER != 0, MAX_USER_DATA, false)?,
+            user_data: UserData::decode(dcs, r, first & HEADER != 0, MAX_USER_DATA, false)?,
         })
     }
 }
@@ -299,21 +304,25 @@ impl Deliver {
             .encode_tp(&mut out, "TP-Originating-Address")?;
         out.extend([self.protocol_identifier, self.data_coding_scheme]);
         out.extend(self.time_stamp.octets());
-        self.user_data.encode(&mut out, MAX_USER_DATA)?;
+        self.user_data
+            .encode(self.data_coding_scheme, &mut out, MAX_USER_DATA)?;
         Ok(out)
     }
 
     fn decode(first: u8, r: &mut Reader<'_>) -> SmsResult<Self> {
+        let originator = Address::decode_tp(r, "TP-Originating-Address")?;
+        let protocol_identifier = r.octet("TP-Protocol-Identifier")?;
+        let dcs = r.octet("TP-Data-Coding-Scheme")?;
         Ok(Self {
             more_messages: first & BIT2 == 0,
             loop_prevention: first & BIT3 != 0,
             status_report_indication: first & BIT5 != 0,
             reply_path: first & REPLY_PATH != 0,
-            originator: Address::decode_tp(r, "TP-Originating-Address")?,
-            protocol_identifier: r.octet("TP-Protocol-Identifier")?,
-            data_coding_scheme: r.octet("TP-Data-Coding-Scheme")?,
+            originator,
+            protocol_identifier,
+            data_coding_scheme: dcs,
             time_stamp: Timestamp::decode(r, "TP-Service-Centre-Time-Stamp")?,
-            user_data: UserData::decode(r, first & HEADER != 0, MAX_USER_DATA, false)?,
+            user_data: UserData::decode(dcs, r, first & HEADER != 0, MAX_USER_DATA, false)?,
         })
     }
 }
@@ -334,6 +343,11 @@ impl Optional {
         self.user_data.as_ref().is_some_and(UserData::has_header)
     }
 
+    /// An absent TP-DCS counts as 0, 7 bit text
+    fn dcs(&self) -> u8 {
+        self.data_coding_scheme.unwrap_or(0)
+    }
+
     fn indicator(&self) -> u8 {
         flag(self.protocol_identifier.is_some(), HAS_PID)
             | flag(self.data_coding_scheme.is_some(), HAS_DCS)
@@ -345,7 +359,7 @@ impl Optional {
         out.extend(self.protocol_identifier);
         out.extend(self.data_coding_scheme);
         match &self.user_data {
-            Some(user_data) => user_data.encode(out, max),
+            Some(user_data) => user_data.encode(self.dcs(), out, max),
             None => Ok(()),
         }
     }
@@ -364,7 +378,10 @@ impl Optional {
         let protocol_identifier = field(HAS_PID, "TP-Protocol-Identifier")?;
         let data_coding_scheme = field(HAS_DCS, "TP-Data-Coding-Scheme")?;
         let user_data = (indicator.first & HAS_USER_DATA != 0)
-            .then(|| UserData::decode(r, has_header, max, indicator.more))
+            .then(|| {
+                let dcs = data_coding_scheme.unwrap_or(0);
+                UserData::decode(dcs, r, has_header, max, indicator.more)
+            })
             .transpose()?;
         Ok(Self {
             protocol_identifier,

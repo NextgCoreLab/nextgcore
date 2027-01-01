@@ -8,8 +8,8 @@
 //! - [`tpdu`]: SMS-SUBMIT, SMS-DELIVER, SMS-STATUS-REPORT and the two reports (TS 23.040
 //!   clause 9.2), with [`address`], [`time`] and [`user_data`]
 //!
-//! Two parts of TS 23.038 are left to the caller: the GSM 7 bit default alphabet (the user data is
-//! given and returned as septets) and the meaning of TP-DCS (a plain octet here).
+//! [`data_coding`] reads TP-DCS as far as the length of the user data depends on it (TS 23.038). The
+//! GSM 7 bit default alphabet is left to the caller: such text is given and returned as septets.
 //!
 //! No type of this crate shows the text of a message or the digits of an address in its `Debug`
 //! output, and no error carries them.
@@ -45,6 +45,7 @@
 
 pub mod address;
 pub mod cp;
+pub mod data_coding;
 pub mod error;
 mod reader;
 pub mod rp;

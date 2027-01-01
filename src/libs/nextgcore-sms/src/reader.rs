@@ -37,10 +37,6 @@ impl<'a> Reader<'a> {
         let n = self.octet(field)?;
         self.take(usize::from(n), field)
     }
-
-    pub(crate) fn rest(&mut self) -> &'a [u8] {
-        std::mem::take(&mut self.0)
-    }
 }
 
 /// Appends a length octet and the content, which may have at most `max` octets

@@ -11,8 +11,8 @@
 #
 # Flags are 0 or 1 as sent. An address is type/plan:digits, or type/plan:hex of its septets if it is
 # alphanumeric. A time is the local time and the zone in quarters of an hour. The user data is
-# udh (the header without its length octet) and then septets, octets or ucs2, all in hex: which of
-# the three applies is what TS 23.038 says for the dcs of the line.
+# udh (the header without its length octet) and then septets, octets or ucs2, all in hex, as the dcs
+# of the line says (TS 23.038 clause 4).
 
 cp-data             | built | cp | ms-n | 09 01 1c 0001000591214365f712012a0b91515510 0021f3000005e8329bfd06 | type=data flag=0 ti=0 rpdu=0001000591214365f712012a0b915155100021f3000005e8329bfd06
 cp-ack              | built | cp | n-ms | 89 04 | type=ack flag=1 ti=0
@@ -45,6 +45,7 @@ submit-part-1-of-2  | built | tp-data | ms-n | 41 04 0b91515510 0021f3 00 00 0c 
 submit-16-bit-ref   | built | tp-data | ms-n | 41 04 0b91515510 0021f3 00 04 08 0608041234 0201 aa | type=submit rd=0 srr=0 rp=0 mr=4 da=international/1:15550100123 pid=0 dcs=4 vp=- udh=080412340201 octets=aa
 submit-emergency    | built | tp-data | ms-n | 01 05 05f190 19a1f1 00 00 01 41 | type=submit rd=0 srr=0 rp=0 mr=5 da=emergency/1:911*1 pid=0 dcs=0 vp=- udh=- septets=41
 submit-udl-too-long | built | tp-data | ms-n | 01 05 05a12143f5 00 00 08 e8329bfd06 | refused
+submit-8-bit-cut    | built | tp-data | ms-n | 01 05 05a12143f5 00 04 08 00000000000000 | refused
 submit-udl-too-small| built | tp-data | ms-n | 01 05 05a12143f5 00 00 02 e8329bfd06 | refused
 submit-udh-too-long | built | tp-data | ms-n | 41 05 05a12143f5 00 04 03 030001 | refused
 submit-udh-septets  | built | tp-data | ms-n | 41 05 05a12143f5 00 00 0a 080406000000000000 | refused

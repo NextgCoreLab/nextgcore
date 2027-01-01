@@ -96,8 +96,9 @@ fn read_address(address: &Address) {
 }
 
 fn read_user_data(user_data: &UserData) {
-    // the decoder has checked that one of the two readings of the length fits
-    assert!(user_data.septets().is_ok() || user_data.octets().is_ok());
+    // one reading, as TP-DCS says, and the decoder has checked its length
+    assert_eq!(user_data.septets().is_ok(), user_data.in_septets());
+    assert_eq!(user_data.octets().is_ok(), !user_data.in_septets());
     let _ = user_data.ucs2();
     let _ = user_data.header().and_then(|h| h.concatenation());
 }

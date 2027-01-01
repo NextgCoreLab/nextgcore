@@ -1,0 +1,36 @@
+# SMS over NAS: test vectors of the CP, RP and TP layers (TS 24.011, TS 23.040).
+# The same file is in nextgcore and in nextgsim, and the tests of both read it: change both.
+# It was built from the layouts of the specifications without the code of either project.
+# NAME | SOURCE | DIRECTION (ms-n, n-ms) | the whole CP message in hex | KEY=VALUE; KEY=VALUE ...
+# Writing a message with these values gives the octets, and reading them gives the values.
+# Reading a vector named bad-... has to fail. A name mo-... is a message of the UE or an answer to
+# it, mt-... one to the UE or an answer. Numbers are decimal; PID, DCS, PI, FCS, ST and UDH are hex.
+mo-data | built | ms-n | 09011e00010007915155100000f01201010b915155100000f2000005c8329bfd06 | ti=0; ti_flag=0; cp=data; rp=data; rp_mr=1; sc=+15550100000; tp=submit; tp_mr=1; tp_da=+15550100002; tp_srr=0; tp_rd=0; tp_pid=00; tp_dcs=00; tp_udl=5; text=Hello
+mo-data-report | built | ms-n | 19012000020007915155100000f01421020b915155100000f2000008e10d4abc496dca | ti=1; ti_flag=0; cp=data; rp=data; rp_mr=2; sc=+15550100000; tp=submit; tp_mr=2; tp_da=+15550100002; tp_srr=1; tp_rd=0; tp_pid=00; tp_dcs=00; tp_udl=8; text=a{b}€
+mo-data-ucs2 | built | ms-n | 29012500030007915155100000f01901030b915155100000f200080c041f04400438043204350442 | ti=2; ti_flag=0; cp=data; rp=data; rp_mr=3; sc=+15550100000; tp=submit; tp_mr=3; tp_da=+15550100002; tp_srr=0; tp_rd=0; tp_pid=00; tp_dcs=08; tp_udl=12; text=Привет
+mo-data-again | built | ms-n | 39011e00040007915155100000f01205010b915155100000f2000005c8329bfd06 | ti=3; ti_flag=0; cp=data; rp=data; rp_mr=4; sc=+15550100000; tp=submit; tp_mr=1; tp_da=+15550100002; tp_srr=0; tp_rd=1; tp_pid=00; tp_dcs=00; tp_udl=5; text=Hello
+mo-data-validity | built | ms-n | 49011b00050007915155100000f00f1105048121430000a705c8329bfd06 | ti=4; ti_flag=0; cp=data; rp=data; rp_mr=5; sc=+15550100000; tp=submit; tp_mr=5; tp_da=1234; tp_srr=0; tp_rd=0; tp_pid=00; tp_dcs=00; tp_udl=5; text=Hello; tp_vp_relative=167
+mo-data-160 | built | ms-n | 5901a500060007915155100000f09901060b915155100000f20000a0b0986c46abd96eb81c2c269bd16ab61b2e078bc966b49aed86cbc162b219ad66bbe172b0986c46abd96eb81c2c269bd16ab61b2e078bc966b49aed86cbc162b219ad66bbe172b0986c46abd96eb81c2c269bd16ab61b2e078bc966b49aed86cbc162b219ad66bbe172b0986c46abd96eb81c2c269bd16ab61b2e078bc966b49aed86cbc162b219ad66bbe172 | ti=5; ti_flag=0; cp=data; rp=data; rp_mr=6; sc=+15550100000; tp=submit; tp_mr=6; tp_da=+15550100002; tp_srr=0; tp_rd=0; tp_pid=00; tp_dcs=00; tp_udl=160; text=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789
+mo-data-empty | built | ms-n | 69011900070007915155100000f00d01070b915155100000f2000000 | ti=6; ti_flag=0; cp=data; rp=data; rp_mr=7; sc=+15550100000; tp=submit; tp_mr=7; tp_da=+15550100002; tp_srr=0; tp_rd=0; tp_pid=00; tp_dcs=00; tp_udl=0; text=
+mo-cp-ack | built | n-ms | 8904 | ti=0; ti_flag=1; cp=ack
+mo-cp-error | built | n-ms | 891061 | ti=0; ti_flag=1; cp=error; cp_cause=97
+mo-ack | built | n-ms | 8901020301 | ti=0; ti_flag=1; cp=data; rp=ack; rp_mr=1
+mo-ack-report | built | n-ms | 89010d03014109010072105101035440 | ti=0; ti_flag=1; cp=data; rp=ack; rp_mr=1; tp=submit-report; tp_pi=00; tp_scts=2027-01-15T10:30:45+01:00
+mo-error | built | n-ms | 8901040501011c | ti=0; ti_flag=1; cp=data; rp=error; rp_mr=1; rp_cause=28
+mo-error-report | built | n-ms | 89011005010115410a01c50072105101035440 | ti=0; ti_flag=1; cp=data; rp=error; rp_mr=1; rp_cause=21; tp=submit-report; tp_fcs=c5; tp_pi=00; tp_scts=2027-01-15T10:30:45+01:00
+ue-cp-ack | built | ms-n | 0904 | ti=0; ti_flag=0; cp=ack
+mt-data | built | n-ms | 090124011107915155100000f00018040b915155100000f100007210510103544005c8329bfd06 | ti=0; ti_flag=0; cp=data; rp=data; rp_mr=17; sc=+15550100000; tp=deliver; tp_oa=+15550100001; tp_mms=1; tp_pid=00; tp_dcs=00; tp_scts=2027-01-15T10:30:45+01:00; tp_udl=5; text=Hello
+mt-data-ucs2 | built | n-ms | 19012b011207915155100000f0001f000b915155100000f10008721051010354400c041f04400438043204350442 | ti=1; ti_flag=0; cp=data; rp=data; rp_mr=18; sc=+15550100000; tp=deliver; tp_oa=+15550100001; tp_mms=0; tp_pid=00; tp_dcs=08; tp_scts=2027-01-15T10:30:45+01:00; tp_udl=12; text=Привет
+mt-data-alphanumeric | built | n-ms | 290122011307915155100000f000160407d049b7f90d00007210510103544005c8329bfd06 | ti=2; ti_flag=0; cp=data; rp=data; rp_mr=19; sc=+15550100000; tp=deliver; tp_oa=Info; tp_mms=1; tp_pid=00; tp_dcs=00; tp_scts=2027-01-15T10:30:45+01:00; tp_udl=5; text=Hello
+mt-data-part | built | n-ms | 39012a011407915155100000f0001e440b915155100000f10000721051010354400c0500032a0201906536fb0d | ti=3; ti_flag=0; cp=data; rp=data; rp_mr=20; sc=+15550100000; tp=deliver; tp_oa=+15550100001; tp_mms=1; tp_pid=00; tp_dcs=00; tp_scts=2027-01-15T10:30:45+01:00; tp_udl=12; text=Hello; tp_udhi=1; udh=0500032a0201
+mt-cp-ack | built | ms-n | 8904 | ti=0; ti_flag=1; cp=ack
+mt-ack | built | ms-n | 8901020211 | ti=0; ti_flag=1; cp=data; rp=ack; rp_mr=17
+mt-ack-report | built | ms-n | 890106021141020000 | ti=0; ti_flag=1; cp=data; rp=ack; rp_mr=17; tp=deliver-report; tp_pi=00
+mt-error | built | ms-n | 89010904110116410300d300 | ti=0; ti_flag=1; cp=data; rp=error; rp_mr=17; rp_cause=22; tp=deliver-report; tp_fcs=d3; tp_pi=00
+status-delivered | built | n-ms | 490125011507915155100000f0001906020b915155100000f2721051010354407210510113200a00 | ti=4; ti_flag=0; cp=data; rp=data; rp_mr=21; sc=+15550100000; tp=status-report; tp_mr=2; tp_ra=+15550100002; tp_mms=1; tp_scts=2027-01-15T10:30:45+01:00; tp_dt=2027-01-15T10:31:02-05:00; tp_st=00
+status-expired | built | n-ms | 590125011607915155100000f0001906020b915155100000f2721051010354407210510113200a46 | ti=5; ti_flag=0; cp=data; rp=data; rp_mr=22; sc=+15550100000; tp=status-report; tp_mr=2; tp_ra=+15550100002; tp_mms=1; tp_scts=2027-01-15T10:30:45+01:00; tp_dt=2027-01-15T10:31:02-05:00; tp_st=46
+memory-available | built | ms-n | 0901020609 | ti=0; ti_flag=0; cp=data; rp=smma; rp_mr=9
+bad-cp-length | built | ms-n | 09011e00010007915155100000f01201010b915155100000f2000005c8329bfd | error=mo-data whose CP-User data is one octet shorter than its length
+bad-tp-udl | built | ms-n | 09011e00010007915155100000f01201010b915155100000f2000032c8329bfd06 | error=mo-data with TP-UDL 50 and 5 octets of text
+bad-tp-da | built | ms-n | 09012300010007915155100000f0170101159111111111111111111111f1000005c8329bfd06 | error=CP-DATA with an SMS-SUBMIT whose TP-DA has 21 digits (20 are the most)
+bad-rp-type | built | ms-n | 0901020701 | error=CP-DATA with the reserved RP message type 7
