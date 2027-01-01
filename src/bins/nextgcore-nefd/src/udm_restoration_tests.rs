@@ -111,6 +111,7 @@ fn add(n: u32, producer: SouthboundProducer, base: Option<&str>) -> NefMonitorin
         subscription_id: format!("old-{n}"),
         delete_path: format!("{}/old-{n}", path(n)),
         producer_base: base.map(str::to_string),
+        producer_id: None,
     });
     sub.southbound_expiry = Some(now_unix_secs() + 10);
     sub.synchronized_at = Some(1_700_000_000);
@@ -339,6 +340,114 @@ fn the_udm_of_the_subscription_comes_first_3628() {
         }
         one.server.stop().await.ok();
     });
+}
+
+/// An NRF that lists the UDMs that are set, each with its ID, port and NF set.
+type Listed = Arc<std::sync::Mutex<Vec<(&'static str, u16, &'static str)>>>;
+
+async fn nrf() -> (SbiServer, Listed) {
+    let listed = Listed::default();
+    let lists = listed.clone();
+    let (nrf, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(move |_| {
+        let udms = lists.lock().unwrap().clone().into_iter();
+        let udms = udms.map(|(id, port, set)| {
+            json!({ "nfInstanceId": id, "nfType": "UDM", "nfStatus": "REGISTERED",
+                "ipv4Addresses": ["127.0.0.1"], "nfSetIdList": [set],
+                "nfServices": [{ "serviceInstanceId": "ee", "serviceName": "nudm-ee",
+                    "scheme": "http", "ipEndPoints": [{ "port": port }] }] })
+        });
+        let found = json!({ "validityPeriod": 3600, "nfInstances": udms.collect::<Vec<_>>() });
+        async move {
+            SbiResponse::with_status(200)
+                .with_json_body(&found)
+                .unwrap()
+        }
+    })
+    .await;
+    let uri = format!("http://127.0.0.1:{}", addr.port());
+    global_context().set_nrf_uri(uri).await;
+    producer::search_again_after_failures();
+    (nrf, listed)
+}
+
+/// A UDM that was restarted has its subscriptions at another address. What the NEF sends for
+/// them goes there, and not to a UDM that does not have them.
+#[test]
+fn a_subscription_follows_its_udm_to_a_new_address_4104() {
+    with_nef(|| async {
+        let sbi = global_context();
+        let nrf_before = sbi.get_nrf_uri().await;
+        let (nrf, listed) = nrf().await;
+        set_producers(None, None);
+        let other = udm(Duration::ZERO, Some("none")).await;
+        let (id, sets) = ("udm-4104", ["set1", "set2"]);
+        let elsewhere = ("udm-4104-other", other.port, sets[1]);
+        // Whether the NEF starts again too: it knows the instance then, and no address of it.
+        for (n, nef_restarts, by, set, arrives) in [
+            (41, false, id, sets[0], true),
+            (42, true, id, sets[0], true),
+            (43, false, "udm-4104-peer", sets[0], true),
+            (44, false, "udm-4104-peer", "set3", false),
+        ] {
+            let what = format!("restart of the NEF: {nef_restarts}, now {by} of {set}");
+            let old = udm(Duration::ZERO, Some("made")).await;
+            *listed.lock().unwrap() = vec![(id, old.port, sets[0])];
+            assert!(producer::search(NfType::Udm).await);
+            let subscribe = crate::SouthboundSubscribe {
+                producer: SouthboundProducer::Udm,
+                path: path(n),
+                body: json!({}),
+            };
+            let peer = producer::of_new_leg(subscribe.producer, &subscribe.path).await;
+            let made = crate::attempt_southbound_subscribe(peer, &subscribe, None).await;
+            let crate::SouthboundOutcome::Live(mut leg, _) = made else {
+                panic!("{what}: not made");
+            };
+            assert_eq!(leg.producer_base.as_ref(), Some(&old.uri), "{what}");
+            assert_eq!(leg.producer_id.as_deref(), Some(id), "{what}");
+            old.server.stop().await.ok();
+            if nef_restarts {
+                let gone = nextgcore_sbi::test_support::down_port();
+                leg.producer_base = Some(format!("http://127.0.0.1:{}", gone.port()));
+                sbi.replace_nf_instances(NfType::Udm, vec![], Duration::from_secs(60))
+                    .await;
+            }
+
+            let now = udm(Duration::ZERO, None).await;
+            *listed.lock().unwrap() = vec![elsewhere, (by, now.port, set)];
+            let sub = add(n, SouthboundProducer::Udm, None);
+            change(&sub, |sub| sub.southbound = Some(leg.clone()));
+            let report = crate::refresh_live_subscriptions_at(now_unix_secs() + 1).await;
+            assert_eq!(report.refreshed, usize::from(arrives), "{what}: {report:?}");
+            nef_self().read().unwrap().subscription_remove(&sub.id);
+            assert_eq!(crate::southbound_unsubscribe(leg).await, arrives, "{what}");
+            let at = format!("{}/made", path(n));
+            let expected = [format!("DELETE {at}"), format!("PATCH {at}")];
+            let expected = if arrives { &expected[..] } else { &[] };
+            assert_eq!(now.calls(), expected, "{what}");
+            assert_eq!(other.calls(), [""; 0], "{what}");
+            southbound_reconcile::clear_for_test();
+            now.server.stop().await.ok();
+        }
+        sbi.replace_nf_instances(NfType::Udm, vec![], Duration::from_secs(60))
+            .await;
+        sbi.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async { true })));
+        match nrf_before {
+            Some(before) => sbi.set_nrf_uri(before).await,
+            None => sbi.clear_nrf_uri().await,
+        }
+        other.server.stop().await.ok();
+        nrf.stop().await.ok();
+    });
+}
+
+/// A state file of an earlier version has no instance ID of the producer.
+#[test]
+fn a_leg_without_the_id_of_its_producer_is_read_4104() {
+    let leg = json!({ "producer": "Udm", "subscription_id": "1", "delete_path": "/x/1",
+        "producer_base": "http://192.0.2.1:80" });
+    let leg: SouthboundRef = serde_json::from_value(leg).unwrap();
+    assert_eq!(leg.producer_id, None);
 }
 
 #[test]
