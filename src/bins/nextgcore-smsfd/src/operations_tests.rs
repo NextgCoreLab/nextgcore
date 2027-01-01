@@ -350,10 +350,17 @@ async fn sms_that_comes_back_leaves_one_subscription_at_the_udm() {
 #[tokio::test]
 async fn a_udm_that_has_moved_is_found_again() {
     let udm = StandIn::start().await;
+
     udm.was_at(nextgcore_sbi::test_support::refused_port());
     let global = nextgcore_sbi::context::global_context();
     let smsf = udm.smsf_in(global, None).await;
     smsf.follow_the_udm();
+    // The subscription is the first request of the service that finds the old address.
+    smsf.udm.search().await;
+    let token = "t".to_string();
+    let made = smsf.udm.subscribe(SUPI, "r".to_string(), token).await;
+    let made = made.expect("a subscription");
+    assert_eq!(made.udm.map(|(_, port)| port), udm.port());
     created(&smsf, by(AMF, None)).await;
-    assert_eq!(udm.asked(), JOINED);
+    assert_eq!(udm.asked(), [&[SUBSCRIBE][..], &JOINED].concat());
 }

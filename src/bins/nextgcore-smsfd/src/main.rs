@@ -296,9 +296,7 @@ async fn main() -> Result<()> {
     let nf_instance_id = nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Smsf).to_string();
     global_context().set_nrf_uri(&settings.nrf_uri).await;
     register_self_instance_in(&global_context(), &nf_instance_id).await;
-    // #1791: the profile names the scheme that this listener serves.
-    let sbi_scheme = sbi_config.scheme;
-    let api_root = nextgcore_sbi::uri_encode::uri_base(sbi_scheme, &host, settings.sbi.port);
+    let api_root = nextgcore_sbi::uri_encode::uri_base(sbi_config.scheme, &host, settings.sbi.port);
     log::info!("Callback base: {api_root}");
     let from_env = std::env::var("NEXTGCORE_SMSF_STATE_FILE").ok();
     let path = state_file(args.state_file.as_deref(), from_env.as_deref());
@@ -319,6 +317,8 @@ async fn main() -> Result<()> {
     let smsf = Arc::new(Smsf::new(udm, Store::open(path.as_deref())));
     smsf.follow_the_udm();
     let sbi_config = sbi_config.with_oauth2_callback_exemptions(vec![callback::exemption(&smsf)]);
+    // #1791: the profile names the scheme that this listener serves.
+    let sbi_scheme = sbi_config.scheme;
     let sbi_server = SbiServer::new(sbi_config);
     let served = smsf.clone();
     sbi_server

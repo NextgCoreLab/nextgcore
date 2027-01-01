@@ -4,10 +4,9 @@
 //! A log line or an error text has no subscriber identifier in it.
 
 use crate::store::{Management, Subscription};
-use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::constants::content_type::APPLICATION_JSON;
 use nextgcore_sbi::context::{search_result_validity, NfInstance, NfService, SbiContext};
-use nextgcore_sbi::delegated::{delegates, Wanted};
+use nextgcore_sbi::delegated::{delegates, Producer, Wanted};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::nf_addressing::{read_instance_addresses, read_service_addresses};
 use nextgcore_sbi::oauth::OAuth2Client;
@@ -51,10 +50,10 @@ pub struct Udm {
     pub searches: SearchAgain,
 }
 
-/// Where a request about a subscriber goes, and who answered.
 struct Answer {
     response: SbiResponse,
-    at: Option<(String, u16)>,
+    /// The UDM that gave it, also when the SCP chose it or the first one was not reached.
+    by: Producer,
 }
 
 fn cause(response: &SbiResponse) -> Option<String> {
@@ -142,7 +141,7 @@ impl Udm {
         let request = SbiRequest::post(path).with_body(body.to_string(), APPLICATION_JSON);
         let what = "the subscription to changes";
         let answer = self.ask(SbiServiceType::NudmSdm, supi, what, request);
-        let Answer { response, at } = answer.await?;
+        let Answer { response, by } = answer.await?;
         if response.status != 201 {
             return Err(unexpected(what, &response));
         }
@@ -156,7 +155,10 @@ impl Udm {
             id: id.to_string(),
             reference,
             token,
-            udm: at,
+            udm: match by {
+                Producer::At(host, port) => Some((host, port)),
+                Producer::Delegated(_) => None,
+            },
         })
     }
 
@@ -169,7 +171,10 @@ impl Udm {
         );
         let (what, request) = ("the end of the subscription", SbiRequest::delete(path));
         let response = match &made.udm {
-            Some((host, port)) => self.send(host, *port, what, request).await?,
+            Some((host, port)) => {
+                let udm = Producer::At(host.clone(), *port);
+                self.send(&udm, what, request).await?
+            }
             None => {
                 let answer = self.ask(SbiServiceType::NudmSdm, supi, what, request);
                 answer.await?.response
@@ -181,7 +186,7 @@ impl Udm {
         }
     }
 
-    /// Send `request` to the UDM that serves `supi`, or to the SCP to find it.
+    /// Send `request` to the UDM that serves `supi`.
     async fn ask(
         &self,
         service: SbiServiceType,
@@ -189,48 +194,54 @@ impl Udm {
         what: &str,
         request: SbiRequest,
     ) -> Result<Answer, Refusal> {
+        let udm = self.udm_of(service, supi, what).await?;
+        let response = self.send(&udm, what, request).await?;
+        Ok(Answer {
+            by: udm.of_answer(&response),
+            response,
+        })
+    }
+
+    async fn udm_of(
+        &self,
+        service: SbiServiceType,
+        supi: &str,
+        what: &str,
+    ) -> Result<Producer, Refusal> {
         let subscriber = Subscriber::named(supi);
         if delegates() {
             let wanted = subscriber.add_to(Wanted::new(NfType::Udm, service));
-            let client = wanted.client(self.oauth2.clone());
-            let sent = client.send_request(request).await;
-            let response = sent.map_err(|e| Refusal::Unavailable(format!("{what}: {e}")))?;
-            return Ok(Answer { response, at: None });
+            return Ok(Producer::Delegated(wanted));
         }
         let known = || self.sbi.find_nf_instances_by_service(service);
         let serves =
             |nf: &NfInstance| subscriber.is_served_at(nf) && nf.endpoint_for(service).is_some();
         let udms = self.searches.unless_served(known, serves, || self.search());
         let udms = udms.await;
-        let at = udms
-            .iter()
-            .find(|nf| serves(nf))
-            .and_then(|nf| nf.endpoint_for(service));
-        let Some((host, port)) = at else {
+        let at = udms.iter().find(|nf| serves(nf));
+        let Some((host, port)) = at.and_then(|nf| nf.endpoint_for(service)) else {
             let of = udms.len();
             let why = format!("{what}: none of {of} known UDMs serves the subscriber");
             return Err(Refusal::Unavailable(why));
         };
-        let response = self.send(&host, port, what, request).await?;
-        Ok(Answer {
-            response,
-            at: Some((host, port)),
-        })
+        Ok(Producer::At(host, port))
     }
 
     async fn send(
         &self,
-        host: &str,
-        port: u16,
+        udm: &Producer,
         what: &str,
         request: SbiRequest,
     ) -> Result<SbiResponse, Refusal> {
-        let client: Arc<SbiClient> = match self.oauth2.clone() {
-            Some(oauth2) => {
-                let client = self.sbi.get_tokened_client(host, port, NfType::Udm, oauth2);
+        let client = match (udm, self.oauth2.clone()) {
+            (Producer::Delegated(wanted), oauth2) => Arc::new(wanted.client(oauth2)),
+            (Producer::At(host, port), Some(oauth2)) => {
+                let client = self
+                    .sbi
+                    .get_tokened_client(host, *port, NfType::Udm, oauth2);
                 client.await
             }
-            None => self.sbi.get_client(host, port).await,
+            (Producer::At(host, port), None) => self.sbi.get_client(host, *port).await,
         };
         let sent = client.send_request(request).await;
         sent.map_err(|e| Refusal::Unavailable(format!("{what}: {e}")))

@@ -90,6 +90,10 @@ impl StandIn {
         lock(&self.state).old_port = Some(port);
     }
 
+    pub fn port(&self) -> Option<u16> {
+        self.nrf_uri.rsplit(':').next()?.parse().ok()
+    }
+
     pub async fn smsf(&self, file: Option<&Path>) -> Arc<Smsf> {
         self.smsf_in(SbiContext::new_isolated(), file).await
     }
