@@ -203,6 +203,8 @@ spec:
             # Cleartext on the loopback. The tokens are checked in this profile as well.
             - name: NEXTGCORE_SBI_PROFILE
               value: "dev"
+            - name: EES_METRICS_PORT
+              value: "7835"
             - name: RUST_LOG
               value: info
           securityContext:
