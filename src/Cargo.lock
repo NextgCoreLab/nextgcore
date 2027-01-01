@@ -3622,6 +3622,7 @@ dependencies = [
  "nextgcore-core",
  "nextgcore-metrics",
  "nextgcore-sbi",
+ "nextgcore-sms",
  "serde",
  "serde_json",
  "serde_yaml",
