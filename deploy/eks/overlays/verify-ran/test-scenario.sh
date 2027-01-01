@@ -262,6 +262,8 @@ ue.session-refused=2=38 session-type third=Ipv4 overridden=1
 asks-early unknown-dnn-backoff requests=2
 ue.session-failed=3=31 unknown-dnn-backoff cause=31
 smf-refuses release-collision status=404
+not-held release-collision status=204 commands=1 crossed=0
+ue.release-command=3=36 release-collision commands=0
 no-registration release-collision no registration of the SMF
 registration-stays release-collision registrations=2
 ims-only ursp components=no

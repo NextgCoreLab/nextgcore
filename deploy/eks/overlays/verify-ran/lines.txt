@@ -36,6 +36,8 @@ ue session-request     Sending PDU Session Establishment Request: PSI={psi},
 ue session-refused     PDU Session Establishment Reject: cause {:?} (#{})
 ue session-failed      PDU session {psi} establishment failed: {:?} (#{})
 ue session-released    PDU session {psi} released
+ue release-command     PDU Session Release Command: PSI={psi}, cause {:?} (#{})
+ue request-aborted     {request} (PSI={psi}, PTI={pti}) aborted: {why}
 ue ambr-changed        PDU session {psi}: network set Session-AMBR DL {} (unit {}) / UL {} (unit {})
 ue type-overridden     PDU session type {asked:?} overridden to {only:?}
 ue network-dereg       Network-initiated de-registration: sending Deregistration Accept

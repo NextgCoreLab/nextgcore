@@ -524,19 +524,20 @@ case_release_collision() {
   psi="$(sessions | head -1)"
   uri="$(dereg_uri 1001 "smf-registrations/${psi:-0}")"
   [[ -n "${uri}" ]] || { seen="the UDM has no registration of the SMF for session ${psi:-none}"; return; }
-  post udm "${uri}" "{\"deregReason\": \"PDU_SESSION_REACTIVATION_REQUIRED\", \"accessType\": \"3GPP_ACCESS\", \"pduSessionId\": ${psi}}" \
-    >"${S}/collision.txt" &
-  status=$!
+  # One release takes some milliseconds. The AMF has to hold the command of the SMF and the request
+  # of the UE back, or one of them is over before the other begins.
+  signal amf nf-binary STOP || { seen="the AMF is not stopped"; return; }
+  status="$(post udm "${uri}" "{\"deregReason\": \"PDU_SESSION_REACTIVATION_REQUIRED\", \"accessType\": \"3GPP_ACCESS\", \"pduSessionId\": ${psi}}")"
   cli ue0 "ps-release ${psi}" >/dev/null
-  wait "${status}"
-  status="$(cat "${S}/collision.txt")"
+  signal amf nf-binary CONT
   await 30 ue session-released
   # The network may have asked the UE to set the session up again.
   sleep 10
   n="$(count ue session-active)"
   has_session || { cli ue0 ps-establish --type IPv4 --apn internet --sst 1 >/dev/null; await_n 30 $((n + 1)) ue session-active; }
   sleep 90
-  seen="status=${status} sessions=$(sessions | wc -l | tr -d ' ')"
+  seen="status=${status} commands=$(count ue release-command "${psi}" '[A-Za-z]+' 39) crossed=$(count ue request-aborted PDU_SESSION_RELEASE_REQUEST "${psi}")"
+  seen+=" sessions=$(sessions | wc -l | tr -d ' ')"
   seen+=" registrations=$(sbi 20 udm nudm-uecm/v1/imsi-999700000001001/registrations/smf-registrations \
     | from_json 'len(d.get("smfRegistrationList", d) if isinstance(d, dict) else d)') ping=$(ping_dn)"
 }
