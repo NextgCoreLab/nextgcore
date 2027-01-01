@@ -396,6 +396,11 @@ async fn send_report(pfcp: &PfcpServer, event: data_plane::UpfReportEvent) {
                 log::warn!("User-plane path report for {peers:?} was NOT sent: {e}");
             }
         }
+        data_plane::UpfReportEvent::ThresholdReached { upf_seid, smf_seid } => {
+            if let Err(e) = pfcp.send_due_urr_reports(upf_seid, smf_seid).await {
+                log::error!("Failed to send URR report: {e}");
+            }
+        }
         data_plane::UpfReportEvent::QuotaExhausted {
             upf_seid,
             smf_seid,

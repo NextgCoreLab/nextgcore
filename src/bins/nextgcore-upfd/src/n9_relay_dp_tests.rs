@@ -685,6 +685,11 @@ async fn an_access_to_access_relay_obeys_its_qers_and_urrs_2768() {
     assert_eq!(measured.usage().dl_bytes, two);
     let due = measured.report_due();
     assert_eq!(due, Some(UrrReportReason::VolumeThreshold));
+    let report = r._reports.try_recv();
+    assert!(
+        matches!(report, Ok(UpfReportEvent::ThresholdReached { .. })),
+        "{report:?}"
+    );
     while recv(&r.psa).await.is_some() {}
 
     // Two packets and a half may pass: the third passes the quota.
