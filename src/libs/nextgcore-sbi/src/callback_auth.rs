@@ -82,13 +82,36 @@ impl VerifiedPeer {
     }
 }
 
+/// What an NF's check says of a notification. The reasons are for the log, so they are fixed
+/// texts: no token, certificate content or subscriber can get into one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// It is taken without a bearer.
+    Admitted,
+    /// It needs a bearer, because of this.
+    Refused(&'static str),
+    /// Who sent it cannot be found out now, because of this. Without a bearer the answer is
+    /// 503, so that the sender tries again.
+    Unknown(&'static str),
+}
+
+impl From<bool> for Verdict {
+    fn from(admitted: bool) -> Self {
+        if admitted {
+            Self::Admitted
+        } else {
+            Self::Refused("the callback token or the sender is not the expected one")
+        }
+    }
+}
+
 /// The NF's verdict on a callback token AND the verified mutual-TLS peer that sent
 /// it (#1522): the matched path and the peer.
 pub type PeerCallbackCheck = Arc<
     dyn Fn(
             OwnedCallbackPath,
             VerifiedPeer,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Verdict> + Send>>
         + Send
         + Sync,
 >;
@@ -189,9 +212,13 @@ impl OAuth2CallbackExemption {
     pub fn for_verified_peer<F, Fut>(method: &str, pattern: impl Into<String>, check: F) -> Self
     where
         F: Fn(OwnedCallbackPath, VerifiedPeer) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = bool> + Send + 'static,
+        Fut: std::future::Future + Send + 'static,
+        Fut::Output: Into<Verdict>,
     {
-        let check: PeerCallbackCheck = Arc::new(move |cb, peer| Box::pin(check(cb, peer)));
+        let check: PeerCallbackCheck = Arc::new(move |cb, peer| {
+            let verdict = check(cb, peer);
+            Box::pin(async move { verdict.await.into() })
+        });
         Self::with_check(method, pattern.into(), Check::VerifiedPeer(check))
     }
 
@@ -292,11 +319,22 @@ impl OAuth2CallbackExemption {
     /// [`Self::admits`] for a request whose connection's verified mutual-TLS client
     /// is `peer`, or `None` when it presented no certificate (#1522).
     pub async fn admits_from(&self, method: &str, path: &str, peer: Option<&VerifiedPeer>) -> bool {
-        match &self.check {
-            Check::Token(_) => self.admits(method, path),
+        self.verdict(method, path, peer).await == Some(Verdict::Admitted)
+    }
+
+    /// What the NF says of `method path` from `peer`; `None` when it is not this route.
+    async fn verdict(
+        &self,
+        method: &str,
+        path: &str,
+        peer: Option<&VerifiedPeer>,
+    ) -> Option<Verdict> {
+        let cb = self.match_path(method, path)?;
+        Some(match &self.check {
+            Check::Token(check) => check(&cb).into(),
             Check::VerifiedPeer(check) => {
-                let (Some(cb), Some(peer)) = (self.match_path(method, path), peer) else {
-                    return false;
+                let Some(peer) = peer else {
+                    return Some(Verdict::Refused("its sender has no client certificate"));
                 };
                 let owned = OwnedCallbackPath {
                     vars: cb.vars.iter().map(|v| v.to_string()).collect(),
@@ -304,7 +342,7 @@ impl OAuth2CallbackExemption {
                 };
                 check(owned, peer.clone()).await
             }
-        }
+        })
     }
 }
 
@@ -372,12 +410,29 @@ pub async fn admits_without_bearer_from(
     path: &str,
     peer: Option<&VerifiedPeer>,
 ) -> bool {
+    matches!(
+        verdict_of(exemptions, method, path, peer).await,
+        Some((_, Verdict::Admitted))
+    )
+}
+
+/// The route of `exemptions` that `method path` is, and what the NF says of the request from
+/// `peer`; `None` when it is none of them. One that admits it comes before one that does not.
+pub(crate) async fn verdict_of<'a>(
+    exemptions: &'a [OAuth2CallbackExemption],
+    method: &str,
+    path: &str,
+    peer: Option<&VerifiedPeer>,
+) -> Option<(&'a OAuth2CallbackExemption, Verdict)> {
+    let mut first = None;
     for e in exemptions {
-        if e.admits_from(method, path, peer).await {
-            return true;
+        match e.verdict(method, path, peer).await {
+            Some(Verdict::Admitted) => return Some((e, Verdict::Admitted)),
+            Some(verdict) => first = first.or(Some((e, verdict))),
+            None => {}
         }
     }
-    false
+    first
 }
 
 #[cfg(test)]

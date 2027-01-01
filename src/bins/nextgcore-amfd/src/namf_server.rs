@@ -14,6 +14,7 @@
 
 use nextgcore_core::plmn::PlmnDigits;
 use nextgcore_sbi::callback::CallbackUri;
+use nextgcore_sbi::callback_auth::Verdict;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{ProblemDetails, SbiPart, SbiRequest, SbiResponse};
@@ -188,7 +189,7 @@ pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2Callback
             "/namf-callback/v1/{var}/dereg-notify/{token}",
             |cb, peer| async move {
                 let [supi] = cb.vars.as_slice() else {
-                    return false;
+                    return NOT_THE_CURRENT_TOKEN;
                 };
                 dereg_notify_from_the_udm(supi, &cb.token, &peer).await
             },
@@ -202,10 +203,12 @@ pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2Callback
             "/namf-callback/v1/{var}/sdmsubscription-notify/{token}",
             |cb, peer| async move {
                 let [supi] = cb.vars.as_slice() else {
-                    return false;
+                    return NOT_THE_CURRENT_TOKEN;
                 };
-                is_verified_udm(supi, "sdmsubscription-notify", &peer).await
-                    && holds_callback_token(supi, &cb.token, |ue| &ue.sdm_notify_token)
+                if !holds_callback_token(supi, &cb.token, |ue| &ue.sdm_notify_token) {
+                    return NOT_THE_CURRENT_TOKEN;
+                }
+                is_verified_udm(&peer).await
             },
         ),
         // Nudm_UECM DataRestorationNotification (TS 29.503 §5.3.2.12), #3567.
@@ -213,8 +216,10 @@ pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2Callback
             "POST",
             format!("{DATA_LOSS_PATH}/{{token}}"),
             |cb, peer| async move {
-                crate::sbi_path::holds_data_loss_token(&cb.token)
-                    && is_verified_udm("-", "data-restoration-notify", &peer).await
+                if !crate::sbi_path::holds_data_loss_token(&cb.token) {
+                    return Verdict::Refused("its callback token is not the one of this AMF");
+                }
+                is_verified_udm(&peer).await
             },
         ),
     ]
@@ -232,54 +237,78 @@ pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2Callback
 ///   type is taken from the certificate, not from the NRF: nrfd does not bind an
 ///   NFRegister to the registrant, so an NRF profile alone does not show it. A
 ///   certificate without the extension stays on bearer auth;
-/// - `peer`'s NF Instance ID is a UDM in this AMF's NRF discovery cache, unexpired.
-///   A peer the AMF has not discovered as a UDM (another NF type, an SCP relaying,
-///   an expired entry) is not admitted;
+/// - the NRF lists `peer`'s NF Instance ID as a UDM: this AMF discovered it and that has not
+///   expired, or the NRF says so now. A peer of another NF type or an SCP relaying is not
+///   admitted;
 /// - `token` is the UE's CURRENT UECM registration token, compared in constant
-///   time, so a stale or forged token is not admitted either.
+///   time, so a stale or forged token is not admitted either. It is looked at first, so that
+///   the NRF is not asked for a sender without one.
 pub(crate) async fn dereg_notify_from_the_udm(
     supi: &str,
     token: &str,
     peer: &nextgcore_sbi::callback_auth::VerifiedPeer,
-) -> bool {
-    if !is_verified_udm(supi, "dereg-notify", peer).await {
-        return false;
+) -> Verdict {
+    let held = find_ue_by_context_id(supi).and_then(|ue| ue.uecm_dereg_token.clone());
+    if !held.is_some_and(|held| nextgcore_sbi::callback_auth::token_eq(&held, token)) {
+        return NOT_THE_CURRENT_TOKEN;
     }
-    find_ue_by_context_id(supi)
-        .and_then(|ue| ue.uecm_dereg_token.clone())
-        .is_some_and(|held| nextgcore_sbi::callback_auth::token_eq(&held, token))
+    is_verified_udm(peer).await
 }
 
+/// The callback token is of an earlier registration or subscription, or of none.
+const NOT_THE_CURRENT_TOKEN: Verdict =
+    Verdict::Refused("its callback token is not the current one of the UE");
+
 /// Whether `peer` is a UDM (#1522, and #1748 for `sdmsubscription-notify`): its
-/// certificate's RFC 9310 NFTypes name UDM, and its NF Instance ID is a UDM in this
-/// AMF's NRF discovery cache, unexpired. See [`dereg_notify_from_the_udm`].
-async fn is_verified_udm(
-    supi: &str,
-    route: &str,
-    peer: &nextgcore_sbi::callback_auth::VerifiedPeer,
-) -> bool {
+/// certificate's RFC 9310 NFTypes name UDM, and its NF Instance ID is a UDM for the NRF,
+/// by this AMF's discovery cache or, when that has no unexpired entry, by the NRF itself.
+/// See [`dereg_notify_from_the_udm`].
+async fn is_verified_udm(peer: &nextgcore_sbi::callback_auth::VerifiedPeer) -> Verdict {
+    use nextgcore_sbi::types::NfType;
     if !peer.has_nf_type("UDM") {
-        log::debug!(
-            "[{supi}] {route} without a bearer from TLS peer {} whose certificate \
-             names no UDM NF type ({:?}): the bearer is required",
-            peer.nf_instance_id,
-            peer.nf_types
-        );
-        return false;
+        return Verdict::Refused("the certificate of its sender names no UDM");
     }
-    let is_udm = nextgcore_sbi::context::global_context()
-        .find_nf_instances_by_type(nextgcore_sbi::types::NfType::Udm)
-        .await
+    let sbi = nextgcore_sbi::context::global_context();
+    let known = sbi.find_nf_instances_by_type(NfType::Udm).await;
+    if known
         .iter()
-        .any(|udm| udm.id.eq_ignore_ascii_case(&peer.nf_instance_id));
-    if !is_udm {
-        log::debug!(
-            "[{supi}] {route} without a bearer from TLS peer {}, which this AMF does \
-             not know as a UDM: the bearer is required",
-            peer.nf_instance_id
-        );
+        .any(|udm| udm.id.eq_ignore_ascii_case(&peer.nf_instance_id))
+    {
+        return Verdict::Admitted;
     }
-    is_udm
+    if sbi.get_nrf_uri().await.is_none() {
+        return Verdict::Refused("its sender is no UDM that this AMF discovered");
+    }
+    match udm_at_the_nrf(&peer.nf_instance_id).await {
+        Some(true) => Verdict::Admitted,
+        Some(false) => Verdict::Refused("the NRF does not list its sender as a UDM"),
+        None => Verdict::Unknown("the NRF does not say whether its sender is a UDM"),
+    }
+}
+
+/// Whether the NRF lists the instance `id` as a UDM; `None` when it does not answer. The
+/// answers are kept for a while ([`nextgcore_sbi::owner_binding::NF_TYPE_TTL`]), and after a
+/// failure the NRF is left alone for [`nextgcore_sbi::owner_binding::NF_TYPE_NEGATIVE_TTL`].
+/// One request at a time, so many notifications at once cause one.
+async fn udm_at_the_nrf(id: &str) -> Option<bool> {
+    use nextgcore_sbi::owner_binding::{nrf_lists_nf_type, NF_TYPE_NEGATIVE_TTL};
+    type Failures = std::collections::HashMap<String, std::time::Instant>;
+    static FAILED: std::sync::LazyLock<tokio::sync::Mutex<Failures>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut failed = FAILED.lock().await;
+    failed.retain(|_, at| at.elapsed() < NF_TYPE_NEGATIVE_TTL);
+    let id = id.to_ascii_lowercase();
+    if failed.contains_key(&id) {
+        return None;
+    }
+    match nrf_lists_nf_type(&id, nextgcore_sbi::types::NfType::Udm).await {
+        Ok(listed) => Some(listed),
+        Err(e) => {
+            log::warn!("a UDM that sent a notification cannot be looked up at the NRF: {e}");
+            failed.insert(id, std::time::Instant::now());
+            None
+        }
+    }
 }
 
 /// The Namf SBI server for `cfg`, with this AMF's [`oauth2_callback_exemptions`]
@@ -15723,7 +15752,7 @@ mod tests {
         .await;
 
         let check = |p: VerifiedPeer, t: String| async move {
-            dereg_notify_from_the_udm(supi, &t, &p).await
+            dereg_notify_from_the_udm(supi, &t, &p).await == Verdict::Admitted
         };
         let admitted = check(peer(udm, &["UDM"]), token.clone()).await;
         let upper = check(peer(&udm.to_ascii_uppercase(), &["udm"]), token.clone()).await;
@@ -15733,8 +15762,9 @@ mod tests {
         let unknown = check(peer("not-discovered", &["UDM"]), token.clone()).await;
         let expired = check(peer(stale_udm, &["UDM"]), token.clone()).await;
         let stale = check(peer(udm, &["UDM"]), "tok-stale".to_string()).await;
-        let no_ue =
-            dereg_notify_from_the_udm("imsi-001010000015229", &token, &peer(udm, &["UDM"])).await;
+        let no_ue = dereg_notify_from_the_udm("imsi-001010000015229", &token, &peer(udm, &["UDM"]))
+            .await
+            == Verdict::Admitted;
         // The route the server matches, end to end through the registered exemption.
         let route = format!("/namf-callback/v1/{supi}/dereg-notify/{token}");
         let via_route = |p: Option<VerifiedPeer>| {
@@ -15782,6 +15812,116 @@ mod tests {
         assert!(!route_amf, "and not a verified AMF's");
         assert!(!route_untyped, "nor the UDM's identity without NFTypes");
         assert!(!route_none, "nor anything without a verified peer");
+    }
+
+    /// A UDM whose entry in the AMF's discovery cache has expired is asked for at the NRF, and
+    /// its notification is taken when the NRF lists it. Nobody else is, and a sender that is
+    /// refused causes no request to the NRF each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_notification_of_the_udm_counts_after_its_nrf_entry_expired() {
+        use nextgcore_sbi::callback_auth::{admits_without_bearer_from, VerifiedPeer};
+        use nextgcore_sbi::context::{global_context, NfInstance};
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _cache = crate::sbi_path::nf_cache_test_lock().lock().await;
+        let _serial = dereg_queue_test_lock().lock().await;
+        let supi = "imsi-001010000015231";
+        let _ue = setup_ue(supi, true, true);
+        const UDM: &str = "4e3c1523-0000-4000-8000-00000000d001";
+        const NOT_LISTED: &str = "4e3c1523-0000-4000-8000-00000000d002";
+        const UNANSWERED: &str = "4e3c1523-0000-4000-8000-00000000d003";
+
+        // The NRF lists the one UDM, whatever it is asked.
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let status = Arc::new(AtomicU16::new(200));
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let nrf = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        let (count, answer) = (Arc::clone(&asked), Arc::clone(&status));
+        nrf.start(move |_req: SbiRequest| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let status = answer.load(Ordering::SeqCst);
+            let body = json!({ "validityPeriod": 3600, "nfInstances": [
+                { "nfInstanceId": UDM, "nfType": "UDM", "nfStatus": "REGISTERED" },
+            ]});
+            async move {
+                SbiResponse::with_status(status).with_body(body.to_string(), "application/json")
+            }
+        })
+        .await
+        .expect("the stand-in NRF starts");
+        let sbi = global_context();
+        let _back = crate::test_support::NrfUriBack(sbi.get_nrf_uri().await);
+        sbi.set_nrf_uri(format!("http://127.0.0.1:{}", addr.port()))
+            .await;
+        // What the AMF knew of this UDM has run out.
+        sbi.add_nf_instance_with_validity(
+            NfInstance::new(UDM, nextgcore_sbi::types::NfType::Udm),
+            std::time::Duration::ZERO,
+        )
+        .await;
+
+        let exemptions = oauth2_callback_exemptions();
+        let admits = |route: &str, token: &str, id: &str, nf_type: &str| {
+            let path = format!("/namf-callback/v1/{supi}/{route}/{token}");
+            let peer = VerifiedPeer {
+                nf_instance_id: id.to_string(),
+                nf_types: vec![nf_type.to_string()],
+            };
+            let exemptions = &exemptions;
+            async move { admits_without_bearer_from(exemptions, "POST", &path, Some(&peer)).await }
+        };
+        let (dereg, sdm) = ("dereg-notify", "sdmsubscription-notify");
+        let (dereg_token, sdm_token) = (format!("tok-{supi}"), format!("sdm-{supi}"));
+        let requests = || asked.swap(0, Ordering::SeqCst);
+
+        // Refused before the NRF is asked.
+        let stale = admits(dereg, "tok-stale", UDM, "UDM").await;
+        let sdm_stale = admits(sdm, "sdm-stale", UDM, "UDM").await;
+        let other_type = admits(dereg, &dereg_token, UDM, "AMF").await;
+        let without_a_reason = requests();
+        // The NRF says that it has no such UDM, or does not say anything.
+        let mut not_listed = Vec::new();
+        for _ in 0..5 {
+            not_listed.push(admits(dereg, &dereg_token, NOT_LISTED, "UDM").await);
+        }
+        let for_not_listed = requests();
+        status.store(500, Ordering::SeqCst);
+        let mut unanswered = Vec::new();
+        for _ in 0..5 {
+            unanswered.push(admits(dereg, &dereg_token, UNANSWERED, "UDM").await);
+        }
+        let for_unanswered = requests();
+        let silent = VerifiedPeer {
+            nf_instance_id: UNANSWERED.to_string(),
+            nf_types: vec!["UDM".to_string()],
+        };
+        let try_again = dereg_notify_from_the_udm(supi, &dereg_token, &silent).await;
+        status.store(200, Ordering::SeqCst);
+        // The UDM.
+        let udm = admits(dereg, &dereg_token, UDM, "UDM").await;
+        let udm_again = admits(dereg, &dereg_token, UDM, "UDM").await;
+        let udm_sdm = admits(sdm, &sdm_token, UDM, "UDM").await;
+        let for_the_udm = requests();
+        sbi.remove_nf_instance(UDM).await;
+
+        assert!(udm && udm_again, "the UDM that the NRF lists is refused");
+        assert!(udm_sdm, "also with a notification of changed data");
+        assert_eq!(for_the_udm, 1, "one request for three notifications");
+        assert!(!stale && !sdm_stale, "a token that the UE has not");
+        assert!(!other_type, "a certificate of another NF type");
+        assert_eq!(without_a_reason, 0, "the NRF is asked for a refused sender");
+        assert_eq!(not_listed, [false; 5], "the NRF does not list it");
+        assert_eq!(
+            for_not_listed, 1,
+            "one request for a sender refused 5 times"
+        );
+        assert_eq!(unanswered, [false; 5], "the NRF did not answer");
+        assert!(matches!(try_again, Verdict::Unknown(_)), "{try_again:?}");
+        assert_eq!(for_unanswered, 1, "one request while the NRF has an error");
     }
 
     /// The UE-AMBR, GPSI and priority subscription of `supi`'s context, and its kept
