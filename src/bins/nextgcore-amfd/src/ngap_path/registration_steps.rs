@@ -1656,8 +1656,11 @@ impl NgapServer {
             .as_ref()
             .map(|(_, s)| s.amf_ue.allowed_nssai.clone())
             .unwrap_or_default();
-        if outcome.is_ok() {
+        if let Ok(admission) = outcome {
             crate::nsac::spawn_decreases(crate::nsac::take(&supi, access_type, &keep));
+            if let Some(takeover) = admission.sessions {
+                self.release_taken_sessions(&supi, takeover);
+            }
         }
         match (uecm, registered) {
             (UecmRegistration::Yes { token, guami }, Some((id, _))) => {
