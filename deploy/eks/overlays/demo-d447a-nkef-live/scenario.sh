@@ -307,7 +307,7 @@ nkef_main() {
     for _ in $(seq 1 40); do
       POD="$(running gnb)"
       [[ -n "${POD}" ]] && "${K[@]}" logs "${POD}" -c gnb --tail=-1 2>/dev/null \
-        | grep -q 'Received NG Setup Response' && break
+        | grep 'Received NG Setup Response' >/dev/null && break
       sleep 3
     done
     if attach; then

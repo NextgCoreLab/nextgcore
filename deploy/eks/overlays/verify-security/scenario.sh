@@ -89,9 +89,9 @@ stop() { # DEPLOYMENT: until it has no pod
   no_pod() { [[ -z "$("${K[@]}" get pods -l "app.kubernetes.io/name=$1" -o name)" ]]; }
   scale "$1" 0 && wait_for 90 no_pod "$1"
 }
-registered() { # NF: at the NRF
+registered() { # NF: at the NRF. Not `grep -q`: that leaves at the line, and kubectl fails with the rest
   "${K[@]}" exec "deploy/$1" -c "$1" -- curl -sf --max-time 5 http://127.0.0.1:9090/metrics 2>/dev/null \
-    | grep -qx 'nextgcore_nrf_registered 1'
+    | grep -x 'nextgcore_nrf_registered 1' >/dev/null
 }
 ISSUER="" # of the UDM, while it is not that of the base
 issuer() { # ID: the UDM takes the tokens of this NRF
@@ -215,7 +215,7 @@ record() { # JAVASCRIPT: an update of that record
   local pod
   pod="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
   "${K[@]}" exec "${pod:-none}" -- mongosh --quiet nextgcore --eval \
-    "print('matched ' + db.subscribers.updateOne({imsi: '${FIRST_UE}'}, $1).matchedCount)" 2>&1 | grep -qx 'matched 1'
+    "print('matched ' + db.subscribers.updateOne({imsi: '${FIRST_UE}'}, $1).matchedCount)" 2>&1 | grep -x 'matched 1' >/dev/null
 }
 ue_keys() { # `K OPc` of the UE of the base, in hex
   config nextgsim-configs ue.yaml | sed -nE 's/^(key|op): \[(.*)\].*/\2/p' | sed 's/0x//g; s/[, ]//g' | tr A-F a-f | xargs
