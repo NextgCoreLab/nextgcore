@@ -476,6 +476,7 @@ fn bearer_qer(qer_id: u16, qos: &context::Qos) -> crate::n4_build::QerParams {
             .then_some((qos.mbr_uplink, qos.mbr_downlink)),
         gbr: (qos.gbr_uplink > 0 || qos.gbr_downlink > 0)
             .then_some((qos.gbr_uplink, qos.gbr_downlink)),
+        averaging_window: None,
         qfi: None,
     }
 }

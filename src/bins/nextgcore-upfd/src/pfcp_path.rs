@@ -8771,13 +8771,13 @@ mod tests {
             .expect("the data plane holds the established session")
             .upf_seid;
 
-        // At 1 Gbps (125 MB/s, a 1.25 MB burst that starts full), 1 MB offered
+        // At 1 Gbps (125 MB/s, a 250 MB burst that starts full), 1 MB offered
         // back-to-back fits inside the burst and passes untouched however fast
         // the runner offers it (#1487: a fixed-duration offer reached 1.5 Gbps
         // on a fast runner and was rightly policed). A policer reading the
-        // field 1000x too LOW (1 Mbps: 125 kB/s, 1500 B burst) would pass only
-        // 1500 B + 125 kB/s x elapsed, so it drops here whenever the offer ran
-        // above 1 Mbps; asserting 2 Mbps keeps that guard meaningful.
+        // field 1000x too LOW (1 Mbps: 125 kB/s, 250 kB burst) would pass only
+        // 250 kB + 125 kB/s x elapsed, so it drops here whenever the offer ran
+        // above 1.4 Mbps; asserting 2 Mbps keeps that guard meaningful.
         let (drops, secs) = offer_ul_1475(&dp, &tun, 500, 2000, Pace1475::Flat).await;
         let offered_bps = (2000 * 500 * 8) as f64 / secs;
         assert!(
@@ -8795,7 +8795,7 @@ mod tests {
         apply_next(&mut rx, &dp).await;
 
         // Below the AMBR: 10 x 200 B at least 50 ms apart (<= 32 kbps). Each gap
-        // refills a 64 kbps bucket (8000 B/s, 1500 B cap) by >= 400 B, more
+        // refills a 64 kbps bucket (8000 B/s, 16 kB cap) by >= 400 B, more
         // than the 200 B the next packet takes, so all of it passes however
         // slow the runner is.
         let (drops, _) = offer_ul_1475(&dp, &tun, 200, 10, Pace1475::MinGap(ms(50))).await;
@@ -8803,8 +8803,8 @@ mod tests {
 
         // Above it: 200 x 500 B on a 5 ms schedule (800 kbps) for about 1 s. A
         // late runner catches up, so the offer stays above 64 kbps; the 100 kB
-        // offered exceeds what the bucket can pass (1500 B + 8000 B/s) unless
-        // the leg takes over 12 s.
+        // offered exceeds what the bucket can pass (16 kB + 8000 B/s) unless
+        // the leg takes over 10 s.
         let sent = 200u64;
         let (drops, secs) =
             offer_ul_1475(&dp, &tun, 500, sent as u32, Pace1475::Deadline(ms(5))).await;
@@ -8817,9 +8817,9 @@ mod tests {
             drops > 0,
             "traffic above a 64 kbps AMBR must be dropped as qer_gate ({sent} sent)"
         );
-        // What passed is the 64 kbps refill plus the 1500 B burst, ~1 packet slack.
+        // What passed is the 64 kbps refill plus the 16 kB burst, ~1 packet slack.
         let passed_bytes = ((sent - drops) * 500) as f64;
-        let ceiling = 1500.0 + 8000.0 * secs + 500.0;
+        let ceiling = 16_000.0 + 8000.0 * secs + 500.0;
         assert!(
             passed_bytes <= ceiling,
             "passed {passed_bytes} B in {secs:.3} s: above 64 kbps (ceiling {ceiling:.0} B)"
@@ -9002,11 +9002,42 @@ mod tests {
         );
         assert!(drops > 0, "the 64 kbps cap must still drop ({sent} sent)");
         let passed_bytes = ((sent - drops) * 500) as f64;
-        let ceiling = 1500.0 + 8000.0 * secs + 500.0;
+        let ceiling = 16_000.0 + 8000.0 * secs + 500.0;
         assert!(
             passed_bytes <= ceiling,
             "passed {passed_bytes} B in {secs:.3} s: above 64 kbps (ceiling {ceiling:.0} B)"
         );
+    }
+
+    /// #4095 (TS 29.244 §8.2.115): the Averaging Window of a QER is used from the
+    /// Establishment, from a Create QER of a Modification, and from an Update QER.
+    #[tokio::test]
+    async fn the_averaging_window_over_n4_is_used_4095() {
+        let (_server, smf, addr, mut rx) = spawn_test_server().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        let body = |id, mbr: Option<&[u8]>, window_ms: u32| {
+            let mut b = qer_body_1478(id, None, mbr, None, None);
+            b.extend_from_slice(&[0, 157, 0, 4]);
+            b.extend_from_slice(&window_ms.to_be_bytes());
+            b
+        };
+        let rates = rates_1478(64, 64);
+        let create = body(1, Some(&rates), 500);
+        establish_with_qer_1478(&smf, addr, &mut rx, &dp, &create).await;
+        let session = dp.sessions.find_by_ul_teid(0x1234).expect("held");
+        let window = |id| session.qers.read().unwrap()[&id].averaging_window_ms;
+        assert_eq!(window(1), 500);
+
+        let mut m = crate::n4_build::PfcpMessageBuilder::new();
+        m.add_tlv(pfcp_ie::CREATE_QER, &body(2, Some(&rates), 700));
+        m.add_tlv(pfcp_ie::UPDATE_QER, &body(1, None, 900));
+        let request = encode_pfcp(52, Some(session.upf_seid), 3, &m.build());
+        let resp = exchange(&smf, addr, &request).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!((window(1), window(2)), (900, 700));
     }
 
     /// **#1478.** An Update QER that changes only the MBR leaves a CLOSED uplink gate
@@ -11695,8 +11726,8 @@ mod tests {
     /// kept only the first QER ID, so the session-AMBR QER was never applied:
     /// - QER 2's UL gate CLOSED drops every uplink packet as qer_gate, and
     ///   opening it with an Update QER lets them through;
-    /// - QER 2's 1 kbit/s UL MBR (a 1500 B bucket) passes the first 3 of 10
-    ///   back-to-back 500 B packets and drops the rest, where QER 1 alone would
+    /// - QER 2's 1 kbit/s UL MBR (a 6000 B bucket) passes the first 4 of 10
+    ///   back-to-back 1400 B packets and drops the rest, where QER 1 alone would
     ///   pass all 10.
     #[tokio::test]
     async fn every_qer_of_a_pdr_is_enforced_session_ambr_and_flow_1672() {
@@ -11738,10 +11769,10 @@ mod tests {
         let slow = qer_body_1478(2, None, Some(&rates_1478(1, 1_000_000)), None, None);
         let resp = update_qer_1478(&smf, addr, &mut rx, &dp, &slow).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        let (drops, _) = offer_ul_1475(&dp, &tun, 500, 10, Pace1475::Flat).await;
+        let (drops, _) = offer_ul_1475(&dp, &tun, 1400, 10, Pace1475::Flat).await;
         assert!(
-            (6..=8).contains(&drops),
-            "a 1 kbit/s session AMBR (1500 B bucket) passes about 3 of 10 x 500 B: {drops} dropped"
+            (5..=7).contains(&drops),
+            "a 1 kbit/s session AMBR (6000 B bucket) passes about 4 of 10 x 1400 B: {drops} dropped"
         );
         assert_eq!(
             dp.stats

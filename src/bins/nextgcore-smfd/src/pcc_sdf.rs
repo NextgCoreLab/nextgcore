@@ -624,6 +624,7 @@ pub(crate) fn create_qers(rules: &[SdfRule], qfi: u8) -> Vec<QerParams> {
             gate_status: (u8::from(r.dl_closed), u8::from(r.ul_closed)),
             mbr: Some((r.mbr_ul_bps, r.mbr_dl_bps)),
             gbr: None,
+            averaging_window: None,
             qfi: Some(r.flow.map_or(qfi, |f| f.qfi)),
         })
         .collect()

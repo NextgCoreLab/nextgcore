@@ -545,6 +545,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 qer.ppi = q.ppi;
                 qer.ul_gate_open = q.ul_gate == 0;
                 qer.dl_gate_open = q.dl_gate == 0;
+                qer.set_averaging_window(q.averaging_window);
                 qer.set_mbr(q.ul_mbr, q.dl_mbr);
                 qer.set_gbr(q.ul_gbr, q.dl_gbr);
                 if let Some(qfi_val) = q.qfi {
@@ -1060,6 +1061,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         qer.ppi = q.ppi;
                         qer.ul_gate_open = q.ul_gate == 0;
                         qer.dl_gate_open = q.dl_gate == 0;
+                        qer.set_averaging_window(q.averaging_window);
                         qer.set_mbr(q.ul_mbr, q.dl_mbr);
                         qer.set_gbr(q.ul_gbr, q.dl_gbr);
                         if let Some(qfi_val) = q.qfi {
