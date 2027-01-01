@@ -98,6 +98,13 @@ breaks "semantic: no baselines" d444a_semantic_row "${rowb%% baseline*}" 0
 breaks "semantic: no row" d444a_semantic_row "" 0
 holds "raw epoch B" d444a_raw_row "${rawb}" 230
 breaks "raw: no qer_gate drops" d444a_raw_row "${rawb}" 0
+holds "raw: epoch B begins with the throttle" d444a_raw_row "${rawb/lost=230/lost=180}" 165
+breaks "raw: nothing lost" d444a_raw_row "${rawb/lost=230/lost=0}" 165
+breaks "raw: no count of the lost" d444a_raw_row "${rawb/lost=230 /}" 165
+# The raw arm counts from before the throttle: the UPF's drops can be over when epoch B begins.
+counts="$(sed -n '/^d444a_main()/,/^}/p' "${here}/scenario.sh")"
+[[ "${counts}" == *'qt="$(qer)"'*'mongo_ul 64 1'*'q0="$(qer)"'*'d444a_raw_row "${row}" "$(( ${q1:-0} - ${qt:-0} ))"'* ]] \
+  && ok "raw: counted from before the throttle" || not_ok "raw: counted from before the throttle"
 breaks "raw: a pca row" d444a_raw_row "${rowb}" 230
 
 prom="$(put m.prom '# HELP x' 'upf_dataplane_dropped_packets_by_reason_total{reason="far_drop"} 4' 'upf_dataplane_dropped_packets_by_reason_total{reason="qer_gate"} 17')"

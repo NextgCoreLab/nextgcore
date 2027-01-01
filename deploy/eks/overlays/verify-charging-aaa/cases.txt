@@ -41,7 +41,8 @@ aaa-no-credentials #2670 ^server=none smf=not_possible ue=none cause=29 counted=
 aaa-silent #2670 ^server=identity,unanswered smf=no_server ue=none cause=29 counted=yes session=no at-upf=0$
 # aaa-authorizes: the server gives the session an address, 10/20 Mbps and a network behind the UE, in
 # place of the 1 Gbps of the subscription. A host in that network answers one in the data network.
-# 4 Mbps pass, and after a CoA-Request with 2/6 Mbps about half of it: 1000 of 2000, and a burst.
+# 4 Mbps pass, and after a CoA-Request with 2/6 Mbps about half of it: 1000 of 2000 and the bucket of
+# the gNB (65) or of the UPF (500), so 900 to 1700.
 aaa-authorizes #3682 ^address=10\.45\.7\.7/[0-9]+ down=20 behind=5/5 passed=2000; change: answer=ack now=2,6 passed=about-half$
 # aaa-ends: a Disconnect-Request that is made with another secret gets no answer, and the session
 # stays. The right one ends it, with cause #29 for the UE, and the address is free again.
