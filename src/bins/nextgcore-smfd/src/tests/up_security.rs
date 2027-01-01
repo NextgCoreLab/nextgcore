@@ -447,7 +447,7 @@ async fn each_setup_transfer_carries_the_policy_2666() {
         indication(&part(&activation, "n2SmInfo").unwrap()),
         expected
     );
-    let handover = handover_preparing_response(&rig.r, None);
+    let handover = handover_preparing_response(&rig.r, None, None);
     assert_eq!(indication(&part(&handover, "n2SmInfo").unwrap()), expected);
 
     let mut t = nextgcore_ngap_gen::decode_contained::<g::PDUSessionResourceSetupResponseTransfer>(

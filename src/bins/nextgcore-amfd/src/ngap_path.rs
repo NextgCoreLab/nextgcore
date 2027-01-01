@@ -1725,7 +1725,8 @@ pub struct UeNasContext {
     /// operation was never received".
     pending_context_transfer: Option<Box<PendingContextTransfer>>,
     /// `Some` from the takeover of the UE's PDU sessions from the old AMF to the
-    /// REGISTRATION ACCEPT, which reports them: whether some were not taken over.
+    /// REGISTRATION ACCEPT, which reports them: whether some were not taken over. After a
+    /// handover only when some were not (#4089).
     sessions_moved_in: Option<bool>,
     /// #1700: the UE arrived by an EPS->5GS handover (TS 23.502 §4.11.1.2.2) and
     /// its step-12 mobility registration has not been accepted yet. Set with
@@ -22181,7 +22182,11 @@ impl NgapServer {
         self.forget_handover_preparation(ue);
         self.ho_generation += 1;
         let generation = self.ho_generation;
-        let target_id = handover_target_id_json(&required.target_id);
+        let comes_from_another = self.peer_handovers.contains_key(&ue);
+        let target = crate::sbi_path::handover_target(
+            handover_target_id_json(&required.target_id),
+            comes_from_another.then(|| self.amf_instance()).as_deref(),
+        );
         let mut awaiting = HashSet::new();
         for item in &required.pdu_session_list {
             let psi = item.pdu_session_id;
@@ -22197,7 +22202,7 @@ impl NgapServer {
             }
             let session_smf = self.smf_target_for(ue, psi);
             let transfer = item.transfer.clone();
-            let target_id = target_id.clone();
+            let target = target.clone();
             self.sbi_offload.spawn_keyed((ue, psi), move || async move {
                 let smf_dialled = session_smf.dial().await;
                 let answer = crate::sbi_path::call_smf_n2_handover_step(
@@ -22205,7 +22210,7 @@ impl NgapServer {
                     &sm_ref,
                     "PREPARING",
                     Some(("HANDOVER_REQUIRED", &transfer)),
-                    target_id.as_ref(),
+                    Some(&target),
                     None,
                 )
                 .await;
@@ -40491,7 +40496,8 @@ mod tests {
 
     /// One N2 handover call a [`handover_smf`] saw (#964): `(sm_context_ref, state,
     /// n2SmInfoType, n2SmInfo, cause)`, where `state` is the `hoState`, or
-    /// `up:<upCnxState>` for a user-plane update.
+    /// `up:<upCnxState>` for a user-plane update. The `targetServingNfId` is in the place of
+    /// the cause, which no PREPARING has.
     type HoStep = (String, String, String, Vec<u8>, String);
 
     /// The Handover Request Transfer a [`handover_smf`] answers PREPARING with for
@@ -40604,7 +40610,11 @@ mod tests {
                         _ => String::new(),
                     };
                     let info_type = body["n2SmInfoType"].as_str().unwrap_or("").to_string();
-                    let cause = body["cause"].as_str().unwrap_or("").to_string();
+                    let cause = match body["targetServingNfId"].as_str() {
+                        Some(target) => target,
+                        None => body["cause"].as_str().unwrap_or_default(),
+                    };
+                    let cause = cause.to_string();
                     // A blackholed SMF: accepts the step and never answers.
                     let hangs = (state == "PREPARING" && sm_ref.starts_with("hang-"))
                         || (state == "PREPARED" && sm_ref.starts_with("hangcmd-"));

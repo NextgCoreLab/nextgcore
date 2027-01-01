@@ -3918,8 +3918,17 @@ fn handle_event_subscription_delete(subscription_id: &str, request: &SbiRequest)
 /// Build a notification SBI client with bounded connect/request timeouts. The scheme of
 /// the callback URI decides on TLS (#3265).
 pub(crate) fn notify_client(uri: &CallbackUri) -> SbiClient {
-    let config = uri
-        .client_config()
+    notify_client_of(uri.client_config())
+}
+
+/// [`notify_client`] for a consumer that takes the notification by this AMF's certificate: not
+/// through an SCP.
+pub(crate) fn direct_notify_client(uri: &CallbackUri) -> SbiClient {
+    notify_client_of(uri.direct_client_config())
+}
+
+fn notify_client_of(config: nextgcore_sbi::client::SbiClientConfig) -> SbiClient {
+    let config = config
         .with_connect_timeout(std::time::Duration::from_secs(NOTIFY_CONNECT_TIMEOUT_SECS))
         .with_request_timeout(std::time::Duration::from_secs(NOTIFY_REQUEST_TIMEOUT_SECS))
         // #1674: a notification is answered with a 204 or a ProblemDetails.

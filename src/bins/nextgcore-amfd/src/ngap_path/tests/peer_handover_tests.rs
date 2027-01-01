@@ -483,6 +483,10 @@ async fn a_ue_comes_from_another_amf_2839() {
     assert_eq!(request.sessions, [of(1), of(2)]);
     let kept = &rig.server.peer_handovers[&id].ue_context;
     assert!(kept["supi"].is_string() && kept.get("seafData").is_none());
+    // TS 29.502 §5.2.2.3.4.2: the SMFs learn to which AMF the UE goes.
+    let me = amf_instance_id();
+    let preparing = [("keep-1", &me), ("keep-2", &me)].map(|(r, me)| (r.to_string(), me.clone()));
+    assert_eq!(rig.steps("PREPARING"), preparing);
     // The other AMF serves the UE: nothing finds it here, and nobody was told.
     assert!(rig.server.ue_auth_state.find_by_supi(&supi(n)).is_none());
     assert_eq!(
@@ -960,6 +964,15 @@ async fn some_sessions_stay_behind_2839() {
         rig.steps("up:DEACTIVATED").len(),
         3,
         "2, 3 and 5 stay, without a user plane"
+    );
+    // The UE hears with its registration that 4 and 6 are gone (#4089).
+    let update = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+    let update = update_registration_request(update, None, None);
+    let nas = rig.sends(id, &update, 5).await;
+    let status = registration_accept_of(&nas[0]).pdu_session_status;
+    assert_eq!(
+        status.map(|s| s.psi),
+        Some(1 << 1 | 1 << 2 | 1 << 3 | 1 << 5)
     );
     rig.end(id);
 }
@@ -1703,6 +1716,7 @@ async fn an_arrived_ue_that_registers_is_told_once_3960() {
     let mut nas = rig.sends(id, &update, 5).await;
     assert_eq!(nas.len(), 1, "the Accept");
     let accept = registration_accept_of(&nas.remove(0));
+    assert!(accept.pdu_session_status.is_none(), "all came along");
     let complete = [0x7E, 0, message_type::REGISTRATION_COMPLETE];
     nas.extend(rig.sends(id, &complete, 6).await);
     rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));

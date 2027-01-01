@@ -132,6 +132,7 @@ pub(crate) async fn create_ue_context_in(
     tls_required: bool,
 ) -> SbiResponse {
     if !is_on() {
+        log::warn!("CreateUEContext refused: handovers between AMFs are off");
         return refused(403, "Forbidden", "Handovers between AMFs are off");
     }
     // The body has the keys of the UE: who sent it is checked before it is read.
@@ -496,8 +497,8 @@ pub(super) fn cause_from_json(cause: &Value) -> Option<Cause> {
 }
 
 /// N2InfoNotify to the source AMF: the UE is here, and `to_release` are the PDU sessions that did
-/// not come along (TS 29.518 §5.2.2.3.6.2). The connection is the AMF's own, with its certificate
-/// or its access token: the other AMF takes this only from the one it handed the UE to.
+/// not come along (TS 29.518 §5.2.2.3.6.2). The other AMF takes this only from the one it handed the
+/// UE to, by the certificate of the connection: no NRF issues an access token for a callback.
 pub(crate) async fn notify_completed(
     uri: &str,
     ue_context_id: &str,
@@ -513,9 +514,10 @@ pub(crate) async fn notify_completed(
     if !to_release.is_empty() {
         body["toReleaseSessionList"] = json!(to_release);
     }
-    let client = crate::attach_oauth2(notify_client(&to), nextgcore_sbi::types::NfType::Amf);
     let callback = nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_N2_INFO;
-    let answer = client.notify_json(callback, to.path(), &body).await;
+    let answer = super::direct_notify_client(&to)
+        .notify_json(callback, to.path(), &body)
+        .await;
     let answer = answer.map_err(|e| SbiError::RequestFailed(format!("N2InfoNotify: {e}")))?;
     if answer.is_success() {
         return Ok(());

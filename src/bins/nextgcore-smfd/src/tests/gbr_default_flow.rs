@@ -130,7 +130,7 @@ async fn the_pcf_decides_the_default_5qi_2741() {
         assert_eq!(held.pcc_sdf_flow.unwrap().qer_id, named);
         let again = [
             activation_response(&reference),
-            handover_preparing_response(&reference, None),
+            handover_preparing_response(&reference, None, None),
         ];
         for resp in again {
             let n2 = part(&resp, "n2SmInfo").expect("the transfer");
