@@ -1023,6 +1023,7 @@ not-held|emergency|held=no
 normal-stays|emergency|held=yes sessions=2
 not-ended|emergency|ended=no registered=yes
 bar-stays|emergency|stays=no registered=no
+no-start|loss|ue-core did not start
 no-shell|loss|the UDR did not start again
 udm-not-told|loss|told=no/no/no
 amf-not-told|loss|told=yes/no/yes
