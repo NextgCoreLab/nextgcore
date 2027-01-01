@@ -427,9 +427,13 @@ steps_aaa-authorizes() {
   wait_for 60 has_ambr
   seen+=" now=$(ue_said | sed -nE 's/.*Session-AMBR now DL ([0-9]+) \(unit 6\) \/ UL ([0-9]+) \(unit 6\).*/\2,\1/p' | tail -1 | or_none)"
   sleep 3
+  # 4 s at 4 Mbps with 2 Mbps allowed: 1000 of the 2000 packets, and the full bucket of who polices
+  # first. The gNB holds the sum of the Session-AMBRs (nextgsim#890) with 65535 octets, about 65
+  # packets: 1060 in all. A gNB that does not leaves it to the UPF, with an averaging window of 2 s
+  # (TS 23.501 5.7.3.6), 500 packets: 1500 in all. With a bucket of 10 ms the UPF let 160 pass.
   traffic up-to-2 1 2000 500
   n="$(came up-to-2)"
-  seen+=" passed=$( ((n >= 800 && n <= 1500)) && echo about-half || echo "${n}")"
+  seen+=" passed=$( ((n >= 900 && n <= 1700)) && echo about-half || echo "${n}")"
 }
 steps_aaa-ends() {
   local before

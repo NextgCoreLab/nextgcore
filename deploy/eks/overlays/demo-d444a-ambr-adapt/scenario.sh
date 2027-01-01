@@ -23,7 +23,8 @@
 #   semantic  encoder=pca keep=40, lost <= 0.5 % of the datagrams, acc >= 0.90,
 #             both baselines present and <= acc (the margin is reported);
 #             upfd qer_gate delta over the epoch <= 0.5 % of the datagrams
-#   raw       encoder=raw keep=128, upfd qer_gate delta > 0
+#   raw       encoder=raw keep=128, lost >= 20 % of the datagrams, and upfd
+#             qer_gate delta > 0 from before the throttle to the end of epoch B
 # and the restore chain (UL back to the provisioned value; semantic: keep 40->128).
 #
 # Artefacts under OUT/d444a/: the per-container logs, chain.txt, sink-rows.txt,
@@ -41,6 +42,14 @@
 D444A_IMSI="${D444A_IMSI:-999700000000001}"
 # An epoch is 500 datagrams (the UE's and the sink's epoch_datagrams).
 D444A_LOSS_MAX=2       # 0.5 % of an epoch
+# Raw offers 120 kbit/s of 300-octet packets to 64 kbit/s. Two policers hold that
+# rate, each from a full bucket that the 7000 octets/s above it empty: the UPF's
+# (two seconds of the rate, TS 23.501 5.7.3.6: 16000 octets) after 2.3 s, the gNB's
+# (65535 octets) after 9.4 s. From then on the gNB drops before the UPF, so the
+# counter of the UPF moves in those 7 s only (about 165 drops), and epoch B can
+# begin after them. Who drops makes no difference to the sink: epoch B loses 233
+# of 500, and 180 when it begins with the throttle itself.
+D444A_RAW_LOST_MIN=100
 D444A_ACC_FLOOR=0.90   # nextgsim-semantic PINNED_ACCURACY_FLOOR_KEEP40
 
 D444A_SMF_THROTTLE_RE='network-requested PDU Session Modification \(AMBR UL/DL [0-9]+/[0-9]+ -> 64000/[0-9]+ bps'
@@ -124,12 +133,16 @@ d444a_semantic_row() {                                                  # ROW QE
     || { echo "a baseline beats pca: acc=${acc} top=${top} pool=${pool}"; return 1; }
   echo "acc=${acc} top-variance-raw=${top} mean-pool=${pool} lost=${lost} qer_gate=$2"
 }
-d444a_raw_row() {                                                       # ROW QER_DELTA
+d444a_raw_row() {                                                       # ROW QER_DELTA (since before the throttle)
+  local lost
   [[ -n "$1" ]] || { echo "no epoch-B row"; return 1; }
   [[ "$(d444a_field "$1" encoder)" == raw && "$(d444a_field "$1" keep)" == 128 ]] \
     || { echo "epoch B is not raw at keep 128: $1"; return 1; }
-  [[ "$2" =~ ^[0-9]+$ && "$2" -gt 0 ]] || { echo "qer_gate delta=$2, want > 0"; return 1; }
-  echo "lost=$(d444a_field "$1" lost) qer_gate=$2"
+  lost="$(d444a_field "$1" lost)"
+  [[ "${lost}" =~ ^[0-9]+$ && "${lost}" -ge "${D444A_RAW_LOST_MIN}" ]] \
+    || { echo "lost=${lost}, want >= ${D444A_RAW_LOST_MIN}"; return 1; }
+  [[ "$2" =~ ^[0-9]+$ && "$2" -gt 0 ]] || { echo "qer_gate delta=$2 since the throttle, want > 0"; return 1; }
+  echo "lost=${lost} qer_gate=$2"
 }
 d444a_metric() {                                                        # PROMFILE MODE
   grep -qF "nextg_demo_enabled{demo=\"d444a-ambr-adapt\",mode=\"$2\"} 1" "$1"
@@ -169,7 +182,7 @@ d444a_main() {
   # this function has returned, and needs K, D, the pods and the originals.
   K=(kubectl -n "${NAMESPACE}") D="${OUT}/d444a" UE='' UPF='' SMF='' GNB='' PCF='' MONGO=''
   SMDATA='' ORIG_UL_VALUE='' ORIG_UL_UNIT='' RESTORED=true
-  local FAILS=() NODE s before since row ue_ts q0='' q1='' t
+  local FAILS=() NODE s before since row ue_ts qt='' q0='' q1='' t
   mkdir -p "${D}" "${OUT}/metrics"
   fail() { echo "FAIL: $*"; FAILS+=("$*"); }
   pass() { echo "ok:   $*"; }
@@ -243,7 +256,8 @@ d444a_main() {
     fail "nr-cli --dump found no UE node"
   fi
 
-  # Throttle.
+  # Throttle. The counter before it is what the raw arm counts from.
+  qt="$(qer)" || fail "upfd /metrics scrape (qer_gate) failed before the throttle"
   mongo_ul 64 1 && udr_put "${D}/throttle-sm-data.json" throttle \
     && pass "UL session AMBR 64 Kbps provisioned and re-authorised" || fail "throttle"
   t=$((SECONDS + 60))
@@ -259,7 +273,7 @@ d444a_main() {
   q0="$(qer)" || fail "upfd /metrics scrape (qer_gate) failed at the start of epoch B"
   wait_rows "$((before + 1))" 40 || fail "no second sink row after the throttle"
   q1="$(qer)" || fail "upfd /metrics scrape (qer_gate) failed at the end of epoch B"
-  echo "qer_gate ${q0} -> ${q1}" >"${D}/qer-gate.txt"
+  echo "qer_gate ${q0} -> ${q1}, before the throttle ${qt}" >"${D}/qer-gate.txt"
   grep -E "${D444A_ROW_RE}" "${D}/sink.log" >"${D}/sink-rows.txt"
   row=''
   if [[ -n "${ue_ts}" ]]; then
@@ -270,7 +284,7 @@ d444a_main() {
   if [[ "${DEMO_MODE}" == semantic ]]; then
     s="$(d444a_semantic_row "${row}" "$(( ${q1:-0} - ${q0:-0} ))")" && pass "epoch B: ${s}" || fail "epoch B: ${s}"
   else
-    s="$(d444a_raw_row "${row}" "$(( ${q1:-0} - ${q0:-0} ))")" && pass "epoch B: ${s}" || fail "epoch B: ${s}"
+    s="$(d444a_raw_row "${row}" "$(( ${q1:-0} - ${qt:-0} ))")" && pass "epoch B: ${s}" || fail "epoch B: ${s}"
   fi
 
   # Restore.
