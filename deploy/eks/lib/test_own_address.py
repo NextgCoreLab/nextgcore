@@ -8,7 +8,7 @@ asks an NF at the address of its pod, which is always right.
 
 And a script reads a log to its end: `kubectl logs ... | grep -q` ends grep at the first match, kubectl
 fails with a broken pipe when the log is longer than the pipe holds, and with pipefail the line counts
-as missing. A stub with a short log does not show that either.
+as missing. A stub with a short log does not show that either. The same goes for what curl reads.
 
     cd deploy/eks/lib && python3 -m unittest -v test_own_address
 
@@ -28,8 +28,8 @@ import yaml
 EKS = pathlib.Path(__file__).resolve().parent.parent
 OVERLAYS = EKS / "overlays"
 LOOPBACK_SBI = re.compile(r"(?:127\.0\.0\.1|localhost):7777\b")
-# A log into `grep -q`, but not in an `sh -c "..."`, which has no pipefail.
-LEAVES_LOG = re.compile(r"^(?!\s*#)(?!.*\bsh -c [\"'][^|\n]*\|).*\b(?:log_of|logs|logs_of|\w+_log|since_\w+)\b"
+# A log or an answer of curl into `grep -q`, but not in an `sh -c "..."`, which has no pipefail.
+LEAVES_LOG = re.compile(r"^(?!\s*#)(?!.*\bsh -c [\"'][^|\n]*\|).*\b(?:log_of|logs|logs_of|\w+_log|since_\w+|curl)\b"
                         r"[^|\n]*\|\s*grep\s+-\w*q", re.M)
 # script: (lines with such a URL, the deployment/container of each NF that they ask)
 ASKS_LOOPBACK = {
@@ -48,7 +48,6 @@ ASKS_LOOPBACK = {
     "verify-nssf/scenario.sh": (2, ["nssf-verify/nssf"]),
     "verify-nwdaf/scenario.sh": (1, ["nwdaf/nwdaf"]),
     "verify-pin/scenario.sh": (1, ["pin/pin"]),
-    "verify-two-amfs/cases.sh": (2, ["mbsmf/mbsmf"]),
 }
 
 
@@ -132,7 +131,9 @@ class OwnAddress(unittest.TestCase):
 
     def test_a_log_is_read_to_its_end(self):
         self.assertTrue(LEAVES_LOG.search('  log_of smf | grep -qE -- "$2"'))
+        self.assertTrue(LEAVES_LOG.search("  on amf curl -sf http://127.0.0.1:9090/metrics 2>/dev/null | grep -qx 'up 1'"))
         self.assertFalse(LEAVES_LOG.search('# never `logs | grep -q`\nlog_of smf | grep x >/dev/null\n'
+                                           'curl -s http://127.0.0.1:9090/metrics | grep -x "up 1" >/dev/null\n'
                                            'wait_for 9 sh -c "kubectl logs deploy/smf | grep -q x"'))
         for p in [*EKS.rglob("*.sh"), *(EKS.parent.parent / "k8s").rglob("*.sh")]:
             if not p.name.startswith("test"):

@@ -368,8 +368,12 @@ class Cluster(dict):
             self.say('ue', 'policy-rules', 1, 1)
             self.say('ue', 'policy-reply')
         if case == 'access-barring':
-            for _ in range(n):
-                self.say('ue', 'rrc-released', later=12)
+            for i in range(n):  # one half of the UEs is idle later than the other
+                later = 12 if i < n // 2 else 30
+                self.say('ue', 'rrc-release', later=later)
+                for _ in ('RRC', 'NAS'):
+                    self.say('ue', 'rrc-released', later=later)
+            self['idle-at'] = self.now() + 30
             if fault('registration-barred'):
                 self.say('ue', 'barred', 1, 50, 3000)
             ue['state'] = 'idle'
@@ -805,7 +809,8 @@ class Cluster(dict):
                     'Udp: 5000 1 2 3 4')
         if 'ping -c 1' in script:
             if self.case('access-barring'):
-                for _ in range(9):
+                # A UE that is still connected asks for no access.
+                for _ in range(9 if self.now() >= self['idle-at'] else 4):
                     self.say('ue', 'barred', 1, 50, 9000 if fault('long-t390') else 4000)
                 return 'good\n' * (19 if fault('one-silent') else 20)
             if self.case('gnb-task-queues') and fault('gnb-dies'):

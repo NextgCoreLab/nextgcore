@@ -1061,7 +1061,9 @@ def check_k8s_nrf(where, row, texts):
 
 
 def k8s_renders():
-    """{kustomization dir: [documents]} for every tracked kustomization under K8S_DIRS."""
+    """{kustomization dir: [documents]} for every tracked kustomization under K8S_DIRS.
+
+    Not a Component: it renders only inside an overlay, and that one is in the list."""
     import subprocess
     listed = subprocess.run(['git', '-C', REPO_DIR, 'ls-files', '--'] +
                             ['%s/*kustomization.yaml' % d for d in K8S_DIRS] +
@@ -1070,6 +1072,9 @@ def k8s_renders():
     out = {}
     for k in sorted(set(listed)):
         d = os.path.dirname(k)
+        with open(os.path.join(REPO_DIR, k)) as f:
+            if yaml.safe_load(f).get('kind') == 'Component':
+                continue
         r = subprocess.run(['kubectl', 'kustomize', '--load-restrictor', 'LoadRestrictionsNone',
                             os.path.join(REPO_DIR, d)], capture_output=True, text=True)
         if r.returncode != 0:

@@ -410,6 +410,34 @@ async fn a_refusal_is_not_repeated_2790() {
     crash().await;
 }
 
+/// An AMF has several subscriptions for a UE and refuses what goes to the earlier ones. The
+/// information arrives at the one that it has, once, in whatever order they are tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+async fn a_refused_subscription_does_not_hide_the_one_of_the_amf_4094() {
+    let rig = Rig::new().await;
+    let supi = "imsi-001010000409401";
+    let (_a, amf, at_amf) = scripted_consumer(vec![], answering(204)).await;
+    let (_b, earlier, at_earlier) = scripted_consumer(vec![], answering(401)).await;
+    rig.register(supi, "amf-3gpp-access", "amf-a", Some(PEI))
+        .await;
+    for n in 0..8 {
+        let callback = format!("{earlier}/{n}");
+        rig.subscribe(supi, "amf-a", &callback).await;
+    }
+    rig.subscribe(supi, "amf-a", &amf).await;
+    let mut new = gpsis(1);
+    new["sorInfo"] = steering("01");
+    rig.change(supi, new.clone()).await;
+    wait_idle().await;
+    let told = changes(&at_amf, 204);
+    assert_eq!(told.len(), 1, "once");
+    assert_protected(&told[0][0]["newValue"], &new["sorInfo"]);
+    assert!(at_earlier.lock().unwrap().len() <= 8, "each at most once");
+    assert!(waiting(supi).is_empty());
+    crash().await;
+}
+
 /// UE parameters that the UE acknowledged are not sent again, also after the end of its
 /// registration and a restart; to another device they are. The steering always is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

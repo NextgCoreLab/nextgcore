@@ -10,7 +10,8 @@
 //!    itself, so no URI has it. When none serves it, the NRF is asked again, but not often
 //!    ([`SearchAgain`]).
 //!
-//! A subscription stays at the UDM where it was made: another one does not know it.
+//! A subscription stays at the UDM where it was made, also when that one has another address after
+//! a restart: another UDM does not know it.
 //!
 //! # The UDR of the UE ID mappings
 //!
@@ -38,6 +39,7 @@ use nextgcore_sbi::context::{global_context, search_result_validity, NfInstance,
 use nextgcore_sbi::delegated::{delegates, Factor, Wanted};
 use nextgcore_sbi::message::SbiResponse;
 use nextgcore_sbi::nf_addressing::{read_instance_addresses, read_service_addresses};
+use nextgcore_sbi::owner_binding::same_nf_instance_id;
 use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::selection::Among;
 use nextgcore_sbi::subscriber::{self, Subscriber};
@@ -53,7 +55,7 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
 /// Where a request goes.
 #[derive(Clone)]
 pub(crate) enum Peer {
-    /// To this URI: that of an option, or where a subscription was made.
+    /// To this URI, that of an option.
     At(String),
     /// To a producer that the NRF listed. When it cannot be reached, to one of `others`.
     Found {
@@ -98,6 +100,26 @@ impl Peer {
                 by_answer().or_else(|| Some(uri_base(scheme, host, *port)))
             }
             Self::Delegated(_) => by_answer(),
+        }
+    }
+
+    /// `leg`, which `response` to `client` says was made, with the producer that has it.
+    pub(crate) async fn made_there(
+        &self,
+        leg: SouthboundRef,
+        client: &SbiClient,
+        response: &SbiResponse,
+    ) -> SouthboundRef {
+        let base = self.base_of(client, response);
+        let producer_id = match (response.http.producer_nf_instance_id(), &base) {
+            (Some(id), _) => Some(id),
+            (None, Some(base)) if leg.producer == SouthboundProducer::Udm => udm_at(base).await,
+            _ => None,
+        };
+        SouthboundRef {
+            producer_base: base,
+            producer_id,
+            ..leg
         }
     }
 
@@ -307,13 +329,49 @@ pub(crate) async fn of_new_leg(producer: SouthboundProducer, path: &str) -> Resu
 
 /// The client for the subscription `leg`, at the producer where it was made. One that does not
 /// say where is looked for as for a new one.
+///
+/// That producer can have another address by now. The NRF says where its instance is, and when
+/// a request does not reach it, the client looks for it again. It sends a request about a
+/// subscription only to the same instance or to one of its NF set (TS 23.527 §6.5.3).
 pub(crate) async fn client_of_leg(leg: &SouthboundRef) -> Result<SbiClient, String> {
-    let peer = match leg.producer_base.clone() {
-        Some(uri) => Ok(Peer::At(uri)),
-        None => of_new_leg(leg.producer, &leg.delete_path).await,
+    let nf = leg.producer.nf_type();
+    let Some(uri) = &leg.producer_base else {
+        let peer = of_new_leg(leg.producer, &leg.delete_path).await;
+        return peer.map_err(|e| e.to_string())?.client(nf);
     };
-    peer.map_err(|e| e.to_string())?
-        .client(leg.producer.nf_type())
+    let listed = match &leg.producer_id {
+        Some(id) if leg.producer == SouthboundProducer::Udm => address_of_udm(id).await,
+        _ => None,
+    };
+    let at = listed.or_else(|| crate::parse_host_port(uri));
+    let (host, port) = at.ok_or_else(|| format!("invalid {} URI '{uri}'", nf.to_str()))?;
+    Ok(crate::service_client(&host, port, nf))
+}
+
+/// The ID of the UDM that the NRF listed at `base`.
+async fn udm_at(base: &str) -> Option<String> {
+    let service = SbiServiceType::NudmEe;
+    let udms = global_context().find_nf_instances_by_service(service).await;
+    let is_there = |nf: &&NfInstance| {
+        let at = nf.endpoint_for(service);
+        at.is_some_and(|(host, port)| base.ends_with(&format!("//{}", uri_authority(&host, port))))
+    };
+    Some(udms.iter().find(is_there)?.id.clone())
+}
+
+/// Where the UDM with this instance ID is for the event subscriptions. The NRF is asked, but not
+/// often, when it is not listed.
+async fn address_of_udm(id: &str) -> Option<(String, u16)> {
+    static SEARCHES: SearchAgain = SearchAgain::new();
+    let service = SbiServiceType::NudmEe;
+    let sbi = global_context();
+    let known = || sbi.find_nf_instances_by_service(service);
+    let is_it = |nf: &NfInstance| same_nf_instance_id(&nf.id, id);
+    let search = || async {
+        search(NfType::Udm).await;
+    };
+    let udms = SEARCHES.unless_served_lately(known, is_it, search).await;
+    udms.iter().find(|nf| is_it(nf))?.endpoint_for(service)
 }
 
 /// The key of the producer of `leg` for a sweep; `None` when it has none. A leg whose producer
@@ -380,6 +438,7 @@ fn instance_of(profile: &Value, nf: NfType) -> Option<NfInstance> {
     let mut instance = NfInstance::new(profile["nfInstanceId"].as_str()?, nf);
     read_instance_addresses(&mut instance, profile);
     instance.subscriber_info = subscriber::of_profile(profile);
+    instance.nf_set_ids = NfInstance::set_ids_from_profile(profile);
     for json in nextgcore_sbi::service_list::services_of(profile) {
         let name = json["serviceName"].as_str().unwrap_or_default();
         if let Some(kind) = SbiServiceType::from_name(name) {

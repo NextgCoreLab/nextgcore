@@ -1725,7 +1725,8 @@ pub struct UeNasContext {
     /// operation was never received".
     pending_context_transfer: Option<Box<PendingContextTransfer>>,
     /// `Some` from the takeover of the UE's PDU sessions from the old AMF to the
-    /// REGISTRATION ACCEPT, which reports them: whether some were not taken over.
+    /// REGISTRATION ACCEPT, which reports them: whether some were not taken over. After a
+    /// handover only when some were not (#4089).
     sessions_moved_in: Option<bool>,
     /// #1700: the UE arrived by an EPS->5GS handover (TS 23.502 §4.11.1.2.2) and
     /// its step-12 mobility registration has not been accepted yet. Set with
@@ -14817,11 +14818,11 @@ impl NgapServer {
     ///
     /// Two places can hold the old state:
     /// 1. Another context with this SUPI (the UE came back by SUCI, or by a 5G-GUTI
-    ///    resolved without its MAC verifying). It is locally deregistered: its SM
-    ///    contexts released at their SMFs, its policy associations terminated, and its
-    ///    N2 connection, if it still has one, released (TS 38.413 §8.3.3.1: "release of
-    ///    the old UE-associated logical NG-connection when the UE has initiated the
-    ///    establishment of a new UE-associated logical NG-connection").
+    ///    resolved without its MAC verifying). It is locally deregistered: its SM contexts
+    ///    released at their SMFs, its policy associations terminated, its SDM subscription
+    ///    ended at the UDM, and its N2 connection, if it still has one, released (TS 38.413
+    ///    §8.3.3.1: "release of the old UE-associated logical NG-connection when the UE has
+    ///    initiated the establishment of a new UE-associated logical NG-connection").
     /// 2. This context itself: an integrity-verified initial registration from
     ///    5GMM-IDLE moves the stored context, sessions included, onto the new AMF UE
     ///    NGAP ID (`open_idle_registration_request`). Those sessions are released and
@@ -14861,6 +14862,14 @@ impl NgapServer {
                 self.held_session_count(old_id),
                 ue = log_ue(&supi)
             );
+            // #4094: with the context goes the token that its notifications are taken with
+            // (TS 23.502 §4.2.2.2.2 step 14, TS 29.503 §5.2.2.4.2). The registration at the
+            // UDM is the subscriber's, and the new one replaces it.
+            if let Some(id) = old.sdm_subscription_id.clone() {
+                let udm = old.sdm_subscription_udm.clone();
+                let udm = udm.or_else(|| self.pinned_udm());
+                self.end_sdm_subscription(supi, id, udm, old.sbi_priority());
+            }
             self.drop_registration_locally(old_id, &old, !n2_reused, Some(amf_ue_ngap_id))
                 .await;
         }
@@ -22181,7 +22190,11 @@ impl NgapServer {
         self.forget_handover_preparation(ue);
         self.ho_generation += 1;
         let generation = self.ho_generation;
-        let target_id = handover_target_id_json(&required.target_id);
+        let comes_from_another = self.peer_handovers.contains_key(&ue);
+        let target = crate::sbi_path::handover_target(
+            handover_target_id_json(&required.target_id),
+            comes_from_another.then(|| self.amf_instance()).as_deref(),
+        );
         let mut awaiting = HashSet::new();
         for item in &required.pdu_session_list {
             let psi = item.pdu_session_id;
@@ -22197,7 +22210,7 @@ impl NgapServer {
             }
             let session_smf = self.smf_target_for(ue, psi);
             let transfer = item.transfer.clone();
-            let target_id = target_id.clone();
+            let target = target.clone();
             self.sbi_offload.spawn_keyed((ue, psi), move || async move {
                 let smf_dialled = session_smf.dial().await;
                 let answer = crate::sbi_path::call_smf_n2_handover_step(
@@ -22205,7 +22218,7 @@ impl NgapServer {
                     &sm_ref,
                     "PREPARING",
                     Some(("HANDOVER_REQUIRED", &transfer)),
-                    target_id.as_ref(),
+                    Some(&target),
                     None,
                 )
                 .await;
@@ -22819,6 +22832,11 @@ impl NgapServer {
     /// calls were queued.
     fn complete_handover_at_smfs(&mut self, ue: u64, handed_over: &[u8]) -> usize {
         let dropped = self.handover_dropped_psis.remove(&ue).unwrap_or_default();
+        // The cell of the target, which the HandoverNotify named.
+        let state = self.ue_auth_state.get(ue);
+        let location = state.as_ref().and_then(|s| sm_ue_location(&s.amf_ue));
+        drop(state);
+        let arrived = location.map(|l| serde_json::json!({ "ueLocation": l }));
         let mut queued = 0usize;
         for &psi in handed_over {
             let Some(sm_ref) = self.sm_context_refs.get(&(ue, psi)).cloned() else {
@@ -22826,6 +22844,7 @@ impl NgapServer {
                 continue;
             };
             let session_smf = self.smf_target_for(ue, psi);
+            let arrived = arrived.clone();
             // Durable (#978 review, m6): an NG Reset or a re-activation that supersedes the
             // session's queued work must not drop the handover's completion.
             self.sbi_offload
@@ -22837,7 +22856,7 @@ impl NgapServer {
                             &sm_ref,
                             "COMPLETED",
                             None,
-                            None,
+                            arrived.as_ref(),
                             None,
                         )
                     };
@@ -25403,6 +25422,12 @@ impl NgapServer {
             .map(|(psi, _)| *psi)
             .filter(|psi| self.sm_context_refs.contains_key(&(amf_ue_ngap_id, *psi)))
             .collect();
+        // Where the UE is now. Its context has that only once the path is switched.
+        let location = req.user_location_info.as_ref().and_then(|info| {
+            let mut at_target = AmfUe::default();
+            apply_user_location(&mut at_target, info);
+            sm_ue_location(&at_target)
+        });
         let rest = PathSwitchRest {
             association_id,
             request: req,
@@ -25420,12 +25445,14 @@ impl NgapServer {
         );
         for (psi, transfer) in &inbound {
             if with_ref.contains(psi) {
+                let location = location.clone();
                 self.spawn_join_n2_sm_update(
                     join,
                     amf_ue_ngap_id,
                     *psi,
                     "PATH_SWITCH_REQ",
                     transfer,
+                    location,
                     "PathSwitchRequest",
                 );
             }
@@ -26181,7 +26208,8 @@ impl NgapServer {
     /// `format!("{pdu_session_id}")`.
     ///
     /// `then` turns the SMF's answer into the outcome applied on the NGAP task, if any.
-    /// Returns false, and sends nothing, when the session has no SM context.
+    /// Returns false, and sends nothing, when the session has no SM context. `ue_location` is
+    /// where the UE is, when that changed with it.
     #[allow(clippy::too_many_arguments)]
     fn spawn_n2_sm_update<T>(
         &mut self,
@@ -26189,6 +26217,7 @@ impl NgapServer {
         pdu_session_id: u8,
         n2_sm_info_type: &'static str,
         transfer: &[u8],
+        ue_location: Option<serde_json::Value>,
         context: &'static str,
         durable: bool,
         then: T,
@@ -26220,6 +26249,7 @@ impl NgapServer {
                 &sm_context_ref,
                 n2_sm_info_type,
                 &transfer,
+                ue_location,
             )
             .await
             .map_err(|e| e.to_string());
@@ -26264,6 +26294,7 @@ impl NgapServer {
             pdu_session_id,
             n2_sm_info_type,
             transfer,
+            None,
             context,
             true,
             |_| None,
@@ -26272,6 +26303,7 @@ impl NgapServer {
 
     /// An N2 SM update whose answer an [`SmfJoin`] waits for: the answer's
     /// `(n2SmInfoType, n2SmInfo)` goes to the join `join` as [`JoinAnswer::N2Updated`].
+    #[allow(clippy::too_many_arguments)]
     fn spawn_join_n2_sm_update(
         &mut self,
         join: u64,
@@ -26279,6 +26311,7 @@ impl NgapServer {
         pdu_session_id: u8,
         n2_sm_info_type: &'static str,
         transfer: &[u8],
+        ue_location: Option<serde_json::Value>,
         context: &'static str,
     ) -> bool {
         self.spawn_n2_sm_update(
@@ -26286,6 +26319,7 @@ impl NgapServer {
             pdu_session_id,
             n2_sm_info_type,
             transfer,
+            ue_location,
             context,
             false,
             move |r| {
@@ -26758,6 +26792,7 @@ impl NgapServer {
                     item.pdu_session_id,
                     "PDU_RES_MOD_IND",
                     &item.transfer,
+                    None,
                     "PDUSessionResourceModifyIndication",
                 );
             }
@@ -26991,6 +27026,7 @@ impl NgapServer {
                         &sm_context_ref,
                         "PDU_RES_NTY_REL",
                         &transfer,
+                        None,
                     )
                     .await
                     {
@@ -28385,6 +28421,24 @@ fn validate_initial_registration_cleartext(
     None
 }
 
+/// The `ueLocation` for an SMF: a TS 29.571 `UserLocation`.
+fn sm_ue_location(ue: &AmfUe) -> Option<serde_json::Value> {
+    // `nrLocation` and `eutraLocation` REQUIRE both the `tai` and the cell, so it is sent only
+    // when the AMF knows both: the serving TAI (a PLMN learned) and the serving cell (0 is the
+    // never-learned default, as in `namf_server::parse_ncgi`). One without the other would be
+    // schema-invalid (#1470 review). `nrCellId` is 9 hex digits (36 bits), as the LMF's `ncgi` is.
+    let cgi = &ue.nr_cgi;
+    let is_known = ue.nr_tai.plmn_id != PlmnId::default() && cgi.cell_id != 0;
+    is_known.then(|| {
+        serde_json::json!({
+            cgi.location_member(): {
+                "tai": crate::namf_server::tai_json(&ue.nr_tai),
+                cgi.member(): cgi.to_json(),
+            }
+        })
+    })
+}
+
 /// Assemble the UE and serving-network identity the AMF conveys on N11
 /// (TS 29.502 §6.1.6.2.2 `SmContextCreateData`) from the UE's NAS context and the
 /// AMF's own served GUAMI.
@@ -28417,23 +28471,6 @@ fn build_sm_context_identity(
             ),
         })
     });
-    // TS 29.571 UserLocation: `nrLocation` and `eutraLocation` REQUIRE both the `tai` and
-    // the cell, so it is sent only when the AMF knows both: the serving TAI (a PLMN
-    // learned) and the serving cell (0 is the never-learned default, as in
-    // `namf_server::parse_ncgi`). One without the other would be schema-invalid
-    // (#1470 review). `nrCellId` is 9 hex digits (36 bits), as the LMF's `ncgi` is.
-    let ue_location = state
-        .map(|s| &s.amf_ue)
-        .filter(|ue| ue.nr_tai.plmn_id != PlmnId::default() && ue.nr_cgi.cell_id != 0)
-        .map(|ue| {
-            let cgi = &ue.nr_cgi;
-            serde_json::json!({
-                cgi.location_member(): {
-                    "tai": crate::namf_server::tai_json(&ue.nr_tai),
-                    cgi.member(): cgi.to_json(),
-                }
-            })
-        });
     crate::sbi_path::SmContextIdentity {
         supi: state.and_then(|s| s.amf_ue.supi.clone()),
         sm_context_status_key: state.and_then(|s| s.amf_ue.sm_context_status_key.clone()),
@@ -28447,7 +28484,7 @@ fn build_sm_context_identity(
             nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Amf)
                 .to_string(),
         ),
-        ue_location,
+        ue_location: state.and_then(|s| sm_ue_location(&s.amf_ue)),
         rat_type: state.map(|s| s.amf_ue.rat_type()),
         // Issue #205: the UE's EXTERNAL identity, stored on the UE context from
         // the `gpsis` array of the `am-data` the AMF retrieves at registration.
@@ -40491,7 +40528,8 @@ mod tests {
 
     /// One N2 handover call a [`handover_smf`] saw (#964): `(sm_context_ref, state,
     /// n2SmInfoType, n2SmInfo, cause)`, where `state` is the `hoState`, or
-    /// `up:<upCnxState>` for a user-plane update.
+    /// `up:<upCnxState>` for a user-plane update. In the place of the cause, which they do not
+    /// have, PREPARING has the `targetServingNfId` and COMPLETED the cell of the `ueLocation`.
     type HoStep = (String, String, String, Vec<u8>, String);
 
     /// The Handover Request Transfer a [`handover_smf`] answers PREPARING with for
@@ -40604,7 +40642,10 @@ mod tests {
                         _ => String::new(),
                     };
                     let info_type = body["n2SmInfoType"].as_str().unwrap_or("").to_string();
-                    let cause = body["cause"].as_str().unwrap_or("").to_string();
+                    let cell = &body["ueLocation"]["nrLocation"]["ncgi"]["nrCellId"];
+                    let cause = [&body["targetServingNfId"], cell, &body["cause"]];
+                    let cause = cause.iter().find_map(|v| v.as_str()).unwrap_or_default();
+                    let cause = cause.to_string();
                     // A blackholed SMF: accepts the step and never answers.
                     let hangs = (state == "PREPARING" && sm_ref.starts_with("hang-"))
                         || (state == "PREPARED" && sm_ref.starts_with("hangcmd-"));
@@ -41404,7 +41445,8 @@ mod tests {
         let steps: Vec<HoStep> = std::mem::take(&mut *seen.lock().expect("sink"));
         assert_eq!(
             ho_steps_in(&steps, "COMPLETED"),
-            vec![("ho-1".to_string(), Vec::new(), String::new())]
+            vec![("ho-1".to_string(), Vec::new(), "000000042".to_string())],
+            "with the cell of the target (TS 29.502 SmContextUpdateData, ueLocation)"
         );
         assert_eq!(
             ho_steps_in(&steps, "up:DEACTIVATED")

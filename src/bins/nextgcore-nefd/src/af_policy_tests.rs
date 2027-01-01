@@ -285,6 +285,7 @@ fn an_uncovered_subscription_is_removed_at_start() {
             subscription_id: leg.to_string(),
             delete_path: format!("/namf-evts/v1/subscriptions/{leg}"),
             producer_base: Some("http://127.0.0.1:9".to_string()),
+            producer_id: None,
         });
         if leg.is_none() {
             sub.pending = Some(PendingSouthbound {

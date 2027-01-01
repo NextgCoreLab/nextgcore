@@ -1015,7 +1015,14 @@ async fn some_registrations_stay_without_a_question_3274() {
         };
         let mut state = asked(&mut rig);
         change(&mut state);
+        let told = nextgcore_core::test_log::watch(format!("UE {ue}: its registration stays here"));
         assert!(!rig.server.begin_placement(ue, &supi(ue), &state), "{what}");
+        let told = told.records();
+        assert_eq!(told.len(), usize::from(what == "late"), "{what}");
+        assert!(
+            told.iter().all(|line| line.starts_with("INFO ")),
+            "{told:?}"
+        );
         let state = asked(&mut rig);
         assert!(rig.server.begin_placement(ue, &supi(ue), &state), "{what}");
         rig.forget(&[ue]);
@@ -1547,6 +1554,30 @@ async fn a_reallocation_logs_no_key_3274() {
     assert_eq!(shown, Vec::<String>::new());
 }
 
+/// The two other notifications of an AMF with a token client (#4086).
+async fn notifies_without_a_token(port: u16) {
+    let uri = |path: &str| format!("https://127.0.0.1:{port}/namf-callback/v1/{path}");
+    let done = uri("1/x");
+    let done = crate::namf_server::inter_amf_handover::notify_completed(&done, "1", &[2]).await;
+    assert_eq!(done, Ok(()));
+    {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().expect("the context");
+        ctx.served_guami = vec![Default::default()];
+        assert!(
+            ctx.amf_status_subscription_add(crate::context::AmfStatusSubscription {
+                subscription_id: "4086".to_string(),
+                amf_status_uri: uri("status"),
+                guami_list: Vec::new(),
+                owner: None,
+            })
+        );
+    }
+    // This one takes an SCP, and the one of this test is there to see that nothing else does.
+    std::env::remove_var("NEXTGCORE_SBI_SCP");
+    crate::sbi_path::notify_amf_status_change("AMF_UNAVAILABLE").await;
+}
+
 /// In the `production` profile: over TLS to the instance `id`, whose certificate is `right` in
 /// `dir`, and without an access token, which no NRF issues for a callback. `departure_tests`
 /// runs it with its certificates.
@@ -1596,8 +1627,15 @@ pub(super) async fn passes_on_in_production(dir: &std::path::Path, id: &str) {
         };
         let passed = Passed::new(amf, CALLBACK, &ue, &with).expect("a request");
         let outcome = passed.send().await;
+        if is_right {
+            notifies_without_a_token(addr.port()).await;
+        }
         let got = got.lock().expect("got");
         if is_right {
+            assert_eq!(got.len(), 3);
+            for request in &*got {
+                assert_eq!(request.http.get_header("Authorization"), None);
+            }
             assert_eq!(outcome, PassedOn::Taken);
             assert!(got[0].peer_cert_nf_instance_id.is_some());
         } else {

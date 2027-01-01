@@ -55,14 +55,26 @@ spec:
             - name: NEXTGCORE_MBSMF_INSTANCE_ID
               value: "6b1d7e3c-0000-4000-8000-0000000b05f0"
             - name: NEXTGCORE_SBI_PROFILE
-              value: "dev"
+              value: production
             - name: RUST_LOG
               value: info
             # Registered with the NRF, where the AMF finds it.
+            # A name that the certificate has.
             - name: NEXTGCORE_SBI_ADVERTISE
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
+              value: mbsmf
+            - name: NEXTGCORE_SBI_TLS_CA
+              value: $(NEXTGCORE_NRF_TLS_CA)
+            - name: NEXTGCORE_SBI_TLS_CERT
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)
+            - name: NEXTGCORE_SBI_TLS_KEY
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)
+            - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_CERT)
+            - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
+              value: $(NEXTGCORE_NRF_TLS_CLIENT_KEY)
+            # The NRF of the base (NEXTGCORE_NRF_INSTANCE_ID in nrf.yaml).
+            - name: NEXTGCORE_SBI_TOKEN_ISSUERS
+              value: 6b1d7e3c-0000-4000-8000-0000000000f0
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -88,3 +100,18 @@ spec:
           secret:
             secretName: nf-tls-mbsmf
             defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mbsmf
+  labels:
+    app.kubernetes.io/name: mbsmf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: mbsmf
+  ports:
+    - name: sbi
+      port: 7777
+      targetPort: 7777

@@ -542,6 +542,7 @@ fn dedicated_qer(bearer: &context::SmfBearer) -> crate::n4_build::QerParams {
         gate_status: (0, 0),
         mbr: (q.mbr_uplink > 0 || q.mbr_downlink > 0).then_some((q.mbr_uplink, q.mbr_downlink)),
         gbr: (q.gbr_uplink > 0 || q.gbr_downlink > 0).then_some((q.gbr_uplink, q.gbr_downlink)),
+        averaging_window: None,
         qfi: Some(qfi_in_5gs(bearer)),
     }
 }
@@ -630,6 +631,7 @@ async fn pfcp_create_indirect_forwarding(
                 gate_status: (0, 0),
                 mbr: None,
                 gbr: None,
+                averaging_window: None,
                 qfi: Some(qfi),
             })
             .collect(),
@@ -698,6 +700,7 @@ async fn pfcp_create_n3_indirect_forwarding(
                 gate_status: (0, 0),
                 mbr: None,
                 gbr: None,
+                averaging_window: None,
                 qfi: Some(qfi),
             })
             .collect(),
@@ -2242,6 +2245,7 @@ async fn handle_completed_inner(
         // timer, to be used to release the resource of indirect data forwarding tunnel"*).
         start_forwarding_release_timer(sm_context_ref, smf_n4_seid, upf_seid, forwarding_ids);
     }
+    crate::handover_target::forget(sm_context_ref);
     completed()
 }
 

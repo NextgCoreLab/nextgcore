@@ -56,6 +56,10 @@ pub struct SouthboundRef {
     /// `None` for one recorded before this existed: the configured URI is used.
     #[serde(default)]
     pub producer_base: Option<String>,
+    /// The NF instance ID of that producer, when it is known: it can have another address
+    /// after a restart.
+    #[serde(default)]
+    pub producer_id: Option<String>,
 }
 
 /// UNIX seconds. Saturates rather than panicking on a clock before the epoch.
@@ -1684,6 +1688,7 @@ mod tests {
                 subscription_id: "amf-sub-7".to_string(),
                 delete_path: "/namf-evts/v1/subscriptions/amf-sub-7".to_string(),
                 producer_base: None,
+                producer_id: None,
             });
             sub_id = sub.id.clone();
             ctx.subscription_insert(sub).expect("insert");

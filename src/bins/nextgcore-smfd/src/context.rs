@@ -982,6 +982,9 @@ pub struct HandoverInfo {
     /// #3698: the session had its SM context before this move from EPS, since it was in 5GS
     /// earlier. This is what the context held of its AMF then; a cancelled move restores it.
     pub amf_before: Option<AmfBefore>,
+    /// TS 29.502 §5.2.2.3.4.2: the `targetServingNfId` of an N2 handover with AMF change, and since
+    /// when. The serving AMF stays the serving one until the handover is completed.
+    pub target_serving_nf: Option<(String, std::time::Instant)>,
 }
 
 impl HandoverInfo {

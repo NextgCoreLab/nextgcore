@@ -93,7 +93,7 @@ async fn a_file_that_cannot_be_read_is_not_a_loss_4048() {
 
     let sub = crate::context::UdmEeSubscription::for_ue("anyUE", "http://127.0.0.1:1/cb", "{}");
     let id = sub.id.clone();
-    assert!(crate::ee_state::store(sub).await.is_ok());
+    assert!(crate::ee_state::store(sub, None).await.is_ok());
     init_state(Some(path.clone())).await.expect("restored");
     assert!(!started_anew());
 

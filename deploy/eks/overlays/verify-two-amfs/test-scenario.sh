@@ -40,14 +40,24 @@ assert slices == {'nsacf': (None, 'primary'), 'nsacf-north': (['north'], 'distri
 assert pod('gnb-two', 'StatefulSet')['shareProcessNamespace'] and pod('ue-two')['shareProcessNamespace'] and pod('smf')['shareProcessNamespace'] and pod('amf-2')['shareProcessNamespace']
 # The two AMFs differ in who they are only.
 first, second = env('amf'), env('amf-2')
-own = {'NEXTGCORE_AMF_INSTANCE_ID', 'NEXTGCORE_NRF_TLS_CLIENT_CERT', 'NEXTGCORE_NRF_TLS_CLIENT_KEY'}
+own = {'NEXTGCORE_AMF_INSTANCE_ID', 'NEXTGCORE_NRF_TLS_CLIENT_CERT', 'NEXTGCORE_NRF_TLS_CLIENT_KEY', 'NEXTGCORE_SBI_ADVERTISE'}
 assert {k for k in first if first[k] != second.get(k)} - {'RUST_BACKTRACE'} == own and not set(second) - set(first), (first, second)
 assert pod('amf-2')['containers'][0]['args'] == pod('amf')['containers'][0]['args']
 row = next(line.split() for line in open(here + '/../../../../docker/rust/certs/nf-identities.txt') if line.startswith('amf-2 '))
 assert row[1:3] == ['AMF', second['NEXTGCORE_AMF_INSTANCE_ID']], row
 assert {v['secret']['secretName'] for v in pod('amf-2')['volumes'] if 'secret' in v} == {'nf-tls-amf-2'}
-for name in ('amf', 'amf-2', 'ausf', 'nssf', 'pcf', 'smf', 'udm'):
-    assert env(name)['NEXTGCORE_SBI_OAUTH2_REQUIRE'] == '1', name
+# Each NF has the profile, the files of its own certificate, and a Service with the name that this has.
+certs, peers = '/etc/nextgcore/certs/', {'AUSF_SBI_ADDR', 'SMF_SBI_ADDR', 'UDM_SBI_ADDR', 'UDR_SBI_ADDR'}
+for nf in ('nrf', 'udr', 'udm', 'ausf', 'nssf', 'pcf', 'bsf', 'smf', 'amf', 'amf-2', 'mbsmf', *slices):
+    has = env(nf)
+    value = lambda name: re.sub(r'\$\((\w+)\)', lambda m: has[m[1]], has[name])
+    files = [value('NEXTGCORE_SBI_TLS_' + n) for n in ('CA', 'CERT', 'KEY', 'CLIENT_CERT', 'CLIENT_KEY')]
+    assert has['NEXTGCORE_SBI_PROFILE'] == 'production' and files == [certs + f for f in ('ca.crt', *[f'{nf}.crt', f'{nf}.key'] * 2)], (nf, files)
+    assert [v['secret']['secretName'] for v in pod(nf)['volumes'] if v['name'] == 'nf-tls'] == ['nf-tls-' + nf], nf
+    assert {m['mountPath'] + '/' for m in pod(nf)['containers'][0]['volumeMounts'] if m['name'] == 'nf-tls'} == {certs}, nf
+    assert nf == 'nrf' or (has['NEXTGCORE_SBI_ADVERTISE'], has['NEXTGCORE_SBI_TOKEN_ISSUERS']) == (nf, env('nrf')['NEXTGCORE_NRF_INSTANCE_ID']), nf
+    assert all(has[p] == p.split('_')[0].lower() for p in peers & set(has)), nf
+    assert get('Service', nf)['spec']['selector']['app.kubernetes.io/name'] == nf and 7777 in [p['port'] for p in get('Service', nf)['spec']['ports']], nf
 sets = {s['nf_set_id'][:6]: s['nf_instance_ids'] for s in yaml.safe_load(data('nextgcore-configs')['nrf.yaml'])['nrf']['nf_set_allowlist']}
 ids = [e['NEXTGCORE_AMF_INSTANCE_ID'] for e in (first, second)]
 assert sets == {'set001': ids, 'set002': ids[1:]}, sets
@@ -57,11 +67,6 @@ assert get('Service', 'gnb-two')['spec']['publishNotReadyAddresses'] and get('St
 assert data('verify-two-amfs') == {'amf.yaml': '', 'gnb-0.yaml': '', 'gnb-1.yaml': '', 'gnb-2.yaml': '', 'ue.yaml': '', 'ues': '1'}
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 # cluster.py gives scenario.sh what the cluster has.
-nfs = ('nrf', 'udr', 'udm', 'ausf', 'nssf', 'pcf', 'bsf', 'smf', 'amf', 'amf-2')
-json.dump({nf: pod(nf)['containers'][0]['env'] for nf in nfs}, open(T + '/environments.json', 'w'))
-for nf in nfs:  # production.sh takes these files for the profile
-    assert [v['secret']['secretName'] for v in pod(nf)['volumes'] if v['name'] == 'nf-tls'] == ['nf-tls-' + nf], nf
-    assert {m['mountPath'] for m in pod(nf)['containers'][0]['volumeMounts'] if m['name'] == 'nf-tls'} == {'/etc/nextgcore/certs'}, nf
 for file, cm in ('amf.yaml', 'nextgcore-configs'), ('nssf.yaml', 'nextgcore-configs'), ('smf.yaml', 'nextgcore-configs'), ('gnb.yaml', 'nextgsim-configs'), ('ue.yaml', 'nextgsim-configs'):
     open(f'{T}/{file}', 'w').write(data(cm)[file])
 PY
@@ -104,12 +109,16 @@ all="$(awk '!/^#/ && NF {print $1}' "${here}/cases.txt" | xargs)"
 run good all && [[ "$(sed -nE 's/^PASS ([a-z0-9-]+): .*/\1/p' "${T}/good/log" | xargs)" == "${all}" ]] \
   && ok "every case passes" || nok "every case passes"
 sed 's/^/# /' "${T}/good/log"
+run ended-by-the-smf initial-registration ended-by-the-smf && ok "the SMF may end the old session itself" \
+  || { nok "the SMF may end the old session itself"; cat "${T}/ended-by-the-smf/log"; }
+# The stand-in has the second AMF ask first. This is the other order.
+run source-first slice-areas-handover source-first && grep -qF 'moved=0+2+0/0+1+0 left=0+0+0/0+0+0 without-south=0+-+1/' "${T}/source-first/log" \
+  && ok "the first AMF may give its place back first" || { nok "the first AMF may give its place back first"; cat "${T}/source-first/log"; }
 run nothing nothing && nok "an unknown case passed" \
   || { grep -qF "no case 'nothing'" "${T}/nothing/log" && ok "an unknown case" || nok "an unknown case"; }
 cmp "${T}/good/stub/amf.yaml" "${T}/amf.yaml" && ok "the AMF has its configuration back" || nok "the AMF has its configuration back"
 cmp "${T}/good/stub/smf.yaml" "${T}/smf.yaml" && ok "the SMF has its configuration back" || nok "the SMF has its configuration back"
-cmp "${T}/good/stub/nssf.yaml" "${T}/nssf.yaml" && grep -q '"tokens": "1"' "${T}/good/stub/state.json" \
-  && ok "the NSSF and the tokens are as before" || nok "the NSSF and the tokens are as before"
+cmp "${T}/good/stub/nssf.yaml" "${T}/nssf.yaml" && ok "the NSSF has its configuration back" || nok "the NSSF has its configuration back"
 # What the programs read is YAML, and says what the case is about.
 run handover handover
 python3 - "${T}/handover" <<'PY' && ok "the settings of the case handover" || nok "the settings of the case handover"
@@ -139,8 +148,12 @@ one-amf amf-choice the gNB has not both AMFs
 no-takeover amf-set taken-over=0 accepted=0 ping=0
 -amf-2.taken-over amf-set taken-over=0
 -amf-2.accept-in-setup amf-set accepted=0
+one-policy amf-set policies=1+0
+-pcf.moved amf-set policies=0+0
+-amf-2.dereg-notify amf-set notified=none
 second-keeps amf-set second=1
-store-late amf-set stored=second first=1 second=0 stored=second
+store-late amf-set second=0 stored=second
+not-registered amf-of-slices the NSSF does not start
 not-moved amf-of-slices passed-on=0 taken=0 allowed=none
 refused amf-of-slices passed-on=1 taken=0
 -amf-2.passed-to-it amf-of-slices taken=0
@@ -149,23 +162,25 @@ no-ping amf-of-slices ping=0
 -amf.left-open amf-of-slices the UE has no session
 no-new-try amf-of-slices the UE has no session
 no-stop amf-of-slices the second AMF does not stop
+udm-late mobility-registration at=first
 amf.transfer=1=INIT_REG mobility-registration context=INIT_REG
 amf.transfer-status=1=NOT_TRANSFERRED mobility-registration told=NOT_TRANSFERRED
--amf.dereg-notify mobility-registration notified=none
+-amf.served-elsewhere mobility-registration told-by-udm=no
 other-address mobility-registration address=other
 session-released mobility-registration released=1
-udm-late mobility-registration at=first
 still-there mobility-registration first=1 second=1
 no-ping mobility-registration ping=0
 not-idle mobility-registration the UE is not idle
 amf.transfer=1=MOBI_REG initial-registration context=MOBI_REG
-amf.dereg-notify=1=UeRegistrationAreaChange initial-registration notified=UeRegistrationAreaChange
-session-stays initial-registration released=0
+-amf.served-elsewhere initial-registration told-by-udm=no
+session-stays initial-registration released=no
 still-there initial-registration first=1 second=1
 no-ping initial-registration ping=0
 moved-anyway cut-transfer told=TRANSFERRED
-no-correction cut-transfer smf-has=second
-not-paged cut-transfer paged=no
+session-stays cut-transfer deleted=no
+-amf-2.purged cut-transfer purged=0
+still-there cut-transfer first=1 second=0 ping
+not-back cut-transfer ping=0
 not-cut cut-transfer the gNB was not cut off: nothing
 no-stop cut-transfer the SMF does not stop
 no-socket cut-transfer the gNB was not cut off: no packet socket
@@ -174,12 +189,15 @@ no-ping handover ping=0
 udm-late handover at=first
 smf-late handover smf-has=first
 old-guti handover guti-set=1
-challenged handover challenges=2
+-amf.gone-to handover told=0
+challenged handover new-challenges=1
 still-there handover first=1 second=1
-slice-kept handover-slice sessions=2 handed-over=1 not-taken=0 sessions=2 released=0
+slice-kept handover-slice sessions=2 handed-over=1 not-taken=0 told=1 sessions=2 released=0
 -smf.release handover-slice released=0
-taken-anyway handover-refused refused=0 handed-over=1
+-amf.gone-to handover-slice told=0
+taken-anyway handover-refused refused=0 for-the-setting=no handed-over=1
 -gnb-0.preparation-failed handover-refused refused=0
+-amf-2.handovers-off handover-refused for-the-setting=no
 -ue.t304-end handover-fails expired=0
 -ue.old-keys handover-fails old-keys=no
 -gnb-0.returned handover-fails returned=no
@@ -187,11 +205,11 @@ taken-anyway handover-refused refused=0 handed-over=1
 -amf-2.arrival-ended handover-fails ended=no
 context-left handover-fails at=first second=1
 same-kamf there-and-back new-kamf=0
-challenged there-and-back challenges=3
+challenged there-and-back new-challenges=2
 -ue.registered there-and-back registered=0
 still-there there-and-back second=1
 old-algorithm other-integrity nia=2
-challenged other-integrity challenges=2
+challenged other-integrity new-challenges=1
 -amf.nsac-refused slice-areas refused=0
 never-full slice-areas moved=0+2+0
 session-with-ue slice-areas north=1+1+0/1+0+0
@@ -204,6 +222,8 @@ told-twice slice-areas told=2
 other-refused slice-areas nsacf-north answers 403
 -ue.handed-over slice-areas-handover handed-over=0
 as-new-ue slice-areas-handover moved=0+1+0
+place-in-both slice-areas-handover moved=0+2+0/0+1+0 left=0+0+0/0+0+0 without-south=1+-+0/0+-+1
+place-in-none slice-areas-handover moved=0+1+1/0+1+0 left=0+0+0/0+0+0 without-south=0+-+1/0+-+1
 counted-twice slice-areas-handover moved=1+1+1
 stays-counted slice-areas-handover left=0+0+1/0+1+0
 no-fallback slice-areas-handover without-south=1+-+0/0+-+0
@@ -221,16 +241,9 @@ one-amf-only broadcast second=2015 set-up
 setup-fails broadcast set-up=0+0
 released-twice broadcast first=2015,0044,0043,0043
 no-ng broadcast a gNB has no AMF: 2015
--ue.handed-over production-handover handed-over=0
-smf-late production-handover smf-has=first
-still-there production-handover first=1 second=1
-not-registered production-handover udr is not at the NRF
-any-server production-other-amf refused=0
-other-reason production-other-amf not-given=no
-no-ping production-other-amf ping=0
-not-moved production-slices passed-on=0
-refused production-slices taken=0
-one-slice production-slices allowed=1 rejected
+any-server other-amf refused=0
+other-reason other-amf not-given=no
+no-ping other-amf ping=0
 restart handover containers restarted
 not-seeded handover the subscribers: seeded 12
 FAULTS
@@ -246,16 +259,16 @@ fault_runs() { # each in a directory of its own, a few at a time
 fault_runs
 # The settings come back after a case that fails, and when the scenario is stopped in the middle.
 given_back() { # RUN
-  cmp "${T}/$1/stub/nssf.yaml" "${T}/nssf.yaml" && cmp "${T}/$1/stub/amf.yaml" "${T}/amf.yaml" && python3 - "${T}/$1/stub/state.json" <<'PY'
+  { [[ ! -e "${T}/$1/stub/nssf.yaml" ]] || cmp "${T}/$1/stub/nssf.yaml" "${T}/nssf.yaml"; } && cmp "${T}/$1/stub/amf.yaml" "${T}/amf.yaml" && python3 - "${T}/$1/stub/state.json" <<'PY'
 import json, sys
 state = json.load(open(sys.argv[1]))
-got = {k: state[k] for k in ('tokens', 'env', 'amf-2-stopped', 'environments')}
-assert got == {'tokens': '1', 'env': [], 'amf-2-stopped': False, 'environments': {}}, got
+got = {k: state[k] for k in ('env', 'amf-2-stopped')}
+assert got == {'env': [], 'amf-2-stopped': False}, got
 assert 'amf_set_id' not in state['nssf'], 'the NSSF was not started again'
 PY
 }
-while read -r c cut; do
-  row="$(grep -n "^refused ${c} " "${T}/faults" | cut -d: -f1)"
+while read -r fault c cut; do
+  row="$(grep -n "^${fault} ${c} " "${T}/faults" | cut -d: -f1)"
   given_back "fault-${row}" && ok "${c} gives its settings back when it fails" || nok "${c} gives its settings back when it fails"
   d="${T}/cut-${c}"
   mkdir -p "${d}/stub"
@@ -265,8 +278,8 @@ while read -r c cut; do
   [[ $? == 143 ]] && ! grep -q '^\(PASS\|FAIL\) ' "${d}/log" && given_back "cut-${c}" \
     && ok "${c} gives its settings back when it is stopped" || { nok "${c} gives its settings back when it is stopped"; cat "${d}/log"; }
 done <<'CUT'
-amf-of-slices interrupted
-production-slices interrupted-in-production
+refused amf-of-slices interrupted
+no-ping other-amf interrupted-elsewhere
 CUT
 
 i=0

@@ -227,7 +227,6 @@ impl NgapServer {
         let is_asked = procedure.placement.as_ref().is_some_and(|p| !p.is_decided);
         let is_young = |started: Instant| started.elapsed() <= LATEST;
         let can_go = is_asked
-            && procedure.started.is_some_and(is_young)
             && matches!(ue.registration_type, INITIAL | MOBILITY_UPDATING)
             && !state.registered
             && state.reauth_rollback.is_none()
@@ -252,6 +251,14 @@ impl NgapServer {
         }
         let others = self.ue_auth_state.find_all_by_supi(supi);
         if others.iter().any(|(id, _)| *id != amf_ue_ngap_id) {
+            return false;
+        }
+        if !procedure.started.is_some_and(is_young) {
+            log::info!(
+                "UE {amf_ue_ngap_id}: its registration stays here: it is older than {} s, too late to \
+                 ask for an AMF that serves all its slices",
+                LATEST.as_secs()
+            );
             return false;
         }
         #[cfg(test)]

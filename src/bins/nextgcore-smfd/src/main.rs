@@ -76,6 +76,7 @@ mod gsm_sm;
 mod gtp_build;
 mod gtp_handler;
 mod gtp_path;
+mod handover_target; // the target AMF of an N2 handover
 mod home_slice; // #4011: the S-NSSAI of the home PLMN of a roamer
 pub mod mbs_session; // Rel-17: MBS multicast/broadcast session
 mod n2_transfer; // #417: the N2 SM transfers, on the generated NGAP codec
@@ -4113,6 +4114,7 @@ async fn pfcp_session_establish_with(
         gate_status: (0, 0),
         mbr: Some((qos.ambr_ul_bps, qos.ambr_dl_bps)),
         gbr: None,
+        averaging_window: None,
         qfi: Some(qos.qfi),
     };
     let qer_bytes = n4_build::build_create_qer(&session_qer);
@@ -8856,6 +8858,7 @@ fn record_serving_amf(sm_context_ref: &str, serving_nf_id: &str, status_uri: &st
     }
     ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
         sess.sm_context_status_uri = Some(status_uri.to_string());
+        sess.handover.target_serving_nf = None;
     });
     ctx.persist();
     log::info!(
@@ -9299,7 +9302,11 @@ fn handover_preparation_failed(status: u16, cause: &str, detail: &str) -> SbiRes
     )
 }
 
-fn handover_preparing_response(sm_context_ref: &str, required: Option<&[u8]>) -> SbiResponse {
+fn handover_preparing_response(
+    sm_context_ref: &str,
+    required: Option<&[u8]>,
+    target_serving_nf: Option<&str>,
+) -> SbiResponse {
     use nextgcore_sbi::constants::content_type;
     use nextgcore_sbi::message::SbiPart;
     let Some(mut sess) = smf_self()
@@ -9374,6 +9381,8 @@ fn handover_preparing_response(sm_context_ref: &str, required: Option<&[u8]>) ->
         direct_data_forwarding: direct,
         indirect_data_forwarding: indirect,
         data_forwarding_not_possible: !direct && !indirect,
+        target_serving_nf: target_serving_nf
+            .map(|amf| (amf.to_string(), std::time::Instant::now())),
         ..Default::default()
     };
     if let Ok(ctx) = smf_self().read() {
@@ -10429,6 +10438,10 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
         // No N2 payload: UP connection-state change request
         "" => {
             let up_cnx_state = req_body["upCnxState"].as_str().unwrap_or("");
+            if !up_cnx_state.is_empty() {
+                // The serving AMF goes on with the UE: no handover is prepared any more.
+                handover_target::forget(sm_context_ref);
+            }
             if up_cnx_state == "DEACTIVATED" {
                 // UE went idle: buffer downlink traffic at the UPF
                 //
@@ -10486,6 +10499,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
             handover_preparing_response(
                 sm_context_ref,
                 resolve_binary_ref(request, &req_body["n2SmInfo"]).as_deref(),
+                req_body["targetServingNfId"].as_str(),
             )
         }
         "HANDOVER_REQ_ACK" => {
@@ -14866,6 +14880,9 @@ fn sm_context_owner(sm_context_ref: &str) -> Option<String> {
 /// name AMF. That is the spec's AMF change, by an AMF that obtained the
 /// unguessable reference through the UE context transfer (TS 23.502 §4.2.2.2.2
 /// step 5). The owner itself may not hand the context to another AMF.
+///
+/// The target AMF of an N2 handover is held to the same conditions. It may take the steps of that
+/// handover (`handover_target`) and nothing else until it is the serving one.
 async fn refuse_sm_context_caller(
     sm_context_ref: &str,
     request: &SbiRequest,
@@ -14888,9 +14905,12 @@ async fn refuse_sm_context_caller(
         .then(|| {
             let body: serde_json::Value =
                 serde_json::from_str(request.http.content.as_deref()?).ok()?;
-            let serving = body["servingNfId"].as_str()?.to_string();
-            body["smContextStatusUri"].as_str()?;
-            Some(serving)
+            if body["smContextStatusUri"].is_string() {
+                if let Some(serving) = body["servingNfId"].as_str() {
+                    return Some(serving.to_string());
+                }
+            }
+            handover_target::of_step(sm_context_ref, &body)
         })
         .flatten()
         .filter(|serving| !owner_binding::same_nf_instance_id(serving, &owner));
@@ -14921,7 +14941,7 @@ async fn refuse_sm_context_caller(
     };
     let types = &request.peer_cert_nf_types;
     let why = format!(
-        "an AMF change to {new_serving} must come from that AMF; the requester is {caller} \
+        "an AMF change or a handover to {new_serving} must come from that AMF; the requester is {caller} \
          (certificate NF types {types:?}) and the context belongs to {owner}{not_amf}"
     );
     log::debug!("{operation} of SM context {sm_context_ref} refused: {why}");
@@ -17417,6 +17437,7 @@ mod tests {
     mod final_unit;
     mod framed_routes;
     mod gbr_default_flow;
+    mod handover_target;
     mod home_slice;
     mod ipv6_dedicated_bearers;
     mod ipv6_pcc_rules;
@@ -34657,7 +34678,7 @@ mod tests {
 
         // A failed handover preparation: the N2 Handover Preparation Unsuccessful
         // Transfer, and no hoState (TS 29.502 Table 6.1.6.2.36-1, #1252 review).
-        let handover = handover_preparing_response(&known, None);
+        let handover = handover_preparing_response(&known, None, None);
         assert_eq!(handover.status, 500);
         let body = sm_context_error_of(&handover);
         assert!(body.get("hoState").is_none(), "{body}");
@@ -46748,7 +46769,7 @@ mod path_switch_ack_tests {
         let activation = activation_response(&r);
         assert_eq!(activation.status, 200);
         check(setup_transfer_of(&activation), "ACTIVATING");
-        let handover = handover_preparing_response(&r, None);
+        let handover = handover_preparing_response(&r, None, None);
         assert_eq!(handover.status, 200, "{:?}", handover.http.content);
         check(setup_transfer_of(&handover), "HANDOVER_REQUIRED");
 
@@ -46874,7 +46895,10 @@ mod path_switch_ack_tests {
 
         for (what, response) in [
             ("ACTIVATING", activation_response(&r)),
-            ("HANDOVER_REQUIRED", handover_preparing_response(&r, None)),
+            (
+                "HANDOVER_REQUIRED",
+                handover_preparing_response(&r, None, None),
+            ),
         ] {
             assert_eq!(response.status, 200, "{what}: {:?}", response.http.content);
             let t = setup_transfer_of(&response);

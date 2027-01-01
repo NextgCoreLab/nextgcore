@@ -395,6 +395,7 @@ impl QosFlow {
             gate_status: (0, 0),
             mbr: Some((r.mfbr_ul, r.mfbr_dl)),
             gbr: Some((r.gfbr_ul, r.gfbr_dl)),
+            averaging_window: self.binding.aver_window.map(u32::from),
             qfi: Some(self.qfi),
         })
     }
@@ -997,6 +998,20 @@ mod tests {
             }),
             ebi: None,
             has_own_far: false,
+        }
+    }
+
+    /// nextgcore#4095 (TS 29.244 §8.2.115): the averaging window that the PCF
+    /// gives a GBR flow goes to the UPF with its rates; without one the UPF has its default.
+    #[test]
+    fn the_upf_gets_the_averaging_window_4095() {
+        let window = [0, 157, 0, 4, 0, 0, 0x01, 0xF4];
+        let mut gbr = flow(2, 1, Some(1));
+        for (aver_window, sent) in [(Some(500), true), (None, false)] {
+            gbr.binding.aver_window = aver_window;
+            let qer = crate::n4_build::build_create_qer(&gbr.qer().unwrap());
+            assert_eq!(qer.windows(8).any(|w| w == window), sent);
+            assert_eq!(qer.windows(4).any(|w| w == &window[..4]), sent);
         }
     }
 

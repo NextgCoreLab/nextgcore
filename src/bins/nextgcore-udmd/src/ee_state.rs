@@ -114,12 +114,21 @@ async fn write(held: &Held, ids: &[&str]) -> Result<(), NotWritten> {
     })
 }
 
-/// Store a new subscription. Returns the lapsed ones that made room, or `None` when there is
-/// no room.
+/// Store a new subscription. Returns its ID and the lapsed ones that made room, or `None` when
+/// there is no room.
+///
+/// #4108: it gets `old_id`, if that is an ID of a UDM and free here. By its ID, which is the
+/// `notifyCorrelationId` there, the AMF finds the one that a UDM made before it lost its state,
+/// and replaces it.
 pub(crate) async fn store(
-    sub: UdmEeSubscription,
-) -> Result<Option<Vec<UdmEeSubscription>>, NotWritten> {
+    mut sub: UdmEeSubscription,
+    old_id: Option<&str>,
+) -> Result<Option<(String, Vec<UdmEeSubscription>)>, NotWritten> {
     let held = state_lock().await;
+    let of_a_udm = |id: &&str| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == **id);
+    if let Some(old_id) = old_id.filter(of_a_udm).filter(|id| find(id).is_none()) {
+        sub.id = old_id.to_string();
+    }
     let id = sub.id.clone();
     let Some(lapsed) = on_context(|udm| udm.ee_subscription_store(sub)).flatten() else {
         return Ok(None);
@@ -135,7 +144,7 @@ pub(crate) async fn store(
         });
         return Err(e);
     }
-    Ok(Some(lapsed))
+    Ok(Some((id, lapsed)))
 }
 
 /// Replace a subscription, but not its leg. `false` when it is not there any more.

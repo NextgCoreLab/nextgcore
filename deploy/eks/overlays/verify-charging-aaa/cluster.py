@@ -34,7 +34,7 @@ except FileNotFoundError:
     state = {'pods': {}, 'smf': open(FILES + '/smf.yaml').read(), 'smf_log': [], 'chf': ['up'], 'plan': {}, 'runs': {},
              's': None, 'sessions': 0, 'rule': '', 'online': False, 'cell': 1, 'restarts': 0, 'apps': {}, 'policies': {},
              'asked': 0, 'window': 0, 'not_charged': 0, 'hosts': 0, 'env': '', 'secret': None, 'aaa': [], 'aaa_plan': {},
-             'ue_log': [], 'udr_log': ['a line'], 'counts': {}, 'upf': 0, 'rate': None, 'address': '10.45.0.2', 'behind': False, 'taken': []}
+             'ue_log': [], 'udr_log': ['a line'], 'counts': {}, 'upf': 0, 'rate': None, 'address': '10.45.0.2', 'behind': False, 'routed': False, 'taken': []}
     state['smf_log'].append('Charging is off: no CHF is configured (smf.charging.chf), named by the PCF, or')
 
 
@@ -87,8 +87,17 @@ def packet(port):
     """One of 1000 octets through the UPF: whether it passes."""
     s = state['s']
     if s is None:
-        state['tokens'] = state.get('tokens', 0) + 1
-        return state['rate'] is None or state['tokens'] % 4 < state['rate']  # of 4 Mbps
+        if not state['rate']:
+            return state['rate'] is None
+        # Of 4 Mbps: the rate, and the bucket of who polices first. That is the gNB (65535 octets); a
+        # gNB that does not police leaves it to the UPF (two seconds of the rate).
+        sent, let = state.get('policed', (0, 0))
+        bucket, rate = 500 if fault('gnb-polices-nothing') else 65, state['rate']
+        if fault('upf-short-bucket'):
+            bucket, rate = 0, 0.32  # the UPF with 10 ms of the rate, as it was: 160 of 2000
+        passes = let < bucket + (sent + 1) * rate / 4
+        state['policed'] = (sent + 1, let + passes)
+        return passes
     group = 1
     if not state['rule']:
         group = 77 if port == 5004 and state['apps'].get('5004') and window() else 9
@@ -191,7 +200,8 @@ def net(pod, args):
         assert args[1] == '192.0.2.65' and state['behind']
         end('ready')
     if mode == 'ask':
-        end('0' if 'route' not in state['aaa_plan'] or fault('no-route') else args[2])
+        # The pod filters strictly by the reverse path.
+        end('0' if 'route' not in state['aaa_plan'] or not state['routed'] or fault('no-route') else args[2])
     if mode == 'lookup':
         s = state['s']
         end('none' if s and s['over'] and not fault('dns-passes') else '192.0.2.80')
@@ -277,6 +287,7 @@ def dn_aaa_asks():
         if what == 'coa':
             up, down = plan['coa'].split(',')
             state['ue_log'].append(f'PDU session 1: Session-AMBR now DL {down} (unit 6) / UL {up} (unit 6)')
+            state['policed'] = (0, 0)
             state['rate'] = 0 if fault('all-stopped') else None if fault('not-at-upf') else int(up)
         else:
             state['ue_log'].append('PDU Session Release Command: PSI=1, cause X (#29)')
@@ -286,7 +297,7 @@ def dn_aaa_asks():
 
 
 def start_ue():
-    state['ue_log'], state['behind'] = [], False
+    state['ue_log'], state['behind'], state['routed'] = [], False, False
     if fault('no-session'):
         return
     if 'secondary_authentication:' in state['smf']:
@@ -408,6 +419,9 @@ def run(pod, command):
         end()
     if text == 'ip addr add 192.0.2.65/32 dev lo' and pod == 'ue-1':
         state['behind'] = True
+        end()
+    if text == 'ip route replace 192.0.2.80/32 dev uesimtun0' and pod == 'ue-1':
+        state['routed'] = True
         end()
     if text.startswith('ip addr add ') or text.startswith('ip addr del '):
         assert re.fullmatch(r'ip addr (add|del) 192\.0\.2\.(80|10|53)/32 dev lo', text), text

@@ -523,6 +523,8 @@ async fn a_failed_move_leaves_the_sessions_alone() {
 /// answered. The old AMF hears NOT_TRANSFERRED when that is over: it tells the SMFs that it
 /// serves the UE, and its word must be the last. An SMF that does not answer holds that up for
 /// a limited time.
+///
+/// #4098: this AMF keeps nothing of the UE at the UDM and at the SMFs that have accepted it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_old_amf_hears_of_a_failed_move_after_the_smfs() {
     fn asked(_: &NgapServer, calls: &Calls) -> bool {
@@ -558,7 +560,55 @@ async fn the_old_amf_hears_of_a_failed_move_after_the_smfs() {
             let done = calls.iter().position(|c| c.0 == "DONE").expect("answered");
             assert!(Some(done) < at("/transfer-update"), "{id}: {calls:?}");
         }
+        let ended = |sm_ref: &str| at(&format!("/{sm_ref}/release")).is_some();
+        assert!(ended("fast-2"), "{id}: {calls:?}");
+        assert_eq!(ended(first), first == "slow-1", "{id}: {calls:?}");
+        let is_purge = |(_, _, body): &(String, String, Value)| body["purgeFlag"] == true;
+        assert_eq!(calls.iter().filter(|c| is_purge(c)).count(), 1, "{calls:?}");
         assert!(moved.took < Duration::from_secs(5), "{id}");
+    }
+}
+
+/// #4098: a UE that is here again with the same context goes on with its PDU sessions. Another
+/// registration than one for mobility does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_that_comes_again_keeps_the_sessions_of_a_cut_move_4098() {
+    use crate::gmm_build::registration_type::{INITIAL, MOBILITY_UPDATING};
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_peers, port, calls) = peers(false).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let id = 40_980_001;
+    let supi = format!("imsi-00101{id:010}");
+    let ue_context = json!({ "sessionContextList": [session(port, 1, "keep-1", 1)] });
+    for (comes_with, kind, released) in [
+        (true, MOBILITY_UPDATING, 0),
+        (true, INITIAL, 1),
+        (false, MOBILITY_UPDATING, 2),
+    ] {
+        let mut server = capturing_ngap_server().await;
+        secured_registered_ue(&mut server, id, 61);
+        server.ue_auth_state.with_mut(id, |state| {
+            state.amf_ue.supi = Some(supi.clone());
+            state.amf_ue.registration_type = kind;
+            state.pending_context_transfer = comes_with.then(|| {
+                Box::new(PendingContextTransfer {
+                    peer_host: "127.0.0.1".to_string(),
+                    peer_port: port,
+                    presented: foreign_guti_1731(id as u32),
+                    supi: supi.clone(),
+                    ue_context: ue_context.clone(),
+                    to_release: Vec::new(),
+                    own_updates: Arc::default(),
+                })
+            });
+        });
+        let takeover = context_transfer::SessionTakeover::of_all(&ue_context);
+        server.release_taken_sessions(&supi, takeover);
+        server.settle_steps().await;
+        let asked = bodies(&calls, "/keep-1/release").len();
+        assert_eq!(asked, released, "{comes_with} {kind}");
+        server.ue_auth_state.remove(id);
+        forget_amf_sessions(id);
     }
 }
 

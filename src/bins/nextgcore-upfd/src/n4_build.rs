@@ -194,6 +194,8 @@ pub mod pfcp_ie {
     pub const QER_ID: u16 = 109;
     pub const PDN_TYPE: u16 = 113;
     pub const QFI: u16 = 124;
+    /// Averaging Window (TS 29.244 §8.2.115)
+    pub const AVERAGING_WINDOW: u16 = 157;
     /// Reflective QoS Indicator (TS 29.244 §8.2.88)
     pub const RQI: u16 = 123;
     /// Paging Policy Indicator (TS 29.244 §8.2.116)
@@ -1972,6 +1974,7 @@ pub fn parse_create_qer(data: &[u8]) -> Result<ParsedCreateQer, &'static str> {
         dl_mbr,
         ul_gbr,
         dl_gbr,
+        averaging_window: u.averaging_window,
         qfi: u.qfi,
         rqi: u.rqi.unwrap_or(false),
         ppi: u.ppi,
@@ -1992,6 +1995,8 @@ pub struct ParsedUpdateQer {
     pub mbr: Option<(u64, u64)>,
     /// (UL, DL) GBR in kbit/s (§8.2.9).
     pub gbr: Option<(u64, u64)>,
+    /// The time over which the rates are calculated, in ms (§8.2.115).
+    pub averaging_window: Option<u32>,
     pub qfi: Option<u8>,
     /// Reflective QoS Indicator (§8.2.88).
     pub rqi: Option<bool>,
@@ -2046,6 +2051,13 @@ pub fn parse_update_qer(data: &[u8]) -> Result<ParsedUpdateQer, &'static str> {
         qer.gbr = Some(parse_bitrates(&ie.value, "GBR shorter than 10 octets")?);
     }
 
+    // Averaging Window (TS 29.244 §8.2.115): an Unsigned32 in ms.
+    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::AVERAGING_WINDOW) {
+        let ms = ie.value.first_chunk::<4>();
+        let ms = ms.ok_or("Averaging Window shorter than 4 octets")?;
+        qer.averaging_window = Some(u32::from_be_bytes(*ms));
+    }
+
     // QFI
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::QFI) {
         qer.qfi = Some(ie.value.first().ok_or("QFI is empty")? & 0x3F);
@@ -2082,6 +2094,9 @@ pub struct ParsedCreateQer {
     pub ul_gbr: u64,
     /// Downlink GBR in kbit/s (TS 29.244 §8.2.9); 0 = absent.
     pub dl_gbr: u64,
+    /// The time over which the rates are calculated, in ms (TS 29.244 §8.2.115);
+    /// without it the UPF uses its default.
+    pub averaging_window: Option<u32>,
     pub qfi: Option<u8>,
     /// Reflective QoS Indicator (TS 29.244 §8.2.88): set on downlink packets
     /// matching this QER so the UE derives its uplink rule (TS 23.501 §5.7.5).
@@ -3992,6 +4007,7 @@ mod tests {
         full.extend_from_slice(&ie(25, &[0x06])); // UL CLOSED (1), DL gate value 2
         full.extend_from_slice(&ie(26, &[0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0x80]));
         full.extend_from_slice(&ie(27, &[0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0x10]));
+        full.extend_from_slice(&ie(157, &[0, 0, 0x01, 0xF4]));
         full.extend_from_slice(&ie(pfcp_ie::QFI, &[0x45]));
         full.extend_from_slice(&ie(123, &[0x00]));
         full.extend_from_slice(&ie(158, &[0x03]));
@@ -4002,6 +4018,7 @@ mod tests {
                 gate: Some((1, 2)),
                 mbr: Some((64, 128)),
                 gbr: Some((32, 16)),
+                averaging_window: Some(500),
                 qfi: Some(5),
                 rqi: Some(false),
                 ppi: Some(3),

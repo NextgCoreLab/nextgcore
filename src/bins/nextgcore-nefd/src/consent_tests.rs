@@ -414,6 +414,7 @@ fn nothing_comes_back_after_a_revocation_3600() {
         subscription_id: "x".to_string(),
         delete_path: "/x".to_string(),
         producer_base: None,
+        producer_id: None,
     };
     assert!(!context.subscription_promote(&id, leg, None));
     let pending = crate::context::PendingSouthbound {

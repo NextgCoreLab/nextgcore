@@ -254,6 +254,44 @@ async fn an_initial_registration_releases_the_sessions_of_the_earlier_registrati
     assert!(super::metrics_tests::scraped("amf_auth_success_total") >= successes + 1.0);
 }
 
+/// The earlier registration's SDM subscription ends with it, at the UDM that has it
+/// (Nudm_SDM_Unsubscribe, TS 29.503 §5.2.2.4.2): the AMF refuses what is sent to it from
+/// then on. The registration at the UDM is the subscriber's, and is not purged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_initial_registration_ends_the_earlier_sdm_subscription_4094() {
+    let (_udm, udm_port, seen) = super::integrity_failure_tests::registering_udm_and_pcf().await;
+    let supi = "imsi-001010000409401";
+    let (_ausf, ausf_port) = confirming_ausf("AUTHENTICATION_SUCCESS", supi).await;
+    let _env = AusfEnvGuard::acquire(ausf_port).await;
+    // #1588: this test reads the paging strategy.
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let mut server = capturing_ngap_server().await;
+    let (old, new) = (7_409_401u64, 7_409_402u64);
+    earlier_registration(&mut server, old, 43, supi, true, &[], 1);
+    server.ue_auth_state.with_mut(old, |s| {
+        s.amf_ue.uecm_dereg_token = Some("tok-4094".to_string());
+        s.amf_ue.sdm_notify_token = Some("sdm-4094".to_string());
+        s.sdm_subscription_id = Some("sub-old".to_string());
+        s.sdm_subscription_udm = Some(("127.0.0.1".to_string(), udm_port));
+    });
+    let initial = crate::gmm_build::registration_type::INITIAL;
+    authenticating_ue(&mut server, new, 44, initial);
+
+    server
+        .handle_authentication_response_nas(ASSOC, new, 44, &authentication_response())
+        .await
+        .expect("authentication response handled");
+    server.settle_steps().await;
+
+    assert!(!server.ue_auth_state.contains(old) && server.ue_auth_state.contains(new));
+    assert_eq!(
+        super::connection_end_tests::ended(&seen, 1).await,
+        [format!(
+            "DELETE /nudm-sdm/v2/{supi}/sdm-subscriptions/sub-old"
+        )]
+    );
+}
+
 /// An earlier context still CM-CONNECTED on another RAN UE NGAP ID: its N2
 /// connection is released too (TS 38.413 §8.3.3.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

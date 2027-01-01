@@ -324,6 +324,7 @@ nak aaa-authorizes answer=nak:503 now=none passed=2000
 ack-alone aaa-authorizes answer=ack now=none passed=2000
 not-at-upf aaa-authorizes now=2,6 passed=2000
 all-stopped aaa-authorizes now=2,6 passed=0
+upf-short-bucket aaa-authorizes now=2,6 passed=160
 takes-forged aaa-ends wrong secret: answer=ack not-proven=0
 result-not-counted aaa-ends not-proven=0
 nak aaa-ends answer=nak:503 and ue-1 keeps its session
@@ -344,6 +345,9 @@ while read -r fault name text; do
   grep "^FAIL ${name}: " "${T}/${d}/log" | grep -qF -- "${text}" && given_back "${T}/${d}" \
     && ok "${fault}: ${name} fails" || { nok "${fault}: ${name}"; cat "${T}/${d}/log"; }
 done <"${T}/faults"
+# Whoever polices the new rate, the gNB or the UPF alone, the case passes.
+run upf-alone aaa-authorizes gnb-polices-nothing && ok "the UPF alone holds the new rate" \
+  || { nok "the UPF alone holds the new rate"; cat "${T}/upf-alone/log"; }
 stops no-dataplane "the UPF has no data plane"
 stops no-hosts "no servers in the data network: no port 53"
 stops restarted "containers restarted"
