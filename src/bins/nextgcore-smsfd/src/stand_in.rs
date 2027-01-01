@@ -43,6 +43,39 @@ pub const TRANSFER: &str = "transfer";
 /// runs it at the same time would take the connection with it when it ends.
 pub static MOVED_PRODUCER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// An address where a connect gets no answer at all, as that of a pod that is gone: nobody
+/// takes the connections, and there is no room for another one.
+pub struct Dead {
+    pub port: u16,
+    _full: (
+        tokio::net::TcpListener,
+        Vec<tokio::task::JoinHandle<std::io::Result<tokio::net::TcpStream>>>,
+    ),
+}
+
+impl Dead {
+    pub async fn start() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let at = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let connect = tokio::spawn(tokio::net::TcpStream::connect(at));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let is_full = !connect.is_finished();
+            held.push(connect);
+            if is_full {
+                return Self {
+                    port: at.port(),
+                    _full: (listener, held),
+                };
+            }
+        }
+        panic!("the listener takes all connections");
+    }
+}
+
 #[derive(Default)]
 struct State {
     management: Value,
@@ -63,6 +96,8 @@ struct State {
     searches: usize,
     /// The port that the next search gives, in place of the right one.
     old_port: Option<u16>,
+    /// The port that every search gives.
+    wrong_port: Option<u16>,
 }
 
 pub struct StandIn {
@@ -124,6 +159,31 @@ impl StandIn {
     /// The next search finds the producer at `port`, where it is not any more.
     pub fn was_at(&self, port: u16) {
         lock(&self.state).old_port = Some(port);
+    }
+
+    pub fn is_always_at(&self, port: u16) {
+        lock(&self.state).wrong_port = Some(port);
+    }
+
+    /// The context of the process, which the client asks. Only with [`MOVED_PRODUCER`].
+    pub async fn sbi_of_the_process(&self) -> Arc<SbiContext> {
+        let sbi = nextgcore_sbi::context::global_context();
+        sbi.set_nrf_uri(&self.nrf_uri).await;
+        sbi
+    }
+
+    /// An SMSF whose UDM was replaced: the old address, which is known, is `dead`. Nothing was
+    /// sent there yet. Only with [`MOVED_PRODUCER`].
+    pub async fn smsf_with_dead_udm(&self, dead: &Dead) -> Arc<Smsf> {
+        let smsf = self.smsf_in(self.sbi_of_the_process().await, None).await;
+        smsf.follow_the_udm();
+        self.udm_has_moved(&smsf, dead).await;
+        smsf
+    }
+
+    pub async fn udm_has_moved(&self, smsf: &Smsf, dead: &Dead) {
+        self.was_at(dead.port);
+        assert!(smsf.udm.search().await);
     }
 
     pub fn port(&self) -> Option<u16> {
@@ -250,7 +310,7 @@ async fn answer(state: &Mutex<State>, request: &SbiRequest, port: u16) -> SbiRes
         let port = {
             let mut state = lock(state);
             state.searches += 1;
-            state.old_port.take().unwrap_or(port)
+            state.old_port.take().or(state.wrong_port).unwrap_or(port)
         };
         let service = |name: &str| {
             json!({"serviceInstanceId": name, "serviceName": name, "scheme": "http",

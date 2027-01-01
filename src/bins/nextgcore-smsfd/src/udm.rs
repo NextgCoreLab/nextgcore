@@ -25,6 +25,12 @@ use std::time::Duration;
 /// The longest that one search at the NRF takes.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The longest that the SMSF tries to connect to a UDM or an AMF. The address of one that was
+/// replaced can be dead without an answer. This must end, and the search for the new address
+/// and the same request there, before [`crate::operations::UDM_BUDGET`] is over. It is more
+/// than 1 s, after which TCP sends a lost SYN again.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
+
 /// The PLMN of this SMSF.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plmn {

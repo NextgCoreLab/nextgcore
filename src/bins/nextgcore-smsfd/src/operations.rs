@@ -14,7 +14,7 @@ use crate::metrics::ACTIVATIONS;
 use crate::service::Activation;
 use crate::store::{Management, NotKept, Store, Subscription, UeContext};
 use crate::talk::{Talks, Timers};
-use crate::udm::{Refusal, Udm};
+use crate::udm::{Refusal, Udm, CONNECT_TIMEOUT};
 use nextgcore_sbi::callback_auth::{token_eq, CallbackToken};
 use nextgcore_sbi::owner_binding::{same_nf_instance_id, unguessable_id};
 use nextgcore_sbi::types::NfType;
@@ -169,6 +169,7 @@ pub struct Smsf {
 
 impl Smsf {
     pub fn new(udm: Udm, store: Store, service_centre: Address) -> Self {
+        udm.sbi.set_connect_timeout(CONNECT_TIMEOUT);
         let amfs = Amfs {
             sbi: udm.sbi.clone(),
             oauth2: udm.oauth2.clone(),

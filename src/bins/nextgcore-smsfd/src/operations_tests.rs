@@ -372,6 +372,18 @@ async fn a_udm_that_has_moved_is_found_again() {
     assert_eq!(udm.asked(), [&[SUBSCRIBE][..], &JOINED].concat());
 }
 
+/// The pod of the UDM was replaced, and its old address does not answer at all. The AMF gets
+/// its answer in time, from the first activation on.
+#[tokio::test]
+async fn a_udm_whose_old_address_is_dead_is_found_again_in_time() {
+    let _alone = MOVED_PRODUCER.lock().await;
+    let udm = StandIn::start().await;
+    let dead = Dead::start().await;
+    let smsf = udm.smsf_with_dead_udm(&dead).await;
+    created(&smsf, by(AMF, None)).await;
+    assert_eq!(udm.asked(), JOINED);
+}
+
 /// A change before the data are read is in them, and one after that is notified.
 #[tokio::test]
 async fn a_change_during_an_activation_is_not_missed() {

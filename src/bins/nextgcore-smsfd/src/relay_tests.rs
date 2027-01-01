@@ -371,3 +371,18 @@ async fn a_transaction_that_is_just_over_is_known_when_there_are_many_ues() {
     });
     alice.gets_ack(over).await;
 }
+
+/// The pod of the UDM was replaced, and its old address does not answer at all. The sender's
+/// message is taken all the same.
+#[tokio::test]
+async fn the_receiver_is_found_at_a_udm_whose_old_address_is_dead() {
+    let _alone = crate::stand_in::MOVED_PRODUCER.lock().await;
+    let core = StandIn::start().await;
+    let dead = crate::stand_in::Dead::start().await;
+    let smsf = core.smsf_with_dead_udm(&dead).await;
+    let alice = Phone::new(&core, &smsf, ALICE);
+    alice.switch_on().await;
+    core.udm_has_moved(&smsf, &dead).await;
+    alice.sends_well(1, submit("hello")).await;
+    assert_eq!(smsf.store.messages.count_for(BOB), 1);
+}
