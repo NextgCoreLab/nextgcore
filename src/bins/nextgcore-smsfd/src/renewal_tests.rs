@@ -37,6 +37,39 @@ fn an_expiry_is_renewed_after_three_quarters_of_its_time() {
     assert_eq!(is(1000, 1000).later(1000), is(1000, 1300));
 }
 
+/// The pod of the UDM was replaced, and its old address does not answer at all.
+#[tokio::test]
+async fn a_subscription_is_renewed_at_a_udm_whose_old_address_is_dead() {
+    let _alone = MOVED_PRODUCER.lock().await;
+    let udm = StandIn::start().await;
+    let dead = Dead::start().await;
+    let smsf = udm.smsf_with_dead_udm(&dead).await;
+    let mut ue = crate::store::UeContext {
+        gpsi: None,
+        amf_id: AMF_ID.to_string(),
+        sent: None,
+        etag: String::new(),
+        management: Default::default(),
+        subscription: None,
+        reachability: None,
+    };
+    ue.subscription = Some(Subscription {
+        id: "sub-1".to_string(),
+        reference: "r".to_string(),
+        token: "t".to_string(),
+        udm: Some(("127.0.0.1".to_string(), dead.port)),
+        expiry: Some(Expiry {
+            at: now() + 100,
+            renew_at: now(),
+        }),
+    });
+    smsf.store.put(SUPI, ue).await.expect("kept");
+    udm.confirms(Some(1000));
+    smsf.renew_due(now()).await;
+    assert_eq!(udm.asked(), [RENEW]);
+    assert!(held(&smsf).expiry.unwrap().at > now() + 900);
+}
+
 #[tokio::test]
 async fn a_subscription_with_an_expiry_is_renewed_before_it_ends() {
     let udm = StandIn::start().await;
@@ -89,7 +122,10 @@ async fn a_subscription_that_is_gone_or_over_is_made_anew_and_the_data_are_read(
             .management
             .mo_barred
     );
-    assert_eq!(smsf.subscriber_of(&first.reference, &first.token), None);
+    assert_eq!(
+        smsf.subscriber_of(About::Data, &first.reference, &first.token),
+        None
+    );
 
     udm.has(subscribed(true, true));
     smsf.renew_due(second.expiry.expect("an expiry").at).await;

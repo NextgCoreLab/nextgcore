@@ -15,6 +15,7 @@ mod metrics;
 mod operations;
 #[cfg(test)]
 mod phone;
+mod reachability;
 mod relay;
 mod renewal;
 mod service;
@@ -378,7 +379,7 @@ async fn main() -> Result<()> {
         settings.service_centre.clone(),
     ));
     smsf.follow_the_udm();
-    let sbi_config = sbi_config.with_oauth2_callback_exemptions(vec![callback::exemption(&smsf)]);
+    let sbi_config = sbi_config.with_oauth2_callback_exemptions(callback::exemptions(&smsf));
     // #1791: the profile names the scheme that this listener serves.
     let sbi_scheme = sbi_config.scheme;
     let sbi_server = SbiServer::new(sbi_config);

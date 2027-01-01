@@ -75,6 +75,15 @@ Give the receiver's number in international form, with the country code. The SMS
 
 The number must have 5 to 15 digits and nothing else but a leading `+`. Short codes of 3 or 4 digits do not work.
 
+## A receiver that does not answer
+
+The message waits. The SMSF tries again after 1, 5 and 15 minutes and then every hour, and also:
+
+- at once when the receiver registers with SMS again, or sends an SMS itself;
+- at once when the receiver can be reached again. When it does not answer, the SMSF asks the UDM to be told of that (`Nudm_EventExposure`, event `UE_REACHABILITY_FOR_SMS`). The UDM or the AMF then sends a notification to `/nsmsf-callback/v1/` at the SMSF, so both must reach its SBI address.
+
+With a UDM or an AMF without this event only the attempts by time are left.
+
 ## The state file
 
 `NEXTGCORE_SMSF_STATE_FILE`, or `--state-file`, names the file with the UEs that use SMS and the messages that wait for a receiver who cannot be reached. Every deployment here sets it to `/var/lib/nextgcore/smsf-state.json`, on a volume.

@@ -3,7 +3,7 @@
 //!
 //! A log line or an error text has no subscriber identifier and no message in it.
 
-use crate::udm::{cause, instance_of, nrf_answer};
+use crate::udm::{cause, instance_of, nrf_answer, CONNECT_TIMEOUT};
 use bytes::Bytes;
 use nextgcore_sbi::constants::content_type::APPLICATION_JSON;
 use nextgcore_sbi::context::{search_result_validity, NfInstance, SbiContext};
@@ -29,8 +29,25 @@ const CONTENT_ID: &str = "sms";
 pub enum NotNow {
     /// It registers or is handed over, which takes a moment.
     Busy,
+    /// It does not answer, or cannot be paged. What was the matter.
+    NotReached(String),
     /// What was the matter.
     Failed(String),
+}
+
+/// Why a request to the AMF has no answer.
+enum Unsent {
+    /// The AMF did not get it, for sure.
+    NotDelivered(String),
+    Failed(String),
+}
+
+impl From<Unsent> for NotNow {
+    fn from(unsent: Unsent) -> Self {
+        match unsent {
+            Unsent::NotDelivered(why) | Unsent::Failed(why) => Self::Failed(why),
+        }
+    }
 }
 
 pub struct Amfs {
@@ -90,13 +107,39 @@ impl Amfs {
         request: SbiRequest,
         timeout: Duration,
     ) -> Result<SbiResponse, NotNow> {
-        let amf = self.amf(amf_id).await.map_err(NotNow::Failed)?;
+        match self
+            .send_once(amf_id, service, request.clone(), timeout)
+            .await
+        {
+            // It did not get there, so the UE does not get it twice.
+            Err(Unsent::NotDelivered(_)) => {}
+            done => return done.map_err(NotNow::from),
+        }
+        // The AMF can be at another address now. That one was forgotten.
+        let again = self.send_once(amf_id, service, request, timeout).await;
+        again.map_err(NotNow::from)
+    }
+
+    async fn send_once(
+        &self,
+        amf_id: &str,
+        service: SbiServiceType,
+        request: SbiRequest,
+        timeout: Duration,
+    ) -> Result<SbiResponse, Unsent> {
+        let amf = self.amf(amf_id).await.map_err(Unsent::Failed)?;
         let Some((host, port)) = amf.endpoint_for(service) else {
             let name = service.to_name();
-            return Err(NotNow::Failed(format!("the AMF has no {name}")));
+            return Err(Unsent::Failed(format!("the AMF has no {name}")));
         };
-        let config = sbi_peer_client_config(&host, port).with_request_timeout(timeout);
-        let mut client = nextgcore_sbi::client::SbiClient::new(config);
+        let config = sbi_peer_client_config(&host, port)
+            .with_connect_timeout(CONNECT_TIMEOUT)
+            .with_request_timeout(timeout);
+        // Another AMF does not have the UE.
+        let of_ue = amf.id.clone();
+        let is_it = move |nf: &NfInstance| same_nf_instance_id(&nf.id, &of_ue);
+        let client = nextgcore_sbi::client::SbiClient::new(config);
+        let mut client = client.with_failover_among(Arc::new(is_it));
         if let Some(oauth2) = self.oauth2.clone() {
             client = client.with_oauth2(oauth2, NfType::Amf);
         }
@@ -105,7 +148,11 @@ impl Amfs {
             Err(e) => {
                 // It may be at another address now.
                 self.sbi.remove_nf_instance(&amf.id).await;
-                Err(NotNow::Failed(format!("the AMF: {e}")))
+                let why = format!("the AMF: {e}");
+                Err(match e.is_undelivered() && !e.is_untried() {
+                    true => Unsent::NotDelivered(why),
+                    false => Unsent::Failed(why),
+                })
             }
         }
     }
@@ -146,6 +193,8 @@ fn refused(what: &str, response: &SbiResponse) -> NotNow {
         (409, "TEMPORARY_REJECT_REGISTRATION_ONGOING" | "TEMPORARY_REJECT_HANDOVER_ONGOING") => {
             NotNow::Busy
         }
+        // UE_NOT_RESPONDING or UE_NOT_REACHABLE, for a message at another place in the body.
+        (504, _) => NotNow::NotReached(format!("{what}: the AMF answered 504")),
         (status, _) => NotNow::Failed(format!("{what}: the AMF answered {status}")),
     }
 }

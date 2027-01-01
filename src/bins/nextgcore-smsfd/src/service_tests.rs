@@ -311,7 +311,7 @@ async fn a_notification_is_taken_with_its_token_only() {
     let made = smsf.store.get(SUPI).and_then(|ue| ue.subscription);
     let made = made.expect("a subscription");
     let notify = |token: &str, body: Value| {
-        let path = callback::uri("", &made.reference, token);
+        let path = callback::uri("", About::Data, &made.reference, token);
         SbiRequest::post(path).with_json_body(&body).unwrap()
     };
     let changed = json!({"notifyItems": [{"resourceId": "x", "changes": []}]});
@@ -341,9 +341,9 @@ async fn a_notification_needs_no_access_token_from_a_udm() {
     assert_eq!(asked_of(&smsf, put(&context())).await.0, 201);
     let made = smsf.store.get(SUPI).and_then(|ue| ue.subscription);
     let made = made.expect("a subscription");
-    let exemptions = [callback::exemption(&smsf)];
+    let exemptions = callback::exemptions(&smsf);
     let admits = async |nf_type: &str, token: &str| {
-        let path = callback::uri("", &made.reference, token);
+        let path = callback::uri("", About::Data, &made.reference, token);
         let peer = VerifiedPeer {
             nf_instance_id: AMF.to_string(),
             nf_types: vec![nf_type.to_string()],

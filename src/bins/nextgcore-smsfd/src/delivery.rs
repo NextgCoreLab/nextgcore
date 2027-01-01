@@ -40,15 +40,18 @@ enum Outcome {
     Delivered,
     /// For good.
     Refused,
+    /// The UE does not answer. What was the matter.
+    NotReached(String),
     /// What was the matter.
     Failed(String),
 }
 
 fn failed(why: NotNow) -> Outcome {
-    Outcome::Failed(match why {
-        NotNow::Busy => "the UE is busy".to_string(),
-        NotNow::Failed(why) => why,
-    })
+    match why {
+        NotNow::Busy => Outcome::Failed("the UE is busy".to_string()),
+        NotNow::NotReached(why) => Outcome::NotReached(why),
+        NotNow::Failed(why) => Outcome::Failed(why),
+    }
 }
 
 /// Look every [`PERIOD`] for messages that are due or too old.
@@ -75,6 +78,7 @@ impl Smsf {
                     self.end(id, &message, Status::VALIDITY_PERIOD_EXPIRED)
                         .await;
                 }
+                self.end_order_if_idle(&message.to);
                 self.release(&message.to, &talk);
             }
         }
@@ -103,6 +107,15 @@ impl Smsf {
         }
     }
 
+    /// [`Self::deliver`] now, as `supi` is reported to be reachable. When nothing waits, this ends
+    /// the order.
+    pub fn is_back(self: &Arc<Self>, supi: &str) {
+        let talk = self.talks.of(supi);
+        if talk.claim_as_back() {
+            self.run(supi, talk, true);
+        }
+    }
+
     fn release(self: &Arc<Self>, supi: &str, talk: &Arc<Talk>) {
         if let Some(early) = talk.release() {
             self.run(supi, talk.clone(), early);
@@ -118,12 +131,14 @@ impl Smsf {
             if done.await.is_err() {
                 log::error!("The delivery to a UE has broken off");
             }
+            smsf.end_order_if_idle(&supi);
             smsf.release(&supi, &talk);
         });
     }
 
     async fn deliver_all(self: &Arc<Self>, supi: &str, talk: &Talk, mut early: bool) {
         let mut is_reached = false;
+        let mut was_there = false;
         while let Some((id, message)) = self.store.messages.first_for(supi) {
             let at = now();
             if message.ends_at <= at {
@@ -145,7 +160,10 @@ impl Smsf {
                         false => self.reach(supi).await,
                     };
                     match reached {
-                        Ok(()) => self.hand_over(supi, talk.open(), tpdu, !more).await,
+                        Ok(()) => {
+                            was_there = true;
+                            self.hand_over(supi, talk.open(), tpdu, !more).await
+                        }
                         Err(why) => failed(why),
                     }
                 }
@@ -154,6 +172,7 @@ impl Smsf {
                     Outcome::Refused
                 }
             };
+            let is_absent = matches!(outcome, Outcome::NotReached(_));
             match outcome {
                 Outcome::Delivered => {
                     is_reached = true;
@@ -164,13 +183,20 @@ impl Smsf {
                     early = true;
                     self.end(id, &message, REFUSED).await;
                 }
-                Outcome::Failed(why) => {
+                Outcome::NotReached(why) | Outcome::Failed(why) => {
                     log::info!("A message is not delivered now: {why}");
                     DELIVERIES.inc(&["failed"]);
+                    // An attempt before its time leaves the next one where it is.
+                    let was_due = message.next_at <= at;
                     if is_single_shot(&message) {
                         self.end(id, &message, Status::NO_RESPONSE).await;
-                    } else if self.store.postpone(id, now()).await.is_err() {
+                    } else if was_due && self.store.postpone(id, now()).await.is_err() {
                         log::error!("The next attempt for a message is not in the state file");
+                    }
+                    if is_absent {
+                        self.order_reachability(supi, was_due).await;
+                    } else if was_there {
+                        talk.was_there();
                     }
                     return;
                 }

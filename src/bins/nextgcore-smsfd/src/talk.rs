@@ -64,6 +64,8 @@ struct State {
     is_claimed: bool,
     /// Deliver once more after that; whether also before its time.
     again: Option<bool>,
+    /// The UE was reported to be reachable since then.
+    is_back: bool,
 }
 
 #[derive(Default)]
@@ -191,15 +193,30 @@ impl Talk {
         true
     }
 
+    /// [`Self::claim`] as the UE is reported to be reachable. Who delivers to it now does it
+    /// once more, unless the report was of its own attempt ([`Self::was_there`]).
+    pub fn claim_as_back(&self) -> bool {
+        let mut state = self.lock();
+        state.is_back = state.is_claimed;
+        !std::mem::replace(&mut state.is_claimed, true)
+    }
+
+    /// The UE was there in this attempt, which failed for another reason: a report that it can
+    /// be reached says nothing new.
+    pub fn was_there(&self) {
+        self.lock().is_back = false;
+    }
+
     /// Only if nobody has it. Nothing is asked of who has.
     pub fn try_claim(&self) -> bool {
         !std::mem::replace(&mut self.lock().is_claimed, true)
     }
 
-    /// The end of a claim, if [`Self::claim`] was not asked for once more.
+    /// The end of a claim, if nobody asked for once more.
     pub fn release(&self) -> Option<bool> {
         let mut state = self.lock();
-        let again = state.again.take();
+        let is_back = std::mem::take(&mut state.is_back).then_some(true);
+        let again = is_back.or(state.again.take());
         state.is_claimed = again.is_some();
         again
     }

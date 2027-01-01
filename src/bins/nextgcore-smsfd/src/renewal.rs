@@ -5,6 +5,7 @@
 //! When the UDM does not know the subscription any more, or it is over, the SMSF subscribes
 //! again and reads the data: a change that was made in between was not notified.
 
+use crate::callback::About;
 use crate::operations::Smsf;
 use crate::store::{Expiry, Subscription, UeContext};
 use crate::udm::{now, Renewed};
@@ -128,7 +129,7 @@ impl Smsf {
     /// A new subscription for `ue`, and its data. Without them it is tried again at `later`.
     async fn subscribe_again(&self, supi: &str, mut ue: UeContext, later: Expiry) -> bool {
         let (reference, token) = (unguessable_id(), CallbackToken::mint());
-        let _joins = self.joins(&reference, supi, token.as_str());
+        let _joins = self.joins(About::Data, &reference, supi, token.as_str());
         let mut made = None;
         let asked = tokio::time::timeout(ONE, async {
             let token = token.as_str().to_string();

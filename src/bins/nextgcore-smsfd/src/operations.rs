@@ -9,11 +9,12 @@
 //! which was sent first. It is compared only between requests of one AMF.
 
 use crate::amf::Amfs;
+use crate::callback::About;
 use crate::metrics::ACTIVATIONS;
 use crate::service::Activation;
 use crate::store::{Management, NotKept, Store, Subscription, UeContext};
 use crate::talk::{Talks, Timers};
-use crate::udm::{Refusal, Udm};
+use crate::udm::{Refusal, Udm, CONNECT_TIMEOUT};
 use nextgcore_sbi::callback_auth::{token_eq, CallbackToken};
 use nextgcore_sbi::owner_binding::{same_nf_instance_id, unguessable_id};
 use nextgcore_sbi::types::NfType;
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedMutexGuard, Semaphore};
 
 /// The time for all requests to the UDM of one activation. The AMF waits 3 s.
-const UDM_BUDGET: Duration = Duration::from_secs(2);
+pub const UDM_BUDGET: Duration = Duration::from_secs(2);
 /// The longest that a change of the data waits for the other requests for its UE.
 const TURN_WAIT: Duration = Duration::from_secs(10);
 /// How long a Deactivate is known that came before the Activate that it ends.
@@ -51,10 +52,11 @@ impl Turns {
     }
 }
 
-/// The subscriptions that are not in a context yet, by their reference: the UE and the token.
+/// The subscriptions that are not in a context yet, by their reference: what they are about,
+/// the UE and the token.
 /// A notification can come before the context is there.
 #[derive(Default)]
-pub struct Joining(Mutex<HashMap<String, (String, String)>>);
+pub struct Joining(Mutex<HashMap<String, (About, String, String)>>);
 
 /// It is in [`Joining`] as long as this is there.
 pub struct Joins<'a> {
@@ -63,8 +65,8 @@ pub struct Joins<'a> {
 }
 
 impl Joining {
-    fn note(&self, reference: &str, supi: &str, token: &str) -> Joins<'_> {
-        let of = (supi.to_string(), token.to_string());
+    fn note(&self, about: About, reference: &str, supi: &str, token: &str) -> Joins<'_> {
+        let of = (about, supi.to_string(), token.to_string());
         let mut joining = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         joining.insert(reference.to_string(), of);
         Joins {
@@ -73,10 +75,10 @@ impl Joining {
         }
     }
 
-    fn subscriber_of(&self, reference: &str, token: &str) -> Option<String> {
+    fn subscriber_of(&self, about: About, reference: &str, token: &str) -> Option<String> {
         let joining = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (supi, held) = joining.get(reference)?;
-        token_eq(held, token).then(|| supi.clone())
+        let (of, supi, held) = joining.get(reference)?;
+        (*of == about && token_eq(held, token)).then(|| supi.clone())
     }
 }
 
@@ -167,6 +169,7 @@ pub struct Smsf {
 
 impl Smsf {
     pub fn new(udm: Udm, store: Store, service_centre: Address) -> Self {
+        udm.sbi.set_connect_timeout(CONNECT_TIMEOUT);
         let amfs = Amfs {
             sbi: udm.sbi.clone(),
             oauth2: udm.oauth2.clone(),
@@ -187,15 +190,15 @@ impl Smsf {
     }
 
     /// Who the subscription with this reference and this token is for.
-    pub fn subscriber_of(&self, reference: &str, token: &str) -> Option<String> {
-        let joining = self.joining.subscriber_of(reference, token);
-        joining.or_else(|| self.store.subscriber_of(reference, token))
+    pub fn subscriber_of(&self, about: About, reference: &str, token: &str) -> Option<String> {
+        let joining = self.joining.subscriber_of(about, reference, token);
+        joining.or_else(|| self.store.subscriber_of(about, reference, token))
     }
 
     /// A notification for the subscription is taken from now on, until the result is dropped.
     /// It waits for its turn.
-    pub fn joins(&self, reference: &str, supi: &str, token: &str) -> Joins<'_> {
-        self.joining.note(reference, supi, token)
+    pub fn joins(&self, about: About, reference: &str, supi: &str, token: &str) -> Joins<'_> {
+        self.joining.note(about, reference, supi, token)
     }
 
     pub async fn turn_of(&self, supi: &str) -> OwnedMutexGuard<()> {
@@ -255,16 +258,18 @@ impl Smsf {
             etag: etag.clone(),
             management: Management::default(),
             subscription: None,
+            reachability: None,
         };
         // TS 23.502 §4.13.3.1 step 7a: the AMF is replaced, and the UDM is not asked.
         if let Some(old) = old.as_ref().filter(|ue| ue.management.is_subscribed()) {
             ue.management = old.management;
             ue.subscription = old.subscription.clone();
+            ue.reachability = old.reachability.clone();
             self.store.put(&supi, ue).await?;
             return Ok(Activated::Updated { etag });
         }
         let (reference, token) = (unguessable_id(), CallbackToken::mint());
-        let joins = self.joins(&reference, &supi, token.as_str());
+        let joins = self.joins(About::Data, &reference, &supi, token.as_str());
         let mut made = None;
         let joined = self.join_udm(&supi, &reference, token.as_str(), &mut made);
         let joined = match tokio::time::timeout(UDM_BUDGET, joined).await {
@@ -281,9 +286,8 @@ impl Smsf {
                 match self.store.put(&supi, ue).await {
                     Ok(()) => {
                         drop(joins);
-                        let replaced = old.and_then(|ue| ue.subscription);
                         self.after(turn, supi, move |smsf, supi| async move {
-                            smsf.unsubscribe(&supi, replaced).await;
+                            smsf.end_all_of(&supi, old).await;
                         });
                         return Ok(Activated::Created { etag });
                     }
@@ -296,9 +300,8 @@ impl Smsf {
         if old.is_some() && self.store.remove(&supi).await.is_err() {
             log::error!("The context of a UE without SMS stays in the SMSF");
         }
-        let held = old.and_then(|ue| ue.subscription);
         self.after(turn, supi, move |smsf, supi| async move {
-            smsf.unsubscribe(&supi, held).await;
+            smsf.end_all_of(&supi, old).await;
             smsf.leave_udm(&supi, made).await;
         });
         Err(refused)
@@ -398,6 +401,7 @@ impl Smsf {
         // An Activate that was sent before can still be on its way.
         self.note_ended(asked);
         self.after(turn, supi, move |smsf, supi| async move {
+            smsf.end_order(&supi, ue.reachability).await;
             smsf.leave_udm(&supi, ue.subscription).await;
         });
         Ok(())
@@ -410,6 +414,14 @@ impl Smsf {
         let ended = tokio::time::timeout(UDM_BUDGET, self.udm.unsubscribe(supi, &made)).await;
         if !matches!(ended, Ok(Ok(()))) {
             log::warn!("A subscription at the UDM is not ended: {ended:?}");
+        }
+    }
+
+    /// End the subscriptions of a context that is no more.
+    async fn end_all_of(&self, supi: &str, old: Option<UeContext>) {
+        if let Some(old) = old {
+            self.end_order(supi, old.reachability).await;
+            self.unsubscribe(supi, old.subscription).await;
         }
     }
 

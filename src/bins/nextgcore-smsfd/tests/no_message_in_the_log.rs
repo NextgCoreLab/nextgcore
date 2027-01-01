@@ -1,9 +1,10 @@
 //! #3865: a message goes from one UE to another through the program, with the log at its most
-//! detailed level. Neither the text nor a number is in the log.
+//! detailed level. The receiver does not answer at first, and is reported to be reachable then.
+//! Neither the text nor a number nor the token of a notification is in the log.
 
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
-use nextgcore_sbi::test_support::{sbi_server_on_free_port, NfSpawn};
+use nextgcore_sbi::test_support::{poll_until, sbi_server_on_free_port, NfSpawn};
 use nextgcore_sms::address::{Address, NumberingPlan, TypeOfNumber};
 use nextgcore_sms::cp::{CpMessage, TransactionId};
 use nextgcore_sms::rp::RpMessage;
@@ -11,6 +12,7 @@ use nextgcore_sms::tpdu::{Carrier, Submit, Tpdu};
 use nextgcore_sms::user_data::UserData;
 use nextgcore_sms::Direction;
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
@@ -24,8 +26,9 @@ fn number(digits: &str) -> Address {
     Address::from_digits(TypeOfNumber::International, NumberingPlan::Isdn, digits).unwrap()
 }
 
-/// The NRF, the UDM and the AMF, which are all at `port`.
-fn answer(request: &SbiRequest, port: u16) -> SbiResponse {
+/// The NRF, the UDM and the AMF, which are all at `port`. `has_order`: the SMSF has asked to be
+/// told when the UE can be reached.
+fn answer(request: &SbiRequest, port: u16, has_order: bool) -> SbiResponse {
     let path = request.header.uri.split('?').next().unwrap();
     let ok = |body: Value| SbiResponse::ok().with_json_body(&body).unwrap();
     let last = path.rsplit('/').next().unwrap();
@@ -33,7 +36,7 @@ fn answer(request: &SbiRequest, port: u16) -> SbiResponse {
         (_, _) if path.starts_with("/nnrf-nfm/") => ok(json!({"heartBeatTimer": 10})),
         ("GET", "nf-instances") => {
             let nf_type = request.http.get_param("target-nf-type").unwrap();
-            let names = ["nudm-sdm", "nudm-uecm", "namf-comm", "namf-mt"];
+            let names = ["nudm-sdm", "nudm-uecm", "nudm-ee", "namf-comm", "namf-mt"];
             let services = names.map(|name| {
                 json!({"serviceInstanceId": name, "serviceName": name, "scheme": "http",
                     "nfServiceStatus": "REGISTERED",
@@ -47,7 +50,10 @@ fn answer(request: &SbiRequest, port: u16) -> SbiResponse {
         ("GET", "sms-mng-data") => ok(json!({"moSmsSubscribed": true, "mtSmsSubscribed": true})),
         ("GET", "id-translation-result") => ok(json!({"supi": BOB})),
         ("POST", "send-routing-info-sm") => ok(json!({"supi": BOB})),
-        ("POST", "sdm-subscriptions") => {
+        ("POST", "ue-reachind") if !has_order => SbiResponse::with_status(504)
+            .with_json_body(&json!({"status": 504, "cause": "UE_NOT_RESPONDING"}))
+            .unwrap(),
+        ("POST", "sdm-subscriptions" | "ee-subscriptions") => {
             SbiResponse::with_status(201).with_header("Location", format!("{path}/8"))
         }
         ("POST", _) => ok(json!({})),
@@ -80,6 +86,26 @@ impl Smsf {
         assert_eq!(taken.status, 200);
     }
 
+    /// The AMF reports that Bob can be reached, once it is asked to.
+    async fn is_told_of_bob(&self, callbacks: &Mutex<Vec<String>>) {
+        let order = poll_until(
+            Duration::from_secs(20),
+            Duration::from_millis(20),
+            || async {
+                let callbacks = callbacks.lock().unwrap();
+                let mut orders = callbacks.iter().filter(|c| c.contains("/ue-reachability/"));
+                orders.next().cloned()
+            },
+        );
+        let order = order.await.expect("an order");
+        let path = &order[order.find("/nsmsf-callback").unwrap()..];
+        let report = json!({"reportList": [{"type": "REACHABILITY_REPORT",
+            "reachability": "REACHABLE", "supi": BOB}]});
+        let report = SbiRequest::post(path).with_json_body(&report).unwrap();
+        let told = self.client.send_request(report).await.expect("an answer");
+        assert_eq!(told.status, 204);
+    }
+
     /// The RP message of the next CP-DATA for `supi`.
     async fn next(&mut self, supi: &str) -> (TransactionId, RpMessage) {
         loop {
@@ -97,14 +123,21 @@ impl Smsf {
 #[tokio::test]
 async fn neither_the_text_nor_a_number_is_in_the_log() {
     let (sent, downlink) = mpsc::unbounded_channel();
-    let port = std::sync::Arc::new(std::sync::OnceLock::new());
+    let port = Arc::new(std::sync::OnceLock::new());
     let own = port.clone();
+    let callbacks: Arc<Mutex<Vec<String>>> = Arc::default();
+    let asked = callbacks.clone();
     let (_peer, addr) = sbi_server_on_free_port(move |request: SbiRequest| {
         if let Some(part) = request.http.parts.first() {
             let supi = request.header.uri.split('/').nth(4).unwrap().to_string();
             sent.send((supi, part.data.to_vec())).unwrap();
         }
-        let answer = answer(&request, *own.get().unwrap());
+        let body: Value =
+            serde_json::from_str(request.http.content.as_deref().unwrap_or("null")).unwrap();
+        let mut asked = asked.lock().unwrap();
+        asked.extend(body["callbackReference"].as_str().map(String::from));
+        let is_order = |uri: &String| uri.contains("/ue-reachability/");
+        let answer = answer(&request, *own.get().unwrap(), asked.iter().any(is_order));
         async move { answer }
     })
     .await;
@@ -141,6 +174,7 @@ async fn neither_the_text_nor_a_number_is_in_the_log() {
     let data = |ti, user_data| CpMessage::Data { ti, user_data };
     let ti = TransactionId::new(false, 1).unwrap();
     smsf.uplink(ALICE, data(ti, octets.clone())).await;
+    smsf.is_told_of_bob(&callbacks).await;
     let (
         _,
         RpMessage::Data {
@@ -187,6 +221,14 @@ async fn neither_the_text_nor_a_number_is_in_the_log() {
         octets(u8::to_string, ", "),
     ];
     secrets.extend(NUMBERS.map(String::from));
+    let callbacks = callbacks.lock().unwrap();
+    assert_eq!(
+        callbacks.len(),
+        3,
+        "two for the data, one for the reachability"
+    );
+    let token = |uri: &String| uri.rsplit('/').next().unwrap().to_lowercase();
+    secrets.extend(callbacks.iter().map(token));
     for (n, secret) in secrets.iter().enumerate() {
         let line = log.lines().find(|l| l.to_lowercase().contains(secret));
         assert!(line.is_none(), "secret {n} is in the log: {line:?}");

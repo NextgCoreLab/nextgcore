@@ -430,6 +430,8 @@ pub struct SbiContext {
     evicted: std::sync::RwLock<HashMap<String, Evicted>>,
     /// NRF re-discovery, registered by the NF (#664).
     rediscovery: std::sync::RwLock<Option<RediscoveryHook>>,
+    /// How long the clients of this context try to connect to a peer, if the NF set it.
+    connect_timeout: std::sync::OnceLock<Duration>,
 }
 
 /// #1681: the largest answer a client reads from a peer that is not the NRF, for
@@ -454,6 +456,7 @@ impl SbiContext {
             failed_endpoints: std::sync::RwLock::new(HashMap::new()),
             evicted: std::sync::RwLock::new(HashMap::new()),
             rediscovery: std::sync::RwLock::new(None),
+            connect_timeout: std::sync::OnceLock::new(),
         }
     }
 
@@ -533,6 +536,15 @@ impl SbiContext {
         order_instances(instances, service, among, |i| {
             (self.instance_held_down(i), reduced(i))
         })
+    }
+
+    /// How long the clients of [`Self::get_client`] and [`Self::get_tokened_client`] try to
+    /// connect to a peer other than the NRF. For an NF that gives up a request before the
+    /// usual limit: an address that does not answer at all is noted as failed, and the request
+    /// sent to the next one (#664), only when the connect has failed while somebody waits for
+    /// it. To be set once, before the first client is made.
+    pub fn set_connect_timeout(&self, limit: Duration) {
+        let _ = self.connect_timeout.set(limit);
     }
 
     /// Register this NF's NRF re-discovery (#664).
@@ -984,7 +996,13 @@ impl SbiContext {
         });
         match nrf_scheme {
             Some(scheme) => crate::nrf_tls::nrf_client_config(scheme, host, port),
-            None => crate::security::sbi_peer_client_config(host, port),
+            None => {
+                let config = crate::security::sbi_peer_client_config(host, port);
+                match self.connect_timeout.get() {
+                    Some(limit) => config.with_connect_timeout(*limit),
+                    None => config,
+                }
+            }
         }
     }
 
