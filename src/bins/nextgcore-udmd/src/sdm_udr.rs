@@ -9,6 +9,8 @@
 //! provisioned in the UDR, so this UDM learns of it from the UDR.
 //!
 //! §4.5.2 says the same of the SMF, which subscribes to the `sm-data` of a session.
+//! The AMF and the SMSF subscribe to the short message service, `sms-data` and `sms-mng-data`
+//! (TS 23.502 §4.13.3.1, #3865).
 //! The NWDAF and the DCCF subscribe to the user consent, `uc-data` (TS 23.288 §6.2.9).
 //! What is said of am-data below holds for each of the `DATA_SETS`.
 //!
@@ -128,11 +130,13 @@ const UDR_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// The provisioned data sets whose changes are told: the name at this UDM (TS 29.503
 /// §6.1.3.1) and the one at the UDR (TS 29.505 §5.2.1).
-const DATA_SETS: [(&str, &str); 4] = [
+const DATA_SETS: [(&str, &str); 6] = [
     ("am-data", "am-data"),
     ("smf-select-data", "smf-selection-subscription-data"),
     ("sm-data", "sm-data"),
     ("uc-data", "uc-data"),
+    ("sms-data", "sms-data"),
+    ("sms-mng-data", "sms-mng-data"),
 ];
 
 /// Of the [`DATA_SETS`], by the name at this UDM: the `ChangeItem`s, or the whole data.
@@ -5018,7 +5022,7 @@ mod tests {
         let context = format!("/nudm-sdm/v2/{supi}/ue-context-in-amf-data");
         let longer = on_udm(&udm, "PATCH", &own, json!({"expires": at(7_200)})).await;
         let capped = on_udm(&udm, "PATCH", &own, json!({"expires": at(864_000)})).await;
-        let unsupported = format!("/nudm-sdm/v2/{supi}/sms-data");
+        let unsupported = format!("/nudm-sdm/v2/{supi}/trace-data");
         let patch = json!({"monitoredResourceUris": [&unsupported]});
         let none = on_udm(&udm, "PATCH", &own, patch).await;
         let patch = json!({"monitoredResourceUris": [&unsupported, &context]});
@@ -5529,8 +5533,8 @@ mod tests {
         };
         let other_ue = "/nudm-sdm/v2/imsi-001010000027839/am-data";
         for refused in [
-            json!([uri("sms-data")]),
-            json!([uri("trace-data"), uri("lcs-mo-data?x=/am-data")]),
+            json!([uri("trace-data")]),
+            json!([uri("v2x-data"), uri("lcs-mo-data?x=/am-data")]),
             json!([other_ue]),
             json!(["am-data"]),
             json!([""]),
@@ -5542,7 +5546,7 @@ mod tests {
         assert_eq!(count(), 0, "nothing is held");
 
         let whole = format!("http://udm:7777{}", uri("sm-data?dnn=internet"));
-        let mixed = json!([uri("sms-data"), &whole, uri("ue-context-in-smf-data")]);
+        let mixed = json!([uri("trace-data"), &whole, uri("ue-context-in-smf-data")]);
         let (status, body) = ask(mixed).await;
         assert_eq!(status, 201);
         assert_eq!(

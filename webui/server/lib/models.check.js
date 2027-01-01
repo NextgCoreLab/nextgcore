@@ -37,4 +37,11 @@ const info = JSON.parse(JSON.stringify(cag(['0000000A']))).cag_infos;
 assert.deepStrictEqual(info, { '001-01': { allowedCagList: ['0000000A'], cagOnlyIndicator: true } });
 assert.strictEqual(cag(['0000000A']).validateSync(), undefined);
 assert(cag(['A']).validateSync());
+
+// #3865: a subscriber keeps the SMS service, and one without it does not get an empty one.
+const sms = value => new models.subscriber(Object.assign(value && { sms: value }, owner.subscriber));
+const service = { mo: true, mt: true, mt_barred: false };
+assert.deepStrictEqual(JSON.parse(JSON.stringify(sms(service))).sms, service);
+assert.strictEqual(JSON.parse(JSON.stringify(sms({}))).sms, undefined);
+assert(sms({ mo: 'sometimes' }).validateSync());
 console.log('models: ok');

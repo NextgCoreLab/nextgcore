@@ -144,6 +144,28 @@ const schema = {
       ],
       "default": 0,
     },
+    "sms": {
+      "type": "object",
+      "title": "SMS (TS 29.503 6.1.6.2.14)",
+      "properties": {
+        "mo": {
+          "type": "boolean",
+          "title": "May send",
+        },
+        "mt": {
+          "type": "boolean",
+          "title": "May receive",
+        },
+        "mo_barred": {
+          "type": "boolean",
+          "title": "Sending barred",
+        },
+        "mt_barred": {
+          "type": "boolean",
+          "title": "Receiving barred",
+        },
+      }
+    },
     "slice": {
       "type": "array",
       "title": "Slice Configurations",
@@ -544,6 +566,21 @@ const uiSchema = {
   },
   "operator_determined_barring" : {
     classNames: "col-xs-7",
+  },
+  "sms" : {
+    classNames: "col-xs-12",
+    "mo" : {
+      classNames: "col-xs-3",
+    },
+    "mt" : {
+      classNames: "col-xs-3",
+    },
+    "mo_barred" : {
+      classNames: "col-xs-3",
+    },
+    "mt_barred" : {
+      classNames: "col-xs-3",
+    },
   },
   "slice": {
     classNames: "col-xs-12",

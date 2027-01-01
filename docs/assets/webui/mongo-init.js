@@ -34,6 +34,10 @@ db.policyData.createIndex({ "supi": 1 });
 //   node server/bin/create-admin.js <username>
 db.accounts.createIndex({ "username": 1 }, { unique: true });
 
+// No subscriber here has SMS. One that should have it gets, for example,
+//   sms: { mo: true, mt: true }
+// (docs-book/src/configuration/udr.md, "Short messages").
+
 // Insert test subscriber matching nextgsim UE config (IMSI: 999700000000001, PLMN 999-70)
 db.subscribers.insertOne({
     imsi: "999700000000001",

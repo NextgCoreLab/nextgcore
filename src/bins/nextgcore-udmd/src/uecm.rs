@@ -1004,7 +1004,7 @@ pub async fn process_amf_registration(
 ///
 /// Shared by every UECM GET so a UDR fault is never reported to the consumer as
 /// "not registered" — the distinction the read handlers below depend on.
-async fn read_context_resource(
+pub(crate) async fn read_context_resource(
     supi: &str,
     client: &UdrClient,
     resource: &str,
@@ -1575,7 +1575,7 @@ pub async fn process_smf_registrations_get(supi: &str, client: &UdrClient) -> Sb
 }
 
 /// The members of `doc` that `names` has, but for those that are missing or `null`.
-fn members(doc: &Value, names: &[&str]) -> Value {
+pub(crate) fn members(doc: &Value, names: &[&str]) -> Value {
     let there = names.iter().filter(|name| !doc[**name].is_null());
     there
         .map(|name| (name.to_string(), doc[*name].clone()))

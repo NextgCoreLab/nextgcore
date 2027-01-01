@@ -614,6 +614,30 @@ only. A number is refused as the MCC and MNC are: its leading zeros are lost.
 {{- end -}}
 
 {{/*
+#3865: subscriber.msisdn and subscriber.sms of the seeded subscriber, when they are set.
+*/}}
+{{- define "nextgcore.subscriberMore" -}}
+{{- $msisdn := .Values.subscriber.msisdn | default "" -}}
+{{- if not (kindIs "string" $msisdn) -}}
+{{- fail "subscriber.msisdn must be a string: quote it in the values file or pass it with --set-string" -}}
+{{- end -}}
+{{- if $msisdn -}}
+{{- if not (regexMatch "^[0-9]{5,15}$" $msisdn) -}}
+{{- fail "subscriber.msisdn must have 5 to 15 digits (TS 29.571 Gpsi)" -}}
+{{- end }}
+msisdn: [{{ $msisdn | quote }}],
+{{- end }}
+{{- with .Values.subscriber.sms }}
+{{- range $name, $value := . }}
+{{- if not (and (has $name (list "mo" "mt" "mo_barred" "mt_barred")) (kindIs "bool" $value)) }}
+{{- fail (printf "subscriber.sms.%s: the members are mo, mt, mo_barred and mt_barred, each true or false" $name) }}
+{{- end }}
+{{- end }}
+sms: {{ toJson . }},
+{{- end }}
+{{- end -}}
+
+{{/*
 #2052: the AMF Set NF Set ID of the chart's AMF (TS 23.003 §28.12), as nrfd
 derives it from the AMF's GUAMI (#2035): set<AMF Set ID>.region<AMF Region
 ID>.amfset.5gc.mnc<MNC>.mcc<MCC>, the IDs in the hex form of the published
