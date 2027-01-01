@@ -460,6 +460,11 @@ class Cluster(dict):
             self.radio(name.removesuffix('-ran'), which)
         elif name == 'gnb2-ran':
             self['gnb2-silent'] = self.now()
+        elif name == 'amf' and self.case('release-collision'):
+            # The command of the SMF and the request of the UE go on together.
+            self['amf-holds'] = which == 'STOP' and not fault('not-held')
+            if self.pop('command-held', False):
+                self.released_by_smf()
         elif name == 'ue-ran':
             if which == 'STOP':
                 ue['before'], ue['state'] = ue['state'], 'stopped'
@@ -498,6 +503,14 @@ class Cluster(dict):
         else:
             self.say('ue', 'registered')
 
+    def released_by_smf(self):
+        """The UE has the command of the SMF, and maybe its own request open."""
+        self['ue']['sessions'] = []
+        self.say('ue', 'release-command', 1, 'ReactivationRequested', 39)
+        if self.pop('request-open', False):
+            self.say('ue', 'request-aborted', 'PDU_SESSION_RELEASE_REQUEST', 1, 1, 'the network releases the PDU session')
+        self.say('ue', 'session-released', 1)
+
     def cli_ue(self, node, command):
         ue, words = self['ue'], command.split()
         if words[0] == 'ps-list':
@@ -520,6 +533,9 @@ class Cluster(dict):
             if self.case('overload') and node == 'ue3':
                 self.say('gnb', 'not-overloaded')
                 self.say('second', 'registered')
+        if words[0] == 'ps-release' and self.get('amf-holds'):
+            self['request-open'] = True
+            return ''
         if words[0] == 'ps-release':
             ue['sessions'] = [s for s in ue['sessions'] if str(s) != words[1]]
             self.say('ue', 'session-released', words[1])
@@ -663,6 +679,12 @@ class Cluster(dict):
             self['ue']['sessions'] = [] if fault('both-released') else [2]
             self.say('ue', 'session-released', 1)
             return '204'
+        if url == 'http://smf:7777/dereg' and self.case('release-collision'):
+            if self.get('amf-holds'):
+                self['command-held'] = True
+            else:
+                self.released_by_smf()
+            return '404' if fault('smf-refuses') else '204'
         if url == 'http://smf:7777/dereg':
             self['ue']['sessions'] = []
             self.say('ue', 'session-released', 1)
