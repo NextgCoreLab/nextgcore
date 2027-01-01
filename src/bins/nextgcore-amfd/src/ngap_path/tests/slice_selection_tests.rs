@@ -229,6 +229,7 @@ impl Drop for Serves {
         let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
         ctx.plmn_support = std::mem::take(&mut self.0);
         ctx.always_ask_nssf = false;
+        ctx.allow_all_subscribed_nssai = false;
         ctx.num_of_plmn_support = ctx.plmn_support.len();
     }
 }
@@ -1634,19 +1635,12 @@ fn of_nssfd_without_a_mapping() -> serde_json::Value {
 /// rejected, and there is no Configured NSSAI.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_nssf_without_a_mapping_takes_no_slice_away_4041() {
-    struct AllowsAll;
-    impl AllowsAll {
-        fn put(allows: bool) {
-            let ctx = crate::context::amf_self();
-            let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
-            ctx.allow_all_subscribed_nssai = allows;
-        }
-    }
-    impl Drop for AllowsAll {
-        fn drop(&mut self) {
-            Self::put(false);
-        }
-    }
+    // `Serves` takes it back, before another test has the context.
+    let allow_all = |allows: bool| {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+        ctx.allow_all_subscribed_nssai = allows;
+    };
     let away = PlmnId::new("999", "70");
     for (n, requested, allows_all, wanted) in [
         (0, &[s(1)][..], false, vec![s(1)]),
@@ -1654,13 +1648,12 @@ async fn an_nssf_without_a_mapping_takes_no_slice_away_4041() {
         (2, &[s(1)], true, vec![s(1), S2A]),
         (3, &[], true, vec![s(1), S2A]),
     ] {
-        let _allows = AllowsAll;
         let answer = Some(of_nssfd_without_a_mapping());
         let id = 40_410_201 + n;
         let (allowed, sent, asked) =
             first_registration(id, requested, subscription(), answer, |ue| {
                 ue.home_plmn_id = away.clone();
-                AllowsAll::put(allows_all);
+                allow_all(allows_all);
             })
             .await;
         assert_eq!((allowed, asked.len()), (Some(wanted), 1), "case {n}");
