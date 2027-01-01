@@ -239,5 +239,5 @@ fn vectors() {
         assert_eq!(decoded, expected, "{name}");
         count += 1;
     }
-    assert_eq!(count, 47, "vectors read");
+    assert_eq!(count, 48, "vectors read");
 }

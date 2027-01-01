@@ -8,8 +8,8 @@
 //! - [`tpdu`]: SMS-SUBMIT, SMS-DELIVER, SMS-STATUS-REPORT and the two reports (TS 23.040
 //!   clause 9.2), with [`address`], [`time`] and [`user_data`]
 //!
-//! Two parts of TS 23.038 are left to the caller: the GSM 7 bit default alphabet (the user data is
-//! given and returned as septets) and the meaning of TP-DCS (a plain octet here).
+//! [`data_coding`] reads TP-DCS, and [`gsm7`] has the GSM 7 bit default alphabet (TS 23.038). Text in
+//! this alphabet is in the user data as septets.
 //!
 //! No type of this crate shows the text of a message or the digits of an address in its `Debug`
 //! output, and no error carries them.
@@ -20,6 +20,7 @@
 //! use nextgcore_sms::address::{Address, NumberingPlan, TypeOfNumber};
 //! use nextgcore_sms::cp::{CpMessage, TransactionId};
 //! use nextgcore_sms::rp::RpMessage;
+//! use nextgcore_sms::gsm7;
 //! use nextgcore_sms::tpdu::{Submit, Tpdu};
 //! use nextgcore_sms::user_data::UserData;
 //! use nextgcore_sms::{Direction, SmsError};
@@ -27,7 +28,7 @@
 //! # fn main() -> Result<(), SmsError> {
 //! let to = Address::from_digits(TypeOfNumber::International, NumberingPlan::Isdn, "15550100")?;
 //! let centre = Address::from_digits(TypeOfNumber::International, NumberingPlan::Isdn, "15550199")?;
-//! let submit = Submit::new(1, to, 0, UserData::from_septets(None, &[0x68, 0x69])?);
+//! let submit = Submit::new(1, to, 0, UserData::from_septets(None, &gsm7::encode("hi")?)?);
 //! let rpdu = RpMessage::Data {
 //!     reference: 1,
 //!     service_centre: centre,
@@ -45,7 +46,9 @@
 
 pub mod address;
 pub mod cp;
+pub mod data_coding;
 pub mod error;
+pub mod gsm7;
 mod reader;
 pub mod rp;
 pub mod time;

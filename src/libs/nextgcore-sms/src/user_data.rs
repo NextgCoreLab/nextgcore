@@ -1,5 +1,6 @@
 //! TP-User-Data and its header (TS 23.040 clauses 9.2.3.16 and 9.2.3.24)
 
+use crate::data_coding::DataCoding;
 use crate::reader::{put_lv, Reader};
 use crate::{SmsError, SmsResult};
 use std::fmt;
@@ -9,8 +10,8 @@ pub const MAX_USER_DATA: usize = 140;
 
 const FIELD: &str = "TP-User-Data";
 
-/// Packs septets, the first one in the low bits of the first octet (TS 23.038). `skip` bits are
-/// left zero in front of them.
+/// Packs septets, the first one in the low bits of the first octet (TS 23.038 clause 6.1.2.1.1).
+/// `skip` bits are left zero in front of them.
 pub(crate) fn pack_septets(septets: &[u8], skip: usize) -> SmsResult<Vec<u8>> {
     let mut out = vec![0; (skip + septets.len() * 7).div_ceil(8)];
     for (i, septet) in septets.iter().enumerate() {
@@ -157,11 +158,13 @@ impl UserDataHeader {
 
 /// TP-User-Data with its length and the header indicator.
 ///
-/// TP-User-Data-Length counts septets or octets. Which of the two follows from TP-DCS, so the reader
-/// of a message says it by the choice of [`UserData::septets`] or [`UserData::octets`].
+/// TP-User-Data-Length counts septets or octets, as TP-DCS says. A received field is read by the
+/// TP-DCS of its message, and a TPDU is not encoded if its TP-DCS does not fit its user data.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UserData {
     length: u8,
+    /// What `length` counts
+    in_septets: bool,
     has_header: bool,
     octets: Vec<u8>,
 }
@@ -177,7 +180,7 @@ impl UserData {
         let before = (octets.len() * 8).div_ceil(7);
         let text = pack_septets(septets, before * 7 - octets.len() * 8)?;
         octets.extend(text);
-        Self::new(before + septets.len(), header.is_some(), octets)
+        Self::new(before + septets.len(), true, header.is_some(), octets)
     }
 
     /// 8 bit data. Up to 140 octets without a header.
@@ -187,7 +190,7 @@ impl UserData {
             .transpose()?
             .unwrap_or_default();
         octets.extend(data);
-        Self::new(octets.len(), header.is_some(), octets)
+        Self::new(octets.len(), false, header.is_some(), octets)
     }
 
     /// Text in UCS2. Up to 70 characters without a header. A character outside of the basic
@@ -197,7 +200,7 @@ impl UserData {
         Self::from_octets(header, &data)
     }
 
-    fn new(length: usize, has_header: bool, octets: Vec<u8>) -> SmsResult<Self> {
+    fn new(length: usize, in_septets: bool, has_header: bool, octets: Vec<u8>) -> SmsResult<Self> {
         let too_long = SmsError::TooLong {
             field: FIELD,
             max: MAX_USER_DATA,
@@ -207,6 +210,7 @@ impl UserData {
         }
         Ok(Self {
             length: u8::try_from(length).map_err(|_| too_long)?,
+            in_septets,
             has_header,
             octets,
         })
@@ -220,6 +224,11 @@ impl UserData {
     /// The field as sent, with the header
     pub fn raw(&self) -> &[u8] {
         &self.octets
+    }
+
+    /// Whether the length counts septets: 7 bit text that is not compressed
+    pub fn in_septets(&self) -> bool {
+        self.in_septets
     }
 
     /// TP-User-Data-Header-Indicator
@@ -241,20 +250,24 @@ impl UserData {
         }
     }
 
-    /// The text behind the header as septets, for 7 bit data
+    /// The text behind the header as septets. An error if the length counts octets.
     pub fn septets(&self) -> SmsResult<Vec<u8>> {
         let before = (self.header_octets() * 8).div_ceil(7);
         let length = usize::from(self.length);
-        if self.octets.len() < (length * 7).div_ceil(8) || before > length {
+        if !self.in_septets || before > length {
             return Err(SmsError::Length(FIELD));
         }
         Ok(unpack_septets(&self.octets, before * 7, length - before))
     }
 
-    /// The data behind the header as octets, for 8 bit data and every compressed form
+    /// The data behind the header: 8 bit data, UCS2 and every compressed form. An error if the
+    /// length counts septets.
     pub fn octets(&self) -> SmsResult<&[u8]> {
+        if self.in_septets {
+            return Err(SmsError::Length(FIELD));
+        }
         self.octets
-            .get(self.header_octets()..usize::from(self.length))
+            .get(self.header_octets()..)
             .ok_or(SmsError::Length(FIELD))
     }
 
@@ -271,7 +284,11 @@ impl UserData {
         String::from_utf16(&units).map_err(|_| SmsError::Value(FIELD))
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>, max: usize) -> SmsResult<()> {
+    /// Appends the length and the field of a message with this TP-DCS
+    pub(crate) fn encode(&self, dcs: u8, out: &mut Vec<u8>, max: usize) -> SmsResult<()> {
+        if self.in_septets != DataCoding::of(dcs).counts_septets() {
+            return Err(SmsError::Value("TP-Data-Coding-Scheme"));
+        }
         if self.octets.len() > max {
             return Err(SmsError::TooLong { field: FIELD, max });
         }
@@ -280,31 +297,26 @@ impl UserData {
         Ok(())
     }
 
-    /// Reads TP-User-Data-Length and the field. The length has to fit what is left of the message
-    /// as septets or as octets; with `more` set other fields may follow, which are dropped.
+    /// Reads TP-User-Data-Length and the field. The field has to end with the message; with `more`
+    /// set other fields may follow, which are dropped.
     pub(crate) fn decode(
+        dcs: u8,
         r: &mut Reader<'_>,
         has_header: bool,
         max: usize,
         more: bool,
     ) -> SmsResult<Self> {
         let length = r.octet("TP-User-Data-Length")?;
-        let mut octets = r.rest();
-        let as_octets = usize::from(length);
-        let as_septets = (as_octets * 7).div_ceil(8);
-        if more {
-            // the longer reading if there are enough octets for it, else only the other is left
-            let end = if octets.len() >= as_octets {
-                as_octets
+        let in_septets = DataCoding::of(dcs).counts_septets();
+        let octets = r.take(
+            if in_septets {
+                (usize::from(length) * 7).div_ceil(8)
             } else {
-                as_septets
-            };
-            octets = octets.get(..end).unwrap_or(octets);
-        }
-        if octets.len() < as_septets {
-            return Err(SmsError::TooShort(FIELD));
-        }
-        if octets.len() != as_octets && octets.len() != as_septets {
+                usize::from(length)
+            },
+            FIELD,
+        )?;
+        if !more && !r.is_empty() {
             return Err(SmsError::Length(FIELD));
         }
         if octets.len() > max {
@@ -312,10 +324,10 @@ impl UserData {
         }
         let out = Self {
             length,
+            in_septets,
             has_header,
             octets: octets.to_vec(),
         };
-        // the header has to fit in one of the two readings of the length
         let fits = out.septets().is_ok() || out.octets().is_ok();
         if has_header && (octets.is_empty() || !fits) {
             return Err(SmsError::Length("user data header"));
@@ -339,6 +351,7 @@ impl fmt::Debug for UserData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UserData")
             .field("length", &self.length)
+            .field("in_septets", &self.in_septets)
             .field("has_header", &self.has_header)
             .field("octets", &self.octets.len())
             .finish()
