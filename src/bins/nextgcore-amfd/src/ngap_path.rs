@@ -14817,11 +14817,11 @@ impl NgapServer {
     ///
     /// Two places can hold the old state:
     /// 1. Another context with this SUPI (the UE came back by SUCI, or by a 5G-GUTI
-    ///    resolved without its MAC verifying). It is locally deregistered: its SM
-    ///    contexts released at their SMFs, its policy associations terminated, and its
-    ///    N2 connection, if it still has one, released (TS 38.413 §8.3.3.1: "release of
-    ///    the old UE-associated logical NG-connection when the UE has initiated the
-    ///    establishment of a new UE-associated logical NG-connection").
+    ///    resolved without its MAC verifying). It is locally deregistered: its SM contexts
+    ///    released at their SMFs, its policy associations terminated, its SDM subscription
+    ///    ended at the UDM, and its N2 connection, if it still has one, released (TS 38.413
+    ///    §8.3.3.1: "release of the old UE-associated logical NG-connection when the UE has
+    ///    initiated the establishment of a new UE-associated logical NG-connection").
     /// 2. This context itself: an integrity-verified initial registration from
     ///    5GMM-IDLE moves the stored context, sessions included, onto the new AMF UE
     ///    NGAP ID (`open_idle_registration_request`). Those sessions are released and
@@ -14861,6 +14861,14 @@ impl NgapServer {
                 self.held_session_count(old_id),
                 ue = log_ue(&supi)
             );
+            // #4094: with the context goes the token that its notifications are taken with
+            // (TS 23.502 §4.2.2.2.2 step 14, TS 29.503 §5.2.2.4.2). The registration at the
+            // UDM is the subscriber's, and the new one replaces it.
+            if let Some(id) = old.sdm_subscription_id.clone() {
+                let udm = old.sdm_subscription_udm.clone();
+                let udm = udm.or_else(|| self.pinned_udm());
+                self.end_sdm_subscription(supi, id, udm, old.sbi_priority());
+            }
             self.drop_registration_locally(old_id, &old, !n2_reused, Some(amf_ue_ngap_id))
                 .await;
         }

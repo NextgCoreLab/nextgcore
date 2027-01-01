@@ -290,27 +290,34 @@ async fn send(supi: &str) -> Vec<Kind> {
     if changes.is_empty() {
         return again;
     }
+    let mut refused = None;
     for sub in &subs {
         let items = vec![json!({
             "resourceId": format!("/nudm-sdm/v2/{supi}/am-data"),
             "changes": changes,
         })];
         match tell(supi, sub, items).await {
-            Answer::Taken => break,
-            // Another subscription of the AMF may be the one it has.
-            Answer::Gone => {}
-            Answer::Refused(status) => {
-                log::warn!(
-                    "the AMF refused the information for a UE ({status}), as one of an older \
-                     version does: it goes with the next registration"
-                );
+            Answer::Taken => {
+                refused = None;
                 break;
             }
+            // Another subscription of the AMF may be the one it has: a consumer can have
+            // several for a UE (TS 29.503 §5.2.2.3.2), and an AMF refuses what goes to one
+            // of a context that it has replaced (#4094).
+            Answer::Gone => {}
+            Answer::Refused(status) => refused = Some(status),
             Answer::None => {
+                refused = None;
                 again.extend(sent);
                 break;
             }
         }
+    }
+    if let Some(status) = refused {
+        log::warn!(
+            "the AMF refused the information for a UE ({status}), as one of an older version \
+             does: it goes with the next registration"
+        );
     }
     again
 }
