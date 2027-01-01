@@ -233,7 +233,7 @@ fn every_nf_resolves_its_level_flag_then_file_then_info() {
 fn every_nf_flag_works_or_says_that_it_does_nothing_3849() {
     // The field, how often it must be there, and what the code does with it.
     const FLAGS: &[(&str, usize, &str)] = &[
-        ("no_color: bool,", 25, "args.no_color,"),
+        ("no_color: bool,", 26, "args.no_color,"),
         (
             "log_file: Option<String>,",
             22,

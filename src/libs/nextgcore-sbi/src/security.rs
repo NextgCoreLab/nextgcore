@@ -2316,6 +2316,7 @@ mod audience_binding_guards {
             "nextgcore-nwdafd/src/main.rs",
             "nextgcore-pcfd/src/app.rs",
             "nextgcore-tsctsf/src/main.rs",
+            "nextgcore-smsfd/src/main.rs",
             "nextgcore-ucmfd/src/main.rs",
             "nextgcore-udrd/src/main.rs",
         ];
@@ -2696,6 +2697,11 @@ mod audience_binding_guards {
                 "register_with_nrf(ctx, &host, port, &id, sbi_scheme)",
             ),
             (
+                "nextgcore-smsfd/src/main.rs",
+                "sbi_config",
+                "register_with_nrf(&host, port, sbi_scheme, &id)",
+            ),
+            (
                 "nextgcore-ucmfd/src/main.rs",
                 "sbi_config",
                 "register_with_nrf(&host, port, sbi_scheme, &id)",
@@ -2797,6 +2803,7 @@ mod audience_binding_guards {
             ),
             ("nextgcore-udrd/src/main.rs", "fn build_udr_nf_profile("),
             ("nextgcore-ucmfd/src/main.rs", "fn nf_profile("),
+            ("nextgcore-smsfd/src/main.rs", "fn nf_profile("),
         ] {
             let text = read(rel);
             let start = text

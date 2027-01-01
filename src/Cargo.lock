@@ -3606,6 +3606,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextgcore-smsfd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "ctrlc",
+ "env_logger 0.11.8",
+ "log",
+ "nextgcore-core",
+ "nextgcore-metrics",
+ "nextgcore-sbi",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "nextgcore-tsctsf"
 version = "0.1.0"
 dependencies = [
