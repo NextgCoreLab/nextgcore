@@ -926,6 +926,9 @@ pub enum PositioningDlKind {
     /// (TS 29.518, TS29518_Namf_Communication.yaml:4453); the payload is
     /// opaque to the AMF and relayed verbatim.
     UePolicyToUe { updp_pdu: Vec<u8> },
+    /// SMS of the SMSF → UE (N1, DL NAS Transport with payload container type "SMS", TS
+    /// 24.501 §5.4.5.3.2 case b).
+    SmsToUe { message: crate::sms::Message },
     /// #2256: an uplink payload the AMF could not forward, echoed back to the UE
     /// in a DL NAS Transport with 5GMM cause #90 "payload was not forwarded"
     /// (TS 24.501 §5.4.5.2.5). Queued once the LMF's NRF default notification
@@ -5538,6 +5541,8 @@ pub struct AmfUe {
     /// The UE's `SmfSelectionSubscriptionData`, kept as `am_data` is. `None` when the UDM did
     /// not give it, or for a context restored from a record without it.
     pub smf_select_data: Option<Box<serde_json::Value>>,
+    /// The SMSF that serves the UE, if it may use SMS over NAS.
+    pub sms: crate::sms::SmsOverNas,
     /// The information of the UDM for the UE, on its way to it and back (#3494).
     pub steering: Option<Box<crate::steering::Steering>>,
     /// The policy of the PCF's AM policy association (`policy_association`). `None` without
@@ -6496,6 +6501,7 @@ impl AmfUe {
             eps_stay: Default::default(),
             sdm_notify_token: None,
             am_data: None,
+            sms: Default::default(),
             steering: None,
             smf_select_data: None,
             am_policy: None,

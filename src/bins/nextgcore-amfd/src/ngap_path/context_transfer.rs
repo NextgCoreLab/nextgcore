@@ -520,6 +520,7 @@ impl NgapServer {
             });
         }
         // The UE is registered as before, elsewhere: nobody is told that it is gone.
+        self.leave_sms_to_new_amf(amf_ue_ngap_id);
         self.end_ue_work(amf_ue_ngap_id);
         self.remove_ue_record(amf_ue_ngap_id);
         // The other AMF has the UE: nothing is to be given up there.

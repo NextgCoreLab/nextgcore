@@ -91,6 +91,8 @@ pub(super) enum StepKind {
     Placement,
     /// The registration goes on at another AMF.
     Reallocation,
+    /// The SMSF activates SMS over NAS for the UE.
+    Sms,
 }
 
 /// The answer to a step, applied on the NGAP task.
@@ -113,6 +115,7 @@ impl std::fmt::Debug for StepAnswer {
             StepResult::SliceInformation(_) => StepKind::SliceInformation,
             StepResult::Placement(_) => StepKind::Placement,
             StepResult::Reallocation(_) => StepKind::Reallocation,
+            StepResult::Sms(_) => StepKind::Sms,
         };
         f.debug_struct("StepAnswer")
             .field("step", &self.step)
@@ -135,6 +138,7 @@ pub(super) enum StepResult {
     SliceInformation(Option<Box<InNewArea>>),
     Placement(Box<Placed>),
     Reallocation(PassedOn),
+    Sms(crate::sms::Outcome),
 }
 
 /// What the old AMF answered, and what is needed to tell it the outcome.
@@ -179,6 +183,10 @@ impl NgapServer {
         }
         if kind == StepKind::Reallocation {
             deadline = now + ANSWER_WAIT;
+        }
+        if kind == StepKind::Sms {
+            // It keeps to its limit itself.
+            deadline = now + 2 * crate::sms::ACTIVATION_WAIT;
         }
         let ue = amf_ue_ngap_id;
         self.registration_steps
@@ -247,6 +255,10 @@ impl NgapServer {
                 StepKind::SliceInformation => {
                     self.registration_offload.cancel_ue(step);
                     StepResult::SliceInformation(None)
+                }
+                StepKind::Sms => {
+                    self.registration_offload.cancel_ue(step);
+                    StepResult::Sms(crate::sms::Outcome::NotAllowed)
                 }
                 StepKind::Placement => {
                     self.registration_offload.cancel_ue(step);
@@ -388,6 +400,9 @@ impl NgapServer {
             }
             StepResult::Placement(placed) => {
                 Box::pin(self.apply_placement(association_id, ue, ran_ue_ngap_id, *placed)).await
+            }
+            StepResult::Sms(outcome) => {
+                Box::pin(self.apply_sms(association_id, ue, ran_ue_ngap_id, outcome)).await
             }
             StepResult::Reallocation(outcome) => {
                 let connection = Some((association_id, ran_ue_ngap_id));
@@ -592,7 +607,7 @@ async fn within<T>(
 }
 
 /// [`udm_or_selected`], or the default when none is found by `until`.
-async fn udm_by(
+pub(super) async fn udm_by(
     until: tokio::time::Instant,
     udm: Option<(String, u16)>,
     service: crate::sbi_path::SbiServiceType,

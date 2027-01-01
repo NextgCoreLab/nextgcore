@@ -536,6 +536,8 @@ pub struct UlNasTransport {
 pub enum UlTransportAction {
     /// Route the N1 SM container to the SMF (PSI included)
     RouteToSmf { psi: u8 },
+    /// SMS (TS 24.501 §5.4.5.2.3 b)), for the SMSF that serves the UE.
+    ForwardSmsToSmsf { message: crate::sms::Message },
     /// Container accepted, no routing target available in this deployment:
     /// reply with DL NAS Transport echoing the container with
     /// 5GMM cause #90 "payload was not forwarded" (Section 5.4.5.3.1)
@@ -566,8 +568,8 @@ pub enum UlTransportAction {
 /// Handle UL NAS transport (TS 24.501 Section 8.2.10)
 ///
 /// All payload container types are accepted. The PDU session ID is only
-/// mandatory for N1 SM information containers. SMS and multiple payloads have no
-/// forwarding path in this deployment, so the spec-mandated abnormal action (DL NAS
+/// mandatory for N1 SM information containers. Multiple payloads, and an SMS of a UE without
+/// an SMSF, have no forwarding path, so the spec-mandated abnormal action (DL NAS
 /// Transport with cause #90) is requested. The acknowledgements of steering of roaming
 /// and of a UE parameters update are taken before this (`steering.rs`).
 pub fn handle_ul_nas_transport(
@@ -652,6 +654,11 @@ pub fn handle_ul_nas_transport(
             );
             Ok(UlTransportAction::ForwardUpdpToPcf {
                 container: transport.payload_container.clone(),
+            })
+        }
+        payload_container_type::SMS if amf_ue.sms.smsf.is_some() => {
+            Ok(UlTransportAction::ForwardSmsToSmsf {
+                message: crate::sms::Message(transport.payload_container.clone()),
             })
         }
         payload_container_type::SMS

@@ -68,6 +68,7 @@ pub mod slice_information; // what the NSSF says of them (TS 23.501 §5.15.14)
 pub mod slice_mapping; // the home S-NSSAIs of a roamer's slices (TS 23.501 §5.15.6)
 pub mod slice_selection; // the slices of a UE (TS 23.501 §5.15.5.2.1)
 pub mod smf_selection; // the DNN of a PDU session (TS 23.501 §5.6.1)
+pub mod sms; // SMS over NAS: the SMSF of a UE (TS 23.502 §4.13.3)
 pub mod snpn; // Rel-16: SNPN authentication (TS 23.501 §5.30)
 mod steering;
 pub mod timer;

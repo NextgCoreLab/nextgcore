@@ -519,7 +519,8 @@ pub fn build_registration_accept_for_sessions(
     // context and the UDM interaction, not what the UE may ask for.
     let emergency_registered = amf_ue.registration_type == registration_type::EMERGENCY;
     let registration_result = nextgcore_ftypes::RegistrationResult {
-        sms_allowed: false,
+        // TS 24.501 §5.5.1.2.4: only when the SMSF has confirmed it.
+        sms_allowed: amf_ue.sms.smsf.is_some(),
         emergency_registered,
         // The UE was admitted by the checks for any UE, so it has normal service.
         disaster_roaming_as_normal: amf_ue.disaster_roaming,

@@ -456,6 +456,7 @@ mod running_authentication;
 pub(crate) mod sdm_subscription;
 mod serving_network;
 pub(crate) mod slice_group_updates;
+mod sms_over_nas;
 pub(crate) mod subscribed_slices_change;
 pub mod udm_restoration;
 /// #686: UE contexts survive an AMF restart.
@@ -1787,6 +1788,9 @@ pub struct UeNasContext {
     /// belongs to is created later in the procedure, and because it must survive the
     /// authentication round trips in between.
     ue_policy_container: Option<Vec<u8>>,
+    /// What the REGISTRATION REQUEST being answered says about SMS over NAS. Taken by
+    /// `begin_sms`, before the Registration Accept.
+    sms_asked: Option<sms_over_nas::Asked>,
     /// The PDU session status / Uplink data status of the mobility or periodic
     /// REGISTRATION REQUEST being answered (#759, TS 24.501 §5.5.1.3.4). Taken by
     /// `send_registration_accept`, which releases and re-activates the sessions
@@ -2055,6 +2059,7 @@ fn put_back_reauthentication(
     // The request.
     live.suci = kept.suci;
     live.ue_policy_container = kept.ue_policy_container;
+    live.sms_asked = kept.sms_asked;
     live.registration_session_ies = kept.registration_session_ies;
     live.registration_follow_on = kept.registration_follow_on;
     live.left_cm_idle = kept.left_cm_idle;
@@ -2631,6 +2636,7 @@ impl UeNasContext {
             ics_requested_psis: Vec::new(),
             registration_accept_sent: false,
             ue_policy_container: None,
+            sms_asked: None,
             registration_session_ies: None,
             slices_reselected: None,
             gnb_owes_slices: false,
@@ -7422,6 +7428,7 @@ impl NgapServer {
                 log::info!("Periodic Registration Update from UE {amf_ue_ngap_id}");
                 self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
                     s.amf_ue.power_saving_asked = req.power_saving;
+                    s.sms_asked = Some(req.sms_asked());
                 });
                 let then = eps_algorithms::AfterControl::Update {
                     requested: Vec::new(),
@@ -10252,6 +10259,9 @@ impl NgapServer {
             .refuse_update_here(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
             .await?
         {
+            return Ok(());
+        }
+        if self.begin_sms(amf_ue_ngap_id) {
             return Ok(());
         }
         self.end_policies_of_emergency_registered(amf_ue_ngap_id);
@@ -14645,9 +14655,10 @@ impl NgapServer {
     }
 
     /// End what this AMF keeps going for a UE it no longer serves: the policy associations
-    /// on its record, its NSACF count, its paging and its EPS bearer identities.
+    /// on its record, its SMSF, its NSACF count, its paging and its EPS bearer identities.
     fn end_ue_work(&mut self, amf_ue_ngap_id: u64) {
         self.terminate_policy_associations(amf_ue_ngap_id);
+        self.end_sms_of(amf_ue_ngap_id);
         self.count_out_at_nsacf(amf_ue_ngap_id);
         // #1650: a deregistered UE is paged no more. Before the remove below, which
         // drops the SUPI a queued downlink's notification names.
@@ -14747,7 +14758,10 @@ impl NgapServer {
     ) {
         match superseded_by {
             Some(new_ue) => self.offload_superseded_releases(amf_ue_ngap_id, new_ue),
-            None => self.release_all_pdu_sessions(amf_ue_ngap_id).await,
+            None => {
+                self.leave_sms_to_new_amf(amf_ue_ngap_id);
+                self.release_all_pdu_sessions(amf_ue_ngap_id).await;
+            }
         }
         self.deregistered_ue_cleanup(amf_ue_ngap_id);
         self.drop_connection_and_entries(amf_ue_ngap_id, state, release_n2)
@@ -15325,6 +15339,9 @@ impl NgapServer {
                     self.ul_transports.remove(&key);
                 }
                 handled?;
+            }
+            Ok(crate::gmm_handler::UlTransportAction::ForwardSmsToSmsf { message }) => {
+                self.forward_ul_sms(amf_ue_ngap_id, message);
             }
             Ok(crate::gmm_handler::UlTransportAction::PayloadNotForwarded) => {
                 // DL NAS TRANSPORT with the original payload + cause #90
@@ -19326,6 +19343,22 @@ impl NgapServer {
                         .await
                     {
                         log::warn!("5GMM #90 DL NAS send failed: {e}");
+                    }
+                }
+                crate::context::PositioningDlKind::SmsToUe { message } => {
+                    let sms = crate::gmm_handler::payload_container_type::SMS;
+                    let plain =
+                        gmm_build::build_dl_nas_transport(None, sms, &message.0, None, None);
+                    let ue = item.amf_ue_ngap_id;
+                    // Never in the clear.
+                    let nas = plain.and_then(|plain| self.protect_nas(ue, &plain));
+                    let Some(nas) = nas else {
+                        log::warn!("SMS for UE {ue} not built or not protected; dropped");
+                        continue;
+                    };
+                    let sent = self.send_nas_pdu(association_id, ue, ran_ue_ngap_id, &nas);
+                    if let Err(e) = sent.await {
+                        log::warn!("SMS for UE {ue} not sent: {e}");
                     }
                 }
                 crate::context::PositioningDlKind::UePolicyToUe { updp_pdu } => {
@@ -28249,6 +28282,8 @@ struct ParsedRegistrationRequest {
     /// The NG-RAN-RCU bit of the 5GS update type IE (IEI 0x53, octet 3 bit 2, TS 24.501
     /// §9.11.3.9A), a non-cleartext IE: the radio capability of the UE changed.
     radio_capability_update: bool,
+    /// The SMS requested bit of the same IE (octet 3 bit 1).
+    sms_requested: bool,
     /// EPS NAS message container contents (IEI 0x70, TLV-E, TS 24.501 §9.11.3.24).
     ///
     /// #116: previously skipped. Per §5.5.1.2.2 a UE arriving from EPS puts an
@@ -28318,6 +28353,7 @@ impl ParsedRegistrationRequest {
         // difference to a wrong baseline.
         state.ue_policy_container = self.ue_policy_container().map(|c| c.to_vec());
         state.registration_follow_on = self.follow_on_request;
+        state.sms_asked = Some(self.sms_asked());
     }
 
     /// The payload container's contents when it is a UE policy container.
@@ -29327,6 +29363,7 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                 let len = nas[pos + 1] as usize;
                 if len > 0 && pos + 2 + len <= nas.len() {
                     req.radio_capability_update = nas[pos + 2] & 0x02 != 0;
+                    req.sms_requested = nas[pos + 2] & 0x01 != 0;
                 }
                 pos += 2 + len;
             }
@@ -30677,6 +30714,8 @@ mod tests {
     /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
     mod slice_selection_tests;
     mod smf_selection_tests;
+    /// #3865: SMS over NAS.
+    mod sms_over_nas_tests;
     /// #3494: steering of roaming through the AMF.
     mod steering_tests;
     /// #3912: the subscribed slices of a registered UE that change.
@@ -31321,6 +31360,7 @@ mod tests {
             nas.extend_from_slice(&[0x53, 0x01, octet]);
             let req = parse_registration_request_pdu(&nas).expect("parse");
             assert_eq!(req.radio_capability_update, needed, "{octet:#04x}");
+            assert_eq!(req.sms_requested, octet & 1 != 0, "{octet:#04x}");
         }
     }
 

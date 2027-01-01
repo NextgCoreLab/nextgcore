@@ -53,6 +53,7 @@ pub(super) struct Rig {
     _ausf_env: AusfEnvGuard,
     _strategy: tokio::sync::MutexGuard<'static, ()>,
     _pages: tokio::sync::MutexGuard<'static, ()>,
+    _positioning: Option<tokio::sync::MutexGuard<'static, ()>>,
     _deregistrations: tokio::sync::MutexGuard<'static, ()>,
     _smf: super::SmfEnvGuard,
     _nsac: tokio::sync::MutexGuard<'static, ()>,
@@ -88,6 +89,15 @@ fn sm_ref(id: u64) -> String {
 
 impl Rig {
     pub(super) async fn new() -> Self {
+        Self::with(false).await
+    }
+
+    /// [`Self::new`], for a test that uses the positioning downlink queue.
+    pub(super) async fn with_positioning() -> Self {
+        Self::with(true).await
+    }
+
+    async fn with(positioning: bool) -> Self {
         let sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
         let ctx = crate::test_support::CONTEXT_GUARD.lock().await;
         let downlinks = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
@@ -100,6 +110,10 @@ impl Rig {
         let (ausf, ausf_port) = authenticating_ausf().await;
         let ausf_env = AusfEnvGuard::acquire(ausf_port).await;
         let deregistrations = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
+        let positioning = match positioning {
+            true => Some(crate::test_support::POSITIONING_DL_LOCK.lock().await),
+            false => None,
+        };
         let pages = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
         let strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
         let (nsacf, nsacf_port, counted) =
@@ -116,6 +130,7 @@ impl Rig {
             _ausf_env: ausf_env,
             _strategy: strategy,
             _pages: pages,
+            _positioning: positioning,
             _deregistrations: deregistrations,
             _smf: smf,
             _nsac: nsac,
