@@ -48,6 +48,7 @@ submit-udl-too-long | built | tp-data | ms-n | 01 05 05a12143f5 00 00 08 e8329bf
 submit-udl-too-small| built | tp-data | ms-n | 01 05 05a12143f5 00 00 02 e8329bfd06 | refused
 submit-udh-too-long | built | tp-data | ms-n | 41 05 05a12143f5 00 04 03 030001 | refused
 submit-udh-septets  | built | tp-data | ms-n | 41 05 05a12143f5 00 00 0a 080406000000000000 | refused
+submit-udh-missing  | built | tp-data | ms-n | 41 05 05a12143f5 00 00 00 | refused
 submit-long-address | built | tp-data | ms-n | 01 05 1591 1111111111111111111111 00 00 00 | refused
 submit-vp-reserved  | built | tp-data | ms-n | 09 05 05a12143f5 00 00 04000000000000 00 | refused
 submit-vp-extended  | built | tp-data | ms-n | 09 05 05a12143f5 00 00 81010000000000 00 | refused
