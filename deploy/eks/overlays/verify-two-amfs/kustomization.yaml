@@ -14,15 +14,15 @@
 #   lines.txt          the log lines that the cases look for, as they are in the sources
 #   scenario.sh        the run; see its header
 #   cases.sh           the steps of each case
-#   production.sh      those of the cases production-*
 #   cut.pl             ends a gNB while its AMF is busy with a registration
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's); cluster.py is the
 #                      kubectl they use
 #
-# The first AMF and the other NFs are those of the demo base, but for one thing: the NFs ask for
-# access tokens. An AMF gives and takes a UE only to and from an AMF that it can verify, which
-# the token names. The case amf-of-slices is without tokens. The pods of the SMF and of the second AMF
-# share their process namespace, so that scenario.sh can stop the program for a moment: PID 1 takes no SIGSTOP. ClusterIP only, no host path
+# The first AMF and the other NFs are those of the demo base, with the `production` SBI profile
+# (components/production-sbi), and the NFs of this overlay have it too: an AMF gives and takes a UE
+# only to and from an AMF that it knows by its certificate, and the SMF, the PCF and the UDM look at
+# that as well. The pods of the SMF and of the second AMF share their process namespace, so that
+# scenario.sh can stop the program for a moment: PID 1 takes no SIGSTOP. ClusterIP only, no host path
 # but the UE's /dev/net/tun and no node change, so EKS, kind and OpenShift run the same render.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -34,15 +34,10 @@ resources:
   - ue-two.yaml
   - mbsmf.yaml
   - nsacf.yaml
+components:
+  - ../../components/production-sbi
 patches:
   - path: nrf.yaml
-  - target:
-      kind: Deployment
-      name: amf|amf-2|ausf|nssf|pcf|smf|udm
-    patch: |-
-      - op: add
-        path: /spec/template/spec/containers/0/env/-
-        value: {name: NEXTGCORE_SBI_OAUTH2_REQUIRE, value: "1"}
   - target:
       kind: Deployment
       name: smf

@@ -6,7 +6,8 @@
 ue registered          Received Registration Accept: UE is now
 ue registering         Sending Registration Request ({:?}), len={}, cleartext_only={}, initial_protected={}
 ue session-active      PDU Session {psi} is now ACTIVE
-ue rrc-released        RRC connection released
+# Once for each release: "RRC connection released" comes from the RRC and from the NAS.
+ue rrc-released        Received RRC Release from cell {cell_id}
 ue handed-over         Handover successful: {} -> {}
 ue t304-end            T304 expired: could not synchronise with the target cell
 ue old-keys            T304 expired: reverted to the source PCell's KgNB and NCC {}
@@ -18,17 +19,20 @@ gnb returned           UE[{ue_id}] returned to the source by RRC re-establishmen
 amf transfer           UEContextTransfer: reason={reason}, accessType={access_type}, {} sessions
 amf transfer-status    RegistrationStatusUpdate: {transfer_status}
 amf dereg-notify       Deregistration notify: reason={:?}, access={:?}
-amf paged              Paging sent to {sent}/{} gNB(s) {scope}:
 amf challenged         Authentication Request sent to UE {amf_ue_ngap_id}
 amf service-accept     Service Accept sent to UE {amf_ue_ngap_id}
 amf accept-in-setup    Service Accept in Initial Context Setup with {} PDU session(s)
 amf not-taken          UE {id}: AMF {} hands it over; PDU sessions not taken: {not_taken:?}
+amf handovers-off      CreateUEContext refused: handovers between AMFs are off
+amf gone-to            UE {ue_id} is at AMF {} now
 amf arrival-ended      UE {id}: the handover from another AMF has ended: {:?}
 amf taken-over         taken over from AMF instance it was stored by, as UE {id}
 amf allowed            UE {amf_ue_ngap_id}: Allowed NSSAI [{}], rejected for the PLMN [{}], for the registration area [{}]
 amf handover-failed    UE {id}: the handover to another AMF has failed: {why}
 amf passed-on          UE {amf_ue_ngap_id}: AMF {} serves its slices [{}]: its registration goes on there
 amf passed-to-it       UE {id}: its registration goes on here
+amf served-elsewhere   UE {ue_id}: another AMF serves it: waiting for its RegistrationStatusUpdate
+amf turned-down        UE {amf_ue_ngap_id}: the other AMF does not take it: {why}
 amf left-open          AMF {amf} leaves open what became of a registration ({why}): it gets no other one for {} s
 amf implicit           Implicit deregistration timer expired for UE {amf_ue_ngap_id}:
 amf purged             Nudm_UECM amf-3gpp-access purge OK
@@ -37,6 +41,9 @@ amf policy-ended       Npcf_AMPolicyControl_Delete OK (polAssoId={pol_asso_id})
 amf nsac-refused       NSACF admitted no S-NSSAI of the Allowed NSSAI; rejecting the registration with 5GMM #62
 amf nsacf-of-plmn      the NRF knows no NSACF for NSAC service area {area:?} and {slice}: the one for the entire PLMN is taken
 amf mbs-set-up         Broadcast MBS session {}: NG-RAN node {:#x} {}
+pcf moved              {operation}: AMF relocation, the association now belongs to {caller}
 smf serving            SM Context Update for ref={sm_context_ref}: serving AMF is now {serving_nf_id}
 smf nsacf-of-plmn      the NRF knows no NSACF for NSAC service area {area:?} and {slice}: the one for the entire PLMN is taken
+upf session-deleted    Session {upf_seid:#x} deleted
 smf release            SM Context Release request for ref={sm_context_ref}
+smf status-notify      SmContextStatusNotification ({resource_status}) → {status_uri}: status={}

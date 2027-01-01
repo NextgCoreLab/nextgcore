@@ -20,9 +20,6 @@ SCENARIO = os.path.join(os.environ['OUT'], 'scenario')
 FIRST, SECOND = 'amf', 'amf-2'
 ID = {FIRST: '6b1d7e3c-0000-4000-8000-000000000af0', SECOND: '6b1d7e3c-0000-4000-8000-000000000af2'}
 PRIMARY, NORTH, SOUTH = 'nsacf', 'nsacf-north', 'nsacf-south'
-# The environments of the Deployments, as test-scenario.sh has them from the render.
-ENVIRONMENTS = json.load(open(os.environ['FILES'] + '/environments.json'))
-NFS = ('nrf', 'udr', 'udm', 'ausf', 'nssf', 'pcf', 'bsf', 'smf', FIRST, SECOND)
 LINES = {}
 for text in open(HERE + '/lines.txt'):
     if not text.startswith('#') and text.strip():
@@ -80,28 +77,6 @@ class Cluster(dict):
     def of(self, amf):
         return self.config('amf.yaml' if amf == FIRST else 'two-amf.yaml')
 
-    def environment(self, nf):
-        return {e['name']: e.get('value') for e in self['environments'].get(nf, ENVIRONMENTS[nf])}
-
-    def in_production(self):
-        """Whether each NF has the profile, its own certificate and an address that this names."""
-        profiles = {self.environment(nf)['NEXTGCORE_SBI_PROFILE'] for nf in NFS}
-        if profiles == {'dev'}:
-            return False
-        for nf in NFS:
-            env, certs = self.environment(nf), '/etc/nextgcore/certs/'
-            files = [env['NEXTGCORE_SBI_TLS_' + n] for n in ('CA', 'CERT', 'KEY', 'CLIENT_CERT', 'CLIENT_KEY')]
-            if files != [certs + f for f in ('ca.crt', f'{nf}.crt', f'{nf}.key', f'{nf}.crt', f'{nf}.key')] or len(profiles) > 1:
-                raise SystemExit(f'{nf} has not the files of the profile')
-            wanted = FIRST if nf == SECOND and self.case('production-other-amf') else nf
-            if nf != 'nrf' and (env['NEXTGCORE_SBI_ADVERTISE'] != wanted
-                                or env['NEXTGCORE_SBI_TOKEN_ISSUERS'] != '6b1d7e3c-0000-4000-8000-0000000000f0'):
-                raise SystemExit(f'{nf} has not the names of the profile')
-            for name, host in env.items():
-                if re.fullmatch('(AUSF|SMF|UDM|UDR)_SBI_ADDR', name) and host != name.split('_')[0].lower():
-                    raise SystemExit(f'{nf}: {name} is {host}')
-        return True
-
     def ue_has(self, text):
         return text in self.config('two-ue.yaml')
 
@@ -143,6 +118,9 @@ class Cluster(dict):
         if not self['pods'].get(PRIMARY):
             return True
         area = NORTH if amf == FIRST else SOUTH
+        if moves and amf == SECOND and (fault('source-first') or fault('place-in-both')):
+            self['taken'].append([SOUTH, 'ue', 'own'])
+            return True
         if f'nsac_service_area: {area[6:]}' not in self.of(amf):
             raise SystemExit(f'{amf} has not its area')
         if not self['pods'][area]:
@@ -150,6 +128,8 @@ class Cluster(dict):
                 self.say(amf, 'nsacf-of-plmn', '"north"')
             self['taken'] += [] if fault('no-fallback') else [[PRIMARY, 'ue', 'own']]
             return True
+        if not self['pods'][SOUTH] and (fault('source-first') or fault('place-in-none')):
+            area = PRIMARY
         if [t for t in self['taken'] if t[:2] == [area, 'ue']] and not fault('never-full'):
             if not moves:
                 self.say(amf, 'nsac-refused')
@@ -202,10 +182,7 @@ class Cluster(dict):
 
     def with_slices(self):
         """The UE registers with SST 1, 2 and 3, in amf-of-slices."""
-        settings = ('0', ['AMF_UNSAFE_ACCEPT_ANY_AMF=1', 'NEXTGCORE_SBI_OAUTH2_REQUIRE=0'])
-        if self.case('production-slices'):
-            settings = ('1', [])
-        if (self['tokens'], sorted(self['env'])) != settings or 'amf_set_id: "999-70-02-002"' not in self['nssf'] \
+        if self['env'] or 'amf_set_id: "999-70-02-002"' not in self['nssf'] \
                 or '- sst: 2' in self.of(FIRST) or '- sst: 2' not in self.of(SECOND) or 'sst: 3' not in self.config('two-ue.yaml'):
             raise SystemExit('the settings are not those of amf-of-slices')
         to = FIRST
@@ -228,16 +205,9 @@ class Cluster(dict):
 
     def started(self):
         n = self.ues()
-        # Only these two cases run without tokens: the first in all NFs, the other in the AMFs.
-        off = 'NEXTGCORE_SBI_OAUTH2_REQUIRE=0' in self['env']
-        if self['tokens'] != '1' and not self.case('amf-of-slices') \
-                or off and not (self.case('amf-of-slices') or self.case('broadcast')):
-            raise SystemExit('a case runs without tokens')
-        if self.in_production() != self['case'].startswith('production-'):
-            raise SystemExit('the profile is not that of the case')
-        if fault('interrupted-in-production') and self.in_production():
+        if fault('interrupted-elsewhere') and self['env']:
             os.kill(int(open(STUB + '/pid').read()), 15)
-        if self.case('amf-of-slices') or self.case('production-slices'):
+        if self.case('amf-of-slices'):
             self.with_slices()
             return
         if n > 1:
@@ -276,9 +246,10 @@ class Cluster(dict):
     def handover(self, to):
         ue, config = self['ue'], self.of(to)
         if 'inter_amf_handover: false' in config and not fault('taken-anyway'):
+            self.say(to, 'handovers-off')
             self.say('gnb-0', 'preparation-failed')
             return
-        if self.environment(SECOND)['NEXTGCORE_SBI_ADVERTISE'] == FIRST and not fault('any-server'):
+        if 'NEXTGCORE_SBI_ADVERTISE=amf' in self['env'] and not fault('any-server'):
             why = 'it names another one' if not fault('other-reason') else 'x'
             self.say(FIRST, 'handover-failed', 1, f'AMF {ID[SECOND]} was not given the UE: {why}' if why != 'x' else why)
             self.say('gnb-0', 'preparation-failed')
@@ -292,6 +263,7 @@ class Cluster(dict):
         self.say('ue', 'container', 0, algorithm, str(derived).lower())
         if lost:
             self.say('smf', 'release')
+        self.say(ue['amf'], 'gone-to', 1, ID[to])
         self.moves(to, 1 if lost else ue['sessions'])
         self.say('smf', 'serving', 1, ID[to] if not fault('smf-late') else ID[FIRST if to == SECOND else SECOND])
         if fault('challenged'):
@@ -318,7 +290,7 @@ class Cluster(dict):
         self.moves(SECOND, 1)
         self.say('ue', 'registered')
         self.say(FIRST, 'transfer-status', 'TRANSFERRED')
-        self.say(FIRST, 'dereg-notify', 'UeRegistrationAreaChange', 'ThreeGppAccess')
+        self.say(FIRST, 'served-elsewhere')
         self.say('smf', 'serving', 1, ID[SECOND])
         if fault('other-address'):
             ue['address'] = 3
@@ -335,14 +307,17 @@ class Cluster(dict):
             return
         if self['gnb-stopped']:
             self.say(FIRST, 'transfer', 'INIT_REG')
-            self.say(FIRST, 'dereg-notify', 'UeInitialRegistration', 'ThreeGppAccess')
-            if not fault('session-stays'):
+            self.say(FIRST, 'served-elsewhere')
+            if fault('ended-by-the-smf'):
+                self.say('smf', 'status-notify', 'RELEASED')
+            elif not fault('session-stays'):
                 self.say('smf', 'release')
             if not fault('still-there'):
                 self['at'][FIRST] = 0
             self.register(SECOND)
         else:
-            if not fault('second-keeps'):
+            if was == SECOND and not fault('second-keeps'):
+                self.say(was, 'dereg-notify', 'UeInitialRegistration', 'ThreeGppAccess')
                 self['at'][was] = 0
             stored = self.get('stored')
             self.register(FIRST)
@@ -364,13 +339,9 @@ class Cluster(dict):
         self.not_there()
 
     # --- the calls ---------------------------------------------------------------------------
-    def ping(self, by_ue):
+    def ping(self):
         ue = self['ue']
         answer = '3 packets transmitted, {} received, 0% packet loss'
-        if not by_ue:  # the downlink of an idle UE
-            if ue['state'] == 'idle' and not fault('not-paged'):
-                self.say(FIRST, 'paged')
-            return answer.format(0)
         if not ue.get('sessions') or fault('no-ping'):
             return answer.format(0)
         if ue['state'] == 'idle':
@@ -381,6 +352,8 @@ class Cluster(dict):
                 ue['amf'] = SECOND
                 self['at'][SECOND] = 1
                 self['stored'] = SECOND
+                for kind in ('AM',) if fault('one-policy') else ('AM', 'UE'):
+                    self.say('pcf', 'moved', f'Npcf_{kind}PolicyControl_Update', ID[SECOND])
             self.say(ue['amf'], 'accept-in-setup')
             ue['state'] = 'connected'
         return answer.format(3)
@@ -393,6 +366,8 @@ class Cluster(dict):
                 if sorted(self['env']) != ['AMF_IMPLICIT_DEREG_SECS=20', 'AMF_MOBILE_REACHABLE_SECS=20']:
                     raise SystemExit('the timers are not those of no-answer')
                 self.plan(40, 'runs_out')
+        elif pod == 'ue-two' and self['ue']['state'] == 'cut' and which == 'CONT' and not fault('not-back'):
+            self.register(FIRST)
         elif pod == SECOND:
             self['amf-2-stopped'] = which == 'STOP'
             if fault('interrupted') and which == 'STOP':
@@ -408,8 +383,12 @@ class Cluster(dict):
             if stopped and which == 'CONT':
                 self.say('smf', 'serving', 1, ID[SECOND])
                 self.say(FIRST, 'transfer-status', 'TRANSFERRED' if fault('moved-anyway') else 'NOT_TRANSFERRED')
-                if not fault('no-correction'):
-                    self.say('smf', 'serving', 1, ID[FIRST])
+                if not fault('session-stays'):
+                    self.say('upf', 'session-deleted')
+                self.say(SECOND, 'purged')
+                if not fault('still-there'):
+                    self['at'][FIRST] = 0
+                self['ue'].update(sessions=0, state='cut')
         return 'sent'
 
     def http(self, pod, args):
@@ -420,10 +399,11 @@ class Cluster(dict):
             n = [len([t for t in self['taken'] if t[:2] == [pod, what]]) for what in ('ue', 'session')]
             return json.dumps({'currentUes': n[0], 'currentPduSessions': n[1], 'maxUes': 1})
         if url.endswith('/nnsacf-nsac/v1/slices/ues'):
+            if json.loads(args[args.index('-d') + 1])['nfId'] != ID[FIRST]:
+                raise SystemExit('the NSACF is asked in the name of another NF')
             return self.other_ue(pod, args[args.index('-d') + 1])
         if url.endswith(':9090/metrics'):
-            return f'# HELP x\namf_registered_ue_count {self["at"].get(pod, 0)}\n' \
-                   f'nextgcore_nrf_registered {0 if fault("not-registered") and self.environment(pod)["NEXTGCORE_SBI_PROFILE"] != "dev" else 1}\n'
+            return f'# HELP x\namf_registered_ue_count {self["at"].get(pod, 0)}\nnextgcore_nrf_registered {0 if fault("not-registered") else 1}\n'
         if url.endswith('/imsi-999700000001001/context-data/amf-3gpp-access'):
             return json.dumps({'amfInstanceId': ID.get(self.get('udm'), '')})
         if url.endswith('/mbs-sessions/mbs-sess-1'):
@@ -435,8 +415,6 @@ class Cluster(dict):
         if 'mbs-sessions' in ' '.join(args):
             if args[args.index('-d') + 1].count('"tac"') != 2:
                 raise SystemExit('the area is not that of both gNBs')
-            if self['env'] != ['NEXTGCORE_SBI_OAUTH2_REQUIRE=0']:
-                return 'HTTP/2 201\r\n\r\n\n503'
             self.peers('0044', 2 if fault('created-twice') else 1)
             for amf in ID:
                 self.say(amf, 'mbs-set-up', 1, 77, 'failed the setup' if fault('setup-fails') else 'set up the session')
@@ -476,12 +454,16 @@ class Cluster(dict):
             return ID.get(self.get('stored'), 'undefined')
         pod, args = args[0].split('/')[-1].replace('gnb-two-', 'gnb-'), args[args.index('--') + 1:]
         ue = self['ue']
-        if args[0] == 'sh' and args[3:4] == ['own-sbi']:  # lib/own-sbi.sh
-            args = ['curl', *args[5:], f'http://10.0.0.9:7777/{args[4]}']
+        if args[0] == 'sh' and args[3:4] == ['ask-as']:  # of scenario.sh, by the NF that may ask
+            nf, own, kind, peer, peer_kind, path, *more = args[4:]
+            asked = {'udr': ('udm', 'UDM', 'UDR'), 'mbsmf': (FIRST, 'AMF', 'MB_SMF')}.get(peer, (FIRST, 'AMF', 'NSACF'))
+            if (nf, kind, peer_kind) != asked or nf != pod or own != {**ID, 'udm': '6b1d7e3c-0000-4000-8000-000000000d10'}[nf]:
+                raise SystemExit(f'{peer} does not answer {nf}')
+            return self.http(peer, [*more, f'https://{peer}:7777/{path}'])
         if args[0] == 'curl':
             return self.http(pod, args)
         if args[0] == 'ping':
-            return self.ping(pod == 'ue-two')
+            return self.ping()
         if args[0] == 'sh':
             return self.shell(pod, args)
         if args == ['rm', '/two/off']:
@@ -516,9 +498,6 @@ class Cluster(dict):
     def get_(self, args, joined):
         if args[0] == 'configmap':
             return self.config(re.search(r'\{\.data\.(\w+)\\\.yaml\}', joined)[1] + '.yaml')
-        if args[0] == 'deployment':
-            env = self['environments'].get(args[1], ENVIRONMENTS[args[1]])
-            return json.dumps({'spec': {'template': {'spec': {'containers': [{'env': env}]}}}})
         app = re.search(r'app\.kubernetes\.io/name=([\w-]+)', joined)
         if app and app[1] == 'mongodb':
             return 'mongodb-0'
@@ -542,29 +521,19 @@ class Cluster(dict):
             return self.get_(rest, joined)
         if verb == 'scale':
             return self.scale(rest[0].split('/')[1], int(rest[1].split('=')[1]))
-        if verb == 'patch' and rest[0] == 'deployment':
-            (change,) = json.loads(args[-1])
-            if (change['op'], change['path']) != ('replace', '/spec/template/spec/containers/0/env'):
-                raise SystemExit(f'patch: {change}')
-            self['environments'][rest[1]] = change['value']
-            if change['value'] == ENVIRONMENTS[rest[1]]:
-                del self['environments'][rest[1]]
-            self['nssf'] = self.config('nssf.yaml')
-            return ''
         if verb == 'patch':
             prefix = 'two-' if rest[1] == 'verify-two-amfs' else ''
             for key, text in json.loads(args[-1])['data'].items():
                 open(f'{STUB}/{prefix}{key}', 'w').write(text)
             return ''
         if verb == 'set':
-            names = [r for r in rest[1:] if r.startswith('deployment/')]
-            if 'deployment/udm' in names:
-                if len(names) != 5:
-                    raise SystemExit(f'not all have the tokens off: {names}')
-                self['tokens'] = rest[-1].split('=')[1]
-                self['nssf'] = self.config('nssf.yaml')
+            names = [r.split('/')[1] for r in rest if r.startswith('deployment/')]
+            if names == [SECOND] and rest[-1] == 'NEXTGCORE_SBI_ADVERTISE=amf-2':
+                self['env'].remove('NEXTGCORE_SBI_ADVERTISE=amf')
                 return ''
-            self['env'] = [e for e in rest[3:] if not e.endswith('-') and e != 'NEXTGCORE_SBI_OAUTH2_REQUIRE=1']
+            if names != [FIRST, SECOND]:
+                raise SystemExit(f'set env: {names}')
+            self['env'] = [e for e in rest[3:] if not e.endswith('-')]
             return ''
         if verb == 'rollout' and rest[0] == 'status':
             return ''
@@ -579,7 +548,7 @@ class Cluster(dict):
 
 NEW = {'pods': {FIRST: 1, SECOND: 0, 'gnb-two': 0, 'ue-two': 0, 'mbsmf': 0, PRIMARY: 0, NORTH: 0, SOUTH: 0}, 'logs': {}, 'ue': {}, 'restarts': 0, 'env': [],
        'at': {FIRST: 0, SECOND: 0}, 'plans': [], 'taken': [], 'silent': False,
-       'smf-stopped': False, 'gnb-stopped': False, 'amf-2-stopped': False, 'tokens': '1', 'environments': {}, 'nssf': ''}
+       'smf-stopped': False, 'gnb-stopped': False, 'amf-2-stopped': False, 'nssf': ''}
 
 
 def model(args):
@@ -590,7 +559,7 @@ def model(args):
         case = open(SCENARIO + '/case').read().strip() if os.path.exists(SCENARIO + '/case') else ''
         if case != cluster.get('case'):  # each begins anew, but for the log of the SMF
             smf = cluster['logs'].get('smf', 'an old line\n')
-            stays = {k: cluster[k] for k in ('pods', 'tokens', 'environments', 'nssf')}
+            stays = {k: cluster[k] for k in ('pods', 'nssf')}
             cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={'smf': smf}, **stays)
         cluster.due()
         answer = cluster.call(args)
