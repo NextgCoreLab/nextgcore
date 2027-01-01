@@ -111,11 +111,18 @@ async fn a_message_waits_over_a_restart_of_the_smsf() {
     // The file is free when the last task of the old one has ended.
     tokio::time::sleep(Duration::from_millis(600)).await;
     let smsf = core.smsf(Some(&file)).await;
+    let waiting = |count: usize| {
+        let text = crate::metrics::render_prometheus(0, smsf.store.messages.count());
+        text.contains(&format!("\nsmsf_messages_waiting {count}\n"))
+    };
+    assert!(waiting(1));
     let bob = Phone::new(&core, &smsf, BOB);
     bob.switch_on().await;
     assert_eq!(text(bob.takes().await), "hello");
     let alice = Phone::new(&core, &smsf, ALICE);
     assert_eq!(reported(alice.takes().await).status, Status::RECEIVED);
+    is_empty(&smsf).await;
+    assert!(waiting(0));
 }
 
 #[tokio::test]
@@ -177,7 +184,8 @@ async fn a_cp_ack_without_an_rp_ack_is_no_delivery() {
         user_data: None,
     };
     bob.says_rp(ti.of_peer(), &other);
-    bob.gets_ack(ti).await;
+    // So the UE has not said the last word yet.
+    assert!(core.next_for(BOB).await == (CpMessage::Ack { ti }, false));
     attempts(&alice.smsf, 1).await;
     assert!(core.got(BOB).is_none(), "no CP-DATA again after a CP-ACK");
 }
