@@ -330,6 +330,16 @@ if args[:2] == ['exec', 'deploy/callers']:
 if args[0] == 'exec' and 'nextgcore_nrf_registered' not in text and text.endswith('http://127.0.0.1:9090/metrics'):
     if args[1] == 'deploy/amf' and at_front() and not at_nrf_2():
         end('nextgcore_nrf_registered 0')
+    if args[1] == 'deploy/smf':
+        # As a cluster gives it: the SMF has 11 kB after this line, and they come in a second part.
+        save()
+        print('nextgcore_nrf_registered 1', flush=True)
+        time.sleep(0.1)
+        try:
+            print('# the rest', flush=True)
+        except BrokenPipeError:
+            os._exit(1)
+        end()
     end(f'nextgcore_nrf_registered {0 if fault("never-registers") and args[1] == "deploy/mbsmf" else 1}')
 if args[:2] == ['exec', 'deploy/ue']:
     assert args[2:5] == ['-c', 'ue', '--'], args

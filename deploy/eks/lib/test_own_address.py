@@ -51,6 +51,11 @@ ASKS_LOOPBACK = {
 }
 
 
+def leaves_log(text):
+    """The commands that do, each on one line: a pipe often stands on a line of its own."""
+    return LEAVES_LOG.findall(re.sub(r"[ \t]*\\\n[ \t]*", " ", text))
+
+
 def uses(text):
     """How many lines ask an SBI at 127.0.0.1, without the comment lines."""
     return sum(1 for line in text.splitlines()
@@ -132,12 +137,14 @@ class OwnAddress(unittest.TestCase):
     def test_a_log_is_read_to_its_end(self):
         self.assertTrue(LEAVES_LOG.search('  log_of smf | grep -qE -- "$2"'))
         self.assertTrue(LEAVES_LOG.search("  on amf curl -sf http://127.0.0.1:9090/metrics 2>/dev/null | grep -qx 'up 1'"))
+        self.assertTrue(leaves_log("  on smf curl -sf http://127.0.0.1:9090/metrics 2>/dev/null \\\n    | grep -qx 'up 1'\n"))
+        self.assertFalse(leaves_log("curl -sf http://127.0.0.1:9090/metrics \\\n  | grep -x 'up 1' >/dev/null\n"))
         self.assertFalse(LEAVES_LOG.search('# never `logs | grep -q`\nlog_of smf | grep x >/dev/null\n'
                                            'curl -s http://127.0.0.1:9090/metrics | grep -x "up 1" >/dev/null\n'
                                            'wait_for 9 sh -c "kubectl logs deploy/smf | grep -q x"'))
         for p in [*EKS.rglob("*.sh"), *(EKS.parent.parent / "k8s").rglob("*.sh")]:
             if not p.name.startswith("test"):
-                self.assertEqual(LEAVES_LOG.findall(p.read_text()), [], f"{p}: use `grep ... >/dev/null`")
+                self.assertEqual(leaves_log(p.read_text()), [], f"{p}: use `grep ... >/dev/null`")
         line = next(x for x in (EKS / "lib/verify.sh").read_text().splitlines() if x.startswith("in_log()"))
         long = "set -o pipefail\nlog_of() { echo found; seq 200000; }\n" + line + "\n"
         self.assertEqual(subprocess.run(["bash", "-c", long + "in_log smf found"]).returncode, 0)
