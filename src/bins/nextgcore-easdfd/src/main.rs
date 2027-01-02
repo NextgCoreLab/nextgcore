@@ -629,8 +629,17 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| "/etc/nextgcore/tls/server.crt".into()),
         )
     });
+    // #1322: the advertised host, never a wildcard.
+    let registration_host = nrf_registration_host(
+        &sbi_addr,
+        sbi_port,
+        args.sbi_advertise.as_deref(),
+        std::env::var(nextgcore_core::sockaddr::SBI_ADVERTISE_ENV)
+            .ok()
+            .as_deref(),
+    );
     let sbi_server_config = easdf_server_config(
-        SbiServerConfig::new(addr),
+        SbiServerConfig::new(addr).with_advertised_host(registration_host.as_deref().ok()),
         tls,
         sbi_profile,
         &nextgcore_sbi::security::SbiSecurityPolicy::for_profile(sbi_profile),
@@ -703,17 +712,9 @@ async fn main() -> Result<()> {
     // (registration failure is non-fatal, mirroring nwdafd/nefd).
     let sbi_ctx = nextgcore_sbi::context::global_context();
     sbi_ctx.set_nrf_uri(&nrf_uri).await;
-    // #1322: the advertised host, never a wildcard.
     // #1482: a failed attempt is retried in the background, and the heartbeat
     // starts after the one that succeeds.
-    match nrf_registration_host(
-        &sbi_addr,
-        sbi_port,
-        args.sbi_advertise.as_deref(),
-        std::env::var(nextgcore_core::sockaddr::SBI_ADVERTISE_ENV)
-            .ok()
-            .as_deref(),
-    ) {
+    match registration_host {
         Ok(host) => {
             let id = nf_instance_id.clone();
             nextgcore_sbi::heartbeat::register_or_retry(
