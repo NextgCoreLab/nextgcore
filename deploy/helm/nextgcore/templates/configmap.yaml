@@ -120,8 +120,8 @@ data:
         ue: {{ .Values.global.max.ue }}
     smf:
       {{- if include "nextgcore.ims" . }}
-      # The init container pcscf-address puts the address in.
-      ims: [{dnn: {{ .Values.ims.dnn }}, p_cscf: [PCSCF_ADDRESS]}]
+      # The pod of the UPF. The SMF looks the name up, so it follows a new pod.
+      ims: [{dnn: {{ .Values.ims.dnn }}, p_cscf: [{{ include "nextgcore.pcscfHost" . }}]}]
       {{- end }}
       sbi:
         server:

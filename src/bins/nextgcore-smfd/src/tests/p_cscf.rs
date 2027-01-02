@@ -4,8 +4,11 @@
 use super::ipv6_sessions::{accepted, tunnel_to, Configured, POOLS};
 use super::session_modification::part;
 use super::*;
-use crate::p_cscf::parse;
+use crate::p_cscf::stand_in::{lookups, set, Dns};
+use crate::p_cscf::{for_ue, parse, Asked};
 use policy::pdu_session_type::{IPV4, IPV4V6, IPV6};
+use std::time::Duration;
+use tokio::time::{advance, Instant};
 
 /// `smf.ims`, until it drops.
 struct Ims;
@@ -15,6 +18,11 @@ impl Ims {
         let entries = parse(serde_yaml::from_str(yaml).unwrap()).unwrap();
         smf_self().write().unwrap().ims = entries;
         Ims
+    }
+
+    /// For the DNN `ims`, the values of `p_cscf`.
+    fn of(p_cscf: &str) -> Self {
+        Self::new(&format!("[{{dnn: ims, p_cscf: [{p_cscf}]}}]"))
     }
 }
 
@@ -189,13 +197,24 @@ fn the_configuration_is_checked_3866() {
     assert!(load("").unwrap().ims.is_empty());
     let entries = load(&format!("  ims: {IMS}\n")).unwrap().ims;
     assert_eq!(entries, parse(serde_yaml::from_str(IMS).unwrap()).unwrap());
+    let named = "  ims: [{dnn: ims, p_cscf: [pcscf.ims-1.example.com., pcscf, 192.0.2.7]}]\n";
+    assert_eq!(load(named).unwrap().ims.len(), 1);
     for (yaml, why) in [
         ("[{dnn: ims, p_cscf: [10.60.0.7, 10.60.0]}]", "'10.60.0'"),
         (
             "[{dnn: ims, p_cscf: ['10.60.0.7:5060']}]",
             "'10.60.0.7:5060'",
         ),
-        ("[{dnn: ims, p_cscf: [pcscf.example.com]}]", "'pcscf."),
+        (
+            "[{dnn: ims, p_cscf: ['pcscf.example.com:5060']}]",
+            "'pcscf.",
+        ),
+        ("[{dnn: ims, p_cscf: [p_cscf.example.com]}]", "'p_cscf."),
+        ("[{dnn: ims, p_cscf: ['']}]", "''"),
+        ("[{dnn: ims, p_cscf: [pcscf..example]}]", "'pcscf..example'"),
+        ("[{dnn: ims, p_cscf: [-pcscf.example]}]", "'-pcscf.example'"),
+        ("[{dnn: ims, p_cscf: [pcscf.10]}]", "'pcscf.10'"),
+        ("[{dnn: ims, p_cscf: [a.example, A.example]}]", "twice"),
         ("[{dnn: ims, p_cscf: [0.0.0.0]}]", "'0.0.0.0'"),
         ("[{dnn: ims, p_cscf: [127.0.0.1]}]", "'127.0.0.1'"),
         ("[{dnn: ims, p_cscf: [255.255.255.255]}]", "'255."),
@@ -215,4 +234,217 @@ fn the_configuration_is_checked_3866() {
         let error = format!("{error:#}");
         assert!(error.contains(why), "{yaml}: {error}");
     }
+}
+
+fn has(addresses: &[&str]) -> Dns {
+    Dns::Has(addresses.iter().map(|a| a.parse().unwrap()).collect())
+}
+
+/// What a UE is told that asks for both IP versions and has the addresses `ue`.
+async fn told(dnn: &str, v4: bool, v6: bool) -> Vec<std::net::IpAddr> {
+    let ue = SessionAddress {
+        v4: v4.then_some([10, 45, 0, 2].into()),
+        v6: v6.then_some([0x20; 16].into()),
+    };
+    let asked = Asked::of(Some(&[&[0x80][..], &ASKS_V4, &ASKS_V6].concat()));
+    let mut rest = &for_ue(dnn, ue, asked).await[..];
+    let mut all = Vec::new();
+    while let [0, id, len, more @ ..] = rest {
+        let (value, next) = more.split_at(usize::from(*len));
+        all.push(match id {
+            0x0C => <[u8; 4]>::try_from(value).unwrap().into(),
+            0x01 => <[u8; 16]>::try_from(value).unwrap().into(),
+            _ => panic!("container {id}"),
+        });
+        rest = next;
+    }
+    all
+}
+
+async fn told_v4() -> Vec<String> {
+    let all = told("ims", true, false).await;
+    all.iter().map(|a| a.to_string()).collect()
+}
+
+const S: Duration = Duration::from_secs(1);
+
+/// A name is looked up again when the answer is old: a P-CSCF that has moved is told without
+/// a restart. In between there is no lookup.
+#[tokio::test(start_paused = true)]
+async fn a_name_that_moves_is_followed_3866() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _ims = Ims::of("moves.example");
+    set("moves.example", has(&["192.0.2.7"]));
+    for _ in 0..3 {
+        assert_eq!(told_v4().await, ["192.0.2.7"]);
+    }
+    assert_eq!(lookups("moves.example"), 1);
+    set("moves.example", has(&["192.0.2.9"]));
+    advance(4 * S).await;
+    assert_eq!(told_v4().await, ["192.0.2.7"]);
+    advance(S).await;
+    assert_eq!(told_v4().await, ["192.0.2.9"]);
+    assert_eq!(lookups("moves.example"), 2);
+}
+
+/// A lookup that hangs holds the sessions of its first second up to the end of that second,
+/// all together, and no later one. They get the last answer, if there is one.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_hangs_delays_no_session_for_long_3866() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _ims = Ims::of("hangs.example");
+    set("hangs.example", Dns::Hangs);
+    let start = Instant::now();
+    let late = async {
+        tokio::time::sleep(S / 2).await;
+        told_v4().await
+    };
+    let (a, b, c) = tokio::join!(told_v4(), told_v4(), late);
+    assert_eq!([a, b, c], [const { Vec::<String>::new() }; 3]);
+    assert_eq!(start.elapsed().as_millis() / 10, 100);
+    assert!(told_v4().await.is_empty());
+    assert_eq!(start.elapsed().as_millis() / 10, 100);
+    assert_eq!(lookups("hangs.example"), 1);
+    // It ends after 10 s, and the next one works.
+    set("hangs.example", has(&["192.0.2.7"]));
+    tokio::time::sleep(15 * S).await;
+    assert_eq!(told_v4().await, ["192.0.2.7"]);
+    set("hangs.example", Dns::Hangs);
+    advance(6 * S).await;
+    let start = Instant::now();
+    assert_eq!(told_v4().await, ["192.0.2.7"]);
+    assert_eq!(start.elapsed().as_millis() / 10, 100);
+    assert_eq!(told_v4().await, ["192.0.2.7"]);
+    assert_eq!(start.elapsed().as_millis() / 10, 100);
+    assert_eq!(lookups("hangs.example"), 3);
+}
+
+/// A lookup that fails leaves the last answer. There is one line for each change, whatever
+/// the number of sessions, and none has an address.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_fails_keeps_the_last_answer_3866() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _ims = Ims::of("fails.example");
+    assert!(nextgcore_core::test_log::init());
+    let lines = nextgcore_core::test_log::watch("P-CSCF name fails.example");
+    let address = nextgcore_core::test_log::watch("192.0.2.77");
+    let steps = [
+        (Dns::Fails, None, "no address"),
+        (Dns::Fails, None, ""),
+        (has(&["192.0.2.77"]), Some("192.0.2.77"), "an address again"),
+        (Dns::Fails, Some("192.0.2.77"), "the last address"),
+        // An answer that no UE can use is none.
+        (has(&["127.0.0.1", "::1"]), Some("192.0.2.77"), ""),
+        (has(&["192.0.2.77"]), Some("192.0.2.77"), "an address again"),
+        (has(&["192.0.2.77"]), Some("192.0.2.77"), ""),
+        (has(&["192.0.2.78"]), Some("192.0.2.78"), "another address"),
+    ];
+    let mut logged = 0;
+    for (n, (dns, tells, line)) in steps.into_iter().enumerate() {
+        set("fails.example", dns);
+        for _ in 0..3 {
+            let told = told_v4().await;
+            assert_eq!(told, Vec::from_iter(tells.map(String::from)), "{n}");
+        }
+        assert_eq!(lookups("fails.example"), n + 1);
+        let new = lines.records().split_off(logged);
+        logged += new.len();
+        assert_eq!(new.len(), usize::from(!line.is_empty()), "{n}: {new:?}");
+        assert!(new.iter().all(|l| l.contains(line)), "{n}: {new:?}");
+        advance(5 * S).await;
+    }
+    assert_eq!(address.records(), Vec::<String>::new());
+}
+
+/// Each UE is told the addresses of its IP versions, three of a version for a name at most,
+/// in the order of the configuration, and none twice.
+#[tokio::test(start_paused = true)]
+async fn a_name_has_addresses_of_both_versions_3866() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _ims = Ims::of("192.0.2.1, both.example, 192.0.2.200");
+    let all = [
+        "192.0.2.14",
+        "192.0.2.13",
+        "192.0.2.12",
+        "192.0.2.11",
+        "192.0.2.1",
+        "2001:db8::2",
+        "2001:db8::1",
+        "2001:db8::1",
+    ];
+    set("both.example", has(&all));
+    let of = |texts: &[&str]| {
+        Vec::from_iter(texts.iter().map(|a| a.parse::<std::net::IpAddr>().unwrap()))
+    };
+    let v4 = ["192.0.2.1", "192.0.2.11", "192.0.2.12", "192.0.2.200"];
+    let v6 = ["2001:db8::1", "2001:db8::2"];
+    assert_eq!(told("ims", true, false).await, of(&v4));
+    assert_eq!(told("ims", false, true).await, of(&v6));
+    let both = told("ims", true, true).await;
+    assert_eq!(both, of(&[&v4[..3], &v6[..], &v4[3..]].concat()));
+}
+
+/// No lookup for a UE that is told nothing, and none without `smf.ims`.
+#[tokio::test(start_paused = true)]
+async fn no_lookup_without_need_3866() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _ims = Ims::of("idle.example");
+    set("idle.example", has(&["192.0.2.7"]));
+    let ue = SessionAddress {
+        v4: Some([10, 45, 0, 2].into()),
+        v6: None,
+    };
+    for asks in [&[][..], &ASKS_DNS, &ASKS_V6] {
+        let asked = Asked::of(Some(&[&[0x80], asks].concat()));
+        assert!(for_ue("ims", ue, asked).await.is_empty());
+    }
+    assert!(told("internet", true, true).await.is_empty());
+    assert!(told("ims", false, false).await.is_empty());
+    assert_eq!(lookups("idle.example"), 0);
+    drop(_ims);
+    assert!(told_v4().await.is_empty());
+    assert_eq!(lookups("idle.example"), 0);
+}
+
+/// The accept has the address of a name as it has one of the configuration, also when the UE
+/// takes the session over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_accept_has_the_address_of_a_name_3866() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let _upf = pfcp_path::stand_in::associated_upf().await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    std::env::remove_var("PCF_URI");
+    set("accept.example", has(&["192.0.2.7"]));
+    let _ims = Ims::new("[{dnn: ims, p_cscf: [accept.example]}]");
+    for how in ["INITIAL_REQUEST", "EXISTING_PDU_SESSION"] {
+        let asks = request("imsi-001010000038691", "ims", IPV4, &ASKS_V4, how);
+        let accept = accept(asks).await;
+        let options = [0x7B, 0, 8, 0x80, 0, 0x0C, 4, 192, 0, 2, 7];
+        assert!(accept.windows(options.len()).any(|w| w == options), "{how}");
+    }
+}
+
+/// The resolver of the system is asked. `localhost` is there everywhere, and for no UE.
+#[tokio::test]
+async fn the_system_looks_a_name_up_3866() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    assert!(nextgcore_core::test_log::init());
+    let line = nextgcore_core::test_log::watch("P-CSCF name localhost (none that a UE can reach)");
+    let _ims = Ims::of("localhost");
+    let line_is_there = async {
+        while line.records().is_empty() {
+            assert!(told_v4().await.is_empty());
+            tokio::time::sleep(S / 50).await;
+        }
+    };
+    tokio::time::timeout(15 * S, line_is_there).await.unwrap();
 }

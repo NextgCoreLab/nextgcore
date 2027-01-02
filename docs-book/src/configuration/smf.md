@@ -576,7 +576,7 @@ For a data network with an IMS, the SMF can tell the UE the addresses of the P-C
 | Key | Meaning |
 |-----|---------|
 | `dnn` | The DNN of the sessions, as the UE asks for it. Required, and only one entry may be for a DNN. |
-| `p_cscf` | One or more IPv4 and IPv6 addresses, the preferred ones first. A UE may use only the first three of each IP version (TS 24.008 §10.5.6.3). |
+| `p_cscf` | One or more IPv4 and IPv6 addresses or host names, the preferred ones first. A UE may use only the first three of each IP version (TS 24.008 §10.5.6.3). |
 
 ```yaml
 smf:
@@ -589,8 +589,12 @@ smf:
 - A UE that does not ask, or a session to another DNN, gets none. That is no error, and the SMF does not log it.
 - A UE that moves a session over from another access is answered the same way.
 - A UE in EPS gets no P-CSCF address from this section.
-- A host name, a port, an unspecified, loopback, multicast or broadcast address, an address that is there twice, or an unknown key stops the start.
-- A change needs a restart of the SMF, and reaches a UE with its next session.
+- A host name is for a P-CSCF whose address changes. The SMF looks it up when a UE needs the address and the last lookup is more than 5 seconds old, so it needs no restart when the address changes. A UE gets the IPv4 and IPv6 addresses of the name, three of each at most.
+  - A session waits for a lookup for 1 second at most. Then, or when the lookup fails, the UE gets the last addresses that the SMF found. If there are none, it gets no address of that name.
+  - The SMF logs a warning when the lookups of a name begin to fail, and a line when they work again or the address is another one. It does not log the addresses.
+  - UEs that have a session keep the address that they were told.
+- A port, an unspecified, loopback, multicast or broadcast address, an address that is there twice, or an unknown key stops the start.
+- A change of this section needs a restart of the SMF, and reaches a UE with its next session.
 - The DNN needs a UE address pool, as any other, and the UPF a route to the P-CSCF.
 
 ## P-CSCF restoration (#1398)
@@ -600,7 +604,7 @@ The SMF offers `suppFeat` `"4000110"` on the SM policy create: usage monitoring 
 - the N4 session is deleted;
 - the PDU SESSION RELEASE COMMAND with 5GSM cause #39 "reactivation requested" goes out with the N2 Release Command, under T3592.
 
-The UE then re-establishes the session and selects a P-CSCF again. TS 23.380 also allows a PDU Session Modification that hands the UE a new P-CSCF list. TS 24.501 §6.3.2.2 limits that to a UE the SMF gave P-CSCF addresses at establishment ([`smf.ims`](#p-cscf-addresses-smfims)). The list of this SMF is its configuration, so the command would only repeat what the UE has, and the SMF always releases. A retried copy of the notify starts no second release.
+The UE then re-establishes the session and selects a P-CSCF again. TS 23.380 also allows a PDU Session Modification that hands the UE a new P-CSCF list. TS 24.501 §6.3.2.2 limits that to a UE the SMF gave P-CSCF addresses at establishment ([`smf.ims`](#p-cscf-addresses-smfims)). This SMF does not use it and always releases: the new session gets the address of that time. A retried copy of the notify starts no second release.
 
 ## UE address pools (`smf.session`)
 

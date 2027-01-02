@@ -154,23 +154,20 @@ for mode, scheme in (('', 'http'), ('prod-', 'https')):
         d = json.loads(json.dumps(d))
         ((d.get('spec') or {}).get('template') or {}).get('metadata', {}).pop('annotations', None)
         return d
-    check(n + ', on: changes the settings, the identities, pcf, smf and upf only',
+    check(n + ', on: changes the settings, the identities, pcf and upf only',
           sorted(k for k in a if plain(a[k]) != plain(b[k])) == [
               ('ConfigMap', 't-configs'), ('ConfigMap', 't-nf-identities'),
-              ('Deployment', 't-pcf'), ('Deployment', 't-smf'), ('Deployment', 't-upf')])
+              ('Deployment', 't-pcf'), ('Deployment', 't-upf')])
     ca, cb = (x[('ConfigMap', 't-configs')]['data'] for x in (a, b))
     check(n + ', on: changes amf.yaml, pcf.yaml and smf.yaml only',
           sorted(k for k in cb if ca.get(k) != cb[k]) == ['amf.yaml', 'pcf.yaml', 'smf.yaml'])
     for nf, key, value in (('amf', 'ims_voice_over_ps', True), ('pcf', 'ims', True),
-                           ('smf', 'ims', [{'dnn': 'ims', 'p_cscf': ['PCSCF_ADDRESS']}])):
+                           ('smf', 'ims', [{'dnn': 'ims', 'p_cscf': ['pcscf.ns.svc.cluster.local']}])):
         x, y = (yaml.safe_load(c[nf + '.yaml']) for c in (ca, cb))
         check('%s, on: %s.%s, and nothing else in the file' % (n, nf, key), y[nf].pop(key, None) == value and x == y)
 
     def pod(name):
         return b[('Deployment', name)]['spec']['template']['spec']
-    inits = [c['name'] for c in pod('t-smf')['initContainers']]
-    check(n + ', on: the SMF gets the address after its settings are copied',
-          inits.index('rewrite-advertise-addr') < inits.index('pcscf-address'))
     up = pod('t-upf')
     cs = {c['name']: c for c in up['containers']}
     check(n + ', on: the UPF is the first container, and the four parts follow',

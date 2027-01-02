@@ -6188,11 +6188,8 @@ async fn adopt_existing_session(
         &binding.easdf_dns_security,
         &create.n1.dns_security,
     );
-    more_containers.extend(p_cscf::for_ue(
-        &binding.dnn,
-        binding.ue_address(),
-        create.n1.p_cscf,
-    ));
+    more_containers
+        .extend(p_cscf::for_ue(&binding.dnn, binding.ue_address(), create.n1.p_cscf).await);
     let n1 = policy::build_establishment_accept_with(
         binding.psi,
         create.n1.pti,
@@ -8168,7 +8165,7 @@ async fn establish_sm_context(
         &easdf_dns_security,
         &dns_security_support,
     );
-    more_containers.extend(p_cscf::for_ue(&dnn, ue, p_cscf_asked));
+    more_containers.extend(p_cscf::for_ue(&dnn, ue, p_cscf_asked).await);
     let n1_sm_msg = policy::build_establishment_accept_with(
         pdu_session_id,
         pti,
@@ -16741,9 +16738,9 @@ async fn pcc_sdf_at_upf(
 /// TS 23.380 gives the SMF two ways. The first is a PDU Session Modification that
 /// hands the UE a new P-CSCF list. TS 24.501 §6.3.2.2 (24501-k00 s06-s08 l.4952-4958)
 /// allows that only when the UE asked for a P-CSCF address and the SMF gave it
-/// some at establishment ([`p_cscf`]). The list of this SMF is its configuration, so a
-/// command would only repeat what the UE has. That leaves the second way: release the session with 5GSM cause #39 "reactivation
-/// requested". The UE then establishes the session again and finds a P-CSCF again.
+/// some at establishment ([`p_cscf`]). This SMF does not
+/// do it and takes the second way: release the session with 5GSM cause #39 "reactivation
+/// requested". The UE then establishes the session again and is told the P-CSCF of then.
 /// That is the same release #667 sends after a UPF restart:
 /// - the SM Policy Association is terminated;
 /// - the N4 session is deleted;
