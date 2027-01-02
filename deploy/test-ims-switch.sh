@@ -110,9 +110,9 @@ hss = conf('hss', b['hss'])
 cx = hss['hss']
 check('Compose, on: the HSS has the database of the UDR',
       hss['db_uri'] and hss['db_uri'] == conf('udr', b['udr'])['db_uri'])
-check('Compose, on: the HSS serves Cx for the realm, to the two CSCFs',
+check('Compose, on: the HSS serves Cx for the realm, to the two CSCFs at the address of the UPF',
       cx['diameter']['realm'] == cx['cx']['realm'] == REALM
-      and [c['identity'] for c in cx['diameter']['connections']] == PEERS
+      and cx['diameter']['connections'] == [{'identity': p, 'addr': upf} for p in PEERS]
       and cx['diameter']['identity'] == 'hss.' + REALM
       and 'hss.' + REALM in b['hss']['networks']['core']['aliases']
       and cx['diameter']['addr'] == b['hss']['networks']['core']['ipv4_address'])

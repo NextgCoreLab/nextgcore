@@ -1,7 +1,8 @@
 # Kamailio for voice
 
 The P-CSCF, the I-CSCF and the S-CSCF of an IMS, for voice calls over the 5G core (#3866), and the TLS proxy that the
-P-CSCF needs for the SBI. No deployment of this repository uses it yet.
+P-CSCF needs for the SBI. `docker/rust/docker-compose.ims.yml` and `ims.enabled` of the Helm chart run it: see
+[Voice over IMS](../../docs-book/src/configuration/ims.md).
 
 ```bash
 docker build -t nextg-kamailio docker/kamailio   # needs the network
