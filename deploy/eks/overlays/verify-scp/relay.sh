@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# The requests of the cases `errors`, `retry`, `hops`, `overload` and `requester`, in the pod of
-# scp-relay, which has the programs of an SCP and an NRF and runs neither. This script starts them
+# The requests of the cases `errors`, `retry`, `hops`, `overload`, `dead` and `requester`, in the
+# pod of scp-relay, which has the programs of an SCP and an NRF and runs neither. This script starts them
 # on the pod's loopback, with producers that answer what a case needs (upstream.pl):
 #
 #   7810  an NRF with relay.json       7831  a producer        7833  an NRF that refuses
 #   7811  the SCP of most cases        7832  one that is busy  7834  an NRF that fails
 #   7812  an SCP behind it                                     7835  an NRF that is in no list
+#                                                              7836  a producer that is gone
 #   7820  an NRF with TLS, also the producer `secure`          7821  an SCP under `production`
 #
 # But for 7820 and 7821 they speak plaintext, as upstream.pl has no TLS and nothing outside the pod
@@ -75,7 +76,7 @@ YAML
       delegate_discovery: true
 YAML
   export NEXTGCORE_SBI_PROFILE=dev RUST_LOG=info
-  run upstream 7835 perl "${FILES}/upstream.pl" 7831:200 7832:503:NF_CONGESTION 7833:403:VERIFY_REFUSED 7834:500:VERIFY_FAILED 7835:200
+  run upstream 7835 perl "${FILES}/upstream.pl" 7831:200 7832:503:NF_CONGESTION 7833:403:VERIFY_REFUSED 7834:500:VERIFY_FAILED 7835:200 7836:dead
   NRF_METRICS_PORT=9110 run nrf 7810 "${NRF}" -c none.yaml --sbi-addr 127.0.0.1 --sbi-port 7810 --state-file "${P}/nrf.json"
   run scp 7811 "${SCP}" -c scp.yaml --sbi-addr 127.0.0.1 --sbi-port 7811
   run front 7812 "${SCP}" -c front.yaml --sbi-addr 127.0.0.1 --sbi-port 7812
@@ -139,6 +140,17 @@ if wanted overload; then
   ask alone 7811 NEF "${OWN[@]}"
   wait="$(header alone retry-after)"
   echo "overload alone=$(answer alone) retry-after=$([[ "${wait}" =~ ^[0-9]+$ ]] && ((wait >= 1 && wait <= 30)) && echo yes || echo "${wait:-none}") busy-got=$(got 7832)"
+fi
+
+if wanted dead; then
+  # The consumer waits 1 s, the SCP tries to connect for 2 s. After a request the SCP has the time
+  # to find out. Its circuit breaker opens at the fifth failure.
+  before="$(got 7831)" given_up=0
+  while ask dead 7811 PCF "${OWN[@]}" --max-time 1; [[ "$(answer dead)" == none:* && "${given_up}" -lt 8 ]]; do
+    given_up=$((given_up + 1))
+    sleep 3
+  done
+  echo "dead given-up=${given_up} then=$(answer dead) second-got=$(($(got 7831) - before))"
 fi
 
 if wanted requester; then

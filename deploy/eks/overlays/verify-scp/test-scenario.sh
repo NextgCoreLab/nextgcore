@@ -139,6 +139,7 @@ hops assertion-for=NRF,UDM 200:-:- arrived=yes
 overload busy=503:NF_CONGESTION:-
 overload with-another=10x200:-:- busy-got=1
 overload alone=503:-:SCP-scp-7811 retry-after=yes busy-got=1
+dead given-up=5 then=200:-:- second-got=1
 requester right=200:-:- producer=07 asked-for=AMF
 requester other-instance=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none
 requester other-type=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none
@@ -152,10 +153,10 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" STUB_DOWN="${4:-}" STUB_RELAY="${T}/relay.txt" STUB_STATE="${T}/$1/state" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 15 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 16 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(sed 's/:.*//' "${T}/good/scenario/seen.txt")" == "$(awk '!/^(#|$)/ {print $1}' "${here}/cases.txt")" ]] \
   && ok "every request is sent" || nok "every request is sent"
-for c in query address share location token binding next plmn area notify errors retry hops overload requester; do
+for c in query address share location token binding next plmn area notify errors retry hops overload dead requester; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -222,6 +223,9 @@ overload|10x200:-:- busy-got=1|10x200:-:- busy-got=6
 overload|10x200:-:-|5x200:-:- 5x503:NF_CONGESTION:-
 overload|retry-after=yes|retry-after=none
 overload|retry-after=yes busy-got=1|retry-after=yes busy-got=2
+dead|given-up=5 then=200:-:- second-got=1|given-up=8 then=none:-:- second-got=0
+dead|given-up=5|given-up=0
+dead|second-got=1|second-got=2
 requester|right=200:-:- producer=07|right=400:INVALID_CLIENT:SCP-scp-7821 producer=none
 requester|other-instance=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none|other-instance=200:-:- producer=07 asked-for=AMF
 requester|other-type=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none|other-type=400:NF_DISCOVERY_FAILURE:SCP-scp-7821 producer=none asked-for=SMF

@@ -5,6 +5,7 @@
 #   VERIFY_CASE=gpsi k8s/demo-check.sh verify-udm      one of them (scenario.sh lists them)
 #
 #   scenario.sh        the run; see its header
+#   reports.pl         the consumer of the case `report`, run in the pod of the PCF
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
 # It adds nothing to the base, so EKS, kind and OpenShift run the same render.
