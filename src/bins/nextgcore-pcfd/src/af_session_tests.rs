@@ -1526,6 +1526,62 @@ async fn an_offer_installs_nothing_and_its_answer_does_3866() {
     server.stop().await.ok();
 }
 
+/// #3866, TS 29.514 Annex B.3: while two telephones answer, the SMF holds the flows of both with
+/// the highest rate, and one that takes its audio back changes nothing. When one takes the call,
+/// its flows stay and the others go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn the_answers_of_two_telephones_are_authorised_until_one_takes_the_call_3866() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let _ims = crate::test_support::ims(true);
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.38.69";
+    sm_policy(port, "imsi-001010000038663", ip).await;
+    let other = "permit out ip from 192.0.2.2 to assigned";
+    let answer = |flow: &str, rate: &str| {
+        let mut c = component(1, flow);
+        c["marBwDl"] = serde_json::json!(rate);
+        serde_json::json!({ "1": c })
+    };
+    let forked = |c: serde_json::Value| serde_json::json!({ "sipForkInd": "SEVERAL_DIALOGUES", "medComponents": c });
+    let holds = |s: &SmfState, flows: &[&str], rate: &str| {
+        let text = serde_json::json!(s.rules).to_string();
+        let qos: Vec<_> = s.qos.values().filter(|q| !q.is_null()).collect();
+        s.rules.len() == 1
+            && [FLOW, other]
+                .iter()
+                .all(|f| text.contains(f) == flows.contains(f))
+            && qos
+                .iter()
+                .all(|q| q["maxbrDl"] == rate && q["gbrDl"] == rate)
+    };
+
+    let (uri, _) = create(p_cscf(port, ip, answer(FLOW, "100 Kbps"))).await;
+    until(&smf, "the first", |s| holds(s, &[FLOW], "100 Kbps")).await;
+    let (status, body) = patch(&uri, forked(answer(other, "64 Kbps"))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ascReqData"]["sipForkInd"], "SEVERAL_DIALOGUES");
+    until(&smf, "both", |s| holds(s, &[FLOW, other], "100 Kbps")).await;
+
+    let received = smf.lock().unwrap().received.len();
+    let gone = serde_json::json!({ "1": { "medCompN": 1, "fStatus": "REMOVED" } });
+    let (status, _) = patch(&uri, forked(gone)).await;
+    assert_eq!(status, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(smf.lock().unwrap().received.len(), received, "no action");
+
+    let mut taken = forked(answer(other, "64 Kbps"));
+    taken["sipForkInd"] = serde_json::Value::Null;
+    let (status, body) = patch(&uri, taken).await;
+    assert_eq!(status, 200);
+    assert!(body["ascReqData"].get("sipForkInd").is_none(), "{body}");
+    until(&smf, "the call", |s| holds(s, &[other], "64 Kbps")).await;
+    server.stop().await.ok();
+}
+
 /// #3866: without `pcf.ims`, and with it for an AF that does not ask for IMS_SBI, a component
 /// without a media type, one of signalling and a preliminary one are handled as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

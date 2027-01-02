@@ -205,7 +205,8 @@ components:
           type: string
           enum: [FINAL, PRELIMINARY]
         sipForkInd:
-          type: boolean
+          type: string
+          enum: [SINGLE_DIALOGUE, SEVERAL_DIALOGUES]
         sliceInfo:
           $ref: '#/components/schemas/Snssai'
         suppFeat:

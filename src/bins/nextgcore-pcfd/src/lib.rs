@@ -68,6 +68,7 @@ pub mod rule_status; // #2315: the SMF's PCC rule reports, and the rules held ba
 pub mod sbi_path;
 /// #1402: the operator setting `pcf.policy.session_ambr_cap`.
 pub mod session_ambr_cap;
+pub mod sip_forks; // #3866: several early dialogues in one app session
 pub mod sm_notify; // #2854: one SM policy UpdateNotify at a time, built when it is sent
 pub mod sm_policy_build;
 pub mod timer;

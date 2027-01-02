@@ -140,9 +140,8 @@ pub fn patch(
         }
         if !components.contains_key(key) && holds_rule(n) && !removed(change) && !is_whole(change) {
             return Err(format!(
-                "media component {n}: the PCF does not hold its service \
-                 information (it was authorised before the PCF kept it), so a change of a part \
-                 of it cannot be applied; send the whole media component"
+                "media component {n}: there is no service information that a change of a part \
+                 of it can be applied to; send the whole media component"
             ));
         }
         let component = components.entry(key.clone()).or_insert(Value::Null);
@@ -161,7 +160,7 @@ fn updatable(member: &str) -> bool {
     UPDATE_MEMBERS.contains(&member) || member == "tscNotifCorreId"
 }
 
-fn removed(flows: &Value) -> bool {
+pub(crate) fn removed(flows: &Value) -> bool {
     flows.get("fStatus").and_then(Value::as_str) == Some("REMOVED")
 }
 

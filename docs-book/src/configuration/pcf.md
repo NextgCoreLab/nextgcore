@@ -64,8 +64,9 @@ With `pcf.ims: true` the PCF offers the features IMS_SBI and ProvAFsignalFlow (T
 - **The SIP flows** (§4.2.2.16, §4.2.3.17). Subcomponents with `AF_SIGNALLING`, another `fNum` and `fDescs` get a PCC rule with 5QI 5, in a create or a PATCH. `REMOVED`, or the end of the app session, takes them back.
 - **Loss of the path** (§4.2.5.10). The P-CSCF is told when the SMF reports its rule for the SIP flows as inactive. If it named no flow, the path is every rule of the PDU session for signalling: one that another AF named, or one of the subscriber's policy with 5QI 5. When the PDU session ends, the app session is terminated, as for every AF.
 - **Preliminary service information** (§4.2.2.15, §4.2.3.15). With `servInfStatus` `PRELIMINARY` (an SDP offer) nothing is installed and nothing installed is changed. The next information that is `FINAL`, or has media components and no status, is put in force as a whole.
+- **Several telephones answer** (§4.2.3.16, Annex B.3). With `sipForkInd` `SEVERAL_DIALOGUES` a PATCH adds to what is authorised: the flows of all answers, the highest rate and 5QI of any of them, and no gate is closed. A media component that it removes stays. The first PATCH with media components and without this value is that of the call: it has to give them whole, and the rules of the other answers are removed.
 
-Not done, although IMS_SBI covers it: several SIP dialogues in one app session (`sipForkInd`; each PATCH counts as if there were one dialogue), the UE identities for an emergency registration (`afReqData`), the reports on charging and credit, and the termination cause `PS_TO_CS_HO`. The SMF is not given `afSigProtocol`, which only IMS restoration needs.
+Not done, although IMS_SBI covers it: the UE identities for an emergency registration (`afReqData`), the reports on charging and credit, and the termination cause `PS_TO_CS_HO`. The SMF is not given `afSigProtocol`, which only IMS restoration needs.
 
 ## When `udr_required` refuses (#3607)
 
