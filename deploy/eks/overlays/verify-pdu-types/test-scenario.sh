@@ -51,7 +51,7 @@ assert subnet in [s['subnet'] for s in smf['session']] and dnn == ['factory', 't
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
 open(T + '/base.sh', 'w').write(data('verify-pdu-types')['base.sh'])
 # cluster.py gives scenario.sh what the cluster has.
-for file, cm in ('smf.yaml', 'nextgcore-configs'), ('ue.yaml', 'nextgsim-configs'):
+for file, cm in ('amf.yaml', 'nextgcore-configs'), ('smf.yaml', 'nextgcore-configs'), ('ue.yaml', 'nextgsim-configs'):
     open(f'{T}/{file}', 'w').write(data(cm)[file])
 PY
 
@@ -103,8 +103,8 @@ printf '#!/usr/bin/env bash\n[[ "$1" != *.* ]] || exec /bin/sleep "$1"\n' >"${T}
 chmod +x "${T}/bin/kubectl" "${T}/bin/sleep"
 read -ra cases <<<"$(awk '!/^#/ && NF {print $1}' "${here}/cases.txt" | xargs)"
 passes "${cases[@]}"
-# After every run, good or bad, the SMF has its configuration and reads no subscription, and the first UE is there again.
-given_back() { cmp -s "$1/stub/smf.yaml" "${T}/smf.yaml" && python3 -c 'import json, sys
+# After every run, good or bad, the SMF and the AMF have their configuration, the SMF reads no subscription, and the first UE is there again.
+given_back() { cmp -s "$1/stub/smf.yaml" "${T}/smf.yaml" && { [[ ! -e "$1/stub/amf.yaml" ]] || cmp -s "$1/stub/amf.yaml" "${T}/amf.yaml"; } && python3 -c 'import json, sys
 pods = json.load(open(sys.argv[1] + "/stub/state.json"))["pods"]
 sys.exit([pods[n] for n in ("ue", "ue-1", "ue-2")] != [1, 0, 0] or json.load(open(sys.argv[1] + "/stub/state.json"))["udm"])' "$1"; }
 given_back "${T}/good" && ok "all is as before" || nok "all is as before"
@@ -126,6 +126,11 @@ want = [{'dnn': 'internet', 'allowed': ['IPV4V6']}, {'dnn': 'factory', 'allowed'
 assert types == dict(base, pdu_session_types=want), types
 assert proxies == dict(types, ethernet=[{'dnn': 'factory', 'arp_proxy': True, 'nd_proxy': True}]), proxies
 assert udm == dict(base, pdu_session_types=[want[0], {'dnn': 'factory', 'allowed': ['IPV4V6', 'ETHERNET']}]), udm
+types['pdu_session_types'].append({'dnn': 'ims', 'allowed': ['IPV4V6']})
+assert read('smf-no-ims.yaml')['smf'] == types
+assert read('smf-ims.yaml')['smf'] == dict(types, ims=[{'dnn': 'ims', 'p_cscf': ['192.0.2.20', '2001:db8:20::20', '192.0.2.21']}])
+amf = read('amf.yaml')
+assert read('amf-voice.yaml') == dict(amf, amf=dict(amf['amf'], ims_voice_over_ps=True)) and 'ims_voice_over_ps' not in amf['amf']
 ue = read('ue-2.yaml')
 assert '999700000000202' in str(ue['supi']) and ue['sessions'] == [
     {'type': 'Ethernet', 's_nssai': {'sst': 1}, 'apn': 'factory', 'is_emergency': False}], ue['sessions']
@@ -217,6 +222,23 @@ any-type-Ethernet subscription ipv4=28 ethernet=;
 other-refusal subscription type 9: refused=28
 no-warning subscription warnings=0
 named subscription named=2
+one-session ims ue-1 has not its 4 sessions
+no-voice ims on: voice=not supported udm=HOMOGENEOUS_NON_SUPPORT tads=false
+udm-not-told ims on: voice=supported udm=absent tads=true
+no-tads ims on: voice=supported udm=HOMOGENEOUS_SUPPORT tads=false
+no-answer ims on: voice=supported udm=unreadable tads=unreadable
+no-restart-amf ims on: voice=not supported udm=absent tads=false
+other-order ims /192.0.2.20,192.0.2.21,2001:db8:20::20/
+any-version ims p-cscf=192.0.2.20,2001:db8:20::20,192.0.2.21/192.0.2.20,
+any-dnn ims /192.0.2.20,192.0.2.21 working=4; without ims
+no-data ims /none working=3; without ims: voice=absent p-cscf=absent working=3
+no-prefix ims /none working=3; without ims
+always-shown ims without ims: voice=supported p-cscf=192.0.2.20,
+roamer-voice ims other PLMN: voice=supported udm=HOMOGENEOUS_SUPPORT tads=true
+roamer-told ims other PLMN: voice=not supported udm=HOMOGENEOUS_SUPPORT tads=false
+always-voice ims off: voice=supported udm=absent tads=true
+always-told ims off: voice=not supported udm=HOMOGENEOUS_NON_SUPPORT
+kept-addresses ims tads=false p-cscf=192.0.2.20/none/192.0.2.20/none
 FAULTS
 ahead < <(while read -r fault name _; do echo "fault-${fault}-${name}|${name}|${fault}"; done <"${T}/faults")
 while read -r fault name text; do
@@ -227,8 +249,8 @@ done <"${T}/faults"
 stops_all <<'STOPS'
 no-tap|the UPF has no TAP device
 no-nr-cli|the gNB does not get nr-cli
-restarted|containers restarted, or are not there: gnb=0 pcf=0 smf=0 upf=1
-gone-pcf|containers restarted, or are not there: gnb=0 smf=0 upf=0
+restarted|containers restarted, or are not there: amf=0 gnb=0 pcf=0 smf=0 upf=1
+gone-pcf|containers restarted, or are not there: amf=0 gnb=0 smf=0 upf=0
 STOPS
 # The last case leaves no UE behind, another one does.
 run ue-restarted arp-proxy ue-restarted && nok "a UE that restarted" \
