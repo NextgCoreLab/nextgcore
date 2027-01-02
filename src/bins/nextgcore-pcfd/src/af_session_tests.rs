@@ -1375,19 +1375,34 @@ async fn a_p_cscf_follows_the_signalling_path_3866() {
     until(&smf, "the SIP flows gone", |s| s.rules.is_empty()).await;
     assert!(stored(ip).af_pcc_rules.is_empty());
 
-    // Another AF's rule for signalling, then one for media.
+    // It names no flow again: nothing for the SMF.
+    let sent = smf.lock().unwrap().received.len();
+    let (status, _) = patch(&uri, serde_json::json!({ "medComponents": path_only() })).await;
+    assert_eq!(status, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(smf.lock().unwrap().received.len(), sent);
+
+    // Another AF's rule for signalling, with a 5QI that it chose, then one for media.
     let mut other = p_cscf(port, ip, sip_flows());
     other.as_object_mut().unwrap().remove("evSubsc");
+    other["medComponents"]["0"]["qosReference"] = serde_json::json!("7");
     create(other).await;
     until(&smf, "the other's", |s| s.rules.len() == 1).await;
     let signalling = smf.lock().unwrap().rules.keys().next().unwrap().clone();
-    app_session(ip, serde_json::json!({ "1": component(1, FLOW) })).await;
+    // An AF with media alone is not told of the signalling path.
+    let of_media = serde_json::json!({ "1": component(1, FLOW) });
+    let mut of_media = p_cscf(port, ip, of_media);
+    of_media["evSubsc"]["notifUri"] = serde_json::json!(format!("http://127.0.0.1:{port}/media"));
+    create(of_media).await;
     until(&smf, "the media", |s| s.rules.len() == 2).await;
     let rules = smf.lock().unwrap().rules.clone();
     let media = rules.keys().find(|id| **id != signalling).unwrap();
     let code = Some("RESOURCE_RELEASED");
     smf_reports(&pol, media, &["RES_MO_RE"], "INACTIVE", code).await;
-    assert!(told().await.is_empty(), "media is not the signalling path");
+    let events = settled_events(&smf).await;
+    smf.lock().unwrap().events.clear();
+    assert_eq!(events.len(), 1, "media is not the signalling path");
+    assert!(events[0].0.ends_with("/media/notify"), "{events:?}");
     smf_reports(&pol, &signalling, &["RES_MO_RE"], "ACTIVE", code).await;
     assert!(told().await.is_empty(), "still there as it was");
     smf_reports(&pol, &signalling, &["RES_MO_RE"], "INACTIVE", code).await;
@@ -1477,6 +1492,9 @@ async fn an_offer_installs_nothing_and_its_answer_does_3866() {
     let (status, _) = patch(&uri, with("FINAL", answer)).await;
     assert_eq!(status, 200);
     until(&smf, "the answer", |s| s.rules.len() == 1).await;
+    for qos in smf.lock().unwrap().qos.values() {
+        assert_eq!(qos["5qi"], 1, "audio");
+    }
     let before = smf.lock().unwrap().rules.clone();
 
     let other = "permit out ip from 192.0.2.2 to assigned";
@@ -1526,7 +1544,7 @@ async fn without_ims_sbi_nothing_changes_3866() {
         let mut req = p_cscf(port, &ip, components);
         req["suppFeat"] = serde_json::json!(asked);
         req["servInfStatus"] = serde_json::json!("PRELIMINARY");
-        let (_, body) = create(req).await;
+        let (uri, body) = create(req).await;
         assert_eq!(body["ascRespData"]["suppFeat"], "0", "{n}");
         until(&smf, "both rules", |s| s.rules.len() == 2).await;
         {
@@ -1537,6 +1555,14 @@ async fn without_ims_sbi_nothing_changes_3866() {
                 smf.qos
             );
         }
+        let change = serde_json::json!({ "1": { "medCompN": 1, "marBwDl": "64 Kbps" } });
+        let change = serde_json::json!({ "servInfStatus": "PRELIMINARY", "medComponents": change });
+        let (status, _) = patch(&uri, change).await;
+        assert_eq!(status, 200);
+        until(&smf, "the new rate", |s| {
+            s.qos.values().any(|q| q["maxbrDl"] == "64 Kbps")
+        })
+        .await;
         let rule = format!("PccRule-default-{pol}");
         let code = Some("RESOURCE_RELEASED");
         smf_reports(&pol, &rule, &["RES_MO_RE"], "INACTIVE", code).await;
