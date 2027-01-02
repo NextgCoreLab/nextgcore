@@ -14932,7 +14932,7 @@ mod tests {
             .headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| path_of_location_for_test(v))
             .expect("Location");
         let id = location.rsplit('/').next().unwrap().to_string();
         let stored = || {
