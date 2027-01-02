@@ -158,6 +158,39 @@ async fn a_listed_cscf_gets_a_vector() {
     }
 }
 
+/// The registration is there for an HSS that starts later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registered_user_is_found_after_a_restart() {
+    let _store = Store::new().await;
+    let public = format!("sip:+15550001@{REALM}");
+    let user = format!("{IMSI}@{REALM}");
+    let s_cscf = "sip:scscf.ims.example.org:6060";
+    let first = hss(Some(PEERS)).await;
+    let mut scscf = peer(SCSCF, first, &[well_known::CX]);
+    scscf.connect().await.expect("connected");
+    let kind = cx::ServerAssignmentType::Registration;
+    let mut sar = cx::create_sar("s;2", SCSCF, REALM, REALM, &public, s_cscf, kind);
+    sar.add_avp(cx::user_name_avp(&user));
+    let saa = scscf.send_request(&sar).await.expect("an SAA");
+    assert_eq!(saa.result_code(), Some(2001));
+    assert!(saa.find_avp(cx::avp::USER_DATA).is_some());
+
+    let second = hss(Some(PEERS)).await;
+    let mut icscf = peer(ICSCF, second, &[well_known::CX]);
+    icscf.connect().await.expect("connected");
+    let mut lir = DiameterMessage::new_request(302, CX);
+    lir.add_avp(
+        mar()
+            .find_avp(cx::avp::PUBLIC_IDENTITY)
+            .expect("one")
+            .clone(),
+    );
+    let lia = icscf.send_request(&lir).await.expect("an LIA");
+    assert_eq!(lia.result_code(), Some(2001));
+    let name = lia.find_avp(cx::avp::SERVER_NAME).expect("a name");
+    assert_eq!(name.as_utf8_string(), Some(s_cscf));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cx_is_offered_to_a_listed_peer_only() {
     // It gives warnings too, which the next test counts: one of the two at a time.

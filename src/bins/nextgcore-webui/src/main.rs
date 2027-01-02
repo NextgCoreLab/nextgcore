@@ -1083,12 +1083,16 @@ fn db_delete_subscriber(coll: &Collection, imsi: &str) -> Result<bool> {
     if result.deleted_count == 0 {
         return Ok(false);
     }
-    // #3971: what the UDR keeps about its slices. If this fails, the UDR removes it when it is
-    // asked for the subscriber.
-    let kept = doc! { "_id": format!("imsi-{imsi}") };
-    let slices = coll.beside(nextgcore_dbi::given_slices::COLLECTION);
-    if let Err(e) = slices.delete_one(kept) {
-        log::warn!("What the UDR keeps about the slices of a deleted subscriber is left: {e}");
+    // #3971: what the UDR keeps about its slices, which the UDR removes itself if this fails,
+    // and what the HSS keeps about its registration in the IMS.
+    for kept in [
+        nextgcore_dbi::given_slices::COLLECTION,
+        nextgcore_dbi::ims_registration::COLLECTION,
+    ] {
+        let of_it = doc! { "_id": format!("imsi-{imsi}") };
+        if let Err(e) = coll.beside(kept).delete_one(of_it) {
+            log::warn!("The document of a deleted subscriber in {kept} is left: {e}");
+        }
     }
     Ok(true)
 }

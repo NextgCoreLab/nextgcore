@@ -638,7 +638,8 @@ async fn a_new_subscriber_has_no_empty_lists_3988() {
     assert_eq!((&read["slice"], &read["msisdn"]), (&json!([]), &json!([])));
 }
 
-/// What the UDR keeps about the slices of a subscriber goes with the subscriber, and only then.
+/// What the UDR keeps about the slices of a subscriber, and the HSS about the registration in
+/// the IMS, goes with the subscriber, and only then.
 #[test]
 fn the_kept_slices_go_with_the_subscriber_3971() {
     for deleted in [0, 1] {
@@ -650,19 +651,21 @@ fn the_kept_slices_go_with_the_subscriber_3971() {
         let done = db_delete_subscriber(&of.collection("subscribers"), "001010000003971");
         assert_eq!(done.expect("answered"), deleted == 1);
         let commands = store.commands();
-        let of_slices = commands
-            .iter()
-            .filter(|c| c.get_str("delete") == Ok("given_slices"))
-            .map(|c| c.get_array("deletes").expect("one")[0].as_document());
-        let of_slices: Vec<_> = of_slices
-            .map(|one| {
-                one.expect("one")
-                    .get_document("q")
-                    .expect("a filter")
-                    .clone()
-            })
-            .collect();
-        let wanted = vec![doc! { "_id": "imsi-001010000003971" }; deleted as usize];
-        assert_eq!(of_slices, wanted);
+        for kept in ["given_slices", "ims_registrations"] {
+            let of_it = commands
+                .iter()
+                .filter(|c| c.get_str("delete") == Ok(kept))
+                .map(|c| c.get_array("deletes").expect("one")[0].as_document());
+            let of_it: Vec<_> = of_it
+                .map(|one| {
+                    one.expect("one")
+                        .get_document("q")
+                        .expect("a filter")
+                        .clone()
+                })
+                .collect();
+            let wanted = vec![doc! { "_id": "imsi-001010000003971" }; deleted as usize];
+            assert_eq!(of_it, wanted, "{kept}");
+        }
     }
 }

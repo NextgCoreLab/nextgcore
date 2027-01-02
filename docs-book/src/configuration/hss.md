@@ -94,24 +94,32 @@ hss:
 | public, for each entry of `msisdn` | `sip:+<number>@<realm>` and `tel:+<number>` |
 | public, from the IMSI | `sip:<IMSI>@<realm>`, barred: good for a registration only |
 
+`ims` is set in the form of the subscriber in the Node.js WebUI, or with `mongosh`: `db.getSiblingDB("nextgcore").subscribers.updateOne({imsi: "999700000000001"}, {$set: {ims: {enabled: true}}})`. The Rust `nextgcore-webui` does not show it, and keeps it when it saves a subscriber.
+
 **Requests.**
 
 | Request | Answer |
 |---|---|
-| User-Authorization (UAR) | DIAMETER_FIRST_REGISTRATION, with `s_cscf` as the Server-Name in Server-Capabilities: the I-CSCF has to select it. The HSS does not keep registrations yet, so a deregistration gets DIAMETER_ERROR_IDENTITY_NOT_REGISTERED |
-| Multimedia-Auth (MAR) | 1 to 5 vectors for `Digest-AKAv1-MD5`, after a resynchronisation when SIP-Authorization has RAND and AUTS |
+| User-Authorization (UAR) | DIAMETER_SUBSEQUENT_REGISTRATION with Server-Name for a user that `s_cscf` has already. For another one DIAMETER_FIRST_REGISTRATION, with `s_cscf` as the Server-Name in Server-Capabilities: the I-CSCF has to select it. For a deregistration DIAMETER_SUCCESS and the S-CSCF that has the user |
+| Multimedia-Auth (MAR) | 1 to 5 vectors for `Digest-AKAv1-MD5`, after a resynchronisation when SIP-Authorization has RAND and AUTS. The S-CSCF that asks has the user from then on |
+| Server-Assignment (SAR) | The registration or deregistration, for all public identities of the user together. An S-CSCF that does not have it yet gets the service profile, with each public identity and no filter criteria. To keep the S-CSCF after a deregistration is refused with DIAMETER_SUCCESS_SERVER_NAME_NOT_STORED |
+| Location-Info (LIR) | The S-CSCF that has the user |
 | another one | DIAMETER_COMMAND_UNSUPPORTED (3001) |
 
 | Refusal | Code |
 |---|---|
 | no subscriber with IMS has the private or the public identity | 5001, Experimental-Result |
 | the public identity belongs to another subscriber | 5002, Experimental-Result |
+| a deregistration (UAR) or a call (LIR) for a user who is not registered | 5003, Experimental-Result. For a call from the user that no S-CSCF has: 2003, with `s_cscf` in Server-Capabilities |
+| a SAR from an S-CSCF while another one has the user | 5005, Experimental-Result, with the other one. For NO_ASSIGNMENT: 5012 |
 | another authentication scheme | 5006, Experimental-Result |
-| a subscriber without a number | 5003 DIAMETER_AUTHORIZATION_REJECTED |
-| AUTS with a wrong MAC-S, an `algorithmId` other than MILENAGE, no keys, no answer of the store | 5012 DIAMETER_UNABLE_TO_COMPLY |
-| a missing or wrong AVP | 5005, 5004 or 5014, with Failed-AVP |
+| a subscriber without a number (UAR) | 5003 DIAMETER_AUTHORIZATION_REJECTED |
+| AUTS with a wrong MAC-S or from an S-CSCF that does not have the user, an `algorithmId` other than MILENAGE, no keys, no answer of the store | 5012 DIAMETER_UNABLE_TO_COMPLY |
+| a missing or wrong AVP, or several public identities where there has to be one | 5005, 5004, 5014 or 5009, with Failed-AVP |
 
-The visited network and the UAR-Flags are not evaluated.
+The visited network, the UAR-Flags and the SAR-Flags are not evaluated. The HSS sends no Charging-Information and starts no request itself: a change of the subscriber or of its numbers reaches the S-CSCF with the next registration. The restoration of an S-CSCF (TS 23.380) is not supported.
+
+**Registrations.** They are in the collection `ims_registrations` of the subscriber database, one small document for each user with the state and the S-CSCF, so they outlast a restart of the HSS. They end when the S-CSCF says so. When `s_cscf` is changed, each user goes to the new S-CSCF with their next registration. Until then a call goes to the old one. The Server-Name that the S-CSCF sends has to be the text of `s_cscf`; with another one each registration counts as the first. The document goes when the Rust `nextgcore-webui` deletes the subscriber.
 
 **One SQN with the UDM.** A USIM has one sequence number for 5G and IMS. So with a 5GC the `db_uri` of the HSS has to be the one of the UDR: the HSS takes the SQN from the same record as the UDM and stores the next one before it sends the vector, and no number is given twice. A vector for IMS has the IND 1, where the UDM has 0, and the separation bit of the AMF is 0 (TS 33.102 Annexes C and H). The vectors for an MME are made differently: an MME on the same HSS can cost the UE one resynchronisation.
 

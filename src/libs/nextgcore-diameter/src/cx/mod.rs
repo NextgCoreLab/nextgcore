@@ -84,6 +84,8 @@ pub mod avp {
     pub const REASON_INFO: u32 = 617;
     /// Associated-Identities
     pub const ASSOCIATED_IDENTITIES: u32 = 632;
+    /// Originating-Request
+    pub const ORIGINATING_REQUEST: u32 = 633;
     /// Wildcarded-Public-Identity
     pub const WILDCARDED_PUBLIC_IDENTITY: u32 = 634;
 }
@@ -116,6 +118,39 @@ pub enum ServerAssignmentType {
     AaaUserDataRequest = 12,
     PgwUpdate = 13,
     Restoration = 14,
+}
+
+impl ServerAssignmentType {
+    /// The values of Cx (TS 29.229 §6.3.15). 12 to 14 are for SWx only.
+    fn of_cx(value: u32) -> Option<Self> {
+        Some(match value {
+            0 => Self::NoAssignment,
+            1 => Self::Registration,
+            2 => Self::ReRegistration,
+            3 => Self::UnregisteredUser,
+            4 => Self::TimeoutDeregistration,
+            5 => Self::UserDeregistration,
+            6 => Self::TimeoutDeregistrationStoreServerName,
+            7 => Self::UserDeregistrationStoreServerName,
+            8 => Self::AdministrativeDeregistration,
+            9 => Self::AuthenticationFailure,
+            10 => Self::AuthenticationTimeout,
+            11 => Self::DeregistrationTooMuchData,
+            _ => return None,
+        })
+    }
+
+    pub fn is_deregistration(self) -> bool {
+        matches!(
+            self,
+            Self::TimeoutDeregistration
+                | Self::UserDeregistration
+                | Self::TimeoutDeregistrationStoreServerName
+                | Self::UserDeregistrationStoreServerName
+                | Self::AdministrativeDeregistration
+                | Self::DeregistrationTooMuchData
+        )
+    }
 }
 
 /// User-Data-Already-Available values
@@ -532,6 +567,7 @@ impl BadRequest {
 
 const INVALID_AVP_VALUE: u32 = 5004;
 const MISSING_AVP: u32 = 5005;
+const AVP_OCCURS_TOO_MANY_TIMES: u32 = 5009;
 const INVALID_AVP_LENGTH: u32 = 5014;
 
 /// The AVP of a request, or the refusal that it is missing. `zeroes` is the smallest value
@@ -669,6 +705,88 @@ impl MultimediaAuthRequest {
     }
 }
 
+/// What the HSS reads of a SAR (TS 29.229 §6.1.3). No `Debug`: it has the identities.
+pub struct ServerAssignmentRequest {
+    /// Absent where TS 29.228 Table 6.1.2.1 allows it only.
+    pub user_name: Option<String>,
+    /// More than one, or none beside a User-Name, for a deregistration only. See
+    /// [`Self::one_identity`].
+    pub public_identities: Vec<String>,
+    pub server_name: String,
+    pub assignment_type: ServerAssignmentType,
+    /// The S-CSCF has the profile already.
+    pub has_user_data: bool,
+    second_identity: Option<Avp>,
+}
+
+impl ServerAssignmentRequest {
+    pub fn read(msg: &DiameterMessage) -> Result<Self, BadRequest> {
+        use ServerAssignmentType::{NoAssignment, UnregisteredUser};
+        let invalid = |avp: &Avp| BadRequest::new(INVALID_AVP_VALUE, avp.clone());
+        let server_name = text(wanted(msg, avp::SERVER_NAME, 0)?)?;
+        let kind = wanted(msg, avp::SERVER_ASSIGNMENT_TYPE, 4)?;
+        let assignment_type =
+            ServerAssignmentType::of_cx(number(kind)?).ok_or_else(|| invalid(kind))?;
+        let available = wanted(msg, avp::USER_DATA_ALREADY_AVAILABLE, 4)?;
+        let has_user_data = match number(available)? {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid(available)),
+        };
+        let identities = || {
+            let ours = |avp: &&Avp| {
+                avp.code == avp::PUBLIC_IDENTITY && avp.vendor_id == Some(NEXTGCORE_3GPP_VENDOR_ID)
+            };
+            msg.avps.iter().filter(ours)
+        };
+        let public_identities = identities().map(text).collect::<Result<Vec<_>, _>>()?;
+        let dereg = assignment_type.is_deregistration();
+        let has_name = msg.find_avp(avp_code::USER_NAME).is_some();
+        if public_identities.is_empty() && !(dereg && has_name) {
+            wanted(msg, avp::PUBLIC_IDENTITY, 0)?;
+        }
+        let may_lack_name = dereg || matches!(assignment_type, NoAssignment | UnregisteredUser);
+        let user_name = match has_name || !may_lack_name {
+            true => Some(user_name(msg)?),
+            false => None,
+        };
+        Ok(Self {
+            user_name,
+            public_identities,
+            server_name,
+            assignment_type,
+            has_user_data,
+            second_identity: identities().nth(1).filter(|_| !dereg).cloned(),
+        })
+    }
+
+    /// The refusal of several identities where there has to be one (TS 29.228 §6.1.2.1,
+    /// step 3). It is apart, because the identities are checked before it.
+    pub fn one_identity(&self) -> Result<(), BadRequest> {
+        let second = self.second_identity.as_ref();
+        second.map_or(Ok(()), |second| {
+            Err(BadRequest::new(AVP_OCCURS_TOO_MANY_TIMES, second.clone()))
+        })
+    }
+}
+
+/// What the HSS reads of an LIR (TS 29.229 §6.1.5). No `Debug`: it has the identity.
+pub struct LocationInfoRequest {
+    pub public_identity: String,
+    /// The request is for a call from the user, and not to them.
+    pub originating: bool,
+}
+
+impl LocationInfoRequest {
+    pub fn read(msg: &DiameterMessage) -> Result<Self, BadRequest> {
+        let originating = msg.find_vendor_avp(avp::ORIGINATING_REQUEST, NEXTGCORE_3GPP_VENDOR_ID);
+        Ok(Self {
+            public_identity: text(wanted(msg, avp::PUBLIC_IDENTITY, 0)?)?,
+            originating: originating.is_some(),
+        })
+    }
+}
+
 /// The result of a Cx answer (TS 29.228 §7.6).
 #[derive(Debug)]
 pub enum CxResult {
@@ -770,6 +888,22 @@ pub fn server_capabilities_avp(uri: &str) -> Avp {
     vendor(
         avp::SERVER_CAPABILITIES,
         AvpData::Grouped(vec![server_name_avp(uri)]),
+    )
+}
+
+/// The User-Name AVP: a private identity.
+pub fn user_name_avp(private: &str) -> Avp {
+    Avp::mandatory(
+        avp_code::USER_NAME,
+        AvpData::Utf8String(private.to_string()),
+    )
+}
+
+/// The User-Data AVP: the service profile, an XML document (TS 29.228 Annex E).
+pub fn user_data_avp(xml: String) -> Avp {
+    vendor(
+        avp::USER_DATA,
+        AvpData::OctetString(xml.into_bytes().into()),
     )
 }
 
@@ -990,6 +1124,121 @@ mod tests {
         uaa.add_avp(server_name_avp("sip:scscf.ims.example.org:6060"));
         let wanted = answer(0x40, 300, octets(268, M, &2001u32.to_be_bytes()), &[name]);
         assert_eq!(uaa.encode().to_vec(), wanted);
+    }
+
+    fn sar(kind: u32, available: u8) -> Vec<Vec<u8>> {
+        vec![
+            octets(602, VM, b"sip:scscf.ims.example.org:6060"),
+            octets(614, VM, &kind.to_be_bytes()),
+            octets(624, VM, &[0, 0, 0, available]),
+        ]
+    }
+
+    #[test]
+    fn a_sar_is_read_and_answered_octet_for_octet() {
+        for (available, has_user_data) in [(0, false), (1, true)] {
+            let msg = request(301, &sar(1, available));
+            let Ok(read) = ServerAssignmentRequest::read(&msg) else {
+                panic!("not read");
+            };
+            let user = "001010000000001@ims.example.org";
+            assert_eq!(read.user_name.as_deref(), Some(user));
+            assert_eq!(read.public_identities, ["sip:+15550001@ims.example.org"]);
+            assert_eq!(read.server_name, "sip:scscf.ims.example.org:6060");
+            assert_eq!(read.assignment_type, ServerAssignmentType::Registration);
+            assert_eq!(read.has_user_data, has_user_data);
+            assert!(read.one_identity().is_ok());
+        }
+        for value in 0..16 {
+            let read = ServerAssignmentRequest::read(&request(301, &sar(value, 0)));
+            match read {
+                Ok(read) => assert_eq!(read.assignment_type as u32, value),
+                Err(bad) => {
+                    assert!(value > 11, "{value}");
+                    assert_eq!((bad.result_code, bad.failed.code), (5004, 614));
+                }
+            }
+        }
+
+        let msg = request(301, &sar(1, 0));
+        let mut saa = answered(&msg, CxResult::Base(2001));
+        saa.add_avp(user_name_avp("001010000000001@ims.example.org"));
+        saa.add_avp(user_data_avp("<IMSSubscription/>".to_string()));
+        let own = [
+            octets(1, M, b"001010000000001@ims.example.org"),
+            octets(606, VM, b"<IMSSubscription/>"),
+        ];
+        let wanted = answer(0x40, 301, octets(268, M, &2001u32.to_be_bytes()), &own);
+        assert_eq!(saa.encode().to_vec(), wanted);
+    }
+
+    /// TS 29.228 Table 6.1.2.1.
+    #[test]
+    fn the_identities_of_a_sar_depend_on_its_type() {
+        let code = |bad: BadRequest| (bad.result_code, bad.failed.code);
+        let user = octets(1, M, b"u@ims.example.org");
+        let public = octets(601, VM, b"sip:a@ims.example.org");
+        let second = octets(601, VM, b"sip:b@ims.example.org");
+        for kind in 0..12 {
+            let sar = |identities: &[&[u8]]| {
+                let avps: Vec<_> = identities.iter().map(|one| one.to_vec()).collect();
+                let msg = read(message(0xc0, 301, &[avps, sar(kind, 0)].concat()));
+                ServerAssignmentRequest::read(&msg)
+            };
+            let dereg = [4, 5, 6, 7, 8, 11].contains(&kind);
+            assert!(sar(&[&user, &public]).is_ok());
+            let both = sar(&[&user, &public, &second]).expect("read");
+            assert_eq!(both.public_identities.len(), 2);
+            let wanted = if dereg { Ok(()) } else { Err((5009, 601)) };
+            assert_eq!(both.one_identity().map_err(code), wanted, "{kind}");
+            let wanted = if dereg { Ok(()) } else { Err((5005, 601)) };
+            assert_eq!(sar(&[&user]).map(|_| ()).map_err(code), wanted, "{kind}");
+            let may = dereg || [0, 3].contains(&kind);
+            let wanted = if may { Ok(()) } else { Err((5005, 1)) };
+            assert_eq!(sar(&[&public]).map(|_| ()).map_err(code), wanted, "{kind}");
+            assert_eq!(sar(&[]).map(|_| ()).map_err(code), Err((5005, 601)));
+        }
+        let missing = |without: usize| {
+            let mut avps = vec![user.clone(), public.clone()];
+            let mut own = sar(1, 0);
+            own.remove(without);
+            avps.extend(own);
+            let msg = read(message(0xc0, 301, &avps));
+            ServerAssignmentRequest::read(&msg)
+                .map(|_| ())
+                .map_err(code)
+        };
+        assert_eq!(missing(0), Err((5005, 602)));
+        assert_eq!(missing(1), Err((5005, 614)));
+        assert_eq!(missing(2), Err((5005, 624)));
+        let msg = request(301, &sar(1, 2));
+        let read = ServerAssignmentRequest::read(&msg);
+        assert_eq!(read.map(|_| ()).map_err(code), Err((5004, 624)));
+    }
+
+    #[test]
+    fn an_lir_is_read_and_answered_octet_for_octet() {
+        let msg = request(302, &[]);
+        let lir = LocationInfoRequest::read(&msg).expect("an LIR");
+        assert_eq!(lir.public_identity, "sip:+15550001@ims.example.org");
+        assert!(!lir.originating);
+        let from = request(302, &[octets(633, VM, &[0; 4])]);
+        assert!(
+            LocationInfoRequest::read(&from)
+                .expect("an LIR")
+                .originating
+        );
+        let nobody = read(message(0xc0, 302, &[]));
+        let Err(bad) = LocationInfoRequest::read(&nobody) else {
+            panic!("read without Public-Identity");
+        };
+        assert_eq!((bad.result_code, bad.failed.code), (5005, 601));
+
+        let mut lia = answered(&msg, CxResult::Base(2001));
+        lia.add_avp(server_name_avp("sip:scscf.ims.example.org:6060"));
+        let own = [octets(602, VM, b"sip:scscf.ims.example.org:6060")];
+        let wanted = answer(0x40, 302, octets(268, M, &2001u32.to_be_bytes()), &own);
+        assert_eq!(lia.encode().to_vec(), wanted);
     }
 
     fn mar(number: u32, parts: &[Vec<u8>]) -> DiameterMessage {

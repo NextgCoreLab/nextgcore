@@ -9,6 +9,7 @@
 
 pub mod context;
 pub mod cx_path;
+mod cx_registration;
 pub mod event;
 pub mod fd_path;
 pub mod s6a_path;
