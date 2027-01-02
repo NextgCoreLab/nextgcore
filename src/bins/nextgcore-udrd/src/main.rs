@@ -628,7 +628,8 @@ async fn main() -> Result<()> {
         &sbi_addr,
         "--sbi-addr (or udr.sbi.server[0].address in the config file)",
     );
-    let mut sbi_server_config = NextgcoreSbiServerConfig::new(sbi_addr);
+    let mut sbi_server_config =
+        NextgcoreSbiServerConfig::new(sbi_addr).with_advertised_host(sbi.advertise.as_deref());
     // #1795: `--tls` reaches the listener it advertises (under `dev`; the
     // profile's certificate wins under `production`).
     if args.tls {

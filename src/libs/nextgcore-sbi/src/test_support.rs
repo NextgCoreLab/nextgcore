@@ -31,6 +31,8 @@ mod nf_process;
 /// Token-minting OAuth2 stand-ins: never in a production build.
 #[cfg(any(test, feature = "test-support"))]
 pub mod oauth2;
+#[cfg(any(test, feature = "test-support"))]
+mod put_location;
 pub mod restoration_peers;
 #[cfg(feature = "test-support")]
 pub mod served_subscribers;
@@ -51,6 +53,8 @@ pub use listener_profile::assert_listener_follows_sbi_profile;
 pub use nf_process::{
     claim_port, free_port_on, has_local_addr, spawn_port, NfProcess, NfSpawn, ADDR_IN_USE,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use put_location::assert_put_location_is_a_uri;
 #[cfg(any(test, feature = "test-support"))]
 pub use tls_option::assert_tls_option_is_kept;
 
