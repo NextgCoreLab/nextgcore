@@ -291,8 +291,8 @@ AMF, the SMF and the PCF. What it is, what a subscriber needs and its limits are
    `nf-tls-pcscf`.
 3. Give the subscribers IMS, a number and the DNN `ims`; the chart does not.
 
-It restarts all NFs. After that, whenever the UPF gets a new pod, restart the SMF, which reads the
-address of the P-CSCF at its start: `kubectl rollout restart deployment/<release>-smf`.
+It restarts all NFs. When the UPF gets a new pod later, the SMF finds the new address of the P-CSCF
+itself, and the UEs get it with their new sessions.
 
 | Key | Default | |
 |---|---|---|

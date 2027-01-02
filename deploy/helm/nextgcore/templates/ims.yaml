@@ -1,8 +1,8 @@
 {{- /* Voice over IMS (#3866): docs-book/src/configuration/ims.md. The parts that are in the pod of
 the UPF are defined below and included in upf.yaml. */}}
 {{- if include "nextgcore.ims" . }}
-# The address of the UPF's pod, where the CSCFs are. Also before that pod is ready: the SMF waits for
-# the address, and the CSCFs look for their own names. The name is that of the certificate that the
+# The address of the UPF's pod, where the CSCFs are. Also before that pod is ready: the CSCFs look for
+# their own names. The name is that of the certificate that the
 # P-CSCF shows to the PCF, so it is without the release: one release with voice in a namespace.
 apiVersion: v1
 kind: Service
@@ -248,33 +248,6 @@ hss:
   cx:
     realm: {{ include "nextgcore.imsRealm" . }}
     s_cscf: sip:{{ include "nextgcore.pcscfHost" . }}:6060
-{{- end }}
-
-{{- /* Puts the address of the P-CSCF into smf.yaml, after rewrite-advertise-addr. */}}
-{{- define "nextgcore.pcscfAddressInit" -}}
-- name: pcscf-address
-  {{- include "nextgcore.initPod" . | nindent 2 }}
-  env:
-    - name: PCSCF
-      value: {{ include "nextgcore.pcscfHost" . }}
-  command:
-    - sh
-    - -c
-    - |
-      set -eu
-      file=/etc/nextgcore-resolved/smf.yaml
-      while :; do
-        address="$(nslookup -type=a "${PCSCF}" 2>/dev/null | awk '/^Name:/ {n = 1} n && /^Address/ {print $NF}')"
-        [ "$(echo "${address}" | grep -cE '^[0-9.]+$')" = 1 ] && break
-        echo "[ims] waiting for the one address of ${PCSCF}"
-        sleep 2
-      done
-      sed -i "s|PCSCF_ADDRESS|${address}|" "${file}"
-      grep -qF "p_cscf: [${address}]" "${file}" || { echo "[ims] FATAL: smf.yaml has no smf.ims" >&2; exit 1; }
-      echo "[ims] the P-CSCF is at ${address}"
-  volumeMounts:
-    - name: config-resolved
-      mountPath: /etc/nextgcore-resolved
 {{- end }}
 
 {{- /* Before the UPF starts. The CSCFs and the proxy refuse a UE by its address, too. This is for

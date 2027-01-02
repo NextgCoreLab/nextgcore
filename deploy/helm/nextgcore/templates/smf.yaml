@@ -47,9 +47,6 @@ spec:
       terminationGracePeriodSeconds: {{ .Values.smf.terminationGracePeriodSeconds }}
       initContainers:
         {{- include "nextgcore.advertiseInit" (dict "root" . "nf" "smf") | nindent 8 }}
-        {{- if include "nextgcore.ims" . }}
-        {{- include "nextgcore.pcscfAddressInit" . | nindent 8 }}
-        {{- end }}
         {{- include "nextgcore.waitForNrf" . | nindent 8 }}
       containers:
         - name: smf

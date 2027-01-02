@@ -67,7 +67,7 @@ The four containers share the network of the UPF: one pod in Helm, the network o
 
 - There is one of each CSCF, and no second one takes over. Helm refuses `upf.replicas` above 1 and a UPF without data plane.
 - When the UPF starts again, all calls end and the registrations are gone. The UEs need new sessions and have to register again.
-  - In Helm the new pod has a new address, which the SMF reads when it starts: `kubectl rollout restart deployment/<release>-smf`.
+  - In Helm the new pod has a new address. The SMF finds it itself, by the name of the Service `pcscf`, and the UEs get it with their new sessions.
   - In Docker Compose use `docker compose -f docker-compose.yml -f docker-compose.ims.yml restart upf`, which starts the four containers again too. `docker restart` does not.
 - The vectors of a subscriber, CK and IK among them, go from the HSS to the S-CSCF without encryption. In Helm a NetworkPolicy lets only the pod of the UPF reach port 3868 of the HSS. It needs a network plugin that enforces NetworkPolicies; without one, allow that port only from there by other means. `ims.networkPolicy.enabled=false` leaves it out, if you have a policy of your own. In Docker Compose the HSS takes Cx only from the address of the UPF's container.
 - In Helm the Service of the P-CSCF has the name `pcscf`, without the release, as in its certificate. So one release with voice fits in a namespace.
