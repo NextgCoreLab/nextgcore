@@ -179,6 +179,7 @@ const View = ({ visible, disableOnClickOutside, subscriber, onEdit, onDelete, on
   const operator_determined_barring = (subscriber || {}).operator_determined_barring;
   const sms = ((subscriber || {}).sms || {});
   const sms_state = (may, barred) => !may ? "No" : barred ? "Barred" : "Yes";
+  const ims = ((subscriber || {}).ims || {});
   const slice_list = ((subscriber || {}).slice || []);
 
   return (
@@ -281,6 +282,10 @@ const View = ({ visible, disableOnClickOutside, subscriber, onEdit, onDelete, on
                       <div className="data">
                         {sms_state(sms.mo, sms.mo_barred)} / {sms_state(sms.mt, sms.mt_barred)}
                         <span style={{color:oc.gray[5]}}><KeyboardControlIcon/>SMS: may send / may receive</span>
+                      </div>
+                      <div className="data">
+                        {ims.enabled ? "Yes" : "No"}
+                        <span style={{color:oc.gray[5]}}><KeyboardControlIcon/>IMS: may register</span>
                       </div>
                     </div>
                   </div>

@@ -151,6 +151,10 @@ const Subscriber = new Schema({
     mo_barred: Boolean,
     mt_barred: Boolean
   },
+  // The subscriber uses the IMS over Cx (#3866). None without it.
+  ims: {
+    enabled: Boolean
+  },
   // Steering of roaming, { steeringContainer, ackInd } (TS 29.503 SorInfo), and UE parameters
   // update, { upuDataList, upuAckInd } (TS 29.503 UpuInfo). The UDR checks them.
   sor_info: Schema.Types.Mixed,

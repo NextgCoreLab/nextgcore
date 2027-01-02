@@ -166,6 +166,16 @@ const schema = {
         },
       }
     },
+    "ims": {
+      "type": "object",
+      "title": "IMS (TS 29.228)",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "title": "May register in the IMS",
+        },
+      }
+    },
     "slice": {
       "type": "array",
       "title": "Slice Configurations",
@@ -581,6 +591,9 @@ const uiSchema = {
     "mt_barred" : {
       classNames: "col-xs-3",
     },
+  },
+  "ims" : {
+    classNames: "col-xs-12",
   },
   "slice": {
     classNames: "col-xs-12",

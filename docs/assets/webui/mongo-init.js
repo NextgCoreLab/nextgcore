@@ -37,6 +37,9 @@ db.accounts.createIndex({ "username": 1 }, { unique: true });
 // No subscriber here has SMS. One that should have it gets, for example,
 //   sms: { mo: true, mt: true }
 // (docs-book/src/configuration/udr.md, "Short messages").
+// Nor does one use the IMS, for which it gets
+//   ims: { enabled: true }
+// (docs-book/src/configuration/hss.md, "Cx: the HSS of an IMS").
 
 // Insert test subscriber matching nextgsim UE config (IMSI: 999700000000001, PLMN 999-70)
 db.subscribers.insertOne({

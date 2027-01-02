@@ -63,6 +63,21 @@ static DOCUMENTS: Mutex<Option<HashMap<String, mongodb::bson::Document>>> = Mute
 static GIVEN_SLICES: Mutex<Option<HashMap<String, crate::given_slices::GivenSlices>>> =
     Mutex::new(None);
 
+/// Mirror of the collection of [`crate::ims_registration`].
+static IMS_REGISTRATIONS: Mutex<Option<HashMap<String, crate::ims_registration::ImsRegistration>>> =
+    Mutex::new(None);
+
+/// `None` when the subscribers are not in this store.
+pub(crate) fn ims_registrations<T>(
+    run: impl FnOnce(&mut HashMap<String, crate::ims_registration::ImsRegistration>) -> T,
+) -> Option<T> {
+    if !documents_active() {
+        return None;
+    }
+    let mut all = IMS_REGISTRATIONS.lock().unwrap();
+    Some(run(all.get_or_insert_with(HashMap::new)))
+}
+
 /// How many times [`crate::given_slices`] was written here.
 pub static GIVEN_SLICES_WRITES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -93,6 +108,7 @@ pub fn disable() {
     *IDENTITIES.lock().unwrap() = None;
     *DOCUMENTS.lock().unwrap() = None;
     *GIVEN_SLICES.lock().unwrap() = None;
+    *IMS_REGISTRATIONS.lock().unwrap() = None;
 }
 
 /// Provision a subscriber's MongoDB document (the `subscribers` collection shape:

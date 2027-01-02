@@ -10,6 +10,7 @@ pub mod federation;
 pub mod given_slices;
 pub mod graphdb; // B4.4: Graph database support
 pub mod ims;
+pub mod ims_registration;
 pub mod mongoc;
 pub mod session;
 pub mod store;

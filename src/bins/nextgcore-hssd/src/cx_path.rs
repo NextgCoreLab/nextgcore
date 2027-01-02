@@ -1,5 +1,6 @@
 //! The Cx interface to the I-CSCF and the S-CSCF (TS 29.228, TS 29.229), with `hss.cx`
-//! only: who may register (UAR), and the vectors of IMS AKA (MAR).
+//! only: who may register (UAR), the vectors of IMS AKA (MAR), the registrations and the
+//! service profile (SAR, see `cx_registration`), and who has a user (LIR).
 //!
 //! The identities come from the subscriber record: the private one is `<IMSI>@<realm>`,
 //! the public ones are `sip:+<number>@<realm>` and `tel:+<number>` for each number, and
@@ -15,19 +16,25 @@ use std::sync::Arc;
 
 use nextgcore_core::log_ue::log_ue;
 use nextgcore_crypt::{milenage, sqn};
+use nextgcore_dbi::ims_registration::ImsState;
 use nextgcore_dbi::{
     nextgcore_dbi_auth_info, nextgcore_dbi_ims_subscriber, nextgcore_dbi_update_sqn_since,
     DbiError, DbiResult, NextgcoreDbiAuthInfo, NextgcoreImsKey, NextgcoreImsSubscriber,
 };
 use nextgcore_diameter::applications::{ApplicationId, ApplicationRegistry};
+use nextgcore_diameter::avp::Avp;
 use nextgcore_diameter::cx::{
-    self, auth_scheme, cmd, exp_result, CxResult, ImsAkaVector, MultimediaAuthRequest,
-    Resynchronisation, UserAuthorizationRequest, UserAuthorizationType,
+    self, auth_scheme, cmd, exp_result, CxResult, ImsAkaVector, LocationInfoRequest,
+    MultimediaAuthRequest, Resynchronisation, ServerAssignmentRequest, ServerAssignmentType,
+    UserAuthorizationRequest, UserAuthorizationType,
 };
 use nextgcore_diameter::message::DiameterMessage;
 use nextgcore_diameter::peer::peer_name;
 
 use crate::context::{CxYaml, DiamConnection};
+use crate::cx_registration::{
+    after_mar, after_sar, change_registration, registration_of, service_profile,
+};
 use crate::fd_path::diam_stats;
 use crate::s6a_path::fresh_rand;
 
@@ -73,19 +80,22 @@ pub struct CxService {
 }
 
 /// Why a request gets no positive answer. The text is for the log and has no identity.
-struct Refusal {
-    result: CxResult,
+pub(crate) struct Refusal {
+    pub(crate) result: CxResult,
     why: String,
+    /// The S-CSCF that has the user, for the answer.
+    pub(crate) server_name: Option<String>,
 }
 
-fn refuse(result: CxResult, why: impl Into<String>) -> Refusal {
+pub(crate) fn refuse(result: CxResult, why: impl Into<String>) -> Refusal {
     Refusal {
         result,
         why: why.into(),
+        server_name: None,
     }
 }
 
-fn unable(why: impl Into<String>) -> Refusal {
+pub(crate) fn unable(why: impl Into<String>) -> Refusal {
     refuse(CxResult::Base(UNABLE_TO_COMPLY), why)
 }
 
@@ -101,7 +111,7 @@ impl From<cx::BadRequest> for Refusal {
 }
 
 /// The text has no part of a [`DbiError`], because some of them name the subscriber.
-fn store_failed(e: &DbiError) -> Refusal {
+pub(crate) fn store_failed(e: &DbiError) -> Refusal {
     unable(match e {
         DbiError::SubscriberNotFound(_) | DbiError::FieldNotFound(_) => {
             "the subscriber has no authentication data"
@@ -213,9 +223,9 @@ impl CxService {
         let (name, outcome) = match request.header.command_code {
             cmd::USER_AUTHORIZATION => {
                 stats.cx.inc_rx_uar();
-                let outcome = self.user_authorization(request).map(|result| {
+                let outcome = self.user_authorization(request).map(|(result, s_cscf)| {
                     let mut uaa = answer(result);
-                    uaa.add_avp(cx::server_capabilities_avp(&self.s_cscf));
+                    uaa.add_avp(s_cscf);
                     stats.cx.inc_tx_uaa();
                     uaa
                 });
@@ -231,29 +241,67 @@ impl CxService {
                 });
                 ("MAR", outcome)
             }
+            cmd::SERVER_ASSIGNMENT => {
+                stats.cx.inc_rx_sar();
+                let outcome = self.server_assignment(request).map(|assigned| {
+                    let mut saa = answer(assigned.result);
+                    saa.add_avp(cx::user_name_avp(&assigned.private));
+                    if let Some(profile) = assigned.profile {
+                        saa.add_avp(cx::user_data_avp(profile));
+                    }
+                    stats.cx.inc_tx_saa();
+                    saa
+                });
+                ("SAR", outcome)
+            }
+            cmd::LOCATION_INFO => {
+                stats.cx.inc_rx_lir();
+                let outcome = self.location_info(request).map(|(result, s_cscf)| {
+                    let mut lia = answer(result);
+                    lia.add_avp(s_cscf);
+                    stats.cx.inc_tx_lia();
+                    lia
+                });
+                ("LIR", outcome)
+            }
             code => {
                 log::warn!("Cx: the command {code} is not supported");
                 return answer(CxResult::Base(COMMAND_UNSUPPORTED));
             }
         };
-        outcome.unwrap_or_else(|Refusal { result, why }| {
+        outcome.unwrap_or_else(|refusal| {
             // The same name as for the SUPI in the other lines.
             let imsi = request.user_name().and_then(|name| name.split('@').next());
             let ue = imsi.map_or("-".to_string(), |imsi| log_ue(&format!("imsi-{imsi}")));
-            log::warn!("[{ue}] Cx: {name} refused: {why}");
+            // A call to a user who is not there is nothing unusual.
+            let level = match name {
+                "LIR" => log::Level::Info,
+                _ => log::Level::Warn,
+            };
+            log::log!(level, "[{ue}] Cx: {name} refused: {}", refusal.why);
             match name {
                 "UAR" => stats.cx.inc_rx_uar_error(),
-                _ => stats.cx.inc_rx_mar_error(),
+                "MAR" => stats.cx.inc_rx_mar_error(),
+                "SAR" => stats.cx.inc_rx_sar_error(),
+                _ => stats.cx.inc_rx_lir_error(),
             }
-            answer(result)
+            let mut answer = answer(refusal.result);
+            // TS 29.228 Table 6.1.2.2: an SAA has the private identity when it is known.
+            if let Some(private) = request.user_name().filter(|_| name == "SAR") {
+                answer.add_avp(cx::user_name_avp(private));
+            }
+            if let Some(uri) = refusal.server_name {
+                answer.add_avp(cx::server_name_avp(&uri));
+            }
+            answer
         })
     }
 
-    /// TS 29.228 §6.1.1.1. The HSS keeps no registrations yet, so each user is one that is
-    /// not registered, and the answer names the S-CSCF to select in Server-Capabilities.
-    fn user_authorization(&self, request: &DiameterMessage) -> Result<CxResult, Refusal> {
+    /// TS 29.228 §6.1.1.1. A user that no S-CSCF has gets the name of the one to select in
+    /// Server-Capabilities, and no Server-Name of its own.
+    fn user_authorization(&self, request: &DiameterMessage) -> Result<(CxResult, Avp), Refusal> {
         let read = UserAuthorizationRequest::read(request)?;
-        let subscriber = self.subscriber(&read.user_name, &read.public_identity)?;
+        let subscriber = self.subscriber(&read.user_name, &[&read.public_identity])?;
         // Step 4: the identity made from the IMSI is barred, and the numbers are the others
         // that are registered with it.
         if subscriber.msisdns.is_empty() {
@@ -262,9 +310,30 @@ impl CxService {
                 "the subscriber has no number, so each public identity is barred",
             ));
         }
+        // Step 6. A name that is stored is one of a registration, of a call to or from a user
+        // who is not registered, or of an authentication that is pending.
+        let stored = registration_of(&supi_of(&subscriber))?.s_cscf;
         match read.authorization_type {
-            UserAuthorizationType::Registration => Ok(CxResult::Cx(exp_result::FIRST_REGISTRATION)),
-            UserAuthorizationType::RegistrationAndCapabilities => Ok(CxResult::Base(SUCCESS)),
+            UserAuthorizationType::Registration => Ok(match stored {
+                // Another name is from before a change of `hss.cx.s_cscf`. That S-CSCF may be
+                // gone, and nothing else would ever take the user away from it.
+                Some(name) if name == self.s_cscf => (
+                    CxResult::Cx(exp_result::SUBSEQUENT_REGISTRATION),
+                    cx::server_name_avp(&name),
+                ),
+                _ => (
+                    CxResult::Cx(exp_result::FIRST_REGISTRATION),
+                    cx::server_capabilities_avp(&self.s_cscf),
+                ),
+            }),
+            UserAuthorizationType::RegistrationAndCapabilities => Ok((
+                CxResult::Base(SUCCESS),
+                cx::server_capabilities_avp(&self.s_cscf),
+            )),
+            UserAuthorizationType::DeRegistration if stored.is_some() => Ok((
+                CxResult::Base(SUCCESS),
+                cx::server_name_avp(&stored.unwrap_or_default()),
+            )),
             UserAuthorizationType::DeRegistration => Err(refuse(
                 CxResult::Cx(exp_result::ERROR_IDENTITY_NOT_REGISTERED),
                 "deregistration of a user who is not registered",
@@ -278,41 +347,135 @@ impl CxService {
         request: &DiameterMessage,
     ) -> Result<(MultimediaAuthRequest, Vec<ImsAkaVector>), Refusal> {
         let read = MultimediaAuthRequest::read(request)?;
-        let subscriber = self.subscriber(&read.user_name, &read.public_identity)?;
+        let subscriber = self.subscriber(&read.user_name, &[&read.public_identity])?;
         if read.scheme != auth_scheme::IMS_AKA {
             return Err(refuse(
                 CxResult::Cx(exp_result::ERROR_AUTH_SCHEME_NOT_SUPPORTED),
                 "the authentication scheme is not Digest-AKAv1-MD5",
             ));
         }
-        let supi = format!("imsi-{}", subscriber.imsi);
+        let supi = supi_of(&subscriber);
+        // Step 4: the AUTS is for a vector that this S-CSCF got.
+        if read.resynchronisation.is_some() {
+            let stored = registration_of(&supi)?.s_cscf;
+            if stored.as_ref() != Some(&read.server_name) {
+                return Err(unable("an AUTS from an S-CSCF that does not have the user"));
+            }
+        }
         let count = read.number_of_items.min(MAX_VECTORS);
         let vectors = ims_vectors(&supi, count, read.resynchronisation.as_ref())?;
+        // Step 5, after the vectors: a user without keys is not assigned.
+        change_registration(&supi, |was| Ok(after_mar(was, &read.server_name)))?;
         Ok((read, vectors))
     }
 
-    /// The subscriber with the private identity, when the public one is theirs as well
-    /// (TS 29.228 §6.1.1.1 and §6.3.1, steps 1 to 3).
-    fn subscriber(&self, private: &str, public: &str) -> Result<NextgcoreImsSubscriber, Refusal> {
+    /// TS 29.228 §6.1.2.1. Charging-Information and the restoration of an S-CSCF are not
+    /// supported.
+    fn server_assignment(&self, request: &DiameterMessage) -> Result<Assigned, Refusal> {
+        use ServerAssignmentType as Kind;
+        let read = ServerAssignmentRequest::read(request)?;
+        let public: Vec<&str> = read.public_identities.iter().map(String::as_str).collect();
+        let subscriber = match &read.user_name {
+            Some(private) => self.subscriber(private, &public)?,
+            None => self.subscriber_with(&public)?,
+        };
+        read.one_identity()?;
+        let supi = supi_of(&subscriber);
+        let kind = read.assignment_type;
+        let (was, is) = change_registration(&supi, |was| after_sar(was, kind, &read.server_name))?;
+        if was.state != is.state {
+            let ue = log_ue(&supi);
+            log::info!("[{ue}] Cx: {:?} -> {:?} ({kind:?})", was.state, is.state);
+        }
+        let wants_profile = matches!(
+            kind,
+            Kind::NoAssignment | Kind::Registration | Kind::ReRegistration | Kind::UnregisteredUser
+        );
+        Ok(Assigned {
+            result: match kind {
+                // The HSS decides not to keep the name: a new registration gets the same one.
+                Kind::TimeoutDeregistrationStoreServerName
+                | Kind::UserDeregistrationStoreServerName => {
+                    CxResult::Cx(exp_result::SERVER_NAME_NOT_STORED)
+                }
+                _ => CxResult::Base(SUCCESS),
+            },
+            private: format!("{}@{}", subscriber.imsi, self.realm),
+            profile: (wants_profile && !read.has_user_data)
+                .then(|| service_profile(&subscriber, &self.realm)),
+        })
+    }
+
+    /// TS 29.228 §6.1.4.1. No user has services for the time when they are not registered.
+    /// For a call from a user that no S-CSCF has, the answer is that to a first registration.
+    fn location_info(&self, request: &DiameterMessage) -> Result<(CxResult, Avp), Refusal> {
+        let read = LocationInfoRequest::read(request)?;
+        let subscriber = self.subscriber_with(&[&read.public_identity])?;
+        let registration = registration_of(&supi_of(&subscriber))?;
+        let is_served = registration.state != ImsState::NotRegistered || read.originating;
+        match registration.s_cscf.filter(|_| is_served) {
+            Some(s_cscf) => Ok((CxResult::Base(SUCCESS), cx::server_name_avp(&s_cscf))),
+            None if read.originating => Ok((
+                CxResult::Cx(exp_result::UNREGISTERED_SERVICE),
+                cx::server_capabilities_avp(&self.s_cscf),
+            )),
+            None => Err(refuse(
+                CxResult::Cx(exp_result::ERROR_IDENTITY_NOT_REGISTERED),
+                "the user is not registered",
+            )),
+        }
+    }
+
+    /// The subscriber with the private identity, when the public ones are theirs as well
+    /// (TS 29.228 §6.1.1.1 and §6.3.1, steps 1 to 3; §6.1.2.1, steps 1 and 2).
+    fn subscriber(
+        &self,
+        private: &str,
+        public: &[&str],
+    ) -> Result<NextgcoreImsSubscriber, Refusal> {
         let imsi = self
             .user_of(private)
             .filter(|user| all_digits(user) && user.len() <= 15)
             .ok_or_else(|| unknown_user("the private identity is no IMSI of hss.cx.realm"))?;
         let own = ims_user(NextgcoreImsKey::Imsi(imsi))?
             .ok_or_else(|| unknown_user("no subscriber with IMS has the private identity"))?;
-        let public = self
-            .public_identity(public)
-            .ok_or_else(|| unknown_user("the public identity is none of hss.cx.realm"))?;
-        if public.is_of(&own) {
-            return Ok(own);
+        self.all_of(own, public)
+    }
+
+    /// The subscriber with the public identities, for a request without a private one.
+    fn subscriber_with(&self, public: &[&str]) -> Result<NextgcoreImsSubscriber, Refusal> {
+        let (first, others) = public
+            .split_first()
+            .ok_or_else(|| unknown_user("the request has no identity"))?;
+        self.all_of(self.holder(first)?, others)
+    }
+
+    /// `own`, when each of the public identities is theirs.
+    fn all_of(
+        &self,
+        own: NextgcoreImsSubscriber,
+        public: &[&str],
+    ) -> Result<NextgcoreImsSubscriber, Refusal> {
+        for uri in public {
+            if !self.own_identity(uri)?.is_of(&own) {
+                self.holder(uri)?;
+                return Err(refuse(
+                    CxResult::Cx(exp_result::ERROR_IDENTITIES_DONT_MATCH),
+                    "the public identity belongs to another subscriber",
+                ));
+            }
         }
-        Err(match ims_user(public.key())? {
-            Some(_) => refuse(
-                CxResult::Cx(exp_result::ERROR_IDENTITIES_DONT_MATCH),
-                "the public identity belongs to another subscriber",
-            ),
-            None => unknown_user("no subscriber with IMS has the public identity"),
-        })
+        Ok(own)
+    }
+
+    fn holder(&self, uri: &str) -> Result<NextgcoreImsSubscriber, Refusal> {
+        ims_user(self.own_identity(uri)?.key())?
+            .ok_or_else(|| unknown_user("no subscriber with IMS has the public identity"))
+    }
+
+    fn own_identity<'a>(&self, uri: &'a str) -> Result<PublicIdentity<'a>, Refusal> {
+        self.public_identity(uri)
+            .ok_or_else(|| unknown_user("the public identity is none of hss.cx.realm"))
     }
 
     /// `user` of `user@<realm>`.
@@ -338,6 +501,13 @@ impl CxService {
             PublicIdentity::Number(digits) | PublicIdentity::Imsi(digits) => all_digits(digits),
         })
     }
+}
+
+/// What an SAA says.
+struct Assigned {
+    result: CxResult,
+    private: String,
+    profile: Option<String>,
 }
 
 /// The service for one connection.
@@ -404,6 +574,10 @@ impl CxConnection {
             .inspect_err(|_| log::error!("Cx: the task of a request panicked"))
             .ok()
     }
+}
+
+fn supi_of(subscriber: &NextgcoreImsSubscriber) -> String {
+    format!("imsi-{}", subscriber.imsi)
 }
 
 /// A subscriber with IMS.
@@ -510,8 +684,11 @@ fn ims_vector(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nextgcore_dbi::ims_registration::{
+        ims_registration, replace_ims_registration, ImsRegistration,
+    };
     use nextgcore_dbi::test_store;
-    use nextgcore_diameter::avp::{find_vendor_avp, Avp, AvpData};
+    use nextgcore_diameter::avp::{find_vendor_avp, AvpData};
     use nextgcore_diameter::{avp_code, s6a, NEXTGCORE_3GPP_VENDOR_ID};
     use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
@@ -656,6 +833,77 @@ mod tests {
         mar(&private(ANNA), &public, count, auth_scheme::IMS_AKA, resync)
     }
 
+    /// The Server-Name of each request.
+    const OWN: &str = "sip:cscf.example.org";
+
+    fn sar(
+        user: Option<&str>,
+        public: &[&str],
+        kind: ServerAssignmentType,
+        s_cscf: &str,
+        has_user_data: bool,
+    ) -> DiameterMessage {
+        let host = "cscf.example.org";
+        let mut sar = cx::create_sar("s;1", host, REALM, REALM, "", s_cscf, kind);
+        sar.avps.retain(|avp| {
+            ![
+                cx::avp::PUBLIC_IDENTITY,
+                cx::avp::USER_DATA_ALREADY_AVAILABLE,
+            ]
+            .contains(&avp.code)
+        });
+        if let Some(user) = user {
+            sar.add_avp(cx::user_name_avp(user));
+        }
+        for public in public {
+            let public = AvpData::Utf8String(public.to_string());
+            sar.add_avp(vendor(cx::avp::PUBLIC_IDENTITY, public));
+        }
+        let available = AvpData::Enumerated(i32::from(has_user_data));
+        sar.add_avp(vendor(cx::avp::USER_DATA_ALREADY_AVAILABLE, available));
+        sar
+    }
+
+    fn annas_sar(kind: ServerAssignmentType, s_cscf: &str) -> DiameterMessage {
+        let public = format!("sip:+15550001@{REALM}");
+        sar(Some(&private(ANNA)), &[&public], kind, s_cscf, false)
+    }
+
+    fn lir(public: &str, originating: bool) -> DiameterMessage {
+        let mut lir = DiameterMessage::new_request(cmd::LOCATION_INFO, cx::CX_APPLICATION_ID);
+        let public = AvpData::Utf8String(public.to_string());
+        lir.add_avp(vendor(cx::avp::PUBLIC_IDENTITY, public));
+        if originating {
+            let originating = AvpData::Enumerated(0);
+            lir.add_avp(vendor(cx::avp::ORIGINATING_REQUEST, originating));
+        }
+        lir
+    }
+
+    /// The profile in an SAA.
+    fn profile(saa: &DiameterMessage) -> Option<String> {
+        let data = saa.find_vendor_avp(cx::avp::USER_DATA, NEXTGCORE_3GPP_VENDOR_ID)?;
+        let xml = data.as_octet_string().expect("octets").to_vec();
+        Some(String::from_utf8(xml).expect("UTF-8"))
+    }
+
+    fn annas_state() -> ImsRegistration {
+        ims_registration(&supi(ANNA))
+            .expect("read")
+            .unwrap_or_default()
+    }
+
+    fn anna_is(state: ImsState, s_cscf: Option<&str>, auth_pending: bool) {
+        let old = ims_registration(&supi(ANNA)).expect("read");
+        let new = ImsRegistration {
+            state,
+            s_cscf: s_cscf.map(str::to_string),
+            auth_pending,
+        };
+        assert!(replace_ims_registration(&supi(ANNA), old.as_ref(), &new).expect("written"));
+    }
+
+    /// Each time another HSS, as after a restart: only the store has the registrations.
     fn ask(request: &DiameterMessage) -> DiameterMessage {
         service().answer(request, true, ("hss.example.org", "example.org"))
     }
@@ -761,7 +1009,7 @@ mod tests {
         let uaa = ask(&uar(&private(ANNA), &public, Some(2)));
         assert_eq!(outcome(&uaa), (Some(2001), None, None));
         assert_eq!(to_select(&uaa).as_deref(), Some(S_CSCF));
-        // Nobody is registered yet.
+        // Not registered.
         let uaa = ask(&uar(&private(ANNA), &public, Some(1)));
         assert_eq!(outcome(&uaa), (None, Some(5003), None));
         assert_eq!(to_select(&uaa), None);
@@ -848,6 +1096,14 @@ mod tests {
     #[test]
     fn a_resynchronisation_goes_on_after_the_usim() {
         let _store = three(0x100);
+        // The S-CSCF has to be the one that got the vector.
+        for other in [None, Some(S_CSCF)] {
+            anna_is(ImsState::NotRegistered, other, true);
+            let maa = ask(&annas_mar(1, Some(&auts(0x8002))));
+            assert_eq!(outcome(&maa), (Some(5012), None, None));
+            assert_eq!(stored(), 0x100);
+        }
+        anna_is(ImsState::NotRegistered, Some(OWN), true);
         let maa = ask(&annas_mar(1, Some(&auts(0x8002))));
         assert_eq!(on_the_usim(&maa)[0].1, 0x8021);
         assert_eq!(stored(), 0x8040);
@@ -860,6 +1116,7 @@ mod tests {
     #[test]
     fn a_wrong_auts_changes_nothing() {
         let _store = three(0x100);
+        anna_is(ImsState::NotRegistered, Some(OWN), true);
         let mut wrong = auts(0x8002);
         wrong[29] ^= 1;
         let maa = ask(&annas_mar(1, Some(&wrong)));
@@ -882,6 +1139,7 @@ mod tests {
             assert_eq!(outcome(&maa), (Some(5012), None, None), "{algorithm}");
         }
         assert_eq!(stored(), 0x100);
+        assert_eq!(annas_state(), ImsRegistration::default());
         store.keys(ANNA, 0x100, Some("MILENAGE"));
         assert_eq!(ask(&annas_mar(1, None)).result_code(), Some(2001));
     }
@@ -959,12 +1217,233 @@ mod tests {
 
     #[test]
     fn a_command_that_is_not_served_is_unsupported() {
-        let assignment = cx::ServerAssignmentType::Registration;
-        let host = "cscf.example.org";
-        let sar = cx::create_sar("s;1", host, REALM, REALM, "sip:a", S_CSCF, assignment);
-        let saa = ask(&sar);
-        assert_eq!(outcome(&saa), (Some(3001), None, None));
-        assert!(saa.header.is_error());
+        let push = DiameterMessage::new_request(cmd::PUSH_PROFILE, cx::CX_APPLICATION_ID);
+        let answer = ask(&push);
+        assert_eq!(outcome(&answer), (Some(3001), None, None));
+        assert!(answer.header.is_error());
+    }
+
+    /// A registration from its first request to the last one.
+    #[test]
+    fn a_registration_is_kept_until_it_ends() {
+        use ServerAssignmentType as Kind;
+        let _store = three(0);
+        let number = format!("sip:+15550001@{REALM}");
+        let may_register = |kind| outcome_of(&ask(&uar(&private(ANNA), &number, kind)));
+        let s_cscf = |name: &str| Some(name.to_string());
+        let mar = |name: &str| {
+            let mut mar = annas_mar(1, None);
+            mar.avps.retain(|avp| avp.code != cx::avp::SERVER_NAME);
+            mar.add_avp(cx::server_name_avp(name));
+            mar
+        };
+        let where_is = |public: &str| outcome_of(&ask(&lir(public, false)));
+        let gone = (None, Some(5003), None);
+
+        let select = s_cscf(&format!("select {S_CSCF}"));
+        let first = (None, Some(2001), select.clone());
+        assert_eq!(may_register(None), first);
+        assert_eq!(where_is("tel:+15550001"), gone);
+        assert_eq!(ask(&mar(S_CSCF)).result_code(), Some(2001));
+        // The challenge goes through the I-CSCF again. Nobody can call the user yet.
+        assert_eq!(may_register(None), (None, Some(2002), s_cscf(S_CSCF)));
+        assert_eq!(may_register(Some(1)), (Some(2001), None, s_cscf(S_CSCF)));
+        assert_eq!(where_is("tel:+15550001"), gone);
+
+        let saa = ask(&annas_sar(Kind::Registration, S_CSCF));
+        assert_eq!(outcome(&saa), (Some(2001), None, None));
+        assert_eq!(saa.user_name(), Some(private(ANNA).as_str()));
+        let xml = profile(&saa).expect("a profile");
+        assert!(xml.contains("<Identity>tel:+15550011</Identity>"), "{xml}");
+        assert_eq!(may_register(None), (None, Some(2002), s_cscf(S_CSCF)));
+        assert_eq!(may_register(Some(2)), (Some(2001), None, select));
+        // Each public identity of the user is registered.
+        for public in [&number, "tel:+15550011", &format!("sip:{ANNA}@{REALM}")] {
+            assert_eq!(where_is(public), (Some(2001), None, s_cscf(S_CSCF)));
+        }
+        // A registration again, while the HSS has the user as registered.
+        assert_eq!(ask(&mar(S_CSCF)).result_code(), Some(2001));
+        let again = ask(&annas_sar(Kind::Registration, S_CSCF));
+        assert_eq!(outcome(&again), (Some(2001), None, None));
+        // Another S-CSCF takes the user over, and the first one then has no say.
+        assert_eq!(ask(&mar(OWN)).result_code(), Some(2001));
+        assert_eq!(where_is(&number), (Some(2001), None, s_cscf(OWN)));
+        let late = ask(&annas_sar(Kind::TimeoutDeregistration, S_CSCF));
+        assert_eq!(outcome(&late), (None, Some(5005), Some(OWN)));
+        assert_eq!(late.user_name(), Some(private(ANNA).as_str()));
+        assert_eq!(profile(&late), None);
+        let saa = ask(&annas_sar(Kind::Registration, OWN));
+        assert_eq!(outcome(&saa), (Some(2001), None, None));
+
+        assert_eq!(may_register(Some(1)), (Some(2001), None, s_cscf(OWN)));
+        let saa = ask(&annas_sar(Kind::UserDeregistration, OWN));
+        assert_eq!(outcome(&saa), (Some(2001), None, None));
+        assert_eq!(profile(&saa), None);
+        assert_eq!(where_is(&number), gone);
+        assert_eq!(may_register(Some(1)), gone);
+        assert_eq!(may_register(None), first);
+    }
+
+    /// [`outcome`], with "select" before a name in Server-Capabilities.
+    fn outcome_of(answer: &DiameterMessage) -> (Option<u32>, Option<u32>, Option<String>) {
+        let (base, experimental, name) = outcome(answer);
+        let select = to_select(answer);
+        assert!(name.is_none() || select.is_none(), "two names");
+        let select = select.map(|name| format!("select {name}"));
+        (base, experimental, name.map(str::to_string).or(select))
+    }
+
+    /// The S-CSCF of `hss.cx` may be another one than the one that had the user.
+    #[test]
+    fn a_registration_goes_to_the_s_cscf_of_the_settings() {
+        let _store = three(0);
+        let number = format!("sip:+15550001@{REALM}");
+        anna_is(ImsState::Registered, Some("sip:old.example.org"), false);
+        let uaa = ask(&uar(&private(ANNA), &number, None));
+        assert_eq!(outcome(&uaa), (None, Some(2001), None));
+        assert_eq!(to_select(&uaa).as_deref(), Some(S_CSCF));
+        let uaa = ask(&uar(&private(ANNA), &number, Some(1)));
+        let old = Some("sip:old.example.org");
+        assert_eq!(outcome(&uaa), (Some(2001), None, old));
+    }
+
+    /// Which assignment types give the profile, and what the others answer.
+    #[test]
+    fn the_profile_is_for_an_s_cscf_that_needs_it() {
+        use ServerAssignmentType as Kind;
+        let _store = three(0);
+        let number = format!("sip:+15550001@{REALM}");
+        let success = (Some(2001), None, None);
+        for (kind, wanted, has_profile) in [
+            (Kind::NoAssignment, success, true),
+            (Kind::Registration, success, true),
+            (Kind::ReRegistration, success, true),
+            (Kind::UnregisteredUser, success, true),
+            (Kind::TimeoutDeregistration, success, false),
+            (Kind::UserDeregistration, success, false),
+            (
+                Kind::TimeoutDeregistrationStoreServerName,
+                (None, Some(2004), None),
+                false,
+            ),
+            (
+                Kind::UserDeregistrationStoreServerName,
+                (None, Some(2004), None),
+                false,
+            ),
+            (Kind::AdministrativeDeregistration, success, false),
+            (Kind::AuthenticationFailure, success, false),
+            (Kind::AuthenticationTimeout, success, false),
+            (Kind::DeregistrationTooMuchData, success, false),
+        ] {
+            for has_user_data in [false, true] {
+                anna_is(ImsState::Registered, Some(OWN), false);
+                let private = private(ANNA);
+                let saa = ask(&sar(Some(&private), &[&number], kind, OWN, has_user_data));
+                assert_eq!(outcome(&saa), wanted, "{kind:?}");
+                let gets_it = has_profile && !has_user_data;
+                assert_eq!(profile(&saa).is_some(), gets_it, "{kind:?}");
+                assert_eq!(saa.user_name(), Some(private.as_str()));
+            }
+        }
+    }
+
+    /// TS 29.228 §6.1.2.1, steps 1 to 3, and Table 6.1.2.1.
+    #[test]
+    fn a_sar_is_for_one_subscriber_with_ims() {
+        use ServerAssignmentType as Kind;
+        let _store = three(0);
+        let (anna, bert, plain) = (private(ANNA), private(BERT), private(PLAIN));
+        let (one, two) = ("tel:+15550001", "tel:+15550011");
+        let (berts, plains) = ("tel:+15550002", "tel:+15550003");
+        let (ok, unknown) = ((Some(2001), None), (None, Some(5001)));
+        let other = (None, Some(5002));
+        for (user, public, kind, wanted) in [
+            (Some(&anna), &[one][..], Kind::Registration, ok),
+            (Some(&bert), &[one], Kind::Registration, other),
+            (Some(&anna), &[berts], Kind::Registration, other),
+            (Some(&anna), &[plains], Kind::Registration, unknown),
+            (Some(&plain), &[plains], Kind::Registration, unknown),
+            (Some(&anna), &["tel:+1"], Kind::Registration, unknown),
+            // Several identities: for a deregistration only, and all of one subscriber.
+            (
+                Some(&anna),
+                &[one, two],
+                Kind::Registration,
+                (Some(5009), None),
+            ),
+            (
+                Some(&anna),
+                &[one, two],
+                Kind::NoAssignment,
+                (Some(5009), None),
+            ),
+            (Some(&anna), &[one, berts], Kind::Registration, other),
+            (Some(&anna), &[one, two], Kind::UserDeregistration, ok),
+            (Some(&anna), &[one, berts], Kind::UserDeregistration, other),
+            (None, &[one, two], Kind::UserDeregistration, ok),
+            (None, &[one, berts], Kind::UserDeregistration, other),
+            (None, &[plains], Kind::UserDeregistration, unknown),
+            // Without an identity of one kind.
+            (Some(&anna), &[], Kind::UserDeregistration, ok),
+            (Some(&anna), &[], Kind::Registration, (Some(5005), None)),
+            (None, &[], Kind::UserDeregistration, (Some(5005), None)),
+            (None, &[one], Kind::Registration, (Some(5005), None)),
+            (
+                None,
+                &[one],
+                Kind::AuthenticationFailure,
+                (Some(5005), None),
+            ),
+            (None, &[one], Kind::UnregisteredUser, ok),
+            (None, &[one], Kind::NoAssignment, ok),
+        ] {
+            anna_is(ImsState::Registered, Some(OWN), false);
+            let saa = ask(&sar(user.map(String::as_str), public, kind, OWN, false));
+            let (base, experimental, _) = outcome(&saa);
+            let of = user.is_some();
+            assert_eq!((base, experimental), wanted, "{of} {public:?} {kind:?}");
+            if wanted == ok {
+                // Also when the request has only the public one.
+                assert_eq!(saa.user_name(), Some(anna.as_str()));
+            } else {
+                assert_eq!(profile(&saa), None);
+                assert_eq!(annas_state().state, ImsState::Registered, "changed");
+                let bert = ims_registration(&supi(BERT)).expect("read");
+                assert_eq!(bert, None);
+            }
+        }
+    }
+
+    /// TS 29.228 §6.1.4.1.
+    #[test]
+    fn a_call_finds_the_s_cscf() {
+        let _store = three(0);
+        let gone = (None, Some(5003), None);
+        let found = (Some(2001), None, Some(OWN));
+        let unassigned = (None, Some(2003), None);
+        for (state, s_cscf, to, from) in [
+            (ImsState::NotRegistered, None, gone, unassigned),
+            (ImsState::NotRegistered, Some(OWN), gone, found),
+            (ImsState::Registered, Some(OWN), found, found),
+            (ImsState::Unregistered, Some(OWN), found, found),
+        ] {
+            anna_is(state, s_cscf, false);
+            let public = format!("sip:+15550001@{REALM}");
+            assert_eq!(outcome(&ask(&lir(&public, false))), to, "{state:?}");
+            let lia = ask(&lir(&public, true));
+            assert_eq!(outcome(&lia), from, "{state:?}");
+            let select = (from == unassigned).then_some(S_CSCF);
+            assert_eq!(to_select(&lia).as_deref(), select, "{state:?}");
+        }
+        for public in [
+            "tel:+15559999",
+            "tel:+15550003",
+            "sip:+15550001@example.org",
+        ] {
+            let lia = ask(&lir(public, false));
+            assert_eq!(outcome(&lia), (None, Some(5001), None), "{public}");
+        }
     }
 
     #[test]
@@ -1045,6 +1524,7 @@ mod tests {
             OPC.to_string(),
             ANNA.to_string(),
             BERT.to_string(),
+            "+1555".to_string(),
             "1555000".to_string(),
         ];
         let public = format!("sip:+15550001@{REALM}");
@@ -1074,7 +1554,17 @@ mod tests {
             None,
         ));
 
+        for public in [public.as_str(), "tel:+15550002", "tel:+15559999"] {
+            use ServerAssignmentType as Kind;
+            for kind in [Kind::Registration, Kind::UserDeregistration] {
+                ask(&sar(Some(&private(ANNA)), &[public], kind, S_CSCF, false));
+                ask(&sar(Some(&private(ANNA)), &[public], kind, OWN, false));
+            }
+            ask(&lir(public, false));
+        }
+
         let lines = everything.records();
+        assert!(lines.iter().any(|line| line.contains("-> Registered")));
         assert!(lines.len() >= 6, "{lines:?}");
         for line in &lines {
             for secret in &secrets {

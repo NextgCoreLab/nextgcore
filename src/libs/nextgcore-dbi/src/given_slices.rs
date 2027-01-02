@@ -47,13 +47,11 @@ impl GivenSlices {
     }
 }
 
-fn collection() -> DbiResult<Collection> {
+pub(crate) fn collection(name: &str) -> DbiResult<Collection> {
     let dbi = nextgcore_mongoc();
     let dbi = dbi.lock().unwrap_or_else(|e| e.into_inner());
     let store = dbi.mongoc.database.as_ref();
-    Ok(store
-        .ok_or(DbiError::NotInitialized)?
-        .collection(COLLECTION))
+    Ok(store.ok_or(DbiError::NotInitialized)?.collection(name))
 }
 
 /// The document of `supi`. Blocking, as all of these.
@@ -62,7 +60,7 @@ pub fn given_slices(supi: &str) -> DbiResult<Option<GivenSlices>> {
     if let Some(given) = crate::test_store::given_slices(|all| all.get(supi).cloned()) {
         return Ok(given);
     }
-    let found = collection()?.find_one(doc! { "_id": supi }, None)?;
+    let found = collection(COLLECTION)?.find_one(doc! { "_id": supi }, None)?;
     Ok(found.as_ref().map(GivenSlices::of))
 }
 
@@ -85,23 +83,26 @@ pub fn replace_given_slices(
     }) {
         return Ok(done);
     }
-    write(&collection()?, supi, old, new)
+    let old = old.map(GivenSlices::document);
+    replace_document(&collection(COLLECTION)?, supi, old, new.document())
 }
 
-fn write(
+/// Put `new` in the place of `old` in the document `id`, or of no document. `false`, and nothing
+/// is written, when the document is another one by now.
+pub(crate) fn replace_document(
     collection: &Collection,
-    supi: &str,
-    old: Option<&GivenSlices>,
-    new: &GivenSlices,
+    id: &str,
+    old: Option<Document>,
+    new: Document,
 ) -> DbiResult<bool> {
-    let mut this = doc! { "_id": supi };
+    let mut this = doc! { "_id": id };
     if let Some(old) = old {
-        this.extend(old.document());
-        let update = doc! { "$set": new.document() };
+        this.extend(old);
+        let update = doc! { "$set": new };
         return Ok(collection.update_one(this, update, None)?.matched_count > 0);
     }
     let upsert = UpdateOptions::builder().upsert(true).build();
-    let insert = doc! { "$setOnInsert": new.document() };
+    let insert = doc! { "$setOnInsert": new };
     match collection.update_one(this, insert, upsert) {
         Ok(result) => Ok(result.upserted_id.is_some_and(|id| id != Bson::Null)),
         Err(e) if is_duplicate(&e) => Ok(false),
@@ -124,13 +125,24 @@ pub fn forget_given_slices(supi: &str) -> DbiResult<()> {
     if crate::test_store::given_slices(|all| all.remove(supi)).is_some() {
         return Ok(());
     }
-    collection()?.delete_one(doc! { "_id": supi })?;
+    collection(COLLECTION)?.delete_one(doc! { "_id": supi })?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write(
+        collection: &Collection,
+        supi: &str,
+        old: Option<&GivenSlices>,
+        new: &GivenSlices,
+    ) -> DbiResult<bool> {
+        let old = old.map(GivenSlices::document);
+        replace_document(collection, supi, old, new.document())
+    }
+
     use crate::fake_mongo::FakeMongo;
     use crate::store::Store;
 

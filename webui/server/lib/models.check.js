@@ -44,4 +44,10 @@ const service = { mo: true, mt: true, mt_barred: false };
 assert.deepStrictEqual(JSON.parse(JSON.stringify(sms(service))).sms, service);
 assert.strictEqual(JSON.parse(JSON.stringify(sms({}))).sms, undefined);
 assert(sms({ mo: 'sometimes' }).validateSync());
+
+// #3866: the same for the IMS.
+const ims = value => new models.subscriber(Object.assign(value && { ims: value }, owner.subscriber));
+assert.deepStrictEqual(JSON.parse(JSON.stringify(ims({ enabled: true }))).ims, { enabled: true });
+assert.strictEqual(JSON.parse(JSON.stringify(ims({}))).ims, undefined);
+assert(ims({ enabled: 'sometimes' }).validateSync());
 console.log('models: ok');
