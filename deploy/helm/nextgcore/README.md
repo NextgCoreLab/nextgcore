@@ -48,7 +48,8 @@ RFC 9310 NFTypes extension of TS 33.310 §6.1.3c.3. Every NF of the chart dials
 `https://<release>-nrf.<namespace>.svc.cluster.local:7777` presenting its own
 certificate, and pins the `nfInstanceId` it names.
 
-Each of `nrf amf smf ausf udm udr pcf nssf bsf` (and `smsf`, when enabled) mounts Secret
+Each of `nrf amf smf ausf udm udr pcf nssf bsf` (and `smsf`, when enabled; with
+`ims.enabled` also `pcscf`, in the pod of the UPF) mounts Secret
 `nf-tls-<nf>-<global.nrfTls.secretVersion>` at `/etc/nextgcore/certs` (mode
 0440 to the pod's fsGroup), holding `ca.crt`, `<nf>.crt` and `<nf>.key`. The
 chart creates no Secret, and a missing one keeps the pod in ContainerCreating
@@ -142,6 +143,7 @@ done
 | `udm.durableState.enabled`, `udm.durableState.type` | `false`, `pvc` | #1885: udmd's state file (#1836), so its SDM subscriptions, UDR am-data subscriptions and queued am-data changes survive a restart. See "UDM durable state" below. |
 | `udr.durableState.enabled`, `udr.durableState.type` | `true`, `auto` | #2965: udrd's state file, so registrations, policy and application data survive a restart. See "UDR state file" below. |
 | `smsf.enabled`, `smsf.durableState.type` | `false`, `auto` | The SMSF, for SMS over NAS. See "SMSF" below. |
+| `ims.enabled` | `false` | Voice over IMS. See "Voice" below. |
 | `global.plmn` | 999-70 | Must match the simulator's PLMN. #2069: `mcc` (3 digits) and `mnc` (2 or 3) are quoted strings, rendered quoted; pass them with `--set-string`. A number is refused, since its leading zeros are already lost (an unquoted `070` is even octal 56) and MNC 70 and 070 are different PLMNs. `subscriber.imsi` must start with them. |
 | `nrf.nfSetAllowlist` | unset (derived) | #2052: rendered as `nrf.nf_set_allowlist` (#1719, #2035). Unset, one entry for the chart's AMF: the AMF Set NF Set ID of its GUAMI (`global.plmn`, `amf.config.amfId`; by default `set001.region02.amfset.5gc.mnc070.mcc999`), type AMF, and the AMF's `nfInstanceId` only. Under `global.sbiProfile=production` the NRF refuses an AMF's GUAMIs without such an entry. Set a list of `{nf_set_id, nf_types, nf_instance_ids}` to add other AMFs or NF sets; it replaces the derived entry, so keep the chart's AMF in it (the render fails otherwise). Under `global.sbiProfile=production` every entry must name its `nf_instance_ids` (#2069): an id-less entry would admit any certificate of its type. |
 | `global.sbiProfile` | `dev` | #2069: read as the NFs read it: `production`/`prod` (any case) or `dev`/`development`/`insecure`/`local`/`test`; any other value fails the render. Only a key left out takes the default `dev`, and a bare `sbiProfile:` (null) in a values file counts as left out, because helm drops a null key before the chart sees it. So it renders `dev`; to mean production, write `sbiProfile: production` (#2136). an empty value (`--set global.sbiProfile=` with an unset variable) or a non-string (`false`, `0`) also fails the render, because the NFs read each of those as production (R41 on #2114). #2052: under `dev` the NSSF config renders `oauth2.require: false` (this chart issues no tokens). Under `production` it renders `require: true`, so the NSSF verifies Bearer tokens against the NRF's JWKS (TS 33.501 §13.4.1) like the production profile's other NFs; the NRF must issue tokens (`global.sbiProfile=production` with OAuth2, above). |
@@ -275,6 +277,33 @@ rescheduled loses the waiting messages, and nobody is told.
 The file has the text and the numbers of the messages, not encrypted (mode 0600); a
 backup of the volume has them too. Run one SMSF for the whole core: two of them do not
 hand messages to each other.
+
+## Voice
+
+Off by default. `--set ims.enabled=true` puts Kamailio (P-CSCF, I-CSCF, S-CSCF and a TLS proxy)
+into the pod of the UPF, adds an HSS for Cx with a NetworkPolicy, and switches voice on in the
+AMF, the SMF and the PCF. What it is, what a subscriber needs and its limits are in
+`docs-book/src/configuration/ims.md`. In short:
+
+1. Build `docker/kamailio` and the HSS, push them to your registry, and set `ims.image` and
+   `ims.hss.image`. Nobody publishes the image of Kamailio.
+2. Run `deploy/helm/nf-tls-secrets.sh` again with the same flags: the UPF needs the Secret
+   `nf-tls-pcscf`.
+3. Give the subscribers IMS, a number and the DNN `ims`; the chart does not.
+
+It restarts all NFs. After that, whenever the UPF gets a new pod, restart the SMF, which reads the
+address of the P-CSCF at its start: `kubectl rollout restart deployment/<release>-smf`.
+
+| Key | Default | |
+|---|---|---|
+| `ims.realm` | from `global.plmn` | The domain, `ims.mnc<MNC>.mcc<MCC>.3gppnetwork.org`. |
+| `ims.dnn` | `ims` | The DNN that gets the address of the P-CSCF. |
+| `ims.nfInstanceId` | derived | As the other NFs'. |
+| `ims.resources`, `ims.hss.resources` | `{}` | Of each container of Kamailio, and of the HSS. |
+| `ims.networkPolicy.enabled` | `true` | Cx of the HSS gives keys and has no TLS, so only the pod of the UPF reaches it. The network plugin has to enforce NetworkPolicies. |
+
+The render fails without the AMF, SMF, UPF, PCF, UDR, UDM or AUSF, with `upf.replicas` above 1 or
+with `upf.dataPlane.enabled=false`.
 
 ## Verified
 

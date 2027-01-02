@@ -114,6 +114,9 @@ compose files in step:
      NEXTGCORE_<TYPE>_INSTANCE_ID (the row's nfType) to the row's ID;
    - rule 6 holds with that table (own Secret, IDs, NRF TLS env, 0440 +
      fsGroup, the NRF's nrf.yaml TLS with client_auth optional);
+   - with ims.enabled=true the row pcscf is the container proxy of <release>-upf,
+     with VOICE_AF_INSTANCE_ID, VOICE_NRF_URL and VOICE_NRF_TLS_NAME
+     (docker/kamailio/entrypoint.sh) in place of the variables of an NF;
    - each NRF client runs one pod, Recreate (one ID, one certificate);
    - with global.nrfTls.secretVersion set, each pod mounts
      nf-tls-<row>-<version> and nothing else of nf-tls-*;
@@ -131,6 +134,7 @@ Usage: check-nf-identities.py [--self-test] [--k8s] [--helm]
 """
 
 import glob
+import json
 import os
 import re
 import sys
@@ -486,7 +490,8 @@ def check_certificates(table, fname, services, read_file):
                 errors.append('%s: no row %s in certs/nf-identities.txt' % (where, row))
                 continue
             nf_type, want = table[row]
-            if target != CERT_DIR:
+            voice = voice_part(service) == 'proxy'
+            if target != CERT_DIR and not voice:
                 errors.append('%s is mounted at %s, not %s' % (where, target, CERT_DIR))
             if filled.get('/tls/' + row) != 'tls-' + row:
                 errors.append('%s: %s does not fill it (mount tls-%s:/tls/%s there)'
@@ -507,6 +512,9 @@ def check_certificates(table, fname, services, read_file):
             if nf_type == 'NRF':
                 continue
             env = environment(service)
+            if voice:
+                errors += check_voice_proxy(where, table, row, target, env, '')
+                continue
             for var, value in (('NEXTGCORE_NRF_TLS_CLIENT_CERT', '%s/%s.crt' % (CERT_DIR, row)),
                                ('NEXTGCORE_NRF_TLS_CLIENT_KEY', '%s/%s.key' % (CERT_DIR, row)),
                                ('NEXTGCORE_NRF_TLS_CA', '%s/ca.crt' % CERT_DIR)):
@@ -778,6 +786,33 @@ def check_nrf_server_name(where, table, uris, name, prefix):
     return errors
 
 
+def voice_part(container):
+    """Which part of docker/kamailio (#3866) a container is, or None."""
+    image = str(container.get('image', '')).rsplit('/', 1)[-1].split(':')[0].split('@')[0]
+    args = container.get('args') or container.get('command')
+    return args[0] if image == 'kamailio' and isinstance(args, list) else None
+
+
+def check_voice_proxy(where, table, row, target, env, prefix):
+    """The TLS proxy of the P-CSCF presents the certificate. Its entrypoint has names of its
+    own for the directory, the ID and the name of the NRF, with these defaults."""
+    errors = []
+    want = env.get('VOICE_TLS_DIR') or '/etc/ims/tls'
+    if target != want:
+        errors.append('%s is mounted at %s, not %s' % (where, target, want))
+    nf_type, nf_id = table[row]
+    if nf_type != 'AF' or env.get('VOICE_AF_INSTANCE_ID') != nf_id:
+        errors.append('%s: VOICE_AF_INSTANCE_ID is %r; its certificate names urn:uuid:%s of type %s'
+                      % (where, env.get('VOICE_AF_INSTANCE_ID'), nf_id, nf_type))
+    uris = K8S_URI.findall(env.get('VOICE_NRF_URL', ''))
+    if [s for s, _ in uris] != ['https']:
+        errors.append('%s: VOICE_NRF_URL is not one https URL of an NRF' % where)
+        return errors
+    name = env.get('VOICE_NRF_TLS_NAME') or uris[0][1].split(':')[0]
+    return errors + [x.replace('NEXTGCORE_NRF_TLS_SERVER_NAME', 'VOICE_NRF_TLS_NAME')
+                     for x in check_nrf_server_name(where, table, uris, name, prefix)]
+
+
 def check_k8s(table, fname, docs, prefix=''):
     """Rule 6 for one rendered kustomization (a list of documents), or for one release of the
     chart, whose Services are <release>-<row>."""
@@ -824,7 +859,9 @@ def check_k8s(table, fname, docs, prefix=''):
             uris = [uri for uri in uris if not PLMN_NRF.match(uri[1])]
             if not mounted:
                 # An init container that only copies a config is not a client.
-                if c in (pod.get('containers') or []) and uris and not own_sbi(c, pod)[1]:
+                # Of the parts of voice only the proxy is one; the others share its settings.
+                if c in (pod.get('containers') or []) and uris and not own_sbi(c, pod)[1] \
+                        and voice_part(c) not in ('pcscf', 'icscf', 'scscf'):
                     errors.append('%s names an NRF URI but mounts no nf-tls Secret (its '
                                   'certificate, or nf-tls-ca to discover only)' % where)
                 continue
@@ -880,6 +917,13 @@ def check_k8s(table, fname, docs, prefix=''):
             if row not in table and row != 'ca':
                 continue
             w = '%s (nf-tls-%s)' % (where, row)
+            if voice_part(c) == 'proxy' and row != 'ca':
+                voice = {}
+                for ref in env_from(c):
+                    voice.update(configmaps.get(ref.get('name')) or {})
+                voice.update(env)
+                errors += check_voice_proxy(w, table, row, m.get('mountPath'), voice, prefix)
+                continue
             if m.get('mountPath') != CERT_DIR:
                 errors.append('%s is mounted at %s, not %s' % (w, m.get('mountPath'), CERT_DIR))
             want_files = {'NEXTGCORE_NRF_TLS_CA': 'ca.crt'}
@@ -1127,26 +1171,30 @@ def check_helm(release, docs, version=None, types=None, derived=None):
                           % (where, row, got, derived[0], derived[1], release, row))
     deps = {d['metadata'].get('name'): d for d in docs if d.get('kind') == 'Deployment'}
     for row, (nf_type, want) in sorted(table.items()):
-        d = deps.get('%s-%s' % (release, row))
+        # The P-CSCF is in the pod of the UPF (#3866); check_voice_proxy has its ID.
+        host = 'upf' if row == 'pcscf' else row
+        d = deps.get('%s-%s' % (release, host))
         if d is None:
-            errors.append('%s: row %s has no Deployment %s-%s' % (where, row, release, row))
+            errors.append('%s: row %s has no Deployment %s-%s' % (where, row, release, host))
             continue
         spec = d.get('spec') or {}
         pod = (spec.get('template') or {}).get('spec') or {}
-        c = next((c for c in pod.get('containers') or [] if c.get('name') == row), None)
-        var = type_env_var(nf_type)
+        part = 'proxy' if row == 'pcscf' else row
+        c = next((c for c in pod.get('containers') or [] if c.get('name') == part), None)
+        var = 'VOICE_AF_INSTANCE_ID' if row == 'pcscf' else type_env_var(nf_type)
         got = k8s_env(c or {}).get(var)
         if got != want:
             errors.append('%s: Deployment %s-%s pins %s=%r, not the table\'s %s'
-                          % (where, release, row, var, got, want))
+                          % (where, release, host, var, got, want))
         if nf_type != 'NRF' and (spec.get('replicas') != 1
                                  or (spec.get('strategy') or {}).get('type') != 'Recreate'):
             errors.append('%s: Deployment %s-%s must run one pod, strategy Recreate (one '
-                          'nfInstanceId, one certificate)' % (where, release, row))
+                          'nfInstanceId, one certificate)' % (where, release, host))
     if version is None:
         return errors + check_k8s(table, where, docs, release + '-')
     for name, d in sorted(deps.items()):
         row = name[len(release) + 1:]
+        row = 'pcscf' if row == 'upf' else row
         for v in ((d.get('spec') or {}).get('template') or {}).get('spec', {}).get('volumes') or []:
             sn = (v.get('secret') or {}).get('secretName') or ''
             if sn.startswith('nf-tls-') and sn != 'nf-tls-%s-%s' % (row, version):
@@ -1231,12 +1279,13 @@ HELM_REFUSALS = [
 
 
 def helm_checks(table):
-    """Rule 7 over the chart: two renders and the refusals."""
+    """Rule 7 over the chart: two renders, each without and with voice, and the refusals."""
     errors = []
     types = {row: t for row, (t, _) in table.items()}
-    for sets, version in ((['global.siteId=ci'], None),
-                          (['global.siteId=ci', 'global.nrfTls.secretVersion=' + HELM_VERSION],
-                           HELM_VERSION)):
+    versioned = ['global.siteId=ci', 'global.nrfTls.secretVersion=' + HELM_VERSION]
+    voice = ['ims.enabled=true']
+    for sets, version in ((['global.siteId=ci'], None), (versioned, HELM_VERSION),
+                          (['global.siteId=ci'] + voice, None), (versioned + voice, HELM_VERSION)):
         r = helm_template(HELM_RELEASE, sets)
         if r.returncode != 0:
             errors.append('helm template %s failed:\n%s' % (' '.join(sets), r.stderr))
@@ -1961,6 +2010,34 @@ def self_test():
     for edit, version, needle in cases7:
         errs = broken7(edit, version)
         assert any(needle in e for e in errs), (needle, errs)
+    # The P-CSCF: the proxy of docker/kamailio, in the pod of the UPF.
+    af = '6b1d7e3c-0000-4000-8000-0000000c5cf0'
+
+    def voice(edit=lambda env, c, rows: None):
+        docs = json.loads(json.dumps(good7))
+        docs[3]['data']['nf-identities.txt'] += 'pcscf AF %s -\n' % af
+        env = {'VOICE_AF_INSTANCE_ID': af, 'VOICE_NRF_URL': 'https://r-nrf.ns.svc:7777',
+               'VOICE_NRF_TLS_NAME': 'nrf'}
+        c = {'name': 'proxy', 'image': 'nextgcore-rust/kamailio:latest', 'args': ['proxy'],
+             'volumeMounts': [{'name': 'nf-tls', 'mountPath': '/etc/ims/tls', 'readOnly': True}]}
+        edit(env, c, docs)
+        c['env'] = [{'name': k, 'value': v} for k, v in env.items()]
+        other = {'name': 'pcscf', 'image': c['image'], 'args': ['pcscf'], 'env': c['env']}
+        docs.append({'kind': 'Deployment', 'metadata': {'name': 'r-upf'}, 'spec': {
+            'replicas': 1, 'strategy': {'type': 'Recreate'}, 'template': {'spec': {
+                'securityContext': {'fsGroup': 999}, 'containers': [c, other],
+                'volumes': [{'name': 'nf-tls', 'secret': {'secretName': 'nf-tls-pcscf',
+                                                          'defaultMode': 0o440}}]}}}})
+        return check_helm('r', docs)
+    assert voice() == [], voice()
+    for edit, needle in (
+            (lambda env, c, d: env.update(VOICE_AF_INSTANCE_ID=t6['amf'][1]), 'VOICE_AF_INSTANCE_ID is'),
+            (lambda env, c, d: env.pop('VOICE_NRF_TLS_NAME'), 'VOICE_NRF_TLS_NAME is'),
+            (lambda env, c, d: env.update(VOICE_NRF_URL='http://r-nrf.ns.svc:7777'), 'not one https URL'),
+            (lambda env, c, d: env.pop('VOICE_NRF_URL'), 'not one https URL'),
+            (lambda env, c, d: env.update(VOICE_TLS_DIR='/tls'), 'is mounted at /etc/ims/tls, not /tls'),
+            (lambda env, c, d: c.update(image='nextgcore-rust/other:latest'), 'NEXTGCORE_NRF_TLS_CA')):
+        assert any(needle in e for e in voice(edit)), (needle, voice(edit))
     errs = check_helm('r', good7, types={'amf': 'SMF', 'nrf': 'NRF'})
     assert any('registers as SMF' in e for e in errs), errs
     errs = check_helm('r', good7, derived=('s', 'ns'))

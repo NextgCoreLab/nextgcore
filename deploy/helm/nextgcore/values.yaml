@@ -572,3 +572,31 @@ smsf:
       storageClass: ""
       accessMode: ReadWriteOnce
       size: 1Gi
+
+# Voice over IMS (#3866). Off: no UE is told that there is voice, and no object of it is there. On:
+# Kamailio as P-CSCF, I-CSCF and S-CSCF with a TLS proxy, as containers of the UPF's pod, an HSS
+# for Cx, and the setting for voice in the AMF, the SMF and the PCF. README.md, "Voice".
+ims:
+  # true or false. It restarts the NFs, and the sessions of that time are lost.
+  enabled: false
+  # The domain of the IMS. Empty: ims.mnc<MNC>.mcc<MCC>.3gppnetwork.org (TS 23.003 §13.2).
+  realm: ""
+  # The DNN that gets the address of the P-CSCF. A subscriber needs it, too.
+  dnn: ims
+  # The nfInstanceId of the P-CSCF, which is an AF to the NRF and the PCF. As the other NFs'.
+  nfInstanceId: ""
+  # Nobody publishes this image: build it from docker/kamailio and push it to your registry.
+  image:
+    repository: nextgcore-rust/kamailio
+    tag: latest
+  # Of each of the four containers. Empty: global.resources.
+  resources: {}
+  hss:
+    image:
+      repository: nextgcore-rust/hss
+      tag: latest
+    resources: {}
+  # Cx of the HSS, port 3868, for the pod of the CSCFs only: it gives the keys of a subscriber,
+  # and it has no TLS. It needs a network plugin that enforces NetworkPolicies.
+  networkPolicy:
+    enabled: true

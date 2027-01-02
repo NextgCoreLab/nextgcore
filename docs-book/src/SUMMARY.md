@@ -28,6 +28,7 @@
   - [NEF](configuration/nef.md)
   - [UCMF (RACS)](configuration/ucmf.md)
   - [SMSF (SMS over NAS)](configuration/smsf.md)
+  - [Voice over IMS](configuration/ims.md)
   - [SCP](configuration/scp.md)
   - [SEPP](configuration/sepp.md)
   - [MME (4G/EPC)](configuration/mme.md)

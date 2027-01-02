@@ -79,9 +79,24 @@ spec:
               # #1312: the host registered with the NRF and put in callback
               # URIs, set apart from the bind so a wildcard bind can never be
               # advertised. The pod IP, which the init container also binds.
+              {{- if and (include "nextgcore.ims" .) (eq (include "nextgcore.sbiProfile" .) "production") }}
+              # A name here: an https Location has no IP address (TS 29.501 §4.6.1.1.1.2), and the
+              # P-CSCF changes and deletes its app session at the Location.
+              value: {{ include "nextgcore.pcfHost" . }}
+              {{- else }}
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+              {{- end }}
+            {{- if include "nextgcore.ims" . }}
+            # The callbacks to the P-CSCF have TLS on both sides, with the certificate for the NRF.
+            - name: NEXTGCORE_SBI_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/pcf.crt
+            - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/pcf.key
+            {{- end }}
       volumes:
         {{- include "nextgcore.nrfTlsVolume" (dict "root" . "nf" "pcf") | nindent 8 }}
         {{- include "nextgcore.configVolumes" . | nindent 8 }}

@@ -134,6 +134,11 @@ def rendering():
     check("addresses in place of names are accepted", addr.returncode == 0, addr.stderr)
     clear = entry(V4.env("proxy"), "proxy", VOICE_NRF_URL="http://nrf:7777", VOICE_PCF_URL="http://10.1.0.6:7777")
     check("an NRF and a PCF without TLS are accepted", clear.returncode == 0, clear.stderr)
+    named = entry(V4.env("proxy"), "proxy", VOICE_NRF_URL="https://10.1.0.5:7777", VOICE_NRF_TLS_NAME="nrf")
+    text = open("/tmp/check/proxy/haproxy.cfg").read()
+    check("the NRF is dialled at one name and checked against the other", named.returncode == 0
+          and " 10.1.0.5:7777 " in text and "verifyhost nrf sni str(nrf)" in text
+          and "verifyhost 10.1.0.5" not in text, named.stderr)
     for role, change, word in (
             ("pcscf", dict(VOICE_REALM=None), "VOICE_REALM is not set"),
             ("pcscf", dict(VOICE_REALM='a.b"; exit'), "VOICE_REALM"),
@@ -150,6 +155,7 @@ def rendering():
             ("pcscf", dict(VOICE_AF_INSTANCE_ID="x"), "VOICE_AF_INSTANCE_ID"),
             ("proxy", dict(VOICE_AF_INSTANCE_ID=AF[:-1] + "1"), "certificate does not name"),
             ("proxy", dict(VOICE_PCF_URL="pcf:7777"), "VOICE_PCF_URL"),
+            ("proxy", dict(VOICE_NRF_TLS_NAME='a"b'), "VOICE_NRF_TLS_NAME"),
             ("proxy", dict(VOICE_TLS_DIR="/nowhere"), "not readable"),
             ("other", {}, "say pcscf")):
         r = entry(V4.env(role if role != "other" else "pcscf"), role, **change)

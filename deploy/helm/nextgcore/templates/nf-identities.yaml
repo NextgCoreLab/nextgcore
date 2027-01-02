@@ -23,3 +23,6 @@ data:
     {{ $nf }} {{ include "nextgcore.nfType" $nf }} {{ include "nextgcore.nfInstanceId" (dict "root" $ "nf" $nf) }} -
     {{- end }}
     {{- end }}
+    {{- if include "nextgcore.ims" . }}
+    pcscf AF {{ include "nextgcore.pcscfInstanceId" . }} -
+    {{- end }}

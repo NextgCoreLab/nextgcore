@@ -125,6 +125,11 @@ metadata:
     {{- include "nextgcore.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.upf.replicas }}
+  {{- if include "nextgcore.ims" . }}
+  # Two pods at a time would be two P-CSCFs, and the SMF tells the UEs of one.
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: upf
@@ -144,6 +149,11 @@ spec:
       {{- with .Values.upf.dataPlane.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if include "nextgcore.ims" . }}
+      {{- include "nextgcore.nrfTlsPodSecurity" . | nindent 6 }}
+      initContainers:
+        {{- include "nextgcore.imsGuardInit" . | nindent 8 }}
       {{- end }}
       containers:
         - name: upf
@@ -228,7 +238,13 @@ spec:
             - name: wrapper
               mountPath: /scripts
               readOnly: true
+        {{- if include "nextgcore.ims" . }}
+        {{- include "nextgcore.imsContainers" . | trim | nindent 8 }}
+        {{- end }}
       volumes:
+        {{- if include "nextgcore.ims" . }}
+        {{- include "nextgcore.nrfTlsVolume" (dict "root" . "nf" "pcscf") | nindent 8 }}
+        {{- end }}
         # The UPF mounts the RAW ConfigMap, not the rewritten copy: it takes its
         # advertise addresses from --pfcp-addr/--gtpu-addr on the command line
         # (see wrapper.sh), so it needs no advertise-address rewrite.
