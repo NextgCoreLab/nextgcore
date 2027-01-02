@@ -38,11 +38,14 @@
 #                    to no other.
 #   overload  #2931  A producer that answers 503 with Retry-After gets no request in that time.
 #                    Another one serves, and without one the SCP answers 503 with Retry-After.
+#   dead      #4135  The first producer gives no answer to a connect, and the consumer gives up
+#                    before the SCP does. After the five failures of the circuit breaker the
+#                    second producer gets the request.
 #   requester #2931  Under the production profile a consumer is the NF instance, of the type and the
 #                    PLMN, of its certificate. For another one the NRF is not asked. A SEPP speaks
 #                    for the PLMN that it names.
 #
-# cases.txt has the requests of each case and the answers, except of the last five, which relay.sh
+# cases.txt has the requests of each case and the answers, except of the last six, which relay.sh
 # runs in the pod of scp-relay. A case that fails does not stop the others. Each prints PASS or
 # FAIL with what was seen; exit 0 only if all pass.
 #
@@ -51,7 +54,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-RELAY="errors retry hops overload requester"
+RELAY="errors retry hops overload dead requester"
 CASES="query address share location token binding next plmn area notify ${RELAY}"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
@@ -131,6 +134,7 @@ hops assertion-for=NRF,UDM 200:-:- arrived=yes
 overload busy=503:NF_CONGESTION:-
 overload with-another=10x200:-:- busy-got=1
 overload alone=503:-:SCP-scp-7811 retry-after=yes busy-got=1
+dead given-up=5 then=200:-:- second-got=1
 requester right=200:-:- producer=07 asked-for=AMF
 requester other-instance=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none
 requester other-type=400:INVALID_CLIENT:SCP-scp-7821 producer=none asked-for=none

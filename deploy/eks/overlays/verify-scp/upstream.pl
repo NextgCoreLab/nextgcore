@@ -2,16 +2,30 @@
 # What the SCP of relay.sh sends requests to: HTTP/2 over cleartext with prior knowledge
 # (RFC 9113), in the Perl of the NF images (perl-base). Each argument is PORT:STATUS, or
 # PORT:STATUS:CAUSE. A request to PORT is answered with STATUS, a ProblemDetails with CAUSE and,
-# for 503, `retry-after: 30`. A line of the output is a request: the port and the octets of its
+# for 503, `retry-after: 30`. PORT:dead is an address where a connect gets no answer at all, as
+# that of a pod that is gone: nobody takes the connections, and there is no room for another. A line of the output is a request: the port and the octets of its
 # header block, which is not read, as there is no HPACK decoder here.
 use strict;
 use warnings;
 use IO::Socket::INET;
+use Socket qw(inet_aton pack_sockaddr_in);
 
 $| = 1;
-my %server;
+my (%server, @dead);
+sub dead { my ($port) = @_; # the sockets that keep it so
+    my @held = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Listen => 1, ReuseAddr => 1)
+        or die "no listener on $port: $!\n";
+    for (1 .. 64) {
+        push @held, my $c = IO::Socket::INET->new(Proto => 'tcp', Blocking => 0) || die "no socket: $!\n";
+        connect $c, pack_sockaddr_in($port, inet_aton('127.0.0.1'));
+        vec(my $made = '', fileno $c, 1) = 1;
+        return @held unless select undef, $made, undef, 0.3;
+    }
+    die "the listener on $port takes all connections\n";
+}
 for (@ARGV) {
     my ($port, $status, $cause) = split /:/;
+    if ($status eq 'dead') { push @dead, dead($port); next }
     my $socket = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Listen => 64, ReuseAddr => 1)
         or die "no listener on $port: $!\n";
     $server{ fileno $socket } = { socket => $socket, port => $port, status => $status, cause => $cause };

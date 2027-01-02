@@ -10,6 +10,10 @@
 #                   or for a group is refused.
 #   silent   #2776  A PDU session is registered and deregistered within 3 s each while the
 #                   callback of a subscriber to it does not answer.
+#   report   #4134  A consumer gets the reports of the UDM as TS 29.503 §6.4.5.2 has them: a bare
+#                   list, the key of the subscription as a number, and the member of the event:
+#                   the status of a PDU session that is registered and deregistered, and the
+#                   access type of an SMSF that is registered for non-3GPP access.
 #   auth     #2787  The first UE is authenticated in two invented serving networks. Each result
 #                   is removed by its own ID only, and that of the other network stays.
 #   access   #3202  The first UE gets a vector at a CAG cell only with a CAG that its record allows
@@ -40,12 +44,13 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="context events gpsi silent auth access sqn purge smdata consent outage key"
+CASES="context events gpsi silent report auth access sqn purge smdata consent outage key"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
 UDM=http://udm:7777
 SUPI=imsi-999700000000001
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONTEXT="/nudm-sdm/v2/${SUPI}/ue-context-in-amf-data"
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
@@ -126,6 +131,55 @@ case_silent() { # 192.0.2.1 (RFC 5737) is nobody's address
   ask silent-end "/nudm-ee/v1/${SUPI}/ee-subscriptions/${id}" -X DELETE >/dev/null
   seen="registered=${made} deregistered=${gone}"
   [[ "${seen}" == "registered=201 deregistered=204" ]]
+}
+# What the UDM itself has reported, one after the other: the form of the body, and of each report
+# its key, its event and the other members. A notification of the AMF has `type` and is left out.
+reports() {
+  sed -n 's/^body //p' "${S}/report-consumer.txt" | python3 -c '
+import json, sys
+told = []
+for line in sys.stdin:
+    try: d = json.loads(line)
+    except ValueError: told.append("no JSON"); continue
+    form, items = ("list", d) if isinstance(d, list) else ("object", d.get("reportList") or [])
+    for r in items:
+        if "eventType" not in r: continue
+        time = "" if r.pop("timeStamp", None) else " no time"
+        key, event = json.dumps(r.pop("referenceId", None)), r.pop("eventType")
+        told.append(f"{form} {key} {event} {json.dumps(r, sort_keys=True)}{time}")
+print("; ".join(told) or "nothing")'
+}
+reported() { [[ "$(reports)" == *";"*";"* ]]; } # three of them
+case_report() {
+  local consumer id="" at="" session="/nudm-uecm/v1/${SUPI}/registrations/smf-registrations/14"
+  local smsf="/nudm-uecm/v1/${SUPI}/registrations/smsf-non-3gpp-access" json='content-type: application/json'
+  "${K[@]}" exec -i deploy/pcf -c pcf -- perl - 180 <"${here}/reports.pl" >"${S}/report-consumer.txt" 2>"${S}/report-consumer.err" &
+  consumer=$!
+  for _ in {1..60}; do
+    at="$(sed -n 's/^listening //p' "${S}/report-consumer.txt")"
+    [[ -z "${at}" ]] || break
+    sleep 0.5
+  done
+  if [[ -z "${at}" ]]; then seen="the consumer does not listen: $(tail -1 "${S}/report-consumer.err")"
+  else
+    ask report "/nudm-ee/v1/${SUPI}/ee-subscriptions" -X POST -H "${json}" \
+      -d "{\"callbackReference\":\"http://${at}/ee\",\"monitoringConfigurations\":{\"1\":{\"eventType\":\"PDN_CONNECTIVITY_STATUS\"},\"2\":{\"eventType\":\"UE_REACHABILITY_FOR_SMS\"}}}" >/dev/null
+    id="$(get report 'd["eeSubscription"]["subscriptionId"]')"
+    if [[ "${id}" == none ]]; then seen="no subscription"
+    else
+      seen="$(ask report-made "${session}" -X PUT -H "${json}" \
+        -d '{"smfInstanceId":"5a4e8f2c-0000-4000-8000-000000004134","pduSessionId":14,"singleNssai":{"sst":1},"dnn":"verify","plmnId":{"mcc":"999","mnc":"70"}}')"
+      seen+=",$(ask report-gone "${session}" -X DELETE)"
+      seen+=",$(ask report-smsf "${smsf}" -X PUT -H "${json}" \
+        -d '{"smsfInstanceId":"5a4e8f2c-0000-4000-8000-000000004135","plmnId":{"mcc":"999","mnc":"70"}}')"
+      seen+=",$(ask report-smsf-gone "${smsf}" -X DELETE)"
+      wait_for 30 reported
+      ask report-end "/nudm-ee/v1/${SUPI}/ee-subscriptions/${id}" -X DELETE >/dev/null
+      seen+=": $(reports)"
+    fi
+  fi
+  { kill "${consumer}" && wait "${consumer}"; } 2>/dev/null
+  [[ "${seen}" == '201,204,201,204: list 1 PDN_CONNECTIVITY_STATUS {"report": {"pdnConnStat": "ESTABLISHED"}}; list 1 PDN_CONNECTIVITY_STATUS {"report": {"pdnConnStat": "RELEASED"}}; list 2 UE_REACHABILITY_FOR_SMS {"reachabilityForSmsReport": {"smsfAccessType": "NON_3GPP_ACCESS"}}' ]]
 }
 auth_event() { # NAME PATH METHOD NETWORK: an AuthEvent of NETWORK is sent, its status printed
   ask "$1" "/nudm-ueau/v1/${SUPI}/auth-events$2" -D - -X "$3" -H 'content-type: application/json' \

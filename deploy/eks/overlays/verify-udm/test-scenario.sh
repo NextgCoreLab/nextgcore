@@ -2,7 +2,7 @@
 # Self-tests of verify-udm, no cluster (CI runs every overlay's):
 #   1. scenario.sh against a stub kubectl. It passes, one case can be run alone, and each case
 #      fails, alone, on every answer that is not the one it needs, those before the fix among
-#      them;
+#      them. In `report` the consumer is the real one, and curl sends what a UDM would;
 #   2. the render: the Deployments that scenario.sh uses, and no toggles.
 # Needs kubectl (kustomize only) and python3 with PyYAML.
 # shellcheck disable=SC2015  # ok and nok never fail
@@ -41,7 +41,7 @@ t=$(($(cat "${STUB}/clock") + 10)); echo "${t}" | tee "${STUB}/clock"
 STUB
 cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env python3
-import json, os, sys
+import json, os, subprocess, sys
 STUB, FAULT = os.environ['STUB'], os.environ['FAULT']
 assert sys.argv[1:3] == ['-n', 'nextg-demo'], sys.argv
 args = sys.argv[3:]
@@ -114,6 +114,24 @@ if line.startswith('exec mongodb-1 -- mongosh --quiet nextgcore --eval '):
         assert '{$unset: {user_consent: 1}}' in script, script
         state['consent'] = {}
     keep(); print('changed 1'); sys.exit()
+if args == 'exec -i deploy/pcf -c pcf -- perl - 180'.split():
+    if FAULT == 'no-consumer': sys.exit('no listener: x')
+    os.execvp('perl', ['perl', '-', '180'])
+def report(key, event, **member): # to the consumer of the case `report`
+    sub = state.get('ee')
+    if not sub or FAULT == 'silent-ee': return
+    (key, _), = [(k, v) for k, v in sub['monitoringConfigurations'].items() if v['eventType'] == event]
+    item = {'referenceId': key if FAULT in ('old-body', 'text-key') else int(key), 'eventType': event, 'timeStamp': '2027-01-01T00:00:00Z', **member}
+    if FAULT == 'no-time': del item['timeStamp']
+    if FAULT == 'sms-in-report' and 'reachabilityForSmsReport' in item: item['report'] = item.pop('reachabilityForSmsReport')
+    if FAULT in ('old-body', 'no-status') and 'pdnConnStat' in item.get('report', {}): item['report'] = {'supi': supi}
+    if FAULT == 'one-status' and 'report' in item: item['report'] = {'pdnConnStat': 'ESTABLISHED'}
+    body = {'reportList': [item]} if FAULT in ('old-body', 'object') else [item]
+    send(sub, body)
+def send(sub, body):
+    out = subprocess.run(['curl', '-s', '--http2-prior-knowledge', '--max-time', '10', '-o', os.devnull, '-w', '%{http_code}',
+                          '-H', 'content-type: application/json', '-d', json.dumps(body), sub['callbackReference']], capture_output=True, text=True).stdout
+    assert out == '204', out
 head = 'exec deploy/pcf -c pcf -- curl -s --http2-prior-knowledge --max-time 40 -w'.split() + ['\\n%{http_code}']
 assert args[:len(head)] == head, args
 args = args[len(head):]
@@ -172,6 +190,16 @@ if parts[4:] == ['security-information', 'generate-auth-data']:
     if FAULT != 'same-sqn' or not os.path.exists(os.path.join(STUB, 'vectors')):
         open(os.path.join(STUB, 'vectors'), 'a').write('x')
     answer(200, {'authenticationVector': {'kausf': 'a key'}})
+if parts[1] == 'nudm-uecm' and parts[5] in ('smf-registrations', 'smsf-non-3gpp-access') and parts[-1] != '15':
+    made = args[1] == 'PUT'
+    assert args[0] == '-X' and args[1] in ('PUT', 'DELETE') and parts[3] == supi, args
+    if parts[5] == 'smf-registrations':
+        assert parts[6:] == ['14'] and (not made or json.loads(args[5])['pduSessionId'] == 14), args
+        report('1', 'PDN_CONNECTIVITY_STATUS', report={'pdnConnStat': 'ESTABLISHED' if made else 'RELEASED'})
+    else:
+        assert not made or json.loads(args[5])['smsfInstanceId'], args
+        if made: report('2', 'UE_REACHABILITY_FOR_SMS', reachabilityForSmsReport={'smsfAccessType': 'NON_3GPP_ACCESS'})
+    answer(201 if made else 204)
 if parts[1] == 'nudm-uecm':
     assert path == f'/nudm-uecm/v1/{supi}/registrations/smf-registrations/15' and args[:2] == ['--max-time', '3'], args
     if FAULT == 'waits': answer('000')
@@ -191,7 +219,7 @@ if parts[1] == 'nudm-ueau':
     answer(204)
 assert parts[1:3] == ['nudm-ee', 'v1'] and parts[4] == 'ee-subscriptions', path
 if args[:2] == ['-X', 'DELETE']:
-    assert parts[5] == 'sub-1'; answer(204)
+    assert parts[5] == 'sub-1'; state.pop('ee', None); keep(); answer(204)
 assert args[:4] == ['-X', 'POST', '-H', 'content-type: application/json'] and args[4] == '-d'
 sub = json.loads(args[5])
 configs = sub['monitoringConfigurations']
@@ -207,10 +235,16 @@ if failed and (failed == configs or FAULT == 'mixed-refused'):
 sub['monitoringConfigurations'] = {k: v for k, v in configs.items() if k not in failed}
 sub['subscriptionId'] = 'sub-1'
 made = {'eeSubscription': sub}
+if configs.keys() == {'1', '2'}:
+    if FAULT == 'no-ee': answer(403, {'cause': 'x'})
+    state['ee'] = sub; keep()
+    # The AMF tells at once that the UE can be reached, in its own form.
+    send(sub, {'notifyCorrelationId': '1', 'reportList': [{'type': 'REACHABILITY_REPORT', 'reachability': 'REACHABLE'}]})
 if failed and FAULT != 'not-named': made['failedMonitoringConfigs'] = failed
 answer(201, made)
 STUB
-chmod +x "${T}/bin/date" "${T}/bin/kubectl"
+printf '#!/bin/sh\necho 127.0.0.1 ::1\n' >"${T}/bin/hostname" # of the pod
+chmod +x "${T}/bin/date" "${T}/bin/kubectl" "${T}/bin/hostname"
 
 run() { # NAME CASE [FAULT]
   mkdir -p "${T}/$1/stub"
@@ -223,7 +257,7 @@ fails() { # FAULT CASES TEXT: with FAULT, CASES fail and no other; TEXT is what 
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/fault-$1/log" | xargs)" == "$2" ]] \
     && grep -qF -- "$3" "${T}/fault-$1/log"; then ok "$1: fails${2:+ $2}"; else nok "$1"; cat "${T}/fault-$1/log"; fi
 }
-run good all && grep -qxF '[scenario] PASS: 12 case(s)' "${T}/good/log" && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
+run good all && grep -qxF '[scenario] PASS: 13 case(s)' "${T}/good/log" && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 [[ ! -e "${T}/good/stub/udr-down" ]] && ok "the UDR runs again" || nok "the UDR runs again"
 for f in udm.yaml ue.yaml; do
@@ -249,7 +283,7 @@ assert (kept['ambr'], kept['consent'], kept['subs']) == (1, {}, {}), kept
 assert kept['cag'] is False
 PY
 ! grep -rq 'a key' "${T}/good/scenario" && ok "no key is kept" || nok "no key is kept"
-for c in context events gpsi silent auth access sqn purge smdata consent outage key; do
+for c in context events gpsi silent report auth access sqn purge smdata consent outage key; do
   run "alone-${c}" "${c}" && grep -qxF '[scenario] PASS: 1 case(s)' "${T}/alone-${c}/log" && ok "${c} alone" \
     || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -264,6 +298,16 @@ group|gpsi|group=201
 gpsi-refused|gpsi|known=404
 no-gpsi|gpsi|the first UE has no GPSI
 waits|silent|registered=000 deregistered=000
+old-body|report|201,204,201,204: object "1" PDN_CONNECTIVITY_STATUS {"report": {"supi": "imsi-999700000000001"}}; object "1"
+object|report|object 2 UE_REACHABILITY_FOR_SMS
+text-key|report|list "1" PDN_CONNECTIVITY_STATUS {"report": {"pdnConnStat": "ESTABLISHED"}}
+no-status|report|list 1 PDN_CONNECTIVITY_STATUS {"report": {"supi"
+one-status|report|"ESTABLISHED"}}; list 1 PDN_CONNECTIVITY_STATUS {"report": {"pdnConnStat": "ESTABLISHED"}}
+sms-in-report|report|list 2 UE_REACHABILITY_FOR_SMS {"report": {"smsfAccessType": "NON_3GPP_ACCESS"}}
+no-time|report|"ESTABLISHED"}} no time
+silent-ee|report|201,204,201,204: nothing
+no-ee|report|no subscription
+no-consumer|report|the consumer does not listen: no listener: x
 no-id|auth|made=201,201 without an ID
 any-id|auth|by the other ID=204
 all-networks|auth|removed=204,404
