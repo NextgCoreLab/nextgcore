@@ -30,6 +30,11 @@ af-events media=DISABLED rtcp=ENABLED qnc=1
 af-events lost=200 event=QOS_NOTIF/NOT_GUARANTEED
 af-events wifi=200 event=ACCESS_TYPE_CHANGE/NON_3GPP_ACCESS
 af-events names=uri
+signalling-path subscribe=201\+201 features=50 updates=0
+signalling-path sip=200 5qi=5 flows=2
+signalling-path lost=200 one=FAILED_RESOURCES_ALLOCATION/0 two=FAILED_RESOURCES_ALLOCATION/0
+signalling-path offer=201 updates=0
+signalling-path answer=200 updates=1
 pc-events past=400/OPTIONAL_IE_INCORRECT group=400/OPTIONAL_IE_INCORRECT
 pc-events features=100 first=3GPP_ACCESS
 pc-events before=200

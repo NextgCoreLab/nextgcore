@@ -264,7 +264,7 @@ my ($SBI, $METRICS) = @arg{qw(sbi metrics)};
 sub call { # METHOD PATH BODY PARTS -> the call; `answer` waits for it
     my ($method, $path, $body, %part) = @_;
     $path = $1 if $path =~ m{^http://[^/]+(/.*)};
-    my $type = $method eq 'PATCH' ? 'application/json-patch+json' : 'application/json';
+    my $type = $method ne 'PATCH' ? 'application/json' : $path =~ /policyauthorization/ ? 'application/merge-patch+json' : 'application/json-patch+json';
     $body = defined $body ? text($body) : '';
     if (%part) {
         $type = 'multipart/related; boundary=verify';
@@ -668,6 +668,48 @@ sub case_af_events {
     show(wifi => $status, event => $told);
     my $subscription = (seen('af', qr/./))[-1];
     show(names => $subscription ? $subscription->{json}{evSubsUri} =~ m{^http://[^/]+/npcf-policyauthorization/} ? 'uri' : 'path' : 'none');
+}
+
+sub case_signalling_path {
+    start("  ims: true\n");
+    my $at = sm_policy();
+    my $sessions = '/npcf-policyauthorization/v1/app-sessions';
+    my $session = sub { my ($name, %more) = @_;
+        return ask('POST', $sessions, { ascReqData => { notifUri => at('af') . "/$name", suppFeat => \'"50"', ueIpv4 => \'"10.45.0.9"', %more } });
+    };
+    my $component = sub { return { 0 => { medCompN => 0, medSubComps => { $_[0]{fNum} => { flowUsage => 'AF_SIGNALLING', %{ $_[0] } } } } } };
+    my %path = (evSubsc => { events => [{ event => 'FAILED_RESOURCES_ALLOCATION' }] }, medComponents => $component->({ fNum => 0 }));
+    my $updates = sub { return map { $_->{json}{smPolicyDecision} } seen('smf', qr{/update$}) };
+    my $rule = sub { my ($decision) = reverse $updates->(); # the one rule of the last update
+        my ($id) = keys %{ $decision->{pccRules} || {} } or return {};
+        my $rule = $decision->{pccRules}{$id};
+        return { id => $id, qi => $decision->{qosDecs}{ $rule->{refQosData}[0] }{'5qi'}, flows => scalar @{ $rule->{flowInfos} || [] } };
+    };
+    my $more = sub { my ($n, $secs) = @_; run($secs, sub { $updates->() > $n }); return $updates->() - $n };
+    my $one = $session->('one', %path);
+    my $two = $session->('two', %path);
+    show(subscribe => "$one->{status}+$two->{status}", features => $one->{json}{ascRespData}{suppFeat}, updates => $more->(0, 2));
+    my $n = $updates->();
+    my $r = ask('PATCH', $one->{headers}{location}, { ascReqData => { medComponents => $component->({ fNum => 1, fStatus => 'ENABLED', afSigProtocol => 'SIP',
+        fDescs => ['permit out 17 from 192.0.2.60 5060 to 10.45.0.9 5060', 'permit in 17 from 10.45.0.9 5060 to 192.0.2.60 5060'] }) } });
+    $more->($n, 5);
+    my $sip = $rule->();
+    show(sip => $r->{status}, '5qi' => $sip->{qi}, flows => $sip->{flows});
+    $r = ask('POST', "$at/update", { repPolicyCtrlReqTriggers => ['RES_RELEASE'],
+        ruleReports => [{ pccRuleIds => [$sip->{id}], ruleStatus => 'INACTIVE', failureCode => 'RESOURCE_RELEASED' }] });
+    run(5, sub { seen('af', qr{/one/notify}) && seen('af', qr{/two/notify}) });
+    show(lost => $r->{status}, map { my ($name) = $_;
+        my ($told) = seen('af', qr{/$name/notify});
+        my $event = $told ? $told->{json}{evNotifs}[0] : {};
+        ($name => $told ? "$event->{event}/" . ($event->{flows}[0]{medCompN} // 'none') : 'none') } 'one', 'two');
+    $n = $updates->();
+    my %audio = (medComponents => { 1 => { medCompN => 1, medType => 'AUDIO', marBwUl => '64 Kbps', marBwDl => '64 Kbps',
+        medSubComps => { 1 => { fNum => 1, fDescs => ['permit out 17 from 192.0.2.61 to assigned'] } } } });
+    my $call = $session->('call', %audio, servInfStatus => 'PRELIMINARY');
+    show(offer => $call->{status}, updates => $more->($n, 2));
+    $n = $updates->();
+    $r = ask('PATCH', $call->{headers}{location}, { ascReqData => { %audio, servInfStatus => 'FINAL' } });
+    show(answer => $r->{status}, updates => $more->($n, 5));
 }
 
 sub case_pc_events {

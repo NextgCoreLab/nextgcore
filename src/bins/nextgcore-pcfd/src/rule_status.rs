@@ -126,6 +126,12 @@ impl RuleStatus {
         self.sent.contains_key(pcc_rule_id)
     }
 
+    /// The 5QI of `pcc_rule_id` as the SMF holds it.
+    pub fn five_qi(&self, pcc_rule_id: &str) -> Option<u8> {
+        let qos = self.sent.get(pcc_rule_id)?["refs"]["qosDecs"].as_object()?;
+        u8::try_from(qos.values().next()?["5qi"].as_u64()?).ok()
+    }
+
     /// The SMF's report of `pcc_rule_id`, if it does not enforce it.
     pub fn failed(&self, pcc_rule_id: &str) -> Option<&FailedRule> {
         self.failed.get(pcc_rule_id)

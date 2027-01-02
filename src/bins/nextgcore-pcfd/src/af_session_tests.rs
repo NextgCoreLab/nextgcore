@@ -1239,3 +1239,341 @@ async fn the_ethernet_flows_of_an_af_reach_the_smf_3545() {
     );
     server.stop().await.ok();
 }
+
+/// IMS_SBI and ProvAFsignalFlow.
+const IMS_FEATURES: &str = "50";
+const SIP_DOWN: &str = "permit out 17 from 192.0.2.60 5060 to 10.45.38.66 5060";
+const SIP_UP: &str = "permit in 17 from 10.45.38.66 5060 to 192.0.2.60 5060";
+
+/// The app session request of a P-CSCF.
+fn p_cscf(port: u16, ipv4: &str, components: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "notifUri": format!("http://127.0.0.1:{port}/p-cscf"),
+        "suppFeat": IMS_FEATURES,
+        "ueIpv4": ipv4,
+        "medComponents": components,
+        "evSubsc": { "events": [{ "event": crate::af_events::FAILURE }] },
+    })
+}
+
+/// Create the app session of `req`: its URI and the answer.
+async fn create(req: serde_json::Value) -> (String, serde_json::Value) {
+    let app_sessions = "/npcf-policyauthorization/v1/app-sessions";
+    let (status, uri, body) = call(
+        "POST",
+        app_sessions,
+        serde_json::json!({ "ascReqData": req }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    (uri.expect("Location"), body)
+}
+
+/// Media component 0 that names no flow. What else is in it "shall not be used".
+fn path_only() -> serde_json::Value {
+    serde_json::json!({ "0": {
+        "medCompN": 0,
+        "medSubComps": { "0": { "fNum": 0, "flowUsage": "AF_SIGNALLING", "fDescs": [FLOW] } },
+    } })
+}
+
+/// Media component 0 with the SIP flows.
+fn sip_flows() -> serde_json::Value {
+    serde_json::json!({ "0": {
+        "medCompN": 0,
+        "medSubComps": { "1": {
+            "fNum": 1,
+            "flowUsage": "AF_SIGNALLING",
+            "fDescs": [SIP_DOWN, SIP_UP],
+            "fStatus": "ENABLED",
+            "afSigProtocol": "SIP",
+        } },
+    } })
+}
+
+/// #3866, TS 29.514 §4.2.6.7, §4.2.3.17 and §4.2.5.10: a P-CSCF subscribes to the state of the
+/// signalling path, which makes no PCC rule. It names the SIP flows in the same app session,
+/// which get 5QI 5 and no guaranteed rate, and takes them back. It is told when the path is lost:
+/// its own rule, or the one of the session while it has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn a_p_cscf_follows_the_signalling_path_3866() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let _ims = crate::test_support::ims(true);
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.38.66";
+    let pol = sm_policy(port, "imsi-001010000038660", ip).await;
+    let (uri, body) = create(p_cscf(port, ip, path_only())).await;
+    assert_eq!(body["ascRespData"]["suppFeat"], IMS_FEATURES);
+    assert!(stored(ip).af_pcc_rules.is_empty());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        smf.lock().unwrap().received.is_empty(),
+        "nothing for the SMF"
+    );
+    let lost = serde_json::json!({
+        "evNotifs": [{
+            "event": "FAILED_RESOURCES_ALLOCATION",
+            "flows": [{ "medCompN": 0 }],
+        }],
+        "failedResourcAllocReports": [{
+            "mcResourcStatus": "INACTIVE",
+            "flows": [{ "medCompN": 0 }],
+        }],
+    });
+    let told = || async {
+        let events = settled_events(&smf).await;
+        smf.lock().unwrap().events.clear();
+        let bodies = events.into_iter().map(|(_, mut body)| {
+            let uri = body.as_object_mut().unwrap().remove("evSubsUri").unwrap();
+            assert!(uri.as_str().unwrap().ends_with("/events-subscription"));
+            body
+        });
+        bodies.collect::<Vec<_>>()
+    };
+
+    let (status, _) = patch(&uri, serde_json::json!({ "medComponents": sip_flows() })).await;
+    assert_eq!(status, 200);
+    until(&smf, "the SIP flows", |s| s.rules.len() == 1).await;
+    let rule = {
+        let smf = smf.lock().unwrap();
+        let (id, rule) = smf.rules.iter().next().unwrap();
+        let qos = smf.qos[rule["refQosData"][0].as_str().unwrap()].clone();
+        assert_eq!(qos["5qi"], 5);
+        for rate in ["gbrUl", "gbrDl", "maxbrUl", "maxbrDl"] {
+            assert!(qos.get(rate).is_none(), "{qos}");
+        }
+        let flows = rule["flowInfos"].as_array().unwrap();
+        assert_eq!(flows.len(), 2, "only the named ones: {rule}");
+        assert!(rule.to_string().contains("192.0.2.60"), "{rule}");
+        let gate = &smf.tc[rule["refTcData"][0].as_str().unwrap()];
+        assert_eq!(gate["flowStatus"], "ENABLED");
+        id.clone()
+    };
+    smf_reports(
+        &pol,
+        &rule,
+        &["RES_MO_RE"],
+        "INACTIVE",
+        Some("RESOURCE_RELEASED"),
+    )
+    .await;
+    let mut own = lost.clone();
+    own["failedResourcAllocReports"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("flows");
+    assert_eq!(told().await, [own], "all that it has");
+
+    let gone = serde_json::json!({ "0": { "medCompN": 0, "medSubComps": {
+        "1": { "fNum": 1, "fStatus": "REMOVED" } } } });
+    let (status, _) = patch(&uri, serde_json::json!({ "medComponents": gone })).await;
+    assert_eq!(status, 200);
+    until(&smf, "the SIP flows gone", |s| s.rules.is_empty()).await;
+    assert!(stored(ip).af_pcc_rules.is_empty());
+
+    // It names no flow again: nothing for the SMF.
+    let sent = smf.lock().unwrap().received.len();
+    let (status, _) = patch(&uri, serde_json::json!({ "medComponents": path_only() })).await;
+    assert_eq!(status, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(smf.lock().unwrap().received.len(), sent);
+
+    // Another AF's rule for signalling, with a 5QI that it chose, then one for media.
+    let mut other = p_cscf(port, ip, sip_flows());
+    other.as_object_mut().unwrap().remove("evSubsc");
+    other["medComponents"]["0"]["qosReference"] = serde_json::json!("7");
+    create(other).await;
+    until(&smf, "the other's", |s| s.rules.len() == 1).await;
+    let signalling = smf.lock().unwrap().rules.keys().next().unwrap().clone();
+    // An AF with media alone is not told of the signalling path.
+    let of_media = serde_json::json!({ "1": component(1, FLOW) });
+    let mut of_media = p_cscf(port, ip, of_media);
+    of_media["evSubsc"]["notifUri"] = serde_json::json!(format!("http://127.0.0.1:{port}/media"));
+    create(of_media).await;
+    until(&smf, "the media", |s| s.rules.len() == 2).await;
+    let rules = smf.lock().unwrap().rules.clone();
+    let media = rules.keys().find(|id| **id != signalling).unwrap();
+    let code = Some("RESOURCE_RELEASED");
+    smf_reports(&pol, media, &["RES_MO_RE"], "INACTIVE", code).await;
+    let events = settled_events(&smf).await;
+    smf.lock().unwrap().events.clear();
+    assert_eq!(events.len(), 1, "media is not the signalling path");
+    assert!(events[0].0.ends_with("/media/notify"), "{events:?}");
+    smf_reports(&pol, &signalling, &["RES_MO_RE"], "ACTIVE", code).await;
+    assert!(told().await.is_empty(), "still there as it was");
+    smf_reports(&pol, &signalling, &["RES_MO_RE"], "INACTIVE", code).await;
+    assert_eq!(told().await, [lost]);
+    server.stop().await.ok();
+}
+
+/// #3866, TS 29.514 §4.2.5.10: where no AF named the SIP flows, the signalling is on the rule
+/// of the session's own policy with 5QI 5; one with another 5QI is not the path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn the_path_can_be_a_rule_of_the_subscriber_3866() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let _ims = crate::test_support::ims(true);
+    let (smf, port, server) = start_smf().await;
+    for (n, five_qi) in [(1, 9), (2, 5)] {
+        let ip = format!("10.45.38.7{n}");
+        let pol = sm_policy(port, &format!("imsi-00101000003867{n}"), &ip).await;
+        let rule = format!("PccRule-default-{pol}");
+        let mut decision = serde_json::json!({ "smPolicyDecision": {
+            "pccRules": { &rule: { "pccRuleId": rule, "refQosData": ["q"] } },
+            "qosDecs": { "q": { "qosId": "q", "5qi": five_qi } },
+        } });
+        {
+            let ctx = pcf_self();
+            let ctx = ctx.read().unwrap();
+            let id = ctx.sess_find_by_ipv4addr(&ip).unwrap().id;
+            ctx.sess_modify(id, |s| sbi_path::hold_reported_rules(s, &mut decision));
+        }
+        create(p_cscf(port, &ip, path_only())).await;
+        let code = Some("RESOURCE_RELEASED");
+        smf_reports(&pol, &rule, &["RES_MO_RE"], "INACTIVE", code).await;
+        let events = settled_events(&smf).await;
+        assert_eq!(events.len(), usize::from(five_qi == 5), "{events:?}");
+    }
+    server.stop().await.ok();
+}
+
+/// #3866, TS 29.514 §4.2.2.16: the SIP flows named in the create, and removed with the app
+/// session (§4.2.4.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn sip_flows_come_and_go_with_the_app_session_3866() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let _ims = crate::test_support::ims(true);
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.38.67";
+    sm_policy(port, "imsi-001010000038661", ip).await;
+    let (uri, _) = create(p_cscf(port, ip, sip_flows())).await;
+    until(&smf, "the SIP flows", |s| s.rules.len() == 1).await;
+    let qos = smf.lock().unwrap().qos.clone();
+    assert_eq!(qos.values().next().unwrap()["5qi"], 5);
+    let (status, _, _) = call("POST", &format!("{uri}/delete"), serde_json::json!({})).await;
+    assert_eq!(status, 204);
+    until(&smf, "the SIP flows gone", |s| s.rules.is_empty()).await;
+    server.stop().await.ok();
+}
+
+/// #3866, TS 29.514 §4.2.2.15 and §4.2.3.15: an SDP offer installs nothing, its answer does. An
+/// offer during the call leaves the rules in force, and the next answer replaces them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn an_offer_installs_nothing_and_its_answer_does_3866() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let _ims = crate::test_support::ims(true);
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.38.68";
+    sm_policy(port, "imsi-001010000038662", ip).await;
+    let with = |status: &str, components: serde_json::Value| serde_json::json!({ "servInfStatus": status, "medComponents": components });
+    let mut offer = p_cscf(port, ip, serde_json::json!({ "1": component(1, FLOW) }));
+    offer["servInfStatus"] = serde_json::json!("PRELIMINARY");
+    let (uri, body) = create(offer).await;
+    assert_eq!(body["ascReqData"]["servInfStatus"], "PRELIMINARY");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(smf.lock().unwrap().received.is_empty(), "an offer");
+
+    let answer = serde_json::json!({ "1": component(1, FLOW) });
+    let (status, _) = patch(&uri, with("FINAL", answer)).await;
+    assert_eq!(status, 200);
+    until(&smf, "the answer", |s| s.rules.len() == 1).await;
+    for qos in smf.lock().unwrap().qos.values() {
+        assert_eq!(qos["5qi"], 1, "audio");
+    }
+    let before = smf.lock().unwrap().rules.clone();
+
+    let other = "permit out ip from 192.0.2.2 to assigned";
+    let again = serde_json::json!({ "1": null, "2": component(2, other) });
+    let (status, _) = patch(&uri, with("PRELIMINARY", again)).await;
+    assert_eq!(status, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    {
+        let smf = smf.lock().unwrap();
+        assert_eq!((smf.received.len(), &smf.rules), (1, &before));
+    }
+    // Without a status it is final.
+    let (status, body) = patch(
+        &uri,
+        serde_json::json!({ "medComponents": { "2": component(2, other) } }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body["ascReqData"].get("servInfStatus").is_none(), "{body}");
+    until(&smf, "the second answer", |s| {
+        s.rules.len() == 1
+            && s.rules
+                .values()
+                .all(|r| r.to_string().contains("192.0.2.2"))
+    })
+    .await;
+    server.stop().await.ok();
+}
+
+/// #3866: without `pcf.ims`, and with it for an AF that does not ask for IMS_SBI, a component
+/// without a media type, one of signalling and a preliminary one are handled as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn without_ims_sbi_nothing_changes_3866() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    for (n, on, asked) in [(0, false, IMS_FEATURES), (1, true, "0"), (2, true, "40")] {
+        let _ims = crate::test_support::ims(on);
+        let (smf, port, server) = start_smf().await;
+        let ip = format!("10.45.38.8{n}");
+        let pol = sm_policy(port, &format!("imsi-00101000003868{n}"), &ip).await;
+        let mut components = path_only();
+        components["1"] = component(1, FLOW);
+        components["1"].as_object_mut().unwrap().remove("medType");
+        let mut req = p_cscf(port, &ip, components);
+        req["suppFeat"] = serde_json::json!(asked);
+        req["servInfStatus"] = serde_json::json!("PRELIMINARY");
+        let (uri, body) = create(req).await;
+        assert_eq!(body["ascRespData"]["suppFeat"], "0", "{n}");
+        until(&smf, "both rules", |s| s.rules.len() == 2).await;
+        {
+            let smf = smf.lock().unwrap();
+            assert!(
+                smf.qos.values().all(|q| q["5qi"] == 1),
+                "{n}: {:?}",
+                smf.qos
+            );
+        }
+        let change = serde_json::json!({ "1": { "medCompN": 1, "marBwDl": "64 Kbps" } });
+        let change = serde_json::json!({ "servInfStatus": "PRELIMINARY", "medComponents": change });
+        let (status, _) = patch(&uri, change).await;
+        assert_eq!(status, 200);
+        until(&smf, "the new rate", |s| {
+            s.qos.values().any(|q| q["maxbrDl"] == "64 Kbps")
+        })
+        .await;
+        let rule = format!("PccRule-default-{pol}");
+        let code = Some("RESOURCE_RELEASED");
+        smf_reports(&pol, &rule, &["RES_MO_RE"], "INACTIVE", code).await;
+        assert!(settled_events(&smf).await.is_empty(), "{n}");
+        let app_rule = smf.lock().unwrap().rules.keys().next().unwrap().clone();
+        smf_reports(&pol, &app_rule, &["RES_MO_RE"], "INACTIVE", code).await;
+        let events = settled_events(&smf).await;
+        assert_eq!(
+            events[0].1["evNotifs"],
+            serde_json::json!([{ "event": "FAILED_RESOURCES_ALLOCATION" }])
+        );
+        server.stop().await.ok();
+    }
+}
