@@ -182,8 +182,13 @@ class Hss:
                 experimental = 5001
             elif cmd == 302 and user not in self.registered:
                 experimental = 5003
+            elif cmd == 300 and user not in self.registered:
+                # DIAMETER_FIRST_REGISTRATION: no S-CSCF is assigned yet, so its name is not
+                # given as such, but as the one to choose (TS 29.228 clauses 6.1.1.1 and 6.7).
+                experimental = 2001
+                body = avp(603, avp(602, self.scscf, VENDOR), VENDOR)
             elif cmd in (300, 302):
-                experimental = 2002 if cmd == 300 and user in self.registered else 2001 if cmd == 300 else 0
+                experimental = 2002 if cmd == 300 else 0
                 body = avp(602, self.scscf, VENDOR)
             elif cmd == 303:
                 body = avp(1, q[1]) + avp(601, q[601], VENDOR) + self.vector(q[612])

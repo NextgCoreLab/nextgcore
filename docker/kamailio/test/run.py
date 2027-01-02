@@ -298,7 +298,7 @@ class Ue:
                 return m
         return ""
 
-    def request(self, method, uri, to="", body="", tag="t", call=None, extra="", contact=None, frm=None, via=None, cseq=None):
+    def request(self, method, uri, to="", body="", tag="t", call=None, extra="", contact=None, frm=None, via=None, cseq=None, send=True, contact_lines=None):
         self.cseq += 1
         self.branch = "z9hG4bK" + os.urandom(6).hex()
         self.call = call or os.urandom(6).hex()
@@ -306,25 +306,28 @@ class Ue:
         if body:
             extra += "Content-Type: application/sdp\r\n"
         # As RFC 3261 table 2 has it, and as real clients do: none in ACK and BYE.
-        contact = "" if method in ("ACK", "BYE") else f"Contact: <{contact or 'sip:ue@' + self.at}>\r\n"
+        contact = "" if method in ("ACK", "BYE") else contact_lines or f"Contact: <{contact or 'sip:ue@' + self.at}>\r\n"
         m = (f"{method} {uri} SIP/2.0\r\n{via}Max-Forwards: 70\r\nFrom: <{frm or self.impu}>;tag={tag}\r\n"
              f"To: {to or '<' + uri + '>'}\r\nCall-ID: {self.call}\r\nCSeq: {cseq or self.cseq} {method}\r\n"
              f"{contact}{extra}Content-Length: {len(body)}\r\n\r\n{body}")
         self.last = ([self.call], [f"{cseq or self.cseq} {method}"])
-        self.send(m)
+        if send:
+            self.send(m)
         return m
 
     def final(self, m):
         """The final answer to the last request."""
         return (code(m) or 0) >= 200 and (hdr(m, "Call-ID"), hdr(m, "CSeq")) == self.last
 
-    def register(self, secret=None, auts=False, **kw):
+    def register(self, secret=None, auts=False, expires=600, first_only=False, **kw):
         realm, impi = self.s.realm, f"{self.imsi}@{self.s.realm}"
         ident = f'Digest username="{impi}", realm="{realm}", uri="sip:{realm}"'
         call = os.urandom(6).hex()
         done = lambda m: hdr(m, "Call-ID") == [call]
         r = self.request("REGISTER", "sip:" + realm, to=f"<{self.impu}>", call=call,
-                         extra=f'Expires: 600\r\nAuthorization: {ident}, nonce="", response=""\r\n', **kw)
+                         extra=f'Expires: {expires}\r\nAuthorization: {ident}, nonce="", response=""\r\n', **kw)
+        if first_only:
+            return None
         r = self.recv(done)
         if code(r) != 401:
             return r
@@ -343,7 +346,7 @@ class Ue:
             ha1, ha2 = md5(f"{impi}:{realm}:".encode() + pw), md5(f"REGISTER:sip:{realm}".encode())
             resp = md5(f"{ha1}:{nonce}:00000001:abcd:auth:{ha2}".encode())
             self.request("REGISTER", "sip:" + realm, to=f"<{self.impu}>", call=call, extra=(
-                f'Expires: 600\r\nAuthorization: {ident}, nonce="{nonce}", response="{resp}", '
+                f'Expires: {expires}\r\nAuthorization: {ident}, nonce="{nonce}", response="{resp}", '
                 f'algorithm=AKAv1-MD5, cnonce="abcd", qop=auth, nc=00000001{more}\r\n'), **kw)
             r = self.recv(done)
         return r
@@ -601,6 +604,60 @@ def hostile(core, a, b):
     a.request("REGISTER", "sip:" + s.realm, to=f"<{a.impu}>", contact=f"sip:ue@{b.at}")
     check(f"{n}: a REGISTER with the address of another is refused, and the HSS not asked",
           code(a.recv(final)) == 403 and len(core.hss.seen) == asked)
+    # A check that reads one value of a header, and a receiver that reads another.
+    def register(lines):
+        """The first REGISTER of A with these lines as its Contact: the answer, and did the HSS hear of it."""
+        asked = len(core.hss.seen)
+        a.register(contact_lines=lines, first_only=True)
+        r = a.recv(seconds=1, want=lambda m: (code(m) or 0) >= 200 and hdr(m, "Call-ID") == [a.call])
+        return code(r), core.hss.seen[asked:]
+
+    mine, its = f"<sip:ue@{a.at}>", f"<sip:ue@{b.at}>"
+    params = ';+sip.instance="<urn:gsma:imei:35-209900-176148-1>";+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";m="INVITE,BYE"'
+    for what, lines in (("one", f"Contact: {mine}"), ("the short name", f"m: {mine}"),
+                        ("what a telephone adds, commas in quotes too", f'Contact: "A, B" {mine}{params}'),
+                        ("no brackets", f"Contact: sip:ue@{a.at}")):
+        r = register(lines + "\r\n")
+        check(f"{n}: a REGISTER with one Contact is taken, {what}", r[0] == 401 and "MAR" in r[1], r)
+    for what, lines in (
+            ("in the same header", f"Contact: {mine}, {its}"),
+            ("in the same header, the next line", f"Contact: {mine}\r\n , {its}"),
+            ("in the same header without brackets", f"Contact: {mine}, sip:ue@{b.at}"),
+            ("in the same header, both without brackets", f"Contact: sip:ue@{a.at},sip:ue@{b.at}"),
+            ("in the same header behind quotes", f'Contact: {mine};x="a,\\"", {its}'),
+            ("in the same header behind a zero byte", f"Contact: {mine};x\0, {its}"),
+            ("in a second header", f"Contact: {mine}\r\nContact: {its}"),
+            ("in a second header with the short name", f"Contact: {mine}\r\nm: {its}"),
+            ("in two headers with the short name", f"m: {mine}\r\nm: {its}"),
+            ("in the quoted name", f'Contact: "{mine}" {its}'),
+            ("before the brackets", f"Contact: sip:ue@{b.at} {mine}"),
+            ("before a quoted parameter", f'Contact: sip:ue@{b.at};x="{mine}"'),
+            ("before quotes in the brackets", f'Contact: <sip:"ue@{a.at}>, {its};x="y')):
+        r = register(lines + "\r\n")
+        check(f"{n}: a REGISTER with the address of B {what} is refused, and the HSS not asked", r == (403, []), r)
+        # The same with the credentials of A and Expires 0
+        r = code(a.register(contact_lines=lines + "\r\n", expires=0))
+        check(f"{n}: nor does it get to the end of a registration", r in (400, 403), r)
+        b.request("INVITE", a.impu, body=b.sdp())
+        inv = a.recv(lambda m: m.startswith("INVITE"))
+        check(f"{n}: and B still calls with its own identity",
+              inv and hdr(inv, "P-Asserted-Identity")[:1] == [f"<{b.impu}>"], inv)
+        if inv:
+            a.answer(inv, "486 Busy Here")
+        b.recv(b.final)
+        if code(a.register()) != 200 or code(b.register()) != 200:
+            check(f"{n}: both can register again", False)
+    for name, value in (("From", f"<{b.impu}>;tag=2"), ("f", f"<{b.impu}>;tag=2"), ("To", f"<{a.impu}>"), ("t", f"<{a.impu}>"),
+                        ("Call-ID", "other"), ("CSeq", "9 BYE"), ("Contact", its), ("m", its),
+                        ("Content-Type", "text/plain"), ("c", "text/plain"), ("Content-Length", "0"), ("l", "0")):
+        text = a.request("INVITE", b.impu, body=a.sdp(), send=False)
+        head, body = text.split("\r\n\r\n", 1)
+        a.send(f"{head}\r\n{name}: {value}\r\n\r\n{body}")
+        got = b.recv(lambda m: m.startswith("INVITE"), seconds=1)
+        if got:
+            b.answer(got, "486 Busy Here")
+        r = code(a.recv(final, seconds=0.5))
+        check(f"{n}: an INVITE with a second header {name} does not get to B", not got and r in (None, 400, 403), (r, got))
     a.request("INVITE", b.impu, body=a.sdp(), frm=b.impu)
     check(f"{n}: a call in the name of another is refused", code(a.recv(final)) == 403)
     for m in ("SUBSCRIBE", "MESSAGE", "OPTIONS", "REFER", "NOTIFY", "PUBLISH"):

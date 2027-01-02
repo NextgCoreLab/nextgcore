@@ -52,6 +52,7 @@ refuses a value that is missing or wrong, fills in the templates, and has Kamail
 - When the PCF refuses the QoS for a call, the call goes on in the default flow, and there is a line in the log.
 - A UE may send REGISTER, INVITE, ACK, CANCEL, BYE, PRACK and UPDATE. There is no SMS over IMS, no presence and no
   subscription to the registration event.
+- A UE sends one Contact, as `<address>` with a name and parameters or as an address alone. Anything else gets 403.
 
 ## Logs
 
