@@ -26,6 +26,10 @@
 #                                 RTCP. The AF learns of a rate that is not kept, of the serving
 #                                 network and of the access type.
 #                   #2872         The notification has the complete URI of the subscription.
+#   signalling-path #3866         With `pcf.ims` a P-CSCF subscribes to the state of the signalling path
+#                                 and the SMF gets nothing. It names the SIP flows: a rule with 5QI 5.
+#                                 Both P-CSCF sessions learn that the path is lost. An SDP offer
+#                                 installs nothing, the answer does.
 #   pc-events       #2865, #2866  A consumer of policy control events gets the current value at once,
 #                                 one report when it asks for one, none for another slice, and none
 #                                 after the end it set. What the PCF does not serve is refused.
@@ -61,7 +65,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding policy-kept am-policy policy-array usage-limit moved-address udr-data-set"
+CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events signalling-path pc-events bsf-binding policy-kept am-policy policy-array usage-limit moved-address udr-data-set"
 CASES+=" lost-subscription"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"

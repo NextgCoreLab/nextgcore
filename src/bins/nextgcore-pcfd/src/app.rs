@@ -394,6 +394,13 @@ pub async fn run() -> Result<()> {
     let udr_required = crate::udr_required::from_config_root(&demo_config_root(&args.config)?)
         .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
     crate::udr_required::set(udr_required);
+    // #3866: `pcf.ims`, the N5 procedures of a P-CSCF.
+    let ims = crate::ims::from_config_root(&demo_config_root(&args.config)?)
+        .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
+    if ims {
+        log::info!("pcf.ims = true: the N5 features IMS_SBI and ProvAFsignalFlow are offered");
+    }
+    crate::ims::set(ims);
     // #2848.
     let five_qis = crate::ue_rules::from_config_root(&demo_config_root(&args.config)?)
         .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
@@ -1396,7 +1403,7 @@ const PCF_SM_POLICY_SUPPORTED_FEATURES: u64 = 0x3
 pub(crate) const SM_FEATURE_PCSCF_RESTORATION_ENHANCEMENT: u64 = 1 << 8;
 /// PolicyAuthorization (TS 29.514 §5.8). #2221: QoSMonitoring (feature 16) and
 /// PacketDelayFailureReport (feature 44), the AF session level QoS monitoring
-/// subscription of [`crate::qos_mon`]; nothing else.
+/// subscription of [`crate::qos_mon`]. `pcf.ims` adds those of [`crate::ims::offered`].
 const PCF_PA_SUPPORTED_FEATURES: u64 = crate::qos_mon::PA_FEATURE_QOS_MONITORING
     | crate::qos_mon::PA_FEATURE_PACKET_DELAY_FAILURE_REPORT;
 /// UEPolicyControl (TS 29.525 §5.8): UEPolAssCh only.
@@ -4274,8 +4281,7 @@ pub async fn handle_sm_policy_delete(sm_policy_id: &str, request: &SbiRequest) -
 /// from the context. The tombstones go in BEFORE the notifications, so an AF
 /// that deletes at once still finds one. Returns how many were terminated.
 ///
-/// PS_TO_CS_HO (§4.2.5.3 iii) is not derived: it applies only with the
-/// IMS_SBI feature, which this PCF does not advertise.
+/// PS_TO_CS_HO (§4.2.5.3 iii) is not derived: the SMF of this core does not report it.
 pub(crate) fn terminate_af_app_sessions(apps: &[PcfApp]) -> usize {
     let ids: Vec<String> = apps.iter().map(|a| a.app_session_id.clone()).collect();
     remember_terminated_app_sessions(&ids);
@@ -5901,10 +5907,10 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
             app.owner = owner.clone();
             app.transfer_policy = transfer_policy.clone();
             // #2221: what the AF may be sent, and what it subscribed to.
-            app.pa_features = negotiated_feature_bits(
+            app.pa_features = crate::ims::consistent(negotiated_feature_bits(
                 req_root.get("suppFeat").and_then(|v| v.as_str()),
-                PCF_PA_SUPPORTED_FEATURES,
-            );
+                PCF_PA_SUPPORTED_FEATURES | crate::ims::offered(),
+            ));
             app.events_subsc = req_root.get("evSubsc").filter(|v| v.is_object()).cloned();
             #[cfg(feature = "demo-d442f-geofence-policy")]
             {
@@ -5917,7 +5923,11 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
                 // configuration the AF has withdrawn.
                 sess.tsc_containers = asc.tsc.clone();
             }
-            let change = change_af_rules(app, sess, &info, &crate::af_service_info::Touched::All);
+            let change = if crate::ims::agreed(app) && crate::ims::preliminary(&info) {
+                AfRuleChange::default()
+            } else {
+                change_af_rules(app, sess, &info, &crate::af_service_info::Touched::All)
+            };
             app.service_info = Some(info);
             (app.clone(), change.installed)
         });
@@ -5954,7 +5964,10 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
         // AF media components → PCC rules persisted on the bound session and
         // pushed to the SMF in an SM policy update notify (TS 29.514 §4.2.2.2).
         if let Some(ref sess) = bound_sess {
-            pcf_sbi_send_af_smpolicycontrol_update_notify(sess.id);
+            // #3866: a P-CSCF can name no flow, or only what is not negotiated yet.
+            if installed > 0 || carries_tsc || !crate::ims::agreed(&app) {
+                pcf_sbi_send_af_smpolicycontrol_update_notify(sess.id);
+            }
             log::info!(
                 "App session create installed {installed} AF PCC rule(s) on sess_id={}",
                 sess.id
@@ -6091,7 +6104,17 @@ fn change_af_rules(
 ) -> AfRuleChange {
     use crate::af_service_info::Touched;
     let derive = crate::af_service_info::components_to_derive(info, touched);
-    let mut new_rules = media_components_to_pcc(&parse_asc_req_data(&derive), sess, app.id);
+    let mut asc = parse_asc_req_data(&derive);
+    let signalling = if crate::ims::agreed(app) {
+        crate::ims::signalling_components(&mut asc)
+    } else {
+        Default::default()
+    };
+    let mut new_rules = media_components_to_pcc(&asc, sess, app.id);
+    for rule in &mut new_rules {
+        let component = npcf_handler::med_comp_n_of(&rule.pcc_rule_id);
+        rule.signalling = component.is_some_and(|n| signalling.contains(&n));
+    }
     // #2269: a component's rule may be under the pre-#2263 key, from a snapshot written
     // before the upgrade: it is replaced by the per-app-session one, here and at the
     // SMF, or the SMF would hold both.
@@ -6185,7 +6208,7 @@ fn patch_app_session(
         .clone()
         .unwrap_or_else(|| sess.tsc_containers.to_service_info());
     let (psi, app_id) = (sess.psi, app.id);
-    let patched = patch(&before, req_root, |n| {
+    let mut patched = patch(&before, req_root, |n| {
         let ids = [
             npcf_handler::af_pcc_rule_id(psi, app_id, n),
             npcf_handler::legacy_af_pcc_rule_id(psi, n),
@@ -6197,6 +6220,10 @@ fn patch_app_session(
     })?;
     let changed = crate::af_service_info::components_to_derive(&patched.info, &patched.touched);
     crate::eth_flow::check(&changed, sess.is_ethernet())?;
+    let ims = crate::ims::agreed(app);
+    if ims {
+        crate::ims::settle_status(&before, &mut patched, req_root);
+    }
     // #321: a PATCH carrying TSC containers reaches the SMF.
     let tsc = TSC_MEMBERS.iter().any(|m| req_root.get(m).is_some());
     if tsc {
@@ -6212,8 +6239,11 @@ fn patch_app_session(
         app.transfer_policy = transfer_policy;
         charge_by_transfer_policy(app, sess);
     }
-    let media = patched.touched != Touched::These(Default::default()) || names_transfer_policy;
     let rules = change_af_rules(app, sess, &patched.info, &patched.touched);
+    // #3866: a P-CSCF can name a component and no flow of it.
+    let named = patched.touched != Touched::These(Default::default())
+        && (!ims || rules.installed + rules.removed > 0);
+    let media = named || names_transfer_policy;
     app.service_info = Some(patched.info);
     let mut context = app_session_context(app, Some(sess));
     let subscribes = req_root.get("evSubsc").is_some_and(|s| s.is_object());

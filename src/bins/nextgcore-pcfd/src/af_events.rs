@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 
 use crate::context::{pcf_self, AccessType, PcfApp, PcfSess};
-use crate::npcf_handler::{is_gbr_5qi, med_comp_n_of};
+use crate::npcf_handler::{is_gbr_5qi, med_comp_n_of, AfPccRule};
 use crate::sbi_path::RuleReport;
 
 pub const SUCCESS: &str = "SUCCESSFUL_RESOURCES_ALLOCATION";
@@ -212,8 +212,35 @@ pub(crate) fn allocation_failed(sess_id: u64, failed: &[(String, bool)]) {
 /// Send `event` about `rules` to each AF that owns one of them and subscribed to it.
 fn tell_afs(sess_id: u64, event: &str, rules: &[(String, bool)]) {
     if !rules.is_empty() {
-        tell(sess_id, &[event], |app, _| notification(app, event, rules));
+        tell(sess_id, &[event], |app, sess| {
+            notification(app, event, rules).or_else(|| path_lost(app, sess, event, rules))
+        });
     }
+}
+
+/// #3866, TS 29.514 §4.2.5.10: the notification that the signalling path is lost, for an `app`
+/// that subscribed to its state and has no rule of its own for it. Its path is the rules of
+/// `sess` for signalling, whoever they are from; `None` when none of `rules` is one that went.
+fn path_lost(app: &PcfApp, sess: &PcfSess, event: &str, rules: &[(String, bool)]) -> Option<Value> {
+    let component = crate::ims::path_component(app).filter(|_| event == FAILURE)?;
+    let mut of_afs = sess.af_pcc_rules.iter().filter(|r| r.signalling);
+    if of_afs.any(|r| app.pcc_rule_ids.contains(&r.pcc_rule_id)) {
+        return None;
+    }
+    let carries_signalling = |id: &String| {
+        let it = |r: &AfPccRule| r.pcc_rule_id == *id && r.signalling;
+        sess.af_pcc_rules.iter().any(it)
+            || sess.rule_status.five_qi(id) == Some(crate::ims::SIGNALLING_5QI)
+    };
+    let lost = |(id, active): &(String, bool)| !active && carries_signalling(id);
+    let flows = json!([{ "medCompN": component }]);
+    rules.iter().any(lost).then(|| {
+        json!({
+            "evSubsUri": subscription_uri(app),
+            "evNotifs": [{ "event": event, "flows": flows }],
+            "failedResourcAllocReports": [{ "mcResourcStatus": "INACTIVE", "flows": flows }],
+        })
+    })
 }
 
 /// Send what `body` makes to each AF on `sess_id` that subscribed to one of `events`.
@@ -288,6 +315,12 @@ fn notification(app: &PcfApp, event: &str, rules: &[(String, bool)]) -> Option<V
             })
             .collect();
         body["failedResourcAllocReports"] = json!(reports);
+        // The lost signalling path is named in the event too (§4.2.5.10).
+        let gone = flows(&|active| !active);
+        let path = crate::ims::path_component(app).map(|n| json!({ "medCompN": n }));
+        if let Some(path) = path.filter(|p| gone.contains(p)) {
+            entry["flows"] = json!([path]);
+        }
     } else if !all {
         entry["flows"] = json!(flows(&|_| true));
     }

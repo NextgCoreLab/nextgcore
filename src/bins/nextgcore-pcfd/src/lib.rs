@@ -38,6 +38,7 @@ pub mod framed_routes; // #3563: the networks behind the UE of a session
 pub mod geofence_policy;
 /// #2855: the home PLMN of a subscriber, and the setting `pcf.policy.home_plmns`.
 pub mod home_plmn;
+pub mod ims; // #3866: the N5 procedures of a P-CSCF, behind `pcf.ims`
 /// Issue #24: intent-driven closed-loop policy controller (non-normative 6G
 /// research spike, off by default). Crate-internal like `intent_policy`; the
 /// `pcf.intent` YAML block + `--features intent-loop` activate it.
@@ -209,6 +210,32 @@ pub mod test_support {
         EmergencyDnnsGuard {
             previous,
             _guard: guard,
+        }
+    }
+
+    /// `pcf.ims` pinned to `on` for as long as the returned guard lives (#3866). Taken AFTER
+    /// `CONTEXT_GUARD`.
+    pub fn ims(on: bool) -> ImsGuard {
+        let guard = crate::ims::IMS_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = crate::ims::get();
+        crate::ims::set(on);
+        ImsGuard {
+            previous,
+            _guard: guard,
+        }
+    }
+
+    /// Guard returned by [`ims`].
+    pub struct ImsGuard {
+        previous: bool,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for ImsGuard {
+        fn drop(&mut self) {
+            crate::ims::set(self.previous);
         }
     }
 

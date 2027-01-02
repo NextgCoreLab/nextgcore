@@ -460,6 +460,9 @@ pub struct AfPccRule {
     /// The charging key of a transfer policy (#2874).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rating_group: Option<u32>,
+    /// It is for the AF's own signalling (#3866).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signalling: bool,
 }
 
 impl AfPccRule {
@@ -687,6 +690,7 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
                 qos_data,
                 flow_status,
                 rating_group: None,
+                signalling: false,
             });
         }
     }
