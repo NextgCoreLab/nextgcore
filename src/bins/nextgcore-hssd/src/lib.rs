@@ -23,14 +23,15 @@ pub use context::{
     hss_context_final, hss_context_init, hss_context_parse_config, hss_self, HssContext, HssImpi,
     HssImpu, HssImsi,
 };
-pub use cx_path::{hss_cx_final, hss_cx_init};
+pub use cx_path::{hss_cx_final, hss_cx_init, CxService};
 pub use event::{HssEvent, HssEventId, HssTimerId};
 pub use fd_path::{
-    hss_fd_final, hss_fd_init, HssDiamStats, HssDiamStatsCx, HssDiamStatsS6a, HssDiamStatsSwx,
+    hss_applications, hss_fd_final, hss_fd_init, HssDiamStats, HssDiamStatsCx, HssDiamStatsS6a,
+    HssDiamStatsSwx,
 };
 pub use s6a_path::{
-    arm_restart_reset, claim_running_marker, hss_s6a_bind, hss_s6a_final, hss_s6a_init,
-    hss_s6a_run_server, hss_s6a_send_clr, hss_s6a_send_dsr, hss_s6a_send_idr,
+    arm_restart_reset, claim_running_marker, hss_diameter_serve, hss_s6a_bind, hss_s6a_final,
+    hss_s6a_init, hss_s6a_run_server, hss_s6a_send_clr, hss_s6a_send_dsr, hss_s6a_send_idr,
     hss_s6a_send_rsr_to_all, hss_s6a_serve, hss_s6a_set_identity, release_running_marker,
     sweep_pending_requests,
 };

@@ -36,7 +36,10 @@ pub use graphdb::{
     CypherQuery, GraphDbClient, GraphDbError, GraphDbResult, GraphNode, GraphRelationship,
     NetworkTopology, PropertyValue,
 };
-pub use ims::{nextgcore_dbi_ims_data, nextgcore_dbi_msisdn_data, NextgcoreMsisdnData};
+pub use ims::{
+    nextgcore_dbi_ims_data, nextgcore_dbi_ims_subscriber, nextgcore_dbi_msisdn_data,
+    NextgcoreImsKey, NextgcoreImsSubscriber, NextgcoreMsisdnData,
+};
 pub use mongoc::{
     masked_db_uri, nextgcore_dbi_final, nextgcore_dbi_init, nextgcore_dbi_init_async,
     nextgcore_mongoc, nextgcore_mongoc_final, nextgcore_mongoc_init, parse_db_uri, DbiError,

@@ -173,6 +173,14 @@ pub(crate) fn subscriber_document(supi: &str) -> DbiResult<mongodb::bson::Docume
         .ok_or_else(|| DbiError::SubscriberNotFound(supi.to_string()))
 }
 
+/// Mirror of a `find_one` over the `subscribers` collection.
+pub(crate) fn find_document(
+    wanted: impl Fn(&mongodb::bson::Document) -> bool,
+) -> Option<mongodb::bson::Document> {
+    let all = DOCUMENTS.lock().unwrap();
+    all.as_ref()?.values().find(|one| wanted(one)).cloned()
+}
+
 /// Provision a subscriber's identities (SUPI + its MSISDN GPSIs), so a handler
 /// that resolves identities — `identity-data`, `am-data`'s `gpsis` — can be
 /// exercised without MongoDB. `msisdns` are BCD digit strings, i.e. the value
@@ -350,6 +358,9 @@ pub(crate) fn provision_auth_info(supi: &str, p: &NextgcoreDbiAuthProvision) -> 
     entry.sqn = p.sqn;
     entry.authentication_method = p.auth_method.clone();
     entry.nswo_allowed = p.nswo_allowed;
+    if let Some(id) = &p.algorithm_id {
+        entry.algorithm_id = id.clone();
+    }
     Ok(created)
 }
 

@@ -1,88 +1,55 @@
-//! HSS Cx Diameter Path
+//! The Cx interface to the I-CSCF and the S-CSCF (TS 29.228, TS 29.229), with `hss.cx`
+//! only: who may register (UAR), and the vectors of IMS AKA (MAR).
 //!
-//! Port of src/hss/hss-cx-path.c - Cx interface handlers for IMS authentication
-//! Handles UAR (User-Authorization-Request), MAR (Multimedia-Auth-Request),
-//! SAR (Server-Assignment-Request), LIR (Location-Info-Request)
+//! The identities come from the subscriber record: the private one is `<IMSI>@<realm>`,
+//! the public ones are `sip:+<number>@<realm>` and `tel:+<number>` for each number, and
+//! `sip:<IMSI>@<realm>`, which is barred (TS 23.003 §13.3, §13.4B).
+//!
+//! The SQN of a vector comes from the record that the UDM uses too. One SEQ serves both,
+//! so that no SEQ is given twice, and a vector for IMS has the IND 1, where the UDM has 0
+//! (TS 33.102 Annex C.3.4).
 
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use nextgcore_core::log_ue::log_ue;
+use nextgcore_crypt::{milenage, sqn};
+use nextgcore_dbi::{
+    nextgcore_dbi_auth_info, nextgcore_dbi_ims_subscriber, nextgcore_dbi_update_sqn_since,
+    DbiError, DbiResult, NextgcoreDbiAuthInfo, NextgcoreImsKey, NextgcoreImsSubscriber,
+};
+use nextgcore_diameter::applications::{ApplicationId, ApplicationRegistry};
+use nextgcore_diameter::cx::{
+    self, auth_scheme, cmd, exp_result, CxResult, ImsAkaVector, MultimediaAuthRequest,
+    Resynchronisation, UserAuthorizationRequest, UserAuthorizationType,
+};
+use nextgcore_diameter::message::DiameterMessage;
+use nextgcore_diameter::peer::peer_name;
+
+use crate::context::{CxYaml, DiamConnection};
 use crate::fd_path::diam_stats;
+use crate::s6a_path::fresh_rand;
 
-/// Cx Application ID
-pub const NEXTGCORE_DIAM_CX_APPLICATION_ID: u32 = 16777216;
+const COMMAND_UNSUPPORTED: u32 = 3001;
+const APPLICATION_UNSUPPORTED: u32 = 3007;
+const SUCCESS: u32 = 2001;
+const AUTHORIZATION_REJECTED: u32 = 5003;
+const UNABLE_TO_COMPLY: u32 = 5012;
 
-/// Server Assignment Types
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServerAssignmentType {
-    NoAssignment = 0,
-    Registration = 1,
-    ReRegistration = 2,
-    Unregistered = 3,
-    TimeoutDeregistration = 4,
-    UserDeregistration = 5,
-    TimeoutDeregistrationStore = 6,
-    UserDeregistrationStore = 7,
-    AdminDeregistration = 8,
-    AuthenticationFailure = 9,
-    AuthenticationTimeout = 10,
-    Deregistration = 11,
-}
+/// The IND of the vectors for IMS.
+const IMS_IND: u8 = 1;
 
-impl From<u32> for ServerAssignmentType {
-    fn from(value: u32) -> Self {
-        match value {
-            0 => ServerAssignmentType::NoAssignment,
-            1 => ServerAssignmentType::Registration,
-            2 => ServerAssignmentType::ReRegistration,
-            3 => ServerAssignmentType::Unregistered,
-            4 => ServerAssignmentType::TimeoutDeregistration,
-            5 => ServerAssignmentType::UserDeregistration,
-            6 => ServerAssignmentType::TimeoutDeregistrationStore,
-            7 => ServerAssignmentType::UserDeregistrationStore,
-            8 => ServerAssignmentType::AdminDeregistration,
-            9 => ServerAssignmentType::AuthenticationFailure,
-            10 => ServerAssignmentType::AuthenticationTimeout,
-            11 => ServerAssignmentType::Deregistration,
-            _ => ServerAssignmentType::NoAssignment,
-        }
-    }
-}
+/// How many vectors one MAR gives at most.
+const MAX_VECTORS: u32 = 5;
 
-/// User Authorization Types
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UserAuthorizationType {
-    Registration = 0,
-    DeRegistration = 1,
-    RegistrationAndCapabilities = 2,
-}
-
-impl From<u32> for UserAuthorizationType {
-    fn from(value: u32) -> Self {
-        match value {
-            0 => UserAuthorizationType::Registration,
-            1 => UserAuthorizationType::DeRegistration,
-            2 => UserAuthorizationType::RegistrationAndCapabilities,
-            _ => UserAuthorizationType::Registration,
-        }
-    }
-}
-
-/// Cx Result Codes
-pub const NEXTGCORE_DIAM_CX_FIRST_REGISTRATION: u32 = 2001;
-pub const NEXTGCORE_DIAM_CX_SUBSEQUENT_REGISTRATION: u32 = 2002;
-pub const NEXTGCORE_DIAM_CX_UNREGISTERED_SERVICE: u32 = 2003;
-pub const NEXTGCORE_DIAM_CX_ERROR_USER_UNKNOWN: u32 = 5001;
-pub const NEXTGCORE_DIAM_CX_ERROR_IDENTITIES_DONT_MATCH: u32 = 5002;
-pub const NEXTGCORE_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED: u32 = 5003;
-pub const NEXTGCORE_DIAM_CX_ERROR_ROAMING_NOT_ALLOWED: u32 = 5004;
+/// How often the SQN is read and stored again when somebody else stored it in between, as
+/// in the UDM.
+const SQN_ATTEMPTS: usize = 5;
 
 /// Initialize Cx interface
 pub fn hss_cx_init() -> Result<(), String> {
     log::info!("Initializing HSS Cx interface");
-    // Note: Register Cx Diameter handlers
-    // - UAR callback (User-Authorization-Request)
-    // - MAR callback (Multimedia-Auth-Request)
-    // - SAR callback (Server-Assignment-Request)
-    // - LIR callback (Location-Info-Request)
-    // Handler registration is done by the fd_path module when FreeDiameter is initialized
     Ok(())
 }
 
@@ -91,423 +58,1030 @@ pub fn hss_cx_final() {
     log::info!("Finalizing HSS Cx interface");
 }
 
-/// Handle User-Authorization-Request (UAR)
-///
-/// This is called by I-CSCF to authorize a user for registration
-pub fn handle_uar(
-    user_name: &str,
-    public_identity: &str,
-    _visited_network_identifier: &str,
-    authorization_type: UserAuthorizationType,
-) -> Result<UarResponse, String> {
-    log::debug!("[{user_name}] Handling UAR for {public_identity} (type={authorization_type:?})");
-    diam_stats().cx.inc_rx_uar();
-
-    use crate::context::hss_self;
-    use nextgcore_dbi::nextgcore_dbi_ims_data;
-
-    // 1. Check if user exists in DB
-    let supi = format!("imsi-{}", user_name.trim_start_matches("imsi-"));
-    let _ims_data =
-        nextgcore_dbi_ims_data(&supi).map_err(|e| format!("Failed to get IMS data: {e}"))?;
-
-    // 2. Associate identity if needed
-    let ctx = hss_self();
-    let context = ctx
-        .read()
-        .map_err(|_| "Failed to lock context".to_string())?;
-    context.cx_associate_identity(user_name, public_identity);
-
-    // 3. Return UAA with server capabilities or assigned S-CSCF
-    let mut response = UarResponse::default();
-    response.result_code = 2001; // DIAMETER_SUCCESS
-    response.experimental_result_code = NEXTGCORE_DIAM_CX_FIRST_REGISTRATION;
-
-    // Return default server capabilities (no scscf_name field in NextgcoreImsData)
-    response.server_capabilities = Some(ServerCapabilities {
-        mandatory_capability: vec![0], // No mandatory capabilities
-        optional_capability: vec![0],  // No optional capabilities
-        server_name: vec!["sip:scscf.ims.mnc001.mcc001.3gppnetwork.org".to_string()],
-    });
-
-    log::debug!("[{user_name}] UAR processed for {public_identity}");
-    diam_stats().cx.inc_tx_uaa();
-    Ok(response)
+/// A peer that may send Cx requests.
+struct CxPeer {
+    identity: String,
+    /// The address that its connection has to come from, when one is configured.
+    addr: Option<IpAddr>,
 }
 
-/// Handle Multimedia-Auth-Request (MAR)
-///
-/// This is called by S-CSCF to get authentication vectors for IMS
-pub fn handle_mar(
-    user_name: &str,
-    public_identity: &str,
-    sip_num_auth_items: u32,
-    sip_auth_scheme: &str,
-    _sip_authorization: Option<&[u8]>,
-) -> Result<MarResponse, String> {
-    log::debug!("[{user_name}] Handling MAR for {public_identity} (scheme={sip_auth_scheme})");
-    diam_stats().cx.inc_rx_mar();
+/// The server side of Cx.
+pub struct CxService {
+    realm: String,
+    s_cscf: String,
+    peers: Vec<CxPeer>,
+}
 
-    use nextgcore_crypt::milenage::{milenage_f1, milenage_f2345, milenage_opc};
-    use nextgcore_dbi::nextgcore_dbi_auth_info;
+/// Why a request gets no positive answer. The text is for the log and has no identity.
+struct Refusal {
+    result: CxResult,
+    why: String,
+}
 
-    // 1. Get auth info from DB
-    let supi = format!("imsi-{}", user_name.trim_start_matches("imsi-"));
-    let auth_info =
-        nextgcore_dbi_auth_info(&supi).map_err(|e| format!("Failed to get auth info: {e}"))?;
-
-    // 2. Generate SIP authentication vectors (AKA or Digest)
-    let rand = auth_info.rand;
-    let sqn_bytes: [u8; 6] = [
-        ((auth_info.sqn >> 40) & 0xFF) as u8,
-        ((auth_info.sqn >> 32) & 0xFF) as u8,
-        ((auth_info.sqn >> 24) & 0xFF) as u8,
-        ((auth_info.sqn >> 16) & 0xFF) as u8,
-        ((auth_info.sqn >> 8) & 0xFF) as u8,
-        (auth_info.sqn & 0xFF) as u8,
-    ];
-
-    let opc = if auth_info.use_opc {
-        auth_info.opc
-    } else {
-        milenage_opc(&auth_info.k, &auth_info.op)
-            .map_err(|_| "Failed to compute OPc".to_string())?
-    };
-
-    let (mac_a, _mac_s) = milenage_f1(&opc, &auth_info.k, &rand, &sqn_bytes, &auth_info.amf)
-        .map_err(|_| "Failed to compute f1".to_string())?;
-
-    let (res, ck, ik, ak, _ak_star) = milenage_f2345(&opc, &auth_info.k, &rand)
-        .map_err(|_| "Failed to compute f2-f5".to_string())?;
-
-    // Build AUTN = SQN ^ AK || AMF || MAC-A
-    let mut autn = [0u8; 16];
-    for i in 0..6 {
-        autn[i] = sqn_bytes[i] ^ ak[i];
+fn refuse(result: CxResult, why: impl Into<String>) -> Refusal {
+    Refusal {
+        result,
+        why: why.into(),
     }
-    autn[6..8].copy_from_slice(&auth_info.amf);
-    autn[8..16].copy_from_slice(&mac_a);
-
-    // 3. Return MAA with SIP-Auth-Data-Item
-    let mut sip_authenticate = Vec::new();
-    sip_authenticate.extend_from_slice(&rand);
-    sip_authenticate.extend_from_slice(&autn);
-
-    let sip_auth_data_item = SipAuthDataItem {
-        sip_auth_scheme: sip_auth_scheme.to_string(),
-        sip_authenticate,
-        sip_authorization: res.to_vec(),
-        confidentiality_key: ck.to_vec(),
-        integrity_key: ik.to_vec(),
-    };
-
-    let response = MarResponse {
-        result_code: 2001, // DIAMETER_SUCCESS
-        user_name: Some(user_name.to_string()),
-        public_identity: Some(public_identity.to_string()),
-        sip_num_auth_items,
-        sip_auth_data_items: vec![sip_auth_data_item],
-    };
-
-    log::debug!("[{user_name}] MAR processed for {public_identity}");
-    diam_stats().cx.inc_tx_maa();
-    Ok(response)
 }
 
-/// Handle Server-Assignment-Request (SAR)
-///
-/// This is called by S-CSCF to register/deregister a user
-pub fn handle_sar(
-    user_name: &str,
-    public_identity: &str,
-    server_name: &str,
-    server_assignment_type: ServerAssignmentType,
-) -> Result<SarResponse, String> {
-    log::debug!(
-        "[{user_name}] Handling SAR for {public_identity} (type={server_assignment_type:?}, server={server_name})"
-    );
-    diam_stats().cx.inc_rx_sar();
+fn unable(why: impl Into<String>) -> Refusal {
+    refuse(CxResult::Base(UNABLE_TO_COMPLY), why)
+}
 
-    use crate::context::hss_self;
-    use nextgcore_dbi::nextgcore_dbi_ims_data;
+fn unknown_user(why: &str) -> Refusal {
+    refuse(CxResult::Cx(exp_result::ERROR_USER_UNKNOWN), why)
+}
 
-    // 1. Update server assignment in context
-    let ctx = hss_self();
-    let context = ctx
-        .read()
-        .map_err(|_| "Failed to lock context".to_string())?;
+impl From<cx::BadRequest> for Refusal {
+    fn from(bad: cx::BadRequest) -> Self {
+        let why = format!("the AVP {} is missing or wrong", bad.failed.code);
+        refuse(CxResult::Bad(bad), why)
+    }
+}
 
-    context.cx_associate_identity(user_name, public_identity);
-    context.cx_set_server_name(public_identity, server_name, true);
-
-    // 2. Download user data if registration
-    let mut response = SarResponse::default();
-    response.result_code = 2001; // DIAMETER_SUCCESS
-
-    match server_assignment_type {
-        ServerAssignmentType::Registration | ServerAssignmentType::ReRegistration => {
-            // Get IMS user data from DB
-            let supi = format!("imsi-{}", user_name.trim_start_matches("imsi-"));
-            let _ims_data = nextgcore_dbi_ims_data(&supi)
-                .map_err(|e| format!("Failed to get IMS data: {e}"))?;
-
-            // 3. Return SAA with User-Data (XML)
-            // Note: In full implementation, this would build IMS user profile XML
-            let user_data_xml = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<IMSSubscription>
-    <PrivateID>{user_name}</PrivateID>
-    <ServiceProfile>
-        <PublicIdentity>
-            <Identity>{public_identity}</Identity>
-        </PublicIdentity>
-        <InitialFilterCriteria>
-            <Priority>0</Priority>
-            <ApplicationServer>
-                <ServerName>sip:as.ims.mnc001.mcc001.3gppnetwork.org</ServerName>
-            </ApplicationServer>
-        </InitialFilterCriteria>
-    </ServiceProfile>
-</IMSSubscription>"#
-            );
-
-            response.user_data = Some(user_data_xml);
-
-            // Include charging information
-            response.charging_information = Some(ChargingInformation {
-                primary_event_charging_function_name: Some(
-                    "pcf.ims.mnc001.mcc001.3gppnetwork.org".to_string(),
-                ),
-                secondary_event_charging_function_name: None,
-                primary_charging_collection_function_name: Some(
-                    "ccf.ims.mnc001.mcc001.3gppnetwork.org".to_string(),
-                ),
-                secondary_charging_collection_function_name: None,
-            });
+/// The text has no part of a [`DbiError`], because some of them name the subscriber.
+fn store_failed(e: &DbiError) -> Refusal {
+    unable(match e {
+        DbiError::SubscriberNotFound(_) | DbiError::FieldNotFound(_) => {
+            "the subscriber has no authentication data"
         }
-        _ => {
-            // Deregistration or other types - no user data
-            log::debug!(
-                "[{user_name}] SAR type {server_assignment_type:?} - no user data returned"
-            );
+        _ => "the subscriber store did not answer",
+    })
+}
+
+/// A public identity of this HSS's domain.
+enum PublicIdentity<'a> {
+    Number(&'a str),
+    /// The one made from the IMSI. It is barred: good for a registration only.
+    Imsi(&'a str),
+}
+
+impl PublicIdentity<'_> {
+    fn is_of(&self, subscriber: &NextgcoreImsSubscriber) -> bool {
+        match self {
+            Self::Number(number) => subscriber.msisdns.iter().any(|one| one == number),
+            Self::Imsi(imsi) => subscriber.imsi == *imsi,
         }
     }
 
-    log::debug!("[{user_name}] SAR processed for {public_identity}");
-    diam_stats().cx.inc_tx_saa();
-    Ok(response)
+    fn key(&self) -> NextgcoreImsKey<'_> {
+        match self {
+            Self::Number(number) => NextgcoreImsKey::Msisdn(number),
+            Self::Imsi(imsi) => NextgcoreImsKey::Imsi(imsi),
+        }
+    }
 }
 
-/// Handle Location-Info-Request (LIR)
-///
-/// This is called by I-CSCF to get the S-CSCF for a user
-pub fn handle_lir(public_identity: &str) -> Result<LirResponse, String> {
-    log::debug!("Handling LIR for {public_identity}");
-    diam_stats().cx.inc_rx_lir();
+/// `text` without `prefix`, whatever the case of the letters.
+fn strip_scheme<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let (scheme, rest) = text.split_at_checked(prefix.len())?;
+    scheme.eq_ignore_ascii_case(prefix).then_some(rest)
+}
 
-    use crate::context::hss_self;
+fn all_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
 
-    // 1. Look up server name for public identity
-    let ctx = hss_self();
-    let context = ctx
-        .read()
-        .map_err(|_| "Failed to lock context".to_string())?;
-
-    let mut response = LirResponse::default();
-    response.result_code = 2001; // DIAMETER_SUCCESS
-
-    // 2. Return LIA with Server-Name or Server-Capabilities
-    if let Some(server_name) = context.cx_get_server_name(public_identity) {
-        // User is registered - return assigned S-CSCF
-        response.server_name = Some(server_name);
-        response.experimental_result_code = NEXTGCORE_DIAM_CX_SUBSEQUENT_REGISTRATION;
-    } else {
-        // User not registered - return server capabilities for selection
-        response.server_capabilities = Some(ServerCapabilities {
-            mandatory_capability: vec![0], // No mandatory capabilities
-            optional_capability: vec![0],  // No optional capabilities
-            server_name: vec![
-                "sip:scscf1.ims.mnc001.mcc001.3gppnetwork.org".to_string(),
-                "sip:scscf2.ims.mnc001.mcc001.3gppnetwork.org".to_string(),
-            ],
-        });
-        response.experimental_result_code = NEXTGCORE_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
+impl CxService {
+    /// The service for the settings, or why it cannot start.
+    pub fn new(settings: &CxYaml, connections: &[DiamConnection]) -> Result<Self, String> {
+        let CxYaml { realm, s_cscf } = settings;
+        let host = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+        if realm.is_empty() || !realm.chars().all(host) {
+            return Err("hss.cx.realm has to be a domain name".to_string());
+        }
+        let uri = strip_scheme(s_cscf, "sip:").unwrap_or_default();
+        if uri.is_empty() || uri.contains(|c: char| c.is_whitespace() || "<>\"".contains(c)) {
+            return Err("hss.cx.s_cscf has to be a SIP URI, as sip:scscf.example.org:6060".into());
+        }
+        if connections.iter().all(|one| one.identity.is_empty()) {
+            return Err(
+                "hss.cx needs the I-CSCF and the S-CSCF in hss.diameter.connections: Cx \
+                 requests are taken from the peers named there only"
+                    .to_string(),
+            );
+        }
+        let peer = |one: &DiamConnection| {
+            let addr = match one.addr.as_str() {
+                "" => None,
+                addr => Some(addr.parse::<IpAddr>().map_err(|_| {
+                    format!(
+                        "hss.diameter.connections: with hss.cx the addr of {} has to be an IP \
+                         address, or absent",
+                        one.identity
+                    )
+                })?),
+            };
+            Ok(CxPeer {
+                identity: one.identity.clone(),
+                addr: addr.map(|addr| addr.to_canonical()),
+            })
+        };
+        let named = connections.iter().filter(|one| !one.identity.is_empty());
+        let peers = named.map(peer).collect::<Result<_, String>>()?;
+        Ok(Self {
+            realm: realm.clone(),
+            s_cscf: s_cscf.clone(),
+            peers,
+        })
     }
 
-    log::debug!("LIR processed for {public_identity}");
-    diam_stats().cx.inc_tx_lia();
-    Ok(response)
+    /// Whether Cx requests are taken from the peer with this Origin-Host and address.
+    pub fn allows(&self, origin_host: &str, addr: IpAddr) -> bool {
+        self.peers.iter().any(|peer| {
+            peer.identity.eq_ignore_ascii_case(origin_host)
+                && peer.addr.is_none_or(|wanted| wanted == addr.to_canonical())
+        })
+    }
+
+    /// The answer to a Cx request. `allowed` is what [`Self::allows`] said of the peer.
+    ///
+    /// It reads and writes the subscriber store and so blocks: from async code use
+    /// [`CxConnection::answer`].
+    pub fn answer(
+        &self,
+        request: &DiameterMessage,
+        allowed: bool,
+        origin: (&str, &str),
+    ) -> DiameterMessage {
+        let stats = diam_stats();
+        let answer = |result| cx::create_answer(request, origin.0, origin.1, result);
+        if !allowed {
+            return answer(CxResult::Base(APPLICATION_UNSUPPORTED));
+        }
+        let (name, outcome) = match request.header.command_code {
+            cmd::USER_AUTHORIZATION => {
+                stats.cx.inc_rx_uar();
+                let outcome = self.user_authorization(request).map(|(result, s_cscf)| {
+                    let mut uaa = answer(result);
+                    if let Some(uri) = s_cscf {
+                        uaa.add_avp(cx::server_name_avp(uri));
+                    }
+                    stats.cx.inc_tx_uaa();
+                    uaa
+                });
+                ("UAR", outcome)
+            }
+            cmd::MULTIMEDIA_AUTH => {
+                stats.cx.inc_rx_mar();
+                let outcome = self.multimedia_auth(request).map(|(read, vectors)| {
+                    let mut maa = answer(CxResult::Base(SUCCESS));
+                    cx::add_vectors(&mut maa, &read, &vectors);
+                    stats.cx.inc_tx_maa();
+                    maa
+                });
+                ("MAR", outcome)
+            }
+            code => {
+                log::warn!("Cx: the command {code} is not supported");
+                return answer(CxResult::Base(COMMAND_UNSUPPORTED));
+            }
+        };
+        outcome.unwrap_or_else(|Refusal { result, why }| {
+            // The same name as for the SUPI in the other lines.
+            let imsi = request.user_name().and_then(|name| name.split('@').next());
+            let ue = imsi.map_or("-".to_string(), |imsi| log_ue(&format!("imsi-{imsi}")));
+            log::warn!("[{ue}] Cx: {name} refused: {why}");
+            match name {
+                "UAR" => stats.cx.inc_rx_uar_error(),
+                _ => stats.cx.inc_rx_mar_error(),
+            }
+            answer(result)
+        })
+    }
+
+    /// TS 29.228 §6.1.1.1. The HSS keeps no registrations yet, so each user is one that is
+    /// not registered. The Server-Name is in the answer to a first registration too, where
+    /// the HSS could send capabilities instead: there is one S-CSCF, so nothing to select.
+    fn user_authorization(
+        &self,
+        request: &DiameterMessage,
+    ) -> Result<(CxResult, Option<&str>), Refusal> {
+        let read = UserAuthorizationRequest::read(request)?;
+        let subscriber = self.subscriber(&read.user_name, &read.public_identity)?;
+        // Step 4: the identity made from the IMSI is barred, and the numbers are the others
+        // that are registered with it.
+        if subscriber.msisdns.is_empty() {
+            return Err(refuse(
+                CxResult::Base(AUTHORIZATION_REJECTED),
+                "the subscriber has no number, so each public identity is barred",
+            ));
+        }
+        match read.authorization_type {
+            UserAuthorizationType::Registration => Ok((
+                CxResult::Cx(exp_result::FIRST_REGISTRATION),
+                Some(&self.s_cscf),
+            )),
+            UserAuthorizationType::RegistrationAndCapabilities => {
+                Ok((CxResult::Base(SUCCESS), Some(&self.s_cscf)))
+            }
+            UserAuthorizationType::DeRegistration => Err(refuse(
+                CxResult::Cx(exp_result::ERROR_IDENTITY_NOT_REGISTERED),
+                "deregistration of a user who is not registered",
+            )),
+        }
+    }
+
+    /// TS 29.228 §6.3.1.
+    fn multimedia_auth(
+        &self,
+        request: &DiameterMessage,
+    ) -> Result<(MultimediaAuthRequest, Vec<ImsAkaVector>), Refusal> {
+        let read = MultimediaAuthRequest::read(request)?;
+        let subscriber = self.subscriber(&read.user_name, &read.public_identity)?;
+        if read.scheme != auth_scheme::IMS_AKA {
+            return Err(refuse(
+                CxResult::Cx(exp_result::ERROR_AUTH_SCHEME_NOT_SUPPORTED),
+                "the authentication scheme is not Digest-AKAv1-MD5",
+            ));
+        }
+        let supi = format!("imsi-{}", subscriber.imsi);
+        let count = read.number_of_items.min(MAX_VECTORS);
+        let vectors = ims_vectors(&supi, count, read.resynchronisation.as_ref())?;
+        Ok((read, vectors))
+    }
+
+    /// The subscriber with the private identity, when the public one is theirs as well
+    /// (TS 29.228 §6.1.1.1 and §6.3.1, steps 1 to 3).
+    fn subscriber(&self, private: &str, public: &str) -> Result<NextgcoreImsSubscriber, Refusal> {
+        let imsi = self
+            .user_of(private)
+            .filter(|user| all_digits(user) && user.len() <= 15)
+            .ok_or_else(|| unknown_user("the private identity is no IMSI of hss.cx.realm"))?;
+        let own = ims_user(NextgcoreImsKey::Imsi(imsi))?
+            .ok_or_else(|| unknown_user("no subscriber with IMS has the private identity"))?;
+        let public = self
+            .public_identity(public)
+            .ok_or_else(|| unknown_user("the public identity is none of hss.cx.realm"))?;
+        if public.is_of(&own) {
+            return Ok(own);
+        }
+        Err(match ims_user(public.key())? {
+            Some(_) => refuse(
+                CxResult::Cx(exp_result::ERROR_IDENTITIES_DONT_MATCH),
+                "the public identity belongs to another subscriber",
+            ),
+            None => unknown_user("no subscriber with IMS has the public identity"),
+        })
+    }
+
+    /// `user` of `user@<realm>`.
+    fn user_of<'a>(&self, address: &'a str) -> Option<&'a str> {
+        let (user, realm) = address.split_once('@')?;
+        realm.eq_ignore_ascii_case(&self.realm).then_some(user)
+    }
+
+    fn public_identity<'a>(&self, uri: &'a str) -> Option<PublicIdentity<'a>> {
+        // The parameters are no part of a public identity (TS 23.003 §13.4).
+        let uri = uri.split(';').next().unwrap_or_default();
+        let user = match strip_scheme(uri, "tel:") {
+            Some(number) => number.strip_prefix('+').map(PublicIdentity::Number),
+            None => {
+                let user = self.user_of(strip_scheme(uri, "sip:")?)?;
+                Some(match user.strip_prefix('+') {
+                    Some(number) => PublicIdentity::Number(number),
+                    None => PublicIdentity::Imsi(user),
+                })
+            }
+        };
+        user.filter(|one| match one {
+            PublicIdentity::Number(digits) | PublicIdentity::Imsi(digits) => all_digits(digits),
+        })
+    }
 }
 
-/// UAR Response structure
-#[derive(Debug, Default)]
-pub struct UarResponse {
-    /// Result code
-    pub result_code: u32,
-    /// Experimental result code
-    pub experimental_result_code: u32,
-    /// Server name (assigned S-CSCF)
-    pub server_name: Option<String>,
-    /// Server capabilities
-    pub server_capabilities: Option<ServerCapabilities>,
+/// The service for one connection.
+#[derive(Clone)]
+pub struct CxConnection {
+    service: Arc<CxService>,
+    addr: IpAddr,
+    warned: Arc<AtomicBool>,
 }
 
-/// MAR Response structure
-#[derive(Debug, Default)]
-pub struct MarResponse {
-    /// Result code
-    pub result_code: u32,
-    /// User name (IMPI)
-    pub user_name: Option<String>,
-    /// Public identity
-    pub public_identity: Option<String>,
-    /// Number of auth items
-    pub sip_num_auth_items: u32,
-    /// Authentication data items
-    pub sip_auth_data_items: Vec<SipAuthDataItem>,
+impl CxConnection {
+    pub fn new(service: Arc<CxService>, addr: IpAddr) -> Self {
+        let warned = Arc::default();
+        Self {
+            service,
+            addr,
+            warned,
+        }
+    }
+
+    /// Whether the peer is a listed one, with one warning for the connection if not.
+    fn allows(&self, origin_host: &str) -> bool {
+        let allowed = self.service.allows(origin_host, self.addr);
+        if !allowed && !self.warned.swap(true, Ordering::Relaxed) {
+            log::warn!(
+                "Cx is refused to {} at {}: it is not in hss.diameter.connections, or there \
+                 with another addr",
+                peer_name(origin_host),
+                self.addr
+            );
+        }
+        allowed
+    }
+
+    /// What the HSS offers to a peer that offers `theirs`: Cx to a listed one only.
+    pub fn offer(
+        &self,
+        all: &ApplicationRegistry,
+        origin_host: &str,
+        theirs: &[ApplicationId],
+    ) -> ApplicationRegistry {
+        let all = all.clone();
+        // A peer that does not ask for Cx is no reason for a warning.
+        let wanted = theirs.iter().any(|app| app.id == cx::CX_APPLICATION_ID);
+        if wanted && self.allows(origin_host) {
+            all
+        } else {
+            all.without_application(cx::CX_APPLICATION_ID)
+        }
+    }
+
+    /// [`CxService::answer`] on the pool for blocking work.
+    pub async fn answer(
+        &self,
+        request: DiameterMessage,
+        origin_host: &str,
+        origin: (String, String),
+    ) -> Option<DiameterMessage> {
+        let allowed = self.allows(origin_host);
+        let service = self.service.clone();
+        let run = move || service.answer(&request, allowed, (&origin.0, &origin.1));
+        tokio::task::spawn_blocking(run)
+            .await
+            .inspect_err(|_| log::error!("Cx: the task of a request panicked"))
+            .ok()
+    }
 }
 
-/// SAR Response structure
-#[derive(Debug, Default)]
-pub struct SarResponse {
-    /// Result code
-    pub result_code: u32,
-    /// User data (XML)
-    pub user_data: Option<String>,
-    /// Charging information
-    pub charging_information: Option<ChargingInformation>,
+/// A subscriber with IMS.
+fn ims_user(key: NextgcoreImsKey<'_>) -> Result<Option<NextgcoreImsSubscriber>, Refusal> {
+    let found = nextgcore_dbi_ims_subscriber(key).map_err(|e| store_failed(&e))?;
+    Ok(found.filter(|one| one.enabled))
 }
 
-/// LIR Response structure
-#[derive(Debug, Default)]
-pub struct LirResponse {
-    /// Result code
-    pub result_code: u32,
-    /// Experimental result code
-    pub experimental_result_code: u32,
-    /// Server name
-    pub server_name: Option<String>,
-    /// Server capabilities
-    pub server_capabilities: Option<ServerCapabilities>,
+/// `count` vectors with a SEQ of its own each, after the resynchronisation if there is one.
+fn ims_vectors(
+    supi: &str,
+    count: u32,
+    resynchronisation: Option<&Resynchronisation>,
+) -> Result<Vec<ImsAkaVector>, Refusal> {
+    ims_vectors_with(
+        supi,
+        count,
+        resynchronisation,
+        nextgcore_dbi_update_sqn_since,
+    )
 }
 
-/// Server Capabilities structure
-#[derive(Debug, Default, Clone)]
-pub struct ServerCapabilities {
-    /// Mandatory capabilities
-    pub mandatory_capability: Vec<u32>,
-    /// Optional capabilities
-    pub optional_capability: Vec<u32>,
-    /// Server name
-    pub server_name: Vec<String>,
+/// [`ims_vectors`] with the conditional write of the SQN. The stored SQN is the next one to
+/// use, as the UDM has it. A vector is made only after the write has taken its SEQ.
+fn ims_vectors_with(
+    supi: &str,
+    count: u32,
+    resynchronisation: Option<&Resynchronisation>,
+    store: impl Fn(&str, u64, u64) -> DbiResult<bool>,
+) -> Result<Vec<ImsAkaVector>, Refusal> {
+    for _ in 0..SQN_ATTEMPTS {
+        let info = nextgcore_dbi_auth_info(supi).map_err(|e| store_failed(&e))?;
+        let opc = milenage_opc(&info)?;
+        let stored = info.sqn & sqn::MAX_SQN;
+        let first = match resynchronisation {
+            None => stored,
+            Some((rand, auts)) => {
+                let sqn_ms = milenage::milenage_auts(&opc, &info.k, rand, auts)
+                    .map_err(|_| unable("the MAC-S of the AUTS is wrong"))?;
+                sqn::after_resync(stored, sqn::from_bytes(sqn_ms))
+            }
+        };
+        // The IND of the record stays what it is.
+        let next = sqn::with_ind(sqn::advance(first, u64::from(count)), sqn::ind(stored));
+        if !store(supi, stored, next).map_err(|e| store_failed(&e))? {
+            continue;
+        }
+        return (0..u64::from(count))
+            .map(|step| {
+                let sqn = sqn::with_ind(sqn::advance(first, step), IMS_IND);
+                let amf = without_separation_bit(info.amf);
+                ims_vector(&opc, &info.k, fresh_rand(), sqn, amf)
+            })
+            .collect();
+    }
+    Err(unable("the SQN was stored by somebody else each time"))
 }
 
-/// SIP Authentication Data Item
-#[derive(Debug, Default, Clone)]
-pub struct SipAuthDataItem {
-    /// Authentication scheme
-    pub sip_auth_scheme: String,
-    /// Authentication data (RAND, AUTN, etc.)
-    pub sip_authenticate: Vec<u8>,
-    /// Authorization data
-    pub sip_authorization: Vec<u8>,
-    /// Confidentiality key
-    pub confidentiality_key: Vec<u8>,
-    /// Integrity key
-    pub integrity_key: Vec<u8>,
+/// The OPc of a subscriber with MILENAGE. The HSS has no other algorithm.
+fn milenage_opc(info: &NextgcoreDbiAuthInfo) -> Result<[u8; 16], Refusal> {
+    let algorithm = info.algorithm_id.trim();
+    if !algorithm.is_empty() && !algorithm.eq_ignore_ascii_case("milenage") {
+        return Err(unable("the algorithmId of the subscriber is not MILENAGE"));
+    }
+    if info.use_opc {
+        return Ok(info.opc);
+    }
+    milenage::milenage_opc(&info.k, &info.op).map_err(|_| unable("OPc cannot be computed"))
 }
 
-/// Charging Information structure
-#[derive(Debug, Default, Clone)]
-pub struct ChargingInformation {
-    /// Primary event charging function name
-    pub primary_event_charging_function_name: Option<String>,
-    /// Secondary event charging function name
-    pub secondary_event_charging_function_name: Option<String>,
-    /// Primary charging collection function name
-    pub primary_charging_collection_function_name: Option<String>,
-    /// Secondary charging collection function name
-    pub secondary_charging_collection_function_name: Option<String>,
+/// The AMF of a subscriber with the separation bit 0: a vector with 1 is for the access to
+/// EPS or 5GS only (TS 33.102 Annex H, TS 33.401 §6.1.2).
+fn without_separation_bit([first, second]: [u8; 2]) -> [u8; 2] {
+    [first & 0x7f, second]
+}
+
+/// The vector for RAND, SQN and AMF (TS 33.102 §6.3.2).
+fn ims_vector(
+    opc: &[u8; 16],
+    k: &[u8; 16],
+    rand: [u8; 16],
+    sqn: u64,
+    amf: [u8; 2],
+) -> Result<ImsAkaVector, Refusal> {
+    let failed = |_| unable("the vector cannot be computed");
+    let sqn = sqn::to_bytes(sqn);
+    let (mac_a, _) = milenage::milenage_f1(opc, k, &rand, &sqn, &amf).map_err(failed)?;
+    let (xres, ck, ik, ak, _) = milenage::milenage_f2345(opc, k, &rand).map_err(failed)?;
+    let mut autn = [0; 16];
+    for (octet, (sqn, ak)) in autn.iter_mut().zip(sqn.iter().zip(ak)) {
+        *octet = sqn ^ ak;
+    }
+    autn[6..8].copy_from_slice(&amf);
+    autn[8..].copy_from_slice(&mac_a);
+    Ok(ImsAkaVector {
+        rand,
+        autn,
+        xres,
+        ck,
+        ik,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nextgcore_dbi::test_store;
+    use nextgcore_diameter::avp::{find_vendor_avp, Avp, AvpData};
+    use nextgcore_diameter::{avp_code, s6a, NEXTGCORE_3GPP_VENDOR_ID};
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicUsize;
 
+    const REALM: &str = "ims.mnc001.mcc001.3gppnetwork.org";
+    const S_CSCF: &str = "sip:scscf.ims.mnc001.mcc001.3gppnetwork.org:6060";
+
+    /// TS 35.208 test set 1.
+    const K: &str = "465b5ce8b199b49faa5f0a2ee238a6bc";
+    const OPC: &str = "cd63cb71954a9f4e48a5994e37a02baf";
+    const RAND: &str = "23553cbe9637a89d218ae64dae47bf35";
+
+    fn hex<const N: usize>(text: &str) -> [u8; N] {
+        let octet = |at| u8::from_str_radix(&text[2 * at..2 * at + 2], 16).expect("hex");
+        std::array::from_fn(octet)
+    }
+
+    fn connection(identity: &str, addr: &str) -> DiamConnection {
+        DiamConnection {
+            identity: identity.to_string(),
+            addr: addr.to_string(),
+            port: 0,
+            tc_timer: 0,
+        }
+    }
+
+    fn settings() -> CxYaml {
+        CxYaml {
+            realm: REALM.to_string(),
+            s_cscf: S_CSCF.to_string(),
+        }
+    }
+
+    fn service() -> CxService {
+        CxService::new(&settings(), &[connection("cscf.example.org", "")]).expect("a service")
+    }
+
+    /// The store, for one test at a time.
+    struct Store(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+    impl Store {
+        fn new() -> Self {
+            let guard = test_store::TEST_STORE_LOCK.blocking_lock();
+            test_store::enable();
+            Self(guard)
+        }
+
+        fn add(&self, imsi: &str, numbers: &[&str], ims: bool) {
+            let mut record = nextgcore_dbi::mongodb::bson::doc! {
+                "imsi": imsi, "msisdn": numbers.to_vec(),
+            };
+            if ims {
+                record.insert(
+                    "ims",
+                    nextgcore_dbi::mongodb::bson::doc! { "enabled": true },
+                );
+            }
+            test_store::provision_subscriber_document(&supi(imsi), record);
+        }
+
+        fn keys(&self, imsi: &str, sqn: u64, algorithm: Option<&str>) {
+            let keys = nextgcore_dbi::subscription::NextgcoreDbiAuthProvision {
+                k_hex: K.to_string(),
+                opc_hex: Some(OPC.to_string()),
+                amf_hex: "b9b9".to_string(),
+                sqn,
+                algorithm_id: algorithm.map(str::to_string),
+                ..Default::default()
+            };
+            nextgcore_dbi::subscription::nextgcore_dbi_provision_auth_info(&supi(imsi), &keys)
+                .expect("keys");
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            test_store::disable();
+        }
+    }
+
+    fn supi(imsi: &str) -> String {
+        format!("imsi-{imsi}")
+    }
+
+    const ANNA: &str = "001010000000001";
+    const BERT: &str = "001010000000002";
+    const PLAIN: &str = "001010000000003";
+
+    fn private(imsi: &str) -> String {
+        format!("{imsi}@{REALM}")
+    }
+
+    /// Two subscribers with IMS and one without.
+    fn three(sqn: u64) -> Store {
+        let store = Store::new();
+        store.add(ANNA, &["15550001", "15550011"], true);
+        store.add(BERT, &["15550002"], true);
+        store.add(PLAIN, &["15550003"], false);
+        store.keys(ANNA, sqn, None);
+        store
+    }
+
+    fn vendor(code: u32, data: AvpData) -> Avp {
+        Avp::vendor_mandatory(code, NEXTGCORE_3GPP_VENDOR_ID, data)
+    }
+
+    fn uar(user: &str, public: &str, kind: Option<i32>) -> DiameterMessage {
+        let mut uar = cx::create_uar("s;1", "cscf.example.org", REALM, REALM, public, REALM);
+        let user = AvpData::Utf8String(user.to_string());
+        uar.add_avp(Avp::mandatory(avp_code::USER_NAME, user));
+        if let Some(kind) = kind {
+            let kind = AvpData::Enumerated(kind);
+            uar.add_avp(vendor(cx::avp::USER_AUTHORIZATION_TYPE, kind));
+        }
+        uar
+    }
+
+    fn mar(
+        user: &str,
+        public: &str,
+        count: u32,
+        scheme: &str,
+        resync: Option<&[u8]>,
+    ) -> DiameterMessage {
+        let host = "cscf.example.org";
+        let mut mar = cx::create_mar("s;1", host, REALM, REALM, public, user, count, scheme);
+        if let Some(data) = resync {
+            let data = AvpData::OctetString(data.to_vec().into());
+            for avp in &mut mar.avps {
+                if avp.code == cx::avp::SIP_AUTH_DATA_ITEM {
+                    let mut parts = avp.parse_grouped().expect("grouped");
+                    parts.push(vendor(cx::avp::SIP_AUTHORIZATION, data.clone()));
+                    avp.data = AvpData::Grouped(parts);
+                }
+            }
+        }
+        mar
+    }
+
+    fn annas_mar(count: u32, resync: Option<&[u8]>) -> DiameterMessage {
+        let public = format!("sip:+15550001@{REALM}");
+        mar(&private(ANNA), &public, count, auth_scheme::IMS_AKA, resync)
+    }
+
+    fn ask(request: &DiameterMessage) -> DiameterMessage {
+        service().answer(request, true, ("hss.example.org", "example.org"))
+    }
+
+    /// Result-Code, Experimental-Result-Code and Server-Name.
+    fn outcome(answer: &DiameterMessage) -> (Option<u32>, Option<u32>, Option<&str>) {
+        let name = answer
+            .find_vendor_avp(cx::avp::SERVER_NAME, NEXTGCORE_3GPP_VENDOR_ID)
+            .and_then(Avp::as_utf8_string);
+        (
+            answer.result_code(),
+            s6a::experimental_result_code(answer),
+            name,
+        )
+    }
+
+    /// RAND, SQN, AMF and whether the MAC is good, as the USIM sees each vector.
+    fn on_the_usim(answer: &DiameterMessage) -> Vec<([u8; 16], u64, [u8; 2])> {
+        let (k, opc) = (hex(K), hex(OPC));
+        let items = answer.avps.iter();
+        items
+            .filter(|avp| avp.code == cx::avp::SIP_AUTH_DATA_ITEM)
+            .map(|item| {
+                let parts = item.parse_grouped().expect("grouped");
+                let part = |code| {
+                    find_vendor_avp(&parts, code, NEXTGCORE_3GPP_VENDOR_ID)
+                        .and_then(Avp::as_octet_string)
+                        .expect("octets")
+                        .to_vec()
+                };
+                let challenge = part(cx::avp::SIP_AUTHENTICATE);
+                let rand: [u8; 16] = challenge[..16].try_into().expect("RAND");
+                let autn: [u8; 16] = challenge[16..].try_into().expect("AUTN");
+                let (res, ck, ik, ak, _) =
+                    milenage::milenage_f2345(&opc, &k, &rand).expect("f2 to f5");
+                assert_eq!(part(cx::avp::SIP_AUTHORIZATION), res);
+                assert_eq!(part(cx::avp::CONFIDENTIALITY_KEY), ck);
+                assert_eq!(part(cx::avp::INTEGRITY_KEY), ik);
+                let sqn: [u8; 6] = std::array::from_fn(|at| autn[at] ^ ak[at]);
+                let amf = [autn[6], autn[7]];
+                let (mac, _) = milenage::milenage_f1(&opc, &k, &rand, &sqn, &amf).expect("f1");
+                assert_eq!(autn[8..], mac);
+                (rand, sqn::from_bytes(sqn), amf)
+            })
+            .collect()
+    }
+
+    /// RAND and AUTS of a USIM whose SQN is `sqn`.
+    fn auts(sqn: u64) -> Vec<u8> {
+        let (k, opc, rand) = (hex(K), hex(OPC), hex(RAND));
+        let sqn = sqn::to_bytes(sqn);
+        let (_, _, _, _, ak) = milenage::milenage_f2345(&opc, &k, &rand).expect("f5*");
+        let (_, mac) = milenage::milenage_f1(&opc, &k, &rand, &sqn, &[0, 0]).expect("f1*");
+        let hidden = sqn.iter().zip(ak).map(|(sqn, ak)| sqn ^ ak);
+        rand.into_iter().chain(hidden).chain(mac).collect()
+    }
+
+    fn stored() -> u64 {
+        test_store::stored_sqn(&supi(ANNA)).expect("an SQN")
+    }
+
+    /// TS 35.208 §4.3.1 and the sets of f2 to f5: the published values of test set 1.
     #[test]
-    fn test_server_assignment_type_from_u32() {
-        assert_eq!(
-            ServerAssignmentType::from(1),
-            ServerAssignmentType::Registration
-        );
-        assert_eq!(
-            ServerAssignmentType::from(5),
-            ServerAssignmentType::UserDeregistration
-        );
-        assert_eq!(
-            ServerAssignmentType::from(99),
-            ServerAssignmentType::NoAssignment
-        );
+    fn a_vector_is_the_one_of_the_published_test_set() {
+        let (k, opc) = (hex(K), hex(OPC));
+        let Ok(vector) = ims_vector(&opc, &k, hex(RAND), 0xff9b_b4d0_b607, [0xb9, 0xb9]) else {
+            panic!("no vector");
+        };
+        assert_eq!(vector.rand, hex(RAND));
+        // SQN xor AK, AMF, MAC-A.
+        assert_eq!(vector.autn, hex("55f328b43577b9b94a9ffac354dfafb3"));
+        assert_eq!(vector.xres, hex("a54211d5e3ba50bf"));
+        assert_eq!(vector.ck, hex("b40ba9a3c58b2a05bbf0d987b21bf8cb"));
+        assert_eq!(vector.ik, hex("f769bcd751044604127672711c6d3441"));
     }
 
     #[test]
-    fn test_user_authorization_type_from_u32() {
-        assert_eq!(
-            UserAuthorizationType::from(0),
-            UserAuthorizationType::Registration
-        );
-        assert_eq!(
-            UserAuthorizationType::from(1),
-            UserAuthorizationType::DeRegistration
-        );
+    fn a_registration_gets_the_s_cscf() {
+        let _store = three(0);
+        let first = (None, Some(2001), Some(S_CSCF));
+        for public in [
+            format!("sip:+15550001@{REALM}"),
+            format!("SIP:+15550011@{};user=phone", REALM.to_uppercase()),
+            "tel:+15550001".to_string(),
+            format!("sip:{ANNA}@{REALM}"),
+        ] {
+            for kind in [None, Some(0)] {
+                let uaa = ask(&uar(&private(ANNA), &public, kind));
+                assert_eq!(outcome(&uaa), first, "{public}");
+            }
+        }
+        let public = format!("sip:+15550001@{REALM}");
+        let uaa = ask(&uar(&private(ANNA), &public, Some(2)));
+        assert_eq!(outcome(&uaa), (Some(2001), None, Some(S_CSCF)));
+        // Nobody is registered yet.
+        let uaa = ask(&uar(&private(ANNA), &public, Some(1)));
+        assert_eq!(outcome(&uaa), (None, Some(5003), None));
+    }
+
+    /// TS 29.228 §6.1.1.1 and §6.3.1, steps 1 to 3: the same for both requests.
+    #[test]
+    fn the_two_identities_have_to_be_of_one_subscriber_with_ims() {
+        let store = three(0x40);
+        store.keys(PLAIN, 0x40, None);
+        let (unknown, other) = (Some(5001), Some(5002));
+        let own = format!("sip:+15550001@{REALM}");
+        for (user, public, wanted) in [
+            // The private identity.
+            (private("001019999999999"), own.clone(), unknown),
+            (private("+15550001"), own.clone(), unknown),
+            (ANNA.to_string(), own.clone(), unknown),
+            (format!("{ANNA}@example.org"), own.clone(), unknown),
+            (private(""), own, unknown),
+            // Without IMS, also when both identities are of that subscriber.
+            (private(PLAIN), format!("sip:+15550003@{REALM}"), unknown),
+            // The public identity.
+            (private(ANNA), format!("sip:+15550002@{REALM}"), other),
+            (private(ANNA), "tel:+15550002".to_string(), other),
+            (private(ANNA), format!("sip:{BERT}@{REALM}"), other),
+            (private(ANNA), format!("sip:+15550003@{REALM}"), unknown),
+            (private(ANNA), format!("sip:+15559999@{REALM}"), unknown),
+            (private(ANNA), format!("sip:15550001@{REALM}"), unknown),
+            (private(ANNA), "sip:+15550001@example.org".into(), unknown),
+            (private(ANNA), format!("sip:+{ANNA}@{REALM}"), unknown),
+            (private(ANNA), "tel:15550001".to_string(), unknown),
+            (private(ANNA), "+15550001".to_string(), unknown),
+        ] {
+            let uaa = ask(&uar(&user, &public, None));
+            assert_eq!(outcome(&uaa), (None, wanted, None), "{user} {public}");
+            let maa = ask(&mar(&user, &public, 1, auth_scheme::IMS_AKA, None));
+            assert_eq!(outcome(&maa), (None, wanted, None), "{user} {public}");
+            assert!(on_the_usim(&maa).is_empty());
+        }
+        assert_eq!(stored(), 0x40, "a refused MAR takes no SEQ");
+    }
+
+    /// TS 29.228 §6.1.1.1, step 4.
+    #[test]
+    fn a_subscriber_with_barred_identities_only_may_not_register() {
+        let store = three(0);
+        store.add(ANNA, &[], true);
+        let uaa = ask(&uar(&private(ANNA), &format!("sip:{ANNA}@{REALM}"), None));
+        assert_eq!(outcome(&uaa), (Some(5003), None, None));
+    }
+
+    /// The vector has the stored SEQ, the IND of IMS and no separation bit; the record gets
+    /// the next SEQ and keeps its IND.
+    #[test]
+    fn a_vector_takes_the_stored_seq() {
+        let _store = three(0x1_0045);
+        let maa = ask(&annas_mar(1, None));
+        assert_eq!(maa.result_code(), Some(2001));
+        let [(first, sqn, amf)] = on_the_usim(&maa)[..] else {
+            panic!("not one vector");
+        };
+        assert_eq!((sqn, amf), (0x1_0041, [0x39, 0xb9]));
+        assert_eq!(stored(), 0x1_0065);
+
+        let maa = ask(&annas_mar(1, None));
+        let [(second, sqn, _)] = on_the_usim(&maa)[..] else {
+            panic!("not one vector");
+        };
+        assert_eq!(sqn, 0x1_0061);
+        assert_ne!(first, second, "a RAND used twice");
     }
 
     #[test]
-    fn test_cx_init_final() {
-        assert!(hss_cx_init().is_ok());
-        hss_cx_final();
+    fn each_of_several_vectors_has_its_own_seq() {
+        let _store = three(0x100);
+        let sqns = |maa: DiameterMessage| on_the_usim(&maa).iter().map(|v| v.1).collect::<Vec<_>>();
+        assert_eq!(sqns(ask(&annas_mar(3, None))), [0x101, 0x121, 0x141]);
+        assert_eq!(stored(), 0x160);
+        // Not more than five.
+        assert_eq!(sqns(ask(&annas_mar(u32::MAX, None))).len(), 5);
+        assert_eq!(stored(), 0x200);
     }
 
     #[test]
-    fn test_handle_uar() {
-        // UAR requires MongoDB for IMS data lookup - verify graceful error without DB
-        let result = handle_uar(
-            "user@example.com",
-            "sip:user@example.com",
-            "example.com",
-            UserAuthorizationType::Registration,
-        );
-        assert!(result.is_err());
+    fn a_resynchronisation_goes_on_after_the_usim() {
+        let _store = three(0x100);
+        let maa = ask(&annas_mar(1, Some(&auts(0x8002))));
+        assert_eq!(on_the_usim(&maa)[0].1, 0x8021);
+        assert_eq!(stored(), 0x8040);
+        // The same AUTS again: the stored SEQ is ahead and stays so.
+        let maa = ask(&annas_mar(1, Some(&auts(0x8002))));
+        assert_eq!(on_the_usim(&maa)[0].1, 0x8041);
+        assert_eq!(stored(), 0x8060);
     }
 
     #[test]
-    fn test_handle_mar() {
-        // MAR requires MongoDB for auth info lookup - verify graceful error without DB
-        let result = handle_mar(
-            "user@example.com",
-            "sip:user@example.com",
+    fn a_wrong_auts_changes_nothing() {
+        let _store = three(0x100);
+        let mut wrong = auts(0x8002);
+        wrong[29] ^= 1;
+        let maa = ask(&annas_mar(1, Some(&wrong)));
+        assert_eq!(outcome(&maa), (Some(5012), None, None));
+        assert!(on_the_usim(&maa).is_empty());
+        assert_eq!(stored(), 0x100);
+    }
+
+    #[test]
+    fn another_scheme_or_algorithm_is_refused() {
+        let store = three(0x100);
+        let public = format!("sip:+15550001@{REALM}");
+        for scheme in ["Unknown", "SIP Digest", "Digest-AKAv2-SHA-256"] {
+            let maa = ask(&mar(&private(ANNA), &public, 1, scheme, None));
+            assert_eq!(outcome(&maa), (None, Some(5006), None), "{scheme}");
+        }
+        for algorithm in ["tuak", "7"] {
+            store.keys(ANNA, 0x100, Some(algorithm));
+            let maa = ask(&annas_mar(1, None));
+            assert_eq!(outcome(&maa), (Some(5012), None, None), "{algorithm}");
+        }
+        assert_eq!(stored(), 0x100);
+        store.keys(ANNA, 0x100, Some("MILENAGE"));
+        assert_eq!(ask(&annas_mar(1, None)).result_code(), Some(2001));
+    }
+
+    #[test]
+    fn a_subscriber_without_keys_gets_no_vector() {
+        let _store = three(0);
+        let public = format!("sip:+15550002@{REALM}");
+        let maa = ask(&mar(&private(BERT), &public, 1, auth_scheme::IMS_AKA, None));
+        assert_eq!(outcome(&maa), (Some(5012), None, None));
+    }
+
+    /// The UDM stores the SQN between the read and the write: the HSS reads again.
+    #[test]
+    fn a_refused_write_is_tried_five_times() {
+        let _store = three(0x100);
+        let writes = AtomicUsize::new(0);
+        let run = |refusals: usize| {
+            writes.store(0, Ordering::Relaxed);
+            ims_vectors_with(&supi(ANNA), 1, None, |supi, read, next| {
+                if writes.fetch_add(1, Ordering::Relaxed) < refusals {
+                    let other = sqn::advance(read, 1);
+                    assert!(nextgcore_dbi_update_sqn_since(supi, read, other)?);
+                }
+                nextgcore_dbi_update_sqn_since(supi, read, next)
+            })
+        };
+        assert!(run(4).is_ok());
+        assert_eq!(writes.load(Ordering::Relaxed), 5);
+        assert_eq!(stored(), 0x1a0, "four steps of the UDM and one of the HSS");
+
+        let Err(refusal) = run(usize::MAX) else {
+            panic!("a vector without a stored SQN");
+        };
+        assert!(matches!(refusal.result, CxResult::Base(UNABLE_TO_COMPLY)));
+        assert_eq!(writes.load(Ordering::Relaxed), 5);
+    }
+
+    /// The UDM's way to a vector: read, take the SQN with the IND 0, store the next one.
+    fn udm_takes_one() -> Option<u64> {
+        let read = nextgcore_dbi_auth_info(&supi(ANNA)).expect("keys").sqn;
+        let sqn = sqn::with_ind(read, 0);
+        nextgcore_dbi_update_sqn_since(&supi(ANNA), sqn, sqn::advance(sqn, 1))
+            .expect("a write")
+            .then_some(sqn)
+    }
+
+    #[test]
+    fn the_udm_and_the_hss_never_give_one_seq_twice() {
+        let _store = three(0x100);
+        let given = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let sqn = udm_takes_one();
+                        given.lock().expect("given").extend(sqn);
+                    }
+                });
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let sqns = on_the_usim(&ask(&annas_mar(2, None)));
+                        let sqns = sqns.into_iter().map(|v| v.1);
+                        given.lock().expect("given").extend(sqns);
+                    }
+                });
+            }
+        });
+        let given = given.into_inner().expect("given");
+        let seqs: HashSet<u64> = given.iter().map(|sqn| sqn >> 5).collect();
+        assert!(given.len() >= 400, "{} vectors", given.len());
+        assert_eq!(seqs.len(), given.len(), "a SEQ given twice");
+        assert_eq!(stored() >> 5, 8 + given.len() as u64, "a SEQ left out");
+    }
+
+    #[test]
+    fn a_command_that_is_not_served_is_unsupported() {
+        let assignment = cx::ServerAssignmentType::Registration;
+        let host = "cscf.example.org";
+        let sar = cx::create_sar("s;1", host, REALM, REALM, "sip:a", S_CSCF, assignment);
+        let saa = ask(&sar);
+        assert_eq!(outcome(&saa), (Some(3001), None, None));
+        assert!(saa.header.is_error());
+    }
+
+    #[test]
+    fn only_a_listed_peer_is_allowed() {
+        let peers = [
+            connection("icscf.example.org", ""),
+            connection("scscf.example.org", "10.0.0.6"),
+            connection("six.example.org", "2001:DB8:0:0::6"),
+        ];
+        let service = CxService::new(&settings(), &peers).expect("a service");
+        let ip = |text: &str| text.parse::<IpAddr>().expect("an address");
+        for (host, addr, allowed) in [
+            ("icscf.example.org", "10.0.0.9", true),
+            ("ICSCF.example.org", "10.0.0.9", true),
+            ("scscf.example.org", "10.0.0.6", true),
+            ("scscf.example.org", "::ffff:10.0.0.6", true),
+            ("scscf.example.org", "10.0.0.7", false),
+            ("six.example.org", "2001:db8::6", true),
+            ("six.example.org", "2001:db8::7", false),
+            ("mme.example.org", "10.0.0.6", false),
+            ("", "10.0.0.6", false),
+        ] {
+            assert_eq!(service.allows(host, ip(addr)), allowed, "{host} {addr}");
+        }
+    }
+
+    #[test]
+    fn a_peer_that_is_not_allowed_gets_nothing() {
+        let _store = three(0x100);
+        let refused = service().answer(&annas_mar(1, None), false, ("hss", "realm"));
+        assert_eq!(outcome(&refused), (Some(3007), None, None));
+        assert!(refused.header.is_error());
+        assert_eq!(stored(), 0x100);
+    }
+
+    #[test]
+    fn wrong_settings_are_named() {
+        let peers = [connection("cscf.example.org", "")];
+        let with = |realm: &str, s_cscf: &str| CxYaml {
+            realm: realm.to_string(),
+            s_cscf: s_cscf.to_string(),
+        };
+        for (settings, peers, named) in [
+            (settings(), &[][..], "hss.diameter.connections"),
+            (settings(), &[connection("", "10.0.0.6")], "hss.cx needs"),
+            (
+                settings(),
+                &[connection("a.org", "scscf.svc")],
+                "addr of a.org",
+            ),
+            (
+                settings(),
+                &[connection("a.org", "10.0.0")],
+                "addr of a.org",
+            ),
+            (with("", S_CSCF), &peers, "hss.cx.realm"),
+            (with("user@ims.org", S_CSCF), &peers, "hss.cx.realm"),
+            (with(REALM, ""), &peers, "hss.cx.s_cscf"),
+            (with(REALM, "scscf.ims.org"), &peers, "hss.cx.s_cscf"),
+            (with(REALM, "sip:"), &peers, "hss.cx.s_cscf"),
+            (with(REALM, "sip:a b"), &peers, "hss.cx.s_cscf"),
+        ] {
+            let Err(why) = CxService::new(&settings, peers) else {
+                panic!("{settings:?} taken");
+            };
+            assert!(why.contains(named), "{why}");
+        }
+    }
+
+    /// Nothing of the keys, the vectors, the numbers or the IMSI is in a log line.
+    #[test]
+    fn a_log_line_has_no_key_and_no_identity() {
+        nextgcore_core::test_log::init();
+        let store = three(0x100);
+        let everything = nextgcore_core::test_log::watch("nextgcore_hssd::cx_path");
+        let mut secrets = vec![
+            K.to_string(),
+            OPC.to_string(),
+            ANNA.to_string(),
+            BERT.to_string(),
+            "1555000".to_string(),
+        ];
+        let public = format!("sip:+15550001@{REALM}");
+        ask(&uar(&private(ANNA), &public, None));
+        ask(&uar(&private(ANNA), "tel:+15550002", None));
+        ask(&uar(&private("+15550001"), &public, None));
+        let maa = ask(&annas_mar(1, None));
+        let parts = maa
+            .find_avp(cx::avp::SIP_AUTH_DATA_ITEM)
+            .and_then(|item| item.parse_grouped().ok())
+            .expect("an item");
+        for part in &parts {
+            if let Some(data) = part.as_octet_string() {
+                secrets.push(data.iter().map(|b| format!("{b:02x}")).collect());
+                secrets.push(format!("{:?}", data.to_vec()));
+            }
+        }
+        ask(&annas_mar(1, Some(&auts(0)[..29])));
+        ask(&annas_mar(1, Some(&[7; 30])));
+        store.keys(ANNA, 0, Some("tuak"));
+        ask(&annas_mar(1, None));
+        ask(&mar(
+            &private(BERT),
+            "tel:+15550002",
             1,
-            "Digest-AKAv1-MD5",
+            auth_scheme::IMS_AKA,
             None,
-        );
-        assert!(result.is_err());
-    }
+        ));
 
-    #[test]
-    fn test_handle_sar() {
-        // SAR requires MongoDB for IMS data lookup - verify graceful error without DB
-        let result = handle_sar(
-            "user@example.com",
-            "sip:user@example.com",
-            "sip:scscf.example.com",
-            ServerAssignmentType::Registration,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_handle_lir() {
-        let result = handle_lir("sip:user@example.com");
-        assert!(result.is_ok());
+        let lines = everything.records();
+        assert!(lines.len() >= 6, "{lines:?}");
+        for line in &lines {
+            for secret in &secrets {
+                assert!(!line.contains(secret.as_str()), "{line}");
+            }
+        }
+        // The name is the one that the other lines have for the SUPI.
+        let name = log_ue(&supi(ANNA));
+        assert!(lines.iter().any(|line| line.contains(&name)), "{lines:?}");
     }
 }

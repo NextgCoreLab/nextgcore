@@ -93,7 +93,7 @@ pub mod well_known {
 /// The applications a node advertises, and the vendors whose AVPs it understands.
 ///
 /// Empty by default and populated by each daemon at startup: hssd declares
-/// S6a + Cx + SWx, pcrfd declares Gx + Rx, mmed declares S6a. Declaring nothing
+/// S6a + SWx, and Cx with `hss.cx`, pcrfd declares Gx + Rx, mmed declares S6a. Declaring nothing
 /// is legal and preserves the previous behaviour — see
 /// [`Self::negotiate`] for what an empty set means during negotiation.
 #[derive(Debug, Clone, Default)]
@@ -128,6 +128,12 @@ impl ApplicationRegistry {
             self.supported_vendors.insert(vendor);
         }
         self.applications.insert(app);
+        self
+    }
+
+    /// The registry without the application `id`.
+    pub fn without_application(mut self, id: u32) -> Self {
+        self.applications.retain(|app| app.id != id);
         self
     }
 

@@ -4438,18 +4438,8 @@ fn send_not_implemented(detail: &str) -> SbiResponse {
 /// IND is kept fixed (the caller always uses the same AV slot).  The result
 /// is masked to 48 bits and returned as a 6-byte big-endian array.
 pub(crate) fn advance_sqn_ind(sqn_bytes: [u8; 6]) -> [u8; 6] {
-    let mut val: u64 = 0;
-    for &b in &sqn_bytes {
-        val = (val << 8) | (b as u64);
-    }
-    let seq = val >> 5;
-    let ind = val & 0x1F;
-    let new_val = (((seq + 1) << 5) | ind) & 0x0000_FFFF_FFFF_FFFF;
-    let mut out = [0u8; 6];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = ((new_val >> ((5 - i) * 8)) & 0xFF) as u8;
-    }
-    out
+    use nextgcore_crypt::sqn;
+    sqn::to_bytes(sqn::advance(sqn::from_bytes(sqn_bytes), 1))
 }
 
 /// Validate the serving network name format (TS 24.501 §9.12.1 / TS 33.501
