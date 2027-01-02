@@ -1,0 +1,24 @@
+# The SMSF of the case amf-set-sms (k8s/components/smsf-emptydir) as this overlay needs it: not
+# started, and with the `production` SBI profile, as components/production-sbi gives it to the NFs
+# of the base.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smsf
+spec:
+  replicas: 0
+  template:
+    spec:
+      containers:
+        - name: smsf
+          env:
+            - {name: NEXTGCORE_SBI_PROFILE, value: production}
+            # A name that the certificate has.
+            - {name: NEXTGCORE_SBI_ADVERTISE, value: smsf, valueFrom: null}
+            - {name: NEXTGCORE_SBI_TLS_CA, value: /etc/nextgcore/certs/ca.crt}
+            - {name: NEXTGCORE_SBI_TLS_CERT, value: /etc/nextgcore/certs/smsf.crt}
+            - {name: NEXTGCORE_SBI_TLS_KEY, value: /etc/nextgcore/certs/smsf.key}
+            - {name: NEXTGCORE_SBI_TLS_CLIENT_CERT, value: /etc/nextgcore/certs/smsf.crt}
+            - {name: NEXTGCORE_SBI_TLS_CLIENT_KEY, value: /etc/nextgcore/certs/smsf.key}
+            # The NRF of the base (NEXTGCORE_NRF_INSTANCE_ID in nrf.yaml).
+            - {name: NEXTGCORE_SBI_TOKEN_ISSUERS, value: 6b1d7e3c-0000-4000-8000-0000000000f0}

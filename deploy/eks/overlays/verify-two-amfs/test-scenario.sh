@@ -27,6 +27,13 @@ for kind, name, base in (('Deployment', 'amf-2', 'amf'), ('StatefulSet', 'gnb-tw
     assert d['metadata']['namespace'] == 'nextg-demo' and d['spec']['replicas'] == 0 and c['image'] == b['image'], name
     assert not p.get('hostNetwork') and c['name'] == {'gnb-two': 'gnb', 'ue-two': 'ue'}.get(name, name), name
 assert get('Deployment', 'mbsmf')['spec']['replicas'] == 0
+smsf = pod('smsf')
+assert get('Deployment', 'smsf')['spec']['replicas'] == 0 and get('Deployment', 'smsf')['metadata']['namespace'] == 'nextg-demo'
+assert smsf['containers'][0]['image'] == pod('amf')['containers'][0]['image'].replace('/amf:', '/smsf:')
+assert [v for v in smsf['volumes'] if v['name'] == 'smsf-state'] == [{'name': 'smsf-state', 'emptyDir': {}}]
+assert not any(d['kind'] == 'PersistentVolumeClaim' and d['metadata']['name'] == 'smsf-state' for d in docs)
+assert env('smsf')['NEXTGCORE_SMSF_STATE_FILE'] == '/var/lib/nextgcore/smsf-state.json'
+assert not any('valueFrom' in e for e in smsf['containers'][0]['env'] if e['name'] == 'NEXTGCORE_SBI_ADVERTISE')
 rows = {line.split()[0]: line.split()[1:3] for line in open(here + '/../../../../docker/rust/certs/nf-identities.txt') if line.startswith('nsacf')}
 slices = {}
 for name in ('nsacf', 'nsacf-north', 'nsacf-south'):
@@ -48,7 +55,7 @@ assert row[1:3] == ['AMF', second['NEXTGCORE_AMF_INSTANCE_ID']], row
 assert {v['secret']['secretName'] for v in pod('amf-2')['volumes'] if 'secret' in v} == {'nf-tls-amf-2'}
 # Each NF has the profile, the files of its own certificate, and a Service with the name that this has.
 certs, peers = '/etc/nextgcore/certs/', {'AUSF_SBI_ADDR', 'SMF_SBI_ADDR', 'UDM_SBI_ADDR', 'UDR_SBI_ADDR'}
-for nf in ('nrf', 'udr', 'udm', 'ausf', 'nssf', 'pcf', 'bsf', 'smf', 'amf', 'amf-2', 'mbsmf', *slices):
+for nf in ('nrf', 'udr', 'udm', 'ausf', 'nssf', 'pcf', 'bsf', 'smf', 'amf', 'amf-2', 'mbsmf', 'smsf', *slices):
     has = env(nf)
     value = lambda name: re.sub(r'\$\((\w+)\)', lambda m: has[m[1]], has[name])
     files = [value('NEXTGCORE_SBI_TLS_' + n) for n in ('CA', 'CERT', 'KEY', 'CLIENT_CERT', 'CLIENT_KEY')]
@@ -93,6 +100,8 @@ for line in open(here + '/lines.txt'):
 print('# not in the source:', ', '.join(missing) or 'none', '' if sim else '(those of nextgsim not looked up)')
 sys.exit(bool(missing))
 PY
+sed -n '/^  verify-two-amfs)/,/;;/p' "${here}/../../profiles/demo/profile.env" | grep '"smsf:nextgcore-smsfd"' >/dev/null \
+  && ok "the profile has the image of the SMSF" || nok "the profile has the image of the SMSF"
 perl -c "${here}/cut.pl" 2>/dev/null && ok "cut.pl" || nok "cut.pl"
 
 export OVERLAY="${here}"
@@ -153,6 +162,17 @@ one-policy amf-set policies=1+0
 -amf-2.dereg-notify amf-set notified=none
 second-keeps amf-set second=1
 store-late amf-set second=0 stored=second
+smsf-not-told amf-set-sms smsf-has=first taken-over=1 ping=3 smsf-has=first sent: accepted parts=1 report=delivered; received: copies=1
+no-sms amf-set-sms the UE has no SMS
+no-takeover amf-set-sms taken-over=0 ping=0 smsf-has=first
+not-idle amf-set-sms the UE is not idle
+cannot-send amf-set-sms smsf-has=second and the UE cannot send
+text-refused amf-set-sms sent: failed 5gmm-cause 90
+text-lost amf-set-sms report=waiting; received: nothing
+text-twice amf-set-sms copies=2
+text-repeated amf-set-sms times=2
+smsf-not-there amf-set-sms the SMSF does not start
+smsf-restarts amf-set-sms containers restarted, or are not there: [amf-set-sms: smsf=1]
 not-registered amf-of-slices the NSSF does not start
 not-moved amf-of-slices passed-on=0 taken=0 allowed=none
 refused amf-of-slices passed-on=1 taken=0

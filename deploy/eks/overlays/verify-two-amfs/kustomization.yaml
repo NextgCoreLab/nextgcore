@@ -9,6 +9,7 @@
 #   ue-two.yaml        one UE or many; not started
 #   mbsmf.yaml         an MB-SMF, for the case broadcast; not started
 #   nsacf.yaml         three NSACFs, for the cases slice-areas...; not started
+#   smsf.yaml          the settings of the SMSF, for the case amf-set-sms; not started
 #   nrf.yaml           the NRF's configuration, with the AMF Sets of both AMFs
 #   cases.txt          the cases, and what must be seen in each
 #   lines.txt          the log lines that the cases look for, as they are in the sources
@@ -36,8 +37,14 @@ resources:
   - nsacf.yaml
 components:
   - ../../components/production-sbi
+  - ../../../../k8s/components/smsf-emptydir
 patches:
   - path: nrf.yaml
+  # By kind and name: the component has another namespace until the end of the render.
+  - path: smsf.yaml
+    target:
+      kind: Deployment
+      name: smsf
   - target:
       kind: Deployment
       name: smf
