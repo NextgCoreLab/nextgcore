@@ -2260,13 +2260,14 @@ impl SbiClient {
                 return Err(failure);
             }
             // The SCP chose another producer: the resource is there (TS 29.500 §5.2.3.2.4).
-            // It says so in an absolute `Location` alone, if there is one.
+            // It adds no apiRoot to an absolute `Location`, which says it alone (§6.10.4,
+            // §6.10.9.1). That may also be another name of the producer at `origin`, and then
+            // is where that one wants the later requests (TS 29.501 §4.6.1.1.1.2).
             let location = || response.http.get_header("Location");
-            let named = response.http.target_apiroot().or_else(|| {
-                (origin.is_none() && response.status == 201)
-                    .then(location)
-                    .flatten()
-            });
+            let named = response
+                .http
+                .target_apiroot()
+                .or_else(|| (response.status == 201).then(location).flatten());
             let other = named.and_then(|root| parse_connect_target(root).ok());
             let known =
                 |o: &ConnectTarget| origin.is_some_and(|at| o.base_uri().eq_ignore_ascii_case(at));

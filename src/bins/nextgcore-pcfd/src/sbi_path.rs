@@ -3900,6 +3900,22 @@ pub fn pcf_resource_uri(path: &str) -> String {
     }
 }
 
+/// The `Location` of a resource that this PCF created at `path` (#4145): its whole URI, as
+/// [`pcf_resource_uri`] gives it, or `path` where that would be https with an IP address
+/// ([`nextgcore_sbi::uri_encode::created_location`]).
+pub fn pcf_location(path: &str) -> String {
+    use nextgcore_sbi::types::UriScheme::{Http, Https};
+    let Some(info) = pcf_self_info() else {
+        return path.to_string();
+    };
+    let scheme = match SBI_TLS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        true => Https,
+        false => Http,
+    };
+    let host = info.fqdn.as_deref().unwrap_or(&info.sbi_addr);
+    nextgcore_sbi::uri_encode::created_location((scheme, host, info.sbi_port), path)
+}
+
 /// Deregister a session's BSF binding (best-effort, spawned).
 pub fn pcf_sess_deregister_bsf_binding(binding_id: String) {
     if binding_id.is_empty() {

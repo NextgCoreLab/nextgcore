@@ -1746,7 +1746,7 @@ pub async fn handle_am_policy_create(request: &SbiRequest) -> SbiResponse {
             SbiResponse::with_status(201)
                 .with_header(
                     "Location",
-                    pcf_resource_uri(&format!(
+                    pcf_location(&format!(
                         "/npcf-am-policy-control/v1/policies/{}",
                         ue_am.association_id
                     )),
@@ -2239,7 +2239,7 @@ pub async fn handle_ue_policy_create(request: &SbiRequest) -> SbiResponse {
     SbiResponse::with_status(201)
         .with_header(
             "Location",
-            pcf_resource_uri(&format!(
+            pcf_location(&format!(
                 "/npcf-ue-policy-control/v1/policies/{}",
                 assoc.pol_asso_id
             )),
@@ -4064,7 +4064,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             SbiResponse::with_status(201)
                 .with_header(
                     "Location",
-                    pcf_resource_uri(&format!(
+                    pcf_location(&format!(
                         "/npcf-smpolicycontrol/v1/sm-policies/{}",
                         sess.sm_policy_id
                     )),
@@ -5999,7 +5999,7 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
     SbiResponse::with_status(201)
         .with_header(
             "Location",
-            pcf_resource_uri(&format!(
+            pcf_location(&format!(
                 "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
             )),
         )
@@ -6482,7 +6482,7 @@ pub async fn handle_events_subscription_put(
         .with_json_body(&body)
         .unwrap_or_else(|_| SbiResponse::with_status(status));
     if created {
-        resp = resp.with_header("Location", pcf_resource_uri(&location));
+        resp = resp.with_header("Location", pcf_location(&location));
     }
     resp
 }
