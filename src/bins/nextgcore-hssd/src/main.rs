@@ -12,7 +12,7 @@ use nextgcore_core::no_effect::NoEffect;
 use nextgcore_hssd::{
     hss_context_final, hss_context_init, hss_context_parse_config, hss_cx_final, hss_cx_init,
     hss_fd_final, hss_fd_init, hss_s6a_final, hss_s6a_init, hss_swx_final, hss_swx_init,
-    udm_client, HssSmContext,
+    udm_client, CxService, HssSmContext,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -148,6 +148,8 @@ fn main() -> Result<()> {
         log::debug!("Configuration file not found: {}", args.config);
     }
 
+    let cx = cx_service()?;
+
     // Open the subscriber store (#478). Every S6a/Cx/SWx answer that needs
     // subscriber data reads it through nextgcore-dbi, and until this call the
     // store was never opened: `--db-uri` and the YAML `db_uri` were parsed and
@@ -226,16 +228,6 @@ fn main() -> Result<()> {
             "HSS S6a Diameter identity: {diam_id} realm: {diam_realm} listen: {diam_addr}:{diam_port}"
         );
         udm_client = start_udm_client(&diam_id)?;
-        // Advertise the applications this HSS actually implements (s6a_path.rs,
-        // cx_path.rs, swx_path.rs) so a peer can discover them, and so a peer
-        // with none in common is refused DIAMETER_NO_COMMON_APPLICATION instead
-        // of being accepted and failing later (RFC 6733 §5.3).
-        use nextgcore_diameter::applications::{well_known, ApplicationRegistry};
-        let applications = ApplicationRegistry::new("NextGCore HSS")
-            .with_application(well_known::S6A)
-            .with_application(well_known::CX)
-            .with_application(well_known::SWX);
-
         let diameter_config = nextgcore_diameter::config::DiameterConfig {
             diameter_id: diam_id,
             diameter_realm: diam_realm,
@@ -244,7 +236,7 @@ fn main() -> Result<()> {
             address: (diam_addr != "0.0.0.0").then(|| diam_addr.clone()),
             port: diam_port,
             timer_tc,
-            applications,
+            applications: nextgcore_hssd::hss_applications(cx.is_some()),
             ..Default::default()
         };
         // A value that is not an IP address fails startup (#1308). It used to fall
@@ -281,7 +273,8 @@ fn main() -> Result<()> {
                         Ok(listener) => {
                             let _ = bound_tx.send(Ok(()));
                             if let Err(e) =
-                                nextgcore_hssd::hss_s6a_serve(listener, diameter_config).await
+                                nextgcore_hssd::hss_diameter_serve(listener, diameter_config, cx)
+                                    .await
                             {
                                 log::error!("S6a Diameter server terminated: {e}");
                             }
@@ -384,6 +377,15 @@ fn main() -> Result<()> {
 
     log::info!("NextGCore HSS stopped");
     Ok(())
+}
+
+/// The server side of Cx. `None` without `hss.cx`.
+fn cx_service() -> Result<Option<Arc<CxService>>> {
+    let ctx = nextgcore_hssd::hss_self();
+    let ctx = ctx.read().expect("HSS context lock poisoned");
+    let service = |cx| CxService::new(cx, &ctx.diam_config.connections);
+    let service = ctx.cx.as_ref().map(service).transpose();
+    Ok(service.map_err(anyhow::Error::msg)?.map(Arc::new))
 }
 
 /// The client of the UDM, with the NRF of the configuration. `None`: there is none.

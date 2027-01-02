@@ -10,9 +10,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use nextgcore_dbi::types::{session_type, NextgcoreSecondaryAuth};
+use nextgcore_diameter::cx::CX_APPLICATION_ID;
+use nextgcore_diameter::peer::peer_name;
 use nextgcore_diameter::s6a::{self, EUtranVector};
 use nextgcore_diameter::{avp_code, Avp, AvpData, DiameterMessage, NEXTGCORE_3GPP_VENDOR_ID};
 
+use crate::cx_path::{CxConnection, CxService};
 use crate::fd_path::diam_stats;
 
 /// S6a Application ID
@@ -788,7 +791,7 @@ pub fn hss_s6a_final() {
 
 /// Generate a fresh, cryptographically random RAND for each vector
 /// (TS 33.401: RAND must not be fixed or reused).
-fn fresh_rand() -> [u8; 16] {
+pub(crate) fn fresh_rand() -> [u8; 16] {
     use rand::RngCore;
     let mut buf = [0u8; 16];
     rand::rng().fill_bytes(&mut buf);
@@ -1630,6 +1633,15 @@ pub async fn hss_s6a_serve(
     listener: nextgcore_diameter::transport::DiameterListener,
     config: nextgcore_diameter::config::DiameterConfig,
 ) -> Result<(), String> {
+    hss_diameter_serve(listener, config, None).await
+}
+
+/// Serve S6a, and Cx when there is a service for it, on an already-bound listener.
+pub async fn hss_diameter_serve(
+    listener: nextgcore_diameter::transport::DiameterListener,
+    config: nextgcore_diameter::config::DiameterConfig,
+    cx: Option<std::sync::Arc<CxService>>,
+) -> Result<(), String> {
     hss_s6a_set_identity(&config.diameter_id, &config.diameter_realm);
 
     loop {
@@ -1637,8 +1649,9 @@ pub async fn hss_s6a_serve(
             Ok(transport) => {
                 let peer_addr = transport.peer_addr();
                 let config = config.clone();
+                let cx = cx.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = run_s6a_peer(transport, config).await {
+                    if let Err(e) = run_s6a_peer(transport, config, cx).await {
                         log::warn!("S6a peer {peer_addr} closed: {e}");
                     }
                 });
@@ -1651,10 +1664,16 @@ pub async fn hss_s6a_serve(
 async fn run_s6a_peer(
     transport: nextgcore_diameter::transport::DiameterTransport,
     config: nextgcore_diameter::config::DiameterConfig,
+    cx: Option<std::sync::Arc<CxService>>,
 ) -> Result<(), String> {
     use nextgcore_diameter::peer::{DiameterPeer, PeerEvent};
 
+    let cx = cx.map(|cx| CxConnection::new(cx, transport.peer_addr().ip()));
     let mut peer = DiameterPeer::new_responder(transport, &config);
+    if let Some(cx) = cx.clone() {
+        let all = config.applications.clone();
+        peer.set_offer_to(Box::new(move |host, theirs| cx.offer(&all, host, theirs)));
+    }
     peer.start().await.map_err(|e| e.to_string())?;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DiameterMessage>();
@@ -1664,6 +1683,13 @@ async fn run_s6a_peer(
         tokio::select! {
             event = peer.next_event() => match event {
                 Ok(PeerEvent::Established { origin_host, origin_realm, peer_origin_state_id }) => {
+                    // A CSCF: no MME that gets the requests of the HSS.
+                    let has = |id| peer.remote_applications().iter().any(|app| app.id == id);
+                    if has(CX_APPLICATION_ID) && !has(s6a::S6A_APPLICATION_ID) {
+                        let (host, realm) = (peer_name(&origin_host), peer_name(&origin_realm));
+                        log::info!("Cx peer established: {host} ({realm})");
+                        continue;
+                    }
                     log::info!("S6a peer established: {origin_host} ({origin_realm})");
                     // #287: the peer's Origin-State-Id has already been compared and logged
                     // by the peer state machine (see nextgcore-diameter's `restart` module).
@@ -1685,7 +1711,14 @@ async fn run_s6a_peer(
                     registered_host = Some(origin_host);
                 }
                 Ok(PeerEvent::Message(msg)) if msg.header.is_request() => {
-                    if let Some(answer) = dispatch_s6a_request_async(msg).await {
+                    let answer = match &cx {
+                        Some(cx) if msg.header.application_id == CX_APPLICATION_ID => {
+                            let host = peer.remote_host().unwrap_or_default();
+                            cx.answer(msg, host, origin_host_realm()).await
+                        }
+                        _ => dispatch_s6a_request_async(msg).await,
+                    };
+                    if let Some(answer) = answer {
                         if let Err(e) = peer.send_message(&answer).await {
                             break Err(e.to_string());
                         }
@@ -3042,13 +3075,6 @@ mod tests {
         use nextgcore_diameter::config::DiameterConfig;
         use nextgcore_diameter::transport::{DiameterClient, DiameterListener};
 
-        let hss_apps = || {
-            ApplicationRegistry::new("NextGCore HSS")
-                .with_application(well_known::S6A)
-                .with_application(well_known::CX)
-                .with_application(well_known::SWX)
-        };
-
         let listener = DiameterListener::bind(([127, 0, 0, 1], 0).into())
             .await
             .unwrap();
@@ -3057,7 +3083,7 @@ mod tests {
             diameter_id: "hss.neg.example.org".to_string(),
             diameter_realm: "neg.example.org".to_string(),
             address: Some("127.0.0.1".to_string()),
-            applications: hss_apps(),
+            applications: crate::fd_path::hss_applications(false),
             ..Default::default()
         };
         tokio::spawn(async move {
@@ -3076,7 +3102,7 @@ mod tests {
         mme.connect().await.expect("S6a is common, must connect");
         assert!(mme.is_connected());
 
-        // A PCRF (Gx/Rx) shares nothing with an S6a/Cx/SWx HSS: refused.
+        // A PCRF (Gx/Rx) shares nothing with an S6a/SWx HSS: refused.
         let pcrf_cfg = DiameterConfig {
             diameter_id: "pcrf.neg.example.org".to_string(),
             diameter_realm: "neg.example.org".to_string(),

@@ -75,6 +75,77 @@ pub fn nextgcore_dbi_msisdn_data(imsi_or_msisdn_bcd: &str) -> DbiResult<Nextgcor
     Ok(msisdn_data)
 }
 
+/// What the Cx interface of the HSS needs to know of a subscriber (TS 29.228).
+///
+/// `Debug` shows no identity and no number: a log line must not have them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NextgcoreImsSubscriber {
+    pub imsi: String,
+    /// The numbers, as the record has them: digits without `+`.
+    pub msisdns: Vec<String>,
+    /// `ims.enabled` of the record. Without the field: no IMS.
+    pub enabled: bool,
+}
+
+impl std::fmt::Debug for NextgcoreImsSubscriber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NextgcoreImsSubscriber")
+            .field("msisdns", &self.msisdns.len())
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The field by which [`nextgcore_dbi_ims_subscriber`] finds the subscriber. The two are
+/// apart, because an IMSI and a number can have the same digits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NextgcoreImsKey<'a> {
+    Imsi(&'a str),
+    Msisdn(&'a str),
+}
+
+/// The subscriber with this IMSI or number, `None` when there is none.
+pub fn nextgcore_dbi_ims_subscriber(
+    key: NextgcoreImsKey<'_>,
+) -> DbiResult<Option<NextgcoreImsSubscriber>> {
+    #[cfg(any(test, feature = "test-helpers"))]
+    if crate::test_store::documents_active() {
+        return Ok(crate::test_store::find_document(|document| match key {
+            NextgcoreImsKey::Imsi(imsi) => document.get_str("imsi") == Ok(imsi),
+            NextgcoreImsKey::Msisdn(number) => document
+                .get_array("msisdn")
+                .is_ok_and(|all| all.iter().any(|one| one.as_str() == Some(number))),
+        })
+        .as_ref()
+        .and_then(parse_ims_subscriber));
+    }
+
+    let query = match key {
+        NextgcoreImsKey::Imsi(imsi) => doc! { "imsi": imsi },
+        NextgcoreImsKey::Msisdn(number) => doc! { "msisdn": number },
+    };
+    let document = get_subscriber_collection()?.find_one(query, None)?;
+    Ok(document.as_ref().and_then(parse_ims_subscriber))
+}
+
+fn parse_ims_subscriber(document: &Document) -> Option<NextgcoreImsSubscriber> {
+    Some(NextgcoreImsSubscriber {
+        imsi: document.get_str("imsi").ok()?.to_string(),
+        msisdns: document
+            .get_array("msisdn")
+            .map(|all| {
+                all.iter()
+                    .filter_map(|one| one.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        enabled: document
+            .get_document("ims")
+            .and_then(|ims| ims.get_bool("enabled"))
+            .unwrap_or(false),
+    })
+}
+
 /// Get IMS data for a subscriber
 ///
 /// # Arguments

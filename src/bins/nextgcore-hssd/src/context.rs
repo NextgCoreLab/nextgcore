@@ -154,6 +154,8 @@ pub struct HssContext {
     pub diam_config: DiamConfig,
     /// The SBI of the HSS as a consumer (`hss.sbi`)
     pub sbi: SbiYaml,
+    /// `hss.cx`. `None`: no Cx.
+    pub cx: Option<CxYaml>,
     /// SMS over IMS server name
     pub sms_over_ims: Option<String>,
     /// Use MongoDB change stream
@@ -189,6 +191,7 @@ impl HssContext {
         Self {
             diam_conf_path: None,
             sbi: SbiYaml::default(),
+            cx: None,
             diam_config: DiamConfig {
                 cnf_port: 3868,     // DIAMETER_PORT
                 cnf_port_tls: 5868, // DIAMETER_SECURE_PORT
@@ -629,6 +632,16 @@ pub struct DiameterYaml {
     pub connections: Option<Vec<DiamConnectionYaml>>,
 }
 
+/// `hss.cx`: the HSS answers on Cx only with it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CxYaml {
+    /// The IMS home domain: the realm of the private and the public identities.
+    pub realm: String,
+    /// The SIP URI of the S-CSCF.
+    pub s_cscf: String,
+}
+
 /// The `hss:` section. Only the keys this daemon acts on are declared; unknown
 /// keys are ignored rather than rejected, because the shipped configs carry
 /// `freeDiameter:` and `metrics:` keys owned by other subsystems.
@@ -641,6 +654,7 @@ pub struct HssSectionYaml {
     #[serde(rename = "freeDiameter")]
     pub free_diameter: Option<String>,
     pub sbi: Option<SbiYaml>,
+    pub cx: Option<CxYaml>,
 }
 
 /// `hss.sbi`: the NRF, and whether the HSS needs access tokens under the `dev` profile too.
@@ -778,6 +792,7 @@ pub fn hss_context_parse_config(config_path: &str) -> Result<(), String> {
     if let Some(sbi) = section.sbi {
         ctx.sbi = sbi;
     }
+    ctx.cx = section.cx;
 
     if let Some(diam) = section.diameter {
         PORT_TLS.warn_if(diam.port_tls.is_some());

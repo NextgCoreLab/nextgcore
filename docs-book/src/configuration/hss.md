@@ -1,6 +1,6 @@
 # HSS Configuration
 
-The HSS (Home Subscriber Server, `nextgcore-hssd`) is the central subscriber database of the 4G/EPS side of the dual 5G+4G core. Its one real wire interface is **S6a**: a Diameter server (application ID 16777251) that accepts MME connections and answers AIR (Authentication-Information), ULR (Update-Location) and PUR (Purge-UE) requests, and carries HSS-initiated CLR (Cancel-Location) and IDR (Insert-Subscriber-Data) on the same connections — per TS 29.272 and RFC 6733 as cited throughout `src/bins/nextgcore-hssd/src/s6a_path.rs`. Authentication vectors are generated with Milenage, including real AUTS re-synchronisation (TS 33.102 §6.3.5 per code comments) and per-vector random RAND (TS 33.401 per code comment). **Cx** (IMS, application ID 16777216) and **SWx** (non-3GPP AAA, TS 29.273 per the `swx_path.rs` header) exist as handler libraries (`handle_uar`/`handle_mar`/`handle_sar`/`handle_lir` in `cx_path.rs`, `handle_mar`/`handle_sar` in `swx_path.rs`), and both applications are advertised in the S6a server's capabilities exchange, but no request dispatch reaches those handlers: only S6a requests are answered. With an NRF configured the HSS is also an SBI **consumer**: it tells the UDM when a UE registers in EPS (see [The UDM of a 5GC](#the-udm-of-a-5gc)). It has no SBI server, and speaks no S1AP or GTP.
+The HSS (Home Subscriber Server, `nextgcore-hssd`) is the central subscriber database of the 4G/EPS side of the dual 5G+4G core. Its one real wire interface is **S6a**: a Diameter server (application ID 16777251) that accepts MME connections and answers AIR (Authentication-Information), ULR (Update-Location) and PUR (Purge-UE) requests, and carries HSS-initiated CLR (Cancel-Location) and IDR (Insert-Subscriber-Data) on the same connections — per TS 29.272 and RFC 6733 as cited throughout `src/bins/nextgcore-hssd/src/s6a_path.rs`. Authentication vectors are generated with Milenage, including real AUTS re-synchronisation (TS 33.102 §6.3.5 per code comments) and per-vector random RAND (TS 33.401 per code comment). With `hss.cx` it also answers on **Cx** (IMS, application ID 16777216), see [Cx: the HSS of an IMS](#cx-the-hss-of-an-ims). **SWx** (non-3GPP AAA, TS 29.273 per the `swx_path.rs` header) exists as a handler library (`handle_mar`/`handle_sar` in `swx_path.rs`) and is advertised in the capabilities exchange, but no request reaches those handlers. With an NRF configured the HSS is also an SBI **consumer**: it tells the UDM when a UE registers in EPS (see [The UDM of a 5GC](#the-udm-of-a-5gc)). It has no SBI server, and speaks no S1AP or GTP.
 
 Configuration comes from a YAML file (default `/etc/nextgcore/hss.yaml`, `-c/--config`), CLI flags and a few environment variables. Unlike the 5GC NFs, an **unreadable or invalid YAML file stops startup** (`hss_context_parse_config` in `context.rs`): a silently ignored file would revert the node's Diameter identity to a different PLMN. A file with no `hss.diameter` block (the shipped one) is fine: the identity then comes from the file that `hss.freeDiameter` names, or from the defaults. The subscriber store (MongoDB, via `nextgcore-dbi`) is opened at startup and is mandatory (#478): with no `--db-uri` and no `db_uri` in the file the daemon exits.
 
@@ -30,7 +30,9 @@ hss:
 | `hss.diameter.addr` / `.port` | string / u16 | `127.0.0.1` (loopback, #1308) / `3868` | S6a listen address and port. |
 | `hss.diameter.port_tls`, `.no_fwd` | u16, bool | none | Deprecated, no effect: there is no TLS listener, and the HSS never forwards a request. A warning at the start says so, for `SecPort` of the freeDiameter file too. |
 | `hss.diameter.timer_tc` | i32 (s) | `1` (applied as `.max(1)`) | Tc timer (RFC 6733 §12). |
-| `hss.diameter.connections[]` | list | empty | Peers: `identity`, `addr`, `port`, `timer_tc`. Accepted, without effect, as a `ConnectPeer` of the freeDiameter file: the HSS waits for the MMEs and opens no connection of its own. |
+| `hss.diameter.connections[]` | list | empty | Peers: `identity`, `addr`, `port`, `timer_tc`. The HSS waits for its peers and opens no connection of its own, so `port` and `timer_tc` have no effect. With `hss.cx` the list says who may send Cx requests, see [below](#cx-the-hss-of-an-ims). A `ConnectPeer` of the freeDiameter file counts as an entry when this list is empty. |
+| `hss.cx.realm` | string | none | The home domain of the IMS, as `ims.mnc001.mcc001.3gppnetwork.org` (TS 23.003 §13.2). Without `hss.cx` there is no Cx: the HSS neither offers nor answers it. |
+| `hss.cx.s_cscf` | SIP URI | none | The S-CSCF that serves the subscribers, as `sip:scscf.ims.mnc001.mcc001.3gppnetwork.org:6060`. Required with `hss.cx`. |
 | `hss.sbi.client.nrf[0].uri` | URI | none | The NRF of a 5GC with the same subscribers, `http://` or `https://`. Without it the HSS uses no SBI. `HSS_NRF_URI` overrides it. A URI that cannot be read stops startup. |
 | `hss.sbi.oauth2.require` | bool | `false` | Present access tokens under the `dev` SBI profile too; the `production` profile always does. `NEXTGCORE_SBI_OAUTH2_REQUIRE` overrides it. |
 | `hss.freeDiameter` | path | none | A freeDiameter `.conf`. Its `Identity`, `Realm`, first `ListenOn` and `Port` apply where `hss.diameter` does not set them. A file that cannot be read, or a value that does not parse, is logged at WARN and startup goes on without it. |
@@ -65,6 +67,53 @@ From the clap `Args` struct in `src/bins/nextgcore-hssd/src/main.rs`:
 | `--max-ue` | usize | `1024` | The only fully wired tuning flag: sizes the identity pools as `max_impi = max_ue`, `max_impu = max_ue * 4` (ratio hard-coded in `main.rs`). |
 | `--db-uri` | string | unset | Subscriber-store MongoDB URI; wins over the YAML `db_uri`. One of the two is required. |
 | `--db-name` | string | unset | Deprecated, no effect: the database is the one that the URI names. A warning at the start says so. |
+
+## Cx: the HSS of an IMS
+
+With `hss.cx` the I-CSCF and the S-CSCF of an IMS use this HSS (TS 29.228, TS 29.229):
+
+```yaml
+hss:
+  diameter:
+    connections:
+      - identity: icscf.ims.mnc001.mcc001.3gppnetwork.org
+      - identity: scscf.ims.mnc001.mcc001.3gppnetwork.org
+        addr: 10.0.0.6
+  cx:
+    realm: ims.mnc001.mcc001.3gppnetwork.org
+    s_cscf: sip:scscf.ims.mnc001.mcc001.3gppnetwork.org:6060
+```
+
+**Peers.** `hss.diameter.connections` is the list of the peers for Cx: `identity` is the Origin-Host of the peer, and `addr`, when it is there, the IP address that its connection has to come from. The HSS offers Cx to these peers only, and answers a Cx request of another one with DIAMETER_APPLICATION_UNSUPPORTED (3007). With `hss.cx` the HSS does not start when the list has no peer with an `identity`, or an `addr` that is no IP address. There is no TLS listener: allow port 3868 only from the CSCFs and the MME.
+
+**Subscribers.** A subscriber uses IMS with `ims: {enabled: true}` in the record. The identities follow from the record:
+
+| Identity | Form |
+|---|---|
+| private | `<IMSI>@<realm>` |
+| public, for each entry of `msisdn` | `sip:+<number>@<realm>` and `tel:+<number>` |
+| public, from the IMSI | `sip:<IMSI>@<realm>`, barred: good for a registration only |
+
+**Requests.**
+
+| Request | Answer |
+|---|---|
+| User-Authorization (UAR) | DIAMETER_FIRST_REGISTRATION, with `s_cscf` as the Server-Name in Server-Capabilities: the I-CSCF has to select it. The HSS does not keep registrations yet, so a deregistration gets DIAMETER_ERROR_IDENTITY_NOT_REGISTERED |
+| Multimedia-Auth (MAR) | 1 to 5 vectors for `Digest-AKAv1-MD5`, after a resynchronisation when SIP-Authorization has RAND and AUTS |
+| another one | DIAMETER_COMMAND_UNSUPPORTED (3001) |
+
+| Refusal | Code |
+|---|---|
+| no subscriber with IMS has the private or the public identity | 5001, Experimental-Result |
+| the public identity belongs to another subscriber | 5002, Experimental-Result |
+| another authentication scheme | 5006, Experimental-Result |
+| a subscriber without a number | 5003 DIAMETER_AUTHORIZATION_REJECTED |
+| AUTS with a wrong MAC-S, an `algorithmId` other than MILENAGE, no keys, no answer of the store | 5012 DIAMETER_UNABLE_TO_COMPLY |
+| a missing or wrong AVP | 5005, 5004 or 5014, with Failed-AVP |
+
+The visited network and the UAR-Flags are not evaluated.
+
+**One SQN with the UDM.** A USIM has one sequence number for 5G and IMS. So with a 5GC the `db_uri` of the HSS has to be the one of the UDR: the HSS takes the SQN from the same record as the UDM and stores the next one before it sends the vector, and no number is given twice. A vector for IMS has the IND 1, where the UDM has 0, and the separation bit of the AMF is 0 (TS 33.102 Annexes C and H). The vectors for an MME are made differently: an MME on the same HSS can cost the UE one resynchronisation.
 
 ## The UDM of a 5GC
 

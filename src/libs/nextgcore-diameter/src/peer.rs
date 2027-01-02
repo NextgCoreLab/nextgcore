@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
+use crate::applications::ApplicationRegistry;
 use crate::avp::{Avp, AvpData};
 use crate::common::avp_code;
 use crate::config::DiameterConfig;
@@ -76,6 +77,18 @@ pub enum PeerEvent {
     WatchdogAck,
 }
 
+/// What to offer to a peer: from its Origin-Host and the applications of its CER.
+pub type OfferTo =
+    Box<dyn Fn(&str, &[crate::applications::ApplicationId]) -> ApplicationRegistry + Send + Sync>;
+
+/// The name that a peer gave itself, for a log line: no control characters, no spaces, and
+/// not longer than 128 characters.
+pub fn peer_name(name: &str) -> String {
+    let good = |c: char| c.is_ascii_alphanumeric() || ".-_:".contains(c);
+    let clean = |c| if good(c) { c } else { '?' };
+    name.chars().take(128).map(clean).collect()
+}
+
 /// Diameter peer representing a single connection to a remote node
 pub struct DiameterPeer<T = DiameterTransport> {
     transport: T,
@@ -84,12 +97,15 @@ pub struct DiameterPeer<T = DiameterTransport> {
     local_realm: String,
     remote_host: Option<String>,
     remote_realm: Option<String>,
+    /// What the peer advertised in its CER or CEA.
+    remote_applications: Vec<crate::applications::ApplicationId>,
     hop_by_hop_seq: u32,
     end_to_end_seq: u32,
     watchdog_interval: Duration,
     /// Applications advertised in CER/CEA and used to reject a peer with none in
     /// common (RFC 6733 §5.3). Empty means "do not negotiate".
-    applications: crate::applications::ApplicationRegistry,
+    applications: ApplicationRegistry,
+    offer_to: Option<OfferTo>,
     /// Addresses advertised as `Host-IP-Address`. Derived from
     /// `DiameterConfig::address`; empty when unset, in which case the AVP is
     /// omitted -- the RFC makes it mandatory, but inventing an address would
@@ -130,10 +146,12 @@ impl<T: crate::transport::DiameterTransportIo> DiameterPeer<T> {
             local_realm: config.diameter_realm.clone(),
             remote_host: None,
             remote_realm: None,
+            remote_applications: Vec::new(),
             hop_by_hop_seq: rand_u32(),
             end_to_end_seq: rand_u32(),
             watchdog_interval: Duration::from_secs(config.timer_tc as u64),
             applications: config.applications.clone(),
+            offer_to: None,
             host_addresses: parse_host_addresses(config),
         }
     }
@@ -147,10 +165,12 @@ impl<T: crate::transport::DiameterTransportIo> DiameterPeer<T> {
             local_realm: config.diameter_realm.clone(),
             remote_host: None,
             remote_realm: None,
+            remote_applications: Vec::new(),
             hop_by_hop_seq: rand_u32(),
             end_to_end_seq: rand_u32(),
             watchdog_interval: Duration::from_secs(config.timer_tc as u64),
             applications: config.applications.clone(),
+            offer_to: None,
             host_addresses: parse_host_addresses(config),
         }
     }
@@ -397,6 +417,9 @@ impl<T: crate::transport::DiameterTransportIo> DiameterPeer<T> {
         // registry on either side is accepted for backward compatibility, with
         // the reasoning on `ApplicationRegistry::negotiate`.
         let peer_apps = crate::applications::advertised_applications(&cer);
+        if let Some(offer_to) = &self.offer_to {
+            self.applications = offer_to(&origin_host, &peer_apps);
+        }
         let negotiated = self.applications.negotiate(&peer_apps);
 
         let result_code = match &negotiated {
@@ -416,7 +439,8 @@ impl<T: crate::transport::DiameterTransportIo> DiameterPeer<T> {
             }
             None => {
                 log::warn!(
-                    "CER from {origin_host} rejected: no common application (local {:?}, peer {:?})",
+                    "CER from {} rejected: no common application (local {:?}, peer {:?})",
+                    peer_name(&origin_host),
                     self.applications
                         .applications()
                         .map(|a| a.id)
@@ -470,6 +494,7 @@ impl<T: crate::transport::DiameterTransportIo> DiameterPeer<T> {
 
         self.remote_host = Some(origin_host.clone());
         self.remote_realm = Some(origin_realm.clone());
+        self.remote_applications = peer_apps;
         self.state = PeerState::Open;
 
         Ok(PeerEvent::Established {
@@ -477,6 +502,18 @@ impl<T: crate::transport::DiameterTransportIo> DiameterPeer<T> {
             origin_realm,
             peer_origin_state_id,
         })
+    }
+
+    /// Lets the offer depend on the peer: `offer_to` gives the applications that the CEA
+    /// advertises, in place of those of the configuration.
+    pub fn set_offer_to(&mut self, offer_to: OfferTo) {
+        self.offer_to = Some(offer_to);
+    }
+
+    /// The applications that the peer advertised in its CER or CEA. Empty before that, and
+    /// for a peer that advertised none.
+    pub fn remote_applications(&self) -> &[crate::applications::ApplicationId] {
+        &self.remote_applications
     }
 
     /// Read the peer's `Origin-State-Id` out of a CER or CEA, compare it against the last
@@ -532,6 +569,7 @@ impl<T: crate::transport::DiameterTransportIo> DiameterPeer<T> {
 
         self.remote_host = Some(origin_host.clone());
         self.remote_realm = Some(origin_realm.clone());
+        self.remote_applications = crate::applications::advertised_applications(&cea);
         self.state = PeerState::Open;
 
         Ok(PeerEvent::Established {

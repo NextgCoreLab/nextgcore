@@ -163,11 +163,6 @@ pub fn generate_av(
     }
 }
 
-/// The largest lead of the stored SEQ over the USIM's that the USIM still accepts
-/// (the limit on the jump of SEQ, TS 33.102 Annex C). A stored value further ahead
-/// is refused by the USIM each time, so a resynchronisation has to go back to its value.
-const MAX_SEQ_LEAD: u64 = 1 << 28;
-
 /// SQN_MS and the expected MAC-S of an AUTS, computed with f5* and f1* of the
 /// subscriber's own algorithm (#2652; TS 33.501 §6.1.3.3.2, TS 35.206, TS 35.231).
 ///
@@ -216,19 +211,13 @@ pub fn auts_sqn(
 
 /// The SQN to generate the next vector from after a verified AUTS (#2781).
 ///
-/// A stored SEQ that is ahead of the USIM's is kept: the USIM accepts it, and an old
-/// AUTS sent again must not take the stored SQN back to values already used. Otherwise,
-/// or when the stored SEQ is so far ahead that the USIM would refuse it, generation
-/// goes on with the SEQ after SEQ_MS and the same IND: a USIM may compare SEQ alone,
-/// so a larger IND is not enough.
+/// The rule is in [`nextgcore_crypt::sqn::after_resync`], which the HSS uses too.
 pub fn sqn_after_resync(stored: [u8; 6], sqn_ms: [u8; 6]) -> [u8; 6] {
-    let value = |sqn: [u8; 6]| sqn.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b));
-    // SQN = SEQ || IND, IND the 5 low bits (`app::advance_sqn_ind`).
-    let (seq, seq_ms) = (value(stored) >> 5, value(sqn_ms) >> 5);
-    if seq > seq_ms && seq - seq_ms <= MAX_SEQ_LEAD {
-        return stored;
-    }
-    crate::app::advance_sqn_ind(sqn_ms)
+    use nextgcore_crypt::sqn;
+    sqn::to_bytes(sqn::after_resync(
+        sqn::from_bytes(stored),
+        sqn::from_bytes(sqn_ms),
+    ))
 }
 
 #[cfg(test)]

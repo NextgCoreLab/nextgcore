@@ -245,6 +245,21 @@ pub fn diam_stats() -> Arc<HssDiamStats> {
         .clone()
 }
 
+/// The applications that the HSS advertises, so that a peer can discover them and a peer
+/// with none in common is refused with DIAMETER_NO_COMMON_APPLICATION instead of being
+/// accepted and failing later (RFC 6733 §5.3). Cx only with `hss.cx`.
+pub fn hss_applications(with_cx: bool) -> nextgcore_diameter::applications::ApplicationRegistry {
+    use nextgcore_diameter::applications::{well_known, ApplicationRegistry};
+    let all = ApplicationRegistry::new("NextGCore HSS")
+        .with_application(well_known::S6A)
+        .with_application(well_known::SWX);
+    if with_cx {
+        all.with_application(well_known::CX)
+    } else {
+        all
+    }
+}
+
 /// Initialize HSS FreeDiameter
 pub fn hss_fd_init() -> Result<(), String> {
     log::info!("Initializing HSS FreeDiameter");
