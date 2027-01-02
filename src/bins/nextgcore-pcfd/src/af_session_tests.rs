@@ -121,7 +121,7 @@ async fn until(smf: &Smf, what: &str, done: impl Fn(&SmfState) -> bool) {
     panic!("{what}: {:?}", smf.lock().unwrap().received);
 }
 
-/// Send `method uri` through the router: the status, the Location and the JSON.
+/// Send `method uri` through the router: the status, the path in the Location and the JSON.
 async fn call(
     method: &str,
     uri: &str,
@@ -138,7 +138,9 @@ async fn call(
         .as_deref()
         .and_then(|c| serde_json::from_str(c).ok())
         .unwrap_or(serde_json::Value::Null);
-    (resp.status, resp.http.get_header("location").cloned(), json)
+    let location = resp.http.get_header("location");
+    let path = location.map(|l| crate::sbi_path::path_of_location_for_test(l));
+    (resp.status, path, json)
 }
 
 /// An SM policy for `ipv4`, notified at `port`. Returns the smPolicyId.

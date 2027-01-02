@@ -959,3 +959,90 @@ async fn a_rule_that_is_not_charged_is_counted_2737() {
     udm.stop().await.ok();
     pcf.server.stop().await.ok();
 }
+
+/// #4145: the SCP sends the create to another PCF than the one that the SMF named. It names that
+/// one, or relays its absolute `Location`, to which it adds nothing (TS 29.500 §6.10.4). The
+/// later requests name that PCF. The SCPs of a process are read once, so
+/// [`behind_an_scp_4145`] runs alone in one. The SCP is here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_association_is_at_the_pcf_that_the_scp_chose_4145() {
+    let seen: Arc<Mutex<Vec<String>>> = Default::default();
+    let sink = seen.clone();
+    let (scp, at) = nextgcore_sbi::test_support::sbi_server_on_free_port(move |r: SbiRequest| {
+        let to = r.http.get_header("3gpp-Sbi-Target-apiRoot").cloned();
+        let to = to.unwrap_or_default();
+        let mut sent = sink.lock().unwrap();
+        sent.push(format!("{to}{}", r.header.uri));
+        let created = |location: &str| {
+            SbiResponse::with_status(201)
+                .with_body("{}", "application/json")
+                .with_header("Location", location)
+        };
+        let answer = match sent.len() {
+            1 => created(&format!("{POLICIES}/1"))
+                .with_header("3gpp-Sbi-Target-apiRoot", "http://pcf-b.invalid:82"),
+            3 => created(&format!("http://pcf-b.invalid:82{POLICIES}/2")),
+            5 => created(&format!("{POLICIES}/3")),
+            _ => SbiResponse::with_status(204),
+        };
+        std::future::ready(answer)
+    })
+    .await;
+    let run = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().expect("this program"))
+            .args(["--exact", "tests::pcf_selection_tests::behind_an_scp_4145"])
+            .args(["--ignored", "--nocapture"])
+            .env("NEXTGCORE_SBI_PROFILE", "dev")
+            .env(
+                "NEXTGCORE_SBI_SCP",
+                format!("http://127.0.0.1:{}", at.port()),
+            )
+            .output()
+            .expect("it runs")
+    });
+    let run = run.await.unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && out.contains("1 passed"),
+        "{out}{err}"
+    );
+    scp.stop().await.ok();
+    let expected = [
+        ("b.invalid:82", 1),
+        ("b.invalid:82", 2),
+        ("a.invalid:81", 3),
+    ];
+    let expected = expected.map(|(at, n)| {
+        let create = format!("http://pcf-a.invalid:81{POLICIES}");
+        [create, format!("http://pcf-{at}{POLICIES}/{n}/delete")]
+    });
+    assert_eq!(*seen.lock().unwrap(), expected.concat());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "an_association_is_at_the_pcf_that_the_scp_chose_4145 runs it"]
+async fn behind_an_scp_4145() {
+    let pcf = crate::policy::PcfEndpoint {
+        host: "pcf-a.invalid".into(),
+        port: 81,
+        ..Default::default()
+    };
+    let session = crate::policy::SmPolicyCreateContext {
+        supi: "imsi-001010000004145",
+        psi: 5,
+        dnn: "internet",
+        sst: 1,
+        notification_uri: "http://127.0.0.1:9/cb",
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        let decision = crate::policy::sm_policy_create(&pcf, &session)
+            .await
+            .map_err(|e| e.to_string())
+            .expect("created");
+        let made =
+            crate::sm_policy_association::SmPolicyAssociation::created(&decision, &pcf.identity());
+        crate::delete_unused_sm_policy(made.expect("an association")).await;
+    }
+}

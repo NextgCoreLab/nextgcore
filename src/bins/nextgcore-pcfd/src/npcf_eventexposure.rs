@@ -525,7 +525,7 @@ pub async fn handle_create(request: &SbiRequest) -> SbiResponse {
     SbiResponse::with_status(201)
         .with_json_body(&answer)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
-        .with_header("Location", &location)
+        .with_header("Location", crate::sbi_path::pcf_location(&location))
 }
 
 /// `GET /npcf-eventexposure/v1/subscriptions/{subscriptionId}`, by its owner

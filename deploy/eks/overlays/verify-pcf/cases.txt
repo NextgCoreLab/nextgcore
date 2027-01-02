@@ -73,3 +73,10 @@ udr-data-set search=scp data=udr spare=0 decided=yes warned=0
 lost-subscription am=201 subscriptions=1
 lost-subscription data=same again=1 read=yes amf=0 rfsp=none smf=0 online=none
 lost-subscription data=changed again=1 read=yes amf=1 rfsp=7 smf=1 online=1
+locations am=uri
+locations ue=uri
+locations sm=uri
+locations app=uri
+locations events=uri
+locations exposure=uri
+locations delete=204
