@@ -160,6 +160,8 @@ async fn a_listed_cscf_gets_a_vector() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cx_is_offered_to_a_listed_peer_only() {
+    // It gives warnings too, which the next test counts: one of the two at a time.
+    let _store = Store::new().await;
     let addr = hss(Some(PEERS)).await;
     let all = Some(vec![CX, S6A, SWX]);
     let both = [well_known::CX, well_known::S6A];
