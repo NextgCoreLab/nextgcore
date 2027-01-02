@@ -1,0 +1,23 @@
+# The HSS for Cx of docker-compose.ims.yml (#3866): docs-book/src/configuration/hss.md.
+
+# The database of the UDR (udr.yaml): a USIM has one sequence number for 5G and IMS.
+db_uri: mongodb://172.23.0.2/nextgcore
+
+logger:
+  level: info
+
+hss:
+  diameter:
+    identity: hss.ims.mnc070.mcc999.3gppnetwork.org
+    realm: ims.mnc070.mcc999.3gppnetwork.org
+    addr: 172.23.0.43
+    # Who may use Cx: VOICE_DIAMETER_ID of the I-CSCF and of the S-CSCF, from the address of the
+    # UPF's container, where they are.
+    connections:
+      - identity: icscf.ims.mnc070.mcc999.3gppnetwork.org
+        addr: 172.23.0.7
+      - identity: scscf.ims.mnc070.mcc999.3gppnetwork.org
+        addr: 172.23.0.7
+  cx:
+    realm: ims.mnc070.mcc999.3gppnetwork.org
+    s_cscf: sip:scscf.ims.mnc070.mcc999.3gppnetwork.org:6060

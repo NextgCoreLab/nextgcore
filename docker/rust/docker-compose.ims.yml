@@ -1,0 +1,165 @@
+# Voice over IMS for docker-compose.yml (#3866): docs-book/src/configuration/ims.md.
+#
+#   ./build.sh && docker build -t nextgcore-rust/kamailio:latest ../kamailio
+#   docker compose -f docker-compose.yml -f docker-compose.ims.yml up -d
+#
+# It adds the CSCFs of docker/kamailio, with the TLS proxy of the P-CSCF, and an HSS for Cx, and it
+# gives the AMF, the SMF and the PCF their setting for voice. Without this file there is none of it.
+# Give both files with each command, `down` too. A subscriber needs `ims: {enabled: true}`, a number
+# and the DNN `ims`; this file changes no subscriber.
+#
+# The CSCFs are in the network of the UPF's container, 172.23.0.7: there they see the UEs without NAT,
+# and CK and IK do not leave it on the way from the S-CSCF to the P-CSCF. When that container starts
+# again, they have to, too. `restart upf` of Compose sees to it, `docker restart` does not.
+#
+# Not for docker-compose-epc.yml, which has an HSS of its own with another database.
+
+# What each setting is: docker/kamailio/entrypoint.sh.
+x-voice: &voice
+  # Built here. It is not published, so nothing of this name may be pulled.
+  image: nextgcore-rust/kamailio:latest
+  pull_policy: never
+  restart: on-failure:5
+  network_mode: "service:upf"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  environment: &voice-env
+    # TS 23.003 clause 13.2, for the PLMN 999-70. The same as in configs/5gc/hss-ims.yaml.
+    VOICE_REALM: ims.mnc070.mcc999.3gppnetwork.org
+    VOICE_DNN: ims
+    # smf.session in configs/5gc/smf-ims.yaml.
+    VOICE_UE_NETS: 10.45.0.0/16
+    VOICE_LISTEN_ADDR: 172.23.0.7
+    VOICE_SBI_ADDR: 172.23.0.7
+    VOICE_CORE_NETS: 172.23.0.7/32
+    VOICE_PCSCF_HOST: 172.23.0.7
+    VOICE_ICSCF_HOST: 172.23.0.7
+    # The row pcscf of certs/nf-identities.txt.
+    VOICE_AF_INSTANCE_ID: 6b1d7e3c-0000-4000-8000-0000000c5cf0
+    VOICE_NRF_URL: https://nrf:7777
+    VOICE_PCF_URL: http://pcf:7777
+
+services:
+  amf:
+    volumes:
+      - ./configs/5gc/amf-ims.yaml:/etc/nextgcore/amf.yaml:ro
+
+  smf:
+    volumes:
+      - ./configs/5gc/smf-ims.yaml:/etc/nextgcore/smf.yaml:ro
+
+  pcf:
+    environment:
+      # The callbacks to the P-CSCF have TLS on both sides, with the certificate for the NRF.
+      NEXTGCORE_SBI_TLS_CA: /etc/nextgcore/certs/ca.crt
+      NEXTGCORE_SBI_TLS_CLIENT_CERT: /etc/nextgcore/certs/pcf.crt
+      NEXTGCORE_SBI_TLS_CLIENT_KEY: /etc/nextgcore/certs/pcf.key
+    volumes:
+      - ./configs/5gc/pcf-ims.yaml:/etc/nextgcore/pcf.yaml:ro
+
+  upf:
+    entrypoint: ["sh", "/ims/upf.sh"]
+    environment:
+      VOICE_ADDR: 172.23.0.7
+    volumes:
+      - ./scripts/ims-upf.sh:/ims/upf.sh:ro
+    networks:
+      core:
+        aliases:
+          # The name in the certificate of the proxy, for the callbacks.
+          - pcscf
+          # s_cscf in configs/5gc/hss-ims.yaml.
+          - scscf.ims.mnc070.mcc999.3gppnetwork.org
+
+  sbi-tls:
+    environment:
+      # The user of the Kamailio image.
+      SBI_TLS_OWNERS: "pcscf=1000"
+    volumes:
+      - tls-pcscf:/tls/pcscf
+
+  hss:
+    image: nextgcore-rust/hss:latest
+    pull_policy: never
+    container_name: nextgcore-hss-ims
+    restart: on-failure:5
+    environment:
+      RUST_LOG: info
+      RUST_BACKTRACE: 1
+    command: ["-c", "/etc/nextgcore/hss.yaml"]
+    volumes:
+      - ./configs/5gc/hss-ims.yaml:/etc/nextgcore/hss.yaml:ro
+    networks:
+      core:
+        ipv4_address: 172.23.0.43
+        aliases:
+          - hss.ims.mnc070.mcc999.3gppnetwork.org
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    depends_on:
+      mongodb:
+        condition: service_healthy
+
+  pcscf:
+    <<: *voice
+    container_name: nextgcore-pcscf
+    command: ["pcscf"]
+    healthcheck: &voice-healthcheck
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/172.23.0.7/5060"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      proxy:
+        condition: service_healthy
+
+  proxy:
+    <<: *voice
+    container_name: nextgcore-pcscf-proxy
+    command: ["proxy"]
+    volumes:
+      - tls-pcscf:/etc/ims/tls:ro
+    healthcheck:
+      <<: *voice-healthcheck
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9001"]
+    depends_on:
+      sbi-tls:
+        condition: service_completed_successfully
+      nrf:
+        condition: service_healthy
+      pcf:
+        condition: service_healthy
+      upf:
+        condition: service_healthy
+        restart: true
+
+  icscf:
+    <<: *voice
+    container_name: nextgcore-icscf
+    command: ["icscf"]
+    healthcheck:
+      <<: *voice-healthcheck
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/172.23.0.7/4060"]
+    depends_on: &cscf-needs
+      hss:
+        condition: service_healthy
+      upf:
+        condition: service_healthy
+        restart: true
+
+  scscf:
+    <<: *voice
+    container_name: nextgcore-scscf
+    command: ["scscf"]
+    healthcheck:
+      <<: *voice-healthcheck
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/172.23.0.7/6060"]
+    depends_on: *cscf-needs
+
+volumes:
+  tls-pcscf:

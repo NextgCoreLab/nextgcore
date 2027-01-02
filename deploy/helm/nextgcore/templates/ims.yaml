@@ -1,0 +1,383 @@
+{{- /* Voice over IMS (#3866): docs-book/src/configuration/ims.md. The parts that are in the pod of
+the UPF are defined below and included in upf.yaml. */}}
+{{- if include "nextgcore.ims" . }}
+# The address of the UPF's pod, where the CSCFs are. Also before that pod is ready: the SMF waits for
+# the address, and the CSCFs look for their own names. The name is that of the certificate that the
+# P-CSCF shows to the PCF, so it is without the release: one release with voice in a namespace.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pcscf
+  labels:
+    app.kubernetes.io/name: pcscf
+    {{- include "nextgcore.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - {name: sip, port: 5060, targetPort: 5060, protocol: UDP}
+    - {name: sip-tcp, port: 5060, targetPort: 5060, protocol: TCP}
+    - {name: callbacks, port: 8443, targetPort: 8443, protocol: TCP}
+  selector:
+    app.kubernetes.io/name: upf
+    app.kubernetes.io/instance: {{ .Release.Name }}-upf
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-hss-config
+  labels:
+    app.kubernetes.io/name: hss
+    {{- include "nextgcore.labels" . | nindent 4 }}
+data:
+  hss.yaml: |
+    {{- include "nextgcore.hssConfig" . | nindent 4 }}
+---
+# hssd for Cx (TS 29.228): without an NRF, so no SBI, and no MME is among its peers.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-hss
+  labels:
+    app.kubernetes.io/name: hss
+    app.kubernetes.io/instance: {{ .Release.Name }}-hss
+    app.kubernetes.io/component: control-plane
+    {{- include "nextgcore.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hss
+      app.kubernetes.io/instance: {{ .Release.Name }}-hss
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hss
+        app.kubernetes.io/instance: {{ .Release.Name }}-hss
+      annotations:
+        checksum/config: {{ include "nextgcore.hssConfig" . | sha256sum }}
+    spec:
+      {{- with include "nextgcore.waitForMongo" . }}
+      initContainers:
+        {{- . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: hss
+          image: {{ include "nextgcore.image" (dict "global" .Values.global "nf" .Values.ims.hss) }}
+          imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+          {{- with .Values.ims.hss.resources | default .Values.global.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            - -c
+            - /etc/nextgcore/hss.yaml
+            - --diameter-addr
+            - $(POD_IP)
+            {{- if .Values.mongodb.uriSecret.name }}
+            # The kubelet fills it in from the environment, so the pod spec does not hold it.
+            - --db-uri
+            - $(DB_URI)
+            {{- end }}
+          ports:
+            - name: diameter
+              containerPort: 3868
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: diameter
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: diameter
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- if .Values.mongodb.uriSecret.name }}
+            {{- include "nextgcore.dbUriFromSecret" (dict "name" "DB_URI" "secret" .Values.mongodb.uriSecret) | nindent 12 }}
+            {{- end }}
+            - name: RUST_LOG
+              value: {{ .Values.global.logLevel }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nextgcore/hss.yaml
+              subPath: hss.yaml
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-hss-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-hss
+  labels:
+    app.kubernetes.io/name: hss
+    {{- include "nextgcore.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: diameter
+      port: 3868
+      targetPort: diameter
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: hss
+    app.kubernetes.io/instance: {{ .Release.Name }}-hss
+{{- if .Values.ims.networkPolicy.enabled }}
+---
+# Cx gives the keys of the subscribers, and it has no TLS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-hss
+  labels:
+    app.kubernetes.io/name: hss
+    {{- include "nextgcore.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hss
+      app.kubernetes.io/instance: {{ .Release.Name }}-hss
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: upf
+              app.kubernetes.io/instance: {{ .Release.Name }}-upf
+      ports:
+        - {protocol: TCP, port: 3868}
+{{- end }}
+{{- end }}
+
+{{- /* "true" with ims.enabled, else nothing. What voice cannot do without is checked here, in each
+render that has it on. */}}
+{{- define "nextgcore.ims" -}}
+{{- $ims := .Values.ims | default dict -}}
+{{- $on := $ims.enabled -}}
+{{- if kindIs "invalid" $on -}}{{- $on = false -}}{{- end -}}
+{{- if not (kindIs "bool" $on) -}}
+{{- fail (printf "ims.enabled must be true or false, not %q (a %s)" (toString $on) (kindOf $on)) -}}
+{{- end -}}
+{{- if $on -}}
+{{- range $nf := list "nrf" "amf" "smf" "upf" "pcf" "udr" "udm" "ausf" -}}
+{{- if not (index $.Values $nf).enabled -}}
+{{- fail (printf "ims.enabled=true needs %s.enabled=true" $nf) -}}
+{{- end -}}
+{{- end -}}
+{{- if not .Values.upf.dataPlane.enabled -}}
+{{- fail "ims.enabled=true needs upf.dataPlane.enabled=true: the UEs reach the P-CSCF through the UPF" -}}
+{{- end -}}
+{{- if ne (int .Values.upf.replicas) 1 -}}
+{{- fail "ims.enabled=true needs upf.replicas=1: the CSCFs are in the pod of the UPF, and there is one of each" -}}
+{{- end -}}
+{{- if not (include "nextgcore.imsUeNets" .) -}}
+{{- fail "ims.enabled=true needs an IPv4 pool in global.session: the P-CSCF has an IPv4 address" -}}
+{{- end -}}
+{{- if not (kindIs "bool" $ims.networkPolicy.enabled) -}}
+{{- fail (printf "ims.networkPolicy.enabled must be true or false, not %q" (toString $ims.networkPolicy.enabled)) -}}
+{{- end -}}
+{{- $name := "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?([.][A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$" -}}
+{{- if not (and (kindIs "string" $ims.dnn) (regexMatch $name $ims.dnn) (regexMatch "[A-Za-z]" $ims.dnn)) -}}
+{{- fail (printf "ims.dnn=%q is not a DNN" (toString $ims.dnn)) -}}
+{{- end -}}
+{{- if not (regexMatch $name (include "nextgcore.imsRealm" .)) -}}
+{{- fail (printf "ims.realm=%q is not a domain" (toString $ims.realm)) -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "nextgcore.imsRealm" -}}
+{{- .Values.ims.realm | default (printf "ims.mnc%03s.mcc%s.3gppnetwork.org" (include "nextgcore.mnc" .) (include "nextgcore.mcc" .)) -}}
+{{- end -}}
+
+{{- /* The pools of the UEs. The P-CSCF has the IPv4 address of its pod, so those of IPv4. */}}
+{{- define "nextgcore.imsUeNets" -}}
+{{- $nets := list -}}
+{{- range .Values.global.session -}}
+{{- if not (contains ":" .subnet) -}}{{- $nets = append $nets .subnet -}}{{- end -}}
+{{- end -}}
+{{- join "," $nets -}}
+{{- end -}}
+
+{{- define "nextgcore.pcscfHost" -}}
+pcscf.{{ .Release.Namespace }}.svc.cluster.local
+{{- end -}}
+
+{{- define "nextgcore.hssHost" -}}
+{{ .Release.Name }}-hss.{{ .Release.Namespace }}.svc.cluster.local
+{{- end -}}
+
+{{- define "nextgcore.pcfHost" -}}
+{{ .Release.Name }}-pcf.{{ .Release.Namespace }}.svc.cluster.local
+{{- end -}}
+
+{{- /* As every other nfInstanceId; its value is ims.nfInstanceId. */}}
+{{- define "nextgcore.pcscfInstanceId" -}}
+{{- $values := dict "global" .Values.global "pcscf" (dict "nfInstanceId" .Values.ims.nfInstanceId) -}}
+{{- include "nextgcore.nfInstanceId" (dict "root" (dict "Values" $values "Release" .Release) "nf" "pcscf") -}}
+{{- end -}}
+
+{{- define "nextgcore.hssConfig" -}}
+{{- if not .Values.mongodb.uriSecret.name -}}
+# The database of the UDR: a USIM has one sequence number for 5G and IMS.
+db_uri: {{ include "nextgcore.dbUri" . }}
+{{- else -}}
+# The URI of the database, that of the UDR, is on the command line, from mongodb.uriSecret.
+{{- end }}
+logger:
+  level: {{ .Values.global.logLevel }}
+hss:
+  diameter:
+    identity: {{ include "nextgcore.hssHost" . }}
+    realm: {{ include "nextgcore.imsRealm" . }}
+    # Who may use Cx. No addresses: that of a pod changes.
+    connections:
+      - identity: icscf.{{ include "nextgcore.imsRealm" . }}
+      - identity: scscf.{{ include "nextgcore.imsRealm" . }}
+  cx:
+    realm: {{ include "nextgcore.imsRealm" . }}
+    s_cscf: sip:{{ include "nextgcore.pcscfHost" . }}:6060
+{{- end }}
+
+{{- /* Puts the address of the P-CSCF into smf.yaml, after rewrite-advertise-addr. */}}
+{{- define "nextgcore.pcscfAddressInit" -}}
+- name: pcscf-address
+  {{- include "nextgcore.initPod" . | nindent 2 }}
+  env:
+    - name: PCSCF
+      value: {{ include "nextgcore.pcscfHost" . }}
+  command:
+    - sh
+    - -c
+    - |
+      set -eu
+      file=/etc/nextgcore-resolved/smf.yaml
+      while :; do
+        address="$(nslookup -type=a "${PCSCF}" 2>/dev/null | awk '/^Name:/ {n = 1} n && /^Address/ {print $NF}')"
+        [ "$(echo "${address}" | grep -cE '^[0-9.]+$')" = 1 ] && break
+        echo "[ims] waiting for the one address of ${PCSCF}"
+        sleep 2
+      done
+      sed -i "s|PCSCF_ADDRESS|${address}|" "${file}"
+      grep -qF "p_cscf: [${address}]" "${file}" || { echo "[ims] FATAL: smf.yaml has no smf.ims" >&2; exit 1; }
+      echo "[ims] the P-CSCF is at ${address}"
+  volumeMounts:
+    - name: config-resolved
+      mountPath: /etc/nextgcore-resolved
+{{- end }}
+
+{{- /* Before the UPF starts. The CSCFs and the proxy refuse a UE by its address, too. This is for
+the HSS: behind the NAT of the UPF a UE has the address of this pod, as the CSCFs. */}}
+{{- define "nextgcore.imsGuardInit" -}}
+- name: ims-guard
+  image: {{ include "nextgcore.image" (dict "global" .Values.global "nf" .Values.upf) }}
+  imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+  {{- with .Values.global.initContainers.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  env:
+    - name: POD_IP
+      valueFrom:
+        fieldRef:
+          fieldPath: status.podIP
+  securityContext:
+    runAsUser: 0
+    runAsNonRoot: false
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+      add: ["NET_ADMIN", "NET_RAW"]
+  command:
+    - sh
+    - -c
+    - |
+      set -eu
+      drop() {
+        iptables -w -t raw -C PREROUTING -i {{ .Values.upf.config.tunDevice }} "$@" -j DROP 2>/dev/null \
+          || iptables -w -t raw -A PREROUTING -i {{ .Values.upf.config.tunDevice }} "$@" -j DROP
+      }
+      drop -p tcp --dport 3868
+      for port in 4060 6060 8443; do drop -d "${POD_IP}" -p tcp --dport "${port}"; done
+      for port in 4060 6060; do drop -d "${POD_IP}" -p udp --dport "${port}"; done
+      echo "[ims] no UE reaches Cx, the I-CSCF, the S-CSCF or the callbacks"
+{{- end }}
+
+{{- /* The P-CSCF, its TLS proxy, the I-CSCF and the S-CSCF: docker/kamailio. No readiness probe: a
+UPF whose P-CSCF is not well goes on with the data of its UEs. */}}
+{{- define "nextgcore.imsContainers" -}}
+{{- $scheme := ternary "https" "http" (eq (include "nextgcore.sbiProfile" .) "production") -}}
+{{- range $part := list (dict "name" "pcscf" "probe" "$POD_IP/5060") (dict "name" "proxy" "probe" "127.0.0.1/9001") (dict "name" "icscf" "probe" "$POD_IP/4060") (dict "name" "scscf" "probe" "$POD_IP/6060") }}
+- name: {{ $part.name }}
+  image: {{ include "nextgcore.image" (dict "global" $.Values.global "nf" $.Values.ims) }}
+  imagePullPolicy: {{ $.Values.global.image.pullPolicy }}
+  {{- with $.Values.ims.resources | default $.Values.global.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  args: [{{ $part.name | quote }}]
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    privileged: false
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+  startupProbe:
+    exec:
+      command: ["bash", "-c", "exec 3<>/dev/tcp/{{ $part.probe }}"]
+    periodSeconds: 2
+    failureThreshold: 60
+  # What each is: docker/kamailio/entrypoint.sh.
+  env:
+    - name: POD_IP
+      valueFrom:
+        fieldRef:
+          fieldPath: status.podIP
+    - {name: VOICE_LISTEN_ADDR, value: $(POD_IP)}
+    - {name: VOICE_SBI_ADDR, value: $(POD_IP)}
+    - {name: VOICE_CORE_NETS, value: $(POD_IP)/32}
+    - {name: VOICE_PCSCF_HOST, value: $(POD_IP)}
+    - {name: VOICE_ICSCF_HOST, value: $(POD_IP)}
+    - name: VOICE_SCSCF_HOST
+      value: {{ include "nextgcore.pcscfHost" $ }}
+    - name: VOICE_HSS_HOST
+      value: {{ include "nextgcore.hssHost" $ }}
+    - name: VOICE_REALM
+      value: {{ include "nextgcore.imsRealm" $ }}
+    - name: VOICE_DNN
+      value: {{ $.Values.ims.dnn | quote }}
+    - name: VOICE_UE_NETS
+      value: {{ include "nextgcore.imsUeNets" $ | quote }}
+    - name: VOICE_AF_INSTANCE_ID
+      value: {{ include "nextgcore.pcscfInstanceId" $ | quote }}
+    {{- if eq $part.name "proxy" }}
+    - name: VOICE_NRF_URL
+      value: {{ include "nextgcore.nrfUri" $ }}
+    {{- with $.Values.global.nrfTls.serverName }}
+    - name: VOICE_NRF_TLS_NAME
+      value: {{ . | quote }}
+    {{- end }}
+    - name: VOICE_PCF_URL
+      value: {{ $scheme }}://{{ include "nextgcore.pcfHost" $ }}:{{ $.Values.pcf.service.port }}
+    {{- end }}
+  {{- if eq $part.name "proxy" }}
+  volumeMounts:
+    - name: nf-tls
+      mountPath: /etc/ims/tls
+      readOnly: true
+  {{- end }}
+{{- end }}
+{{- end }}

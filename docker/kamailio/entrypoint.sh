@@ -20,6 +20,8 @@
 #   VOICE_SBI_ADDR      the address for the callbacks of the PCF         pcscf proxy
 #   VOICE_CALLBACK_HOST the name in the certificate, default pcscf       pcscf
 #   VOICE_NRF_URL       https://host:port                                proxy
+#   VOICE_NRF_TLS_NAME  the name in the certificate of the NRF, default the    proxy
+#                       host of VOICE_NRF_URL
 #   VOICE_PCF_URL       https://host:port                                proxy
 #   VOICE_TLS_DIR       ca.crt, pcscf.crt and pcscf.key, default /etc/ims/tls  proxy
 #   VOICE_RUN_DIR       a directory that may be written, default /tmp/ims  all
@@ -104,6 +106,7 @@ if [[ "$ROLE" == proxy ]]; then
     put "${p}_AUTHORITY" "$(in_uri "$h"):$n"
     put "${p}_ADDR" "$(in_uri "$h"):$n"
     if [[ "$scheme" == https ]]; then
+      if [[ "$p" == NRF && -n "${VOICE_NRF_TLS_NAME:-}" ]]; then h="$VOICE_NRF_TLS_NAME"; host VOICE_NRF_TLS_NAME; fi
       sni=""; if is_name "$h"; then sni=" sni str($h)"; fi
       put "${p}_TLS" "ssl crt $RUN/af.pem ca-file $TLS_DIR/ca.crt verify required verifyhost $h$sni alpn h2 ssl-min-ver TLSv1.2"
     else put "${p}_TLS" "proto h2"

@@ -166,6 +166,7 @@ flags.
 | `docker-compose.oauth2.yml` | Overlay: OAuth2 SBI enforcement (`./e2e.sh --overlay oauth2`) |
 | `docker-compose.kernel-sctp.yml` | Overlay: native kernel-SCTP N2 (`./e2e.sh --overlay kernel-sctp`) |
 | `docker-compose.n2-dtls.yml` | Overlay: DTLS on N2 over kernel SCTP, with development certificates (`./e2e.sh --overlay n2-dtls`) |
+| `docker-compose.ims.yml` | Overlay: voice over IMS, off without it. It needs images that you build: [the manual](../../docs-book/src/configuration/ims.md) |
 | `docker-compose.features.yml` | Overlay: Rel-17/18 feature harness (`./e2e.sh --overlay features`) |
 | `docker-compose.demo-n2ho.yml` | **Standalone** (never `-f` with the base): two-gNB N2 handover stack, no published ports (nextgsim#456; run by nextgsim's nightly `demo-n2ho` job). `DEMO_N2HO_NET=<a.b.c>` moves it to its own /24, configs and certificates included, so it runs beside the base stack or another copy (#2337) |
 | `docker-compose.demo-d443a.yml` | **Standalone**: D443A edge budget stack (nextgsim#471), no published ports. Its emulated delays are userspace relays; `D443_NETEM=required COMPOSE_PROFILES=netem` uses tc netem instead, on a host that has `sch_netem` (#2571). `DEMO_D443A_NET=<a.b.c>` and `DEMO_D443A_DN_NET=<a.b.c>` move its core and dn networks, configs and certificates included (#2337) |
@@ -286,6 +287,7 @@ configs/
 │   ├── bsf.yaml
 │   ├── nsacf.yaml, nwdaf.yaml, lmf.yaml, mbsmf.yaml, ees.yaml, pin.yaml, dccf.yaml, ucmf.yaml, smsf.yaml
 │   ├── *-oauth2.yaml      # variants for the oauth2 overlay (nrf, udr, bsf, nssf, nsacf)
+│   ├── *-ims.yaml         # variants for the ims overlay (amf, smf, pcf), and its HSS
 │   └── hnet/              # Home network keys
 ├── epc/                    # EPC configurations
 │   ├── mme.yaml

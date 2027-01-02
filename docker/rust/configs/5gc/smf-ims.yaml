@@ -1,0 +1,39 @@
+# configs/5gc/smf.yaml with ims for voice (docker-compose.ims.yml, #3866), and no other
+# difference: deploy/test-ims-switch.sh compares the two.
+# SMF (Session Management Function) Configuration
+# Docker container configuration for 5G Core deployment
+
+logger:
+  level: info
+
+global:
+  max:
+    ue: 1024
+
+smf:
+  # The address of the UPF's container, where the P-CSCF is.
+  ims: [{dnn: ims, p_cscf: [172.23.0.7]}]
+  sbi:
+    server:
+      - address: 172.23.0.4
+        port: 7777
+    client:
+      nrf:
+        - uri: https://172.23.0.10:7777
+  gtpc:
+    server:
+      - address: 172.23.0.4
+  gtpu:
+    server:
+      - address: 172.23.0.4
+  session:
+    - subnet: 10.45.0.0/16
+      gateway: 10.45.0.1
+    - subnet: 2001:db8:cafe::/48
+      gateway: 2001:db8:cafe::1
+  dns:
+    - 8.8.8.8
+    - 8.8.4.4
+    - 2001:4860:4860::8888
+    - 2001:4860:4860::8844
+  mtu: 1400

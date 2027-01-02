@@ -59,6 +59,10 @@ data:
     logger:
       level: {{ .Values.global.logLevel }}
     amf:
+      {{- if include "nextgcore.ims" . }}
+      # A UE is told that there is voice over the IMS (#3866).
+      ims_voice_over_ps: true
+      {{- end }}
       sbi:
         server:
           - address: 0.0.0.0
@@ -115,6 +119,10 @@ data:
       max:
         ue: {{ .Values.global.max.ue }}
     smf:
+      {{- if include "nextgcore.ims" . }}
+      # The init container pcscf-address puts the address in.
+      ims: [{dnn: {{ .Values.ims.dnn }}, p_cscf: [PCSCF_ADDRESS]}]
+      {{- end }}
       sbi:
         server:
           - address: 0.0.0.0
@@ -198,6 +206,9 @@ data:
     logger:
       level: {{ .Values.global.logLevel }}
     pcf:
+      {{- if include "nextgcore.ims" . }}
+      ims: true
+      {{- end }}
       sbi:
         server:
           - address: 0.0.0.0
