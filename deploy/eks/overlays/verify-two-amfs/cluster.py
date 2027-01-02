@@ -179,6 +179,34 @@ class Cluster(dict):
             self.say('ue', 'session-active')
         if 'AMF_UE_CONTEXT_DB_URI' in ' '.join(self['env']):
             self['stored'] = amf
+        if self['pods']['smsf'] and self['subscribed'] and self.ue_has('sms: {enabled: true') and not fault('no-sms'):
+            self.activates(amf)
+
+    # --- SMS ---------------------------------------------------------------------------------
+    def activates(self, amf):
+        """The SMSF gets to know the AMF of the UE: a line more in its state file."""
+        ue = {'t': 'ue', 'k': 'imsi-999700000001001', 'v': {'amf_id': ID[amf]}}
+        self['smsf'] = self.get('smsf', '') + f'{1:016x} {json.dumps([{"t": "message", "k": "1"}, ue])}\n'
+
+    def sends(self, command):
+        """The UE sends a text, to its own number."""
+        to, text = re.fullmatch(r'sms-send --to \+(\d+) --report --text (.*)', command).groups()
+        if to != '821000001001':
+            raise SystemExit('this is not the number of the UE')
+        if fault('cannot-send'):
+            return 'the network does not allow SMS now'
+        sent = {'id': 1, 'parts': 1, 'state': 'accepted', 'reason': None, 'report': 'delivered'}
+        got = {'from': '+' + to, 'text': text, 'parts': 1, 'times': 2 if fault('text-repeated') else 1}
+        n = {'text-lost': 0, 'text-refused': 0, 'text-twice': 2}.get(FAULT, 1)
+        if fault('text-lost'):
+            sent['report'] = 'waiting'
+        elif fault('text-refused'):
+            sent.update(state='failed', reason='5gmm-cause 90', report='waiting')
+        else:
+            # Whatever the SMSF had before: a text from another AMF makes that one activate SMS anew.
+            self.activates(self['ue']['amf'])
+        self['texts'] = {'sent': [sent], 'received': [got] * n}
+        return json.dumps({'id': 1, 'parts': 1})
 
     def with_slices(self):
         """The UE registers with SST 1, 2 and 3, in amf-of-slices."""
@@ -352,6 +380,8 @@ class Cluster(dict):
                 ue['amf'] = SECOND
                 self['at'][SECOND] = 1
                 self['stored'] = SECOND
+                if self.get('smsf') and not fault('smsf-not-told'):
+                    self.activates(SECOND)
                 for kind in ('AM',) if fault('one-policy') else ('AM', 'UE'):
                     self.say('pcf', 'moved', f'Npcf_{kind}PolicyControl_Update', ID[SECOND])
             self.say(ue['amf'], 'accept-in-setup')
@@ -403,7 +433,7 @@ class Cluster(dict):
                 raise SystemExit('the NSACF is asked in the name of another NF')
             return self.other_ue(pod, args[args.index('-d') + 1])
         if url.endswith(':9090/metrics'):
-            return f'# HELP x\namf_registered_ue_count {self["at"].get(pod, 0)}\nnextgcore_nrf_registered {0 if fault("not-registered") else 1}\n'
+            return f'# HELP x\namf_registered_ue_count {self["at"].get(pod, 0)}\nnextgcore_nrf_registered {0 if fault("not-registered") or fault("smsf-not-there") and pod == "smsf" else 1}\n'
         if url.endswith('/imsi-999700000001001/context-data/amf-3gpp-access'):
             return json.dumps({'amfInstanceId': ID.get(self.get('udm'), '')})
         if url.endswith('/mbs-sessions/mbs-sess-1'):
@@ -450,6 +480,7 @@ class Cluster(dict):
         if args[0] == 'mongodb-0':
             script = args[args.index('--eval') + 1]
             if 'bulkWrite' in script:
+                self['subscribed'] = 's.sms = {mo: true, mt: true}' in script
                 return 'seeded 12' if fault('not-seeded') else 'seeded 30'
             return ID.get(self.get('stored'), 'undefined')
         pod, args = args[0].split('/')[-1].replace('gnb-two-', 'gnb-'), args[args.index('--') + 1:]
@@ -472,6 +503,8 @@ class Cluster(dict):
             return self.moves_idle()
         if args[0] == 'ip':
             return ''.join(f'{i}: uesimtun{i} inet 10.45.0.{ue["address"] + i}/32 scope global\n' for i in range(ue.get('sessions', 0)))
+        if args[0] == 'cat' and pod == 'smsf':
+            return self.get('smsf', '')
         if args[0] == 'cat':
             n = (1 if ue['guti'] == FIRST else 2) << 6
             return json.dumps({'guti': [242, 153, 249, 7, 2, n >> 8, n & 255, 0, 0, 0, 1]})
@@ -491,6 +524,12 @@ class Cluster(dict):
                 self.leave('ue', 'own')
                 self.leave('session', 'own')
             return 'ok'
+        if args[-1] == 'status':
+            return f'rm-state: RM-REGISTERED\nsms: {"allowed" if self.get("smsf") else "not allowed"}'
+        if args[-1].startswith('sms-send '):
+            return self.sends(args[-1])
+        if args[-1] == 'sms-list':
+            return json.dumps(self['texts'])
         if args[0] == 'nr-cli':
             return 'pdu-sessions:' + ''.join(f'\n- {i + 1}' for i in range(ue['sessions'])) + '\nqos-flows:\n- psi: 1'
         raise SystemExit(f'exec: {args}')
@@ -507,7 +546,7 @@ class Cluster(dict):
             return str(self['restarts'])
         # Of `restarts`: an app without a pod is not in the answer.
         apps = re.search(r'app\.kubernetes\.io/name in \(([^)]*)\)', joined)[1].split(',')
-        return ''.join(f'{nf}={1 if fault("restart") and nf == "smf" else 0} ' for nf in apps if self['pods'].get(nf, 1))
+        return ''.join(f'{nf}={1 if fault("restart") and nf == "smf" or fault("smsf-restarts") and nf == "smsf" else 0} ' for nf in apps if self['pods'].get(nf, 1))
 
     def call(self, args):
         joined = ' '.join(args)
@@ -546,9 +585,9 @@ class Cluster(dict):
         raise SystemExit(f'kubectl {joined}')
 
 
-NEW = {'pods': {FIRST: 1, SECOND: 0, 'gnb-two': 0, 'ue-two': 0, 'mbsmf': 0, PRIMARY: 0, NORTH: 0, SOUTH: 0}, 'logs': {}, 'ue': {}, 'restarts': 0, 'env': [],
+NEW = {'pods': {FIRST: 1, SECOND: 0, 'gnb-two': 0, 'ue-two': 0, 'mbsmf': 0, 'smsf': 0, PRIMARY: 0, NORTH: 0, SOUTH: 0}, 'logs': {}, 'ue': {}, 'restarts': 0, 'env': [],
        'at': {FIRST: 0, SECOND: 0}, 'plans': [], 'taken': [], 'silent': False,
-       'smf-stopped': False, 'gnb-stopped': False, 'amf-2-stopped': False, 'nssf': ''}
+       'smf-stopped': False, 'gnb-stopped': False, 'amf-2-stopped': False, 'nssf': '', 'subscribed': False}
 
 
 def model(args):
@@ -559,7 +598,7 @@ def model(args):
         case = open(SCENARIO + '/case').read().strip() if os.path.exists(SCENARIO + '/case') else ''
         if case != cluster.get('case'):  # each begins anew, but for the log of the SMF
             smf = cluster['logs'].get('smf', 'an old line\n')
-            stays = {k: cluster[k] for k in ('pods', 'nssf')}
+            stays = {k: cluster[k] for k in ('pods', 'nssf', 'subscribed')}
             cluster = Cluster(json.loads(json.dumps(NEW)), case=case, logs={'smf': smf}, **stays)
         cluster.due()
         answer = cluster.call(args)

@@ -27,19 +27,25 @@ case_amf_choice() {
 stored_at() { mongo 'print((db.amf_ue_contexts.findOne({_id: "imsi-999700000001001"}) || {}).amf_instance_id)' | which_amf; }
 is_stored_at() { [[ "$(stored_at)" == "$1" ]]; }
 moved_to_second() { count pcf moved "$1" "$(id_of amf-2)"; } # OPERATION: how many policy associations
-case_amf_set() {
-  # The log of the PCF goes on from case to case. The first new UE goes to the AMF with the greater
-  # capacity, and the next ones too.
-  local n am ue
-  am="$(moved_to_second Npcf_AMPolicyControl_Update)" ue="$(moved_to_second Npcf_UEPolicyControl_Update)"
+with_store() { # [LINE...] of the UE: an AMF Set with a store of the UE contexts, and the UE at its first AMF
+  # The first new UE goes to the AMF with the greater capacity, and the next ones too.
   amfs "${SAME_SET}" '' 's/^( *)amf_name: .*/&\
-\1relative_capacity: 1/' "AMF_UE_CONTEXT_DB_URI=mongodb://mongodb.${DOMAIN}:27017/nextgcore" && both_at_gnb && start_ue || return
-  wait_for 30 is_stored_at first
-  seen="registered-at=$(stored_at)"
+\1relative_capacity: 1/' "AMF_UE_CONTEXT_DB_URI=mongodb://mongodb.${DOMAIN}:27017/nextgcore" && both_at_gnb && start_ue "$@" || return
+  wait_for 30 is_stored_at first || true # the case says where it is
+}
+to_second() { # the first AMF is stopped, and the idle UE sends a SERVICE REQUEST
   release_ue || return
   sleep 5 # the store has the UE as it is now
-  stop amf || { seen+=" and the first AMF does not stop"; return; }
-  wait_for 60 answered
+  stop amf || { seen+=" and the first AMF does not stop"; return 1; }
+  wait_for 60 answered || true
+}
+case_amf_set() {
+  # The log of the PCF goes on from case to case.
+  local n am ue
+  am="$(moved_to_second Npcf_AMPolicyControl_Update)" ue="$(moved_to_second Npcf_UEPolicyControl_Update)"
+  with_store || return
+  seen="registered-at=$(stored_at)"
+  to_second || return
   seen+=" taken-over=$(count amf-2 taken-over) accepted=$(accepted amf-2) ping=$(ping_dn)"
   wait_for 30 is_stored_at second
   seen+=" stored=$(stored_at)"
@@ -52,6 +58,40 @@ case_amf_set() {
   seen+=" notified=$(last_of reason amf-2 dereg-notify) $(ues 1 0)"
   wait_for 30 is_stored_at first
   seen+=" stored=$(stored_at)"
+}
+sms() { python3 -B "${here}/../verify-sms/sms.py" "$@"; }
+has_sms() { cli status | grep -xE 'sms: "?allowed"?' >/dev/null; }
+smsf_has() { # the AMF of the UE in the state file of the SMSF, where the last record counts
+  on smsf cat /var/lib/nextgcore/smsf-state.json 2>/dev/null | python3 -c 'import json, sys
+amf = None
+for line in sys.stdin:
+    for op in json.loads(line.split(" ", 1)[1]):
+        if (op["t"], op["k"]) == ("ue", "imsi-999700000001001"): amf = (op.get("v") or {}).get("amf_id")
+print(amf)' 2>/dev/null | which_amf
+}
+smsf_knows() { [[ "$(smsf_has)" == "$1" ]]; }
+sms_in_set() {
+  local own=821000001001 text='quokka in a set' id
+  with_store 'sms: {enabled: true, service_centre: "+15550100000", storage: 100}' || return
+  wait_for 30 has_sms || { seen="the UE has no SMS"; return; }
+  seen="smsf-has=$(smsf_has)"
+  to_second || return
+  wait_for 30 smsf_knows second
+  seen+=" taken-over=$(count amf-2 taken-over) ping=$(ping_dn) smsf-has=$(smsf_has)"
+  id="$(cli "sms-send --to +${own} --report --text ${text}" | sms id)"
+  [[ "${id}" != none ]] || { seen+=" and the UE cannot send"; return; }
+  is_reported() { [[ "$(cli sms-list | sms sent "${id}")" == *report=delivered ]]; }
+  wait_for 90 is_reported
+  sleep 10 # a second copy would come after the first one
+  seen+=" sent: $(cli sms-list | sms sent "${id}"); received: $(cli sms-list | sms got "${own}" "${text}")"
+}
+case_amf_set_sms() {
+  start smsf && wait_for 60 is_registered smsf || { seen="the SMSF does not start"; stop smsf; return; }
+  sms_in_set
+  start amf || seen+=" and the first AMF is not back"
+  [[ "$(restarts smsf)" == smsf=0 ]] || restarted+=" [amf-set-sms: $(restarts smsf)]"
+  mkdir -p "${S}/amf-set-sms" && log_of smsf >"${S}/amf-set-sms/smsf.log" # it ends with the pod
+  stop smsf || seen+=" and the SMSF does not stop"
 }
 
 # --- two AMF Sets at one gNB -----------------------------------------------------------------

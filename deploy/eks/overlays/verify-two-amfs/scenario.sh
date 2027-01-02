@@ -237,7 +237,7 @@ DOMAIN="$(sed -nE 's/^ *- "gnb\.([a-z0-9.-]+)"$/\1/p' "${S}/ue.yaml")"
 [[ -n "${AMF_HOST}" ]] || die "gnb.yaml does not name the AMF's Service"
 [[ -n "${DOMAIN}" ]] || die "ue.yaml does not name the gNB's Service"
 MONGO_POD="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
-# Copies of the first subscriber, which have SST 2 as well.
+# Copies of the first subscriber, which have SST 2 and SMS as well. A UE that does not ask for SMS has none.
 seeded="$(mongo '
   const base = db.subscribers.findOne({imsi: "999700000000001"}, {_id: 0});
   const all = [];
@@ -245,6 +245,7 @@ seeded="$(mongo '
     const s = JSON.parse(JSON.stringify(base));
     delete s.created;
     s.slice.push({...JSON.parse(JSON.stringify(s.slice[0])), sst: 2, default_indicator: false});
+    s.sms = {mo: true, mt: true};
     all.push(Object.assign(s, {imsi: "99970000000" + id, msisdn: ["82100000" + id]}));
   }
   db.subscribers.bulkWrite(all.map((s) => ({replaceOne: {filter: {imsi: s.imsi}, replacement: s, upsert: true}})));
@@ -283,7 +284,7 @@ nssf_back() { # what `nssf_names_second` did
 }
 finish() {
   signal smf nf-binary CONT; signal amf-2 nf-binary CONT
-  stop ue-two; stop gnb-two; stop mbsmf; stop amf-2; stop amf
+  stop ue-two; stop gnb-two; stop mbsmf; stop smsf; stop amf-2; stop amf
   local rc=0
   env_back || rc=1
   areas_back || rc=1
