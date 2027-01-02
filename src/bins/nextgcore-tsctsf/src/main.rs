@@ -2968,7 +2968,8 @@ mod tests {
                     if uri == "/npcf-policyauthorization/v1/app-sessions" {
                         return SbiResponse::with_status(201).with_header(
                             "Location",
-                            "/npcf-policyauthorization/v1/app-sessions/asc-284".to_string(),
+                            "http://pcf.example.org:7777/npcf-policyauthorization/v1/app-sessions/asc-284"
+                                .to_string(),
                         );
                     }
                     SbiResponse::with_status(204)

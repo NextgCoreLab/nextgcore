@@ -651,3 +651,31 @@ fn a_merge_patch_names_only_what_changed() {
     );
     assert_eq!(merge_diff(&old, &old), None);
 }
+
+/// #4145, TS 29.514 table 5.3.2.3.1-4: the Location of the PCF is the whole URI. An older PCF of
+/// ours gives a path, which is at the PCF that was asked.
+#[test]
+fn the_app_session_is_where_the_location_says() {
+    let asked = Pcf {
+        host: "192.0.2.1".into(),
+        port: 80,
+        dnn: None,
+    };
+    for (location, host, port) in [
+        (format!("{APP_SESSIONS}/7"), "192.0.2.1", 80),
+        (
+            format!("http://pcf.example.org:7777{APP_SESSIONS}/7"),
+            "pcf.example.org",
+            7777,
+        ),
+        (
+            format!("https://192.0.2.2{APP_SESSIONS}/7"),
+            "192.0.2.2",
+            443,
+        ),
+    ] {
+        let session = pcf_session(&location, &asked).expect(&location);
+        assert_eq!((session.host.as_str(), session.port), (host, port));
+        assert_eq!(session.id, "7");
+    }
+}

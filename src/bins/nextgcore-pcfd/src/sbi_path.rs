@@ -3855,6 +3855,15 @@ fn expected_resource_uri_with(info: Option<&PcfSelfInfo>, uri: &str, path: &str)
     uri.to_string()
 }
 
+/// The path in `location`, a `Location` of this PCF: a request of these tests goes to the
+/// router, which is given paths. Fails when it is not the whole URI of that path.
+#[cfg(test)]
+pub(crate) fn path_of_location_for_test(location: &str) -> String {
+    let path = &location[location.find("/npcf-").expect("a path of a PCF")..];
+    assert_eq!(location, expected_resource_uri_for_test(path));
+    path.to_string()
+}
+
 /// The published PCF identity, if `main` (or a test) has set it.
 pub fn pcf_self_info() -> Option<&'static PcfSelfInfo> {
     PCF_SELF_INFO.get()

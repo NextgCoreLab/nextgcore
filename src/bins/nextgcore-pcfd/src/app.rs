@@ -1746,10 +1746,10 @@ pub async fn handle_am_policy_create(request: &SbiRequest) -> SbiResponse {
             SbiResponse::with_status(201)
                 .with_header(
                     "Location",
-                    format!(
+                    pcf_resource_uri(&format!(
                         "/npcf-am-policy-control/v1/policies/{}",
                         ue_am.association_id
-                    ),
+                    )),
                 )
                 .with_json_body(&resp)
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
@@ -2239,7 +2239,10 @@ pub async fn handle_ue_policy_create(request: &SbiRequest) -> SbiResponse {
     SbiResponse::with_status(201)
         .with_header(
             "Location",
-            format!("/npcf-ue-policy-control/v1/policies/{}", assoc.pol_asso_id),
+            pcf_resource_uri(&format!(
+                "/npcf-ue-policy-control/v1/policies/{}",
+                assoc.pol_asso_id
+            )),
         )
         .with_json_body(&resp)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
@@ -4061,7 +4064,10 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             SbiResponse::with_status(201)
                 .with_header(
                     "Location",
-                    format!("/npcf-smpolicycontrol/v1/sm-policies/{}", sess.sm_policy_id),
+                    pcf_resource_uri(&format!(
+                        "/npcf-smpolicycontrol/v1/sm-policies/{}",
+                        sess.sm_policy_id
+                    )),
                 )
                 .with_json_body(&answer)
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
@@ -5993,7 +5999,9 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
     SbiResponse::with_status(201)
         .with_header(
             "Location",
-            format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}"),
+            pcf_resource_uri(&format!(
+                "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
+            )),
         )
         .with_json_body(&{
             let mut context = app_session_context(&app, bound_sess.as_ref());
@@ -6474,7 +6482,7 @@ pub async fn handle_events_subscription_put(
         .with_json_body(&body)
         .unwrap_or_else(|_| SbiResponse::with_status(status));
     if created {
-        resp = resp.with_header("Location", location);
+        resp = resp.with_header("Location", pcf_resource_uri(&location));
     }
     resp
 }
@@ -8789,7 +8797,7 @@ mod tests {
         .await;
         assert_eq!(resp.status, 201);
         let loc = resp.http.get_header("location").expect("Location").clone();
-        assert!(loc.starts_with("/npcf-ue-policy-control/v1/policies/"));
+        assert!(path_of_location_for_test(&loc).starts_with("/npcf-ue-policy-control/v1/policies/"));
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
         assert_eq!(body["suppFeat"], "0");
@@ -13270,8 +13278,8 @@ mod tests {
         .await;
         assert_eq!(resp.status, 201, "first PUT creates the subresource");
         assert_eq!(
-            resp.http.headers.get("location").map(String::as_str),
-            Some(ev_path.as_str())
+            resp.http.headers.get("location"),
+            Some(&expected_resource_uri_for_test(&ev_path))
         );
         // A second PUT modifies rather than creates.
         let resp = pcf_sbi_request_handler(make_request(
@@ -15050,7 +15058,7 @@ mod tests {
             .headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| path_of_location_for_test(v))
             .expect("201 must carry a Location header (TS 29.523)");
         assert!(
             location.starts_with("/npcf-eventexposure/v1/subscriptions/"),
@@ -16246,12 +16254,8 @@ mod tests {
         };
         let first = create("suppFeat", Some("0".into())).await;
         assert_eq!(first.status, 201);
-        let location = first
-            .http
-            .headers
-            .get("location")
-            .expect("Location")
-            .clone();
+        let location = first.http.headers.get("location").expect("Location");
+        let location = path_of_location_for_test(location);
 
         let json = |v: serde_json::Value| Some(v);
         let (missing, incorrect) = ("MANDATORY_IE_MISSING", "MANDATORY_IE_INCORRECT");
