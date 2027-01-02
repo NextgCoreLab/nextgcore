@@ -4,10 +4,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::security::SbiProfile;
 use nextgcore_sbi::server::SbiServer;
-use nextgcore_sbi::test_support::down_port;
+use nextgcore_sbi::test_support::{down_port, SilentAddress};
 
 use crate::next_hop::{NextHopScpYaml, NextHops, Plmn};
 use crate::next_hop_tests::{all_through, cause, discovery, serve, udm, Peer};
@@ -198,6 +199,77 @@ async fn an_open_circuit_is_no_attempt_3078() {
     let response = scp.handle(once()).await;
     assert_eq!(response.status, 200);
     producer.one();
+}
+
+/// An SCP with a server, and a consumer that waits half a second for it.
+async fn with_impatient_consumer(config: ScpProxyConfig) -> (SbiServer, SbiClient) {
+    let scp = Arc::new(ScpProxy::new(ScpProxyConfig {
+        sbi_profile: SbiProfile::Dev,
+        connect_timeout: Duration::from_secs(1),
+        ..config
+    }));
+    let (server, port) = serve(move |request| {
+        let scp = scp.clone();
+        async move { scp.handle(request).await }
+    })
+    .await;
+    let config = SbiClientConfig::new("127.0.0.1", port);
+    let consumer = SbiClient::new(config.with_request_timeout(Duration::from_millis(500)));
+    (server, consumer)
+}
+
+/// #4135: a consumer that gives up before the SCP does. The SCP still finds out that the
+/// producer cannot be reached, and the next request goes to another one.
+#[tokio::test]
+async fn a_dead_producer_is_noted_although_the_consumer_gave_up_4135() {
+    let (silent, producer) = (SilentAddress::start().await, Peer::ok().await);
+    let nrf = nrf_with(&[silent.port, producer.port]).await;
+    let (_server, consumer) = with_impatient_consumer(ScpProxyConfig {
+        nrf_uri: Some(nrf.uri()),
+        circuit_failure_threshold: 2,
+        ..ScpProxyConfig::default()
+    })
+    .await;
+    let mut given_up = 0;
+    while consumer.send_request(discovery("UDM")).await.is_err() {
+        given_up += 1;
+        assert!(given_up < 8, "the SCP does not learn of the dead producer");
+        assert!(producer.take().is_empty());
+        // Longer than the SCP takes to find out.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    assert_eq!(given_up, 2);
+    producer.one();
+}
+
+/// #4135: a producer that can be reached and takes longer than the consumer waits is not down,
+/// and it gets each request once.
+#[tokio::test]
+async fn a_slow_producer_is_not_noted_when_the_consumer_gave_up_4135() {
+    let got = Arc::new(Mutex::new(0));
+    let count = got.clone();
+    let (_slow, slow) = serve(move |_| {
+        *count.lock().unwrap() += 1;
+        async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            SbiResponse::ok()
+        }
+    })
+    .await;
+    let other = Peer::ok().await;
+    let nrf = nrf_with(&[slow, other.port]).await;
+    let (_server, consumer) = with_impatient_consumer(ScpProxyConfig {
+        nrf_uri: Some(nrf.uri()),
+        circuit_failure_threshold: 1,
+        ..ScpProxyConfig::default()
+    })
+    .await;
+    for n in 1..=3 {
+        assert!(consumer.send_request(discovery("UDM")).await.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(*got.lock().unwrap(), n);
+    }
+    assert!(other.take().is_empty());
 }
 
 /// #3647: a consumer that wants no retries learns which producer it was, also when the SCP

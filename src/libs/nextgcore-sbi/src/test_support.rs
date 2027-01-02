@@ -497,6 +497,43 @@ impl Deadline {
     }
 }
 
+/// An address where a connect gets no answer at all, as that of a pod that is gone, for as
+/// long as this is kept: nobody takes the connections, and there is no room for another one.
+#[cfg(feature = "test-support")]
+pub struct SilentAddress {
+    /// The port, on 127.0.0.1.
+    pub port: u16,
+    _full: (
+        tokio::net::TcpListener,
+        Vec<tokio::task::JoinHandle<std::io::Result<tokio::net::TcpStream>>>,
+    ),
+}
+
+#[cfg(feature = "test-support")]
+impl SilentAddress {
+    /// Fill the queue of a listener until a connect hangs.
+    pub async fn start() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket.bind(([127, 0, 0, 1], 0).into()).expect("a port");
+        let listener = socket.listen(1).expect("a listener");
+        let at = listener.local_addr().expect("its address");
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let connect = tokio::spawn(tokio::net::TcpStream::connect(at));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let is_full = !connect.is_finished();
+            held.push(connect);
+            if is_full {
+                return Self {
+                    port: at.port(),
+                    _full: (listener, held),
+                };
+            }
+        }
+        panic!("the listener takes all connections");
+    }
+}
+
 /// #2385: an HTTP/2 peer that receives each request and then resets its stream
 /// (`RST_STREAM` INTERNAL_ERROR) without answering. The request reached the
 /// peer, which may have processed it, so a client sees a failure after send,

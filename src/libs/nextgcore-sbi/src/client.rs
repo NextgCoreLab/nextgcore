@@ -1121,6 +1121,13 @@ impl SbiClient {
         .await
     }
 
+    /// Whether the peer can be connected to now: an error is that of the attempt. Nothing is
+    /// sent, and a new connection is kept for the next request.
+    pub async fn reach(&self) -> SbiResult<()> {
+        self.get_connection(self.request_deadline()).await?;
+        Ok(())
+    }
+
     /// When a request sent now is given up. Sent to another producer, or again by the
     /// [`RetryPolicy`], it starts anew.
     pub(crate) fn request_deadline(&self) -> tokio::time::Instant {

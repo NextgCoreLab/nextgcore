@@ -3841,7 +3841,8 @@ fn t8_loss_of_connect_reason(reason: &serde_json::Value) -> Option<u8> {
 
 /// Build the TS 29.122 §5.3 MonitoringNotification forwarded to the AF's
 /// notificationDestination from a producer notification body (AMF
-/// `AmfEventNotification.reportList` or UDM Nudm_EE `reportList`).
+/// `AmfEventNotification.reportList`, or the bare list of a UDM, which one that is not yet
+/// updated has in a `reportList` too).
 ///
 /// # Each report keeps the event it reports (issue #1439)
 ///
@@ -3897,7 +3898,8 @@ fn build_monitoring_notification(
     let mut forwarded = Vec::new();
     let report_list = producer_body
         .get("reportList")
-        .and_then(|v| v.as_array())
+        .unwrap_or(producer_body)
+        .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
     for report in report_list {
@@ -8964,7 +8966,7 @@ mod tests {
     /// (it used to yield one bare report of the subscribed type).
     ///
     /// The bodies are the shapes udmd and amfd actually send: udmd
-    /// `notify::build_monitoring_report` (`reportList[].eventType`) and amfd
+    /// `notify::build_monitoring_report` (`[].eventType`) and amfd
     /// `fire_ue_event` (`reportList[].type`).
     ///
     /// Revert-verified: stamping `sub.monitoring_type` on every report again (the
@@ -8979,13 +8981,11 @@ mod tests {
         )
         .with_af_target(Some(AfTarget::Msisdn("491700000003".to_string())));
         let udm = |event: &str| {
-            serde_json::json!({
-                "reportList": [{
-                    "referenceId": "1",
-                    "eventType": event,
-                    "report": {"supi": "imsi-001010000000003", "timeStamp": "2026-11-12T00:00:00Z"},
-                }]
-            })
+            serde_json::json!([{
+                "referenceId": 1,
+                "eventType": event,
+                "timeStamp": "2026-11-12T00:00:00Z",
+            }])
         };
         let mismatched = DROPPED_PRODUCER_REPORTS.get(&["mismatched_type"]);
         let unrecognised = DROPPED_PRODUCER_REPORTS.get(&["unrecognised_type"]);
@@ -9021,7 +9021,7 @@ mod tests {
         // The real loss of connectivity from the UDM is forwarded, with its
         // TS 29.503 LossConnectivityReport reason.
         let mut loc = udm("LOSS_OF_CONNECTIVITY");
-        loc["reportList"][0]["report"]["lossOfConnectReason"] = serde_json::json!("DEREGISTERED");
+        loc[0]["report"] = serde_json::json!({"lossOfConnectReason": "DEREGISTERED"});
         let notification =
             build_monitoring_notification(&sub, &loc).expect("a matching UDM report is forwarded");
         let reports = notification["monitoringEventReports"].as_array().unwrap();
@@ -9078,10 +9078,11 @@ mod tests {
         for (reason, want) in cases {
             let amf = serde_json::json!({"reportList": [{"type": "LOSS_OF_CONNECTIVITY",
                 "state": {"active": true}, "lossOfConnectReason": reason}]});
-            let udm = serde_json::json!({"reportList": [{"referenceId": "1",
+            let udm = serde_json::json!([{"referenceId": 1,
                 "eventType": "LOSS_OF_CONNECTIVITY", "timeStamp": "2026-11-16T00:00:00Z",
-                "report": {"lossOfConnectReason": reason}}]});
-            for body in [amf, udm] {
+                "report": {"lossOfConnectReason": reason}}]);
+            let older_udm = serde_json::json!({ "reportList": udm });
+            for body in [amf, udm, older_udm] {
                 let notification = build_monitoring_notification(&sub, &body)
                     .unwrap_or_else(|| panic!("a LoC report is forwarded: {body}"));
                 let report = &notification["monitoringEventReports"][0];
@@ -9115,16 +9116,15 @@ mod tests {
             ("UE_REACHABILITY_FOR_DATA", "DATA"),
             ("UE_REACHABILITY_FOR_SMS", "SMS"),
         ] {
-            let body =
-                serde_json::json!({"reportList": [{"referenceId": "1", "eventType": event}]});
+            let body = serde_json::json!([{"referenceId": 1, "eventType": event}]);
             let notification = build_monitoring_notification(&sub, &body)
                 .unwrap_or_else(|| panic!("{event} is a UE_REACHABILITY report"));
             let report = &notification["monitoringEventReports"][0];
             assert_eq!(report["monitoringType"], "UE_REACHABILITY");
             assert_eq!(report["reachabilityType"], reachability);
         }
-        let loc = serde_json::json!({"reportList": [{"referenceId": "1", "eventType": "LOSS_OF_CONNECTIVITY",
-            "report": {"lossOfConnectReason": "DEREGISTERED"}}]});
+        let loc = serde_json::json!([{"referenceId": 1, "eventType": "LOSS_OF_CONNECTIVITY",
+            "report": {"lossOfConnectReason": "DEREGISTERED"}}]);
         assert_eq!(build_monitoring_notification(&sub, &loc), None);
     }
 
@@ -9568,19 +9568,24 @@ mod tests {
 
                 let post = |event: &str, reason: Option<&str>| {
                     let mut report = serde_json::json!({
-                        "referenceId": "1",
+                        "referenceId": 1,
                         "eventType": event,
-                        "report": {"supi": "imsi-001010000001439", "timeStamp": "2026-11-12T00:00:00Z"},
+                        "timeStamp": "2026-11-12T00:00:00Z",
                     });
                     if let Some(r) = reason {
                         report["report"]["lossOfConnectReason"] = serde_json::json!(r);
                     }
                     SbiRequest::post("/nnef-eventexposure/v1/notify/sub-1439")
-                        .with_json_body(&serde_json::json!({"reportList": [report]}))
+                        .with_json_body(&serde_json::json!([report]))
                         .expect("serialize")
                 };
                 for event in ["UE_REACHABILITY_FOR_DATA", "PDN_CONNECTIVITY_STATUS"] {
-                    let response = handle_producer_notification("sub-1439", Some(token.as_str()), &post(event, None)).await;
+                    let response = handle_producer_notification(
+                        "sub-1439",
+                        Some(token.as_str()),
+                        &post(event, None),
+                    )
+                    .await;
                     assert_eq!(response.status, 204, "{event}");
                 }
                 let response = handle_producer_notification(

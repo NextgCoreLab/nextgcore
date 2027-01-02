@@ -1580,7 +1580,7 @@ mod tests {
     fn udm_raised(seen: &Seen) -> usize {
         bodies(seen)
             .iter()
-            .filter(|b| b["reportList"][0].get("eventType").is_some())
+            .filter(|b| b[0].get("eventType").is_some())
             .count()
     }
 
@@ -2237,10 +2237,10 @@ mod tests {
             crate::notify_queue::wait_idle(supi).await;
             assert_eq!(udm_raised(&seen), n + 1);
             let last = bodies(&seen).pop().expect("a report");
-            let report = &last["reportList"][0];
+            let report = &last[0];
             assert_eq!(report["eventType"], "UE_REACHABILITY_FOR_SMS");
             assert_eq!(
-                report["report"],
+                report["reachabilityForSmsReport"],
                 json!({ "smsfAccessType": access.access_type() })
             );
         }
@@ -3982,7 +3982,7 @@ mod tests {
         crate::notify_queue::wait_idle(supi).await;
         let got = bodies(&nef_seen);
         assert_eq!(got.len(), 1, "{got:?}");
-        let report = &got[0]["reportList"][0];
+        let report = &got[0][0];
         assert_eq!(report["eventType"], "LOSS_OF_CONNECTIVITY");
         assert_eq!(report["referenceId"], "loc");
         assert!(report["timeStamp"].is_string(), "{report}");
