@@ -276,6 +276,7 @@ async fn a_connected_ues_immediate_reports_say_reachable_and_connected() {
 /// attached now, and Namf_MT ProvideDomainSelectionInfo its `lastActTime`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connected_ues_location_and_domain_selection_info_say_it_is_attached() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let mut server = capturing_ngap_server().await;
     let (ue, ran, supi) = (7_108_707u64, 93, "imsi-001010010870007");
     live_ue(&mut server, ue, ran, supi);

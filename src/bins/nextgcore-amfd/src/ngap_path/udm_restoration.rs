@@ -132,7 +132,7 @@ struct Registered {
     token: String,
     guami: UecmGuami,
     pei: Option<String>,
-    rat_type: &'static str,
+    access: crate::sbi_path::ServedAccess,
     synchronized: Option<i64>,
     /// It is not the time to restore it.
     waits: bool,
@@ -152,7 +152,7 @@ impl Registered {
             token: ue.amf_ue.uecm_dereg_token.clone()?,
             guami: registered_uecm_guami(&ue.amf_ue),
             pei: ue.amf_ue.pei.clone(),
-            rat_type: ue.amf_ue.rat_type(),
+            access: crate::sbi_path::ServedAccess::of(&ue.amf_ue),
             synchronized: ue.amf_ue.udm_synchronization.at,
             waits: turn == Turn::Wait,
             active: !ue.cm_idle && !ue.restored,
@@ -547,7 +547,7 @@ impl UdmRestoration {
                 &ue.token,
                 &ue.guami,
                 ue.pei.as_deref(),
-                ue.rat_type,
+                ue.access,
                 since,
             )
             .await;

@@ -9745,7 +9745,7 @@ fn handle_mt_ue_context_info(ue_context_id: &str, request: &SbiRequest) -> SbiRe
 
     // Each of them shall be there for TADS (TS 29.518 Table 6.3.6.2.3-1).
     let mut response_body = json!({
-        "supportVoPS": crate::gmm_build::IMS_VOPS_3GPP,
+        "supportVoPS": crate::gmm_build::ims_voice_over_ps(&ue) == Some(true),
         "accessType": "3GPP_ACCESS",
         "ratType": ue.rat_type(),
     });

@@ -5912,6 +5912,25 @@ pub fn ue_policy_notification_uri(supi: &str, token: Option<&str>) -> String {
     }
 }
 
+/// What a registration at the UDM says of the 3GPP access of a UE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServedAccess {
+    /// [`AmfUe::rat_type`].
+    pub rat_type: &'static str,
+    /// Whether it has voice over IMS in all tracking areas of this AMF (TS 23.501 §5.16.3.3);
+    /// `None`: not said.
+    pub ims_voice: Option<bool>,
+}
+
+impl ServedAccess {
+    pub(crate) fn of(ue: &AmfUe) -> Self {
+        Self {
+            rat_type: ue.rat_type(),
+            ims_voice: crate::gmm_build::ims_voice_over_ps(ue),
+        }
+    }
+}
+
 /// Nudm_UECM_Registration (amf3gpp-access):
 /// PUT /nudm-uecm/v1/{supi}/registrations/amf-3gpp-access (TS 29.503 5.3.2.2.2)
 ///
@@ -5921,7 +5940,7 @@ pub fn ue_policy_notification_uri(supi: &str, token: Option<&str>) -> String {
 /// initial one too (TS 24.501 §5.5.1.2.2).
 ///
 /// `pei`: the device, when it is known. UE parameters that the UE acknowledged are sent again
-/// to another one (#2790). `rat_type`: [`AmfUe::rat_type`].
+/// to another one (#2790).
 pub async fn call_udm_uecm_registration(
     udm: &Producer,
     supi: &str,
@@ -5932,7 +5951,7 @@ pub async fn call_udm_uecm_registration(
     amf_id_hex: &str,
     registration_type: Option<u8>,
     pei: Option<&str>,
-    rat_type: &str,
+    access: ServedAccess,
 ) -> SbiResult<()> {
     use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
     let guami = crate::context::UecmGuami {
@@ -5940,8 +5959,7 @@ pub async fn call_udm_uecm_registration(
         mnc: guami_plmn_mnc.to_string(),
         amf_id: amf_id_hex.to_string(),
     };
-    let mut body =
-        uecm_registration_body(supi, amf_instance_id, dereg_token, &guami, pei, rat_type);
+    let mut body = uecm_registration_body(supi, amf_instance_id, dereg_token, &guami, pei, access);
     if matches!(registration_type, Some(INITIAL | EMERGENCY)) {
         body["initialRegistrationInd"] = true.into();
     }
@@ -5964,10 +5982,10 @@ pub(crate) async fn restore_udm_uecm_registration(
     dereg_token: &str,
     guami: &crate::context::UecmGuami,
     pei: Option<&str>,
-    rat_type: &str,
+    access: ServedAccess,
     since: Option<i64>,
 ) -> SbiResult<()> {
-    let mut body = uecm_registration_body(supi, amf_instance_id, dereg_token, guami, pei, rat_type);
+    let mut body = uecm_registration_body(supi, amf_instance_id, dereg_token, guami, pei, access);
     nextgcore_sbi::data_loss::mark_as_restoration(&mut body, since);
     put_uecm_registration(udm, supi, &body).await
 }
@@ -5978,7 +5996,7 @@ fn uecm_registration_body(
     dereg_token: &str,
     guami: &crate::context::UecmGuami,
     pei: Option<&str>,
-    rat_type: &str,
+    access: ServedAccess,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
         "amfInstanceId": amf_instance_id,
@@ -5989,10 +6007,16 @@ fn uecm_registration_body(
             "plmnId": { "mcc": guami.mcc, "mnc": guami.mnc },
             "amfId": guami.amf_id,
         },
-        "ratType": rat_type,
+        "ratType": access.rat_type,
     });
     if let Some(pei) = pei {
         body["pei"] = pei.into();
+    }
+    if let Some(voice) = access.ims_voice {
+        body["imsVoPs"] = match voice {
+            true => "HOMOGENEOUS_SUPPORT".into(),
+            false => "HOMOGENEOUS_NON_SUPPORT".into(),
+        };
     }
     body
 }
@@ -8394,7 +8418,10 @@ mod tests {
             "020040",
             None,
             Some("imeisv-1234567890123456"),
-            "EUTRA",
+            ServedAccess {
+                rat_type: "EUTRA",
+                ims_voice: None,
+            },
         )
         .await
         .expect("registered");
@@ -8419,6 +8446,35 @@ mod tests {
             "{cb}"
         );
         server.stop().await.expect("stop");
+    }
+
+    /// #3866, TS 29.503 §6.2.6.2.2: `imsVoPs` is there only when it is known.
+    #[test]
+    fn a_uecm_registration_says_whether_there_is_ims_voice_3866() {
+        let guami = crate::context::UecmGuami {
+            mcc: "001".to_string(),
+            mnc: "01".to_string(),
+            amf_id: "020040".to_string(),
+        };
+        let supi = "imsi-001010000386601";
+        let body = |ims_voice| {
+            let access = ServedAccess {
+                rat_type: "NR",
+                ims_voice,
+            };
+            uecm_registration_body(supi, "amf-3866", "token", &guami, None, access)
+        };
+        let mut told = serde_json::json!({
+            "amfInstanceId": "amf-3866",
+            "deregCallbackUri": dereg_callback_uri(supi, "token"),
+            "guami": { "plmnId": { "mcc": "001", "mnc": "01" }, "amfId": "020040" },
+            "ratType": "NR",
+        });
+        assert_eq!(body(None), told);
+        told["imsVoPs"] = "HOMOGENEOUS_SUPPORT".into();
+        assert_eq!(body(Some(true)), told);
+        told["imsVoPs"] = "HOMOGENEOUS_NON_SUPPORT".into();
+        assert_eq!(body(Some(false)), told);
     }
 
     /// #1748: the Nudm_SDM subscription's `callbackReference` is absolute and ends
@@ -10581,7 +10637,10 @@ mod body_cap_tests {
                 "020040",
                 None,
                 None,
-                "NR",
+                ServedAccess {
+                    rat_type: "NR",
+                    ims_voice: None,
+                },
             )
             .await)
         })

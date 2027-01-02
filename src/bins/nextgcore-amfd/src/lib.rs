@@ -542,6 +542,8 @@ struct AmfSection {
     time: Option<TimeYaml>,
     emergency: Option<EmergencyYaml>,
     paging: Option<PagingYaml>,
+    /// TS 23.501 §5.16.3.2: tell the UEs that voice over IMS works here. Off when absent.
+    ims_voice_over_ps: Option<bool>,
     /// MICO mode for the UEs that ask for it (#3632).
     mico: Option<power_saving::Settings>,
     /// Extended DRX for the UEs that ask for it (#3632).
@@ -1299,6 +1301,7 @@ impl AmfApp {
         ctx.report_slices = amf_section.report_slices.unwrap_or(false);
         ctx.nsac_service_area = nsac_service_area(amf_section.nsac_service_area.as_deref())?;
         ctx.nsac_home_plmns = nsac_home_plmns(&amf_section.nsac_home_plmns)?;
+        ctx.ims_voice_over_ps = amf_section.ims_voice_over_ps.unwrap_or(false);
         ctx.mico = amf_section.mico.clone().unwrap_or_default();
         if let Err(why) = ctx.mico.check() {
             anyhow::bail!("amf.mico: {why}");
@@ -3046,6 +3049,7 @@ mod tests {
              report_slices: true\n  \
              nsac_service_area: ' north '\n  \
              nsac_home_plmns: [{ mcc: '262', mnc: '01' }, { mcc: '310', mnc: '260' }]\n  \
+             ims_voice_over_ps: true\n  \
              mico: { enabled: false, max_t3512: 7200 }\n  \
              extended_drx: { max_cycle_ms: 20480, paging_time_window_ms: 5120 }\n  \
              slice_group_priority:\n    - { nsag_id: 7, priority: 0 }\n    \
@@ -3122,6 +3126,13 @@ mod tests {
             homes(),
             both.map(|(mcc, mnc)| context::PlmnId::new(mcc, mnc))
         );
+        // #3866
+        let voice = || {
+            let ctx = context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.ims_voice_over_ps
+        };
+        assert!(voice());
         // #3632
         let mico = || {
             let ctx = context::amf_self();
@@ -3220,6 +3231,7 @@ mod tests {
             .expect("loads");
         remove_fixture(&path);
         assert!(!policy());
+        assert!(!voice());
         assert_eq!(capacity(), 255);
         assert!(namf_server::inter_amf_handover::is_on());
         assert!(!namf_server::handover_to_amf::derives_kamf());

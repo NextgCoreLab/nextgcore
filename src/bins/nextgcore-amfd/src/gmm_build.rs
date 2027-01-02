@@ -472,8 +472,19 @@ pub(crate) fn gprs_timer2(seconds: u64) -> Option<nextgcore_types::GprsTimer2> {
     })
 }
 
-/// Whether IMS voice over a PS session is supported in the registration area of a UE.
-pub(crate) const IMS_VOPS_3GPP: bool = false;
+/// Whether IMS voice over a PS session is supported for `ue` over 3GPP access (TS 23.501
+/// §5.16.3.2); `None` with `amf.ims_voice_over_ps` off.
+///
+/// The setting is for all tracking areas of this AMF. A roamer has no such voice: it needs a
+/// roaming agreement for it with the home PLMN, and there is no setting for one.
+pub(crate) fn ims_voice_over_ps(ue: &AmfUe) -> Option<bool> {
+    let ctx = crate::context::amf_self();
+    let on = ctx
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .ims_voice_over_ps;
+    on.then(|| !crate::operator_barring::is_roaming(ue))
+}
 
 pub fn build_registration_accept(amf_ue: &AmfUe) -> Option<Vec<u8>> {
     build_registration_accept_for_sessions(amf_ue, None, None, 0)
@@ -602,24 +613,25 @@ pub fn build_registration_accept_for_sessions(
 
     // 5GS network feature support (IEI 0x21, TS 24.501 §9.11.3.5), carrying IWK N26.
     //
-    // Emitted ONLY to a UE that claimed S1 mode, because that is what §5.5.1.2.4
+    // IWK N26 is ONLY for a UE that claimed S1 mode, because that is what §5.5.1.2.4
     // says: "If the UE included S1 mode supported indication in the REGISTRATION
     // REQUEST message, the AMF supporting interworking with EPS shall set the IWK N26
-    // bit". A UE that never asked gets the IE omitted rather than a bit it has no use
-    // for. `gmm_capability.s1_mode` is populated by the live registration parser
+    // bit". A UE that never asked has the bit 0, and without
+    // `amf.ims_voice_over_ps` no IE. `gmm_capability.s1_mode` is populated by the live registration parser
     // (`ngap_path::parse_registration_request_pdu`), which is where #116's criterion 2
     // had to land: the `gmm_handler` parser its text cites has only test callers.
-    let network_feature_support = if amf_ue.gmm_capability.s1_mode {
-        Some(nextgcore_nas::interworking::FiveGsNetworkFeatureSupport {
-            iwk_n26: iwk_n26_posture(),
-            // IMS voice over PS is not offered by this core: there is no IMS leg, and
-            // claiming it would have a UE attempt voice over a PS session that cannot
-            // carry it. Omitted as false rather than left unstated.
-            ims_vops_3gpp: IMS_VOPS_3GPP,
-        })
-    } else {
-        None
-    };
+    let s1_mode = amf_ue.gmm_capability.s1_mode;
+    let voice = ims_voice_over_ps(amf_ue);
+    let network_feature_support = (s1_mode || voice.is_some()).then(|| {
+        nextgcore_nas::interworking::FiveGsNetworkFeatureSupport {
+            iwk_n26: match s1_mode {
+                true => iwk_n26_posture(),
+                // The one that is the bit 0.
+                false => nextgcore_nas::interworking::Iwk26::N26Supported,
+            },
+            ims_vops_3gpp: voice == Some(true),
+        }
+    });
 
     let msg =
         nextgcore_msg::FiveGmmMessage::RegistrationAccept(nextgcore_msg::RegistrationAccept {
@@ -651,6 +663,32 @@ pub fn build_registration_accept_for_sessions(
             nssrg_information: None,
         });
     Some(nextgcore_msg::build_5gmm_message(&msg).to_vec())
+}
+
+/// `amf.ims_voice_over_ps` is on until this is dropped. For a test that holds `CONTEXT_GUARD`.
+#[cfg(test)]
+pub(crate) struct ImsVoiceOn(());
+
+#[cfg(test)]
+impl ImsVoiceOn {
+    pub(crate) fn new() -> Self {
+        Self::set(true);
+        Self(())
+    }
+
+    fn set(on: bool) {
+        let ctx = crate::context::amf_self();
+        ctx.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .ims_voice_over_ps = on;
+    }
+}
+
+#[cfg(test)]
+impl Drop for ImsVoiceOn {
+    fn drop(&mut self) {
+        Self::set(false);
+    }
 }
 
 /// The interworking posture this AMF can honestly advertise (TS 24.501 §9.11.3.5).
@@ -2468,6 +2506,51 @@ mod tests {
              AMF has no N26 leg. A 0x00 here would tell the UE the opposite (that N26 \
              exists and it must use single-registration mode)"
         );
+    }
+
+    /// #3866, TS 24.501 Table 9.11.3.5.1: bit 1 of octet 3 is the voice over IMS, and bit 7 is
+    /// only for a UE with S1 mode. Without the setting the message is the one from before.
+    #[test]
+    fn the_registration_accept_says_whether_there_is_ims_voice_3866() {
+        let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
+        let (ours, other) = (
+            crate::context::PlmnId::new("001", "01"),
+            crate::context::PlmnId::new("999", "70"),
+        );
+        let mut ue = create_test_amf_ue();
+        ue.next_guti.tmsi = 0;
+        ue.nr_tai = crate::context::Tai5gs {
+            plmn_id: ours.clone(),
+            tac: 0x010203,
+        };
+        let with = |ie: &[u8]| {
+            let head = [0x7e, 0x00, 0x42, 0x01, 0x01, 0x54, 0x07];
+            let tai = [0x00, 0x00, 0xf1, 0x10, 0x01, 0x02, 0x03];
+            Some([&head[..], &tai, ie, &[0x5e, 0x01, 0xa9]].concat())
+        };
+        let mut told = |home: &crate::context::PlmnId, s1_mode, n26| {
+            ue.home_plmn_id = home.clone();
+            ue.gmm_capability.s1_mode = s1_mode;
+            crate::n26_path::set_for_test(n26);
+            let accept = build_registration_accept(&ue);
+            crate::n26_path::set_for_test(false);
+            accept
+        };
+        // Whether the UE has S1 mode, and whether this AMF has N26.
+        for home in [&ours, &other] {
+            assert_eq!(told(home, false, false), with(&[]));
+            assert_eq!(told(home, false, true), with(&[]));
+            assert_eq!(told(home, true, false), with(&[0x21, 0x01, 0x40]));
+            assert_eq!(told(home, true, true), with(&[0x21, 0x01, 0x00]));
+        }
+        let _on = ImsVoiceOn::new();
+        assert_eq!(told(&ours, false, false), with(&[0x21, 0x01, 0x01]));
+        assert_eq!(told(&ours, false, true), with(&[0x21, 0x01, 0x01]));
+        assert_eq!(told(&ours, true, false), with(&[0x21, 0x01, 0x41]));
+        assert_eq!(told(&ours, true, true), with(&[0x21, 0x01, 0x01]));
+        // A roamer: no agreement with its home PLMN is known.
+        assert_eq!(told(&other, false, false), with(&[0x21, 0x01, 0x00]));
+        assert_eq!(told(&other, true, false), with(&[0x21, 0x01, 0x40]));
     }
 
     /// The posture follows the runtime switch, in BOTH directions, with the right polarity
