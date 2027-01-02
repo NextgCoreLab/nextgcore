@@ -595,8 +595,6 @@ pub struct AmfContext {
     pub nsac_service_area: Option<String>,
     /// `amf.nsac_home_plmns` (#4020).
     pub nsac_home_plmns: Vec<PlmnId>,
-    /// `amf.ims_voice_over_ps`: the UEs are told that voice over IMS works here (#3866).
-    pub ims_voice_over_ps: bool,
     /// `amf.mico`.
     pub mico: crate::power_saving::Settings,
     /// `amf.extended_drx`.
@@ -1844,7 +1842,6 @@ impl AmfContext {
             report_slices: false,
             nsac_service_area: None,
             nsac_home_plmns: Vec::new(),
-            ims_voice_over_ps: false,
             mico: Default::default(),
             extended_drx: Default::default(),
             slice_group_priority: Default::default(),

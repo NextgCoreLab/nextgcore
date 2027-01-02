@@ -80,3 +80,31 @@ async fn all_are_told_the_same_of_ims_voice_3866() {
     }
     udm.stop().await.expect("stop");
 }
+
+/// The restoration looks at a UE while the store is locked. Who holds the context may wait for
+/// the store, so this look must not wait for the context. Also not for a record without the GUAMI
+/// of its registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_look_at_a_registered_ue_does_not_lock_the_context_3866() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let mut server = capturing_ngap_server().await;
+    let id = 38_660_010;
+    live_ue(&mut server, id, 3_876, "imsi-001010038660010");
+    server.ue_auth_state.with_mut(id, |s| {
+        s.amf_ue.uecm_dereg_token = Some("token".to_string());
+        s.amf_ue.uecm_guami = None;
+    });
+    let ue = server.ue_auth_state.get(id).expect("the UE");
+    let (done, looked) = std::sync::mpsc::channel();
+    let in_time = {
+        let ctx = crate::context::amf_self();
+        let _held = ctx.write().unwrap_or_else(|e| e.into_inner());
+        std::thread::spawn(move || {
+            let found = super::udm_restoration::Registered::of(id, &ue).is_some();
+            let _ = done.send(found);
+        });
+        looked.recv_timeout(Duration::from_secs(5))
+    };
+    assert_eq!(in_time, Ok(true));
+    server.forget_ue(id);
+}

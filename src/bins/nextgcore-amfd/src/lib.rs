@@ -1301,7 +1301,7 @@ impl AmfApp {
         ctx.report_slices = amf_section.report_slices.unwrap_or(false);
         ctx.nsac_service_area = nsac_service_area(amf_section.nsac_service_area.as_deref())?;
         ctx.nsac_home_plmns = nsac_home_plmns(&amf_section.nsac_home_plmns)?;
-        ctx.ims_voice_over_ps = amf_section.ims_voice_over_ps.unwrap_or(false);
+        gmm_build::set_ims_voice_over_ps(amf_section.ims_voice_over_ps.unwrap_or(false));
         ctx.mico = amf_section.mico.clone().unwrap_or_default();
         if let Err(why) = ctx.mico.check() {
             anyhow::bail!("amf.mico: {why}");
@@ -3127,11 +3127,7 @@ mod tests {
             both.map(|(mcc, mnc)| context::PlmnId::new(mcc, mnc))
         );
         // #3866
-        let voice = || {
-            let ctx = context::amf_self();
-            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-            ctx.ims_voice_over_ps
-        };
+        let voice = || gmm_build::ims_voice_over_ps(&Default::default()).is_some();
         assert!(voice());
         // #3632
         let mico = || {

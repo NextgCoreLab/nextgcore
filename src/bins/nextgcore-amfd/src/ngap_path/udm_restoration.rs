@@ -127,10 +127,12 @@ pub(super) fn turn_of(ue: &UeNasContext) -> Turn {
 }
 
 /// A UE that is registered at the UDM, as the store has it now.
-struct Registered {
+pub(super) struct Registered {
     record: u64,
     token: String,
-    guami: UecmGuami,
+    /// As the record has it, and where the UE is, for [`Self::guami`].
+    kept_guami: Option<UecmGuami>,
+    plmn: PlmnId,
     pei: Option<String>,
     access: crate::sbi_path::ServedAccess,
     synchronized: Option<i64>,
@@ -142,7 +144,9 @@ struct Registered {
 }
 
 impl Registered {
-    fn of(record: u64, ue: &UeNasContext) -> Option<Self> {
+    /// The store of the UEs is locked meanwhile, so this must not lock the context: others hold
+    /// the context and then lock the store.
+    pub(super) fn of(record: u64, ue: &UeNasContext) -> Option<Self> {
         let turn = turn_of(ue);
         if turn == Turn::Never {
             return None;
@@ -150,7 +154,8 @@ impl Registered {
         Some(Self {
             record,
             token: ue.amf_ue.uecm_dereg_token.clone()?,
-            guami: registered_uecm_guami(&ue.amf_ue),
+            kept_guami: ue.amf_ue.uecm_guami.clone(),
+            plmn: ue.amf_ue.nr_tai.plmn_id.clone(),
             pei: ue.amf_ue.pei.clone(),
             access: crate::sbi_path::ServedAccess::of(&ue.amf_ue),
             synchronized: ue.amf_ue.udm_synchronization.at,
@@ -159,6 +164,13 @@ impl Registered {
             subscription: ue.sdm_subscription_id.clone(),
             subscription_token: ue.amf_ue.sdm_notify_token.clone(),
         })
+    }
+
+    /// The GUAMI of its registration, as [`registered_uecm_guami`]. Not while the store is
+    /// locked.
+    fn guami(&self) -> UecmGuami {
+        let kept = self.kept_guami.clone();
+        kept.unwrap_or_else(|| own_uecm_guami(&self.plmn))
     }
 
     /// Its registration, if the UDM lost what it had until now.
@@ -513,8 +525,8 @@ impl UdmRestoration {
             let Some(ue) = ue else {
                 // The UE left while its registration was given again.
                 if let Some(sent) = sent.take().or_else(|| unpurged.take()) {
-                    let ended =
-                        crate::sbi_path::call_udm_uecm_deregistration(&udm, supi, &sent.guami);
+                    let guami = sent.guami();
+                    let ended = crate::sbi_path::call_udm_uecm_deregistration(&udm, supi, &guami);
                     if let Err(e) = ended.await {
                         log::warn!("A UE left while it was restored, and its purge failed: {e}");
                         if let Some(wait) = crate::sbi_path::peer_update_retry_wait(purges, &e) {
@@ -545,7 +557,7 @@ impl UdmRestoration {
                 supi,
                 &instance,
                 &ue.token,
-                &ue.guami,
+                &ue.guami(),
                 ue.pei.as_deref(),
                 ue.access,
                 since,

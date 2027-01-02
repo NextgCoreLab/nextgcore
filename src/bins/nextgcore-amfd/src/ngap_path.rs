@@ -28071,6 +28071,11 @@ fn amf_instance_id() -> String {
 
 /// The GUAMI this AMF serves `amf_ue` under.
 fn own_guami(amf_ue: &AmfUe) -> (PlmnId, crate::context::AmfId) {
+    own_guami_in(&amf_ue.nr_tai.plmn_id)
+}
+
+/// [`own_guami`] for a UE in `plmn`. It locks the context.
+fn own_guami_in(plmn: &PlmnId) -> (PlmnId, crate::context::AmfId) {
     let ctx_arc = crate::context::amf_self();
     // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`, which cannot
     // poison, so bailing here would be a new failure mode rather than a preserved one
@@ -28079,7 +28084,7 @@ fn own_guami(amf_ue: &AmfUe) -> (PlmnId, crate::context::AmfId) {
     match ctx.served_guami.first() {
         Some(g) => (g.plmn_id.clone(), g.amf_id.clone()),
         None => (
-            amf_ue.nr_tai.plmn_id.clone(),
+            plmn.clone(),
             crate::context::AmfId {
                 region: 2,
                 set: 1,
@@ -28125,10 +28130,14 @@ fn uecm_guami(plmn: &PlmnId, amf_id: &crate::context::AmfId) -> crate::context::
 /// The GUAMI of `amf_ue`'s registration at the UDM. A record written before it was kept has
 /// none, and was registered with this AMF's own.
 pub(crate) fn registered_uecm_guami(amf_ue: &AmfUe) -> crate::context::UecmGuami {
-    amf_ue.uecm_guami.clone().unwrap_or_else(|| {
-        let (plmn, amf_id) = own_guami(amf_ue);
-        uecm_guami(&plmn, &amf_id)
-    })
+    let kept = amf_ue.uecm_guami.clone();
+    kept.unwrap_or_else(|| own_uecm_guami(&amf_ue.nr_tai.plmn_id))
+}
+
+/// [`own_guami_in`] as the UDM is given it.
+fn own_uecm_guami(plmn: &PlmnId) -> crate::context::UecmGuami {
+    let (plmn, amf_id) = own_guami_in(plmn);
+    uecm_guami(&plmn, &amf_id)
 }
 
 /// Nudm_UECM_Registration (amf-3gpp-access) for `amf_ue` under this AMF's

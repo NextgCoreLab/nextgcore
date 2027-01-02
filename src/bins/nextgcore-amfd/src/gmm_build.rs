@@ -4,6 +4,7 @@
 
 use crate::context::{AmfUe, Guti5gs, NEXTGCORE_AUTN_LEN};
 use bytes::{BufMut, BytesMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 // nas-06: the conformant 5GMM encoder library. amfd is migrating its hand-rolled
 // builders onto nextgcore-nas message-by-message (Phase 1 = the cause-only builders).
 use nextgcore_nas::common::types as nextgcore_types;
@@ -472,17 +473,21 @@ pub(crate) fn gprs_timer2(seconds: u64) -> Option<nextgcore_types::GprsTimer2> {
     })
 }
 
+/// `amf.ims_voice_over_ps`, set at the start (#3866). Not in the context: it is asked for while
+/// the store of the UEs is locked, and others lock the store while they hold the context.
+static IMS_VOICE_OVER_PS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_ims_voice_over_ps(on: bool) {
+    IMS_VOICE_OVER_PS.store(on, Ordering::Relaxed);
+}
+
 /// Whether IMS voice over a PS session is supported for `ue` over 3GPP access (TS 23.501
 /// §5.16.3.2); `None` with `amf.ims_voice_over_ps` off.
 ///
 /// The setting is for all tracking areas of this AMF. A roamer has no such voice: it needs a
 /// roaming agreement for it with the home PLMN, and there is no setting for one.
 pub(crate) fn ims_voice_over_ps(ue: &AmfUe) -> Option<bool> {
-    let ctx = crate::context::amf_self();
-    let on = ctx
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .ims_voice_over_ps;
+    let on = IMS_VOICE_OVER_PS.load(Ordering::Relaxed);
     on.then(|| !crate::operator_barring::is_roaming(ue))
 }
 
@@ -672,22 +677,15 @@ pub(crate) struct ImsVoiceOn(());
 #[cfg(test)]
 impl ImsVoiceOn {
     pub(crate) fn new() -> Self {
-        Self::set(true);
+        set_ims_voice_over_ps(true);
         Self(())
-    }
-
-    fn set(on: bool) {
-        let ctx = crate::context::amf_self();
-        ctx.write()
-            .unwrap_or_else(|e| e.into_inner())
-            .ims_voice_over_ps = on;
     }
 }
 
 #[cfg(test)]
 impl Drop for ImsVoiceOn {
     fn drop(&mut self) {
-        Self::set(false);
+        set_ims_voice_over_ps(false);
     }
 }
 
