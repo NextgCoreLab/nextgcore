@@ -13,6 +13,8 @@
 #   VOICE_SCSCF_HOST    default scscf.$VOICE_REALM; the HSS has the same pcscf icscf scscf
 #   VOICE_HSS_HOST      name, default hss.$VOICE_REALM                   icscf scscf
 #   VOICE_HSS_PORT      default 3868                                     icscf scscf
+#   VOICE_DIAMETER_ID   Origin-Host, default <part>.$VOICE_REALM; the HSS    icscf scscf
+#                       takes Cx from the peers that it knows by this name
 #   VOICE_DNN           default ims                                      pcscf
 #   VOICE_AF_INSTANCE_ID  the NF instance ID in the certificate          pcscf proxy
 #   VOICE_SBI_ADDR      the address for the callbacks of the PCF         pcscf proxy
@@ -131,7 +133,8 @@ else
   else
     VOICE_HSS_HOST="${VOICE_HSS_HOST:-hss.$VOICE_REALM}"; is_name "$VOICE_HSS_HOST" || die "VOICE_HSS_HOST is not a name"
     VOICE_HSS_PORT="${VOICE_HSS_PORT:-3868}"; port VOICE_HSS_PORT
-    put HSS_HOST "$VOICE_HSS_HOST"; put HSS_PORT "$VOICE_HSS_PORT"; put DIAMETER_ID "$ROLE.$VOICE_REALM"
+    VOICE_DIAMETER_ID="${VOICE_DIAMETER_ID:-$ROLE.$VOICE_REALM}"; is_name "$VOICE_DIAMETER_ID" || die "VOICE_DIAMETER_ID is not a name"
+    put HSS_HOST "$VOICE_HSS_HOST"; put HSS_PORT "$VOICE_HSS_PORT"; put DIAMETER_ID "$VOICE_DIAMETER_ID"
     files+=(core-side.cfg cdp.xml)
   fi
 fi

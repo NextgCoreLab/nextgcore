@@ -79,7 +79,8 @@ class Setup:
         return dict(PATH=os.environ["PATH"], VOICE_REALM=self.realm, VOICE_LISTEN_ADDR=listen,
                     VOICE_UE_NETS=self.ue_net, VOICE_CORE_NETS=self.core_net, VOICE_SBI_ADDR=self.sbi,
                     VOICE_AF_INSTANCE_ID=AF, VOICE_NRF_URL="https://nrf:7777", VOICE_PCF_URL="https://pcf:7778",
-                    VOICE_TLS_DIR="/tls", VOICE_DNN="ims")
+                    VOICE_TLS_DIR="/tls", VOICE_DNN="ims",
+                    **(dict(VOICE_DIAMETER_ID="cx-peer.example.net") if role == "scscf" else {}))
 
     def network(self):
         sh("ip", "link", "set", "lo", "up", check=True)
@@ -145,6 +146,7 @@ def rendering():
             ("icscf", dict(VOICE_CORE_NETS=None), "VOICE_CORE_NETS"),
             ("scscf", dict(VOICE_HSS_PORT="70000"), "VOICE_HSS_PORT"),
             ("scscf", dict(VOICE_SCSCF_HOST="a|b"), "VOICE_SCSCF_HOST"),
+            ("icscf", dict(VOICE_DIAMETER_ID='a"b'), "VOICE_DIAMETER_ID"),
             ("pcscf", dict(VOICE_AF_INSTANCE_ID="x"), "VOICE_AF_INSTANCE_ID"),
             ("proxy", dict(VOICE_AF_INSTANCE_ID=AF[:-1] + "1"), "certificate does not name"),
             ("proxy", dict(VOICE_PCF_URL="pcf:7777"), "VOICE_PCF_URL"),
@@ -450,6 +452,8 @@ def calls(s):
     check(f"{n}: an old SQN is repaired", code(b.register(auts=True)) == 200 and "resync" in core.hss.seen)
     check(f"{n}: a wrong response is refused", code(Ue(s, 0, 5071).register(secret=b"wrong")) == 403)
 
+    check(f"{n}: the HSS sees the default Origin-Host and the one that was set",
+          core.hss.peers == {f"icscf.{s.realm}", "cx-peer.example.net"}, core.hss.peers)
     # Calls and N5
     for to, what in ((b.impu, "sip"), (f"tel:+{b.number}", "tel")):
         posts, dels = len(core.n5("create")), len(core.n5("delete"))

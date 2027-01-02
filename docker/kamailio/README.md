@@ -35,6 +35,8 @@ refuses a value that is missing or wrong, fills in the templates, and has Kamail
   and only there it sends calls for UEs. There must be no NAT between the UEs and the P-CSCF.
 - `VOICE_CORE_NETS` is where the three CSCFs are. They take SIP from no other place.
 - `VOICE_SCSCF_HOST` with port 6060 is the Server-Name that the HSS must give: `sip:<host>:6060`.
+- `VOICE_DIAMETER_ID` is the Origin-Host of the I-CSCF and of the S-CSCF, `icscf.<realm>` and `scscf.<realm>` if it is
+  not set. An HSS that takes Cx only from peers that it knows must have both names.
 - The certificate of `proxy` is of type AF (TS 33.310 clause 6.1.3c.3), and its URI-ID names `VOICE_AF_INSTANCE_ID`.
   The row `pcscf` of `docker/rust/certs/nf-identities.txt` gives one for the dev PKI.
 

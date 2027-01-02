@@ -102,7 +102,7 @@ def parse(b):
 class Hss:
     def __init__(self, family, addr, realm, users, scscf):
         self.realm, self.users, self.scscf = realm, users, scscf
-        self.sqn, self.registered, self.secrets, self.seen = 0x1000, set(), set(), []
+        self.sqn, self.registered, self.secrets, self.seen, self.peers = 0x1000, set(), set(), [], set()
         s = socket.socket(family)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((addr, 3868))
@@ -172,6 +172,7 @@ class Hss:
         impu = q.get(601, b"").decode()
         result, experimental, body = 2001, 0, b""
         if cmd == 257:
+            self.peers.add(q[264].decode())
             body = (avp(257, b"\0\1\x7f\0\0\1") + avp(266, 0) + avp(269, "test") + avp(265, VENDOR)
                     + avp(260, avp(266, VENDOR) + avp(258, 16777216)))
         elif cmd in (300, 301, 302, 303):
