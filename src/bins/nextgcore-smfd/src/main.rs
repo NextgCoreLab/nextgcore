@@ -94,6 +94,7 @@ mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
 mod moved_to_5gs; // #3584: a session that came from EPS, at the UDM
 mod nsac_area; // #3008: the NSAC service area of this SMF
 mod nsac_home; // #4020: the S-NSSAI of the home PLMN at the NSACF
+mod p_cscf; // #3866: the P-CSCF addresses of smf.ims, for the UE
 mod pcc_qos_mon; // #2208: the PCF's QoS monitoring policy (qosMonDecs / refQosMon) at the PSA
 mod pcc_sdf; // #2315: the PCF's PCC rules enforced at the UPF (SDF PDRs and QERs)
 mod pcf_selection; // #2725, #2726: the PCF for a new session
@@ -962,6 +963,8 @@ struct SmfSection {
     up_security: Option<Vec<up_security::UpSecurityYaml>>,
     /// #2664: the always-on PDU sessions per DNN and S-NSSAI.
     always_on: Option<Vec<always_on::AlwaysOnYaml>>,
+    /// #3866: the P-CSCF addresses by DNN.
+    ims: Option<Vec<p_cscf::ImsYaml>>,
     /// #2670: the DNNs of emergency services.
     emergency_dnns: Option<Vec<String>>,
     /// #2670: the data networks whose PDU sessions a DN-AAA server authenticates.
@@ -1080,6 +1083,8 @@ struct SmfConfig {
     up_security: Vec<up_security::LocalPolicy>,
     /// `smf.always_on`.
     always_on: Vec<always_on::Entry>,
+    /// `smf.ims`.
+    ims: Vec<p_cscf::Entry>,
     /// `smf.emergency_dnns`.
     emergency_dnns: Vec<String>,
     /// `smf.secondary_authentication`.
@@ -1142,6 +1147,7 @@ impl Default for SmfConfig {
             mtu: None,
             up_security: Vec::new(),
             always_on: Vec::new(),
+            ims: Vec::new(),
             emergency_dnns: emergency_dnns::default(),
             secondary_auth: Vec::new(),
             dn_aaa_listen: None,
@@ -1263,6 +1269,8 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.up_security {e}"))?;
         config.always_on = always_on::parse(smf.always_on.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.always_on {e}"))?;
+        config.ims = p_cscf::parse(smf.ims.unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.ims {e}"))?;
         config.emergency_dnns = emergency_dnns::parse(smf.emergency_dnns)
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.emergency_dnns {e}"))?;
         let entries = smf.secondary_authentication.unwrap_or_default();
@@ -1531,7 +1539,7 @@ async fn main() -> Result<()> {
     if config.dns_servers.is_empty() && config.mtu.is_none() {
         log::warn!(
             "No smf.dns / smf.mtu configured: the PDU Session Establishment Accept \
-             will carry no ePCO IE, so UEs receive no DNS configuration"
+             will carry neither, so UEs receive no DNS configuration"
         );
     } else {
         log::info!(
@@ -1714,6 +1722,7 @@ async fn main() -> Result<()> {
     if let Ok(mut ctx) = smf_self().write() {
         ctx.up_security = config.up_security.clone();
         ctx.always_on = config.always_on.clone();
+        ctx.ims = config.ims.clone();
         ctx.emergency_dnns = config.emergency_dnns.clone();
         ctx.secondary_auth = config.secondary_auth.clone();
         if secondary_auth::follows_subscription(&ctx.secondary_auth) && !udm::enabled() {
@@ -6173,12 +6182,17 @@ async fn adopt_existing_session(
         .unwrap_or(binding.pdu_session_type);
     let (epco_dns, epco_mtu) = epco_config();
     let epco_dns = dns_servers_for_ue(binding.ue_address(), binding.easdf_dns_servers(), epco_dns);
-    let dns_security = dns_security_for_ue(
+    let mut more_containers = dns_security_for_ue(
         &epco_dns,
         binding.easdf_dns_servers(),
         &binding.easdf_dns_security,
         &create.n1.dns_security,
     );
+    more_containers.extend(p_cscf::for_ue(
+        &binding.dnn,
+        binding.ue_address(),
+        create.n1.p_cscf,
+    ));
     let n1 = policy::build_establishment_accept_with(
         binding.psi,
         create.n1.pti,
@@ -6201,7 +6215,7 @@ async fn adopt_existing_session(
         (requested != binding.pdu_session_type && !binding.either_ip_allowed)
             .then(|| session_types::only_allowed(binding.pdu_session_type)),
         &epco_dns,
-        &dns_security,
+        &more_containers,
         epco_mtu,
         binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id),
         binding.default_flow_rates(),
@@ -6736,6 +6750,7 @@ async fn establish_sm_context(
     let integrity_max_rate;
     let always_on_requested;
     let dns_security_support;
+    let p_cscf_asked;
     let (pti, requested_type, requested_ssc) =
         match resolve_binary_ref(request, &req_body["n1SmMsg"]) {
             Some(n1_bytes) => match policy::parse_establishment_request(&n1_bytes) {
@@ -6758,6 +6773,7 @@ async fn establish_sm_context(
                     integrity_max_rate = req.integrity_max_rate;
                     always_on_requested = req.always_on_requested;
                     dns_security_support = req.dns_security.clone();
+                    p_cscf_asked = req.p_cscf;
                     if req.pti == PTI_RESERVED {
                         // TS 24.501 §7.3.1 d): ignored, so nothing for the UE.
                         return eps_to_5gs::sm_context_error(
@@ -8146,12 +8162,13 @@ async fn establish_sm_context(
         .and_then(|s| u32::from_str_radix(s, 16).ok());
     let (epco_dns, epco_mtu) = epco_config();
     let epco_dns = dns_servers_for_ue(ue, easdf_dns_servers, epco_dns);
-    let dns_security = dns_security_for_ue(
+    let mut more_containers = dns_security_for_ue(
         &epco_dns,
         easdf_dns_servers,
         &easdf_dns_security,
         &dns_security_support,
     );
+    more_containers.extend(p_cscf::for_ue(&dnn, ue, p_cscf_asked));
     let n1_sm_msg = policy::build_establishment_accept_with(
         pdu_session_id,
         pti,
@@ -8170,7 +8187,7 @@ async fn establish_sm_context(
         // TS 24.501 §8.3.2.2: when it is not the type that the UE asked for.
         type_cause,
         &epco_dns,
-        &dns_security,
+        &more_containers,
         epco_mtu,
         mapped_eps_bearer_id,
         session_qos.default_rates,
@@ -16724,9 +16741,8 @@ async fn pcc_sdf_at_upf(
 /// TS 23.380 gives the SMF two ways. The first is a PDU Session Modification that
 /// hands the UE a new P-CSCF list. TS 24.501 §6.3.2.2 (24501-k00 s06-s08 l.4952-4958)
 /// allows that only when the UE asked for a P-CSCF address and the SMF gave it
-/// some at establishment. This SMF puts no P-CSCF address in the ePCO
-/// (`gsm_build::build_epco`: DNS and MTU only), so that never holds. That leaves
-/// the second way: release the session with 5GSM cause #39 "reactivation
+/// some at establishment ([`p_cscf`]). The list of this SMF is its configuration, so a
+/// command would only repeat what the UE has. That leaves the second way: release the session with 5GSM cause #39 "reactivation
 /// requested". The UE then establishes the session again and finds a P-CSCF again.
 /// That is the same release #667 sends after a UPF restart:
 /// - the SM Policy Association is terminated;
@@ -16748,7 +16764,7 @@ fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool
     };
     log::warn!(
         "P-CSCF restoration for ref={sm_context_ref} (UE {}, PSI {}): releasing the PDU \
-         session with #39 reactivation requested (TS 23.380; no P-CSCF list to update)",
+         session with #39 reactivation requested (TS 23.380; no new P-CSCF list to send)",
         crate::context::log_ue(&binding.supi),
         binding.psi
     );
@@ -17455,6 +17471,7 @@ mod tests {
     mod non_allowed_area;
     mod nsac_home;
     mod online_charging;
+    mod p_cscf;
     mod pcc_rules;
     mod pcf_selection_tests;
     mod policy_triggers;
@@ -42237,7 +42254,7 @@ mod tests {
     /// - the session is released toward the UE with 5GSM #39 "reactivation
     ///   requested" plus the N2 Release Command, under T3592.
     ///
-    /// This SMF gives the UE no P-CSCF list it could update, so TS 23.380 leaves it
+    /// This SMF has no new P-CSCF list for the UE, so TS 23.380 leaves it
     /// the release. A retried copy of the notify starts no second release.
     ///
     /// REVERT-VERIFIED: without the `pcscfRestIndication` arm the notify is applied
