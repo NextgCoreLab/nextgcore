@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Cx. No Acceptor: the CSCF connects to the HSS and listens for no Diameter peer. -->
+<DiameterPeer FQDN="@DIAMETER_ID@" Realm="@REALM@" Vendor_Id="10415" Product_Name="CSCF" AcceptUnknownPeers="0" DropUnknownOnDisconnect="1" Tc="10" Workers="4" QueueLength="32" ConnectTimeout="5" TransactionTimeout="5" SessionsHashSize="128" DefaultAuthSessionTimeout="3600" MaxAuthSessionTimeout="3600">
+  <Peer FQDN="@HSS_HOST@" Realm="@REALM@" port="@HSS_PORT@"/>
+  <SupportedVendor vendor="10415"/>
+  <Auth id="16777216" vendor="10415"/>
+  <DefaultRoute FQDN="@HSS_HOST@" metric="10"/>
+</DiameterPeer>

@@ -254,6 +254,9 @@ pub struct SbiServerConfig {
     /// This NF's instance ID / FQDN, combined with `server_nf_type` as the
     /// `Server` value `<NFTYPE>-<id>` (sbi-02).
     pub server_nf_id: Option<String>,
+    /// The host that this NF advertises for this listener. With it the `Location` of a 201 to
+    /// a PUT is the whole URI of the created resource, see [`Self::with_advertised_host`].
+    pub advertised_host: Option<String>,
     /// #65: producer-side overload reporter. When its metric is non-zero, every
     /// response carries `3gpp-Sbi-Oci` so consumers can apply TS 29.500 §6.4.2.2
     /// abatement.
@@ -305,6 +308,7 @@ impl Default for SbiServerConfig {
             max_header_list_size: Some(DEFAULT_MAX_HEADER_LIST_SIZE),
             server_nf_type: None,
             server_nf_id: None,
+            advertised_host: None,
             overload_reporter: None,
             connection_limits: ConnectionLimits::default(),
             tls_reload_interval: crate::cert_reload::reload_interval_from_env(),
@@ -518,6 +522,28 @@ impl SbiServerConfig {
         self.server_nf_type = Some(nf_type);
         self.server_nf_id = Some(nf_id.into());
         self
+    }
+
+    /// The `host` at which peers reach this listener, such as the NF registers with the NRF.
+    /// The path that a handler gives as the `Location` of a 201 to a PUT is then completed to
+    /// the absolute URI that TS 29.501 §4.6.1.1.1.3 wants. It stays a path without a host, with
+    /// a wildcard, and for https with an IP address
+    /// ([`created_location`](crate::uri_encode::created_location)). A 201 to a POST stays as it
+    /// is: a relative reference is allowed there (§4.6.1.1.1.2).
+    pub fn with_advertised_host(mut self, host: Option<&str>) -> Self {
+        let usable = |h: &&str| !h.is_empty() && !nextgcore_core::sockaddr::is_wildcard_host(h);
+        self.advertised_host = host.map(str::trim).filter(usable).map(str::to_string);
+        self
+    }
+
+    /// Where the resources of this listener are, if it is known.
+    fn advertised(&self) -> Option<Advertised> {
+        let host = self.advertised_host.as_deref()?.into();
+        Some(Advertised {
+            scheme: self.scheme,
+            host,
+            port: self.addr.port(),
+        })
     }
 
     /// Resolve the configured `(NfType, id)` server identity, if any (sbi-02).
@@ -1032,6 +1058,28 @@ fn challenge_text(text: &str) -> String {
         .collect()
 }
 
+/// The address in the URIs of the resources of a listener.
+#[derive(Debug, Clone)]
+struct Advertised {
+    scheme: UriScheme,
+    host: Arc<str>,
+    port: u16,
+}
+
+impl Advertised {
+    /// The `Location` of `response`, a 201 to a PUT, from the path that the handler gave.
+    fn complete_location(&self, response: &mut SbiResponse) {
+        let Some(path) = response.http.get_header("Location") else {
+            return;
+        };
+        if path.starts_with('/') && !path.starts_with("//") {
+            let base = (self.scheme, &*self.host, self.port);
+            let location = crate::uri_encode::created_location(base, path);
+            response.http.set_header("Location", location);
+        }
+    }
+}
+
 /// Hyper service wrapper
 struct SbiService<H: SbiRequestHandler> {
     handler: Arc<H>,
@@ -1074,6 +1122,8 @@ struct SbiService<H: SbiRequestHandler> {
     /// This NF's `(NfType, id)` identity for the `Server` response header
     /// (sbi-02). `None` emits no `Server` header.
     server_identity: Option<(NfType, String)>,
+    /// [`SbiServerConfig::advertised_host`] with the scheme and the port.
+    advertised: Option<Advertised>,
     /// #65: producer-side OCI source. `None` emits no `3gpp-Sbi-Oci`.
     overload_reporter: Option<Arc<OverloadReporter>>,
 }
@@ -1096,6 +1146,7 @@ impl<H: SbiRequestHandler> Clone for SbiService<H> {
             peer_cert_der: self.peer_cert_der.clone(),
             peer_addr: self.peer_addr,
             server_identity: self.server_identity.clone(),
+            advertised: self.advertised.clone(),
             overload_reporter: self.overload_reporter.clone(),
         }
     }
@@ -1122,6 +1173,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
         let peer_cert_der = self.peer_cert_der.clone();
         let peer_addr = self.peer_addr;
         let server_identity = self.server_identity.clone();
+        let advertised = self.advertised.clone().filter(|_| req.method() == "PUT");
         let overload_reporter = self.overload_reporter.clone();
         let path = req.uri().path().to_string();
         let method = req.method().as_str().to_string();
@@ -1268,7 +1320,12 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                 catch_handler_panic(handler.handle(sbi_request)),
             );
             let sbi_response = match handled.await {
-                Ok(response) => response,
+                Ok(mut response) => {
+                    if let Some(at) = advertised.filter(|_| response.status == 201) {
+                        at.complete_location(&mut response);
+                    }
+                    response
+                }
                 Err(()) => {
                     let body = serde_json::json!({
                         "title": "Internal Server Error",
@@ -2023,6 +2080,7 @@ impl SbiServer {
         let http2_limits = Http2Limits::from_config(&self.config);
         // sbi-02: resolve the NF identity once for Server-header stamping.
         let server_identity = self.config.server_identity();
+        let advertised = self.config.advertised();
         // #65: the producer-side OCI source, shared by every connection.
         let overload_reporter = self.config.overload_reporter.clone();
 
@@ -2049,6 +2107,7 @@ impl SbiServer {
                                 let oauth_ref = oauth.clone();
                                 let http2_limits = http2_limits;
                                 let server_identity_ref = server_identity.clone();
+                                let advertised = advertised.clone();
                                 let overload_reporter_ref = overload_reporter.clone();
                                 // #65: one shutdown receiver and one drain token
                                 // per connection. The token must be cloned HERE,
@@ -2196,6 +2255,7 @@ impl SbiServer {
                                                     peer_cert_der,
                                                     peer_addr: peer,
                                                     server_identity: server_identity_ref,
+                                                    advertised,
                                                     overload_reporter:
                                                         overload_reporter_ref,
                                                 };
@@ -2240,6 +2300,7 @@ impl SbiServer {
                                         peer_cert_der: None,
                                         peer_addr: peer,
                                         server_identity: server_identity_ref,
+                                        advertised,
                                         overload_reporter: overload_reporter_ref,
                                     };
                                     let stream = crate::conn_end::PeerSpoke::new(stream);
@@ -2928,6 +2989,73 @@ mod tests {
     }
 
     // --- sbi-02: Server response header ---
+
+    /// #4149: the whole URI in the `Location` of a 201 to a PUT, and nowhere else.
+    #[tokio::test]
+    async fn a_resource_made_by_a_put_is_named_by_its_uri_4149() {
+        use crate::test_support::sbi_server_on_free_port_with;
+        let handler = |request: SbiRequest| {
+            let uri = request.header.uri;
+            let (status, location) = match uri.as_str() {
+                "/a/v1/b/uri" => (201, "http://192.0.2.7/a/v1/b/uri".to_string()),
+                "/a/v1/b/other" => (201, "//other/b".to_string()),
+                "/a/v1/b/200" => (200, uri),
+                _ => (201, uri),
+            };
+            std::future::ready(SbiResponse::with_status(status).with_header("Location", location))
+        };
+        let put = |id: &str| SbiRequest::put(format!("/a/v1/b/{id}"));
+        let at = |root: &str| format!("{root}/a/v1/b/1");
+        for (host, root) in [
+            (Some("nf.example.org"), Some("http://nf.example.org")),
+            (Some("192.0.2.1"), Some("http://192.0.2.1")),
+            (Some("2001:db8::1"), Some("http://[2001:db8::1]")),
+            (Some("0.0.0.0"), None),
+            (Some("::"), None),
+            (Some(" "), None),
+            (None, None),
+        ] {
+            let build = |addr| SbiServerConfig::new(addr).with_advertised_host(host);
+            let (server, addr) = sbi_server_on_free_port_with(build, handler).await;
+            let config = crate::client::SbiClientConfig::new("127.0.0.1", addr.port());
+            let client = crate::client::SbiClient::new(config);
+            let root = root.map(|root| format!("{root}:{}", addr.port()));
+            for (request, location) in [
+                (put("1"), at(&root.unwrap_or_default())),
+                (SbiRequest::post("/a/v1/b/1"), at("")),
+                (put("200"), "/a/v1/b/200".to_string()),
+                (put("uri"), "http://192.0.2.7/a/v1/b/uri".to_string()),
+                (put("other"), "//other/b".to_string()),
+            ] {
+                let answer = client.send_request(request).await.expect("an answer");
+                assert_eq!(
+                    answer.http.get_header("Location"),
+                    Some(&location),
+                    "{host:?}"
+                );
+            }
+            server.stop().await.expect("stop");
+        }
+    }
+
+    /// #4149: with https the URI needs an FQDN (TS 29.501 §4.6.1.1.1.3).
+    #[test]
+    fn an_https_location_of_a_put_has_no_ip_address_4149() {
+        for (host, location) in [
+            ("nf.example.org", "https://nf.example.org:7777/a/v1/b/1"),
+            ("192.0.2.1", "/a/v1/b/1"),
+            ("2001:db8::1", "/a/v1/b/1"),
+        ] {
+            let addr = "127.0.0.1:7777".parse().unwrap();
+            let config = SbiServerConfig::new(addr)
+                .with_advertised_host(Some(host))
+                .with_tls("key", "cert");
+            let mut response = SbiResponse::with_status(201).with_header("Location", "/a/v1/b/1");
+            let at = config.advertised().expect("a host");
+            at.complete_location(&mut response);
+            assert_eq!(response.http.get_header("Location").unwrap(), location);
+        }
+    }
 
     #[test]
     fn test_server_identity_config() {

@@ -185,6 +185,20 @@ pub fn uri_base(scheme: crate::types::UriScheme, host: &str, port: u16) -> Strin
     format!("{scheme}://{}", uri_authority(host, port))
 }
 
+/// The `Location` of a created resource at `path` of an NF whose listener is at `base`: its
+/// whole URI, or `path` alone when `base` is https with an IP address. TS 29.501 §4.6.1.1.1.2:
+/// "If the HTTP scheme used in the returned URI is "https", then the authority of the URI
+/// included in the Location header shall be an FQDN, and not an IP address." A consumer takes
+/// a path at the address that it sent the request to.
+pub fn created_location(base: (crate::types::UriScheme, &str, u16), path: &str) -> String {
+    let (scheme, host, port) = base;
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    if scheme == crate::types::UriScheme::Https && ip.parse::<std::net::IpAddr>().is_ok() {
+        return path.to_string();
+    }
+    format!("{}{path}", uri_base(scheme, host, port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +208,23 @@ mod tests {
         use crate::types::UriScheme::{Http, Https};
         assert_eq!(uri_base(Http, "10.0.0.5", 7777), "http://10.0.0.5:7777");
         assert_eq!(uri_base(Https, "fd00::5", 443), "https://[fd00::5]:443");
+    }
+
+    #[test]
+    fn an_https_location_has_no_ip_address_4145() {
+        use crate::types::UriScheme::{Http, Https};
+        for (scheme, host, root) in [
+            (Http, "10.0.0.5", "http://10.0.0.5:7777"),
+            (Http, "fd00::5", "http://[fd00::5]:7777"),
+            (Http, "pcf.example.org", "http://pcf.example.org:7777"),
+            (Https, "pcf.example.org", "https://pcf.example.org:7777"),
+            (Https, "10.0.0.5", ""),
+            (Https, "fd00::5", ""),
+            (Https, "[fd00::5]", ""),
+        ] {
+            let location = created_location((scheme, host, 7777), "/a/v1/b/1");
+            assert_eq!(location, format!("{root}/a/v1/b/1"), "{scheme} {host}");
+        }
     }
 
     /// **The anti-deduplication guard.** These two functions exist because they

@@ -1,6 +1,8 @@
 //! The `nextgcore-smsfd` program against the `nextgcore-nrfd` program: it registers, an AMF
 //! finds its service there, an activation without a UDM at the NRF answers 503 at the address
-//! of the NRF, and a stop takes the registration away.
+//! of the NRF, and a stop takes the registration away. The NRF advertises a name that does not
+//! resolve, and so its `Location` has it (#4149): the heartbeat and the deregistration go to the
+//! configured address.
 //!
 //! nrfd is next to this program in the target directory. `cargo test --workspace` builds it;
 //! a run for this crate alone that never built it skips, and says so.
@@ -51,11 +53,15 @@ async fn smsfd_registers_serves_and_deregisters() {
     let pki = DevPki::generate(NRF_ID, &[("smsf", "SMSF", SMSF_ID)]);
     let nrfd = NfSpawn::new(&nrfd, "smsf-live-nrfd")
         .ready_when_logged("server listening on")
-        .spawn_async(|cmd, port, _| {
+        .spawn_async(|cmd, port, dir| {
             child_env(cmd);
             pki.nrf_server_env(cmd);
-            cmd.args(["-c", "/nonexistent/nrf.yaml", "--sbi-addr", "127.0.0.1"])
-                .args(["--sbi-port", &port.to_string()]);
+            let server = format!("address: 127.0.0.1, port: {port}, advertise: nrf.invalid");
+            let config = dir.join("nrf.yaml");
+            let beat = "heartBeatTimer: 1, heartBeatTimerMin: 1, heartBeatTimerMax: 1";
+            let yaml = format!("nrf: {{{beat}, sbi: {{server: [{{{server}}}]}}}}\n");
+            std::fs::write(&config, yaml).expect("written");
+            cmd.arg("-c").arg(&config);
         })
         .await;
     let nrf_uri = format!("https://127.0.0.1:{}", nrfd.port());
@@ -76,6 +82,10 @@ async fn smsfd_registers_serves_and_deregisters() {
     let service = &profile["nfServices"][0];
     assert_eq!(service["serviceName"], "nsmsf-sms");
     assert_eq!(service["ipEndPoints"][0]["port"], smsf.port());
+
+    // The NRF suspends an NF that is silent for two of these seconds.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    found_by_an_amf(&nrf, 1).await;
 
     let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", smsf.port()));
     let health = client.send_request(SbiRequest::get("/health")).await;

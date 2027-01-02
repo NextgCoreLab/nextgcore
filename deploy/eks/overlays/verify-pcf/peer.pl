@@ -918,6 +918,23 @@ sub case_ue_qos {
     show(delete => $status, gone => ($gone // '') eq ($id // '') && !defined $rule ? 1 : 0);
 }
 
+sub case_locations {
+    start();
+    my $supi = 'imsi-001010000002848';
+    my $association = { notificationUri => at('amf') . '/callback', supi => $supi, suppFeat => \'"0"', servingPlmn => $HOME, guami => $GUAMI };
+    my @made = (am => ask('POST', '/npcf-am-policy-control/v1/policies', $association), ue => ask('POST', $POLICIES, $association));
+    push @made, sm => { headers => { location => scalar sm_policy() } };
+    my $app = ask('POST', '/npcf-policyauthorization/v1/app-sessions', { ascReqData => { notifUri => at('af') . '/af', suppFeat => \'"0"',
+        ueIpv4 => \'"10.45.0.9"', medComponents => { 1 => { medCompN => 1, medType => 'AUDIO', medSubComps => {
+            1 => { fNum => 1, fDescs => ['permit out 17 from 192.0.2.61 to assigned'] } } } } } });
+    my $session = $app->{headers}{location} // '/none';
+    push @made, app => $app, events => ask('PUT', "$session/events-subscription", { events => [{ event => 'ACCESS_TYPE_CHANGE' }], notifUri => at('af') . '/af' });
+    push @made, exposure => ask('POST', '/npcf-eventexposure/v1/subscriptions', { notifUri => at('af') . '/af', notifId => 'n', eventSubs => ['AC_TY_CH'] });
+    my $form = sub { my $at = $_[0]{headers}{location} // return 'none'; return $at =~ m{^http://127\.0\.0\.1:$SBI/npcf-} ? 'uri' : $at =~ m{^/} ? 'path' : 'other' };
+    while (my ($name, $r) = splice @made, 0, 2) { show($name => $form->($r)) }
+    show(delete => ask('POST', "$session/delete", {})->{status});
+}
+
 sub case_consumers {
     start();
     my ($profile) = grep { $_->{method} eq 'PUT' } seen('nrf', qr{/nf-instances/});

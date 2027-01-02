@@ -5,15 +5,16 @@
 # They use ue-1 and ue-2, IMSI 999700000000201 and 999700000000202, and start them anew with the
 # sessions that they need. The first UE is off meanwhile. The SMF gets the session types that it
 # may give: IPv4, IPv6 and IPv4v6 for the DNN `internet`, Ethernet for the DNN `factory`. Only in
-# the case `subscription` it reads the subscription too.
+# the case `subscription` it reads the subscription too. The case `ims` has its own sessions, and
+# settings of the AMF.
 # The steps of a case put what they see into `seen`, which cases.txt has an expression for.
 #
 # The hosts in the data networks are addresses of the UPF's pod (start.sh). An idle UE is asked for
 # with one ARP request or Neighbour Solicitation alone, for a ping would wake it too.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
-# exit 0 only if all pass. At the end no container may have restarted, and the SMF gets its
-# configuration back.
+# exit 0 only if all pass. At the end no container may have restarted, and the SMF and the AMF get
+# their configuration back.
 #
 # Everything goes through kubectl inside the namespace: no port-forward, nothing published.
 # Captures under $OUT/scenario/.
@@ -411,12 +412,79 @@ steps_subscription() {
   sleep 2
   seen+=" warnings=$(($(warnings | grep -c .) - n)) named=$(warnings | grep -cE '9997000000002|8210000002')"
 }
+amf_is() { # NAME: the AMF runs with $S/NAME.yaml
+  [[ "${AMF_NOW}" != "$1" ]] || return 0
+  AMF_NOW="not known"
+  stop ue-1 ue-2 && patch_file nextgcore-configs amf.yaml "${S}/$1.yaml" && roll amf && AMF_NOW="$1"
+}
+ims_ue() { # N IMSI TYPES [SETTINGS]: ue-N with sessions of these types to `ims`, and one to `internet` after three
+  local type list="" n=0 file="${S}/ue-$1.yaml"
+  session_to() { printf '  - {type: %s, s_nssai: {sst: 1}, apn: %s, is_emergency: false}\n' "$1" "$2"; }
+  for type in $3; do list+="$(session_to "${type}" ims)"$'\n'; n=$((n + 1)); done
+  ((n < 3)) || list+="$(session_to Ipv4 internet)"$'\n' n=4
+  subscriber "$2" "82100000020$1" "
+    const one = s.slice[0].session[0];
+    s.slice[0].session = [{...one, name: 'internet', default_dnn_indicator: true},
+                          {...one, name: 'ims', default_dnn_indicator: false}];" \
+    && ue_file "$2" >"${file}" <<<"sessions:"$'\n'"${list}${4:-}" \
+    && patch_file verify-pdu-types-ues "ue-$1.yaml" "${file}" && scale "ue-$1" 1 \
+    && wait_for 180 has_sessions "ue-$1" "${n}" || { seen+="ue-$1 has not its ${n} sessions"; return 1; }
+}
+has_sessions() { # DEPLOYMENT N; the status goes into $S/status-DEPLOYMENT.txt
+  [[ "$(ue_cli "$1" status | tee "${S}/status-$1.txt" \
+    | awk '/^[^-]/ {on = $1 == "pdu-sessions:"} on && /^- / {n++} END {print n + 0}')" == "$2" ]]
+}
+told_to_ue() { # DEPLOYMENT: the voice indicator and, for each session, the P-CSCF, from its last status
+  python3 - "${S}/status-$1.txt" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+voice = re.search(r'^ims-voice: (.+)$', text, re.M)
+block = re.search(r'^p-cscf:\n((?:[- ].*\n?)+)', text, re.M)
+sessions = re.split(r'^- ', block[1], flags=re.M)[1:] if block else []
+lists = [','.join(a.strip('"\'') for a in re.findall(r'^ +- (\S+)$', s, re.M)) or 'none' for s in sessions]
+print('voice=' + (voice[1].strip() if voice else 'absent'), 'p-cscf=' + ('/'.join(lists) or 'absent'))
+PY
+}
+told_to_core() { # IMSI: what the UDM and who asks for the domain of a call get
+  member() { python3 -c 'import json, sys
+v = json.load(sys.stdin)
+print(json.dumps(v.get(sys.argv[2], "absent")).strip("\"") if sys.argv[1] in v else "unreadable")' "$@" 2>/dev/null || echo unreadable; }
+  printf 'udm=%s tads=%s' "$(sbi 20 udm "nudm-uecm/v1/imsi-$1/registrations/amf-3gpp-access" | member amfInstanceId imsVoPs)" \
+    "$(sbi 20 amf "namf-mt/v1/ue-contexts/imsi-$1?info-class=TADS" | member accessType supportVoPS)"
+}
+working() { # DEPLOYMENT: how many of its four sessions carry a ping
+  local n=0 IFACE way
+  prefixes() { [[ "$(in_pod "$1" ip -o address show 2>/dev/null | grep -c " inet6 ${UES6}")" == 2 ]]; }
+  wait_for 60 prefixes "$1"
+  for IFACE in uesimtun{0..3}; do
+    if has_address6 "$1"; then way=(-6 -I "${IFACE}" "${HOST6}"); else way=(-4 -I "${IFACE}" "${HOST4}"); fi
+    [[ "$(pings "$1" "${way[@]}")" == 3 ]] && n=$((n + 1))
+  done
+  echo "${n}"
+}
+steps_ims() {
+  local one=999700000000201 two=999700000000202 other=001010000000202 on='ims: {enabled: true}' told
+  local kinds='Ipv4 Ipv6 Ipv4v6'
+  : >"${S}/pings.txt"
+  amf_is amf-voice && smf_is smf-ims || { seen="the AMF or the SMF is not ready"; return 1; }
+  ims_ue 1 "${one}" "${kinds}" "${on}" && ims_ue 2 "${two}" "${kinds}" || return
+  told="$(told_to_ue ue-1)"
+  seen="on: ${told% p-cscf=*} $(told_to_core "${one}") p-cscf=${told##* p-cscf=} working=$(working ue-1)"
+  seen+="; without ims: $(told_to_ue ue-2) working=$(working ue-2); "
+  stop ue-2 && ims_ue 2 "${other}" Ipv4 "hplmn: {mcc: 1, mnc: 1, long_mnc: false}"$'\n'"${on}" || return
+  told="$(told_to_ue ue-2)"
+  seen+="other PLMN: ${told% p-cscf=*} $(told_to_core "${other}") p-cscf=${told##* p-cscf=}; "
+  amf_is amf && smf_is smf-no-ims || { seen+="the AMF or the SMF is not ready"; return 1; }
+  ims_ue 1 "${one}" "${kinds}" "${on}" || return
+  told="$(told_to_ue ue-1)"
+  seen+="off: ${told% p-cscf=*} $(told_to_core "${one}") p-cscf=${told##* p-cscf=} working=$(working ue-1)"
+}
 # --- the run ---------------------------------------------------------------------------------
 wanted() { awk -v c="$1" '$1 == c {sub(/^[^ ]+ [^ ]+ /, ""); print; exit}' "${here}/cases.txt"; } # CASE
 for c in ${CASES}; do
   eval "case_${c}() { steps_${c}; [[ \"\${seen}\" =~ \$(wanted ${c}) ]]; }"
 done
-SMF_NOW=smf SMF_READS=no
+SMF_NOW=smf SMF_READS=no AMF_NOW=amf
 config nextgcore-configs smf.yaml >"${S}/smf.yaml" || die "no smf.yaml"
 [[ "$(grep -c '^smf:$' "${S}/smf.yaml")" == 1 ]] && grep -q "subnet: ${UES6}:/48" "${S}/smf.yaml" \
   || die "smf.yaml has not the lines that are needed"
@@ -431,22 +499,27 @@ types() { # [SETTING...]: smf.yaml with the session types, and settings for Ethe
 }
 types >"${S}/smf-types.yaml"
 types 'arp_proxy: true' 'nd_proxy: true' >"${S}/smf-proxies.yaml"
+sed 's/^    - {dnn: factory, .*/&\n    - {dnn: ims, allowed: [IPV4V6]}/' "${S}/smf-types.yaml" >"${S}/smf-no-ims.yaml"
+sed 's/^smf:$/&\n  ims: [{dnn: ims, p_cscf: [192.0.2.20, "2001:db8:20::20", 192.0.2.21]}]/' "${S}/smf-no-ims.yaml" >"${S}/smf-ims.yaml"
+config nextgcore-configs amf.yaml >"${S}/amf.yaml" && [[ "$(grep -c '^amf:$' "${S}/amf.yaml")" == 1 ]] \
+  || die "amf.yaml has not the line that is needed"
+sed 's/^amf:$/&\n  ims_voice_over_ps: true/' "${S}/amf.yaml" >"${S}/amf-voice.yaml"
 # The subscription alone says what `factory` has.
 sed 's/allowed: \[ETHERNET\]/allowed: [IPV4V6, ETHERNET]/' "${S}/smf-types.yaml" >"${S}/smf-udm.yaml"
-restore() { smf_is smf && stop ue-1 ue-2 && scale ue 1; }
+restore() { amf_is amf && smf_is smf && stop ue-1 ue-2 && scale ue 1; }
 # The gNB has no nr-cli: it gets the one of the first UE, before that is off.
 gnb_cli gnb ue-list >"${S}/gnb.txt" || die "the gNB does not get nr-cli"
 in_pod upf ip link show tap0 >"${S}/tap0.txt" 2>&1 || die "the UPF has no TAP device: $(tail -1 "${S}/tap0.txt")"
-trap 'restore || say "the SMF has not its configuration back"' EXIT
+trap 'restore || say "the SMF or the AMF has not its configuration back"' EXIT
 scale ue 0 || die "the first UE does not stop"
 
 run_cases
-for nf in pcf smf upf; do log_of "${nf}" >"${S}/${nf}.log"; done
+for nf in amf pcf smf upf; do log_of "${nf}" >"${S}/${nf}.log"; done
 # The case `subscription` leaves no UE behind.
-restarts gnb pcf smf ue-1 ue-2 upf >"${S}/restarts.txt"
-grep -qxE 'gnb=0 pcf=0 smf=0 (ue=0 )?upf=0' "${S}/restarts.txt" \
+restarts amf gnb pcf smf ue-1 ue-2 upf >"${S}/restarts.txt"
+grep -qxE 'amf=0 gnb=0 pcf=0 smf=0 (ue=0 )?upf=0' "${S}/restarts.txt" \
   || die "containers restarted, or are not there: $(cat "${S}/restarts.txt")"
 [[ -z "${failed}" ]] || verdict
 trap - EXIT
-restore || die "the SMF has not its configuration back"
+restore || die "the SMF or the AMF has not its configuration back"
 verdict

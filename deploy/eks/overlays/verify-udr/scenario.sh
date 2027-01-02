@@ -16,6 +16,8 @@
 #                     expired already is refused. Of two subscriptions, each for one subscriber,
 #                     only that of the changed subscriber is told: its callback answers 404, so
 #                     the UDR removes it, and the other one stays.
+#   location   #4149  The 201 to the PUT of a new resource has the whole URI of that resource in its
+#                     `Location`, at the address of the pod, and a DELETE at that URI removes it.
 #   container  #2965  Both are there after the container of the UDR was stopped and started
 #                     again.
 #   pod        #2965  Both are there after the pod was replaced, when the state is on a
@@ -30,7 +32,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="suci patch subs container pod"
+CASES="suci patch subs location container pod"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -143,6 +145,19 @@ case_subs() {
   seen+=" told=$(wait_for 30 told && echo yes || echo no) other=$(send PUT "${sub[1]}" "$(filter "${b}")")"
   for id in "${sub[@]}" "serviceParamData/${a}" "serviceParamData/${b}"; do send DELETE "${id}" >/dev/null; done
   [[ "${seen}" == "found=${a} unknown=400 expired=400 told=yes other=200" ]]
+}
+case_location() {
+  local id=serviceParamData/imsi-999700000004149 ip want location
+  ip="$(udr_pod .status.podIP)"
+  [[ "${ip}" == *:* ]] && ip="[${ip}]"
+  want="http://${ip}:7777/nudr-dr/v2/application-data/${id}"
+  send DELETE "${id}" >/dev/null # what a run that was stopped has left
+  seen="created=$(send PUT "${id}" '{"supi":"imsi-999700000004149","appId":"1"}')"
+  location="$(tr -d '\r' <"${S}/subs.txt" | sed -nE 's/^[Ll]ocation: //p')"
+  seen+=" location=${location:-none}"
+  [[ -n "${ip}" && "${location}" == "${want}" ]] || { seen+=" wanted=${want}"; send DELETE "${id}" >/dev/null; return 1; }
+  seen+=" removed=$(curl_udr -o /dev/null -w '%{http_code}' -X DELETE "${location}") again=$(send DELETE "${id}")"
+  [[ "${seen}" == *" removed=204 again=404" && "${seen}" == "created=201 "* ]]
 }
 case_container() {
   local was now

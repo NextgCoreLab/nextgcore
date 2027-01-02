@@ -186,7 +186,8 @@ async fn app(net: &Net, reference: Value) -> (String, Value) {
     let body = json!({ "ascReqData": req });
     let resp = pcf_sbi_request_handler(make_request("POST", APPS, Some(body))).await;
     assert_eq!(resp.status, 201, "{:?}", resp.http.content);
-    let path = resp.http.get_header("location").cloned().unwrap();
+    let location = resp.http.get_header("location").unwrap();
+    let path = crate::sbi_path::path_of_location_for_test(location);
     let body = resp.http.content.as_deref().unwrap();
     (path, serde_json::from_str(body).unwrap())
 }
@@ -458,7 +459,8 @@ async fn the_log_of_a_ue_s_policies_does_not_name_it_3549() {
         let request = make_request("POST", &path, Some(policy.clone()));
         let resp = pcf_sbi_request_handler(request).await;
         assert_eq!(resp.status, 201, "{service}: {:?}", resp.http.content);
-        paths.push(resp.http.get_header("location").cloned().unwrap());
+        let location = resp.http.get_header("location").unwrap();
+        paths.push(crate::sbi_path::path_of_location_for_test(location));
     }
     paths.push(app(&net, Value::Null).await.0);
     net.notified(1).await;

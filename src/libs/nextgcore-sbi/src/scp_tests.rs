@@ -383,6 +383,36 @@ async fn another_producer_that_the_scp_chose_is_named_2931() {
     assert_eq!(same.header.authority, None);
 }
 
+/// An SCP adds no apiRoot to an absolute `Location` of the producer that it chose. So that one
+/// is where the resource is. A path says nothing, and only a 201 makes a resource.
+#[tokio::test]
+async fn the_location_names_another_producer_that_the_scp_chose_4145() {
+    let at =
+        |status, location: &str| SbiResponse::with_status(status).with_header("Location", location);
+    let cases = [
+        (
+            at(201, "http://smf13.invalid:81/x/1"),
+            Some("smf13.invalid:81"),
+        ),
+        (at(201, "http://[fd00::13]:81/x/1"), Some("[fd00::13]:81")),
+        (at(201, "http://SMF12.invalid/x/1"), None),
+        (at(201, "/x/1"), None),
+        (at(200, "http://smf13.invalid:81/x/1"), None),
+        // What the SCP says itself is first.
+        (
+            at(201, "http://smf13.invalid:81/x/1").with_header(TARGET, "http://smf14.invalid:82"),
+            Some("smf14.invalid:82"),
+        ),
+    ];
+    let relay = Relay::start(cases.iter().map(|(answer, _)| answer.clone()).collect()).await;
+    let client = through(&relay.uri(), "smf12.invalid");
+    for (answer, named) in cases {
+        let got = client.send_request(SbiRequest::post("/x")).await.unwrap();
+        let said = answer.http.get_header("Location");
+        assert_eq!(got.header.authority.as_deref(), named, "{said:?}");
+    }
+}
+
 /// The producer selected first is gone, and the SCP says so. A request with an idempotent
 /// method goes to the other one that the NF discovered, through the SCP again. A POST fails,
 /// as the first producer may have it, and the next one goes to the other producer.

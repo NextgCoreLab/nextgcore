@@ -1695,7 +1695,12 @@ impl NgapServer {
                 self.ue_auth_state
                     .with_mut(id, |s| s.amf_ue.uecm_dereg_token = Some(token.clone()));
                 let guami = registered_uecm_guami(&s.amf_ue);
-                self.spawn_udm_restore(supi, guami, token, s.amf_ue.rat_type());
+                self.spawn_udm_restore(
+                    supi,
+                    guami,
+                    token,
+                    crate::sbi_path::ServedAccess::of(&s.amf_ue),
+                );
             }
             (UecmRegistration::No, _) => {}
         }

@@ -142,3 +142,17 @@ lost-subscription before data=changed again=1 read=no amf=0 rfsp=none smf=0 onli
 lost-subscription now am=201 subscriptions=1
 lost-subscription now data=same again=1 read=yes amf=0 rfsp=none smf=0 online=none
 lost-subscription now data=changed again=1 read=yes amf=1 rfsp=7 smf=1 online=1
+locations before am=path
+locations before ue=path
+locations before sm=path
+locations before app=path
+locations before events=path
+locations before exposure=path
+locations before delete=204
+locations now am=uri
+locations now ue=uri
+locations now sm=uri
+locations now app=uri
+locations now events=uri
+locations now exposure=uri
+locations now delete=204

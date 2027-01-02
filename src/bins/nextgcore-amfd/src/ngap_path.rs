@@ -3655,7 +3655,7 @@ async fn restore_udm_registration(
     supi: &str,
     guami: &crate::context::UecmGuami,
     token: &str,
-    rat_type: &str,
+    access: crate::sbi_path::ServedAccess,
 ) -> crate::sbi_path::SbiResult<()> {
     crate::sbi_path::call_udm_uecm_registration(
         udm,
@@ -3667,7 +3667,7 @@ async fn restore_udm_registration(
         &guami.amf_id,
         None,
         None,
-        rat_type,
+        access,
     )
     .await
 }
@@ -21353,18 +21353,18 @@ impl NgapServer {
         supi: String,
         guami: crate::context::UecmGuami,
         token: String,
-        rat_type: &'static str,
+        access: crate::sbi_path::ServedAccess,
     ) {
-        self.spawn_udm_update(supi, guami, Some((token, rat_type)), None);
+        self.spawn_udm_update(supi, guami, Some((token, access)), None);
     }
 
-    /// A purge, or a restore when there is a token, with the RAT type of the UE. Those of
+    /// A purge, or a restore when there is a token, with the access of the UE. Those of
     /// one subscriber follow each other.
     fn spawn_udm_update(
         &mut self,
         supi: String,
         guami: crate::context::UecmGuami,
-        token: Option<(String, &'static str)>,
+        token: Option<(String, crate::sbi_path::ServedAccess)>,
         priority: Option<u8>,
     ) {
         let (running, done) = tokio::sync::watch::channel(());
@@ -21413,8 +21413,8 @@ impl NgapServer {
                     let service = crate::sbi_path::SbiServiceType::NudmUecm;
                     let udm = udm_or_selected(udm.clone(), service, &supi).await;
                     match &token {
-                        Some((token, rat_type)) => {
-                            restore_udm_registration(&udm, &supi, &guami, token, rat_type).await
+                        Some((token, access)) => {
+                            restore_udm_registration(&udm, &supi, &guami, token, *access).await
                         }
                         None => {
                             crate::sbi_path::call_udm_uecm_deregistration(&udm, &supi, &guami).await
@@ -28071,6 +28071,11 @@ fn amf_instance_id() -> String {
 
 /// The GUAMI this AMF serves `amf_ue` under.
 fn own_guami(amf_ue: &AmfUe) -> (PlmnId, crate::context::AmfId) {
+    own_guami_in(&amf_ue.nr_tai.plmn_id)
+}
+
+/// [`own_guami`] for a UE in `plmn`. It locks the context.
+fn own_guami_in(plmn: &PlmnId) -> (PlmnId, crate::context::AmfId) {
     let ctx_arc = crate::context::amf_self();
     // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`, which cannot
     // poison, so bailing here would be a new failure mode rather than a preserved one
@@ -28079,7 +28084,7 @@ fn own_guami(amf_ue: &AmfUe) -> (PlmnId, crate::context::AmfId) {
     match ctx.served_guami.first() {
         Some(g) => (g.plmn_id.clone(), g.amf_id.clone()),
         None => (
-            amf_ue.nr_tai.plmn_id.clone(),
+            plmn.clone(),
             crate::context::AmfId {
                 region: 2,
                 set: 1,
@@ -28125,10 +28130,14 @@ fn uecm_guami(plmn: &PlmnId, amf_id: &crate::context::AmfId) -> crate::context::
 /// The GUAMI of `amf_ue`'s registration at the UDM. A record written before it was kept has
 /// none, and was registered with this AMF's own.
 pub(crate) fn registered_uecm_guami(amf_ue: &AmfUe) -> crate::context::UecmGuami {
-    amf_ue.uecm_guami.clone().unwrap_or_else(|| {
-        let (plmn, amf_id) = own_guami(amf_ue);
-        uecm_guami(&plmn, &amf_id)
-    })
+    let kept = amf_ue.uecm_guami.clone();
+    kept.unwrap_or_else(|| own_uecm_guami(&amf_ue.nr_tai.plmn_id))
+}
+
+/// [`own_guami_in`] as the UDM is given it.
+fn own_uecm_guami(plmn: &PlmnId) -> crate::context::UecmGuami {
+    let (plmn, amf_id) = own_guami_in(plmn);
+    uecm_guami(&plmn, &amf_id)
 }
 
 /// Nudm_UECM_Registration (amf-3gpp-access) for `amf_ue` under this AMF's
@@ -28159,7 +28168,7 @@ async fn register_with_udm_uecm(
         amf_id_hex,
         Some(amf_ue.registration_type),
         amf_ue.pei.as_deref(),
-        amf_ue.rat_type(),
+        crate::sbi_path::ServedAccess::of(amf_ue),
     )
     .await?;
     amf_ue.uecm_dereg_token = Some(dereg_token);
@@ -30643,6 +30652,8 @@ mod tests {
     mod emergency_pei_tests;
     mod eps_algorithms_tests;
     mod eps_return_tests;
+    /// #3866: what the UDM is told of voice over IMS.
+    mod ims_voice_tests;
     // #2690: UEs in the E-UTRA cells of an ng-eNB.
     mod eutra_location_tests;
     /// #2833: event subscriptions for a group of UEs.

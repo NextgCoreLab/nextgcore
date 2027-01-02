@@ -70,7 +70,8 @@ async fn call(method: &str, uri: &str, body: Value) -> (u16, String, Value) {
     let resp = pcf_sbi_request_handler(request).await;
     let content = resp.http.content.as_deref().unwrap_or("null");
     let json = serde_json::from_str(content).unwrap_or_default();
-    let location = resp.http.get_header("location").cloned();
+    let location = resp.http.get_header("location");
+    let location = location.map(|l| crate::sbi_path::path_of_location_for_test(l));
     (resp.status, location.unwrap_or_default(), json)
 }
 

@@ -33,8 +33,8 @@ def end(text='', code=0):
 try:
     state = json.load(open(STATE))
 except FileNotFoundError:
-    state = {'pods': {n: 1 for n in ('gnb', 'pcf', 'smf', 'upf')}, 'ues': {}, 'smf': '', 'answers': {'arp': 0, 'nd': 0}, 'apps': {}, 'knows': [], 'host-has': [],
-             'udm': False, 'records': {}, 'warnings': 0, 'told': 0, 'seen': []}
+    state = {'pods': {n: 1 for n in ('amf', 'gnb', 'pcf', 'smf', 'upf')}, 'ues': {}, 'smf': '', 'answers': {'arp': 0, 'nd': 0}, 'apps': {}, 'knows': [], 'host-has': [],
+             'amf': '', 'udm': False, 'records': {}, 'warnings': 0, 'told': 0, 'seen': []}
 
 
 def file_of(key):
@@ -67,7 +67,55 @@ def read_by_smf(ue):
     return None
 
 
+def start_ims(name, text):
+    """A UE of the case `ims`: its sessions, each with the addresses of the P-CSCF that it gets."""
+    wanted = re.findall(r'\{type: (\w+), .*apn: (\w+)', text)
+    told = re.search(r'^  ims: \[\{dnn: ims, p_cscf: \[(.*)\]\}\]$', state['smf'], re.M)
+    assert 'dnn: ims, allowed: [IPV4V6]' in state['smf'], state['smf']
+    roamer = 'hplmn: {mcc: 1, mnc: 1,' in text
+    asks = 'ims: {enabled: true}' in text.splitlines()
+    on = 'ims_voice_over_ps: true' in state['amf']
+    sessions = []
+    for kind, dnn in wanted[:1 if fault('one-session') else None]:
+        given = told[1].replace('"', '').split(', ') if told and (dnn == 'ims' or fault('any-dnn')) else []
+        if fault('kept-addresses') and dnn == 'ims':
+            given = given or ['192.0.2.20']
+        given = [a for a in given if ('v6' in kind if ':' in a else kind != 'Ipv6') or fault('any-version')]
+        sessions.append({'kind': kind, 'p-cscf': sorted(given, key=lambda a: ':' in a) if fault('other-order') else given})
+    voice = (on and (not roamer or fault('roamer-voice')) and not fault('no-voice')) or fault('always-voice')
+    state['ues'][name] = {'kind': 'ims', 'up': True, 'addresses': [], 'cm': 'CM-CONNECTED', 'refused': None, 'sessions': sessions,
+                          'shows': asks or fault('always-shown'), 'voice': voice, 'flow': None, 'dad': False}
+    core = {'supportVoPS': voice and not fault('no-tads'), 'accessType': '3GPP_ACCESS', 'ratType': 'NR'}
+    registration = {'amfInstanceId': 'amf-1', 'ratType': 'NR'}
+    if (on or fault('always-told')) and not fault('udm-not-told'):
+        registration['imsVoPs'] = 'HOMOGENEOUS_SUPPORT' if voice or fault('roamer-told') else 'HOMOGENEOUS_NON_SUPPORT'
+    state['core'] = dict(state.get('core', {}), **{re.search(r'\d{15}', text)[0]: [core, registration]})
+
+
+def ims_pod(name, command, text):
+    """A command in the pod of such a UE."""
+    sessions = state['ues'][name]['sessions']
+
+    def addresses(i):
+        kind = sessions[i]['kind']
+        four = [f'inet 10.45.0.{10 + i}/24'] if kind != 'Ipv6' else []
+        return four + ([f'inet6 fe80::1:{i}/64', f'inet6 2001:db8:cafe:{i}::11/64'] if 'v6' in kind and not fault('no-prefix') else [])
+
+    found = re.fullmatch(r'ip -o address show(?: dev uesimtun(\d))?', text)
+    if found:
+        which = range(len(sessions)) if found[1] is None else [int(found[1])] if int(found[1]) < len(sessions) else []
+        end('\n'.join(f'{9 + i}: uesimtun{i}    {a} scope global' for i in which for a in addresses(i)))
+    if command[0] == 'ping':
+        way, device = command[command.index('-I') - 1], int(command[command.index('-I') + 1][-1])
+        family = {'-4': ('inet ', '10.45.0.1'), '-6': ('inet6 2001:', '2001:db8:46::1')}[way]
+        good = device < len(sessions) and any(a.startswith(family[0]) for a in addresses(device)) and command[-1] == family[1]
+        good = good and not (fault('no-data') and device == 2)
+        end(f'3 packets transmitted, {3 if good else 0} received, {0 if good else 100}% packet loss', 0 if good else 1)
+
+
 def start_ue(name):
+    if 'apn: ims' in file_of(name + '.yaml'):
+        return start_ims(name, file_of(name + '.yaml'))
     if name == 'ue-1':
         state['knows'] = []  # the UPF forgets with the session, the host does not
     kind = re.search(r'\{type: (\w+)', file_of(name + '.yaml'))[1]
@@ -235,6 +283,15 @@ def perl(pod, mode, args):
 
 def status_of(name):
     ue = state['ues'][name]
+    if 'sessions' in ue:
+        lines = ['rm-state: RM-REGISTERED', 'cm-state: CM-CONNECTED']
+        lines += ['ims-voice: ' + ('supported' if ue['voice'] else 'not supported')] * ue['shows']
+        lines += ['pdu-sessions:'] + [f'- {n}' for n, _ in enumerate(ue['sessions'], 1)]
+        lines += ['qos-flows:'] + [f'- psi: {n}\n  qfi: 1\n  five-qi: 9' for n, _ in enumerate(ue['sessions'], 1)]
+        for n, s in enumerate(ue['sessions'] if ue['shows'] else [], 1):
+            lines += ['p-cscf:'] * (n == 1) + [f'- psi: {n}', '  addresses:' + ('' if s['p-cscf'] else ' []')]
+            lines += [f'  - {a}' for a in s['p-cscf']]
+        return '\n'.join(lines)
     flows = [(1, 9)] + ([(2, 1)] if ue['flow'] is not None else []) + [(3, 1)] * ue['more']
     return '\n'.join(['rm-state: RM-REGISTERED', f'cm-state: {ue["cm"]}', 'pdu-sessions:', '- 1', 'qos-flows:']
                      + [f'- psi: 1\n  qfi: {q}\n  five-qi: {f}' for q, f in flows])
@@ -335,6 +392,10 @@ def af(method, path, body):
 
 def shell(pod, script, args):
     ue = state['ues'].get(pod)
+    about = re.fullmatch(r'(nudm-uecm/v1|namf-mt/v1/ue-contexts)/imsi-(\d+)(/registrations/amf-3gpp-access|\?info-class=TADS)', args[0] if args else '')
+    if 'exec curl' in script and about:
+        assert pod == ('udm' if 'nudm' in args[0] else 'amf'), pod
+        end('' if fault('no-answer') else json.dumps(state['core'][about[2]][pod == 'udm']))
     if 'exec curl' in script and pod == 'udm':
         assert args[0] == 'nudm-sdm/v2/imsi-999700000000201/sm-data', args
         sm_data()
@@ -353,6 +414,8 @@ def shell(pod, script, args):
 def run(pod, command):
     ue = state['ues'].get(pod)
     text = ' '.join(command)
+    if ue and 'sessions' in ue:
+        ims_pod(pod, command, text)
     if command[0] == 'ping':
         ping(pod, command[1:])
     if command[:2] == ['perl', '-']:
@@ -419,6 +482,8 @@ if args[0] == 'exec':
     if args[0] == 'mongo-0':
         imsi = re.search(r"s\.imsi = '(\d+)'", args[-1])[1]
         ue = 'ue-' + imsi[-1]
+        if "name: 'ims'" in args[-1]:
+            end('seeded ' + imsi)
         state['records'][ue] = re.search(r"name: 'factory', default_dnn_indicator: false(.*)\}\];", args[-1])[1]
         if state['udm'] and state['pods'].get(ue) and state['ues'][ue]['up']:
             state['told'] += 0 if fault('not-told') else 1
@@ -436,8 +501,9 @@ if args[:2] == ['patch', 'configmap']:
         open(f'{STUB}/{key}', 'w').write(value)
     end()
 if args[:2] == ['rollout', 'restart']:
-    assert not any(state['pods'].get(u) for u in ('ue-1', 'ue-2')), 'the UEs are on while the SMF restarts'
-    state['smf'] = file_of('smf.yaml')
+    assert not any(state['pods'].get(u) for u in ('ue-1', 'ue-2')), 'the UEs are on while an NF restarts'
+    nf = args[2].split('/')[1]
+    state[nf] = '' if fault('no-restart-' + nf) else file_of(nf + '.yaml')
     end()
 if args[:3] == ['set', 'env', 'deployment/smf']:
     assert args[3] in ('SMF_UDM=1', 'SMF_UDM-'), args

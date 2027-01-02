@@ -385,7 +385,8 @@ async fn registers_as(
     created
         .http
         .get_header("location")
-        .expect("Location")
+        .and_then(|l| l.strip_prefix(&urls(nf, "")))
+        .expect("a Location at this PCF")
         .to_string()
 }
 

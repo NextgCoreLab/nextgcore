@@ -692,7 +692,7 @@ async fn an_access_to_access_relay_obeys_its_qers_and_urrs_2768() {
     );
     while recv(&r.psa).await.is_some() {}
 
-    // Two packets and a half may pass: the third passes the quota.
+    // Two packets and a half: the third one reaches the quota, and goes through (#4141).
     let urr = DataPlaneUrr::new(3);
     urr.set_quotas(Some(size * 5 / 2), None, None, None);
     give(None, Some(urr));
@@ -703,8 +703,8 @@ async fn an_access_to_access_relay_obeys_its_qers_and_urrs_2768() {
     while recv(&r.psa).await.is_some() {
         passed += 1;
     }
-    assert_eq!(passed, 2);
-    assert_eq!(r.dp.stats.drops(DropReason::QuotaExhausted), 3);
+    assert_eq!(passed, 3);
+    assert_eq!(r.dp.stats.drops(DropReason::QuotaExhausted), 2);
     let report = r._reports.try_recv();
     assert!(
         matches!(report, Ok(UpfReportEvent::QuotaExhausted { urr_id: 3, .. })),

@@ -87,6 +87,13 @@ PY
     [[ " $* " == *" -d "* ]] && { while [[ "$1" != -d ]]; do shift; done; body="$2"; }
     ue="$(grep -oE 'imsi-[0-9]+' <<<"${body}${path}" | head -1)"
     case "${method} ${path}" in
+      "PUT serviceParamData/imsi-999700000004149")
+        at=http://10.0.0.7:7777; fault v6 && at='http://[fd00::7]:7777'
+        fault path-only && at=""; fault wildcard && at=http://0.0.0.0:7777
+        : >"${STUB}/new"
+        fault no-location || printf 'location: %s/nudr-dr/v2/application-data/%s\r\n' "${at}" "${path}"
+        fault replaced && printf '\n200' || printf '\n201' ;;
+      "DELETE serviceParamData/imsi-999700000004149") [[ -e "${STUB}/new" ]] && printf '\n204' || printf '\n{}\n404'; rm -f "${STUB}/new" ;;
       "PUT serviceParamData/"*) if [[ "${body}" == *'"appId":"2"'* ]] && ! fault untold; then
           echo "${ue}" >"${STUB}/gone"; fault all-told && echo all >>"${STUB}/gone"; fi
         printf '\n201' ;;
@@ -99,6 +106,9 @@ PY
       "DELETE "*) printf '\n204' ;;
       *) echo "unexpected: ${method} ${path}" >&2; exit 1 ;;
     esac ;;
+  "${curl} -o /dev/null -w %{http_code} -X DELETE http://10.0.0.7:7777/nudr-dr/v2/application-data/serviceParamData/imsi-999700000004149" \
+    | "${curl} -o /dev/null -w %{http_code} -X DELETE http://[fd00::7]:7777/nudr-dr/v2/application-data/serviceParamData/imsi-999700000004149")
+    fault elsewhere && printf 404 || { rm "${STUB}/new"; printf 204; } ;;
   "get deployment udr -o json")
     [[ "${VOLUME}" == claim ]] && cat "${UDR_JSON}" \
       || sed 's/"persistentVolumeClaim": {[^}]*}/"emptyDir": {}/' "${UDR_JSON}" ;;
@@ -108,6 +118,8 @@ PY
     if fault memory || fault pod-only; then forget; fi ;;
   "get pod -l app.kubernetes.io/name=udr -o jsonpath={.items[0].status.containerStatuses[0].restartCount}") cat "${STUB}/restarts" ;;
   "get pod -l app.kubernetes.io/name=udr -o jsonpath={.items[0].metadata.uid}") cat "${STUB}/uid" ;;
+  "get pod -l app.kubernetes.io/name=udr -o jsonpath={.items[0].status.podIP}")
+    if fault no-pod; then :; elif fault v6; then printf fd00::7; else printf 10.0.0.7; fi ;;
   "logs deploy/udr -c udr") ;;
   *) echo "unexpected: kubectl $*" >&2; exit 1 ;;
 esac
@@ -130,12 +142,15 @@ fails() { # FAULT CASES TEXT: with FAULT, on a claim, CASES fail and no other; T
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/fault-$1/log" | xargs)" == "$2" ]] \
     && grep -qF -- "$3" "${T}/fault-$1/log"; then ok "$1: fails${2:+ $2}"; else nok "$1"; cat "${T}/fault-$1/log"; fi
 }
-passes claim all claim '5 case(s), 0 skipped'
+passes claim all claim '6 case(s), 0 skipped'
 sed 's/^/# /' "${T}/claim/log"
-passes emptydir all emptyDir '4 case(s), 1 skipped'
+passes emptydir all emptyDir '5 case(s), 1 skipped'
 passes suci-alone suci claim '1 case(s), 0 skipped'
 passes patch-alone patch claim '1 case(s), 0 skipped'
 passes subs-alone subs claim '1 case(s), 0 skipped'
+passes location-alone location claim '1 case(s), 0 skipped'
+run location-v6 location claim v6 && grep -qF 'location=http://[fd00::7]:7777/' "${T}/location-v6/log" \
+  && ok "the URI at an IPv6 address" || { nok "the URI at an IPv6 address"; cat "${T}/location-v6/log"; }
 passes container-alone container claim '1 case(s), 0 skipped'
 passes pod-alone pod claim '1 case(s), 0 skipped'
 run memory-emptydir all emptyDir memory && nok "an emptyDir that keeps nothing" || ok "an emptyDir that keeps nothing fails"
@@ -155,6 +170,12 @@ late|subs|unknown=400 expired=201
 unsubscribed|subs|subscribed=403
 untold|subs|told=no other=200
 all-told|subs|told=yes other=404
+path-only|location|created=201 location=/nudr-dr/v2/application-data/serviceParamData/imsi-999700000004149 wanted=http://10.0.0.7:7777/
+wildcard|location|created=201 location=http://0.0.0.0:7777/
+no-location|location|created=201 location=none
+replaced|location|created=200 location=http://10.0.0.7:7777/
+elsewhere|location|removed=404 again=204
+no-pod|location|wanted=http://:7777/
 still-runs|container|restarts=0->0
 same-pod|pod|replaced=no
 refused||the policy data was not stored: 403

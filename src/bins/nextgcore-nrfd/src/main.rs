@@ -2276,7 +2276,8 @@ async fn main() -> Result<()> {
         &sbi_addr,
         "--sbi-addr or nrf.sbi.server",
     );
-    let mut sbi_server_config = NextgcoreSbiServerConfig::new(sbi_addr);
+    let mut sbi_server_config = NextgcoreSbiServerConfig::new(sbi_addr)
+        .with_advertised_host(Some(listen.advertise.as_str()));
 
     // #1617 step b: one listener; with TLS it requests a client certificate and
     // verifies a presented one (required only with --mtls / client_auth: required).

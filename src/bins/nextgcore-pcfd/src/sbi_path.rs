@@ -3855,6 +3855,15 @@ fn expected_resource_uri_with(info: Option<&PcfSelfInfo>, uri: &str, path: &str)
     uri.to_string()
 }
 
+/// The path in `location`, a `Location` of this PCF: a request of these tests goes to the
+/// router, which is given paths. Fails when it is not the whole URI of that path.
+#[cfg(test)]
+pub(crate) fn path_of_location_for_test(location: &str) -> String {
+    let path = &location[location.find("/npcf-").expect("a path of a PCF")..];
+    assert_eq!(location, expected_resource_uri_for_test(path));
+    path.to_string()
+}
+
 /// The published PCF identity, if `main` (or a test) has set it.
 pub fn pcf_self_info() -> Option<&'static PcfSelfInfo> {
     PCF_SELF_INFO.get()
@@ -3889,6 +3898,22 @@ pub fn pcf_resource_uri(path: &str) -> String {
         Some(info) => format!("{}{path}", pcf_api_root_for(info)),
         None => path.to_string(),
     }
+}
+
+/// The `Location` of a resource that this PCF created at `path` (#4145): its whole URI, as
+/// [`pcf_resource_uri`] gives it, or `path` where that would be https with an IP address
+/// ([`nextgcore_sbi::uri_encode::created_location`]).
+pub fn pcf_location(path: &str) -> String {
+    use nextgcore_sbi::types::UriScheme::{Http, Https};
+    let Some(info) = pcf_self_info() else {
+        return path.to_string();
+    };
+    let scheme = match SBI_TLS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        true => Https,
+        false => Http,
+    };
+    let host = info.fqdn.as_deref().unwrap_or(&info.sbi_addr);
+    nextgcore_sbi::uri_encode::created_location((scheme, host, info.sbi_port), path)
 }
 
 /// Deregister a session's BSF binding (best-effort, spawned).

@@ -26,6 +26,14 @@ nd-proxy #3554 ^host=3 ue=3 answer=ue-1 state=CM-IDLE by-upf=1; same address: re
 # and for an IPv6 one: only its packets have the new QFI in the downlink, and the UE has the rule
 # for the uplink (see ethernet-flow). While the AF disables the flow, only its packets stop.
 ipv6-flow #3783 ^ipv4v6: created=201 up=default down=new other=default/default rule=yes disabled=200 down=none other=default enabled=200 down=new; ipv6: created=201 up=default down=new other=default/default rule=yes$
+# ims: the SMF has two IPv4 and one IPv6 address of a P-CSCF for the DNN `ims` (smf.ims), and the AMF
+# says that there is voice over IMS. UE 1, with `ims`, has an IPv4, an IPv6 and an IPv4v6 session to
+# it and one to `internet`: each of the first three has the addresses of its IP versions in the
+# order of the SMF, the last one has none. The UE, the UDM and the AMF's answer to who asks for the
+# domain of a call (TADS) say that there is voice. UE 2, the same without `ims`, shows neither. For
+# a UE of another PLMN the three say that there is no voice. Without the two settings UE 1 has no
+# address and no voice, and the UDM is told nothing. working: the sessions that carry a ping.
+ims #3866,nextgsim#1133 ^on: voice=supported udm=HOMOGENEOUS_SUPPORT tads=true p-cscf=192.0.2.20,192.0.2.21/2001:db8:20::20/192.0.2.20,2001:db8:20::20,192.0.2.21/none working=4; without ims: voice=absent p-cscf=absent working=4; other PLMN: voice=not supported udm=HOMOGENEOUS_NON_SUPPORT tads=false p-cscf=192.0.2.20,192.0.2.21; off: voice=not supported udm=absent tads=false p-cscf=none/none/none/none working=4$
 # subscription: the SMF reads the subscription (SMF_UDM=1), and its own settings allow every type for
 # `factory`. A record with type 5, one allowed address and the VLAN tag 7: of the frames of UE 1 on
 # N3 only those with both arrive, and of those of the host only the ones with the tag 7. With
