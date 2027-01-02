@@ -50,6 +50,9 @@ amf:
   # 4.2.11.5.1). Give the NSACF its slice_quotas with that plmn first.
   # nsac_home_plmns:
   #   - { mcc: "262", mnc: "01" }
+  # Tell the UEs that voice over IMS works here (TS 23.501 5.16.3.2). The AMF does not check
+  # that it does. Off by default.
+  # ims_voice_over_ps: true
   # The priorities of the slice groups, 0 the highest. A group that is not named has 255.
   # slice_group_priority:
   #   - { nsag_id: 1, priority: 10 }

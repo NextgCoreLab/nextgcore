@@ -84,6 +84,7 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (producer token verification + outbound Bearer-token attach; code comments cite TS 33.501 §13.4.1, TS 29.510 §5.4.2). Parsed root-key-agnostically: true if any top-level section sets it. `NEXTGCORE_SBI_OAUTH2_REQUIRE` env var takes precedence. With enforcement on but no NRF URI configured, the server fails closed (503). |
 | `nas.use_nextgcore_security` | bool | `false` | NAS-security canary knob. Default off keeps the legacy byte-for-byte NAS path. The `AMF_NAS_SECURITY` env var overrides this YAML value. |
 | `time.t3512.value` | u64 (seconds) | `540` | Periodic registration update timer sent to the UE in the Registration Accept (GPRS Timer 3). The mobile-reachable timer is derived from it (T3512 + 240 s) unless `AMF_MOBILE_REACHABLE_SECS` overrides it. |
+| `ims_voice_over_ps` | bool | `false` | Tell the UEs that voice over IMS works here. The AMF does not check that it does. See [Voice over IMS](#voice-over-ims-3866). |
 | `mico.enabled` | bool | `true` | Give MICO mode to the UEs that ask for it. See [MICO mode](#mico-mode-3632). |
 | `mico.max_t3512` | u64 (seconds) | `86400` | The longest T3512 that a UE in MICO mode gets. A value that GPRS timer 3 (TS 24.008 §10.5.7.4a) cannot have, or an unknown key under `mico`, stops the start. |
 | `extended_drx.enabled` | bool | `true` | Give extended DRX to the UEs that ask for it. See [Extended DRX](#extended-drx-3632). |
@@ -408,6 +409,22 @@ Under `recommended-first` and `nwdaf-mobility`, every PAGING carries an *Assista
 - **Next Paging Area Scope**: `changed` when this attempt pages fewer gNBs than the registration area (a recommended or predicted first attempt), since the next attempt pages the whole area. Otherwise `same`. It is left out on the last attempt, after which there is no next one.
 
 Each attempt is a single PDU sent to every gNB paged in that attempt, so they all receive the same value (TS 23.502 §4.2.3.3). Both values stay within INTEGER (1..16). The default `registration-area` strategy sends no Assistance Data for Paging, and its PAGING is unchanged.
+
+## Voice over IMS (#3866)
+
+With `amf.ims_voice_over_ps: true` the AMF says that voice over an IMS session works here (TS 23.501 §5.16.3). **It does not check whether an IMS is there.** A phone that prefers voice stays in 5GS because of it, so set it only when the IMS, the P-CSCF address in the SMF and a QoS flow for voice work.
+
+| Who is told | Without the setting | With it |
+|---|---|---|
+| The UE, in the Registration Accept: 5GS network feature support (TS 24.501 §9.11.3.5) | only a UE with S1 mode gets the IE, and it says that there is no voice | each UE gets the IE, and it says that there is voice. The N26 bit in it stays for UEs with S1 mode |
+| The UDM, in the registration of the AMF: `imsVoPs` (TS 29.503 §6.2.6.2.2) | not sent | `HOMOGENEOUS_SUPPORT` |
+| Who asks for the domain selection information: `supportVoPS` (TS 29.518 §5.4.2.3) | `false` | `true` |
+
+- **Roamers** are told that there is no voice, and the UDM gets `HOMOGENEOUS_NON_SUPPORT` for them. TS 23.501 §5.16.3.2 asks for a roaming agreement about voice with the home PLMN, and there is no setting for one yet.
+- **The setting is for the whole AMF**, so all its tracking areas and both NR and E-UTRA cells. If voice works in some of them only, leave it off. AMFs that serve the same tracking areas need the same value.
+- The AMF does not ask the gNB whether it can carry voice for a UE (TS 23.502 §4.2.8a), and does not look at what the UE supports.
+- It is about the 3GPP access only. The AMF says nothing about voice over non-3GPP access.
+- A registered UE, and the UDM, learn a change of the setting at the next registration of the UE.
 
 ## MICO mode (#3632)
 
