@@ -38,6 +38,8 @@ pub mod avp {
     pub const PUBLIC_IDENTITY: u32 = 601;
     /// Server-Name
     pub const SERVER_NAME: u32 = 602;
+    /// Server-Capabilities
+    pub const SERVER_CAPABILITIES: u32 = 603;
     /// SIP-Number-Auth-Items
     pub const SIP_NUMBER_AUTH_ITEMS: u32 = 607;
     /// SIP-Item-Number
@@ -757,9 +759,18 @@ pub fn create_answer(
     msg
 }
 
-/// The Server-Name AVP: the SIP URI of an S-CSCF.
+/// The Server-Name AVP: the SIP URI of the S-CSCF that has the user.
 pub fn server_name_avp(uri: &str) -> Avp {
     vendor(avp::SERVER_NAME, AvpData::Utf8String(uri.to_string()))
+}
+
+/// The Server-Capabilities AVP for a user that no S-CSCF has: the SIP URI of the one to
+/// select, and no capability beside it (TS 29.228 §6.7).
+pub fn server_capabilities_avp(uri: &str) -> Avp {
+    vendor(
+        avp::SERVER_CAPABILITIES,
+        AvpData::Grouped(vec![server_name_avp(uri)]),
+    )
 }
 
 /// One authentication vector of IMS AKA (TS 33.203 §6.1). `Debug` shows nothing of it.
@@ -960,18 +971,24 @@ mod tests {
 
         let uar = request(300, &[visited]);
         let mut uaa = answered(&uar, CxResult::Cx(exp_result::FIRST_REGISTRATION));
-        uaa.add_avp(server_name_avp("sip:scscf.ims.example.org:6060"));
+        uaa.add_avp(server_capabilities_avp("sip:scscf.ims.example.org:6060"));
         let experimental = [
             octets(266, M, &[0, 0, 0x28, 0xaf]),
             octets(298, M, &2001u32.to_be_bytes()),
         ]
         .concat();
+        let name = octets(602, VM, b"sip:scscf.ims.example.org:6060");
         let wanted = answer(
             0x40,
             300,
             octets(297, M, &experimental),
-            &[octets(602, VM, b"sip:scscf.ims.example.org:6060")],
+            &[octets(603, VM, &name)],
         );
+        assert_eq!(uaa.encode().to_vec(), wanted);
+
+        let mut uaa = answered(&uar, CxResult::Base(2001));
+        uaa.add_avp(server_name_avp("sip:scscf.ims.example.org:6060"));
+        let wanted = answer(0x40, 300, octets(268, M, &2001u32.to_be_bytes()), &[name]);
         assert_eq!(uaa.encode().to_vec(), wanted);
     }
 

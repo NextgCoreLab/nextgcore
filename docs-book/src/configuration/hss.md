@@ -98,7 +98,7 @@ hss:
 
 | Request | Answer |
 |---|---|
-| User-Authorization (UAR) | DIAMETER_FIRST_REGISTRATION and the S-CSCF. The HSS does not keep registrations yet, so a deregistration gets DIAMETER_ERROR_IDENTITY_NOT_REGISTERED |
+| User-Authorization (UAR) | DIAMETER_FIRST_REGISTRATION, with `s_cscf` as the Server-Name in Server-Capabilities: the I-CSCF has to select it. The HSS does not keep registrations yet, so a deregistration gets DIAMETER_ERROR_IDENTITY_NOT_REGISTERED |
 | Multimedia-Auth (MAR) | 1 to 5 vectors for `Digest-AKAv1-MD5`, after a resynchronisation when SIP-Authorization has RAND and AUTS |
 | another one | DIAMETER_COMMAND_UNSUPPORTED (3001) |
 

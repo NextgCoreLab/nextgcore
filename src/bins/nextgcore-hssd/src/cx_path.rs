@@ -213,11 +213,9 @@ impl CxService {
         let (name, outcome) = match request.header.command_code {
             cmd::USER_AUTHORIZATION => {
                 stats.cx.inc_rx_uar();
-                let outcome = self.user_authorization(request).map(|(result, s_cscf)| {
+                let outcome = self.user_authorization(request).map(|result| {
                     let mut uaa = answer(result);
-                    if let Some(uri) = s_cscf {
-                        uaa.add_avp(cx::server_name_avp(uri));
-                    }
+                    uaa.add_avp(cx::server_capabilities_avp(&self.s_cscf));
                     stats.cx.inc_tx_uaa();
                     uaa
                 });
@@ -252,12 +250,8 @@ impl CxService {
     }
 
     /// TS 29.228 §6.1.1.1. The HSS keeps no registrations yet, so each user is one that is
-    /// not registered. The Server-Name is in the answer to a first registration too, where
-    /// the HSS could send capabilities instead: there is one S-CSCF, so nothing to select.
-    fn user_authorization(
-        &self,
-        request: &DiameterMessage,
-    ) -> Result<(CxResult, Option<&str>), Refusal> {
+    /// not registered, and the answer names the S-CSCF to select in Server-Capabilities.
+    fn user_authorization(&self, request: &DiameterMessage) -> Result<CxResult, Refusal> {
         let read = UserAuthorizationRequest::read(request)?;
         let subscriber = self.subscriber(&read.user_name, &read.public_identity)?;
         // Step 4: the identity made from the IMSI is barred, and the numbers are the others
@@ -269,13 +263,8 @@ impl CxService {
             ));
         }
         match read.authorization_type {
-            UserAuthorizationType::Registration => Ok((
-                CxResult::Cx(exp_result::FIRST_REGISTRATION),
-                Some(&self.s_cscf),
-            )),
-            UserAuthorizationType::RegistrationAndCapabilities => {
-                Ok((CxResult::Base(SUCCESS), Some(&self.s_cscf)))
-            }
+            UserAuthorizationType::Registration => Ok(CxResult::Cx(exp_result::FIRST_REGISTRATION)),
+            UserAuthorizationType::RegistrationAndCapabilities => Ok(CxResult::Base(SUCCESS)),
             UserAuthorizationType::DeRegistration => Err(refuse(
                 CxResult::Cx(exp_result::ERROR_IDENTITY_NOT_REGISTERED),
                 "deregistration of a user who is not registered",
@@ -683,6 +672,15 @@ mod tests {
         )
     }
 
+    /// The Server-Name in Server-Capabilities, which has nothing else.
+    fn to_select(answer: &DiameterMessage) -> Option<String> {
+        let avp = answer.find_vendor_avp(cx::avp::SERVER_CAPABILITIES, NEXTGCORE_3GPP_VENDOR_ID)?;
+        let parts = avp.parse_grouped().expect("grouped");
+        assert_eq!(parts.len(), 1, "{parts:?}");
+        let name = find_vendor_avp(&parts, cx::avp::SERVER_NAME, NEXTGCORE_3GPP_VENDOR_ID);
+        name.and_then(Avp::as_utf8_string).map(str::to_string)
+    }
+
     /// RAND, SQN, AMF and whether the MAC is good, as the USIM sees each vector.
     fn on_the_usim(answer: &DiameterMessage) -> Vec<([u8; 16], u64, [u8; 2])> {
         let (k, opc) = (hex(K), hex(OPC));
@@ -746,7 +744,7 @@ mod tests {
     #[test]
     fn a_registration_gets_the_s_cscf() {
         let _store = three(0);
-        let first = (None, Some(2001), Some(S_CSCF));
+        let first = (None, Some(2001), None);
         for public in [
             format!("sip:+15550001@{REALM}"),
             format!("SIP:+15550011@{};user=phone", REALM.to_uppercase()),
@@ -756,14 +754,17 @@ mod tests {
             for kind in [None, Some(0)] {
                 let uaa = ask(&uar(&private(ANNA), &public, kind));
                 assert_eq!(outcome(&uaa), first, "{public}");
+                assert_eq!(to_select(&uaa).as_deref(), Some(S_CSCF));
             }
         }
         let public = format!("sip:+15550001@{REALM}");
         let uaa = ask(&uar(&private(ANNA), &public, Some(2)));
-        assert_eq!(outcome(&uaa), (Some(2001), None, Some(S_CSCF)));
+        assert_eq!(outcome(&uaa), (Some(2001), None, None));
+        assert_eq!(to_select(&uaa).as_deref(), Some(S_CSCF));
         // Nobody is registered yet.
         let uaa = ask(&uar(&private(ANNA), &public, Some(1)));
         assert_eq!(outcome(&uaa), (None, Some(5003), None));
+        assert_eq!(to_select(&uaa), None);
     }
 
     /// TS 29.228 §6.1.1.1 and §6.3.1, steps 1 to 3: the same for both requests.
