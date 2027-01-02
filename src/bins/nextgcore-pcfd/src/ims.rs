@@ -102,14 +102,17 @@ pub(crate) fn signalling_components(asc: &mut AscReqData) -> BTreeSet<u32> {
     signalling
 }
 
+/// Whether the media component `c` is for the AF's own signalling.
+pub(crate) fn is_signalling(c: &Value) -> bool {
+    c["medSubComps"].as_object().is_some_and(|subs| {
+        !subs.is_empty() && subs.values().all(|s| s["flowUsage"] == "AF_SIGNALLING")
+    })
+}
+
 /// The media component of `app` by which it is subscribed to the state of the signalling path.
 pub(crate) fn path_component(app: &PcfApp) -> Option<u32> {
     let components = app.service_info.as_ref()?["medComponents"].as_object()?;
-    let component = components.iter().find(|(_, c)| {
-        c["medSubComps"].as_object().is_some_and(|subs| {
-            !subs.is_empty() && subs.values().all(|s| s["flowUsage"] == "AF_SIGNALLING")
-        })
-    });
+    let component = components.iter().find(|(_, c)| is_signalling(c));
     let (key, component) = component.filter(|_| agreed(app))?;
     crate::af_service_info::med_comp_n(key, component)
 }

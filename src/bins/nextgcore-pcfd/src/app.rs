@@ -6216,7 +6216,7 @@ fn patch_app_session(
         .clone()
         .unwrap_or_else(|| sess.tsc_containers.to_service_info());
     let (psi, app_id) = (sess.psi, app.id);
-    let mut patched = patch(&before, req_root, |n| {
+    let holds_rule = |n| {
         let ids = [
             npcf_handler::af_pcc_rule_id(psi, app_id, n),
             npcf_handler::legacy_af_pcc_rule_id(psi, n),
@@ -6225,10 +6225,15 @@ fn patch_app_session(
             ids.iter()
                 .any(|id| id == npcf_handler::af_rule_base_id(&r.pcc_rule_id))
         })
-    })?;
+    };
+    let ims = crate::ims::agreed(app);
+    let mut patched = if ims {
+        crate::sip_forks::patch(&before, req_root, holds_rule)?
+    } else {
+        patch(&before, req_root, holds_rule)?
+    };
     let changed = crate::af_service_info::components_to_derive(&patched.info, &patched.touched);
     crate::eth_flow::check(&changed, sess.is_ethernet())?;
-    let ims = crate::ims::agreed(app);
     if ims {
         crate::ims::settle_status(&before, &mut patched, req_root);
     }
