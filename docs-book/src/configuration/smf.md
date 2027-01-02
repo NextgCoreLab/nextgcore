@@ -62,6 +62,7 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 | `smf.policy.no_pcf_listed` | `reject` or `local_policy` | `reject` | What a PDU session gets when the NRF answers and lists no PCF for its S-NSSAI, DNN and SUPI (#2726). `reject`: it is refused (504, 5GSM cause #38). `local_policy`: it gets the policy of this SMF, for a network without dynamic PCC. An NRF that does not answer is a failure with both: the PCFs from its earlier answers are used while they are valid, and without any the session is refused. With neither `PCF_URI` nor an NRF the local policy applies always. |
 | `smf.policy.gbr_default_flows` | list | empty | A GBR default QoS flow for the PDU sessions of a DNN that have no PCF (TS 23.501 §5.7.2.7, #2741). Each entry has `dnn`, `five_qi` (a standardised GBR one, for example 87 to 90 for XR), `gfbr_ul`, `gfbr_dl`, `mfbr_ul`, `mfbr_dl` (such as `10 Mbps`) and, optionally, `arp_priority_level` (else the subscribed one). It comes before the subscribed 5QI, which is never a GBR one. With a PCF the PCF's default QoS applies and this is not used. Such a session gets no EPS bearer ID, so it does not move to EPS. An invalid entry, or two for one DNN, stops the start. |
 | `smf.policy.eps_bearers_per_session` | integer, 1 to 11 | `4` | How many EPS bearers a PDU session gets when it moves to EPS, the one of its default QoS flow included (#3801). With the interworking with N26 the AMF assigns their identities in 5GS; without N26 the SMF asks the MME for each of them after the move. A UE has 11 for all its sessions. When a session has more QoS flows, the GBR ones come first, then those with the lowest ARP priority level value; a flow that comes later can take the bearer of a less important one, also in EPS (#3805). In EPS a flow without a bearer goes on over the default bearer, with the gates and bit rate limits of its rules, but without a guaranteed bit rate there. Each one is logged and counted in `smf_eps_flows_without_bearer_total`. The AMF can take the identity of a bearer back for a more important flow of another session (#3807): the QoS flow stays, and when it is that of the default flow, the session does not move to EPS with N26 any more. `1` gives the default bearer only. A value out of range stops the start. |
+| `smf.ims` | list | empty | The P-CSCF addresses that a UE is told, by DNN, see [P-CSCF addresses](#p-cscf-addresses-smfims) (#3866). |
 | `smf.emergency_dnns` | list of DNNs | `[sos]` | The APNs of emergency services, by which a PDN connection in EPS is known as an emergency one, see [Secondary authentication](#secondary-authentication-smfsecondary_authentication). |
 | `smf.sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (TS 33.501 §13.4.1, TS 29.510 §5.4.2, per code comments). Read by a separate generic YAML scan: true if *any* top-level section sets it, or if `NEXTGCORE_SBI_OAUTH2_REQUIRE=1/true/yes`. With no NRF URI configured the producer side fails closed (503). |
 | `smf.udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm-smfudm_restoration) | How fast the PDU sessions are registered again at the UDM after a data loss (#3567). An unknown key, or a value that cannot work, stops the start. |
@@ -568,6 +569,30 @@ The keys `at_once`, `per_second`, `per_second_at_most` and `starts_within_secs` 
 - The sessions that wait are not stored. After a restart of the SMF they are not restored until the next notification.
 - The SMF has this only with the UDM interaction on. It is notified at `/nsmf-callback/v1/data-restoration-notify/{token}`, which is in its NRF profile. Without an access token it takes the notification only from a UDM, by its client certificate and the NRF.
 
+## P-CSCF addresses (`smf.ims`)
+
+For a data network with an IMS, the SMF can tell the UE the addresses of the P-CSCF, the first SIP server that it talks to (#3866, TS 24.501 §6.4.1.3). Without this section the SMF tells none.
+
+| Key | Meaning |
+|-----|---------|
+| `dnn` | The DNN of the sessions, as the UE asks for it. Required, and only one entry may be for a DNN. |
+| `p_cscf` | One or more IPv4 and IPv6 addresses, the preferred ones first. A UE may use only the first three of each IP version (TS 24.008 §10.5.6.3). |
+
+```yaml
+smf:
+  ims:
+    - dnn: ims
+      p_cscf: [192.0.2.20, 2001:db8:20::20]
+```
+
+- The UE has to ask, in the Extended protocol configuration options of its PDU Session Establishment Request: with container 000CH for IPv4, 0001H for IPv6. It gets the addresses of the versions that it asked for and that its session has, each in a container of its own in the accept.
+- A UE that does not ask, or a session to another DNN, gets none. That is no error, and the SMF does not log it.
+- A UE that moves a session over from another access is answered the same way.
+- A UE in EPS gets no P-CSCF address from this section.
+- A host name, a port, an unspecified, loopback, multicast or broadcast address, an address that is there twice, or an unknown key stops the start.
+- A change needs a restart of the SMF, and reaches a UE with its next session.
+- The DNN needs a UE address pool, as any other, and the UPF a route to the P-CSCF.
+
 ## P-CSCF restoration (#1398)
 
 The SMF offers `suppFeat` `"4000110"` on the SM policy create: usage monitoring control (UMC), PCSCF-Restoration-Enhancement and DN-Authorization (#3682), TS 29.512 Table 5.8-1 features 5, 9 and 27. With `smf.qos_monitoring.pcc` it also offers QosMonitoring and PacketDelayFailureReport. When the PCF's UpdateNotify carries `smPolicyDecision.pcscfRestIndication: true` (TS 29.512 §4.2.3.18), the SMF answers 204 and then releases the PDU session for reactivation. The release is the same one a UPF restart triggers:
@@ -575,7 +600,7 @@ The SMF offers `suppFeat` `"4000110"` on the SM policy create: usage monitoring 
 - the N4 session is deleted;
 - the PDU SESSION RELEASE COMMAND with 5GSM cause #39 "reactivation requested" goes out with the N2 Release Command, under T3592.
 
-The UE then re-establishes the session and selects a P-CSCF again. TS 23.380 also allows a PDU Session Modification that hands the UE a new P-CSCF list. TS 24.501 §6.3.2.2 limits that to a UE the SMF gave P-CSCF addresses at establishment, and this SMF puts none in the ePCO, so the release is the only option open to it. A retried copy of the notify starts no second release.
+The UE then re-establishes the session and selects a P-CSCF again. TS 23.380 also allows a PDU Session Modification that hands the UE a new P-CSCF list. TS 24.501 §6.3.2.2 limits that to a UE the SMF gave P-CSCF addresses at establishment ([`smf.ims`](#p-cscf-addresses-smfims)). The list of this SMF is its configuration, so the command would only repeat what the UE has, and the SMF always releases. A retried copy of the notify starts no second release.
 
 ## UE address pools (`smf.session`)
 

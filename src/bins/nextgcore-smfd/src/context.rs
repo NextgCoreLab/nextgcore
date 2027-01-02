@@ -150,8 +150,6 @@ use crate::session_address::SessionAddress;
 
 /// Maximum number of DNS servers
 pub const MAX_NUM_OF_DNS: usize = 2;
-/// Maximum number of P-CSCF servers
-pub const MAX_NUM_OF_P_CSCF: usize = 16;
 /// Maximum IMSI length
 pub const NEXTGCORE_MAX_IMSI_LEN: usize = 15;
 /// Maximum IMSI BCD length
@@ -2385,14 +2383,8 @@ pub struct SmfContext {
     pub dns: [Option<String>; MAX_NUM_OF_DNS],
     /// DNS servers (IPv6)
     pub dns6: [Option<String>; MAX_NUM_OF_DNS],
-    /// P-CSCF servers (IPv4)
-    pub p_cscf: Vec<String>,
-    /// P-CSCF servers (IPv6)
-    pub p_cscf6: Vec<String>,
-    /// P-CSCF index (for round-robin)
-    pub p_cscf_index: usize,
-    /// P-CSCF6 index (for round-robin)
-    pub p_cscf6_index: usize,
+    /// #3866: `smf.ims`, checked.
+    pub ims: Vec<crate::p_cscf::Entry>,
     /// MTU to advertise in PCO
     pub mtu: u16,
     /// #2666: `smf.up_security`, checked.
@@ -2648,10 +2640,7 @@ impl SmfContext {
             ctf_config: CtfConfig::default(),
             dns: [None, None],
             dns6: [None, None],
-            p_cscf: Vec::with_capacity(MAX_NUM_OF_P_CSCF),
-            p_cscf6: Vec::with_capacity(MAX_NUM_OF_P_CSCF),
-            p_cscf_index: 0,
-            p_cscf6_index: 0,
+            ims: Vec::new(),
             mtu: 0,
             up_security: Vec::new(),
             served_slices: Vec::new(),
